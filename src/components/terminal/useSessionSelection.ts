@@ -35,8 +35,6 @@ export interface SessionSelection {
   toggle: (rowId: string) => void;
   selectVisible: () => void;
   clear: () => void;
-  /** Replace the selection (the Ready-to-close review pre-selects its rows). */
-  select: (rowIds: readonly string[]) => void;
   /** The list container's keydown. */
   onListKeyDown: (e: KeyboardEvent<HTMLElement>) => void;
 }
@@ -92,10 +90,6 @@ export function useSessionSelection({
     toggle: useCallback((id: string) => setState((prev) => toggleRow(prev, id)), []),
     selectVisible: useCallback(() => setState((prev) => selectAll(prev, visibleIds)), [visibleIds]),
     clear: useCallback(() => setState((prev) => clearSelectionState(prev)), []),
-    select: useCallback(
-      (ids: readonly string[]) => setState((prev) => ({ ...prev, ids: new Set(ids) })),
-      [],
-    ),
     onListKeyDown,
   };
 }

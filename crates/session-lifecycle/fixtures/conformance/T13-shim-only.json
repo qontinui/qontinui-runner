@@ -17,7 +17,7 @@
    "now": 0,
    "expect": {
     "rule": "D20",
-    "action": "close"
+    "cleared": true
    }
   }
  ],
@@ -50,7 +50,7 @@
   "count": 9,
   "tasks": 0,
   "actions": {
-   "close": 9
+   "observe": 9
   }
  },
  "partners": [

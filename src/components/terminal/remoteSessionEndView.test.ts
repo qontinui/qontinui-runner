@@ -14,18 +14,20 @@ import {
   CALLER_DEVICE_COLUMNS_UNAVAILABLE_MESSAGE,
   CALLER_DEVICE_UNKNOWN_MESSAGE,
   closeAllFinishedCandidates,
-  closeAllFinishedLabel,
   describeEndResult,
   endButtonState,
   endInvokeFailure,
   endedHiddenMessage,
   isFinishedSessionStatus,
   runBounded,
+  SERVER_TOO_OLD_MESSAGE,
   walkFinishedAcrossTenants,
   walkFinishedFleetSessions,
+  WORK_STATUS_UNREADABLE_MESSAGE,
   type FinishedPageFetch,
+  type LeftOpenPageArgs,
 } from "./remoteSessionEndView";
-import { fleetErrorCode, fleetScopeKey } from "./fleetDiscovery";
+import { fleetErrorCode } from "./fleetDiscovery";
 import type { FleetSession, FleetSessionsResponse } from "./useFleetSessions";
 import type { RemoteSessionEndResult } from "./remoteTabs";
 
@@ -75,6 +77,7 @@ const page = (
   sessionBridgeColumnPresent: true,
   workAxisColumnsPresent: true,
   deviceIdentityColumnsPresent: true,
+  computers: [],
   ...patch,
 });
 
@@ -212,18 +215,18 @@ describe("closeAllFinishedCandidates — N counts REMOTE finished sessions only"
 });
 
 describe("walkFinishedFleetSessions", () => {
-  it("asks coord for session_status=finished and pages through cursors", async () => {
-    const seen: Array<{ sessionStatus: string; cursor: string | null }> = [];
-    const fetch: FinishedPageFetch = async ({ sessionStatus, cursor }) => {
-      seen.push({ sessionStatus, cursor });
-      return cursor === null
+  it("asks for what is left open, with the summary, and pages through cursors", async () => {
+    const seen: LeftOpenPageArgs[] = [];
+    const fetch: FinishedPageFetch = async (args) => {
+      seen.push(args);
+      return args.cursor === null
         ? page([row({ sessionId: "a" })], { nextCursor: "c1" })
         : page([row({ sessionId: "b" })]);
     };
-    const read = await walkFinishedFleetSessions(fetch);
+    const read = await walkFinishedFleetSessions(fetch, { limit: 50 });
     expect(seen).toEqual([
-      { sessionStatus: "finished", cursor: null },
-      { sessionStatus: "finished", cursor: "c1" },
+      { leftOpen: true, computers: true, limit: 50, cursor: null },
+      { leftOpen: true, computers: true, limit: 50, cursor: "c1" },
     ]);
     expect(read.kind).toBe("ok");
     if (read.kind !== "ok") return;
@@ -231,7 +234,23 @@ describe("walkFinishedFleetSessions", () => {
     expect(read.capped).toBe(false);
   });
 
-  it("filters client-side: a stale coord that ignores the param cannot offer non-finished rows", async () => {
+  it("an answer without the summary is of a server that ignored the question: nothing of it counts", async () => {
+    const read = await walkFinishedFleetSessions(async () =>
+      page([row({ sessionId: "fin" })], { computers: undefined }),
+    );
+    expect(read).toEqual({ kind: "unavailable", message: SERVER_TOO_OLD_MESSAGE });
+  });
+
+  it("also when only a later page is without it", async () => {
+    const read = await walkFinishedFleetSessions(async ({ cursor }) =>
+      cursor === null
+        ? page([row({ sessionId: "a" })], { nextCursor: "c1" })
+        : page([row({ sessionId: "b" })], { computers: undefined }),
+    );
+    expect(read.kind).toBe("unavailable");
+  });
+
+  it("a session that took its finish back is in the list and is not offered", async () => {
     const fetch: FinishedPageFetch = async () =>
       page([
         row({ sessionId: "fin" }),
@@ -242,25 +261,15 @@ describe("walkFinishedFleetSessions", () => {
     expect(read.kind === "ok" && read.sessions.map((s) => s.sessionId)).toEqual(["fin"]);
   });
 
-  it("a 503 work_axis_columns_absent renders 'unavailable', never zero", async () => {
-    const fetch: FinishedPageFetch = async () => {
-      throw 'GET /coord/sessions/fleet returned 503 — body: {"error":"work_axis_columns_absent","detail":"x"}';
-    };
-    const read = await walkFinishedFleetSessions(fetch);
-    expect(read.kind).toBe("unavailable");
-    const label = closeAllFinishedLabel(read, 0);
-    expect(label).toBe("Close all finished (unavailable)");
-    expect(label).not.toMatch(/\(0\)/);
-    if (read.kind === "unavailable") expect(read.message).toMatch(/unavailable/);
-  });
-
-  it("a 503 work_axis_columns_unknown also renders 'unavailable', never zero", async () => {
-    const read = await walkFinishedFleetSessions(async () => {
-      throw 'GET /coord/sessions/fleet returned 503 — body: {"error":"work_axis_columns_unknown"}';
-    });
-    expect(read.kind).toBe("unavailable");
-    expect(closeAllFinishedLabel(read, 0)).toBe("Close all finished (unavailable)");
-  });
+  it.each(["work_axis_columns_absent", "work_axis_columns_unknown"])(
+    "a 503 %s is unavailable, never an empty set",
+    async (code) => {
+      const read = await walkFinishedFleetSessions(async () => {
+        throw `GET /coord/sessions/fleet returned 503 — body: {"error":"${code}","detail":"x"}`;
+      });
+      expect(read).toEqual({ kind: "unavailable", message: WORK_STATUS_UNREADABLE_MESSAGE });
+    },
+  );
 
   it("a page served with degraded work-axis columns is unavailable, not an empty set", async () => {
     const fetch: FinishedPageFetch = async () =>
@@ -280,7 +289,6 @@ describe("walkFinishedFleetSessions", () => {
         page([row({ sessionId: "a" })], { callerDeviceId }),
       );
       expect(read.kind).toBe("unavailable");
-      expect(closeAllFinishedLabel(read, 0)).toBe("Close all finished (unavailable)");
       if (read.kind === "unavailable") expect(read.message).toBe(CALLER_DEVICE_UNKNOWN_MESSAGE);
     }
   });
@@ -290,7 +298,6 @@ describe("walkFinishedFleetSessions", () => {
       page([row({ sessionId: "a" })], { deviceIdentityColumnsPresent: false }),
     );
     expect(read.kind).toBe("unavailable");
-    expect(closeAllFinishedLabel(read, 0)).toBe("Close all finished (unavailable)");
     if (read.kind === "unavailable") {
       expect(read.message).toBe(CALLER_DEVICE_COLUMNS_UNAVAILABLE_MESSAGE);
     }
@@ -311,7 +318,6 @@ describe("walkFinishedFleetSessions", () => {
       throw "GET https://coord/coord/sessions/fleet: connection refused";
     });
     expect(read.kind).toBe("error");
-    expect(closeAllFinishedLabel(read, 0)).toBe("Close all finished (?)");
   });
 
   it("hitting the page bound is truncated and the count is a floor (N+)", async () => {
@@ -321,7 +327,6 @@ describe("walkFinishedFleetSessions", () => {
       { maxPages: 2 },
     );
     expect(read.kind === "ok" && read.capped).toBe(true);
-    expect(closeAllFinishedLabel(read, 2)).toBe("Close all finished (2+)");
   });
 
   it("a cursor handed back unchanged stops the walk as truncated", async () => {
@@ -332,21 +337,10 @@ describe("walkFinishedFleetSessions", () => {
   });
 });
 
-describe("fleet discovery learns the Phase 4 codes and scope", () => {
-  it("recognises both new error codes", () => {
-    expect(fleetErrorCode('returned 400 — body: {"error":"unknown_session_status"}')).toBe(
-      "unknown_session_status",
-    );
-    expect(fleetErrorCode('returned 503 — body: {"error":"work_axis_columns_absent"}')).toBe(
-      "work_axis_columns_absent",
-    );
-  });
-
-  it("puts sessionStatus in the cursor scope", () => {
-    const base = { deviceId: null, state: null, includeClosed: false };
-    expect(fleetScopeKey({ ...base, sessionStatus: "finished" })).not.toBe(fleetScopeKey(base));
-    expect(fleetScopeKey({ ...base, sessionStatus: null })).toBe(fleetScopeKey(base));
-  });
+it("fleet discovery knows the code of an unreadable work status", () => {
+  expect(fleetErrorCode('returned 503 — body: {"error":"work_axis_columns_absent"}')).toBe(
+    "work_axis_columns_absent",
+  );
 });
 
 describe("endButtonState", () => {
@@ -399,35 +393,22 @@ describe("wiring", () => {
     expect(src).toContain("<RemoteTabEndAction tab={remoteTab} />");
   });
 
-  it("RemoteSessionEndFlow calls the operator twin; the bulk close calls the plain command with force false", () => {
+  it("RemoteSessionEndFlow calls the operator twin, the bulk close never does", () => {
     const flow = read("./RemoteSessionEndFlow.tsx");
     expect(flow).toContain("operatorRemoteSessionEnd(");
     expect(flow).not.toMatch(/[^r]remoteSessionEnd\(/);
     const wrappers = read("./remoteSessionEnd.ts");
     expect(wrappers).toContain('invoke<RemoteSessionEndResult>("operator_remote_session_end"');
     expect(wrappers).toContain('invoke<RemoteSessionEndResult>("remote_session_end"');
-    const bulk = read("./CloseAllFinishedDialog.tsx");
-    expect(bulk).toContain("remoteSessionEnd(it.deviceId, it.sessionId, false, it.tenant ?? null)");
-    expect(bulk).not.toContain("operatorRemoteSessionEnd");
+    expect(read("./CloseAllFinishedDialog.tsx")).not.toContain("operatorRemoteSessionEnd");
   });
 
-  it("the bulk confirm re-reads first and runs over exactly the list it showed", () => {
+  it("the bulk confirm reads both lists again first", () => {
     const picker = read("./FleetSessionPicker.tsx");
-    expect(picker).toContain("const read = await refreshFinished();");
+    expect(picker).toContain("await Promise.all([closingList.read(), refreshFinished()])");
     expect(picker).toMatch(
       /closeAllFinishedCandidates\(\s*read\.sessions,\s*endedHere,\s*read\.callerDeviceId,?\s*\)/,
     );
-    const dialog = read("./CloseAllFinishedDialog.tsx");
-    // The run iterates the `items` prop — no fetch inside the dialog.
-    expect(dialog).toContain("await runBounded(\n      items,");
-    expect(dialog).not.toContain("fleet_sessions_list");
-  });
-
-  it("the bulk run is graceful only", () => {
-    const src = read("./CloseAllFinishedDialog.tsx");
-    expect(src).toContain("remoteSessionEnd(it.deviceId, it.sessionId, false, it.tenant ?? null)");
-    expect(src).not.toMatch(/remoteSessionEnd\([^)]*true\)/);
-    expect(src).toContain("CLOSE_ALL_FINISHED_CONCURRENCY");
   });
 
   it("the picker offers the per-row end only for remote rows", () => {
@@ -465,7 +446,7 @@ describe("walkFinishedAcrossTenants — one walk per tenant, each row ending und
       if (tenant === T2) throw "GET /coord/sessions/fleet returned 500";
       return page([row({ sessionId: "a" })]);
     });
-    expect(read.kind === "ok" && read.capped).toBe(true);
+    expect(read).toMatchObject({ kind: "ok", capped: false, partlyUnread: true });
     expect(read.kind === "ok" && read.sessions.length).toBe(1);
   });
 

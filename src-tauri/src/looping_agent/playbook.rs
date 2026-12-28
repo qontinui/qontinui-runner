@@ -515,28 +515,30 @@ mod tests {
         assert!(pb.contains("Never act on a U"));
         assert!(pb.contains("Never spawn a session and never close one"));
         // Phase 6: the close goes only through the runner's one closer, asked
-        // once, at least a grace after the finish; spawn stays draft-only.
+        // once, at least the quiet time after the finish; spawn stays draft-only.
         assert!(pb.contains("## The close request (Phase 6)"));
-        assert!(pb.contains("the one act on a session you take yourself: it is"));
+        assert!(pb.contains("the one act on a session you take yourself: it is not a verb"));
         assert!(pb.contains("The one act on a session you take yourself is"));
         assert!(!pb.contains("one call you make yourself"));
         assert!(pb.contains("executed `finish+close` entries that"));
         assert!(pb.contains("have no `close_judged` yet"));
         assert!(pb.contains("the first later cycle that starts at least 10 minutes"));
-        assert!(pb.contains("answers `not_a_candidate` and hurries nothing"));
+        assert!(pb.contains("quiet time in `closesAt`: an earlier request hurries nothing"));
         assert!(!pb.contains("in a LATER cycle than the one whose"));
         assert!(pb.contains("the `terminalId` of the entry whose `alive` is true"));
         assert!(pb.contains("/terminals/<terminal_id>/graceful-exit"));
-        assert!(pb.contains("It closes only a pane the arm would close anyway"));
+        assert!(pb.contains("It judges the tab by the closer's own rule"));
         assert!(pb.contains("`curl -sS --max-time 240 -X POST"));
         assert!(pb.contains("in a Bash call whose timeout is"));
         assert!(pb.contains("A request that runs out of that time is `no answer`, not"));
         assert!(!pb.contains("so allow it 4 minutes"));
-        assert!(pb.contains("`not_a_candidate` means the census found no finished"));
-        assert!(!pb.contains("most often means the grace has not elapsed"));
+        assert!(pb.contains("`not_a_candidate` means the pane holds no session that"));
+        // Words of a closer that is gone, or of answers its door does not give.
+        assert!(!pb.contains("close guard"));
+        assert!(!pb.contains("`no_census`"));
         assert!(pb.contains("begins `No route for` (this runner predates the door)"));
-        assert!(pb.contains("(another wind-down pass, the tick or a"));
-        assert!(pb.contains("a 500 (the close pass task failed)"));
+        assert!(pb.contains("a 409 (another pass was under way"));
+        assert!(pb.contains("a 500 (the close failed)"));
         assert!(pb.contains("and Phase 6's close request"));
         assert!(!pb.contains("has just marked a session finished"));
         assert!(pb.contains("`spawn` stays draft-only"));

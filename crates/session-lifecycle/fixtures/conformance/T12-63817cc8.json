@@ -128,7 +128,7 @@
    "now": 0,
    "expect": {
     "rule": "D20",
-    "action": "close"
+    "cleared": true
    }
   }
  ],

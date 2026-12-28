@@ -266,7 +266,7 @@
     "T49-c8b-peer-wrote#0",
     "T49-c8c-creator-only#0"
   ],
-  "closes": [
+  "cleared": [
     "E-CR1-cron#2",
     "E-CR1-keep#0",
     "E-CR1-keep2#0",

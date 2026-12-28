@@ -635,7 +635,6 @@ fn the_verdict_calls_no_write_door() {
     // here. (AtStopReads itself has no write method.)
     for door in [
         "write_terminal",
-        "delete_terminal",
         "post_json",
         "set_finished",
         "resume_sessions",
@@ -645,7 +644,6 @@ fn the_verdict_calls_no_write_door() {
         "Method::Delete",
         "acquire_session_lease",
         "release_session_lease",
-        "typed_exit",
         "remedy::revive",
         "revive(",
     ] {

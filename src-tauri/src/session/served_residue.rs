@@ -1,13 +1,13 @@
-//! The served-corpus residue rule: may a finished session's tree close when
-//! the only untracked files in it are the runner's own provisioned copies?
+//! The served-corpus residue rule: which untracked files of a tree are the
+//! runner's own provisioned copies, and no work of its session?
 //!
 //! The runner writes its served corpus — `.claude/commands/**`,
 //! `.claude/skills/**`, and on the agent-dispatch path `.claude/agents/**` —
 //! into every session cwd at spawn. None of it is the session's work, and none
-//! of it exists only on that disk. Before this module, the custody probe
-//! ([`super::wind_down_observer::GitCustodyProbe`]) marked a tree dirty on any
-//! `git status` output, so `finished_close` refused every no-op closeout in a
-//! repo that does not ignore `.claude/` (plan
+//! of it exists only on that disk. Yet `git status` lists all of it in a repo
+//! that does not ignore `.claude/`, so a look for a finished session's unsaved
+//! work (`closing/trees.rs`) that went by that list alone would hold every tab
+//! there (plan
 //! `2026-11-03-the-runners-served-claude-corpus-makes-every-no-op-closeout-not-closeable`,
 //! Phase 2, runner half).
 //!
@@ -17,9 +17,9 @@
 //! [policy: verification-and-evidence/a-control-must-test-the-property-it-names].
 //!
 //! **The reference implementation is the shell half**, qontinui-claude-config
-//! `scripts/session-closeable.sh` (`served_corpus_classify` / `judge_changes`),
-//! and this module mirrors its R/U/K/X mapping — plan items 1-12 as amended —
-//! verdict for verdict:
+//! `scripts/session-closeable.sh` (`served_corpus_classify`), and this module
+//! mirrors its R/U/K/X mapping — plan items 1-11 as amended — verdict for
+//! verdict:
 //!
 //! * `R` residue: the runner's own bytes.
 //! * `U` uncommitted: a definite reason the tree holds work.
@@ -42,7 +42,11 @@
 //!    at all — the bytes exist outside this tree, in the binary. Anything else
 //!    (different bytes, a path the binary does not provision) falls through to
 //!    the checkout rule, so a session-added or edited helper is never residue.
-//! 4. An unstamped agent def equal to qontinui-claude-config `origin/main`, its
+//!    Bytes that differ from what this very build wrote there are `U`.
+//! 4. Runner-only, first: an unstamped agent def this binary or an earlier one
+//!    wrote ([`crate::fleet_agents::shipped_agents`]) is residue. One that none
+//!    of them wrote is `U` where there is no checkout to have copied it from.
+//!    Otherwise: one equal to qontinui-claude-config `origin/main`, its
 //!    checkout's copy, or a version `origin/main` held there and replaced, is
 //!    residue; otherwise `K` (both references move).
 //! 5. `__pycache__/` bytecode: beside a residue source, residue only when it is
@@ -55,18 +59,19 @@
 //! 8. A path no provisioner's source history ever held → `U` (both histories
 //!    read; a shallow one is named in the reason).
 //! 9. A symlink → `U`.
-//! 10. Any stderr from a `.claude/` listing leaves what it hid unjudged → `K`.
+//! 10. Any stderr from the listing leaves what it hid unjudged
+//!     ([`ServedFiles::unjudged`]).
 //! 11. An embedded repository → `U`.
-//! 12. Any stderr from `git status` → `K` likewise; a definite reason still
-//!     outranks both.
 //!
-//! Caller `GIT_CONFIG_*` overrides are dropped before every probe (one can set
-//! `core.excludesFile` and hide untracked work), and files git ignores outside
-//! `.claude/` are not judged — both as in the script.
+//! What else a tree holds, and what `git status` warned about (item 12), is for
+//! the caller to judge: `closing/trees/`.
+//!
+//! Caller `GIT_CONFIG_*` overrides are dropped before every probe, as in the
+//! script: one can set `core.excludesFile` and hide untracked work.
 //!
 //! The shell-only hardening (trust boundary, completion check, coord-door
 //! rule) has no counterpart here: this is Rust over git's own output, and an
-//! incomplete classification is a `K` by construction.
+//! incomplete classification says so in [`ServedFiles::unjudged`].
 //!
 //! One deliberate difference: a stamped file whose bytes are not UTF-8 is `U`
 //! here (the runner writes every stamped file from a `String`, so no runner
@@ -81,11 +86,11 @@ use std::time::{Duration, Instant};
 use once_cell::sync::Lazy;
 use regex::Regex;
 
+use crate::process_deadline::{run_with_deadline_detailed, DeadlineOutcome};
+
 /// The three folders the runner provisions into a session cwd.
 pub(crate) const SERVED_ROOTS: [&str; 3] = [".claude/commands", ".claude/skills", ".claude/agents"];
 const SERVED_LABEL: &str = ".claude/{commands,skills,agents}";
-/// How many paths a reason lists before it says how many more there are.
-const SERVED_LIST_MAX: usize = 10;
 /// The largest stamped file or `SKILL.md` read whole (the bytecode check's own
 /// `PYC_MAX`); a larger one is unreadable here, so never residue.
 const WHOLE_MAX: u64 = 16 * 1024 * 1024;
@@ -130,6 +135,16 @@ pub(crate) struct ServedRefs {
     /// reference checkout (every end-user box); empty means "judge against the
     /// checkouts only".
     pub builtin: Vec<crate::agent_skills::ResolvedSkill>,
+    /// The agent definitions this binary and earlier ones wrote; empty means
+    /// "judge against the checkout only".
+    pub agents: Vec<crate::fleet_agents::ShippedAgent>,
+}
+
+/// What this binary or an earlier one wrote.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wrote {
+    Now,
+    Before,
 }
 
 impl ServedRefs {
@@ -140,7 +155,21 @@ impl ServedRefs {
             ccfg: workspace_root.map(|w| w.join("qontinui-claude-config")),
             runner: workspace_root.map(|w| w.join("qontinui-runner")),
             builtin: crate::fleet_skills::embedded_skills(),
+            agents: crate::fleet_agents::shipped_agents(),
         }
+    }
+
+    /// Did a runner write `bytes` as the agent definition `name`? A checkout may
+    /// have given them other line ends.
+    fn wrote_agent(&self, name: &str, bytes: &[u8]) -> Option<Wrote> {
+        let shipped = self.agents.iter().find(|agent| agent.name == name)?;
+        let folded = crate::fleet_agents::fold_crlf(bytes);
+        let blobs = [bytes, &folded[..]].map(crate::provenance::git_blob_id);
+        if blobs.iter().any(|blob| shipped.now.as_ref() == Some(blob)) {
+            return Some(Wrote::Now);
+        }
+        let before = blobs.iter().any(|blob| shipped.ever.contains(blob));
+        before.then_some(Wrote::Before)
     }
 
     /// The bytes this binary provisions at `<rest>` of builtin skill `name`.
@@ -166,26 +195,6 @@ pub(crate) enum Verdict {
     LeftOut,
 }
 
-/// What judging one tree's untracked changes found — `judge_changes` in the
-/// script. Definite reasons outrank unknowns; neither closes.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct ChangesJudgement {
-    /// Definite reasons the tree holds work, each a whole sentence.
-    pub uncommitted: Option<String>,
-    /// Why what the tree holds could not be judged, when nothing definite was
-    /// found.
-    pub unknown: Option<String>,
-    /// How many untracked served files were judged residue.
-    pub residue: usize,
-}
-
-impl ChangesJudgement {
-    /// Nothing definite and nothing unjudged: the tree holds no work of its own.
-    pub(crate) fn is_clean(&self) -> bool {
-        self.uncommitted.is_none() && self.unknown.is_none()
-    }
-}
-
 /// A bounded git runner for the rule: `-C <cwd>`, the probe environment, and
 /// one overall deadline shared by every call in a pass.
 pub(crate) struct Git {
@@ -194,10 +203,10 @@ pub(crate) struct Git {
 }
 
 /// What one git call returned.
-pub(crate) struct GitOut {
-    pub code: Option<i32>,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
+struct GitOut {
+    code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
 }
 
 impl GitOut {
@@ -216,12 +225,20 @@ impl Git {
         }
     }
 
+    /// Every call, and the whole pass, is over at `deadline`.
+    pub(crate) fn until(deadline: Instant) -> Self {
+        Self {
+            per_call: deadline.saturating_duration_since(Instant::now()),
+            deadline,
+        }
+    }
+
     /// Run git in `cwd`. `None` when it could not run, `cwd` is not a
     /// directory, or the call (or the pass) ran out of time. Output comes back
     /// through PIPES, never temp files: a full temp directory can accept an
     /// empty file and then lose git's writes to it, and a lost stderr would
-    /// read as "git warned about nothing" (item 12).
-    pub(crate) fn run(&self, cwd: &Path, args: &[&str]) -> Option<GitOut> {
+    /// read as "git warned about nothing" (item 10).
+    fn run(&self, cwd: &Path, args: &[&str]) -> Option<GitOut> {
         if !cwd.is_dir() {
             return None;
         }
@@ -233,7 +250,17 @@ impl Git {
             cmd.env_remove(key);
         }
         cmd.envs(set);
-        run_bounded(cmd, None, bound).ok()
+        // `git` may be a wrapper that starts the real one, so at the end of its
+        // time all that it started is killed.
+        let run = run_with_deadline_detailed(cmd, Instant::now() + bound).ok()?;
+        match run.outcome {
+            DeadlineOutcome::Completed(out) if run.truncation.is_none() => Some(GitOut {
+                code: out.status.code(),
+                stdout: out.stdout,
+                stderr: out.stderr,
+            }),
+            _ => None,
+        }
     }
 
     /// What is left of one call's bound inside the pass deadline; `None` once
@@ -300,22 +327,18 @@ pub(crate) fn probe_env() -> (Vec<std::ffi::OsString>, Vec<(&'static str, &'stat
     (remove, set)
 }
 
-/// Run `cmd` with piped stdout/stderr (and `stdin` fed when given), each read
-/// on its own thread, killed past `bound`. `Err` when it could not start, did
-/// not finish in time, or a pipe could not be read.
+/// Run `cmd` with `stdin` fed and piped stdout/stderr, each read on its own
+/// thread, killed past `bound`. `Err` when it could not start, did not finish in
+/// time, or a pipe could not be read.
 fn run_bounded(
     mut cmd: std::process::Command,
-    stdin: Option<Vec<u8>>,
+    stdin: Vec<u8>,
     bound: Duration,
 ) -> Result<GitOut, String> {
     use std::io::Write as _;
-    cmd.stdin(if stdin.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("could not start: {e}"))?;
     let reader = |pipe: Option<Box<dyn std::io::Read + Send>>| {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -341,9 +364,9 @@ fn run_bounded(
             .take()
             .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
     );
-    if let (Some(bytes), Some(mut pipe)) = (stdin, child.stdin.take()) {
+    if let Some(mut pipe) = child.stdin.take() {
         std::thread::spawn(move || {
-            let _ = pipe.write_all(&bytes);
+            let _ = pipe.write_all(&stdin);
         });
     }
     let until = Instant::now() + bound;
@@ -960,8 +983,24 @@ impl<'a> Classifier<'a> {
                             // binary does not provision, fall through.
                             let refs = self.refs;
                             if let Some(ours) = refs.builtin_file(name, rest) {
-                                if self.whole(rel).is_some_and(|have| have == ours) {
+                                let have = self.whole(rel);
+                                if have.as_deref() == Some(ours) {
                                     verdict.insert(rel.clone(), Verdict::Residue);
+                                    continue;
+                                }
+                                // Another build may have written other bytes.
+                                let build = &fields["runner_build"];
+                                if have.is_some()
+                                    && build == crate::provenance::RUNNER_BUILD
+                                    && !build.starts_with("unstamped")
+                                {
+                                    verdict.insert(
+                                        rel.clone(),
+                                        Verdict::Uncommitted(
+                                            "its bytes differ from what this runner wrote there"
+                                                .into(),
+                                        ),
+                                    );
                                     continue;
                                 }
                             }
@@ -1069,6 +1108,37 @@ impl<'a> Classifier<'a> {
             }
         }
 
+        // The runner knows by itself what it wrote. Where a checkout could be the
+        // source of the rest, the checkout decides about it.
+        let checkout = self.refs.ccfg.as_deref().is_some_and(Path::is_dir);
+        let mut left = Vec::new();
+        for rel in agents {
+            let bytes = self.whole(&rel);
+            let name = rel.rsplit('/').next().unwrap_or_default();
+            let refs = self.refs;
+            let wrote = bytes.as_ref().and_then(|b| refs.wrote_agent(name, b));
+            // A tree that tracks definitions itself may hold an older version
+            // that somebody restored.
+            let ours = match wrote {
+                Some(Wrote::Now) => true,
+                Some(Wrote::Before) => self.tracks_agents() == Some(false),
+                None => false,
+            };
+            if ours {
+                verdict.insert(rel, Verdict::Residue);
+            } else if checkout || refs.agents.is_empty() || wrote.is_some() || bytes.is_none() {
+                left.push(rel);
+            } else {
+                verdict.insert(
+                    rel,
+                    Verdict::Uncommitted(
+                        "no runner up to this one wrote it, and there is no checkout it could be a copy of"
+                            .into(),
+                    ),
+                );
+            }
+        }
+        let agents = left;
         if !agents.is_empty() {
             let ccfg = self.refs.ccfg.clone();
             let main_tree = ccfg
@@ -1195,17 +1265,13 @@ impl<'a> Classifier<'a> {
                         format!("{RUNNER_AGENTS}/{file}"),
                     )
                 } else {
-                    let mut parts = rel.splitn(4, '/');
-                    let (_, _, name, rest) = (
-                        parts.next(),
-                        parts.next(),
-                        parts.next().unwrap_or(""),
-                        parts.next().unwrap_or(""),
-                    );
+                    // Asked once for all skills: git reads the whole history for
+                    // one of them, too, which takes seconds.
+                    let file = rel.splitn(3, '/').nth(2).unwrap_or("");
                     (
-                        format!("{CCFG_SKILLS}/{name}"),
-                        format!("{RUNNER_SKILLS}/{name}"),
-                        format!("{RUNNER_SKILLS}/{name}/{rest}"),
+                        CCFG_SKILLS.to_string(),
+                        RUNNER_SKILLS.to_string(),
+                        format!("{RUNNER_SKILLS}/{file}"),
                     )
                 };
             let ccfg = self.refs.ccfg.clone();
@@ -1363,7 +1429,7 @@ fn run_pyc_checks(
         };
         let mut cmd = crate::process_helpers::no_window(interpreter);
         cmd.arg("-I").arg("-c").arg(PYC_CHECK);
-        let out = match run_bounded(cmd, Some(request.clone().into_bytes()), bound) {
+        let out = match run_bounded(cmd, request.clone().into_bytes(), bound) {
             Ok(out) => out,
             // Only a failure to START tries the next interpreter: one that
             // started and ran out of time has spent the bound, and a second
@@ -1398,221 +1464,108 @@ fn run_pyc_checks(
     Err(last)
 }
 
-// ---------------------------------------------------------------------------
-// judge_changes
-// ---------------------------------------------------------------------------
-
-/// Is a porcelain entry one the served-corpus listing judges itself?
-fn porcelain_is_served(line: &str) -> bool {
-    let Some(path) = line.strip_prefix("?? ") else {
-        return false;
-    };
-    let path = path.strip_prefix('"').unwrap_or(path);
-    SERVED_ROOTS
-        .iter()
-        .any(|root| path == *root || path.starts_with(&format!("{root}/")))
+/// What lies under the served roots of a tree and is not tracked there.
+#[derive(Debug, Default)]
+pub(crate) struct ServedFiles {
+    /// By path in the tree; ignored files too.
+    pub verdicts: BTreeMap<String, Verdict>,
+    /// Why not every such file has a verdict.
+    pub unjudged: Option<String>,
 }
 
-fn listed_path_is_served(path: &str) -> bool {
-    SERVED_ROOTS
-        .iter()
-        .any(|root| path == *root || path.starts_with(&format!("{root}/")))
+/// What to do with files that the repository's own rules ignore (`.gitignore`, or
+/// the user's excludes file). Those in `info/exclude` do not count: the runner
+/// writes there what it provisions, so git would hide an edit of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ignored {
+    Judged,
+    LeftOut,
 }
 
-fn more(n: usize) -> String {
-    if n > SERVED_LIST_MAX {
-        format!(" (+{} more)", n - SERVED_LIST_MAX)
-    } else {
-        String::new()
+/// Those of `paths` that the repository's own rules ignore. One that git does not
+/// answer for is not among them.
+fn ignored_by_the_repository(root: &Path, git: &Git, paths: &[String]) -> HashSet<String> {
+    let mut ignored = HashSet::new();
+    for some in paths.chunks(100) {
+        let mut args = vec!["-c", "core.quotePath=false", "check-ignore", "-v", "--"];
+        args.extend(some.iter().map(String::as_str));
+        // `<file>:<line>:<pattern>`, a tab, and the path.
+        let said = git.run(root, &args).map(|out| out.stdout);
+        let said = String::from_utf8_lossy(&said.unwrap_or_default()).into_owned();
+        for line in said.lines() {
+            let Some((rule, path)) = line.rsplit_once('\t') else {
+                continue;
+            };
+            let taken_back = rule.rsplit(':').next().is_some_and(|p| p.starts_with('!'));
+            if !rule.contains("info/exclude:") && !taken_back {
+                ignored.insert(path.to_string());
+            }
+        }
     }
+    ignored
 }
 
-/// Judge the `uncommitted` arm of one tree from its `git status --porcelain
-/// --untracked-files=normal` output — `judge_changes`. `status_warning` is
-/// `git status`'s stderr gist when it wrote any (item 12).
-///
-/// Every porcelain entry is a definite reason except the bare collapsed
-/// `?? .claude/` and an untracked path under a served root. Inside a collapsed
-/// `?? .claude/` a non-ignored, non-served file is definite too, and every
-/// untracked file under a served root — ignored or excluded too — goes through
-/// the residue rule. A definite reason outranks every unknown.
-pub(crate) fn judge_changes(
+/// Judge every untracked file under the served roots of the tree at `root`.
+pub(crate) fn served_files(
     root: &Path,
-    status: &str,
-    status_warning: Option<&str>,
     refs: &ServedRefs,
     git: &Git,
-) -> ChangesJudgement {
-    let mut unknowns: Vec<String> = Vec::new();
-    if let Some(warning) = status_warning {
-        unknowns.push(format!(
-            "git status warned ({warning}); what it could not open is left out of its listing, so it cannot be judged"
-        ));
+    ignored: Ignored,
+) -> ServedFiles {
+    let mut served = ServedFiles::default();
+    if !std::fs::symlink_metadata(root.join(".claude")).is_ok_and(|m| m.is_dir()) {
+        return served;
     }
-    let entries: Vec<&str> = status.lines().filter(|l| !l.is_empty()).collect();
-    let mut collapsed = false;
-    let mut n_out = 0usize;
-    for line in &entries {
-        if *line == "?? .claude/" {
-            collapsed = true;
-        } else if !porcelain_is_served(line) {
-            n_out += 1;
-        }
-    }
-
-    let (mut n_r, mut n_x) = (0usize, 0usize);
-    let mut u_list: Vec<String> = Vec::new();
-    let mut k_list: Vec<String> = Vec::new();
-    let mut unjudged: Option<String> = None;
-    let claude = root.join(".claude");
-    let claude_is_dir = std::fs::symlink_metadata(&claude).is_ok_and(|m| m.is_dir());
-    if claude_is_dir {
-        let others = git.run(
-            root,
-            &[
-                "ls-files",
-                "--others",
-                "--exclude-standard",
-                "-z",
-                "--",
-                ".claude",
-            ],
-        );
-        let others = match others {
-            Some(o) if o.ok() && o.stderr.is_empty() => Some(split_z(&o.stdout)),
-            Some(o) => {
-                let why = if o.ok() {
-                    format!("it warned: {}", stderr_gist(&o.stderr))
-                } else {
-                    format!("it exited {:?}: {}", o.code, stderr_gist(&o.stderr))
-                };
-                unknowns.push(format!(
-                    "git ls-files --others --exclude-standard -- .claude failed or warned ({why}), so what else .claude/ holds cannot be judged"
-                ));
-                None
-            }
-            None => {
-                unknowns.push("git ls-files --others --exclude-standard -- .claude did not answer, so what else .claude/ holds cannot be judged".into());
-                None
-            }
-        };
-        let mut args = vec!["ls-files", "--others", "-z", "--"];
-        args.extend(SERVED_ROOTS);
-        let cands = match git.run(root, &args) {
-            Some(o) if o.ok() && o.stderr.is_empty() => Some(split_z(&o.stdout)),
-            Some(o) => {
-                let why = if o.ok() {
-                    format!("it warned: {}", stderr_gist(&o.stderr))
-                } else {
-                    format!("it exited {:?}: {}", o.code, stderr_gist(&o.stderr))
-                };
-                unknowns.push(format!(
-                    "git ls-files --others -- {SERVED_LABEL} failed or warned ({why}), so its served-corpus files cannot be judged"
-                ));
-                None
-            }
-            None => {
-                unknowns.push(format!("git ls-files --others -- {SERVED_LABEL} did not answer, so its served-corpus files cannot be judged"));
-                None
-            }
-        };
-        if collapsed {
-            for path in others.iter().flatten() {
-                if !listed_path_is_served(path) {
-                    n_out += 1;
-                }
-            }
-        }
-        if let Some(cands) = cands.filter(|c| !c.is_empty()) {
-            let mut classifier = Classifier {
-                root,
-                refs,
-                git,
-                commits: HashMap::new(),
-                trees: HashMap::new(),
-                history: HashMap::new(),
-                tracks_agents: None,
+    let mut args = vec!["ls-files", "--others", "-z", "--"];
+    args.extend(SERVED_ROOTS);
+    let mut cands = match git.run(root, &args) {
+        Some(o) if o.ok() && o.stderr.is_empty() => split_z(&o.stdout),
+        Some(o) => {
+            let why = if o.ok() {
+                format!("it warned: {}", stderr_gist(&o.stderr))
+            } else {
+                format!("it exited {:?}: {}", o.code, stderr_gist(&o.stderr))
             };
-            let verdicts = classifier.classify(&cands);
-            if verdicts.len() != cands.len() || Instant::now() >= git.deadline {
-                unjudged = Some(format!(
-                    "{} untracked file(s) under {SERVED_LABEL} were not judged: the classifier {}",
-                    cands.len(),
-                    if Instant::now() >= git.deadline {
-                        "ran out of time"
-                    } else {
-                        "did not give one verdict per file"
-                    }
-                ));
-            }
-            for rel in &cands {
-                match verdicts.get(rel) {
-                    Some(Verdict::Residue) => n_r += 1,
-                    Some(Verdict::LeftOut) => n_x += 1,
-                    Some(Verdict::Uncommitted(why)) => {
-                        u_list.push(format!("{}: {why}", quoted(rel)))
-                    }
-                    Some(Verdict::Unknown(why)) => k_list.push(format!("{}: {why}", quoted(rel))),
-                    None => {}
-                }
-            }
+            served.unjudged = Some(format!(
+                "git ls-files --others -- {SERVED_LABEL} failed or warned ({why}), so its served-corpus files cannot be judged"
+            ));
+            return served;
         }
-    }
-
-    let n_u = u_list.len();
-    let n_k = k_list.len();
-    let mut judgement = ChangesJudgement {
-        residue: n_r,
-        ..Default::default()
+        None => {
+            served.unjudged = Some(format!("git ls-files --others -- {SERVED_LABEL} did not answer, so its served-corpus files cannot be judged"));
+            return served;
+        }
     };
-    if n_out + n_u > 0 {
-        let tail = if n_u == 0 {
-            String::new()
-        } else {
-            let shown: Vec<&str> = u_list
-                .iter()
-                .take(SERVED_LIST_MAX)
-                .map(String::as_str)
-                .collect();
-            format!(
-                "; {n_u} under {SERVED_LABEL} are not the runner's own bytes: {}{}",
-                shown.join("; "),
-                more(n_u)
-            )
-        };
-        judgement.uncommitted = Some(format!(
-            "{} has uncommitted changes or untracked files ({} path(s)){tail}",
-            root.display(),
-            n_out + n_u
-        ));
-        return judgement;
+    if ignored == Ignored::LeftOut {
+        let left_out = ignored_by_the_repository(root, git, &cands);
+        cands.retain(|path| !left_out.contains(path));
     }
-    if let Some(why) = unjudged {
-        unknowns.push(why);
-    } else if n_k > 0 {
-        let shown: Vec<&str> = k_list
-            .iter()
-            .take(SERVED_LIST_MAX)
-            .map(String::as_str)
-            .collect();
-        unknowns.push(format!(
-            "{n_k} untracked file(s) under {SERVED_LABEL} cannot be shown to be the runner's own bytes: {}{}",
-            shown.join("; "),
-            more(n_k)
+    if cands.is_empty() {
+        return served;
+    }
+    let mut classifier = Classifier {
+        root,
+        refs,
+        git,
+        commits: HashMap::new(),
+        trees: HashMap::new(),
+        history: HashMap::new(),
+        tracks_agents: None,
+    };
+    served.verdicts = classifier.classify(&cands);
+    let out_of_time = Instant::now() >= git.deadline;
+    if served.verdicts.len() != cands.len() || out_of_time {
+        served.unjudged = Some(format!(
+            "{} untracked file(s) under {SERVED_LABEL} were not judged: the classifier {}",
+            cands.len(),
+            if out_of_time {
+                "ran out of time"
+            } else {
+                "did not give one verdict per file"
+            }
         ));
     }
-    if unknowns.is_empty() && n_r == 0 && n_x == 0 && !entries.is_empty() {
-        // git status listed something, and judging it gave no reason, no
-        // verdict and no left-out cache: what it holds went unjudged.
-        unknowns.push(format!(
-            "git status listed {} entr(ies), and judging them gave no reason, no residue verdict and no left-out cache, so what they hold went unjudged",
-            entries.len()
-        ));
-    }
-    if !unknowns.is_empty() {
-        judgement.unknown = Some(format!("{}: {}", root.display(), unknowns.join("; ")));
-    }
-    judgement
+    served
 }
 
 #[cfg(test)]

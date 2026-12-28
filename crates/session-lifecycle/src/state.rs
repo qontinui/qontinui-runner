@@ -9,11 +9,10 @@
 //!
 //! ## Vocabulary the other phases conform to
 //!
-//! [`CloseDoor`], [`Writer`] / [`PaneWrite`], [`CloseAuthority`] and the
-//! [`ExitFacts`] they ride in are the kernel's definition of what the runner
-//! stores in a pane's exit facts (Phase 15), what the input funnel stamps on each
-//! write (Phases 80 and 83) and what a minted close authority is (Phase 90). The
-//! runner conforms to these types; the kernel never reads a field a device
+//! [`CloseDoor`], [`Writer`] / [`PaneWrite`] and the [`ExitFacts`] they ride in
+//! are the kernel's definition of what the runner stores in a pane's exit facts
+//! (Phase 15) and what the input funnel stamps on each write (Phases 80 and 83).
+//! The runner conforms to these types; the kernel never reads a field a device
 //! credential can set (D3, §3.2).
 //!
 //! Collections are `Vec`/`BTreeMap` only, so `Debug` output (the `inputs_digest`
@@ -67,9 +66,9 @@ impl Timestamp {
     }
 }
 
-/// The idle-grace window g (§2.5, D20).
+/// The idle-grace window g (§2.5, G3).
 pub const GRACE: Dur = Dur::mins(10);
-/// The grace floor capacity may shorten it to (D20).
+/// The grace floor capacity may shorten it to (G3).
 pub const GRACE_MIN: Dur = Dur::mins(2);
 /// `T_mig`: a limit reset closer than this is left to Claude Code's own countdown (D8).
 pub const T_MIG: Dur = Dur::mins(60);
@@ -82,8 +81,6 @@ pub const KEEPALIVE: Dur = Dur::secs(1_200);
 /// How long a Close may wait for its acknowledgement before it is reported
 /// `close_unconfirmed` and the session returns to Stopped (§3.5 S6).
 pub const CLOSE_ACK_TIMEOUT: Dur = Dur::mins(5);
-/// The backoff before a new Close after an unconfirmed one (S6: 150 s base).
-pub const CLOSE_BACKOFF: Dur = Dur::secs(150);
 
 /// Freshness bounds, §2.5.
 pub mod tau {
@@ -95,8 +92,7 @@ pub mod tau {
     pub const P: Dur = Dur::secs(60);
     /// `τ_wl`.
     pub const O: Dur = Dur::mins(10);
-    /// K is read fresh for every close; the actuator re-reads it itself, so a
-    /// Decision accepts a read this recent.
+    /// K is read fresh whenever the guard is asked (G7).
     pub const K: Dur = Dur::secs(60);
     /// W (declared work), read against the transcript and coord (G2).
     pub const W: Dur = Dur::secs(60);
@@ -301,18 +297,6 @@ pub struct ExitFacts {
     pub writes: Vec<PaneWrite>,
     /// The exit was read back gone after a lifecycle Close (D2).
     pub read_back_gone: bool,
-}
-
-/// What a minted close authority attests, R0a/R6 (`CloseAuthority`). The kernel
-/// names the variants; only [`crate::guard`] can build `Product` (it holds the
-/// evidence that every conjunct read True).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CloseAuthority {
-    /// Minted from a `decide()` Close whose guard the Closer re-read.
-    Product { decision_digest: Digest },
-    /// The operator's end of ONE session they selected, on an operator
-    /// credential; attributed D3 and not subject to G1-G9 (R6).
-    Operator,
 }
 
 /// A replayable digest of a Decision's inputs (FNV-1a, 64 bit; see
@@ -781,10 +765,8 @@ pub struct SessionState {
     /// shell (#2373).
     pub shell_hosted: bool,
     /// A close issued and not yet acknowledged (the time it was issued): phase 8
-    /// `Closing`, the inbox freezes and no second Close is emitted (S6).
+    /// `Closing`, the inbox freezes.
     pub closing: Option<Timestamp>,
-    /// No new Close before this: set when a close went unconfirmed.
-    pub close_backoff_until: Option<Timestamp>,
     /// Any hold after a relayed exit currently standing.
     pub hold: Option<Hold>,
     pub ledger: Ledger,
@@ -816,7 +798,6 @@ impl SessionState {
             continuation_gate: None,
             shell_hosted: false,
             closing: None,
-            close_backoff_until: None,
             hold: None,
             ledger: Ledger::default(),
             schema_skew: None,
@@ -919,8 +900,7 @@ pub enum EventKind {
     CloseIssued,
     /// The close was read back (the pane is gone) or refused by the actuator.
     CloseSettled,
-    /// The kernel reported `close_unconfirmed`: back to Stopped, with a backoff
-    /// before any new attempt.
+    /// The kernel reported `close_unconfirmed`: back to Stopped.
     CloseUnconfirmed,
     /// Mode and pane kind.
     ModeRead {
@@ -1169,11 +1149,7 @@ fn apply(s: &mut SessionState, e: &Event) {
         EventKind::CoordRow { finished } => s.coord_finished = Observed::new(finished.clone(), at),
         EventKind::RevivedRead(r) => s.revived = Observed::new(r.clone(), at),
         EventKind::CloseIssued => s.closing = Some(at),
-        EventKind::CloseSettled => s.closing = None,
-        EventKind::CloseUnconfirmed => {
-            s.closing = None;
-            s.close_backoff_until = Some(at.plus(CLOSE_BACKOFF));
-        }
+        EventKind::CloseSettled | EventKind::CloseUnconfirmed => s.closing = None,
         EventKind::ModeRead { mode, pane_kind } => {
             s.mode = *mode;
             s.pane_kind = *pane_kind;
@@ -1355,7 +1331,7 @@ pub fn phase_of(s: &SessionState, items: ItemFacts, closing: bool, now: Timestam
     }
     // S2: an Unknown W, O or K never acts — not even a Continue of an owed
     // item — so each is a phase of its own (D0) on a live host. R and the coord
-    // row gate only where a finish, revival or close decision depends on them
+    // row gate only where a finish or revival decision depends on them
     // (the Stopped phases below, and `decide`'s Migrate arms), so an unfinished
     // working or parked session with an unreadable coord row is still served.
     if let Declared::Unknown(u) = &s.work.value {
@@ -1380,7 +1356,7 @@ pub fn phase_of(s: &SessionState, items: ItemFacts, closing: bool, now: Timestam
         if !s.revived.fresh(now, tau::R) && !mutated(Mutation::DropG2) {
             return Phase::Unknown(Unk::new("revived", "stale"));
         }
-        // A finish decision (WithdrawFinish, Close) reads the coord row too.
+        // A decision about a finished session reads the coord row too.
         if let Tri::Unknown(u) = &s.coord_finished.value {
             return Phase::Unknown(u.clone());
         }

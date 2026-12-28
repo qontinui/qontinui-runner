@@ -1,10 +1,10 @@
 import { useCallback, useEffect } from "react";
 
-import { usePageSessionGetter, useTerminalSession, useTransitionEffects } from "./contexts";
-import { TERMINAL_OPEN_PAGE_EVENT } from "./commands/orchestrateCommand";
-import { conversationLabel, id8 } from "./paneLabel";
-import { describeHolder, goToHolderPane } from "./resumeGate";
+import { useTerminalSession } from "./contexts";
+import { conversationLabel } from "./paneLabel";
+import { describeHolder } from "./resumeGate";
 import { ResumeLiveDialog } from "./ResumeLiveDialog";
+import { useGoToPane } from "./useGoToPane";
 import type { LiveClaudeSession } from "./liveClaudeSessions";
 
 /**
@@ -13,11 +13,8 @@ import type { LiveClaudeSession } from "./liveClaudeSessions";
  * rather than on the resume.
  *
  * The prompt lives in the page's `useShellIntegration` (the click gate awaits
- * its answer there). Navigation is the existing doors: the
- * `terminal-open-page` event activates the holder's page (`useTerminalPages`),
- * the page's own zone layout reveals and focuses the pane
- * (`revealTabInLayout`), and `flashTab` flashes it so the move is visible. A
- * pane that is not in this window is said, never silently not shown.
+ * its answer there). A pane that is not in this window is said, never silently
+ * not shown.
  *
  * A prompt this host stops showing is answered "cancel": the host shows only
  * the ACTIVE page's prompt, so a page switch hides the old page's dialog, and
@@ -25,9 +22,8 @@ import type { LiveClaudeSession } from "./liveClaudeSessions";
  * the operator happened back to that page.
  */
 export function ResumeGateHost() {
-  const { shellIntegration, pageId, workflowGen } = useTerminalSession();
-  const getPageSession = usePageSessionGetter();
-  const { flashTab } = useTransitionEffects();
+  const { shellIntegration, workflowGen } = useTerminalSession();
+  const goToPane = useGoToPane();
   const { resumeGatePrompt: prompt, answerResumeGate } = shellIntegration;
   const { setNotification } = workflowGen;
 
@@ -41,21 +37,7 @@ export function ResumeGateHost() {
       // Answer first, so the page switch below cannot land the cleanup's
       // "cancel" on this dialog before its own answer does.
       answerResumeGate("go-to-pane");
-      const result = goToHolderPane(
-        {
-          currentPageId: pageId,
-          getPage: (id) => getPageSession(id),
-          openPage: (id) =>
-            window.dispatchEvent(
-              new CustomEvent(TERMINAL_OPEN_PAGE_EVENT, {
-                detail: { pageId: id, name: `Page ${id8(id)}` },
-              }),
-            ),
-          flash: flashTab,
-        },
-        holder,
-      );
-      if (result === "not-found" && prompt) {
+      if (goToPane(holder) === "not-found" && prompt) {
         setNotification({
           message:
             `"${conversationLabel(prompt.conversationName, prompt.claudeSessionId)}" is live in a ` +
@@ -64,7 +46,7 @@ export function ResumeGateHost() {
         });
       }
     },
-    [pageId, getPageSession, flashTab, prompt, setNotification, answerResumeGate],
+    [goToPane, prompt, setNotification, answerResumeGate],
   );
 
   if (!prompt) return null;

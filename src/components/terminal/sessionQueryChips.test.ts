@@ -39,7 +39,7 @@ describe("chips", () => {
       "Idle",
       "No output",
       "Finished",
-      "Ready to close",
+      "Can close",
       "Outside runner",
       "Pinned",
     ]);
@@ -72,14 +72,14 @@ describe("chips", () => {
 
   it("a chip count equals what selecting the chip shows", () => {
     const rows = [
-      facts({ rowId: "a", activity: known("exited"), exitCode: 0 }),
-      facts({ rowId: "b", finished: known(true) }),
+      facts({ rowId: "a", closable: known(true) }),
+      facts({ rowId: "b", closable: known(true) }),
       facts({ rowId: "c" }),
     ];
     const counts = chipCounts(rows, ctx);
-    const r = filterSessions(chip("ready-to-close").token, rows, ctx);
-    expect(r.ok && r.matched.length).toBe(counts["ready-to-close"].matched);
-    expect(counts["ready-to-close"].matched).toBe(2);
+    const r = filterSessions(chip("closable").token, rows, ctx);
+    expect(r.ok && r.matched.length).toBe(counts.closable.matched);
+    expect(counts.closable.matched).toBe(2);
   });
 });
 
