@@ -598,7 +598,7 @@ impl LoopController {
 
                     let now = chrono::Utc::now().to_rfc3339();
                     let record = crate::worktree::WorktreeRecord {
-                        id: config.execution_id.clone(),
+                        id: crate::worktree::new_record_id(&config.execution_id),
                         worktree_path: wt_path.clone(),
                         branch_name: result.branch_name.clone(),
                         source_branch: result.source_branch.clone(),
