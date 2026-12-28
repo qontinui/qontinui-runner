@@ -17,7 +17,6 @@ use crate::step_types::StepType;
 use crate::unified_ai_session::{AiSessionConfig, UnifiedAiSessionExecutor};
 use crate::workflow_state::{CheckpointManager, StepCheckpoint};
 use crate::AppState;
-use qontinui_runner_lib::accessibility::connections::RunConnection;
 
 use super::super::phase_configs::{SetupConfig, SetupResult};
 use super::super::phase_helpers::{
@@ -71,9 +70,9 @@ impl SetupExecutor {
         self.executor.set_task_run_id(task_run_id);
     }
 
-    /// Share the run's accessibility connection with the inner step executor.
-    pub fn set_a11y(&mut self, a11y: Option<RunConnection>) {
-        self.executor.set_a11y(a11y);
+    /// The inner step executor.
+    pub(crate) fn step_executor_mut(&mut self) -> &mut StepExecutor {
+        &mut self.executor
     }
 
     /// Set the workflow's account pick, propagated like the task run id.

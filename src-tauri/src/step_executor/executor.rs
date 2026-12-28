@@ -428,9 +428,27 @@ fn a11y_connections(app_handle: &tauri::AppHandle) -> Option<A11yConnections> {
 }
 
 /// Start the accessibility connection of a run. The run gives it to its step
-/// executors with [`StepExecutor::set_a11y`] and keeps the scope to its end.
+/// executors and keeps the scope to its end.
 pub(crate) fn start_a11y_run(app_handle: &tauri::AppHandle) -> Option<RunScope> {
     a11y_connections(app_handle).map(|c| c.start_run())
+}
+
+/// Give the run's accessibility connection to the executors of its phases.
+/// `verification` is `None` if something else holds that executor.
+pub(crate) fn share_a11y_run(
+    run: &RunScope,
+    setup: &mut StepExecutor,
+    verification: Option<&mut StepExecutor>,
+    completion: &mut StepExecutor,
+) {
+    setup.set_a11y(Some(run.connection()));
+    match verification {
+        Some(verification) => verification.set_a11y(Some(run.connection())),
+        None => {
+            warn!("verification executor is shared; it does not get the run's accessibility connection")
+        }
+    }
+    completion.set_a11y(Some(run.connection()));
 }
 
 impl StepExecutor {
