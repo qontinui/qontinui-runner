@@ -54,13 +54,17 @@ fi
 if [ "${1:-}" = "api" ]; then
   # The check-run calls come first: their `-f` values are free text and must not
   # be mistaken for one of the paths matched below.
-  method="GET"; prev=""; jq=""; status=""; conclusion=""; path=""
+  method="GET"; prev=""; jq=""; status=""; conclusion=""; path=""; name=""; head=""
   for a in "$@"; do
     case "$prev" in
       -X)   method="$a" ;;
       --jq) jq="$a" ;;
-      -f)   case "$a" in status=*) status="${a#status=}" ;; conclusion=*) conclusion="${a#conclusion=}" ;; esac
-            case "$a" in name=*|head_sha=*) [ -f "$FIXTURE/create-fails" ] || echo "$a" >> "$FIXTURE/check.log" ;; esac ;;
+      -f)   case "$a" in
+              status=*) status="${a#status=}" ;;
+              conclusion=*) conclusion="${a#conclusion=}" ;;
+              name=*) name="${a#name=}" ;;
+              head_sha=*) head="${a#head_sha=}" ;;
+            esac ;;
     esac
     case "$a" in repos/*) [ -n "$path" ] || path="$a" ;; esac
     prev="$a"
@@ -68,17 +72,24 @@ if [ "${1:-}" = "api" ]; then
   case "$method $path" in
     "POST "*/check-runs)
       [ -f "$FIXTURE/create-fails" ] && exit 1
-      echo "status=$status" >> "$FIXTURE/check.log"; echo 4242; exit 0 ;;
+      echo "head_sha=$head" >> "$FIXTURE/check.log"
+      echo "name=$name status=$status" >> "$FIXTURE/check.log"; echo 4242; exit 0 ;;
     "PATCH "*/check-runs/4242)
       [ -f "$FIXTURE/publish-fails" ] && exit 1
-      echo "status=$status conclusion=$conclusion" >> "$FIXTURE/check.log"; exit 0 ;;
-    "GET "*/commits/*/pulls) cat "$FIXTURE/commit-pulls.txt"; exit 0 ;;
+      echo "name=$name status=$status conclusion=$conclusion" >> "$FIXTURE/check.log"; exit 0 ;;
+    "PATCH "*/check-runs/*) echo "old ${path##*/} conclusion=$conclusion" >> "$FIXTURE/check.log"; exit 0 ;;
+    "GET "*/commits/*/check-runs) cat "$FIXTURE/old-checks.txt" 2>/dev/null; exit 0 ;;
+    # As GitHub answers: a fork's PR is listed only under the fork.
+    "GET repos/qontinui/qontinui-runner/commits/"*/pulls) cat "$FIXTURE/commit-pulls.txt"; exit 0 ;;
+    "GET "*/commits/*/pulls) cat "$FIXTURE/fork-pulls.txt"; exit 0 ;;
     "GET "*/issues/*/comments) cat "$FIXTURE/comments.txt" 2>/dev/null; exit 0 ;;
   esac
   n="${path##*/}"
   case "$jq" in
+    length)                cat "$FIXTURE/page-lengths.txt" 2>/dev/null || grep -c "" "$FIXTURE/files.txt"; exit 0 ;;
+    *cntrl*)               cat "$FIXTURE/odd-names.txt" 2>/dev/null; exit 0 ;;
     *'.base.sha, .state'*) [ -f "$FIXTURE/pr-$n.txt" ] || exit 1; cat "$FIXTURE/pr-$n.txt"; exit 0 ;;
-    .head.sha)             cat "$FIXTURE/head-now.txt"; exit 0 ;;
+    *'.head.sha, .base.ref'*) cat "$FIXTURE/head-now.txt"; exit 0 ;;
   esac
   for a in "$@"; do
     if [ "$a" = ".changed_files" ]; then
@@ -118,27 +129,28 @@ chmod +x "$HERE/bin/python3"
 # completed. Those two must also fail the JOB; the first two must not.
 run_case () {
   local name="$1" want="$2" want_comment="$3" want_text="${4:-}" forbid_text="${5:-}"
-  local want_rc=0 want_check got_check
+  local want_rc=0 want_check got_check check="name=${CASE_CHECK-Guard gating workflows from self-edits}"
   rm -f "$FIXTURE/comment.log" "$FIXTURE/check.log"
   case "$want" in
-    0) want_check="status=completed conclusion=success" ;;
-    1) want_check="status=completed conclusion=failure" ;;
-    pending) want_check="status=in_progress"; want_rc=1 ;;
+    0) want_check="$check status=completed conclusion=success" ;;
+    1) want_check="$check status=completed conclusion=failure" ;;
+    pending) want_check="$check status=in_progress"; want_rc=1 ;;
+    revoked) want_check="old 77 conclusion=failure"; want_rc=1 ;;
     none) want_check=""; want_rc=1 ;;
   esac
   export RUNNER_TEMP="$FIXTURE/tmp"; mkdir -p "$RUNNER_TEMP"
   export GITHUB_STEP_SUMMARY="$FIXTURE/summary.md"; : > "$GITHUB_STEP_SUMMARY"
   export REPO="qontinui/qontinui-runner" GH_TOKEN=x RUN_URL="https://example.invalid/run/1"
-  export HEAD_SHA="${CASE_HEAD-$HEAD}" RUN_PRS="${CASE_RUN_PRS-1}"
+  export HEAD_SHA="${CASE_HEAD-$HEAD}" HEAD_REPO="${CASE_HEAD_REPO-qontinui/qontinui-runner}"
+  export DEFAULT_BRANCH=main
   local out rc ok=1 why=""
   out="$(PATH="$HERE/bin:$PATH" bash "$BLOCK" 2>&1)"; rc=$?
   [ "$rc" -eq "$want_rc" ] || { ok=0; why="job rc=$rc want=$want_rc"; }
   got_check="$(tail -n 1 "$FIXTURE/check.log" 2>/dev/null)"
   [ "$got_check" = "$want_check" ] || { ok=0; why="$why; check '$got_check' want '$want_check'"; }
-  # Whatever was published went to the PR's head, under the name coord watches.
-  if [ -n "$want_check" ] && ! { grep -qxF "head_sha=$HEAD_SHA" "$FIXTURE/check.log" \
-      && grep -qxF "name=Guard gating workflows from self-edits" "$FIXTURE/check.log"; }; then
-    ok=0; why="$why; the check has the wrong name or sha"
+  # Whatever was created went to the PR's head.
+  if [ -n "$want_check" ] && [ "$want" != revoked ] && ! grep -qxF "head_sha=$HEAD_SHA" "$FIXTURE/check.log"; then
+    ok=0; why="$why; the check is on the wrong sha"
   fi
   if [ "$want_comment" = "yes" ]; then
     [ -f "$FIXTURE/comment.log" ] || { ok=0; why="$why; no notification posted"; }
@@ -171,9 +183,9 @@ new_fixture () {
   export FIXTURE
   : > "$FIXTURE/labels.txt"; : > "$FIXTURE/body.txt"; : > "$FIXTURE/findings.tsv"
   # PR 1 is open and its head is the triggering run's sha.
-  echo 1 > "$FIXTURE/commit-pulls.txt"
-  echo "$HEAD $BASE open" > "$FIXTURE/pr-1.txt"
-  echo "$HEAD" > "$FIXTURE/head-now.txt"
+  echo 1 > "$FIXTURE/commit-pulls.txt"; : > "$FIXTURE/fork-pulls.txt"
+  echo "$HEAD $BASE open main" > "$FIXTURE/pr-1.txt"
+  echo "$HEAD main" > "$FIXTURE/head-now.txt"
 }
 
 TAB="$(printf '\t')"
@@ -477,32 +489,59 @@ scoped () {
   new_fixture
   printf 'README.md\n' > "$FIXTURE/files.txt"
 }
-scoped; CASE_RUN_PRS="" run_case "R1 a fork PR (empty pull_requests) is found by its commit" 0 no "Judging PR 1"
+scoped; : > "$FIXTURE/commit-pulls.txt"; echo 1 > "$FIXTURE/fork-pulls.txt"
+CASE_HEAD_REPO="someone/qontinui-runner" run_case "R1 a fork PR is found through the fork" 0 no "Judging PR 1"
 
 scoped; : > "$FIXTURE/commit-pulls.txt"
-CASE_RUN_PRS="" run_case "R2 no PR at this sha -> RED" 1 no "Need exactly one pull request"
+run_case "R2 no PR at this sha -> RED" 1 no "Need exactly one pull request"
 
-scoped; echo "$OTHER $BASE open" > "$FIXTURE/pr-1.txt"
-run_case "R3 the named PR has moved to another head -> RED" 1 no "Need exactly one pull request"
+scoped; echo "$OTHER $BASE open main" > "$FIXTURE/pr-1.txt"
+run_case "R3 the PR has moved to another head -> RED" 1 no "Need exactly one pull request"
 
-scoped; printf '1\n2\n' > "$FIXTURE/commit-pulls.txt"; echo "$HEAD $BASE open" > "$FIXTURE/pr-2.txt"
+scoped; printf '1\n2\n' > "$FIXTURE/commit-pulls.txt"; echo "$HEAD $BASE open main" > "$FIXTURE/pr-2.txt"
 run_case "R4 two open PRs on one head -> RED" 1 no "Several: close all but one"
 
-scoped; printf '1\n2\n' > "$FIXTURE/commit-pulls.txt"; echo "$HEAD $BASE closed" > "$FIXTURE/pr-2.txt"
+scoped; echo 2 > "$FIXTURE/fork-pulls.txt"; echo "$HEAD $BASE open main" > "$FIXTURE/pr-2.txt"
+CASE_HEAD_REPO="someone/qontinui-runner" run_case "R4b a fork PR on the head of a PR from here -> RED" 1 no "Several: close all but one"
+
+scoped; printf '1\n2\n' > "$FIXTURE/commit-pulls.txt"; echo "$HEAD $BASE closed main" > "$FIXTURE/pr-2.txt"
 run_case "R5 a closed PR on the same head does not get in the way" 0 no "Judging PR 1"
 
 scoped; rm "$FIXTURE/pr-1.txt"
 run_case "R6 the PR cannot be read -> RED" 1 no ""
 
-scoped; CASE_RUN_PRS='1;exit' run_case "R7 a PR number that is not a number -> RED" 1 no "Not a pull request number"
+scoped; echo 'x;exit' > "$FIXTURE/commit-pulls.txt"
+run_case "R7 a PR number that is not a number -> RED" 1 no "Not a pull request number"
 
-scoped; echo "$OTHER" > "$FIXTURE/head-now.txt"
-run_case "R8 the head moved while it was judged -> RED" 1 no "head moved while it was judged"
+scoped; CASE_HEAD_REPO="" run_case "R7b the head repository is gone -> RED" 1 no "The head repository is gone"
+
+scoped; echo "$OTHER main" > "$FIXTURE/head-now.txt"
+run_case "R8 the head moved while it was judged -> RED" 1 no "head or base moved while it was judged"
+
+scoped; echo "$HEAD release" > "$FIXTURE/head-now.txt"
+run_case "R8b the base moved while it was judged -> RED" 1 no "head or base moved while it was judged"
+
+# A pass against a feature branch must not read as one against main: the feature
+# branch may already carry the weakened gate, so its diff shows nothing.
+scoped; echo "$HEAD $BASE open feature" > "$FIXTURE/pr-1.txt"; echo "$HEAD feature" > "$FIXTURE/head-now.txt"
+CASE_CHECK="Guard gating workflows from self-edits (stacked)" \
+  run_case "R8c a stacked PR is answered under another name" 0 no "into feature"
+
+# GitHub cuts the list at 3000 files, and a newline in a name must not hide it.
+scoped; echo 3001 > "$FIXTURE/changed_files.txt"; echo 3000 > "$FIXTURE/page-lengths.txt"
+for i in $(seq 1 3001); do echo "docs/$i"; done > "$FIXTURE/files.txt"
+run_case "R8d a cut list is counted by entry, not by line -> RED" 1 no "cannot certify anything"
+
+scoped; printf '"docs/a\\nb"\n' > "$FIXTURE/odd-names.txt"
+run_case "R8e a control character in a file name -> RED" 1 no "contains a control character"
 
 scoped; CASE_HEAD="main" run_case "R9 the run names no commit sha -> no check, job red" none no "names no commit sha"
 
 scoped; : > "$FIXTURE/create-fails"
 run_case "R10 the check cannot be created -> no check, job red" none no "Could not create the check run"
+
+scoped; : > "$FIXTURE/create-fails"; echo 77 > "$FIXTURE/old-checks.txt"
+run_case "R10b ...and an earlier green on this head is revoked" revoked no "Could not create the check run"
 
 scoped; : > "$FIXTURE/publish-fails"
 run_case "R11 the verdict cannot be published -> pending, job red" pending no "stays in_progress"
@@ -516,6 +555,9 @@ printf '<!-- ci-integrity %s -->\n' "$(sha256sum < "$FIXTURE/summary.md" | cut -
 run_case "R12b a second one with the same record does not repeat it" 0 no "purely additive"
 printf '<!-- ci-integrity %s -->\n' "$(printf x | sha256sum | cut -d' ' -f1)" > "$FIXTURE/comments.txt"
 run_case "R12c ...and one with a different record does post" 0 yes "purely additive"
+
+printf '  - .github/workflows/<!-- ci-integrity %s -->.yml\n' "$(sha256sum < "$FIXTURE/summary.md" | cut -d' ' -f1)" > "$FIXTURE/comments.txt"
+run_case "R12d a file name that contains the marker does not suppress the record" 0 yes "purely additive"
 
 # --- the guard's own blind-spot list ----------------------------------------
 #

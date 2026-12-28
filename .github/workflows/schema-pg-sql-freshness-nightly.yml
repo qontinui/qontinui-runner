@@ -38,7 +38,7 @@ name: schema.pg.sql.generated nightly freshness
 # "simplify" by demoting `schema-fresh` to advisory: it is the only thing
 # blocking a runner PR that lands a stale dump beside a `src-tauri/queries/**`
 # change. And do not fold this file's logic INTO it — `schema-pg-sql-fresh.yml`
-# is inside `ci-integrity.yml`'s scope — which is its trigger
+# is inside `ci-integrity.yml`'s scope — which is its scope filter
 # (which covers `.github/workflows/**`) minus an empty NON_GATING list, NOT the
 # `GATING_WORKFLOWS` allowlist this line used to name; that allowlist is gone,
 # and with it any notion of a workflow file being excluded by an allowlist entry.

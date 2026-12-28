@@ -881,7 +881,8 @@ GUARD_STEP_ENV = {
     "GH_TOKEN": "${{ github.token }}",
     "REPO": "${{ github.repository }}",
     "HEAD_SHA": "${{ github.event.workflow_run.head_sha }}",
-    "RUN_PRS": "${{ join(github.event.workflow_run.pull_requests.*.number, ' ') }}",
+    "HEAD_REPO": "${{ github.event.workflow_run.head_repository.full_name }}",
+    "DEFAULT_BRANCH": "${{ github.event.repository.default_branch }}",
     "RUN_URL": "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
 }
 TRIGGER_NAME = "CI Integrity trigger"
@@ -960,7 +961,7 @@ WF_KEYS = "the guard's workflow carries only name/on/permissions/concurrency/job
 JOB_KEYS = "the guard job carries no key beyond name/if/runs-on/timeout-minutes/steps (no `continue-on-error`)"
 STEPS = "the guard job is one step (no earlier step can poison GITHUB_ENV)"
 STEP_KEYS = "the guard step carries only name/env/run (no `if`, `continue-on-error`, `shell`)"
-STEP_ENV = "the guard step's env is exactly the five values it reads (no BASH_ENV)"
+STEP_ENV = "the guard step's env is exactly the six values it reads (no BASH_ENV)"
 # (name, expected, actual) per check. One table, so the live workflow and every
 # mutation below are judged by the same rules.
 LIST_CHECKS = [
@@ -1143,6 +1144,8 @@ for name, edits, fired in [
     ("a pass that nothing earned", [("trap finish EXIT\n", "trap finish EXIT\npass\n")], [SHELL_PIN]),
     ("`finish` publishes success for any exit",
      [("conclusion=failure title", "conclusion=success title")], [SHELL_PIN]),
+    ("a stacked pass is published under the plain name",
+     [('CHECK="${CHECK} (stacked)"', 'true')], [SHELL_PIN]),
     ("the verdict goes to another sha",
      [('-f head_sha="${HEAD_SHA}"', '-f head_sha="${BASE_SHA}"')], [SHELL_PIN]),
     ("a PR counts without its head being this sha",
@@ -1298,7 +1301,7 @@ for name, edits, fired in [
     ("a BASH_ENV in the step's env",
      [('- env: {', '- env: {"BASH_ENV": "/tmp/x", ')], [STEP_ENV]),
     ("the verdict's sha comes from somewhere else",
-     [('github.event.workflow_run.head_sha }}", "RUN_PRS', 'github.sha }}", "RUN_PRS')], [STEP_ENV]),
+     [('github.event.workflow_run.head_sha }}", "HEAD_REPO', 'github.sha }}", "HEAD_REPO')], [STEP_ENV]),
     ("workflow `defaults` set the shell",
      [("jobs:\n", "defaults:\n  run:\n    shell: sh\njobs:\n")], [WF_KEYS]),
     ("a second step joins the job",
