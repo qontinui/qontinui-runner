@@ -38,8 +38,8 @@ static SECRET_RE: Lazy<Regex> = Lazy::new(|| {
 /// Covers header lines, `NAME=value`, JSON at any escape depth, quoted call
 /// arguments, indexed assignment, a one-element array, and a
 /// `${VAR:-default}` reference's default. An unquoted value must be on the
-/// name's own line, so an empty credential never takes the next line's name
-/// for its value.
+/// name's own line, so an empty credential does not take an unquoted name on
+/// the next line for its value.
 ///
 /// The name has no leading `\b`: raw transcript JSONL spells a line break as
 /// `\` + `n`, and that `n` is a word character sitting right before the name.
@@ -48,7 +48,8 @@ static SECRET_RE: Lazy<Regex> = Lazy::new(|| {
 /// longer word after the separator, or the next name in a quoted list, is
 /// masked, which is the safe direction. Known gaps, among others: a bare value
 /// with no name beside it, a `{"name": …, "value": …}` pair, whitespace-only
-/// (table) separation, a value wrapped in a call (`Some("…")`) or backticks, a
+/// (table) separation, a value wrapped in a call (`Some("…")`) or backticks, the
+/// rest of a value after punctuation outside the value class, a
 /// colour code between name and value, and a value cut from its name by a PTY
 /// read boundary.
 static PROXY_HEADER_RE: Lazy<Regex> = Lazy::new(|| {
@@ -214,23 +215,68 @@ pub fn redact_secrets(bytes: &[u8]) -> Vec<u8> {
     // PEM first: a key block's body is not `key=value`-shaped, and masking
     // it whole before the other sweeps keeps them from half-matching it.
     let masked = redact_pem(&text);
-    // Before SECRET_RE, whose separator crosses line breaks: after an empty
-    // `password:` it would mask a credential's name and leave its value.
-    let masked = PROXY_HEADER_RE.replace_all(&masked, |caps: &regex::Captures| {
-        format!("{}{}{}", &caps[1], &caps[2], MASK)
-    });
-    let masked = SECRET_RE.replace_all(&masked, |caps: &regex::Captures| {
-        // Keep the key + separator, mask only the value.
-        format!("{}{}{}", &caps[1], &caps[2], MASK)
-    });
-    let masked = BEARER_RE.replace_all(&masked, |caps: &regex::Captures| {
-        format!("{}{}{}", &caps[1], &caps[2], MASK)
-    });
+    let masked = mask_values(&masked);
     let masked = JWT_RE.replace_all(&masked, MASK);
-    let masked = URL_USERINFO_RE.replace_all(&masked, |caps: &regex::Captures| {
-        format!("{}{USERINFO_MASK}@", &caps[1])
-    });
     masked.into_owned().into_bytes()
+}
+
+/// Longest credential name plus separator [`mask_values`] looks for at the end
+/// of a value it has already masked.
+const MAX_NAME_AND_SEPARATOR: usize = 128;
+
+/// Mask the value each named-value sweep finds. All of them read the SAME text
+/// and their spans are merged before anything is replaced: run one after
+/// another, a sweep that takes a credential's name for a value (after an empty
+/// `NAME=`) would hide that name from the next sweep and leave its value.
+fn mask_values(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut spans: Vec<(usize, usize, &str)> = Vec::new();
+    for re in [&PROXY_HEADER_RE, &SECRET_RE, &BEARER_RE] {
+        // Resume inside the value, not after it: the value may itself be, or
+        // end with, the name of the next credential. Only a name at its tail
+        // can have a value that lies outside it, so re-reading the tail is
+        // enough and keeps the scan linear.
+        let mut at = 0;
+        while let Some(value) = re.captures_at(text, at).and_then(|caps| caps.get(3)) {
+            spans.push((value.start(), value.end(), MASK));
+            at = value
+                .start()
+                .max(value.end().saturating_sub(MAX_NAME_AND_SEPARATOR));
+            while !text.is_char_boundary(at) {
+                at += 1;
+            }
+        }
+    }
+    for caps in URL_USERINFO_RE.captures_iter(text) {
+        if let (Some(url), Some(scheme)) = (caps.get(0), caps.get(1)) {
+            // The match ends with the `@`, which stays.
+            spans.push((scheme.end(), url.end() - 1, USERINFO_MASK));
+        }
+    }
+    if spans.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    spans.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    let mut merged: Vec<(usize, usize, &str)> = Vec::with_capacity(spans.len());
+    for (start, end, mask) in spans {
+        match merged.last_mut() {
+            Some(last) if start < last.1 => {
+                last.1 = last.1.max(end);
+                if mask == MASK {
+                    last.2 = MASK;
+                }
+            }
+            _ => merged.push((start, end, mask)),
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (start, end, mask) in merged {
+        out.push_str(sub(text, last, start));
+        out.push_str(mask);
+        last = end;
+    }
+    out.push_str(sub(text, last, text.len()));
+    std::borrow::Cow::Owned(out)
 }
 
 /// Mask every private-key span in `text`. The spans are found on a view with
@@ -592,12 +638,17 @@ mod tests {
             let out = String::from_utf8(redact_secrets(input.as_bytes())).unwrap();
             assert_eq!(out, format!("{before}{MASK}{after}"));
         }
-        // SECRET_RE still over-masks across the break; the value must not leak.
+        // The empty name over-masks what follows it; the value must not leak.
         for before in [
             "Password:\nX-Coord-Mcp-Proxy-Key: ",
             "QONTINUI_API_TOKEN=\nQONTINUI_PERMREQ_KEY=\"",
+            "QONTINUI_PERMREQ_KEY= API_TOKEN=\"",
+            "QONTINUI_PERMREQ_KEY= QONTINUI_PERMREQ_NONCE=\"",
+            "X-Coord-Mcp-Proxy-Key: password: ",
+            "QONTINUI_API_TOKEN: Bearer ",
+            "QONTINUI_URL_KEY=postgres://user:",
         ] {
-            let out = redact_secrets(format!("{before}{value}").as_bytes());
+            let out = redact_secrets(format!("{before}{value}@host").as_bytes());
             assert!(!String::from_utf8(out).unwrap().contains(&value));
         }
         let input: &[u8] = b"QONTINUI_PERMREQ_KEY=\nQONTINUI_HOME=/home/user";
