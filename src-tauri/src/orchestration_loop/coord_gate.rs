@@ -319,13 +319,13 @@ fn drift_severity(class: &str) -> Option<u8> {
 ///
 /// The class stands at the top of the answer, or once in each entry of
 /// `surfaces` (`health`, `release`). `client_telemetry` has one at the top that
-/// leaves out what coord could not read, so its `invariants` are read instead.
+/// leaves out what coord could not read, so all its `invariants` are read instead.
 /// Any drift coord saw is drift, and the worst class is the one named. "No drift"
 /// needs every part to say so AFTER LOOKING, at any coverage above 0: a class that
 /// settles nothing, "no drift" with no coverage, an answer without a class and an
-/// empty list of surfaces are all errors. Taken for drift, such an answer sent
-/// workers to remediate something nobody had seen; taken for its absence, it would
-/// pass the verify.
+/// empty list are all errors. Taken for drift, such an answer sent workers to
+/// remediate something nobody had seen; taken for its absence, it would pass the
+/// verify.
 ///
 /// The error names the classes and surfaces that settle nothing, with coord's
 /// `unknown_reason`, and leaves the rest of the answer out: it can be large, and
@@ -348,14 +348,23 @@ fn interpret_drift_payload(
                     (name, part)
                 })
                 .collect(),
-            // Only the key that an invariant also has at the top says its name.
-            _ if payload.get("invariants").is_some() => payload
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter(|(_, part)| part.get("drift_class").is_some())
-                .map(|(name, part)| (format!("{name} "), part))
-                .collect(),
+            // Only the key that an invariant also has at the top says its name. One
+            // that only the list has counts without a name.
+            _ if payload.get("invariants").is_some() => {
+                let mut parts: Vec<(String, &serde_json::Value)> = payload
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(_, part)| part.get("drift_class").is_some())
+                    .map(|(name, part)| (format!("{name} "), part))
+                    .collect();
+                for part in payload["invariants"].as_array().into_iter().flatten() {
+                    if !parts.iter().any(|(_, named)| *named == part) {
+                        parts.push((String::new(), part));
+                    }
+                }
+                parts
+            }
             _ => vec![(String::new(), payload)],
         };
     let mut worst: Option<(u8, String)> = None;
@@ -392,7 +401,7 @@ fn interpret_drift_payload(
         });
     }
     if parts.is_empty() {
-        open.push("no surface".to_string());
+        open.push("it lists nothing".to_string());
     }
     if open.is_empty() {
         return Ok(DriftClass::NoDrift);
@@ -1273,7 +1282,7 @@ mod tests {
             (json!({"devices": []}), "no drift class"),
             (json!([]), "no drift class"),
             (json!(null), "no drift class"),
-            (json!({"surfaces": []}), "no surface"),
+            (json!({"surfaces": []}), "it lists nothing"),
         ] {
             assert_eq!(
                 verdict(payload),
@@ -1355,8 +1364,8 @@ mod tests {
         );
     }
 
-    /// Coord's class for `client_telemetry` is the worst of the invariants it
-    /// could read, and its coverage their mean, so a clean one hides the others.
+    /// Coord's class for `client_telemetry` is the worst of the invariants it could
+    /// read, and its coverage the mean over all, so a clean one hides the others.
     #[test]
     fn an_invariant_that_coord_could_not_read_is_not_clean() {
         let telemetry = |class: &str, coverage: f64, invariants: [(&str, &str, f64); 3]| {
@@ -1372,7 +1381,9 @@ mod tests {
                     "coverage": coverage,
                     "components": {"surface": "web"},
                 });
-                answer[name] = part.clone();
+                if !name.is_empty() {
+                    answer[name] = part.clone();
+                }
                 answer["invariants"].as_array_mut().unwrap().push(part);
             }
             verdict(answer)
@@ -1395,13 +1406,30 @@ mod tests {
                 0.33,
                 [
                     ("cors_health", "unknown", 0.0),
-                    ("error_budget", "unknown", 0.0),
-                    ("host_integrity", "none", 1.0),
+                    ("error_budget", "none", 1.0),
+                    ("host_integrity", "unknown", 0.0),
                 ]
             ),
             Err(
                 "coord's answer settles nothing about the twin sub-space `deps`: \
-                 cors_health class `unknown`, error_budget class `unknown`"
+                 cors_health class `unknown`, host_integrity class `unknown`"
+                    .to_string()
+            )
+        );
+        // The names are those of today. An invariant without one counts all the same.
+        assert_eq!(
+            telemetry(
+                "none",
+                0.67,
+                [
+                    ("cors_health", "none", 1.0),
+                    ("error_budget", "none", 1.0),
+                    ("", "unknown", 0.0),
+                ]
+            ),
+            Err(
+                "coord's answer settles nothing about the twin sub-space `deps`: \
+                 class `unknown`"
                     .to_string()
             )
         );
