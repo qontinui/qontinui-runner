@@ -485,12 +485,8 @@ async fn ai_context(clients: &A11yClients, req: &AiContextRequest) -> Result<Val
 // Routes
 // ============================================================================
 
-pub fn routes() -> Router<Arc<ApiState>> {
-    router()
-}
-
 /// Generic over the router state so tests can serve it without an [`ApiState`].
-fn router<S>() -> Router<S>
+pub fn routes<S>() -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
     A11yClients: FromRef<S>,
@@ -738,7 +734,7 @@ mod tests {
                 Arc::new(move || *now.lock().unwrap())
             });
             Self {
-                app: router().with_state(A11yClients(connections)),
+                app: routes().with_state(A11yClients(connections)),
                 desktop,
                 now,
             }
