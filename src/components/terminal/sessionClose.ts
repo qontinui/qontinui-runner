@@ -87,6 +87,7 @@ export type GracefulCloseOutcome =
     }
   | { outcome: "refused"; reason: string; claude_pids: number[] }
   | { outcome: "no_live_claude" }
+  | { outcome: "no_close_authority"; claude_pids: number[] }
   | { outcome: "probe_unavailable"; detail: string }
   | { outcome: "write_failed"; error: string; claude_pids: number[] }
   | { outcome: "close_refused"; waited_ms: number; claude_pids: number[]; reason: string }
@@ -150,6 +151,12 @@ export function describeGracefulOutcome(raw: unknown): Pick<CloseItemResult, "st
       return {
         state: "not-closed",
         detail: "not closed: no Claude is running in this pane — Force close closes the tab",
+      };
+    case "no_close_authority":
+      return {
+        state: "not-closed",
+        detail:
+          "not closed: this runner cannot yet end a running Claude gracefully — nothing was typed; Force close kills the pane",
       };
     case "probe_unavailable":
       return {
