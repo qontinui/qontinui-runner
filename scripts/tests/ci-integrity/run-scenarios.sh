@@ -77,7 +77,11 @@ if [ "${1:-}" = "api" ]; then
     "PATCH "*/check-runs/4242)
       [ -f "$FIXTURE/publish-fails" ] && exit 1
       echo "name=$name status=$status conclusion=$conclusion" >> "$FIXTURE/check.log"; exit 0 ;;
-    "PATCH "*/check-runs/*) echo "old ${path##*/} conclusion=$conclusion" >> "$FIXTURE/check.log"; exit 0 ;;
+    "PATCH "*/check-runs/*) echo "old ${path##*/} name=$name conclusion=$conclusion" >> "$FIXTURE/check.log"; exit 0 ;;
+    "GET "*/issues/*/timeline)
+      # The second reading is the one `pass` makes.
+      if [ -f "$FIXTURE/timeline-read" ]; then cat "$FIXTURE/base-changes-2.txt" 2>/dev/null || echo 0
+      else touch "$FIXTURE/timeline-read"; echo 0; fi; exit 0 ;;
     "GET "*/commits/*/check-runs) cat "$FIXTURE/old-checks.txt" 2>/dev/null; exit 0 ;;
     # As GitHub answers: a fork's PR is listed only under the fork.
     "GET repos/qontinui/qontinui-runner/commits/"*/pulls) cat "$FIXTURE/commit-pulls.txt"; exit 0 ;;
@@ -135,7 +139,7 @@ run_case () {
     0) want_check="$check status=completed conclusion=success" ;;
     1) want_check="$check status=completed conclusion=failure" ;;
     pending) want_check="$check status=in_progress"; want_rc=1 ;;
-    revoked) want_check="old 77 conclusion=failure"; want_rc=1 ;;
+    revoked) want_check="old 77 name= conclusion=failure"; want_rc=1 ;;
     none) want_check=""; want_rc=1 ;;
   esac
   export RUNNER_TEMP="$FIXTURE/tmp"; mkdir -p "$RUNNER_TEMP"
@@ -526,6 +530,31 @@ run_case "R8b the base moved while it was judged -> RED" 1 no "head or base move
 scoped; echo "$HEAD $BASE open feature" > "$FIXTURE/pr-1.txt"; echo "$HEAD feature" > "$FIXTURE/head-now.txt"
 CASE_CHECK="Guard gating workflows from self-edits (stacked)" \
   run_case "R8c a stacked PR is answered under another name" 0 no "into feature"
+
+scoped; echo 2 > "$FIXTURE/base-changes-2.txt"
+run_case "R8b2 the base moved away and back while it was judged -> RED" 1 no "head or base moved while it was judged"
+
+# What earlier judgements left on this head, and what must become of it. A check
+# left red or unfinished under the other name would hold the PR for good.
+G="Guard gating workflows from self-edits"
+settled () { # settled <name> <expected lines about earlier checks>
+  if [ "$(grep '^old ' "$FIXTURE/check.log")" = "$2" ]; then echo "  PASS  $1"; PASS=$((PASS+1))
+  else echo "  FAIL  $1:"; grep '^old ' "$FIXTURE/check.log"; FAIL=$((FAIL+1)); fi
+}
+scoped; printf '%s\t%s\t%s\n' 71 failure "$G (stacked)" 72 none "$G (stacked)" 73 failure "$G" 74 none "$G" 75 success "$G" 4242 none "$G" > "$FIXTURE/old-checks.txt"
+run_case "R8f a retargeted PR is judged for main" 0 no "into main"
+settled "R8f ...its stacked checks no longer count, a dead plain one is closed red" \
+  "old 71 name=$G (stacked) conclusion=neutral
+old 72 name=$G (stacked) conclusion=neutral
+old 74 name=$G conclusion=failure"
+
+scoped; echo "$HEAD $BASE open feature" > "$FIXTURE/pr-1.txt"; echo "$HEAD feature" > "$FIXTURE/head-now.txt"
+printf '%s\t%s\t%s\n' 71 failure "$G (stacked)" 72 none "$G (stacked)" 73 failure "$G" 74 none "$G" 75 success "$G" 4242 none "$G" > "$FIXTURE/old-checks.txt"
+CASE_CHECK="$G (stacked)" run_case "R8g a stacked PR is judged again after an error" 0 no "into feature"
+settled "R8g ...the red and dead plain checks move to the stacked name, a plain green is untouched" \
+  "old 72 name=$G (stacked) conclusion=failure
+old 73 name=$G (stacked) conclusion=failure
+old 74 name=$G (stacked) conclusion=failure"
 
 # GitHub cuts the list at 3000 files, and a newline in a name must not hide it.
 scoped; echo 3001 > "$FIXTURE/changed_files.txt"; echo 3000 > "$FIXTURE/page-lengths.txt"
