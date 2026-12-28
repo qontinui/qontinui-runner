@@ -1343,7 +1343,8 @@ impl PgDb {
     // Artifacts (UI Bridge)
     // ========================================================================
 
-    /// Save an artifact to the database.
+    /// Save an artifact to the database, stamped with the `created_at` the SDK
+    /// put on it (not the time the row happened to arrive).
     pub async fn save_artifact(
         &self,
         artifact: &crate::database::types::Artifact,
@@ -1355,24 +1356,21 @@ impl PgDb {
             .map_err(|e| format!("PG pool error: {}", e))?;
         conn.execute(
             r#"INSERT INTO artifacts (artifact_id, source_json, result_json, environment_json, passed, created_at)
-               VALUES ($1, $2, $3, $4, $5, NOW())
+               VALUES ($1, $2, $3, $4, $5, $6::text::timestamptz)
                ON CONFLICT (artifact_id) DO NOTHING"#,
             &[
                 &artifact.artifact_id as &(dyn tokio_postgres::types::ToSql + Sync),
                 &artifact.source_json as &(dyn tokio_postgres::types::ToSql + Sync),
                 &artifact.result_json as &(dyn tokio_postgres::types::ToSql + Sync),
                 &artifact.environment_json as &(dyn tokio_postgres::types::ToSql + Sync),
-                &artifact.passed as &(dyn tokio_postgres::types::ToSql + Sync),
+                &passed_to_column(artifact.passed) as &(dyn tokio_postgres::types::ToSql + Sync),
+                &artifact.created_at as &(dyn tokio_postgres::types::ToSql + Sync),
             ],
         ).await.map_err(|e| crate::database::pg::pg_err("PG save_artifact", &e))?;
         Ok(())
     }
 
     /// Get an artifact by ID.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
     pub async fn get_artifact(
         &self,
         artifact_id: &str,
@@ -1387,24 +1385,13 @@ impl PgDb {
             &[&artifact_id],
         ).await.map_err(|e| crate::database::pg::pg_err("PG get_artifact", &e))?;
 
-        Ok(row.map(|r| {
-            let created: chrono::DateTime<chrono::Utc> = r.get(4);
-            crate::database::types::Artifact {
-                artifact_id: r.get(0),
-                source_json: r.get(1),
-                result_json: r.get(2),
-                environment_json: r.get(3),
-                created_at: created.to_rfc3339(),
-                passed: r.get(5),
-            }
-        }))
+        row.as_ref()
+            .map(artifact_from_row)
+            .transpose()
+            .map_err(|e| crate::database::pg::pg_err("PG get_artifact row", &e))
     }
 
     /// Query artifacts with filters.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
     pub async fn query_artifacts(
         &self,
         query: &crate::database::types::ArtifactQuery,
@@ -1423,7 +1410,7 @@ impl PgDb {
         let mut idx = 1u32;
 
         if let Some(ref spec_id) = query.spec_id {
-            conditions.push(format!("source_json::jsonb->>'specId' = ${}", idx));
+            conditions.push(artifact_spec_id_condition(idx));
             params.push(Box::new(spec_id.clone()));
             idx += 1;
         }
@@ -1438,14 +1425,14 @@ impl PgDb {
             idx += 1;
         }
         if query.passed_only == Some(true) {
-            conditions.push("passed = true".to_string());
+            conditions.push("passed = 1".to_string());
         }
         if query.failed_only == Some(true) {
-            conditions.push("passed = false".to_string());
+            conditions.push("passed = 0".to_string());
         }
 
         let sql = format!(
-            "SELECT artifact_id, source_json, result_json, environment_json, created_at, passed FROM artifacts WHERE {} ORDER BY created_at DESC LIMIT ${} OFFSET ${}",
+            "SELECT artifact_id, source_json, result_json, environment_json, created_at, passed FROM artifacts WHERE {} ORDER BY created_at DESC, artifact_id LIMIT ${} OFFSET ${}",
             conditions.join(" AND "), idx, idx + 1
         );
         params.push(Box::new(limit_i64));
@@ -1460,27 +1447,13 @@ impl PgDb {
             .await
             .map_err(|e| crate::database::pg::pg_err("PG query_artifacts", &e))?;
 
-        Ok(rows
-            .iter()
-            .map(|r| {
-                let created: chrono::DateTime<chrono::Utc> = r.get(4);
-                crate::database::types::Artifact {
-                    artifact_id: r.get(0),
-                    source_json: r.get(1),
-                    result_json: r.get(2),
-                    environment_json: r.get(3),
-                    created_at: created.to_rfc3339(),
-                    passed: r.get(5),
-                }
-            })
-            .collect())
+        rows.iter()
+            .map(artifact_from_row)
+            .collect::<Result<_, _>>()
+            .map_err(|e| crate::database::pg::pg_err("PG query_artifacts row", &e))
     }
 
     /// Count artifacts with optional filters.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
     pub async fn count_artifacts(
         &self,
         query: &crate::database::types::ArtifactCountQuery,
@@ -1496,7 +1469,7 @@ impl PgDb {
         let mut idx = 1u32;
 
         if let Some(ref spec_id) = query.spec_id {
-            conditions.push(format!("source_json::jsonb->>'specId' = ${}", idx));
+            conditions.push(artifact_spec_id_condition(idx));
             params.push(Box::new(spec_id.clone()));
             idx += 1;
         }
@@ -1511,10 +1484,10 @@ impl PgDb {
             idx += 1;
         }
         if query.passed_only == Some(true) {
-            conditions.push("passed = true".to_string());
+            conditions.push("passed = 1".to_string());
         }
         if query.failed_only == Some(true) {
-            conditions.push("passed = false".to_string());
+            conditions.push("passed = 0".to_string());
         }
 
         let _ = idx;
@@ -1530,6 +1503,220 @@ impl PgDb {
             .query_one(&sql, &param_refs)
             .await
             .map_err(|e| crate::database::pg::pg_err("PG count_artifacts", &e))?;
-        Ok(row.get(0))
+        row.try_get(0)
+            .map_err(|e| crate::database::pg::pg_err("PG count_artifacts row", &e))
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Artifact row mapping
+// ----------------------------------------------------------------------------
+
+/// `project.artifacts.passed` is an `integer` column: 1 passed, 0 failed, NULL
+/// for a result that is neither (an `unknown` outcome).
+fn passed_to_column(passed: Option<bool>) -> Option<i32> {
+    passed.map(i32::from)
+}
+
+/// The `specId` filter over `source_json`, a `text` column nothing constrains
+/// to JSON. The `CASE` keeps the cast off a row it would fail on, so one
+/// unreadable row is not matched instead of failing the whole query.
+/// `pg_input_is_valid` needs PostgreSQL 16; the bundled server is newer.
+fn artifact_spec_id_condition(param: u32) -> String {
+    format!(
+        "CASE WHEN pg_input_is_valid(source_json, 'jsonb') \
+         THEN source_json::jsonb->>'specId' END = ${param}"
+    )
+}
+
+/// A `SELECT artifact_id, source_json, result_json, environment_json,
+/// created_at, passed` row.
+fn artifact_from_row(
+    row: &tokio_postgres::Row,
+) -> Result<crate::database::types::Artifact, tokio_postgres::Error> {
+    let created: chrono::DateTime<chrono::Utc> = row.try_get(4)?;
+    let passed: Option<i32> = row.try_get(5)?;
+    Ok(crate::database::types::Artifact {
+        artifact_id: row.try_get(0)?,
+        source_json: row.try_get(1)?,
+        result_json: row.try_get(2)?,
+        environment_json: row.try_get(3)?,
+        created_at: created.to_rfc3339(),
+        passed: passed.map(|p| p != 0),
+    })
+}
+
+#[cfg(test)]
+mod artifact_tests {
+    //! `project.artifacts` against the harness's real PostgreSQL: a save is
+    //! read back with SQL of the test's own, not only through the reader that
+    //! shares the writer's assumptions.
+
+    use crate::database::pg::PgDb;
+    use crate::database::types::{Artifact, ArtifactCountQuery, ArtifactQuery};
+
+    const VERDICTS: [(&str, Option<bool>); 3] =
+        [("p", Some(true)), ("f", Some(false)), ("u", None)];
+
+    fn artifact(id: &str, passed: Option<bool>, created_at: &str) -> Artifact {
+        Artifact {
+            artifact_id: id.to_string(),
+            source_json: r#"{"specId":"login","triggeredBy":"workflow-step"}"#.to_string(),
+            result_json: r#"{"outcome":"unknown"}"#.to_string(),
+            environment_json: "{}".to_string(),
+            created_at: created_at.to_string(),
+            passed,
+        }
+    }
+
+    fn all() -> ArtifactQuery {
+        ArtifactQuery {
+            spec_id: None,
+            date_from: None,
+            date_to: None,
+            passed_only: None,
+            failed_only: None,
+            limit: None,
+            offset: None,
+        }
+    }
+
+    /// The ids `query` lists, after checking that `count` agrees.
+    async fn ids(db: &PgDb, q: &ArtifactQuery) -> Vec<String> {
+        let rows = db.query_artifacts(q).await.expect("query_artifacts");
+        let count = db
+            .count_artifacts(&ArtifactCountQuery {
+                spec_id: q.spec_id.clone(),
+                date_from: q.date_from.clone(),
+                date_to: q.date_to.clone(),
+                passed_only: q.passed_only,
+                failed_only: q.failed_only,
+            })
+            .await
+            .expect("count_artifacts");
+        assert_eq!(
+            count,
+            rows.len() as i64,
+            "count and query disagree on {q:?}"
+        );
+        rows.into_iter().map(|a| a.artifact_id).collect()
+    }
+
+    #[tokio::test]
+    async fn a_saved_artifact_is_stored_with_its_verdict_and_its_own_created_at() {
+        let db = PgDb::new_for_test().await;
+        let sent_at = "2026-01-02T03:04:05.678Z";
+        for (id, passed) in VERDICTS {
+            db.save_artifact(&artifact(id, passed, sent_at))
+                .await
+                .expect("save_artifact");
+        }
+
+        let conn = db.pool().get().await.expect("pool");
+        let rows = conn
+            .query(
+                "SELECT artifact_id, passed, created_at = $1::text::timestamptz \
+                 FROM project.artifacts ORDER BY artifact_id",
+                &[&sent_at],
+            )
+            .await
+            .expect("select");
+        let stored: Vec<(String, Option<i32>, bool)> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.try_get(0).expect("artifact_id"),
+                    r.try_get(1).expect("passed"),
+                    r.try_get(2).expect("created_at"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            stored,
+            vec![
+                ("f".to_string(), Some(0), true),
+                ("p".to_string(), Some(1), true),
+                ("u".to_string(), None, true),
+            ]
+        );
+
+        for (id, passed) in VERDICTS {
+            let got = db
+                .get_artifact(id)
+                .await
+                .expect("get_artifact")
+                .expect("the saved row");
+            assert_eq!(got.passed, passed, "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_verdict_filters_never_list_an_unknown_artifact() {
+        let db = PgDb::new_for_test().await;
+        for (id, passed) in VERDICTS {
+            db.save_artifact(&artifact(id, passed, "2026-01-02T03:04:05Z"))
+                .await
+                .expect("save_artifact");
+        }
+        let passed_only = ArtifactQuery {
+            passed_only: Some(true),
+            ..all()
+        };
+        let failed_only = ArtifactQuery {
+            failed_only: Some(true),
+            ..all()
+        };
+        assert_eq!(ids(&db, &passed_only).await, ["p"]);
+        assert_eq!(ids(&db, &failed_only).await, ["f"]);
+        assert_eq!(ids(&db, &all()).await, ["f", "p", "u"]);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_source_does_not_fail_the_spec_filter() {
+        let db = PgDb::new_for_test().await;
+        // Not JSON, and JSON text that `jsonb` refuses (an escaped NUL).
+        for (id, source) in [
+            ("good", r#"{"specId":"login"}"#),
+            ("not-json", "not json"),
+            ("nul", r#"{"specId":"login","x":"\u0000"}"#),
+        ] {
+            let mut row = artifact(id, None, "2026-01-02T03:04:05Z");
+            row.source_json = source.to_string();
+            db.save_artifact(&row).await.expect("save_artifact");
+        }
+        let by_spec = ArtifactQuery {
+            spec_id: Some("login".to_string()),
+            ..all()
+        };
+        assert_eq!(ids(&db, &by_spec).await, ["good"]);
+    }
+
+    #[tokio::test]
+    async fn rows_sharing_a_timestamp_page_in_one_order() {
+        let db = PgDb::new_for_test().await;
+        for (id, at) in [
+            ("c", "2026-01-02T03:04:05Z"),
+            ("a", "2026-01-02T03:04:05Z"),
+            ("newest", "2026-01-03T00:00:00Z"),
+            ("d", "2026-01-02T03:04:05Z"),
+            ("b", "2026-01-02T03:04:05Z"),
+        ] {
+            db.save_artifact(&artifact(id, None, at))
+                .await
+                .expect("save_artifact");
+        }
+        let mut paged = Vec::new();
+        for offset in 0..5 {
+            let page = db
+                .query_artifacts(&ArtifactQuery {
+                    limit: Some(1),
+                    offset: Some(offset),
+                    ..all()
+                })
+                .await
+                .expect("query_artifacts");
+            paged.extend(page.into_iter().map(|a| a.artifact_id));
+        }
+        assert_eq!(paged, ["newest", "a", "b", "c", "d"]);
     }
 }

@@ -191,9 +191,9 @@ const ADVERTISED_ONLY_ACTIONS: ActionConfig[] = [
     paramType: "keys",
     description: "Dispatch a key sequence (space-separated key names)",
   },
-  // The three verbs whose SDK params are a structured object take it verbatim
-  // from the JSON field, under the SDK's own field names
-  // (`control/types.ts` ScrollAction / DragAction / AutocompleteAction).
+  // The verbs whose SDK params are a structured object take it verbatim from the
+  // JSON field, under the SDK's own field names (`control/types.ts` ScrollAction
+  // / DragAction / AutocompleteAction / SetFilesAction).
   {
     id: "scroll",
     label: "Scroll",
@@ -218,6 +218,15 @@ const ADVERTISED_ONLY_ACTIONS: ActionConfig[] = [
     requiresParams: true,
     paramType: "json",
     description: 'Type then pick a suggestion, e.g. {"searchText":"ber","selectValue":"Berlin"}',
+  },
+  {
+    id: "setFiles",
+    label: "Set Files",
+    icon: <List className="w-4 h-4" />,
+    requiresParams: true,
+    paramType: "json",
+    description:
+      'Set or drop files given as bytes, e.g. {"files":[{"name":"a.txt","mimeType":"text/plain","base64":"aGk="}]}',
   },
 ];
 

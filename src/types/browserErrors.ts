@@ -122,6 +122,16 @@ export interface ErrorSnapshotPageState {
   visibleErrors: string[];
 }
 
+/** One action in an error snapshot, as the SDK records it (no params, no response). */
+export interface ErrorSnapshotAction {
+  type: string;
+  target: string;
+  action: string;
+  success: boolean;
+  timestamp: number;
+  error?: string;
+}
+
 /** An error snapshot captured automatically when a significant error occurs */
 export interface ErrorSnapshot {
   id: string;
@@ -134,7 +144,10 @@ export interface ErrorSnapshot {
     timestamp: number;
   };
   pageState: ErrorSnapshotPageState;
-  recentActions: string[];
+  /** The last actions that settled before the error; `null` when unknown. */
+  recentActions: ErrorSnapshotAction[] | null;
+  /** Why `recentActions` is `null`. */
+  recentActionsUnavailable?: string;
   capturedAt: number;
 }
 

@@ -396,12 +396,10 @@ describe("handleChangeTrackingCommand (runner/snake_case)", () => {
       ];
       ct.peekBuffer = vi.fn().mockReturnValue(fixture);
 
-      const result = (await handleChangeTrackingCommand(
-        ct,
-        "get_changes_since",
-        {},
-        deps,
-      )) as { events: unknown[]; count: number };
+      const result = (await handleChangeTrackingCommand(ct, "get_changes_since", {}, deps)) as {
+        events: unknown[];
+        count: number;
+      };
 
       expect(result.count).toBe(2);
     });
@@ -435,7 +433,7 @@ describe("handleChangeTrackingCommand (runner/snake_case)", () => {
         {
           recordedAt: 200,
           diff: {
-            changes: {},
+            changes: { modified: [], appeared: [], disappeared: [] },
             contentChanges: {
               textChanges: [{ elementId: target }],
               metricChanges: [],
@@ -447,7 +445,7 @@ describe("handleChangeTrackingCommand (runner/snake_case)", () => {
         {
           recordedAt: 300,
           diff: {
-            changes: { modified: [{ elementId: "other-id" }] },
+            changes: { modified: [{ elementId: "other-id" }], appeared: [], disappeared: [] },
           },
         },
         // Route-change — must be excluded by type discriminator
@@ -469,6 +467,57 @@ describe("handleChangeTrackingCommand (runner/snake_case)", () => {
 
       expect(result).toHaveLength(2);
       expect(result.map((e) => e.recordedAt)).toEqual([100, 200]);
+    });
+
+    // The SDK (0.89 and later) buffers every diff uncapped, with an empty
+    // summary, and leaves the cut and the summary to whoever answers it.
+    describe("a buffered diff, as the SDK buffers it", () => {
+      const modified = Array.from({ length: 50 }, (_, i) => ({
+        elementId: `row-${i}`,
+        description: `Row ${i}`,
+        property: "text",
+        from: "a",
+        to: "b",
+        significant: true,
+      }));
+      const entry = {
+        recordedAt: 7,
+        sequence: 0,
+        category: "minor",
+        diff: { summary: "", changes: { appeared: [], disappeared: [], modified } },
+      };
+
+      it("get_changes_since answers it cut, counted and summarized", async () => {
+        const route = { type: "route-change", from: "/a", to: "/b", at: 8, recordedAt: 8 };
+        ct.peekBuffer = vi.fn().mockReturnValue([entry, route]);
+
+        const { events } = (await handleChangeTrackingCommand(
+          ct,
+          "get_changes_since",
+          {},
+          deps,
+        )) as { events: Array<{ diff: Record<string, unknown> }> };
+
+        expect(events[0].diff).toMatchObject({ modifiedTotal: 50, modifiedTruncated: true });
+        expect((events[0].diff.changes as { modified: unknown[] }).modified).toHaveLength(20);
+        expect(events[0].diff.summary).not.toBe("");
+        expect(events[1]).toEqual(route);
+        expect(entry.diff.changes.modified).toHaveLength(50);
+      });
+
+      it("get_element_history finds an element past the cut", async () => {
+        ct.peekBuffer = vi.fn().mockReturnValue([entry]);
+
+        const result = (await handleChangeTrackingCommand(
+          ct,
+          "get_element_history",
+          { params: { id: "row-49" } },
+          deps,
+        )) as Array<{ diff: { changes: { modified: unknown[] } } }>;
+
+        expect(result).toHaveLength(1);
+        expect(result[0].diff.changes.modified).toHaveLength(20);
+      });
     });
 
     it("get_element_history throws when id is missing", async () => {
