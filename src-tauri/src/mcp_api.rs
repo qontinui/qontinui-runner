@@ -6532,6 +6532,24 @@ const COORD_MCP_ALLOWED_METHODS: &[&str] = &[
 /// snapshot, restorable from the document's history. A box rebuilt from a sha
 /// containing these entries forwards both the moment coord deploys.
 ///
+/// `coord_agent_policy_create` and `coord_agent_policy_update` (coord plan
+/// `2026-09-06-decision-policy-rows-are-operator-only-to-create` Phase 4) are
+/// the MCP twins of coord's `POST /coord/agent-policies` and
+/// `PATCH /coord/agent-policies/:policy_id`. Both WRITE, and coord, not this
+/// list, is where they are bounded. As of coord `origin/main` `fc9fd0b74` (read
+/// 2026-12-28) the HTTP doors enforce the decision-domain allowlist (`pr_fix`,
+/// `red_main_fix`), a credential floor and a `notification_ref` precondition,
+/// and neither tool exists. The same plan's Phases 2 and 3 add the operator's
+/// agent-action exception list and the two tools; until they deploy coord
+/// answers both as unknown tools, so forwarding them early is harmless.
+///
+/// What a leaked proxy nonce reaches through them is the grant of the principal
+/// it is bound to, narrowed by coord. A tenant-wide `pr_fix` row outranks the
+/// system default, so one write can stop `pr_fix` dispatch for the tenant, and
+/// with Phase 2 an update can also start it. Each needs a finding posted by the
+/// same device. The policy family named above as OUT (`coord_request_policy`,
+/// the flag tools) stays out.
+///
 /// **Landed is not delivered** (plan `2026-09-03-coord-mcp-403-names-its-own-cause`
 /// Phase 3). This list is compiled into the binary, so a PR that edits it is
 /// NOT in effect on any box until that box rebuilds from a sha containing the
@@ -6556,6 +6574,10 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     // `2026-11-27-every-action-is-agent-performable-unless-on-the-operator-exception-list`
     // Phase 2).
     "coord_agent_action_exceptions",
+    // Coord plan 2026-09-06-decision-policy-rows-are-operator-only-to-create
+    // Phase 4: the notified agent create and update of a decision-policy row.
+    "coord_agent_policy_create",
+    "coord_agent_policy_update",
     "coord_agent_registry_effective",
     // Plan 2026-11-24-tenant-admins-switch-agent-spawns-off-per-agent-type
     // Phase 4: admits the report the agent-spawn guard hook is to send (plan
@@ -20077,6 +20099,33 @@ mod coord_mcp_body_gate_tests {
                 "the trunk-policy parser must read {tool} as allowed"
             );
         }
+    }
+
+    /// Coord plan `2026-09-06-decision-policy-rows-are-operator-only-to-create`
+    /// Phase 4: the agent policy doors are forwarded, and the trunk-policy
+    /// parser reads them as allowed too. That plan builds no delete twin, so a
+    /// delete name stays refused.
+    #[test]
+    fn agent_policy_tools_are_forwarded() {
+        let parsed = crate::build_drift::parse_tool_policy_consts(include_str!("mcp_api.rs"))
+            .expect("mcp_api.rs parses");
+        let call = |tool: &str| {
+            gate(serde_json::json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":tool,"arguments":{}}
+            }))
+        };
+        for tool in ["coord_agent_policy_create", "coord_agent_policy_update"] {
+            assert!(call(tool).is_ok(), "{tool} must be forwarded");
+            assert!(
+                parsed.allows(tool) && !parsed.deliberately_excludes(tool),
+                "the trunk-policy parser must read {tool} as allowed"
+            );
+        }
+        assert!(
+            call("coord_agent_policy_delete").is_err(),
+            "no delete twin exists, so its name must stay refused"
+        );
     }
 
     /// Non-allowlisted tools are refused with the request's id echoed —
