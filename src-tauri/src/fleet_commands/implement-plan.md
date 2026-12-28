@@ -187,7 +187,7 @@ reserve key this section's claim reuses, and `/vet-imp`'s Arguments section
 forwards `--phase N` here as well as to `/vet-plan --phase N`.)*
 
 `--phase N` narrows THIS RUN to a single phase of a phase-claimable plan. It
-changes six things below and nothing else — every other step (Step 0.4's
+changes seven things below and nothing else — every other step (Step 0.4's
 dependency gate, Step 0.5's IN PROGRESS stamp, Step 4/4.3-4.7's PR flow, Step 6's
 SHIPPED-stamp gate) still applies to the WHOLE plan document exactly as written,
 because a phase-scoped run is one session's contribution to a plan multiple
@@ -248,6 +248,11 @@ sessions are implementing concurrently, not a separate plan.
    which this run does not carry. It runs even though this run arms no
    implement→ship net: it follows that step, which reports
    `NO implement→ship net (phase-scoped)`.
+7. **Step 0.47 reads phase N's `Commits to:` line, not the union of every
+   phase's.** It runs `intake-repos --phase N`
+   [policy: planning-and-scope/the-intake-cap-is-read-for-the-repos-a-run-commits-to],
+   so a phase that commits nothing to a held repo is not held behind that repo's
+   backlog; its skip is reported with scope `phase:<N>`.
 
 Everything else in this skill — Step 0.4's dependency gate, the concurrent-work
 reconnaissance in Step 0.45, the plan reserve in Step 0.48 (still whole-plan;
@@ -390,7 +395,8 @@ bullet "Edit work runs in an allocated worktree", Case 2c item 1), this run
 instead takes the lane's lease on the lane's worktree.
 
 **Which worktree.** The lane's one allocation (`allocate-worktree.sh` with no
-`--work-unit`; plan open question 4), on this device. When none exists here,
+`--work-unit`; plan open question 4; with the plan's `--intake-exempt` when L1
+admitted it on that line, as "Allocate THROUGH coord" says), on this device. When none exists here,
 allocate it once that way, then read `lane.sh status` (`tip=`) BEFORE
 acquiring:
 
@@ -985,7 +991,8 @@ A findings read that fails leaves the evict a plan evict, and it is replayed.
 A lost replay loses work, while a stray regeneration replay is caught by its
 own PR's verification.
 
-1. Allocate a worktree (`allocate-worktree.sh --work-unit <id>`). Its base
+1. Allocate a worktree (`allocate-worktree.sh --work-unit <id>`, forwarding the
+   plan's intake class as "Allocate THROUGH coord" below says). Its base
    is `origin/main`, or the peer PR head it names on a `stacked_on` line;
    use the base it prints.
 2. Fetch the ref, then replay this plan's range there:
@@ -1710,26 +1717,106 @@ holds only deepens that repo's queue. Coord answers per repo (plan
 Phase 4) — still read-only, and before the reserve below.
 
 **First, the exemption arm.** A plan whose header declares
-`**Intake-exempt:** <class> — <reason>` is drain-class work and is not held by
-this cap [policy: planning-and-scope/a-repair-of-the-intake-cap-is-drain-class].
+`**Intake-exempt:** <class> — <reason>` is not held by this cap when the class is
+drain-class work [policy: planning-and-scope/a-repair-of-the-intake-cap-is-drain-class]
+or the operator's ruling on that one plan
+[policy: planning-and-scope/an-operator-ruling-exempts-one-named-plan-from-the-intake-cap].
 Read the declaration with the one parser of that line:
 
 ```bash
-python3 -I <workspace-root>/qontinui-claude-config/scripts/sweep-token-budget.py intake-exempt --plan <the plan file>
+python3 -I <workspace-root>/qontinui-claude-config/scripts/sweep-token-budget.py intake-exempt --plan <the plan file> --stem <plan stem> --verify [--plans-repo <owner/name>]
 ```
 
-`INTAKE_EXEMPT class=<c> reason=<r>` (`<c>` is one of `fixer`, `steward`,
-`shepherd`, `control-repair`, `throughput`) → still read the intake below, but proceed on HOLD
-or UNKNOWN, recording `repo_intake: <verdict> — exempt (<c>: <r>)` in the final
-report. `INTAKE_EXEMPT none` or `INTAKE_EXEMPT invalid line=<n>` → no exemption
-(a class outside the five is read as absent). Where the script cannot run, apply
-the same rule to the header region by eye: exactly one of the five classes, in
-lowercase, then a dash and a reason. `/vet-plan` judges whether the declared class
-is honest against the plan's content; this step only reads it. Without the line,
-a `--phase N` run of a plan another session already started is not exempt — it is
-new implementation work on the same repo.
+The classes it accepts are the classes `intake-exempt --classes` prints; this step
+keeps no list of its own. Pass `--plans-repo <owner/name of the plans repo>`
+whenever the file it parses is not inside the plans checkout (a scratch copy, or a
+body read through a corpus door): only a checkout supplies the origin slug that the
+operator arm reads the record's owning tenant from. Always pass `--stem <plan stem>`:
+for an `operator` line the verifier refuses to run without it (a usage error, exit
+2), since a stem taken from the file's own name would let a copy named `plan.md` be
+exempted by any record holding that word. Only this live read
+exempts: never pass `--record-json` here, since a saved answer prints
+`operator_unverified … why=saved_answer` whatever the record says (the clause reads
+the record LIVE at launch, never from a cache).
 
-**Then the intake.** For each repo on the plan's `**Repo(s):**` line, one after
+- `INTAKE_EXEMPT class=<c> reason=<r>` → still read the intake below, but proceed on
+  HOLD or UNKNOWN, recording `repo_intake: <verdict> — exempt (<c>: <r>)` in the
+  final report.
+- `INTAKE_EXEMPT class=operator record=decision_record/<n> verified=<v> provenance=<p> attestation=<a>`
+  (`<v>` is `yes` or `shape_only`) → the same, recording
+  `repo_intake: <verdict> — exempt (operator: decision_record/<n>, verified=<v>)`.
+  `--verify` read the record LIVE, under the tenant proven to own the plans repo,
+  and found the clause's five conditions as a parser reads them (a non-empty
+  `source` for the fifth; `/vet-plan` reads what that source quotes);
+  `shape_only` means coord does not yet stamp who decided a record, and the report
+  line says so.
+- `INTAKE_EXEMPT operator_unverified record=decision_record/<n> why=<reason>`,
+  `INTAKE_EXEMPT none` or `INTAKE_EXEMPT invalid line=<n>` → no exemption. An
+  unreadable record is UNKNOWN, so the cap applies.
+- `why=door_override`, or any line ending ` door=override` → no exemption:
+  `$SWEEP_TOKEN_BUDGET_OWNER_CALL`, a test seam, replaced the owner-proof door, so no
+  coord read stands behind it, and the verifier never prints a seam read as a
+  `class=` line. Unset it and run the line again.
+
+Where the script cannot run, apply the same rule to the header region by eye —
+exactly one line, one of the five classes `fixer`, `steward`, `shepherd`,
+`control-repair` and `throughput`, in lowercase, then a dash and a reason — but
+never for `operator` or `security-grant`: those two exempt only through the
+script, so a box that cannot run it reads them as no exemption. `/vet-plan`
+judges whether the declared class is honest against the plan's content; this step
+only reads it. Without the line, a `--phase N` run of a plan another session
+already started is not exempt — it is new implementation work on the same repo.
+
+**Then the intake — first, which repos this run commits to.** The cap counts
+pull requests, and a run raises that figure only in a repo it commits to, so the
+cap is read for the repos the run's phases declare on their `Commits to:` lines,
+not for every repo on the plan's `**Repo(s):**` line
+[policy: planning-and-scope/the-intake-cap-is-read-for-the-repos-a-run-commits-to].
+Ask the one parser of those lines, with `--phase N` on a `--phase N` run:
+
+```bash
+python3 -I <workspace-root>/qontinui-claude-config/scripts/sweep-token-budget.py intake-repos --plan <the plan file> [--phase N]
+```
+
+- `INTAKE_REPOS scope=… basis=declared repos=<r1,r2>` → the repos to read are
+  exactly its `repos=`, whether or not the header lists them. `repos=none` →
+  read no repo and proceed.
+- Any other basis (`undeclared`, `invalid`, `no_phase`) → read every repo on the
+  plan's `**Repo(s):**` line, and with it every repo the `declared=` field lists
+  (`declared=none` lists none). A phase with no line, a line that does not parse,
+  more than one line, or a requested phase the parser cannot find is read as
+  committing to every `**Repo(s):**` repo, and `declared=` carries the repos the
+  in-scope lines that do parse name, so a repo such a line names is read even
+  where the header omits it. A phase the parser cannot see at all, under a title it does not
+  read or hidden by a title it reads, can still narrow the read
+  (planning-and-scope v20, Fail closed): the RESIDUE paragraph of `sweep-token-budget.py`'s
+  docstring says which titles leave one.
+  `/vet-plan` rewrites such a title.
+  A reason after a repo list can narrow the read too (v20 defines the form, and
+  finding `c315298f` records the change): the parser reads the list, and a repo the
+  reason names bare is not read.
+- No `INTAKE_REPOS` line (the script is absent or exited 2) → read the in-scope
+  phases' `Commits to:` lines by eye with the same grammar (`Commits to:
+  <owner/name>[, <owner/name>…]` or `Commits to: none — <reason>`, one line per
+  phase, a line inside a code fence not counting; a whole-plan run takes the
+  union); on any doubt, read the `**Repo(s):**` line too.
+  Doubt includes a phase in scope with no line, with two lines, or with a line
+  outside that grammar, and a line inside an HTML comment or indented four or
+  more columns, which does not count as the phase's line. There, read the whole
+  `**Repo(s):**` line and every repo the phase's lines name, commented and
+  indented ones included, as the parser's `undeclared` and `invalid` answers do
+  with `declared=`.
+- A declared repo whose read below answers `UNKNOWN` `repo_not_authority` voids
+  the narrowing — a typo must not uncap the real repo: read the rest of the
+  `**Repo(s):**` line too, and record
+  `repo_intake: <repo> declared but outside the tenant's authority — narrowing void`.
+- For every `**Repo(s):**` repo this run does not read, record
+  `repo_intake: <repo> not read — the run commits nothing there (<scope>)` in the
+  final report (`<scope>` is the line's `scope=`: `whole` or `phase:<N>`), as
+  visibly as an exemption. A declared token matches a `**Repo(s):**` entry by its
+  name part, case-insensitively, for this report only.
+
+**Then the intake.** For each repo to read, one after
 another (never in parallel — two concurrent reads of a cold intake both miss), run:
 
 ```bash
@@ -1760,8 +1847,10 @@ ONCE more after at least 10 s (matching the script's own first wait), and apply 
 | `verdict: UNKNOWN` with any reason other than `repo_not_authority` — after the script's re-reads, or after the MCP fallback above also answered UNKNOWN — no `repo_intake` in the answer (a coord that predates it), an argument refusal, or neither the script nor the tool could answer | Stop before Step 0.48 — reserve nothing, stamp nothing. Register the hold gate below, then report `SKIPPED: repo_intake_unknown <repo> <reason> (gated <gate_id>)`. An answer that could not be had withholds the launch; it is never read as LAUNCH [policy: verification-and-evidence/unknown-must-not-render-as-a-default]. |
 | `verdict: UNKNOWN`, `reason: repo_not_authority` | Proceed, and carry `repo_intake: UNKNOWN (repo_not_authority)` into the final report — an answer about the request (the repo is outside the tenant's authority, so coord has no backlog figure and the cap does not apply), not a failed read. |
 
-An `INTAKE_EXEMPT class=…` plan replaces both Stop rows with Proceed, recording
-the exemption as above.
+A plan the exemption arm exempts replaces both Stop rows with Proceed, recording
+the exemption as above: the arm printed an `INTAKE_EXEMPT class=…` line, or, where
+the script cannot run, the by-eye rule read one of its five drain classes (never
+`operator` or `security-grant`).
 
 **The hold gate — a held plan resumes when its repo drains.** A Stop row above
 is not the end of the plan; it is a wait on an observable, so it gets a coord gate
@@ -3267,10 +3356,12 @@ Otherwise the rest of the run has no net at all.
 *(Plan `2026-12-01-a-proceeding-run-leaves-earlier-repo-intake-holds-armed`
 D3.)* An intake hold stamps nothing and blocks nothing (Step 0.47), so its
 gates stay on the unit after a later run of the same plan proceeds past Step
-0.47: its repos now read `LAUNCH`, or the plan gained an `**Intake-exempt:**`
-line. Each such gate still re-runs work this run now holds: a `repo_intake`
-gate on its repo's next `LAUNCH` (at once, unless this run proceeded
-Intake-exempt), a `time_elapsed` fallback on its own 24 h clock. That is the
+0.47: its repos now read `LAUNCH`, Step 0.47's exemption arm printed an `INTAKE_EXEMPT class=…`
+line, or the run no longer reads the held repo because its phases commit nothing
+there, or, where the script cannot run, Step 0.47's by-eye rule read one of the
+five drain classes. Each such gate still re-runs work this run now holds: a
+`repo_intake` gate on its repo's next `LAUNCH` (at once when this run read that
+repo `LAUNCH`), a `time_elapsed` fallback on its own 24 h clock. That is the
 case `_gate-registration` "Takeover rule" covers, for the same reason as the
 vet net above: at the IN PROGRESS stamp this run has provably taken the plan
 over. So retire the holds here too, but
@@ -3435,8 +3526,9 @@ paraphrase.
 
 They are split by what exists. A successor PR does not exist until this run
 opens one, and every PR this skill opens goes through Step 4.5b (door order,
-read-back, `Plan:` marker, the Step 4.4 review and the Step 4.4b arming record).
-So nothing that needs the successor runs here.
+read-back, the Step 4.4 review and the Step 4.4b arming record, plus the
+`Plan:` marker on a PR for this plan's work). So nothing that needs the
+successor runs here.
 
 **Record every gate this sub-step touches.** Each gate it registers or
 re-points about a case-2c product or its successor — item 2's re-anchors, item
@@ -3452,7 +3544,7 @@ there, so a later adopter does not STOP on the route-around's own gates.
 
 **Adoption half — here, after the stamp lands and the nets are settled:**
 
-1. Allocate a worktree with a branch fresh off current `origin/main` (`allocate-worktree.sh --repo <repo> --intent "<…>" --work-unit <the plan's work_unit_id>`). That worktree and branch ARE the ones the phases build on — the phases reuse this allocation rather than allocating their own, so the plan still yields one PR per repo — and the predecessor's content is taken onto it as phase work, never pushing to, rebasing or deleting the predecessor branch [policy: `git-operations` `abandoned-pr-branch-is-adoptable-by-route-around`, `own-artifact-lifecycle`].
+1. Allocate a worktree with a branch fresh off current `origin/main` (`allocate-worktree.sh --repo <repo> --intent "<…>" --work-unit <the plan's work_unit_id> --intake-exempt "shepherd — supersedes <owner/repo>#<n>"`, naming every predecessor the PR half parks). That worktree and branch ARE the ones the phases build on — the phases reuse this allocation rather than allocating their own, so the plan still yields one PR per repo — and the predecessor's content is taken onto it as phase work, never pushing to, rebasing or deleting the predecessor branch [policy: `git-operations` `abandoned-pr-branch-is-adoptable-by-route-around`, `own-artifact-lifecycle`].
 2. Find the gates anchored to each predecessor and the open gates whose predicate names it (page `coord_gate_list` `open_only` until `truncated: false`, and match `supersession.key`) [policy: `git-operations` `an-adoption-must-re-anchor-the-gates-watching-what-it-supersedes`, `a-predecessor's-gates-include-those-whose-predicate-names-it`]. Re-anchor or withdraw now any gate that can move without a successor, read it back, and RECORD the rest by full id for re-pointing at Step 4.5b; they cannot point at a PR that does not exist yet. Withdraw a gate only if the predecessor's verified-dead author or this session registered it; a gate any other registrant placed is re-pointed (where coord allows it) or reported, never withdrawn. One gate is not withdrawn here, whoever registered it: the continuation-free `pr_merged` gate on a routed-around successor #M that an earlier predecessor #N's `case-2c-close-predecessor <owner/repo>#N` gate rides. It is #N's close chain, so record it for re-pointing onto this run's successor at Step 4.5b (item 6 says what happens to it if that re-point is refused).
 
 A predecessor the route-around check sorted **successor exists, PR half owed**
@@ -5704,7 +5796,7 @@ refusal as `arming UNKNOWN: <detail>` (or `arming ABSENT`) in the body and the
 report. Never add a `Coord-Arming-None:` by hand to fill the gap — a
 hand-written discharge is exactly the unobserved claim this step exists to end.
 
-#### Step 4.5: Every PR body MUST carry a line-anchored `Plan:` marker
+#### Step 4.5: This plan's PR bodies MUST carry a line-anchored `Plan:` marker
 
 > **Lane mode (`--lane`):** this step, Step 4.5b and Step 4.8 do not run for the lane repo — L4's release replaces them, and they run once for the lane PR at batch close (L5). Step 4.7 records that no PR was opened.
 
@@ -5722,6 +5814,8 @@ one is harvested.) Put it on its own line — conventionally in a trailer block 
 the end of the body, beside `Session-Id:`. A `Plan:` line also carries the
 delivery scope described under **DECLARE THE PHASES THIS PR DELIVERS** below, a
 one-phase plan included (a `Work-Unit:` line has no scope grammar).
+A PR this run opens for other work, such as a fix found on the way, carries no
+marker line naming this plan, in its body or in any commit message.
 
 **A case-2c successor carries more than the trailers.** When Step 0.5's
 route-around check made this run a case-2c adopter, the PR's TITLE also carries
@@ -5731,23 +5825,27 @@ route-around duties" PR half says what.
 
 **A prose mention does NOT count, and this is the single most common way the
 citation index goes empty.** coord's harvester is line-anchored:
-`scan_citation_lines` (`qontinui-coord/crates/coord/src/data/repo_branches.rs:715-739`)
-trims each line and strips a leading `plan:` / `work-unit:` / `unit:` **prefix**,
-so only a line that *starts* with the marker yields a slug. The webhook then
-guards on `if !wu_citations.is_empty()` (`repo_branches.rs:2108`) — an unmarked
-body never even reaches the writer.
+`parse_plan_citations_scoped` and `scan_citation_lines`, in
+`qontinui-coord/crates/coord/src/data/repo_branches.rs`, trim each line and
+strip a leading `plan:` / `work-unit:` / `unit:` **prefix**, so only a line
+that *starts* with the marker yields a slug. coord reads a body on one of
+two paths, and both parse it with these functions: `markers_of`, in
+`qontinui-coord/crates/coord/src/pr_body_citation_rederive.rs`, once its
+retraction ledger is ready, and `ingest_pull_request`, in
+`repo_branches.rs`, before that. So a body with no marker line yields no
+citation.
 
 Diagnosed live on 2026-08-16: `qontinui-web#994` and `qontinui-runner#1044` both
 opened with the slug in prose on line 1 — *"Implements the qontinui-web half of
 plan `2026-08-10-plan-and-prompt-library-in-web` — …"* — and recorded **zero**
 citations, while the work unit existed and the webhook fired normally on
 `opened`. Neither the hard FK nor backticks were involved (the normalizer strips
-backticks; test `repo_branches.rs:5177`). The only thing missing was a marker
-line, and this skill had no instruction to write one.
+backticks; test `normalize_slug_backtick_wrapped`). The only thing missing was
+a marker line, and this skill had no instruction to write one.
 
 **Why it matters beyond tidiness.** `shipped` is a DERIVED work-unit status:
-coord computes `shipped ⇔ ≥1 PR citation ∧ every numbered cited PR merged`
-(`delivery_view.rs:746`). No citation means no evidence, which means the unit can
+coord derives it from the unit's PR citations (`reduce_delivery_inputs`, in
+`delivery_view.rs`). No citation means no evidence, which means the unit can
 **never** derive `shipped` no matter how completely the work landed — and
 `shipped` is what Step 6.5's gates, the dashboards, and the reclaim engine's
 `work_unit_shipped` signal all read.
@@ -5917,9 +6015,10 @@ The backfill cannot correct a scope that is already recorded but wrong. That
 is plan
 `2026-09-20-a-recorded-delivery-scope-is-permanent-so-a-mis-declared-phase-is-uncorrectable`.
 
-**If a PR is already open without the marker**, do not force-push a body edit —
-add the citation instead (`coord_work_unit_add_citation`, not the delivery-scope
-backfill above), which is the door built for exactly this case:
+**If a PR for this plan's work is already open without the marker**, do not
+force-push a body edit — add the citation instead
+(`coord_work_unit_add_citation`, not the delivery-scope backfill above), which
+is the door built for exactly this case:
 
 ```
 coord_work_unit_add_citation(slug=<plan-stem>, repo=<owner/repo>, pr_number=<n>)
@@ -5931,12 +6030,16 @@ carries no `merged` field to race — coord re-verifies merged-ness at read time
 so it cannot forge `shipped` — and reserved sources (`pr_body`,
 `commit_message`, `legacy_backfill`) are rejected so agent-written rows stay
 distinguishable from coord's own webhook captures. It requires the work unit to
-already exist: the writer resolves the slug against `coord.work_units` and
-**silently skips** an unresolvable one (hard FK, `repo_branches.rs:3396-3402`).
+already exist in your tenant: the door resolves the slug there before it
+writes, and refuses one it cannot resolve ("no work-unit with that slug in
+your tenant", which the tool's handler in `mcp/tools.rs` and the HTTP twin's,
+`post_add_citation` in `work_unit_registry.rs`, return when
+`record_work_unit_citation` finds no unit).
 
 **A second line-anchored trailer, in the same block: `Review-Arm:`.**
-*(Same plan, Phase 2.)* Beside `Plan:` and `Session-Id:`, every PR body this run
-opens **must** carry one line whose first non-whitespace text is:
+*(Same plan, Phase 2.)* Beside `Session-Id:` (and `Plan:`, on a PR for this
+plan's work), every PR body this run opens **must** carry one line whose first
+non-whitespace text is:
 
 ```
 Review-Arm: <arm> (<disposition>) ~/.qontinui/review-arm/<session-id>.json
@@ -5952,9 +6055,10 @@ author reviewed and chose not to say so.
 
 **A third line-anchored trailer, in the same block: `Coord-Reviewed-Head:`.**
 *(Plan `2026-09-09-require-review-consumer-is-an-agent-review-gate` Phase 2;
-decision record `decision_record/review-consumer-is-an-agent`.)* Beside `Plan:`,
-`Session-Id:` and `Review-Arm:`, every PR body this run opens **must** carry one
-line whose first non-whitespace text is:
+decision record `decision_record/review-consumer-is-an-agent`.)* Beside
+`Session-Id:` and `Review-Arm:` (and `Plan:`, on a PR for this plan's work),
+every PR body this run opens **must** carry one line whose first
+non-whitespace text is:
 
 ```
 Coord-Reviewed-Head: <reviewed_head_sha>
@@ -6116,8 +6220,9 @@ push, take its fresh-branch path, and add these steps here:
 1. Re-run Step 4.4 items 3–6, then Step 4.4b, on the new branch's head.
 2. Push the new branch.
 3. Open the new PR through Step 4.5b below — the served door order, then the
-   read-back — with the full Step 4.5 trailer block. Its first
-   `Coord-Reviewed-Head:` line is this new head's review.
+   read-back — with the Step 4.5 trailer block, its `Plan:` line only on a
+   PR for this plan's work. Its first `Coord-Reviewed-Head:` line is this
+   new head's review.
 4. Record its `prs[]` row through `scripts/review-arm-record.sh`, using the
    PR number and URL Step 4.5b's READ returned, never the create call's
    output. coord's `mine=true` coverage will not
@@ -6792,11 +6897,12 @@ If manual testing was performed in Step 2, create a plan (using EnterPlanMode) f
 
 **Do not wait for the land.** When the PRs are pushed but not yet landed — checks
 still running, queued, or awaiting merge — this session does not poll CI or stay
-alive for them: the plan stays `IN PROGRESS`, every open PR gets a citation on
-the work unit, and each open PR that Step 4.8 left clear of its agent escalate
-hit (and whose uncleared hits are not all `operator:`) also gets a `pr_merged`
-gate registered via `/gate` and read back (no offer needed — this is not Step
-6.5's deferred-phase case), and you go to Step 7
+alive for them: the plan stays `IN PROGRESS`, every open PR for this plan's
+work gets a citation on the work unit, and each open PR, whatever its work,
+that Step 4.8 left clear of its agent escalate hit (and whose uncleared hits
+are not all `operator:`) gets a `pr_merged` gate registered via `/gate`
+and read back (no offer needed — this is not Step 6.5's deferred-phase case),
+and you go to Step 7
 (operator decision 2026-10-17; served policy `finished-criteria`). A check your
 own push already turned red for a code reason is still fixed first. The stamp
 below applies once Steps 1–5 have landed cleanly:
@@ -7682,9 +7788,14 @@ instead of it.
   **Allocate THROUGH coord, and declare the plan** *(plan `2026-08-16-plan-corpus-authority-and-run-provenance` Phase 1)*. Do not open with a bare `git worktree add`. Run the fleet's one command first:
 
   ```bash
+  # Only for a plan Step 0.47 exempted:
+  IE="$(python3 -I <workspace-root>/qontinui-claude-config/scripts/sweep-token-budget.py intake-exempt --plan <the plan file> --declaration)"
   bash <workspace-root>/qontinui-claude-config/scripts/allocate-worktree.sh \
-    --repo <repo> --intent "<plan-stem>: <phase title>" --work-unit <plan-work-unit-uuid> [--build-required]
+    --repo <repo> --intent "<plan-stem>: <phase title>" --work-unit <plan-work-unit-uuid> [--build-required] \
+    [--intake-exempt "$IE"]
   ```
+
+  **Forward the plan's intake class, and for the plan's own work only the plan's.** Pass `--intake-exempt` exactly when Step 0.47's exemption arm printed an `INTAKE_EXEMPT class=…` line, or its by-eye rule read a drain class. Take the text through `--declaration` as above, in one command with the allocation, and never paste it into the command: a backtick or `$(` in a header would run. Where the script cannot run, write the text to a file with the Write tool and use `IE="$(cat <that file>)"`. A plan that declares nothing sends nothing, except the adoption half's own `shepherd` declaration above: never invent a class to get past a hold. **Exit 13 is `repo_intake_hold`**: coord holds new work on that repo. For a repo the plan's phases commit to, hold that phase and every phase that depends on it, and finish the rest. Then register Step 0.47's hold gate, with two changes, because this run has already reserved and stamped the plan: `Tried:` names the phases done and the phase held, not "nothing reserved or stamped", and the continuation re-runs only the held phases. Leave the stamp `IN PROGRESS` naming that gate, and release the reserve through `plan-reserve-release.sh release` (Step 0.48), which withdraws the implement→ship net first. For side work in a repo Step 0.47 did not read, hold that work alone behind its own `repo_intake` gate and finish the rest [policy: planning-and-scope/every-run-is-bound-at-run-time-to-the-repos-its-intake-read-covered], which also says to read that repo's cap before the first commit there and when side work may declare a class of its own. Either way it is never an allocation fault to retry or route around with a bare `git worktree add`.
 
   It POSTs the LITERAL `https://coord.qontinui.io/agents/allocate` — an ANONYMOUS route: no runner, no mint, no cached credential, no `$COORD_HTTP_URL` (unset is an absent override, not a missing door; never substitute `127.0.0.1:9876`, which has no allocate route). `device_id` is a claim it reads from `$QONTINUI_MACHINE_ID` first, then `~/.qontinui/machine.json`, then any device JWT's payload, expired or not. It materialises every `worktrees[]` row (declared siblings included) at the RELATIVE path under the workspace root on the reserved branch, and refuses a STALE allocation whose branch already exists on origin (exit 9 — re-run, **and hand the leaked row back with `--done --branch <the reserved branch> --abandon` first**, since every real call mints a `coord.agent_worktrees` row the caller has to hand back and a bare retry loop leaks one per attempt; file it against `dossier:coord-allocate-returns-a-stale-allocation`). It **never switches the primary checkout's branch, on any answer** — the narrow claim, not "never touches it": `git worktree add` necessarily writes a branch ref and `.git/worktrees/<name>/` metadata into the primary's git dir, it fetches there, and a linked `node_modules` (below) makes the primary the write target for anything the worktree later installs. Output is six line kinds, not one: `agent_id <uuid>`; `<repo> <abs path> <branch>` per worktree, followed directly by `stacked_on <repo> <pr> <sha>` when coord cut that worktree from an overlapping peer's OPEN PR head instead of main (the body sends `accepts_stacked_parent: true`; the script fetches `refs/pull/<pr>/head` and never falls back to main — an unfetchable base is exit 8 with that worktree not created; plan `2026-10-01-hub-conflicts-are-prevented-at-intent-time` Phase 1); `node_modules <link> -> <target>`, interleaved after a worktree that got a link (or `node_modules <abs path> (own, pnpm)` after a pnpm worktree that got its OWN store-backed install instead -- off on Windows; plan `2026-10-06-a-junctioned-node-modules-install-is-refused-by-every-harness-and-noticed-at-boot` Phase 4b); then -- only when the config is actually written -- one `sibling_store <abs path>` per SHA-keyed store entry it uses (`agent-worktrees/.siblings/<repo>@<sha>/`); and a trailing `cargo_config <path>`. When coord also recorded the stack edge for a stacked worktree, its PR is ordered behind the peer's and coord's cascade re-signals it when the peer lands; coord logs when that edge write failed, and then neither holds. What it sends (plan `2026-09-03-worktree-allocation-is-one-command-and-the-reflex-is-the-script`):
 
