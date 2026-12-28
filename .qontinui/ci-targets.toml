@@ -594,6 +594,16 @@ observes = [
 ]
 
 [[targets]]
+name = "dry-candidate-check-tests"
+observes = [
+  "scripts/dry-candidate-check.sh",
+  "scripts/tests/test_dry_candidate_check.sh",
+  "scripts/ci/oom-signature.sh",
+  "scripts/ci/cargo-test-executables.mjs",
+  ".github/workflows/dry-candidate-check-tests.yml",
+]
+
+[[targets]]
 name = "qontinui-types-drift-wait-tests"
 observes = [
   "scripts/tests/qontinui-types-drift-wait/**",

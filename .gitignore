@@ -127,11 +127,14 @@ temp_dev/
 # .qontinui/ci-targets.toml is repo content too: the per-job CI
 # target map coord's overlap counterfactual reads (plan
 # 2026-11-08-coord-lands-one-candidate-per-repo-...).
+# .qontinui/tree-invariant-tests.toml is repo content too: the test roster
+# scripts/dry-candidate-check.sh runs against a merge candidate.
 .qontinui/*
 !.qontinui/ci.toml
 !.qontinui/ci-requirements.toml
 !.qontinui/ci-pool-variables.toml
 !.qontinui/ci-targets.toml
+!.qontinui/tree-invariant-tests.toml
 
 # Ignore CLAUDE notes file
 CLAUDE.md

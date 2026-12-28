@@ -1,0 +1,338 @@
+# TREE-INVARIANT TEST ROSTER — the runner tests whose verdict is a function of
+# the checked-in tree alone (plus the siblings that tree pins): no network, no
+# PTY, no timing, no ambient config. Two PRs that are each green can turn one
+# of these red once rebased together, which is why scripts/dry-candidate-check.sh
+# runs exactly this list against a merge candidate's tip.
+#
+# Plan 2026-12-06-runner-merge-candidates-are-admitted-with-no-dry-check-of-
+# their-rebased-tip-so-its-catch-rate-is-unmeasured (lever R14), Phase 1.
+#
+# TO ADD ONE: read its body first. It qualifies only if re-running it on the
+# same tree can never change its answer. A detector's own unit tests (fixtures
+# in the same file) do not belong here: no other PR can turn them red.
+#
+# FIELDS, all plain double-quoted strings on their own line (the script reads
+# this file with awk, not a TOML parser):
+#   target  the cargo test target: `qontinui-runner` (src-tauri's bin),
+#           `qontinui_runner_lib` (its lib), or an integration test's file stem
+#   test    the path libtest prints for it
+#   class   one of `classes` below
+#   source  the file holding the test function
+#
+# crates/runner-repo-tests/tests/tree_invariant_roster_resolves.rs fails when
+# an entry names no test, so a rename cannot leave a dead entry behind.
+schema = "tree-invariant-tests/v1"
+classes = ["roster", "ratchet", "census", "manifest", "lock-against-pin", "snapshot", "alembic-single-head"]
+
+# A class with no runner test is recorded, not dropped.
+[[empty_class]]
+class = "alembic-single-head"
+reason = "the runner owns no alembic revisions; qontinui-web authors them and checks its own heads"
+
+[[test]]
+target = "tree_invariant_roster_resolves"
+test = "tree_invariant_roster_resolves"
+class = "roster"
+source = "crates/runner-repo-tests/tests/tree_invariant_roster_resolves.rs"
+
+[[test]]
+target = "tao_arc_patch_active"
+test = "tao_resolves_to_the_vendored_patch"
+class = "lock-against-pin"
+source = "crates/runner-repo-tests/tests/tao_arc_patch_active.rs"
+
+[[test]]
+target = "qontinui-runner"
+test = "commands::new_project_templates::tests::template_ui_bridge_pins_are_not_below_the_runners_own"
+class = "lock-against-pin"
+source = "src-tauri/src/commands/new_project_templates.rs"
+
+[[test]]
+target = "qontinui_runner_lib"
+test = "outbound_net::tests::hyper_util_is_the_version_convert_proxy_override_mirrors"
+class = "lock-against-pin"
+source = "src-tauri/src/outbound_net.rs"
+
+[[test]]
+target = "workspace_assumptions_are_enumerated"
+test = "vocabulary_contract_holds_under_this_matcher"
+class = "roster"
+source = "crates/runner-repo-tests/tests/workspace_assumptions_are_enumerated.rs"
+
+# Also reads the roster at merge-base(HEAD, origin/main). The script fetches
+# main first, so for a tip not yet landed that is the main it was cut from.
+[[test]]
+target = "workspace_assumptions_are_enumerated"
+test = "workspace_assumption_roster_is_fresh"
+class = "roster"
+source = "crates/runner-repo-tests/tests/workspace_assumptions_are_enumerated.rs"
+
+[[test]]
+target = "qontinui-runner"
+test = "expect_ratchet::tests::free_text_error_constructors_only_fall"
+class = "ratchet"
+source = "src-tauri/src/expect_ratchet.rs"
+
+[[test]]
+target = "qontinui-runner"
+test = "expect_ratchet::tests::the_expect_count_only_falls"
+class = "ratchet"
+source = "src-tauri/src/expect_ratchet.rs"
+
+[[test]]
+target = "ci_targets_map_covers_every_gating_job"
+test = "ci_targets_map_names_every_gating_job_and_only_gating_jobs"
+class = "manifest"
+source = "crates/runner-repo-tests/tests/ci_targets_map_covers_every_gating_job.rs"
+
+[[test]]
+target = "version_lockstep"
+test = "the_four_version_sites_agree"
+class = "manifest"
+source = "crates/runner-repo-tests/tests/version_lockstep.rs"
+
+[[test]]
+target = "workflow_paths_self_inclusion"
+test = "paths_filtered_workflows_match_their_own_file"
+class = "manifest"
+source = "crates/runner-repo-tests/tests/workflow_paths_self_inclusion.rs"
+
+[[test]]
+target = "qontinui-runner"
+test = "bundled_resources::tests::every_declared_bundle_resource_glob_matches_at_least_one_file"
+class = "manifest"
+source = "src-tauri/src/bundled_resources.rs"
+
+[[test]]
+target = "qontinui_runner_lib"
+test = "config_report::tests::config_report_checked_in_layer_doc_is_the_generators_output"
+class = "snapshot"
+source = "src-tauri/src/config_report.rs"
+
+[[test]]
+target = "qontinui-runner"
+test = "headless_manifest_tests::the_checked_in_capability_doc_matches_a_fresh_render"
+class = "snapshot"
+source = "src-tauri/src/main.rs"
+
+[[test]]
+target = "qontinui-runner"
+test = "session::session_ledger::tests::serialized_keys_match_the_typescript_golden"
+class = "snapshot"
+source = "src-tauri/src/session/session_ledger.rs"
+
+[[test]]
+target = "backend_generator_compose_binds"
+test = "every_compose_publish_under_crates_binds_loopback"
+class = "census"
+source = "crates/runner-repo-tests/tests/backend_generator_compose_binds.rs"
+
+[[test]]
+target = "coord_auth_pin"
+test = "a_body_that_declares_a_tenant_never_asserts_device_scope"
+class = "census"
+source = "crates/runner-repo-tests/tests/coord_auth_pin.rs"
+
+[[test]]
+target = "coord_auth_pin"
+test = "attach_claim_auth_is_used_only_for_claim_writes"
+class = "census"
+source = "crates/runner-repo-tests/tests/coord_auth_pin.rs"
+
+[[test]]
+target = "coord_auth_pin"
+test = "every_claim_write_presents_device_proof"
+class = "census"
+source = "crates/runner-repo-tests/tests/coord_auth_pin.rs"
+
+[[test]]
+target = "coord_auth_pin"
+test = "every_coord_write_is_authenticated_or_annotated"
+class = "census"
+source = "crates/runner-repo-tests/tests/coord_auth_pin.rs"
+
+[[test]]
+target = "coord_auth_pin"
+test = "every_defaulting_call_site_declares_its_tenant_scope"
+class = "census"
+source = "crates/runner-repo-tests/tests/coord_auth_pin.rs"
+
+[[test]]
+target = "coord_auth_pin"
+test = "every_ungated_tenant_scope_construction_is_a_reviewed_exception"
+class = "census"
+source = "crates/runner-repo-tests/tests/coord_auth_pin.rs"
+
+[[test]]
+target = "coord_auth_pin"
+test = "pinned_coord_reads_attach_device_auth"
+class = "census"
+source = "crates/runner-repo-tests/tests/coord_auth_pin.rs"
+
+[[test]]
+target = "coord_auth_pin"
+test = "the_drain_path_wires_the_real_binding_predicate"
+class = "census"
+source = "crates/runner-repo-tests/tests/coord_auth_pin.rs"
+
+[[test]]
+target = "coord_auth_pin"
+test = "the_gated_constructors_are_used_in_production_code"
+class = "census"
+source = "crates/runner-repo-tests/tests/coord_auth_pin.rs"
+
+[[test]]
+target = "coord_schema_authorship"
+test = "rust_does_not_author_coord_schema"
+class = "census"
+source = "crates/runner-repo-tests/tests/coord_schema_authorship.rs"
+
+[[test]]
+target = "interactive_signout_marker_guard"
+test = "every_pairing_path_clears_the_interactive_signout_marker"
+class = "census"
+source = "crates/runner-repo-tests/tests/interactive_signout_marker_guard.rs"
+
+[[test]]
+target = "interactive_signout_marker_guard"
+test = "only_allowlisted_sites_clear_the_interactive_signout_marker"
+class = "census"
+source = "crates/runner-repo-tests/tests/interactive_signout_marker_guard.rs"
+
+[[test]]
+target = "keychain_call_sites_are_enumerated"
+test = "every_keyring_entry_construction_is_on_the_allowlist"
+class = "census"
+source = "crates/runner-repo-tests/tests/keychain_call_sites_are_enumerated.rs"
+
+[[test]]
+target = "keychain_call_sites_are_enumerated"
+test = "no_test_reenables_the_per_module_keychain_workaround"
+class = "census"
+source = "crates/runner-repo-tests/tests/keychain_call_sites_are_enumerated.rs"
+
+[[test]]
+target = "lib_doctests_are_not_silently_skipped"
+test = "the_lib_has_no_doctest_that_ci_would_silently_skip"
+class = "census"
+source = "crates/runner-repo-tests/tests/lib_doctests_are_not_silently_skipped.rs"
+
+[[test]]
+target = "oauth_slot_readers_are_allow_listed"
+test = "only_allow_listed_modules_touch_the_oauth_slot"
+class = "census"
+source = "crates/runner-repo-tests/tests/oauth_slot_readers_are_allow_listed.rs"
+
+[[test]]
+target = "repo_tests_layout"
+test = "no_test_reads_a_path_relative_to_the_working_directory"
+class = "census"
+source = "crates/runner-repo-tests/tests/repo_tests_layout.rs"
+
+[[test]]
+target = "repo_tests_layout"
+test = "the_runner_package_has_no_integration_tests"
+class = "census"
+source = "crates/runner-repo-tests/tests/repo_tests_layout.rs"
+
+[[test]]
+target = "runner_self_urls_use_ipv4_loopback"
+test = "no_runner_self_url_spells_localhost"
+class = "census"
+source = "crates/runner-repo-tests/tests/runner_self_urls_use_ipv4_loopback.rs"
+
+[[test]]
+target = "runner_text_never_says_set_qontinui_root"
+test = "runner_text_never_says_set_qontinui_root"
+class = "census"
+source = "crates/runner-repo-tests/tests/runner_text_never_says_set_qontinui_root.rs"
+
+[[test]]
+target = "sync_tauri_command_no_block_on"
+test = "no_sync_tauri_command_directly_calls_block_on_or_block_in_place"
+class = "census"
+source = "crates/runner-repo-tests/tests/sync_tauri_command_no_block_on.rs"
+
+[[test]]
+target = "tauri_commands_are_registered"
+test = "every_tauri_command_is_registered"
+class = "census"
+source = "crates/runner-repo-tests/tests/tauri_commands_are_registered.rs"
+
+[[test]]
+target = "tauri_commands_are_registered"
+test = "no_tauri_command_is_renamed"
+class = "census"
+source = "crates/runner-repo-tests/tests/tauri_commands_are_registered.rs"
+
+[[test]]
+target = "qontinui-runner"
+test = "crate_roots_ratchet::no_path_attribute_outside_the_lib_points_at_a_lib_file"
+class = "census"
+source = "src-tauri/src/crate_roots_ratchet.rs"
+
+[[test]]
+target = "qontinui-runner"
+test = "egress::tests::no_bare_coord_sync_reads_outside_the_allowed_files"
+class = "census"
+source = "src-tauri/src/egress.rs"
+
+[[test]]
+target = "qontinui-runner"
+test = "env_test_lock_hierarchy_guard::every_test_lock_constructor_is_a_child_of_env_lock"
+class = "census"
+source = "src-tauri/src/env_test_lock_hierarchy_guard.rs"
+
+[[test]]
+target = "qontinui-runner"
+test = "env_write_lock_guard::every_env_writing_test_holds_the_shared_env_lock"
+class = "census"
+source = "src-tauri/src/env_write_lock_guard.rs"
+
+[[test]]
+target = "qontinui-runner"
+test = "expect_ratchet::tests::no_allow_and_no_inner_attribute_bypasses_the_gate"
+class = "census"
+source = "src-tauri/src/expect_ratchet.rs"
+
+[[test]]
+target = "qontinui_runner_lib"
+test = "outbound_net::tests::no_connect_async_outside_outbound_net"
+class = "census"
+source = "src-tauri/src/outbound_net.rs"
+
+[[test]]
+target = "qontinui_runner_lib"
+test = "process_helpers::raw_git_guard::no_production_git_spawn_bypasses_the_chokepoint"
+class = "census"
+source = "src-tauri/src/process_helpers.rs"
+
+[[test]]
+target = "qontinui-runner"
+test = "session::coord_sync::tests::the_boot_path_registers_no_tenant_policy_flag_poll"
+class = "census"
+source = "src-tauri/src/session/coord_sync.rs"
+
+[[test]]
+target = "qontinui-runner"
+test = "session::session_lifecycle_store::tests::readers_must_not_re_derive_the_snapshot_history_path"
+class = "census"
+source = "src-tauri/src/session/session_lifecycle_store.rs"
+
+[[test]]
+target = "qontinui-runner"
+test = "terminal::graceful_exit::tests::no_image_only_subtree_liveness_read_outside_the_look"
+class = "census"
+source = "src-tauri/src/terminal/graceful_exit.rs"
+
+[[test]]
+target = "qontinui-runner"
+test = "ui_error::tests::ui_error_has_exactly_one_writer"
+class = "census"
+source = "src-tauri/src/ui_error.rs"
+
+[[test]]
+target = "qontinui-runner"
+test = "ui_ping::tests::ui_ping_is_the_only_emitter_of_the_ping_event"
+class = "census"
+source = "src-tauri/src/ui_ping.rs"

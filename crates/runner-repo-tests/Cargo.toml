@@ -41,6 +41,8 @@ reqwest = { version = "0.13", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
+# `tree_invariant_roster_resolves` finds the test functions the roster names.
+syn = { version = "2.0", features = ["full", "parsing"] }
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 # `qontinui_specs` seeds its embedded test database directly.
