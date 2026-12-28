@@ -16,7 +16,8 @@
 //!    adapted to the ledger [`Subtask`] shape) so dispatch respects deps and a
 //!    cycle is surfaced rather than silently stalling.
 //! 3. **dispatch** — every `Submitted` subtask whose `depends_on` are ALL
-//!    `Completed`, up to a concurrency cap (run config), is handed to
+//!    `Completed` (for a drift verify: its last re-verify, [`dependency`]), up
+//!    to a concurrency cap (run config), is handed to
 //!    [`crate::orchestration_loop::ai_session_executor::dispatch_subtask`].
 //! 4. **reconcile** — poll each in-flight worker's FSM signal (Phase-2
 //!    `worker_terminal_state`); flip `Working → Completed` ONLY when the §5
@@ -427,6 +428,38 @@ fn drift_remediation_rounds(verify: &Subtask, by_id: &HashMap<&str, &Subtask>) -
         .count()
 }
 
+fn reverify_id(verify_id: &str) -> String {
+    format!("reverify-{verify_id}")
+}
+
+/// The re-verify that reads this verify's drift again, once it is in the ledger
+/// ([`splice_drift_remediation`]).
+fn reverify_of<'a>(verify: &Subtask, by_id: &HashMap<&str, &'a Subtask>) -> Option<&'a Subtask> {
+    let row = *by_id.get(reverify_id(&verify.task_id).as_str())?;
+    (row.produced_by.as_ref() == Some(&verify.task_id)).then_some(row)
+}
+
+/// The row that has to be `Completed` for `subtask`'s dependency `dep`: the one it
+/// names, or for a verify its last re-verify.
+///
+/// A verify that saw drift completes, because its remediation waits for it, and
+/// only its re-verify can say that the drift is gone. The rows of a remediation
+/// round do wait for the verify that they name, or the round would wait for itself.
+fn dependency<'a>(
+    subtask: &Subtask,
+    dep: &str,
+    by_id: &HashMap<&str, &'a Subtask>,
+) -> Option<&'a Subtask> {
+    let mut row = *by_id.get(dep)?;
+    while let Some(again) = reverify_of(row, by_id) {
+        if again.task_id == subtask.task_id || again.depends_on.contains(&subtask.task_id) {
+            break;
+        }
+        row = again;
+    }
+    Some(row)
+}
+
 /// `true` when a verify subtask already has its DriftVerdict recorded at
 /// `artifact.artifacts["drift_verdict"]` — so the reconciler does not re-read it
 /// (idempotent / resume: a recorded no-drift verdict lets the normal completion
@@ -490,13 +523,12 @@ pub fn topo_order(subtasks: &[Subtask]) -> Result<Vec<usize>, String> {
     Ok(order)
 }
 
-/// `true` when ALL of `subtask`'s declared dependencies resolve to a
-/// `Completed` row in this run. A dep naming no row, or a dep in any
+/// `true` when ALL of `subtask`'s declared dependencies resolve ([`dependency`])
+/// to a `Completed` row in this run. A dep naming no row, or a dep in any
 /// non-`Completed` state, makes this `false` (the subtask is not yet ready).
 pub fn deps_satisfied(subtask: &Subtask, by_id: &HashMap<&str, &Subtask>) -> bool {
     subtask.depends_on.iter().all(|dep| {
-        by_id
-            .get(dep.as_str())
+        dependency(subtask, dep, by_id)
             .map(|d| d.state == SubtaskState::Completed)
             .unwrap_or(false)
     })
@@ -1143,6 +1175,8 @@ pub fn compute_tick<S: SignalSource>(
         }
     };
 
+    let by_id: HashMap<&str, &Subtask> = subtasks.iter().map(|s| (s.task_id.as_str(), s)).collect();
+
     // Reconcile in-flight workers FIRST (step 4+5) so completions free up
     // concurrency slots used by the dispatch decision below.
     let inflight = in_flight(subtasks);
@@ -1173,8 +1207,12 @@ pub fn compute_tick<S: SignalSource>(
             // verdict is stored in its artifact, a later tick's `can_complete`
             // still holds and it completes normally — so we only divert a verify
             // subtask whose verdict has NOT yet been recorded (no `drift_verdict`
-            // artifact key).
-            if is_drift_verify(st) && !drift_verdict_recorded(st) {
+            // artifact key). A re-verify in the ledger records a drift too: only the
+            // write of the verdict failed, and another read could contradict it.
+            if is_drift_verify(st)
+                && !drift_verdict_recorded(st)
+                && reverify_of(st, &by_id).is_none()
+            {
                 plan.to_verify_drift.push(st.task_id.clone());
                 timers.clear_working_silence(trid);
                 // Still in-flight for slot accounting until the verify resolves.
@@ -1294,7 +1332,9 @@ pub fn compute_tick<S: SignalSource>(
     // is topological, so a row is visited after every dependency it names, and
     // a row failed here seeds its own dependents. Seeded from DURABLE terminal
     // rows only — a worker this tick decided to fail cascades next tick, once
-    // its own write has landed. A dependency naming NO row stays on the `B:`
+    // its own write has landed. `order` knows the declared dependencies only, so
+    // a row behind a verify may come before the re-verify it waits for, and then
+    // fails one tick after it. A dependency naming NO row stays on the `B:`
     // stall path: a later splice can still add it.
     //
     // `Canceled` counts as unsatisfiable because nothing writes it today except
@@ -1314,11 +1354,10 @@ pub fn compute_tick<S: SignalSource>(
         if st.state != SubtaskState::Submitted || plan.to_fail.contains(&st.task_id) {
             continue;
         }
-        let Some((dep, how)) = st
-            .depends_on
-            .iter()
-            .find_map(|d| doomed.get(d.as_str()).map(|how| (d, *how)))
-        else {
+        let Some((dep, how)) = st.depends_on.iter().find_map(|d| {
+            let dep = dependency(st, d, &by_id)?.task_id.as_str();
+            doomed.get(dep).map(|how| (dep, *how))
+        }) else {
             continue;
         };
         plan.fail(&st.task_id, format!("dependency {dep} {how}"));
@@ -1332,7 +1371,6 @@ pub fn compute_tick<S: SignalSource>(
     // one of the two lists above (retried), but tagged so the retry is not
     // counted as life and the row is fingerprinted (`C:`, see
     // `stall_fingerprint`; the retry lands in no `TickOutcome` either).
-    let by_id: HashMap<&str, &Subtask> = subtasks.iter().map(|s| (s.task_id.as_str(), s)).collect();
     for &i in &order {
         let st = &subtasks[i];
         // Same predicate the fingerprint uses: a terminal row carrying a stale
@@ -1692,17 +1730,20 @@ fn stall_fingerprint(
 }
 
 /// The first dependency of `subtask` that can NEVER be satisfied — one naming no
-/// row in this run, or one naming a row that is terminal and not `Completed`
-/// (`Failed` / `Canceled`). [`deps_satisfied`] will read `false` for this
-/// subtask forever, so it is stuck rather than waiting.
-fn unsatisfiable_dep<'a>(subtask: &'a Subtask, by_id: &HashMap<&str, &Subtask>) -> Option<&'a str> {
+/// row in this run, or one resolving ([`dependency`]) to a row that is terminal
+/// and not `Completed` (`Failed` / `Canceled`). [`deps_satisfied`] will read
+/// `false` for this subtask forever, so it is stuck rather than waiting.
+fn unsatisfiable_dep<'a>(
+    subtask: &'a Subtask,
+    by_id: &HashMap<&str, &'a Subtask>,
+) -> Option<&'a str> {
     subtask.depends_on.iter().find_map(|dep| {
-        match by_id.get(dep.as_str()) {
+        match dependency(subtask, dep, by_id) {
             // Names no row in this run.
             None => Some(dep.as_str()),
             // Terminal and not Completed — it will never become Completed.
             Some(d) if is_terminal(d.state) && d.state != SubtaskState::Completed => {
-                Some(dep.as_str())
+                Some(d.task_id.as_str())
             }
             Some(_) => None,
         }
@@ -2266,11 +2307,12 @@ async fn apply_tick<D: Dispatcher, G: CoordGateClient>(
     //   - DRIFT    → splice a remediation subtask depending on the verify (and a
     //     re-verify that depends on the remediation), then store the verdict,
     //     which completes the verify next tick, so the run continues into
-    //     remediation. (Chosen over a bare Fail: remediation is more powerful — it
-    //     gives the run a path to converge rather than dead-ending.) It does fail
-    //     when that path is closed: MAX_DRIFT_REMEDIATION_ROUNDS are behind it, or
-    //     the plan names no sub-space, so there is nothing it asked to have
-    //     remediated.
+    //     remediation, while the rows behind the verify wait for its last
+    //     re-verify (`dependency`). (Chosen over a bare Fail: remediation is more
+    //     powerful — it gives the run a path to converge rather than dead-ending.)
+    //     It does fail when that path is closed: MAX_DRIFT_REMEDIATION_ROUNDS are
+    //     behind it, or the plan names no sub-space, so there is nothing it asked
+    //     to have remediated.
     //   - NO VERDICT → ask again next tick, and fail the verify once coord has
     //     answered without one for long enough (`ReadyIdleTimers::verdict_overdue`).
     for tid in &plan.to_verify_drift {
@@ -2327,8 +2369,8 @@ async fn apply_tick<D: Dispatcher, G: CoordGateClient>(
                 }
                 // Splice BEFORE storing: the stored verdict is what lets the
                 // verify complete, so a splice that failed after it would pass
-                // the drift as verified. The splice is idempotent, so a store
-                // that fails after it only repeats both next tick.
+                // the drift as verified. A store that fails after the splice loses
+                // nothing: with the re-verify in the ledger the verify completes too.
                 match splice_drift_remediation(pg, run_id, st, subspace, &class, &seen).await {
                     Ok(n) => info!(
                         "conductor: verify {tid} — DriftVerdict[{subspace}] DRIFT: {seen} → spliced {n} remediation row(s) (run {run_id})"
@@ -3095,7 +3137,6 @@ async fn splice_drift_remediation(
     seen: &str,
 ) -> Result<u64, String> {
     let remediate_id = format!("remediate-{}", verify.task_id);
-    let reverify_id = format!("reverify-{}", verify.task_id);
     let seeds = vec![
         OrgChartSeed {
             id: remediate_id.clone(),
@@ -3118,7 +3159,7 @@ async fn splice_drift_remediation(
             emits_subtasks: false,
         },
         OrgChartSeed {
-            id: reverify_id,
+            id: reverify_id(&verify.task_id),
             title: format!("Re-verify {subspace} DriftVerdict"),
             brief: format!(
                 "Re-read the Digital-Twin DriftVerdict for sub-space `{subspace}` after the \
@@ -6976,6 +7017,184 @@ mod tests {
         drop_run(&run.pg, run.run_id).await;
     }
 
+    /// A verify, and the rows of `rounds` remediation rounds behind it.
+    fn drift_chain(rounds: usize) -> Vec<Subtask> {
+        let mut verify = mk("verify", 0, &[], SubtaskState::Completed);
+        verify.expected_output = "DriftVerdict shows no drift subspace=deps".to_string();
+        let mut rows = vec![verify];
+        for round in 0..rounds {
+            let verify = rows[2 * round].task_id.clone();
+            let remediation = format!("remediate-{verify}");
+            let deps = [remediation.as_str(), verify.as_str()];
+            let idx = rows.len() as i32;
+            let mut fix = mk(&remediation, idx, &deps[1..], SubtaskState::Completed);
+            let mut again = mk(
+                &reverify_id(&verify),
+                idx + 1,
+                &deps,
+                SubtaskState::Completed,
+            );
+            again.expected_output = rows[0].expected_output.clone();
+            fix.produced_by = Some(verify.clone());
+            again.produced_by = Some(verify);
+            rows.extend([fix, again]);
+        }
+        rows
+    }
+
+    fn by_id(rows: &[Subtask]) -> HashMap<&str, &Subtask> {
+        rows.iter().map(|s| (s.task_id.as_str(), s)).collect()
+    }
+
+    /// Whoever depends on a verify waits for its last re-verify. The rows of a
+    /// round wait for the verify that they name, or they would wait for each other.
+    #[test]
+    fn a_dependency_on_a_verify_means_its_last_re_verify() {
+        let mut rows = drift_chain(2);
+        rows.push(mk(
+            "announce",
+            9,
+            &["verify", "other"],
+            SubtaskState::Submitted,
+        ));
+        // What an elaborating verify planned is no row of its chain.
+        let mut child = mk("child", 10, &["verify"], SubtaskState::Submitted);
+        child.produced_by = Some("verify".to_string());
+        rows.push(child);
+        let ids = by_id(&rows);
+        for (row, dep, means) in [
+            ("announce", "verify", Some("reverify-reverify-verify")),
+            ("child", "verify", Some("reverify-reverify-verify")),
+            ("announce", "other", None),
+            ("remediate-verify", "verify", Some("verify")),
+            ("reverify-verify", "verify", Some("verify")),
+            (
+                "reverify-verify",
+                "remediate-verify",
+                Some("remediate-verify"),
+            ),
+            (
+                "remediate-reverify-verify",
+                "reverify-verify",
+                Some("reverify-verify"),
+            ),
+            (
+                "reverify-reverify-verify",
+                "reverify-verify",
+                Some("reverify-verify"),
+            ),
+        ] {
+            let found = dependency(ids[row], dep, &ids).map(|d| d.task_id.as_str());
+            assert_eq!(found, means, "{row} on {dep}");
+        }
+    }
+
+    /// The last re-verify decides: the row starts once it is `Completed`, and fails
+    /// with it. Until then it waits, and is not stuck. Without drift there is none,
+    /// and the verify itself decides.
+    #[test]
+    fn a_row_behind_a_verify_goes_as_the_last_re_verify_goes() {
+        for (rounds, state, starts, fails) in [
+            (0, SubtaskState::Working, false, false),
+            (0, SubtaskState::Completed, true, false),
+            (1, SubtaskState::Submitted, false, false),
+            (1, SubtaskState::Completed, true, false),
+            (1, SubtaskState::Failed, false, true),
+        ] {
+            let mut rows = drift_chain(rounds);
+            rows[2 * rounds].state = state;
+            rows.push(mk("announce", 9, &["verify"], SubtaskState::Submitted));
+            let mut timers = ReadyIdleTimers::default();
+            let plan = compute_tick(&rows, &FakeSignals(Map::new()), &mut timers, &cfg(), 0);
+            let announce = "announce".to_string();
+            assert_eq!(
+                plan.to_dispatch.contains(&announce),
+                starts,
+                "{rounds} {state:?}"
+            );
+            let reason = plan.fail_reasons.get(&announce).map(String::as_str);
+            let why = fails.then_some("dependency reverify-verify failed");
+            assert_eq!(reason, why, "{state:?}");
+            let stuck = plan.stall_fingerprint.evidence();
+            assert_eq!(
+                stuck.contains("B:announce:reverify-verify"),
+                fails,
+                "{stuck}"
+            );
+        }
+    }
+
+    /// Only the row that a drift added is a re-verify. A planned row that happens to
+    /// have its name holds nobody back.
+    #[test]
+    fn a_planned_row_with_the_name_of_a_re_verify_is_none() {
+        let mut rows = drift_chain(1);
+        rows[2].state = SubtaskState::Failed;
+        rows.push(mk("announce", 9, &["verify"], SubtaskState::Submitted));
+        for (planner, starts) in [
+            (None, true),
+            (Some("design"), true),
+            (Some("verify"), false),
+        ] {
+            rows[2].produced_by = planner.map(str::to_string);
+            let ids = by_id(&rows);
+            assert_eq!(deps_satisfied(ids["announce"], &ids), starts, "{planner:?}");
+        }
+    }
+
+    /// The remediation is in the ledger, but the write of the verdict failed: the
+    /// verify completes without another read, whose answer could be another one.
+    #[test]
+    fn a_verify_with_a_re_verify_is_not_read_again() {
+        let mut rows = drift_chain(1);
+        let worker = Uuid::new_v4();
+        rows[0].state = SubtaskState::Working;
+        rows[0].task_run_id = Some(worker);
+        rows[0].artifact = Some(report());
+        rows[1].state = SubtaskState::Submitted;
+        rows[2].state = SubtaskState::Submitted;
+        let signals = FakeSignals(Map::from([(worker, WorkerSignal::ReadyIdle)]));
+        let mut timers = ReadyIdleTimers::default();
+        let plan = compute_tick(&rows, &signals, &mut timers, &cfg(), 0);
+        assert!(plan.to_verify_drift.is_empty());
+        assert_eq!(plan.to_complete, vec!["verify".to_string()]);
+    }
+
+    /// Through the ledger, each worker reporting as soon as it is started: a row
+    /// behind a verify starts after the round that ends the drift.
+    #[tokio::test]
+    async fn a_row_behind_a_verify_starts_when_the_drift_is_gone() {
+        let mut run = VerifyRun::new("DriftVerdict shows no drift subspace=deps").await;
+        run.add(mk("announce", 1, &["verify"], SubtaskState::Submitted))
+            .await;
+        run.gate.set_drift(drift("in_place"));
+        let mut started = Vec::new();
+        for now in 0..30 {
+            assert_eq!(run.tick(now).await.1, None, "nothing is stuck at {now}");
+            let dispatched = run.dispatcher.dispatched.lock().unwrap().clone();
+            for task_id in &dispatched[started.len()..] {
+                run = run.reported(task_id).await;
+            }
+            started = dispatched;
+            if started.len() == 4 {
+                run.gate.set_drift(DriftClass::NoDrift);
+            }
+        }
+        assert_eq!(
+            started,
+            vec![
+                "remediate-verify",
+                "reverify-verify",
+                "remediate-reverify-verify",
+                "reverify-reverify-verify",
+                "announce",
+            ]
+        );
+        let rows = run.rows().await;
+        assert!(rows.iter().all(|r| r.state == SubtaskState::Completed));
+        drop_run(&run.pg, run.run_id).await;
+    }
+
     /// A verify that names no sub-space reads the whole fleet's health. Its plan
     /// did not ask for the fleet to be repaired, so drift there starts no worker.
     #[tokio::test]
@@ -7020,8 +7239,7 @@ mod tests {
         );
     }
 
-    /// A verdict that is not recorded is read again next tick, for as long as the
-    /// write fails: here the ledger has no such row.
+    /// A verdict that the ledger does not take is reported: here it has no such row.
     #[tokio::test]
     async fn a_verdict_that_cannot_be_recorded_is_reported() {
         for verdict in [DriftClass::NoDrift, drift("pending")] {
