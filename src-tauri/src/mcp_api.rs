@@ -6697,12 +6697,6 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_memory_search",
     "coord_memory_supersede",
     "coord_merge_order",
-    // Plan 2026-09-17-a-sender-cannot-see-its-ack-and-recon-reads-answer-for-the-credentials-tenant
-    // Phase 1: coord's sender-side receipt read — the messaging family's
-    // sender-side verb beside `coord_send_message` / `coord_inbox` / `coord_ack_message`,
-    // so a sender can see whether its message was delivered and acked. coord's
-    // device grant is the authority; this list only forwards.
-    "coord_message_status",
     "coord_migration_queue",
     "coord_mute_gate",
     "coord_next_step_settings_effective",
@@ -6784,7 +6778,7 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_send_message",
     // The sender's read-back of the messages it sent (delivered_at /
     // delivered_via / read_at / acked_at / blocked_reason per message): the
-    // messaging family's other sender-side read beside `coord_message_status`.
+    // messaging family's one sender-side read.
     // Read-only, scoped by coord to the caller session it proves from the
     // injected header; coord's own `send_message` answers name it as the way
     // to confirm a delivery, so withheld here that advice answered -32601.
@@ -18967,17 +18961,16 @@ mod coord_mcp_body_gate_tests {
     }
 
     /// Plan `2026-09-17-a-sender-cannot-see-its-ack-and-recon-reads-answer-for-the-credentials-tenant`
-    /// Phase 1: coord's sender-side receipt read forwards beside its messaging
+    /// Phase 5: coord's sender-side receipt read forwards beside its messaging
     /// siblings, sits in sorted position, and the source-text parser reads it
     /// back exactly once despite the comment above it.
     #[test]
-    fn coord_message_status_is_allowed_beside_its_messaging_siblings() {
+    fn coord_sent_messages_is_allowed_beside_its_messaging_siblings() {
         let parsed = crate::build_drift::parse_tool_policy_consts(include_str!("mcp_api.rs"))
             .expect("mcp_api.rs parses");
         for tool in [
             "coord_ack_message",
             "coord_inbox",
-            "coord_message_status",
             "coord_send_message",
             "coord_sent_messages",
         ] {

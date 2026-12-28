@@ -398,7 +398,6 @@ const READ_TOOLS: &[&str] = &[
     "coord_memory_overview",
     "coord_memory_search",
     "coord_merge_order",
-    "coord_message_status",
     "coord_migration_queue",
     "coord_next_step_settings_effective",
     "coord_orient",
@@ -995,10 +994,6 @@ mod tests {
         );
         // The sender's receipt read matches no read prefix, so only its
         // exact `READ_TOOLS` entry keeps it from defaulting to a write.
-        assert_eq!(
-            operation_for_call("tools/call", Some("coord_message_status")),
-            OPERATION_READ
-        );
         assert_eq!(
             operation_for_call("tools/call", Some("coord_sent_messages")),
             OPERATION_READ
