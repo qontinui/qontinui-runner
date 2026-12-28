@@ -95,45 +95,105 @@ pub const PROMPT_MARKER: char = '❯';
 ///    ([`PROCESSING_INDICATORS`]).
 /// 2. NO spinner glyph on screen ([`SPINNER_GLYPHS`], `·` excepted), save on
 ///    the static completed-turn line ([`is_completed_turn_line`]) and the
-///    static `/loop` fire marker ([`is_scheduled_task_line`]).
+///    static `/loop` fire marker ([`is_scheduled_task_line`]), wherever they
+///    stand: what follows them (an idle compaction notice, a local command's
+///    echo) is no evidence of work, and a live spinner has its own line.
 /// 3. A prompt row containing [`PROMPT_MARKER`] (`❯`) is visible; the
 ///    bottom-most such row is the input box.
 /// 4. The cursor sits AT OR BELOW the prompt row (in the input area), not up
 ///    in streaming output.
+///
+/// There is NO draft or dialog check here. A caller that TYPES must also pass
+/// `terminal::graceful_exit`'s `exit_prompt_ready` / `input_prompt_ready` on
+/// the screen it is about to type into.
 pub fn snapshot_looks_idle(lines: &[String], cursor_row: u16) -> bool {
-    idle_veto(lines, cursor_row).is_none()
+    idle_verdict(lines, cursor_row).is_none()
 }
 
 /// Which of [`snapshot_looks_idle`]'s checks vetoes idle on this snapshot, as
 /// a short human-readable reason; `None` exactly when the snapshot looks idle.
 /// The same checks in the same order — the diagnostic for a pane that keeps
-/// reading busy (restart-prep's told-but-busy log line, #2569, reads it).
+/// reading busy (restart-prep's told-but-busy log line, #2569, reads it). It
+/// is [`IdleVeto::describe`] over [`idle_verdict`], so the two cannot drift.
 pub fn idle_veto(lines: &[String], cursor_row: u16) -> Option<String> {
+    idle_verdict(lines, cursor_row).map(|veto| veto.describe(lines))
+}
+
+/// Which check of [`snapshot_looks_idle`] vetoed idle — the ONE typed veto.
+/// [`idle_veto`] renders it for a log line; [`IdleVeto::wire`] renders it,
+/// as constants only, for `GET /restart-readiness`'s `windDown.idleEvidence`
+/// (plan `2026-10-23-wind-down-idle-check-mistakes-the-completed-turn-line-for-a-spinner`,
+/// D2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleVeto {
+    /// (1) A [`PROCESSING_INDICATORS`] constant on `row`.
+    Indicator { indicator: &'static str, row: usize },
+    /// (2) A spinner glyph on `row`, outside the exempt static lines.
+    Glyph { glyph: char, row: usize },
+    /// (3) No `❯` prompt row on screen.
+    NoPrompt,
+    /// (4) The cursor above the input box's `❯` row.
+    CursorAbovePrompt { cursor_row: u16, prompt_row: usize },
+}
+
+impl IdleVeto {
+    /// The wire value: `indicator:<constant>`, `glyph:<char>`, `no_prompt` or
+    /// `cursor_above_prompt`. Constants only — never screen text, because
+    /// panes carry session content and this reaches an HTTP response.
+    pub fn wire(self) -> String {
+        match self {
+            Self::Indicator { indicator, .. } => format!("indicator:{indicator}"),
+            Self::Glyph { glyph, .. } => format!("glyph:{glyph}"),
+            Self::NoPrompt => "no_prompt".to_string(),
+            Self::CursorAbovePrompt { .. } => "cursor_above_prompt".to_string(),
+        }
+    }
+
+    /// The human-readable reason, naming the row (and, for a glyph, quoting
+    /// the line) — for a local log line, never a wire field.
+    pub fn describe(self, lines: &[String]) -> String {
+        match self {
+            Self::Indicator { indicator, row } => {
+                format!("processing indicator `{indicator}` on row {row}")
+            }
+            Self::Glyph { glyph, row } => format!(
+                "spinner glyph `{glyph}` on row {row}: {}",
+                lines.get(row).map_or("", |l| l.trim())
+            ),
+            Self::NoPrompt => "no `❯` prompt row on screen".to_string(),
+            Self::CursorAbovePrompt {
+                cursor_row,
+                prompt_row,
+            } => format!("cursor on row {cursor_row}, above the `❯` prompt row {prompt_row}"),
+        }
+    }
+}
+
+/// The typed core of [`snapshot_looks_idle`]: `None` when the snapshot looks
+/// idle, else the FIRST check that vetoed it, in the order listed there.
+pub fn idle_verdict(lines: &[String], cursor_row: u16) -> Option<IdleVeto> {
     // (1) any processing-indicator text ⇒ busy.
     for (row, line) in lines.iter().enumerate() {
         let lower = line.to_ascii_lowercase();
-        if let Some(ind) = PROCESSING_INDICATORS
+        if let Some(indicator) = PROCESSING_INDICATORS
             .iter()
             .find(|ind| indicator_outside_clear_hint(&lower, ind))
         {
-            return Some(format!("processing indicator `{ind}` on row {row}"));
+            return Some(IdleVeto::Indicator { indicator, row });
         }
     }
 
     // (2) spinner glyphs (excluding bare `·`) ⇒ busy — except on the static
-    // completed-turn line Claude Code leaves under a finished turn.
+    // lines Claude Code leaves in the transcript.
     for (row, line) in lines.iter().enumerate() {
         if is_completed_turn_line(line) || is_scheduled_task_line(line) {
             continue;
         }
-        if let Some(ch) = line
+        if let Some(glyph) = line
             .chars()
             .find(|ch| *ch != '·' && SPINNER_GLYPHS.contains(ch))
         {
-            return Some(format!(
-                "spinner glyph `{ch}` on row {row}: {}",
-                line.trim()
-            ));
+            return Some(IdleVeto::Glyph { glyph, row });
         }
     }
 
@@ -144,12 +204,14 @@ pub fn idle_veto(lines: &[String], cursor_row: u16) -> Option<String> {
     // Bottom-most is never below the top-most, so this only ever vetoes more.
     let Some(prompt_row) = lines.iter().rposition(|l| l.contains(PROMPT_MARKER)) else {
         // No visible input prompt ⇒ can't confirm ready-for-input ⇒ not idle.
-        return Some("no `❯` prompt row on screen".to_string());
+        return Some(IdleVeto::NoPrompt);
     };
 
     // (4) cursor in the input area (at/below the prompt row).
-    ((cursor_row as usize) < prompt_row)
-        .then(|| format!("cursor on row {cursor_row}, above the `❯` prompt row {prompt_row}"))
+    ((cursor_row as usize) < prompt_row).then_some(IdleVeto::CursorAbovePrompt {
+        cursor_row,
+        prompt_row,
+    })
 }
 
 /// Is `line` the static line Claude Code leaves on screen once a turn has
@@ -304,6 +366,33 @@ fn is_duration_token(w: &str) -> bool {
         }
     }
     saw_unit && digits == 0
+}
+
+/// The context hint row. Recognised by its START — `new task?` and a
+/// `/clear` — not by the full `/clear to save` text: on a narrow pane the row
+/// is cut short with `…`, so the full phrase is
+/// not there to match.
+fn is_context_hint_row(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("new task?") && lower.contains("/clear")
+}
+
+/// A fingerprint of what the screen shows, for the wind-down grace clock's
+/// per-process floor (`wind_down::ScreenQuietTracker`): every row's text and
+/// the cursor position, EXCEPT the context-hint row, whose update notice
+/// (`Auto-updating…` → `✔ Update installed`) changes on a pane nobody is
+/// using. Content, not the grid generation, so a status line redrawn
+/// unchanged leaves it alone. Only ever compared within one process.
+pub fn screen_fingerprint(lines: &[String], cursor_row: u16, cursor_col: u16) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for (row, line) in lines.iter().enumerate() {
+        if !is_context_hint_row(line.trim()) {
+            (row, line).hash(&mut hasher);
+        }
+    }
+    (cursor_row, cursor_col).hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Key hints Claude Code prints beneath a dialog's choices — its own CHROME,
@@ -1042,6 +1131,256 @@ mod tests {
             snapshot_shows_dialog(&grid),
             Some("selected numbered choice on a `❯` row")
         );
+    }
+
+    /// [`idle_verdict`] as its wire value, so a test names the clause.
+    fn verdict(grid: &[String], cursor_row: u16) -> Option<String> {
+        idle_verdict(grid, cursor_row).map(IdleVeto::wire)
+    }
+
+    /// Rows the shape check `def4c43e8` once exempted, and that
+    /// `is_completed_turn_line` does not: work that is still running after the
+    /// turn's summary (plan
+    /// `2026-10-23-wind-down-idle-check-mistakes-the-completed-turn-line-for-a-spinner`,
+    /// discovered edge). Each must keep its glyph's veto.
+    #[test]
+    fn a_summary_shaped_row_with_work_still_running_vetoes_idle() {
+        for row in [
+            "✻ Waiting for 1 background agent to finish",
+            "✻ Cogitated for 1m 41s · done 5:09 AM · 1 shell still running",
+            "✻ Worked FOR 1m 23s",
+        ] {
+            assert_eq!(
+                verdict(&lines(&[row, "", "❯ "]), 2),
+                Some("glyph:✻".to_string()),
+                "{row}"
+            );
+        }
+    }
+
+    // ── finished-pane fixtures (plan 2026-10-23-wind-down-idle-check-
+    //    mistakes-the-completed-turn-line-for-a-spinner, Phase 1) ──────────
+    //
+    // SYNTHESIZED frames, not captures: panes carry session content. Each
+    // models the bottom of a Claude Code 2.1.309 screen (the build on the box
+    // the plan measured) as the runner's grid renders it — a finished turn
+    // above an empty boxed input, the status footer below it. A, B and C are
+    // what a finished idle session routinely shows; D and G must stay busy.
+
+    fn edge() -> String {
+        "─".repeat(75)
+    }
+
+    /// A finished turn above an empty prompt, `footer` under the box. The
+    /// cursor sits on the prompt row (row 4).
+    fn finished_frame(turn_line: &str, footer: &str) -> Vec<String> {
+        vec![
+            "● Done. The PR is open and CI is green.".to_string(),
+            String::new(),
+            turn_line.to_string(),
+            edge(),
+            "❯\u{a0}".to_string(),
+            edge(),
+            footer.to_string(),
+        ]
+    }
+
+    const PLAIN_FOOTER: &str = "  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+
+    /// (A) CLI 2.1.309 — the completed-turn line left above the prompt.
+    #[test]
+    fn fixture_a_completed_turn_line_above_an_empty_prompt_is_idle() {
+        for turn in [
+            "✻ Cooked for 5m 33s · done 8:55 PM",
+            "✻ Cooked for 5m 33s",
+            "✶ Baked for 2s",
+            "✻ Sautéed for 1h 2m 3s · done 11:04 AM",
+            "✻ Worked for 1h 2m",
+        ] {
+            let grid = finished_frame(turn, PLAIN_FOOTER);
+            assert!(
+                snapshot_looks_idle(&grid, 4),
+                "must be idle with line: {turn}"
+            );
+        }
+    }
+
+    /// (B) CLI 2.1.309 — the context hint while the auto-updater runs.
+    #[test]
+    fn fixture_b_clear_hint_with_auto_updating_is_idle() {
+        let grid = finished_frame(
+            "● Pushed.",
+            "  new task? /clear to save 399.4k tokens · Auto-updating…",
+        );
+        assert!(snapshot_looks_idle(&grid, 4));
+    }
+
+    /// (C) CLI 2.1.309 — the context hint after the update installed.
+    #[test]
+    fn fixture_c_clear_hint_with_update_installed_is_idle() {
+        let grid = finished_frame(
+            "✻ Cooked for 5m 33s · done 8:55 PM",
+            "  new task? /clear to save 399.4k tokens · ✔ Update installed · Restart to apply",
+        );
+        assert!(snapshot_looks_idle(&grid, 4));
+    }
+
+    /// (D) CLI 2.1.309 — a WORKING spinner line. Busy by both routes: the
+    /// ellipsis/parenthesis break the completed-turn shape, and `esc to
+    /// interrupt` is an indicator.
+    #[test]
+    fn fixture_d_working_spinner_is_busy() {
+        for working in [
+            "✻ Cooking… (12s · esc to interrupt)",
+            "✻ Cooking… (5m 33s · ↑ 1.2k tokens · esc to interrupt)",
+        ] {
+            let grid = finished_frame(working, PLAIN_FOOTER);
+            assert!(
+                !snapshot_looks_idle(&grid, 4),
+                "must be busy with line: {working}"
+            );
+        }
+        // A working token footer is NOT exempted by the `/clear` rule.
+        let grid = finished_frame("● Pushed.", "  ↑ 1.2k tokens · esc to interrupt");
+        assert!(!snapshot_looks_idle(&grid, 4));
+        // A completed-turn line does not hide a live spinner elsewhere.
+        let mut grid = finished_frame("✻ Cooked for 5m 33s · done 8:55 PM", PLAIN_FOOTER);
+        grid[1] = "✶ Pondering".to_string();
+        assert!(!snapshot_looks_idle(&grid, 4));
+    }
+
+    /// The completed-turn line's glyph class is exactly `SPINNER_GLYPHS` minus
+    /// the middot the glyph clause skips.
+    #[test]
+    fn completed_turn_glyph_class_is_the_spinner_set() {
+        for glyph in SPINNER_GLYPHS.iter().filter(|g| **g != '·') {
+            assert!(
+                is_completed_turn_line(&format!("{glyph} Cooked for 2s")),
+                "{glyph}"
+            );
+        }
+        assert!(!is_completed_turn_line("· Cooked for 2s"));
+        assert!(!is_completed_turn_line("● Cooked for 2s"));
+    }
+
+    /// A completed-turn line is exempt wherever it stands — an idle
+    /// compaction notice or a local command's echo can follow it on a pane
+    /// nobody is working in — but it never hides a live spinner, above or
+    /// below it, and the veto names the spinner's own line.
+    #[test]
+    fn a_completed_turn_line_is_exempt_anywhere_but_hides_no_live_spinner() {
+        let mut compacted = finished_frame("✻ Cooked for 5m 33s · done 8:55 PM", PLAIN_FOOTER);
+        compacted.insert(3, "● Compacted while idle, before the cache expired".into());
+        assert_eq!(verdict(&compacted, 5), None);
+        for at in [1, 3] {
+            let mut live = finished_frame("✻ Cooked for 5m 33s · done 8:55 PM", PLAIN_FOOTER);
+            live.insert(at, "✶ Pondering".to_string());
+            assert_eq!(verdict(&live, 5), Some("glyph:✶".to_string()), "row {at}");
+        }
+    }
+
+    /// The grace floor's fingerprint moves with what an operator does at the
+    /// prompt, and NOT with the context hint's update notice.
+    #[test]
+    fn screen_fingerprint_ignores_only_the_context_hint() {
+        let base = finished_frame("✻ Cooked for 5m 33s · done 8:55 PM", PLAIN_FOOTER);
+        let fp = |grid: &[String], col: u16| screen_fingerprint(grid, 4, col);
+        let mut hint_a = base.clone();
+        hint_a.insert(
+            3,
+            "  new task? /clear to save 399.4k tokens · Auto-updating…".into(),
+        );
+        let mut hint_b = base.clone();
+        hint_b.insert(
+            3,
+            "  new task? /clear to save 399.4k tokens · ✔ Update installed".into(),
+        );
+        assert_eq!(fp(&hint_a, 2), fp(&hint_b, 2));
+        let mut draft = base.clone();
+        draft[4] = "❯\u{a0}d".to_string();
+        assert_ne!(fp(&base, 2), fp(&draft, 3));
+        assert_ne!(fp(&base, 2), fp(&base, 3));
+        assert_eq!(fp(&base, 2), fp(&base.clone(), 2));
+    }
+
+    /// Review L-4: the `/clear` exemption covers `tokens ·` ONLY — a working
+    /// indicator on the same line still reads busy.
+    #[test]
+    fn a_clear_hint_line_that_also_says_esc_to_interrupt_is_busy() {
+        let grid = finished_frame(
+            "● Pushed.",
+            "  new task? /clear to save 399.4k tokens · esc to interrupt",
+        );
+        assert_eq!(
+            verdict(&grid, 4),
+            Some("indicator:esc to interrupt".to_string())
+        );
+    }
+
+    /// (G) CLI 2.1.309 shape, unrecognised wording — fail closed: a glyph line
+    /// that does not match the WHOLE completed-turn shape stays busy.
+    #[test]
+    fn fixture_g_unrecognised_completed_turn_wording_is_busy() {
+        for odd in [
+            "✻ Cooked for about 5 minutes",
+            "✻ Cooked for 5 min 33 sec",
+            "✻ Cooked for 5m 33s and counting",
+            "✻ Cooked for 5m 33s · done 8:55 PM · still going",
+            "✻ Really cooked for 5m 33s",
+            "✻ Cooked for",
+            "✻ Cooked for ",
+            "● ✻ Cooked for 5m 33s",
+        ] {
+            let grid = finished_frame(odd, PLAIN_FOOTER);
+            assert!(
+                !snapshot_looks_idle(&grid, 4),
+                "must be busy with line: {odd}"
+            );
+        }
+    }
+
+    // ── idle_verdict: every value ──────────────────────────────
+
+    #[test]
+    fn verdict_names_the_first_clause_that_vetoed_idle() {
+        assert_eq!(verdict(&lines(&["cycle done.", "❯ "]), 1), None);
+        // The indicator is the matched CONSTANT, not the screen text.
+        assert_eq!(
+            verdict(&lines(&["  12.3K TOKENS · ESC TO INTERRUPT", "❯ "]), 1),
+            Some("indicator:esc to interrupt".to_string())
+        );
+        assert_eq!(
+            verdict(&lines(&["↑ 1.2k tokens · working", "❯ "]), 1),
+            Some("indicator:tokens ·".to_string())
+        );
+        // Indicators outrank glyphs (clause order).
+        assert_eq!(
+            verdict(&lines(&["✻ Thinking…", "❯ "]), 1),
+            Some("indicator:thinking…".to_string())
+        );
+        assert_eq!(
+            verdict(&lines(&["✶ Pondering", "❯ "]), 1),
+            Some("glyph:✶".to_string())
+        );
+        assert_eq!(
+            verdict(&lines(&["some output", "more output"]), 1),
+            Some("no_prompt".to_string())
+        );
+        assert_eq!(
+            verdict(&lines(&["streaming output", "more", "❯ "]), 0),
+            Some("cursor_above_prompt".to_string())
+        );
+        // The bool view agrees with the verdict.
+        for (grid, row) in [
+            (lines(&["cycle done.", "❯ "]), 1),
+            (lines(&["✶ Pondering", "❯ "]), 1),
+            (lines(&["streaming output", "❯ "]), 0),
+        ] {
+            assert_eq!(
+                snapshot_looks_idle(&grid, row),
+                verdict(&grid, row).is_none()
+            );
+        }
     }
 
     // ── snapshot_context_low ─────────────────────────────────────────────

@@ -915,8 +915,9 @@ async fn surface_blocked_delivery(
 /// suffices: Claude Code can restore text into the box with no PTY write (an
 /// interrupted queued input, history recall), which the funnel reads
 /// `NoDraft`. It is not a change to the shared predicate: "is anyone typing"
-/// is a question only an injector asks, so wind-down, the looping-agent
-/// supervisor and graceful exit keep reading the predicate unchanged.
+/// is asked separately by whoever is about to type — here, the looping-agent
+/// supervisor's nudge (`nudge_prompt_ready`) and graceful exit
+/// (`exit_prompt_ready`) — and the shared predicate stays free of it.
 fn typed_prompt_ready(screen: &crate::terminal::graceful_exit::ScreenText) -> Result<(), GateMiss> {
     crate::terminal::graceful_exit::input_prompt_ready(screen).map_err(|_| GateMiss::PromptNotEmpty)
 }
