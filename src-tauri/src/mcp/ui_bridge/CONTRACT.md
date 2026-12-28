@@ -495,9 +495,15 @@ Two thread-through styles, mirroring the `tabId` split:
 > SDK's §4.6-gated primitives. A miss is HTTP 400 (`ELEMENT_NOT_FOUND`), not
 > HTTP 200 `clicked: false`; content inside a `data-bridge-redact` boundary is
 > never matched, and a click echo is scrubbed to `[REDACTED]`. `click-by-text`
-> rejects `index` with a 400 (the primitive clicks the first match); matching no
-> longer filters on visibility and a click response is `{clicked, element:{tag,text,rect}}`; a non-integer
-> or negative `index` on `click-by-selector` / `read-value` is a 400 naming it.
+> rejects `index` with a 400 (the primitive clicks the first rendered match, or
+> the first match when none is rendered). A click response is
+> `{clicked, element:{tag,text,rect}, actuation}`; a non-integer or negative
+> `index` on `click-by-selector` / `read-value` is a 400 naming it. A click the
+> SDK refuses dispatches nothing: 400 `ELEMENT_NOT_VISIBLE` or
+> `ELEMENT_NOT_ENABLED`, and 409 `ACTION_REJECTED` when another element covers
+> the target. The element-action route answers a refused click the same way.
+> Its `setFiles` action carries the files in the request body, which axum caps
+> at 2 MiB, so about 1.5 MB of file bytes as base64.
 > Only `type-into` still evaluates injected JS (a resolution expression).
 
 An unknown `windowLabel` (no such window — e.g. a pop-out that already closed)

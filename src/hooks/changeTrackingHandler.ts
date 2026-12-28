@@ -5,6 +5,8 @@
  * Dispatches snake_case change tracking commands to a ChangeTracker instance.
  */
 
+import { capDiff } from "@qontinui/ui-bridge/ai";
+
 // ---------------------------------------------------------------------------
 // Minimal interface describing the ChangeTracker methods used by dispatch.
 // ---------------------------------------------------------------------------
@@ -42,6 +44,20 @@ export interface ChangeTrackerLike {
    * `[]` when the method is absent.
    */
   peekBuffer?(): unknown[];
+}
+
+/** How many changes of each sort one answered diff lists (the SDK's own default). */
+const MAX_LISTED_CHANGES = 20;
+
+/**
+ * A `peekBuffer()` entry as this handler answers it. The SDK buffers diffs
+ * uncapped and with an empty `summary`, so that a reader can match against
+ * every change; `capDiff` cuts the lists, keeps the totals and writes the
+ * summary. A route-change entry has no diff and is answered as it is.
+ */
+function answeredEntry<T>(entry: T): T {
+  const diff = (entry as { diff?: Parameters<typeof capDiff>[0] }).diff;
+  return diff ? { ...entry, diff: capDiff(diff, MAX_LISTED_CHANGES) } : entry;
 }
 
 /** Dependencies needed only for the `structured_changes` command. */
@@ -194,7 +210,10 @@ export async function handleChangeTrackingCommand(
       const since = Number(params.since ?? 0);
       const limit = Number(params.limit ?? 100);
       const buffer = (ct.peekBuffer?.() ?? []) as Array<{ recordedAt: number }>;
-      const events = buffer.filter((e) => e.recordedAt > since).slice(-limit);
+      const events = buffer
+        .filter((e) => e.recordedAt > since)
+        .slice(-limit)
+        .map(answeredEntry);
       return { events, count: events.length };
     }
     case "get_element_history": {
@@ -243,9 +262,10 @@ export async function handleChangeTrackingCommand(
       };
 
       const buffer = (ct.peekBuffer?.() ?? []) as CandidateEntry[];
-      return buffer.filter(
-        (e) => e.type !== "route-change" && mentionsId(e.diff),
-      );
+      // Matched on the uncapped lists, then cut.
+      return buffer
+        .filter((e) => e.type !== "route-change" && mentionsId(e.diff))
+        .map(answeredEntry);
     }
     default:
       return undefined;
