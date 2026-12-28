@@ -922,7 +922,7 @@ fn tenant_bs_config_is_cached_under_base_b_and_never_served_to_a() {
 fn the_config_read_and_compliance_post_for_tenant_b_present_bs_credential() {
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
     let _runner = crate::mcp::policy_tenant::test_support::two_tenant_runner(a, b);
-    let client = reqwest::Client::new();
+    let client = qontinui_runner_lib::outbound_net::client();
     let base = "https://coord.example.com";
     let body = compliance_body(None, Some(ABSENT_NO_BLOCK), None);
     for (scope, tenant) in [
@@ -960,7 +960,7 @@ fn the_config_read_and_compliance_post_for_tenant_b_present_bs_credential() {
 #[test]
 fn no_config_read_or_compliance_post_is_built_for_a_tenant_with_no_usable_credential() {
     let _store = crate::mcp::policy_tenant::test_support::isolated_store();
-    let client = reqwest::Client::new();
+    let client = qontinui_runner_lib::outbound_net::client();
     let t = Uuid::new_v4();
     let target = PolicyTarget {
         scope: crate::auth::TenantScope::Owned(t),
