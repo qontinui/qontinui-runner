@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import {
+  autoRestartZone,
   evaluateTransitions,
   matchesApprovalPattern,
   isRestartable,
@@ -97,6 +98,31 @@ describe("isRestartable", () => {
     expect(isRestartable(TAB("a", { exitCode: 0, remote }))).toBe(false);
     expect(isRestartable(TAB("a", { exitCode: null, remote }))).toBe(false);
   });
+
+  it("refuses a tab that ran a Claude session, even after a clean exit", () => {
+    // A restart would resume a conversation the operator ended on purpose.
+    expect(isRestartable(TAB("a", { exitCode: 0, claudeSessionId: "s" }))).toBe(false);
+    expect(isRestartable(TAB("a", { exitCode: null, claudeSessionId: "s" }))).toBe(false);
+  });
+});
+
+describe("autoRestartZone", () => {
+  it("reports a restart only when the pane was replaced", async () => {
+    const reported = vi.fn();
+    await autoRestartZone(1, async () => ({ restarted: false }), reported);
+    expect(reported).not.toHaveBeenCalled();
+    await autoRestartZone(1, async () => ({ restarted: true }), reported);
+    expect(reported).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not reject, or report, when the restart throws", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const reported = vi.fn();
+    await autoRestartZone(1, () => Promise.reject(new Error("ipc down")), reported);
+    expect(reported).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
 });
 
 describe("evaluateTransitions — purity", () => {
@@ -147,9 +173,7 @@ describe("evaluateTransitions — purity", () => {
 
 describe("evaluateTransitions — edge detection", () => {
   it("detects a needs-input edge", () => {
-    const out = evaluateTransitions(
-      input({ prev: { a: "working" }, next: { a: "needs-input" } }),
-    );
+    const out = evaluateTransitions(input({ prev: { a: "working" }, next: { a: "needs-input" } }));
     expect(out.newNeedsInput).toEqual(["a"]);
     expect(out.newErrors).toEqual([]);
     expect(out.newCompleted).toEqual([]);
@@ -212,7 +236,10 @@ describe("evaluateTransitions — edge detection", () => {
 });
 
 describe("evaluateTransitions — auto-approve", () => {
-  const needsInput = { prev: { a: "working" as SessionState }, next: { a: "needs-input" as SessionState } };
+  const needsInput = {
+    prev: { a: "working" as SessionState },
+    next: { a: "needs-input" as SessionState },
+  };
 
   it("approves a tab whose trailing output matches", () => {
     const out = evaluateTransitions(
@@ -421,11 +448,7 @@ describe("evaluateTransitions — multi-tab", () => {
       }),
     );
     expect(out.stateChanges.map((s) => s.tabId)).toEqual(["a", "b", "c"]);
-    expect(out.stateChanges.map((s) => s.to)).toEqual([
-      "needs-input",
-      "error",
-      "completed",
-    ]);
+    expect(out.stateChanges.map((s) => s.to)).toEqual(["needs-input", "error", "completed"]);
   });
 
   it("reports an empty outcome for an empty diff", () => {

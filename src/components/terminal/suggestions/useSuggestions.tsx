@@ -61,9 +61,7 @@ export function SuggestionsProvider({ children }: { children: React.ReactNode })
   }, []);
 
   // Suppression state: Map<"zoneIdx:ruleId", expiryEpochMs>.
-  const [suppression, setSuppression] = useState<Map<string, number>>(
-    () => new Map(),
-  );
+  const [suppression, setSuppression] = useState<Map<string, number>>(() => new Map());
 
   // Compute the active suppression key set, cheaply re-deriving when
   // expirations move out of date.
@@ -88,6 +86,7 @@ export function SuggestionsProvider({ children }: { children: React.ReactNode })
         tabsCount: tabs.length,
         zoneCount: layout.zones.length,
         currentLayoutId: layoutId,
+        tabFacts: Object.fromEntries(tabs.map((t) => [t.id, t])),
         assignments,
         sessionStates,
         stateEntryMs: stateEntryTimeRef.current,
@@ -100,7 +99,7 @@ export function SuggestionsProvider({ children }: { children: React.ReactNode })
     // the tick dep covers cadence-driven re-eval.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    tabs.length,
+    tabs,
     sessionStates,
     layout.zones.length,
     layoutId,
@@ -125,11 +124,7 @@ export function SuggestionsProvider({ children }: { children: React.ReactNode })
     [chipsByZone, dismiss],
   );
 
-  return (
-    <SuggestionsContext.Provider value={value}>
-      {children}
-    </SuggestionsContext.Provider>
-  );
+  return <SuggestionsContext.Provider value={value}>{children}</SuggestionsContext.Provider>;
 }
 
 /**

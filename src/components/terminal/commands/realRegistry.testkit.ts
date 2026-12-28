@@ -99,8 +99,8 @@ export interface EffectCall {
  * {@link ARM_VARIANTS} rather than an untested branch.
  */
 export interface EffectArms {
-  /** `transitionEffects.handleRestartInZone` — `RestartOutcome`'s three exits. */
-  restart: "not-restartable" | "spawn-failed" | "restarted";
+  /** `transitionEffects.handleRestartInZone` — `RestartOutcome`'s exits a local tab can reach. */
+  restart: "not-restartable" | "spawn-failed" | "resume-failed" | "resume-declined" | "restarted";
   /** `zoneLayout.focusNextZone` / `focusPrevZone` — `{changed}`. */
   focusMove: "moved" | "blocked";
   /** `zoneLayout.focusNextNeedsInput` — found one, or there was none. */
@@ -205,6 +205,11 @@ export const ARM_VARIANTS: ReadonlyArray<{ name: string; arms: Partial<EffectArm
   // cannot be reached without is part of the arm.
   { name: "restart=restarted", arms: { sessionStates: "errored", restart: "restarted" } },
   { name: "restart=spawn-failed", arms: { sessionStates: "errored", restart: "spawn-failed" } },
+  { name: "restart=resume-failed", arms: { sessionStates: "errored", restart: "resume-failed" } },
+  {
+    name: "restart=resume-declined",
+    arms: { sessionStates: "errored", restart: "resume-declined" },
+  },
   { name: "focusMove=blocked", arms: { focusMove: "blocked" } },
   { name: "focusNeedsInput=none", arms: { focusNeedsInput: "none" } },
   { name: "approveDelivery=all", arms: { approveDelivery: "all" } },
@@ -571,7 +576,7 @@ async function build(): Promise<RealRegistryHarness> {
       autoFocusNeedsInput: false,
       toggleAutoFocus: rec("effects.toggleAutoFocus", undefined),
       /**
-       * `/restart` AWAITS this and reads the outcome — all THREE arms of it.
+       * `/restart` AWAITS this and reads the outcome — every arm of it.
        *
        * This stub was hard-coded to the `not-restartable` arm, with a comment
        * arguing that the canonical fixture's zone-1 session is `needs-input`
@@ -583,11 +588,22 @@ async function build(): Promise<RealRegistryHarness> {
        * whether it calls this at all, so answering the success arm here models
        * a page where the gate passed — which is most pages.
        */
-      handleRestartInZone: recArmAsync("effects.handleRestartInZone", () =>
-        arms.restart === "restarted"
-          ? { restarted: true, tabId: "tab-restarted", retiredTabId: "tab-a" }
-          : { restarted: false, reason: arms.restart },
-      ),
+      handleRestartInZone: recArmAsync("effects.handleRestartInZone", () => {
+        switch (arms.restart) {
+          case "restarted":
+            return { restarted: true, tabId: "tab-restarted", retiredTabId: "tab-a" };
+          case "resume-failed":
+          case "resume-declined":
+            return {
+              restarted: false,
+              reason: arms.restart,
+              tabId: null,
+              detail: `${arms.restart} detail`,
+            };
+          default:
+            return { restarted: false, reason: arms.restart };
+        }
+      }),
     }),
     useUIStateCx: () => ({
       // `state` is read by `/shortcuts` and `/focus-mode` as pre-state.
