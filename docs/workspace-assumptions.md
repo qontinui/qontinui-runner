@@ -16,7 +16,7 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `fleet_host_name` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fleet_device_uuid` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `plans_dir` | 34 | 35 | 34 | 0 | 0 | 0 |
-| `os_bound_tooling` | 140 | 141 | 95 | 44 | 1 | 0 |
+| `os_bound_tooling` | 141 | 142 | 93 | 47 | 1 | 0 |
 
 ## `repo_layout` (76 rows)
 
@@ -255,17 +255,18 @@ _No hits._
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `let existing = get_setting::<PathSettings>().plans_dir;` | 1 | unreviewed |
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `update_setting::<PathSettings, _>(\|paths\| paths.plans_dir = Some(value.clone()))?;` | 1 | unreviewed |
 
-## `os_bound_tooling` (140 rows)
+## `os_bound_tooling` (141 rows)
 
 | file | symbol | excerpt | n | disposition |
 |---|---|---|---:|---|
+| `src/accessibility/mod.rs` | `AccessibilityManager::replace_adapter` | `cfg(windows)-only fn 'replace_adapter' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Swaps UIA for JAB or back and disconnects the outgoing one; called only from the cfg(windows) arm of connect_adapter. Linux (AT-SPI) and macOS (AX) have one adapter for all windows, Java ones included, so the manager keeps the one it was made with and there is nothing to swap. |
 | `src/accessibility/mod.rs` | `find_hwnd_by_pid` | `cfg(windows)-only fn 'find_hwnd_by_pid' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/accessibility/mod.rs` | `find_hwnd_by_title` | `cfg(windows)-only fn 'find_hwnd_by_title' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/accessibility/mod.rs` | `is_java_window_class` | `cfg(windows)-only fn 'is_java_window_class' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
-| `src/accessibility/mod.rs` | `last_connected_target_is_jvm` | `cfg(windows)-only fn 'last_connected_target_is_jvm' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/accessibility/mod.rs` | `probe_modules` | `cfg(windows)-only fn 'probe_modules' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/accessibility/mod.rs` | `process_has_jvm_dll` | `cfg(windows)-only fn 'process_has_jvm_dll' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
-| `src/accessibility/mod.rs` | `window_class_for_target` | `cfg(windows)-only fn 'window_class_for_target' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
+| `src/accessibility/mod.rs` | `resolve_window` | `cfg(windows)-only fn 'resolve_window' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Finds the HWND of a target for its window class, which picks UIA or JAB, and its pid, for the jabswitch hint. Not how a target is found: every adapter, UIA too, looks its target up itself in connect(). Linux and macOS have no adapter to pick and no jabswitch, so nothing there needs it. |
+| `src/accessibility/mod.rs` | `window_class` | `cfg(windows)-only fn 'window_class' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — GetClassNameW on the window that resolve_window found, compared with the Swing, AWT and SWT class names. A Win32 window class has no counterpart in AT-SPI or AX, and no adapter choice depends on it there. A class that cannot be read is None and leaves the window to UIA. |
 | `src/agent_skills/self_path.rs` | `const INTERPRETERS` | `const INTERPRETERS: &str = "bash\|sh\|pwsh\|powershell\|python3\|python\|node";` | 1 | unreviewed |
 | `src/agent_skills/self_path.rs` | `const SCRIPT_SUFFIXES` | `const SCRIPT_SUFFIXES: &[&str] = &[".sh", ".ps1", ".py", ".mjs", ".cjs", ".js"];` | 1 | unreviewed |
 | `src/ai_provider/claude_cli.rs` | `cmd_s_c_line` | `refusing to run through cmd.exe: {a:?} contains {c:?}, which cmd.exe \` | 1 | fallback_correct — Builds the 'cmd.exe /d /s /c' line for the one-shot 'claude --print' (the option scorer and the structured one-shot) on Windows; its only caller is the cfg(windows) arm of build_print_command. Other targets spawn the program directly with no shell, so the cmd.exe refusal message never applies there. |

@@ -280,6 +280,15 @@
     {
       "class": "os_bound_tooling",
       "file": "src/accessibility/mod.rs",
+      "symbol": "AccessibilityManager::replace_adapter",
+      "excerpt": "cfg(windows)-only fn `replace_adapter` has no cfg(not(windows)) sibling in this file",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "Swaps UIA for JAB or back and disconnects the outgoing one; called only from the cfg(windows) arm of connect_adapter. Linux (AT-SPI) and macOS (AX) have one adapter for all windows, Java ones included, so the manager keeps the one it was made with and there is nothing to swap."
+    },
+    {
+      "class": "os_bound_tooling",
+      "file": "src/accessibility/mod.rs",
       "symbol": "find_hwnd_by_pid",
       "excerpt": "cfg(windows)-only fn `find_hwnd_by_pid` has no cfg(not(windows)) sibling in this file",
       "count": 1,
@@ -304,14 +313,6 @@
     {
       "class": "os_bound_tooling",
       "file": "src/accessibility/mod.rs",
-      "symbol": "last_connected_target_is_jvm",
-      "excerpt": "cfg(windows)-only fn `last_connected_target_is_jvm` has no cfg(not(windows)) sibling in this file",
-      "count": 1,
-      "disposition": "unreviewed"
-    },
-    {
-      "class": "os_bound_tooling",
-      "file": "src/accessibility/mod.rs",
       "symbol": "probe_modules",
       "excerpt": "cfg(windows)-only fn `probe_modules` has no cfg(not(windows)) sibling in this file",
       "count": 1,
@@ -328,10 +329,20 @@
     {
       "class": "os_bound_tooling",
       "file": "src/accessibility/mod.rs",
-      "symbol": "window_class_for_target",
-      "excerpt": "cfg(windows)-only fn `window_class_for_target` has no cfg(not(windows)) sibling in this file",
+      "symbol": "resolve_window",
+      "excerpt": "cfg(windows)-only fn `resolve_window` has no cfg(not(windows)) sibling in this file",
       "count": 1,
-      "disposition": "unreviewed"
+      "disposition": "fallback_correct",
+      "note": "Finds the HWND of a target for its window class, which picks UIA or JAB, and its pid, for the jabswitch hint. Not how a target is found: every adapter, UIA too, looks its target up itself in connect(). Linux and macOS have no adapter to pick and no jabswitch, so nothing there needs it."
+    },
+    {
+      "class": "os_bound_tooling",
+      "file": "src/accessibility/mod.rs",
+      "symbol": "window_class",
+      "excerpt": "cfg(windows)-only fn `window_class` has no cfg(not(windows)) sibling in this file",
+      "count": 1,
+      "disposition": "fallback_correct",
+      "note": "GetClassNameW on the window that resolve_window found, compared with the Swing, AWT and SWT class names. A Win32 window class has no counterpart in AT-SPI or AX, and no adapter choice depends on it there. A class that cannot be read is None and leaves the window to UIA."
     },
     {
       "class": "os_bound_tooling",
