@@ -214,23 +214,27 @@ mod tests {
     /// the runtime is held down, so the assertion reports instead of hanging.
     #[test]
     fn the_deadline_fires_while_every_worker_is_blocked_in_sync_code() {
+        // One worker, not two: with two, tokio may strand the second blocker in
+        // a queue with no worker woken to run it, leaving one worker free.
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
             .enable_all()
             .build()
             .expect("runtime");
         let park = Arc::new(AtomicBool::new(true));
-        for _ in 0..2 {
-            let park = park.clone();
-            // NOT `.await` — a synchronous block, which is what kills the
-            // timer wheel.
-            rt.spawn(async move {
-                while park.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            });
-        }
-        std::thread::sleep(Duration::from_millis(200));
+        let (blocked_tx, blocked_rx) = channel::<()>();
+        let task_park = park.clone();
+        // NOT `.await` — a synchronous block, which is what kills the timer
+        // wheel.
+        rt.spawn(async move {
+            let _ = blocked_tx.send(());
+            while task_park.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        blocked_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the only worker must pick up the blocking task");
 
         let fired =
             drive_without_runtime(deadline(Duration::from_millis(250)), Duration::from_secs(5));

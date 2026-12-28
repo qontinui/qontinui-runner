@@ -2978,27 +2978,26 @@ mod tests {
         let dir = tmp.path().to_path_buf();
 
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
             .max_blocking_threads(2)
             .enable_all()
             .build()
             .expect("runtime");
 
-        // Park every worker AND every blocking thread. Each parker gets its
-        // OWN channel (no shared mutex) and signals `entered` before it
-        // blocks, so the fixture is established before we measure — never
-        // raced against task pickup.
+        // Park the worker AND every blocking thread. One worker, not two: with
+        // two, tokio may strand the second async parker in a queue with no
+        // worker woken to run it. Each parker gets its OWN channel (no shared
+        // mutex) and signals `entered` before it blocks, so the fixture is
+        // established before we measure — never raced against task pickup.
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
         let mut releases = Vec::new();
-        for _ in 0..2 {
-            let (tx, rx) = std::sync::mpsc::channel::<()>();
-            releases.push(tx);
-            let etx = entered_tx.clone();
-            rt.spawn(async move {
-                let _ = etx.send(());
-                let _ = rx.recv();
-            });
-        }
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        releases.push(tx);
+        let etx = entered_tx.clone();
+        rt.spawn(async move {
+            let _ = etx.send(());
+            let _ = rx.recv();
+        });
         for _ in 0..2 {
             let (tx, rx) = std::sync::mpsc::channel::<()>();
             releases.push(tx);
@@ -3009,10 +3008,10 @@ mod tests {
             });
         }
         drop(entered_tx);
-        for _ in 0..4 {
+        for _ in 0..3 {
             entered_rx
                 .recv_timeout(Duration::from_secs(10))
-                .expect("all four parkers must start");
+                .expect("all three parkers must start");
         }
 
         // Prove the runtime really is parked: a trivial task must not finish.
