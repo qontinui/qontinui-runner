@@ -3772,11 +3772,16 @@ jobs:
       - name: Check out sibling qontinui-schemas
         uses: ./.github/actions/checkout-sibling
 
-      # A per-job CARGO_HOME (emptied with $RUNNER_TEMP at every job start),
-      # set before the store step, which puts ${CARGO_HOME}/bin on PATH.
+      # A per-job CARGO_HOME, set before the store step, which puts
+      # ${CARGO_HOME}/bin on PATH. The runner should have emptied $RUNNER_TEMP,
+      # but it stops at the first directory it may not read, and `cargo audit`
+      # then refuses the advisory-db an earlier job left here (run 52107176171,
+      # nilan-org-10). So empty it here.
       - name: Per-job CARGO_HOME
         shell: bash
-        run: echo "CARGO_HOME=$RUNNER_TEMP/cargo-home" >> "$GITHUB_ENV"
+        run: |
+          rm -rf "${RUNNER_TEMP:?}/cargo-home"
+          echo "CARGO_HOME=$RUNNER_TEMP/cargo-home" >> "$GITHUB_ENV"
 
       - name: Rust toolchain
         uses: qontinui/qontinui-schemas/.github/actions/rust-toolchain-store@81ae9dfb7924f6b3f4f67edc684898b237d478c4
@@ -3913,6 +3918,37 @@ jobs:
         # Re-assess immediately if the runner is ever built on a nightly
         # toolchain, or if it starts verifying Ed25519 signatures or doing
         # Edwards/Ristretto arithmetic on input it does not control.
+        #
+        # --ignore RUSTSEC-2026-0724: zbus 4.4.0 and 5.14.0 stop reading a
+        # connection when a message header carries a field code or a flag they do
+        # not know (medium, denial of service only). Dated 2026-12-26. It reached
+        # the database on 2026-12-27 at 12:38Z, and from then on `security` was
+        # red on every merge candidate, with no change to Cargo.lock (seen in run
+        # 52109179483).
+        #
+        # NOT UPGRADABLE FROM HERE. The fix is >= 6.9.0, a semver-MAJOR bump
+        # from both versions. Latest releases as of 2026-12-27:
+        #
+        #   5.14.0 <- tauri-plugin-opener (2.7.3 requires zbus ^5.9),
+        #             tauri-plugin-single-instance (2.5.5, ^5.9) and
+        #             tauri-plugin-notification (2.8.1, ^5), which also brings
+        #             it in through notify-rust
+        #   4.4.0  <- atspi 0.22 and this repo's own `zbus = "4"`, which has to
+        #             match atspi's (atspi 0.30.0 requires ^5.5)
+        #   4.4.0  <- keyring 3.6 -> secret-service, in Cargo.lock only: the
+        #             runner builds keyring on dbus-secret-service, without zbus
+        #
+        # REACHABLE, AND ACCEPTED. The affected code runs on Linux desktops: the
+        # AT-SPI adapter, notifications, opener and single-instance. Any program
+        # that may send to that user's own session or accessibility bus can
+        # trigger it, and no bus protects the runner: dbus-broker and dbus-daemon
+        # before 1.13 forward the unknown field, and current dbus-daemon forwards
+        # the unknown flag, which both versions here also fail on. The effect is
+        # that the runner loses that one D-Bus connection; nothing is read or
+        # changed.
+        #
+        # Drop this ignore when Cargo.lock holds no zbus below 6.9.
+        # REVIEW BY 2027-01-26
         run: |
           # --locked: install cargo-audit against its OWN bundled Cargo.lock.
           # Without it, cargo resolves cargo-audit's transitive deps to latest
@@ -3921,7 +3957,7 @@ jobs:
           # and reds this job on every PR (an upstream ecosystem drift, not a
           # runner vulnerability). --locked pins to cargo-audit's tested deps.
           cargo install cargo-audit --locked
-          cargo audit --file Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620
+          cargo audit --file Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620 --ignore RUSTSEC-2026-0724
 
       # A hosted image ships node; a nawa org runner is not known to, and both
       # the gate script and pnpm need it. Caches off: this job installs no

@@ -92,6 +92,9 @@
   "name": "qontinui-runner",
   "packageManager": "pnpm@10.33.2",
   "private": true,
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
   "license": "AGPL-3.0-or-later",
   "scripts": {
     "prebuild": "node scripts/check-frontend-toolchain.mjs",
@@ -156,7 +159,8 @@
       "zod@^4": "^4.6.6",
       "@fastify/busboy@^3": "^3.2.1",
       "@graphql-tools/executor-legacy-ws@^1": "^1.1.36",
-      "@graphql-tools/utils@^11": "^12.0.2"
+      "@graphql-tools/utils@^11": "^12.0.2",
+      "es-toolkit@^1": "^1.53.1"
     }
   }
 }
