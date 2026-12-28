@@ -71,13 +71,12 @@ describe("buildHoverCardModel — known facts", () => {
     session(),
     facts({
       prs: known([
-        { repo: "qontinui-runner", number: 12, ci: "green", authorActs: false, reason: null },
-        { repo: "qontinui-runner", number: 13, ci: "landed", authorActs: null, reason: null },
+        { repo: "qontinui-runner", number: 12, ci: "green", reason: null },
+        { repo: "qontinui-runner", number: 13, ci: "landed", reason: null },
         {
           repo: "qontinui-coord",
           number: 7,
           ci: "unknown",
-          authorActs: null,
           reason: "coord unreachable",
         },
       ]),

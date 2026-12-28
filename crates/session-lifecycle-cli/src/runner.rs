@@ -153,31 +153,6 @@ impl Runner {
         require_success(&body)
     }
 
-    /// `DELETE /terminals/{id}`: removes the pane (and its residual shell).
-    pub(crate) fn delete_terminal(&self, terminal_id: &str) -> Result<(), DoorError> {
-        check_terminal_id(terminal_id)?;
-        let url = format!("{}/terminals/{terminal_id}", self.base);
-        match self.agent.delete(&url).call() {
-            Ok(resp) => {
-                // A 2xx with a body that says `success: false` is a refusal;
-                // an empty or non-JSON 2xx body is a delete the status proves.
-                let mut raw = Vec::new();
-                let _ = resp
-                    .into_reader()
-                    .take(MAX_BODY_BYTES)
-                    .read_to_end(&mut raw);
-                match serde_json::from_slice::<Value>(&raw) {
-                    Ok(v) if v.get("success").and_then(Value::as_bool) == Some(false) => {
-                        Err(DoorError::Shape("envelope success is false".into()))
-                    }
-                    _ => Ok(()),
-                }
-            }
-            Err(ureq::Error::Status(code, _)) => Err(DoorError::Status(code)),
-            Err(ureq::Error::Transport(t)) => Err(DoorError::Transport(t.to_string())),
-        }
-    }
-
     /// `POST /sessions/{id}/finish {"finished": <bool>}`: the finish door;
     /// `false` is its undo (the revival remedy's first half).
     pub(crate) fn set_finished(&self, session_id: &str, finished: bool) -> Result<(), DoorError> {

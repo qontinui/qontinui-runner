@@ -2,8 +2,8 @@
 //!
 //! Every actuator writes its INTENT here, fsynced, before it asks for a lease
 //! or touches a pane (journal-then-lease), and every step after it. The
-//! journal is what lets a relaunched host tell the residue of its own
-//! interrupted typed exit (T43) from a user's draft.
+//! journal is what lets a relaunched host tell the residue of an interrupted
+//! `/exit` (T43) from a user's draft.
 //!
 //! Hardening carried from the PR 2 review (flock, shell metacharacters,
 //! TOCTOU):
@@ -37,9 +37,9 @@ pub struct Entry {
     /// Strictly increasing within one journal, assigned under the lock.
     pub seq: u64,
     pub at_unix: i64,
-    /// What happened, e.g. `exit.intent`, `exit.typed`, `residue.cleared`.
+    /// What happened, e.g. `residue.intent`, `revive.resumed`.
     pub kind: String,
-    /// One typed exit or remedy: every entry of it carries the same id.
+    /// One operation: every entry of it carries the same id.
     pub op_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_id: Option<String>,

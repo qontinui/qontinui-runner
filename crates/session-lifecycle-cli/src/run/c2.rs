@@ -27,8 +27,8 @@
 //! An empty list therefore means exactly "coord read every source this fold
 //! knows, served no other, and attributed nothing to this session". Today's
 //! coord always serves `spawned_followup: not_tracked`, so every real read
-//! carries at least that `Unknown` item (and no close) until coord tracks
-//! follow-ups.
+//! carries at least that `Unknown` item, and the guard clears no session,
+//! until coord tracks follow-ups.
 
 use std::collections::BTreeSet;
 

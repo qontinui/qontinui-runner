@@ -46,7 +46,7 @@
    "now": 25.382617,
    "expect": {
     "rule": "D20",
-    "action": "close"
+    "cleared": true
    }
   }
  ],

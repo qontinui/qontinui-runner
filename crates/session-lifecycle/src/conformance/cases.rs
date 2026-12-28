@@ -250,7 +250,7 @@ pub(crate) const CASES: &[Case] = &[
         file: "T27-peer-preempts",
         json: include_str!("../../fixtures/conformance/T27-peer-preempts.json"),
         ignore: None,
-        deferred_test: true,
+        deferred_test: false,
     },
     Case {
         file: "T28-subagent-finish",
@@ -1053,12 +1053,6 @@ fn t26_pending_message() {
 #[test]
 fn t27_peer_preempts() {
     super::check("T27-peer-preempts");
-}
-
-#[test]
-#[ignore = "mutation partner not expressible in the kernel: lands in Phase 92 (the Closer's interlocks)"]
-fn t27_peer_preempts_deferred_partner() {
-    super::check_deferred("T27-peer-preempts");
 }
 
 #[test]

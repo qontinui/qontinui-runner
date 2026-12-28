@@ -54,6 +54,7 @@ import { buildMetricsCardSpec, buildHistoryCardSpec } from "../result-card";
 import { displayNameOf, getSessionLedgerReport, type LedgerEntry } from "@/lib/session-ledger";
 import type { CommandResponse } from "../types";
 import type { CloseRoute } from "../pendingCloseReducer";
+import { personActsNow, type SpawnSource } from "../spawnSource";
 import {
   computeAutoGrowLayoutId,
   FLOW_GRID_ID,
@@ -109,6 +110,8 @@ export interface TerminalCommandsContext {
      * spawn-tenant selection (F2) applies.
      */
     tenantId?: string,
+    /** Whether a person gave the command: reading the tenant names takes a while. */
+    options?: Pick<SpawnSource, "startedByPerson">,
   ) => Promise<string[] | void>;
   /**
    * Snapshot of the available Claude Code accounts, in the original
@@ -957,6 +960,7 @@ export function useTerminalCommands(ctx: TerminalCommandsContext): void {
       /^spawn\s+(?<count>\d+)\s+(?<account>best|claude|[\w-]+)$/i,
     ],
     handler: async (rawArgs: Record<string, unknown>): Promise<CommandResult<string[]>> => {
+      const startedByPerson = personActsNow();
       // The tenant is the default first parameter: `/spawn-ai bau`.
       const args =
         tenantFirstArgs(
@@ -1011,7 +1015,7 @@ export function useTerminalCommands(ctx: TerminalCommandsContext): void {
       }
       const { tenantId, error } = resolveTenantArg(rawTenant, ctx.tenantCandidates, slugs);
       if (error) return fail("unknown-tenant", error);
-      const result = await ctx.spawnAi(count, configDir, context, tenantId);
+      const result = await ctx.spawnAi(count, configDir, context, tenantId, { startedByPerson });
       return spawnVerdict(result, count, "AI sessions");
     },
   });

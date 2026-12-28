@@ -1,6 +1,11 @@
-import { useCallback, useState } from "react";
+import { useState } from "react";
 
 import { ConfirmDialog } from "../ui/ConfirmDialog";
+import { whatWasNotRead, whereTheyAre, type NotRead } from "./closing/closeAll";
+import type { CloseResult } from "./closing/closeOnRequest";
+import { closeOrders } from "./closing/closeOrders";
+import type { ClosingRow } from "./closing/closingList";
+import { counted } from "./closing/pageWords";
 import { remoteSessionEnd } from "./remoteSessionEnd";
 import {
   CLOSE_ALL_FINISHED_CONCURRENCY,
@@ -19,22 +24,52 @@ import type { RemoteSessionEndResult } from "./remoteTabs";
 /**
  * "Close all finished" (plan
  * `2026-09-30-close-remote-sessions-from-the-local-runner`, Phase 5c): confirm
- * a listed set, end each GRACEFULLY with bounded concurrency, and show one
- * result per session. No force in bulk — a refused or wedged session is left
- * running and said so.
+ * a listed set, close each one, and show one result per session. This
+ * computer's go through its own runner, which judges each one again; the
+ * others' are ended GRACEFULLY there. No force in bulk — a refused or wedged
+ * session is left running and said so.
  */
 
-export interface BulkEndItem {
+/** A session in the list, on this computer or on another one. */
+export interface ListedSession {
   sessionId: string;
-  deviceId: string;
   deviceLabel: string;
   sessionLabel: string;
+}
+
+/** A session on another computer. */
+export interface BulkEndItem extends ListedSession {
+  deviceId: string;
   /** The tenant the row was listed under — its end mints under it. */
   tenant?: string | null;
 }
 
-/** A settled row, or null while it is still in flight / not started. */
-export type BulkEndResults = Record<string, EndResultView | undefined>;
+/** What the list shows of a result, from here or from elsewhere. */
+export interface ListedResult {
+  outcome: string;
+  /** The word the summary counts it under. */
+  label: string;
+  /** What the line says in place of that word. */
+  text?: string;
+  detail: string | null;
+  toneClass: string;
+}
+
+/** A settled row, or undefined while it is still in flight / not started. */
+export type BulkEndResults = Record<string, ListedResult | undefined>;
+
+const OWN_RESULT: Record<CloseResult["kind"], { label: string; toneClass: string }> = {
+  closed: { label: "closed", toneClass: "text-[#9ece6a]" },
+  gone: { label: "already gone", toneClass: "text-[#565f89]" },
+  outlived: { label: "only the tab closed", toneClass: "text-[#e0af68]" },
+  not_closed: { label: "not closed", toneClass: "text-[#e0af68]" },
+  left_alone: { label: "left alone", toneClass: "text-[#e0af68]" },
+  unknown: { label: "unknown", toneClass: "text-[#f7768e]" },
+};
+
+function ownResult({ kind, text }: CloseResult): ListedResult {
+  return { ...OWN_RESULT[kind], outcome: kind, text, detail: null };
+}
 
 /**
  * The per-session result list. Pure markup over `results`, exported so the
@@ -45,7 +80,7 @@ export function BulkEndResultList({
   results,
   showStatus = true,
 }: {
-  items: readonly BulkEndItem[];
+  items: readonly ListedSession[];
   results: BulkEndResults;
   /** False before the run: the list is what WILL be ended, with no status yet. */
   showStatus?: boolean;
@@ -69,7 +104,7 @@ export function BulkEndResultList({
             {showStatus && " — "}
             {!showStatus ? null : v ? (
               <>
-                <span className={v.toneClass}>{v.label}</span>
+                <span className={v.toneClass}>{v.text ?? v.label}</span>
                 {v.detail && <span className="text-zinc-500"> ({v.detail})</span>}
               </>
             ) : (
@@ -83,7 +118,7 @@ export function BulkEndResultList({
 }
 
 /** One-line tally of settled results, by rendered outcome. */
-export function bulkEndSummary(items: readonly BulkEndItem[], results: BulkEndResults): string {
+export function bulkEndSummary(items: readonly ListedSession[], results: BulkEndResults): string {
   const counts: Record<string, number> = {};
   let settled = 0;
   for (const it of items) {
@@ -96,25 +131,64 @@ export function bulkEndSummary(items: readonly BulkEndItem[], results: BulkEndRe
   return `${settled} of ${items.length} answered${parts.length ? ` — ${parts.join(", ")}` : ""}.`;
 }
 
+const JUDGED_HERE =
+  "This computer's runner looks at each one again and closes only what nothing holds.";
+const ASKED_ELSEWHERE =
+  "On other computers these are the ones that finished more than three hours ago. Each is " +
+  "asked to exit; one that is busy or stuck is left running.";
+const MORE_EXIST = "There are more there than are listed here: run it again afterwards.";
+const PARTLY_UNREAD =
+  "Not every organisation could be read, so there may be more on other computers.";
+const LIST_IS_LATE =
+  "Those that ended on other computers are hidden from the list here. The list itself learns " +
+  "of it late, so it may still show them elsewhere until it catches up.";
+
 type Phase = "confirm" | "running" | "done";
 
-export function CloseAllFinishedDialog({
-  items,
-  moreExist,
-  onClose,
-}: {
+export interface CloseAllFinishedDialogProps {
+  /** This computer's sessions, and its name. */
+  own: readonly ClosingRow[];
+  hostname: string;
+  /** The other computers' sessions. */
   items: readonly BulkEndItem[];
-  /** True when the finished read hit its bound — more exist than listed. */
+  /** Of these none is in the lists above. */
+  notRead: NotRead;
+  /** True when the read of the others hit its bound — more exist than listed. */
   moreExist: boolean;
-  /** Called on close with every settled result. */
-  onClose: (results: BulkEndResults) => void;
-}) {
+  /** One of the organisations could not be read. */
+  partlyUnread: boolean;
+  /** One session on another computer was answered for. */
+  onEnded: (sessionId: string, result: EndResultView) => void;
+  onClose: () => void;
+}
+
+export function CloseAllFinishedDialog({
+  own,
+  hostname,
+  items,
+  notRead,
+  moreExist,
+  partlyUnread,
+  onEnded,
+  onClose,
+}: CloseAllFinishedDialogProps) {
   const [phase, setPhase] = useState<Phase>("confirm");
   const [results, setResults] = useState<BulkEndResults>({});
 
-  const run = useCallback(async () => {
-    setPhase("running");
-    await runBounded(
+  const settle = (sessionId: string, result: ListedResult) =>
+    setResults((prev) => ({ ...prev, [sessionId]: result }));
+
+  /** One after the other: the runner closes one tab at a time. */
+  const closeOwn = () =>
+    runBounded(
+      own,
+      1,
+      (row) => closeOrders.give(row, { anyway: false }),
+      (row, result) => settle(row.terminalId, ownResult(result)),
+    );
+
+  const endElsewhere = () =>
+    runBounded(
       items,
       CLOSE_ALL_FINISHED_CONCURRENCY,
       async (it): Promise<RemoteSessionEndResult> => {
@@ -124,28 +198,45 @@ export function CloseAllFinishedDialog({
           return endInvokeFailure(err, it.deviceId, it.sessionId);
         }
       },
-      (it, r) => setResults((prev) => ({ ...prev, [it.sessionId]: describeEndResult(r, false) })),
+      (it, r) => {
+        const result = describeEndResult(r, false);
+        settle(it.sessionId, result);
+        onEnded(it.sessionId, result);
+      },
     );
-    setPhase("done");
-  }, [items]);
 
-  const n = items.length;
+  const run = async () => {
+    setPhase("running");
+    await Promise.all([closeOwn(), endElsewhere()]);
+    setPhase("done");
+  };
+
+  const listed: ListedSession[] = [
+    ...own.map((row) => ({
+      sessionId: row.terminalId,
+      deviceLabel: hostname,
+      sessionLabel: row.name,
+    })),
+    ...items,
+  ];
+  const n = listed.length;
   const message =
     phase === "confirm"
-      ? `End ${n} finished session${n === 1 ? "" : "s"} on other devices?`
+      ? `Close ${counted(n, "finished session")}: ${whereTheyAre(own.length, items.length)}?`
       : phase === "running"
-        ? `Ending — ${bulkEndSummary(items, results)}`
-        : `Done — ${bulkEndSummary(items, results)}`;
+        ? `Closing — ${bulkEndSummary(listed, results)}`
+        : `Done — ${bulkEndSummary(listed, results)}`;
   const description =
     phase === "confirm"
-      ? "Each is asked to exit gracefully (/exit). A busy or wedged session is refused and left " +
-        "running — there is no force in bulk." +
-        (moreExist
-          ? " More finished sessions exist than this read covered; run it again after."
-          : "")
-      : phase === "done"
-        ? "Sessions that ended or were already gone are hidden from the list here. coord learns " +
-          "a device's close late, so the fleet list may still show them until it catches up."
+      ? [
+          ...(own.length > 0 ? [JUDGED_HERE] : []),
+          ...(items.length > 0 ? [ASKED_ELSEWHERE] : []),
+          ...(moreExist ? [MORE_EXIST] : []),
+          ...(partlyUnread ? [PARTLY_UNREAD] : []),
+          ...[whatWasNotRead(notRead)].filter((said) => said !== null),
+        ].join(" ")
+      : phase === "done" && items.length > 0
+        ? LIST_IS_LATE
         : undefined;
 
   return (
@@ -155,17 +246,20 @@ export function CloseAllFinishedDialog({
       message={message}
       description={description}
       variant="warning"
-      confirmText={`End ${n}`}
+      confirmText={`Close ${n}`}
       cancelText={phase === "confirm" ? "Cancel" : "Close"}
       isLoading={phase === "running"}
       hideConfirm={phase === "done"}
       dialogId={FLEET_CLOSE_ALL_FINISHED_DIALOG_ID}
       confirmId={FLEET_CLOSE_ALL_FINISHED_CONFIRM_ID}
       cancelId={FLEET_CLOSE_ALL_FINISHED_CANCEL_ID}
-      onClose={() => onClose(results)}
+      onClose={() => {
+        closeOrders.forgetSettled();
+        onClose();
+      }}
       onConfirm={() => void run()}
     >
-      <BulkEndResultList items={items} results={results} showStatus={phase !== "confirm"} />
+      <BulkEndResultList items={listed} results={results} showStatus={phase !== "confirm"} />
     </ConfirmDialog>
   );
 }

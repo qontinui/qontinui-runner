@@ -16,13 +16,12 @@
 
 import {
   SESSION_GROUP_COLOR_ROLES,
+  type ClosedSession,
   type MemberOrg,
   type SessionGroupColorRole,
   type SessionOrg,
   type SessionOrgOp,
 } from "./sessionOrgTypes";
-
-const RECENTLY_CLOSED_CAP = 200;
 
 function emptyMember(): MemberOrg {
   return {
@@ -241,15 +240,20 @@ function applyOne(org: SessionOrg, op: SessionOrgOp, now: number): void {
     case "recordClosed": {
       const keys = cleanKeys([op.sessionKey]);
       if (!keys) return;
-      org.recentlyClosed.unshift({
+      const entry: ClosedSession = {
         sessionKey: keys[0],
         title: op.title.trim(),
         closedAt: op.closedAt,
         resumeCmd: op.resumeCmd ?? null,
         groupId: org.members[keys[0]]?.groupId ?? null,
-      });
-      org.recentlyClosed = org.recentlyClosed.slice(0, RECENTLY_CLOSED_CAP);
-      org.recentlyClosedTotal += 1;
+        closedBy: op.closedBy ?? null,
+        lastMessage: op.lastMessage ?? null,
+      };
+      // One entry for a session. How long and how many are kept is the runner's
+      // to say. A new list, because the copy shares the old one with its original.
+      const others = org.recentlyClosed.filter((e) => e.sessionKey !== entry.sessionKey);
+      if (others.length === org.recentlyClosed.length) org.recentlyClosedTotal += 1;
+      org.recentlyClosed = [entry, ...others];
       return;
     }
     case "saveView": {
@@ -280,9 +284,12 @@ function applyOne(org: SessionOrg, op: SessionOrgOp, now: number): void {
   }
 }
 
-/** Deep copy — the org is plain JSON. */
-function cloneOrg(org: SessionOrg): SessionOrg {
-  return structuredClone(org);
+/**
+ * A deep copy, except for the closed sessions: there can be two thousand of
+ * them, and no op changes one that is in the list.
+ */
+function cloneOrg({ recentlyClosed, ...rest }: SessionOrg): SessionOrg {
+  return { ...structuredClone(rest), recentlyClosed };
 }
 
 /** Project `ops` onto `org` without touching it. */

@@ -12,6 +12,8 @@ import {
   type SessionFactsSources,
   type SessionInfoListView,
 } from "./sessionFacts";
+import type { ClosingList } from "./closing/closingList";
+import { aList, aRow } from "./closing/closing.testkit";
 import type { SessionOrg } from "./sessionOrgTypes";
 import type { SessionInfoBody, SessionInfoState, SessionPrs } from "./useSessionInfo";
 import { indexPrCi, normalizeInfoList } from "./useSessionFacts";
@@ -160,23 +162,60 @@ function sources(over: Partial<SessionFactsSources> = {}): SessionFactsSources {
     org: { phase: "known", org: ORG },
     info: infoOk(),
     prCi: new Map(),
+    closing: { kind: "read", value: aList() },
     fleet: null,
     page: { id: "p1", name: "Main" },
     ...over,
   };
 }
 
-function ci(n: number, state: PrCiRead["state"], authorActs: boolean | null = false): PrCiRead {
+function ci(n: number, state: PrCiRead["state"]): PrCiRead {
   return {
     repo: "qontinui/qontinui-runner",
     number: n,
     state,
-    authorActs,
     reason: null,
     confidence: "fresh",
     observedAt: 1,
   };
 }
+
+describe("closable", () => {
+  const closable = (closing: SessionFactsSources["closing"]) =>
+    buildSessionFacts(sources({ closing })).closable;
+  const read = (list: ClosingList) => closable({ kind: "read", value: list });
+
+  it("is the runner's word: nothing holds the tab", () => {
+    const due = aRow({ claudeSessionId: SID, decision: "close", closesAt: null });
+    const quietSoon = aRow({ claudeSessionId: SID, decision: "wait", closesAt: 1 });
+    expect(read(aList({ rows: [due] }))).toEqual({ known: true, value: true });
+    expect(read(aList({ rows: [quietSoon] }))).toEqual({ known: true, value: true });
+  });
+
+  it("is false when something holds it, and when the runner has no row for it", () => {
+    const held = aRow({
+      claudeSessionId: SID,
+      decision: "list",
+      reasons: ["unsent_text"],
+      closesAt: null,
+    });
+    const otherOne = aRow({ claudeSessionId: "someone-else", decision: "close" });
+    expect(read(aList({ rows: [held] }))).toEqual({ known: true, value: false });
+    expect(read(aList({ rows: [otherOne] }))).toEqual({ known: true, value: false });
+  });
+
+  it("is unknown while the list is not read, and when the runner did not look lately", () => {
+    expect(closable({ kind: "reading" }).known).toBe(false);
+    expect(closable({ kind: "unread" }).known).toBe(false);
+    expect(read(aList({ rows: null })).known).toBe(false);
+  });
+
+  it("is unknown of a tab whose session id is not known", () => {
+    const closing = { kind: "read", value: aList({ rows: [] }) } as const;
+    const facts = buildSessionFacts(sources({ closing, claudeSessionId: null }));
+    expect(facts.closable.known).toBe(false);
+  });
+});
 
 describe("buildSessionFacts", () => {
   it("takes text, status, org and info facts from their sources", () => {
@@ -310,12 +349,12 @@ describe("buildSessionFacts", () => {
         { repo: "qontinui/qontinui-runner", prNumber: 4, landedAt: null, landSignal: "ff-land" },
       ],
     });
-    const prCi = new Map([[prCiKey("qontinui/qontinui-runner", 1), ci(1, "green", true)]]);
+    const prCi = new Map([[prCiKey("qontinui/qontinui-runner", 1), ci(1, "green")]]);
     const f = buildSessionFacts(sources({ info: infoOk(body({ prs: ledger })), prCi }));
     expect(f.prs.known).toBe(true);
     if (!f.prs.known) return;
     const byN = new Map(f.prs.value.map((p) => [p.number, p]));
-    expect(byN.get(1)).toMatchObject({ ci: "green", authorActs: true });
+    expect(byN.get(1)).toMatchObject({ ci: "green" });
     expect(byN.get(2)).toMatchObject({ ci: "landed" });
     expect(byN.get(3)).toMatchObject({ ci: "unknown", reason: "PR CI not read" });
     expect(byN.get(4)).toMatchObject({ ci: "landed" });

@@ -24,7 +24,6 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { instanceStorage } from "@/lib/instance-storage";
-import type { ResourceGuardSource } from "@/lib/resourceGuard";
 import {
   captureSessionLedger,
   getSessionLedgerReport,
@@ -55,6 +54,7 @@ import { accountRosterOf, loadDefaultConfigHome } from "./defaultConfigHome";
 import type { NeedsAccountRecord } from "./useTerminalInitialization";
 import { loadKnownPageIds } from "./useTerminalPages";
 import { useFinishOps } from "./useFinishOps";
+import { personActsNow, type SpawnSource } from "./spawnSource";
 import type { CommandResponse } from "./types";
 
 /** `instanceStorage` keys — per runner instance, like every view preference. */
@@ -142,7 +142,7 @@ export interface SinceRestartProviderProps {
   restoreCompletePages: ReadonlySet<string>;
   restoreDeferredPages: ReadonlySet<string>;
   /** THE resume path (`resumeInNewTab`), shared with every one-click Resume. */
-  resume: (target: ResumeTarget, spawnSource: ResourceGuardSource) => Promise<ResumeAttempt>;
+  resume: (target: ResumeTarget, spawnSource: SpawnSource) => Promise<ResumeAttempt>;
   /** Bring the Terminal page up and open Previous Sessions in its session sidebar. */
   openPrevious: () => void;
 }
@@ -351,6 +351,7 @@ export function SinceRestartProvider({
     (ids: string[]) => {
       const queue = queueRef.current;
       if (!queue || ids.length === 0) return;
+      const startedByPerson = personActsNow();
       // Snapshot the targets now: the rows re-derive as the roster refreshes
       // mid-queue, and a row that came back must not change what was asked.
       const targets = new Map<string, ResumeTarget>();
@@ -371,6 +372,7 @@ export function SinceRestartProvider({
           const attempt = await resume(target, {
             label: "since-restart resume",
             queued: remaining,
+            startedByPerson,
           });
           return attempt.kind === "verified"
             ? { ok: true }

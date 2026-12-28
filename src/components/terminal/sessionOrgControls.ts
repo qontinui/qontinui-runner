@@ -68,7 +68,7 @@ export const SESSION_ORG_CONTROLS = {
   forceClose: control("force-close", "read"),
   forceCloseConfirm: control("force-close-confirm", "destructive"),
   closeInclude: control("close-include", "read"),
-  // Triage (Phase 5): the list, the bulk bar, Ready to close, Recently closed
+  // Triage (Phase 5): the list, the bulk bar, Recently closed
   sessionList: control("session-list", "read"),
   bulkBar: control("bulk-bar", "read"),
   bulkClose: control("bulk.close", "destructive"),
@@ -83,10 +83,25 @@ export const SESSION_ORG_CONTROLS = {
   bulkResume: control("bulk.resume", "write"),
   bulkClear: control("bulk.clear", "read"),
   bulkResults: control("bulk-results", "read"),
-  readyToClose: control("ready-to-close", "read"),
-  readyToCloseReview: control("ready-to-close.review", "destructive"),
   recentlyClosed: control("recently-closed", "read"),
   recentlyClosedResume: control("recently-closed.resume", "write"),
+  recentlyClosedMessage: control("recently-closed.message", "read"),
+  recentlyClosedMore: control("recently-closed.more", "read"),
+  // Finished sessions that are still open: the line above the terminals, the
+  // panel's own line, and the list that both of them open
+  pileLine: control("pile-line", "read"),
+  pileLineShow: control("pile-line.show", "read"),
+  pileLineOthers: control("pile-line.others", "read"),
+  pileLinePutAway: control("pile-line.put-away", "write"),
+  finishedOpen: control("finished-open", "read"),
+  finishedOpenShow: control("finished-open.show", "read"),
+  finishedOpenList: control("finished-open.list", "read"),
+  finishedOpenGoToTab: control("finished-open.go-to-tab", "read"),
+  finishedOpenClose: control("finished-open.close", "destructive"),
+  finishedOpenCloseAnyway: control("finished-open.close-anyway", "read"),
+  finishedOpenCloseConfirm: control("finished-open.close-confirm", "destructive"),
+  finishedOpenKeep: control("finished-open.keep", "read"),
+  finishedOpenDone: control("finished-open.done", "read"),
 } as const satisfies Record<string, SessionOrgControl>;
 
 export type SessionOrgControlName = keyof typeof SESSION_ORG_CONTROLS;

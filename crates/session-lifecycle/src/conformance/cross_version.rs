@@ -7,21 +7,22 @@
 //! A **cell** is one decision a fixture makes: `<file>#<step>` for a step
 //! fixture (a fleet's sessions numbered in order), `<file>#<session id>` for the
 //! CL-14 ladder's kernel rung. A version's closeability is the set of cells
-//! whose decision is `Close`.
+//! whose finished session its guard clears. Up to 0.2.0 `decide` closed exactly
+//! those.
 //!
 //! Two kinds of older version are compared against:
 //!
 //! * **Recorded** — `fixtures/closeability/<version>.json`, the matrix a version
 //!   computed over the fixtures it shipped with. The file for the CURRENT
 //!   `FN_VERSION` must equal what the kernel computes now, so a change to what
-//!   closes without a version bump fails here; bumping the version keeps the old
+//!   clears without a version bump fails here; bumping the version keeps the old
 //!   file as the next version's comparison.
 //! * **Reconstructed** — a version that shipped before any matrix was recorded,
 //!   rebuilt by running today's fixtures with that version's rules restored
 //!   through the mutation switch ([`PRIORS`]). Each restored rule is the one the
 //!   newer version replaced at the same site, read from that version's source.
 //!
-//! Against either, a cell the current kernel closes and the older one did not
+//! Against either, a cell the current kernel clears and the older one did not
 //! is a widening, allowed only in a fixture whose `widening` field records what
 //! it was reviewed against; and every recorded widening must actually widen
 //! against some older version (a record nothing exercises is stale).
@@ -33,6 +34,7 @@ use serde::{Deserialize, Serialize};
 use super::{cases, ladder, mutation, parse, run, Fixture};
 use crate::model::{SemVer, FN_VERSION};
 use crate::mutation::Mutation;
+use crate::testkit::clears;
 
 /// A version that shipped before closeability matrices were recorded.
 struct Prior {
@@ -59,7 +61,7 @@ const PRIORS: &[Prior] = &[Prior {
         Mutation::TouchedPrimaryNotJudged,
         // Commits missing from every remote but patch-landed read UNKNOWN
         // (`unpushed_but_patch_landed`), never Clean (T11). The switch reads
-        // them Dirty; at the close both hold, so the closeability is the same.
+        // them Dirty; neither clears, so the closeability is the same.
         Mutation::ReplacePatchEquivWithRevList,
         // Any `/loop` tick that ended with no wakeup inferred a keepalive, with
         // no flag gate (E-CR1 CR-1).
@@ -77,8 +79,8 @@ struct Matrix {
     fn_version: String,
     /// Every cell evaluated.
     cells: BTreeSet<String>,
-    /// The cells that close.
-    closes: BTreeSet<String>,
+    /// The cells that clear.
+    cleared: BTreeSet<String>,
 }
 
 fn ver(v: SemVer) -> String {
@@ -117,14 +119,14 @@ fn fixtures() -> Vec<(&'static str, Fixture)> {
 fn compute(rules: &[Mutation]) -> Matrix {
     mutation::with(rules, || {
         let mut cells = BTreeSet::new();
-        let mut closes = BTreeSet::new();
+        let mut cleared = BTreeSet::new();
         for (file, f) in fixtures() {
             if let Some(l) = &f.ladder {
                 let r = ladder::rungs(l);
                 for s in &l.sessions {
                     let cell = format!("{file}#{}", s.id);
                     if r.kernel_ids.contains(&s.id) {
-                        closes.insert(cell.clone());
+                        cleared.insert(cell.clone());
                     }
                     cells.insert(cell);
                 }
@@ -132,8 +134,8 @@ fn compute(rules: &[Mutation]) -> Matrix {
             }
             for (i, d) in run(&f).decisions.iter().enumerate() {
                 let cell = format!("{file}#{i}");
-                if d.action.is_close() {
-                    closes.insert(cell.clone());
+                if clears(d) {
+                    cleared.insert(cell.clone());
                 }
                 cells.insert(cell);
             }
@@ -141,7 +143,7 @@ fn compute(rules: &[Mutation]) -> Matrix {
         Matrix {
             fn_version: ver(FN_VERSION),
             cells,
-            closes,
+            cleared,
         }
     })
 }
@@ -170,12 +172,12 @@ fn file_of(cell: &str) -> &str {
     cell.split('#').next().unwrap_or(cell)
 }
 
-/// Cells the current matrix closes that `older` evaluated and did not close.
+/// Cells the current matrix clears that `older` evaluated and did not clear.
 fn widened<'a>(current: &'a Matrix, older: &Matrix) -> Vec<&'a String> {
     current
-        .closes
+        .cleared
         .iter()
-        .filter(|c| older.cells.contains(*c) && !older.closes.contains(*c))
+        .filter(|c| older.cells.contains(*c) && !older.cleared.contains(*c))
         .collect()
 }
 
@@ -183,10 +185,10 @@ fn widened<'a>(current: &'a Matrix, older: &Matrix) -> Vec<&'a String> {
 fn the_current_version_records_its_closeability_matrix() {
     let current = compute(&[]);
     assert!(
-        !current.closes.is_empty() && current.cells.len() > current.closes.len(),
-        "a vacuous matrix: {} cells, {} closes",
+        !current.cleared.is_empty() && current.cells.len() > current.cleared.len(),
+        "a vacuous matrix: {} cells, {} cleared",
         current.cells.len(),
-        current.closes.len()
+        current.cleared.len()
     );
     let rec = recorded();
     let stored = rec.get(&FN_VERSION).unwrap_or_else(|| {
@@ -196,14 +198,14 @@ fn the_current_version_records_its_closeability_matrix() {
             ver(FN_VERSION)
         )
     });
-    let gained: Vec<_> = current.closes.difference(&stored.closes).collect();
-    let lost: Vec<_> = stored.closes.difference(&current.closes).collect();
+    let gained: Vec<_> = current.cleared.difference(&stored.cleared).collect();
+    let lost: Vec<_> = stored.cleared.difference(&current.cleared).collect();
     let cells_gained: Vec<_> = current.cells.difference(&stored.cells).collect();
     let cells_lost: Vec<_> = stored.cells.difference(&current.cells).collect();
     assert!(
         gained.is_empty() && lost.is_empty() && cells_gained.is_empty() && cells_lost.is_empty(),
-        "what fn_version {} closes changed without a version bump: now closes {gained:?}, \
-         no longer closes {lost:?}; cells added {cells_gained:?}, removed {cells_lost:?}. \
+        "what fn_version {} clears changed without a version bump: now clears {gained:?}, \
+         no longer clears {lost:?}; cells added {cells_gained:?}, removed {cells_lost:?}. \
          A change to closeability bumps FN_VERSION and records a new matrix beside \
          the old one (a new fixture's cells alone may be re-recorded in place).",
         ver(FN_VERSION)
@@ -245,7 +247,7 @@ fn closeability_only_narrows_across_versions_unless_a_fixture_records_a_widening
     }
     assert!(
         unreviewed.is_empty(),
-        "fn_version {} closes what an older version held, and the fixture records no \
+        "fn_version {} clears what an older version held, and the fixture records no \
          reviewed widening: {unreviewed:#?}",
         ver(FN_VERSION)
     );
@@ -255,7 +257,7 @@ fn closeability_only_narrows_across_versions_unless_a_fixture_records_a_widening
         if f.widening.is_some() {
             assert!(
                 exercised.contains(file),
-                "{file}: records a widening, but closes nothing any older version held"
+                "{file}: records a widening, but clears nothing any older version held"
             );
         }
     }
@@ -268,7 +270,7 @@ fn the_reviewed_widenings_are_exactly_the_recorded_ones() {
     // changed under the same rules without recording them (E-CR1's typed tick
     // and flag gate; T11's patch equivalence in E-CU1 C9/C12), each found
     // widening against the reconstructed 0.1.0. The CR-1 unreadable-flag
-    // fixture (E-CR1-synth-flag-unknown) adds its overdue close under the same
+    // fixture (E-CR1-synth-flag-unknown) adds its overdue loop under the same
     // flag-gate rule.
     let mut recorded: Vec<&str> = fixtures()
         .into_iter()

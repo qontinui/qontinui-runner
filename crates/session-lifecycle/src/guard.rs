@@ -1,13 +1,12 @@
 //! The close guard G1-G9 (architecture §3.3) and the interim narrowing (I1, I6,
-//! I8). `Close` is emitted only if EVERY conjunct is `True` under Kleene
-//! conjunction; `Unknown` is not `True`.
+//! I8): is nothing of a finished session still open? Yes only if EVERY conjunct
+//! is `True` under Kleene conjunction; `Unknown` is not `True`.
 //!
-//! **S1 (never close with work left), by construction.** [`close_action`] holds
-//! the crate's ONE construction site of `Action::Close`; it needs a
-//! [`CloseProof`], which only [`GuardReport::close_proof`] can seal, and only for
-//! a report whose conjunction is `True`. A unit test parses the crate source and
-//! counts constructions (`guard/tests.rs`). The actuator re-evaluates this guard
-//! itself on its own fresh reads (§4.2) — a stale `Decision` cannot close.
+//! **Who asks.** A restart: of the finished sessions it stops, only those this
+//! guard cleared at the stop stay down ([`crate::evaluate::restore_class`],
+//! r3). [`crate::decide()`] carries the report beside its answer and acts on none
+//! of it. Whether a finished tab closes is another question, answered by
+//! [`crate::closing::decide`].
 //!
 //! Decisions recorded where the architecture leaves the reading open:
 //!
@@ -26,15 +25,13 @@
 //! - **G9's latch.** An unreadable latch reads TRIPPED once it has been
 //!   unreadable longer than one poll interval (closing is the destructive
 //!   direction); within the interval it is `Unknown`.
-//! - **Pane kind.** The lifecycle closes only plain terminal panes: a steward or
+//! - **Pane kind.** Only a plain terminal pane clears: a steward or
 //!   looping-agent pane is owned by its launcher (RV5-3), an unreadable kind is
 //!   `Unknown`; both fold into G3.
 //! - **Interim narrowing** (I1, I6, I8) applies only on the interim host; build X
 //!   carries G1-G9 and the close dial.
 
-use crate::model::{
-    digest_of, Action, CloseProof, Dials, Guard, GuardId, HostCaps, ItemState, WorkItemView,
-};
+use crate::model::{Dials, Guard, GuardId, HostCaps, ItemState, WorkItemView};
 use crate::mutation::{mutated, Mutation};
 use crate::state::{
     reads_clean, revived_read, tau, Activity, Custody, CustodyAxis, Declared, Dur, Input, Latch,
@@ -42,16 +39,10 @@ use crate::state::{
     GRACE_MIN,
 };
 
-/// The conjuncts, plus what the decision needs to know about the grace.
+/// What each conjunct read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuardReport {
     pub guards: Vec<Guard>,
-    /// When the grace window ends, if the session is continuously idle.
-    pub grace_until: Option<Timestamp>,
-    /// G3 is short ONLY by its grace clock: the session is idle inside the
-    /// window and nothing else about G3 (shells, pane kind) refuses.
-    grace_pending: bool,
-    digest: crate::state::Digest,
 }
 
 impl GuardReport {
@@ -59,34 +50,6 @@ impl GuardReport {
     pub fn verdict(&self) -> Tri {
         Tri::all(self.guards.iter().map(|g| g.value.clone()))
     }
-
-    /// The conjunction with G3 set aside as long as ONLY its grace clock is
-    /// short: every other conjunct (and G3's non-grace part) is `True`.
-    pub fn cleared_but_for_grace(&self) -> bool {
-        self.grace_pending
-            && self
-                .guards
-                .iter()
-                .all(|g| g.id == GuardId::G3 || g.value.is_true())
-    }
-
-    /// The first conjunct that is not `True`, for `close_refused`.
-    pub fn first_not_true(&self) -> Option<&Guard> {
-        self.guards.iter().find(|g| !g.value.is_true())
-    }
-
-    /// Seal a proof, or nothing: only a `True` conjunction yields one.
-    pub fn close_proof(&self) -> Option<CloseProof> {
-        self.verdict()
-            .is_true()
-            .then(|| CloseProof::seal(self.digest))
-    }
-}
-
-/// THE construction site of `Action::Close` (S1).
-pub fn close_action(report: &GuardReport, not_before: Timestamp) -> Option<Action> {
-    let proof = report.close_proof()?;
-    Some(Action::Close { not_before, proof })
 }
 
 fn g(id: GuardId, value: Tri, note: impl Into<String>) -> Guard {
@@ -110,8 +73,6 @@ pub fn evaluate(
     now: Timestamp,
 ) -> GuardReport {
     let mut guards: Vec<Guard> = Vec::new();
-    let mut grace_until = None;
-    let mut grace_pending = false;
 
     // G1: the coord row says finished.
     guards.push(g(
@@ -138,12 +99,9 @@ pub fn evaluate(
         .map_or(GRACE, |o| o.max(GRACE_MIN).min(GRACE));
     let (g3, note) = match &s.activity.value {
         Activity::Idle { grace_from, .. } => {
-            let until = grace_from.plus(grace);
-            grace_until = Some(until);
-            if now >= until {
+            if now >= grace_from.plus(grace) {
                 (Tri::True, "idle through the grace window".to_string())
             } else {
-                grace_pending = true;
                 (Tri::False, "grace window still running".to_string())
             }
         }
@@ -169,8 +127,6 @@ pub fn evaluate(
         PaneKind::Steward | PaneKind::Looping => Tri::False,
         PaneKind::Unreadable => Tri::unknown("pane_kind", "unreadable"),
     };
-    // A non-closable pane in its grace is not "grace pending".
-    grace_pending = grace_pending && pane.is_true();
     guards.push(g(GuardId::G3, g3.and(pane), note));
 
     // G4: S = empty.
@@ -307,13 +263,7 @@ pub fn evaluate(
         ));
     }
 
-    let digest = digest_of(&[&s, &items, &dials, &host, &now]);
-    GuardReport {
-        guards,
-        grace_until,
-        grace_pending,
-        digest,
-    }
+    GuardReport { guards }
 }
 
 fn fresh_or_unknown(axis: &str, fresh: bool) -> Tri {

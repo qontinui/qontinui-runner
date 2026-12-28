@@ -35,13 +35,14 @@ import {
 import { normalizeSessionInfo, type SessionInfoState } from "./useSessionInfo";
 
 /** One row's inputs, minus the shared sources the hook supplies. */
-export type SessionFactsRowInput = Omit<SessionFactsSources, "info" | "prCi" | "org">;
+export type SessionFactsRowInput = Omit<SessionFactsSources, "info" | "prCi" | "org" | "closing">;
 
 export interface UseSessionFactsParams {
   rows: readonly SessionFactsRowInput[];
   org: SessionFactsSources["org"];
   /** `useSessionInfoList().info` — the listing the rows were classified with. */
   info: SessionInfoListView;
+  closing: SessionFactsSources["closing"];
 }
 
 export interface SessionFactsState {
@@ -171,7 +172,12 @@ export function useSessionInfoList(
 const NO_PR_CI: ReadonlyMap<string, PrCiRead> = new Map();
 
 /** Every row's facts over `info`, with coord's CI read for the open PRs it names. */
-export function useSessionFacts({ rows, org, info }: UseSessionFactsParams): SessionFactsState {
+export function useSessionFacts({
+  rows,
+  org,
+  info,
+  closing,
+}: UseSessionFactsParams): SessionFactsState {
   const [prCi, setPrCi] = useState<ReadonlyMap<string, PrCiRead> | null>(null);
   const seq = useRef(0);
 
@@ -194,9 +200,12 @@ export function useSessionFacts({ rows, org, info }: UseSessionFactsParams): Ses
   const facts = useMemo(() => {
     const out = new Map<string, SessionFacts>();
     for (const r of rows)
-      out.set(r.row.sessionId, buildSessionFacts({ ...r, org, info, prCi: effectivePrCi }));
+      out.set(
+        r.row.sessionId,
+        buildSessionFacts({ ...r, org, info, prCi: effectivePrCi, closing }),
+      );
     return out;
-  }, [rows, org, info, effectivePrCi]);
+  }, [rows, org, info, effectivePrCi, closing]);
 
   return { facts, prCi: effectivePrCi };
 }

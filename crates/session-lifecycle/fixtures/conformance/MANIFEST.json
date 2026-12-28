@@ -1794,12 +1794,7 @@
      "TurnKeepsStaleReads"
     ]
    ],
-   "deferred_partners": [
-    {
-     "mutation": "drop the Closer's pre-write re-read (close_preempted)",
-     "lands_in": "Phase 92 (the Closer's interlocks)"
-    }
-   ]
+   "deferred_partners": []
   },
   "T28-subagent-finish": {
    "id": "T28",

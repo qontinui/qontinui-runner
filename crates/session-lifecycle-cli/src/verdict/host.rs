@@ -43,8 +43,8 @@ pub struct HostReads<'a> {
     /// then not this `/proc`'s, and no pid is read.
     pub same_host: Result<(), String>,
     pub home: Option<String>,
-    /// Every action the decision at hand may take, for I1's cell bit
-    /// ([`host_caps`]): the at-stop verdict's close and witness by default.
+    /// What the cell must be admitted for, for I1's cell bit ([`host_caps`]):
+    /// the at-stop verdict's close and witness by default.
     required: &'static [Admit],
     /// The I1 build match and the runner's OS, cached until [`Self::forget_caps`].
     caps_base:
@@ -73,7 +73,7 @@ impl<'a> HostReads<'a> {
     }
 
     /// Ask I1 for every action in `required` (the shadow run loop's decision
-    /// may continue as well as close).
+    /// may also continue a session, which pastes).
     #[must_use]
     pub fn with_required(mut self, required: &'static [Admit]) -> Self {
         self.required = required;

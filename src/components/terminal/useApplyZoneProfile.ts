@@ -24,6 +24,7 @@ import { useCallback, useEffect, useRef } from "react";
 
 import { useTerminalSession } from "./contexts/TerminalSessionContext";
 import { useTransitionEffects } from "./contexts";
+import { personActsNow, type SpawnSource } from "./spawnSource";
 import type { ZoneProfile } from "./zoneProfileStorage";
 
 export interface ApplyZoneProfileDeps {
@@ -35,10 +36,20 @@ export interface ApplyZoneProfileDeps {
     title?: string,
     workingDir?: string,
     tenantId?: string,
+    spawnSource?: SpawnSource,
   ) => Promise<string | null>;
   /** `TerminalPage`'s spawn-tenant precedence resolver. */
   resolveTenantForSpawn: (explicit?: string) => string | undefined;
 }
+
+/**
+ * Apply `profile`. `startedByPerson` is for a caller that waited for something
+ * since it was asked; left out, it is read here.
+ */
+export type ApplyZoneProfile = (
+  profile: ZoneProfile,
+  startedByPerson?: boolean | null,
+) => Promise<void>;
 
 /**
  * Returns a STABLE `applyProfile(profile)` callback.
@@ -55,9 +66,7 @@ export interface ApplyZoneProfileDeps {
  *     `ZoneProfilePicker.onLoadProfileRef` and `TerminalSessionContext`'s
  *     cross-hook setters already use.
  */
-export function useApplyZoneProfile(
-  deps: ApplyZoneProfileDeps,
-): (profile: ZoneProfile) => Promise<void> {
+export function useApplyZoneProfile(deps: ApplyZoneProfileDeps): ApplyZoneProfile {
   const { tabs, zoneLayout, labelsAndTags, pendingProfileSessionsRef } = useTerminalSession();
   const transitionEffects = useTransitionEffects();
 
@@ -80,7 +89,7 @@ export function useApplyZoneProfile(
     };
   });
 
-  return useCallback(async (profile: ZoneProfile) => {
+  return useCallback<ApplyZoneProfile>(async (profile, startedByPerson = personActsNow()) => {
     const {
       deps: { createAndAssignTerminal, resolveTenantForSpawn },
       tabs: liveTabs,
@@ -104,7 +113,9 @@ export function useApplyZoneProfile(
       // Brand-new blank terminals spawned NOW to fill the profile's zones (not
       // restored sessions carrying a stored tenant), so they record the current
       // acting tenant like any other new spawn.
-      await createAndAssignTerminal(undefined, undefined, resolveTenantForSpawn());
+      await createAndAssignTerminal(undefined, undefined, resolveTenantForSpawn(), {
+        startedByPerson,
+      });
     }
     if (toCreate === 0) {
       const assignedTabs = new Set<string>();

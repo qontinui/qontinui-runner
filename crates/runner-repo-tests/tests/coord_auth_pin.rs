@@ -1422,6 +1422,7 @@ const EXPECTED_GATED_SITES: &[(&str, usize)] = &[
     // runs, unauthenticated and declaring nothing, so a dead slot is still
     // reported (and so re-minted).
     ("mcp/device_jwt_refresher.rs", 1),
+    ("session/closing/coord.rs", 1),
     ("session/coord_sync.rs", 2),
     ("session/duplicate_hosts.rs", 1),
     ("session/handoff.rs", 1),
@@ -1534,6 +1535,13 @@ const EXPECTED_UNGATED_SITES: &[(&str, usize, &str)] = &[
          inferred one. Nothing is declared on a wire body.",
     ),
     (
+        "mcp/session_work_status.rs",
+        1,
+        "`fetch_rows_for`, the closer's READ of coord's rows: a GET whose tenant \
+         is the caller's own parameter and selects only the bearer. Its caller \
+         names a tenant only out of an `Owned` scope that the gate made.",
+    ),
+    (
         "repo_detection.rs",
         3,
         "the lib->bin `TenantScope` rebadge (a conversion of an already-resolved \
@@ -1547,6 +1555,12 @@ const EXPECTED_UNGATED_SITES: &[(&str, usize, &str)] = &[
         "the repo gate ITSELF: `scope_from_lookup` answers `Owned` only inside \
          its own `device_is_bound_to` arms — the single owner, and the one \
          presentable owner among several.",
+    ),
+    (
+        "session/closing/coord.rs",
+        1,
+        "a match PATTERN: `rows` asks again under a session's own tenant only when \
+         the gated `scope_of` answered `Owned` for it. It builds no scope.",
     ),
     (
         "session/coord_sync.rs",
@@ -1654,9 +1668,9 @@ fn every_ungated_tenant_scope_construction_is_a_reviewed_exception() {
 
     let total: usize = found.values().sum();
     assert_eq!(
-        total, 29,
-        "expected 29 ungated `TenantScope` spellings in production code — 5 in auth.rs \
-         (the type's own module) and 24 reviewed exceptions, every one of them a route whose \
+        total, 31,
+        "expected 31 ungated `TenantScope` spellings in production code — 5 in auth.rs \
+         (the type's own module) and 26 reviewed exceptions, every one of them a route whose \
          body carries no tenant, a caller-named read, a gate's own internals, or a match \
          pattern over an already-resolved scope. Found \
          {total}. It goes DOWN when a site adopts a gated \

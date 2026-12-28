@@ -8,7 +8,13 @@
 import { describe, it, expect } from "vitest";
 
 import { applyOpsOptimistic, orderedMemberKeys } from "./sessionOrgOptimistic";
-import { paneKeyString, sessionKeyFor, type SessionOrg } from "./sessionOrgTypes";
+import {
+  paneKeyString,
+  sessionKeyFor,
+  type ClosedSession,
+  type SessionOrg,
+  type SessionOrgOp,
+} from "./sessionOrgTypes";
 
 function emptyOrg(): SessionOrg {
   return {
@@ -72,6 +78,54 @@ describe("applyOpsOptimistic", () => {
     expect(org.members.s.lastSeenAt).toBe(10);
     expect(org.recentlyClosed[0]).toMatchObject({ sessionKey: "s", groupId: "g" });
     expect(org.recentlyClosedTotal).toBe(1);
+  });
+});
+
+describe("the closed sessions", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const NOW = 100 * DAY;
+  const closed = (sessionKey: string, closedAt: number): ClosedSession => ({
+    sessionKey,
+    title: sessionKey,
+    closedAt,
+    resumeCmd: null,
+    groupId: null,
+  });
+  const close = (org: SessionOrg, sessionKey: string) =>
+    applyOpsOptimistic(
+      org,
+      [{ op: "recordClosed", sessionKey, title: sessionKey, closedAt: NOW, closedBy: "person" }],
+      NOW,
+    );
+
+  it("are not trimmed: how long and how many are kept is the runner's to say", () => {
+    const recentlyClosed = [
+      ...Array.from({ length: 2_000 }, (_, i) => closed(`c${i}`, NOW - i)),
+      closed("old", NOW - 20 * DAY),
+    ];
+    const after = close({ ...emptyOrg(), recentlyClosed, recentlyClosedTotal: 2_001 }, "s");
+    expect(after.recentlyClosed).toHaveLength(2_002);
+    expect(after.recentlyClosed[0]).toMatchObject({ sessionKey: "s", closedBy: "person" });
+    expect(after.recentlyClosed.at(-1)?.sessionKey).toBe("old");
+    expect(after.recentlyClosedTotal).toBe(2_002);
+  });
+
+  it("a session that closes again has one entry, the new one, and counts once", () => {
+    const recentlyClosed = [closed("other", NOW - DAY), closed("s", NOW - 2 * DAY)];
+    const after = close({ ...emptyOrg(), recentlyClosed, recentlyClosedTotal: 2 }, "s");
+    expect(after.recentlyClosed.map((e) => [e.sessionKey, e.closedAt])).toEqual([
+      ["s", NOW],
+      ["other", NOW - DAY],
+    ]);
+    expect(after.recentlyClosedTotal).toBe(2);
+  });
+
+  it("are neither copied nor changed by another op", () => {
+    const org = { ...emptyOrg(), recentlyClosed: [closed("a", NOW)] };
+    const pin: SessionOrgOp = { op: "setPinned", sessionKeys: ["b"], pinned: true };
+    expect(applyOpsOptimistic(org, [pin], NOW).recentlyClosed).toBe(org.recentlyClosed);
+    close(org, "s");
+    expect(org.recentlyClosed.map((e) => e.sessionKey)).toEqual(["a"]);
   });
 });
 
