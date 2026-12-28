@@ -8410,6 +8410,7 @@ mod component_input_tests {
             error: "component_capture_refused".to_string(),
             code: code.map(str::to_string),
             retryable: None,
+            data: None,
         };
         let by_code = capture_refusal_from_dispatch(&http(Some("UB-ELEM-NOT-FOUND"), 500)).unwrap();
         assert_eq!(by_code.reason, "not_found");

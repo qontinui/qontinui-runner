@@ -536,7 +536,7 @@ export function usePageEvents(context: Pick<UIBridgeEventContext, "bridgeRef" | 
 
         case "click_by_text": {
           try {
-            const outcome = runClickByTextRequest(
+            const outcome = await runClickByTextRequest(
               (payload.params || {}) as {
                 text?: string;
                 tag?: string;
@@ -560,7 +560,7 @@ export function usePageEvents(context: Pick<UIBridgeEventContext, "bridgeRef" | 
 
         case "click_by_selector": {
           try {
-            const outcome = runClickBySelectorRequest(
+            const outcome = await runClickBySelectorRequest(
               (payload.params || {}) as {
                 selector?: string;
                 index?: unknown;
