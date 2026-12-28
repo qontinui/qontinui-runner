@@ -5,9 +5,24 @@ import { registerRunnableUserSkills } from "./runnableUserSkills";
 import { getApiBase, tracedFetch } from "@/lib/runner-api";
 import { instanceStorage } from "@/lib/instance-storage";
 import { createLogger } from "@/lib/logger";
+import { readErrorText } from "@/lib/workflow-builder/readErrorText";
 import { describeThrown } from "@/lib/utils";
 
 const log = createLogger("WorkflowBuilder");
+
+/** Delete one workflow. Answers null when it is gone, else why it is not. */
+async function deleteWorkflowById(id: string): Promise<string | null> {
+  try {
+    const response = await tracedFetch(`${getApiBase()}/unified-workflows/${id}`, {
+      method: "DELETE",
+    });
+    if (response.ok || response.status === 404) return null;
+    return await readErrorText(response, `the delete was refused (${response.status})`);
+  } catch (error) {
+    console.error("Failed to delete workflow:", error);
+    return describeThrown(error, "the delete could not be sent");
+  }
+}
 
 export function useWorkflowLibrary(
   currentWorkflowId: string | undefined,
@@ -150,26 +165,46 @@ export function useWorkflowLibrary(
     if (selectedWorkflowIds.size === 0) return;
 
     setIsDeletingWorkflows(true);
+    setWorkflowImportError(null);
     try {
-      const deletePromises = Array.from(selectedWorkflowIds).map((id) =>
-        tracedFetch(`${getApiBase()}/unified-workflows/${id}`, { method: "DELETE" }),
-      );
-      await Promise.all(deletePromises);
+      const ids = Array.from(selectedWorkflowIds);
+      const reasons = await Promise.all(ids.map(deleteWorkflowById));
+      const refused = ids.flatMap((id, i) => {
+        const reason = reasons[i];
+        return reason === null ? [] : [{ id, reason }];
+      });
       await fetchWorkflows();
 
-      if (currentWorkflowId && selectedWorkflowIds.has(currentWorkflowId)) {
+      const refusedIds = new Set(refused.map(({ id }) => id));
+      if (
+        currentWorkflowId &&
+        selectedWorkflowIds.has(currentWorkflowId) &&
+        !refusedIds.has(currentWorkflowId)
+      ) {
         resetToNew();
       }
 
-      exitWorkflowSelectionMode();
       setShowBatchDeleteDialog(false);
-    } catch (error) {
-      console.error("Failed to delete workflows:", error);
+      if (refused.length === 0) {
+        exitWorkflowSelectionMode();
+      } else {
+        // The refused ones stay selected, so the delete can be tried again.
+        setSelectedWorkflowIds(refusedIds);
+        setWorkflowImportError(
+          refused
+            .map(({ id, reason }) => {
+              const name = savedWorkflows.find((w) => w.id === id)?.name ?? id;
+              return reason.includes(`'${name}'`) ? reason : `${name}: ${reason}`;
+            })
+            .join(" "),
+        );
+      }
     } finally {
       setIsDeletingWorkflows(false);
     }
   }, [
     selectedWorkflowIds,
+    savedWorkflows,
     fetchWorkflows,
     currentWorkflowId,
     resetToNew,

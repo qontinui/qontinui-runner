@@ -9,6 +9,7 @@ import type { WorkflowDataAdapter, PermittedTrigger, BlockedTrigger } from "@qon
 import type { UnifiedWorkflow, SkillDefinition } from "@qontinui/shared-types/workflow";
 import type { LibraryItem } from "@qontinui/shared-types/library";
 import { getApiBase, tracedFetch } from "@/lib/runner-api";
+import { readErrorText } from "./readErrorText";
 
 export function createRunnerDataAdapter(): WorkflowDataAdapter {
   return {
@@ -159,7 +160,7 @@ export function createRunnerDataAdapter(): WorkflowDataAdapter {
       const res = await tracedFetch(`${getApiBase()}/unified-workflows/${id}`, {
         method: "DELETE",
       });
-      if (!res.ok) throw new Error("Failed to delete workflow");
+      if (!res.ok) throw new Error(await readErrorText(res, "Failed to delete workflow"));
     },
 
     async listWorkflows(): Promise<UnifiedWorkflow[]> {
