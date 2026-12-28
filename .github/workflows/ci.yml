@@ -1091,7 +1091,9 @@ jobs:
       # its own cgroup instead.
       # 32 GB, the size of the Windows pagefile below (was 12 GB until plan
       # 2026-12-21-runner-ubuntu-test-reruns-fall-to-a-hosted-floor-that-cannot-build-the-test-binary):
-      # at 12 GB most hosted builds of 2026-12-21 died while rustc compiled the
+      # at 12 GB seven hosted attempts of 2026-12-21 died in `Build Rust tests`
+      # (runs 50709554086, 50712657215 and 50729416354 attempt 2; 50727479245 and
+      # 50812291039 attempts 2 and 3), where rustc compiles the
       # `qontinui_runner` bin test target. Measured the same day on five hosted
       # builds (run 50893212632): the three with 32 GB finished and used up to
       # 16.3 GB of it; of the two with 12 GB, one died with 0.4 GB of swap left
@@ -1608,9 +1610,11 @@ jobs:
           #     named a configuration nobody has measured. The OOM EVIDENCE
           #     above is still correctly dated to a 16 GB pagefile; it is only
           #     the trailing "keep" size that had gone stale.)
-          #   - Ubuntu OOM-killer is harsher: even with a 12 GB swapfile,
-          #     JOBS=2 still trips the runner-agent shutdown. Drop Ubuntu
-          #     to JOBS=1 for a single-threaded compile.
+          #   - Ubuntu OOM-killer is harsher: with the 12 GB swapfile of the
+          #     time, JOBS=2 still tripped the runner-agent shutdown. Dropped
+          #     Ubuntu to JOBS=1 for a single-threaded compile. The swapfile
+          #     has been 32 GB since 2026-12-26 (#3761); JOBS=2 at that size
+          #     is unmeasured.
           #   - macOS: GitHub-hosted M1/aarch64 runners ship with only
           #     7 GB RAM (confirmed via `sysctl hw.memsize` in the
           #     pre-test diagnostic) — NOT 16 GB like ubuntu/windows.
