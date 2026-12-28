@@ -550,8 +550,8 @@ table "subtasks" {
   // this subtask's dispatch (CI-green / PR-merged / deploy-healthy); `gate_status`
   // mirrors the last-polled coord verdict (open|cleared|failed) OR the
   // runner-side typed block when the call produced no verdict at all
-  // (coord_unreachable = could not ask; coord_error = coord answered and
-  // refused the call). Both nullable —
+  // (coord_unreachable = could not ask; coord_error = coord answered, and
+  // refused the call or gave no verdict). Both nullable —
   // a subtask without an observable external pre-condition carries neither. The
   // gate row is the DURABLE record a restart re-attaches to (no re-registration).
   column "gate_id" {

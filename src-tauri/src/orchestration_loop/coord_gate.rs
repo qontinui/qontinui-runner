@@ -43,10 +43,10 @@
 //!   `GET /coord/agent-gates` exists); its body is a `{gates, …}` ENVELOPE, not
 //!   the bare array the scan indexed, so a 200 matched nothing; and a gate past
 //!   the 500-row cap read as "not listed yet" either way.
-//! - drift verdict → `POST <coord>/mcp` JSON-RPC `tools/call <twin tool>`, the
-//!   same tool the Digital-Twin Explorer's `GET /coord/twin/:subspace/verdict`
-//!   dispatches; we read the raw [`crate::twin_verdict`]-shaped `DriftVerdict`
-//!   envelope's `drift_class` token.
+//! - drift verdict → `POST <coord>/mcp` JSON-RPC `tools/call <twin tool>`, one of
+//!   the tools whose answer carries a drift class ([`drift_subspace_tool`]). We
+//!   read class and coverage ([`interpret_drift_payload`]); an answer that
+//!   settles nothing is a typed error here too, neither drift nor its absence.
 //!
 //! Every live call is best-effort with short timeouts: coord may be unreachable,
 //! and a coord outage must never crash or wedge a run (contract §6 — coord is a
@@ -212,15 +212,19 @@ impl GateStatus {
 pub const GATE_STATUS_COORD_UNREACHABLE: &str = "coord_unreachable";
 
 /// The durable `orchestration.subtasks.gate_status` token for a subtask whose
-/// gate call REACHED coord and still failed — a credential coord chose to
-/// reject, a JSON-RPC error, a malformed payload, an unmapped drift sub-space.
+/// call REACHED coord and brought no answer about the row — a refused or failed
+/// tool, a malformed payload, a drift answer that settles nothing
+/// ([`interpret_drift_payload`]).
 /// Coord is reachable, so [`GATE_STATUS_COORD_UNREACHABLE`] would be a lie (it
 /// points an operator at pairing); but the runner has no answer about this row
 /// either, so it is NOT the legitimate "coord is holding this gate open" wait.
-/// The two tokens are therefore treated identically by the reconciler — retried
-/// every tick, not counted as progress, and INCLUDED in the stall fingerprint —
-/// and differ only in what they tell the operator. A UI reads it per-subtask as
-/// "blocked: coord call failing".
+/// The reconciler therefore treats the two tokens alike — retried every tick,
+/// not counted as progress, and INCLUDED in the stall fingerprint — with one
+/// exception: a drift verify that keeps getting THIS one fails by itself
+/// (`verdict_overdue` in the conductor) and is left out of the fingerprint. A
+/// sub-space coord cannot judge is a fact about the row, and an unreachable coord
+/// is one about the runner. A UI reads it per-subtask as "blocked: no answer from
+/// coord".
 ///
 /// Without it a permanently-failing register/poll was invisible: the retry
 /// counted as progress, the row was excluded from the fingerprint, and the run
@@ -233,11 +237,11 @@ pub const GATE_STATUS_COORD_BLOCKS: [&str; 2] =
     [GATE_STATUS_COORD_UNREACHABLE, GATE_STATUS_COORD_ERROR];
 
 /// Typed failure of a coord gate call. The reconciler branches on the variant,
-/// and BOTH are persisted on the subtask as a visible, stall-counted block:
+/// and EVERY one is persisted on the subtask as a visible block:
 /// [`Unreachable`](CoordGateError::Unreachable) as
-/// [`GATE_STATUS_COORD_UNREACHABLE`], [`Failed`](CoordGateError::Failed) as
+/// [`GATE_STATUS_COORD_UNREACHABLE`], the others, where coord did answer, as
 /// [`GATE_STATUS_COORD_ERROR`]. The variant decides which sentence the operator
-/// reads ("pair this runner" vs "coord refused the call"), never whether the
+/// reads ("pair this runner" vs "coord gave no answer"), never whether the
 /// block is surfaced at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoordGateError {
@@ -245,9 +249,13 @@ pub enum CoordGateError {
     /// the HTTP transport failed before coord answered (connect / timeout).
     /// Nothing about the gate itself is known.
     Unreachable(String),
-    /// Coord answered and the call still failed (non-2xx, JSON-RPC error,
-    /// malformed payload, unmapped sub-space). Coord is reachable; the call is
-    /// retried next tick.
+    /// Coord answered that this runner may not call the tool. Retried next tick
+    /// all the same: coord also says so while it cannot look up whose device is
+    /// asking.
+    Refused(String),
+    /// Coord answered, and either the call failed (non-2xx, JSON-RPC error, the
+    /// tool's own error, malformed payload) or the answer holds no verdict this
+    /// build can act on. Coord is reachable; the call is retried next tick.
     Failed(String),
 }
 
@@ -261,33 +269,143 @@ impl std::fmt::Display for CoordGateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CoordGateError::Unreachable(detail) => write!(f, "coord unreachable: {detail}"),
-            CoordGateError::Failed(detail) => f.write_str(detail),
+            CoordGateError::Refused(detail) | CoordGateError::Failed(detail) => f.write_str(detail),
         }
     }
 }
 
 impl std::error::Error for CoordGateError {}
 
-/// The Digital-Twin `DriftVerdict.drift_class` token, normalized to the only
-/// distinction the verify phase needs: drift vs no-drift. (`none` ⇒ no drift.)
+/// What a twin answer says about drift, normalized to the only distinction the
+/// verify phase needs.
+///
+/// There is no `Unknown` variant, for the reason [`GateStatus`] has none: an
+/// answer that settles neither is not a verdict, and [`interpret_drift_payload`]
+/// fails it typed instead.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriftClass {
-    /// `drift_class == "none"` → Φ holds, no drift.
+    /// Coord looked and saw no drift.
     NoDrift,
-    /// Any non-`none` class (`benign_add`/`pending`/`in_place`/`active_negation`/
-    /// `divergent`/`unknown`) → drift present, remediation needed.
-    Drift(String),
+    /// Coord saw drift → remediation needed.
+    Drift {
+        /// The worst class it saw, the one the ledger records.
+        class: String,
+        /// All it saw, for whoever has to act on it: every drifting surface or
+        /// invariant with its class, or the class alone where the answer has neither.
+        seen: String,
+    },
 }
 
-impl DriftClass {
-    /// Map a coord `drift_class` wire token to the verify distinction.
-    pub fn from_drift_class_token(token: &str) -> DriftClass {
-        if token.trim().eq_ignore_ascii_case("none") {
-            DriftClass::NoDrift
-        } else {
-            DriftClass::Drift(token.trim().to_string())
+/// How bad a drift class is, `0` meaning no drift, so that the worst of several
+/// can be named. The order is coord's own (`CanonicalDriftClass::severity_rank`
+/// in its `twin_verdict.rs`); `config` answers in words of its own (`drift_class`
+/// in its `config_observation_watcher.rs`), placed here beside their equals.
+///
+/// `None` is a class that settles nothing: coord's `unknown`, and every token
+/// this build does not know. A class coord adds later is then a visible error
+/// instead of a guess.
+fn drift_severity(class: &str) -> Option<u8> {
+    Some(match class {
+        "none" | "ok" => 0,
+        "benign_add" | "orphaned-env" => 1,
+        "pending" | "in_place" | "missing-env" | "flag-mismatch" => 2,
+        "active_negation" | "divergent" | "missing-secret-grant" => 3,
+        _ => return None,
+    })
+}
+
+/// Read a twin tool's answer as a verdict on `subspace` — the pure half of
+/// [`CoordGateClient::drift_verdict`].
+///
+/// The class stands at the top of the answer, or once in each entry of
+/// `surfaces` (`health`, `release`). `client_telemetry` has one at the top that
+/// leaves out what coord could not read, so its `invariants` are read instead.
+/// Any drift coord saw is drift, and the worst class is the one named. "No drift"
+/// needs every part to say so AFTER LOOKING, at any coverage above 0: a class that
+/// settles nothing, "no drift" with no coverage, an answer without a class and an
+/// empty list of surfaces are all errors. Taken for drift, such an answer sent
+/// workers to remediate something nobody had seen; taken for its absence, it would
+/// pass the verify.
+///
+/// The error names the classes and surfaces that settle nothing, with coord's
+/// `unknown_reason`, and leaves the rest of the answer out: it can be large, and
+/// the error is logged and stored on the row.
+fn interpret_drift_payload(
+    subspace: &str,
+    payload: &serde_json::Value,
+) -> Result<DriftClass, CoordGateError> {
+    let parts: Vec<(String, &serde_json::Value)> =
+        match payload.get("surfaces").and_then(|s| s.as_array()) {
+            Some(surfaces) if payload.get("drift_class").is_none() => surfaces
+                .iter()
+                .map(|part| {
+                    // `release` has several entries of one surface, told apart by the target.
+                    let name = ["surface", "target"]
+                        .iter()
+                        .filter_map(|key| part.pointer(&format!("/components/{key}"))?.as_str())
+                        .map(|name| format!("{name} "))
+                        .collect();
+                    (name, part)
+                })
+                .collect(),
+            // Only the key that an invariant also has at the top says its name.
+            _ if payload.get("invariants").is_some() => payload
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(_, part)| part.get("drift_class").is_some())
+                .map(|(name, part)| (format!("{name} "), part))
+                .collect(),
+            _ => vec![(String::new(), payload)],
+        };
+    let mut worst: Option<(u8, String)> = None;
+    let mut seen: Vec<String> = Vec::new();
+    let mut open: Vec<String> = Vec::new();
+    for (name, part) in &parts {
+        let class = part
+            .get("drift_class")
+            .and_then(|c| c.as_str())
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let looked = part
+            .get("coverage")
+            .and_then(|c| c.as_f64())
+            .is_some_and(|c| c > 0.0);
+        match drift_severity(&class) {
+            Some(0) if looked => {}
+            Some(0) => open.push(format!("{name}class `{class}` with no coverage")),
+            Some(rank) => {
+                seen.push(format!("{name}`{class}`"));
+                if worst.as_ref().is_none_or(|(w, _)| rank > *w) {
+                    worst = Some((rank, class));
+                }
+            }
+            None if class.is_empty() => open.push(format!("{name}no drift class")),
+            None => open.push(format!("{name}class `{class}`")),
         }
     }
+    if let Some((_, class)) = worst {
+        return Ok(DriftClass::Drift {
+            class,
+            seen: seen.join(", "),
+        });
+    }
+    if parts.is_empty() {
+        open.push("no surface".to_string());
+    }
+    if open.is_empty() {
+        return Ok(DriftClass::NoDrift);
+    }
+    let reason = payload
+        .get("unknown_reason")
+        .and_then(|r| r.as_str())
+        .map(|r| format!(" ({r})"))
+        .unwrap_or_default();
+    Err(CoordGateError::Failed(format!(
+        "coord's answer settles nothing about the twin sub-space `{subspace}`: {}{reason}",
+        open.join(", ")
+    )))
 }
 
 // ============================================================================
@@ -383,7 +501,8 @@ pub fn classify_gate(expected_output: &str, repo: Option<&str>) -> Option<GatePr
 
 /// `true` when `expected_output` describes the Digital-Twin DriftVerdict verify
 /// (`DriftVerdict shows no drift`, `drift verdict`, `no drift`). Used by the
-/// reconciler's verify path; case-insensitive.
+/// reconciler's verify path; case-insensitive. A row that only names the digital
+/// twin (work on its page, say) is no verify: its report completes it.
 pub fn classify_drift_verify(expected_output: &str) -> bool {
     is_drift_verify(&expected_output.to_ascii_lowercase())
 }
@@ -393,7 +512,7 @@ fn is_drift_verify(lower: &str) -> bool {
         || lower.contains("drift verdict")
         || (lower.contains("drift") && lower.contains("no drift"))
         || lower.contains("shows no drift")
-        || lower.contains("digital twin")
+        || (lower.contains("digital twin") && lower.contains("verdict"))
 }
 
 /// Parse a `key=value` or `key:value` token (whitespace-delimited) out of free
@@ -450,12 +569,11 @@ fn parse_pr_number(text: &str) -> Option<i64> {
 /// fake that returns scripted gate statuses / drift verdicts WITHOUT a live coord.
 ///
 /// All three methods are best-effort and never a hard stop for the run, but the
-/// error is TYPED, and BOTH variants are persisted on the subtask so the block
-/// is visible and stall-counted: [`CoordGateError::Unreachable`] (no credential
-/// / transport failed) as [`GATE_STATUS_COORD_UNREACHABLE`],
-/// [`CoordGateError::Failed`] (coord answered and refused the call) as
-/// [`GATE_STATUS_COORD_ERROR`]. The type decides which sentence the operator
-/// reads, not whether the failure is recorded.
+/// error is TYPED, and every variant is persisted on the subtask so the block is
+/// visible: [`CoordGateError::Unreachable`] (no credential / transport failed) as
+/// [`GATE_STATUS_COORD_UNREACHABLE`], the others (coord answered, and refused the
+/// call, failed it or settled nothing) as [`GATE_STATUS_COORD_ERROR`]. The type
+/// decides which sentence the operator reads, not whether the failure is recorded.
 ///
 /// `Failed` used to be logged and retried with NO row change, which is the hole
 /// the typed block closed: the retry read as progress, so a run whose every
@@ -483,13 +601,17 @@ pub trait CoordGateClient: Send + Sync {
 
 /// The twin sub-space a DriftVerdict verify reads when the `expected_output`
 /// doesn't name one. `health` is the broadest fleet-wide snapshot — a meaningful
-/// whole-system "no drift" check for a generic verify subtask.
+/// whole-system "no drift" check for a generic verify subtask. Read as the
+/// default it is only a check: drift then fails the verify instead of being
+/// remediated, since the plan did not ask for the fleet to be repaired.
 pub const DEFAULT_DRIFT_SUBSPACE: &str = "health";
 
-/// Map a twin sub-space id to the coord MCP snapshot tool that answers it (the
-/// same mapping `twin_routes::subspace_tool` uses). `None` for an unmapped /
-/// parameterized sub-space.
-fn drift_subspace_tool(subspace: &str) -> Option<&'static str> {
+/// Map a twin sub-space id to the coord MCP tool that answers it with a drift
+/// class and needs no argument. `None` for every other sub-space, `worktree`
+/// among them: `coord_list_worktrees` is a listing and has no class. Which of
+/// these tools a runner may call is coord's to say, when it is called
+/// ([`CoordGateError::Refused`]).
+pub(super) fn drift_subspace_tool(subspace: &str) -> Option<&'static str> {
     Some(match subspace {
         "release" => "coord_query_release_state",
         "schema" => "coord_query_migration_state",
@@ -499,9 +621,8 @@ fn drift_subspace_tool(subspace: &str) -> Option<&'static str> {
         "health" => "coord_query_health",
         "deps" => "coord_query_dependency_state",
         "route_serving" => "coord_query_route_serving_drift",
-        "auth" => "coord_query_auth_config",
+        "auth" => "coord_query_auth_drift",
         "client_telemetry" => "coord_query_client_telemetry_drift",
-        "worktree" => "coord_list_worktrees",
         _ => return None,
     })
 }
@@ -594,20 +715,45 @@ impl LiveCoordGateClient {
         let env: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
             CoordGateError::Failed(format!("coord_gate: tools/call {tool_name} parse: {e}"))
         })?;
-        if let Some(err) = env.get("error") {
-            return Err(CoordGateError::Failed(format!(
-                "coord_gate: tools/call {tool_name} JSON-RPC error: {err}"
-            )));
-        }
-        // The MCP envelope wraps the tool result under `result`. A coord tool's
-        // structured payload arrives either directly as `result` or under
-        // `result.structuredContent` / the first `result.content[].text` JSON.
-        let result = env
-            .get("result")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-        Ok(extract_tool_payload(result))
+        read_tool_answer(tool_name, &env)
     }
+}
+
+/// Read the JSON-RPC answer to a `tools/call`: the tool's payload, or the error
+/// that came in its place. Coord sends a refusal, and a tool's own error, as a
+/// `result` with `isError` over HTTP 200, so nothing but that flag tells them
+/// from an answer.
+fn read_tool_answer(
+    tool_name: &str,
+    env: &serde_json::Value,
+) -> Result<serde_json::Value, CoordGateError> {
+    let what = format!("coord_gate: tools/call {tool_name}");
+    if let Some(err) = env.get("error") {
+        let message = err.get("message").and_then(|m| m.as_str());
+        return Err(CoordGateError::Failed(format!(
+            "{what} JSON-RPC error: {}",
+            first_line(message.unwrap_or("no message"))
+        )));
+    }
+    // The MCP envelope wraps the tool result under `result`. A coord tool's
+    // structured payload arrives either directly as `result` or under
+    // `result.structuredContent` / the first `result.content[].text` JSON.
+    let result = env
+        .get("result")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    if result.get("isError").and_then(|e| e.as_bool()) != Some(true) {
+        return Ok(extract_tool_payload(result));
+    }
+    let text = result.pointer("/content/0/text").and_then(|t| t.as_str());
+    let detail = format!("{what}: {}", first_line(text.unwrap_or("no message")));
+    let code = result
+        .pointer("/structuredContent/error")
+        .and_then(|c| c.as_str());
+    Err(match code {
+        Some("tool_not_available_to_principal") => CoordGateError::Refused(detail),
+        _ => CoordGateError::Failed(detail),
+    })
 }
 
 /// Best-effort extraction of a coord MCP tool's structured payload from the
@@ -754,16 +900,7 @@ impl CoordGateClient for LiveCoordGateClient {
             ))
         })?;
         let payload = self.mcp_tools_call(tool, json!({})).await?;
-        // The DriftVerdict envelope's top-level `drift_class` is the wire token.
-        let token = payload
-            .get("drift_class")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                CoordGateError::Failed(format!(
-                    "coord_gate: drift verdict has no drift_class: {payload}"
-                ))
-            })?;
-        Ok(DriftClass::from_drift_class_token(token))
+        interpret_drift_payload(subspace, &payload)
     }
 }
 
@@ -872,8 +1009,12 @@ mod tests {
         assert!(classify_gate("DriftVerdict shows no drift", None).is_none());
         // A drift verify that ALSO says "CI green" must still not be a CI gate.
         assert!(classify_gate("digital twin DriftVerdict no drift, CI green", None).is_none());
-        // Non-drift text is not a verify.
+        // Non-drift text is not a verify, the digital twin's own page included.
         assert!(!classify_drift_verify("a green PR"));
+        assert!(classify_drift_verify("the digital twin verdict is clean"));
+        assert!(!classify_drift_verify(
+            "the Digital Twin page lists the new part"
+        ));
     }
 
     // --- predicate JSON shape (matches coord's tagged GatePredicate) --------
@@ -1015,20 +1156,267 @@ mod tests {
         assert!(interpret_inspect_payload("g1", &json!({"verdict": "quantum"})).is_err());
     }
 
+    /// Coord sends all of these over HTTP 200.
     #[test]
-    fn drift_class_none_is_no_drift() {
-        assert_eq!(
-            DriftClass::from_drift_class_token("none"),
-            DriftClass::NoDrift
-        );
-        assert_eq!(
-            DriftClass::from_drift_class_token("NONE"),
-            DriftClass::NoDrift
-        );
-        match DriftClass::from_drift_class_token("active_negation") {
-            DriftClass::Drift(c) => assert_eq!(c, "active_negation"),
-            other => panic!("expected Drift, got {other:?}"),
+    fn a_tool_that_answers_with_an_error_has_no_payload() {
+        let read = |env| read_tool_answer("coord_query_health", &env);
+        for no_error in [json!({"isError": false}), json!({})] {
+            let mut result = no_error;
+            result["content"] = json!([]);
+            result["structuredContent"] = json!({"drift_class": "none"});
+            assert_eq!(
+                read(json!({ "result": result })),
+                Ok(json!({"drift_class": "none"}))
+            );
         }
+        let error = |code: &str| {
+            json!({"result": {
+                "isError": true,
+                "content": [{"type": "text", "text": "not for you\n\n{\"error\": 1}"}],
+                "structuredContent": {"error": code},
+            }})
+        };
+        let said = "coord_gate: tools/call coord_query_health: not for you".to_string();
+        assert_eq!(
+            read(error("tool_not_available_to_principal")),
+            Err(CoordGateError::Refused(said.clone()))
+        );
+        assert_eq!(
+            read(error("unknown_argument")),
+            Err(CoordGateError::Failed(said))
+        );
+        assert_eq!(
+            read(json!({"error": {"code": -32601, "message": "no such\nmethod", "data": {}}})),
+            Err(CoordGateError::Failed(
+                "coord_gate: tools/call coord_query_health JSON-RPC error: no such".to_string()
+            ))
+        );
+    }
+
+    fn drift(class: &str, seen: &str) -> DriftClass {
+        DriftClass::Drift {
+            class: class.to_string(),
+            seen: seen.to_string(),
+        }
+    }
+
+    fn verdict(payload: serde_json::Value) -> Result<DriftClass, String> {
+        interpret_drift_payload("deps", &payload).map_err(|e| {
+            assert!(!e.is_unreachable(), "coord did answer: {e}");
+            e.to_string()
+        })
+    }
+
+    /// Every class coord sends, canonical and `config`'s own, once each.
+    #[test]
+    fn a_class_coord_settled_is_read_as_drift_or_its_absence() {
+        for class in ["none", "ok", " NONE "] {
+            assert_eq!(
+                verdict(json!({"drift_class": class, "coverage": 0.2})),
+                Ok(DriftClass::NoDrift),
+                "{class}"
+            );
+        }
+        for class in [
+            "benign_add",
+            "pending",
+            "in_place",
+            "active_negation",
+            "divergent",
+            "orphaned-env",
+            "missing-env",
+            "flag-mismatch",
+            "missing-secret-grant",
+        ] {
+            // At coverage 0 too: `config` answers its worst class beside the
+            // coverage of the part it could see least of, and what it saw, it saw.
+            for coverage in [0.0, 1.0] {
+                assert_eq!(
+                    verdict(json!({"drift_class": class, "coverage": coverage})),
+                    Ok(drift(class, &format!("`{class}`"))),
+                    "{class} at {coverage}"
+                );
+            }
+        }
+    }
+
+    /// Neither drift, which would send a worker to remediate something nobody
+    /// saw, nor its absence, which would complete the verify.
+    #[test]
+    fn an_answer_that_settles_nothing_is_an_error_that_says_what_is_missing() {
+        for (payload, missing) in [
+            (
+                json!({"drift_class": "unknown", "coverage": 0.35}),
+                "class `unknown`",
+            ),
+            (
+                json!({"drift_class": "quantum", "coverage": 1.0}),
+                "class `quantum`",
+            ),
+            (
+                json!({"drift_class": "", "coverage": 1.0}),
+                "no drift class",
+            ),
+            (
+                json!({"drift_class": "none", "coverage": 0.0}),
+                "class `none` with no coverage",
+            ),
+            (
+                json!({"drift_class": "ok", "coverage": 0}),
+                "class `ok` with no coverage",
+            ),
+            // A clean answer that does not say how much was looked at.
+            (
+                json!({"drift_class": "none"}),
+                "class `none` with no coverage",
+            ),
+            (json!({"devices": []}), "no drift class"),
+            (json!([]), "no drift class"),
+            (json!(null), "no drift class"),
+            (json!({"surfaces": []}), "no surface"),
+        ] {
+            assert_eq!(
+                verdict(payload),
+                Err(format!(
+                    "coord's answer settles nothing about the twin sub-space `deps`: {missing}"
+                ))
+            );
+        }
+    }
+
+    /// `health` and `release` answer per surface: drift anywhere is drift, and
+    /// its absence needs every surface.
+    #[test]
+    fn a_per_surface_answer_is_read_by_its_worst_surface() {
+        let surface = |name: &str, class: &str, coverage: f64| {
+            json!({
+                "drift_class": class,
+                "coverage": coverage,
+                "components": {"surface": name},
+            })
+        };
+        assert_eq!(
+            verdict(json!({"surfaces": [
+                surface("coord-prod", "none", 1.0),
+                surface("web-prod", "none", 1.0),
+            ]})),
+            Ok(DriftClass::NoDrift)
+        );
+        for (mild, bad) in [
+            ("benign_add", "pending"),
+            ("orphaned-env", "in_place"),
+            ("in_place", "divergent"),
+            ("pending", "active_negation"),
+            ("missing-env", "missing-secret-grant"),
+            ("flag-mismatch", "missing-secret-grant"),
+        ] {
+            for [first, second] in [[mild, bad], [bad, mild]] {
+                assert_eq!(
+                    verdict(json!({"surfaces": [
+                        surface("vercel", "unknown", 0.0),
+                        surface("ecs", first, 0.4),
+                        surface("npm", second, 0.4),
+                    ]})),
+                    Ok(drift(bad, &format!("ecs `{first}`, npm `{second}`"))),
+                    "{first}, then {second}"
+                );
+            }
+        }
+        assert_eq!(
+            verdict(json!({
+                "surfaces": [
+                    surface("npm", "none", 0.35),
+                    surface("ecs", "unknown", 0.25),
+                    surface("vercel", "none", 0.0),
+                ],
+                "unknown_reason": "release observer disabled",
+            })),
+            Err(
+                "coord's answer settles nothing about the twin sub-space `deps`: \
+                 ecs class `unknown`, vercel class `none` with no coverage \
+                 (release observer disabled)"
+                    .to_string()
+            )
+        );
+        let mut web = surface("ecs", "pending", 0.4);
+        web["components"]["target"] = json!("prod/web");
+        assert_eq!(
+            verdict(json!({"surfaces": [web]})),
+            Ok(drift("pending", "ecs prod/web `pending`"))
+        );
+        // A class at the top is the tool's own verdict over its surfaces.
+        assert_eq!(
+            verdict(json!({
+                "drift_class": "none",
+                "coverage": 0.4,
+                "surfaces": [surface("ecs", "pending", 1.0)],
+            })),
+            Ok(DriftClass::NoDrift)
+        );
+    }
+
+    /// Coord's class for `client_telemetry` is the worst of the invariants it
+    /// could read, and its coverage their mean, so a clean one hides the others.
+    #[test]
+    fn an_invariant_that_coord_could_not_read_is_not_clean() {
+        let telemetry = |class: &str, coverage: f64, invariants: [(&str, &str, f64); 3]| {
+            let mut answer = json!({
+                "drift_class": class,
+                "coverage": coverage,
+                "components": {"coverage_rule": "mean_over_invariants"},
+                "invariants": [],
+            });
+            for (name, class, coverage) in invariants {
+                let part = json!({
+                    "drift_class": class,
+                    "coverage": coverage,
+                    "components": {"surface": "web"},
+                });
+                answer[name] = part.clone();
+                answer["invariants"].as_array_mut().unwrap().push(part);
+            }
+            verdict(answer)
+        };
+        assert_eq!(
+            telemetry(
+                "none",
+                1.0,
+                [
+                    ("cors_health", "none", 1.0),
+                    ("error_budget", "none", 1.0),
+                    ("host_integrity", "none", 1.0),
+                ]
+            ),
+            Ok(DriftClass::NoDrift)
+        );
+        assert_eq!(
+            telemetry(
+                "none",
+                0.33,
+                [
+                    ("cors_health", "unknown", 0.0),
+                    ("error_budget", "unknown", 0.0),
+                    ("host_integrity", "none", 1.0),
+                ]
+            ),
+            Err(
+                "coord's answer settles nothing about the twin sub-space `deps`: \
+                 cors_health class `unknown`, error_budget class `unknown`"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            telemetry(
+                "in_place",
+                0.67,
+                [
+                    ("cors_health", "unknown", 0.0),
+                    ("error_budget", "in_place", 1.0),
+                    ("host_integrity", "none", 1.0),
+                ]
+            ),
+            Ok(drift("in_place", "error_budget `in_place`"))
+        );
     }
 
     #[test]
@@ -1042,13 +1430,27 @@ mod tests {
     }
 
     #[test]
-    fn drift_subspace_tool_maps_health() {
-        assert_eq!(drift_subspace_tool("health"), Some("coord_query_health"));
-        assert_eq!(
-            drift_subspace_tool("schema"),
-            Some("coord_query_migration_state")
-        );
-        assert_eq!(drift_subspace_tool("definitely-unknown"), None);
+    fn drift_subspace_tool_maps_only_tools_that_answer_with_a_class() {
+        for (subspace, tool) in [
+            ("release", Some("coord_query_release_state")),
+            ("schema", Some("coord_query_migration_state")),
+            ("infra", Some("coord_query_infra_drift")),
+            ("infra_health", Some("coord_query_infra_health_drift")),
+            ("config", Some("coord_query_config_state")),
+            ("health", Some("coord_query_health")),
+            ("deps", Some("coord_query_dependency_state")),
+            ("route_serving", Some("coord_query_route_serving_drift")),
+            // Not `coord_query_auth_config`, which describes the pool and judges nothing.
+            ("auth", Some("coord_query_auth_drift")),
+            (
+                "client_telemetry",
+                Some("coord_query_client_telemetry_drift"),
+            ),
+            ("worktree", None),
+            ("definitely-unknown", None),
+        ] {
+            assert_eq!(drift_subspace_tool(subspace), tool, "{subspace}");
+        }
     }
 
     #[test]

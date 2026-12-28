@@ -156,13 +156,14 @@ pub struct Subtask {
     /// (`coord_unreachable`: it could not ask — no device credential, a dead
     /// transport, a 401/408/429/5xx) and
     /// [`GATE_STATUS_COORD_ERROR`](super::coord_gate::GATE_STATUS_COORD_ERROR)
-    /// (`coord_error`: coord answered and refused the call, or sent a verdict
-    /// this build does not understand). `None` until the gate is first polled.
+    /// (`coord_error`: coord answered, and refused the call or gave no verdict
+    /// this build can act on). `None` until the gate is first polled.
     /// `cleared` ⇒ unblock + dispatch; `failed` ⇒ the subtask is failed (coord's
     /// `withdrawn` / `misconfigured` verdicts land here too — a gate that will
     /// never clear); either coord-block token ⇒ the call is retried every tick
     /// and the row COUNTS toward the run's stall fingerprint (it is not
-    /// legitimately waiting on anything coord said). The full token set is
+    /// legitimately waiting on anything coord said), except that a drift verify
+    /// which keeps getting `coord_error` fails by itself. The full token set is
     /// `open | cleared | failed | coord_unreachable | coord_error`; the column
     /// is plain nullable `text` with no CHECK, so this doc and the matching
     /// comment in `atlas/schema.hcl` are the only enumeration there is.
