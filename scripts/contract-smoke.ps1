@@ -17,6 +17,11 @@
 #       answering "Unknown step type", and refuses one that carries a `tabId`
 #       of its own (read from the step's own answer: the route answers 200 for
 #       a batch that ran, so its status cannot say)
+#   6.  component captures, the durable component baselines and
+#       `matches_isolated_render` in /vision/assert, over a component mounted
+#       on this runner; every one of those doors refuses a foreign browser
+#       origin; and the SDK capture relay answers 502, never 200, for a stub
+#       app whose 2xx is not a capture
 #
 # Two launch modes:
 #
@@ -131,6 +136,17 @@ if (-not (Test-Path $EffectProbeLib)) {
     exit 1
 }
 . $EffectProbeLib
+
+# Probe 6's verdicts (component captures, component baselines,
+# `matches_isolated_render`, the capture relay, their origin guard) and the stub
+# SDK app its relay cases dispatch to. Mutation-tested by
+# scripts/tests/test-component-capture-probe.ps1.
+$ComponentCaptureProbeLib = Join-Path $PSScriptRoot "lib/component-capture-probe.ps1"
+if (-not (Test-Path $ComponentCaptureProbeLib)) {
+    Write-Host "ERROR: missing $ComponentCaptureProbeLib -- contract-smoke cannot evaluate the component-capture probe." -ForegroundColor Red
+    exit 1
+}
+. $ComponentCaptureProbeLib
 
 # ---------------------------------------------------------------------------
 # Installed-exe locator (published-build parity leg).
@@ -538,7 +554,8 @@ function Invoke-ProbeOnce {
         [string]$Method,
         [string]$Url,
         [string]$Body = $null,
-        [int]$TimeoutSec = 10
+        [int]$TimeoutSec = 10,
+        [hashtable]$Headers = $null
     )
     try {
         $params = @{
@@ -548,6 +565,7 @@ function Invoke-ProbeOnce {
             TimeoutSec      = $TimeoutSec
             ErrorAction     = "Stop"
         }
+        if ($Headers) { $params.Headers = $Headers }
         if ($Body) {
             $params.ContentType = "application/json"
             $params.Body        = $Body
@@ -1132,7 +1150,16 @@ if ($DirectExe) {
 # Run all probes inside try/finally so we always stop the runner.
 # ---------------------------------------------------------------------------
 $exitCode = 0
+$stubApp = $null
 try {
+    # Which build answered: a smoke result is evidence about one binary, and in
+    # supervisor mode without -Rebuild that binary is whatever a slot last built.
+    $buildRes = Invoke-Probe -Method "GET" -Url (($runnerBase -replace '/ui-bridge$', '') + "/health")
+    $buildInfo = ConvertFrom-ProbeBody $buildRes[1]
+    if ($buildInfo -and $buildInfo.data) { $buildInfo = $buildInfo.data }
+    Write-Host "Runner under test: gitSha=$($buildInfo.gitSha) buildId=$($buildInfo.buildId)"
+    Write-Host ""
+
     # Warm-up: prime the cold OCR/VLM models so the first *measured* slow-route
     # request is warm. Belt-and-suspenders -- the per-route timeout bump alone
     # makes the gate deterministic; warm-up failures are non-fatal. Skipped for
@@ -1660,6 +1687,215 @@ try {
         Record "FAIL" "POST" $stepProbeName "exception: $($_.Exception.Message)"
         $exitCode = 1
     }
+
+    # -----------------------------------------------------------------------
+    # Probe 6: component captures, component baselines, matches_isolated_render.
+    #
+    # Plan 2026-11-13-ui-bridge-matches-isolated-render-assertion, Phase 3.
+    # The route walk above sends the capture routes `dummy-id`, so it only ever
+    # sees their refusal. Like Probe 2b, this one never SKIPs: it shows the
+    # terminal page, whose `terminal-page` component owns registered elements,
+    # and captures that.
+    # The verdicts live in lib/component-capture-probe.ps1.
+    # -----------------------------------------------------------------------
+    function _recordProblems([string]$Method, [string]$Name, $Problems, [string]$Ok) {
+        if ($Problems.Count -gt 0) {
+            Record "FAIL" $Method $Name ($Problems -join "; ")
+            $script:exitCode = 1
+        } else {
+            Record "PASS" $Method $Name $Ok
+        }
+    }
+    # Windows PowerShell 5.1 sends a string body as Latin-1, which is not valid
+    # UTF-8 JSON once a capture carries any other character: escape them.
+    function _asciiJson($Value) {
+        $json = $Value | ConvertTo-Json -Depth 100 -Compress
+        return [regex]::Replace($json, '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
+    }
+    function _isolatedRenderBody([string]$Component, [string]$Baseline, $Captures) {
+        $req = @{ assertions = @(@{ type = "matches_isolated_render"; component = $Component; baseline = $Baseline }) }
+        if ($Captures) { $req.componentCaptures = $Captures }
+        return (_asciiJson $req)
+    }
+
+    $baselineUrl = "$runnerBase/vision/component-baseline"
+    $assertUrl = "$runnerBase/vision/assert"
+    $baselineRun = [System.Guid]::NewGuid().ToString("N").Substring(0, 12)
+    try {
+        $captureComp = $null
+        $whyNot = ""
+        $shownTab = Invoke-Probe -Method "POST" -Url "$runnerBase/control/activate-tab/terminal"
+        for ($attempt = 1; $attempt -le 20 -and -not $captureComp; $attempt++) {
+            if ($attempt -gt 1) { Start-Sleep -Milliseconds 250 }
+            $listed = ConvertFrom-ProbeBody (Invoke-Probe -Method "GET" -Url "$runnerBase/control/components")[1]
+            $arr = if ($listed.data.components) { @($listed.data.components) } else { @($listed.data) }
+            $listedComp = $arr | Where-Object { $_.id -eq 'terminal-page' } | Select-Object -First 1
+            $whyNot = "not registered"
+            if (-not $listedComp) { continue }
+            $whyNot = "it has no elementIds"
+            if (@($listedComp.elementIds | Where-Object { $_ }).Count -eq 0) { continue }
+            $shown = Invoke-Probe -Method "GET" -Url "$runnerBase/control/component/terminal-page/capture"
+            $whyNot = (Get-CaptureProblems -Status $shown[0] -Body $shown[1] -Kind 'component' -Id 'terminal-page') -join '; '
+            if (-not $whyNot) { $captureComp = $listedComp }
+        }
+        if (-not $captureComp) {
+            Record "FAIL" "GET" "/control/component/:id/capture" "terminal-page could not be captured after 20 polls (activate-tab/terminal answered $($shownTab[0])): $whyNot"
+            $exitCode = 1
+        } else {
+            $cid = [string]$captureComp.id
+            # The element that is rendered: a component can own hidden ones too.
+            $eid = [string]@($captureComp.elementIds)[0]
+            foreach ($candidate in @($captureComp.elementIds)) {
+                $shown = Invoke-Probe -Method "GET" -Url "$runnerBase/control/element/$([System.Uri]::EscapeDataString([string]$candidate))/capture"
+                if ((Get-CaptureProblems -Status $shown[0] -Body $shown[1] -Kind 'element' -Id ([string]$candidate)).Count -eq 0) { $eid = [string]$candidate; break }
+            }
+            $captureUrl = "$runnerBase/control/component/$([System.Uri]::EscapeDataString($cid))/capture"
+
+            $elRes = Invoke-Probe -Method "GET" -Url "$runnerBase/control/element/$([System.Uri]::EscapeDataString($eid))/capture"
+            _recordProblems "GET" "/control/element/:id/capture" (Get-CaptureProblems -Status $elRes[0] -Body $elRes[1] -Kind 'element' -Id $eid) "ComponentCapture of element $eid"
+            $capRes = Invoke-Probe -Method "GET" -Url $captureUrl
+            $capProblems = Get-CaptureProblems -Status $capRes[0] -Body $capRes[1] -Kind 'component' -Id $cid
+            _recordProblems "GET" "/control/component/:id/capture" $capProblems "ComponentCapture of component $cid"
+
+            if ($capProblems.Count -eq 0) {
+                # Unregistered baseline: a typed unknown, never a pass.
+                $res = Invoke-Probe -Method "POST" -Url $assertUrl -Body (_isolatedRenderBody $cid "contract-smoke/absent@$baselineRun" $null) -TimeoutSec 30
+                _recordProblems "POST" "/vision/assert (isolated: unregistered)" (Get-IsolatedRenderProblems -Status $res[0] -Body $res[1] -Outcomes @('unknown') -UnknownCode 'input_missing' -BaselineStatus 'not_registered' -CaptureSource 'not_needed') "unknown{input_missing}, baseline not_registered"
+
+                # Store the live render, then let the runner fetch its own
+                # in-situ capture and compare. The page may still be settling
+                # between the two captures, so the pair is retried whole.
+                $name = "contract-smoke/$cid--live@$baselineRun"
+                $liveProblems = $null
+                for ($attempt = 1; $attempt -le 3; $attempt++) {
+                    if ($attempt -gt 1) {
+                        Start-Sleep -Milliseconds 500
+                        $capRes = Invoke-Probe -Method "GET" -Url $captureUrl
+                    }
+                    $capture = (ConvertFrom-ProbeBody $capRes[1]).data
+                    $store = Invoke-Probe -Method "POST" -Url $baselineUrl -Body (_asciiJson @{ name = $name; storyId = "$cid--live"; capture = $capture })
+                    $res = Invoke-Probe -Method "POST" -Url $assertUrl -Body (_isolatedRenderBody $cid $name $null) -TimeoutSec 30
+                    $liveProblems = Get-IsolatedRenderProblems -Status $res[0] -Body $res[1] -Outcomes @('passed') -ToleratedUnknown $NameNotePatterns -BaselineStatus 'loaded' -CaptureSource 'fetched'
+                    if ($liveProblems.Count -eq 0) { break }
+                }
+
+                $stored = (ConvertFrom-ProbeBody $store[1]).data
+                $problems = [string[]]@()
+                if ($store[0] -ne 200) { $problems += "$($store[0]) (expected 200): $(Get-ProbeBodyExcerpt $store[1])" }
+                elseif ("$($stored.name)" -ne $name) { $problems += "stored under '$($stored.name)', expected '$name'" }
+                elseif ([int]$stored.nodeCount -ne @($capture.nodes).Count) { $problems += "nodeCount=$($stored.nodeCount), sent $(@($capture.nodes).Count)" }
+                _recordProblems "POST" "/vision/component-baseline" $problems "stored $($stored.nodeCount) nodes"
+
+                $get = Invoke-Probe -Method "GET" -Url "${baselineUrl}?name=$([System.Uri]::EscapeDataString($name))"
+                $got = (ConvertFrom-ProbeBody $get[1]).data
+                $problems = [string[]]@()
+                if ($get[0] -ne 200) { $problems += "$($get[0]) (expected 200): $(Get-ProbeBodyExcerpt $get[1])" }
+                elseif ("$($got.name)" -ne $name) { $problems += "read back '$($got.name)', expected '$name'" }
+                elseif (@($got.capture.nodes).Count -ne @($capture.nodes).Count) { $problems += "read back $(@($got.capture.nodes).Count) nodes, stored $(@($capture.nodes).Count)" }
+                _recordProblems "GET" "/vision/component-baseline?name=" $problems "read back whole"
+
+                $list = Invoke-Probe -Method "GET" -Url "$runnerBase/vision/component-baselines"
+                $names = @((ConvertFrom-ProbeBody $list[1]).data.baselines | ForEach-Object { "$($_.name)" })
+                $problems = [string[]]@()
+                if ($list[0] -ne 200) { $problems += "$($list[0]) (expected 200): $(Get-ProbeBodyExcerpt $list[1])" }
+                elseif ($names -notcontains $name) { $problems += "'$name' is not listed" }
+                _recordProblems "GET" "/vision/component-baselines" $problems "lists the stored baseline"
+
+                $miss = Invoke-Probe -Method "GET" -Url "${baselineUrl}?name=contract-smoke-absent-$baselineRun"
+                $problems = [string[]]@()
+                if ($miss[0] -ne 404 -or "$((ConvertFrom-ProbeBody $miss[1]).error)" -notmatch '^no component baseline is stored') {
+                    $problems += "$($miss[0]) (expected the handler's own 404): $(Get-ProbeBodyExcerpt $miss[1])"
+                }
+                _recordProblems "GET" "/vision/component-baseline?name= (absent)" $problems "404 from the handler"
+
+                $bad = Invoke-Probe -Method "POST" -Url $baselineUrl -Body (_asciiJson @{ name = "bad`nname"; capture = $capture })
+                $problems = [string[]]@()
+                if ($bad[0] -ne 400) { $problems += "$($bad[0]) (expected 400): $(Get-ProbeBodyExcerpt $bad[1])" }
+                _recordProblems "POST" "/vision/component-baseline (bad name)" $problems "400 for a control character"
+
+                _recordProblems "POST" "/vision/assert (isolated: fetched)" $liveProblems "outcome=$(@((ConvertFrom-ProbeBody $res[1]).data.results)[0].outcome), no findings: baseline loaded, in-situ capture fetched"
+
+                # The same render with every note cleared on both sides: nothing
+                # is undecided, so this one must reach `passed`.
+                $clean = (ConvertFrom-ProbeBody $capRes[1]).data
+                $clean.unknownChecks = @()
+                $cleanName = "contract-smoke/$cid--clean@$baselineRun"
+                $cleanStore = Invoke-Probe -Method "POST" -Url $baselineUrl -Body (_asciiJson @{ name = $cleanName; capture = $clean })
+                $res = Invoke-Probe -Method "POST" -Url $assertUrl -Body (_isolatedRenderBody $cid $cleanName @{ $cid = $clean }) -TimeoutSec 30
+                $problems = Get-IsolatedRenderProblems -Status $res[0] -Body $res[1] -Outcomes @('passed') -BaselineStatus 'loaded' -CaptureSource 'supplied'
+                if ($cleanStore[0] -ne 200) { $problems += "storing the clean baseline answered $($cleanStore[0])" }
+                _recordProblems "POST" "/vision/assert (isolated: supplied)" $problems "passed: a render with no undecided check matches itself"
+
+                # The same render against a baseline three times as wide, with the
+                # parent box unchanged: both the absolute width and the fill
+                # ratio differ, which is what `size` fires on. The in-situ side
+                # is supplied, so `componentCaptures` is exercised too.
+                $wide = (ConvertFrom-ProbeBody $capRes[1]).data
+                $wide.root.bbox.width = 3 * ([double]$wide.root.bbox.width + 1)
+                $wideName = "contract-smoke/$cid--wide@$baselineRun"
+                $wideStore = Invoke-Probe -Method "POST" -Url $baselineUrl -Body (_asciiJson @{ name = $wideName; capture = $wide })
+                $res = Invoke-Probe -Method "POST" -Url $assertUrl -Body (_isolatedRenderBody $cid $wideName @{ $cid = $capture }) -TimeoutSec 30
+                $problems = Get-IsolatedRenderProblems -Status $res[0] -Body $res[1] -Outcomes @('failed') -FindingKind 'size' -BaselineStatus 'loaded' -CaptureSource 'supplied'
+                if ($wideStore[0] -ne 200) { $problems += "storing the wide baseline answered $($wideStore[0])" }
+                _recordProblems "POST" "/vision/assert (isolated: stretched)" $problems "failed with a size finding"
+            }
+
+            # Origin guard: each of these returns or stores a capture (state and
+            # props), so each is a credential door that no browser origin
+            # reaches. The no-Origin requests above are the positive control.
+            $foreign = { param($m, $u, $b, $t) Invoke-ProbeOnce -Method $m -Url $u -Body $b -TimeoutSec $t -Headers @{ Origin = "https://contract-smoke.invalid" } }
+            $doors = @(
+                @("POST", "/vision/assert", '{"assertions":[]}'),
+                @("POST", "/vision/component-baseline", '{}'),
+                @("GET", "/vision/component-baseline?name=x", $null),
+                @("GET", "/control/component/smoke/capture", $null),
+                @("GET", "/control/element/smoke/capture", $null),
+                @("GET", "/sdk/component/smoke/capture", $null),
+                @("GET", "/sdk/element/smoke/capture", $null),
+                @("GET", "/sdk/control/component/smoke/capture", $null),
+                @("GET", "/sdk/control/element/smoke/capture", $null)
+            )
+            foreach ($d in $doors) {
+                $res = Invoke-Probe -Method $d[0] -Url ($runnerBase + $d[1]) -Body $d[2] -Prober $foreign
+                _recordProblems $d[0] "$($d[1]) (foreign origin)" (Get-DoorRefusalProblems -Status $res[0] -Body $res[1]) "403 CROSS_ORIGIN_REFUSED"
+            }
+        }
+    } catch {
+        Record "FAIL" "-" "(component capture probe)" "exception: $($_.Exception.Message)"
+        $exitCode = 1
+    }
+
+    # Probe 6b: the SDK capture relay, against a stub app this script serves.
+    # Last, because it makes the stub the runner's active SDK app.
+    try {
+        $stubApp = Start-StubSdkApp
+        $conn = Invoke-Probe -Method "POST" -Url "$runnerBase/sdk/connect" -Body (@{ url = $stubApp.Url } | ConvertTo-Json -Compress) -TimeoutSec 30
+        if ($conn[0] -ne 200 -or (ConvertFrom-ProbeBody $conn[1]).success -ne $true) {
+            Record "FAIL" "POST" "/sdk/connect (capture relay)" "$($conn[0]): $(Get-ProbeBodyExcerpt $conn[1])"
+            $exitCode = 1
+        } else {
+            $relayCases = @(
+                @("smoke-capture", 200, "", "a capture is relayed"),
+                @("smoke-stray", 502, "", "502 for a 2xx that is not a capture"),
+                @("smoke-flat", 502, "", "502 for a 2xx with no envelope and no capture"),
+                @("smoke-missing", 404, "not_found", "the app's refusal keeps its status and reason"),
+                @("smoke-unmounted", 422, "no_mounted_elements", "the app's refusal keeps its status and reason")
+            )
+            foreach ($mount in @("/sdk", "/sdk/control")) {
+                foreach ($kind in @("component", "element")) {
+                    foreach ($c in $relayCases) {
+                        $path = "$mount/$kind/$($c[0])/capture"
+                        $res = Invoke-Probe -Method "GET" -Url ($runnerBase + $path) -TimeoutSec 20
+                        _recordProblems "GET" $path (Get-CaptureRelayProblems -Status $res[0] -Body $res[1] -ExpectedStatus $c[1] -Reason $c[2] -ErrorLike $(if ($c[1] -eq 502) { '*not a ComponentCapture*' } else { '' })) $c[3]
+                    }
+                }
+            }
+            $null = Invoke-Probe -Method "POST" -Url "$runnerBase/sdk/disconnect" -Body (@{ url = $stubApp.Url } | ConvertTo-Json -Compress)
+        }
+    } catch {
+        Record "FAIL" "GET" "/sdk/**/capture (relay probe)" "exception: $($_.Exception.Message)"
+        $exitCode = 1
+    }
 } catch {
     # Backstop for anything in the probe block that is NOT already caught (the
     # warm-up, the route loop and each shape probe have their own catch). Without
@@ -1668,6 +1904,7 @@ try {
     Record "FAIL" "-" "(smoke harness)" "unhandled: $($_.Exception.Message)"
     $exitCode = 1
 } finally {
+    Stop-StubSdkApp $stubApp
     # Always stop the temp runner so a probe failure doesn't leak it.
     Write-Host ""
     Write-Host "Stopping runner $runnerId ..."
