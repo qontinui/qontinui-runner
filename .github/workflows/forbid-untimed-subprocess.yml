@@ -302,7 +302,7 @@ name: forbid untimed subprocess waits
 # re-target fires the `edited` activity type, which a default
 # `pull_request_target` trigger does not listen for. #1253 removed that base
 # filter. The guard now starts from ci-integrity-trigger.yml, which has no filter
-# and listens for `edited`; ci-integrity.yml's own header records why.
+# and listens for `edited`, so a re-target is judged again.
 
 # A RE-RUN PICKS UP *LIVE* INPUTS ONLY — AND THE TREE IS NOT ONE OF THEM.
 #

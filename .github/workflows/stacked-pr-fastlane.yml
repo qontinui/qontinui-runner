@@ -40,7 +40,7 @@ name: Stacked PR fast lane
 # documents, and precisely the absent-is-blocking arm that plan Phase 3 adds to
 # coord. Leave the ruleset's required contexts untouched. There is no
 # ci-integrity.yml GATING list left to keep this file out of either: that
-# hand-kept allowlist was replaced by the trigger itself
+# hand-kept allowlist was replaced by whole directories
 # (`.github/workflows/**`) minus a deliberately EMPTY NON_GATING list, precisely
 # because an allowlist fails open for every file nobody remembers to add. So
 # this file IS in ci-integrity's scope even though it gates nothing, and a

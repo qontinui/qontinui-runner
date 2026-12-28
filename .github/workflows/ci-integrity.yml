@@ -35,14 +35,21 @@
 #   * `.github/CODEOWNERS`, a merge gate under the ruleset that lives in
 #     `.github/` but NOT under `workflows/` or `actions/`, so the scope filter
 #     drops it.
-#   * its own ABSENCE. A PR that deletes, renames or filters
-#     ci-integrity-trigger.yml, or makes its job skip, starts no judge and gets
-#     no check at all. No check is NOT a pass. See "WHY workflow_run" below.
-#   * a FORGED check. A branch in this repo can add a workflow that itself holds
-#     `checks: write` and posts a green row under this check's name. Adding it is
-#     a gating-file change, so the judge still reds or records it, but the newer
-#     row can be the forged one. The real row's `details_url` is a run of THIS
-#     workflow with event `workflow_run`; a reader that must be sure checks that.
+#   * its own ABSENCE. No judge starts, and the head gets no check, when a PR
+#     deletes, renames or filters ci-integrity-trigger.yml or makes its job skip;
+#     when it conflicts with its base; when its head commit message carries
+#     `[skip ci]`; and while a fork's run awaits approval. No check is NOT a pass.
+#   * a STALE verdict. A PR that drops `labeled`, `unlabeled` or `edited` from its
+#     own trigger file is not judged again when its declaration is withdrawn. The
+#     check then describes the declaration as it was when the judge started.
+#   * a FORGED check. A check's name proves nothing about who wrote it. Any job
+#     NAMED like it, in any workflow that runs on the head, makes such a row with
+#     no special permission. A workflow with `checks: write`, on any branch, can
+#     post one on any sha, copy a real `details_url`, or overwrite the real row
+#     (every workflow here acts as the same GitHub App), and one on another branch
+#     is not in the judged PR's diff. The evidence a PR cannot write is the run
+#     itself: a run of THIS file (by path) with event `workflow_run`, whose log
+#     names the PR, base, head and verdict. A reader that must be sure reads that.
 #   * repository/organisation VARIABLES and SECRETS, `environments` and their
 #     protection rules, and the branch RULESET itself — none of which live in
 #     these files. (Job-level `env:`/`environment:` DO live here and ARE
@@ -126,20 +133,20 @@
 #   * `pull_request` runs the PR's own copy of this file, so a PR could replace
 #     the job with `exit 0`. Fetching the base ref's script inside such a job
 #     does not help: the PR edits the line that fetches it.
-#   * `pull_request_target` was the trigger until 2026-12. GitHub blocks it by
-#     default on public repositories since 2026-12-02 (every run here ended
-#     `startup_failure`, with zero check rows). It also ran the BASE branch's
-#     copy, which for a stacked PR is another agent's feature branch.
+#   * `pull_request_target` was the trigger until 2026-12. GitHub now blocks it by
+#     default on public repositories: every run ended `startup_failure` with no
+#     check. A repository setting can allow it again, and it would close the two
+#     gaps below, because a PR cannot stop it from starting. That setting is the
+#     owner's decision; this design was chosen to need none.
 #   * `workflow_run` always runs the DEFAULT branch's copy.
 #
 # So ci-integrity-trigger.yml (`pull_request`, judges nothing) completes, and
 # that starts this file from main. This job never checks out or executes PR
 # code. It reads the PR's changed-file LIST and the CONTENT of gating files via
 # the API and parses that YAML as DATA with `yaml.safe_load`. The triggering run
-# is PR-controlled, so nothing it says is believed: only its head sha and its PR
-# numbers are read (both set by GitHub), through `env:` and never spliced into
-# the script, and each PR number counts only if the API says that PR's head IS
-# that sha.
+# is PR-controlled, so nothing it says is believed: only its head sha and the name
+# of the head repository are read (both set by GitHub), through `env:` and never
+# spliced into the script. Which PR that is comes from the API.
 #
 # A `workflow_run` job's own check row lands on the default branch's head, not
 # on the PR. The verdict is therefore a check run this job POSTS on the PR's
@@ -148,9 +155,14 @@
 # pass. The JOB is green when it delivered a verdict of either colour, so an
 # undeclared edit on some PR does not put a red row on main's head.
 #
-# WHAT A PR CAN STILL DO: stop the judge from starting (delete, rename or filter
-# the trigger file, or skip its job). The head then has NO check of this name.
-# Detecting that absence is coord's part, Phase 3 of plan
+# A check belongs to a SHA, but the judgement is about a PR and its BASE. A PR
+# stacked on a branch that already carries a weakened gate shows no gating change
+# at all, and that pass must not survive a retarget to main. So only a PR into the
+# default branch is answered under the plain name; any other base is answered under
+# `... (stacked)`, and a retargeted head has no plain check until it is judged again.
+#
+# WHAT A PR CAN STILL DO: stop the judge from starting (the ABSENCE list above).
+# The head then has NO check of this name. Detecting that is coord's part, Phase 3 of plan
 # 2026-12-13-runner-ci-integrity-guard-cannot-start-because-github-restricts-pull-request-target-on-public-repos.
 # Until it lands, a missing check on a PR that touches gating files is
 # UNVERIFIED.
@@ -228,7 +240,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          RUN_PRS: ${{ join(github.event.workflow_run.pull_requests.*.number, ' ') }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -238,12 +251,12 @@ jobs:
             exit 1
           fi
 
-          # Post the check as `in_progress` before any logic runs. If this never
-          # succeeds the job is red and the head has no check: not a pass.
+          # Post the check as `in_progress` before any logic runs.
+          CHECK="Guard gating workflows from self-edits"
           CHECK_ID=""
           for attempt in 1 2 3; do
             if CHECK_ID="$(gh api -X POST "repos/${REPO}/check-runs" \
-                -f name='Guard gating workflows from self-edits' \
+                -f name="${CHECK}" \
                 -f head_sha="${HEAD_SHA}" -f status=in_progress \
                 -f details_url="${RUN_URL}" --jq '.id')" && [[ "${CHECK_ID}" =~ ^[0-9]+$ ]]; then
               break
@@ -253,6 +266,16 @@ jobs:
           done
           if [ -z "${CHECK_ID}" ]; then
             echo "::error::Could not create the check run on ${HEAD_SHA}."
+            # A first judgement then leaves the head with no check, which is not a
+            # pass. A later one must not leave the earlier green standing.
+            OLD="$(gh api --paginate -X GET "repos/${REPO}/commits/${HEAD_SHA}/check-runs" \
+              -f check_name="${CHECK}" -f filter=all --jq '.check_runs[].id')"
+            for id in ${OLD}; do
+              gh api -X PATCH "repos/${REPO}/check-runs/${id}" -f status=completed \
+                -f conclusion=failure -f "output[title]=Superseded: a newer judgement could not be posted" \
+                -f "output[summary]=See ${RUN_URL}" > /dev/null \
+                || echo "::error::The earlier check ${id} still stands and is out of date."
+            done
             exit 1
           fi
 
@@ -261,6 +284,7 @@ jobs:
           # `success` needs BOTH exit 0 and VERDICT=pass, which only `pass` sets,
           # so a path that merely falls off the end is a failure.
           VERDICT=""
+          PR_NUMBER="?"; BASE_REF="?"
           GUARD_LOG="${RUNNER_TEMP}/guard.log"
           exec 3>&1 > "${GUARD_LOG}" 2>&1
           finish() {
@@ -277,9 +301,10 @@ jobs:
             summary="$(tail -n 200 "${GUARD_LOG}" | tail -c 30000 | sed 's/^/    /')"
             for attempt in 1 2 3; do
               if gh api -X PATCH "repos/${REPO}/check-runs/${CHECK_ID}" \
-                  -f status=completed -f conclusion="${conclusion}" \
+                  -f name="${CHECK}" -f status=completed -f conclusion="${conclusion}" \
+                  -f external_id="pr=${PR_NUMBER} base=${BASE_REF}" \
                   -f "output[title]=${title}" -f "output[summary]=${summary}" > /dev/null; then
-                echo "Published '${conclusion}' on ${HEAD_SHA}."
+                echo "Published '${conclusion}' for PR ${PR_NUMBER} into ${BASE_REF} on ${HEAD_SHA}."
                 exit 0
               fi
               sleep "$((attempt * 5))"
@@ -289,52 +314,73 @@ jobs:
           }
           trap finish EXIT
 
-          # Which PR is this? A number counts only if that PR's head IS this sha:
-          # `pull_requests` is empty for a fork, and can name a PR of another
-          # repository, or one that has moved on.
-          LISTED="$(gh api --paginate "repos/${REPO}/commits/${HEAD_SHA}/pulls" --jq '.[].number')"
-          SEEN=" "; OPEN_PRS=""; CLOSED_PRS=""
-          for n in ${RUN_PRS} ${LISTED}; do
-            if ! [[ "${n}" =~ ^[0-9]+$ ]]; then
-              echo "::error::Not a pull request number: refusing to guess."
-              exit 1
+          # Which PR is this? The event names none for a fork, so ask for the PRs that
+          # contain this commit: here, and in the head's own repository, which is the
+          # only place a fork's PR is listed. A number counts only if that PR's head
+          # IS this sha (it can have moved on).
+          if ! [[ "${HEAD_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::The head repository is gone or has no readable name; the PR cannot be found."
+            exit 1
+          fi
+          PRS=""
+          # GitHub can list a new commit's PR a little late, so "none" is asked again.
+          for attempt in 1 2 3; do
+            LISTED="$(gh api --paginate "repos/${REPO}/commits/${HEAD_SHA}/pulls" \
+              --jq '.[] | select(.base.repo.full_name == env.REPO) | .number')"
+            if [ "${HEAD_REPO}" != "${REPO}" ]; then
+              LISTED="${LISTED} $(gh api --paginate "repos/${HEAD_REPO}/commits/${HEAD_SHA}/pulls" \
+                --jq '.[] | select(.base.repo.full_name == env.REPO) | .number')"
             fi
-            case "${SEEN}" in *" ${n} "*) continue ;; esac
-            SEEN="${SEEN}${n} "
-            ROW="$(gh api "repos/${REPO}/pulls/${n}" --jq '[.head.sha, .base.sha, .state] | join(" ")')"
-            read -r row_head row_base row_state <<< "${ROW}"
-            [ "${row_head}" = "${HEAD_SHA}" ] || continue
-            if [ "${row_state}" = open ]; then
-              OPEN_PRS="${OPEN_PRS}${n} ${row_base}"$'\n'
-            else
-              CLOSED_PRS="${CLOSED_PRS}${n} ${row_base}"$'\n'
-            fi
+            SEEN=" "; OPEN_PRS=""; CLOSED_PRS=""
+            for n in ${LISTED}; do
+              if ! [[ "${n}" =~ ^[0-9]+$ ]]; then
+                echo "::error::Not a pull request number: refusing to guess."
+                exit 1
+              fi
+              case "${SEEN}" in *" ${n} "*) continue ;; esac
+              SEEN="${SEEN}${n} "
+              ROW="$(gh api "repos/${REPO}/pulls/${n}" --jq '[.head.sha, .base.sha, .state, .base.ref] | join(" ")')"
+              read -r row_head row_base row_state row_ref <<< "${ROW}"
+              [ "${row_head}" = "${HEAD_SHA}" ] || continue
+              if [ "${row_state}" = open ]; then
+                OPEN_PRS="${OPEN_PRS}${n} ${row_base} ${row_ref}"$'\n'
+              else
+                CLOSED_PRS="${CLOSED_PRS}${n} ${row_base} ${row_ref}"$'\n'
+              fi
+            done
+            PRS="${OPEN_PRS:-${CLOSED_PRS}}"
+            [ -z "${PRS}" ] || break
+            sleep "$((attempt * 10))"
           done
-          PRS="${OPEN_PRS:-${CLOSED_PRS}}"
           # One sha carries one verdict, and each PR has its own base and its own
           # declaration, so two PRs on one head cannot both be answered here.
           if [ "$(grep -c . <<< "${PRS}" || true)" -ne 1 ]; then
             echo "::error::Need exactly one pull request whose head is ${HEAD_SHA}; found:"
             printf '%s\n' "${PRS:-  none}"
             echo "None: the PR has moved on, and its new head gets its own check."
-            echo "Several: close all but one, or push a different commit to one of them."
+            echo "Several: close all but one and then edit the body of the one that stays"
+            echo "(closing starts no judge), or push a different commit to one of them."
             exit 1
           fi
-          read -r PR_NUMBER BASE_SHA <<< "${PRS}"
-          if ! [[ "${BASE_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+          read -r PR_NUMBER BASE_SHA BASE_REF <<< "${PRS}"
+          if ! [[ "${BASE_SHA}" =~ ^[0-9a-f]{40}$ ]] || [ -z "${BASE_REF}" ] || [ -z "${DEFAULT_BRANCH}" ]; then
             echo "::error::Could not read the base of PR ${PR_NUMBER}."
             exit 1
           fi
-          echo "Judging PR ${PR_NUMBER} at ${HEAD_SHA}"
+          # See the header: a pass against another base says nothing about this one.
+          if [ "${BASE_REF}" != "${DEFAULT_BRANCH}" ]; then
+            CHECK="${CHECK} (stacked)"
+          fi
+          echo "Judging PR ${PR_NUMBER} into ${BASE_REF} at ${HEAD_SHA}"
 
           # The file list, labels and body below are read by PR NUMBER, so they
-          # describe the PR's head at that moment. If it moved meanwhile they are
-          # not this sha's, and this sha gets no pass from them.
+          # describe the PR's head and base at that moment. If either moved meanwhile
+          # they are not this judgement's, and it gives no pass.
           pass() {
             local now
-            now="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.head.sha')"
-            if [ "${now}" != "${HEAD_SHA}" ]; then
-              echo "::error::The PR's head moved while it was judged; the new head gets its own check."
+            now="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '[.head.sha, .base.ref] | join(" ")')"
+            if [ "${now}" != "${HEAD_SHA} ${BASE_REF}" ]; then
+              echo "::error::The PR's head or base moved while it was judged; that event starts its own judge."
               exit 1
             fi
             VERDICT=pass
@@ -370,7 +416,17 @@ jobs:
           # "just open a big PR" bypass the SIGPIPE note below closed, so cross-
           # check the count and fail closed rather than certifying a prefix.
           DECLARED_COUNT="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.changed_files')"
-          SEEN_COUNT="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" --jq '.[].filename' | wc -l)"
+          # Counted per page, not per line: git allows a newline in a file name, and a
+          # name that spans lines could hide that the list was cut short.
+          SEEN_COUNT="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" --jq 'length' \
+            | awk '{ n += $1 } END { print n + 0 }')"
+          ODD_NAMES="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" \
+            --jq '.[] | .filename, (.previous_filename // empty) | select(test("[[:cntrl:]]")) | @json')"
+          if [ -n "${ODD_NAMES}" ]; then
+            echo "::error::A changed file's name contains a control character, so the list below"
+            echo "cannot be read line by line. Rename it."
+            exit 1
+          fi
           # Validate BEFORE comparing. `set -e` does not fire for a failing command in
           # an `if` CONDITION, so `[ "" -lt 5 ]` prints "integer expected" and execution
           # simply CONTINUES past the check -- silently skipping the truncation guard at
@@ -1251,7 +1307,8 @@ jobs:
           MARKER="<!-- ci-integrity ${NOTICE_SHA%% *} -->"
           POSTED="$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
             --jq '.[] | select(.user.login == "github-actions[bot]") | .body')"
-          if ! grep -qF -- "${MARKER}" <<< "${POSTED}"; then
+          # A whole line: a file name echoed in an earlier record cannot stand in.
+          if ! grep -qxF -- "${MARKER}" <<< "${POSTED}"; then
             printf '\n%s\n' "${MARKER}" >> "${RUNNER_TEMP}/notice.md"
             gh pr comment "${PR_NUMBER}" --repo "${REPO}" --body-file "${RUNNER_TEMP}/notice.md"
           fi

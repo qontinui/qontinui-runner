@@ -426,9 +426,9 @@ jobs:
           # train for 5h+ on 2026-08-20. The scan cannot notice, because it
           # iterates this file: the entry it would have checked is simply gone.
           #
-          # ci-integrity.yml does not cover this. Its trigger does not name the
-          # manifest, so a PR touching ONLY the manifest never fires it — and there is no GATING list to add it
-          # to either. ci-integrity's scope is its own trigger minus an empty
+          # ci-integrity.yml does not cover this. Its scope filter does not name the
+          # manifest, so a PR touching ONLY the manifest passes it — and there is no GATING list to add it
+          # to either. ci-integrity's scope is that filter minus an empty
           # NON_GATING list, so membership is decided by the path, not by an
           # allowlist anyone maintains — bringing this manifest in would mean
           # widening that trigger AND its changed-file filter, not adding a line
