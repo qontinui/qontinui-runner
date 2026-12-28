@@ -79,6 +79,12 @@ pub use heartbeat_loop::spawn_heartbeat;
 /// module docs.
 pub(crate) mod resource_sample;
 
+/// The live census of coord-dispatched sessions this runner hosts, published
+/// on [`resource_sample`]'s host lane as `live_dispatched_sessions` (plan
+/// `2026-12-03-coord-admission-reads-runner-load-and-the-tenant-in-flight-cap-stops-starving-repair-lanes`
+/// Phase 2.3).
+pub(crate) mod dispatched_sessions;
+
 /// The DYNAMIC per-GPU axes (utilisation, VRAM in use, power, temperature) on
 /// [`resource_sample`]'s host lane, plus the per-process VRAM map the workload
 /// census takes (plan
