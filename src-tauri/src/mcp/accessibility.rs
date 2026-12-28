@@ -48,7 +48,7 @@ const CONNECT_TIMEOUT_MS: u64 = 30_000;
 /// What the handlers need of [`ApiState`]. A type of this crate, because the
 /// registry is the library's and [`FromRef`] cannot be implemented for it here.
 #[derive(Clone)]
-struct A11yClients(A11yConnections);
+pub(crate) struct A11yClients(A11yConnections);
 
 impl FromRef<Arc<ApiState>> for A11yClients {
     fn from_ref(state: &Arc<ApiState>) -> Self {
@@ -486,7 +486,7 @@ async fn ai_context(clients: &A11yClients, req: &AiContextRequest) -> Result<Val
 // ============================================================================
 
 /// Generic over the router state so tests can serve it without an [`ApiState`].
-pub fn routes<S>() -> Router<S>
+pub(crate) fn routes<S>() -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
     A11yClients: FromRef<S>,
