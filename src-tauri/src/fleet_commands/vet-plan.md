@@ -1990,6 +1990,54 @@ is what keeps it honest. A class the plan's phases do not bear out is **Wrong** 
 by name in §6. A class outside those five is unparseable and already read as
 absent; delete it as **Wrong** too.
 
+**Audit each phase's `Commits to:` line** *(plan
+`2026-12-07-the-intake-step-holds-a-run-that-commits-nothing-to-the-held-repo`)*.
+`/implement-plan` Step 0.47, `/implement-phase` Part 0.0 and `/vet-imp-sweep`
+Step 3 read the intake cap for the repos a run's phases declare on
+`Commits to: <owner/name>[, <owner/name>…]` or `Commits to: none — <reason>`
+(the parser is `sweep-token-budget.py intake-repos --plan <file> [--phase N]`),
+so the line must be honest against its phase
+[policy: planning-and-scope/the-intake-cap-is-read-for-the-repos-a-run-commits-to].
+**Scope:** every phase on a whole-plan vet, shipped ones included (each judged
+against what it committed to — its landed pull requests and direct pushes —
+since a whole-plan read takes the union of every phase's line); under
+`--phase N`, phase N only. **First run the parser the launchers run:**
+`sweep-token-budget.py intake-repos --plan <the plan file>` on a whole-plan vet,
+and `--phase <id>` for each phase in scope, since each answer names one bad line,
+not necessarily the first, so fix it and re-run (where the
+script is absent, check the lines by eye for the same causes, as the launchers'
+own fallback does).
+Each `basis=invalid line=<n>` is a **Wrong** line or title at line `<n>`, and
+the INTAKE-REPOS section of `sweep-token-budget.py`'s docstring says why
+the parser fails closed there. Fix each one and re-run until no run answers
+`invalid`: one line per phase, in the grammar
+(a reason names no repo, so a phase that commits to two repos
+lists both before the dash), at the phase's top level and above any heading or
+line that opens with a phase's name; every code fence closed; a heading or
+mention reworded so the line does not open with the phase
+(`## Summary of the phases`).
+`basis=no_phase` under `--phase <id>` means the parser cannot find that phase's
+title — **Wrong** too. **Titles:** give every phase a title in one of the
+template's two shapes, `### Phase <id> — <name>` (a `##`–`####` heading) or
+`**Phase <id> — <name>**`,
+its id used by no other title, under the plan's `## Phases` heading,
+and rewrite any other title even where the parser answers `declared`, since
+a phase the parser does not see can narrow the read (the RESIDUE paragraph of
+that docstring says which titles leave one, with examples). A phase whose title
+the parser cannot read gets that title rewritten, not a line alone.
+Then judge each line against the phase's own steps: a phase that commits to a
+repo — on a branch for a pull request or by a direct push, edits to plan
+documents included — names that repo; `none` admits no commit anywhere; the
+status stamps a launcher itself writes (IN PROGRESS, SHIPPED) are not the
+phase's commits. A line that names
+too few repos, or says `none` for a phase that commits, is **Wrong** — correct
+it to the stricter reading.
+Once every phase has such a title, a missing line is not a defect, since the
+launchers fail closed to the `**Repo(s):**` line; but when the phase's commits
+are clear from its steps, add it, so new plans gain the line at vet.
+A declared repo missing
+from the plan's `**Repo(s):**` line is **Missing** — add it to that line.
+
 Don't flag style preferences or hypothetical concerns — only material defects.
 
 ### 4. Edit the plan in place
@@ -2034,6 +2082,12 @@ Use `Edit` (not `Write`) to surgically fix the plan, preserving the author's voi
   skill. Mark a criterion written before a customer contract `[assumption]`. A
   phase with no `- Requirements:` line gets one naming the REQ ids it builds, or
   `none — <reason>` when it builds none.
+- **Correct or add each phase's `Commits to:` line** (the §3 `Commits to:`
+  audit, within its scope): the stricter reading wins, a line is added only
+  where the phase's commits are clear from its steps, a declared repo
+  missing from `**Repo(s):**` is added to that line, every
+  `basis=invalid` the parser named is fixed and every phase title the §3
+  **Titles** rule does not allow is rewritten, re-running it after the edit.
 - **Write a missing `## Done when`** (the §3 Done-when Missing defect, same
   scope rule): the claim §3 check 1 proposed, placed after `## Phases` and
   before `## Risks`, in `/create-plan` §5's shape — appended probe blocks in a
