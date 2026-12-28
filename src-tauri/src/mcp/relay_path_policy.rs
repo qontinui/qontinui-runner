@@ -106,11 +106,12 @@
 //! * `GET /apps` (`useRunnerApps`) answers with whole `App` records
 //!   (`qontinui_types::apps::App`): each registered app's `repo_root` and
 //!   `ui_bridge_url`, and its `build_command` and `start_command`. Phase 6
-//!   was briefed to add the first two dashboard entries above, and the plan's app
-//!   registry is the web's own `/api/v1/fleet/apps`, which needs no relay. So
-//!   opening `GET /apps` was not Phase 6's decision to make.
-//!   qontinui-runner#2178 (plan `2026-10-12-digital-twin-runner-panels-end-to-end`)
-//!   proposes the entry, together with its reasoning about that exposure.
+//!   was briefed to add the first two dashboard entries above,
+//!   so opening `GET /apps` was not Phase 6's decision to make.
+//!   The web's `/api/v1/fleet/apps` reads the web database's own copy of that
+//!   table. It is a separate registry; a runner's `project.apps` lists the apps
+//!   on its own machine. qontinui-runner#2178 proposed this entry and was closed
+//!   unmerged on 2026-12-12.
 //!
 //! The occlusion sweep was refused here until its entry landed, after an
 //! end-to-end review of `screenshots::ui_bridge_visibility_handler` and an
