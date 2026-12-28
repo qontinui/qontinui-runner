@@ -2517,7 +2517,7 @@ mod tests {
             (
                 "mcp/accessibility.rs",
                 include_str!("mcp/accessibility.rs"),
-                "\npub fn routes() -> ",
+                "\npub fn routes<S>() -> ",
             ),
             (
                 "mcp/sdk_client.rs",
