@@ -137,6 +137,21 @@
 #
 # Tunables (a non-numeric value falls back to its default):
 #   HOOK_PY3_PROBE_TIMEOUT  s, default 8: the bound on probing a real interpreter
+#   HOOK_PY3_PROBE_BUDGET_S s, default 0 (none): a TOTAL for probing, for a caller
+#                           holding a wall-clock budget. Once spent, the remaining
+#                           candidates are not probed (the answer is 1, kept for
+#                           this shell only, as for a real interpreter timing out),
+#                           each bound is clamped to what is left, and a timed-out
+#                           candidate gets 0.3 s of kill grace rather than 2 s. The
+#                           clock is whole seconds and starting a process is not
+#                           on it, so a caller keeps a margin. No TIMEOUT verdict
+#                           is written that rests on a clamped bound, or ahead of a
+#                           probe: callers with no total share this cache. With
+#                           no `timeout` binary (and outside the in-process guard
+#                           deadline) there is nothing to clamp: a candidate's
+#                           probe then runs unbounded, total or not -- which is
+#                           why the capability-negative hooks refuse an uncapped
+#                           interpreter rather than rely on this total.
 #   HOOK_PY3_ALIAS_TIMEOUT  s, default 3: the bound on probing an alias. After one
 #                           alias times out, the remaining aliases are skipped.
 #                           Several hooks that source this run under a 5-10 s
@@ -275,7 +290,14 @@ sys.stdout.write(str(sys.version_info[0]))"
   if [ -n "$_HP3_TO" ]; then
     if _hp3_is_alias "$exe"; then bound="$_HP3_HOOK_PY3_ALIAS_TIMEOUT"; else bound="$_HP3_HOOK_PY3_PROBE_TIMEOUT"; fi
     [ -n "$left" ] && [ "$left" -lt "$bound" ] && { bound="$left"; cut=1; }
-    out="$("$_HP3_TO" -k 2 "$bound" "${cmd[@]}" -c "$code" 2>/dev/null </dev/null)"
+    # Under a caller's probing total (HOOK_PY3_PROBE_BUDGET_S), the bound is
+    # also cut to what that total has left, with a short kill grace.
+    local grace=2
+    if [ "${_HP3_LEFT:-0}" -gt 0 ]; then
+      [ "$bound" -gt "$_HP3_LEFT" ] && bound="$_HP3_LEFT"
+      grace=0.3
+    fi
+    out="$("$_HP3_TO" -k "$grace" "$bound" "${cmd[@]}" -c "$code" 2>/dev/null </dev/null)"
     rc=$?
     case "$rc" in 124|137) [ "$cut" = 1 ] && return 4; return 2 ;; esac
   elif _hp3_is_alias "$exe"; then
@@ -500,6 +522,7 @@ hook_shim_python3() {
     esac
   done
   _hp3_int HOOK_PY3_PROBE_TIMEOUT 8 nonzero
+  _hp3_int HOOK_PY3_PROBE_BUDGET_S 0
   _hp3_int HOOK_PY3_ALIAS_TIMEOUT 3 nonzero
   _hp3_int HOOK_PY3_CACHE_TTL 86400
   _hp3_int HOOK_PY3_NEG_TTL 3600
@@ -567,6 +590,12 @@ hook_shim_python3() {
 
   verdict=NONE; exe=""; arg=""
   local deadline_stop=0
+  local deadline=0 t
+  _HP3_LEFT=0
+  if [ "$_HP3_HOOK_PY3_PROBE_BUDGET_S" -gt 0 ]; then
+    printf -v t '%(%s)T' -1
+    deadline=$(( t + 10#$_HP3_HOOK_PY3_PROBE_BUDGET_S ))
+  fi
   for cand in "${_HP3_C[@]}"; do
     kind="${cand##*$'\t'}"; cand="${cand%$'\t'*}"
     # The in-process guard deadline has passed: stop, and record nothing.
@@ -574,17 +603,27 @@ hook_shim_python3() {
        && [ "$SECONDS" -ge "$GUARD_DEADLINE" ]; then
       deadline_stop=1; break
     fi
+    # One hung alias predicts the rest (the Install Manager installs python3,
+    # python and py together). Skipping them comes BEFORE the total's test, so
+    # a TIMEOUT the first alias earned under its full bound is still cached.
+    [ "$kind" = alias ] && [ "$alias_timed_out" = 1 ] && continue
+    if [ "$deadline" -gt 0 ]; then
+      printf -v t '%(%s)T' -1
+      _HP3_LEFT=$(( deadline - t ))
+      # Spent before this candidate was asked: nothing is known about it, so
+      # the verdict is not a cacheable NONE.
+      if [ "$_HP3_LEFT" -le 0 ]; then real_timed_out=1; break; fi
+    fi
     if [ "$kind" = alias ]; then
-      # One hung alias predicts the rest (the Install Manager installs python3,
-      # python and py together), and the harness may kill this hook mid-probe:
-      # record TIMEOUT first, so a killed probe still leaves a verdict behind.
-      [ "$alias_timed_out" = 1 ] && continue
-      # Not under the in-process guard deadline: there the probe cannot outlive
-      # its bound (no kill to survive), and one the deadline stops must leave
-      # no verdict behind.
-      if [ -n "$f" ] && [ "$provisional" = 0 ] && [ "$real_timed_out" = 0 ] \
-         && ! { [ "${HOOK_GUARD_MODE:-}" = module ] && [[ ${GUARD_DEADLINE:-} =~ ^[0-9]+$ ]]; }; then
-        _hp3_cache_write "$f" TIMEOUT "" "" "$now"; provisional=1
+      # The harness may kill this hook mid-probe: record TIMEOUT first, so a
+      # killed probe still leaves a verdict behind. Not under a probing total
+      # (a clamped timeout says nothing about the alias), and not under the
+      # in-process guard deadline: there the probe cannot outlive its bound (no
+      # kill to survive), and one the deadline stops must leave no verdict.
+      if [ -n "$f" ] && [ "$provisional" = 0 ] && [ "$real_timed_out" = 0 ] && [ "$deadline" = 0 ]; then
+        if ! { [ "${HOOK_GUARD_MODE:-}" = module ] && [[ ${GUARD_DEADLINE:-} =~ ^[0-9]+$ ]]; }; then
+          _hp3_cache_write "$f" TIMEOUT "" "" "$now"; provisional=1
+        fi
       fi
     fi
     _hp3_probe "$req" "${cand%%$'\t'*}" "${cand#*$'\t'}"; prc=$?
@@ -594,7 +633,13 @@ hook_shim_python3() {
       break
     fi
     if [ "$prc" = 2 ]; then
-      if [ "$kind" = alias ]; then alias_timed_out=1; else real_timed_out=1; fi
+      if [ "$kind" = alias ]; then
+        alias_timed_out=1
+        # Timed out under a clamped bound: that says nothing about the alias.
+        if [ "$deadline" -gt 0 ] && [ "$_HP3_LEFT" -lt "$_HP3_HOOK_PY3_ALIAS_TIMEOUT" ]; then real_timed_out=1; fi
+      else
+        real_timed_out=1
+      fi
     fi
   done
 

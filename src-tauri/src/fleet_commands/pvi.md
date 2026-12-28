@@ -413,6 +413,12 @@ worktree; get one first:
     bash <workspace-root>/qontinui-claude-config/scripts/allocate-worktree.sh \
       --repo <the plans repo> --intent "<plan stem>"
 
+(Exception to a bare call: when the prompt is to repair or adopt an already-open
+PR, add `--intake-exempt "fixer — repairs <owner/repo>#<n>"`, or
+`"shepherd — supersedes <owner/repo>#<n>"` for a successor whose predecessor the
+run parks. Any other plan declares nothing. Exit 13 is `repo_intake_hold`: report
+the held repo and stop. Do not retry it or hand-roll a worktree.)
+
 Handle an `isolation.mode` of `wait` / `shared_branch` as that script
 documents, and only on HTTP 409 `repo_not_registered` or an unreachable
 coord fall back to `git -C <repo> worktree add -b <branch>

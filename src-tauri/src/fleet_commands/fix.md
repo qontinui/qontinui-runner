@@ -2,6 +2,8 @@
 
 Work completely autonomously to fix the bug described. Do not ask for clarification or user intervention.
 
+**Worktree intake class.** When the fix repairs an already-open PR or a red default branch, allocate its worktree with `--intake-exempt "fixer — repairs <owner/repo>#<pr>"` (or `"fixer — repairs red main of <owner/repo>"`). A fix that opens a new PR for any other bug is new work: declare nothing. Exit 13 (repo intake hold) then means register the gate it prints and end the run.
+
 ## Steps (Follow in Order)
 
 ### Step 1: Check Logs
