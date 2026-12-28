@@ -46,6 +46,7 @@ const TRIGGERING: SuggestionContext = {
   zoneCount: 1,
   currentLayoutId: "single",
   assignments: { 0: "t-a", 1: "t-b" },
+  tabFacts: { "t-a": { claudeSessionId: "s", exitCode: 1 } },
   sessionStates: { "t-a": "error", "t-b": "needs-input" },
   stateEntryMs: { "t-b": NOW - 120_000 },
   focusedZone: 0,

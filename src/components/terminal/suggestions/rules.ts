@@ -39,6 +39,14 @@ import {
   type ZoneAssignments,
 } from "../useZoneLayout";
 
+/** What a rule may know about one tab. */
+export interface SuggestionTabFacts {
+  /** The Claude session the tab ran, when it ran one. */
+  claudeSessionId?: string;
+  /** The process's exit code; nullish when it is running or reported none. */
+  exitCode?: number | null;
+}
+
 /** Read-only snapshot of every piece of state the rules can branch on. */
 export interface SuggestionContext {
   /** Now, in epoch ms — passed in (not read internally) so the engine's
@@ -54,6 +62,8 @@ export interface SuggestionContext {
   currentLayoutId: string;
   /** Zone-index → tab-id mapping. */
   assignments: ZoneAssignments;
+  /** What the tabs ran and how they exited, by tab id. */
+  tabFacts: Readonly<Record<string, SuggestionTabFacts>>;
   /** Per-tab session state. */
   sessionStates: Record<string, SessionState>;
   /** Per-tab epoch-ms when the *current* state was first observed. */
@@ -81,6 +91,8 @@ export interface ChipCandidate {
   actionId: string;
   /** Args passed to the action handler. */
   args: Record<string, unknown>;
+  /** One more line for the chip's tooltip. */
+  detail?: string;
 }
 
 /**
@@ -101,6 +113,9 @@ const LAYOUT_OVERFLOW_FACTOR = 1.2;
  * Trigger: any tab whose `sessionStates[tab.id] === "error"`. One chip
  * per errored zone. Priority 100 — wins over stuck-needs-input and
  * layout-mismatch on the same zone.
+ *
+ * `/restart` resumes the Claude session a tab ran, and gives any other tab a
+ * new shell, so the headline says which of the two a click does.
  */
 export function ruleErrorInZone(ctx: SuggestionContext): ChipCandidate[] {
   const out: ChipCandidate[] = [];
@@ -108,14 +123,19 @@ export function ruleErrorInZone(ctx: SuggestionContext): ChipCandidate[] {
     const state = ctx.sessionStates[tabId];
     if (state !== "error") continue;
     const zoneIdx = Number(zoneStr);
+    const { claudeSessionId, exitCode } = ctx.tabFacts[tabId] ?? {};
     out.push({
       ruleId: "error-in-zone",
       zoneIdx,
       priority: 100,
-      headline: "Restart? Session errored",
+      // A pane also reads `error` from its output, with its process running.
+      headline: `${claudeSessionId ? "Resume session?" : "Restart shell?"} It ${
+        exitCode == null ? "reported" : "exited with"
+      } an error`,
       slash: `/restart ${zoneIdx + 1}`,
       actionId: "terminal.restart",
       args: { zone: zoneIdx + 1 },
+      ...(exitCode == null ? {} : { detail: `Exit code ${exitCode}` }),
     });
   }
   return out;

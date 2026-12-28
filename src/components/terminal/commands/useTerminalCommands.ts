@@ -1370,19 +1370,17 @@ export function useTerminalCommands(ctx: TerminalCommandsContext): void {
   // ── 9. /restart ───────────────────────────────────────────────────────
   // State-gated handler — surfaces `not-restartable` per the audit's
   // §"Per-action success criterion checks" so the CommandBar can show
-  // a friendly error instead of a silent no-op. Today
-  // `transitionEffects.handleRestartInZone` itself returns silently
-  // (`TransitionEffectsContext.tsx:44`) so we replicate the same gate
-  // here to give the user feedback.
+  // a friendly error instead of a silent no-op.
   useCommandAction({
     id: "terminal.restart",
     slash: "/restart",
     label: "Restart session in zone",
-    // Tears the session down and starts a new one in its place; the old
-    // process and its output are gone.
+    // Retires the finished pane once its replacement is up; the old pane's
+    // output is gone.
     destructive: true,
     description:
-      "Restart the session in the given zone (1-based) or the focused zone. " +
+      "Restart the session in the given zone (1-based) or the focused zone: a Claude session " +
+      "is resumed, any other pane gets a new shell. " +
       "Only available when the session is in 'completed' or 'error' state.",
     paramSchema: SCHEMA.restart,
     patterns: [/^restart(?:\s+(?<zone>\d+))?$/i],
@@ -1398,14 +1396,20 @@ export function useTerminalCommands(ctx: TerminalCommandsContext): void {
       if (state !== "completed" && state !== "error") {
         return fail("not-restartable", `session state is ${state}`);
       }
-      // AWAITED, and its outcome read. `handleRestartInZone` creates the
-      // replacement terminal first and retires the old pane only once it
-      // exists — so `createTerminal` returning null (the resource gate
-      // refusing below the free-commit floor, or the operator declining the
-      // override) leaves the ORIGINAL pane in place. The un-awaited void call
+      // AWAITED, and its outcome read. `handleRestartInZone` brings the
+      // replacement up first and retires the old pane only once it is there —
+      // so a resume that did not come back, or `createTerminal` returning null
+      // (the resource gate refusing below the free-commit floor, or the
+      // operator declining the override), leaves the ORIGINAL pane in place. The un-awaited void call
       // rendered `✓` for exactly that, which told the operator their errored
       // session had been replaced when it had not.
       const restarted = await transitionEffects.handleRestartInZone(zone.index);
+      if (
+        !restarted.restarted &&
+        (restarted.reason === "resume-failed" || restarted.reason === "resume-declined")
+      ) {
+        return fail(restarted.reason, restarted.detail);
+      }
       return deriveVerdict({
         produced: restarted,
         requested: 1,
