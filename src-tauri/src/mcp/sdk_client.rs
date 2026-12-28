@@ -10177,11 +10177,11 @@ mod tests {
         // SYN to a closed loopback port for ~2 s before reporting the refusal,
         // so a short timeout there turns "refused" into "timed out" (seen on
         // the windows-latest CI job). Linux refuses immediately either way.
-        let refusing_client = reqwest::Client::builder()
+        let refusing_client = qontinui_runner_lib::outbound_net::client_builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()
             .unwrap();
-        let client = reqwest::Client::builder()
+        let client = qontinui_runner_lib::outbound_net::client_builder()
             .timeout(std::time::Duration::from_millis(200))
             .build()
             .unwrap();

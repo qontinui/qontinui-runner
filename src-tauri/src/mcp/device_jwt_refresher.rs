@@ -21255,7 +21255,7 @@ mod credentials_changed_during_a_pass_tests {
         // Bound and never accepted from: the connection opens, nothing answers.
         let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let silent = format!("http://{}", silent.local_addr().expect("addr"));
-        let client = reqwest::Client::builder()
+        let client = qontinui_runner_lib::outbound_net::client_builder()
             .timeout(Duration::from_millis(300))
             .build()
             .expect("client");
