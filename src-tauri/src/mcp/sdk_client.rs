@@ -1071,6 +1071,28 @@ fn ipc_fallback_refusal(err: &DispatchError, route: &str) -> Option<serde_json::
     }))
 }
 
+/// The `/sdk/*` answer for a request the runner's own webview served.
+///
+/// `ui_bridge_request_sync` answers `Ok` whenever the webview replied, a
+/// refusal included: `extract_response_data` stamps `success: false` (with
+/// `error` and `code`) onto the payload. Such a reply is the answer as it
+/// stands. Wrapped in `{success: true, data}` a click refused because its
+/// target is disabled or covered read as a click that happened, to the caller
+/// and to the journey ledger.
+fn webview_fallback_answer(data: serde_json::Value) -> serde_json::Value {
+    if webview_refused(&data) {
+        return data;
+    }
+    serde_json::json!({ "success": true, "data": data })
+}
+
+/// Whether the webview refused the request it answered. A route that reshapes
+/// the payload asks this first: reshaped, "UI Bridge is not available" read as
+/// a page with no elements.
+fn webview_refused(data: &serde_json::Value) -> bool {
+    data.get("success").and_then(serde_json::Value::as_bool) == Some(false)
+}
+
 // =============================================================================
 // Handlers
 // =============================================================================
@@ -2445,6 +2467,7 @@ async fn handle_elements(
             // No SDK app connected — fall back to the runner's own UI via IPC
             debug!("SDK elements unavailable, falling back to IPC control endpoint");
             match ui_bridge_request_sync(&state, "get_elements", serde_json::json!({})).await {
+                Ok(data) if webview_refused(&data) => (StatusCode::BAD_GATEWAY, Json(data)),
                 Ok(mut data) => {
                     // Normalize: IPC returns { elements: [...], count: N }
                     if let Some(inner) = data
@@ -2513,7 +2536,7 @@ async fn handle_element(
             )
             .await
             {
-                Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
+                Ok(data) => Json(webview_fallback_answer(data)),
                 Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
             }
         }
@@ -3288,6 +3311,9 @@ pub(crate) async fn handle_snapshot(
             // No SDK app connected — fall back to the runner's own UI via control endpoint
             debug!("SDK snapshot unavailable, falling back to control endpoint");
             match ui_bridge_request_sync(&state, "get_snapshot", serde_json::json!({})).await {
+                Ok(data) if webview_refused(&data) => {
+                    (StatusCode::BAD_GATEWAY, Json(data)).into_response()
+                }
                 Ok(data) => {
                     let body = Arc::new(serde_json::json!({ "success": true, "data": data }));
                     // The runner's own webview: its cursor is the main window.
@@ -3341,6 +3367,7 @@ async fn handle_discover(
             }
             // Fall back to IPC — get all elements and return as discovery result
             match ui_bridge_request_sync(&state, "get_elements", serde_json::json!({})).await {
+                Ok(data) if webview_refused(&data) => Json(data),
                 Ok(mut data) => {
                     // Normalize IPC response — keep elements wrapped
                     if let Some(inner) = data
@@ -3474,6 +3501,7 @@ async fn handle_components(
             // `{components: [...], count: N}` (object) rather than a bare
             // array — unwrap so we don't double-nest as `data.components.components`.
             match ui_bridge_request_sync(&state, "get_components", serde_json::json!({})).await {
+                Ok(data) if webview_refused(&data) => Json(data),
                 Ok(data) => {
                     let components_array = if let Some(arr) = data.get("components").cloned() {
                         arr
@@ -3572,7 +3600,7 @@ async fn handle_console_errors(
             // Fall back to IPC
             match ui_bridge_request_sync(&state, "get_console_errors", serde_json::json!({})).await
             {
-                Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
+                Ok(data) => Json(webview_fallback_answer(data)),
                 Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
             }
         }
@@ -3830,7 +3858,7 @@ async fn handle_forms(State(state): State<Arc<ApiState>>) -> Json<serde_json::Va
             }
             // Fall back to IPC
             match ui_bridge_request_sync(&state, "get_forms", serde_json::json!({})).await {
-                Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
+                Ok(data) => Json(webview_fallback_answer(data)),
                 Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
             }
         }
@@ -3990,7 +4018,7 @@ async fn handle_network_requests(
             match ui_bridge_request_sync(&state, "get_network_requests", serde_json::json!({}))
                 .await
             {
-                Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
+                Ok(data) => Json(webview_fallback_answer(data)),
                 Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
             }
         }
@@ -4404,6 +4432,7 @@ async fn handle_page_refresh_dispatch(
             // one route do not disagree about whether anything reloaded.
             // Iteration 26, item 1.
             match ui_bridge_request_sync(&state, "page_refresh", serde_json::json!({})).await {
+                Ok(data) if webview_refused(&data) => Json(data),
                 Ok(mut data) => {
                     crate::mcp::ui_bridge::page::augment_refresh_response(&mut data);
                     Json(serde_json::json!({ "success": true, "data": data }))
@@ -4550,7 +4579,7 @@ async fn handle_page_navigate_dispatch(
             }
             // Fall back to IPC
             match ui_bridge_request_sync(&state, "page_navigate", body).await {
-                Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
+                Ok(data) => Json(webview_fallback_answer(data)),
                 Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
             }
         }
@@ -6435,7 +6464,7 @@ async fn handle_undo_state(State(state): State<Arc<ApiState>>) -> Json<serde_jso
             }
             // Fall back to IPC
             match ui_bridge_request_sync(&state, "get_undo_state", serde_json::json!({})).await {
-                Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
+                Ok(data) => Json(webview_fallback_answer(data)),
                 Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
             }
         }
@@ -6661,10 +6690,7 @@ async fn handle_element_state(
             )
             .await;
             match ipc {
-                Ok(data) => (
-                    StatusCode::OK,
-                    Json(serde_json::json!({ "success": true, "data": data })),
-                ),
+                Ok(data) => (StatusCode::OK, Json(webview_fallback_answer(data))),
                 Err(e) => (
                     StatusCode::OK,
                     Json(serde_json::json!({ "success": false, "error": e })),
@@ -7094,11 +7120,10 @@ async fn handle_workflow_run(
         crate::journey::capture::sdk_request_scope(&journey_query, body.as_ref().map(|b| &b.0));
     let action = crate::journey::cursor::ActionSpec::batch_kind(&format!("workflow:{id}"), None);
     let response = handle_workflow_run_dispatch(State(Arc::clone(&state)), Path(id), body).await;
-    crate::journey::capture::record_sdk_result(
+    crate::journey::capture::record_sdk_workflow_result(
         &state,
         active_app,
         scope.as_deref(),
-        false,
         &response.0,
         action,
     );
@@ -7111,26 +7136,66 @@ async fn handle_workflow_run_dispatch(
     Path(id): Path<String>,
     body: Option<Json<serde_json::Value>>,
 ) -> Json<serde_json::Value> {
-    let body_inner = body.map(|b| b.0);
+    Json(
+        workflow_run_with(
+            &state.sdk_connection,
+            &state.app_dispatcher,
+            &id,
+            body.map(|b| b.0),
+        )
+        .await,
+    )
+}
+
+/// [`handle_workflow_run_dispatch`] over its two dependencies alone, so a test
+/// drives the real body without building an `ApiState`.
+async fn workflow_run_with(
+    sdk_connection: &Arc<tokio::sync::Mutex<SdkConnectionManager>>,
+    dispatcher: &AppDispatcher,
+    id: &str,
+    body: Option<serde_json::Value>,
+) -> serde_json::Value {
     // Phase 1 wrapper framework: WS-transport apps dispatch over their socket.
     let ws_payload = serde_json::json!({
         "id": id,
-        "request": body_inner.clone().unwrap_or(serde_json::json!({})),
+        "request": body.clone().unwrap_or(serde_json::json!({})),
     });
-    let path = format!("/control/workflow/{}/run", id);
-    match dispatch_app_request(
-        &state,
+    let path = format!("/control/workflow/{id}/run");
+    dispatch_app_request_typed_with(
+        sdk_connection,
+        dispatcher,
         "runWorkflow",
         ws_payload,
         Method::POST,
         &path,
-        body_inner,
+        body,
     )
     .await
-    {
-        Ok(data) => Json(data),
-        Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
+    .unwrap_or_else(|err| workflow_run_failure(&err))
+}
+
+/// The answer for a workflow run whose dispatch came back an error. An HTTP
+/// app's relay answers `success: false` for every run that did not pass, an
+/// UNKNOWN one included, with the run under `data`; the run is kept, because
+/// its `outcome` is what separates the two
+/// ([`crate::journey::capture::workflow_run_failed`]). `failure_origin` is
+/// [`dispatch_failure_origin`]'s, so a run that never reached an app is a
+/// refusal rather than a failed run.
+fn workflow_run_failure(err: &DispatchError) -> serde_json::Value {
+    let mut answer = serde_json::json!({
+        "success": false,
+        "error": dispatch_err_message(err),
+        "failure_origin": dispatch_failure_origin(err),
+    });
+    if let DispatchError::AppAnswered { code, data, .. } = err {
+        if let Some(code) = code {
+            answer["code"] = serde_json::json!(code);
+        }
+        if let Some(data) = data {
+            answer["data"] = data.as_ref().clone();
+        }
     }
+    answer
 }
 
 /// GET /ui-bridge/sdk/workflow/:runId/status — Get workflow run status
@@ -9081,7 +9146,7 @@ async fn handle_query_selector(
     Json(body): Json<serde_json::Value>,
 ) -> Json<serde_json::Value> {
     match ui_bridge_request_sync(&state, "query_selector", body).await {
-        Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
+        Ok(data) => Json(webview_fallback_answer(data)),
         Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
     }
 }
@@ -9092,7 +9157,7 @@ async fn handle_page_evaluate(
     Json(body): Json<serde_json::Value>,
 ) -> Json<serde_json::Value> {
     match ui_bridge_request_sync(&state, "page_evaluate", body).await {
-        Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
+        Ok(data) => Json(webview_fallback_answer(data)),
         Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
     }
 }
@@ -9150,7 +9215,7 @@ async fn handle_click_by_text_dispatch(
             }
             let payload = serde_json::json!({ "params": body });
             match ui_bridge_request_sync(&state, "click_by_text", payload).await {
-                Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
+                Ok(data) => Json(webview_fallback_answer(data)),
                 Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
             }
         }
@@ -9206,7 +9271,7 @@ async fn handle_click_by_selector_dispatch(
             }
             let payload = serde_json::json!({ "params": body });
             match ui_bridge_request_sync(&state, "click_by_selector", payload).await {
-                Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
+                Ok(data) => Json(webview_fallback_answer(data)),
                 Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
             }
         }
@@ -9262,7 +9327,7 @@ async fn handle_type_into_dispatch(
             }
             let payload = serde_json::json!({ "params": body });
             match ui_bridge_request_sync(&state, "type_into", payload).await {
-                Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
+                Ok(data) => Json(webview_fallback_answer(data)),
                 Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
             }
         }
@@ -9299,7 +9364,7 @@ async fn handle_read_value(
             // on it) and only the read params forwarded to `readValuePrimitive`.
             let payload = crate::mcp::ui_bridge::elements::read_value_ipc_payload(&body);
             match ui_bridge_request_sync(&state, "read_value", payload).await {
-                Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
+                Ok(data) => Json(webview_fallback_answer(data)),
                 Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
             }
         }
@@ -9421,7 +9486,7 @@ async fn handle_find_by_text(
             }
             let payload = serde_json::json!({ "params": body });
             match ui_bridge_request_sync(&state, "find_by_text", payload).await {
-                Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
+                Ok(data) => Json(webview_fallback_answer(data)),
                 Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
             }
         }
@@ -9449,7 +9514,7 @@ async fn handle_diagnostics(State(state): State<Arc<ApiState>>) -> Json<serde_js
                 return Json(refusal);
             }
             match ui_bridge_request_sync(&state, "get_diagnostics", serde_json::json!({})).await {
-                Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
+                Ok(data) => Json(webview_fallback_answer(data)),
                 Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
             }
         }
@@ -9475,7 +9540,7 @@ async fn handle_page_routes(State(state): State<Arc<ApiState>>) -> Json<serde_js
                 return Json(refusal);
             }
             match ui_bridge_request_sync(&state, "get_routes", serde_json::json!({})).await {
-                Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
+                Ok(data) => Json(webview_fallback_answer(data)),
                 Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
             }
         }
@@ -9534,7 +9599,7 @@ async fn handle_navigate_by_adapter_dispatch(
             }
             let payload = serde_json::json!({ "params": body });
             match ui_bridge_request_sync(&state, "navigate_by_adapter", payload).await {
-                Ok(data) => Json(serde_json::json!({ "success": true, "data": data })),
+                Ok(data) => Json(webview_fallback_answer(data)),
                 Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
             }
         }
@@ -9998,6 +10063,7 @@ mod tests {
                 error: "element not found".into(),
                 code: None,
                 retryable: None,
+                data: None,
             },
             DispatchError::InvalidJson("<html>".into()),
         ]
@@ -10145,6 +10211,31 @@ mod tests {
     }
 
     #[test]
+    fn a_webview_refusal_is_not_wrapped_in_a_success() {
+        let refused = crate::mcp::ui_bridge::request::extract_response_data(&serde_json::json!({
+            "success": false,
+            "error": "element is disabled (disabled); click was not dispatched",
+            "code": "UB-ELEM-DISABLED",
+        }));
+        let answer = webview_fallback_answer(refused);
+        assert_eq!(answer["success"], serde_json::json!(false));
+        assert_eq!(answer["code"], serde_json::json!("UB-ELEM-DISABLED"));
+        assert!(answer["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("disabled")));
+
+        let clicked = serde_json::json!({ "clicked": true });
+        assert_eq!(
+            webview_fallback_answer(clicked.clone()),
+            serde_json::json!({ "success": true, "data": clicked })
+        );
+        assert_eq!(
+            webview_fallback_answer(serde_json::json!([1])),
+            serde_json::json!({ "success": true, "data": [1] })
+        );
+    }
+
+    #[test]
     fn ipc_fallback_allowed_only_for_not_connected() {
         assert!(
             ipc_fallback_refusal(&DispatchError::NotConnected, "element action").is_none(),
@@ -10201,6 +10292,7 @@ mod tests {
             error: "no registry".into(),
             code: None,
             retryable: None,
+            data: None,
         };
         assert_eq!(dispatch_failure_origin(&app), "app");
         assert_eq!(
@@ -10356,6 +10448,7 @@ mod tests {
             error: "element not found: btn-7".into(),
             code: Some("ELEMENT_NOT_FOUND".into()),
             retryable: None,
+            data: None,
         };
         let refusal = ipc_fallback_refusal(&err, "element action").expect("refused");
         assert_eq!(refusal["failure_origin"], serde_json::json!("app"));
@@ -10456,6 +10549,7 @@ mod tests {
             error: "element not found".into(),
             code: Some("X".into()),
             retryable: None,
+            data: None,
         };
         assert_eq!(dispatch_err_to_string(err), "element not found");
     }
@@ -11499,6 +11593,36 @@ mod element_action_result_tests {
             }
             assert!(seen >= 1, "{action}: no dispatch call found");
         }
+    }
+
+    /// Every webview fallback reads the reply's verdict before it answers: a
+    /// handler either hands the reply to `webview_fallback_answer` or asks
+    /// `webview_refused` before reshaping it.
+    #[test]
+    fn no_webview_fallback_wraps_a_reply_unread() {
+        let production = production_source();
+        let mut checked = 0;
+        for chunk in production.split("async fn ").skip(1) {
+            let Some((_, after)) = chunk.split_once("ui_bridge_request_sync(") else {
+                continue;
+            };
+            if !after.contains(r#""success": true, "data": data"#)
+                && !after.contains(r#""components": components_array"#)
+                && !after.contains("webview_fallback_answer(")
+            {
+                continue;
+            }
+            checked += 1;
+            let name = chunk.split('(').next().unwrap_or_default();
+            assert!(
+                after.contains("webview_fallback_answer(") || after.contains("webview_refused("),
+                "{name} answers success for a request the webview refused"
+            );
+        }
+        assert!(
+            checked >= 22,
+            "only {checked} fallbacks were found to check"
+        );
     }
 
     /// The `dispatch_app_request*` wrappers already answer the `{success, data}`
@@ -12998,6 +13122,102 @@ mod text_visibility_dispatch_tests {
         .await
         .expect("action ok");
         assert_eq!(action, expected);
+    }
+
+    /// An app over HTTP that answers `answer` to every request.
+    async fn http_app_with(answer: Value) -> (Arc<AppDispatcher>, String) {
+        let app = axum::Router::new().fallback(move || {
+            let answer = answer.clone();
+            async move { axum::Json(answer) }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let registry = AppRegistry::new();
+        registry
+            .upsert(
+                sample_app("happ", &url),
+                None,
+                AppTransport::Http,
+                None,
+                None,
+            )
+            .await;
+        let dispatcher =
+            AppDispatcher::new(registry, CommandRelay::new(WsConnectionManager::new()));
+        (dispatcher, url)
+    }
+
+    /// The SDK relay's envelope for a run that did not pass is
+    /// `success: false` whether the run failed or came back UNKNOWN. The run's
+    /// `outcome` survives the dispatch error, so only a failed run is recorded
+    /// as one.
+    #[tokio::test]
+    async fn an_http_apps_unknown_workflow_run_is_not_a_failed_run() {
+        use crate::journey::capture::{sdk_refusal, workflow_run_failed};
+        for (outcome, failed) in [("unknown", false), ("failed", true)] {
+            let run = json!({"success": false, "outcome": outcome, "error": "e"});
+            let (dispatcher, url) = http_app_with(json!({
+                "success": false,
+                "error": "e",
+                "code": "UB-INTERNAL",
+                "data": run,
+            }))
+            .await;
+            let out = super::workflow_run_with(&active("happ", &url), &dispatcher, "w", None).await;
+            assert_eq!(out["success"], json!(false), "{out}");
+            assert_eq!(out["error"], json!("e"), "{out}");
+            assert_eq!(out["code"], json!("UB-INTERNAL"), "{out}");
+            assert_eq!(out["data"], run, "{out}");
+            assert!(!sdk_refusal(&out), "the app answered: {out}");
+            assert_eq!(workflow_run_failed(&out), failed, "{out}");
+        }
+    }
+
+    /// The same over a WebSocket, whose bare result is the run itself.
+    #[tokio::test]
+    async fn a_websocket_apps_unknown_workflow_run_is_not_a_failed_run() {
+        for (outcome, failed) in [("unknown", false), ("failed", true)] {
+            let mut t = ws_target().await;
+            let (dispatcher, connection) = (Arc::clone(&t.dispatcher), Arc::clone(&t.connection));
+            let pending = tokio::spawn(async move {
+                super::workflow_run_with(&connection, &dispatcher, "w", None).await
+            });
+            let run = json!({"success": false, "outcome": outcome, "error": "e"});
+            assert_eq!(answer_next(&mut t, Some(run)).await, "runWorkflow");
+            let out = pending.await.unwrap();
+            assert_eq!(
+                crate::journey::capture::workflow_run_failed(&out),
+                failed,
+                "{out}"
+            );
+        }
+    }
+
+    /// A run that never reached an app touched no UI: a refusal, not an edge.
+    #[tokio::test]
+    async fn an_undelivered_workflow_run_is_a_refusal() {
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let (dispatcher, _) = http_app_with(json!({})).await;
+        let out = super::workflow_run_with(&active("gone", &url), &dispatcher, "w", None).await;
+        assert_eq!(out["failure_origin"], json!("transport"), "{out}");
+        assert!(crate::journey::capture::sdk_refusal(&out), "{out}");
+    }
+
+    /// The route records through the three-valued reader; the two-valued one
+    /// would read an UNKNOWN run's `success: false` as an error edge.
+    #[test]
+    fn the_workflow_route_records_with_the_workflow_reader() {
+        let handler = include_str!("sdk_client.rs")
+            .split("async fn handle_workflow_run(")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("handle_workflow_run's body");
+        assert!(handler.contains("capture::record_sdk_workflow_result("));
     }
 
     /// `/control/text-visibility` is a pass-through route too: a WS app's bare

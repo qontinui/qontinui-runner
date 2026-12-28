@@ -5,7 +5,14 @@ import {
   gatedPrimaryClick,
 } from "@qontinui/ui-bridge/control";
 import { REDACTED_VALUE, isContentRedacted } from "@qontinui/ui-bridge";
-import type { FindByTextHit, ClickEcho } from "@qontinui/ui-bridge/control";
+import type { FindByTextHit } from "@qontinui/ui-bridge/control";
+
+// `@qontinui/ui-bridge/control` exports the primitives but not these two types.
+type GatedClicker = Parameters<typeof clickByTextPrimitive>[2];
+type ClickByResult = Extract<
+  Awaited<ReturnType<typeof clickByTextPrimitive>>,
+  { ok: true }
+>["data"];
 
 /**
  * The relay's `find_by_text` / `click_by_text` / `click_by_selector` requests,
@@ -42,14 +49,14 @@ export type ClickPosition = { x: number; y: number };
 
 /**
  * The clicker both click requests hand the primitives: scroll the target into
- * view, then the SDK's `gatedPrimaryClick` at `position`, the adapter its own
- * relay and standalone server pass. It refuses a hidden, disabled or covered
- * target, dispatching nothing; otherwise it sends the shared primary-click
- * sequence (pointer + mouse events, focus, `click`). It does not scroll, so the
- * scroll stays here, before the gates and the click read the target's box.
+ * view, then the SDK's `gatedPrimaryClick` at `position`. It refuses a target
+ * that is not rendered, disabled or covered by another element, having
+ * dispatched nothing, and otherwise sends the shared primary-click sequence
+ * (pointer + mouse events, focus, `click`). It does not scroll, so the scroll
+ * stays here, before the click reads the target's box.
  */
-function scrollAndClickAt(position: ClickPosition | undefined) {
-  return (el: HTMLElement) => {
+function scrollAndClickAt(position: ClickPosition | undefined): GatedClicker {
+  return (el) => {
     el.scrollIntoView({ block: "center" });
     return gatedPrimaryClick(el, position);
   };
@@ -121,14 +128,14 @@ export async function runClickByTextRequest(params: {
   exact?: boolean;
   index?: unknown;
   position?: unknown;
-}): Promise<TextActionOutcome<{ clicked: true; element: ClickEcho }>> {
+}): Promise<TextActionOutcome<ClickByResult>> {
   // The HTTP door refuses `index` here; the relay door must not quietly
   // click a different element than the caller asked for.
   if (params.index !== undefined && params.index !== null) {
     return {
       success: false,
       error:
-        "'index' is not supported on click-by-text (the first match is clicked); use click-by-selector with 'index'",
+        "'index' is not supported on click-by-text (the first rendered match is clicked); use click-by-selector with 'index'",
       code: "INVALID_PARAMS",
     };
   }
@@ -147,7 +154,7 @@ export async function runClickBySelectorRequest(params: {
   selector?: string;
   index?: unknown;
   position?: unknown;
-}): Promise<TextActionOutcome<{ clicked: true; element: ClickEcho }>> {
+}): Promise<TextActionOutcome<ClickByResult>> {
   const bad = invalidIndex(params.index);
   if (bad) return bad;
   const position = parsePosition(params.position);
