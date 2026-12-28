@@ -3,14 +3,19 @@
 //! Drives desktop automation through the Rust `AccessibilityManager` directly,
 //! bypassing any Python HAL layer. Supports capturing the accessibility tree,
 //! clicking, typing, focusing, querying, and generating AI-friendly context.
+//!
+//! The steps of one workflow run share one connection, which no other run and
+//! not the Accessibility Explorer can point elsewhere. A `capture` that names
+//! another target than the connected one moves it there. The other actions work
+//! on the last capture, so they fail instead when they name another target.
 
 use async_trait::async_trait;
 use serde_json::json;
-use tauri::Manager;
 use tracing::{debug, info};
 
 use super::{HandlerContext, StepHandler, StepHandlerResult};
 use crate::step_executor::ExecutionStepConfig;
+use qontinui_runner_lib::accessibility::connections::OwnerHold;
 use qontinui_runner_lib::accessibility::model::UnifiedRole;
 use qontinui_runner_lib::accessibility::query::QueryBuilder;
 use qontinui_runner_lib::accessibility::traits::ConnectionTarget;
@@ -22,57 +27,37 @@ const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 5000;
 /// Default max elements for ai_context output.
 const DEFAULT_MAX_ELEMENTS: usize = 50;
 
-/// Type alias for the managed accessibility state.
-type A11yState = tokio::sync::Mutex<AccessibilityManager>;
-
 /// Step handler for native desktop accessibility operations.
 ///
 /// Reads action-specific parameters from the `ExecutionStepConfig` fields
-/// prefixed with `a11y_`. Uses the `AccessibilityManager` stored as Tauri
-/// managed state behind a `tokio::sync::Mutex`.
+/// prefixed with `a11y_`, and the run's connection in `HandlerContext::a11y`.
 pub struct NativeAccessibilityHandler;
 
-impl NativeAccessibilityHandler {
-    /// Parse the `target` field into a `ConnectionTarget`.
-    fn parse_target(target: &str) -> ConnectionTarget {
-        if target.eq_ignore_ascii_case("desktop") {
-            ConnectionTarget::Desktop
-        } else if let Some(pid_str) = target.strip_prefix("pid:") {
-            if let Ok(pid) = pid_str.trim().parse::<u32>() {
-                ConnectionTarget::ProcessId(pid)
-            } else {
-                // Fall back to window-title matching if the PID is not numeric.
-                ConnectionTarget::WindowTitle(target.to_string())
-            }
-        } else {
-            ConnectionTarget::WindowTitle(target.to_string())
-        }
-    }
+/// Shown when the connection ended while a step waited for it.
+const RUN_ENDED: &str = "The workflow run's accessibility connection has ended";
+
+/// The target a step names, or `None` if it leaves that open.
+fn named_target(step: &ExecutionStepConfig) -> Result<Option<ConnectionTarget>, String> {
+    non_blank(step.a11y_target.as_deref())
+        .map(ConnectionTarget::parse)
+        .transpose()
+        .map_err(|e| format!("Unreadable 'a11y_target': {}", e))
 }
 
-/// Resolve the managed `AccessibilityManager` state from the handler context.
-///
-/// Returns a reference to the `tokio::sync::Mutex<AccessibilityManager>`.
-/// Caller must `.lock().await` to obtain the guard.
-macro_rules! get_a11y_state {
-    ($context:expr) => {{
-        let app_handle = match $context.app_handle.as_ref() {
-            Some(h) => h,
-            None => {
-                return StepHandlerResult::failure(
-                    "No app handle available — native accessibility requires a Tauri runtime",
-                );
-            }
-        };
-        match app_handle.try_state::<A11yState>() {
-            Some(s) => s,
-            None => {
-                return StepHandlerResult::failure(
-                    "AccessibilityManager not registered in Tauri managed state",
-                );
-            }
-        }
-    }};
+/// Check that a step which works on the last capture can do so: the connection
+/// is open, and is on the target the step names, if it names one.
+fn check_connected(step: &ExecutionStepConfig, mgr: &AccessibilityManager) -> Result<(), String> {
+    let Some(connected) = mgr.connected_target() else {
+        return Err("Not connected to accessibility source".to_string());
+    };
+    match named_target(step)? {
+        Some(named) if !named.is_same_as(connected) => Err(format!(
+            "This step names {}, but the run is connected to {}. \
+             Run a 'capture' step for that target first.",
+            named, connected
+        )),
+        _ => Ok(()),
+    }
 }
 
 #[async_trait]
@@ -99,6 +84,13 @@ impl StepHandler for NativeAccessibilityHandler {
             );
         }
 
+        let Some(connection) = context.a11y.as_ref() else {
+            return StepHandlerResult::failure(
+                "No accessibility connection available — \
+                 native accessibility requires a Tauri runtime",
+            );
+        };
+
         let action = match step.a11y_action.as_deref() {
             Some(a) => a,
             None => {
@@ -116,12 +108,12 @@ impl StepHandler for NativeAccessibilityHandler {
         );
 
         match action {
-            "capture" => self.action_capture(step, context).await,
-            "click" => self.action_click(step, context).await,
-            "type" => self.action_type(step, context).await,
-            "focus" => self.action_focus(step, context).await,
-            "query" => self.action_query(step, context).await,
-            "ai_context" => self.action_ai_context(step, context).await,
+            "capture" => self.action_capture(step, connection).await,
+            "click" => self.action_click(step, connection).await,
+            "type" => self.action_type(step, connection).await,
+            "focus" => self.action_focus(step, connection).await,
+            "query" => self.action_query(step, connection).await,
+            "ai_context" => self.action_ai_context(step, connection).await,
             unknown => StepHandlerResult::failure(format!(
                 "Unknown a11y action: '{}'. \
                  Valid actions: capture, click, type, focus, query, ai_context",
@@ -139,22 +131,30 @@ impl NativeAccessibilityHandler {
     async fn action_capture(
         &self,
         step: &ExecutionStepConfig,
-        context: &HandlerContext,
+        connection: &OwnerHold,
     ) -> StepHandlerResult {
-        let state = get_a11y_state!(context);
-        let mut mgr = state.lock().await;
+        let named = match named_target(step) {
+            Ok(named) => named,
+            Err(e) => return StepHandlerResult::failure(e),
+        };
 
-        // Auto-connect if not connected and a target is specified.
-        if !mgr.is_connected() {
-            let target_str = step.a11y_target.as_deref().unwrap_or("Desktop");
-            let target = Self::parse_target(target_str);
-            info!("Auto-connecting to accessibility source: {:?}", target);
-            if let Err(e) = mgr.connect(target, DEFAULT_CONNECT_TIMEOUT_MS).await {
-                return StepHandlerResult::failure(format!(
-                    "Failed to connect to accessibility source: {}",
-                    e
-                ));
-            }
+        let lease = connection.lease();
+        let Ok(mut mgr) = lease.manager().await else {
+            return StepHandlerResult::failure(RUN_ENDED);
+        };
+
+        // A step that names no target stays where the run is connected.
+        let target = named
+            .or_else(|| mgr.connected_target().cloned())
+            .unwrap_or(ConnectionTarget::Desktop);
+        if let Err(e) = mgr
+            .ensure_connected(target, DEFAULT_CONNECT_TIMEOUT_MS)
+            .await
+        {
+            return StepHandlerResult::failure(format!(
+                "Failed to connect to accessibility source: {}",
+                e
+            ));
         }
 
         let max_depth = step.a11y_max_depth;
@@ -182,7 +182,7 @@ impl NativeAccessibilityHandler {
     async fn action_click(
         &self,
         step: &ExecutionStepConfig,
-        context: &HandlerContext,
+        connection: &OwnerHold,
     ) -> StepHandlerResult {
         let ref_id = match step.a11y_ref_id.as_deref() {
             Some(r) => r,
@@ -193,11 +193,12 @@ impl NativeAccessibilityHandler {
             }
         };
 
-        let state = get_a11y_state!(context);
-        let mgr = state.lock().await;
-
-        if !mgr.is_connected() {
-            return StepHandlerResult::failure("Not connected to accessibility source");
+        let lease = connection.lease();
+        let Ok(mgr) = lease.manager().await else {
+            return StepHandlerResult::failure(RUN_ENDED);
+        };
+        if let Err(e) = check_connected(step, &mgr) {
+            return StepHandlerResult::failure(e);
         }
 
         match mgr.click(ref_id).await {
@@ -222,7 +223,7 @@ impl NativeAccessibilityHandler {
     async fn action_type(
         &self,
         step: &ExecutionStepConfig,
-        context: &HandlerContext,
+        connection: &OwnerHold,
     ) -> StepHandlerResult {
         let ref_id = match step.a11y_ref_id.as_deref() {
             Some(r) => r,
@@ -243,11 +244,12 @@ impl NativeAccessibilityHandler {
 
         let clear_first = step.a11y_clear_first.unwrap_or(false);
 
-        let state = get_a11y_state!(context);
-        let mgr = state.lock().await;
-
-        if !mgr.is_connected() {
-            return StepHandlerResult::failure("Not connected to accessibility source");
+        let lease = connection.lease();
+        let Ok(mgr) = lease.manager().await else {
+            return StepHandlerResult::failure(RUN_ENDED);
+        };
+        if let Err(e) = check_connected(step, &mgr) {
+            return StepHandlerResult::failure(e);
         }
 
         match mgr.type_text(ref_id, text, clear_first).await {
@@ -272,7 +274,7 @@ impl NativeAccessibilityHandler {
     async fn action_focus(
         &self,
         step: &ExecutionStepConfig,
-        context: &HandlerContext,
+        connection: &OwnerHold,
     ) -> StepHandlerResult {
         let ref_id = match step.a11y_ref_id.as_deref() {
             Some(r) => r,
@@ -283,11 +285,12 @@ impl NativeAccessibilityHandler {
             }
         };
 
-        let state = get_a11y_state!(context);
-        let mgr = state.lock().await;
-
-        if !mgr.is_connected() {
-            return StepHandlerResult::failure("Not connected to accessibility source");
+        let lease = connection.lease();
+        let Ok(mgr) = lease.manager().await else {
+            return StepHandlerResult::failure(RUN_ENDED);
+        };
+        if let Err(e) = check_connected(step, &mgr) {
+            return StepHandlerResult::failure(e);
         }
 
         match mgr.focus(ref_id).await {
@@ -361,13 +364,14 @@ impl NativeAccessibilityHandler {
     async fn action_query(
         &self,
         step: &ExecutionStepConfig,
-        context: &HandlerContext,
+        connection: &OwnerHold,
     ) -> StepHandlerResult {
-        let state = get_a11y_state!(context);
-        let mgr = state.lock().await;
-
-        if !mgr.is_connected() {
-            return StepHandlerResult::failure("Not connected to accessibility source");
+        let lease = connection.lease();
+        let Ok(mgr) = lease.manager().await else {
+            return StepHandlerResult::failure(RUN_ENDED);
+        };
+        if let Err(e) = check_connected(step, &mgr) {
+            return StepHandlerResult::failure(e);
         }
 
         let snapshot = match mgr.snapshot().await {
@@ -412,13 +416,14 @@ impl NativeAccessibilityHandler {
     async fn action_ai_context(
         &self,
         step: &ExecutionStepConfig,
-        context: &HandlerContext,
+        connection: &OwnerHold,
     ) -> StepHandlerResult {
-        let state = get_a11y_state!(context);
-        let mgr = state.lock().await;
-
-        if !mgr.is_connected() {
-            return StepHandlerResult::failure("Not connected to accessibility source");
+        let lease = connection.lease();
+        let Ok(mgr) = lease.manager().await else {
+            return StepHandlerResult::failure(RUN_ENDED);
+        };
+        if let Err(e) = check_connected(step, &mgr) {
+            return StepHandlerResult::failure(e);
         }
 
         let max_elements = step
@@ -450,7 +455,15 @@ fn non_blank(value: Option<&str>) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use qontinui_runner_lib::accessibility::connections::{A11yConnections, Owner};
+
     use super::*;
+    use crate::commands::accessibility::connect_explorer;
+    use crate::config_storage::ConfigStorage;
+    use crate::mcp::accessibility::fake::Desktop;
+    use crate::step_executor::StepExecutor;
 
     #[test]
     fn test_step_type() {
@@ -459,44 +472,159 @@ mod tests {
         assert_eq!(handler.display_name(), "Native Accessibility");
     }
 
-    #[test]
-    fn test_parse_target_desktop() {
-        match NativeAccessibilityHandler::parse_target("Desktop") {
-            ConnectionTarget::Desktop => {}
-            other => panic!("Expected Desktop, got {:?}", other),
+    /// The run's executors, as `LoopController` makes one per phase, over
+    /// windows that every connection of `connections` sees.
+    fn executor(connections: &A11yConnections, run_id: &str) -> StepExecutor {
+        let mut executor = StepExecutor::new(
+            crate::AppState::new_for_test(),
+            Arc::new(tokio::sync::Mutex::new(ConfigStorage::new_degraded())),
+        );
+        // What `StepExecutor::with_app_handle` does with the app's registry.
+        let own = Owner::Run(uuid::Uuid::new_v4().to_string());
+        executor.a11y = Some(connections.hold_owner(own));
+        executor.set_task_run_id(run_id.to_string());
+        executor
+    }
+
+    fn step(action: &str, target: Option<&str>) -> ExecutionStepConfig {
+        ExecutionStepConfig {
+            step_type: "native_accessibility".to_string(),
+            id: Some("step".to_string()),
+            name: Some("step".to_string()),
+            a11y_action: Some(action.to_string()),
+            a11y_target: target.map(str::to_string),
+            ..Default::default()
         }
     }
 
-    #[test]
-    fn test_parse_target_pid() {
-        match NativeAccessibilityHandler::parse_target("pid:1234") {
-            ConnectionTarget::ProcessId(pid) => assert_eq!(pid, 1234),
-            other => panic!("Expected ProcessId(1234), got {:?}", other),
+    fn click(target: Option<&str>) -> ExecutionStepConfig {
+        ExecutionStepConfig {
+            a11y_ref_id: Some("@e2".to_string()),
+            ..step("click", target)
         }
     }
 
-    #[test]
-    fn test_parse_target_window_title() {
-        match NativeAccessibilityHandler::parse_target("Notepad") {
-            ConnectionTarget::WindowTitle(title) => assert_eq!(title, "Notepad"),
-            other => panic!("Expected WindowTitle(Notepad), got {:?}", other),
-        }
+    async fn ok(executor: &StepExecutor, step: &ExecutionStepConfig) -> serde_json::Value {
+        let (success, error, _, output) = executor.execute_single_step(step).await;
+        assert!(success, "{error:?}");
+        output.expect("a step that succeeded has output")
     }
 
-    #[test]
-    fn test_parse_target_desktop_case_insensitive() {
-        match NativeAccessibilityHandler::parse_target("desktop") {
-            ConnectionTarget::Desktop => {}
-            other => panic!("Expected Desktop, got {:?}", other),
-        }
+    async fn error(executor: &StepExecutor, step: &ExecutionStepConfig) -> String {
+        let (success, error, _, _) = executor.execute_single_step(step).await;
+        assert!(!success);
+        error.expect("a step that failed has an error")
     }
 
-    #[test]
-    fn test_parse_target_invalid_pid_falls_back() {
-        match NativeAccessibilityHandler::parse_target("pid:notanumber") {
-            ConnectionTarget::WindowTitle(title) => assert_eq!(title, "pid:notanumber"),
-            other => panic!("Expected WindowTitle fallback, got {:?}", other),
+    /// The window the last capture of `executor`'s run read.
+    async fn read_window(executor: &StepExecutor) -> String {
+        let found = ok(executor, &step("query", None)).await;
+        let name = &found["nodes"][0]["name"];
+        name.as_str().expect("the window has a name").to_string()
+    }
+
+    fn registry() -> (Arc<Desktop>, A11yConnections) {
+        let desktop = Desktop::new();
+        let connections = desktop.connections(Arc::new(std::time::Instant::now));
+        (desktop, connections)
+    }
+
+    #[tokio::test]
+    async fn a_step_reads_its_own_target_while_the_explorer_is_connected_elsewhere() {
+        let (_, connections) = registry();
+        connect_explorer("A", &connections).await.unwrap();
+        let run = executor(&connections, "run");
+        ok(&run, &step("capture", Some("B"))).await;
+        assert_eq!(read_window(&run).await, "B");
+
+        connect_explorer("C", &connections).await.unwrap();
+        ok(&run, &step("capture", None)).await;
+        assert_eq!(read_window(&run).await, "B");
+        let explorer = connections.lease_owner(&Owner::Explorer);
+        let explorer = explorer.manager().await.unwrap();
+        let connected = explorer.connected_target().unwrap();
+        assert_eq!(connected.to_string(), "window 'C'");
+    }
+
+    #[tokio::test]
+    async fn two_runs_do_not_share_refs() {
+        let (desktop, connections) = registry();
+        let a = executor(&connections, "run a");
+        let b = executor(&connections, "run b");
+        ok(&a, &step("capture", Some("A"))).await;
+        ok(&b, &step("capture", Some("B"))).await;
+
+        ok(&a, &click(None)).await;
+        ok(&b, &click(None)).await;
+        assert_eq!(desktop.log(), ["click A", "click B"]);
+    }
+
+    #[tokio::test]
+    async fn a_second_capture_with_another_target_reads_that_target() {
+        let (desktop, connections) = registry();
+        let run = executor(&connections, "run");
+        ok(&run, &step("capture", Some("A"))).await;
+        // The same target again keeps the connection.
+        ok(&run, &step("capture", Some("a"))).await;
+        assert_eq!(desktop.log(), Vec::<String>::new());
+
+        ok(&run, &step("capture", Some("B"))).await;
+        assert_eq!(read_window(&run).await, "B");
+        assert_eq!(desktop.log(), ["disconnect A"]);
+
+        // Nothing of B is left to read after a target that is not there.
+        let missing = error(&run, &step("capture", Some("Missing"))).await;
+        assert!(missing.contains("Failed to connect"), "{missing}");
+        let after = error(&run, &step("query", None)).await;
+        assert!(after.contains("Not connected"), "{after}");
+    }
+
+    #[tokio::test]
+    async fn a_connection_from_setup_is_used_in_verification() {
+        let (desktop, connections) = registry();
+        let setup = executor(&connections, "run");
+        let verification = executor(&connections, "run");
+        ok(&setup, &step("capture", Some("A"))).await;
+        drop(setup);
+
+        assert_eq!(read_window(&verification).await, "A");
+        ok(&verification, &step("capture", None)).await;
+        ok(&verification, &click(None)).await;
+        assert_eq!(desktop.log(), ["click A"]);
+
+        // The last executor of the run ends it.
+        drop(verification);
+        desktop.logged("disconnect A").await;
+    }
+
+    #[tokio::test]
+    async fn an_action_on_another_target_than_the_captured_one_is_refused() {
+        let (desktop, connections) = registry();
+        let run = executor(&connections, "run");
+        ok(&run, &step("capture", Some("A"))).await;
+
+        for step in [
+            click(Some("B")),
+            step("query", Some("B")),
+            step("ai_context", Some("B")),
+        ] {
+            let refused = error(&run, &step).await;
+            assert!(refused.contains("window 'B'"), "{refused}");
+            assert!(refused.contains("window 'A'"), "{refused}");
         }
+        assert_eq!(desktop.log(), Vec::<String>::new());
+
+        ok(&run, &click(Some("A"))).await;
+        ok(&run, &click(Some("  "))).await;
+        assert_eq!(desktop.log(), ["click A", "click A"]);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_target_is_an_error() {
+        let (_, connections) = registry();
+        let run = executor(&connections, "run");
+        let unreadable = error(&run, &step("capture", Some("pid:notanumber"))).await;
+        assert!(unreadable.contains("Invalid PID"), "{unreadable}");
     }
 
     /// Hand-built tree: two buttons sharing a class, one with a distinct

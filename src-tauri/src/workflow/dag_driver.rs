@@ -43,7 +43,7 @@ use crate::commands::AppState;
 use crate::config_storage::ConfigStorage;
 use crate::database::pg::event_log::EventType;
 use crate::step_executor::executor_types::ExecutionStepConfig;
-use crate::step_executor::StepExecutor;
+use crate::step_executor::{hold_a11y_connection, StepExecutor};
 use crate::workflow::dag_executor::NodeOutcome;
 use crate::workflow::dag_parser::dag_to_step_configs;
 use crate::workflow::dag_runtime::{DagRuntime, DagWorkflowResult, LayerAdvance};
@@ -87,6 +87,15 @@ pub async fn execute_dag_workflow(
 ) -> Result<DagWorkflowResult, String> {
     let pg_db = deps.app_state.pg_db.clone();
     let execution_id = deps.execution_id.clone();
+
+    // Each node has a step executor of its own. This keeps the run's
+    // accessibility connection from one node to the next, and ends it however
+    // the workflow is left.
+    let _a11y = deps
+        .app_handle
+        .as_ref()
+        .zip(deps.task_run_id.clone())
+        .and_then(|(app_handle, run_id)| hold_a11y_connection(app_handle, run_id));
 
     // ── Build runtime ────────────────────────────────────────────────────────
     let mut runtime =

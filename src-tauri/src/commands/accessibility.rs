@@ -3,7 +3,8 @@
 //! This module handles accessibility-related operations:
 //! - Getting and saving accessibility settings (Chrome path, CDP port)
 //! - Launching Chrome with remote debugging enabled
-//! - Native accessibility tree capture, querying, and interaction via AccessibilityManager
+//! - Native accessibility tree capture, querying, and interaction for the
+//!   Accessibility Explorer, which has a connection of its own
 //!
 //! # Typed errors (Workstream D)
 //!
@@ -14,13 +15,14 @@
 use crate::error::AppError;
 use crate::event_system::AppEvent;
 use crate::settings::{self, AccessibilitySettings};
+use qontinui_runner_lib::accessibility::connections::{A11yConnections, ConnectionLease, Owner};
 use qontinui_runner_lib::accessibility::model::UnifiedRole;
 use qontinui_runner_lib::accessibility::traits::ConnectionTarget;
 use qontinui_runner_lib::accessibility::AccessibilityManager;
 
 use tauri::plugin::{Builder as PluginBuilder, TauriPlugin};
 use tauri::{AppHandle, Emitter, Runtime};
-use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::MutexGuard;
 use tracing::{info, warn};
 
 use super::CommandResponse;
@@ -248,27 +250,48 @@ pub fn check_chrome_available() -> Result<CommandResponse, String> {
 // Native Accessibility Manager Commands
 // ============================================================================
 
+/// The Explorer's connection. Requests over HTTP and workflow runs have others.
+fn explorer(connections: &A11yConnections) -> ConnectionLease {
+    connections.lease_owner(&Owner::Explorer)
+}
+
+async fn manager(
+    lease: &ConnectionLease,
+) -> Result<MutexGuard<'_, AccessibilityManager>, AppError> {
+    lease
+        .manager()
+        .await
+        .map_err(|_| AppError::StateError("The Explorer was disconnected meanwhile".to_string()))
+}
+
+/// Point the Explorer's connection at `target` and return its backend.
+pub(crate) async fn connect_explorer(
+    target: &str,
+    connections: &A11yConnections,
+) -> Result<&'static str, AppError> {
+    let target =
+        ConnectionTarget::parse(target).map_err(|e| AppError::ValidationError(e.to_string()))?;
+    let lease = explorer(connections);
+    let mut mgr = manager(&lease).await?;
+    mgr.move_to(target, 30_000)
+        .await
+        .map_err(|e| AppError::CommunicationError(format!("Failed to connect: {}", e)))?;
+    Ok(mgr.backend_name())
+}
+
 /// Internal implementation of [`a11y_connect`] returning [`AppError`].
 async fn a11y_connect_impl<R: Runtime>(
     target: String,
     backend: String,
     app: AppHandle<R>,
-    state: &TokioMutex<AccessibilityManager>,
+    connections: &A11yConnections,
 ) -> Result<serde_json::Value, AppError> {
     info!("a11y_connect: target={}, backend={}", target, backend);
 
-    let connection_target = parse_connection_target(&target, &backend)?;
-
-    let mut mgr = state.lock().await;
-    mgr.connect(connection_target, 30_000)
-        .await
-        .map_err(|e| AppError::CommunicationError(format!("Failed to connect: {}", e)))?;
-
-    let backend_name = mgr.backend_name().to_string();
-    drop(mgr);
+    let backend_name = connect_explorer(&target, connections).await?;
 
     // Emit tauri event so UI Bridge observers (e.g., Accessibility Explorer) can react.
-    let event = AppEvent::accessibility_connected(&backend_name, Some(target.clone()));
+    let event = AppEvent::accessibility_connected(backend_name, Some(target.clone()));
     if let Err(e) = app.emit(event.event_name(), &event) {
         warn!("Event emission failed for {}: {}", event.event_name(), e);
     }
@@ -285,9 +308,9 @@ pub async fn a11y_connect<R: Runtime>(
     target: String,
     backend: String,
     app: AppHandle<R>,
-    state: tauri::State<'_, TokioMutex<AccessibilityManager>>,
+    connections: tauri::State<'_, A11yConnections>,
 ) -> Result<serde_json::Value, String> {
-    a11y_connect_impl(target, backend, app, &state)
+    a11y_connect_impl(target, backend, app, &connections)
         .await
         .map_err(String::from)
 }
@@ -297,7 +320,7 @@ async fn a11y_capture_impl<R: Runtime>(
     include_hidden: bool,
     max_depth: Option<u32>,
     app: AppHandle<R>,
-    state: &TokioMutex<AccessibilityManager>,
+    connections: &A11yConnections,
 ) -> Result<serde_json::Value, AppError> {
     info!(
         "a11y_capture: include_hidden={}, max_depth={:?}",
@@ -306,7 +329,8 @@ async fn a11y_capture_impl<R: Runtime>(
 
     let start = std::time::Instant::now();
 
-    let mut mgr = state.lock().await;
+    let lease = explorer(connections);
+    let mut mgr = manager(&lease).await?;
     let snapshot = mgr
         .capture(max_depth, include_hidden)
         .await
@@ -333,9 +357,9 @@ pub async fn a11y_capture<R: Runtime>(
     include_hidden: bool,
     max_depth: Option<u32>,
     app: AppHandle<R>,
-    state: tauri::State<'_, TokioMutex<AccessibilityManager>>,
+    connections: tauri::State<'_, A11yConnections>,
 ) -> Result<serde_json::Value, String> {
-    a11y_capture_impl(include_hidden, max_depth, app, &state)
+    a11y_capture_impl(include_hidden, max_depth, app, &connections)
         .await
         .map_err(String::from)
 }
@@ -346,9 +370,10 @@ async fn a11y_query_impl(
     label: Option<String>,
     label_contains: Option<String>,
     interactive_only: bool,
-    state: &TokioMutex<AccessibilityManager>,
+    connections: &A11yConnections,
 ) -> Result<serde_json::Value, AppError> {
-    let mgr = state.lock().await;
+    let lease = explorer(connections);
+    let mgr = manager(&lease).await?;
 
     let snapshot = mgr
         .snapshot()
@@ -407,9 +432,9 @@ pub async fn a11y_query(
     label: Option<String>,
     label_contains: Option<String>,
     interactive_only: bool,
-    state: tauri::State<'_, TokioMutex<AccessibilityManager>>,
+    connections: tauri::State<'_, A11yConnections>,
 ) -> Result<serde_json::Value, String> {
-    a11y_query_impl(role, label, label_contains, interactive_only, &state)
+    a11y_query_impl(role, label, label_contains, interactive_only, &connections)
         .await
         .map_err(String::from)
 }
@@ -417,10 +442,11 @@ pub async fn a11y_query(
 /// Internal implementation of [`a11y_click`] returning [`AppError`].
 async fn a11y_click_impl(
     ref_id: String,
-    state: &TokioMutex<AccessibilityManager>,
+    connections: &A11yConnections,
 ) -> Result<serde_json::Value, AppError> {
     info!("a11y_click: ref_id={}", ref_id);
-    let mgr = state.lock().await;
+    let lease = explorer(connections);
+    let mgr = manager(&lease).await?;
     let result = mgr
         .click(&ref_id)
         .await
@@ -434,9 +460,11 @@ async fn a11y_click_impl(
 #[tauri::command]
 pub async fn a11y_click(
     ref_id: String,
-    state: tauri::State<'_, TokioMutex<AccessibilityManager>>,
+    connections: tauri::State<'_, A11yConnections>,
 ) -> Result<serde_json::Value, String> {
-    a11y_click_impl(ref_id, &state).await.map_err(String::from)
+    a11y_click_impl(ref_id, &connections)
+        .await
+        .map_err(String::from)
 }
 
 /// Internal implementation of [`a11y_type_text`] returning [`AppError`].
@@ -444,13 +472,14 @@ async fn a11y_type_text_impl(
     ref_id: String,
     text: String,
     clear_first: bool,
-    state: &TokioMutex<AccessibilityManager>,
+    connections: &A11yConnections,
 ) -> Result<serde_json::Value, AppError> {
     info!(
         "a11y_type_text: ref_id={}, clear_first={}",
         ref_id, clear_first
     );
-    let mgr = state.lock().await;
+    let lease = explorer(connections);
+    let mgr = manager(&lease).await?;
     let result = mgr
         .type_text(&ref_id, &text, clear_first)
         .await
@@ -466,9 +495,9 @@ pub async fn a11y_type_text(
     ref_id: String,
     text: String,
     clear_first: bool,
-    state: tauri::State<'_, TokioMutex<AccessibilityManager>>,
+    connections: tauri::State<'_, A11yConnections>,
 ) -> Result<serde_json::Value, String> {
-    a11y_type_text_impl(ref_id, text, clear_first, &state)
+    a11y_type_text_impl(ref_id, text, clear_first, &connections)
         .await
         .map_err(String::from)
 }
@@ -476,10 +505,11 @@ pub async fn a11y_type_text(
 /// Internal implementation of [`a11y_focus`] returning [`AppError`].
 async fn a11y_focus_impl(
     ref_id: String,
-    state: &TokioMutex<AccessibilityManager>,
+    connections: &A11yConnections,
 ) -> Result<serde_json::Value, AppError> {
     info!("a11y_focus: ref_id={}", ref_id);
-    let mgr = state.lock().await;
+    let lease = explorer(connections);
+    let mgr = manager(&lease).await?;
     let result = mgr
         .focus(&ref_id)
         .await
@@ -493,9 +523,11 @@ async fn a11y_focus_impl(
 #[tauri::command]
 pub async fn a11y_focus(
     ref_id: String,
-    state: tauri::State<'_, TokioMutex<AccessibilityManager>>,
+    connections: tauri::State<'_, A11yConnections>,
 ) -> Result<serde_json::Value, String> {
-    a11y_focus_impl(ref_id, &state).await.map_err(String::from)
+    a11y_focus_impl(ref_id, &connections)
+        .await
+        .map_err(String::from)
 }
 
 /// Generate an AI-friendly text representation of the current accessibility tree.
@@ -503,20 +535,21 @@ pub async fn a11y_focus(
 pub async fn a11y_ai_context(
     max_elements: Option<usize>,
     interactive_only: bool,
-    state: tauri::State<'_, TokioMutex<AccessibilityManager>>,
+    connections: tauri::State<'_, A11yConnections>,
 ) -> Result<String, String> {
-    let mgr = state.lock().await;
+    let lease = explorer(&connections);
+    let mgr = manager(&lease).await.map_err(String::from)?;
     let max = max_elements.unwrap_or(100);
     Ok(mgr.to_ai_context(max, interactive_only).await)
 }
 
 /// Internal implementation of [`a11y_disconnect`] returning [`AppError`].
 async fn a11y_disconnect_impl(
-    state: &TokioMutex<AccessibilityManager>,
+    connections: &A11yConnections,
 ) -> Result<serde_json::Value, AppError> {
     info!("a11y_disconnect");
-    let mut mgr = state.lock().await;
-    mgr.disconnect()
+    connections
+        .close_owner(&Owner::Explorer)
         .await
         .map_err(|e| AppError::CommunicationError(format!("Disconnect failed: {}", e)))?;
 
@@ -528,38 +561,11 @@ async fn a11y_disconnect_impl(
 /// Disconnect from the current accessibility source.
 #[tauri::command]
 pub async fn a11y_disconnect(
-    state: tauri::State<'_, TokioMutex<AccessibilityManager>>,
+    connections: tauri::State<'_, A11yConnections>,
 ) -> Result<serde_json::Value, String> {
-    a11y_disconnect_impl(&state).await.map_err(String::from)
-}
-
-// ============================================================================
-// Helpers
-// ============================================================================
-
-/// Parse a user-facing target string into a `ConnectionTarget`.
-///
-/// Accepted formats:
-/// - `"desktop"` -> `ConnectionTarget::Desktop`
-/// - `"pid:1234"` -> `ConnectionTarget::ProcessId(1234)`
-/// - anything else -> `ConnectionTarget::WindowTitle(target)`
-fn parse_connection_target(target: &str, _backend: &str) -> Result<ConnectionTarget, AppError> {
-    let lower = target.to_lowercase();
-
-    if lower == "desktop" {
-        return Ok(ConnectionTarget::Desktop);
-    }
-
-    if let Some(pid_str) = lower.strip_prefix("pid:") {
-        let pid: u32 = pid_str
-            .trim()
-            .parse()
-            .map_err(|_| AppError::ValidationError(format!("Invalid PID: {}", pid_str)))?;
-        return Ok(ConnectionTarget::ProcessId(pid));
-    }
-
-    // Default: treat as window title
-    Ok(ConnectionTarget::WindowTitle(target.to_string()))
+    a11y_disconnect_impl(&connections)
+        .await
+        .map_err(String::from)
 }
 
 /// Tauri plugin exposing all accessibility commands.

@@ -23,6 +23,51 @@ pub enum ConnectionTarget {
     Desktop,
 }
 
+impl ConnectionTarget {
+    /// Read a target as users write it: `desktop`, `pid:1234`, or else a window
+    /// title. The first two in any case.
+    pub fn parse(target: &str) -> Result<Self, InvalidTarget> {
+        let lower = target.to_lowercase();
+        if lower == "desktop" {
+            return Ok(Self::Desktop);
+        }
+        match lower.strip_prefix("pid:") {
+            Some(pid) => pid
+                .trim()
+                .parse()
+                .map(Self::ProcessId)
+                .map_err(|_| InvalidTarget(pid.to_string())),
+            None => Ok(Self::WindowTitle(target.to_string())),
+        }
+    }
+
+    /// Whether both name the same source. Titles are matched without regard to
+    /// case, so they are compared that way too.
+    pub fn is_same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Desktop, Self::Desktop) => true,
+            (Self::ProcessId(a), Self::ProcessId(b)) => a == b,
+            (Self::WindowTitle(a), Self::WindowTitle(b)) => a.to_lowercase() == b.to_lowercase(),
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectionTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WindowTitle(title) => write!(f, "window '{title}'"),
+            Self::ProcessId(pid) => write!(f, "process {pid}"),
+            Self::Desktop => write!(f, "the desktop"),
+        }
+    }
+}
+
+/// A `pid:` target whose process id is not a number.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("Invalid PID: {0}")]
+pub struct InvalidTarget(String);
+
 /// Parameters for interaction commands.
 #[derive(Debug, Clone)]
 pub enum InteractionParams {
@@ -127,4 +172,40 @@ pub trait PlatformAdapter: Send + Sync {
 
     /// Get the interaction patterns supported by an element.
     async fn supported_patterns(&self, platform_handle: u64) -> Vec<InteractionPattern>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_is_read_as_the_user_wrote_it() {
+        for desktop in ["desktop", "Desktop"] {
+            let target = ConnectionTarget::parse(desktop).unwrap();
+            assert!(matches!(target, ConnectionTarget::Desktop));
+        }
+        for pid in ["pid:1234", "PID: 1234"] {
+            let target = ConnectionTarget::parse(pid).unwrap();
+            assert!(matches!(target, ConnectionTarget::ProcessId(1234)));
+        }
+        let target = ConnectionTarget::parse("Notepad").unwrap();
+        assert!(matches!(target, ConnectionTarget::WindowTitle(title) if title == "Notepad"));
+    }
+
+    #[test]
+    fn a_pid_that_is_no_number_is_an_error() {
+        for bad in ["pid:notanumber", "pid:", "pid:-1"] {
+            let error = ConnectionTarget::parse(bad).unwrap_err();
+            assert!(error.to_string().starts_with("Invalid PID"), "{error}");
+        }
+    }
+
+    #[test]
+    fn titles_are_the_same_in_any_case() {
+        let title = |title: &str| ConnectionTarget::WindowTitle(title.to_string());
+        assert!(title("Notepad").is_same_as(&title("notepad")));
+        assert!(!title("Notepad").is_same_as(&title("Calculator")));
+        assert!(!title("desktop").is_same_as(&ConnectionTarget::Desktop));
+        assert!(!ConnectionTarget::ProcessId(1).is_same_as(&ConnectionTarget::ProcessId(2)));
+    }
 }

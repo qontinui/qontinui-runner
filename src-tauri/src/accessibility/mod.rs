@@ -87,6 +87,9 @@ pub struct AccessibilityManager {
     /// The adapter may then still hold the previous target.
     unsettled: bool,
 
+    /// What the last successful connect was pointed at.
+    target: Option<ConnectionTarget>,
+
     /// Process of the window this manager last connected to. Used for the
     /// `jabswitch -enable` hint when a Java window reads as empty.
     #[cfg(windows)]
@@ -121,6 +124,7 @@ impl AccessibilityManager {
             event_tx,
             event_forwarder: None,
             unsettled: false,
+            target: None,
             #[cfg(windows)]
             target_pid: None,
         }
@@ -138,7 +142,9 @@ impl AccessibilityManager {
         // Drop the previous connection's forwarder first: if this reconnect
         // fails, no stale forwarder may keep `has_native_events` true.
         self.stop_event_forwarding();
+        let connected = target.clone();
         self.connect_adapter(target, timeout_ms).await?;
+        self.target = Some(connected);
 
         let _ = self.event_tx.send(A11yEvent::ConnectionChanged {
             connected: true,
@@ -174,6 +180,22 @@ impl AccessibilityManager {
         }
         self.unsettled = false;
         Ok(())
+    }
+
+    /// Be connected to `target`: does nothing if that is the current target, so
+    /// the last tree and its refs stay, and moves there otherwise.
+    pub async fn ensure_connected(
+        &mut self,
+        target: ConnectionTarget,
+        timeout_ms: u64,
+    ) -> anyhow::Result<()> {
+        let is_there = self
+            .connected_target()
+            .is_some_and(|current| current.is_same_as(&target));
+        if is_there {
+            return Ok(());
+        }
+        self.move_to(target, timeout_ms).await
     }
 
     /// Point the adapter that can read `target` at it.
@@ -319,6 +341,7 @@ impl AccessibilityManager {
         }
 
         self.native_adapter.disconnect().await?;
+        self.target = None;
         self.cache.clear().await;
         self.ref_manager.reset();
 
@@ -334,6 +357,11 @@ impl AccessibilityManager {
     /// Whether connected to an accessibility source.
     pub fn is_connected(&self) -> bool {
         !self.unsettled && self.native_adapter.is_connected()
+    }
+
+    /// What this manager is connected to, if it is.
+    pub fn connected_target(&self) -> Option<&ConnectionTarget> {
+        self.target.as_ref().filter(|_| self.is_connected())
     }
 
     /// Capture the accessibility tree, assign refs, and update the cache.
