@@ -541,6 +541,8 @@ pub(crate) mod fake {
         /// How often the applications have restarted. What connected before the
         /// last time holds windows that are gone.
         restarts: AtomicUsize,
+        /// Windows that cannot be connected to any more.
+        closed: Mutex<Vec<String>>,
     }
 
     impl Desktop {
@@ -549,7 +551,12 @@ pub(crate) mod fake {
                 log: Mutex::new(Vec::new()),
                 slow: Semaphore::new(0),
                 restarts: AtomicUsize::new(0),
+                closed: Mutex::new(Vec::new()),
             })
+        }
+
+        pub(crate) fn close(&self, window: &str) {
+            self.closed.lock().unwrap().push(window.to_string());
         }
 
         pub(crate) fn restart_applications(&self) {
@@ -637,7 +644,10 @@ pub(crate) mod fake {
                     self.window = Some("Desktop".to_string());
                     Ok(())
                 }
-                ConnectionTarget::WindowTitle(title) if title != "Missing" => {
+                ConnectionTarget::WindowTitle(title)
+                    if title != "Missing"
+                        && !self.desktop.closed.lock().unwrap().contains(&title) =>
+                {
                     if title == "Stuck" {
                         std::future::pending::<()>().await;
                     }

@@ -733,13 +733,10 @@ impl PlatformAdapter for AtspiAdapter {
             .context("Not connected — call connect() first")?
             .clone();
 
-        // Below the root, what cannot be read is left out or left empty. For
-        // the root that would make an application that is gone look empty.
-        let root = self
-            .accessible_proxy(&root_addr)
-            .await
-            .context("Root element could not be read")?;
-        check_root(root.get_role().await, root.get_state().await)?;
+        // What an element does not answer is left empty below. For the root
+        // that would make an application that is gone look like an empty one.
+        let root = self.accessible_proxy(&root_addr).await?;
+        check_root_exists(&root.get_role().await, &root.get_state().await)?;
 
         let node = self
             .capture_node(&root_addr, 0, max_depth, include_hidden)
@@ -1284,17 +1281,43 @@ fn is_hidden(role: Role, state_set: &atspi::StateSet) -> bool {
         && !state_set.contains(State::Visible)
 }
 
-/// Fails if the root of a capture is gone or cannot be read.
-fn check_root<E>(role: Result<Role, E>, states: Result<atspi::StateSet, E>) -> anyhow::Result<()>
-where
-    E: std::error::Error + Send + Sync + 'static,
-{
-    role.context("Root element could not be read")?;
-    let states = states.context("Root element could not be read")?;
-    if states.contains(State::Defunct) {
+/// Fails if the root of a capture is gone, going by its answers to these two
+/// requests. A toolkit that merely does not support one of them is no failure.
+fn check_root_exists(
+    role: &zbus::Result<Role>,
+    states: &zbus::Result<atspi::StateSet>,
+) -> anyhow::Result<()> {
+    if matches!(states, Ok(states) if states.contains(State::Defunct)) {
         bail!("Root element is gone");
     }
+    for error in [role.as_ref().err(), states.as_ref().err()] {
+        if let Some(error) = error.filter(|error| is_peer_gone(error)) {
+            bail!("Root element is gone: {error}");
+        }
+    }
     Ok(())
+}
+
+/// Whether a request failed because the application or the object no longer
+/// exists, or because no reply came.
+fn is_peer_gone(error: &zbus::Error) -> bool {
+    use zbus::fdo;
+    let error = match error {
+        zbus::Error::FDO(error) => (**error).clone(),
+        // Turns the error name of a reply into the variant.
+        error => fdo::Error::from(error.clone()),
+    };
+    matches!(
+        error,
+        fdo::Error::ServiceUnknown(_)
+            | fdo::Error::NameHasNoOwner(_)
+            | fdo::Error::UnknownObject(_)
+            | fdo::Error::NoReply(_)
+            | fdo::Error::Timeout(_)
+            | fdo::Error::TimedOut(_)
+            | fdo::Error::Disconnected(_)
+            | fdo::Error::ZBus(zbus::Error::InputOutput(_))
+    )
 }
 
 /// Convert AT-SPI `StateSet` flags to `UnifiedState`.
@@ -1406,15 +1429,61 @@ mod tests {
         ));
     }
 
+    /// The error zbus makes of an error reply with this name.
+    fn error_reply(name: &str) -> zbus::Error {
+        let call = zbus::Message::method("/", "GetRole")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        let name = format!("org.freedesktop.DBus.Error.{name}");
+        zbus::Message::method_error(&call, name)
+            .unwrap()
+            .build(&("details",))
+            .unwrap()
+            .into()
+    }
+
     #[test]
-    fn a_root_that_is_gone_or_unreadable_is_an_error() {
-        let gone = || std::io::Error::other("the name is not activatable");
-        let states = atspi::StateSet::empty;
-        assert!(check_root::<std::io::Error>(Ok(Role::Application), Ok(states())).is_ok());
-        assert!(check_root(Err(gone()), Ok(states())).is_err());
-        assert!(check_root(Ok(Role::Application), Err(gone())).is_err());
-        let defunct = atspi::StateSet::new(State::Defunct);
-        assert!(check_root::<std::io::Error>(Ok(Role::Frame), Ok(defunct)).is_err());
+    fn a_root_that_is_gone_is_an_error() {
+        let role = || Ok(Role::Application);
+        let states = || Ok(atspi::StateSet::empty());
+        for name in [
+            "ServiceUnknown",
+            "NameHasNoOwner",
+            "UnknownObject",
+            "NoReply",
+            "Disconnected",
+        ] {
+            let gone = || error_reply(name);
+            assert!(
+                check_root_exists(&Err(gone()), &states()).is_err(),
+                "{name}"
+            );
+            assert!(check_root_exists(&role(), &Err(gone())).is_err(), "{name}");
+        }
+        let bus_is_gone = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        assert!(check_root_exists(&Err(bus_is_gone.into()), &states()).is_err());
+        let defunct = Ok(atspi::StateSet::new(State::Defunct));
+        assert!(check_root_exists(&role(), &defunct).is_err());
+        let unsupported = Err(error_reply("UnknownMethod"));
+        assert!(check_root_exists(&unsupported, &defunct).is_err());
+    }
+
+    #[test]
+    fn a_root_that_does_not_support_role_or_state_is_captured() {
+        for name in [
+            "UnknownMethod",
+            "UnknownInterface",
+            "NotSupported",
+            "Failed",
+        ] {
+            let role = Err(error_reply(name));
+            let states = Err(error_reply(name));
+            assert!(check_root_exists(&role, &states).is_ok(), "{name}");
+        }
+        let role = Ok(Role::Application);
+        assert!(check_root_exists(&role, &Err(zbus::Error::InvalidReply)).is_ok());
+        assert!(check_root_exists(&role, &Ok(atspi::StateSet::empty())).is_ok());
     }
 
     #[test]

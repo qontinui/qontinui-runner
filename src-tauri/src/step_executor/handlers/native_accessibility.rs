@@ -178,26 +178,20 @@ impl NativeAccessibilityHandler {
         let max_depth = step.a11y_max_depth;
         let include_hidden = step.a11y_include_hidden.unwrap_or(false);
 
-        let captured = match (named, mgr.is_connected()) {
-            // Stay where the run is connected.
-            (None, true) => mgr
-                .capture(max_depth, include_hidden)
-                .await
-                .map_err(|e| e.context("Capture failed")),
-            (named, _) => {
-                let target = match named.map_or_else(|| default_target(&mgr), Ok) {
-                    Ok(target) => target,
-                    Err(e) => return StepHandlerResult::failure(e),
-                };
-                mgr.capture_target(
-                    target,
-                    DEFAULT_CONNECT_TIMEOUT_MS,
-                    max_depth,
-                    include_hidden,
-                )
-                .await
-            }
+        // A step that names no target stays where the run is connected.
+        let target = named.or_else(|| mgr.connected_target().cloned());
+        let target = match target.map_or_else(|| default_target(&mgr), Ok) {
+            Ok(target) => target,
+            Err(e) => return StepHandlerResult::failure(e),
         };
+        let captured = mgr
+            .capture_target(
+                target,
+                DEFAULT_CONNECT_TIMEOUT_MS,
+                max_depth,
+                include_hidden,
+            )
+            .await;
 
         match captured {
             Ok(snapshot) => {
@@ -512,7 +506,7 @@ mod tests {
     use crate::commands::accessibility::connect_explorer;
     use crate::config_storage::ConfigStorage;
     use crate::mcp::accessibility::fake::Desktop;
-    use crate::step_executor::StepExecutor;
+    use crate::step_executor::{share_a11y_run, StepExecutor};
 
     #[test]
     fn test_step_type() {
@@ -695,14 +689,58 @@ mod tests {
         ok(&run, &click(None)).await;
         assert_eq!(desktop.log(), ["disconnect A", "click A"]);
 
-        // A window that cannot be read at all is tried once more, not forever.
+        // Also for a capture that stays where the run is connected.
+        desktop.restart_applications();
+        ok(&run, &step("capture", None)).await;
+        assert_eq!(read_window(&run).await, "A");
+        assert_eq!(desktop.log()[2..], ["disconnect A"]);
+
+        // If it does not come back, the error tells both.
+        desktop.restart_applications();
+        desktop.close("A");
+        let closed = error(&run, &step("capture", None)).await;
+        assert!(closed.contains("no window for"), "{closed}");
+        assert!(closed.contains("A could not be read"), "{closed}");
+    }
+
+    #[tokio::test]
+    async fn a_window_that_cannot_be_read_is_tried_only_once_more() {
+        let (desktop, connections) = registry();
+        let scope = connections.start_run();
+        let run = executor(&scope);
         let broken = step("capture", Some("Broken"));
-        for connected in [2, 3] {
+        for disconnects in [0, 1] {
             let unread = error(&run, &broken).await;
-            assert!(unread.contains("Capture failed"), "{unread}");
-            assert_eq!(desktop.log().len(), connected + 1);
+            assert!(unread.starts_with("Capture failed"), "{unread}");
+            assert_eq!(desktop.log(), vec!["disconnect Broken"; disconnects]);
         }
-        assert_eq!(desktop.log()[2..], ["disconnect A", "disconnect Broken"]);
+    }
+
+    #[tokio::test]
+    async fn the_phases_of_a_run_share_its_connection() {
+        let (desktop, connections) = registry();
+        // Each starts with a connection of its own, as in the app.
+        let phase = || {
+            let mut executor = StepExecutor::new(
+                crate::AppState::new_for_test(),
+                Arc::new(tokio::sync::Mutex::new(ConfigStorage::new_degraded())),
+            );
+            executor.set_a11y(Some(connections.run_connection()));
+            executor
+        };
+        let (mut setup, mut verification, mut completion) = (phase(), phase(), phase());
+        let scope = connections.start_run();
+        share_a11y_run(&scope, &mut setup, Some(&mut verification), &mut completion);
+
+        ok(&setup, &step("capture", Some("A"))).await;
+        for later in [&verification, &completion] {
+            assert_eq!(read_window(later).await, "A");
+        }
+        drop(scope);
+        desktop.logged("disconnect A").await;
+        for late in [&setup, &verification, &completion] {
+            assert_eq!(error(late, &step("query", None)).await, RUN_ENDED);
+        }
     }
 
     #[tokio::test]
