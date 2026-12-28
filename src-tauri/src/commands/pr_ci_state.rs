@@ -13,8 +13,19 @@
 //! for the head, its own `confidence`, and `rebase_block_disposition`. The
 //! runner reaches it the way the coord outside observer reaches coord's tool
 //! surface: a device-authed JSON-RPC `tools/call` against
-//! [`resolve_coord_mcp_door`]'s `/mcp` URL — one call per PR, bounded in
-//! concurrency and time, cached briefly.
+//! [`resolve_coord_mcp_door`]'s `/mcp` URL — one call per PR.
+//!
+//! ## Bounded for the whole process, not per command call
+//!
+//! The Session Manager asks again on every listing: each 30 s, on every change
+//! of the session set, and from every window. So the bounds live in ONE
+//! process-wide [`PrCiReader`]: one concurrency limit, one read in flight per
+//! PR however many callers want it, and an answer that is reusable the moment
+//! it arrives. A failed read is kept like any other, and a coord that keeps
+//! failing is left alone for a growing pause. Before this each command call
+//! had its own limit and published only when its whole batch ended, so a slow
+//! coord got overlapping batches of the same reads: the slower it was, the
+//! more it was asked (coord finding `251246bf-e704-42a4-a782-58227b0f5a84`).
 //!
 //! ## Never a guessed green
 //!
@@ -31,22 +42,33 @@
 //! (`finished-criteria` `a-textual-conflict-is-owed-not-watched`).
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::time::Instant;
 
 use crate::auth::TenantScope;
 use qontinui_runner_lib::coord_doctor::resolve_coord_mcp_door;
 use qontinui_runner_lib::tenant_pin::TenantPin;
 
-/// coord tool calls in flight at once.
+/// coord tool calls in flight at once, across every caller in the process.
 pub const PR_CI_CONCURRENCY: usize = 4;
 /// Per-call bound, enforced off the tokio runtime (`off_runtime::deadline`).
 pub const PR_CI_CALL_TIMEOUT: Duration = Duration::from_secs(8);
-/// How long an answered card is reused.
+/// How long a read is reused, counted from when it arrived. Failed reads too.
 pub const PR_CI_CACHE_TTL: Duration = Duration::from_secs(60);
+/// How long a landed PR is reused. Landing is final; a closed PR can be
+/// reopened, so it gets the ordinary time.
+pub const PR_CI_LANDED_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Failed calls in a row after which coord is left alone for a while.
+pub const PR_CI_PAUSE_AFTER: u32 = 4;
+/// The first pause. It doubles each time coord still fails after one.
+pub const PR_CI_PAUSE_MIN: Duration = Duration::from_secs(30);
+/// The longest pause.
+pub const PR_CI_PAUSE_MAX: Duration = Duration::from_secs(5 * 60);
 /// PRs read per command call; the rest are `unknown` (`request_cap`).
 pub const PR_CI_MAX_PER_CALL: usize = 100;
 
@@ -233,7 +255,15 @@ fn scope_for(pin: TenantPin) -> TenantScope {
     }
 }
 
-async fn fetch_card(client: &reqwest::Client, url: &str, pin: TenantPin, pr: &PrRef) -> PrCiRead {
+/// One call's outcome.
+struct Fetched {
+    read: PrCiRead,
+    /// coord answered the call. A refusal is an answer; a transport error, a
+    /// non-2xx status or a timeout is not, and counts towards a pause.
+    answered: bool,
+}
+
+async fn fetch_card(client: &reqwest::Client, url: &str, pin: TenantPin, pr: &PrRef) -> Fetched {
     fetch_card_within(client, url, pin, pr, PR_CI_CALL_TIMEOUT).await
 }
 
@@ -244,7 +274,11 @@ async fn fetch_card_within(
     pin: TenantPin,
     pr: &PrRef,
     bound: Duration,
-) -> PrCiRead {
+) -> Fetched {
+    let no_answer = |reason: String| Fetched {
+        read: PrCiRead::unknown(pr, reason),
+        answered: false,
+    };
     let body = json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -271,26 +305,162 @@ async fn fetch_card_within(
     let rpc: Value = tokio::select! {
         r = call => match r {
             Ok(v) => v,
-            Err(reason) => return PrCiRead::unknown(pr, reason),
+            Err(reason) => return no_answer(reason),
         },
         _ = crate::off_runtime::deadline(bound) => {
-            return PrCiRead::unknown(
-                pr,
-                format!("coord call timed out after {} ms", bound.as_millis()),
-            );
+            return no_answer(format!("coord call timed out after {} ms", bound.as_millis()));
         }
     };
-    match unwrap_tool_result(&rpc) {
+    let read = match unwrap_tool_result(&rpc) {
         Ok(card) => classify_card(pr, &card, chrono::Utc::now().timestamp_millis()),
         Err(reason) => PrCiRead::unknown(pr, reason),
+    };
+    Fetched {
+        read,
+        answered: true,
     }
 }
 
-type CiCache = Mutex<HashMap<PrRef, (Instant, PrCiRead)>>;
+/// How long `read` is reused. Pure.
+fn ttl_of(read: &PrCiRead) -> Duration {
+    match read.state.as_str() {
+        "landed" => PR_CI_LANDED_TTL,
+        _ => PR_CI_CACHE_TTL,
+    }
+}
 
-fn ci_cache() -> &'static CiCache {
-    static CACHE: OnceLock<CiCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// Whether coord is being left alone after failing repeatedly.
+#[derive(Debug, Default)]
+struct DoorPause {
+    failures_in_a_row: u32,
+    /// The last pause's length; `None` once coord has answered since.
+    length: Option<Duration>,
+    until: Option<Instant>,
+    /// What the failure that began the last pause said.
+    reason: String,
+}
+
+impl DoorPause {
+    /// Time left in the running pause, if one is running.
+    fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.until
+            .and_then(|until| until.checked_duration_since(now))
+            .filter(|left| !left.is_zero())
+    }
+
+    fn record(&mut self, fetched: &Fetched, now: Instant) {
+        if fetched.answered {
+            *self = Self::default();
+            return;
+        }
+        // Calls already in flight when the pause began say nothing new.
+        if self.remaining(now).is_some() {
+            return;
+        }
+        self.failures_in_a_row = self.failures_in_a_row.saturating_add(1);
+        if self.failures_in_a_row < PR_CI_PAUSE_AFTER {
+            return;
+        }
+        let length = self
+            .length
+            .map_or(PR_CI_PAUSE_MIN, |last| (last * 2).min(PR_CI_PAUSE_MAX));
+        self.length = Some(length);
+        self.until = Some(now + length);
+        self.reason = fetched.read.reason.clone().unwrap_or_default();
+    }
+}
+
+/// Every coord PR-CI read of this process goes through one of these.
+struct PrCiReader {
+    /// Reads by PR, with when each arrived.
+    reads: Mutex<HashMap<PrRef, (Instant, PrCiRead)>>,
+    /// One gate per PR being read. The first caller fetches while it holds the
+    /// gate; the others wait on it and then find the read.
+    gates: Mutex<HashMap<PrRef, Arc<tokio::sync::Mutex<()>>>>,
+    permits: tokio::sync::Semaphore,
+    pause: Mutex<DoorPause>,
+}
+
+/// These maps stay coherent across a panic, so a poisoned lock is still usable.
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl PrCiReader {
+    fn new() -> Self {
+        Self {
+            reads: Mutex::new(HashMap::new()),
+            gates: Mutex::new(HashMap::new()),
+            permits: tokio::sync::Semaphore::new(PR_CI_CONCURRENCY),
+            pause: Mutex::new(DoorPause::default()),
+        }
+    }
+
+    fn cached(&self, pr: &PrRef) -> Option<PrCiRead> {
+        locked(&self.reads)
+            .get(pr)
+            .filter(|(at, read)| at.elapsed() < ttl_of(read))
+            .map(|(_, read)| read.clone())
+    }
+
+    /// One read per PR, in order.
+    async fn read_all<F, Fut>(&self, prs: &[PrRef], fetch: F) -> Vec<PrCiRead>
+    where
+        F: Fn(PrRef) -> Fut,
+        Fut: Future<Output = Fetched>,
+    {
+        let fetch = &fetch;
+        let out = futures::future::join_all(prs.iter().map(|pr| self.read_one(pr, fetch))).await;
+        locked(&self.reads).retain(|_, (at, read)| at.elapsed() < ttl_of(read));
+        // A gate only the map still holds has no reader.
+        locked(&self.gates).retain(|_, gate| Arc::strong_count(gate) > 1);
+        out
+    }
+
+    async fn read_one<F, Fut>(&self, pr: &PrRef, fetch: &F) -> PrCiRead
+    where
+        F: Fn(PrRef) -> Fut,
+        Fut: Future<Output = Fetched>,
+    {
+        if let Some(read) = self.cached(pr) {
+            return read;
+        }
+        let gate = locked(&self.gates).entry(pr.clone()).or_default().clone();
+        let _reading = gate.lock().await;
+        // Another caller may have read it while this one waited.
+        if let Some(read) = self.cached(pr) {
+            return read;
+        }
+        // A permit is only ever held across the fetch, so its holder never
+        // waits on a gate. The semaphore is never closed.
+        let _permit = self.permits.acquire().await;
+        let paused = {
+            let pause = locked(&self.pause);
+            pause
+                .remaining(Instant::now())
+                .map(|left| (left, pause.reason.clone()))
+        };
+        if let Some((left, reason)) = paused {
+            return PrCiRead::unknown(
+                pr,
+                format!(
+                    "coord kept failing ({reason}); not asked again for {} s",
+                    left.as_secs().max(1)
+                ),
+            );
+        }
+        let fetched = fetch(pr.clone()).await;
+        let now = Instant::now();
+        locked(&self.pause).record(&fetched, now);
+        let read = fetched.read;
+        locked(&self.reads).insert(pr.clone(), (now, read.clone()));
+        read
+    }
+}
+
+fn reader() -> &'static PrCiReader {
+    static READER: OnceLock<PrCiReader> = OnceLock::new();
+    READER.get_or_init(PrCiReader::new)
 }
 
 /// Dedupe `prs` (keeping request order) and split off the request cap.
@@ -312,70 +482,22 @@ pub fn plan_request(prs: Vec<PrRef>) -> (Vec<PrRef>, Vec<PrRef>) {
 #[tauri::command]
 pub async fn coord_pr_ci_states(prs: Vec<PrRef>) -> Result<PrCiStatesResponse, String> {
     let (keep, over) = plan_request(prs);
-    let now = Instant::now();
-    let mut answers: HashMap<PrRef, PrCiRead> = HashMap::new();
-    let mut to_fetch = Vec::new();
-    if let Ok(c) = ci_cache().lock() {
-        for pr in &keep {
-            match c
-                .get(pr)
-                .filter(|(at, _)| now.saturating_duration_since(*at) < PR_CI_CACHE_TTL)
-            {
-                Some((_, read)) => {
-                    answers.insert(pr.clone(), read.clone());
-                }
-                None => to_fetch.push(pr.clone()),
-            }
+    let mut out = match crate::coord_http::coord_client() {
+        None => keep
+            .iter()
+            .map(|pr| PrCiRead::unknown(pr, "no coord http client"))
+            .collect(),
+        Some(client) => {
+            let door = resolve_coord_mcp_door();
+            let url = door.url.as_str();
+            let pin = door.pin;
+            reader()
+                .read_all(&keep, |pr| async move {
+                    fetch_card(client, url, pin, &pr).await
+                })
+                .await
         }
-    } else {
-        to_fetch = keep.clone();
-    }
-
-    if !to_fetch.is_empty() {
-        let door = resolve_coord_mcp_door();
-        match crate::coord_http::coord_client() {
-            None => {
-                for pr in &to_fetch {
-                    answers.insert(pr.clone(), PrCiRead::unknown(pr, "no coord http client"));
-                }
-            }
-            Some(client) => {
-                let semaphore = tokio::sync::Semaphore::new(PR_CI_CONCURRENCY);
-                let fetched = futures::future::join_all(to_fetch.iter().map(|pr| {
-                    let semaphore = &semaphore;
-                    let url = door.url.as_str();
-                    let pin = door.pin;
-                    async move {
-                        let _permit = semaphore.acquire().await;
-                        fetch_card(client, url, pin, pr).await
-                    }
-                }))
-                .await;
-                if let Ok(mut c) = ci_cache().lock() {
-                    c.retain(|_, (at, _)| now.saturating_duration_since(*at) < PR_CI_CACHE_TTL);
-                    for (pr, read) in to_fetch.iter().zip(&fetched) {
-                        // Only an answer coord gave is cached; a transport
-                        // failure is retried on the next call.
-                        if read.confidence.is_some() || read.state != "unknown" {
-                            c.insert(pr.clone(), (now, read.clone()));
-                        }
-                    }
-                }
-                for (pr, read) in to_fetch.into_iter().zip(fetched) {
-                    answers.insert(pr, read);
-                }
-            }
-        }
-    }
-
-    let mut out: Vec<PrCiRead> = keep
-        .iter()
-        .map(|pr| {
-            answers
-                .remove(pr)
-                .unwrap_or_else(|| PrCiRead::unknown(pr, "not read"))
-        })
-        .collect();
+    };
     out.extend(over.iter().map(|pr| PrCiRead::unknown(pr, "request_cap")));
     Ok(PrCiStatesResponse { prs: out })
 }
@@ -383,6 +505,7 @@ pub async fn coord_pr_ci_states(prs: Vec<PrRef>) -> Result<PrCiStatesResponse, S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     fn pr() -> PrRef {
         PrRef {
@@ -524,7 +647,7 @@ mod tests {
         });
         let client = reqwest::Client::new();
         let started = Instant::now();
-        let read = fetch_card_within(
+        let Fetched { read, answered } = fetch_card_within(
             &client,
             &format!("http://{addr}/mcp"),
             TenantPin::Unpinned,
@@ -532,6 +655,7 @@ mod tests {
             Duration::from_millis(200),
         )
         .await;
+        assert!(!answered, "a timeout is not an answer");
         assert_eq!(read.state, "unknown");
         assert!(
             read.reason.as_deref().unwrap_or("").contains("timed out"),
@@ -539,5 +663,181 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(5));
         hold.abort();
+    }
+
+    fn prs(n: i64) -> Vec<PrRef> {
+        (1..=n)
+            .map(|number| PrRef {
+                repo: "r".into(),
+                number,
+            })
+            .collect()
+    }
+
+    /// A coord that takes `takes` per call, and counts calls and their overlap.
+    struct FakeCoord {
+        takes: Duration,
+        state: &'static str,
+        answered: std::sync::atomic::AtomicBool,
+        calls: AtomicUsize,
+        in_flight: AtomicUsize,
+        most_in_flight: AtomicUsize,
+    }
+
+    impl FakeCoord {
+        fn new(takes: Duration, state: &'static str, answered: bool) -> Self {
+            Self {
+                takes,
+                state,
+                answered: answered.into(),
+                calls: AtomicUsize::new(0),
+                in_flight: AtomicUsize::new(0),
+                most_in_flight: AtomicUsize::new(0),
+            }
+        }
+
+        async fn fetch(&self, pr: PrRef) -> Fetched {
+            self.calls.fetch_add(1, SeqCst);
+            let now = self.in_flight.fetch_add(1, SeqCst) + 1;
+            self.most_in_flight.fetch_max(now, SeqCst);
+            tokio::time::sleep(self.takes).await;
+            self.in_flight.fetch_sub(1, SeqCst);
+            let mut read = PrCiRead::unknown(&pr, "fake");
+            read.state = self.state.to_string();
+            Fetched {
+                read,
+                answered: self.answered.load(SeqCst),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(SeqCst)
+        }
+    }
+
+    /// The flood of finding 251246bf: a batch slower than the poll interval
+    /// was asked again in full by every poll that overlapped it.
+    #[tokio::test(start_paused = true)]
+    async fn overlapping_polls_of_a_slow_coord_ask_once_per_pr() {
+        let reader = PrCiReader::new();
+        let coord = FakeCoord::new(Duration::from_secs(2), "green", true);
+        let wanted = prs(40);
+        // 40 PRs, 4 at a time, 2 s each: 20 s per batch, polled every 5 s.
+        futures::future::join_all((0..4u64).map(|n| {
+            let (reader, coord, wanted) = (&reader, &coord, &wanted);
+            async move {
+                tokio::time::sleep(Duration::from_secs(5 * n)).await;
+                let got = reader.read_all(wanted, |pr| coord.fetch(pr)).await;
+                assert_eq!(got.len(), 40);
+                assert!(got.iter().zip(wanted).all(|(r, pr)| r.number == pr.number));
+            }
+        }))
+        .await;
+        assert_eq!(coord.calls(), 40);
+        assert_eq!(coord.most_in_flight.load(SeqCst), PR_CI_CONCURRENCY);
+        assert!(locked(&reader.gates).is_empty(), "gates are dropped");
+    }
+
+    /// A read is reusable for its full time from when it arrived, however long
+    /// its batch took.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_is_aged_from_its_arrival() {
+        let reader = PrCiReader::new();
+        let coord = FakeCoord::new(PR_CI_CACHE_TTL + Duration::from_secs(5), "green", true);
+        let one = prs(1);
+        reader.read_all(&one, |pr| coord.fetch(pr)).await;
+        tokio::time::advance(PR_CI_CACHE_TTL - Duration::from_secs(1)).await;
+        reader.read_all(&one, |pr| coord.fetch(pr)).await;
+        assert_eq!(coord.calls(), 1);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        reader.read_all(&one, |pr| coord.fetch(pr)).await;
+        assert_eq!(coord.calls(), 2);
+    }
+
+    /// Asks for one PR just before and just after `ttl`, and expects only the
+    /// second to reach coord.
+    async fn assert_reused_for(ttl: Duration, state: &'static str, answered: bool) {
+        let reader = PrCiReader::new();
+        let coord = FakeCoord::new(Duration::ZERO, state, answered);
+        let one = prs(1);
+        reader.read_all(&one, |pr| coord.fetch(pr)).await;
+        tokio::time::advance(ttl - Duration::from_secs(1)).await;
+        reader.read_all(&one, |pr| coord.fetch(pr)).await;
+        assert_eq!(coord.calls(), 1, "{state}");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        reader.read_all(&one, |pr| coord.fetch(pr)).await;
+        assert_eq!(coord.calls(), 2, "{state}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_landed_pr_is_reused_for_long() {
+        assert_reused_for(PR_CI_LANDED_TTL, "landed", true).await;
+        assert_reused_for(PR_CI_CACHE_TTL, "closed", true).await;
+    }
+
+    /// One failure, so no pause: what holds the second ask back is the read.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_read_is_kept_like_any_other() {
+        assert_reused_for(PR_CI_CACHE_TTL, "unknown", false).await;
+    }
+
+    /// Four failures in a row stop the batch; each pause that ends in another
+    /// failure is twice as long, up to the cap; an answer ends it.
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_coord_is_left_alone_for_growing_pauses() {
+        let reader = PrCiReader::new();
+        let coord = FakeCoord::new(Duration::from_millis(100), "unknown", false);
+        let many = prs(100);
+        let first = reader.read_all(&many, |pr| coord.fetch(pr)).await;
+        // The four, plus the few that took over a permit before the fourth failed.
+        assert!(coord.calls() < 2 * PR_CI_CONCURRENCY, "{}", coord.calls());
+        assert_eq!(first.len(), 100);
+        assert!(first.iter().all(|r| r.state == "unknown"));
+        let reason = first[99].reason.as_deref().unwrap();
+        assert!(
+            reason.contains("not asked") && reason.contains("(fake)"),
+            "{reason}"
+        );
+
+        let mut pause = PR_CI_PAUSE_MIN;
+        for _ in 0..5 {
+            let before = coord.calls();
+            tokio::time::advance(pause - Duration::from_secs(1)).await;
+            reader.read_all(&many, |pr| coord.fetch(pr)).await;
+            assert_eq!(coord.calls(), before, "asked during a {pause:?} pause");
+            tokio::time::advance(Duration::from_secs(1)).await;
+            reader.read_all(&many, |pr| coord.fetch(pr)).await;
+            let asked = coord.calls() - before;
+            assert!((1..=PR_CI_CONCURRENCY).contains(&asked), "asked {asked}");
+            pause = (pause * 2).min(PR_CI_PAUSE_MAX);
+        }
+
+        coord.answered.store(true, SeqCst);
+        tokio::time::advance(PR_CI_PAUSE_MAX).await;
+        let before = coord.calls();
+        reader.read_all(&many, |pr| coord.fetch(pr)).await;
+        assert_eq!(coord.calls() - before, 100);
+    }
+
+    /// One lost call does not stop the others.
+    #[test]
+    fn a_pause_needs_failures_in_a_row() {
+        let now = Instant::now();
+        let call = |answered| Fetched {
+            read: PrCiRead::unknown(&pr(), "HTTP 502"),
+            answered,
+        };
+        let mut pause = DoorPause::default();
+        for _ in 0..3 {
+            for _ in 1..PR_CI_PAUSE_AFTER {
+                pause.record(&call(false), now);
+            }
+            assert_eq!(pause.remaining(now), None);
+            pause.record(&call(true), now);
+        }
+        for _ in 0..PR_CI_PAUSE_AFTER {
+            pause.record(&call(false), now);
+        }
+        assert_eq!(pause.remaining(now), Some(PR_CI_PAUSE_MIN));
     }
 }
