@@ -456,7 +456,7 @@ impl LoopController {
                         for (i, result) in multi_result.results.iter().enumerate() {
                             let original_path = &multi_result.path_mappings[i].0;
                             let record = crate::worktree::WorktreeRecord {
-                                id: format!("{}-{}", config.execution_id, i),
+                                id: crate::worktree::new_record_id(&config.execution_id),
                                 worktree_path: result.worktree_path.to_string_lossy().to_string(),
                                 branch_name: result.branch_name.clone(),
                                 source_branch: result.source_branch.clone(),
