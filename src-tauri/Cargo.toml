@@ -1,6 +1,6 @@
 [package]
 name = "qontinui-runner"
-version = "1.0.13"
+version = "1.0.14"
 description = "Desktop app for AI-assisted development: orchestrated AI coding sessions with visual feedback, self-verification, and real-time UI inspection"
 authors = ["Qontinui <contact@qontinui.org>"]
 edition = "2021"
@@ -175,6 +175,9 @@ qontinui-db = { path = "./clorinde" }
 # release (see that file for why it must not); keep it consistent across builds
 # for on-disk cluster compatibility.
 postgresql_embedded = { version = "0.20.2", features = ["bundled"] }
+# The crate `postgresql_embedded` unpacks with, named here only to replace that step
+# (see `unpack_bundled_archive`). Keep it at the version `postgresql_embedded` uses.
+postgresql_archive = { version = "0.20.4", default-features = false }
 qontinui-spec-check = { path = "../crates/spec-check" }
 # Carved out of this crate's own module tree (plan
 # 2026-08-21-runner-extract-crates-frontier-first, Phase 1). See
