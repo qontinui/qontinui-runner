@@ -68,22 +68,31 @@ the one registry of them, which is Tauri managed state. It gives a client of the
 - Only the shared connection saves refs to disk; the file is named after the
   backend only.
 
-Inside the runner a connection is found by its `Owner`. It does not expire and
-does not count toward the 32:
+Inside the runner a connection has no id. It does not expire and does not count
+toward the 32:
 
-| Owner | Ends |
+| Belongs to | Ends |
 |---|---|
 | The Accessibility Explorer | When it disconnects |
-| A workflow run, by its task run id | When the run ends, also by an error, a cancel or a panic |
-| A step executor without a run id | With the executor |
+| A workflow run | When the run ends, also by an error, a cancel or a panic |
+| A step executor outside such a run | With the executor |
 
-- All step executors of a run hold the run's connection, so a capture in setup
-  can be used in verification. `LoopController::run` ends it when it returns.
+- `LoopController::run` and `execute_dag_workflow` start one connection each time
+  they are called and give it to all their step executors, so a capture in setup
+  can be used in verification. A stopped run and its resumed one have the same
+  task run id but not the same connection.
 - A `native_accessibility` capture that names another target than the connected
-  one moves there. Without a target it stays, or reads the desktop if nothing is
-  connected.
+  one moves there. If it names the connected one and cannot read it, for example
+  because the application restarted, it connects once more.
+- A capture without a target stays where the run is connected. It reads the
+  desktop if the run has not asked for another target yet. If that target could
+  not be reached, the capture fails and names it.
 - The other actions use the last capture. One that names another target is
   refused, because its ref belongs to the captured target.
+- Once a run has moved from one target to another, `click`, `type` and `focus`
+  need `a11y_target`: refs start at `@e1` in every capture, so a ref of the
+  previous window could name an element of the current one. Workflows that read
+  one window only do not need it.
 - The durable (Restate) executor has no app handle, so these steps fail there.
 
 Several managers therefore live in one process, and an adapter must keep its

@@ -733,6 +733,14 @@ impl PlatformAdapter for AtspiAdapter {
             .context("Not connected — call connect() first")?
             .clone();
 
+        // Below the root, what cannot be read is left out or left empty. For
+        // the root that would make an application that is gone look empty.
+        let root = self
+            .accessible_proxy(&root_addr)
+            .await
+            .context("Root element could not be read")?;
+        check_root(root.get_role().await, root.get_state().await)?;
+
         let node = self
             .capture_node(&root_addr, 0, max_depth, include_hidden)
             .await?
@@ -1276,6 +1284,19 @@ fn is_hidden(role: Role, state_set: &atspi::StateSet) -> bool {
         && !state_set.contains(State::Visible)
 }
 
+/// Fails if the root of a capture is gone or cannot be read.
+fn check_root<E>(role: Result<Role, E>, states: Result<atspi::StateSet, E>) -> anyhow::Result<()>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    role.context("Root element could not be read")?;
+    let states = states.context("Root element could not be read")?;
+    if states.contains(State::Defunct) {
+        bail!("Root element is gone");
+    }
+    Ok(())
+}
+
 /// Convert AT-SPI `StateSet` flags to `UnifiedState`.
 fn convert_atspi_state(state_set: &atspi::StateSet) -> UnifiedState {
     UnifiedState {
@@ -1383,6 +1404,17 @@ mod tests {
             Role::Application,
             &atspi::StateSet::new(State::Defunct)
         ));
+    }
+
+    #[test]
+    fn a_root_that_is_gone_or_unreadable_is_an_error() {
+        let gone = || std::io::Error::other("the name is not activatable");
+        let states = atspi::StateSet::empty;
+        assert!(check_root::<std::io::Error>(Ok(Role::Application), Ok(states())).is_ok());
+        assert!(check_root(Err(gone()), Ok(states())).is_err());
+        assert!(check_root(Ok(Role::Application), Err(gone())).is_err());
+        let defunct = atspi::StateSet::new(State::Defunct);
+        assert!(check_root::<std::io::Error>(Ok(Role::Frame), Ok(defunct)).is_err());
     }
 
     #[test]

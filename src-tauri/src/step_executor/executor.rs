@@ -45,7 +45,7 @@ use crate::step_executor::log_events::{
 // Handler system imports
 use super::breakpoint::{BreakpointManager, StalenessCheck};
 use super::handlers::{HandlerContext, HandlerRegistry};
-use qontinui_runner_lib::accessibility::connections::{A11yConnections, Owner, OwnerHold};
+use qontinui_runner_lib::accessibility::connections::{A11yConnections, RunConnection, RunScope};
 use serde_json::json;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -415,21 +415,22 @@ pub struct StepExecutor {
     /// AI step's session runs under the workflow's account
     /// (`HandlerContext::account`).
     pub(crate) account: Option<crate::ai_provider::AccountChoice>,
-    /// The accessibility connection of `native_accessibility` steps: the task
-    /// run's, which all executors of the run share, or this executor's own
-    /// without a run id. It ends with the last executor that holds it. `None`
-    /// without an app handle.
-    pub(crate) a11y: Option<OwnerHold>,
+    /// The accessibility connection of `native_accessibility` steps: this
+    /// executor's own, or the one [`Self::set_a11y`] gave it. `None` without an
+    /// app handle.
+    pub(crate) a11y: Option<RunConnection>,
 }
 
-/// Hold the accessibility connection of the task run `run_id`.
-pub(crate) fn hold_a11y_connection(
-    app_handle: &tauri::AppHandle,
-    run_id: String,
-) -> Option<OwnerHold> {
+fn a11y_connections(app_handle: &tauri::AppHandle) -> Option<A11yConnections> {
     use tauri::Manager;
     let connections = app_handle.try_state::<A11yConnections>()?;
-    Some(connections.hold_owner(Owner::Run(run_id)))
+    Some(connections.inner().clone())
+}
+
+/// Start the accessibility connection of a run. The run gives it to its step
+/// executors with [`StepExecutor::set_a11y`] and keeps the scope to its end.
+pub(crate) fn start_a11y_run(app_handle: &tauri::AppHandle) -> Option<RunScope> {
+    a11y_connections(app_handle).map(|c| c.start_run())
 }
 
 impl StepExecutor {
@@ -458,7 +459,7 @@ impl StepExecutor {
         config_storage: Arc<TokioMutex<ConfigStorage>>,
         app_handle: tauri::AppHandle,
     ) -> Self {
-        let a11y = hold_a11y_connection(&app_handle, uuid::Uuid::new_v4().to_string());
+        let a11y = a11y_connections(&app_handle).map(|c| c.run_connection());
         Self {
             action_service: UnifiedActionService::new(app_state.clone(), config_storage.clone()),
             app_state,
@@ -499,14 +500,15 @@ impl StepExecutor {
         self.account = account;
     }
 
+    /// Share the accessibility connection of the run this executor works for.
+    pub fn set_a11y(&mut self, a11y: Option<RunConnection>) {
+        self.a11y = a11y;
+    }
+
     /// Set the task run ID for database logging (mutable setter).
     ///
     /// Same as `with_task_run_id` but takes `&mut self` for use after construction.
     pub fn set_task_run_id(&mut self, task_run_id: String) {
-        self.a11y = self
-            .a11y
-            .take()
-            .map(|own| own.for_owner(Owner::Run(task_run_id.clone())));
         self.runtime_context = RuntimeContext::with_task_run_id(&task_run_id);
         self.task_run_id = Some(task_run_id);
     }
