@@ -129,8 +129,10 @@ pub enum DispatchError {
     /// machine-readable code (`code`, else `errorCode`, at the top level or
     /// inside an object `error`) when it sent one, so a caller can hand it on
     /// instead of flattening it into a message. `retryable` is the app's own
-    /// retry verdict when it sent a boolean one, else `None`: UNKNOWN. Display
-    /// matches the `HttpStatus` form this case used to be reported as.
+    /// retry verdict when it sent a boolean one, else `None`: UNKNOWN. `data` is
+    /// the envelope's payload when it sent one: the SDK's relay keeps the page's
+    /// whole answer there, so a run that did not pass still says what it was.
+    /// Display matches the `HttpStatus` form this case used to be reported as.
     #[error("http dispatch to '{url}' returned status {status}: {error}")]
     AppAnswered {
         url: String,
@@ -138,6 +140,7 @@ pub enum DispatchError {
         error: String,
         code: Option<String>,
         retryable: Option<bool>,
+        data: Option<Box<serde_json::Value>>,
     },
 }
 
@@ -186,6 +189,11 @@ pub(crate) fn app_answered_failure(
             .get("retryable")
             .and_then(serde_json::Value::as_bool)
             .or(retryable),
+        data: json
+            .get("data")
+            .filter(|data| !data.is_null())
+            .cloned()
+            .map(Box::new),
     })
 }
 
