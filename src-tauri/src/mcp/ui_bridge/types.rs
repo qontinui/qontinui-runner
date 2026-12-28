@@ -918,11 +918,14 @@ pub fn next_action_for(code: &UiBridgeErrorCode) -> NextAction {
 /// The strings are the wire spellings. For the runner's own codes they are
 /// also exactly what `UiBridgeErrorCode`'s `SCREAMING_SNAKE_CASE`
 /// serialization produces, so the code a caller reads back is the code the
-/// handler chose, character for character. The two `UB-*` rows are ui-bridge's
-/// canonical vocabulary (`codes.json`), which the shared design runtime throws
-/// as-is; they are read back as the variant they name (`ACTION_TIMEOUT`,
-/// `ACTION_REJECTED`). They and `NO_BASELINE` (below) are the rows whose name
-/// and serialization differ.
+/// handler chose, character for character. The `UB-*` rows are ui-bridge's
+/// canonical vocabulary (`codes.json`), which the SDK answers as-is; they and
+/// `NO_BASELINE` (below) are the rows whose name and serialization differ.
+///
+/// The three `UB-ELEM-*` rows are the refusals of the SDK's gated click, which
+/// dispatched nothing. A covered target reads back as `ACTION_REJECTED`: the
+/// request is well formed and the page's state is in the way. The message
+/// names what covers it.
 ///
 /// The design rows (`INVALID_REQUEST` .. `UB-ACTION-REJECTED`) are the failure
 /// codes ui-bridge's shared design and quality runtime assigns
@@ -952,6 +955,9 @@ const TYPED_FRONTEND_CODES: &[(&str, UiBridgeErrorCode)] = &[
     ("UB-ACTION-TIMEOUT", UiBridgeErrorCode::ActionTimeout),
     ("UB-ACTION-REJECTED", UiBridgeErrorCode::ActionRejected),
     ("NO_BASELINE", UiBridgeErrorCode::InvalidState),
+    ("UB-ELEM-DISABLED", UiBridgeErrorCode::ElementNotEnabled),
+    ("UB-ELEM-NOT-VISIBLE", UiBridgeErrorCode::ElementNotVisible),
+    ("UB-ELEM-BLOCKED", UiBridgeErrorCode::ActionRejected),
 ];
 
 /// Look a handler's code up BY NAME — the STRUCTURED channel.
@@ -1481,6 +1487,36 @@ mod design_runtime_code_tests {
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(code, "ACTION_REJECTED");
         assert_eq!(recovery, Some(NextAction::retry_after_ms(500)));
+    }
+
+    #[test]
+    fn a_refused_click_says_what_the_caller_can_do() {
+        for (sent, status, code, next) in [
+            (
+                "UB-ELEM-DISABLED",
+                StatusCode::BAD_REQUEST,
+                "ELEMENT_NOT_ENABLED",
+                NextAction::new(NextActionKind::WaitForEnabled),
+            ),
+            (
+                "UB-ELEM-NOT-VISIBLE",
+                StatusCode::BAD_REQUEST,
+                "ELEMENT_NOT_VISIBLE",
+                NextAction::new(NextActionKind::ScrollIntoView),
+            ),
+            (
+                "UB-ELEM-BLOCKED",
+                StatusCode::CONFLICT,
+                "ACTION_REJECTED",
+                NextAction::retry_after_ms(500),
+            ),
+        ] {
+            assert_eq!(
+                answer(sent),
+                (status, code.to_string(), Some(next)),
+                "{sent}"
+            );
+        }
     }
 
     #[test]

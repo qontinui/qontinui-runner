@@ -1112,16 +1112,15 @@ pub(crate) fn extract_response_data(response: &serde_json::Value) -> serde_json:
 /// caller sent something bad; `INTERNAL_ERROR` says the server broke; and
 /// `code_for_status(400)` is `INVALID_JSON`, so the status and the code did not
 /// even name the same kind of event. Neither described what happened, which was
-/// that a DEPENDENCY answered badly — a 502. The other two are the outcomes of
-/// ui-bridge's root-width lock, read back from the shared design runtime's
-/// `UB-*` codes: `ACTION_TIMEOUT` (503, a wait the page gave up on; retry) and
-/// `ACTION_REJECTED` (409, the page is mid-mutation).
+/// that a DEPENDENCY answered badly — a 502. The other two are read back from
+/// ui-bridge's `UB-*` codes: `ACTION_TIMEOUT` (503, a wait the page gave up on,
+/// today the root-width lock; retry) and `ACTION_REJECTED` (409, the page is in
+/// the way: mid-mutation, or another element covers the click's target).
 ///
 /// Deliberately a lookup on the code and not a general status ladder: making
 /// every unclassified inner failure a 500 would move a large, well-tested
 /// population of 400s and would silently disarm
-/// `elements.rs::as_action_failure`, whose re-code is gated on
-/// `status == BAD_REQUEST`. Only a code that did not exist before this change
+/// `elements.rs::as_action_failure`, which reads only a 400 or a 409. Only a code that did not exist before this change
 /// moves, so no existing response can shift underneath a caller.
 pub(crate) fn status_for_inner_failure(code: &UiBridgeErrorCode) -> StatusCode {
     match code {
@@ -1129,7 +1128,8 @@ pub(crate) fn status_for_inner_failure(code: &UiBridgeErrorCode) -> StatusCode {
         // A wait the frontend gave up on (the root-width lock): nothing was
         // wrong with the request and nothing changed, so retry — not a 400.
         UiBridgeErrorCode::ActionTimeout => StatusCode::SERVICE_UNAVAILABLE,
-        // A well-formed request refused because the page is mid-mutation.
+        // A well-formed request refused because the page is mid-mutation, or
+        // because another element covers the target.
         UiBridgeErrorCode::ActionRejected => StatusCode::CONFLICT,
         _ => StatusCode::BAD_REQUEST,
     }
@@ -1238,6 +1238,7 @@ pub(crate) fn wrap_ipc_result_keeping_failure_data(
                 let detail = data
                     .get("code")
                     .and_then(|v| v.as_str())
+                    .or_else(|| element_refusal_code(&data))
                     .and_then(|name| super::types::typed_frontend_code_by_name(name, &error_msg))
                     .unwrap_or_else(|| classify_transport_error(&error_msg));
                 // Forward an optional `hint` sibling field from the inner
@@ -1279,6 +1280,17 @@ pub(crate) fn wrap_ipc_result_keeping_failure_data(
             ))
         }
     }
+}
+
+/// The SDK's code for an element action refused by the element's own state (not
+/// rendered, disabled, covered). The action executor names it only in
+/// `failureDetails.errorCode`, with no top-level `code`. Read for the
+/// `UB-ELEM-*` family alone: an executor's other codes say how a dispatched
+/// action went, and the action route has its own answer for those.
+fn element_refusal_code(data: &serde_json::Value) -> Option<&str> {
+    data.pointer("/failureDetails/errorCode")
+        .and_then(|v| v.as_str())
+        .filter(|code| code.starts_with("UB-ELEM-"))
 }
 
 /// The payload an inner-failure envelope carried, as it arrives after
@@ -2160,7 +2172,7 @@ mod inner_failure_status_tests {
     fn every_other_inner_failure_still_answers_400() {
         // The status ladder is a LOOKUP on one new code, not a general
         // re-classification: no existing response may shift under a caller,
-        // and `elements.rs::as_action_failure` is gated on `BAD_REQUEST`.
+        // and `elements.rs::as_action_failure` reads only a 400 or a 409.
         for msg in [
             "some unclassifiable failure",
             "No element found matching #foo",
