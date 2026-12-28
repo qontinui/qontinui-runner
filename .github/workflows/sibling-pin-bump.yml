@@ -431,7 +431,7 @@ jobs:
           # to either. ci-integrity's scope is that filter minus an empty
           # NON_GATING list, so membership is decided by the path, not by an
           # allowlist anyone maintains — bringing this manifest in would mean
-          # widening that trigger AND its changed-file filter, not adding a line
+          # widening its changed-file filter, not adding a line
           # to a list. Which is the right outcome here anyway: the bump PR edits
           # this manifest EVERY DAY by design.
           #
