@@ -68,6 +68,15 @@ impl SessionState {
         !matches!(self, SessionState::Closing | SessionState::Closed)
     }
 
+    /// Whether the CLI is starting or on a turn, so silence from it is worth a
+    /// heartbeat.
+    pub fn is_working(&self) -> bool {
+        matches!(
+            self,
+            SessionState::Created | SessionState::Initializing | SessionState::Processing
+        )
+    }
+
     /// Whether the session is currently promoting to a worktree
     /// (kill -> respawn transition in progress).
     pub fn is_promoting(&self) -> bool {
@@ -174,6 +183,26 @@ fn is_valid_transition(from: SessionState, to: SessionState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_heartbeat_is_owed_only_while_the_cli_works() {
+        for s in [
+            SessionState::Created,
+            SessionState::Initializing,
+            SessionState::Processing,
+        ] {
+            assert!(s.is_working(), "{s}");
+        }
+        for s in [
+            SessionState::Ready,
+            SessionState::Interrupting,
+            SessionState::Promoting,
+            SessionState::Closing,
+            SessionState::Closed,
+        ] {
+            assert!(!s.is_working(), "{s}");
+        }
+    }
 
     #[test]
     fn test_normal_lifecycle() {

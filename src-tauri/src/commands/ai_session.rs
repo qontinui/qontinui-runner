@@ -175,6 +175,31 @@ pub fn emit_session_state_ex(
     if let Err(e) = app_handle.emit("claude-session-state", &event) {
         warn!("Failed to emit claude-session-state event: {}", e);
     }
+
+    // The backend relay (`chat_session_state`) and the per-run chat SSE stream
+    // (`chat/session-state`) read `event_broadcast`, not Tauri events. Skip
+    // the serialization when nobody listens, as `emit_ai_output` does.
+    if crate::event_system::ws_notification_has_receivers(app_handle) {
+        match session_state_ws_payload(&event) {
+            Ok(payload) => crate::event_system::broadcast_ws_notification(
+                app_handle,
+                SESSION_STATE_WS_CHANNEL,
+                &payload,
+            ),
+            Err(e) => warn!("Failed to serialize a session-state broadcast: {}", e),
+        }
+    }
+}
+
+/// `event_broadcast` channel carrying each [`SessionStateEvent`].
+pub(crate) const SESSION_STATE_WS_CHANNEL: &str = "session-state";
+
+/// The payload published on [`SESSION_STATE_WS_CHANNEL`]: the event's own wire
+/// form (`taskRunId`, `sessionId`, `state`, and `resumed` when set).
+pub(crate) fn session_state_ws_payload(
+    event: &SessionStateEvent,
+) -> serde_json::Result<serde_json::Value> {
+    serde_json::to_value(event)
 }
 
 /// List recent AI sessions for the sidebar.
