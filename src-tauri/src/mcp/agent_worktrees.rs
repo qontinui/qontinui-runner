@@ -167,7 +167,7 @@ async fn edit_sibling_handler(
     Json(req): Json<EditSiblingRequest>,
 ) -> Result<Json<ApiResponse<EditSiblingOutcome>>, (StatusCode, Json<ApiResponse<()>>)> {
     // Blocking: file I/O plus a few bounded `git` reads.
-    let outcome = tokio::task::spawn_blocking(move || {
+    let outcome = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
         crate::agent_worktree::edit_sibling::apply(std::path::Path::new(&req.path), &req.repo)
     })
     .await
