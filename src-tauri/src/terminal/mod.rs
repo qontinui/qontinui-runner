@@ -51,6 +51,7 @@ pub mod phantom_turn;
 pub mod remote_pane_io;
 pub(crate) mod respawn_launch; // Did a respawn attempt ever launch the CLI? The cap-refund evidence (plan 2026-11-10-migration-holds-for-missing-claude-cli, Phase 5)
 pub mod respawn_liveness; // Is the resumed CLI alive? The proof + retry-then-rollback every `--resume` respawn passes (plan 2026-10-20-account-migration-respawn-dies-during-cli-reinstall-churn, Phase 4)
+pub(crate) mod resume_facts; // The model and effort a `--resume` must re-apply, read off its transcript (plan 2026-10-26-layout-boot-restore-resumes-a-claude-session-without-its-effort-level)
 mod scan_gate;
 pub mod scan_interval;
 pub mod session;

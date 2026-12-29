@@ -143,7 +143,7 @@ pub(crate) struct AppliedLaunch {
 /// Match `raw` EXACTLY against a closed vocabulary — the same exact-match test
 /// coord's own validators apply, so the runner accepts nothing its wire owner
 /// would refuse (no trimming, no case folding: either would be a guess).
-fn canonical(raw: &str, vocab: &[&'static str]) -> Option<&'static str> {
+pub(crate) fn canonical(raw: &str, vocab: &[&'static str]) -> Option<&'static str> {
     vocab.iter().copied().find(|v| *v == raw)
 }
 

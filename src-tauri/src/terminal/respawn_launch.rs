@@ -37,6 +37,10 @@ pub(crate) struct SpawnedPane {
     /// Whether the runner's own SessionStart hook carrier args were non-empty
     /// for this spawn (never read off the whole argv).
     pub carried_settings: bool,
+    /// The `--effort` level the pane's argv carries, or `None` for no flag.
+    /// What was rendered, not what the CLI applied: only a read of the running
+    /// process observes that.
+    pub effort_rendered: Option<String>,
 }
 
 impl SpawnedPane {
@@ -48,6 +52,7 @@ impl SpawnedPane {
             terminal_id: terminal_id.into(),
             created_at_ms: None,
             carried_settings: false,
+            effort_rendered: None,
         }
     }
 }
@@ -140,6 +145,7 @@ mod tests {
             terminal_id: "new-1".into(),
             created_at_ms,
             carried_settings,
+            effort_rendered: None,
         }
     }
 

@@ -1687,8 +1687,9 @@ impl crate::terminal::respawn_liveness::RespawnEffects for CrashResume<'_> {
             .as_deref()
             .ok_or_else(|| SpawnNextError::Spawn("the session has no working dir".into()))?;
         // The async pre-steps the synchronous seam requires of every caller:
-        // the ABSOLUTE binary, the model the session's own transcript names
-        // (`--resume` alone falls back to the account's default), and the
+        // the ABSOLUTE binary, the model and effort the session's own
+        // transcript names (`--resume` alone falls back to the account's
+        // defaults), and the
         // tenant whose policy body the system-prompt file carries.
         let claude_bin = match self.first_bin.take() {
             Some(bin) => bin,
@@ -1698,12 +1699,10 @@ impl crate::terminal::respawn_liveness::RespawnEffects for CrashResume<'_> {
             .await
             .map_err(SpawnNextError::Spawn)?,
         };
-        let model = crate::terminal::account_migration::sniff_transcript_model(
-            crate::terminal::transcript::session_transcript_path(
-                std::path::Path::new(config_dir),
-                working_dir,
-                &record.claude_session_id,
-            ),
+        let facts = crate::terminal::resume_facts::sniff_resume_facts(
+            Some(config_dir),
+            Some(working_dir),
+            &record.claude_session_id,
         )
         .await;
         let policy_tenant =
@@ -1717,7 +1716,8 @@ impl crate::terminal::respawn_liveness::RespawnEffects for CrashResume<'_> {
                 claude_bin,
                 claude_session_id: &record.claude_session_id,
                 working_dir,
-                model,
+                facts,
+                effort: None,
                 config_dir,
                 title: record
                     .title

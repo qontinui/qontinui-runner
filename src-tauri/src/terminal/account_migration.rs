@@ -1564,36 +1564,6 @@ fn settle_hint_migration(
     outcome
 }
 
-/// The model the session was last actually running on, from the transcript's
-/// most recent assistant turn (`.message.model`). `None` when the transcript
-/// is unreadable or records no real model (synthetic error turns are
-/// skipped) — the respawn then omits `--model` and the CLI default applies.
-pub(crate) fn transcript_last_model(path: &Path) -> Option<String> {
-    let content = std::fs::read_to_string(path).ok()?;
-    for line in content.lines().rev() {
-        // Cheap pre-filter before parsing multi-KB JSONL lines.
-        if !line.contains("\"assistant\"") || !line.contains("\"model\"") {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if v.get("type").and_then(|t| t.as_str()) != Some("assistant") {
-            continue;
-        }
-        if let Some(m) = v
-            .get("message")
-            .and_then(|m| m.get("model"))
-            .and_then(|m| m.as_str())
-        {
-            if m.starts_with("claude-") {
-                return Some(m.to_string());
-            }
-        }
-    }
-    None
-}
-
 /// Text typed into the migrated session once the resumed CLI is idle.
 const CONTINUE_NUDGE: &str = "This session was automatically migrated to a fresh Claude account \
 after the previous account hit a usage limit. Continue the task you were working on from where \
@@ -2212,7 +2182,8 @@ pub(crate) fn spawn_prompt_when_idle(terminal_id: String, prompt: String, label:
 /// One resumed-Claude PTY spawn, described.
 ///
 /// The parameter block for [`spawn_resumed_pane`], which is the shipped
-/// `claude --permission-mode bypassPermissions --resume <sid>` respawn — step 3
+/// `claude --permission-mode bypassPermissions [--model m] [--effort l] --resume
+/// <sid>` respawn — step 3
 /// of [`confirm_migration`], lifted out verbatim so the cross-machine respawn
 /// receiver (`crate::session::respawn`) reuses it rather than growing a second,
 /// drifting copy of the launch-spec + capture-hint wiring.
@@ -2230,14 +2201,17 @@ pub(crate) struct ResumeSpawn<'a> {
     /// The session's working dir — both the PTY cwd and the transcript
     /// resolver's project path.
     pub working_dir: &'a str,
-    /// The session's last real model, sniffed by the CALLER off the source
-    /// transcript ([`transcript_last_model`] on the blocking pool, or
-    /// [`sniff_transcript_model`] from an async worker), so `--resume` does not
-    /// silently drop to the target account's default model. `None` (a missing
-    /// or unreadable transcript) omits `--model`. Sniffed by the caller, not
-    /// here, because this seam runs inline on an async worker and the sniff is
-    /// a blocking whole-file read.
-    pub model: Option<String>,
+    /// The model and effort the session last ran at, read by the CALLER off the
+    /// transcript the resume will load
+    /// ([`super::resume_facts::sniff_resume_facts`]), so `--resume` does not
+    /// silently drop to the target account's defaults. Anything the transcript
+    /// does not say omits its flag. Read by the caller, not here, because this
+    /// seam runs inline on an async worker and the read is blocking.
+    pub facts: super::resume_facts::ResumeFacts,
+    /// An effort level the caller chose for this resume; it beats the
+    /// transcript's ([`super::resume_facts::effort_for_resume`]). `None` at
+    /// every caller today.
+    pub effort: Option<String>,
     /// `CLAUDE_CONFIG_DIR` for the new PTY — the TARGET account's dir. It also
     /// keeps the durable restore record consistent (the record stores the dir
     /// the session actually launched under).
@@ -2281,20 +2255,6 @@ pub(crate) struct ResumeSpawn<'a> {
     pub policy_tenant: Option<uuid::Uuid>,
 }
 
-/// [`transcript_last_model`] off the async worker. It reads the WHOLE
-/// transcript with blocking `std::fs` I/O, which must not stall a tokio worker
-/// (a long session's transcript runs to megabytes). Only the read goes to the
-/// blocking pool, never the PTY spawn: a read orphaned by a cancelled caller
-/// creates nothing, while a spawn orphaned the same way would create a pane the
-/// respawn's close hold never learns about. A join failure reads as no model,
-/// which omits `--model` exactly as an unreadable transcript does.
-pub(crate) async fn sniff_transcript_model(path: std::path::PathBuf) -> Option<String> {
-    tokio::task::spawn_blocking(move || transcript_last_model(&path))
-        .await
-        .ok()
-        .flatten()
-}
-
 /// Why nothing can be done about a usage limit at all, from settings alone —
 /// known synchronously, so a failure can be announced as manual up front
 /// instead of after an asynchronous confirm. `Ok` when the hint path may
@@ -2327,11 +2287,11 @@ pub(crate) fn migration_precondition(
     Ok(())
 }
 
-/// Spawn `claude --permission-mode bypassPermissions [--model m] --resume <sid>`
-/// in a fresh PTY pinned to `spec.config_dir`, tracked in the lifecycle store
+/// Spawn `claude --permission-mode bypassPermissions [--model m] [--effort l]
+/// --resume <sid>` in a fresh PTY pinned to `spec.config_dir`, tracked in the lifecycle store
 /// and mirrored into coord. Returns the new pane with its launch evidence
-/// ([`super::respawn_launch::SpawnedPane`]: its `created_at`, and whether the
-/// argv carried the `--settings` hook carrier).
+/// ([`super::respawn_launch::SpawnedPane`]: its `created_at`, whether the
+/// argv carried the `--settings` hook carrier, and the effort it renders).
 ///
 /// Same resume form the boot-restore path uses (post-#547): bypassPermissions
 /// so the resumed session doesn't wedge on its first tool-approval prompt with
@@ -2349,16 +2309,17 @@ pub(crate) fn spawn_resumed_pane(
     session_registry: &std::sync::Arc<crate::session::SessionRegistry>,
     spec: ResumeSpawn<'_>,
 ) -> Result<super::respawn_launch::SpawnedPane, String> {
-    let model = spec.model;
+    let model = spec.facts.model;
+    let effort = super::resume_facts::effort_for_resume(spec.effort.as_deref(), &spec.facts.effort);
     // Compose the respawn argv through the shared launch seam so the operator's
     // global + per-account (destination) launch flags layer onto the required
     // resume flags. `permission = BypassPermissions` preserves today's emitted
     // `--permission-mode bypassPermissions`. The #782 transcript-sniffed model is
-    // fed as `spec.model`, so it wins over any template `--model` and the session
-    // keeps its actual model across the hop. `resume_id` names the exact session
+    // fed as `spec.model`, and its effort as `spec.effort`, so each wins over the
+    // same template flag and the session keeps both across the hop. `resume_id` names the exact session
     // id. With no operator config the argv is the historical hand-built
-    // `claude --permission-mode bypassPermissions [--model m] --resume <id>`
-    // plus the `--settings <hook file>` pair below.
+    // `claude --permission-mode bypassPermissions [--model m] [--effort l]
+    // --resume <id>` plus the `--settings <hook file>` pair below.
     let launch_cfg =
         crate::session::launch_spec::LaunchConfig::from_settings(Some(spec.config_dir));
     let prompt_carrier =
@@ -2375,6 +2336,7 @@ pub(crate) fn spawn_resumed_pane(
             &spec.claude_bin,
             spec.claude_session_id,
             model,
+            effort,
             &launch_cfg,
             // The hook carrier, spelled out because this respawn execs the
             // resolved binary DIRECTLY — the identity shim,
@@ -2393,6 +2355,7 @@ pub(crate) fn spawn_resumed_pane(
             resume_respawn_extra_required(hook_args, prompt_carrier.as_ref()),
         )
     });
+    let effort_rendered = rendered_effort(&command);
     let capture_hint = crate::commands::terminal::SessionCaptureHint {
         config_dir: Some(spec.config_dir.to_string()),
         working_dir: spec.working_dir.to_string(),
@@ -2465,16 +2428,24 @@ pub(crate) fn spawn_resumed_pane(
     let created_at_ms = terminal_manager
         .get(&terminal_id)
         .and_then(|session| i64::try_from(session.info().created_at).ok());
+    info!(
+        session = %spec.claude_session_id,
+        terminal_id = %terminal_id,
+        origin = ?spec.origin,
+        effort_rendered = effort_rendered.as_deref().unwrap_or("none"),
+        "resumed pane spawned"
+    );
     Ok(super::respawn_launch::SpawnedPane {
         terminal_id,
         created_at_ms,
         carried_settings,
+        effort_rendered,
     })
 }
 
 /// The full PTY-child argv of the `--resume` respawn. With no operator launch
 /// template it is `[<claude_bin>, --permission-mode bypassPermissions,
-/// [--model m], --resume <sid>, <extra_required…>]`; template flags land
+/// [--model m], [--effort l], --resume <sid>, <extra_required…>]`; template flags land
 /// between `--resume` and the tail (`compose_flags` step 4). Pure — the head
 /// is whatever the caller passes — so the argv is assertable without a PTY
 /// and without reading process-global env.
@@ -2510,6 +2481,7 @@ fn resume_respawn_argv(
     claude_bin: &str,
     claude_session_id: &str,
     model: Option<String>,
+    effort: Option<String>,
     launch_cfg: &crate::session::launch_spec::LaunchConfig,
     extra_required: Vec<String>,
 ) -> Vec<String> {
@@ -2518,12 +2490,29 @@ fn resume_respawn_argv(
             permission: crate::session::launch_spec::PermissionMode::BypassPermissions,
             resume_id: Some(claude_session_id.to_string()),
             model,
+            effort,
             extra_required,
             ..Default::default()
         },
         launch_cfg,
         claude_bin,
     )
+}
+
+/// The `--effort` level `argv` carries, in either spelling, or `None`. Read off
+/// the built argv, so it reports what was rendered — an operator template's
+/// level included — and not what was asked for.
+fn rendered_effort(argv: &[String]) -> Option<String> {
+    let mut options = argv.iter().take_while(|a| *a != "--");
+    while let Some(arg) = options.next() {
+        if arg == "--effort" {
+            return options.next().cloned();
+        }
+        if let Some(level) = arg.strip_prefix("--effort=") {
+            return Some(level.to_string());
+        }
+    }
+    None
 }
 
 /// The verbatim `extra_required` tail of the `--resume` respawn: the hook
@@ -3257,15 +3246,15 @@ impl MigrationSpawnSpec<'_> {
         &self,
         claude_bin: String,
     ) -> Result<super::respawn_launch::SpawnedPane, String> {
-        // Model is sniffed off the SOURCE transcript: `--resume` alone
-        // restores the conversation but the model falls back to the target
-        // account's default. The read is blocking I/O, so it goes to the
-        // blocking pool; the spawn below stays inline.
-        let model = sniff_transcript_model(super::transcript::session_transcript_path(
-            Path::new(self.src_config_dir),
-            self.working_dir,
+        // Model and effort are read off the SOURCE transcript: `--resume` alone
+        // restores the conversation but both fall back to the target account's
+        // defaults. The read is blocking I/O, so it goes to the blocking pool;
+        // the spawn below stays inline.
+        let facts = super::resume_facts::sniff_resume_facts(
+            Some(self.src_config_dir),
+            Some(self.working_dir),
             &self.record.claude_session_id,
-        ))
+        )
         .await;
         // Whose policy body the respawn's system-prompt file carries: the
         // tenant a session in its working dir resolves to, awaited HERE because
@@ -3289,7 +3278,8 @@ impl MigrationSpawnSpec<'_> {
                 claude_bin,
                 claude_session_id: &self.record.claude_session_id,
                 working_dir: self.working_dir,
-                model,
+                facts,
+                effort: None,
                 config_dir: self.dst_config_dir,
                 title: self.title.clone(),
                 page_id: self.record.page_id.clone(),
@@ -4428,6 +4418,7 @@ mod tests {
                 "/fake/bin/claude",
                 "7b4a9fb4-5526-4ab0-b89e-f13b6316874a",
                 None,
+                None,
                 &cfg,
                 resume_respawn_extra_required(hook_args, None),
             )
@@ -4442,6 +4433,7 @@ mod tests {
             terminal_id: "new-1".into(),
             created_at_ms: Some(1_000),
             carried_settings: carried,
+            effort_rendered: None,
         };
         assert!(
             !super::super::respawn_launch::death_was_launch_failure(&pane, None),
@@ -4455,6 +4447,61 @@ mod tests {
         assert!(
             argv.windows(2).any(|w| w == ["--settings", "hooks.json"]),
             "{argv:?}"
+        );
+    }
+
+    /// The effort rides the respawn as exactly one `--effort`, ahead of
+    /// `--resume`, and beats an operator template's; the reported level is the
+    /// one the argv carries.
+    #[test]
+    fn resume_respawn_argv_carries_the_effort_once_before_resume() {
+        let template = crate::session::launch_spec::LaunchConfig {
+            default_template: Some("claude --effort low".to_string()),
+            ..Default::default()
+        };
+        let plain = crate::session::launch_spec::LaunchConfig::default();
+        let argv = |effort: Option<&str>, cfg| {
+            resume_respawn_argv(
+                "/fake/bin/claude",
+                "7b4a9fb4-5526-4ab0-b89e-f13b6316874a",
+                None,
+                effort.map(str::to_string),
+                cfg,
+                Vec::new(),
+            )
+        };
+        for cfg in [&plain, &template] {
+            let argv = argv(Some("max"), cfg);
+            let at = |flag: &str| argv.iter().position(|a| a == flag);
+            assert_eq!(argv.iter().filter(|a| *a == "--effort").count(), 1);
+            assert!(
+                argv.windows(2).any(|w| w == ["--effort", "max"]),
+                "{argv:?}"
+            );
+            assert!(at("--effort") < at("--resume"), "{argv:?}");
+            assert_eq!(rendered_effort(&argv).as_deref(), Some("max"));
+        }
+        let none = argv(None, &plain);
+        assert!(!none.iter().any(|a| a == "--effort"), "{none:?}");
+        assert_eq!(rendered_effort(&none), None);
+        assert_eq!(
+            rendered_effort(&argv(None, &template)).as_deref(),
+            Some("low"),
+            "an operator template's level is what the pane runs at"
+        );
+    }
+
+    #[test]
+    fn rendered_effort_reads_options_only() {
+        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            rendered_effort(&argv(&["claude", "--effort=high"])).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            rendered_effort(&argv(&["claude", "--", "--effort", "high"])),
+            None,
+            "after `--` a word is prompt text"
         );
     }
 
@@ -4481,6 +4528,7 @@ mod tests {
             bin,
             "7b4a9fb4-5526-4ab0-b89e-f13b6316874a",
             Some("claude-opus-5".to_string()),
+            None,
             &crate::session::launch_spec::LaunchConfig::default(),
             vec!["--settings".to_string(), "hooks.json".to_string()],
         );
@@ -6170,36 +6218,6 @@ mod tests {
             held_abandoned_reason(3),
             "the old pane was closed during the migration"
         );
-    }
-
-    #[test]
-    fn transcript_last_model_prefers_latest_real_model() {
-        let tmp =
-            std::env::temp_dir().join(format!("qontinui-acctmig-model-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        let path = tmp.join("t.jsonl");
-        std::fs::write(
-            &path,
-            concat!(
-                "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n",
-                "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-opus-4-8\",\"content\":[]}}\n",
-                "{\"type\":\"assistant\",\"message\":{\"model\":\"claude-fable-5\",\"content\":[]}}\n",
-                "{\"type\":\"assistant\",\"message\":{\"model\":\"<synthetic>\",\"content\":[]}}\n",
-                "{\"type\":\"user\",\"message\":{\"content\":\"quoted \\\"assistant\\\" \\\"model\\\" text\"}}\n",
-            ),
-        )
-        .unwrap();
-        assert_eq!(
-            transcript_last_model(&path).as_deref(),
-            Some("claude-fable-5"),
-            "synthetic error turns and quoting user turns must be skipped"
-        );
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn transcript_last_model_missing_file_is_none() {
-        assert!(transcript_last_model(Path::new("Z:/nope/never.jsonl")).is_none());
     }
 
     // ---- continue nudge (plan 2026-10-21-…-forks-live-sessions, Phase 2) ----

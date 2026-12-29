@@ -1494,6 +1494,7 @@ mod tests {
                 terminal_id: id,
                 created_at_ms: Some(created_at_ms),
                 carried_settings: self.carried_settings,
+                effort_rendered: None,
             })
         }
         async fn await_liveness(&mut self, terminal_id: &str) -> LivenessVerdict {

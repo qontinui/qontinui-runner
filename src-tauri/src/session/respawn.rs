@@ -1116,15 +1116,13 @@ async fn materialize(
         child_intent.purpose,
         &claude_session_id[..8.min(claude_session_id.len())]
     );
-    // The model sniff is a blocking whole-transcript read: off the worker, and
+    // The model and effort read is a blocking whole-transcript read: off the worker, and
     // once for every attempt (the source transcript does not change between
     // them).
-    let model = crate::terminal::account_migration::sniff_transcript_model(
-        crate::terminal::transcript::session_transcript_path(
-            std::path::Path::new(&config_dir),
-            &working_dir,
-            &claude_session_id,
-        ),
+    let facts = crate::terminal::resume_facts::sniff_resume_facts(
+        Some(&config_dir),
+        Some(&working_dir),
+        &claude_session_id,
     )
     .await;
     let mut effects = ReceiverRespawn {
@@ -1135,7 +1133,7 @@ async fn materialize(
         claude_session_id: &claude_session_id,
         working_dir: &working_dir,
         config_dir: &config_dir,
-        model,
+        facts,
         title,
         // Land back on the tile the session used to occupy when this box
         // still remembers it; otherwise the default page, zone 0 (a wrong
@@ -1314,8 +1312,9 @@ struct ReceiverRespawn<'a> {
     claude_session_id: &'a str,
     working_dir: &'a str,
     config_dir: &'a str,
-    /// The session's last real model, sniffed once off the async worker.
-    model: Option<String>,
+    /// The session's last real model and effort, read once off the async
+    /// worker.
+    facts: crate::terminal::resume_facts::ResumeFacts,
     title: String,
     page_id: String,
     zone_index: i32,
@@ -1364,7 +1363,8 @@ impl crate::terminal::respawn_liveness::RespawnEffects for ReceiverRespawn<'_> {
                 claude_bin,
                 claude_session_id: self.claude_session_id,
                 working_dir: self.working_dir,
-                model: self.model.clone(),
+                facts: self.facts.clone(),
+                effort: None,
                 config_dir: self.config_dir,
                 title: self.title.clone(),
                 page_id: self.page_id.clone(),

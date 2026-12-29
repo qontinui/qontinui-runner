@@ -144,6 +144,11 @@ pub struct ResumeRow {
     /// unattended spawn gate (its next pace slot or its re-probe interval).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after_ms: Option<u64>,
+    /// The `--effort` level the resumed pane was launched with: the level the
+    /// session's transcript last recorded, or `null` for no flag. Also `null`
+    /// on a row whose pane never opened. Compare it with `evidence.cmdline`,
+    /// which is what runs.
+    pub effort_rendered: Option<String>,
 }
 
 impl ResumeRow {
@@ -155,6 +160,7 @@ impl ResumeRow {
             verdict: "resumed".to_string(),
             evidence: Some(evidence),
             retry_after_ms: None,
+            effort_rendered: None,
         }
     }
     fn failed(id: &str, reason: impl Into<String>, evidence: Option<ProcessEvidence>) -> Self {
@@ -166,6 +172,7 @@ impl ResumeRow {
             reason: Some(reason),
             evidence,
             retry_after_ms: None,
+            effort_rendered: None,
         }
     }
     fn skipped(id: &str, reason: impl Into<String>) -> Self {
@@ -177,6 +184,14 @@ impl ResumeRow {
             reason: Some(reason),
             evidence: None,
             retry_after_ms: None,
+            effort_rendered: None,
+        }
+    }
+    /// The row, naming the effort its last pane was launched with.
+    fn with_effort(self, effort_rendered: Option<String>) -> Self {
+        Self {
+            effort_rendered,
+            ..self
         }
     }
     /// A `skipped(machine_loaded: …)` row carrying the gate's retry hint.
@@ -782,6 +797,7 @@ async fn resume_one(
         tm: tm.clone(),
         registry: registry.clone(),
         cand: cand.clone(),
+        effort_rendered: None,
     };
     let cap_stamp = cap_slot.launch();
     let outcome = crate::terminal::respawn_liveness::confirm_respawn(
@@ -804,9 +820,9 @@ async fn resume_one(
     }
     let terminal_id = match settle_respawn(&cand.id, cap_stamp, outcome) {
         Ok(terminal_id) => terminal_id,
-        Err(row) => return *row,
+        Err(row) => return row.with_effort(effects.effort_rendered),
     };
-    match verify(tm, &cand, &terminal_id).await {
+    let row = match verify(tm, &cand, &terminal_id).await {
         Ok(ev) => ResumeRow::resumed(&cand.id, ev),
         Err(reason) => ResumeRow::failed(
             &cand.id,
@@ -819,7 +835,8 @@ async fn resume_one(
                 claude_config_dir: None,
             }),
         ),
-    }
+    };
+    row.with_effort(effects.effort_rendered)
 }
 
 /// The door's answer to a respawn it took a cap slot for at `cap_stamp`: the
@@ -893,7 +910,8 @@ fn proven_terminal(
 /// The door's side of
 /// [`crate::terminal::respawn_liveness::RespawnEffects`]: one resumed pane under
 /// the row's own account. Its PTY spawn runs inline on the async worker, like
-/// every other respawn caller's; only the model sniff goes to the blocking pool.
+/// every other respawn caller's; only the transcript read goes to the blocking
+/// pool.
 struct DoorRespawn {
     /// The binary resolved before the cap slot was spent, for the first spawn.
     first_bin: Option<String>,
@@ -901,6 +919,9 @@ struct DoorRespawn {
     tm: Arc<TerminalManager>,
     registry: Arc<SessionRegistry>,
     cand: Candidate,
+    /// What the last pane was launched with, for the id's row: the respawn's
+    /// outcome names only the pane's terminal.
+    effort_rendered: Option<String>,
 }
 
 impl crate::terminal::respawn_liveness::RespawnEffects for DoorRespawn {
@@ -926,14 +947,13 @@ impl crate::terminal::respawn_liveness::RespawnEffects for DoorRespawn {
             .map_err(crate::terminal::respawn_launch::SpawnNextError::Spawn)?,
         };
         let cand = &self.cand;
-        // Model is sniffed off the row's transcript. The read is blocking
-        // I/O, so it goes to the blocking pool; the spawn below does not.
-        let model = crate::terminal::account_migration::sniff_transcript_model(
-            crate::terminal::transcript::session_transcript_path(
-                Path::new(&cand.config_dir),
-                &cand.working_dir,
-                &cand.id,
-            ),
+        // Model and effort are read off the row's transcript. The read is
+        // blocking I/O, so it goes to the blocking pool; the spawn below does
+        // not.
+        let facts = crate::terminal::resume_facts::sniff_resume_facts(
+            Some(&cand.config_dir),
+            Some(&cand.working_dir),
+            &cand.id,
         )
         .await;
         // Whose policy body the respawn's system-prompt file carries: the
@@ -951,7 +971,7 @@ impl crate::terminal::respawn_liveness::RespawnEffects for DoorRespawn {
         // would create a pane, and re-key the row onto it, that the respawn's
         // close hold never learns about. Inline, a cancel lands before or after
         // the spawn, never inside it.
-        crate::terminal::account_migration::spawn_resumed_pane(
+        let pane = crate::terminal::account_migration::spawn_resumed_pane(
             &self.app,
             &self.tm,
             &self.registry,
@@ -959,7 +979,8 @@ impl crate::terminal::respawn_liveness::RespawnEffects for DoorRespawn {
                 claude_bin,
                 claude_session_id: &cand.id,
                 working_dir: &cand.working_dir,
-                model,
+                facts,
+                effort: None,
                 config_dir: &cand.config_dir,
                 title: cand.title.clone(),
                 page_id: cand.page_id.clone(),
@@ -985,7 +1006,9 @@ impl crate::terminal::respawn_liveness::RespawnEffects for DoorRespawn {
                 policy_tenant,
             },
         )
-        .map_err(crate::terminal::respawn_launch::SpawnNextError::Spawn)
+        .map_err(crate::terminal::respawn_launch::SpawnNextError::Spawn)?;
+        self.effort_rendered = pane.effort_rendered.clone();
+        Ok(pane)
     }
 
     async fn await_liveness(
@@ -1801,6 +1824,21 @@ mod tests {
             .unwrap()
             .starts_with("config_dir_mismatch"));
         assert!(judge(&[proc(&good, Some("/work/"), Some("/cfg"))], &cand(), "t").is_ok());
+    }
+
+    /// The rendered effort is on every row as a value or an explicit `null`,
+    /// and naming it changes nothing else about the row.
+    #[test]
+    fn a_row_names_the_effort_its_pane_was_launched_with() {
+        let failed = ResumeRow::failed("i", "no_live_process", None);
+        let json = serde_json::to_value(&failed).unwrap();
+        assert!(json.as_object().unwrap().contains_key("effort_rendered"));
+        assert!(json["effort_rendered"].is_null());
+
+        let named = failed.with_effort(Some("max".to_string()));
+        let json = serde_json::to_value(&named).unwrap();
+        assert_eq!(json["effort_rendered"], "max");
+        assert_eq!(json["verdict"], "failed(no_live_process)");
     }
 
     #[test]

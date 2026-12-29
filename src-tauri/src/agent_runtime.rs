@@ -83,7 +83,7 @@ use crate::capability_manifest::{self, ProvisionReport};
 /// The launch decision coord stamps on a spawn frame (`launch_model` /
 /// `launch_effort` / `launch_settings`) and how this runner applies it — plan
 /// `2026-11-15-operator-sets-spawn-model-and-effort-per-spawn-type` D6.
-mod launch_frame;
+pub(crate) mod launch_frame;
 mod pending_launches;
 // coord's spawn precedence on pulled rows, and the pass's merge by it (plan
 // `2026-12-12-merge-train-sessions-take-precedence-over-other-spawns` Phase 4).
