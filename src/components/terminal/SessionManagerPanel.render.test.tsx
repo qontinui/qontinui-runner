@@ -107,7 +107,6 @@ function managerOver(
     accountUsage: [],
     launchCommands: {},
     defaultLaunchCommand: null,
-    fileLocks: [],
     query: {
       query: "",
       setQuery: noop,
