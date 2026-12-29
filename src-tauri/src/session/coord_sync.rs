@@ -1342,9 +1342,10 @@ pub(crate) static TRANSPORT_RUNG_DROPPED_405: AtomicU64 = AtomicU64::new(0);
 /// under-count is visible without a log grep.
 pub(crate) static SESSION_RUN_DROPPED_NO_ROUTE: AtomicU64 = AtomicU64::new(0);
 
-/// `session_run` rows coord answered 409 for (its upsert holds a row this event
-/// contradicts) since this process booted — ACKed, but counted and logged, so a
-/// conflict is never a silent drop. `GET /health` `sessionRuns.drainDropped.conflict`.
+/// `session_run` ends coord did not keep since this process booted: it already
+/// holds another end for that run, and says so with `end_conflict: true` in its
+/// `200`. The row is ACKed, but counted and logged, so an end that coord ignored
+/// is never silent. `GET /health` `sessionRuns.drainDropped.conflict`.
 pub(crate) static SESSION_RUN_CONFLICTS: AtomicU64 = AtomicU64::new(0);
 
 /// `session_run` rows ACK-dropped on a 401 sent with NO bearer because the
@@ -3596,6 +3597,20 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                         crate::terminal::operator_input::delivery_of_answer(&answer),
                     );
                 }
+                if kind == "session_run" {
+                    // Coord records a run's end once. A later end that differs
+                    // is ignored, and only the answer says so.
+                    let answer = resp.json::<JsonValue>().await.unwrap_or(JsonValue::Null);
+                    if answer["end_conflict"].as_bool() == Some(true) {
+                        SESSION_RUN_CONFLICTS.fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            session = %rec.session_id,
+                            seq = rec.seq,
+                            "coord_sync: coord already holds another end for this session run and kept it — counted"
+                        );
+                    }
+                    return PushOutcome::Acked;
+                }
                 drain_body(resp).await;
                 // `landed` moves ONLY here — coord accepted the id.
                 if let Some(id) = rekey_id(rec) {
@@ -3655,23 +3670,6 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                          until coord ships it)"
                     );
                 }
-                return PushOutcome::Acked;
-            }
-            if kind == "session_run" && status == StatusCode::CONFLICT {
-                // Coord's upsert answered 409 — a row it holds for this
-                // (device, session, run_seq) disagrees with this event (e.g.
-                // an end older than the one it has: "an end never moves
-                // backwards"). Retrying cannot change coord's answer, so the
-                // row is ACKed — but never silently: counted for `/health`
-                // (`sessionRuns.drainDropped.conflict`) and logged with the body.
-                SESSION_RUN_CONFLICTS.fetch_add(1, Ordering::Relaxed);
-                let detail = resp.text().await.unwrap_or_default();
-                tracing::warn!(
-                    session = %rec.session_id,
-                    seq = rec.seq,
-                    body = %snippet(&detail),
-                    "coord_sync: coord refused a session run row as conflicting (409) — dropped, counted"
-                );
                 return PushOutcome::Acked;
             }
             if kind == "session_run"
@@ -3805,7 +3803,9 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                 );
                 return PushOutcome::Acked;
             }
-            if status == StatusCode::CONFLICT {
+            // A 409 on a run row means nothing to coord's run ledger: it goes
+            // on to the shared classifier, which drops and counts it.
+            if status == StatusCode::CONFLICT && kind != "session_run" {
                 // Plan §Phase 3 conflict-on-acquire. Only POST
                 // /sessions carries semantic meaning for 409; for a PATCH
                 // (heartbeat, state_change, and `closed`, which is a PATCH
@@ -5483,6 +5483,9 @@ mod tests {
         /// Answered (front first) before `session_runs_status` applies — a
         /// scripted sequence, e.g. two 5xx then success.
         session_runs_script: std::collections::VecDeque<u16>,
+        /// Whether a `200` from `/coord/session-runs` says that coord holds
+        /// another end for the run and kept it.
+        session_runs_end_conflict: bool,
         /// The `Authorization` header each `/coord/session-runs` POST carried.
         session_run_auth: Vec<Option<String>>,
         /// `(claude_code_session_id, body)` per ACCEPTED
@@ -5889,7 +5892,12 @@ mod tests {
                         let status = code
                             .and_then(|c| AxumStatus::from_u16(c).ok())
                             .unwrap_or(AxumStatus::OK);
-                        (status, Json(json!({ "ok": status.is_success() }))).into_response()
+                        let answer = if status.is_success() {
+                            json!({ "ok": true, "end_conflict": g.session_runs_end_conflict })
+                        } else {
+                            json!({ "ok": false })
+                        };
+                        (status, Json(answer)).into_response()
                     },
                 ),
             )
@@ -6527,10 +6535,22 @@ mod tests {
     /// `/coord/session-runs` answers `status`; returns the POSTed bodies once
     /// the row is ACKed (removed from the outbox).
     async fn drain_one_session_run(status: Option<u16>) -> Vec<JsonValue> {
+        drain_one_session_run_answering(status, false).await
+    }
+
+    /// [`drain_one_session_run`] with what a `200` says about the run's end.
+    async fn drain_one_session_run_answering(
+        status: Option<u16>,
+        end_conflict: bool,
+    ) -> Vec<JsonValue> {
         let dir = tempfile::tempdir().unwrap();
         let outbox = build_outbox(dir.path());
         let (base, rec) = spawn_fake_coord().await;
-        rec.lock().await.session_runs_status = status;
+        {
+            let mut g = rec.lock().await;
+            g.session_runs_status = status;
+            g.session_runs_end_conflict = end_conflict;
+        }
         let coord = CoordSync::new_for_test(
             outbox.clone(),
             base,
@@ -6785,7 +6805,7 @@ mod tests {
     /// the shared classifier — and COUNTED, so a dropped run row is never silent.
     #[tokio::test]
     async fn session_run_other_4xx_is_counted_not_silent() {
-        for status in [400u16, 403, 422] {
+        for status in [400u16, 403, 409, 422] {
             let before = SESSION_RUN_DROPPED_OTHER_4XX.load(Ordering::Relaxed);
             let posted = drain_one_session_run(Some(status)).await;
             assert_eq!(posted.len(), 1, "{status}: attempted once, not retried");
@@ -6915,13 +6935,17 @@ mod tests {
         );
     }
 
-    /// A 409 from coord's upsert is ACKed but COUNTED (never a silent drop).
+    /// Coord keeps the end it already holds for a run and answers `200`: the
+    /// row is ACKed, but COUNTED. An end it did record is not. (Exact counts:
+    /// no other test makes coord answer so.)
     #[tokio::test]
     async fn session_run_conflict_is_counted_not_silent() {
         let before = SESSION_RUN_CONFLICTS.load(Ordering::Relaxed);
-        let posted = drain_one_session_run(Some(409)).await;
-        assert_eq!(posted.len(), 1);
-        assert!(SESSION_RUN_CONFLICTS.load(Ordering::Relaxed) > before);
+        assert_eq!(drain_one_session_run(None).await.len(), 1);
+        assert_eq!(SESSION_RUN_CONFLICTS.load(Ordering::Relaxed), before);
+        let posted = drain_one_session_run_answering(None, true).await;
+        assert_eq!(posted.len(), 1, "delivered once, not retried");
+        assert_eq!(SESSION_RUN_CONFLICTS.load(Ordering::Relaxed), before + 1);
     }
 
     /// `operator_touch_close` end-to-end through a real drain, recorded by the
