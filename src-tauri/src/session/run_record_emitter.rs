@@ -822,8 +822,9 @@ impl AgenticRunLedger {
         Some(next)
     }
 
-    /// Close `ccsid`'s open run. `None` when it has no open run.
-    pub fn close_run(&self, ccsid: &str, now_ms: i64) -> Option<AgenticRun> {
+    /// Close `ccsid`'s open run in memory; [`Self::save`] writes it down.
+    /// `None` when it has no open run.
+    fn close_run(&self, ccsid: &str, now_ms: i64) -> Option<AgenticRun> {
         let mut m = self
             .map
             .lock()
@@ -832,9 +833,16 @@ impl AgenticRunLedger {
         run.closed_at = Some(now_ms);
         run.last_seen_at = run.last_seen_at.max(now_ms);
         run.close_reason = Some(AGENTIC_CLOSE_REASON.to_string());
-        let closed = run.clone();
+        Some(run.clone())
+    }
+
+    /// Write the ledger as it stands now.
+    fn save(&self) {
+        let m = self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.persist(&m);
-        Some(closed)
     }
 
     /// [`Self::touch`] for several runs, persisted ONCE.
@@ -1135,15 +1143,21 @@ impl RunRecordEmitter {
     }
 
     fn liveness_at(&self, rec: &TerminalSessionRecord, now_ms: i64) {
-        if !(self.gate)() || !rec.run.start_emitted || rec.run.ended || rec.state != "open" {
+        if !rec.run.start_emitted || rec.run.ended || rec.state != "open" {
             return;
         }
-        let coord_session = (self.resolver)(&rec.terminal_id);
-        let Some(snap) = RunSnapshot::from_record(rec, coord_session) else {
+        let Some(mut snap) = RunSnapshot::from_record(rec, None) else {
             return;
         };
-        if self.liveness_due(&snap, now_ms) {
-            self.note_liveness_attempt(&snap, now_ms);
+        // Every open session comes by here on every tick of the poll, and a
+        // row is due once per cadence. Consent loads the settings and the coord
+        // session takes the lock that typing needs, so only a due row asks.
+        if !self.liveness_due(&snap, now_ms) {
+            return;
+        }
+        self.note_liveness_attempt(&snap, now_ms);
+        if (self.gate)() {
+            snap.coord_session_id = (self.resolver)(&rec.terminal_id);
             self.emit_snapshot_at(&snap, RunEvent::Merge, true, now_ms);
         }
     }
@@ -1209,13 +1223,16 @@ impl RunRecordEmitter {
         let Some(run) = self.ledger.close_run(claude_session_id, now) else {
             return;
         };
-        if !(self.gate)() {
-            return;
+        if (self.gate)() {
+            self.emit_snapshot(
+                &agentic_snapshot(claude_session_id, &run, coord_session_id),
+                RunEvent::End,
+            );
         }
-        self.emit_snapshot(
-            &agentic_snapshot(claude_session_id, &run, coord_session_id),
-            RunEvent::End,
-        );
+        // Saved only now. The boot sweep skips a run that is saved as closed, so
+        // a runner that stopped before the end was queued would never report
+        // it. One that stops here ends the run again, and coord keeps the first.
+        self.ledger.save();
     }
 
     fn emit_snapshot(&self, snap: &RunSnapshot, event: RunEvent) {
@@ -1640,6 +1657,7 @@ pub(crate) mod tests {
         let ledger = AgenticRunLedger::open(Some(blocked));
         let (_, first) = ledger.open_run(SID, 1_700_000_000_000, 1_700_000_000_000, None, None);
         ledger.close_run(SID, 1_700_000_001_000);
+        ledger.save();
         let (_, second) = ledger.open_run(SID, 1_700_000_002_000, 1_700_000_000_000, None, None);
         assert_eq!((first.seq, second.seq), (1, 2));
     }
@@ -1689,6 +1707,47 @@ pub(crate) mod tests {
             1,
             "a closed run is not kept alive by a later tick"
         );
+    }
+
+    /// A runner that stops while it ends a run still reports that end: the
+    /// ledger says "closed" only once the row is queued, so until then the next
+    /// start's sweep finds the run.
+    #[test]
+    fn a_stop_while_an_agentic_run_ends_leaves_the_run_to_the_next_boot_sweep() {
+        let dir = tempdir().unwrap();
+        let ledger = dir.path().join("agentic.json");
+        let at_the_stop = dir.path().join("at-the-stop.json");
+        let outbox = Arc::new(OutboxWriter::open(dir.path().join("outbox.jsonl")).unwrap());
+        // Consent is asked right before a row is queued. What is on disk at that
+        // moment is what a stop there leaves behind.
+        let files = (ledger.clone(), at_the_stop.clone());
+        let em = RunRecordEmitter::with_parts(
+            outbox.clone(),
+            Uuid::new_v4(),
+            Box::new(|_t: &str| None),
+            Box::new(move || {
+                let _ = std::fs::copy(&files.0, &files.1);
+                true
+            }),
+            AgenticRunLedger::open(Some(ledger.clone())),
+        );
+        em.agentic_start(
+            SID,
+            Some(SpawnFacts::new(SpawnOrigin::OperatorChat)),
+            None,
+            None,
+        );
+        em.agentic_end(SID, None);
+        assert_eq!(bodies(&outbox)[1]["event"], "end");
+
+        let next_boot = Utc::now().timestamp_millis() + 1;
+        let swept = |file| {
+            AgenticRunLedger::open(Some(file))
+                .end_previous_process_runs(next_boot)
+                .len()
+        };
+        assert_eq!(swept(at_the_stop), 1, "stopped before the end was queued");
+        assert_eq!(swept(ledger), 0, "an end that was queued is not sent again");
     }
 
     fn agentic_emitter(dir: &std::path::Path) -> (RunRecordEmitter, Arc<OutboxWriter>) {
@@ -1960,6 +2019,53 @@ pub(crate) mod tests {
         r.last_seen_at += 1;
         em.liveness_at(&r, t0 + 5 * LIVENESS_MERGE_EVERY_MS);
         assert_eq!(bodies(&outbox).len(), 2);
+    }
+
+    /// The poll brings every open session here every 45 s. Only a row that is
+    /// due may cost a load of the settings and the terminal map's lock, with
+    /// consent as without it.
+    #[test]
+    fn a_liveness_tick_that_is_not_due_asks_nobody() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        for consent in [true, false] {
+            let dir = tempdir().unwrap();
+            let outbox = Arc::new(OutboxWriter::open(dir.path().join("outbox.jsonl")).unwrap());
+            let (asked, looked_up) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+            let (a, l) = (asked.clone(), looked_up.clone());
+            let em = RunRecordEmitter::with_parts(
+                outbox.clone(),
+                Uuid::new_v4(),
+                Box::new(move |_t: &str| {
+                    l.fetch_add(1, Relaxed);
+                    None
+                }),
+                Box::new(move || {
+                    a.fetch_add(1, Relaxed);
+                    consent
+                }),
+                AgenticRunLedger::open(None),
+            );
+            let mut r = rec(SID);
+            begin_run_if_due(&mut r);
+            r.run.start_emitted = true;
+            let t0 = Utc::now().timestamp_millis();
+            let mut tick = |n: i64| {
+                r.last_seen_at = t0 + n * 45_000;
+                em.liveness_at(&r, t0 + n * 45_000);
+            };
+            let sent = usize::from(consent);
+            let now = || {
+                let queued = outbox.pending().unwrap().len();
+                (asked.load(Relaxed), looked_up.load(Relaxed), queued)
+            };
+            // Due at once, because nothing went out for this run yet.
+            tick(0);
+            assert_eq!(now(), (1, sent, sent));
+            (1..40).for_each(&mut tick);
+            assert_eq!(now(), (1, sent, sent), "39 ticks in the half hour after it");
+            tick(40);
+            assert_eq!(now(), (2, 2 * sent, 2 * sent), "due again");
+        }
     }
 
     #[test]
