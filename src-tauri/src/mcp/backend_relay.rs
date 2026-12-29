@@ -1454,6 +1454,9 @@ impl RunnerInstanceIdentity {
 /// `devices_ws.py` is to key one `coord.device_connections` row per instance
 /// on them in plan `2026-09-20-runner-selector-drives-a-transport-not-a-target`
 /// Phase 6 (web half).
+///
+/// `runnerVersion` is this crate's version. A runner cannot change it without
+/// reconnecting, so the value holds for the whole connection.
 fn build_runner_info(
     name: String,
     hostname: Option<String>,
@@ -1470,6 +1473,7 @@ fn build_runner_info(
         "port": port,
         "os": std::env::consts::OS,
         "osVersion": std::env::consts::ARCH,
+        "runnerVersion": env!("CARGO_PKG_VERSION"),
         "capabilities": capabilities,
         "instanceKey": instance.key,
         "instanceRole": instance.role,
@@ -9188,6 +9192,22 @@ mod tests {
         );
         assert_eq!(payload["instanceKey"], "primary");
         assert_eq!(payload["instanceRole"], "primary");
+    }
+
+    /// `runnerVersion` is a TOP-LEVEL camelCase key whose value is this crate's
+    /// version. No compiler sees the other side of this contract, so the
+    /// spelling is pinned here.
+    #[test]
+    fn runner_info_payload_carries_the_crate_version_under_its_wire_key() {
+        let payload = build_runner_info(
+            "primary".to_string(),
+            None,
+            9876,
+            vec![],
+            RunnerInstanceIdentity::resolve(true, None, None, 9876),
+            devenv_runner_info_block(None, true, false),
+        );
+        assert_eq!(payload["runnerVersion"], env!("CARGO_PKG_VERSION"));
     }
 
     #[test]
