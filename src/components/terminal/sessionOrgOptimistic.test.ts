@@ -8,7 +8,13 @@
 import { describe, it, expect } from "vitest";
 
 import { applyOpsOptimistic, orderedMemberKeys } from "./sessionOrgOptimistic";
-import { paneKeyString, sessionKeyFor, type SessionOrg } from "./sessionOrgTypes";
+import {
+  SESSION_ORG_LIMITS,
+  paneKeyString,
+  sessionKeyFor,
+  type SessionOrg,
+  type SessionOrgOp,
+} from "./sessionOrgTypes";
 
 function emptyOrg(): SessionOrg {
   return {
@@ -72,6 +78,45 @@ describe("applyOpsOptimistic", () => {
     expect(org.members.s.lastSeenAt).toBe(10);
     expect(org.recentlyClosed[0]).toMatchObject({ sessionKey: "s", groupId: "g" });
     expect(org.recentlyClosedTotal).toBe(1);
+  });
+
+  it("keeps the newest merely-seen members and everything the operator set", () => {
+    const seen = (from: number): SessionOrgOp[] =>
+      Array.from({ length: 1_100 }, (_, i) => ({
+        op: "markSeen",
+        sessionKey: `s${from + i}`,
+        at: from + i,
+      }));
+    // The ungroup renumbers all of Ungrouped; `order` must not protect a member.
+    const org = applyOpsOptimistic(emptyOrg(), [
+      { op: "createGroup", groupId: "g", title: "G", sessionKeys: ["m"] },
+      { op: "setPinned", sessionKeys: ["pinned"], pinned: true },
+      ...seen(0),
+      { op: "ungroupGroup", groupId: "g" },
+      ...seen(1_100),
+    ]);
+    expect(org.members.pinned.pinned).toBe(true);
+    expect(Object.keys(org.members)).toHaveLength(SESSION_ORG_LIMITS.MAX_SEEN_ONLY_MEMBERS + 1);
+    expect(org.members).toHaveProperty("s2199");
+    expect(org.members).not.toHaveProperty("s1199");
+  });
+
+  it("previews no view or dismissal past its cap, and still edits an existing one", () => {
+    const full = emptyOrg();
+    for (let i = 0; i < SESSION_ORG_LIMITS.MAX_SAVED_VIEWS; i++) {
+      full.savedViews.push({ name: `v${i}`, query: "q", savedAt: 0 });
+    }
+    full.dismissedSuggestions = Array.from(
+      { length: SESSION_ORG_LIMITS.MAX_DISMISSED_SUGGESTIONS },
+      (_, i) => `k${i}`,
+    );
+    const over = applyOpsOptimistic(full, [
+      { op: "saveView", name: "one more", query: "q" },
+      { op: "dismissSuggestion", key: "one more" },
+    ]);
+    expect(over).toEqual(full);
+    const edited = applyOpsOptimistic(full, [{ op: "saveView", name: "v0", query: "new" }]);
+    expect(edited.savedViews[0].query).toBe("new");
   });
 });
 

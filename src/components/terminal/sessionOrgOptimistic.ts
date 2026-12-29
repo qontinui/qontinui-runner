@@ -7,8 +7,9 @@
  * This is a PREVIEW, not an authority: `useSessionOrg` always replaces it with
  * the state the runner returns. It mirrors the semantics of `apply_op` in
  * `src-tauri/src/session/session_org_store.rs` closely enough that the
- * reconcile is normally invisible, and every op the runner would refuse (blank
- * title, unknown group, blank key) is a no-op here so a refusal never flashes
+ * reconcile is normally invisible (`sessionOrgParity.test.ts` runs one op
+ * fixture through both), and every op the runner would refuse (blank or
+ * over-long title, unknown group, blank key) is a no-op here so a refusal never flashes
  * a phantom group. It never mints anything the runner would mint differently:
  * `createGroup` must carry its `groupId` (the client fills one in), and an op
  * without one is skipped. Pure — returns a new org, never mutates its input.
@@ -16,13 +17,14 @@
 
 import {
   SESSION_GROUP_COLOR_ROLES,
+  SESSION_ORG_LIMITS,
+  charCount,
+  cutToChars,
   type MemberOrg,
   type SessionGroupColorRole,
   type SessionOrg,
   type SessionOrgOp,
 } from "./sessionOrgTypes";
-
-const RECENTLY_CLOSED_CAP = 200;
 
 function emptyMember(): MemberOrg {
   return {
@@ -48,14 +50,48 @@ function isDefaultMember(m: MemberOrg): boolean {
   );
 }
 
-function cleanKeys(keys: readonly string[]): string[] | null {
-  const out: string[] = [];
-  for (const raw of keys) {
-    const key = raw.trim();
-    if (!key) return null;
-    if (!out.includes(key)) out.push(key);
+/** Nothing the operator set — mirrors `MemberOrg::is_evictable`. */
+function isEvictableMember(m: MemberOrg, now: number): boolean {
+  return (
+    m.groupId === null &&
+    !m.pinned &&
+    m.tags.length === 0 &&
+    !m.muted &&
+    (m.snoozedUntil === null || m.snoozedUntil <= now)
+  );
+}
+
+/** Mirrors `prune_members`: default members go, then the oldest-seen past the cap. */
+function pruneMembers(org: SessionOrg, now: number): void {
+  const evictable: [string, MemberOrg][] = [];
+  for (const [key, m] of Object.entries(org.members)) {
+    if (isDefaultMember(m)) delete org.members[key];
+    else if (isEvictableMember(m, now)) evictable.push([key, m]);
   }
-  return out;
+  if (evictable.length <= SESSION_ORG_LIMITS.MAX_SEEN_ONLY_MEMBERS) return;
+  evictable.sort(
+    ([ka, a], [kb, b]) =>
+      (b.lastSeenAt ?? -Infinity) - (a.lastSeenAt ?? -Infinity) || (ka < kb ? -1 : 1),
+  );
+  for (const [key] of evictable.slice(SESSION_ORG_LIMITS.MAX_SEEN_ONLY_MEMBERS)) {
+    delete org.members[key];
+  }
+}
+
+/** Trimmed, non-empty, bounded — or null. Mirrors `clean_label`. */
+function cleanLabel(raw: string, maxChars: number): string | null {
+  const label = raw.trim();
+  return label === "" || charCount(label) > maxChars ? null : label;
+}
+
+function cleanKeys(keys: readonly string[]): string[] | null {
+  const out = new Set<string>();
+  for (const raw of keys) {
+    const key = cleanLabel(raw, SESSION_ORG_LIMITS.MAX_SESSION_KEY_CHARS);
+    if (key === null) return null;
+    out.add(key);
+  }
+  return [...out];
 }
 
 /** Members of `groupId` (null = Ungrouped) in display order. */
@@ -119,15 +155,20 @@ function forEachMember(org: SessionOrg, keys: readonly string[], f: (m: MemberOr
 }
 
 function cleanTags(tags: readonly string[]): string[] | null {
-  const out = tags.map((t) => t.trim());
-  return out.every((t) => t.length > 0) ? out : null;
+  const out: string[] = [];
+  for (const raw of tags) {
+    const tag = cleanLabel(raw, SESSION_ORG_LIMITS.MAX_LABEL_CHARS);
+    if (tag === null) return null;
+    out.push(tag);
+  }
+  return out;
 }
 
 function applyOne(org: SessionOrg, op: SessionOrgOp, now: number): void {
   switch (op.op) {
     case "createGroup": {
-      const title = op.title.trim();
-      const id = op.groupId?.trim();
+      const title = cleanLabel(op.title, SESSION_ORG_LIMITS.MAX_LABEL_CHARS);
+      const id = cleanLabel(op.groupId ?? "", SESSION_ORG_LIMITS.MAX_GROUP_ID_CHARS);
       const keys = cleanKeys(op.sessionKeys ?? []);
       if (!title || !id || !keys || hasGroup(org, id)) return;
       const order = org.groups.reduce((max, g) => Math.max(max, g.order + 1), 0);
@@ -143,7 +184,7 @@ function applyOne(org: SessionOrg, op: SessionOrgOp, now: number): void {
       return;
     }
     case "renameGroup": {
-      const title = op.title.trim();
+      const title = cleanLabel(op.title, SESSION_ORG_LIMITS.MAX_LABEL_CHARS);
       const g = org.groups.find((x) => x.id === op.groupId);
       if (g && title) g.title = title;
       return;
@@ -159,9 +200,9 @@ function applyOne(org: SessionOrg, op: SessionOrgOp, now: number): void {
       return;
     }
     case "moveGroup": {
+      if (!hasGroup(org, op.groupId)) return;
       renumberGroups(org);
       const from = org.groups.findIndex((g) => g.id === op.groupId);
-      if (from < 0) return;
       const [g] = org.groups.splice(from, 1);
       org.groups.splice(Math.min(Math.max(op.index, 0), org.groups.length), 0, g);
       org.groups.forEach((x, i) => {
@@ -240,27 +281,27 @@ function applyOne(org: SessionOrg, op: SessionOrgOp, now: number): void {
       return;
     case "recordClosed": {
       const keys = cleanKeys([op.sessionKey]);
-      if (!keys) return;
+      if (!keys || charCount(op.resumeCmd ?? "") > SESSION_ORG_LIMITS.MAX_RESUME_CMD_CHARS) return;
       org.recentlyClosed.unshift({
         sessionKey: keys[0],
-        title: op.title.trim(),
+        title: cutToChars(op.title.trim(), SESSION_ORG_LIMITS.MAX_CLOSED_TITLE_CHARS),
         closedAt: op.closedAt,
         resumeCmd: op.resumeCmd ?? null,
         groupId: org.members[keys[0]]?.groupId ?? null,
       });
-      org.recentlyClosed = org.recentlyClosed.slice(0, RECENTLY_CLOSED_CAP);
+      org.recentlyClosed = org.recentlyClosed.slice(0, SESSION_ORG_LIMITS.RECENTLY_CLOSED_CAP);
       org.recentlyClosedTotal += 1;
       return;
     }
     case "saveView": {
-      const name = op.name.trim();
-      if (!name) return;
+      const name = cleanLabel(op.name, SESSION_ORG_LIMITS.MAX_LABEL_CHARS);
+      if (!name || charCount(op.query) > SESSION_ORG_LIMITS.MAX_QUERY_CHARS) return;
       const query = op.query.trim();
       const existing = org.savedViews.find((v) => v.name === name);
       if (existing) {
         existing.query = query;
         existing.savedAt = now;
-      } else {
+      } else if (org.savedViews.length < SESSION_ORG_LIMITS.MAX_SAVED_VIEWS) {
         org.savedViews.push({ name, query, savedAt: now });
       }
       return;
@@ -269,8 +310,12 @@ function applyOne(org: SessionOrg, op: SessionOrgOp, now: number): void {
       org.savedViews = org.savedViews.filter((v) => v.name !== op.name.trim());
       return;
     case "dismissSuggestion": {
-      const key = op.key.trim();
-      if (key && !org.dismissedSuggestions.includes(key)) {
+      const key = cleanLabel(op.key, SESSION_ORG_LIMITS.MAX_QUERY_CHARS);
+      if (
+        key &&
+        !org.dismissedSuggestions.includes(key) &&
+        org.dismissedSuggestions.length < SESSION_ORG_LIMITS.MAX_DISMISSED_SUGGESTIONS
+      ) {
         org.dismissedSuggestions = [...org.dismissedSuggestions, key].sort();
       }
       return;
@@ -292,9 +337,10 @@ export function applyOpsOptimistic(
   now: number = Date.now(),
 ): SessionOrg {
   const next = cloneOrg(org);
-  for (const op of ops) applyOne(next, op, now);
-  for (const [key, m] of Object.entries(next.members)) {
-    if (isDefaultMember(m)) delete next.members[key];
+  pruneMembers(next, now);
+  for (const op of ops) {
+    applyOne(next, op, now);
+    pruneMembers(next, now);
   }
   return next;
 }

@@ -52,7 +52,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -74,6 +74,28 @@ pub const RECENTLY_CLOSED_CAP: usize = 200;
 const MAX_LABEL_CHARS: usize = 120;
 /// Longest saved-view query accepted, in chars.
 const MAX_QUERY_CHARS: usize = 2_000;
+/// Longest client-supplied group id accepted, in chars.
+const MAX_GROUP_ID_CHARS: usize = 120;
+/// Longest session key accepted, in chars.
+const MAX_SESSION_KEY_CHARS: usize = 4_096;
+/// Longest resume command accepted, in chars. A longer one refuses the record:
+/// a cut command would reopen something else.
+const MAX_RESUME_CMD_CHARS: usize = 4_096;
+/// A closed session's title is CUT to this many chars, never refused: a refusal
+/// would drop the only record a reopen can work from.
+const MAX_CLOSED_TITLE_CHARS: usize = 500;
+/// Saved views accepted; overwriting an existing name is always allowed.
+const MAX_SAVED_VIEWS: usize = 100;
+/// Dismissed suggestion keys accepted; re-dismissing one always succeeds.
+const MAX_DISMISSED_SUGGESTIONS: usize = 1_000;
+/// Evictable members kept (see [`MemberOrg::is_evictable`]): every session the
+/// operator ever focused leaves one behind, so without a cap the file grows for
+/// as long as the runner is used.
+///
+/// Every `MAX_*` here bounds NEW input only. A file already over a bound loads
+/// Known and is not refused. The mirror is `sessionOrgTypes.ts`;
+/// `sessionOrgParity.test.ts` reads these literals and fails on a difference.
+const MAX_SEEN_ONLY_MEMBERS: usize = 1_000;
 
 /// The event every window listens on to refresh its copy of the org.
 pub const SESSION_ORG_CHANGED_EVENT: &str = "session-org-changed";
@@ -154,6 +176,18 @@ pub struct MemberOrg {
 impl MemberOrg {
     fn is_default(&self) -> bool {
         *self == MemberOrg::default()
+    }
+
+    /// Carries nothing the operator set: ungrouped, unpinned, untagged, unmuted
+    /// and not snoozed past `now`. `order` and `last_seen_at` do not protect a
+    /// member — every move renumbers all of Ungrouped, so if `order` counted,
+    /// one ungroup would make every merely-seen member permanent.
+    fn is_evictable(&self, now: i64) -> bool {
+        self.group_id.is_none()
+            && !self.pinned
+            && self.tags.is_empty()
+            && !self.muted
+            && self.snoozed_until.is_none_or(|until| until <= now)
     }
 }
 
@@ -414,7 +448,8 @@ enum Loaded {
 }
 
 /// Called with the new snapshot after every apply that changed something.
-pub type ChangeNotifier = Box<dyn Fn(&SessionOrgSnapshot) + Send + Sync>;
+/// `Arc`, so an apply can clone it out and call it with no lock held.
+pub type ChangeNotifier = Arc<dyn Fn(&SessionOrgSnapshot) + Send + Sync>;
 
 /// The store. Share it as `Arc<SessionOrgStore>` (Tauri `manage`).
 pub struct SessionOrgStore {
@@ -477,9 +512,9 @@ impl SessionOrgStore {
             Loaded::Known(org) => {
                 let mut org = org.clone();
                 // A file written by hand (or by an older build) may hold
-                // default members; prune them up front so `before` below
-                // compares like with like.
-                prune_default_members(&mut org);
+                // default members or more than the cap; prune up front so
+                // `before` below compares like with like.
+                prune_members(&mut org, now);
                 Some(org)
             }
             Loaded::Unknown { .. } => None,
@@ -497,7 +532,7 @@ impl SessionOrgStore {
                     // dropped on persist anyway — prune it BEFORE comparing,
                     // or a no-op bumps the revision, rewrites the file and
                     // broadcasts a change for nothing.
-                    prune_default_members(org);
+                    prune_members(org, now);
                     if *org != before {
                         changed = true;
                     }
@@ -532,7 +567,7 @@ impl SessionOrgStore {
 
         if changed {
             if let Some(org) = working.as_mut() {
-                prune_default_members(org);
+                prune_members(org, now);
                 org.revision += 1;
                 write_atomic(&self.path, org)
                     .map_err(|e| format!("session_org: persist failed: {e}"))?;
@@ -543,10 +578,11 @@ impl SessionOrgStore {
         drop(state);
 
         if changed {
-            if let Ok(notifier) = self.notifier.lock() {
-                if let Some(notify) = notifier.as_ref() {
-                    notify(&snapshot);
-                }
+            // Cloned out, so the callback runs with no store lock held: it may
+            // apply, snapshot or replace the notifier.
+            let notifier = self.notifier.lock().ok().and_then(|slot| slot.clone());
+            if let Some(notify) = notifier {
+                notify(&snapshot);
             }
         }
         Ok(SessionOrgApplyResponse { results, snapshot })
@@ -630,9 +666,30 @@ fn corrupt_aside_path(path: &Path, now: i64) -> PathBuf {
     path.with_file_name(format!("session-org.corrupt-{now}.json"))
 }
 
-/// Drop members whose every field is at its default — they carry nothing.
-fn prune_default_members(org: &mut SessionOrg) {
+/// Drop members whose every field is at its default — they carry nothing — and
+/// keep only the [`MAX_SEEN_ONLY_MEMBERS`] most recently seen evictable ones
+/// (never-seen last, then by key).
+fn prune_members(org: &mut SessionOrg, now: i64) {
     org.members.retain(|_, m| !m.is_default());
+    let mut evictable: Vec<(Option<i64>, &String)> = org
+        .members
+        .iter()
+        .filter(|(_, m)| m.is_evictable(now))
+        .map(|(k, m)| (m.last_seen_at, k))
+        .collect();
+    if evictable.len() <= MAX_SEEN_ONLY_MEMBERS {
+        return;
+    }
+    // `None < Some(_)`, so descending puts never-seen last.
+    evictable.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    let gone: Vec<String> = evictable
+        .into_iter()
+        .skip(MAX_SEEN_ONLY_MEMBERS)
+        .map(|(_, k)| k.clone())
+        .collect();
+    for key in gone {
+        org.members.remove(&key);
+    }
 }
 
 /// Temp file + `sync_all` + rename: the bytes are durable BEFORE the rename
@@ -658,18 +715,27 @@ fn clean_label(raw: &str, max_chars: usize) -> Option<String> {
     }
 }
 
-/// Trimmed, non-empty session keys, deduplicated in first-seen order — or
-/// `None` when any key is blank (a blank key is a caller bug, not a skip).
+/// `raw` trimmed and cut to `max_chars`, ending in `…` when it was cut.
+fn cut_label(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut cut: String = trimmed.chars().take(max_chars - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// Trimmed session keys, deduplicated in first-seen order — or `None` when any
+/// key is blank or longer than [`MAX_SESSION_KEY_CHARS`] (a caller bug, not a
+/// skip).
 fn clean_keys(raw: &[String]) -> Option<Vec<String>> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::with_capacity(raw.len());
     for key in raw {
-        let key = key.trim();
-        if key.is_empty() {
-            return None;
-        }
-        if seen.insert(key.to_string()) {
-            out.push(key.to_string());
+        let key = clean_label(key, MAX_SESSION_KEY_CHARS)?;
+        if seen.insert(key.clone()) {
+            out.push(key);
         }
     }
     Some(out)
@@ -758,9 +824,11 @@ fn apply_op(org: &mut SessionOrg, op: &SessionOrgOp, now: i64) -> SessionOrgOpRe
             let Some(keys) = clean_keys(session_keys) else {
                 return SessionOrgOpResult::refused("invalid_session_key");
             };
-            let id = match group_id.as_deref().map(str::trim) {
-                Some("") => return SessionOrgOpResult::refused("invalid_group_id"),
-                Some(id) => id.to_string(),
+            let id = match group_id.as_deref() {
+                Some(raw) => match clean_label(raw, MAX_GROUP_ID_CHARS) {
+                    Some(id) => id,
+                    None => return SessionOrgOpResult::refused("invalid_group_id"),
+                },
                 None => uuid::Uuid::new_v4().to_string(),
             };
             if group_exists(org, &id) {
@@ -812,6 +880,10 @@ fn apply_op(org: &mut SessionOrg, op: &SessionOrgOp, now: i64) -> SessionOrgOpRe
             None => SessionOrgOpResult::refused("group_not_found"),
         },
         Op::MoveGroup { group_id, index } => {
+            // Existence first: a refused op leaves the org untouched.
+            if !group_exists(org, group_id) {
+                return SessionOrgOpResult::refused("group_not_found");
+            }
             renumber_groups(org);
             let Some(from) = org.groups.iter().position(|g| &g.id == group_id) else {
                 return SessionOrgOpResult::refused("group_not_found");
@@ -934,12 +1006,18 @@ fn apply_op(org: &mut SessionOrg, op: &SessionOrgOp, now: i64) -> SessionOrgOpRe
             let Some(keys) = clean_keys(std::slice::from_ref(session_key)) else {
                 return SessionOrgOpResult::refused("invalid_session_key");
             };
+            if resume_cmd
+                .as_deref()
+                .is_some_and(|c| c.chars().count() > MAX_RESUME_CMD_CHARS)
+            {
+                return SessionOrgOpResult::refused("resume_cmd_too_long");
+            }
             let group_id = org.members.get(&keys[0]).and_then(|m| m.group_id.clone());
             org.recently_closed.insert(
                 0,
                 ClosedSession {
                     session_key: keys[0].clone(),
-                    title: title.trim().to_string(),
+                    title: cut_label(title, MAX_CLOSED_TITLE_CHARS),
                     closed_at: *closed_at,
                     resume_cmd: resume_cmd.clone(),
                     group_id,
@@ -957,11 +1035,13 @@ fn apply_op(org: &mut SessionOrg, op: &SessionOrgOp, now: i64) -> SessionOrgOpRe
                 return SessionOrgOpResult::refused("query_too_long");
             }
             let query = query.trim().to_string();
+            let full = org.saved_views.len() >= MAX_SAVED_VIEWS;
             match org.saved_views.iter_mut().find(|v| v.name == name) {
                 Some(view) => {
                     view.query = query;
                     view.saved_at = now;
                 }
+                None if full => return SessionOrgOpResult::refused("too_many_views"),
                 None => org.saved_views.push(SavedView {
                     name,
                     query,
@@ -981,6 +1061,11 @@ fn apply_op(org: &mut SessionOrg, op: &SessionOrgOp, now: i64) -> SessionOrgOpRe
         }
         Op::DismissSuggestion { key } => match clean_label(key, MAX_QUERY_CHARS) {
             Some(key) => {
+                if !org.dismissed_suggestions.contains(&key)
+                    && org.dismissed_suggestions.len() >= MAX_DISMISSED_SUGGESTIONS
+                {
+                    return SessionOrgOpResult::refused("too_many_dismissed_suggestions");
+                }
                 org.dismissed_suggestions.insert(key);
                 SessionOrgOpResult::ok()
             }
@@ -1014,7 +1099,6 @@ fn for_each_member(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
     use tempfile::tempdir;
 
     const T0: i64 = 1_760_000_000_000;
@@ -1291,7 +1375,7 @@ mod tests {
         let store = store_in(dir.path());
         let fired = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&fired);
-        store.set_notifier(Box::new(move |_| {
+        store.set_notifier(Arc::new(move |_| {
             counter.fetch_add(1, Ordering::SeqCst);
         }));
         let no_ops = [
@@ -1657,7 +1741,7 @@ mod tests {
         let store = store_in(dir.path());
         let fired = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&fired);
-        store.set_notifier(Box::new(move |snap| {
+        store.set_notifier(Arc::new(move |snap| {
             assert_eq!(snap.status, SessionOrgStatus::Known);
             seen.fetch_add(1, Ordering::SeqCst);
         }));
@@ -1698,5 +1782,345 @@ mod tests {
         ));
         let bad = serde_json::from_value::<SessionOrgOp>(serde_json::json!({"op": "nuke"}));
         assert!(bad.is_err(), "an unknown op is refused, not ignored");
+    }
+
+    fn seen(key: &str, at: i64) -> SessionOrgOp {
+        SessionOrgOp::MarkSeen {
+            session_key: key.into(),
+            at,
+        }
+    }
+
+    /// Every bound refuses (or cuts) at bound + 1 and accepts the bound, counted
+    /// in chars, and a refusal leaves the org and its revision alone.
+    #[test]
+    fn session_org_bounds_new_input_and_a_refusal_changes_nothing() {
+        let wide = |n: usize| "😀".repeat(n);
+        let closed = |title: String, cmd: Option<String>| SessionOrgOp::RecordClosed {
+            session_key: "s".into(),
+            title,
+            closed_at: T0,
+            resume_cmd: cmd,
+        };
+        let view = |name: String, query: String| SessionOrgOp::SaveView { name, query };
+        let cases: Vec<(&str, Box<dyn Fn(usize) -> SessionOrgOp>, usize)> = vec![
+            (
+                "invalid_title",
+                Box::new(|n| create("g", &wide(n), &[])),
+                MAX_LABEL_CHARS,
+            ),
+            (
+                "invalid_group_id",
+                Box::new(|n| create(&wide(n), "G", &[])),
+                MAX_GROUP_ID_CHARS,
+            ),
+            (
+                "invalid_session_key",
+                Box::new(|n| seen(&wide(n), T0)),
+                MAX_SESSION_KEY_CHARS,
+            ),
+            (
+                "resume_cmd_too_long",
+                Box::new(|n| closed("t".into(), Some(wide(n)))),
+                MAX_RESUME_CMD_CHARS,
+            ),
+            (
+                "invalid_view_name",
+                Box::new(|n| view(wide(n), "q".into())),
+                MAX_LABEL_CHARS,
+            ),
+            (
+                "query_too_long",
+                Box::new(|n| view("v".into(), wide(n))),
+                MAX_QUERY_CHARS,
+            ),
+            (
+                "invalid_suggestion_key",
+                Box::new(|n| SessionOrgOp::DismissSuggestion { key: wide(n) }),
+                MAX_QUERY_CHARS,
+            ),
+        ];
+        for (code, op, bound) in cases {
+            let dir = tempdir().unwrap();
+            let store = store_in(dir.path());
+            let resp = store.apply_at(&[op(bound + 1)], T0).unwrap();
+            assert_eq!(resp.results[0].error.as_deref(), Some(code));
+            assert_eq!(known(&store), SessionOrg::default(), "{code}");
+            let resp = store.apply_at(&[op(bound)], T0).unwrap();
+            assert_eq!(resp.results[0].error, None, "{code} at the bound");
+        }
+    }
+
+    #[test]
+    fn session_org_closed_title_is_cut_not_refused() {
+        let dir = tempdir().unwrap();
+        let store = store_in(dir.path());
+        store
+            .apply_at(
+                &[SessionOrgOp::RecordClosed {
+                    session_key: "s".into(),
+                    title: "😀".repeat(MAX_CLOSED_TITLE_CHARS + 1),
+                    closed_at: T0,
+                    resume_cmd: None,
+                }],
+                T0,
+            )
+            .unwrap();
+        let title = known(&store).recently_closed[0].title.clone();
+        assert_eq!(title.chars().count(), MAX_CLOSED_TITLE_CHARS);
+        assert!(title.ends_with('…'));
+    }
+
+    #[test]
+    fn session_org_list_caps_refuse_new_entries_and_keep_old_ones_editable() {
+        let dir = tempdir().unwrap();
+        let store = store_in(dir.path());
+        let view = |i: usize, q: &str| SessionOrgOp::SaveView {
+            name: format!("v{i}"),
+            query: q.into(),
+        };
+        let dismiss = |i: usize| SessionOrgOp::DismissSuggestion {
+            key: format!("k{i}"),
+        };
+        let mut ops: Vec<_> = (0..MAX_SAVED_VIEWS).map(|i| view(i, "q")).collect();
+        ops.extend((0..MAX_DISMISSED_SUGGESTIONS).map(dismiss));
+        let resp = store.apply_at(&ops, T0).unwrap();
+        assert!(resp.results.iter().all(|r| r.ok));
+
+        let before = known(&store);
+        let over = [
+            view(MAX_SAVED_VIEWS, "q"),
+            dismiss(MAX_DISMISSED_SUGGESTIONS),
+        ];
+        let resp = store.apply_at(&over, T0).unwrap();
+        let codes: Vec<_> = resp.results.iter().map(|r| r.error.as_deref()).collect();
+        assert_eq!(
+            codes,
+            vec![
+                Some("too_many_views"),
+                Some("too_many_dismissed_suggestions")
+            ]
+        );
+        assert_eq!(known(&store), before);
+
+        let resp = store.apply_at(&[view(0, "new"), dismiss(0)], T0).unwrap();
+        assert!(resp.results.iter().all(|r| r.ok));
+        assert_eq!(known(&store).saved_views[0].query, "new");
+    }
+
+    #[test]
+    fn session_org_a_refused_group_move_changes_nothing() {
+        let dir = tempdir().unwrap();
+        let store = store_in(dir.path());
+        store
+            .apply_at(
+                &[
+                    create("a", "A", &[]),
+                    create("b", "B", &[]),
+                    create("c", "C", &[]),
+                ],
+                T0,
+            )
+            .unwrap();
+        // Orders with a gap, as an older build could leave them: renumbering
+        // before the existence check would have closed it.
+        {
+            let mut state = store.state.lock().unwrap();
+            let Loaded::Known(org) = &mut *state else {
+                panic!("known")
+            };
+            org.groups[2].order = 7;
+        }
+        let before = known(&store);
+        let resp = store
+            .apply_at(
+                &[SessionOrgOp::MoveGroup {
+                    group_id: "gone".into(),
+                    index: 0,
+                }],
+                T0,
+            )
+            .unwrap();
+        assert_eq!(resp.results[0].error.as_deref(), Some("group_not_found"));
+        assert_eq!(known(&store), before);
+    }
+
+    /// `order` must not protect a member: an ungroup renumbers all of Ungrouped.
+    #[test]
+    fn session_org_merely_seen_members_stay_bounded_across_an_ungroup() {
+        let dir = tempdir().unwrap();
+        let store = store_in(dir.path());
+        store
+            .apply_at(
+                &[
+                    create("g", "G", &["m"]),
+                    SessionOrgOp::SetPinned {
+                        session_keys: keys(&["pinned"]),
+                        pinned: true,
+                    },
+                ],
+                T0,
+            )
+            .unwrap();
+        let batch = |from: i64| -> Vec<SessionOrgOp> {
+            (from..from + 1_100)
+                .map(|i| seen(&format!("s{i:05}"), T0 + i))
+                .collect()
+        };
+        store.apply_at(&batch(0), T0).unwrap();
+        store
+            .apply_at(
+                &[SessionOrgOp::UngroupGroup {
+                    group_id: "g".into(),
+                }],
+                T0,
+            )
+            .unwrap();
+        store.apply_at(&batch(1_100), T0).unwrap();
+        let org = known(&store);
+        let evictable = org.members.values().filter(|m| m.is_evictable(T0)).count();
+        assert_eq!(evictable, MAX_SEEN_ONLY_MEMBERS);
+        assert!(org.members["pinned"].pinned, "what the operator set stays");
+        assert!(org.members.contains_key("s02199"), "the newest stay");
+        assert!(!org.members.contains_key("s01199"), "the oldest go");
+    }
+
+    /// Bounds are for new input: a file already over them loads Known, takes a
+    /// delete, and a no-op does not rewrite it.
+    #[test]
+    fn session_org_a_file_over_the_bounds_loads_and_stays_editable() {
+        let dir = tempdir().unwrap();
+        let mut org = SessionOrg {
+            revision: 5,
+            ..SessionOrg::default()
+        };
+        for i in 0..=MAX_SAVED_VIEWS {
+            org.saved_views.push(SavedView {
+                name: format!("v{i}"),
+                query: "q".repeat(MAX_QUERY_CHARS + 1),
+                saved_at: T0,
+            });
+        }
+        for i in 0..=MAX_SEEN_ONLY_MEMBERS {
+            let member = MemberOrg {
+                last_seen_at: Some(T0 + i as i64),
+                ..MemberOrg::default()
+            };
+            org.members.insert(format!("s{i}"), member);
+        }
+        for i in 0..=MAX_DISMISSED_SUGGESTIONS {
+            org.dismissed_suggestions.insert(format!("d{i}"));
+        }
+        let long_group = "g".repeat(MAX_GROUP_ID_CHARS + 1);
+        org.groups.push(SessionGroup {
+            id: long_group.clone(),
+            title: "t".repeat(MAX_LABEL_CHARS + 1),
+            color_role: ColorRole::Info,
+            collapsed: false,
+            order: 0,
+            created_at: T0,
+        });
+        let long_key = "k".repeat(MAX_SESSION_KEY_CHARS + 1);
+        let grouped = MemberOrg {
+            group_id: Some(long_group.clone()),
+            ..MemberOrg::default()
+        };
+        org.members.insert(long_key.clone(), grouped);
+        org.recently_closed.push(ClosedSession {
+            session_key: long_key.clone(),
+            title: "t".repeat(MAX_CLOSED_TITLE_CHARS + 1),
+            closed_at: T0,
+            resume_cmd: Some("r".repeat(MAX_RESUME_CMD_CHARS + 1)),
+            group_id: None,
+        });
+        write_atomic(&dir.path().join(STORE_FILE_NAME), &org).unwrap();
+
+        let store = store_in(dir.path());
+        assert_eq!(known(&store), org, "loaded untrimmed");
+        let noop = SessionOrgOp::SetPinned {
+            session_keys: keys(&["nobody"]),
+            pinned: false,
+        };
+        store.apply_at(&[noop], T0).unwrap();
+        assert_eq!(known(&store).revision, 5, "a no-op writes nothing");
+        let resp = store
+            .apply_at(&[SessionOrgOp::DeleteView { name: "v0".into() }], T0)
+            .unwrap();
+        assert!(resp.results[0].ok);
+        let after = known(&store);
+        assert_eq!(
+            (after.revision, after.saved_views.len()),
+            (6, MAX_SAVED_VIEWS)
+        );
+        assert_eq!(after.members.len(), MAX_SEEN_ONLY_MEMBERS + 1);
+        assert!(!after.members.contains_key("s0"));
+        assert!(after.members.contains_key(&long_key), "a grouped member");
+        assert_eq!(after.dismissed_suggestions, org.dismissed_suggestions);
+        assert_eq!(after.recently_closed, org.recently_closed);
+
+        let delete = SessionOrgOp::DeleteGroup {
+            group_id: long_group,
+        };
+        assert!(store.apply_at(&[delete], T0).unwrap().results[0].ok);
+        assert!(known(&store).groups.is_empty());
+    }
+
+    /// A notifier that reaches back into the store would deadlock if either lock
+    /// were held while it runs.
+    #[test]
+    fn session_org_the_notifier_may_call_back_into_the_store() {
+        let dir = tempdir().unwrap();
+        let store = Arc::new(store_in(dir.path()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let inner = Arc::clone(&store);
+        store.set_notifier(Arc::new(move |_| {
+            inner.set_notifier(Arc::new(|_| {}));
+            let _ = tx.send(known(&inner).revision);
+        }));
+        let applying = Arc::clone(&store);
+        std::thread::spawn(move || applying.apply_at(&[create("g", "G", &[])], T0).unwrap());
+        let got = rx.recv_timeout(std::time::Duration::from_secs(20));
+        assert_eq!(got, Ok(1), "the callback deadlocked");
+    }
+
+    /// The op sequences `sessionOrgParity.test.ts` runs through the optimistic
+    /// projection: both must reach the same org.
+    #[test]
+    fn session_org_parity_fixture() {
+        fn expand(v: &mut serde_json::Value, strings: &serde_json::Value) {
+            match v {
+                serde_json::Value::String(s) => {
+                    if let Some(spec) = strings.get(s.as_str()) {
+                        let n = spec["times"].as_u64().unwrap() as usize;
+                        let suffix = spec["suffix"].as_str().unwrap_or("");
+                        *s = spec["repeat"].as_str().unwrap().repeat(n) + suffix;
+                    }
+                }
+                serde_json::Value::Array(a) => a.iter_mut().for_each(|x| expand(x, strings)),
+                serde_json::Value::Object(o) => o.values_mut().for_each(|x| expand(x, strings)),
+                _ => {}
+            }
+        }
+        let mut fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../src/components/terminal/__fixtures__/session-org-parity.json"
+        ))
+        .unwrap();
+        let strings = fixture["strings"].take();
+        let now = fixture["now"].as_i64().unwrap();
+        let cases = fixture["cases"].as_array_mut().unwrap();
+        assert!(!cases.is_empty());
+        for case in cases {
+            let name = case["name"].as_str().unwrap().to_string();
+            expand(&mut case["ops"], &strings);
+            expand(&mut case["expected"], &strings);
+            let ops: Vec<SessionOrgOp> = serde_json::from_value(case["ops"].take()).unwrap();
+            let dir = tempdir().unwrap();
+            let store = store_in(dir.path());
+            store.apply_at(&ops, now).unwrap();
+            let mut got = serde_json::to_value(known(&store)).unwrap();
+            // Bookkeeping of the store, not of the projection.
+            got.as_object_mut().unwrap().remove("revision");
+            assert_eq!(got, case["expected"], "{name}");
+        }
     }
 }

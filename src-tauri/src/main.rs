@@ -4495,7 +4495,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 match session::session_org_store::SessionOrgStore::open(&session_org_path) {
                     Ok(store) => {
                         let emitter = app.handle().clone();
-                        store.set_notifier(Box::new(move |snapshot| {
+                        store.set_notifier(std::sync::Arc::new(move |snapshot| {
                             if let Err(e) = tauri::Emitter::emit(
                                 &emitter,
                                 session::session_org_store::SESSION_ORG_CHANGED_EVENT,

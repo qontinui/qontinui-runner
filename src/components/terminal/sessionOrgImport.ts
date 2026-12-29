@@ -26,7 +26,12 @@
 import { instanceStorage } from "@/lib/instance-storage";
 import { describeThrown } from "@/lib/utils";
 
-import type { SessionOrgApplyResponse, SessionOrgOp } from "./sessionOrgTypes";
+import {
+  SESSION_ORG_LIMITS,
+  charCount,
+  type SessionOrgApplyResponse,
+  type SessionOrgOp,
+} from "./sessionOrgTypes";
 
 export const LEGACY_PINNED_KEY = "session-manager-pinned";
 export const LEGACY_LABELS_KEY = "session-manager-labels";
@@ -40,7 +45,7 @@ export interface LegacyStorage {
  * Longest tag the runner store accepts, in Unicode scalar values (Rust
  * `MAX_LABEL_CHARS` in `session_org_store.rs`, counted with `chars()`).
  */
-export const MAX_LEGACY_LABEL_CHARS = 120;
+export const MAX_LEGACY_LABEL_CHARS = SESSION_ORG_LIMITS.MAX_LABEL_CHARS;
 
 /** A legacy label that was not imported, and why. */
 export interface SkippedLegacyLabel {
@@ -117,7 +122,7 @@ export async function runSessionOrgImport({
     ops.push({ op: "setPinned", sessionKeys: pinned, pinned: true });
   }
   for (const [sessionKey, label] of labels ?? []) {
-    if ([...label].length > MAX_LEGACY_LABEL_CHARS) {
+    if (charCount(label) > MAX_LEGACY_LABEL_CHARS) {
       skipped.push({
         sessionKey,
         label,

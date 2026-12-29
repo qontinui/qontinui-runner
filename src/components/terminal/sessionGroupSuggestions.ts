@@ -43,6 +43,8 @@
 
 import {
   SESSION_GROUP_COLOR_ROLES,
+  SESSION_ORG_LIMITS,
+  cutToChars,
   type SessionGroupColorRole,
   type SessionOrg,
   type SessionOrgOp,
@@ -168,13 +170,9 @@ export function suggestionId(kind: SuggestionKeyKind, value: string): string {
   return `${kind}:${value}`;
 }
 
-/** The store refuses a group title longer than this (`MAX_LABEL_CHARS`). */
-const GROUP_TITLE_MAX_CHARS = 120;
-
+/** The store refuses a longer group title. */
 function capTitle(name: string): string {
-  return name.length <= GROUP_TITLE_MAX_CHARS
-    ? name
-    : `${name.slice(0, GROUP_TITLE_MAX_CHARS - 1)}…`;
+  return cutToChars(name, SESSION_ORG_LIMITS.MAX_LABEL_CHARS);
 }
 
 /**

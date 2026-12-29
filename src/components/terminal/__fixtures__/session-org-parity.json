@@ -1,0 +1,479 @@
+{
+  "now": 1760000000000,
+  "strings": {
+    "%label-at-bound": {
+      "repeat": "😀",
+      "times": 120
+    },
+    "%label-over": {
+      "repeat": "😀",
+      "times": 121
+    },
+    "%id-over": {
+      "repeat": "g",
+      "times": 121
+    },
+    "%key-over": {
+      "repeat": "k",
+      "times": 4097
+    },
+    "%query-over": {
+      "repeat": "q",
+      "times": 2001
+    },
+    "%cmd-over": {
+      "repeat": "c",
+      "times": 4097
+    },
+    "%title-over": {
+      "repeat": "😀",
+      "times": 501
+    },
+    "%title-cut": {
+      "repeat": "😀",
+      "times": 499,
+      "suffix": "…"
+    }
+  },
+  "cases": [
+    {
+      "name": "labels are bounded in Unicode scalar values",
+      "ops": [
+        {
+          "op": "createGroup",
+          "groupId": "g",
+          "title": "%label-at-bound",
+          "sessionKeys": ["a", "b", "a"]
+        },
+        {
+          "op": "renameGroup",
+          "groupId": "g",
+          "title": "%label-over"
+        },
+        {
+          "op": "addTags",
+          "sessionKeys": ["a"],
+          "tags": ["z", "%label-at-bound", " m "]
+        },
+        {
+          "op": "addTags",
+          "sessionKeys": ["b"],
+          "tags": ["ok", "%label-over"]
+        }
+      ],
+      "expected": {
+        "version": 1,
+        "groups": [
+          {
+            "id": "g",
+            "title": "%label-at-bound",
+            "colorRole": "brand-primary",
+            "collapsed": false,
+            "order": 0,
+            "createdAt": 1760000000000
+          }
+        ],
+        "members": {
+          "a": {
+            "groupId": "g",
+            "order": 0,
+            "pinned": false,
+            "tags": ["m", "z", "%label-at-bound"],
+            "muted": false,
+            "snoozedUntil": null,
+            "lastSeenAt": null
+          },
+          "b": {
+            "groupId": "g",
+            "order": 1,
+            "pinned": false,
+            "tags": [],
+            "muted": false,
+            "snoozedUntil": null,
+            "lastSeenAt": null
+          }
+        },
+        "recentlyClosed": [],
+        "recentlyClosedTotal": 0,
+        "savedViews": [],
+        "dismissedSuggestions": []
+      }
+    },
+    {
+      "name": "every over-long or blank input is refused whole",
+      "ops": [
+        {
+          "op": "createGroup",
+          "groupId": "%id-over",
+          "title": "G"
+        },
+        {
+          "op": "createGroup",
+          "groupId": "  ",
+          "title": "G"
+        },
+        {
+          "op": "createGroup",
+          "groupId": "g",
+          "title": "%label-over"
+        },
+        {
+          "op": "setPinned",
+          "sessionKeys": ["ok", "%key-over"],
+          "pinned": true
+        },
+        {
+          "op": "markSeen",
+          "sessionKey": "%key-over",
+          "at": 5
+        },
+        {
+          "op": "recordClosed",
+          "sessionKey": "s",
+          "title": "t",
+          "closedAt": 1,
+          "resumeCmd": "%cmd-over"
+        },
+        {
+          "op": "saveView",
+          "name": "v",
+          "query": "%query-over"
+        },
+        {
+          "op": "saveView",
+          "name": "%label-over",
+          "query": "q"
+        },
+        {
+          "op": "dismissSuggestion",
+          "key": "%query-over"
+        },
+        {
+          "op": "moveGroup",
+          "groupId": "gone",
+          "index": 0
+        }
+      ],
+      "expected": {
+        "version": 1,
+        "groups": [],
+        "members": {},
+        "recentlyClosed": [],
+        "recentlyClosedTotal": 0,
+        "savedViews": [],
+        "dismissedSuggestions": []
+      }
+    },
+    {
+      "name": "a closed title is cut and keeps its group",
+      "ops": [
+        {
+          "op": "createGroup",
+          "groupId": "g",
+          "title": "G",
+          "sessionKeys": ["s"]
+        },
+        {
+          "op": "recordClosed",
+          "sessionKey": "s",
+          "title": "%title-over",
+          "closedAt": 7,
+          "resumeCmd": "claude --resume s"
+        },
+        {
+          "op": "recordClosed",
+          "sessionKey": "t",
+          "title": "  T ",
+          "closedAt": 8
+        }
+      ],
+      "expected": {
+        "version": 1,
+        "groups": [
+          {
+            "id": "g",
+            "title": "G",
+            "colorRole": "brand-primary",
+            "collapsed": false,
+            "order": 0,
+            "createdAt": 1760000000000
+          }
+        ],
+        "members": {
+          "s": {
+            "groupId": "g",
+            "order": 0,
+            "pinned": false,
+            "tags": [],
+            "muted": false,
+            "snoozedUntil": null,
+            "lastSeenAt": null
+          }
+        },
+        "recentlyClosed": [
+          {
+            "sessionKey": "t",
+            "title": "T",
+            "closedAt": 8,
+            "resumeCmd": null,
+            "groupId": null
+          },
+          {
+            "sessionKey": "s",
+            "title": "%title-cut",
+            "closedAt": 7,
+            "resumeCmd": "claude --resume s",
+            "groupId": "g"
+          }
+        ],
+        "recentlyClosedTotal": 2,
+        "savedViews": [],
+        "dismissedSuggestions": []
+      }
+    },
+    {
+      "name": "groups and members move, and a delete ungroups",
+      "ops": [
+        {
+          "op": "createGroup",
+          "groupId": "a",
+          "title": " A ",
+          "sessionKeys": ["1", "2", "3"]
+        },
+        {
+          "op": "createGroup",
+          "groupId": "b",
+          "title": "B",
+          "colorRole": "info"
+        },
+        {
+          "op": "createGroup",
+          "groupId": "c",
+          "title": "C"
+        },
+        {
+          "op": "moveGroup",
+          "groupId": "c",
+          "index": 0
+        },
+        {
+          "op": "moveMember",
+          "sessionKey": "3",
+          "groupId": "a",
+          "index": 0
+        },
+        {
+          "op": "moveMember",
+          "sessionKey": "2",
+          "groupId": "b",
+          "index": 9
+        },
+        {
+          "op": "addMembers",
+          "groupId": "b",
+          "sessionKeys": ["4"]
+        },
+        {
+          "op": "setPinned",
+          "sessionKeys": ["1", "3"],
+          "pinned": true
+        },
+        {
+          "op": "setPinned",
+          "sessionKeys": ["2", "4"],
+          "pinned": true
+        },
+        {
+          "op": "setGroupCollapsed",
+          "groupId": "c",
+          "collapsed": true
+        },
+        {
+          "op": "removeMembers",
+          "sessionKeys": ["4", "nobody"]
+        },
+        {
+          "op": "deleteGroup",
+          "groupId": "a"
+        }
+      ],
+      "expected": {
+        "version": 1,
+        "groups": [
+          {
+            "id": "c",
+            "title": "C",
+            "colorRole": "brand-secondary",
+            "collapsed": true,
+            "order": 0,
+            "createdAt": 1760000000000
+          },
+          {
+            "id": "b",
+            "title": "B",
+            "colorRole": "info",
+            "collapsed": false,
+            "order": 1,
+            "createdAt": 1760000000000
+          }
+        ],
+        "members": {
+          "1": {
+            "groupId": null,
+            "order": 2,
+            "pinned": true,
+            "tags": [],
+            "muted": false,
+            "snoozedUntil": null,
+            "lastSeenAt": null
+          },
+          "2": {
+            "groupId": "b",
+            "order": 0,
+            "pinned": true,
+            "tags": [],
+            "muted": false,
+            "snoozedUntil": null,
+            "lastSeenAt": null
+          },
+          "3": {
+            "groupId": null,
+            "order": 1,
+            "pinned": true,
+            "tags": [],
+            "muted": false,
+            "snoozedUntil": null,
+            "lastSeenAt": null
+          },
+          "4": {
+            "groupId": null,
+            "order": 0,
+            "pinned": true,
+            "tags": [],
+            "muted": false,
+            "snoozedUntil": null,
+            "lastSeenAt": null
+          }
+        },
+        "recentlyClosed": [],
+        "recentlyClosedTotal": 0,
+        "savedViews": [],
+        "dismissedSuggestions": []
+      }
+    },
+    {
+      "name": "views, suggestions, seen and mute",
+      "ops": [
+        {
+          "op": "saveView",
+          "name": " v ",
+          "query": " tag:x "
+        },
+        {
+          "op": "saveView",
+          "name": "w",
+          "query": ""
+        },
+        {
+          "op": "saveView",
+          "name": "v",
+          "query": "tag:y"
+        },
+        {
+          "op": "deleteView",
+          "name": "w"
+        },
+        {
+          "op": "dismissSuggestion",
+          "key": "z"
+        },
+        {
+          "op": "dismissSuggestion",
+          "key": "a"
+        },
+        {
+          "op": "dismissSuggestion",
+          "key": "z"
+        },
+        {
+          "op": "markSeen",
+          "sessionKey": "s",
+          "at": 10
+        },
+        {
+          "op": "markSeen",
+          "sessionKey": "s",
+          "at": 5
+        },
+        {
+          "op": "setMuted",
+          "sessionKeys": ["s"],
+          "muted": true
+        },
+        {
+          "op": "snooze",
+          "sessionKeys": ["t"],
+          "until": 1760000000001
+        },
+        {
+          "op": "addTags",
+          "sessionKeys": ["u"],
+          "tags": ["p", "q"]
+        },
+        {
+          "op": "removeTags",
+          "sessionKeys": ["u"],
+          "tags": ["q"]
+        },
+        {
+          "op": "setPinned",
+          "sessionKeys": ["nobody"],
+          "pinned": false
+        }
+      ],
+      "expected": {
+        "version": 1,
+        "groups": [],
+        "members": {
+          "s": {
+            "groupId": null,
+            "order": 0,
+            "pinned": false,
+            "tags": [],
+            "muted": true,
+            "snoozedUntil": null,
+            "lastSeenAt": 10
+          },
+          "t": {
+            "groupId": null,
+            "order": 0,
+            "pinned": false,
+            "tags": [],
+            "muted": false,
+            "snoozedUntil": 1760000000001,
+            "lastSeenAt": null
+          },
+          "u": {
+            "groupId": null,
+            "order": 0,
+            "pinned": false,
+            "tags": ["p"],
+            "muted": false,
+            "snoozedUntil": null,
+            "lastSeenAt": null
+          }
+        },
+        "recentlyClosed": [],
+        "recentlyClosedTotal": 0,
+        "savedViews": [
+          {
+            "name": "v",
+            "query": "tag:y",
+            "savedAt": 1760000000000
+          }
+        ],
+        "dismissedSuggestions": ["a", "z"]
+      }
+    }
+  ]
+}

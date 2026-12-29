@@ -8,6 +8,39 @@
  * carry.
  */
 
+/**
+ * The store's bounds on NEW input, in Unicode scalar values where they count
+ * characters. Mirrors the constants of `session_org_store.rs`;
+ * `sessionOrgParity.test.ts` fails when a value differs.
+ */
+export const SESSION_ORG_LIMITS = {
+  /** Group title, view name, tag. */
+  MAX_LABEL_CHARS: 120,
+  MAX_QUERY_CHARS: 2_000,
+  MAX_GROUP_ID_CHARS: 120,
+  MAX_SESSION_KEY_CHARS: 4_096,
+  MAX_RESUME_CMD_CHARS: 4_096,
+  /** Cut to this, never refused. */
+  MAX_CLOSED_TITLE_CHARS: 500,
+  MAX_SAVED_VIEWS: 100,
+  MAX_DISMISSED_SUGGESTIONS: 1_000,
+  /** Members kept that carry nothing the operator set. */
+  MAX_SEEN_ONLY_MEMBERS: 1_000,
+  /** The oldest records past this drop off the list. */
+  RECENTLY_CLOSED_CAP: 200,
+} as const;
+
+/** Length in Unicode scalar values — what Rust's `chars().count()` returns. */
+export function charCount(s: string): number {
+  return [...s].length;
+}
+
+/** `s` cut to `max` characters, ending in `…` when it was cut. */
+export function cutToChars(s: string, max: number): string {
+  const chars = [...s];
+  return chars.length <= max ? s : `${chars.slice(0, max - 1).join("")}…`;
+}
+
 /** The event every window listens on; mirrors `SESSION_ORG_CHANGED_EVENT`. */
 export const SESSION_ORG_CHANGED_EVENT = "session-org-changed";
 
