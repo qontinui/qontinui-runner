@@ -3184,6 +3184,20 @@ impl TerminalSession {
         // depth — the supervisor strips it at the runner spawn, this covers a
         // runner started by any other means.
         cmd.env_remove(qontinui_runner_lib::claude_env::CLAUDE_CHILD_SESSION_ENV);
+        // The per-terminal coord-mcp key names the in-cwd `.mcp.json` references
+        // (`${QONTINUI_COORD_MCP_NONCE_<K>:-…}` / `${QONTINUI_COORD_MCP_CREDENTIAL_<K>:-…}`).
+        // A value inherited from whatever launched the RUNNER (a runner started
+        // from inside another runner's pane) names a key THIS runner never
+        // minted and would silently shadow the workdir default with a 401. Only
+        // the identity seam, downstream, sets them — for this terminal's own key.
+        // Every keyed name, and the legacy bare `QONTINUI_COORD_MCP_NONCE` /
+        // `QONTINUI_COORD_MCP_CREDENTIAL`, is matched by shape.
+        let inherited = crate::coord_mcp_config::terminal_key_env_names(
+            cmd.iter_full_env_as_str().map(|(k, _)| k),
+        );
+        for name in inherited {
+            cmd.env_remove(name);
+        }
 
         // Set TERM for proper color/capability support.
         // xterm.js is a full xterm-compatible terminal, so use xterm-256color on all
@@ -4244,6 +4258,26 @@ impl TerminalSession {
                     terminal_id = %terminal_id,
                     path = %cfg_path.display(),
                     "coord-mcp: QONTINUI_MCP_CONFIG injected for universal --mcp-config delivery"
+                );
+            }
+            // A cwd whose `.mcp.json` is the runner's own env-referenced device
+            // document: hand THIS terminal its own key under the names that
+            // document references, so the proxy's caller self-id resolves this
+            // terminal deterministically (plan
+            // `2026-09-22-one-coord-mcp-nonce-per-terminal-so-the-terminal-leg-engages`).
+            // The nonce value is never logged — only its short prefix, the same
+            // one the rotation log carries.
+            // The names are keyed to THIS spawn cwd, so a `claude` launched after
+            // a `cd` into another worktree reads that worktree's own default.
+            if let Some(key) = &delivered.terminal_key {
+                cmd.env(&key.nonce_env, &key.nonce);
+                if let Some(credential) = &key.credential {
+                    cmd.env(&key.credential_env, credential.to_string_lossy().as_ref());
+                }
+                info!(
+                    terminal_id = %terminal_id,
+                    key = ?key,
+                    "coord-mcp: terminal-bound key exported for the cwd's env-referenced .mcp.json"
                 );
             }
             delivered.delivery
@@ -6121,6 +6155,11 @@ impl TerminalSession {
         };
         let handoff = holder.is_some();
         info!(terminal_id = %self.id, ?kind, handoff, "Closing terminal session");
+        // Read BEFORE the kill: the waiter's frozen exit facts, set whether or
+        // not its wait produced a code, so `true` means the pane's process had
+        // already ended when this close began — then even a kill that errors
+        // leaves nobody to present the terminal's key.
+        let exited_before_close = self.exit_snapshot().is_some();
         // SeqCst, and BEFORE the kill or the release: the waiter classifies
         // the settle that act causes by this intent (D3).
         if handoff {
@@ -6158,23 +6197,38 @@ impl TerminalSession {
         // walks EVERY live terminal on shutdown (138 were live during the
         // 2026-08-30 wedge), so an unbounded taskkill is a per-terminal
         // blocked thread at exactly the moment the process is trying to exit.
-        match (kind, handoff) {
-            (_, true) => info!(
-                terminal_id = %self.id,
-                "handoff close — detaching the pane from its PTY holder, no kill"
-            ),
-            (CloseKind::AlreadyExited, false) => info!(
-                terminal_id = %self.id,
-                "pane process already exited — closing without a kill"
-            ),
+        //
+        // `process_tree_gone` decides below whether the terminal's coord-mcp key
+        // may be revoked. The pane itself never signals a reaped pid
+        // (`pane_io::ReapGate`), so a pane whose child already exited still
+        // comes through here: on Windows its live descendants are ended.
+        let process_tree_gone = match (kind, handoff) {
+            (_, true) => {
+                info!(
+                    terminal_id = %self.id,
+                    "handoff close — detaching the pane from its PTY holder, no kill"
+                );
+                false
+            }
+            (CloseKind::AlreadyExited, false) => {
+                info!(
+                    terminal_id = %self.id,
+                    "pane process already exited — closing without a kill"
+                );
+                true
+            }
             (CloseKind::Kill | CloseKind::Handoff, false) => {
                 let kill_budget =
                     std::cmp::max(clamp_to_deadline(TASKKILL_TIMEOUT, deadline), KILL_FLOOR);
-                if let Err(e) = self.io.kill(kill_budget) {
-                    warn!(terminal_id = %self.id, pid = ?self.child_pid, "{e}");
+                match self.io.kill(kill_budget) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!(terminal_id = %self.id, pid = ?self.child_pid, "{e}");
+                        exited_before_close
+                    }
                 }
             }
-        }
+        };
 
         // Drop the writer to signal EOF on stdin.
         //
@@ -6242,6 +6296,39 @@ impl TerminalSession {
                     "waiter",
                     &self.id,
                     clamp_to_deadline(JOIN_TIMEOUT, deadline),
+                );
+            }
+        }
+
+        // Revoke the terminal-bound coord-mcp key the identity seam minted for
+        // an env-referenced declared cwd, and delete its credential file (plan
+        // `2026-09-22-one-coord-mcp-nonce-per-terminal-so-the-terminal-leg-engages`).
+        //
+        // Placed as LATE as the teardown allows: after the kill, after the
+        // writer/PTY handles are dropped (the SIGHUP point for the pane's
+        // session), and after the waiter join (the reap). A kill that returned
+        // an error keeps the key (logged). Interactive close only: one revoke
+        // re-encrypts the whole nonce store, so the deadline-bound shutdown path
+        // (`TerminalManager::close_all`) releases every tracked key in ONE
+        // synchronous write instead.
+        //
+        // **On Unix this ordering is best-effort, NOT a liveness proof.** The kill
+        // signals only the pane's direct child (SIGTERM, no process-group kill —
+        // deliberately unchanged here), and the PTY close delivers SIGHUP to the
+        // session. A descendant that survives both — a tmux server, a
+        // `nohup`/`setsid`-detached process — keeps running with the key in its
+        // environment and will 401 on it after this revoke. Recorded residual.
+        //
+        // A handoff never revokes: the live process keeps its key
+        // (see `hand_off_terminal_bound_key` below).
+        if deadline.is_none() && !handoff {
+            if process_tree_gone {
+                crate::coord_mcp::release_terminal_bound_key(&self.id);
+            } else {
+                warn!(
+                    terminal_id = %self.id,
+                    "pane kill failed — its terminal-bound coord-mcp key (if any) is KEPT, \
+                     since a process in the tree may still be presenting it"
                 );
             }
         }
@@ -6318,8 +6405,13 @@ impl TerminalSession {
                 store.unmark_terminal_handed_off(&self.id);
             }
             self.notify_exit_on_teardown(sink);
-        } else if let Some(sink) = sink {
-            sink.emit_handed_off(&self.id, holder.holder_pid);
+        } else {
+            // The process may live on with this terminal's coord-mcp key in its
+            // environment: the shutdown's batch revoke must not take it.
+            crate::coord_mcp::hand_off_terminal_bound_key(&self.id);
+            if let Some(sink) = sink {
+                sink.emit_handed_off(&self.id, holder.holder_pid);
+            }
         }
         match &outcome {
             HandoffOutcome::Detached { holder_pid } => info!(
@@ -6374,6 +6466,7 @@ impl TerminalSession {
             store.mark_terminal_handed_off(&self.id);
         }
         self.is_alive.store(false, Ordering::SeqCst);
+        crate::coord_mcp::hand_off_terminal_bound_key(&self.id);
         warn!(
             terminal_id = %self.id,
             holder_pid,
@@ -7436,6 +7529,40 @@ pub(crate) mod tests {
         }
     }
 
+    /// A pane whose kill FAILS — the close path must then keep the terminal's
+    /// coord-mcp key.
+    struct FailingKillPaneIo;
+
+    impl crate::terminal::pane_io::PaneIo for FailingKillPaneIo {
+        fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
+            Ok(Box::new(std::io::empty()))
+        }
+        fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
+            Ok(Box::new(std::io::sink()))
+        }
+        fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
+            Ok(())
+        }
+        fn wait(&self) -> Result<i32, String> {
+            Ok(0)
+        }
+        fn kill(&self, _budget: Duration) -> Result<(), String> {
+            Err("injected kill failure".to_string())
+        }
+        fn set_paused(&self, _paused: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn pid(&self) -> Option<u32> {
+            None
+        }
+        fn credential_scrub(&self) -> crate::terminal::pane_io::CredentialScrub {
+            crate::terminal::pane_io::CredentialScrub::NoChildEnv
+        }
+        fn release(&self, _budget: Duration) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
     /// A pane that records the order of `kill` and `release`.
     #[derive(Default)]
     struct TeardownRecordingPaneIo(Mutex<Vec<&'static str>>);
@@ -7483,6 +7610,71 @@ pub(crate) mod tests {
         let err = abandon_pane(&io, &id, "Failed to spawn waiter thread: boom".into());
         assert_eq!(err, "Failed to spawn waiter thread: boom");
         assert_eq!(*io.0.lock().unwrap(), vec!["kill", "release"]);
+    }
+
+    /// A pane whose child had ALREADY exited when the close began revokes its
+    /// terminal key even when the kill then errors: the exit recorded before the
+    /// close is the proof nothing presents the key any more.
+    #[test]
+    fn close_revokes_when_the_child_had_already_exited_though_the_kill_errors() {
+        let amb = crate::test_env::isolated_ambient();
+        let wd = amb.dir().to_string_lossy().to_string();
+        let id = format!("term-{}", uuid::Uuid::new_v4());
+        let nonce = crate::coord_mcp::track_terminal_bound_key_for_test(&id, &wd);
+        let mut session = make_test_session(Arc::new(Mutex::new(Vec::new())));
+        session.id = id;
+        session.io = Arc::new(FailingKillPaneIo);
+        // Exited with a FAILED wait: no exit code, still exited.
+        *session.exit_snapshot.lock().unwrap() = Some((
+            PaneExitFacts {
+                code: None,
+                close_requested: false,
+            },
+            std::time::Instant::now(),
+        ));
+        assert!(session.exit_code().is_none());
+        session.close();
+        assert!(
+            !crate::coord_mcp::nonce_is_live_for_test(&nonce),
+            "an exited child's key is revoked"
+        );
+    }
+
+    /// W4 (plan `2026-09-22-one-coord-mcp-nonce-per-terminal-so-the-terminal-leg-engages`):
+    /// an interactive close revokes the terminal-bound coord-mcp key AFTER a
+    /// successful kill, and KEEPS it when the kill failed.
+    #[test]
+    fn close_revokes_the_terminal_key_only_after_a_successful_kill() {
+        let amb = crate::test_env::isolated_ambient();
+        let wd = amb.dir().to_string_lossy().to_string();
+
+        // Kill fails: key kept.
+        let failing_id = format!("term-{}", uuid::Uuid::new_v4());
+        let kept = crate::coord_mcp::track_terminal_bound_key_for_test(&failing_id, &wd);
+        let mut session = make_test_session(Arc::new(Mutex::new(Vec::new())));
+        session.id = failing_id.clone();
+        session.io = Arc::new(FailingKillPaneIo);
+        session.close();
+        assert!(
+            crate::coord_mcp::nonce_is_live_for_test(&kept),
+            "a failed kill must keep the key"
+        );
+
+        // Kill succeeds: key revoked.
+        let ok_id = format!("term-{}", uuid::Uuid::new_v4());
+        let revoked = crate::coord_mcp::track_terminal_bound_key_for_test(&ok_id, &wd);
+        let io = Arc::new(KillCountingPaneIo::default());
+        let mut session = make_test_session(Arc::new(Mutex::new(Vec::new())));
+        session.id = ok_id.clone();
+        let pane: Arc<dyn crate::terminal::pane_io::PaneIo> = io.clone();
+        session.io = pane;
+        session.close();
+        assert_eq!(io.kills(), 1);
+        assert!(
+            !crate::coord_mcp::nonce_is_live_for_test(&revoked),
+            "a successful close revokes the key"
+        );
+        crate::coord_mcp::release_terminal_bound_key(&failing_id);
     }
 
     /// A writer that records what was typed and, like a TUI input line, echoes
@@ -12285,6 +12477,32 @@ pub(crate) mod tests {
             CloseIntent::Handoff
         );
         assert!(!session.is_alive(), "a later drop must not close (kill) it");
+    }
+
+    /// A handed-off pane's process lives on and still presents its terminal
+    /// key, so neither handoff path revokes it, and the runner's own shutdown
+    /// release no longer finds it. The killed pane in
+    /// `close_revokes_the_terminal_key_only_after_a_successful_kill` is the
+    /// baseline that does revoke.
+    #[test]
+    fn a_handoff_keeps_the_terminal_key_through_the_shutdown_release() {
+        let amb = crate::test_env::isolated_ambient();
+        let wd = amb.dir().to_string_lossy().to_string();
+        for abandon in [false, true] {
+            let (session, _) = handoff_fixture(Arc::new(FakeHolderIo::holder()), "key");
+            let nonce = crate::coord_mcp::track_terminal_bound_key_for_test(session.id(), &wd);
+            let sink = crate::terminal::exit_notice::RecordingExitSink::default();
+            if abandon {
+                session.abandon_for_handoff();
+            } else {
+                session.close_for_handoff_with(None, Some(&sink));
+            }
+            crate::coord_mcp::release_all_terminal_bound_keys();
+            assert!(
+                crate::coord_mcp::nonce_is_live_for_test(&nonce),
+                "a handed-off pane keeps its key (abandon: {abandon})"
+            );
+        }
     }
 
     /// D3: the waiter's settle after a HANDOFF runs none of the exit-time side
