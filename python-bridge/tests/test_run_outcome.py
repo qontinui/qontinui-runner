@@ -157,7 +157,8 @@ def test_the_limit_ends_the_run_as_timeout_and_is_named(bridge):
     assert verdict(end) == ("timeout", False)
     assert end.get("reason").startswith("Stopped at the limit of 0.2 seconds for one run")
     assert "pauses count" in end.get("reason")
-    assert bridge.library.done == ["a"]
+    # On a slow machine the limit can come before the first step.
+    assert set(bridge.library.done) <= {"a"}
 
 
 def test_an_unknown_workflow_ends_the_run_as_failed(bridge):

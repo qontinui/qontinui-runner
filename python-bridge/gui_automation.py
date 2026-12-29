@@ -615,6 +615,8 @@ class GUIAutomation:
         finally:
             if not success and current_run_is_over():
                 no_reason_given = no_reason_given or "The run ended before the step was done."
+            if not success:
+                step.config = self._configurations_inside(config)
             error_message = None if success else step.failure_text(no_reason_given)
 
             # Capture end time
@@ -650,6 +652,35 @@ class GUIAutomation:
             self._emit_capture_for_action(action_type, success)
 
         return success
+
+    def _configurations_inside(self, config: Any) -> list[Any]:
+        """A step's configuration, and those of the actions and workflows it names.
+
+        A LOOP, for one, holds only the ids of its actions, and reports their errors.
+        """
+        named: dict[str, list[Any]] = {}
+        for workflow_id, workflow in list(self.workflows.items()):
+            actions = workflow.get("actions") if isinstance(workflow, dict) else workflow
+            if not isinstance(actions, list):
+                continue
+            own = [a for a in actions if isinstance(a, dict)]
+            named.setdefault(workflow_id, []).extend(a.get("config") for a in own)
+            for action in own:
+                named.setdefault(str(action.get("id")), []).append(action.get("config"))
+
+        found: list[Any] = []
+        waiting = [config]
+        while waiting:
+            value = waiting.pop()
+            if isinstance(value, dict):
+                waiting.extend(value.values())
+            elif isinstance(value, list | tuple):
+                waiting.extend(value)
+            elif isinstance(value, str) and value in named:
+                inside = named.pop(value)  # Once each: a workflow can call itself.
+                found.extend(inside)
+                waiting.extend(inside)
+        return [config, *found]
 
     def _why_no_action_executor(self) -> str:
         if not QONTINUI_AVAILABLE:
@@ -817,7 +848,7 @@ class GUIAutomation:
         cut_short = None
 
         try:
-            for action in actions:
+            for position, action in enumerate(actions, start=1):
                 # Check for pause - wait until resumed or stopped
                 while self._is_paused and self._may_go_on(run):
                     if self._pause_event:
@@ -843,7 +874,10 @@ class GUIAutomation:
                         "debug", "Action failed, continuing workflow (resilient automation)"
                     )
 
-                # Small delay between actions
+                # Small delay between actions. Not after a run's last step: a stop in it
+                # would end a run as cancelled that has done everything.
+                if run is not None and position == len(actions) and current_step() is None:
+                    break
                 if run is not None:
                     run.pause_between_steps(self.pause_between_steps_seconds)
                 else:

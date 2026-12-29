@@ -1,7 +1,12 @@
 """Why a step failed, in words for the person who reads the report.
 
-A text leaves this machine, so it holds nothing from the step's configuration but the
-names of settings, workflows, states and images: a value can be a password that is typed.
+A text leaves this machine, and a value in a step's configuration can be a password. So a
+text quotes no text or number from the configuration of the step or of the steps inside it,
+apart from the names of settings, workflows, states and images. Of a command or a script it
+does not quote the words either, only its programs and options; of code, not the literals.
+This goes by what the text looks like, so it has limits: a value shorter than three
+characters stays, a part cut out of a value in some other way, and what a command printed
+on its own.
 """
 
 import re
@@ -40,6 +45,14 @@ _NAMING_SETTINGS = frozenset(
 )
 # Shorter values are ordinary words' parts and numbers, not something to protect.
 _MIN_PROTECTED = 3
+
+# Settings a program may quote in part, and how to find the parts.
+_COMMAND_SETTINGS = frozenset({"command", "script"})
+_WORD = re.compile(r"[^\s=:,;|&()<>\"'`]+")
+_OPTION = re.compile(r"-\w|--[\w\-]+")
+_CODE_SETTINGS = frozenset({"code"})
+_QUOTED = re.compile(r"""(["'])(.*?)\1""")
+_NUMBER = re.compile(r"\d+")
 
 
 @dataclass(frozen=True)
@@ -180,15 +193,22 @@ def _invalid_settings(text: str) -> str | None:
 
 
 def _protected(config: Any) -> set[str]:
-    """Every text value in a configuration, in the forms an error may quote it."""
+    """Every value in a configuration, in the forms an error may quote it."""
     found: set[str] = set()
     if isinstance(config, dict):
         for key, value in config.items():
-            if key not in _NAMING_SETTINGS:
-                found |= _protected(value)
+            if key in _NAMING_SETTINGS:
+                continue
+            found |= _protected(value)
+            if isinstance(value, str) and key in _COMMAND_SETTINGS:
+                found |= _protected(_command_words(value) + _quoted(value))
+            elif isinstance(value, str) and key in _CODE_SETTINGS:
+                found |= _protected(_NUMBER.findall(value) + _quoted(value))
     elif isinstance(config, list | tuple):
         for value in config:
             found |= _protected(value)
+    elif isinstance(config, int | float) and not isinstance(config, bool):
+        found |= _protected(str(config))
     elif isinstance(config, str):
         for value in (config, *config.splitlines()):
             value = value.strip()
@@ -197,3 +217,22 @@ def _protected(config: Any) -> set[str]:
                 if len(form) >= _MIN_PROTECTED:
                     found.add(form)
     return found
+
+
+def _command_words(command: str) -> list[str]:
+    """The words of a command but the program each line begins with and the options' names."""
+    words = [
+        word
+        for line in command.splitlines()
+        for word in _WORD.findall(line)[1:]
+        if not _OPTION.fullmatch(word)
+    ]
+    # An option and its value in one word, as in -psecret.
+    joined = [word[2:] for word in words if word[0] == "-" and word[1:2] != "-"]
+    # The parts of user:password@host.
+    around_at = [part for word in words if "@" in word for part in word.split("@")]
+    return words + joined + around_at
+
+
+def _quoted(source: str) -> list[str]:
+    return [text for _, text in _QUOTED.findall(source)]

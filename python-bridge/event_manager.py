@@ -54,6 +54,14 @@ class EventType(Enum):
     UI_BRIDGE_EXPLORATION_STOPPING = "ui_bridge_exploration_stopping"
 
 
+def _as_json(value: Any) -> Any:
+    """What json.dumps writes for an object: a pydantic model as its data, anything else as
+    its kind. An event the library sends from inside a step must not make the step fail."""
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json", by_alias=True, exclude_none=True, warnings=False)
+    return f"<{type(value).__name__}>"
+
+
 class EventManager:
     """
     Manages all event emission and translation.
@@ -94,7 +102,7 @@ class EventManager:
     def _write_line(message: dict[str, Any]) -> None:
         """In one piece: what prints without the lock, as the library does, cannot get
         between a message and its line end."""
-        print(f"{json.dumps(message)}\n", end="", flush=True)
+        print(f"{json.dumps(message, default=_as_json)}\n", end="", flush=True)
 
     def emit_event(self, event_type: EventType, data: dict[str, Any]) -> None:
         """
