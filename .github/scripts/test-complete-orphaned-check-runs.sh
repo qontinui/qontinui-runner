@@ -150,7 +150,11 @@ before() {
   b="$(grep -n -F -x "$2" "$STUB_DIR/calls.log" | head -n 1 | cut -d: -f1)"
   [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]
 }
-warned() { printf '%s\n' "$OUT" | grep -qF "${WARN}${1:-}"; }
+# said <grep args>: grep the last run's output. A here-string, not a pipe: under
+# pipefail `printf | grep -q` fails when grep matches and exits before printf has
+# finished writing (EPIPE), which read as "not said" on a loaded runner.
+said() { grep "$@" <<<"$OUT"; }
+warned() { said -qF "${WARN}${1:-}"; }
 ok() { echo "ok   - $1"; }
 bad() {
   echo "FAIL - $1: $2"
@@ -232,7 +236,7 @@ respond GET "$(run_path 51)" default 200 "$(run_json 51 completed)"
 respond PATCH "$(run_path 51)" default 404 '{"message":"Not Found"}'
 run
 if [ "$RC" -eq 0 ] && [ "$(calls "PATCH $(run_path 51)")" -eq 1 ] \
-  && printf '%s\n' "$OUT" | grep -q 'check run 51 is completed; left as it is'; then
+  && said -q 'check run 51 is completed; left as it is'; then
   ok "a run that completed between attempts is never PATCHed again"
 else bad "patch raced" "rc=$RC patches=$(calls "PATCH $(run_path 51)")"; fi
 
@@ -316,7 +320,7 @@ respond GET "$(list_path 1)" default 200 "$(page_body 1 101,in_progress)"
 orphan 101
 run STEP_RC=not-run-no-clippy-json
 if [ "$RC" -eq 0 ] && [ ! -s "$STUB_DIR/calls.log" ] && [ -z "$(sleeps)" ] && ! warned \
-  && printf '%s\n' "$OUT" | grep -q 'reviewdog never ran (not-run-no-clippy-json)'; then
+  && said -q 'reviewdog never ran (not-run-no-clippy-json)'; then
   ok "STEP_RC=not-run-no-clippy-json: nothing is read or completed"
 else bad "STEP_RC=not-run" "rc=$RC calls=$(wc -l <"$STUB_DIR/calls.log")"; fi
 
@@ -394,8 +398,8 @@ orphan 153
 run
 if [ "$RC" -eq 0 ] && ! patched 151 && patched 152 && ! patched 153 \
   && [ "$(calls "GET $(run_path 151)")" -eq 0 ] && [ "$(calls "GET $(run_path 153)")" -eq 0 ] \
-  && printf '%s\n' "$OUT" | grep -q 'check run 151 skipped: it started at 2026-11-15T01:06:30Z, after' \
-  && printf '%s\n' "$OUT" | grep -q 'check run 153 skipped: it started at 2026-11-15T01:06:10Z, before'; then
+  && said -q 'check run 151 skipped: it started at 2026-11-15T01:06:30Z, after' \
+  && said -q 'check run 153 skipped: it started at 2026-11-15T01:06:10Z, before'; then
   ok "runs outside reviewdog's window (+/-5 s) are skipped; one inside the skew is completed"
 else bad "time guard" "rc=$RC"; fi
 
@@ -414,7 +418,7 @@ respond GET "$(list_path 1)" default 200 "$(page_body 1 161,in_progress,${STARTE
 orphan 161
 run
 if [ "$RC" -eq 0 ] && [ "$(npatch)" -eq 0 ] \
-  && printf '%s\n' "$OUT" | grep -q "check run 161 skipped: it belongs to app 'some-other-app'"; then
+  && said -q "check run 161 skipped: it belongs to app 'some-other-app'"; then
   ok "a run that belongs to another app is skipped"
 else bad "foreign app" "rc=$RC"; fi
 
@@ -458,7 +462,7 @@ printf '%s\n' "PATCH https://api.github.com/repos/o/r/check-runs/201: 404 Not Fo
 respond GET "$(run_path 201)" default 200 "$(run_json 201 in_progress "$STARTED" github-actions other-check)"
 respond PATCH "$(run_path 201)" default 200 '{}'
 run REVIEWDOG_STDERR_LOG="$STUB_DIR/reviewdog.err"
-if [ "$RC" -eq 0 ] && [ "$(npatch)" -eq 0 ] && printf '%s\n' "$OUT" | grep -q "check run 201 skipped: its name is 'other-check'"; then
+if [ "$RC" -eq 0 ] && [ "$(npatch)" -eq 0 ] && said -q "check run 201 skipped: its name is 'other-check'"; then
   ok "an exact id that reads back as a different check is not PATCHed"
 else bad "exact id foreign" "rc=$RC"; fi
 
@@ -482,7 +486,7 @@ for fc in "app|221|github-actions|some-other-app|$SHA|it belongs to app 'some-ot
   respond GET "$(run_path "$fid")" default 200 "$(run_json "$fid" in_progress "$STARTED" "$fapp" "$NAME" "$fhead")"
   respond PATCH "$(run_path "$fid")" default 200 '{}'
   run REVIEWDOG_STDERR_LOG="$STUB_DIR/reviewdog.err"
-  if [ "$RC" -eq 0 ] && [ "$(npatch)" -eq 0 ] && printf '%s\n' "$OUT" | grep -qF "check run ${fid} skipped: ${fwant}"; then
+  if [ "$RC" -eq 0 ] && [ "$(npatch)" -eq 0 ] && said -qF "check run ${fid} skipped: ${fwant}"; then
     ok "an exact id that reads back with a foreign ${what} is not PATCHed"
   else bad "exact id foreign ${what}" "rc=$RC patches=$(npatch)"; fi
 done
@@ -493,7 +497,7 @@ respond GET "$(list_path 1)" default 200 "$(page_body 1 231,in_progress,not-a-ti
 orphan 231
 run
 if [ "$RC" -eq 0 ] && [ "$(npatch)" -eq 0 ] \
-  && printf '%s\n' "$OUT" | grep -q "check run 231 skipped: its started_at 'not-a-time' is unreadable"; then
+  && said -q "check run 231 skipped: its started_at 'not-a-time' is unreadable"; then
   ok "a run with an unreadable started_at is skipped"
 else bad "unreadable started_at" "rc=$RC"; fi
 
@@ -541,7 +545,7 @@ fresh allskipped-nofail
 respond GET "$(list_path 1)" default 200 "$(page_body 1 262,in_progress,2026-11-15T01:09:00Z)"
 run STEP_RC= REVIEWDOG_STDERR_LOG=
 if [ "$w_ok" -eq 1 ] && [ "$RC" -eq 0 ] && [ -z "$(sleeps)" ] && [ "$(calls "GET $(list_path 1)")" -eq 1 ] && ! warned \
-  && printf '%s\n' "$OUT" | grep -q '1 run(s) skipped by the guard (listed above) as not this job'; then
+  && said -q '1 run(s) skipped by the guard (listed above) as not this job'; then
   ok "all visible runs skipped: it waits when reviewdog reported a failure, and stops at once when it did not"
 else bad "all skipped" "rc=$RC wait_ok=$w_ok sleeps='$(sleeps)'"; fi
 
@@ -581,7 +585,7 @@ for rcv in 0 1; do
   orphan 291
   run STEP_RC="$rcv" REVIEWDOG_STDERR_LOG="$STUB_DIR/clean.err"
   if [ "$RC" -eq 0 ] && [ ! -s "$STUB_DIR/calls.log" ] && ! warned \
-    && printf '%s\n' "$OUT" | grep -qF "::notice title=complete-orphaned-check-runs::reviewdog exited ${rcv} and its stderr (clean) reports no failed check create or post"; then
+    && said -qF "::notice title=complete-orphaned-check-runs::reviewdog exited ${rcv} and its stderr (clean) reports no failed check create or post"; then
     ok "a clean reviewdog exit ${rcv} makes no API call, with a notice"
   else bad "clean rc ${rcv}" "rc=$RC calls=$(wc -l <"$STUB_DIR/calls.log")"; fi
 done
@@ -591,7 +595,7 @@ fresh skipped
 respond GET "$(list_path 1)" default 200 "$(page_body 1 301,in_progress)"
 orphan 301
 run STEP_RC= STEP_OUTCOME=skipped
-if [ "$RC" -eq 0 ] && [ ! -s "$STUB_DIR/calls.log" ] && printf '%s\n' "$OUT" | grep -q 'posting step was skipped'; then
+if [ "$RC" -eq 0 ] && [ ! -s "$STUB_DIR/calls.log" ] && said -q 'posting step was skipped'; then
   ok "a skipped posting step makes no API call"
 else bad "skipped step" "rc=$RC calls=$(wc -l <"$STUB_DIR/calls.log")"; fi
 
@@ -618,7 +622,7 @@ orphan 321
 # stub counts it, still fails this case.
 run COMPLETE_ORPHANS_CALL_TIMEOUT=5
 if [ "$RC" -eq 0 ] && patched 321 && [ "$(sleeps)" = "2" ] && ! warned \
-  && printf '%s\n' "$OUT" | grep -q 'listing .* failed (HTTP none): retry 1/3'; then
+  && said -q 'listing .* failed (HTTP none): retry 1/3'; then
   ok "a gh call past the per-call timeout is retried"
 else bad "call timeout" "rc=$RC sleeps='$(sleeps)'"; fi
 
@@ -642,7 +646,7 @@ respond GET "$(list_path 1)" default 200 "$(page_body 1 341,in_progress)"
 orphan 341
 run STEP_RC=unknown REVIEWDOG_STARTED_AT=
 if [ "$RC" -eq 0 ] && [ ! -s "$STUB_DIR/calls.log" ] \
-  && printf '%s\n' "$OUT" | grep -q 'no reviewdog start time, so reviewdog never ran'; then
+  && said -q 'no reviewdog start time, so reviewdog never ran'; then
   ok "rc unknown with no start time makes no API call"
 else bad "no start time" "rc=$RC calls=$(wc -l <"$STUB_DIR/calls.log")"; fi
 
@@ -684,7 +688,7 @@ respond GET "$(list_path 1)" default 200 "$(page_body 1 371,in_progress)"
 orphan 371
 run STEP_RC= REVIEWDOG_STARTED_AT=
 if [ "$RC" -eq 0 ] && [ ! -s "$STUB_DIR/calls.log" ] \
-  && printf '%s\n' "$OUT" | grep -q "with rc '' and no reviewdog start time, so reviewdog never ran"; then
+  && said -q "with rc '' and no reviewdog start time, so reviewdog never ran"; then
   ok "an empty rc with no start time makes no API call"
 else bad "empty rc no start" "rc=$RC calls=$(wc -l <"$STUB_DIR/calls.log")"; fi
 
@@ -731,7 +735,7 @@ respond GET "$(list_path 1)" default 200 "$(page_body 1 401,in_progress)"
 orphan 401
 run COMPLETE_ORPHANS_DEADLINE_SECS=0
 if [ "$RC" -eq 0 ] && [ ! -s "$STUB_DIR/calls.log" ] && warned \
-  && printf '%s\n' "$OUT" | grep -qF "(the 0s wall-clock bound was reached, so no new API call was started)"; then
+  && said -qF "(the 0s wall-clock bound was reached, so no new API call was started)"; then
   ok "past the wall-clock bound no API call is started; it warns and exits 0"
 else bad "deadline" "rc=$RC calls=$(wc -l <"$STUB_DIR/calls.log")"; fi
 
@@ -811,7 +815,7 @@ respond GET "$(list_path 1)" default 200 "$(page_body 1 421,in_progress)"
 orphan 421
 run PATH="$NOGH_PATH" GITHUB_API_URL=https://api.example GH_TOKEN=tok-secret-421
 if [ "$RC" -eq 0 ] && patched 421 && [ "$(sleeps)" = "2" ] && ! warned \
-  && printf '%s\n' "$OUT" | grep -qF "::notice title=complete-orphaned-check-runs::\`gh\` is not on PATH; making the same REST calls with curl" \
+  && said -qF "::notice title=complete-orphaned-check-runs::\`gh\` is not on PATH; making the same REST calls with curl" \
   && ! grep -q 'tok-secret-421' "$STUB_DIR/curl-argv.log" \
   && grep -qF 'header = "Authorization: Bearer tok-secret-421"' "$STUB_DIR/curl-auth.seen" \
   && python3 -c 'import json, sys; b = json.load(open(sys.argv[1])); assert b["conclusion"] == "neutral"' \
@@ -836,7 +840,7 @@ respond GET "$(list_path 1)" default 200 "$(page_body 1 441,in_progress,2026-11-
 orphan 441
 run REVIEWDOG_CLOCK=runner STEP_RC=unknown REVIEWDOG_STDERR_LOG= COMPLETE_ORPHANS_RETRY_DELAYS=
 if [ "$RC" -eq 0 ] && ! patched 441 \
-  && printf '%s\n' "$OUT" | grep -q 'check run 441 skipped: it started at 2026-11-15T01:06:53Z, after this job.s reviewdog ended (plus 30 s)'; then
+  && said -q 'check run 441 skipped: it started at 2026-11-15T01:06:53Z, after this job.s reviewdog ended (plus 30 s)'; then
   ok "on the runner's clock a run 32 s past the window is still skipped (skew is 30 s)"
 else bad "runner clock far" "rc=$RC"; fi
 
@@ -860,7 +864,7 @@ respond PATCH "$(run_path 461)" default 403 '{"message":"Resource not accessible
 run PATH="$NOGH_PATH" GITHUB_API_URL=https://api.example GH_TOKEN=tok-456
 if [ "$RC" -eq 0 ] && [ "$(calls "PATCH $(run_path 461)")" -eq 1 ] && [ -z "$(sleeps)" ] \
   && warned "completing check run 461 failed (HTTP 403: curl: Resource not accessible by integration (HTTP 403))" \
-  && ! printf '%s\n' "$OUT" | grep -q 'completed check run 461'; then
+  && ! said -q 'completed check run 461'; then
   ok "curl path: a plain 403 PATCH warns, is not retried, and claims no completion"
 else bad "curl PATCH 403" "rc=$RC patches=$(calls "PATCH $(run_path 461)") sleeps='$(sleeps)'"; fi
 
@@ -897,7 +901,7 @@ for cx in 35 52 16; do
   run PATH="$NOGH_PATH" GITHUB_API_URL=https://api.example GH_TOKEN=tok-458
   if [ "$RC" -eq 0 ] \
     && warned "listing check runs '${NAME}' on ${SHA} failed at page 1 (HTTP none: curl: (${cx}) " \
-    && printf '%s\n' "$OUT" | grep -qF "curl transport failure (curl exit ${cx}))."; then
+    && said -qF "curl transport failure (curl exit ${cx}))."; then
     ok "curl path: exit ${cx} surfaces the marker 'curl transport failure (curl exit ${cx})' with no HTTP status"
   else bad "curl exit ${cx} marker" "rc=$RC"; fi
 done
@@ -906,7 +910,7 @@ done
 fresh curl-exit60
 respond GET "$(list_path 1)" default curlexit60 ''
 run PATH="$NOGH_PATH" GITHUB_API_URL=https://api.example GH_TOKEN=tok-458
-if [ "$RC" -eq 0 ] && [ -z "$(sleeps)" ] && warned && ! printf '%s\n' "$OUT" | grep -qF 'curl transport failure'; then
+if [ "$RC" -eq 0 ] && [ -z "$(sleeps)" ] && warned && ! said -qF 'curl transport failure'; then
   ok "curl path: exit 60 carries no transport marker and is not retried"
 else bad "curl exit 60" "rc=$RC sleeps='$(sleeps)'"; fi
 
@@ -931,7 +935,7 @@ allow_bad() { # <label> <repo> <sha> <name>
   OUT="$(env PATH="$W/stub:$PATH" STUB_DIR="$STUB_DIR" STEP_RC=unknown \
     bash "$SCRIPT" "$2" "$3" "$4" why 2>&1)"
   RC=$?
-  if [ "$RC" -eq 2 ] && [ ! -s "$STUB_DIR/calls.log" ] && printf '%s\n' "$OUT" | grep -q "^refusing $1 "; then
+  if [ "$RC" -eq 2 ] && [ ! -s "$STUB_DIR/calls.log" ] && said -q "^refusing $1 "; then
     ok "the allowlist refuses a bad $1 (exit 2, no call)"
   else bad "allowlist $1" "rc=$RC"; fi
 }
@@ -1040,7 +1044,7 @@ orphan 612
 run REVIEWDOG_STDERR_LOG="$STUB_DIR/reviewdog.err"
 if [ "$RC" -eq 0 ] && patched 611 && patched 612 && [ "$(npatch)" -eq 2 ] \
   && [ "$(calls "GET $(list_path 1)")" -eq 1 ] \
-  && printf '%s\n' "$OUT" | grep -qF "completing those, and listing as well, because reviewdog's stderr also reports a failed check create"; then
+  && said -qF "completing those, and listing as well, because reviewdog's stderr also reports a failed check create"; then
   ok "a named id plus a failed create: the listing runs too, and the unnamed run is completed"
 else bad "union, failed create" "rc=$RC patches=$(npatch) lists=$(calls "GET $(list_path 1)")"; fi
 
@@ -1069,8 +1073,8 @@ orphan 631
 run STEP_RC=unknown REVIEWDOG_STDERR_LOG="$STUB_DIR/reviewdog.err"
 if [ "$RC" -eq 0 ] && patched 631 && [ "$(npatch)" -eq 1 ] && [ "$(sleeps)" = "2 5 10" ] \
   && [ "$(calls "GET $(list_path 1)")" -eq 4 ] && ! warned \
-  && printf '%s\n' "$OUT" | grep -qF "no '${NAME}' run beyond the named one(s) (631) became visible" \
-  && ! printf '%s\n' "$OUT" | grep -qF 'are already completed and are left as they are'; then
+  && said -qF "no '${NAME}' run beyond the named one(s) (631) became visible" \
+  && ! said -qF 'are already completed and are left as they are'; then
   ok "a named id plus rc unknown with nothing more listed: the wait is spent, then the named run is completed"
 else bad "union, nothing more" "rc=$RC sleeps='$(sleeps)' lists=$(calls "GET $(list_path 1)")"; fi
 
@@ -1084,7 +1088,7 @@ orphan 641
 run STEP_RC=unknown REVIEWDOG_STDERR_LOG="$STUB_DIR/reviewdog.err"
 if [ "$RC" -eq 0 ] && patched 641 && [ "$(npatch)" -eq 1 ] \
   && warned "listing check runs '${NAME}' on ${SHA} failed at page 1" \
-  && printf '%s\n' "$OUT" | grep -qF "Only the run(s) reviewdog's stderr names (641) were handled, above."; then
+  && said -qF "Only the run(s) reviewdog's stderr names (641) were handled, above."; then
   ok "a named id plus rc unknown with a failing listing: a warning, and the named run is still completed"
 else bad "union, list fails" "rc=$RC patches=$(npatch)"; fi
 
@@ -1098,7 +1102,7 @@ respond GET "$(list_path 1)" default 200 "$(page_body 2 651,in_progress 652,comp
 orphan 651
 run STEP_RC=unknown REVIEWDOG_STDERR_LOG="$STUB_DIR/reviewdog.err"
 if [ "$RC" -eq 0 ] && patched 651 && ! patched 652 && [ "$(npatch)" -eq 1 ] \
-  && printf '%s\n' "$OUT" | grep -qxF "1 '${NAME}' run(s) on ${SHA} are already completed and are left as they are"; then
+  && said -qxF "1 '${NAME}' run(s) on ${SHA} are already completed and are left as they are"; then
   ok "a named id plus an unnamed completed run: the count names that one run, and it is left alone"
 else bad "union, completed count" "rc=$RC patches=$(npatch)"; fi
 
