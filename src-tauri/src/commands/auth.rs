@@ -465,19 +465,23 @@ pub async fn reset_credential_store() -> Result<(), String> {
 ///
 /// Returns an error string if the validation request fails on a transient error.
 ///
-/// With a `probe_id`, the verdict is ALSO pushed to the asking webview
-/// as [`AUTH_STATUS_VERDICT_EVENT`], before the profile lookup. Command replies
-/// have been observed not to reach a busy page within its 15s timeout while
-/// events still did, which held a signed-in runner on "Checking
-/// authentication…" indefinitely.
+/// With a `probe_token`, the verdict is ALSO pushed as
+/// [`AUTH_STATUS_VERDICT_EVENT`], before the profile lookup: a second route to
+/// the page for when command replies stall, which held a signed-in runner on
+/// "Checking authentication…" (coord finding 3943008d).
 #[tauri::command]
 pub async fn check_auth_status(
     webview: tauri::Webview,
-    probe_id: Option<u64>,
+    probe_token: Option<String>,
 ) -> Result<AuthStatus, String> {
     check_auth_status_impl(|status| {
-        let Some(probe_id) = probe_id else { return };
-        let verdict = AuthStatusVerdict { probe_id, status };
+        let Some(probe_token) = probe_token else {
+            return;
+        };
+        let verdict = AuthStatusVerdict {
+            probe_token,
+            status,
+        };
         // Best-effort: the command's own reply still carries the verdict.
         if let Err(e) = webview.emit_to(webview.label(), AUTH_STATUS_VERDICT_EVENT, verdict) {
             warn!("check_auth_status: could not push the verdict event: {e}");
@@ -495,11 +499,12 @@ pub(crate) async fn current_auth_status() -> Result<AuthStatus, String> {
 /// Must match `AUTH_STATUS_VERDICT_EVENT` in `src/lib/authProbeLedger.ts`.
 const AUTH_STATUS_VERDICT_EVENT: &str = "auth-status-verdict";
 
-/// Payload of [`AUTH_STATUS_VERDICT_EVENT`]. `probe_id` is echoed so the page
-/// can drop an answer that a later probe or a sign-out has superseded.
+/// Payload of [`AUTH_STATUS_VERDICT_EVENT`]. A page's plain `listen()` hears
+/// events addressed to any window, so the opaque `probe_token` is echoed for the
+/// page to recognise its own probes and drop superseded ones.
 #[derive(Debug, Clone, Serialize)]
 struct AuthStatusVerdict {
-    probe_id: u64,
+    probe_token: String,
     status: AuthStatus,
 }
 

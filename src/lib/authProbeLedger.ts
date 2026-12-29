@@ -10,7 +10,8 @@
  * ({@link AUTH_STATUS_VERDICT_EVENT}), so one probe can be answered twice.
  *
  * The rule is by ISSUE order, not arrival order: an answer is accepted unless a
- * later-issued probe — or an explicit sign-out — has already settled the state.
+ * later-issued one has already settled the state. A sign-out takes an id too,
+ * when it is REQUESTED, so it outranks earlier probes but not a later sign-in.
  */
 
 /**
@@ -21,6 +22,10 @@
 export const AUTH_STATUS_VERDICT_EVENT = "auth-status-verdict";
 
 export class AuthProbeLedger {
+  // Verdict events reach every window, and every page counts its probes from 1,
+  // so a bare number could be mistaken for this page's own after a reload or
+  // from a pop-out terminal window.
+  private readonly pageId = crypto.randomUUID();
   private issued = 0;
   private settled = 0;
 
@@ -28,6 +33,17 @@ export class AuthProbeLedger {
   issue(): number {
     this.issued += 1;
     return this.issued;
+  }
+
+  /** The form of `probeId` sent to the backend, unique to this page load. */
+  tokenFor(probeId: number): string {
+    return `${this.pageId}:${probeId}`;
+  }
+
+  /** The probe id in `token`, or null when another page load issued it. */
+  idFromToken(token: string): number | null {
+    const prefix = `${this.pageId}:`;
+    return token.startsWith(prefix) ? Number(token.slice(prefix.length)) : null;
   }
 
   /** The newest probe id issued so far; 0 before the first. */
@@ -41,9 +57,6 @@ export class AuthProbeLedger {
    * accepted twice: the event carries the verdict, the reply adds the profile.
    */
   accept(probeId: number): boolean {
-    // An id this document never issued is an answer to a page that a reload
-    // has since replaced; its number means nothing here.
-    if (probeId < 1 || probeId > this.issued) return false;
     if (probeId < this.settled) return false;
     this.settled = probeId;
     return true;
@@ -52,13 +65,5 @@ export class AuthProbeLedger {
   /** Has `probeId`, or anything issued after it, been answered? */
   isSettled(probeId: number): boolean {
     return this.settled >= probeId;
-  }
-
-  /**
-   * Settle the state by an operator action (sign-out). Every probe issued
-   * before now is superseded, so a late "authenticated" cannot undo it.
-   */
-  supersedeAll(): void {
-    this.settled = this.issue();
   }
 }

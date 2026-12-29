@@ -167,8 +167,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
    *
    * The timeout bounds how long we WAIT, not how long an answer stays true. A
    * reply that lands after it is still applied (see `AuthProbeLedger`), and the
-   * backend also pushes its verdict as an event, because command replies have
-   * been observed not to reach a busy page while events still did.
+   * backend also pushes its verdict as an event, a second route for when
+   * command replies stall (coord finding 3943008d).
    */
   const applyVerdict = useCallback(
     (probeId: number, status: AuthStatus, source: "reply" | "event"): boolean => {
@@ -207,7 +207,9 @@ export function AuthProvider({ children }: AuthProviderProps) {
       setError(null);
       // Applied from the reply itself, not from the race below, so a reply that
       // loses the race still counts.
-      const reply = invoke<AuthStatus>("check_auth_status", { probeId }).then((status) => {
+      const reply = invoke<AuthStatus>("check_auth_status", {
+        probeToken: probeLedger.tokenFor(probeId),
+      }).then((status) => {
         log.debug("checkAuthStatus() result:", status);
         applyVerdict(probeId, status, "reply");
         return status;
@@ -247,17 +249,18 @@ export function AuthProvider({ children }: AuthProviderProps) {
   // Declared before the mount probe so the subscription is requested first. A
   // probe that still beats it is covered by its own reply and by the retries.
   useEffect(() => {
-    const unlisten = listen<{ probe_id: number; status: AuthStatus }>(
+    const unlisten = listen<{ probe_token: string; status: AuthStatus }>(
       AUTH_STATUS_VERDICT_EVENT,
       ({ payload }) => {
-        applyVerdict(payload.probe_id, payload.status, "event");
+        const probeId = probeLedger.idFromToken(payload.probe_token);
+        if (probeId !== null) applyVerdict(probeId, payload.status, "event");
       },
     );
     unlisten.catch((err) => log.warn("Could not subscribe to auth verdict events:", err));
     return () => {
       unlisten.then((off) => off()).catch(() => {});
     };
-  }, [applyVerdict]);
+  }, [applyVerdict, probeLedger]);
 
   // Never leave a retry armed past unmount (pop-out window closed mid-backoff).
   useEffect(
@@ -291,6 +294,28 @@ export function AuthProvider({ children }: AuthProviderProps) {
   }, [checkAuthStatus]);
 
   /**
+   * Apply an operator's sign-out, identified by the id taken when it was
+   * REQUESTED. Its reply can be slow enough for the operator to have signed in
+   * again meanwhile, so it must not override a newer verdict. A probe issued
+   * while it was in flight may have run on either side of it, so ask again.
+   */
+  const applySignOut = useCallback(
+    (signOutId: number) => {
+      const probedMeanwhile = probeLedger.latestIssued > signOutId;
+      if (probeLedger.accept(signOutId)) {
+        signedInThroughProbeRef.current = 0;
+        setAuthStatus({ authenticated: false, user: null, device_info: null });
+        // Definitive, unlike a failed probe: it must reach the sign-in screen.
+        setProbeUnresolved(false);
+        setAuthResolving(false);
+      }
+      setLoading(false);
+      if (probedMeanwhile) void checkAuthStatus();
+    },
+    [checkAuthStatus, probeLedger],
+  );
+
+  /**
    * Logout and clear local auth state.
    *
    * This is the DEFAULT logout: the Rust `logout` command clears only the
@@ -300,34 +325,19 @@ export function AuthProvider({ children }: AuthProviderProps) {
    * stop autonomous sessions.
    */
   const logout = useCallback(async () => {
+    const signOutId = probeLedger.issue();
     try {
       setLoading(true);
       setError(null);
       await invoke("logout");
-      setAuthStatus({
-        authenticated: false,
-        user: null,
-        device_info: null,
-      });
     } catch (err) {
       log.error("Logout failed:", err);
       setError(err as string);
-      // Clear local state even if backend call fails
-      setAuthStatus({
-        authenticated: false,
-        user: null,
-        device_info: null,
-      });
     } finally {
-      // An OPERATOR-requested sign-out is a definitive verdict — unlike a
-      // failed probe, it must reach the sign-in screen, and a probe issued
-      // before it must not undo it.
-      probeLedger.supersedeAll();
-      signedInThroughProbeRef.current = 0;
-      setProbeUnresolved(false);
-      setLoading(false);
+      // Even if the backend call failed, clear local state.
+      applySignOut(signOutId);
     }
-  }, [probeLedger]);
+  }, [applySignOut, probeLedger]);
 
   /**
    * Full sign-out that STOPS autonomous terminal sessions.
@@ -338,15 +348,11 @@ export function AuthProvider({ children }: AuthProviderProps) {
    * stop driving autonomous sessions until an interactive re-login.
    */
   const signOutFull = useCallback(async () => {
+    const signOutId = probeLedger.issue();
     try {
       setLoading(true);
       setError(null);
       await invoke("sign_out_full");
-      setAuthStatus({
-        authenticated: false,
-        user: null,
-        device_info: null,
-      });
     } catch (err) {
       log.error("Full sign-out failed:", err);
       setError(err as string);
@@ -357,19 +363,11 @@ export function AuthProvider({ children }: AuthProviderProps) {
       // "Command sign_out_full not found" and the wipe silently never ran,
       // while this branch still reported a clean sign-out. A registration
       // guard now prevents that class (crates/runner-repo-tests/tests/repo_lints/tauri_commands_are_registered.rs).
-      setAuthStatus({
-        authenticated: false,
-        user: null,
-        device_info: null,
-      });
     } finally {
-      // Operator-requested — definitive, same as `logout`.
-      probeLedger.supersedeAll();
-      signedInThroughProbeRef.current = 0;
-      setProbeUnresolved(false);
-      setLoading(false);
+      // Even if the backend call failed, clear local state.
+      applySignOut(signOutId);
     }
-  }, [probeLedger]);
+  }, [applySignOut, probeLedger]);
 
   /**
    * Check auth status on mount — Tier 2 only.
