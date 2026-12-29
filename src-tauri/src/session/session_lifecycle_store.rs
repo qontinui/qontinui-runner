@@ -2510,6 +2510,11 @@ impl SessionLifecycleStore {
         let Some(history) = self.snapshot_history.get() else {
             return;
         };
+        // Most ticks land inside the spacing: ask first, because building the
+        // snapshot looks for every session's transcript in every account dir.
+        if !history.heartbeat_due() {
+            return;
+        }
         // Clone the records OUT of the lock before projecting: the probe stats
         // the disk, and holding the registry mutex across filesystem I/O would
         // let a slow/hung volume block every session write in the runner.
@@ -13473,6 +13478,47 @@ mod tests {
             .expect("the phantom is in the snapshot");
         assert_eq!(p["transcriptExists"], false);
         assert_eq!(p["restorable"], false, "the phantom is flagged, not silent");
+    }
+
+    /// The liveness poll calls the heartbeat every 45 s and the history takes one
+    /// every 5 min: the calls between must not look for every session's
+    /// transcript on disk.
+    #[test]
+    fn a_heartbeat_that_is_not_due_reads_no_transcript() {
+        #[derive(Debug, Default)]
+        struct CountingProbe(std::sync::atomic::AtomicUsize);
+        impl TranscriptProbe for CountingProbe {
+            fn transcript_exists(&self, _: &str, _: Option<&str>) -> bool {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                true
+            }
+        }
+        let dir = tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        store.record_open(rec("sess-1"));
+        let history_path = dir.path().join("session-snapshots.jsonl");
+        store.attach_snapshot_history(Arc::new(
+            crate::session::snapshot_history::SnapshotHistory::open(&history_path).unwrap(),
+        ));
+        let probe = Arc::new(CountingProbe::default());
+        store.attach_transcript_probe(probe.clone());
+        let looked = || probe.0.load(std::sync::atomic::Ordering::SeqCst);
+        let appended = || {
+            std::fs::read_to_string(&history_path)
+                .unwrap()
+                .lines()
+                .count()
+        };
+
+        store.snapshot_heartbeat();
+        assert_eq!(
+            (looked(), appended()),
+            (1, 1),
+            "nothing was ever appended: due"
+        );
+        store.snapshot_heartbeat();
+        store.snapshot_heartbeat();
+        assert_eq!((looked(), appended()), (1, 1), "not due for five minutes");
     }
 
     /// Phase 4 (session-snapshot history): layout-meaningful mutations

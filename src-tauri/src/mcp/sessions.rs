@@ -761,8 +761,19 @@ async fn list_history(
         include_shells: q.include_shells.unwrap_or(false),
         limit: q.limit,
     };
-    let sessions =
-        crate::session::past_sessions::build_past_sessions(store.inner(), &snapshot_path, &opts);
+    // On the blocking pool: it reads the history and every listed session's
+    // transcript, and an API worker held for that answers nobody else.
+    let store = store.inner().clone();
+    let sessions = spawn_blocking_tracked(move || {
+        crate::session::past_sessions::build_past_sessions(&store, &snapshot_path, &opts)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the previous sessions could not be read: {e}"),
+        )
+    })?;
     Ok(Json(history_envelope(sessions)))
 }
 
