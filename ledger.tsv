@@ -38,3 +38,4 @@
 2026-12-29T12:29:05Z	closing	1							session=18501a8e-bf15-473d-9a60-be0fa53bb1be turn=yes device=bcf4751a worktree=/data/qontinui/agent-worktrees/01a2af39-d2ab-7211-ae15-94d298408b52/qontinui-runner
 2026-12-29T12:32:53Z	closing	1							session=18501a8e-bf15-473d-9a60-be0fa53bb1be turn=yes device=bcf4751a worktree=/data/qontinui/agent-worktrees/01a2af39-d2ab-7211-ae15-94d298408b52/qontinui-runner
 2026-12-29T12:47:05Z	close	1		1e1b9abd95a2576660b489a20c45c73521605fd8	ebf432823dce0ccb56ad2639738af1fcae26db30			5c704bcbe4bb9c6dd1dc2b2b9227ffe157e28d28	base=0e31311987a71b6e3da39c68c8a92aa14d00ffd6 drops=0 pr_body=/data/qontinui/checkouts/qontinui-runner/.git/worktrees/qontinui-runner203/lane-ordinary-1-pr-body.md
+2026-12-29T15:47:23Z	gates	1							close_gate=6d12748f-7971-45f5-815f-d363be7d56e7 backstop_gate=c245bb34-9494-402d-bf3e-22fdf3cf77e7 pr_gate=0174253e-cf65-4207-ad7d-4b196ab562b7
