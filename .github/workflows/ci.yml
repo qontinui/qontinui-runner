@@ -2985,12 +2985,16 @@ jobs:
       # published-parity.yml's door greps for the QUOTED line to prove the
       # `test` legs still SAVE under this key, and a restore-only copy must not
       # be able to satisfy that grep after the saving line is gone.
+      # `cache-on-failure` is for the cache ABOVE: every rust-cache call exports
+      # it job-wide as CACHE_ON_FAILURE (default false), so leaving it out here
+      # would stop that cache from saving when a later step of a main run fails.
       - name: Restore the test job's Rust cache (restore-only, for the Tauri build)
         if: runner.environment == 'github-hosted'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target"
           shared-key: test
+          cache-on-failure: true
           save-if: false
 
       # The same purge the `test` job runs after its restore (the reasons are at
@@ -3011,15 +3015,15 @@ jobs:
         run: pnpm run build
 
       # Probe 2b's verdict logic (per-action `effect` round-trip), mutation-
-      # tested with no runner. ~1s and needs no exe, so it and the summary
-      # check below run BEFORE `Clippy check` and the Tauri build: a broken
+      # tested with no runner. ~1s and needs no exe, so it and the two
+      # checks below run BEFORE `Clippy check` and the Tauri build: a broken
       # harness fails in the job's first minutes, not after ~1 h of compile,
       # and a clippy or build red cannot skip it. The verdict
       # library was fixed for Windows PowerShell 5.1 in #1460, which landed
       # after this branch was first cut -- this rebuild picks that up.
       - name: Contract-smoke effect-probe verdict (PS 5.1)
-        # `-NoProfile -ExecutionPolicy Bypass` (here, the summary check and the smoke
-        # below). Bypass: a no-op on hosted and on Windows Server (RemoteSigned),
+        # `-NoProfile -ExecutionPolicy Bypass` (here, the two checks below and
+        # the smoke). Bypass: a no-op on hosted and on Windows Server (RemoteSigned),
         # but a Windows CLIENT host's default policy (Restricted) refuses `-File`.
         # NoProfile: a self-hosted account persists between jobs, and a profile
         # one job wrote must not run inside the next.
