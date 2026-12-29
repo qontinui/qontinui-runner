@@ -46,13 +46,14 @@ const SIGNED_IN: AuthStatus = { authenticated: true, user: USER, device_info: nu
 const SIGNED_IN_NO_PROFILE: AuthStatus = { ...SIGNED_IN, user: null };
 
 interface Probe {
-  probeId: number;
+  token: string;
   reply: (status: AuthStatus) => void;
 }
 
 let probes: Probe[];
 let auth: AuthContextValue;
 let root: Root;
+let finishLogout: () => void;
 
 function Capture() {
   const value = useAuth();
@@ -64,10 +65,10 @@ function Capture() {
 
 const advance = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
 const reply = (probe: Probe, status: AuthStatus) => act(async () => probe.reply(status));
-const push = (probeId: number, status: AuthStatus) =>
+const push = (probeToken: string, status: AuthStatus) =>
   act(async () => {
     for (const handler of listeners.get(AUTH_STATUS_VERDICT_EVENT) ?? []) {
-      handler({ payload: { probe_id: probeId, status } });
+      handler({ payload: { probe_token: probeToken, status } });
     }
   });
 const stillChecking = () => auth.loading || auth.authResolving || auth.authProbeUnresolved;
@@ -77,10 +78,11 @@ beforeEach(async () => {
   listeners.clear();
   probes = [];
   invokeMock.mockReset();
-  invokeMock.mockImplementation((cmd: string, args?: { probeId: number }) => {
+  invokeMock.mockImplementation((cmd: string, args?: { probeToken: string }) => {
+    if (cmd === "logout") return new Promise<void>((resolve) => (finishLogout = resolve));
     if (cmd !== "check_auth_status") return Promise.resolve();
     return new Promise<AuthStatus>((resolve) => {
-      probes.push({ probeId: args!.probeId, reply: resolve });
+      probes.push({ token: args!.probeToken, reply: resolve });
     });
   });
   root = createRoot(document.createElement("div"));
@@ -114,7 +116,7 @@ describe("AuthProvider with slow or missing replies", () => {
   });
 
   it("settles on the pushed verdict when no reply ever arrives", async () => {
-    await push(probes[0]!.probeId, SIGNED_IN_NO_PROFILE);
+    await push(probes[0]!.token, SIGNED_IN_NO_PROFILE);
     expect(stillChecking()).toBe(false);
     expect(auth.authStatus?.authenticated).toBe(true);
 
@@ -125,21 +127,41 @@ describe("AuthProvider with slow or missing replies", () => {
   });
 
   it("adds the profile when the reply follows the event, and an event never blanks it", async () => {
-    await push(probes[0]!.probeId, SIGNED_IN_NO_PROFILE);
+    await push(probes[0]!.token, SIGNED_IN_NO_PROFILE);
     await reply(probes[0]!, SIGNED_IN);
     expect(auth.authStatus?.user).toEqual(USER);
 
     await act(async () => void auth.refreshAuth());
-    await push(probes[1]!.probeId, SIGNED_IN_NO_PROFILE);
+    await push(probes[1]!.token, SIGNED_IN_NO_PROFILE);
     expect(auth.authStatus?.user).toEqual(USER);
   });
 
   it("does not let an answer from before a sign-out sign the user back in", async () => {
-    await act(async () => auth.logout());
+    await act(async () => void auth.logout());
+    await act(async () => finishLogout());
     await reply(probes[0]!, SIGNED_IN);
-    await push(probes[0]!.probeId, SIGNED_IN);
+    await push(probes[0]!.token, SIGNED_IN);
     expect(auth.authStatus?.authenticated).toBe(false);
     expect(stillChecking()).toBe(false);
+  });
+
+  it("ignores a verdict pushed for another window's probe", async () => {
+    await push("another-page:1", SIGNED_IN);
+    expect(auth.authStatus).toBeNull();
+    expect(stillChecking()).toBe(true);
+  });
+
+  it("does not let a slow sign-out reply override a newer sign-in", async () => {
+    await reply(probes[0]!, SIGNED_IN);
+    await act(async () => void auth.logout());
+    await act(async () => void window.dispatchEvent(new Event("runner-tier-changed")));
+    await reply(probes[1]!, SIGNED_IN);
+    await act(async () => finishLogout());
+    expect(auth.authStatus?.authenticated).toBe(true);
+    // The overlap is ambiguous, so the page asks once more and believes that.
+    expect(probes.length).toBe(3);
+    await reply(probes[2]!, { ...SIGNED_IN, authenticated: false, user: null });
+    expect(auth.authStatus?.authenticated).toBe(false);
   });
 
   it("keeps checking, and never reads as signed out, while nothing answers", async () => {

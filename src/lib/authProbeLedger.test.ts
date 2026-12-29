@@ -25,18 +25,11 @@ describe("AuthProbeLedger", () => {
     expect(ledger.accept(id)).toBe(true);
   });
 
-  it("refuses ids this page never issued", () => {
+  it("recognises its own tokens and not another page's", () => {
     const ledger = new AuthProbeLedger();
-    ledger.issue();
-    expect(ledger.accept(7)).toBe(false);
-    expect(ledger.accept(0)).toBe(false);
-  });
-
-  it("supersedes outstanding probes on sign-out, but not later ones", () => {
-    const ledger = new AuthProbeLedger();
-    const before = ledger.issue();
-    ledger.supersedeAll();
-    expect(ledger.accept(before)).toBe(false);
-    expect(ledger.accept(ledger.issue())).toBe(true);
+    const other = new AuthProbeLedger();
+    const id = ledger.issue();
+    expect(ledger.idFromToken(ledger.tokenFor(id))).toBe(id);
+    expect(ledger.idFromToken(other.tokenFor(other.issue()))).toBeNull();
   });
 });
