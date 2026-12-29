@@ -16,7 +16,7 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `fleet_host_name` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fleet_device_uuid` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `plans_dir` | 34 | 35 | 34 | 0 | 0 | 0 |
-| `os_bound_tooling` | 135 | 136 | 95 | 39 | 1 | 0 |
+| `os_bound_tooling` | 140 | 141 | 95 | 44 | 1 | 0 |
 
 ## `repo_layout` (76 rows)
 
@@ -255,7 +255,7 @@ _No hits._
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `let existing = get_setting::<PathSettings>().plans_dir;` | 1 | unreviewed |
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `update_setting::<PathSettings, _>(\|paths\| paths.plans_dir = Some(value.clone()))?;` | 1 | unreviewed |
 
-## `os_bound_tooling` (135 rows)
+## `os_bound_tooling` (140 rows)
 
 | file | symbol | excerpt | n | disposition |
 |---|---|---|---:|---|
@@ -306,6 +306,11 @@ _No hits._
 | `src/fleet/computer/services.rs` | `sc` | `cfg(windows)-only fn 'sc' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — The Windows service watcher's 'sc query'/'sc qc' probe, inside 'mod windows' and called only from cfg(windows) code. On Linux the systemd collector in the same file watches the units; other non-Windows targets report no service scan (units unknown, nothing deleted). |
 | `src/fleet/computer/wsl_guest.rs` | `collect` | `cfg(windows)-only fn 'collect' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Probes the WSL2 guests of a Windows host; its only caller (fleet/computer/mod.rs) is cfg(windows). A WSL guest exists only under a Windows host, and a Linux box reports itself through the host collector. |
 | `src/fleet/computer/wsl_guest.rs` | `running` | `cfg(windows)-only fn 'running' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Lists running WSL distros for 'collect' ('wsl --list --running'); Windows-only by nature, reached only through the cfg(windows) caller of 'collect'. |
+| `src/fleet/machine_capability.rs` | `booted_at` | `cfg(windows)-only fn 'booted_at' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Windows-only registry and pagefile probe behind /health machineCapability (plan 2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated, Phase 1). The non-Windows arm is platform_inputs (cfg(not(windows))), which reports every pagefile field null with a capabilityUnknown reason, never a zero. |
+| `src/fleet/machine_capability.rs` | `config_written_at` | `cfg(windows)-only fn 'config_written_at' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Windows-only registry and pagefile probe behind /health machineCapability (plan 2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated, Phase 1). The non-Windows arm is platform_inputs (cfg(not(windows))), which reports every pagefile field null with a capabilityUnknown reason, never a zero. |
+| `src/fleet/machine_capability.rs` | `live` | `cfg(windows)-only fn 'live' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Windows-only registry and pagefile probe behind /health machineCapability (plan 2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated, Phase 1). The non-Windows arm is platform_inputs (cfg(not(windows))), which reports every pagefile field null with a capabilityUnknown reason, never a zero. |
+| `src/fleet/machine_capability.rs` | `memory_management` | `cfg(windows)-only fn 'memory_management' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Windows-only registry and pagefile probe behind /health machineCapability (plan 2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated, Phase 1). The non-Windows arm is platform_inputs (cfg(not(windows))), which reports every pagefile field null with a capabilityUnknown reason, never a zero. |
+| `src/fleet/machine_capability.rs` | `reading` | `cfg(windows)-only fn 'reading' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — Windows-only registry and pagefile probe behind /health machineCapability (plan 2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated, Phase 1). The non-Windows arm is platform_inputs (cfg(not(windows))), which reports every pagefile field null with a capabilityUnknown reason, never a zero. |
 | `src/fleet/resource_sample.rs` | `attach_wsl_disk` | `cfg(windows)-only fn 'attach_wsl_disk' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/fleet/resource_sample.rs` | `decode_utf16le` | `cfg(windows)-only fn 'decode_utf16le' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/fleet/resource_sample.rs` | `resolve_wsl_distro` | `cfg(windows)-only fn 'resolve_wsl_distro' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
