@@ -12,7 +12,8 @@
 //! |---|---|---|---|
 //! | S7 | Token objects | ≥ 250,000 | ≥ 1,000,000 |
 //! | S7 | Token slope (same boot, ≤ 3 h, ≥ 1 h after boot) | ≥ 10,000 / h | — |
-//! | S8 | paged + nonpaged pool (Windows only in v1) | ≥ 8 GiB | ≥ 16 GiB |
+//! | S7 | Process objects, once there are ≥ 50,000 | ≥ 20 per live process | ≥ 100 per live process |
+//! | S8 | paged + nonpaged pool (Windows only in v1) | ≥ 8 GiB | ≥ 16 GiB, unless a file cache that is not rising |
 //! | S8 | nonpaged pool (Windows only in v1) | ≥ 4 GiB | — |
 //! | S9 | spawn probe p50 | ≥ 250 ms | ≥ 1,000 ms |
 //! | S9 | failures with zero successes | — | always (`spawn_failed`) |
@@ -26,7 +27,15 @@
 //! forever. The S7 slope is the one input whose UNKNOWN is NOT an unknown
 //! verdict: D4 says it "cannot fire" until it is computable, so in the first
 //! hour after boot (or before the runner has watched for long enough) it simply
-//! contributes nothing.
+//! contributes nothing. The Process-object rule is the same: with either count
+//! unread, or no live process counted, it has no opinion.
+//!
+//! ## What a large pool holds
+//!
+//! S8's reasons carry the pool's cause and trend ([`super::pool_cause`]). A
+//! file cache that is not rising is held at `warn`: Windows gives that memory
+//! back by itself, so there is nothing to alert on. Every other cause, and a
+//! trend that is rising or not known, keeps the band its size earned.
 //!
 //! ## Combining
 //!
@@ -47,6 +56,7 @@ use std::sync::{Mutex, RwLock};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::{json, Value};
 
+use super::pool_cause::{classify_kernel_pool, pool_trend, PoolCause, PoolSample, PoolTrend};
 use super::{is_stale, OsHealthSnapshot, OsPlatform, STALE_AFTER_SECS};
 
 const GIB: i64 = 1024 * 1024 * 1024;
@@ -60,6 +70,14 @@ pub(crate) const SLOPE_MIN_SINCE_BOOT: ChronoDuration = ChronoDuration::hours(1)
 /// hourly slope from two readings 30 s apart. Coord differences over its own
 /// stored rows and needs no such guard.
 pub(crate) const SLOPE_MIN_SPAN: ChronoDuration = ChronoDuration::minutes(15);
+/// Below this many Process objects their ratio to live processes says nothing.
+/// These three are equal to coord's (`resource_headroom_kernel.rs`), pinned to
+/// the same literals by a test in each repo.
+pub(crate) const PROCESS_OBJECTS_MIN: i64 = 50_000;
+/// Process objects per live process: warn at this ratio...
+pub(crate) const PROCESS_OBJECTS_WARN_RATIO: i64 = 20;
+/// ...and breach at this one.
+pub(crate) const PROCESS_OBJECTS_BREACH_RATIO: i64 = 100;
 /// Ring capacity: 3 h of 30 s ticks, plus headroom.
 const HISTORY_CAP: usize = 400;
 
@@ -193,15 +211,19 @@ impl AxisGrade {
 pub(crate) struct Reason {
     /// `S7` | `S8` | `S9`, or `all` for staleness.
     pub(crate) axis: &'static str,
-    /// `token_objects` | `token_slope` | `pool_total` | `pool_nonpaged` |
-    /// `spawn_p50` | `spawn_failed` | `stale` | `no_snapshot`.
+    /// `token_objects` | `token_slope` | `process_objects` | `pool_total` |
+    /// `pool_nonpaged` | `spawn_p50` | `spawn_failed` | `stale` | `no_snapshot`.
     pub(crate) rule: &'static str,
     pub(crate) band: Band,
     /// The reading graded (for the slope, tokens per hour, rounded).
     pub(crate) value: Option<i64>,
-    /// The threshold crossed: the breach one for a breach, else the warn one.
+    /// The highest threshold crossed. For a pool held at `warn` as a file cache
+    /// that is not rising, that can be the breach one.
     pub(crate) threshold: Option<i64>,
     pub(crate) message: String,
+    /// What the pool holds and whether it is rising; S8 only.
+    pub(crate) pool_cause: Option<&'static str>,
+    pub(crate) pool_trend: Option<&'static str>,
 }
 
 impl Reason {
@@ -213,6 +235,8 @@ impl Reason {
             "value": self.value,
             "threshold": self.threshold,
             "message": self.message,
+            "poolCause": self.pool_cause,
+            "poolTrend": self.pool_trend,
         })
     }
 }
@@ -264,33 +288,39 @@ pub(crate) enum Slope {
     Unknown(&'static str),
 }
 
-/// One remembered Token reading.
+/// One remembered tick: whichever of the two readings it had.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TokenSample {
+pub(crate) struct HistorySample {
     pub(crate) at: DateTime<Utc>,
-    pub(crate) tokens: i64,
     pub(crate) booted_at: DateTime<Utc>,
+    pub(crate) tokens: Option<i64>,
+    pub(crate) pool_total: Option<i64>,
 }
 
-/// The small local ring the S7 slope differences over.
+/// The small local ring the S7 slope and the S8 trend read.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct TokenHistory {
-    samples: VecDeque<TokenSample>,
+pub(crate) struct History {
+    samples: VecDeque<HistorySample>,
 }
 
-impl TokenHistory {
-    /// Remember `snap`'s Token reading. A snapshot without a Token count or a
-    /// boot instant contributes nothing; a re-publish of the same tick (the
-    /// collector publishes again after a probe) is not a second sample.
+impl History {
+    /// Remember `snap`'s Token count and pool total. A snapshot with neither, or
+    /// without a boot instant, contributes nothing; a re-publish of the same
+    /// tick (the collector publishes again after a probe) is not a second
+    /// sample.
     pub(crate) fn record(&mut self, snap: &OsHealthSnapshot) {
-        let (Some(tokens), Some(booted_at)) = (snap.kernel_token_objects, snap.os_booted_at) else {
+        let Some(booted_at) = snap.os_booted_at else {
             return;
         };
-        let s = TokenSample {
+        let s = HistorySample {
             at: snap.read_at,
-            tokens,
             booted_at,
+            tokens: snap.kernel_token_objects,
+            pool_total: snap.kernel_pool_bytes(),
         };
+        if s.tokens.is_none() && s.pool_total.is_none() {
+            return;
+        }
         if let Some(last) = self.samples.back_mut() {
             if last.at == s.at {
                 *last = s;
@@ -311,43 +341,68 @@ impl TokenHistory {
         }
     }
 
+    /// The trend of `snap`'s pool total against the remembered ticks of the
+    /// same boot.
+    pub(crate) fn pool_trend(&self, snap: &OsHealthSnapshot) -> PoolTrend {
+        let (Some(booted_at), Some(total)) = (snap.os_booted_at, snap.kernel_pool_bytes()) else {
+            return PoolTrend::Unknown;
+        };
+        let latest = PoolSample {
+            at: snap.read_at,
+            total,
+        };
+        let same_boot = self
+            .samples
+            .iter()
+            .filter(|s| s.booted_at == booted_at)
+            .filter_map(|s| {
+                Some(PoolSample {
+                    at: s.at,
+                    total: s.pool_total?,
+                })
+            });
+        pool_trend(latest, booted_at, same_boot)
+    }
+
     /// The slope over the samples that share the LATEST boot, within the last
     /// [`SLOPE_WINDOW`], counting only samples at least [`SLOPE_MIN_SINCE_BOOT`]
     /// after that boot. Never differences across a reboot.
     pub(crate) fn slope(&self) -> Slope {
-        let Some(latest) = self.samples.back().copied() else {
-            return Slope::Unknown("no Token readings remembered yet");
-        };
-        let settled = latest.booted_at + SLOPE_MIN_SINCE_BOOT;
-        if latest.at < settled {
-            return Slope::Unknown("less than 1 h since boot");
-        }
-        let window_start = latest.at - SLOPE_WINDOW;
-        let Some(oldest) = self
+        let mut read = self
             .samples
             .iter()
-            .find(|s| s.booted_at == latest.booted_at && s.at >= window_start && s.at >= settled)
-            .copied()
+            .filter_map(|s| Some((s.at, s.booted_at, s.tokens?)));
+        let Some((latest_at, boot, latest_tokens)) = read.clone().next_back() else {
+            return Slope::Unknown("no Token readings remembered yet");
+        };
+        let settled = boot + SLOPE_MIN_SINCE_BOOT;
+        if latest_at < settled {
+            return Slope::Unknown("less than 1 h since boot");
+        }
+        let window_start = latest_at - SLOPE_WINDOW;
+        let Some((oldest_at, _, oldest_tokens)) =
+            read.find(|(at, b, _)| *b == boot && *at >= window_start && *at >= settled)
         else {
             return Slope::Unknown("no reading in the window");
         };
-        let span = latest.at - oldest.at;
+        let span = latest_at - oldest_at;
         if span < SLOPE_MIN_SPAN {
             return Slope::Unknown("less than 15 min of readings since the boot settled");
         }
         #[allow(clippy::cast_precision_loss)]
         let hours = span.num_milliseconds() as f64 / 3_600_000.0;
         #[allow(clippy::cast_precision_loss)]
-        let delta = (latest.tokens - oldest.tokens) as f64;
+        let delta = (latest_tokens - oldest_tokens) as f64;
         Slope::PerHour(delta / hours)
     }
 }
 
-static HISTORY: Mutex<TokenHistory> = Mutex::new(TokenHistory {
+static HISTORY: Mutex<History> = Mutex::new(History {
     samples: VecDeque::new(),
 });
 
-/// Remember a stored snapshot for the slope. Called by the cell's writer.
+/// Remember a stored snapshot for the slope and the pool trend. Called by the
+/// cell's writer.
 pub(crate) fn record_history(snap: &OsHealthSnapshot) {
     HISTORY
         .lock()
@@ -363,12 +418,22 @@ pub(crate) fn current_slope() -> Slope {
         .slope()
 }
 
+/// The trend of `snap`'s pool over the process-global history.
+fn current_pool_trend(snap: Option<&OsHealthSnapshot>) -> PoolTrend {
+    snap.map_or(PoolTrend::Unknown, |s| {
+        HISTORY
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pool_trend(s)
+    })
+}
+
 /// Reset the process-global history. Tests only.
 #[cfg(test)]
 pub(crate) fn clear_history_for_tests() {
     *HISTORY
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = TokenHistory::default();
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = History::default();
 }
 
 /// Grade one value against a warn and an optional breach threshold.
@@ -378,6 +443,21 @@ fn band_of(v: i64, warn: i64, breach: Option<i64>) -> Band {
         _ if v >= warn => Band::Warn,
         _ => Band::Ok,
     }
+}
+
+/// Process objects against live processes: the band, and the count that crosses
+/// it at this many live processes. `None` = no opinion: `ok`, either count
+/// unread, or no live process counted.
+fn process_objects_band(objects: Option<i64>, live: Option<i64>) -> Option<(Band, i64)> {
+    let objects = objects?;
+    let live = live.filter(|n| *n > 0)?;
+    let cut = |ratio: i64| PROCESS_OBJECTS_MIN.max(live.saturating_mul(ratio));
+    [
+        (Band::Breach, cut(PROCESS_OBJECTS_BREACH_RATIO)),
+        (Band::Warn, cut(PROCESS_OBJECTS_WARN_RATIO)),
+    ]
+    .into_iter()
+    .find(|(_, threshold)| objects >= *threshold)
 }
 
 fn millions(n: i64) -> String {
@@ -424,6 +504,8 @@ impl Grader {
                 value: None,
                 threshold: None,
                 message: format!("{what}: no reading (UNKNOWN)"),
+                pool_cause: None,
+                pool_trend: None,
             });
             return Band::Unknown;
         };
@@ -446,18 +528,21 @@ impl Grader {
                     threshold.map(fmt).unwrap_or_default(),
                     band.as_str()
                 ),
+                pool_cause: None,
+                pool_trend: None,
             });
         }
         band
     }
 }
 
-/// Grade `snap` (the PURE core). `slope` is the S7 slope from the history;
-/// `now` is the clock the staleness check reads.
+/// Grade `snap` (the PURE core). `slope` and `pool_trend` are read from the
+/// history; `now` is the clock the staleness check reads.
 pub(crate) fn grade(
     platform: OsPlatform,
     snap: Option<&OsHealthSnapshot>,
     slope: Slope,
+    pool_trend: PoolTrend,
     thresholds: Thresholds,
     now: DateTime<Utc>,
 ) -> OsVerdict {
@@ -485,6 +570,8 @@ pub(crate) fn grade(
                 value: None,
                 threshold: None,
                 message: "no os-health tick has completed yet (UNKNOWN)".into(),
+                pool_cause: None,
+                pool_trend: None,
             }]
         } else {
             Vec::new()
@@ -516,6 +603,8 @@ pub(crate) fn grade(
                     "the last os-health reading is {} s old — the collector is not ticking (UNKNOWN)",
                     (now - s.read_at).num_seconds()
                 ),
+                pool_cause: None,
+                pool_trend: None,
             }],
             token_slope_per_hour: None,
             thresholds: t,
@@ -556,13 +645,35 @@ pub(crate) fn grade(
             }
             Slope::Unknown(_) => Band::Ok,
         };
-        AxisGrade::Graded(level.max(slope_band))
+        let process_band = process_objects_band(s.kernel_process_objects, s.os_process_count);
+        if let Some((band, threshold)) = process_band {
+            let objects = s.kernel_process_objects.unwrap_or_default();
+            g.reasons.push(Reason {
+                axis: "S7",
+                rule: "process_objects",
+                band,
+                value: Some(objects),
+                threshold: Some(threshold),
+                message: format!(
+                    "kernel process objects {} for {} live processes (≥ {} {})",
+                    millions(objects),
+                    s.os_process_count.unwrap_or_default(),
+                    millions(threshold),
+                    band.as_str()
+                ),
+                pool_cause: None,
+                pool_trend: None,
+            });
+        }
+        let process_band = process_band.map_or(Band::Ok, |(band, _)| band);
+        AxisGrade::Graded(level.max(slope_band).max(process_band))
     } else {
         AxisGrade::NotApplicable
     };
 
     let s8 = if s8_applies {
-        let total = g.rule(
+        let first = g.reasons.len();
+        g.rule(
             "S8",
             "pool_total",
             s.kernel_pool_bytes(),
@@ -571,7 +682,7 @@ pub(crate) fn grade(
             "kernel pool (paged + nonpaged)",
             gib,
         );
-        let nonpaged = g.rule(
+        g.rule(
             "S8",
             "pool_nonpaged",
             s.kernel_nonpaged_bytes,
@@ -580,7 +691,25 @@ pub(crate) fn grade(
             "nonpaged kernel pool",
             gib,
         );
-        AxisGrade::Graded(total.max(nonpaged))
+        let cause = classify_kernel_pool(
+            s.kernel_pool_top_tags.as_deref(),
+            s.kernel_pool_tags_at,
+            s.kernel_pool_bytes(),
+            s.read_at,
+        );
+        let reclaimable = cause == PoolCause::FileCache && pool_trend == PoolTrend::NonRising;
+        let mut worst = Band::Ok;
+        for r in &mut g.reasons[first..] {
+            r.pool_cause = Some(cause.as_str());
+            r.pool_trend = Some(pool_trend.as_str());
+            if reclaimable && r.band == Band::Breach {
+                r.band = Band::Warn;
+                r.message
+                    .push_str(", held at warn: a file cache that is not rising");
+            }
+            worst = worst.max(r.band);
+        }
+        AxisGrade::Graded(worst)
     } else {
         AxisGrade::NotApplicable
     };
@@ -595,6 +724,8 @@ pub(crate) fn grade(
                     value: None,
                     threshold: None,
                     message: "process-creation probe: no probe has run yet (UNKNOWN)".into(),
+                    pool_cause: None,
+                    pool_trend: None,
                 });
                 Band::Unknown
             }
@@ -615,6 +746,8 @@ pub(crate) fn grade(
                             .map(|c| format!(", os error {c}"))
                             .unwrap_or_default()
                     ),
+                    pool_cause: None,
+                    pool_trend: None,
                 });
                 Band::Breach
             }
@@ -669,6 +802,7 @@ pub(crate) fn current_verdict_at(
         platform,
         snap,
         current_slope(),
+        current_pool_trend(snap),
         Thresholds::with_controls(&fleet_controls()),
         now,
     )
@@ -676,7 +810,7 @@ pub(crate) fn current_verdict_at(
 
 #[cfg(test)]
 mod tests {
-    use super::super::{incident_snapshot_for_tests, SpawnProbeStats};
+    use super::super::{file_cache_snapshot, incident_snapshot_for_tests, SpawnProbeStats};
     use super::*;
 
     fn at(s: &str) -> DateTime<Utc> {
@@ -705,7 +839,12 @@ mod tests {
     }
 
     fn grade_default(s: &OsHealthSnapshot, slope: Slope) -> OsVerdict {
-        grade(s.platform, Some(s), slope, Thresholds::DEFAULT, now_of(s))
+        grade_with(s, slope, PoolTrend::Unknown)
+    }
+
+    fn grade_with(s: &OsHealthSnapshot, slope: Slope, trend: PoolTrend) -> OsVerdict {
+        let now = now_of(s);
+        grade(s.platform, Some(s), slope, trend, Thresholds::DEFAULT, now)
     }
 
     fn no_slope() -> Slope {
@@ -964,6 +1103,7 @@ mod tests {
             OsPlatform::Unsupported,
             None,
             no_slope(),
+            PoolTrend::Unknown,
             Thresholds::DEFAULT,
             Utc::now(),
         );
@@ -980,6 +1120,7 @@ mod tests {
             OsPlatform::Windows,
             None,
             no_slope(),
+            PoolTrend::Unknown,
             Thresholds::DEFAULT,
             Utc::now(),
         );
@@ -992,11 +1133,26 @@ mod tests {
         let s = incident_snapshot_for_tests();
         let fresh = s.read_at + ChronoDuration::seconds(STALE_AFTER_SECS);
         assert_eq!(
-            grade(s.platform, Some(&s), no_slope(), Thresholds::DEFAULT, fresh).verdict,
+            grade(
+                s.platform,
+                Some(&s),
+                no_slope(),
+                PoolTrend::Unknown,
+                Thresholds::DEFAULT,
+                fresh
+            )
+            .verdict,
             Band::Breach
         );
         let stale = fresh + ChronoDuration::seconds(1);
-        let v = grade(s.platform, Some(&s), no_slope(), Thresholds::DEFAULT, stale);
+        let v = grade(
+            s.platform,
+            Some(&s),
+            no_slope(),
+            PoolTrend::Unknown,
+            Thresholds::DEFAULT,
+            stale,
+        );
         assert_eq!(v.verdict, Band::Unknown);
         assert_eq!(rules(&v), vec![("all", "stale", "unknown")]);
     }
@@ -1028,7 +1184,14 @@ mod tests {
             }
         );
         let s = healthy();
-        let v = grade(s.platform, Some(&s), Slope::PerHour(150.0), t, now_of(&s));
+        let v = grade(
+            s.platform,
+            Some(&s),
+            Slope::PerHour(150.0),
+            PoolTrend::Unknown,
+            t,
+            now_of(&s),
+        );
         assert_eq!(v.verdict, Band::Breach);
         let r = rules(&v);
         assert!(r.contains(&("S7", "token_objects", "breach")), "{r:?}");
@@ -1047,6 +1210,25 @@ mod tests {
         assert_eq!(t.spawn_p50_breach_ms, 500);
         assert_eq!(t.token_warn, 250_000);
         assert_eq!(t.pool_breach_bytes, 16 * GIB);
+    }
+
+    /// The live path end to end: the history the cell's writer fills reaches
+    /// the grade.
+    #[test]
+    fn current_verdict_reads_the_pool_trend_from_the_history() {
+        let _guard = super::super::test_cell_lock();
+        let now = file_cache_snapshot();
+        let mut earlier = now.clone();
+        earlier.read_at = now.read_at - ChronoDuration::minutes(15);
+        let verdict = || current_verdict_at(OsPlatform::Windows, Some(&now), now.read_at).verdict;
+        clear_history_for_tests();
+        record_history(&now);
+        assert_eq!(verdict(), Band::Breach, "one reading has no trend");
+        clear_history_for_tests();
+        record_history(&earlier);
+        record_history(&now);
+        assert_eq!(verdict(), Band::Warn, "flat over 15 minutes");
+        clear_history_for_tests();
     }
 
     #[test]
@@ -1116,7 +1298,7 @@ mod tests {
     #[test]
     fn the_slope_is_unknown_in_the_first_hour_after_boot() {
         let boot = at("2026-10-15T06:00:00Z");
-        let mut h = TokenHistory::default();
+        let mut h = History::default();
         for m in (0..60).step_by(1) {
             h.record(&sample_at(boot, m, 5_000 + m * 10_000));
         }
@@ -1126,7 +1308,7 @@ mod tests {
     #[test]
     fn the_slope_counts_only_readings_after_the_boot_settled() {
         let boot = at("2026-10-15T06:00:00Z");
-        let mut h = TokenHistory::default();
+        let mut h = History::default();
         // A boot transient of 1M tokens in the first hour must not count.
         h.record(&sample_at(boot, 1, 0));
         h.record(&sample_at(boot, 59, 1_000_000));
@@ -1140,7 +1322,7 @@ mod tests {
     #[test]
     fn the_slope_covers_at_most_the_last_three_hours() {
         let boot = at("2026-10-15T06:00:00Z");
-        let mut h = TokenHistory::default();
+        let mut h = History::default();
         // Flat for hours, then +30,000 over the last 3 h.
         h.record(&sample_at(boot, 60, 100_000));
         h.record(&sample_at(boot, 300, 100_000));
@@ -1153,7 +1335,7 @@ mod tests {
     fn the_slope_never_differences_across_a_reboot() {
         let boot1 = at("2026-10-15T06:00:00Z");
         let boot2 = at("2026-10-15T09:00:00Z");
-        let mut h = TokenHistory::default();
+        let mut h = History::default();
         h.record(&sample_at(boot1, 61, 4_000_000));
         h.record(&sample_at(boot1, 150, 4_100_000));
         // Rebooted: the first reading of the new boot is in its first hour.
@@ -1172,18 +1354,216 @@ mod tests {
     #[test]
     fn a_republished_tick_is_not_a_second_sample() {
         let boot = at("2026-10-15T06:00:00Z");
-        let mut h = TokenHistory::default();
+        let mut h = History::default();
         h.record(&sample_at(boot, 61, 100));
         h.record(&sample_at(boot, 61, 200));
         assert_eq!(h.samples.len(), 1);
-        assert_eq!(h.samples[0].tokens, 200);
-        // No Token count or no boot: nothing remembered.
+        assert_eq!(h.samples[0].tokens, Some(200));
+        // Neither reading, or no boot: nothing remembered.
         let mut s = sample_at(boot, 62, 1);
         s.kernel_token_objects = None;
+        s.kernel_paged_bytes = None;
         h.record(&s);
         let mut s = sample_at(boot, 63, 1);
         s.os_booted_at = None;
         h.record(&s);
         assert_eq!(h.samples.len(), 1);
+    }
+
+    #[test]
+    fn a_tick_with_only_one_reading_is_remembered_for_that_reading() {
+        let boot = at("2026-10-15T06:00:00Z");
+        let mut h = History::default();
+        let mut no_tokens = sample_at(boot, 61, 0);
+        no_tokens.kernel_token_objects = None;
+        h.record(&no_tokens);
+        assert_eq!(
+            h.slope(),
+            Slope::Unknown("no Token readings remembered yet")
+        );
+        assert_eq!(
+            h.pool_trend(&sample_at(boot, 80, 0)),
+            PoolTrend::NonRising,
+            "its pool total is the reference"
+        );
+        // A Token slope skips over ticks without a Token count.
+        h.record(&sample_at(boot, 62, 100));
+        h.record(&sample_at(boot, 122, 700));
+        no_tokens.read_at = boot + ChronoDuration::minutes(123);
+        h.record(&no_tokens);
+        assert_eq!(h.slope(), Slope::PerHour(600.0));
+    }
+
+    // ---- the pool trend over the ring ----------------------------------
+
+    /// [`file_cache_snapshot`] `min` minutes after its boot, at `pct` percent
+    /// of its size.
+    fn cache_at(min: i64, pct: i64) -> OsHealthSnapshot {
+        let mut s = file_cache_snapshot();
+        s.read_at = s.os_booted_at.unwrap() + ChronoDuration::minutes(min);
+        s.kernel_pool_tags_at = Some(s.read_at);
+        s.kernel_paged_bytes = s.kernel_paged_bytes.map(|b| b / 100 * pct);
+        s.kernel_nonpaged_bytes = s.kernel_nonpaged_bytes.map(|b| b / 100 * pct);
+        s
+    }
+
+    fn trend_of(earlier: &[(i64, i64)], latest: &OsHealthSnapshot) -> PoolTrend {
+        let mut h = History::default();
+        for (min, pct) in earlier {
+            h.record(&cache_at(*min, *pct));
+        }
+        h.record(latest);
+        h.pool_trend(latest)
+    }
+
+    #[test]
+    fn the_ring_answers_the_pool_trend() {
+        let now = cache_at(200, 100);
+        assert_eq!(trend_of(&[(185, 100)], &now), PoolTrend::NonRising);
+        assert_eq!(trend_of(&[(185, 97)], &now), PoolTrend::Rising);
+        assert_eq!(trend_of(&[(186, 100)], &now), PoolTrend::Unknown);
+        assert_eq!(
+            trend_of(&[(80, 10), (140, 80), (180, 110)], &now),
+            PoolTrend::NonRising,
+            "a two-hour climb followed by a fall"
+        );
+        // Another boot's reading is never the reference.
+        let mut rebooted = now.clone();
+        rebooted.os_booted_at = Some(at("2026-12-20T12:00:00Z"));
+        assert_eq!(trend_of(&[(185, 100)], &rebooted), PoolTrend::Unknown);
+        // With the boot instant unread there is no trend, whatever is remembered.
+        let mut no_boot = now;
+        no_boot.os_booted_at = None;
+        assert_eq!(trend_of(&[(185, 100)], &no_boot), PoolTrend::Unknown);
+    }
+
+    // ---- S8: cause and trend -------------------------------------------
+
+    fn s8_reasons(v: &OsVerdict) -> Vec<&Reason> {
+        v.reasons.iter().filter(|r| r.axis == "S8").collect()
+    }
+
+    #[test]
+    fn a_file_cache_that_is_not_rising_is_held_at_warn() {
+        let v = grade_with(&file_cache_snapshot(), no_slope(), PoolTrend::NonRising);
+        assert_eq!(v.verdict, Band::Warn, "{:?}", v.reasons);
+        assert_eq!(v.s8, AxisGrade::Graded(Band::Warn));
+        let r = s8_reasons(&v);
+        assert_eq!(r[0].rule, "pool_total");
+        assert_eq!(r[0].threshold, Some(16 * GIB));
+        assert!(r[0].message.contains("held at warn"), "{}", r[0].message);
+        let j = r[0].to_json();
+        assert_eq!(j["band"], "warn");
+        assert_eq!(j["poolCause"], "file_cache");
+        assert_eq!(j["poolTrend"], "non_rising");
+    }
+
+    #[test]
+    fn a_file_cache_that_is_rising_or_has_no_trend_still_breaches() {
+        for trend in [PoolTrend::Rising, PoolTrend::Unknown] {
+            let v = grade_with(&file_cache_snapshot(), no_slope(), trend);
+            assert_eq!(v.verdict, Band::Breach);
+            assert_eq!(s8_reasons(&v)[0].pool_trend, Some(trend.as_str()));
+        }
+    }
+
+    #[test]
+    fn only_a_file_cache_is_held() {
+        let with_tag = |tag: &str| {
+            let mut s = file_cache_snapshot();
+            for t in s.kernel_pool_top_tags.as_mut().unwrap() {
+                t.tag = tag.into();
+            }
+            s
+        };
+        let mut stale_tags = file_cache_snapshot();
+        stale_tags.kernel_pool_tags_at = Some(stale_tags.read_at - ChronoDuration::seconds(331));
+        let mut no_tags = file_cache_snapshot();
+        no_tags.kernel_pool_top_tags = None;
+        for (s, cause) in [
+            (with_tag("Thre"), "leak"),
+            (with_tag("File"), "mixed"),
+            (stale_tags, "unknown"),
+            (no_tags, "unknown"),
+        ] {
+            let v = grade_with(&s, no_slope(), PoolTrend::NonRising);
+            assert_eq!(v.verdict, Band::Breach, "{cause}");
+            assert_eq!(s8_reasons(&v)[0].pool_cause, Some(cause));
+        }
+        // An unread half stays UNKNOWN.
+        let mut half = file_cache_snapshot();
+        half.kernel_nonpaged_bytes = None;
+        let v = grade_with(&half, no_slope(), PoolTrend::NonRising);
+        assert_eq!(v.s8, AxisGrade::Graded(Band::Unknown));
+    }
+
+    #[test]
+    fn a_reason_on_another_axis_names_no_pool() {
+        let v = grade_default(&incident_snapshot_for_tests(), no_slope());
+        for r in &v.reasons {
+            assert_eq!(r.pool_cause.is_some(), r.axis == "S8", "{r:?}");
+        }
+        assert_eq!(s8_reasons(&v)[0].pool_cause, Some("leak"));
+    }
+
+    // ---- S7: Process objects against live processes ----------------------
+
+    #[test]
+    fn the_process_object_cuts_are_the_pinned_literals() {
+        assert_eq!(PROCESS_OBJECTS_MIN, 50_000);
+        assert_eq!(PROCESS_OBJECTS_WARN_RATIO, 20);
+        assert_eq!(PROCESS_OBJECTS_BREACH_RATIO, 100);
+    }
+
+    #[test]
+    fn process_object_bands() {
+        for (objects, live, want) in [
+            // Recorded readings: 2026-12-20, 2026-12-21, the 2026-12-19 leak.
+            (755, 671, None),
+            (383, 360, None),
+            (621_504, 548, Some((Band::Breach, 54_800))),
+            // Each cut at its edge.
+            (49_999, 1, None),
+            (50_000, 1, Some((Band::Breach, 50_000))),
+            (50_000, 500, Some((Band::Breach, 50_000))),
+            (50_000, 501, Some((Band::Warn, 50_000))),
+            (50_000, 2_500, Some((Band::Warn, 50_000))),
+            (50_000, 2_501, None),
+        ] {
+            let got = process_objects_band(Some(objects), Some(live));
+            assert_eq!(got, want, "{objects} / {live}");
+        }
+    }
+
+    #[test]
+    fn process_objects_breach_s7_with_a_reason_of_their_own() {
+        let mut s = healthy();
+        s.kernel_process_objects = Some(621_504);
+        s.os_process_count = Some(548);
+        let v = grade_default(&s, no_slope());
+        assert_eq!(v.verdict, Band::Breach);
+        assert_eq!(rules(&v), vec![("S7", "process_objects", "breach")]);
+        assert_eq!(
+            v.reasons[0].message,
+            "kernel process objects 622k for 548 live processes (≥ 55k breach)"
+        );
+        // Certain even when the Token count is unread.
+        s.kernel_token_objects = None;
+        assert_eq!(grade_default(&s, no_slope()).verdict, Band::Breach);
+    }
+
+    #[test]
+    fn an_unread_or_zero_live_count_neither_fires_nor_turns_s7_unknown() {
+        for (objects, live) in [
+            (None, Some(548)),
+            (Some(621_504), None),
+            (Some(621_504), Some(0)),
+        ] {
+            let mut s = healthy();
+            s.kernel_process_objects = objects;
+            s.os_process_count = live;
+            let v = grade_default(&s, no_slope());
+            assert_eq!(v.verdict, Band::Ok, "{objects:?} / {live:?}");
+        }
     }
 }

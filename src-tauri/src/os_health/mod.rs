@@ -55,6 +55,7 @@
 //! transition into failure (WARN) and back (INFO), not once per tick.
 
 mod parse;
+mod pool_cause;
 mod render;
 mod spawn_probe;
 mod verdict;
@@ -688,8 +689,8 @@ pub fn os_health_get() -> serde_json::Value {
 /// covers a change in the reasons alone.
 pub(crate) const OS_HEALTH_EVENT: &str = "os-health-changed";
 
-/// The cell's writer: remember the Token reading for the S7 slope, store, and
-/// tell the UI when the verdict changed.
+/// The cell's writer: remember the Token count for the S7 slope and the pool
+/// total for the S8 trend, store, and tell the UI when the verdict changed.
 fn publish_to_cell(snap: OsHealthSnapshot) {
     verdict::record_history(&snap);
     CELL.store(snap);
@@ -720,11 +721,13 @@ fn emit_on_verdict_change() {
 
 /// DEBUG AND TEST BUILDS ONLY — the live-check injection.
 ///
-/// `QONTINUI_OS_HEALTH_INJECT=incident|unknown` in a debug runner's spawn
+/// `QONTINUI_OS_HEALTH_INJECT=incident|file_cache|unknown` in a debug runner's spawn
 /// environment replaces the collector with a fixed snapshot, re-stamped every
 /// tick, so a live check can see the verdict and the banner on a healthy
 /// machine. `incident` is degraded spaceship's readings (a breach on S7, S8
-/// and S9); `unknown` is every applicable reading NULL. While it is set no
+/// and S9); `file_cache` is a large pool that Windows gives back by itself (a
+/// breach on S8 until 15 minutes of readings show it is not rising, then a
+/// warn); `unknown` is every applicable reading NULL. While it is set no
 /// resource sample carries kernel readings — a faked reading must never reach
 /// coord — and `/health` `osHealth.injected` is true. Pair it with
 /// `QONTINUI_OS_HEALTH_BANNER_DWELL_SECS` to shorten the 10-minute dwell.
@@ -760,6 +763,12 @@ fn injected_snapshot(kind: &str, now: DateTime<Utc>) -> Option<OsHealthSnapshot>
             s.kernel_pool_tags_at = Some(now);
             Some(s)
         }
+        "file_cache" => {
+            let mut s = file_cache_snapshot();
+            s.read_at = now;
+            s.kernel_pool_tags_at = Some(now);
+            Some(s)
+        }
         "unknown" => Some(OsHealthSnapshot {
             platform: OsPlatform::current(),
             kernel_paged_bytes: None,
@@ -791,8 +800,8 @@ fn try_start_injected() -> bool {
     }
     if injected_snapshot(&kind, Utc::now()).is_none() {
         warn!(
-            "os-health: {INJECT_ENV}={kind:?} is not `incident` or `unknown` — ignored, the \
-             real collector runs"
+            "os-health: {INJECT_ENV}={kind:?} is not `incident`, `file_cache` or `unknown` — \
+             ignored, the real collector runs"
         );
         return false;
     }
@@ -906,6 +915,55 @@ pub(crate) fn incident_snapshot() -> OsHealthSnapshot {
         }),
         kernel_source: Some("windows:getperformanceinfo+objecttypes+pooltags+spawn-probe".into()),
         read_at: at("2026-10-19T08:20:52Z"),
+    }
+}
+
+/// Spaceship's reading of 2026-12-20 13:41 local time (12:41 UTC): 22.2 GB of
+/// kernel pool, mostly file cache, which Windows gave back without a restart.
+/// The spawn probe was not recorded; its values here are a healthy machine's.
+/// Not compiled into a release build.
+#[cfg(any(debug_assertions, test))]
+pub(crate) fn file_cache_snapshot() -> OsHealthSnapshot {
+    let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
+    let tag = |(tag, bytes): (&str, i64)| PoolTag {
+        tag: tag.into(),
+        bytes,
+        outstanding_allocs: 1,
+    };
+    OsHealthSnapshot {
+        platform: OsPlatform::Windows,
+        kernel_paged_bytes: Some(15_340_000_000),
+        kernel_nonpaged_bytes: Some(6_890_000_000),
+        kernel_handle_count: None,
+        kernel_token_objects: Some(5_857),
+        kernel_process_objects: Some(755),
+        os_process_count: Some(671),
+        os_booted_at: Some(at("2026-12-20T10:50:39Z")),
+        kernel_pool_top_tags: Some(
+            [
+                ("FMfn", 2_610_000_000),
+                ("NtfF", 2_580_000_000),
+                ("Ntff", 1_290_000_000),
+                ("FMsl", 1_140_000_000),
+                ("MmSt", 1_030_000_000),
+                ("File", 720_000_000),
+                ("MPsc", 670_000_000),
+                ("MmCa", 520_000_000),
+            ]
+            .map(tag)
+            .into(),
+        ),
+        kernel_pool_tags_at: Some(at("2026-12-20T12:41:00Z")),
+        spawn_probe: Some(SpawnProbeStats {
+            p50_ms: Some(30),
+            max_ms: Some(60),
+            count: 10,
+            timeouts: 0,
+            errors: 0,
+            error_code: None,
+        }),
+        kernel_source: Some("windows:getperformanceinfo+objecttypes+pooltags+spawn-probe".into()),
+        read_at: at("2026-12-20T12:41:00Z"),
     }
 }
 
@@ -1506,10 +1564,14 @@ mod tests {
             OsPlatform::Windows,
             Some(&s),
             verdict::Slope::Unknown("test"),
+            pool_cause::PoolTrend::Unknown,
             verdict::Thresholds::DEFAULT,
             now,
         );
         assert_eq!(v.verdict, Band::Breach);
+        let c = injected_snapshot("file_cache", now).unwrap();
+        assert_eq!((c.read_at, c.kernel_pool_tags_at), (now, Some(now)));
+        assert_eq!(c.kernel_pool_bytes(), Some(22_230_000_000));
         let u = injected_snapshot(" unknown ", now).unwrap();
         assert_eq!(u.kernel_source, None);
         assert_eq!(u.spawn_probe, None);

@@ -43,6 +43,7 @@ import { AlertCircle, X } from "lucide-react";
 import { useRunnerTier } from "@/hooks/useRunnerTier";
 import { signInControl, useSavedBackendStatus } from "@/hooks/useSavedBackendStatus";
 import { useTenant } from "@/contexts/TenantContext";
+import { belowOsHealthBanner } from "@/lib/belowOsHealthBanner";
 import {
   signInBackendUrlFrom,
   signInTargetExplanation,
@@ -598,7 +599,7 @@ export function WebIntegrationAuthBanner() {
         aria-live="assertive"
         style={{
           position: "fixed",
-          top: 16,
+          top: belowOsHealthBanner(16),
           left: "50%",
           transform: "translateX(-50%)",
           zIndex: 9999,
@@ -757,7 +758,7 @@ export function WebIntegrationAuthBanner() {
         aria-live="polite"
         style={{
           position: "fixed",
-          top: 16,
+          top: belowOsHealthBanner(16),
           left: "50%",
           transform: "translateX(-50%)",
           zIndex: 9999,
@@ -835,7 +836,7 @@ export function WebIntegrationAuthBanner() {
         data-testid="recovery-warning-banner"
         style={{
           position: "fixed",
-          top: 16,
+          top: belowOsHealthBanner(16),
           left: "50%",
           transform: "translateX(-50%)",
           zIndex: 9999,
@@ -935,7 +936,7 @@ export function WebIntegrationAuthBanner() {
       aria-live="polite"
       style={{
         position: "fixed",
-        top: 16,
+        top: belowOsHealthBanner(16),
         left: "50%",
         transform: "translateX(-50%)",
         zIndex: 9999,

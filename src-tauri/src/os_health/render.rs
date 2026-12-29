@@ -265,6 +265,7 @@ pub(crate) fn sample_fields_at(
 
 #[cfg(test)]
 mod tests {
+    use super::super::pool_cause::PoolTrend;
     use super::super::verdict::{grade, Slope, Thresholds};
     use super::super::{incident_snapshot_for_tests, store_for_tests};
     use super::*;
@@ -275,6 +276,7 @@ mod tests {
             platform,
             snap,
             Slope::Unknown("test"),
+            PoolTrend::Unknown,
             Thresholds::DEFAULT,
             now,
         );
