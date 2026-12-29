@@ -84,7 +84,8 @@ export function useSessionSearchHotkey(surfaceRef: RefObject<Element | null>): v
       if (!matchesChord(e, GLOBAL_CHORDS.sessionSearch)) return;
       if (!isSurfaceVisible(surfaceRef.current)) return;
       e.preventDefault();
-      sessionSearchPaletteStore.toggle();
+      // The auto-repeat of a held key would flip it back and forth.
+      if (!e.repeat) sessionSearchPaletteStore.toggle();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);

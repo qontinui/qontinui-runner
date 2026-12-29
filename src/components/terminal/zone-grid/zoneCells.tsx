@@ -101,6 +101,7 @@ function tmuxCellProps(cellProps: ZoneCellSharedProps): ZoneCellSharedProps {
     isFlowMode: false,
     showLabels: true,
     isMultiZone: false,
+    focusableZoneCount: 0,
     isSingleView: true,
     autoCompact: false,
     forceCompact: false,

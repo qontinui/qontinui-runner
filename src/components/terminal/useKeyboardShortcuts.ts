@@ -7,15 +7,16 @@ import { deliverApprovals, type ApprovalWriteTarget } from "./approveAll";
 import { applyWorkModeRequest } from "./terminalWorkModeControl";
 import { runRegistryAction } from "./commands";
 import {
-  GLOBAL_CHORDS,
   GLOBAL_DIGIT_CHORDS,
-  isCtrlShiftChord,
+  PAGE_CHORDS,
+  focusZoneIndexFor,
   matchesChord,
   matchesDigitChord,
 } from "@/lib/globalChords";
 import { isSurfaceVisible } from "@/lib/surfaceVisible";
 import { nextWithActivity } from "./sessionStatusModel";
 import { nextInGroup, nextNeedsYouJump, type GroupPlace } from "./sessionTriageChords";
+import { isTextEditingTarget } from "./textEditingTarget";
 import type { UnifiedSession } from "./useSessionManager";
 
 /**
@@ -175,24 +176,33 @@ export function useKeyboardShortcuts({
       zoneLayout.requestReveal(tabId);
     };
 
-    // Every `Ctrl+Shift+<key>` test below goes through `isCtrlShiftChord`,
-    // which lowercases both sides. A literal `e.key === "T"` is a CapsLock
-    // trap: with CapsLock on, Shift INVERTS the case, so the browser
-    // reports `"t"` and the chord silently does nothing. Only Ctrl+Shift+K
-    // had been normalised (it collided with the KnowledgeBrowser, which is
-    // how anyone noticed); the ~20 chords around it were all dead under
-    // CapsLock — new terminal, close, maximize, swap, restart, the session
-    // sidebar, all of it.
+    // Every chord below is an entry of `PAGE_CHORDS` or one of the two digit
+    // ranges. A focused terminal reads the same tables and hands those chords
+    // over; a chord tested here any other way would not arrive from a pane.
+    //
+    // A chord that starts, ends or answers a session acts once per press:
+    // `e.repeat` is the auto-repeat of a held key.
+    //
+    // `matchesChord` lowercases both sides. A literal `e.key === "T"` is a
+    // CapsLock trap: with CapsLock on, Shift INVERTS the case, so the browser
+    // reports `"t"` and the chord silently does nothing. Only Ctrl+Shift+K had
+    // been normalised (it collided with the KnowledgeBrowser, which is how
+    // anyone noticed); the ~20 chords around it were all dead under CapsLock.
     const handler = (e: KeyboardEvent) => {
       // Off-screen surface → every chord below is inert. See `surfaceRef`.
       if (!isSurfaceVisible(surfaceRef.current)) return;
-      if (isCtrlShiftChord(e, "t")) {
+      // Ctrl+Shift+←/→/↓/Backspace select or delete text, so inside a text field
+      // they stay the field's. Every other chord fires from anywhere.
+      const editingText = isTextEditingTarget(e.target);
+      if (matchesChord(e, PAGE_CHORDS.newTerminal)) {
         e.preventDefault();
+        if (e.repeat) return;
         createAndAssignTerminal();
         return;
       }
-      if (isCtrlShiftChord(e, "w")) {
+      if (matchesChord(e, PAGE_CHORDS.closeTerminal)) {
         e.preventDefault();
+        if (e.repeat) return;
         if (activeId) closeTerminal(activeId);
         return;
       }
@@ -202,8 +212,8 @@ export function useKeyboardShortcuts({
       // handlers run on one press. That collision is documented in
       // `KNOWN_SHARED_CHORDS`; the hand-rolled spelling made it invisible
       // to the enforcement scanner, which is the defect this routing closes.
-      const cyclePrev = matchesChord(e, GLOBAL_CHORDS.cyclePrev);
-      if (matchesChord(e, GLOBAL_CHORDS.cycleNext) || cyclePrev) {
+      const cyclePrev = matchesChord(e, PAGE_CHORDS.cyclePrev);
+      if (matchesChord(e, PAGE_CHORDS.cycleNext) || cyclePrev) {
         e.preventDefault();
         if (zoneLayout.workMode === "tmux") {
           // One session on screen: cycling swaps the next live tab in, wrapping.
@@ -221,7 +231,7 @@ export function useKeyboardShortcuts({
         }
         return;
       }
-      if (isCtrlShiftChord(e, "n")) {
+      if (matchesChord(e, PAGE_CHORDS.nextNeedsInput)) {
         e.preventDefault();
         // No tab here needs input → the next Session Manager row reading
         // `Needs you` (see `nextNeedsYouJump`); the tab walks below also fall
@@ -269,13 +279,14 @@ export function useKeyboardShortcuts({
         return;
       }
       // Ctrl+Shift+↓: the next session in the on-screen session's group.
-      if (isCtrlShiftChord(e, "ArrowDown")) {
+      if (!editingText && matchesChord(e, PAGE_CHORDS.nextInGroup)) {
         e.preventDefault();
         if (!sessionManager) return;
         const currentTab = zoneLayout.workMode === "tmux" ? zoneLayout.shownTabId : activeId;
         const current =
-          sessionManager.allSessions.find((s) => s.zoneTabId !== null && s.zoneTabId === currentTab) ??
-          null;
+          sessionManager.allSessions.find(
+            (s) => s.zoneTabId !== null && s.zoneTabId === currentTab,
+          ) ?? null;
         const next = nextInGroup(
           sessionManager.allSessions,
           current?.sessionId ?? null,
@@ -286,41 +297,46 @@ export function useKeyboardShortcuts({
       }
       // Ctrl+Shift+Backspace: reopen the last closed session (Chrome's
       // Ctrl+Shift+T, which here opens a new terminal).
-      if (isCtrlShiftChord(e, "Backspace")) {
+      if (!editingText && matchesChord(e, PAGE_CHORDS.reopenClosed)) {
         e.preventDefault();
-        if (!sessionManager) return;
-        void sessionManager.reopenLastClosed().then((result) =>
-          addHistoryEvent(
-            "Reopen closed session",
-            result ? result.detail : "nothing recently closed can be reopened",
-            undefined,
-            result?.state === "done" ? "#9ece6a" : "#e0af68",
-          ),
-        );
+        if (e.repeat || !sessionManager) return;
+        void sessionManager
+          .reopenLastClosed()
+          .then((result) =>
+            addHistoryEvent(
+              "Reopen closed session",
+              result ? result.detail : "nothing recently closed can be reopened",
+              undefined,
+              result?.state === "done" ? "#9ece6a" : "#e0af68",
+            ),
+          );
         return;
       }
-      if (isCtrlShiftChord(e, "f")) {
+      if (matchesChord(e, PAGE_CHORDS.maximizeZone)) {
         e.preventDefault();
         zoneLayout.toggleMaximize(zoneLayout.focusedZone);
         return;
       }
-      if (isCtrlShiftChord(e, "m")) {
+      if (matchesChord(e, PAGE_CHORDS.cycleViewMode)) {
         e.preventDefault();
         dispatch({ type: "CYCLE_VIEW_MODE" });
         return;
       }
-      if (isCtrlShiftChord(e, "a")) {
+      if (matchesChord(e, PAGE_CHORDS.autoFocus)) {
         e.preventDefault();
         transitionEffects.toggleAutoFocus();
         return;
       }
-      if (isCtrlShiftChord(e, "s")) {
+      if (matchesChord(e, PAGE_CHORDS.sound)) {
         e.preventDefault();
         transitionEffects.toggleSound();
         return;
       }
-      if (isCtrlShiftChord(e, "Enter")) {
+      if (matchesChord(e, PAGE_CHORDS.approveAll)) {
         e.preventDefault();
+        // A second `y\r` could answer a prompt nobody has seen: a tab still
+        // reads `needs-input` until its state catches up with the first.
+        if (e.repeat) return;
         // Same delivery path as `/approve-all` and the overlay button.
         //
         // This chord is where the silent-skip cost the most: it incremented
@@ -353,12 +369,12 @@ export function useKeyboardShortcuts({
       // <= "8"` comparisons on the theory that a range "can't route
       // through `isCtrlShiftChord`" — true of that helper, and the reason
       // both ranges stayed outside every chord table. The scanner's claim
-      // counters see only `matchesChord(...)` / `isCtrlShiftChord(...)`
-      // text, so a range contributed NOTHING to count: the `Ctrl+1..8`
-      // collision with `active-dashboard/DashboardPage` (one press moved
-      // this page's focused zone while the operator was on the dashboard)
-      // was invisible to a suite that was green. `matchesDigitChord`
-      // gives the range a spelling the scanner can expand and count.
+      // counters see only the predicates' own calls, so a range contributed
+      // NOTHING to count: the `Ctrl+1..8` collision with
+      // `active-dashboard/DashboardPage` (one press moved this page's focused
+      // zone while the operator was on the dashboard) was invisible to a suite
+      // that was green. `matchesDigitChord` gives the range a spelling the
+      // scanner can expand and count.
       const presetDigit = matchesDigitChord(e, GLOBAL_DIGIT_CHORDS.terminalLayoutPreset);
       if (presetDigit !== null) {
         e.preventDefault();
@@ -368,18 +384,16 @@ export function useKeyboardShortcuts({
         }
         return;
       }
-      const zoneDigit = matchesDigitChord(e, GLOBAL_DIGIT_CHORDS.terminalFocusZone);
-      if (zoneDigit !== null) {
-        if (zoneLayout.isMultiZone) {
-          const zoneIdx = zoneDigit - 1;
-          if (zoneIdx < zoneLayout.layout.zones.length) {
-            e.preventDefault();
-            zoneLayout.setFocusedZone(zoneIdx);
-          }
-        }
+      const zoneIdx = focusZoneIndexFor(
+        e,
+        zoneLayout.isMultiZone ? zoneLayout.layout.zones.length : 0,
+      );
+      if (zoneIdx !== null) {
+        e.preventDefault();
+        zoneLayout.setFocusedZone(zoneIdx);
         return;
       }
-      if (isCtrlShiftChord(e, "x")) {
+      if (matchesChord(e, PAGE_CHORDS.swapZones)) {
         e.preventDefault();
         if (swapSource === null) {
           dispatch({ type: "SET_SWAP_SOURCE", payload: zoneLayout.focusedZone });
@@ -394,29 +408,30 @@ export function useKeyboardShortcuts({
         }
         return;
       }
-      if (isCtrlShiftChord(e, "/")) {
+      if (matchesChord(e, PAGE_CHORDS.outputSearch)) {
         e.preventDefault();
         dispatch({ type: "TOGGLE_OUTPUT_SEARCH" });
         return;
       }
-      if (isCtrlShiftChord(e, "o")) {
+      if (matchesChord(e, PAGE_CHORDS.pinZone)) {
         e.preventDefault();
         // In tmux mode the shown session's GRID zone, so the pin stays on it.
         const pinZone = zoneLayout.cosmeticZoneFor(zoneLayout.focusedZone);
         if (pinZone !== null) labelsAndTags.togglePin(pinZone);
         return;
       }
-      if (isCtrlShiftChord(e, "d")) {
+      if (matchesChord(e, PAGE_CHORDS.focusMode)) {
         e.preventDefault();
         dispatch({ type: "TOGGLE_FOCUS_MODE" });
         return;
       }
-      if (isCtrlShiftChord(e, "r")) {
+      if (matchesChord(e, PAGE_CHORDS.restartZone)) {
         e.preventDefault();
+        if (e.repeat) return;
         handleRestartInZone(zoneLayout.focusedZone);
         return;
       }
-      if (isCtrlShiftChord(e, "l")) {
+      if (matchesChord(e, PAGE_CHORDS.cycleLayout)) {
         e.preventDefault();
         // Steps from the grid's layout, and no-ops in flow mode — see
         // `nextCycledLayoutId`.
@@ -429,7 +444,7 @@ export function useKeyboardShortcuts({
       // component trees too: the KnowledgeBrowser owns Ctrl+Shift+E and
       // unified search owns the SHIFTLESS Ctrl+K (see `lib/globalChords`),
       // so this no longer opens two overlays at once.
-      if (matchesChord(e, GLOBAL_CHORDS.commandPalette)) {
+      if (matchesChord(e, PAGE_CHORDS.commandPalette)) {
         e.preventDefault();
         // Claims the chord for this surface. It does NOT suppress another
         // listener attached to `window` itself — only
@@ -441,17 +456,17 @@ export function useKeyboardShortcuts({
         dispatch({ type: "TOGGLE_COMMAND_PALETTE" });
         return;
       }
-      if (isCtrlShiftChord(e, "i")) {
+      if (matchesChord(e, PAGE_CHORDS.timeline)) {
         e.preventDefault();
         dispatch({ type: "TOGGLE_TIMELINE" });
         return;
       }
-      if (isCtrlShiftChord(e, "p")) {
+      if (matchesChord(e, PAGE_CHORDS.controlPanel)) {
         e.preventDefault();
         dispatch({ type: "TOGGLE_CONTROL_PANEL" });
         return;
       }
-      if (isCtrlShiftChord(e, "g")) {
+      if (matchesChord(e, PAGE_CHORDS.cycleTagFilter)) {
         e.preventDefault();
         if (labelsAndTags.allTags.length === 0) return;
         labelsAndTags.setActiveTagFilters((prev) => {
@@ -465,7 +480,7 @@ export function useKeyboardShortcuts({
         });
         return;
       }
-      if (isCtrlShiftChord(e, "?")) {
+      if (matchesChord(e, PAGE_CHORDS.shortcutsHelp)) {
         e.preventDefault();
         dispatch({ type: "TOGGLE_SHORTCUTS" });
         return;
@@ -476,7 +491,7 @@ export function useKeyboardShortcuts({
       // handler closes over the page's `showCard`. The hook has no
       // `showCard` of its own, so reaching the registry by id is the
       // clean path (no prop-drilling a card callback through every page).
-      if (isCtrlShiftChord(e, "h")) {
+      if (matchesChord(e, PAGE_CHORDS.history)) {
         e.preventDefault();
         // Through `runRegistryAction`, not `getById(...).handler(...)`: a bare
         // handler call skips argument binding and the arity gate, which is the
@@ -485,12 +500,12 @@ export function useKeyboardShortcuts({
         void runRegistryAction("terminal.history", {}, "hotkey");
         return;
       }
-      if (isCtrlShiftChord(e, "ArrowLeft")) {
+      if (!editingText && matchesChord(e, PAGE_CHORDS.focusBack)) {
         e.preventDefault();
         focusHistory.goBack();
         return;
       }
-      if (isCtrlShiftChord(e, "ArrowRight")) {
+      if (!editingText && matchesChord(e, PAGE_CHORDS.focusForward)) {
         e.preventDefault();
         focusHistory.goForward();
         return;
@@ -498,7 +513,7 @@ export function useKeyboardShortcuts({
       // Ctrl+Shift+Y: Grid ⇄ tmux work mode. Same rule as the CommandBar
       // toggle, `/terminal.mode` and the UI Bridge action — entering tmux also
       // opens the Session Manager, the mode's only navigator.
-      if (matchesChord(e, GLOBAL_CHORDS.terminalWorkMode)) {
+      if (matchesChord(e, PAGE_CHORDS.terminalWorkMode)) {
         e.preventDefault();
         applyWorkModeRequest(
           {
@@ -513,7 +528,7 @@ export function useKeyboardShortcuts({
         return;
       }
       // Ctrl+Shift+B: Toggle session manager sidebar
-      if (isCtrlShiftChord(e, "b")) {
+      if (matchesChord(e, PAGE_CHORDS.sessionManager)) {
         e.preventDefault();
         workflowGen.setShowSidebar((v) => !v);
         return;
@@ -522,7 +537,7 @@ export function useKeyboardShortcuts({
       // alive, silent, its last transcript record a pending tool step. It
       // OPENS the session (focuses its tab) rather than resuming it: such a
       // session is still running, and a resume would fork it.
-      if (isCtrlShiftChord(e, "j")) {
+      if (matchesChord(e, PAGE_CHORDS.nextNoOutput)) {
         e.preventDefault();
         if (sessionManager) {
           const next = nextWithActivity(

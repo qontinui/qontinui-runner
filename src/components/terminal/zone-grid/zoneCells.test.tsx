@@ -223,6 +223,7 @@ function cellPropsFor(tabs: TerminalTab[], shown: string): ZoneCellSharedProps {
     showLabels: false,
     tenantSwitcherShown: false,
     isMultiZone: false,
+    focusableZoneCount: 0,
     autoCompact: false,
     forceCompact: false,
     showFilterInput: null,

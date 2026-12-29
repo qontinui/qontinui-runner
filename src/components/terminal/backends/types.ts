@@ -296,7 +296,13 @@ export interface ITerminalBackend {
   onSearchResults(cb: (results: TerminalSearchResults) => void): IDisposable;
 
   // -- Key handling ---------------------------------------------------------
-  /** Intercept key events before the terminal processes them. Return false to prevent default. */
+  /**
+   * Intercept key events before the terminal processes them — xterm's contract:
+   * return `false` and the terminal writes nothing for the event, which still
+   * propagates; `true` and it processes it. A backend whose library means the
+   * opposite adapts it. Some libraries cancel a refused event's browser default,
+   * so do not rely on that default.
+   */
   attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean): void;
 
   // -- Links ----------------------------------------------------------------

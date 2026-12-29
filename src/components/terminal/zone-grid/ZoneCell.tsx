@@ -154,6 +154,8 @@ export interface ZoneCellProps {
    */
   tenantSwitcherShown: boolean;
   isMultiZone: boolean;
+  /** Zones Ctrl+1..9 can focus; 0 when the page is not multi-zone. */
+  focusableZoneCount: number;
   autoCompact: boolean;
   forceCompact: boolean;
   showFilterInput: number | null;
@@ -269,6 +271,7 @@ function ZoneCellInner({
   showLabels: showLabelsProp,
   tenantSwitcherShown,
   isMultiZone,
+  focusableZoneCount,
   autoCompact,
   forceCompact,
   showFilterInput,
@@ -972,6 +975,7 @@ function ZoneCellInner({
                   onUserInputLine={instanceHandlers.onUserInputLine}
                   onShellIntegration={instanceHandlers.onShellIntegration}
                   onTitleChange={instanceHandlers.onTitleChange}
+                  focusableZoneCount={focusableZoneCount}
                 />
               )}
             </div>

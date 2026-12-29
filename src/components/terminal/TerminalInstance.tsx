@@ -75,7 +75,9 @@ import {
   type ShellIntegrationEvent,
   type ShellMarksSink,
 } from "./shellIntegrationEvents";
+import { matchesPageChord } from "@/lib/globalChords";
 import { describeThrown } from "@/lib/utils";
+import { TERMINAL_INPUT_ROOT_ATTR } from "./textEditingTarget";
 
 export type { TerminalWriteResult } from "./terminalWriteResult";
 
@@ -148,6 +150,11 @@ interface TerminalInstanceProps {
    * `plans/2026-06-13-terminal-rendering-robustness.md`.)
    */
   onTitleChange?: (title: string) => void;
+  /**
+   * Zones Ctrl+1..9 can focus on this page (0 when it is not multi-zone). Those
+   * chords leave the terminal for the page only when the page will act on them.
+   */
+  focusableZoneCount: number;
 }
 
 // `TerminalOutputEvent` and `TerminalExitEvent` are imported from
@@ -247,6 +254,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       onUserInputLine,
       onShellIntegration,
       onTitleChange,
+      focusableZoneCount,
     },
     ref,
   ) {
@@ -293,6 +301,8 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
     onShellIntegrationRef.current = onShellIntegration;
     const onTitleChangeRef = useRef(onTitleChange);
     onTitleChangeRef.current = onTitleChange;
+    const focusableZoneCountRef = useRef(focusableZoneCount);
+    focusableZoneCountRef.current = focusableZoneCount;
     // Phase 1 (pop-out windows): owner-gated stdin. Only the window that owns
     // this session forwards user input to the PTY; during a transient
     // double-mount (a tab moving between windows) this prevents double-SEND
@@ -1078,6 +1088,16 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
             if (backend.hasSelection()) {
               void writeClipboard(backend.getSelection());
             }
+            return false;
+          }
+
+          // A chord the Terminal page acts on: refuse it here, WITHOUT
+          // `preventDefault`, so xterm writes nothing to the PTY and the event
+          // bubbles on to the page's `window` listeners.
+          if (
+            event.type === "keydown" &&
+            matchesPageChord(event, { focusableZoneCount: focusableZoneCountRef.current })
+          ) {
             return false;
           }
 
@@ -1976,7 +1996,12 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       // container div, and mixing React children with foreign nodes in the
       // same parent invites reconciliation surprises.
       <div className={`relative h-full w-full ${visible ? "" : "hidden"}`}>
-        <div ref={containerRef} className="h-full w-full" style={{ padding: "4px 0 0 4px" }} />
+        <div
+          ref={containerRef}
+          {...{ [TERMINAL_INPUT_ROOT_ATTR]: "" }}
+          className="h-full w-full"
+          style={{ padding: "4px 0 0 4px" }}
+        />
         {findOpen && (
           <TerminalFindBar
             key={findFocusSeq}

@@ -212,7 +212,8 @@ export class GhosttyBackend implements ITerminalBackend {
   }
 
   attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean): void {
-    this.term.attachCustomKeyEventHandler(handler);
+    // ghostty-web reads `true` as "handled, stop"; our contract is xterm's.
+    this.term.attachCustomKeyEventHandler((event) => !handler(event));
   }
 
   registerLinkProvider(provider: ITerminalLinkProvider): IDisposable {

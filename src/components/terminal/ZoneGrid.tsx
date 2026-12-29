@@ -729,6 +729,7 @@ function ZoneGridInner({
     showLabels,
     tenantSwitcherShown,
     isMultiZone: zoneLayout.isMultiZone,
+    focusableZoneCount: zoneLayout.isMultiZone ? zoneLayout.layout.zones.length : 0,
     autoCompact,
     forceCompact,
     showFilterInput,

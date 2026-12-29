@@ -71,18 +71,15 @@ export interface GlobalChord {
 }
 
 /**
- * Every chord claimed by a `window`/`document` listener OUTSIDE the
- * terminal's own inline table, plus the one terminal chord that other
- * trees also reach for.
+ * Every chord claimed by a `window`/`document` listener OUTSIDE the Terminal
+ * page, plus the terminal chords that other trees also reach for.
  *
- * There are exactly two chord registries in this app: this one, and the
- * inline `isCtrlShiftChord(e, "<letter>")` calls in
- * `components/terminal/useKeyboardShortcuts.ts` (pinned by
- * `useKeyboardShortcuts.chords.test.ts`). `globalChords.enforcement.test.ts`
- * scans the source tree and fails when a chord is claimed from anywhere
- * else, or when a claim is hand-rolled instead of routed through the
- * predicates below. Splitting the letters across more than two places is
- * how the same collision came back three times.
+ * There are exactly two chord tables in this app, both in this file: this one,
+ * and {@link PAGE_CHORDS} for the Terminal page's own listeners.
+ * `globalChords.enforcement.test.ts` scans the source tree and fails when a
+ * chord is claimed from anywhere else, or when a claim is hand-rolled instead
+ * of routed through the predicates below. Splitting the letters across more
+ * than two places is how the same collision came back three times.
  */
 export const GLOBAL_CHORDS = {
   /** Terminal command palette (`useKeyboardShortcuts` → `TOGGLE_COMMAND_PALETTE`). */
@@ -115,7 +112,7 @@ export const GLOBAL_CHORDS = {
   commandBar: { key: "/", shift: false, meta: false },
   /**
    * Terminal work mode, Grid ⇄ tmux (`terminal/useKeyboardShortcuts` →
-   * `applyWorkModeRequest`). Declared here rather than as an inline letter so
+   * `applyWorkModeRequest`). Declared here rather than in `PAGE_CHORDS` alone so
    * a new surface reaching for Ctrl+Shift+Y collides with it in the table
    * instead of in the field. `y` was free of every claim in both registries;
    * the neighbouring free letters were not usable — Ctrl+Shift+C/V are the
@@ -127,7 +124,7 @@ export const GLOBAL_CHORDS = {
    * Session search palette — Chrome's tab search over live, previous and
    * recently-closed sessions (`terminal/sessionSearchPaletteStore` →
    * `useSessionSearchHotkey`). Chrome spells it Ctrl+Shift+A, which the
-   * terminal already claims (`isCtrlShiftChord(e, "a")`). Every Ctrl+Shift
+   * terminal already claims (`PAGE_CHORDS.autoFocus`). Every Ctrl+Shift
    * letter is spoken for or unusable (C/V copy-paste, U unicode entry, Z
    * redo, Q quits a GNOME terminal), so the chord is Ctrl+Shift+Space: free in
    * both registries, and the same `e.key` on every keyboard layout.
@@ -218,9 +215,7 @@ export function matchesDigitChord(e: ChordKeyLike, chord: GlobalDigitChord): num
  * Shift is matched EXACTLY — a chord declared `shift: false` does not
  * fire while Shift is held, which is what stops `Ctrl+Shift+K` from
  * also opening the `Ctrl+K` surface. Alt is deliberately not inspected:
- * none of the chords above are Alt-qualified, and the inline terminal
- * handlers don't test it either; checking it here alone would make the
- * two disagree.
+ * none of the chords here are Alt-qualified.
  */
 export function matchesChord(e: ChordKeyLike, chord: GlobalChord): boolean {
   if (!(e.ctrlKey || (chord.meta && e.metaKey === true))) return false;
@@ -231,9 +226,88 @@ export function matchesChord(e: ChordKeyLike, chord: GlobalChord): boolean {
 /**
  * True when the event is `Ctrl+Shift+<letter>`, case-insensitively.
  *
- * The spelling used by the terminal's inline chords, which are named by
- * a bare letter rather than a table entry.
+ * For a chord named by its key rather than a table entry. A listener claims a
+ * chord through a table and {@link matchesChord} instead.
  */
 export function isCtrlShiftChord(e: ChordKeyLike, letter: string): boolean {
   return matchesChord(e, { key: letter, shift: true, meta: false });
+}
+
+/**
+ * Every chord the Terminal page's OWN `window` listeners act on
+ * (`terminal/useKeyboardShortcuts`, `useSessionSearchHotkey`), beside its two
+ * digit ranges ({@link GLOBAL_DIGIT_CHORDS}).
+ *
+ * One table for two readers: the window handler, and
+ * {@link matchesPageChord}, which a focused terminal asks so the chord reaches
+ * that handler instead of being encoded into the PTY.
+ *
+ * Never list a chord here that the page does not act on: the terminal gives
+ * every one up. Ctrl+K and Ctrl+R (kill-line, reverse-search) belong to other
+ * surfaces and must reach the shell, as must Escape. Ctrl+/ is absent because
+ * the CommandBar's capture-phase listener already runs before the terminal and
+ * refuses Alt, which {@link matchesChord} ignores.
+ */
+export const PAGE_CHORDS = {
+  newTerminal: { key: "t", shift: true, meta: false },
+  closeTerminal: { key: "w", shift: true, meta: false },
+  nextNeedsInput: { key: "n", shift: true, meta: false },
+  nextInGroup: { key: "ArrowDown", shift: true, meta: false },
+  reopenClosed: { key: "Backspace", shift: true, meta: false },
+  maximizeZone: { key: "f", shift: true, meta: false },
+  cycleViewMode: { key: "m", shift: true, meta: false },
+  autoFocus: { key: "a", shift: true, meta: false },
+  sound: { key: "s", shift: true, meta: false },
+  approveAll: { key: "Enter", shift: true, meta: false },
+  swapZones: { key: "x", shift: true, meta: false },
+  outputSearch: { key: "/", shift: true, meta: false },
+  pinZone: { key: "o", shift: true, meta: false },
+  focusMode: { key: "d", shift: true, meta: false },
+  restartZone: { key: "r", shift: true, meta: false },
+  cycleLayout: { key: "l", shift: true, meta: false },
+  timeline: { key: "i", shift: true, meta: false },
+  controlPanel: { key: "p", shift: true, meta: false },
+  cycleTagFilter: { key: "g", shift: true, meta: false },
+  shortcutsHelp: { key: "?", shift: true, meta: false },
+  history: { key: "h", shift: true, meta: false },
+  focusBack: { key: "ArrowLeft", shift: true, meta: false },
+  focusForward: { key: "ArrowRight", shift: true, meta: false },
+  sessionManager: { key: "b", shift: true, meta: false },
+  nextNoOutput: { key: "j", shift: true, meta: false },
+  commandPalette: GLOBAL_CHORDS.commandPalette,
+  cycleNext: GLOBAL_CHORDS.cycleNext,
+  cyclePrev: GLOBAL_CHORDS.cyclePrev,
+  terminalWorkMode: GLOBAL_CHORDS.terminalWorkMode,
+  sessionSearch: GLOBAL_CHORDS.sessionSearch,
+} as const satisfies Record<string, GlobalChord>;
+
+/** What the page can currently do, for the chords whose action depends on it. */
+export interface PageChordContext {
+  /** Zones Ctrl+1..9 can focus: the zone count of a multi-zone page, else 0. */
+  focusableZoneCount: number;
+}
+
+/**
+ * The zone index Ctrl+1..9 focuses, or `null` when the event is no such chord
+ * or the page has no such zone. In the second case the key is the shell's:
+ * Ctrl+3…8 are ESC, FS, GS, RS, US and DEL.
+ */
+export function focusZoneIndexFor(e: ChordKeyLike, focusableZoneCount: number): number | null {
+  const digit = matchesDigitChord(e, GLOBAL_DIGIT_CHORDS.terminalFocusZone);
+  return digit !== null && digit <= focusableZoneCount ? digit - 1 : null;
+}
+
+/**
+ * True when a focused terminal hands this keydown to the page's own listeners.
+ * With Alt held the terminal keeps it: no page chord names Alt, and
+ * {@link matchesChord} would ignore it. (On Windows xterm lets Ctrl+Alt+letter
+ * bubble as a third-level shift, so there the page still sees it.)
+ */
+export function matchesPageChord(e: ChordKeyLike, page: PageChordContext): boolean {
+  if (e.altKey === true) return false;
+  return (
+    Object.values(PAGE_CHORDS).some((chord) => matchesChord(e, chord)) ||
+    matchesDigitChord(e, GLOBAL_DIGIT_CHORDS.terminalLayoutPreset) !== null ||
+    focusZoneIndexFor(e, page.focusableZoneCount) !== null
+  );
 }

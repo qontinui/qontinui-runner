@@ -366,6 +366,8 @@ const B_CORPUS: string[] = [
   'if (matchesChord(e, C)) { if (e.key === "Escape") act(); }',
   'if (matchesDigitChord(e, C)) { if (e.key === "Escape") act(); }',
   'if (isCtrlShiftChord(e, "t")) { if (e.key === "Escape") act(); }',
+  'if (matchesPageChord(e, C)) { if (e.key === "Escape") act(); }',
+  'if (focusZoneIndexFor(e, 4)) { if (e.key === "Escape") act(); }',
 
   /* MEMBERSHIP_METHODS — the key value is the ARGUMENT and the literals are
      on the receiver. */
@@ -694,6 +696,8 @@ const PINNED: Record<string, string[]> = {
     'if (matchesChord(e, C)) { if (e.key === "Escape") act(); } => - #1',
     'if (matchesDigitChord(e, C)) { if (e.key === "Escape") act(); } => - #1',
     'if (isCtrlShiftChord(e, "t")) { if (e.key === "Escape") act(); } => - #1',
+    'if (matchesPageChord(e, C)) { if (e.key === "Escape") act(); } => - #1',
+    'if (focusZoneIndexFor(e, 4)) { if (e.key === "Escape") act(); } => - #1',
     'if (e.ctrlKey && ["z"].includes(e.key)) act(); => ctrl+z[ctrl!] #1',
     'if (e.ctrlKey && new Set(["z"]).has(e.key)) act(); => ctrl+z[ctrl!] #1',
     'if (e.ctrlKey && ["z"].indexOf(e.key) >= 0) act(); => ctrl+z[ctrl!] #1',

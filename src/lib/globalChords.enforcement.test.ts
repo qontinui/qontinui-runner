@@ -75,9 +75,8 @@
  *   B.  Every modifier-qualified key claim in the rostered files is exactly
  *       the allowlisted set, per file, spelled as a full chord. A claim
  *       inside a GLOBAL key listener is additionally forbidden outright.
- *   C.  There are exactly TWO global chord registries — this table, and the
- *       inline `isCtrlShiftChord(e, "<letter>")` calls in
- *       `terminal/useKeyboardShortcuts.ts`.
+ *   C.  There are exactly TWO global chord tables — `GLOBAL_CHORDS`, and
+ *       `PAGE_CHORDS` for the Terminal page — and every claim names one.
  *   D.  The set of chords claimed from more than one file is exactly the
  *       documented one, with digit RANGES expanded first.
  *   E.  `switch` registries on a key value are inventoried by name.
@@ -143,6 +142,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   GLOBAL_CHORDS,
   GLOBAL_DIGIT_CHORDS,
+  PAGE_CHORDS,
   type GlobalChord,
   type GlobalDigitChord,
 } from "./globalChords";
@@ -194,7 +194,7 @@ function sweepProbeDir(): void {
 
 sweepProbeDir();
 
-/** The terminal's own inline registry — the one sanctioned second home. */
+/** The Terminal page's listener — the one file that claims `PAGE_CHORDS`. */
 const TERMINAL_REGISTRY = "components/terminal/useKeyboardShortcuts.ts";
 
 /**
@@ -267,6 +267,9 @@ const MODIFIER_FIELD_ROSTER: Record<string, string> = {
   "components/terminal/ZoneControlPanel.tsx": "textarea: Enter submits, Shift+Enter newlines",
   "components/terminal/ZoneGrid.tsx":
     "Ctrl/Cmd+CLICK multi-selects a zone. A pointer modifier, not a key chord.",
+  "components/terminal/pageChords.dom.test.tsx":
+    "presses each page chord inside a real terminal: builds the KeyboardEvents, " +
+    "modifiers included. Claims nothing.",
   "components/terminal/pasteChord.ts":
     "the Ctrl/Cmd+V paste chord, consumed by TerminalInstance's xterm handler, which " +
     "cancels the keystroke so no second, native paste follows. Inventoried in " +
@@ -440,6 +443,7 @@ const KEY_FIELD_ROSTER: readonly string[] = [
   "components/terminal/aiSessionSpawnEnvelope.ts",
   "components/terminal/approveAll.test.ts",
   "components/terminal/approveAll.ts",
+  "components/terminal/backends/ghosttyKeyHandler.test.ts",
   "components/terminal/backends/webglContextLru.ts",
   "components/terminal/bracketedPasteById.ts",
   "components/terminal/commands/bind.ts",
@@ -482,6 +486,7 @@ const KEY_FIELD_ROSTER: readonly string[] = [
   "components/terminal/terminalWriteResult.test.ts",
   "components/terminal/terminalWriteResult.ts",
   "components/terminal/useFleetSessions.ts",
+  "components/terminal/useKeyboardShortcuts.chords.test.ts",
   "components/terminal/useKeyboardShortcuts.ts",
   "components/terminal/useMidSessionProbe.ts",
   "components/terminal/useSessionInfo.test.ts",
@@ -613,10 +618,9 @@ const NON_DOM_CHORD_ROSTER: Record<string, string> = {
   "components/terminal/KeyboardShortcutsOverlay.tsx":
     "the shortcut cheat-sheet — 37 chord spellings rendered as help text. Documentation " +
     "of the table, not a second claimant of it.",
-  "components/terminal/useKeyboardShortcuts.chords.test.ts":
-    "pins that the help overlay has a row for every inline `isCtrlShiftChord` claim, and " +
-    "spells the Phase 5 triage chords (`Ctrl+Shift+Backspace`) as the overlay labels it " +
-    "expects. Assertions about documentation, not a binding.",
+  "components/terminal/pageChords.dom.test.tsx":
+    "spells the shell's own keys (`Ctrl+K`, `Ctrl+R`, `Ctrl+C`) as the labels of the cases " +
+    "that press them. Claims nothing.",
   "components/terminal/pasteChord.test.ts":
     "unit test for pasteChord.ts — constructs the Ctrl/Cmd+V KeyboardEvents it asserts " +
     "on. Claims nothing.",
@@ -636,23 +640,20 @@ const NON_DOM_CHORD_ROSTER: Record<string, string> = {
  * Files whose calls to the chord PREDICATES exercise the predicate rather
  * than claim the chord.
  *
- * Since the walk stopped skipping `*.test.ts`, `globalChords.test.ts` and
- * `useKeyboardShortcuts.chords.test.ts` are scanned like any other source —
- * and they call `matchesChord`, `matchesDigitChord` and `isCtrlShiftChord`
- * for real, against constructed fixtures. Those calls are not surfaces: no
- * listener routes to them and no press reaches them.
+ * Since the walk stopped skipping `*.test.ts`, `globalChords.test.ts` is
+ * scanned like any other source — and it calls `matchesChord`,
+ * `matchesDigitChord` and `isCtrlShiftChord` for real, against constructed
+ * fixtures. Those calls are not surfaces: no listener routes to them and no
+ * press reaches them.
  *
  * This is an exemption, and it is ENUMERATED rather than inferred from a
  * filename pattern — which is the difference between "the class is scanned
- * and two files are named" and "the class is skipped". A NEW test file that
+ * and one file is named" and "the class is skipped". A NEW test file that
  * calls a predicate is not on this roster, so its claims land in `strays`
  * and go red. Each entry is checked below to still produce at least one
  * claim, so a stale one cannot sit here silently.
  */
 const CHORD_PREDICATE_HARNESSES: Record<string, string> = {
-  "components/terminal/useKeyboardShortcuts.chords.test.ts":
-    'asserts `isCtrlShiftChord` returns true for a constructed `{ key: "b", ctrlKey, ' +
-    "shiftKey }` fixture. Exercises the predicate; claims nothing.",
   "lib/globalChords.test.ts":
     "the chord table's unit test — calls all three predicates against constructed " +
     "events to pin their semantics. Exercises the predicates; claims nothing.",
@@ -2941,10 +2942,11 @@ interface Claim {
 }
 
 const TABLE_BY_NAME: Record<string, GlobalChord> = GLOBAL_CHORDS;
+const PAGE_TABLE_BY_NAME: Record<string, GlobalChord> = PAGE_CHORDS;
 const DIGIT_TABLE_BY_NAME: Record<string, GlobalDigitChord> = GLOBAL_DIGIT_CHORDS;
 
 /** A file cannot call a named predicate without naming it. */
-const CALLS_A_CHORD_PREDICATE = /matchesChord|matchesDigitChord|isCtrlShiftChord/;
+const CALLS_A_CHORD_PREDICATE = /matchesChord|matchesDigitChord|isCtrlShiftChord|focusZoneIndexFor/;
 
 /** `GLOBAL_CHORDS.commandBar` → `"commandBar"`; anything else → null. */
 function namespaceMember(node: ts.Expression | undefined, ns: string): string | null {
@@ -3000,10 +3002,11 @@ function claimsIn(unit: SourceUnit): Claim[] {
           : null;
       const arg = n.arguments[1];
       if (name === "matchesChord") {
-        const member = namespaceMember(arg, "GLOBAL_CHORDS");
-        if (member !== null) {
-          const chord = TABLE_BY_NAME[member];
-          expect(chord, `GLOBAL_CHORDS.${member} is referenced by ${rel} but absent`).toBeDefined();
+        const global = namespaceMember(arg, "GLOBAL_CHORDS");
+        const page = namespaceMember(arg, "PAGE_CHORDS");
+        if (global !== null || page !== null) {
+          const chord = global !== null ? TABLE_BY_NAME[global] : PAGE_TABLE_BY_NAME[page ?? ""];
+          expect(chord, `${arg.getText(sf)} is referenced by ${rel} but absent`).toBeDefined();
           out.push({ rel, spelling: spelling(chord), viaTable: true });
         } else if (arg && ts.isObjectLiteralExpression(arg)) {
           const literal = objectChord(arg);
@@ -3019,6 +3022,11 @@ function claimsIn(unit: SourceUnit): Claim[] {
           ).toBeDefined();
           for (const sp of digitSpellings(chord)) out.push({ rel, spelling: sp, viaTable: true });
         }
+      } else if (name === "focusZoneIndexFor") {
+        // The one helper that wraps a range: it narrows Ctrl+1..9 to the zones
+        // that exist, so its caller claims the whole range.
+        const range = GLOBAL_DIGIT_CHORDS.terminalFocusZone;
+        for (const sp of digitSpellings(range)) out.push({ rel, spelling: sp, viaTable: true });
       } else if (name === "isCtrlShiftChord" && arg && ts.isStringLiteralLike(arg)) {
         out.push({
           rel,
@@ -3038,8 +3046,8 @@ function claimsIn(unit: SourceUnit): Claim[] {
 const CLAIMS = FILES.filter((f) => !MECHANISM_FILES.has(f.rel)).flatMap(claimsIn);
 
 /**
- * The claims made by SURFACES — everything except the two declared
- * predicate harnesses, whose calls exercise the predicate rather than claim
+ * The claims made by SURFACES — everything except the declared
+ * predicate harness, whose calls exercise the predicate rather than claim
  * the chord. See {@link CHORD_PREDICATE_HARNESSES}.
  */
 const APP_CLAIMS = CLAIMS.filter((c) => !(c.rel in CHORD_PREDICATE_HARNESSES));
@@ -3080,15 +3088,28 @@ describe("chord registries", () => {
     }
   });
 
-  it("keeps every non-terminal chord claim in GLOBAL_CHORDS", () => {
-    const strays = APP_CLAIMS.filter((c) => !c.viaTable && c.rel !== TERMINAL_REGISTRY).map(
-      (c) => `${c.rel} claims ${c.spelling} outside the table`,
+  it("keeps every chord claim in a table", () => {
+    const strays = APP_CLAIMS.filter((c) => !c.viaTable).map(
+      (c) => `${c.rel} claims ${c.spelling} outside the tables`,
     );
     expect(strays).toEqual([]);
   });
 
-  it("assigns a distinct spelling to every table entry", () => {
-    const spellings = Object.values(GLOBAL_CHORDS).map(spelling);
+  it("claims PAGE_CHORDS from the Terminal page's listener and nowhere else", () => {
+    const users = FILES.filter(
+      (f) =>
+        !MECHANISM_FILES.has(f.rel) &&
+        !(f.rel in CHORD_PREDICATE_HARNESSES) &&
+        /matchesChord\([^)]*PAGE_CHORDS\./.test(f.source),
+    ).map((f) => f.rel);
+    expect(users).toEqual([TERMINAL_REGISTRY]);
+  });
+
+  it.each([
+    ["GLOBAL_CHORDS", GLOBAL_CHORDS],
+    ["PAGE_CHORDS", PAGE_CHORDS],
+  ])("assigns a distinct spelling to every %s entry", (_, table) => {
+    const spellings = Object.values(table).map(spelling);
     expect(new Set(spellings).size).toBe(spellings.length);
   });
 

@@ -246,7 +246,13 @@ const EVENT_NAMES = new Set([
  * read happens inside `globalChords.ts`) and it asserts no modifier that
  * should taint a neighbouring bare-key test.
  */
-const SANCTIONED_PREDICATES = new Set(["matchesChord", "matchesDigitChord", "isCtrlShiftChord"]);
+const SANCTIONED_PREDICATES = new Set([
+  "matchesChord",
+  "matchesDigitChord",
+  "isCtrlShiftChord",
+  "matchesPageChord",
+  "focusZoneIndexFor",
+]);
 
 /** Members that consult a value the way a key test does. */
 const MEMBERSHIP_METHODS = new Set(["includes", "has", "indexOf", "lastIndexOf"]);
