@@ -125,7 +125,7 @@ async fn pinned_continuation_launches_under_pinned_dir_while_another_spawn_picks
 /// The token is on the heartbeat exactly when both arms honour the pin.
 #[test]
 fn frame_account_pin_advertised_only_with_per_child_dir() {
-    let advertised = frame_capabilities();
+    let advertised = frame_capabilities_given(false);
     let advertises = advertised.iter().any(|c| c == "frame:account-pin");
     let (terminal, headless) = arms_honouring_the_pin(AGENT_RUNTIME);
     assert_eq!(
@@ -233,6 +233,24 @@ async fn not_in_roster_reports_typed_outcome() {
         at("run_continuation_headless("),
     ];
     assert!(order.is_sorted(), "{order:?}");
+}
+
+/// A declared model gateway decides every child's config dir, so this device
+/// neither offers the pin nor accepts one that arrives anyway.
+#[test]
+fn a_declared_gateway_withdraws_and_refuses_the_pin() {
+    assert!(frame_capabilities_given(true).is_empty());
+    assert_eq!(refuse_under_gateway(false), Ok(()));
+    assert_eq!(
+        refuse_under_gateway(true).unwrap_err().detail(),
+        "account_pin_refused: no_credentials"
+    );
+    let source = include_str!("account_pin.rs");
+    let resolver = fn_body(source, "pub(crate) async fn resolve_frame_pin(");
+    let gateway = resolver
+        .find("refuse_under_gateway(crate::model_gateway::gateway_declared())?;")
+        .expect("the live resolver asks about the gateway");
+    assert!(gateway < resolver.find("resolve_pin_with(").expect("the lookup"));
 }
 
 #[test]

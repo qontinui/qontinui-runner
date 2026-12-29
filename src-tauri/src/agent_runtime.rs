@@ -9921,24 +9921,6 @@ async fn run_gate_continuation_inner(
         }
     }
 
-    let account_pin = match account_pin {
-        Ok(pin) => pin,
-        Err(refusal) => {
-            let gate_id = match consume_target {
-                ConsumeTarget::Gate(gate_id, _) => Some(gate_id),
-                _ => None,
-            };
-            return Err(refuse_account_pin(
-                gate_id,
-                device_id,
-                payload.dispatched_at.clone(),
-                claim_confirmed,
-                &refusal,
-            )
-            .await);
-        }
-    };
-
     // Step 2b: which harness this continuation runs under. Resolved AFTER the
     // claim (a refusal below is a recorded `spawn_failed`, and an outcome can
     // only be posted against a claimed gate) and BEFORE the worktree acquire, so
@@ -9997,6 +9979,33 @@ async fn run_gate_continuation_inner(
                 }
                 return Err(anyhow::anyhow!(detail));
             }
+        }
+    };
+
+    let account_pin = match account_pin {
+        Ok(pin) => pin,
+        // An ACP agent has no Claude account, so there is nothing to refuse.
+        Err(refusal) if acp_agent.is_some() => {
+            warn!(
+                "agent_runtime: gate-continuation runs an ACP agent; its unusable account pin \
+                 is ignored: {}",
+                refusal.why
+            );
+            None
+        }
+        Err(refusal) => {
+            let gate_id = match consume_target {
+                ConsumeTarget::Gate(gate_id, _) => Some(gate_id),
+                _ => None,
+            };
+            return Err(refuse_account_pin(
+                gate_id,
+                device_id,
+                payload.dispatched_at.clone(),
+                claim_confirmed,
+                &refusal,
+            )
+            .await);
         }
     };
 

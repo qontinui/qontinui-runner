@@ -132,8 +132,8 @@ pub(crate) async fn run_hint(env: &impl HintEnv, config_dir: &str) -> HintFlow {
     }
     // Coord hears of the stop before anything is decided about it. A stop a
     // migration carried here was hit on the OLD account, so it is not this
-    // account's to report. (Migration times are kept in memory only: after a
-    // runner restart a carried stop is no longer told apart.)
+    // account's to report. (Migration times are kept in memory only, so a stop
+    // older than this process is not reported either: `report_pane_stop`.)
     let migrated_at = env.migrated_at();
     let crew_lease = match &read {
         LimitStopRead::Stopped(stop) if migrated_since(stop, migrated_at).is_none() => {
@@ -205,7 +205,9 @@ pub(crate) async fn run_hint(env: &impl HintEnv, config_dir: &str) -> HintFlow {
             HintFlow::Done(HintEnd::Parked)
         }
         // Coord re-opens a crew task elsewhere, so a session that held one is
-        // never moved: it waits for its own account's reset.
+        // never moved: it waits for its own account's reset. Telling it then
+        // that its task is gone is the yield marker's job (the plan's crew
+        // `yield_marker`), which must land before coord can answer `true`.
         LimitAction::Migrate {
             park_fallback: Some(due_at_ms),
         } if crew_lease == CrewLease::Held => {

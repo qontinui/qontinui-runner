@@ -231,7 +231,11 @@ async fn limit_event_posted_first_with_pane_session() {
         event["reset_at"].as_str(),
         pane.stop.resets_at_ms.and_then(rfc3339).as_deref()
     );
-    assert!(event["classified_at"].is_string());
+    assert_eq!(
+        event["classified_at"].as_str(),
+        pane.stop.stopped_at_ms.and_then(rfc3339).as_deref(),
+        "the stop's own time, not the time of posting"
+    );
 }
 
 /// A coord without the door answers 404: it holds no leases, so the stop
@@ -278,6 +282,9 @@ async fn transport_failure_without_crew_record_proceeds_as_today() {
     let failed = PostOutcome::Failed("connection refused".to_string());
     assert_eq!(failed.lease(false), CrewLease::NotHeld);
     assert_eq!(failed.lease(true), CrewLease::Held);
+    // A refused credential does not say the lease is free either.
+    assert_eq!(PostOutcome::Refused(401).lease(false), CrewLease::NotHeld);
+    assert_eq!(PostOutcome::Refused(401).lease(true), CrewLease::Held);
 }
 
 /// A parked stop comes back to the hint path; it is one stop, so coord hears of
@@ -318,6 +325,31 @@ async fn an_undelivered_event_is_posted_on_reentry() {
     pane.hint().await;
     assert_ne!(down.base, up.base);
     assert_eq!((down.events().len(), up.events().len()), (1, 1));
+}
+
+/// After a runner restart every open pane's old stop is read again, with no
+/// memory of a migration since. It is not reported against the account the
+/// session runs on now.
+#[test]
+fn a_stop_older_than_the_process_is_not_this_accounts_to_report() {
+    let stop = |stopped_at_ms| LimitStop {
+        entry_uuid: STOP_UUID.to_string(),
+        resets_at_ms: None,
+        rate_limit_type: None,
+        stopped_at_ms,
+    };
+    assert!(predates_process(&stop(Some(999)), Some(1_000)));
+    assert!(!predates_process(&stop(Some(1_000)), Some(1_000)));
+    assert!(!predates_process(&stop(None), Some(1_000)));
+    assert!(!predates_process(&stop(Some(999)), None));
+    let source = include_str!("limit_event.rs");
+    let (_, reporter) = source
+        .split_once("pub(crate) async fn report_pane_stop(")
+        .expect("the reporter");
+    let guard = reporter
+        .find("if predates_process(stop, process_started_at_ms()) {")
+        .expect("the reporter asks");
+    assert!(guard < reporter.find("ANSWERED.lock()").expect("the post"));
 }
 
 #[test]

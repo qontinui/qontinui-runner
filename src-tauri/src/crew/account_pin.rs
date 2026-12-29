@@ -21,7 +21,18 @@ pub(crate) const FRAME_ACCOUNT_PIN_CAPABILITY: &str = "frame:account-pin";
 /// `tests::frame_account_pin_advertised_only_with_per_child_dir` ties the token
 /// to the two arms: take the pin out of either and it goes red until the token
 /// goes too.
+///
+/// Not advertised while a model gateway is declared: every session then runs
+/// under the gateway's config dir and no subscription account is used, so no
+/// pin can be honoured.
 pub(crate) fn frame_capabilities() -> Vec<String> {
+    frame_capabilities_given(crate::model_gateway::gateway_declared())
+}
+
+fn frame_capabilities_given(gateway_declared: bool) -> Vec<String> {
+    if gateway_declared {
+        return Vec::new();
+    }
     vec![FRAME_ACCOUNT_PIN_CAPABILITY.to_string()]
 }
 
@@ -30,7 +41,8 @@ pub(crate) fn frame_capabilities() -> Vec<String> {
 pub(crate) enum PinRefusalReason {
     /// This device's roster has no such account.
     NotInRoster,
-    /// The account is in the roster but could not be shown to be logged in.
+    /// The account is in the roster but could not be shown to be logged in, or
+    /// a declared model gateway has switched subscription accounts off.
     NoCredentials,
     /// The account's config dir holds another identity than the one coord
     /// booked, or one that could not be read: unknown is not a match.
@@ -129,6 +141,19 @@ pub(crate) fn resolve_pin_with(
     Ok(Some(resolved))
 }
 
+/// A gateway can be declared between the heartbeat that advertised the pin and
+/// the frame that carries one. The child would then run under the gateway's
+/// config dir whatever the pin says, so the pin is refused.
+fn refuse_under_gateway(gateway_declared: bool) -> Result<(), PinRefusal> {
+    if !gateway_declared {
+        return Ok(());
+    }
+    Err(PinRefusal {
+        reason: PinRefusalReason::NoCredentials,
+        why: "a model gateway is declared, so no subscription account is used here".to_string(),
+    })
+}
+
 /// [`resolve_pin_with`] against this device's live roster, credentials and
 /// identities, on the blocking pool (it reads settings and credential files,
 /// and may refresh a token).
@@ -144,6 +169,7 @@ pub(crate) async fn resolve_frame_pin(
         account_hash.map(str::to_string),
     );
     let resolved = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        refuse_under_gateway(crate::model_gateway::gateway_declared())?;
         resolve_pin_with(
             account.as_deref(),
             account_hash.as_deref(),

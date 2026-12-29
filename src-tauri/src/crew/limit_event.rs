@@ -11,8 +11,7 @@
 //! | `holds_crew_lease: true`, `"unknown"`, or a 2xx with no readable answer | never migrates |
 //! | `holds_crew_lease: false` | as without the event |
 //! | 404 (a coord predating the door holds no leases) | as without the event |
-//! | any other 4xx | as without the event |
-//! | a transport failure or 5xx | never migrates when the session's durable record carries crew identity, else as without the event |
+//! | any other 4xx, a transport failure or 5xx | never migrates when the session's durable record carries crew identity, else as without the event |
 //!
 //! Two lanes post: a PTY pane from `terminal::limit_hint::run_hint`
 //! ([`report_pane_stop`]), and a stream-json session from
@@ -90,9 +89,9 @@ impl PostOutcome {
     fn lease(&self, crew_identity: bool) -> CrewLease {
         match self {
             Self::Answered(lease) => *lease,
-            Self::NoDoor | Self::Refused(_) => CrewLease::NotHeld,
-            Self::Failed(_) if crew_identity => CrewLease::Held,
-            Self::Failed(_) => CrewLease::NotHeld,
+            Self::NoDoor => CrewLease::NotHeld,
+            Self::Refused(_) | Self::Failed(_) if crew_identity => CrewLease::Held,
+            Self::Refused(_) | Self::Failed(_) => CrewLease::NotHeld,
         }
     }
 }
@@ -189,6 +188,7 @@ fn event_for(
     rate_limit_type: Option<String>,
     model_family: Option<&'static str>,
     reset_at: Option<String>,
+    classified_at: Option<String>,
 ) -> Option<LimitEvent> {
     let Some(account_label) = wire_label(config_dir) else {
         warn!(
@@ -207,7 +207,7 @@ fn event_for(
         rate_limit_type,
         model_family,
         reset_at,
-        classified_at: chrono::Utc::now().to_rfc3339(),
+        classified_at: classified_at.unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
         crew_limit_action: CREW_LIMIT_ACTION,
     })
 }
@@ -232,6 +232,8 @@ fn pane_event(
         stop.rate_limit_type.clone(),
         family,
         stop.resets_at_ms.and_then(rfc3339),
+        // The stop's own time: a stop read late is not a fresh one.
+        stop.stopped_at_ms.and_then(rfc3339),
     )
 }
 
@@ -245,12 +247,37 @@ type AnsweredCell = Arc<tokio::sync::OnceCell<CrewLease>>;
 static ANSWERED: LazyLock<Mutex<HashMap<(String, String), AnsweredCell>>> =
     LazyLock::new(Default::default);
 
+/// When this runner process started, epoch ms; `None` when never anchored.
+fn process_started_at_ms() -> Option<i64> {
+    let uptime = i64::try_from(crate::util::egress_context::process_uptime_ms()?).ok()?;
+    Some(chrono::Utc::now().timestamp_millis() - uptime)
+}
+
+/// The stop is older than this runner process. Which account it was hit on is
+/// then unknown: a migration since is remembered only by the process that made
+/// it, and posting the old account's reset against the current account would
+/// have coord hold a healthy one. The process that saw the stop posted it.
+fn predates_process(stop: &LimitStop, process_started_at_ms: Option<i64>) -> bool {
+    matches!(
+        (stop.stopped_at_ms, process_started_at_ms),
+        (Some(stopped), Some(started)) if stopped < started
+    )
+}
+
 /// Post a pane's stop, once, and say whether its crew lease decides it.
 pub(crate) async fn report_pane_stop(
     record: &TerminalSessionRecord,
     config_dir: &str,
     stop: &LimitStop,
 ) -> CrewLease {
+    if predates_process(stop, process_started_at_ms()) {
+        debug!(
+            session = record.claude_session_id,
+            "limit stop predates this runner process: no limit event"
+        );
+        return PostOutcome::Failed("the stop predates this process".to_string())
+            .lease(RECORD_CARRIES_CREW_IDENTITY);
+    }
     let cell = {
         let mut answered = ANSWERED.lock().unwrap_or_else(|e| e.into_inner());
         answered
@@ -315,9 +342,12 @@ pub(crate) fn before_rotating_restart(
     let Some(event) = event_for(
         &subject.pane_session_id,
         &subject.config_dir,
+        // The failure this lane acts on keeps neither the limit's type nor the
+        // model it was hit on.
         None,
         None,
         reset_at.map(str::to_string),
+        None,
     ) else {
         return Ok(());
     };
