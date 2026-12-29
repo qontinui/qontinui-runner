@@ -643,6 +643,12 @@ struct StoredTokens {
     /// sign-out wipes it. `#[serde(default)]` keeps older `.enc` files reading.
     #[serde(default)]
     redeem_anchors: std::collections::BTreeMap<String, String>,
+    /// Replaced with a new random value whenever a PERSON at this machine
+    /// changes who it is signed in as: every [`WriteMode::Fresh`] write, both
+    /// sign-outs, and the end of a sign-out. The background refresher never
+    /// touches it. See [`LocalSignIn`].
+    #[serde(default)]
+    local_sign_in: Option<String>,
     /// Whether the operator has explicitly logged out of the INTERACTIVE
     /// session while leaving the autonomy credentials in place.
     ///
@@ -683,8 +689,18 @@ struct StoredTokens {
     interactive_signed_out: bool,
 }
 
+/// Who this machine was signed in as at one moment, as a value to compare: two
+/// reads are equal only if nobody signed in or out here in between. Unlike a
+/// [`CredentialSnapshot`], the refresher renewing or clearing a token does not
+/// change it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalSignIn(Option<String>);
+
 /// What [`SecureStorage::store_unattended_pairing`] stores.
 pub struct UnattendedPairing<'a> {
+    /// The sign-in the pairing was requested under. Nothing is stored over a
+    /// different one.
+    pub under: &'a LocalSignIn,
     pub tenant_id: uuid::Uuid,
     /// The device JWT the pairing minted.
     pub token: &'a str,
@@ -736,6 +752,11 @@ pub fn pending_redeem_anchor_claims(token: &str) -> Option<RedeemAnchorClaims> {
 }
 
 impl StoredTokens {
+    /// A person signed in or out at this machine. See [`LocalSignIn`].
+    fn mark_local_sign_in(&mut self) {
+        self.local_sign_in = Some(uuid::Uuid::new_v4().to_string());
+    }
+
     /// Fold the live device-JWT slots into `redeem_anchors`: per device the
     /// token with the latest `exp` stays, and one past the grace window is
     /// dropped.
@@ -1169,14 +1190,19 @@ impl SecureStorage {
         Ok(true)
     }
 
+    /// Who this machine is signed in as now. See [`LocalSignIn`].
+    pub fn local_sign_in(&self) -> Result<LocalSignIn> {
+        Ok(LocalSignIn(self.load_tokens()?.local_sign_in))
+    }
+
     /// Store everything a pairing answered with in ONE locked write, unless the
-    /// local user has signed out: the sign-out marker is read under the store
-    /// lock, so no sign-out can land between that check and the write.
-    /// `Ok(false)` = signed out, nothing stored. Refuses over an unreadable
-    /// store, like every background write.
+    /// local user is signed out, or has signed in since `pairing.under` was
+    /// read. Both are decided under the store lock, so neither can land between
+    /// the check and the write. `Ok(false)` = nothing stored. Refuses over an
+    /// unreadable store, like every background write.
     pub fn store_unattended_pairing(&self, pairing: &UnattendedPairing<'_>) -> Result<bool> {
         let stored = self.locked_write_if(
-            |now| !now.interactive_signed_out,
+            |now| !now.interactive_signed_out && now.local_sign_in == pairing.under.0,
             |tokens| {
                 tokens.tenant_device_jwts.insert(
                     Self::tenant_device_jwt_key(&pairing.tenant_id),
@@ -1304,7 +1330,7 @@ impl SecureStorage {
     /// caller can rewrite the (cryptographically-dead) store from scratch. On a
     /// readable or genuinely-absent store the two are identical.
     fn load_tokens_for_write_mode(&self, mode: WriteMode) -> Result<StoredTokens> {
-        match self.load_tokens() {
+        let mut tokens = match self.load_tokens() {
             Ok(tokens) => Ok(tokens),
             Err(e) if self.store_file_exists() => match mode {
                 WriteMode::Merge => Err(anyhow::anyhow!(
@@ -1331,7 +1357,12 @@ impl SecureStorage {
             // File genuinely absent (raced away between the two checks): a
             // fresh store is the correct starting point.
             Err(_) => Ok(StoredTokens::default()),
+        }?;
+        // `Fresh` is a person acquiring a credential here, never the refresher.
+        if matches!(mode, WriteMode::Fresh) {
+            tokens.mark_local_sign_in();
         }
+        Ok(tokens)
     }
 
     /// Stores both access and refresh tokens. Background/default posture:
@@ -1459,6 +1490,7 @@ impl SecureStorage {
         tokens.device_machine_key = None;
         tokens.agent_machine_key = None;
         tokens.redeem_anchors.clear();
+        tokens.mark_local_sign_in();
         // Belt-and-braces: with every credential gone the presence check
         // already reports signed-out, but keep the flag consistent so a
         // partially-failed wipe can't leave the UI showing signed-in.
@@ -1489,6 +1521,7 @@ impl SecureStorage {
             // status re-check. Mark the interactive session as deliberately ended so
             // the logout sticks while autonomy keeps running.
             tokens.interactive_signed_out = true;
+            tokens.mark_local_sign_in();
         })?;
         info!(
             "Device-JWT pair cleared from secure file storage (Cognito session preserved for \
@@ -1561,6 +1594,7 @@ impl SecureStorage {
     pub fn clear_interactive_signed_out(&self) -> Result<()> {
         self.locked_rmw(Self::load_tokens_for_write, |tokens| {
             tokens.interactive_signed_out = false;
+            tokens.mark_local_sign_in();
         })?;
         debug!("Interactive sign-out marker cleared (user signed back in)");
         Ok(())
