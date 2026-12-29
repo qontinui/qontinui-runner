@@ -115,7 +115,7 @@ export function TerminalOverlays({ onSortZones = noop, onExport = noop }: Termin
       terminalRefs.current,
       "y\r",
       "operator_action",
-      { onlyIfAsking: true },
+      { onlyAsksIn: agentVerdicts },
     );
     if (report.delivered > 0) incrementMetric("totalApprovals", report.delivered);
     // The history entry names both numbers when they differ, so a partial

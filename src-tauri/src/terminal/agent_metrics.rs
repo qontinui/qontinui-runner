@@ -518,8 +518,11 @@ pub fn record_transcript_context(session_id: &str, reading: Option<ContextReadin
 }
 
 /// The pane runs another conversation now.
-pub fn forget_transcript_context(terminal_id: &str) {
-    with_pane(terminal_id, |p| p.transcript = None);
+pub fn forget_context(terminal_id: &str) {
+    with_pane(terminal_id, |p| {
+        p.transcript = None;
+        p.grid = None;
+    });
 }
 
 pub fn record_grid_context(terminal_id: &str, reading: Option<ContextReading>) {

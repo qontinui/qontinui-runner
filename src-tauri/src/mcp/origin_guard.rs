@@ -407,6 +407,10 @@ pub const CREDENTIAL_DOORS: &[&str] = &[
     "POST /ui-bridge/ios/forward",
     "POST /system/windows/activate",
     "POST /control/session-open",
+    // Moves what a pane is shown to be doing. The caller is the CLI's own http
+    // hook, which sends no `Origin`; the handler also requires the peer process
+    // to be that pane's own `claude` (`crate::lifecycle`).
+    "POST /lifecycle/hook/{event}",
     // Spawns `claude --resume` processes under the user's account for closed
     // sessions (plan 2026-10-06-closed-sessions-whose-work-is-unfinished-are-
     // found-fleet-wide-and-resumed, Phase 4): it drives processes and spends

@@ -54,6 +54,12 @@ export interface Verdict {
   failureKind: string | null;
   source: Source | null;
   sinceMs: number | null;
+  /**
+   * Names an open permission ask to `terminal_answer_permission`; null for
+   * anything that may not be answered in bulk. Compare it, never read it as a
+   * time.
+   */
+  askId?: number | null;
   confidence: Confidence | null;
   disagreement: Disagreement | null;
 }
@@ -133,9 +139,11 @@ export function isNeedsInputState(state: string | null | undefined): boolean {
 
 /**
  * True when the verdict came from an event channel (hooks or the OSC 9999
- * self-report) — for such a tab the webview's screen regex is NOT run.
+ * self-report) — for such a tab the webview's screen regex is NOT run. An
+ * `ended` one no longer owns the tab: nothing will report what runs there next.
  */
 export function isEventSourced(verdict: Verdict | null | undefined): boolean {
+  if (verdict?.state === "ended") return false;
   return verdict?.source === "hook" || verdict?.source === "sideband";
 }
 
@@ -201,7 +209,10 @@ export function describeSkippedInferred(
 
 /**
  * Pure projection of a runner verdict onto the chip vocabulary. `unknown`
- * stays `unknown` — never `idle`.
+ * stays `unknown` — never `idle`. An agent whose turn is over is idle whether
+ * or not it has sent its idle notice, which asks for nothing. An ENDED agent is
+ * not a completed pane: its shell is usually alive, and `completed` is what the
+ * pane's process exit says (and what auto-restart closes the pane on).
  */
 export function verdictToSessionState(verdict: Verdict): SessionState {
   switch (verdict.state) {
@@ -211,13 +222,12 @@ export function verdictToSessionState(verdict: Verdict): SessionState {
     case "working":
       return "working";
     case "needs_you":
-      return "needs-input";
+      return verdict.reason === "idle_prompt" ? "idle" : "needs-input";
     case "turn_ended":
+    case "ended":
       return "idle";
     case "failed":
       return "error";
-    case "ended":
-      return "completed";
   }
 }
 
@@ -432,7 +442,7 @@ export function verdictToEventState(
   if (!verdict || !isEventSourced(verdict)) return null;
   switch (verdict.state) {
     case "needs_you":
-      return "needs-input";
+      return verdict.reason === "idle_prompt" ? "idle" : "needs-input";
     case "starting":
     case "working":
       return "working";

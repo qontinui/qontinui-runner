@@ -199,8 +199,8 @@ async fn ingest(
     });
     if moved == Some(true) || payload.event == "SessionEnd" {
         // Another conversation in the same pane (`/clear`, `/resume`): what the
-        // last one's transcript measured is not about this one.
-        crate::terminal::agent_metrics::forget_transcript_context(terminal);
+        // last one measured is not about this one.
+        crate::terminal::agent_metrics::forget_context(terminal);
     }
     agent_state::publish(terminal, &session);
     if at_limit {
@@ -283,9 +283,7 @@ async fn held_by(peer: PeerProcess, candidates: Vec<ProcIdentity>) -> Option<Pro
 /// unread start time proves nothing.
 async fn still_runs(claude: ProcIdentity) -> bool {
     let table = crate::process_capture::process_tree::snapshot_process_table_public().await;
-    claude.started_at > 0
-        && !table.stale
-        && table.creation_times.get(&claude.pid) == Some(&claude.started_at)
+    agent_state::still_runs(claude, &table) == Some(true)
 }
 
 #[cfg(test)]
