@@ -182,10 +182,10 @@ def test_start_execution_without_state_executor_warns_and_writes_nothing(isolate
     )
     executor = SimpleNamespace(
         event_manager=Mock(),
-        is_running=False,
-        gui_automation=Mock(),
         executor_core=None,
         capture_input_for_validation=False,
+        _claim_run=Mock(),
+        _announce_start=Mock(),
         _run_workflow=Mock(),
     )
 
