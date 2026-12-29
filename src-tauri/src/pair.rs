@@ -3821,10 +3821,11 @@ pub fn persist_pairing(
 /// [`persist_pairing`] for a pairing no local user is present for: a redeem an
 /// operator authorized on qontinui-web (`mcp::pending_redeem`).
 ///
-/// It stores nothing, and answers `Err`, when the local user has signed out or
-/// the credential store cannot be read. Both are decided inside the store lock
-/// by the single write that stores every credential, so a sign-out either
-/// precedes the pairing and stops it, or follows it and wipes it whole.
+/// It stores nothing, and answers `Err`, when the local user has signed out,
+/// when anyone signed in here since `under` was read, or when the credential
+/// store cannot be read. All of it is decided inside the store lock by the
+/// single write that stores every credential, so a sign-in or sign-out either
+/// precedes the pairing and stops it, or follows it and replaces it.
 ///
 /// A `paired_user.json` that exists but cannot be read is left alone: rewriting
 /// it here would drop the other tenants' bindings and take over the default
@@ -3834,9 +3835,11 @@ pub fn persist_pairing(
 pub fn persist_pairing_unattended(
     resp: &PairCompleteResponse,
     tenant_id: uuid::Uuid,
+    under: &crate::secure_storage::LocalSignIn,
 ) -> Result<PairingPersisted, String> {
     let path = paired_user_path().ok_or_else(|| "could not resolve data_local_dir".to_string())?;
-    persist_pairing_unattended_with(&crate::auth::AuthManager::new(), &path, resp, tenant_id)
+    let mgr = crate::auth::AuthManager::new();
+    persist_pairing_unattended_with(&mgr, &path, resp, tenant_id, under)
 }
 
 /// Parameterized core of [`persist_pairing_unattended`], for hermetic tests.
@@ -3845,6 +3848,7 @@ pub(crate) fn persist_pairing_unattended_with(
     path: &std::path::Path,
     resp: &PairCompleteResponse,
     tenant_id: uuid::Uuid,
+    under: &crate::secure_storage::LocalSignIn,
 ) -> Result<PairingPersisted, String> {
     let _reconcile_lock = lock_binding_reconcile(path, PAIRING_RECONCILE_LOCK_WAIT)?;
     let merged = matches!(
@@ -3858,6 +3862,7 @@ pub(crate) fn persist_pairing_unattended_with(
         .filter(|k| !k.trim().is_empty());
     let stored = mgr
         .store_unattended_pairing(&crate::secure_storage::UnattendedPairing {
+            under,
             tenant_id,
             token: &resp.token,
             is_default: merged.as_ref().is_some_and(|(_, d)| *d == tenant_id),
@@ -3866,7 +3871,7 @@ pub(crate) fn persist_pairing_unattended_with(
         })
         .map_err(|e| format!("store the pairing failed: {e:#}"))?;
     if !stored {
-        return Err("the local user has signed out; nothing was stored".to_string());
+        return Err("someone signed in or out at this runner; nothing was stored".to_string());
     }
     reset_omission_streak(path, &tenant_id);
     let written = match &merged {
@@ -5136,6 +5141,17 @@ mod tests {
         assert_eq!(mgr.get_access_token().unwrap(), "jwt.a.1");
     }
 
+    /// [`persist_pairing_unattended_with`] under the sign-in that holds now.
+    fn persist_unattended_now(
+        mgr: &crate::auth::AuthManager,
+        path: &std::path::Path,
+        resp: &PairCompleteResponse,
+        tenant: uuid::Uuid,
+    ) -> Result<PairingPersisted, String> {
+        let under = mgr.local_sign_in().unwrap_or_default();
+        persist_pairing_unattended_with(mgr, path, resp, tenant, &under)
+    }
+
     /// An unattended pairing stores all it was answered with, in the slots an
     /// interactive one uses.
     #[test]
@@ -5146,8 +5162,7 @@ mod tests {
         let mut resp = pair_resp("jwt.a.1");
         resp.device_machine_key = Some("dmk_a".to_string());
 
-        let persisted =
-            persist_pairing_unattended_with(&mgr, &path, &resp, ta()).expect("persist A");
+        let persisted = persist_unattended_now(&mgr, &path, &resp, ta()).expect("persist A");
 
         assert!(persisted.dmk_stored);
         assert_eq!(read_file(&path).default_tenant_id.as_deref(), Some(T_A));
@@ -5165,8 +5180,8 @@ mod tests {
 
         // A second tenant neither steals the default nor its legacy slot, and an
         // answer with no machine key leaves the held one.
-        let persisted = persist_pairing_unattended_with(&mgr, &path, &pair_resp("jwt.b.1"), tb())
-            .expect("persist B");
+        let persisted =
+            persist_unattended_now(&mgr, &path, &pair_resp("jwt.b.1"), tb()).expect("persist B");
         assert!(!persisted.dmk_stored);
         assert_eq!(read_file(&path).default_tenant_id.as_deref(), Some(T_A));
         assert_eq!(read_file(&path).bindings.len(), 2);
@@ -5196,7 +5211,7 @@ mod tests {
             let mut resp = pair_resp("jwt.a.2");
             resp.device_machine_key = Some("dmk_a".to_string());
 
-            assert!(persist_pairing_unattended_with(&mgr, &path, &resp, ta()).is_err());
+            assert!(persist_unattended_now(&mgr, &path, &resp, ta()).is_err());
 
             let storage =
                 crate::secure_storage::SecureStorage::with_path(dir.join("tokens.enc")).unwrap();
@@ -5206,6 +5221,52 @@ mod tests {
             assert!(mgr.is_interactive_signed_out());
             assert_eq!(std::fs::read(&path).unwrap(), file_before);
         }
+    }
+
+    /// A person who signs in while the redeem is in flight wins, also after a
+    /// sign-out; the refresher renewing or clearing tokens meanwhile does not
+    /// cost the pairing.
+    #[test]
+    fn an_unattended_pairing_yields_to_a_newer_local_sign_in_only() {
+        for signs_out_first in [false, true] {
+            let dir = temp_dir_for(&format!("persist_unattended_raced_{signs_out_first}"));
+            let mgr = test_mgr(&dir);
+            let path = dir.join("paired_user.json");
+            persist_pairing_with(&mgr, &path, &pair_resp("jwt.a.1"), ta()).unwrap();
+            let under = mgr.local_sign_in().unwrap();
+
+            if signs_out_first {
+                mgr.clear_all_credentials().unwrap();
+            }
+            persist_pairing_with(&mgr, &path, &pair_resp("jwt.a.person"), ta()).unwrap();
+            if signs_out_first {
+                mgr.clear_interactive_signed_out().unwrap();
+            }
+            assert!(!mgr.is_interactive_signed_out());
+
+            let late = pair_resp("jwt.a.web");
+            assert!(persist_pairing_unattended_with(&mgr, &path, &late, ta(), &under).is_err());
+            assert_eq!(mgr.get_access_token().unwrap(), "jwt.a.person");
+            assert_eq!(
+                mgr.get_tenant_device_jwt(&ta()).unwrap().as_deref(),
+                Some("jwt.a.person")
+            );
+        }
+
+        let dir = temp_dir_for("persist_unattended_refreshed");
+        let mgr = test_mgr(&dir);
+        let path = dir.join("paired_user.json");
+        persist_pairing_with(&mgr, &path, &pair_resp("jwt.a.1"), ta()).unwrap();
+        let under = mgr.local_sign_in().unwrap();
+        mgr.store_tenant_device_jwt(&tb(), "jwt.b.refreshed")
+            .unwrap();
+        mgr.clear_tenant_device_jwt(&ta()).unwrap();
+        persist_pairing_unattended_with(&mgr, &path, &pair_resp("jwt.a.web"), ta(), &under)
+            .expect("only the refresher ran");
+        assert_eq!(
+            mgr.get_tenant_device_jwt(&ta()).unwrap().as_deref(),
+            Some("jwt.a.web")
+        );
     }
 
     /// Unlike an interactive pairing, an unattended one never rebuilds a store
@@ -5218,7 +5279,7 @@ mod tests {
         let enc = dir.join("tokens.enc");
         std::fs::write(&enc, b"not-a-valid-aes-gcm-ciphertext").unwrap();
 
-        assert!(persist_pairing_unattended_with(&mgr, &path, &pair_resp("jwt.a.1"), ta()).is_err());
+        assert!(persist_unattended_now(&mgr, &path, &pair_resp("jwt.a.1"), ta()).is_err());
 
         assert_eq!(
             std::fs::read(&enc).unwrap(),
@@ -5235,12 +5296,12 @@ mod tests {
         let mgr = test_mgr(&dir);
         let path = dir.join("paired_user.json");
         persist_pairing_with(&mgr, &path, &pair_resp("jwt.a.1"), ta()).unwrap();
-        std::fs::write(&path, b"{ torn").unwrap();
+        std::fs::write(&path, b"torn").unwrap();
 
-        persist_pairing_unattended_with(&mgr, &path, &pair_resp("jwt.b.1"), tb())
+        persist_unattended_now(&mgr, &path, &pair_resp("jwt.b.1"), tb())
             .expect("the credential lands");
 
-        assert_eq!(std::fs::read(&path).unwrap(), b"{ torn");
+        assert_eq!(std::fs::read(&path).unwrap(), b"torn");
         assert_eq!(
             mgr.get_tenant_device_jwt(&tb()).unwrap().as_deref(),
             Some("jwt.b.1")

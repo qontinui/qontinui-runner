@@ -17,9 +17,9 @@
 //!   `pair.rs`, then the two halves the interactive `redeem_pair_code` command
 //!   also runs: [`crate::commands::web_integration::persist_redeemed_pairing`]
 //!   stores the credential and
-//!   [`crate::commands::web_integration::bring_online_after_redeem`] kicks the
-//!   cloud relay. Without that kick the relay stays latched `Idle` (coord
-//!   finding `6ec70933`).
+//!   [`crate::commands::web_integration::kick_after_redeem`] wakes the cloud
+//!   relay. Without that kick the relay stays latched `Idle` (coord finding
+//!   `6ec70933`).
 //! - `204`: nothing authorized; do nothing.
 //! - anything else: a typed log line, and a backoff for answers that are not
 //!   simply "not authorized yet".
@@ -62,6 +62,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 use crate::mcp::device_jwt_refresher::{coord_credential_posture, CoordCredentialPosture};
+use qontinui_runner_lib::secure_storage::LocalSignIn;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 /// Minimum spacing between two polls. Just under the refresher's 300 s
@@ -263,6 +264,9 @@ pub(crate) enum PollIdentity {
         web_base: String,
         device_id: String,
         anchor: String,
+        /// Read before everything else here, so any later sign-in is seen by
+        /// the store that ends the redeem.
+        under: LocalSignIn,
     },
     Blocked(Blocked),
 }
@@ -313,13 +317,15 @@ pub(crate) trait RedeemIo: Sync {
     /// Read what to poll with. Called only once a pass has decided it is due.
     fn identity(&self) -> impl Future<Output = PollIdentity> + Send;
     /// Redeem `code` for `device_id` (the id the poll named; web binds the code
-    /// to it), persist the credential and wake the relay. The error may embed
-    /// the code; the caller redacts it.
+    /// to it), persist the credential unless anyone signed in or out here since
+    /// `under`, and wake the relay. The error may embed the code; the caller
+    /// redacts it.
     fn redeem(
         &self,
         web_base: &str,
         code: &RedeemCode,
         device_id: &str,
+        under: &LocalSignIn,
     ) -> impl Future<Output = Result<(), RedeemError>> + Send;
 }
 
@@ -437,12 +443,13 @@ pub(crate) async fn run_pass<I: RedeemIo>(
     if state.next_poll_at.is_some_and(|at| now < at) {
         return PassResult::Throttled;
     }
-    let (web_base, device_id, anchor) = match io.identity().await {
+    let (web_base, device_id, anchor, under) = match io.identity().await {
         PollIdentity::Ready {
             web_base,
             device_id,
             anchor,
-        } => (web_base, device_id, anchor),
+            under,
+        } => (web_base, device_id, anchor, under),
         PollIdentity::Blocked(why) => {
             state.steady(now);
             if state.first_time(&format!("blocked:{why:?}")) {
@@ -459,7 +466,7 @@ pub(crate) async fn run_pass<I: RedeemIo>(
     // A code already collected is redeemed before asking for another.
     if let Some(held) = state.held.take() {
         if held.device_id == device_id && now < held.give_up_at {
-            return redeem_code(held, &web_base, state, now, io).await;
+            return redeem_code(held, &web_base, &under, state, now, io).await;
         }
         warn!(
             "pending_redeem: the authorized code for device {} expired before it could be \
@@ -483,7 +490,7 @@ pub(crate) async fn run_pass<I: RedeemIo>(
                 device_id,
                 give_up_at: now + CODE_LIFETIME,
             };
-            redeem_code(held, &web_base, state, now, io).await
+            redeem_code(held, &web_base, &under, state, now, io).await
         }
         failure => {
             let awaiting_operator = matches!(
@@ -516,12 +523,13 @@ pub(crate) async fn run_pass<I: RedeemIo>(
 async fn redeem_code<I: RedeemIo>(
     held: HeldCode,
     web_base: &str,
+    under: &LocalSignIn,
     state: &mut PollState,
     now: Instant,
     io: &I,
 ) -> PassResult {
     let device_id = &held.device_id;
-    let failure = match io.redeem(web_base, &held.code, device_id).await {
+    let failure = match io.redeem(web_base, &held.code, device_id, under).await {
         Ok(()) => {
             info!(
                 "pending_redeem: device {device_id} re-paired from an operator-authorized \
@@ -567,6 +575,9 @@ fn read_identity() -> PollIdentity {
         return PollIdentity::Blocked(Blocked::SharesPrimaryIdentity);
     }
     let auth = crate::auth::AuthManager::new();
+    let Ok(under) = auth.local_sign_in() else {
+        return PollIdentity::Blocked(Blocked::SignedOut);
+    };
     if auth.is_interactive_signed_out() {
         return PollIdentity::Blocked(Blocked::SignedOut);
     }
@@ -584,6 +595,7 @@ fn read_identity() -> PollIdentity {
             web_base,
             device_id,
             anchor,
+            under,
         },
         Ok(None) => PollIdentity::Blocked(Blocked::NoAnchor),
         Err(e) => {
@@ -614,17 +626,18 @@ impl RedeemIo for LiveIo {
         }
     }
 
-    /// The interactive command's redeem, persist and bring-online, EXCEPT its
-    /// clear of the sign-out marker: that command is an explicit local act, this is a
-    /// background path a remote operator triggers.
+    /// The interactive command's redeem, persist and kick, EXCEPT its clear of
+    /// the sign-out marker and its tier promotion: that command is an explicit
+    /// local act, this is a background path a remote operator triggers.
     async fn redeem(
         &self,
         web_base: &str,
         code: &RedeemCode,
         device_id: &str,
+        under: &LocalSignIn,
     ) -> Result<(), RedeemError> {
         use crate::commands::web_integration::{
-            bring_online_after_redeem, persist_redeemed_pairing, RedeemedBy,
+            kick_after_redeem, persist_redeemed_pairing, RedeemedBy,
         };
         use qontinui_runner_lib::pair::try_pair_with_pair_code;
         let (base, code, did) = (web_base.to_string(), code.clone(), device_id.to_string());
@@ -639,32 +652,37 @@ impl RedeemIo for LiveIo {
         // The code is spent from here on, so every failure is permanent.
         check_redeemed_device(resp.device_id.as_deref(), device_id)
             .map_err(RedeemError::permanent)?;
-        // Stores nothing if the local user signed out during the round trip.
-        persist_redeemed_pairing(&resp, RedeemedBy::WebOperator)
+        let by = RedeemedBy::WebOperator {
+            under: under.clone(),
+        };
+        persist_redeemed_pairing(&resp, by)
             .await
             .map_err(RedeemError::permanent)?;
         // A machine key the redeem answered with is stored by now; keeping it
         // alive after a pairing (qontinui-runner#2348) hooks in here.
-        bring_online_after_redeem("pending_redeem").await;
+        kick_after_redeem("pending_redeem").await;
         Ok(())
     }
 }
 
-/// The refresher's hook, called after a pass concluded. The claim runs in its
-/// own task: a code is handed out once, so once collected it must be redeemed
-/// and stored even if the refresher stops waiting for it.
+/// The refresher's hook, called after a pass concluded. Starts one claim and
+/// returns at once: a claim may wait on the network and on several locks, and
+/// the refresher must keep renewing the other slots meanwhile. A claim still
+/// running makes this one a no-op.
 ///
-/// A landed redeem kicks the refresher itself, so the caller needs no verdict.
-pub(crate) async fn claim_after_pass() {
+/// It runs on the app's runtime rather than the refresher's own, which is torn
+/// down with the refresher: a code is handed out once, so once collected it must
+/// be redeemed and stored. Only the process exiting ends it early.
+pub(crate) fn claim_after_pass() {
     static STATE: std::sync::OnceLock<tokio::sync::Mutex<PollState>> = std::sync::OnceLock::new();
-    let task = tokio::spawn(async {
-        let mut state = STATE.get_or_init(Default::default).lock().await;
+    tauri::async_runtime::spawn(async {
+        let Ok(mut state) = STATE.get_or_init(Default::default).try_lock() else {
+            info!("pending_redeem: the previous claim is still running; skipping this one");
+            return;
+        };
         let posture = coord_credential_posture().map(|s| s.posture);
-        run_pass(posture, &mut state, Instant::now(), &LiveIo).await
+        run_pass(posture, &mut state, Instant::now(), &LiveIo).await;
     });
-    if let Err(e) = task.await {
-        warn!("pending_redeem: the claim task failed: {e}");
-    }
 }
 
 #[cfg(test)]
@@ -674,7 +692,7 @@ mod tests {
         extract::{Path, State},
         http::{HeaderMap, StatusCode},
         response::{IntoResponse, Response},
-        routing::get,
+        routing::{get, post},
         Router,
     };
     use std::sync::{Arc, Mutex};
@@ -760,6 +778,21 @@ mod tests {
             last_auth: last_auth.clone(),
             last_path_device: last_path_device.clone(),
         };
+        let app = Router::new()
+            .route("/api/v1/devices/{device_id}/pending-redeem", get(handler))
+            .with_state(state);
+        let (base, shutdown) = serve(app);
+        Mock {
+            base,
+            hits,
+            last_auth,
+            last_path_device,
+            _shutdown: shutdown,
+        }
+    }
+
+    /// Serve `app` on its own thread and runtime until the sender is dropped.
+    fn serve(app: Router) -> (String, tokio::sync::oneshot::Sender<()>) {
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = std_listener.local_addr().expect("addr").port();
         std_listener.set_nonblocking(true).expect("nb");
@@ -770,9 +803,6 @@ mod tests {
                 .build()
                 .expect("rt");
             rt.block_on(async move {
-                let app: Router = Router::new()
-                    .route("/api/v1/devices/{device_id}/pending-redeem", get(handler))
-                    .with_state(state);
                 let listener =
                     tokio::net::TcpListener::from_std(std_listener).expect("tokio listener");
                 let _ = axum::serve(listener, app)
@@ -783,13 +813,7 @@ mod tests {
             });
         });
         std::thread::sleep(Duration::from_millis(50));
-        Mock {
-            base: format!("http://127.0.0.1:{port}"),
-            hits,
-            last_auth,
-            last_path_device,
-            _shutdown: tx,
-        }
+        (format!("http://127.0.0.1:{port}"), tx)
     }
 
     /// Serves a fixed identity and records the redeem it was asked for.
@@ -798,6 +822,8 @@ mod tests {
         identity_reads: Mutex<u32>,
         /// `(base, code, device)` per redeem.
         redeems: Mutex<Vec<(String, String, String)>>,
+        /// The sign-in the last redeem was asked to store under.
+        last_under: Mutex<Option<LocalSignIn>>,
         /// When set, `redeem` fails with this message behind a URL carrying the
         /// code, as the real redeem path's errors do.
         fail_with: Option<&'static str>,
@@ -816,7 +842,9 @@ mod tests {
             web_base: &str,
             code: &RedeemCode,
             device_id: &str,
+            under: &LocalSignIn,
         ) -> Result<(), RedeemError> {
+            *self.last_under.lock().unwrap() = Some(under.clone());
             self.redeems.lock().unwrap().push((
                 web_base.to_string(),
                 code.expose().to_string(),
@@ -841,6 +869,7 @@ mod tests {
                 identity,
                 identity_reads: Mutex::new(0),
                 redeems: Mutex::new(Vec::new()),
+                last_under: Mutex::new(None),
                 fail_with: None,
                 transient: false,
             }
@@ -851,6 +880,7 @@ mod tests {
                 web_base: web_base.to_string(),
                 device_id: DID.to_string(),
                 anchor: anchor.to_string(),
+                under: LocalSignIn::default(),
             })
         }
 
@@ -1114,10 +1144,12 @@ mod tests {
             PollIdentity::Ready {
                 device_id,
                 anchor: got,
+                under,
                 ..
             } => {
                 assert_eq!(device_id, DID);
                 assert!(got == anchor, "the held JWT is presented");
+                assert_eq!(under, auth.local_sign_in().unwrap());
             }
             PollIdentity::Blocked(why) => panic!("blocked: {why:?}"),
         }
@@ -1153,8 +1185,9 @@ mod tests {
             body.find(needle)
                 .unwrap_or_else(|| panic!("{needle} is in refresher_loop"))
         };
-        assert!(at("wait_for_pass_result(") < at("pending_redeem::claim_after_pass()"));
-        assert!(at("pending_redeem::claim_after_pass()") < at("wait_with_signals("));
+        // Called, not awaited: a stuck claim must not stop the refresher.
+        assert!(at("wait_for_pass_result(") < at("pending_redeem::claim_after_pass();"));
+        assert!(at("pending_redeem::claim_after_pass();") < at("wait_with_signals("));
     }
 
     /// A 200 with no usable code is a failure, never a redeem of nothing.
@@ -1277,14 +1310,111 @@ mod tests {
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {rel}: {e}"))
     }
 
-    /// Both redeem doors run the SAME two halves, persist then bring online; the
+    /// The real redeem against a web that refuses: which refusals keep the code,
+    /// and no log line of the pass spells it, though the error does.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_live_redeem_classifies_web_refusals_and_logs_no_code() {
+        /// A fixed identity in front of the live redeem.
+        struct LiveRedeem(PollIdentity);
+        impl RedeemIo for LiveRedeem {
+            async fn identity(&self) -> PollIdentity {
+                self.0.clone()
+            }
+            async fn redeem(
+                &self,
+                web_base: &str,
+                code: &RedeemCode,
+                device_id: &str,
+                under: &LocalSignIn,
+            ) -> Result<(), RedeemError> {
+                let result = LiveIo.redeem(web_base, code, device_id, under).await;
+                let failure = result.as_ref().err().expect("web refused the redeem");
+                assert!(
+                    failure.message.contains(CODE),
+                    "the raw error carries the code, so redaction is what this proves"
+                );
+                result
+            }
+        }
+
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(capture.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        for (status, body, want) in [
+            (503, "{}", PassResult::RedeemDeferred),
+            (
+                502,
+                r#"{"error":"X","coord_status":403}"#,
+                PassResult::RedeemFailed,
+            ),
+            (410, "{}", PassResult::RedeemFailed),
+        ] {
+            let answer = (StatusCode::from_u16(status).unwrap(), body);
+            let app = Router::new()
+                .route(
+                    "/api/v1/devices/{device_id}/pending-redeem",
+                    get(|| async { axum::Json(serde_json::json!({"code": CODE})) }),
+                )
+                .route(
+                    "/api/v1/devices/pair-codes/{code}/redeem",
+                    post(move || async move { answer }),
+                );
+            let (base, _shutdown) = serve(app);
+            let io = LiveRedeem(PollIdentity::Ready {
+                web_base: base,
+                device_id: DID.to_string(),
+                anchor: device_jwt(DID, now_unix() - 60),
+                under: LocalSignIn::default(),
+            });
+            let mut state = PollState::default();
+            let r = run_pass(EXPIRED, &mut state, Instant::now(), &io).await;
+            assert_eq!(r, want, "HTTP {status} {body}");
+            assert_eq!(state.held.is_some(), want == PassResult::RedeemDeferred);
+        }
+
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(logs.matches("<code>").count(), 3, "{logs}");
+        assert!(!logs.to_uppercase().contains(CODE), "leaked: {logs}");
+    }
+
+    /// A pass stores under the sign-in it started with, so one that lands during
+    /// the redeem is seen by the store.
+    #[tokio::test]
+    async fn a_redeem_stores_under_the_sign_in_the_pass_read() {
+        let amb = tempfile::tempdir().unwrap();
+        let storage = qontinui_runner_lib::secure_storage::SecureStorage::with_path(
+            amb.path().join("tokens.enc"),
+        )
+        .unwrap();
+        storage.clear_interactive_session().unwrap();
+        let signed_in = storage.local_sign_in().unwrap();
+        assert_ne!(signed_in, LocalSignIn::default());
+
+        let web = spawn_web(StatusCode::OK, Some(serde_json::json!({"code": CODE})));
+        let io = FakeIo::with(PollIdentity::Ready {
+            web_base: web.base.clone(),
+            device_id: DID.to_string(),
+            anchor: device_jwt(DID, now_unix() - 60),
+            under: signed_in.clone(),
+        });
+        run_pass(EXPIRED, &mut PollState::default(), Instant::now(), &io).await;
+        assert_eq!(*io.last_under.lock().unwrap(), Some(signed_in));
+    }
+
+    /// Both redeem doors run the SAME two halves, persist then kick; the
     /// background one persists as a web operator's, and only the interactive one
-    /// clears the sign-out marker. A network redeem cannot
-    /// be driven from a unit test, so this pins it at the source (the technique
-    /// the refresher's
+    /// clears the sign-out marker and promotes the tier. A redeem that succeeds
+    /// would write this machine's pairing, so this pins it at the source (the
+    /// technique the refresher's
     /// `every_in_process_re_pair_path_retires_the_stale_rejection_streak` uses).
     #[test]
     fn both_redeem_doors_share_one_core_and_only_the_interactive_one_ends_a_logout() {
+        const PROMOTION: &str = "promote_tier_to_account(";
         // `needles` occur in `body`, in this order.
         let in_order = |body: &str, needles: &[&str]| {
             let mut from = 0;
@@ -1309,11 +1439,17 @@ mod tests {
             &[
                 "pair_with_pair_code(",
                 "check_redeemed_device(",
-                "persist_redeemed_pairing(&resp, RedeemedBy::WebOperator)",
-                "bring_online_after_redeem(",
+                "RedeemedBy::WebOperator",
+                "persist_redeemed_pairing(&resp, by)",
+                "kick_after_redeem(",
             ],
         );
-        for forbidden in ["persist_pairing(", MARKER_CLEAR, "redeem_pair_code("] {
+        for forbidden in [
+            "persist_pairing(",
+            MARKER_CLEAR,
+            "redeem_pair_code(",
+            PROMOTION,
+        ] {
             assert!(!live.contains(forbidden), "background path: {forbidden}");
         }
 
@@ -1323,23 +1459,16 @@ mod tests {
             persist,
             &[
                 "RedeemedBy::LocalUser => persist_pairing(",
-                "RedeemedBy::WebOperator => persist_pairing_unattended(",
+                "RedeemedBy::WebOperator { under } =>",
+                "persist_pairing_unattended(",
             ],
         );
-        let online = item_body(&web, "pub(crate) async fn bring_online_after_redeem(");
-        in_order(
-            online,
-            &[
-                "promote_tier_to_account(",
-                "kick_cloud_relay(",
-                "kick_device_jwt_refresher(",
-            ],
-        );
-        for shared in [persist, online] {
-            assert!(
-                !shared.contains(MARKER_CLEAR),
-                "a shared half ends a logout"
-            );
+        let kick = item_body(&web, "pub(crate) async fn kick_after_redeem(");
+        in_order(kick, &["kick_cloud_relay(", "kick_device_jwt_refresher("]);
+        for shared in [persist, kick] {
+            for forbidden in [MARKER_CLEAR, PROMOTION] {
+                assert!(!shared.contains(forbidden), "a shared half: {forbidden}");
+            }
         }
         let interactive = item_body(&web, "pub async fn redeem_pair_code(");
         in_order(
@@ -1348,7 +1477,8 @@ mod tests {
                 "pair_with_pair_code(",
                 "persist_redeemed_pairing(&resp, RedeemedBy::LocalUser)",
                 MARKER_CLEAR,
-                "bring_online_after_redeem(",
+                PROMOTION,
+                "kick_after_redeem(",
             ],
         );
     }

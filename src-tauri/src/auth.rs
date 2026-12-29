@@ -1847,6 +1847,12 @@ impl AuthManager {
         Ok(stored)
     }
 
+    /// Who this machine is signed in as now. See
+    /// [`crate::secure_storage::LocalSignIn`].
+    pub fn local_sign_in(&self) -> Result<crate::secure_storage::LocalSignIn> {
+        self.secure_storage.local_sign_in()
+    }
+
     /// The newest device JWT held for `device_id`, expired or not. See
     /// [`SecureStorage::pending_redeem_anchor`].
     pub fn pending_redeem_anchor(&self, device_id: &str) -> Result<Option<String>> {
