@@ -474,6 +474,13 @@ export function groupAttemptConclusions(attempts) {
 }
 
 /**
+ * ci.yml's `repo-invariants` job: the `repo_lints` half of the ubuntu test leg,
+ * run on its own. Its rows are that leg's rows, so it counts as a Rust test job
+ * on the ubuntu platform.
+ */
+export const REPO_INVARIANTS_JOB = "Repo invariants (lint-as-test)";
+
+/**
  * Which matrix leg is this job? The matrix is `[ubuntu-22.04, windows-latest]`
  * and a flake on one platform only is a different defect, so the split is
  * load-bearing rather than cosmetic.
@@ -482,6 +489,7 @@ export function groupAttemptConclusions(attempts) {
  * @returns {string} the matrix value, or `"unknown"`
  */
 export function platformOfJobName(jobName) {
+  if (jobName === REPO_INVARIANTS_JOB) return "ubuntu-22.04";
   const m = /\(([^)]+)\)/.exec(String(jobName ?? ""));
   if (!m) return "unknown";
   const inner = m[1].trim();
@@ -489,13 +497,14 @@ export function platformOfJobName(jobName) {
 }
 
 /**
- * Is this one of the Rust `test` matrix jobs (`test (ubuntu-22.04)` etc)?
+ * Is this one of the Rust `test` matrix jobs (`test (ubuntu-22.04)` etc), or
+ * the ubuntu leg's lint half ({@link REPO_INVARIANTS_JOB})?
  *
  * @param {string} jobName
  * @returns {boolean}
  */
 export function isRustTestJob(jobName) {
-  return /^test \(/.test(String(jobName ?? ""));
+  return jobName === REPO_INVARIANTS_JOB || /^test \(/.test(String(jobName ?? ""));
 }
 
 /**

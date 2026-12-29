@@ -170,8 +170,9 @@ FN_LINE = re.compile(
 # the runner package by plan
 # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4) is
 # walked because that package opts into the same `[workspace.lints]` and the
-# clippy legs lint it with `-p runner-repo-tests --all-targets`.
-RATCHET_DIRS = ("src-tauri/src", "crates/runner-repo-tests/tests")
+# clippy legs lint it with `-p runner-repo-tests --all-targets`; so is
+# `crates/runner-repo-lints/tests` (the source-scanning guards), for the same reason.
+RATCHET_DIRS = ("src-tauri/src", "crates/runner-repo-tests/tests", "crates/runner-repo-lints/tests")
 # Single files outside those directories that the lints reach: the build
 # script is linted by `[lints]` like any other target (and is compiled again as
 # a test module through `#[path = "../build.rs"]`).

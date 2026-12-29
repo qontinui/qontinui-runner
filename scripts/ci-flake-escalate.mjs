@@ -428,7 +428,8 @@ export function selectEscalations(priors, { minOccurrences = DEFAULT_MIN_OCCURRE
  * The main-red arm over one CI run's jobs.
  *
  * @param {Array<{name: string, conclusion: string|null, logText: string|null}>} jobs
- *   every job of the run; only failed `test (…)` jobs with a log are read
+ *   every job of the run; only failed Rust test jobs (`isRustTestJob`) with a
+ *   log are read
  * @returns {{escalations: Array<{testId: string, mainRed: {shards: string[]}}>, unparsed: string[], capped: boolean, failingCount: number}}
  *   `unparsed` names failed test jobs whose log carried no recognisable cargo
  *   output — a compile error, a starved runner — which are NOT flakes and are

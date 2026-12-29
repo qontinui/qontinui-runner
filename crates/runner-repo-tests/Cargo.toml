@@ -3,7 +3,7 @@ name = "runner-repo-tests"
 version = "0.1.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
-description = "The runner repo's integration tests and source-scanning guards, outside the qontinui-runner package"
+description = "The runner repo's integration tests, outside the qontinui-runner package"
 # Never published: a test-only package.
 publish = false
 
@@ -18,6 +18,9 @@ publish = false
 # which reads `QONTINUI_TEST_BIN_DIR` and FAILS when the bin is missing or is
 # not a build of this tree's current source (per its cargo dep-info); CI builds all three in the same cargo
 # invocation as the test binaries.
+#
+# The guards that only read repository text live in `crates/runner-repo-lints`,
+# which does not depend on the runner.
 #
 # This package has no lib and no bin: every target is under `tests/`. Every
 # path a test reads is rooted at `CARGO_MANIFEST_DIR` through the helper in
@@ -34,18 +37,14 @@ workspace = true
 # `qontinui_pr_plan_phase_declaration`. Depending on a package's lib builds
 # none of its bins.
 qontinui-runner = { path = "../../src-tauri" }
-qontinui-types = { path = "../../../qontinui-schemas/rust" }
-glob-match = "0.2"
 regex = "1.10"
 reqwest = { version = "0.13", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-serde_yaml = "0.9"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
 # `qontinui_specs` seeds its embedded test database directly.
 tokio-postgres = "0.7"
-toml = "1"
 # The live `cli_probes` name each probe session.
 uuid = { version = "1", features = ["v4"] }
 

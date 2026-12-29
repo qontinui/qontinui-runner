@@ -378,7 +378,7 @@ jobs:
   # The router reads this repo's queued jobs carrying exactly the pool label set
   # (all three legs count); `--title` only names the summary row. The label set
   # is spelled here and in the forced arm of every Windows leg's `runs-on`;
-  # crates/runner-repo-tests/tests/repo_lints/ci_rust_test_steps_split.rs pins them equal.
+  # crates/runner-repo-lints/tests/repo_lints/ci_rust_test_steps_split.rs pins them equal.
   route-windows:
     if: ${{ github.event_name != 'pull_request' && vars.RUNNER_CI_WINDOWS_LANE == 'auto' }}
     # Light self-hosted lane with the ubuntu-latest fallback, exactly as `route`
@@ -864,8 +864,9 @@ jobs:
           # The runner's integration tests and source-scanning guards, moved
           # out of the runner package (plan
           # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
-          # Phase 4). Pinned by crates/runner-repo-tests/tests/repo_lints/ci_rust_test_steps_split.rs.
+          # Phase 4). Pinned by crates/runner-repo-lints/tests/repo_lints/ci_rust_test_steps_split.rs.
           cargo fmt -p runner-repo-tests -- --check
+          cargo fmt -p runner-repo-lints -- --check
 
       # SELF-HOSTED ONLY. Three things a hosted VM hands every job and a
       # persistent host has to be told:
@@ -1233,7 +1234,7 @@ jobs:
       # 2026-09-04-effect-calculus-joins-the-component-action-registry, Phase 1).
       # Re-derives the /control/components body by running the REAL
       # serializeComponent over the REAL Settings.tsx registration, and fails
-      # when it drifts from crates/runner-repo-tests/tests/fixtures/control-components-effect.json
+      # when it drifts from crates/runner-repo-lints/tests/fixtures/control-components-effect.json
       # -- the fixture the Rust test `component_effect_fixture` reads. Node-only
       # and sub-second, so it runs before the expensive steps.
       - name: Verify component-action effect fixture
@@ -1322,7 +1323,7 @@ jobs:
         # src-tauri), and `-D warnings`, so its own [lints] table's warn tiers
         # are fatal. The interim host CLI `qontinui-lifecycle` (same plan,
         # Phase 40; crates/session-lifecycle-cli) is linted the same way, for
-        # the same reasons. Pinned by crates/runner-repo-tests/tests/repo_lints/ci_rust_test_steps_split.rs.
+        # the same reasons. Pinned by crates/runner-repo-lints/tests/repo_lints/ci_rust_test_steps_split.rs.
         run: |
           cd src-tauri
           cargo clippy
@@ -1748,7 +1749,8 @@ jobs:
           # their binaries reach the run half and the ingest; their fixtures
           # are embedded at compile time, so the run half's `src-tauri` cwd
           # does not matter to them. `-p runner-repo-tests`: the runner's
-          # integration tests and source-scanning guards,
+          # integration tests, and `-p runner-repo-lints`, its source-scanning
+          # guards (the ubuntu run half leaves those to `repo-invariants`),
           # `coord_schema_authorship` among them; they find the three bins
           # through `QONTINUI_TEST_BIN_DIR`
           # (crates/runner-repo-tests/tests/common/mod.rs FAILS, never skips,
@@ -1761,7 +1763,7 @@ jobs:
           # fixtures are `include_str!`ed, so the `src-tauri` cwd is fine.
           # CARGO_TARGET_DIR is unset in this job, so the workspace's `target/`
           # is where cargo puts them. Pinned by the shape test.
-          cargo build --tests --verbose -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli -p runner-repo-tests -p qontinui-spec-check --bin mock_claude_cli --bin qontinui-pr --bin qontinui_specs --message-format=json-render-diagnostics 2>&1 | node "$GITHUB_WORKSPACE/scripts/ci/cargo-test-executables.mjs" | tee "$GITHUB_WORKSPACE/cargo-test-build.log"
+          cargo build --tests --verbose -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli -p runner-repo-tests -p runner-repo-lints -p qontinui-spec-check --bin mock_claude_cli --bin qontinui-pr --bin qontinui_specs --message-format=json-render-diagnostics 2>&1 | node "$GITHUB_WORKSPACE/scripts/ci/cargo-test-executables.mjs" | tee "$GITHUB_WORKSPACE/cargo-test-build.log"
           echo "QONTINUI_TEST_BIN_DIR=$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_ENV"
         shell: bash
 
@@ -1875,7 +1877,7 @@ jobs:
       #     slower, not a hang. That is main red with no code at fault.
       # 30 minutes is ~1.75x the slowest complete run above. It is still a
       # TEST clock — strictly below the 90-minute build bound, as
-      # `crates/runner-repo-tests/tests/repo_lints/ci_rust_test_steps_split.rs` pins — and the job cap
+      # `crates/runner-repo-lints/tests/repo_lints/ci_rust_test_steps_split.rs` pins — and the job cap
       # was raised to 200 with it (derivation at the job's `timeout-minutes`).
       # The next resize should look at that large-tree case first: shrinking
       # or isolating it is cheaper than another bound increase (coord finding
@@ -1925,7 +1927,7 @@ jobs:
       # stale inside a single PR. It will not stay true by itself:
       # recovering doctests needs a second cargo invocation, which is precisely
       # what pays the rebuild above. The day it stops being true is caught by
-      # `crates/runner-repo-tests/tests/repo_lints/lib_doctests_are_not_silently_skipped.rs`, which fails
+      # `crates/runner-repo-lints/tests/repo_lints/lib_doctests_are_not_silently_skipped.rs`, which fails
       # on any lib doctest this split would silently skip.
       - name: Run Rust tests
         id: run_rust_tests
@@ -1951,13 +1953,18 @@ jobs:
           # Elsewhere (self-hosted, macOS, Windows) zsh may be absent and a skip
           # stays a skip.
           QONTINUI_REQUIRE_ZSH_MARKS: ${{ (matrix.platform == 'ubuntu-22.04' && runner.environment == 'github-hosted') && '1' || '' }}
+          # The one test binary the `repo-invariants` job owns on Linux: it
+          # runs there, minutes in, instead of here after the full compile.
+          # The windows leg has no such job and runs it. Pinned equal to that
+          # job's test set by ci_rust_test_steps_split.rs.
+          TEST_BINARY_RUN_ELSEWHERE: ${{ matrix.platform == 'ubuntu-22.04' && 'repo_lints' || '' }}
         run: |
           # KEEP THIS `cd`. It looks dead — every recovered path below is
           # absolute — but it is now the ONLY thing reproducing cargo's own
           # contract that a test binary runs with its cwd set to the package
           # manifest directory. Delete it and any test reading a fixture by
           # relative path fails in a way that reads as a test bug rather than a
-          # workflow one. Pinned by crates/runner-repo-tests/tests/repo_lints/ci_rust_test_steps_split.rs.
+          # workflow one. Pinned by crates/runner-repo-lints/tests/repo_lints/ci_rust_test_steps_split.rs.
           #
           # The cwd is `src-tauri` for EVERY recovered binary, including
           # `runner-repo-tests`' — not that package's own manifest dir
@@ -1965,7 +1972,7 @@ jobs:
           # `cargo test -p runner-repo-tests` runs them. Those tests therefore
           # root every path at `CARGO_MANIFEST_DIR` through
           # crates/runner-repo-tests/tests/common/mod.rs and never at the cwd;
-          # crates/runner-repo-tests/tests/repo_lints/repo_tests_layout.rs pins that.
+          # crates/runner-repo-lints/tests/repo_lints/repo_tests_layout.rs pins that.
           cd src-tauri
           # `set -o pipefail` — see the build step. It carries the runner's exit
           # status out of the `| tee` below, so a failing binary reds this step.
@@ -1990,6 +1997,28 @@ jobs:
             exit 1
           fi
           echo "recovered ${#BINS[@]} test binaries from the build step"
+
+          # Set aside the binary another job runs. Exactly one must match: none
+          # means it was renamed and would now run twice, more than one means a
+          # test this leg still owns would run nowhere.
+          if [ -n "$TEST_BINARY_RUN_ELSEWHERE" ]; then
+            KEPT=()
+            set_aside=0
+            for b in "${BINS[@]}"; do
+              stem="${b##*/}"
+              if [ "${stem%-*}" = "$TEST_BINARY_RUN_ELSEWHERE" ]; then
+                set_aside=$((set_aside + 1))
+                echo "not run here, run by the repo-invariants job: $b"
+              else
+                KEPT+=("$b")
+              fi
+            done
+            if [ "$set_aside" -ne 1 ]; then
+              echo "::error title=Test set mismatch::expected exactly one \`$TEST_BINARY_RUN_ELSEWHERE\` test binary to leave to the repo-invariants job, found $set_aside."
+              exit 1
+            fi
+            BINS=("${KEPT[@]}")
+          fi
 
           # Emit cargo's own `Running \`<path>\`` announcement before each
           # binary. That line is not cosmetic: `binaryIdFromAnnouncementLine`
@@ -2960,7 +2989,8 @@ jobs:
       - name: Clippy check
         id: clippy
         # Lint levels come from the root Cargo.toml [workspace.lints.clippy],
-        # which src-tauri and crates/runner-repo-tests both opt into; T1 groups
+        # which src-tauri, crates/runner-repo-tests and crates/runner-repo-lints
+        # all opt into; T1 groups
         # are `deny` so a correctness lint fails this check. Unlike the `test`
         # job's ubuntu clippy, this one runs `--all-targets`: it is the per-PR
         # pass over #[cfg(test)] code, so a deny-tier lint in a test fails the
@@ -2977,10 +3007,10 @@ jobs:
         # Phase 4). `cd src-tauri && cargo clippy --all-targets` reaches only the
         # `qontinui-runner` package, so without it this per-PR pass over test
         # code would silently stop linting them. One invocation, both packages.
-        # Pinned by crates/runner-repo-tests/tests/repo_lints/ci_rust_test_steps_split.rs.
+        # Pinned by crates/runner-repo-lints/tests/repo_lints/ci_rust_test_steps_split.rs.
         run: |
           cd src-tauri
-          cargo clippy --all-targets -p qontinui-runner -p runner-repo-tests
+          cargo clippy --all-targets -p qontinui-runner -p runner-repo-tests -p runner-repo-lints
 
       # ci.yml's only release-profile compile, windows half, moved here off
       # `test (windows-latest)`'s critical path: see the comment on the `test`
@@ -3247,15 +3277,16 @@ jobs:
         run: python3 -I scripts/tests/test_windows_backstop_check.py
 
   # R19 Phase 2 — the main backstop's escape DETECTOR. Runs only on a push to
-  # `main`, after both test legs. When `test (windows-latest)` is red while
-  # `test (ubuntu-22.04)` passed, it reads the window (G, HEAD] and each
+  # `main`, after both test legs and `repo-invariants` (the ubuntu leg's lint
+  # half). When `test (windows-latest)` is red while both Linux jobs passed, it
+  # reads the window (G, HEAD] and each
   # land's `windows-deferral-manifest`; a land that was deferred (or a window
   # it cannot read) fails this job with an annotation naming the window, the
   # lands and the runbook scripts/ci/windows-candidate-deferral.md. Main is
   # already red in that case, so this adds no hold; it points the red-main
   # fixer at the escape procedure. It never sets the latch.
   windows-backstop-check:
-    needs: [test, test-windows]
+    needs: [test, repo-invariants, test-windows]
     if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     # coord-pools: [self-hosted, Linux, X64, qontinui, ram-2g] | [ubuntu-latest]
     runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
@@ -3275,7 +3306,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           LEG_RESULT: ${{ needs.test-windows.result }}
-          COUNTERPART_RESULT: ${{ needs.test.result }}
+          # The Linux counterpart of the windows leg is `test` AND
+          # `repo-invariants`: a lint that is red on both platforms is red
+          # in the latter only, and is not a Windows-only red. Only its
+          # `failure` counts: a cancelled lint job is no verdict, and must not
+          # hide a Windows-only red.
+          COUNTERPART_RESULT: ${{ needs.test.result == 'success' && needs['repo-invariants'].result == 'failure' && 'failure' || needs.test.result }}
         run: python3 -I scripts/ci/windows_backstop_check.py
 
   # Tests + clippy for the standalone workspace crates that the `test` job
@@ -3549,6 +3585,131 @@ jobs:
         timeout-minutes: 1
         shell: bash
         run: bash scripts/tests/test_frontend_tests_cpu.sh
+
+  # Lint-as-test lane: `crates/runner-repo-lints`, the source-scanning
+  # guards (workflow pins, call-site rosters, version lockstep, ...). They read
+  # repository text and link no runner code, yet they ran inside `Run Rust
+  # tests`, after the whole runner test compile: 62 of 166 red runner
+  # candidates in the plan's 30-day sample were one of them, first seen red
+  # more than 15 min in. Here they compile only their own small package, so a
+  # broken invariant reports in minutes and coord's early arm releases the
+  # merge slot then. Plan
+  # 2026-12-06-runner-candidate-ci-runs-its-long-suites-before-its-cheap-checks-so-a-red-candidate-holds-the-lane-longer,
+  # Phase 2, D2(b) and D3.
+  #
+  # The ubuntu `test` leg does NOT run them again (`Run Rust tests` sets that
+  # binary aside, and refuses when it is not exactly one); the windows leg
+  # still does. `ci_rust_test_steps_split.rs`
+  # `the_repo_lints_run_in_their_own_job_and_are_set_aside_only_on_ubuntu` pins
+  # that what is set aside there is exactly what runs here. So keep this job
+  # free of `needs`, `if` and `paths`: that is what makes it run on every event
+  # the ubuntu leg runs on.
+  repo-invariants:
+    name: Repo invariants (lint-as-test)
+    # Light self-hosted lane, the same expression as frontend-tests.
+    # coord-pools: [self-hosted, Linux, X64, qontinui, ram-16g] | [ubuntu-latest]
+    runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui","ram-16g"]' || '"ubuntu-latest"') }}
+    # UNMEASURED at introduction. The package is small (no runner, no Tauri),
+    # so checkout, toolchain and a cold compile dominate. The step's own
+    # 15 min bound must fire first: it ends in `failure`, which names the step
+    # and releases the merge slot, while the job cap ends in `cancelled`.
+    timeout-minutes: 30
+    env:
+      # nproc on a pool host is far above a hosted VM's 4. Pin the hosted value
+      # so both lanes run the same concurrency regime.
+      CARGO_BUILD_JOBS: 4
+      RUST_TEST_THREADS: 4
+      CARGO_INCREMENTAL: 0
+    steps:
+      # Full history, blobless: workspace_assumptions_are_enumerated.rs reads
+      # `merge-base HEAD origin/main`, as in the `test` job.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      # The `test` job's step of this name, for the one sibling this job checks
+      # out: a pool host keeps `_work` between jobs, and checkout-sibling
+      # refuses a destination that already exists. The job's own HOME keeps it
+      # off the account's shared ~/.cargo; its CARGO_HOME is emptied first for
+      # the reason the `security` job gives.
+      - name: "Self-hosted: clear the previous job's sibling checkout and give the job its own HOME"
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          parent="$(cd "$GITHUB_WORKSPACE/.." && pwd)"
+          rm -rf "${parent:?}/qontinui-schemas" "${RUNNER_TEMP:?}/cargo-home"
+          mkdir -p "$RUNNER_TEMP/home" "$RUNNER_TEMP/tmp"
+          {
+            echo "CARGO_HOME=$RUNNER_TEMP/cargo-home"
+            echo "HOME=$RUNNER_TEMP/home"
+            echo "TMPDIR=$RUNNER_TEMP/tmp"
+          } >> "$GITHUB_ENV"
+
+      - name: "Self-hosted Linux: ensure gh and jq"
+        if: runner.environment == 'self-hosted'
+        uses: ./.github/actions/ensure-gh-jq
+
+      # cargo loads the whole workspace even for `-p`, and src-tauri
+      # path-depends on ../../qontinui-schemas/*; qontinui-types is also this
+      # package's own dev-dependency.
+      - name: Check out sibling qontinui-schemas
+        uses: ./.github/actions/checkout-sibling
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "20"
+          package-manager-cache: false
+
+      - name: Setup Rust
+        uses: qontinui/qontinui-schemas/.github/actions/rust-toolchain-store@81ae9dfb7924f6b3f4f67edc684898b237d478c4
+
+      # As the `security` job's preflight: a missing `cc` is the host's red.
+      - name: "Host preflight: a C compiler for the test build"
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          if ! command -v cc >/dev/null; then
+            echo "::error title=self-hosted host not provisioned::runner '$RUNNER_NAME' lacks: cc (needed to link the repo lints). The HOST is at fault, not this change: provision it. RUNNER_CI_LIGHT_LANE=hosted keeps new runs off the pool."
+            exit 1
+          fi
+
+      # `-p runner-repo-lints` alone: naming any other package here could pull
+      # the runner's graph in and make this job slow again. `--locked`: cargo
+      # would otherwise rewrite a stale Cargo.lock before version_lockstep.rs
+      # reads it. `--verbose` prints the binary's path, from which the ingest
+      # and flake parsers take the `repo_lints::` prefix of each test id, and
+      # `cargo test --verbose` is the marker ci-flake-escalate.mjs finds this
+      # step by.
+      - name: Run the repo invariants
+        id: run_repo_invariants
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --verbose --locked -p runner-repo-lints 2>&1 | tee "$GITHUB_WORKSPACE/cargo-test-output.log"
+
+      # As the `test` job's `Report test results to coord (best-effort)`; named
+      # apart because ci-test-results-ingest.test.mjs finds that one by name.
+      # The shard stays `ubuntu-22.04`: these rows were the ubuntu leg's until
+      # they moved here, so each test keeps one history. Best-effort; it
+      # decides nothing.
+      - name: Report repo-invariant results to coord (best-effort)
+        if: always()
+        continue-on-error: true
+        shell: bash
+        env:
+          COORD_INGEST_TOKEN: ${{ secrets.COORD_INGEST_TOKEN }}
+          COORD_INGEST_BUDGET_MS: "60000"
+        run: |
+          node scripts/ci-test-results-ingest.mjs \
+            --log "$GITHUB_WORKSPACE/cargo-test-output.log" \
+            --repo "${{ github.repository }}" \
+            --head-sha "${{ github.event.pull_request.head.sha || github.sha }}" \
+            --shard "ubuntu-22.04" \
+            --gating-outcome "${{ steps.run_repo_invariants.outcome }}"
 
   # Phase 3 / F2 — debug test-fixtures seam gate.
   #

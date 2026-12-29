@@ -1,7 +1,12 @@
 //! Pins the layout plan 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests
-//! Phase 4 created: the runner's integration tests live HERE, not in
-//! `src-tauri/tests/`, and every one of them roots its paths at the package's
-//! one helper (`tests/common/mod.rs`).
+//! Phase 4 created: the runner's integration tests live in
+//! `crates/runner-repo-tests`, not in
+//! `src-tauri/tests/`, and every one of them roots its paths at the one
+//! shared helper (`crates/runner-repo-tests/tests/common/mod.rs`). Since plan
+//! 2026-12-06-runner-candidate-ci-runs-its-long-suites-before-its-cheap-checks-so-a-red-candidate-holds-the-lane-longer
+//! Phase 2 the source-scanning guards are a second package,
+//! `crates/runner-repo-lints` (this one), which must never depend on the
+//! runner; the checks below cover both.
 //!
 //! 1. `the_runner_package_has_no_integration_tests` — while the
 //!    `qontinui-runner` package has ANY integration test target, cargo builds
@@ -14,7 +19,7 @@
 //!    test binaries after `cd src-tauri`, while a local
 //!    `cargo test -p runner-repo-tests` runs them from `crates/runner-repo-tests`.
 //!    A path that depends on the working directory therefore resolves to two
-//!    different files on the two lanes. Every `.rs` file in this package's
+//!    different files on the two lanes. Every `.rs` file in either package's
 //!    `tests/` (including `common/`) is scanned for `env::current_dir` and for
 //!    a filesystem call handed a bare relative string literal.
 //! 3. `every_guard_is_compiled_and_every_other_target_is_listed` — Phase 5
@@ -26,6 +31,11 @@
 use crate::common;
 
 use std::path::{Path, PathBuf};
+
+/// `crates/runner-repo-tests`, the package whose tests may use runner code.
+fn repo_tests_dir() -> PathBuf {
+    common::repo_root().join("crates/runner-repo-tests")
+}
 
 fn rs_files_under(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -52,7 +62,7 @@ fn the_runner_package_has_no_integration_tests() {
         "src-tauri/tests/ holds .rs files again: {:?}. While the qontinui-runner package has \
          any integration test, `cargo test --no-run` compiles and links its non-test bins too. \
          Put a guard that only reads repository text in \
-         crates/runner-repo-tests/tests/repo_lints/ (`use crate::common;` and a `mod` line in its \
+         crates/runner-repo-lints/tests/repo_lints/ (`use crate::common;` and a `mod` line in its \
          main.rs), and any other test in crates/runner-repo-tests/tests/ (`mod common;` and a \
          SEPARATE_TARGETS entry) (plan \
          2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4).",
@@ -181,16 +191,25 @@ fn cwd_relative_reads(text: &str) -> Vec<String> {
 
 #[test]
 fn no_test_reads_a_path_relative_to_the_working_directory() {
-    let tests_dir = common::package_dir().join("tests");
     let mut files = Vec::new();
-    rs_files_under(&tests_dir, &mut files);
+    for tests_dir in [
+        common::package_dir().join("tests"),
+        repo_tests_dir().join("tests"),
+    ] {
+        let before = files.len();
+        rs_files_under(&tests_dir, &mut files);
+        assert!(
+            files.len() > before,
+            "found no .rs file under {}",
+            tests_dir.display()
+        );
+    }
     files.sort();
     // Vacuity floor: the move brought 25 test files plus `common/mod.rs`.
     assert!(
         files.len() >= 20,
-        "scanned only {} files under {} — the walk lost the tree",
-        files.len(),
-        tests_dir.display()
+        "scanned only {} files — the walk lost the tree",
+        files.len()
     );
 
     let this_file = Path::new(file!())
@@ -212,14 +231,15 @@ fn no_test_reads_a_path_relative_to_the_working_directory() {
     assert!(
         offenders.is_empty(),
         "these lines resolve a path against the process's working directory, which is \
-         src-tauri/ in CI and crates/runner-repo-tests/ locally; root them with \
+         src-tauri/ in CI and the package's own directory locally; root them with \
          `common::runner_src_tauri()` / `common::repo_root()` / `common::package_dir()` \
          instead:\n  {}",
         offenders.join("\n  ")
     );
 }
 
-/// The test targets that are NOT part of `repo_lints`, each with why.
+/// The test targets of `crates/runner-repo-tests`, each with why it is NOT a
+/// `repo_lints` guard.
 const SEPARATE_TARGETS: [(&str, &str); 8] = [
     (
         "arena_cap_holds",
@@ -305,9 +325,10 @@ fn subdirs_of(dir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn every_guard_is_compiled_and_every_other_target_is_listed() {
-    let tests_dir = common::package_dir().join("tests");
+    let lints_dir = common::package_dir().join("tests");
+    let tests_dir = repo_tests_dir().join("tests");
 
-    let lints = tests_dir.join("repo_lints");
+    let lints = lints_dir.join("repo_lints");
     let main_path = lints.join("main.rs");
     let main_rs = std::fs::read_to_string(&main_path)
         .unwrap_or_else(|e| panic!("read {}: {e}", main_path.display()));
@@ -332,6 +353,7 @@ fn every_guard_is_compiled_and_every_other_target_is_listed() {
     );
     let mut uncompiled: Vec<String> = subdirs_of(&tests_dir)
         .iter()
+        .chain(&subdirs_of(&lints_dir))
         .filter(|p| !p.join("main.rs").is_file())
         .map(|p| common::repo_rel(p))
         .collect();
@@ -339,8 +361,8 @@ fn every_guard_is_compiled_and_every_other_target_is_listed() {
     assert_eq!(
         uncompiled,
         [
+            "crates/runner-repo-lints/tests/fixtures",
             "crates/runner-repo-tests/tests/common",
-            "crates/runner-repo-tests/tests/fixtures",
         ],
         "cargo builds no test target from a tests/<dir>/ without a main.rs, so a test in one \
          does not run"
@@ -358,23 +380,21 @@ fn every_guard_is_compiled_and_every_other_target_is_listed() {
         );
     }
 
-    let manifest_path = common::package_dir().join("Cargo.toml");
-    let manifest = std::fs::read_to_string(&manifest_path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", manifest_path.display()));
-    let manifest: toml::Value = toml::from_str(&manifest)
-        .unwrap_or_else(|e| panic!("parse {}: {e}", manifest_path.display()));
-    assert!(
-        manifest.get("test").is_none(),
-        "{} declares a [[test]] target, which this check cannot see in tests/",
-        manifest_path.display()
-    );
+    for package in [common::package_dir(), repo_tests_dir()] {
+        let manifest_path = package.join("Cargo.toml");
+        assert!(
+            read_manifest(&manifest_path).get("test").is_none(),
+            "{} declares a [[test]] target, which this check cannot see in tests/",
+            manifest_path.display()
+        );
+    }
 
     // Cargo builds one binary per top-level file and per `<dir>/main.rs`.
     let mut targets = rs_stems_in(&tests_dir);
     targets.extend(
         subdirs_of(&tests_dir)
             .into_iter()
-            .filter(|p| p.join("main.rs").is_file() && *p != lints)
+            .filter(|p| p.join("main.rs").is_file())
             .map(|p| {
                 p.file_name()
                     .and_then(|s| s.to_str())
@@ -387,13 +407,96 @@ fn every_guard_is_compiled_and_every_other_target_is_listed() {
     assert_eq!(
         targets,
         listed,
-        "the test targets in {} other than repo_lints (left) and SEPARATE_TARGETS (right) differ. \
+        "the test targets in {} (left) and SEPARATE_TARGETS (right) differ. \
          Each such file or `<dir>/main.rs` is one more binary to link on every platform. A guard \
-         that only reads repository text goes in tests/repo_lints/ with a `mod` line in its \
+         that only reads repository text goes in crates/runner-repo-lints/tests/repo_lints/ with a `mod` line in its \
          main.rs; a test that needs its own binary is added to SEPARATE_TARGETS, sorted, with \
          the reason",
         tests_dir.display()
     );
+}
+
+fn read_manifest(path: &Path) -> toml::Value {
+    let text =
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    toml::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()))
+}
+
+/// Every dependency table of a manifest: the three kinds, and the same three
+/// under each `[target.<cfg>]`.
+fn dependency_tables(manifest: &toml::Value) -> Vec<&toml::Table> {
+    const KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+    let targets = manifest
+        .get("target")
+        .and_then(|t| t.as_table())
+        .into_iter()
+        .flat_map(|t| t.values());
+    std::iter::once(manifest)
+        .chain(targets)
+        .flat_map(|scope| KINDS.iter().filter_map(|k| scope.get(k)?.as_table()))
+        .collect()
+}
+
+/// Why `manifest` may not be the lint package's, one line per offender. Cargo
+/// builds every dev-dependency of a package for any of its test targets, so ONE
+/// path into this repo can bring the runner's whole graph into the
+/// `repo-invariants` job. An in-repo path is refused outright rather than
+/// followed: no guard needs one, and the check then holds however deep the
+/// dependency reaches.
+fn runner_reaching_dependencies(manifest: &toml::Value) -> Vec<String> {
+    let mut found = Vec::new();
+    for table in dependency_tables(manifest) {
+        for (name, spec) in table {
+            let package = spec.get("package").and_then(|p| p.as_str()).unwrap_or(name);
+            let path = spec.get("path").and_then(|p| p.as_str()).unwrap_or("");
+            if package == "qontinui-runner" {
+                found.push(format!("{name}: is the runner package"));
+            } else if spec.get("workspace").is_some() {
+                found.push(format!(
+                    "{name}: is inherited, so its path is not visible here"
+                ));
+            } else if !path.is_empty() && !path.starts_with("../../../qontinui-schemas/") {
+                found.push(format!("{name}: path {path} is inside this repo"));
+            }
+        }
+    }
+    found
+}
+
+/// Plan `2026-12-06-runner-candidate-ci-runs-its-long-suites-before-its-cheap-checks-so-a-red-candidate-holds-the-lane-longer`
+/// D2(b): the guards stay cheap only while their package builds no runner code.
+#[test]
+fn the_lint_package_never_depends_on_the_runner() {
+    let path = common::package_dir().join("Cargo.toml");
+    let manifest = read_manifest(&path);
+    assert!(
+        !dependency_tables(&manifest).is_empty(),
+        "read no dependency table from {}",
+        path.display()
+    );
+    assert_eq!(
+        runner_reaching_dependencies(&manifest),
+        Vec::<String>::new(),
+        "crates/runner-repo-lints must not reach the runner: ci.yml's `repo-invariants` job \
+         would compile it, and a broken invariant would report as late as before. A test that \
+         needs runner code belongs in crates/runner-repo-tests"
+    );
+
+    for bad in [
+        "[dev-dependencies]\nqontinui-runner = { path = \"../../src-tauri\" }",
+        "[dependencies]\nr = { package = \"qontinui-runner\", version = \"1\" }",
+        "[dev-dependencies]\nlib = { path = \"../../src-tauri/clorinde\" }",
+        "[dev-dependencies]\nrunner-repo-tests = { path = \"../runner-repo-tests\" }",
+        "[target.'cfg(unix)'.dev-dependencies]\nx = { path = \"../runner-stats\" }",
+        "[build-dependencies]\ny = { workspace = true }",
+    ] {
+        let manifest: toml::Value = toml::from_str(bad).expect("fixture parses");
+        assert_eq!(
+            runner_reaching_dependencies(&manifest).len(),
+            1,
+            "missed: {bad}"
+        );
+    }
 }
 
 #[test]

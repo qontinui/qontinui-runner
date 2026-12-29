@@ -14,7 +14,7 @@ Plan: qontinui-dev-notes
 | Rules | `scripts/ci/windows-relevance.toml` | What sends a candidate to a full run. Only ever ADD to it without a new PASS. |
 | Arm / latch | repo variable `RUNNER_CI_WINDOWS_CANDIDATE_DEFERRAL` | `armed` defers; unset, `shadow` or `latched` runs the leg. |
 | Backstop health | inside `windows_scope.py` | Any main push whose `test (windows-latest)` ended in anything but `success` suspends deferral until a LATER main push passes it; a main sha with no verdict past T_max = 24 h suspends too. No write needed. |
-| `windows-backstop-check` | `ci.yml`, push to `main` only | Fails with `windows-deferral escape candidate` (or `escape UNKNOWN`) when `test (windows-latest)` is red, `test (ubuntu-22.04)` passed, and a land in the window was deferred (or the window could not be read). |
+| `windows-backstop-check` | `ci.yml`, push to `main` only | Fails with `windows-deferral escape candidate` (or `escape UNKNOWN`) when `test (windows-latest)` is red, `test (ubuntu-22.04)` passed and `Repo invariants (lint-as-test)` (that leg's lint half) did not fail, and a land in the window was deferred (or the window could not be read). |
 
 Version 1 defers only `test (windows-latest)`. `Clippy (windows)` and `Holder crates (windows-latest)`
 run on every candidate, so a red in either is never an escape of this lever.

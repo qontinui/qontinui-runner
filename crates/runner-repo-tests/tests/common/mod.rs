@@ -1,4 +1,5 @@
-//! The ONE path root for every test in this package.
+//! The ONE path root for every test in this package and in
+//! `crates/runner-repo-lints`, whose `repo_lints/main.rs` includes this file by path.
 //!
 //! These tests moved out of `src-tauri/tests/` (plan
 //! 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4).
@@ -11,12 +12,13 @@
 //! `std::env::current_dir` or a bare relative path.
 //!
 //! Each separate test target that needs it includes this module with `mod common;`, and
-//! `repo_lints/main.rs` includes it once for all its guards. Each uses a subset
+//! `crates/runner-repo-lints/tests/repo_lints/main.rs` includes it once for all its guards. Each uses a subset
 //! of it; `dead_code` is allowed workspace-wide, so the unused rest is silent.
 
 use std::path::{Path, PathBuf};
 
-/// This package's own directory, `crates/runner-repo-tests`.
+/// The including package's own directory: `crates/runner-repo-tests`, or
+/// `crates/runner-repo-lints` when that package's guards include this file.
 pub fn package_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -34,7 +36,7 @@ pub fn repo_root() -> PathBuf {
     package_dir()
         .parent()
         .and_then(Path::parent)
-        .expect("crates/runner-repo-tests always sits two levels below the repo root")
+        .expect("the including package always sits two levels below the repo root")
         .to_path_buf()
 }
 

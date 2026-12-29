@@ -464,6 +464,7 @@ Workflows in `.github/workflows/` split into three tiers. The authoritative list
   - The token to write: `<stem>#<job-key>` for a job; `<stem>#workflow` for a change outside `jobs:`; and in a **composite action** under `.github/actions/**` there are no jobs at all, so it is always `<stem>#workflow`, with `<stem>` the action's *directory* name. `scripts/check_untimed_subprocess.py` is Python, so it is compared as a whole file: any edit to it, a comment included, needs `alters-a-gate` and the line `Gate-Change: check_untimed_subprocess#file`. When in doubt, read the guard's log — it prints the exact directive lines it wants.
 
   So this red *is* meant to be cleared by the author. What must never be "fixed" is the underlying weakening: declare the change honestly, because the guard computes the surface diff from trusted `main` and contradicts a false declaration. It is a visibility guarantee, not a permission one — an earlier version of this bullet described an operator-review arm that was deliberately retired, on the reasoning that routing routine CI work through a human click both stalls agents and trains the operator to rubber-stamp.
+- `ci.yml` → `Repo invariants (lint-as-test)`, the `repo-invariants` job: `cargo test -p runner-repo-lints`, the source-scanning guards, on their own so that a broken invariant reports in minutes rather than after the full test compile. It is not in the ruleset yet, but its red is still yours to fix: coord's merge train reads every check row and refuses it, and the required `test (windows-latest)` leg runs the same guards. The ubuntu `test` leg leaves them to this job.
 - `clippy-tiers.yml` → `Clippy nightly (unscoped, all-targets)` + `Clippy diff-scoped (advisory)`. Ubuntu-only, advisory by design; not a substitute for either blocking clippy context above.
 - `reproducibility-gate.yml`, `atlas-schema-check.yml`, `page-spec-paths.yml`, `frontend-coverage-producer.yml`.
 - `qontinui-types-drift.yml` — advisory **on your PR**, but read the next section before treating its `main` red as someone else's problem. Its `push` half is not advisory to anything.
@@ -484,7 +485,7 @@ So `gh workflow run <workflow> --ref main` — the obvious way to refresh a stal
 
 **"PRs are landing" is not evidence the gate is clear.** `main-red` is consulted at **enqueue**, not at land. Already-queued PRs sail through a frozen red while every new one is refused, so the train looks alive from the outside the entire time.
 
-The remedy, and the invariant that makes it available: every paths-filtered workflow lists **its own file** in its `paths:`, so editing the workflow is itself a valid thaw — landing that edit fires a fresh `push` run. That also means a PR editing a paths-filtered gate actually runs the gate, instead of landing unexercised. `crates/runner-repo-tests/tests/repo_lints/workflow_paths_self_inclusion.rs` enforces both halves; if you add a `paths:` filter, add the workflow's own path to it.
+The remedy, and the invariant that makes it available: every paths-filtered workflow lists **its own file** in its `paths:`, so editing the workflow is itself a valid thaw — landing that edit fires a fresh `push` run. That also means a PR editing a paths-filtered gate actually runs the gate, instead of landing unexercised. `crates/runner-repo-lints/tests/repo_lints/workflow_paths_self_inclusion.rs` enforces both halves; if you add a `paths:` filter, add the workflow's own path to it.
 
 Use a dispatch to learn whether a drift is really fixed. Use a push to tell coord.
 
@@ -536,8 +537,11 @@ cd src-tauri && cargo fmt -- --check && cargo clippy -- -D warnings && cargo che
 # Rust tests (the slow one — only when relevant)
 cd src-tauri && cargo test --bin qontinui-runner
 
-# The repo's integration tests and source-scanning guards (version lockstep,
-# workflow pins, coord_schema_authorship, ...). They live in their own package,
+# The source-scanning guards (version lockstep, workflow pins, ...). They read
+# repository text and compile no runner code.
+cargo test -p runner-repo-lints
+
+# The repo's integration tests (coord_schema_authorship, ...). They live in their own package,
 # crates/runner-repo-tests, so `cargo test` from src-tauri no longer runs them.
 # Some of them execute runner bins, which must be built first; a missing bin,
 # or one that is not a build of this tree's current source (per the dep-info

@@ -32,11 +32,17 @@ members = [
     # compiling the runner's non-test bins (plan
     # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4).
     "crates/runner-repo-tests",
+    # The source-scanning guards, in a package that never depends on the runner,
+    # so ci.yml's `repo-invariants` job runs them without compiling it (plan
+    # 2026-12-06-runner-candidate-ci-runs-its-long-suites-before-its-cheap-checks-so-a-red-candidate-holds-the-lane-longer,
+    # Phase 2).
+    "crates/runner-repo-lints",
 ]
 resolver = "2"
 
-# Lint tiers for the two packages that opt in with `[lints] workspace = true`:
-# `src-tauri` (qontinui-runner) and `crates/runner-repo-tests`. Moved here from
+# Lint tiers for the three packages that opt in with `[lints] workspace = true`:
+# `src-tauri` (qontinui-runner), `crates/runner-repo-tests` and
+# `crates/runner-repo-lints`. Moved here from
 # `src-tauri/Cargo.toml` (plan
 # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4) so
 # the runner and its relocated integration tests share ONE table and cannot
@@ -273,7 +279,7 @@ debug-assertions = false
 # becomes atomic -- the pointee is still only ever dereferenced on the main
 # thread, so this adds no new soundness assumption, it only removes a data race.
 #
-# `crates/runner-repo-tests/tests/repo_lints/tao_arc_patch_active.rs` fails the build if this patch ever stops
+# `crates/runner-repo-lints/tests/repo_lints/tao_arc_patch_active.rs` fails the build if this patch ever stops
 # applying (e.g. a tauri bump moves the tree to a tao version this doesn't
 # match), if tao is not 0.37.2, or if the vendored source loses any of the
 # three changes -- without that guard the crash would silently return.

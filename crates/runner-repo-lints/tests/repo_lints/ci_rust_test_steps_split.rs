@@ -52,7 +52,7 @@
 //! bounds EXIST and that the run bound stays the smaller of the two.
 //!
 //! Sibling precedent, and the file to copy when adding another of these:
-//! `crates/runner-repo-tests/tests/repo_lints/workflow_paths_self_inclusion.rs`.
+//! `crates/runner-repo-lints/tests/repo_lints/workflow_paths_self_inclusion.rs`.
 
 use crate::common;
 
@@ -290,6 +290,7 @@ fn rust_tests_are_built_and_run_in_separate_bounded_steps() {
         "-p session-lifecycle",
         "-p session-lifecycle-cli",
         "-p runner-repo-tests",
+        "-p runner-repo-lints",
         "-p qontinui-spec-check",
     ] {
         let name = package.trim_start_matches("-p ");
@@ -1115,7 +1116,11 @@ fn the_session_lifecycle_kernel_is_formatted_and_linted_in_the_required_job() {
     // 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase
     // 4) is formatted here too; it is not clippy'd in `Clippy check` (that is
     // `clippy-windows`' `--all-targets` pass), so it is not in PACKAGES.
-    for package in PACKAGES.iter().copied().chain(["runner-repo-tests"]) {
+    for package in PACKAGES
+        .iter()
+        .copied()
+        .chain(["runner-repo-tests", "runner-repo-lints"])
+    {
         let line = format!("cargo fmt -p {package} -- --check");
         assert!(
             fmt.lines().any(|l| l.trim() == line),
@@ -3075,21 +3080,24 @@ fn the_ci_node_lane_tests_the_moved_package_and_builds_its_bins_first() {
             "-p",
             "qontinui-runner",
             "-p",
-            "runner-repo-tests"
+            "runner-repo-tests",
+            "-p",
+            "runner-repo-lints"
         ],
-        "`rust-test` must test both the runner package and runner-repo-tests"
+        "`rust-test` must test the runner package, runner-repo-tests and runner-repo-lints"
     );
     assert!(
         bins_at < test_at,
         "`rust-test-bins` must run before `rust-test`"
     );
     let (_, fmt) = named("rust-fmt");
-    assert!(
-        fmt.windows(2)
-            .any(|w| w[0] == "-p" && w[1] == "runner-repo-tests"),
-        "`rust-fmt` must format-check runner-repo-tests: a bare `cargo fmt` from \
-         src-tauri reaches only the runner package (got {fmt:?})"
-    );
+    for package in ["runner-repo-tests", "runner-repo-lints"] {
+        assert!(
+            fmt.windows(2).any(|w| w[0] == "-p" && w[1] == package),
+            "`rust-fmt` must format-check {package}: a bare `cargo fmt` from \
+             src-tauri reaches only the runner package (got {fmt:?})"
+        );
+    }
 
     // test-timings.yml: the bins build is separate from `cargo nextest list`.
     let timings_path = repo_root()
@@ -3126,7 +3134,7 @@ fn clippy_windows_lints_the_moved_integration_tests() {
         .find(|l| l.starts_with("cargo clippy"))
         .unwrap_or_else(|| panic!("`clippy-windows` runs no cargo clippy:\n{body}"));
     let tokens: Vec<&str> = clippy_line.split_whitespace().collect();
-    for package in ["qontinui-runner", "runner-repo-tests"] {
+    for package in ["qontinui-runner", "runner-repo-tests", "runner-repo-lints"] {
         assert!(
             tokens.windows(2).any(|w| w == ["-p", package]),
             "`clippy-windows` must lint `-p {package}`: {clippy_line}"
@@ -3164,6 +3172,7 @@ fn the_runner_and_its_tests_share_the_workspace_lint_table() {
     for member in [
         "src-tauri/Cargo.toml",
         "crates/runner-repo-tests/Cargo.toml",
+        "crates/runner-repo-lints/Cargo.toml",
     ] {
         let manifest = read(member);
         let lints = manifest.get("lints").expect("a [lints] table");
@@ -3225,6 +3234,135 @@ fn the_ci_integrity_guard_runs_right_after_checkout() {
     );
 }
 
+/// Plan `2026-12-06-runner-candidate-ci-runs-its-long-suites-before-its-cheap-checks-so-a-red-candidate-holds-the-lane-longer`
+/// D2(b) and D3: the source-scanning guards run in their own job, minutes in,
+/// and the ubuntu `test` leg sets their binary aside. Union equality across the
+/// lanes is certified here on every run: what `Run Rust tests` sets aside must
+/// be exactly the test targets of the package `repo-invariants` runs, on the
+/// ubuntu leg only, and that job must run whenever the ubuntu leg does.
+#[test]
+fn the_repo_lints_run_in_their_own_job_and_are_set_aside_only_on_ubuntu() {
+    const JOB: &str = "repo-invariants";
+    const INVARIANTS: &str = "Run the repo invariants";
+    const PACKAGE: &str = "runner-repo-lints";
+    let doc = ci_workflow();
+    let job = doc
+        .get("jobs")
+        .and_then(|j| j.get(JOB))
+        .unwrap_or_else(|| panic!("ci.yml has no `{JOB}` job"));
+
+    // 1. It runs on every event the ubuntu leg runs on, and its red counts.
+    assert_eq!(
+        job.get("name").and_then(|v| v.as_str()),
+        Some("Repo invariants (lint-as-test)")
+    );
+    for key in ["needs", "if", "strategy", "continue-on-error"] {
+        assert!(
+            job.get(key).is_none(),
+            "`{JOB}` must carry no `{key}`: the ubuntu `test` leg does not run these guards, \
+             so a way for this job to be skipped or ignored is a way for them not to gate"
+        );
+    }
+    assert_eq!(
+        job_runs_on(&doc, JOB),
+        job_runs_on(&doc, "frontend-tests"),
+        "`{JOB}` runs on the light lane, on `frontend-tests`' expression"
+    );
+
+    // 2. It runs that one package, unfiltered, before nothing that compiles
+    //    the runner.
+    let steps = job_steps(&doc, JOB);
+    let step = find_step(&steps, INVARIANTS);
+    for key in ["if", "continue-on-error"] {
+        assert!(step.get(key).is_none(), "`{INVARIANTS}` carries `{key}`");
+    }
+    assert_eq!(step.get("shell").and_then(|v| v.as_str()), Some("bash"));
+    assert_eq!(
+        command_lines(step, INVARIANTS).trim(),
+        format!(
+            "set -o pipefail\ncargo test --verbose --locked -p {PACKAGE} 2>&1 | tee \"$GITHUB_WORKSPACE/cargo-test-output.log\""
+        ),
+        "`{INVARIANTS}` must run every test of `{PACKAGE}` and nothing else: a filter would \
+         drop a guard that no other Linux job runs"
+    );
+    for s in &steps {
+        let label = step_name(s).unwrap_or("<unnamed>").to_string();
+        if label != INVARIANTS && s.get("run").is_some() {
+            assert!(
+                !CARGO_INVOCATION.is_match(&command_lines(s, &label)),
+                "`{JOB}` step `{label}` runs cargo; this job compiles `{PACKAGE}` only"
+            );
+        }
+    }
+
+    // 3. The package's test targets are exactly what the ubuntu leg sets aside.
+    let tests_dir = common::package_dir().join("tests");
+    let mut targets: Vec<String> = std::fs::read_dir(&tests_dir)
+        .unwrap_or_else(|e| panic!("read_dir {}: {e}", tests_dir.display()))
+        .map(|entry| entry.expect("dir entry").path())
+        .filter(|p| {
+            p.join("main.rs").is_file() || p.extension().and_then(|e| e.to_str()) == Some("rs")
+        })
+        .map(|p| {
+            p.file_stem()
+                .and_then(|s| s.to_str())
+                .expect("test target names are UTF-8")
+                .to_owned()
+        })
+        .collect();
+    targets.sort();
+    assert_eq!(
+        targets,
+        ["repo_lints"],
+        "`{PACKAGE}` must hold exactly the one test binary the ubuntu `test` leg sets aside; \
+         any other would run there as well"
+    );
+    let test_steps = job_steps(&doc, "test");
+    let run = find_step(&test_steps, RUN);
+    assert_eq!(
+        run.get("env")
+            .and_then(|e| e.get("TEST_BINARY_RUN_ELSEWHERE"))
+            .and_then(|v| v.as_str()),
+        Some("${{ matrix.platform == 'ubuntu-22.04' && 'repo_lints' || '' }}"),
+        "`{RUN}` sets aside `repo_lints` on the ubuntu leg only: the windows leg has no other \
+         job that runs it"
+    );
+    let body = command_lines(run, RUN);
+    // The whole block, so neither the refusal nor the reassignment can go
+    // while the conditions stay.
+    const SET_ASIDE: &str = r#"if [ -n "$TEST_BINARY_RUN_ELSEWHERE" ]; then
+  KEPT=()
+  set_aside=0
+  for b in "${BINS[@]}"; do
+    stem="${b##*/}"
+    if [ "${stem%-*}" = "$TEST_BINARY_RUN_ELSEWHERE" ]; then
+      set_aside=$((set_aside + 1))
+      echo "not run here, run by the repo-invariants job: $b"
+    else
+      KEPT+=("$b")
+    fi
+  done
+  if [ "$set_aside" -ne 1 ]; then
+    echo "::error title=Test set mismatch::expected exactly one \`$TEST_BINARY_RUN_ELSEWHERE\` test binary to leave to the repo-invariants job, found $set_aside."
+    exit 1
+  fi
+  BINS=("${KEPT[@]}")
+fi
+"#;
+    assert!(
+        body.contains(SET_ASIDE),
+        "`{RUN}` must set aside exactly one binary, by its whole name, or refuse. Its block is \
+         pinned verbatim; update SET_ASIDE with it"
+    );
+
+    // 4. No other package builds a test binary of that name.
+    let twin = common::repo_root().join("crates/runner-repo-tests/tests/repo_lints");
+    assert!(
+        !twin.exists() && !twin.with_extension("rs").exists(),
+        "runner-repo-tests must not hold a `repo_lints` target too"
+    );
+}
+
 /// R19 Phases 1-2 (plan
 /// `2026-12-12-runner-merge-candidates-defer-the-windows-legs-that-already-ran-on-the-pull-request`;
 /// served `testing` `a-platform-leg-deferral-is-certified-by-its-paired-lanes`).
@@ -3280,7 +3418,18 @@ fn the_windows_deferral_selector_is_shadow_and_the_backstop_watches_main() {
 
     let mut needs = job_needs(&doc, "windows-backstop-check");
     needs.sort();
-    assert_eq!(needs, ["test", "test-windows"]);
+    assert_eq!(needs, ["repo-invariants", "test", "test-windows"]);
+    // The lints are red in `repo-invariants`, not `test`, on Linux: reading
+    // `test` alone would call a both-platform lint red a Windows-only escape.
+    let backstop = job_steps(&doc, "windows-backstop-check");
+    let counterpart = backstop
+        .iter()
+        .find_map(|s| s.get("env")?.get("COUNTERPART_RESULT")?.as_str())
+        .expect("`windows-backstop-check` passes COUNTERPART_RESULT");
+    assert_eq!(
+        counterpart,
+        "${{ needs.test.result == 'success' && needs['repo-invariants'].result == 'failure' && 'failure' || needs.test.result }}"
+    );
     let backstop_if = doc
         .get("jobs")
         .and_then(|j| j.get("windows-backstop-check"))

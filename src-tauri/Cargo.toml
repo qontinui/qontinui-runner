@@ -498,7 +498,8 @@ path = "src/bin/qontinui_shim.rs"
 
 [lints]
 # The tiers live in the workspace root's `[workspace.lints]`, shared with
-# `crates/runner-repo-tests` so the runner's integration tests keep the same
+# `crates/runner-repo-tests` and `crates/runner-repo-lints` so the runner's
+# integration tests and repo lints keep the same
 # deny/warn levels they had inside the runner package (plan
 # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4).
 workspace = true

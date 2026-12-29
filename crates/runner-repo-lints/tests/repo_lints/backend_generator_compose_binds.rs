@@ -11,12 +11,12 @@
 //! to name `127.0.0.1`: as the first field of the short form
 //! (`IP:HOST:CONTAINER`), or as `host_ip` in the long form.
 //!
-//! # Why it lives in `runner-repo-tests`
+//! # Why it lives in `runner-repo-lints`
 //!
 //! The generator's Docker-backed tests are `#[ignore]`, and CI does not build the
 //! generator crate: the Rust test job names its packages, and the generator is
-//! not one of them. The required `test` check runs this package's tests, so a
-//! test here is one that actually runs.
+//! not one of them. ci.yml's `repo-invariants` job and the windows
+//! `test` leg run this package's tests, so a test here is one that actually runs.
 //!
 //! # Not vacuous
 //!

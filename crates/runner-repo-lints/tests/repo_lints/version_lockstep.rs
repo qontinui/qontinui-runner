@@ -5,7 +5,8 @@
 //! diff across four files. Nothing enforced that all four moved together — the
 //! invariant lived only in the bump PR's description, which is exactly the
 //! place a future bump will not read. This test is that enforcement, and it
-//! runs inside the existing `cargo test` job, so it needs no workflow edit.
+//! runs with the other repo lints (ci.yml `repo-invariants`), so it needs no
+//! workflow edit.
 //!
 //! # The four sites, and what each one actually feeds
 //!
@@ -49,8 +50,7 @@ use std::path::{Path, PathBuf};
 /// `env!("CARGO_PKG_VERSION")` compiles to.
 ///
 /// Parsed from the manifest rather than read through `CARGO_PKG_VERSION`:
-/// this test lives in `crates/runner-repo-tests` (plan
-/// 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4),
+/// this test lives in `crates/runner-repo-lints`,
 /// where `CARGO_PKG_VERSION` is THIS package's version, not the runner's.
 fn runner_manifest_version() -> String {
     let path = common::runner_src_tauri().join("Cargo.toml");

@@ -436,8 +436,9 @@ echo "[pre-push] cargo fmt (auto-apply)"
 # The trees fmt formats: the runner package (cwd) and the runner's relocated
 # integration tests, `crates/runner-repo-tests` (plan
 # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests, Phase 4),
-# which a bare `cargo fmt` from src-tauri does not reach.
-FMT_PATHS=(src-tauri crates/runner-repo-tests)
+# and its source-scanning guards, `crates/runner-repo-lints`, neither of which
+# a bare `cargo fmt` from src-tauri reaches.
+FMT_PATHS=(src-tauri crates/runner-repo-tests crates/runner-repo-lints)
 fmt_fingerprint() {
   git -C "$ROOT" diff HEAD -- "${FMT_PATHS[@]}" | git hash-object --stdin || echo "unavailable"
 }
@@ -464,9 +465,9 @@ dirty_hashes() {
 dirty_hashes_before="$(dirty_hashes)"
 
 fmt_rc=0
-# One invocation, both packages: a bare `cargo fmt` from src-tauri reaches only
+# One invocation, all three packages: a bare `cargo fmt` from src-tauri reaches only
 # qontinui-runner, not the relocated integration tests (FMT_PATHS above).
-cargo fmt -p qontinui-runner -p runner-repo-tests || fmt_rc=$?
+cargo fmt -p qontinui-runner -p runner-repo-tests -p runner-repo-lints || fmt_rc=$?
 if [[ "$fmt_rc" -ne 0 ]]; then
   # Formatting never blocks (T2 above). A parse error fmt trips on is either in
   # the pushed code — clippy below reports it as a compile error — or in an

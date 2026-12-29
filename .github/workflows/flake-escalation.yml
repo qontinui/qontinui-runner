@@ -400,7 +400,7 @@ jobs:
           # `runner-repo-tests` executes, in one invocation. `cargo build`
           # prints no `Executable` lines; the filter writes them, as in ci.yml.
           cargo build -p qontinui-pty-holder
-          cargo build --tests --verbose -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli -p runner-repo-tests -p qontinui-spec-check --bin mock_claude_cli --bin qontinui-pr --bin qontinui_specs --message-format=json-render-diagnostics 2>&1 | node "$GITHUB_WORKSPACE/scripts/ci/cargo-test-executables.mjs" | tee "$GITHUB_WORKSPACE/cargo-test-build.log" | tail -n 20
+          cargo build --tests --verbose -p qontinui-runner -p session-lifecycle -p session-lifecycle-cli -p runner-repo-tests -p runner-repo-lints -p qontinui-spec-check --bin mock_claude_cli --bin qontinui-pr --bin qontinui_specs --message-format=json-render-diagnostics 2>&1 | node "$GITHUB_WORKSPACE/scripts/ci/cargo-test-executables.mjs" | tee "$GITHUB_WORKSPACE/cargo-test-build.log" | tail -n 20
           echo "QONTINUI_TEST_BIN_DIR=$GITHUB_WORKSPACE/target/debug" >> "$GITHUB_ENV"
 
       # The census proper. `--exe-list` carries the executables recovered

@@ -357,6 +357,7 @@ jobs:
           # 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
           # Phase 4), which a bare `cargo fmt` from src-tauri does not reach.
           cargo fmt -p runner-repo-tests -- --check
+          cargo fmt -p runner-repo-lints -- --check
 
       - name: Clippy check
         run: |

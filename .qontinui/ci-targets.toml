@@ -68,7 +68,7 @@
 # verdicts, so they create no sharing. They observe only their own config.
 #
 # MAINTENANCE. Enforced in part by
-# crates/runner-repo-tests/tests/repo_lints/ci_targets_map_covers_every_gating_job.rs: every gating
+# crates/runner-repo-lints/tests/repo_lints/ci_targets_map_covers_every_gating_job.rs: every gating
 # job has a target, every target names a gating job, every literal path
 # exists, and every file a trigger-level `paths:` / `paths-ignore:` filter
 # fires on is observed by that job's target. The rest of re-scoping is not mechanical.
@@ -173,7 +173,7 @@ observes = [
 # vite.config.ts, tsconfig.json, tsconfig.node.json, eslint.config.js,
 # scripts/frontend-provenance.mjs (imported by vite.config.ts),
 # scripts/capture-component-effect-fixture.cjs and
-# crates/runner-repo-tests/tests/fixtures/control-components-effect.json (the effect
+# crates/runner-repo-lints/tests/fixtures/control-components-effect.json (the effect
 # fixture), scripts/tui-repaint-generator.{mjs,d.mts}
 # (src/components/terminal/transportCorpus.ts), specs/pages/**
 # (src/specs/specs.compile.test.ts), and the literal-path reads by *.test.ts:
@@ -182,6 +182,16 @@ observes = [
 # src-tauri/src/session/session_lifecycle_store.rs,
 # src-tauri/src/commands/web_integration.rs.
 name = "frontend-tests"
+observes = [
+  "**",
+]
+
+[[targets]]
+# Repo invariants (lint-as-test): cargo test -p runner-repo-lints, the
+# source-scanning guards. Between them they read the whole repo (every
+# workflow, src-tauri/src, src, scripts, docs, crates, the lockfiles), and
+# `workspace_assumptions_are_enumerated` walks the tracked tree.
+name = "repo-invariants"
 observes = [
   "**",
 ]

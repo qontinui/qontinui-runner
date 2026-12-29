@@ -1235,7 +1235,7 @@ HOOK_RC=$?
 check "QONTINUI_PREPUSH_SKIP=1 -> exit 0" "0" "$HOOK_RC"
 # The shim records each invocation's argv, so the two halves are separable.
 # Only the subcommand is compared: fmt names its packages
-# (`fmt -p qontinui-runner -p runner-repo-tests`).
+# (`fmt -p qontinui-runner -p runner-repo-tests -p runner-repo-lints`).
 # Spelled as ONE comparison of the actual subcommand list: an `&& echo x ||
 # echo x` pair reads like an assertion and cannot fail.
 check "QONTINUI_PREPUSH_SKIP=1 -> fmt ran and clippy did not" \

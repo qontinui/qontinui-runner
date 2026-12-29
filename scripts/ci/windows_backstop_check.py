@@ -8,7 +8,9 @@ LATCH AND THE REVERT") and `finished-criteria`
 plans/2026-12-12-runner-merge-candidates-defer-the-windows-legs-that-already-ran-on-the-pull-request.md
 (Phase 2). Runbook: scripts/ci/windows-candidate-deferral.md.
 
-Runs only on a push to `main`, after `test` and `test-windows`. It is a
+Runs only on a push to `main`, after `test`, `repo-invariants` (the ubuntu
+leg's lint half) and `test-windows`. The counterpart below is red when either
+Linux job is. It is a
 DETECTOR: it decides nothing about any candidate, and it never sets the
 latch (a job token cannot write repo variables; the runbook does).
 

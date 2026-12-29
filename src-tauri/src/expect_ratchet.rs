@@ -8,8 +8,8 @@
 //! `clippy::string_slice` and replaced the single-lint `row_get_ratchet.rs`.
 //! The design is qontinui-coord's `crates/coord/src/expect_ratchet.rs`
 //! (qontinui-coord#2164), with this repo's walk (`src-tauri/src` +
-//! `crates/runner-repo-tests/tests` + `src-tauri/build.rs`, `clorinde`
-//! excluded) and its
+//! `crates/runner-repo-tests/tests` + `crates/runner-repo-lints/tests` +
+//! `src-tauri/build.rs`, `clorinde` excluded) and its
 //! `clippy.toml` shadow check.
 //!
 //! The mechanism is the same for every entry of [`RATCHETS`]. A panic class
@@ -202,8 +202,13 @@ mod tests {
     /// `RATCHET_DIRS` in `scripts/row-get-expect-sweep.py`.
     /// The integration tests moved to `crates/runner-repo-tests/tests` (plan
     /// 2026-12-02-runner-ci-duration-compile-less-and-evaluate-pg-tests,
-    /// Phase 4); that package opts into the same `[workspace.lints]`.
-    const DIRS: [&str; 2] = ["src-tauri/src", "crates/runner-repo-tests/tests"];
+    /// Phase 4), and the source-scanning guards to `crates/runner-repo-lints/tests`;
+    /// both packages opt into the same `[workspace.lints]`.
+    const DIRS: [&str; 3] = [
+        "src-tauri/src",
+        "crates/runner-repo-tests/tests",
+        "crates/runner-repo-lints/tests",
+    ];
     /// Directory names skipped anywhere in the walk — lockstep with
     /// `EXCLUDED_DIR_NAMES` in the sweep script.
     const EXCLUDED_DIR_NAMES: [&str; 1] = ["clorinde"];

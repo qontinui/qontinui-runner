@@ -415,9 +415,11 @@ test("platformOfJobName reads the matrix leg out of the job name", () => {
   assert.equal(platformOfJobName("test (ubuntu-22.04)"), "ubuntu-22.04");
   assert.equal(platformOfJobName("test (windows-latest)"), "windows-latest");
   assert.equal(platformOfJobName("security"), "unknown");
+  assert.equal(platformOfJobName("Repo invariants (lint-as-test)"), "ubuntu-22.04");
 });
 
-test("isRustTestJob matches only the Rust test matrix jobs", () => {
+test("isRustTestJob matches only the Rust test matrix jobs and the repo-invariants job", () => {
+  assert.equal(isRustTestJob("Repo invariants (lint-as-test)"), true);
   assert.equal(isRustTestJob("test (ubuntu-22.04)"), true);
   assert.equal(isRustTestJob("test (windows-latest)"), true);
   assert.equal(isRustTestJob("Frontend unit tests (vitest)"), false);

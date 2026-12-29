@@ -1,0 +1,36 @@
+[package]
+name = "runner-repo-lints"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-or-later"
+description = "The runner repo's source-scanning guards, in a package that never compiles the runner"
+# Never published: a test-only package.
+publish = false
+
+# Why this package exists (plan
+# 2026-12-06-runner-candidate-ci-runs-its-long-suites-before-its-cheap-checks-so-a-red-candidate-holds-the-lane-longer,
+# D2(b)): these guards read repository text and need no runner code, but they
+# ran inside `Run Rust tests`, after the whole runner test compile. ci.yml's
+# `repo-invariants` job builds and runs this package alone, so a broken
+# invariant reports in minutes.
+#
+# NEVER add `qontinui-runner`, or anything whose own dependencies reach
+# `src-tauri`, here: cargo builds every dev-dependency for any test target, so
+# one such line makes that job compile the runner and its whole graph.
+# `repo_tests_layout.rs` `the_lint_package_never_depends_on_the_runner` fails
+# on it. A test that needs runner code or a runner bin belongs in
+# `crates/runner-repo-tests`.
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+# `component_effect_fixture` deserializes a captured body into its types.
+qontinui-types = { path = "../../../qontinui-schemas/rust" }
+glob-match = "0.2"
+regex = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tempfile = "3"
+toml = "1"
