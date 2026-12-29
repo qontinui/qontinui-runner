@@ -1,6 +1,7 @@
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { createSharedPoll, useIsReading, useSharedPoll } from "./sharedPoll";
 import type { CommandResponse } from "./types";
 
 export interface TranscriptSession {
@@ -69,111 +70,65 @@ export interface UseTranscriptSessionsResult {
   loadMessages: (sessionId: string) => Promise<TranscriptMessage[]>;
 }
 
-export function useTranscriptSessions(): UseTranscriptSessionsResult {
-  const [sessions, setSessions] = useState<TranscriptSession[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const didLoad = useRef(false);
+interface TranscriptList {
+  sessions: TranscriptSession[];
+  error: string | null;
+}
 
-  const fetchSessions = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+/**
+ * A new session shows up within two periods: the runner answers with the list it
+ * has and only then looks for new ones.
+ */
+const LIST_POLL_MS = 30_000;
+
+const transcriptPoll = createSharedPoll<TranscriptList>({
+  initial: { sessions: [], error: null },
+  periodMs: LIST_POLL_MS,
+  async read(_ids, previous) {
     try {
       const result = await invoke<CommandResponse>("transcript_list_sessions");
       if (result.success && result.data) {
-        setSessions(result.data as TranscriptSession[]);
-      } else {
-        setError(result.message || "Failed to load sessions");
+        return { sessions: result.data as TranscriptSession[], error: null };
       }
+      return { ...previous, error: result.message || "Failed to load sessions" };
     } catch (err) {
-      setError(`Failed to load sessions: ${err}`);
-    } finally {
-      setLoading(false);
+      return { ...previous, error: `Failed to load sessions: ${err}` };
     }
-  }, []);
+  },
+});
 
-  // Load sessions on mount
-  useEffect(() => {
-    if (!didLoad.current) {
-      didLoad.current = true;
-      fetchSessions();
-    }
-  }, [fetchSessions]);
-
-  // Immediate refetch when the debug-gated test-fixtures seam mutates the
-  // injected-session registry (seed / inject / clear). The 30s poll below is
-  // visibility-gated — a hidden or backgrounded window never ticks — so
-  // without this event an acceptance driver that seeds or clears a scenario
-  // would not see the StatusStrip update until the window regains focus.
-  // Real builds without the seam never emit the event, so this is inert in
-  // production.
-  useEffect(() => {
-    const unlistenPromise = listen("test-fixtures-injected-changed", () => {
-      fetchSessions();
+async function loadMessages(sessionId: string): Promise<TranscriptMessage[]> {
+  try {
+    const result = await invoke<CommandResponse>("transcript_read_session", {
+      sessionId,
     });
+    if (result.success && result.data) {
+      return result.data as TranscriptMessage[];
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Every Claude transcript on this machine. The list is the same for every
+ * Terminal page and can be close to a megabyte, so the pages share one read.
+ */
+export function useTranscriptSessions(): UseTranscriptSessionsResult {
+  const { sessions, error } = useSharedPoll(transcriptPoll);
+  const loading = useIsReading(transcriptPoll);
+
+  // Read at once when the debug-gated test-fixtures seam changes the injected
+  // sessions (seed / inject / clear), so an acceptance driver does not wait for
+  // the next poll to see them. Real builds without the seam never emit the
+  // event, so this is inert in production.
+  useEffect(() => {
+    const unlistenPromise = listen("test-fixtures-injected-changed", transcriptPoll.refresh);
     return () => {
       void unlistenPromise.then((unlisten) => unlisten());
     };
-  }, [fetchSessions]);
-
-  // Auto-refresh every 30 seconds to pick up newly created sessions.
-  // Pause when the page is hidden (minimized window or backgrounded tab) to avoid
-  // wasted backend scans, and do an immediate fetch when it becomes visible again.
-  useEffect(() => {
-    let interval: ReturnType<typeof setInterval> | null = null;
-
-    const start = () => {
-      if (interval === null) {
-        interval = setInterval(fetchSessions, 30_000);
-      }
-    };
-
-    const stop = () => {
-      if (interval !== null) {
-        clearInterval(interval);
-        interval = null;
-      }
-    };
-
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === "hidden") {
-        stop();
-      } else {
-        fetchSessions();
-        start();
-      }
-    };
-
-    if (document.visibilityState !== "hidden") {
-      start();
-    }
-    document.addEventListener("visibilitychange", handleVisibilityChange);
-
-    return () => {
-      document.removeEventListener("visibilitychange", handleVisibilityChange);
-      stop();
-    };
-  }, [fetchSessions]);
-
-  const loadMessages = useCallback(async (sessionId: string): Promise<TranscriptMessage[]> => {
-    try {
-      const result = await invoke<CommandResponse>("transcript_read_session", {
-        sessionId,
-      });
-      if (result.success && result.data) {
-        return result.data as TranscriptMessage[];
-      }
-      return [];
-    } catch {
-      return [];
-    }
   }, []);
 
-  return {
-    sessions,
-    loading,
-    error,
-    refresh: fetchSessions,
-    loadMessages,
-  };
+  return { sessions, loading, error, refresh: transcriptPoll.refresh, loadMessages };
 }
