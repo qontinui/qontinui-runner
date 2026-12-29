@@ -13,6 +13,7 @@
 //! table and listed in `mod.rs::sdk_manifest_routes_are_exposed_by_runner`'s
 //! `runner_only_baseline` allow-list.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::{
@@ -24,6 +25,7 @@ use tracing::debug;
 
 use crate::mcp::types::{ApiResponse, ApiState};
 use crate::tauri_command_audit::{self, CommandFireEvent};
+use qontinui_runner_lib::command_lane;
 
 /// Query parameters for the audit-trail endpoint.
 ///
@@ -43,29 +45,37 @@ pub struct TauriCommandHistoryQuery {
     pub command: Option<String>,
 }
 
-/// Response payload — a flat events array wrapped in the standard envelope.
+/// Response payload, wrapped in the standard envelope.
 #[derive(Debug, serde::Serialize)]
 pub struct TauriCommandHistoryResponse {
+    /// The newest commands, filtered.
     pub events: Vec<CommandFireEvent>,
+    /// How often each command has run since the start. Not filtered: read it
+    /// twice to see what ran in between, which `events` is too short for.
+    pub runs: BTreeMap<String, u64>,
 }
 
 /// `GET /ui-bridge/control/tauri-command-history`
 ///
 /// Returns the (filtered) snapshot of the global Tauri command-fire ring
-/// buffer. Never fails — an empty or lock-poisoned buffer just yields
-/// `events: []`.
+/// buffer, and the number of runs per command. Never fails — an empty or
+/// lock-poisoned buffer just yields `events: []`.
 pub async fn ui_bridge_tauri_command_history_handler(
     State(_state): State<Arc<ApiState>>,
     Query(query): Query<TauriCommandHistoryQuery>,
 ) -> Json<ApiResponse<TauriCommandHistoryResponse>> {
     let events = tauri_command_audit::query(query.since, query.command.as_deref());
+    let runs = command_lane::started().map(|lane| lane.runs());
     debug!(
         since = ?query.since,
         command = ?query.command,
         count = events.len(),
         "ui_bridge tauri-command-history query",
     );
-    Json(ApiResponse::success(TauriCommandHistoryResponse { events }))
+    Json(ApiResponse::success(TauriCommandHistoryResponse {
+        events,
+        runs: runs.unwrap_or_default(),
+    }))
 }
 
 pub fn routes() -> axum::Router<Arc<ApiState>> {

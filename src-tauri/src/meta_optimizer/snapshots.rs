@@ -461,9 +461,8 @@ pub fn get_latest_baseline(
 ///
 /// Call this from async Tauri commands or other async contexts. The sync
 /// [`get_latest_baseline`] relies on `tokio::runtime::Handle::current()`
-/// and aborts the process with a non-unwinding panic when invoked on a
-/// sync Tauri command thread that has no ambient runtime — which happens
-/// any time a `#[tauri::command] pub fn ...` reaches this helper.
+/// and panics on a thread that has no ambient runtime, which is what every
+/// `#[tauri::command] pub fn ...` runs on.
 pub async fn get_latest_baseline_async(
     pg_db: &Arc<PgDb>,
     category: WorkflowCategory,
@@ -544,9 +543,8 @@ pub fn get_progress_summary(
 /// Async-native variant of [`get_progress_summary`]. Safe to call from
 /// sync Tauri commands (after making the command itself `async`). The
 /// sync `get_progress_summary` chain ultimately hits
-/// `Handle::current().block_on(...)` at multiple points — each one will
-/// abort the process if no tokio runtime is attached to the calling
-/// thread.
+/// `Handle::current().block_on(...)` at multiple points — each one panics
+/// if no tokio runtime is attached to the calling thread.
 pub async fn get_progress_summary_async(
     pg_db: &Arc<PgDb>,
     category: WorkflowCategory,

@@ -15,6 +15,8 @@ use tauri::plugin::{Builder as PluginBuilder, TauriPlugin};
 use tauri::Runtime;
 use tracing::{error, info, warn};
 
+use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
+
 use super::CommandResponse;
 
 /// AI output entry structure (matches TypeScript AiOutputEntry)
@@ -561,7 +563,13 @@ pub fn get_ai_output_log_path_cmd() -> CommandResponse {
 /// Load all AI output entries from the log file
 /// Used to restore conversation history on app startup
 #[tauri::command]
-pub fn load_ai_output_log() -> CommandResponse {
+pub async fn load_ai_output_log() -> Result<CommandResponse, String> {
+    spawn_blocking_tracked(read_ai_output_log)
+        .await
+        .map_err(|e| format!("AI output log task panicked: {e}"))
+}
+
+fn read_ai_output_log() -> CommandResponse {
     let log_path = get_ai_output_log_path();
 
     // Both generations, oldest first — a rotation must not blank the restored

@@ -1642,12 +1642,28 @@ pub fn terminal_cleanup_scrollback(
 /// scrollback preview (last lines), and page association. Used by the
 /// session reorganization feature.
 #[tauri::command]
-pub fn terminal_collect_session_metadata(
+pub async fn terminal_collect_session_metadata(
     terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
     page_ids: Vec<String>,
     max_scrollback_lines: Option<usize>,
 ) -> Result<CommandResponse, String> {
-    let max_lines = max_scrollback_lines.unwrap_or(20);
+    let terminal_manager = terminal_manager.inner().clone();
+    spawn_blocking_tracked(move || {
+        session_metadata(
+            &terminal_manager,
+            &page_ids,
+            max_scrollback_lines.unwrap_or(20),
+        )
+    })
+    .await
+    .map_err(|e| format!("session metadata task panicked: {e}"))
+}
+
+fn session_metadata(
+    terminal_manager: &TerminalManager,
+    page_ids: &[String],
+    max_lines: usize,
+) -> CommandResponse {
     let terminals = terminal_manager.list();
 
     let mut sessions = Vec::new();
@@ -1685,14 +1701,14 @@ pub fn terminal_collect_session_metadata(
         }));
     }
 
-    Ok(CommandResponse {
+    CommandResponse {
         success: true,
         message: None,
         data: Some(serde_json::json!({
             "sessions": sessions,
             "page_ids": page_ids,
         })),
-    })
+    }
 }
 
 /// Record (or refresh) a Claude terminal session in the durable,

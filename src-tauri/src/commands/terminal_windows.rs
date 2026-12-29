@@ -522,9 +522,16 @@ pub fn auto_close_owner_window_if_empty(
         return; // docked session, or main — never auto-close
     }
     // Drop this session's ownership first (its PTY just died), then test the
-    // window for remaining tabs. `assign_session(.., "main")` removes the
-    // explicit entry; emit the reassignment so any window views stay in sync.
-    if let Some(from) = assignments.assign_session(terminal_id, MAIN_WINDOW_LABEL) {
+    // window for remaining tabs. Assigning to "main" removes the explicit
+    // entry; emit the reassignment so any window views stay in sync.
+    let docked = assignments.assign_session_if_open(terminal_id, MAIN_WINDOW_LABEL);
+    if let Err(error) = &docked {
+        tracing::warn!(
+            error,
+            "auto_close_owner_window_if_empty: the session keeps its owner"
+        );
+    }
+    if let Ok(Some(from)) = docked {
         let payload = SessionAssignmentChanged {
             session_id: terminal_id.to_string(),
             from: Some(from),
@@ -540,23 +547,13 @@ pub fn auto_close_owner_window_if_empty(
         // empty owner map does NOT mean an empty window). Leave it open.
         return;
     }
-    // The owner pop-out is now empty: destroy the OS window and prune the
-    // record so the boot-restore loop won't resurrect it. We destroy() rather
-    // than close() because close() only REQUESTS a close that WebView2 may never
-    // finish, leaving the pop-out visible on screen (observed live: `EnumWindows`
-    // still reported it `[vis]` after a successful close()). destroy() forces the
-    // teardown; the central `CloseRequested` handler still fires (and emits
-    // `window-closed`) before the window is gone.
-    if let Some(win) = app.get_webview_window(&owner) {
-        if let Err(e) = win.destroy() {
-            tracing::warn!(window = %owner, error = %e, "auto_close_owner_window_if_empty: destroy failed");
-        }
-    }
-    let pruned = assignments.prune_empty_pop_outs();
+    // The pop-out is empty now. Its record goes with it, or the boot-restore loop
+    // would resurrect it. Only its own: another pop-out can be open and empty,
+    // and without a record it would count as closed.
+    handle_window_close(app, &owner);
     tracing::info!(
         window = %owner,
         terminal_id = %terminal_id,
-        pruned = ?pruned,
         "auto-closed empty pop-out on clean session exit"
     );
 }
@@ -678,7 +675,8 @@ pub async fn close_terminal_window(app: tauri::AppHandle, label: String) -> Resu
 
 /// Move a session (terminalId) to a window ("move tab to window N", or back to
 /// "main"). Persists the new owner and emits `session-assignment-changed`.
-/// A no-op assignment (already owned by `window_label`) emits nothing.
+/// A no-op assignment (already owned by `window_label`) emits nothing. A window
+/// that has closed is refused.
 #[tauri::command]
 pub async fn assign_session_to_window(
     app: tauri::AppHandle,
@@ -686,7 +684,7 @@ pub async fn assign_session_to_window(
     session_id: String,
     window_label: String,
 ) -> Result<(), String> {
-    if let Some(from) = assignments.assign_session(&session_id, &window_label) {
+    if let Some(from) = assignments.assign_session_if_open(&session_id, &window_label)? {
         let payload = SessionAssignmentChanged {
             session_id,
             from: Some(from),
@@ -788,7 +786,8 @@ pub async fn open_elevated_terminal() -> Result<(), String> {
 }
 
 /// Central handling of a pop-out window closing — called from `main.rs`'s
-/// `on_window_event` `CloseRequested` for any non-`"main"` window. Reassigns
+/// `on_window_event` `CloseRequested` for any non-`"main"` window, and for one
+/// that closes itself ([`auto_close_owner_window_if_empty`]). Reassigns
 /// the closing window's sessions to `"main"` (never orphans a PTY), emits one
 /// `session-assignment-changed` per moved session, then `window-closed`.
 ///

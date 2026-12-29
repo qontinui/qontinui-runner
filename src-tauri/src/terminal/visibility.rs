@@ -42,8 +42,9 @@
 //! the next byte, so the tail of a burst (the part carrying the prompt that
 //! moves a state chip) would sit undelivered until the session spoke again —
 //! possibly never. One process-wide sweeper at [`SWEEP_TICK`] closes both,
-//! costing a handful of relaxed atomic loads per session per tick and doing
-//! real work only for sessions that have something outstanding.
+//! costing a handful of relaxed atomic loads and one uncontended lock per
+//! session per tick and doing real work only for sessions that have something
+//! outstanding.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -184,7 +185,8 @@ pub struct VisibilityState {
     /// point, and a chunk served under the previous tier is harmless (the
     /// frontend resyncs from the ring on upgrade regardless).
     effective: AtomicU8,
-    /// window label → that window's report. Touched only on layout changes.
+    /// window label → that window's report. Touched on layout changes, and by
+    /// the sweeper, which drops the reports of closed windows.
     per_window: Mutex<HashMap<String, VisibilityTier>>,
 }
 
@@ -402,10 +404,8 @@ pub struct TerminalActivityWire<'a> {
     pub lines: Vec<String>,
 }
 
-/// One sweep: flush any held window whose configured flush deadline has passed
-/// and emit any due `unwatched` digest. Both are per-session no-ops with a
-/// couple of relaxed atomic loads when there is nothing outstanding.
-pub fn sweep_once(live_windows: &BTreeSet<String>, windows_changed: bool) {
+/// One [`sweep`] of the app's sessions.
+pub fn sweep_once() {
     use tauri::Manager;
 
     let Some(app) = crate::tauri_app_handle::current() else {
@@ -414,10 +414,26 @@ pub fn sweep_once(live_windows: &BTreeSet<String>, windows_changed: bool) {
     let Some(tm) = app.try_state::<Arc<crate::terminal::TerminalManager>>() else {
         return;
     };
-    for (_, session) in tm.sessions_snapshot() {
-        if windows_changed {
-            session.retain_visibility_windows(live_windows);
-        }
+    let sessions = tm.sessions_snapshot();
+    // Read right before it is used: a window that opens meanwhile reports each
+    // pane only once.
+    sweep(&sessions, &app.webview_windows().into_keys().collect());
+}
+
+/// Drop what closed windows reported, flush any held window whose configured
+/// flush deadline has passed and emit any due `unwatched` digest. The last two
+/// are per-session no-ops with a couple of relaxed atomic loads when there is
+/// nothing outstanding.
+fn sweep(
+    sessions: &[(String, Arc<crate::terminal::session::TerminalSession>)],
+    live_windows: &BTreeSet<String>,
+) {
+    // Every tick, not only when a window closes: a report that window sent
+    // before can still arrive after it.
+    for (_, session) in sessions {
+        session.retain_visibility_windows(live_windows);
+    }
+    for (_, session) in sessions {
         session.flush_background_window_if_due();
         session.emit_activity_digest_if_due();
     }
@@ -431,39 +447,21 @@ pub fn sweep_once(live_windows: &BTreeSet<String>, windows_changed: bool) {
 /// CPU + lock work rather than I/O, and must never park a tokio worker.
 pub fn spawn_sweeper() {
     // Supervised on Tauri's runtime (plan 2026-09-03-…-supervisor Phase 4).
-    // `known_windows` is per-run state: a rebuilt sweeper starts empty and
-    // re-runs the edge prune once, which is idempotent.
     crate::worker_supervisor::spawn_supervised_on_tauri_with_heartbeat(
         "terminal.visibility.sweeper",
         move |hb| async move {
             let mut ticker = tokio::time::interval(SWEEP_TICK);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             info!("terminal visibility: sweeper started");
-            // Window membership changes only when a pop-out opens or closes, so
-            // the O(sessions) prune runs on the edge, not every tick.
-            let mut known_windows: BTreeSet<String> = BTreeSet::new();
             loop {
                 ticker.tick().await;
                 hb.tick();
-                let live = live_window_labels();
-                let changed = live != known_windows;
-                if changed {
-                    known_windows = live.clone();
-                }
-                if let Err(e) = spawn_blocking_tracked(move || sweep_once(&live, changed)).await {
+                if let Err(e) = spawn_blocking_tracked(sweep_once).await {
                     warn!(error = %e, "terminal visibility: sweep task panicked");
                 }
             }
         },
     );
-}
-
-fn live_window_labels() -> BTreeSet<String> {
-    use tauri::Manager;
-
-    crate::tauri_app_handle::current()
-        .map(|app| app.webview_windows().keys().cloned().collect())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -482,6 +480,27 @@ mod tests {
         }
         assert_eq!(VisibilityTier::parse("hidden"), None);
         assert_eq!(VisibilityTier::parse(""), None);
+    }
+
+    /// The report can arrive after the window is gone. The terminal would stay
+    /// at full rate for good.
+    #[test]
+    fn a_sweep_drops_a_late_report_of_a_closed_window() {
+        let session = Arc::new(crate::terminal::session::tests::make_test_session_with_id(
+            "t",
+        ));
+        session.set_visibility("main", VisibilityTier::Unwatched);
+        session.set_visibility("term-1", VisibilityTier::Focused);
+        let sessions = [("t".to_string(), Arc::clone(&session))];
+        let windows = |labels: &[&str]| labels.iter().map(|l| l.to_string()).collect();
+
+        sweep(&sessions, &windows(&["main", "term-1"]));
+        assert_eq!(session.visibility_tier(), VisibilityTier::Focused);
+        sweep(&sessions, &windows(&["main"]));
+        assert_eq!(session.visibility_tier(), VisibilityTier::Unwatched);
+        session.set_visibility("term-1", VisibilityTier::Focused);
+        sweep(&sessions, &windows(&["main"]));
+        assert_eq!(session.visibility_tier(), VisibilityTier::Unwatched);
     }
 
     /// A session nobody has reported on behaves exactly as it did before

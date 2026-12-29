@@ -58,7 +58,7 @@ pub struct InteractionRecordingStatus {
 /// * `Err(String)` - Error if recording fails to start
 ///
 /// The three commands here are `async` with a blocking body: each waits on the
-/// bridge, and a sync command would wait on the main thread (plan
+/// bridge, and a sync command would hold up the ones behind it (plan
 /// `2026-11-04-runner-wedge-detector-reads-a-boot-as-a-wedge-and-never-bound-is-silent`
 /// Phase 3).
 #[tauri::command]
