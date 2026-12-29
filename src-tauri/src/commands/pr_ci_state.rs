@@ -27,6 +27,11 @@
 //! coord got overlapping batches of the same reads: the slower it was, the
 //! more it was asked (coord finding `251246bf-e704-42a4-a782-58227b0f5a84`).
 //!
+//! A command call is bounded too: it answers within
+//! [`PR_CI_OVERALL_DEADLINE`], with `unknown` (`deadline`) for the PRs not read
+//! by then. Reads already queued carry on behind the same limits, so a later
+//! listing finds them while they are fresh.
+//!
 //! ## Never a guessed green
 //!
 //! Each PR reads one of `green` | `pending` | `red` | `landed` | `closed` |
@@ -46,6 +51,7 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::time::Instant;
@@ -58,6 +64,9 @@ use qontinui_runner_lib::tenant_pin::TenantPin;
 pub const PR_CI_CONCURRENCY: usize = 4;
 /// Per-call bound, enforced off the tokio runtime (`off_runtime::deadline`).
 pub const PR_CI_CALL_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long one command call waits for its reads. Under the caller's 30 s poll,
+/// which discards an answer that arrives after the next one was asked for.
+pub const PR_CI_OVERALL_DEADLINE: Duration = Duration::from_secs(20);
 /// How long a read is reused, counted from when it arrived. Failed reads too.
 pub const PR_CI_CACHE_TTL: Duration = Duration::from_secs(60);
 /// How long a landed PR is reused. Landing is final; a closed PR can be
@@ -403,18 +412,62 @@ impl PrCiReader {
             .map(|(_, read)| read.clone())
     }
 
-    /// One read per PR, in order.
-    async fn read_all<F, Fut>(&self, prs: &[PrRef], fetch: F) -> Vec<PrCiRead>
+    /// One read per PR, in order, answered no later than `deadline`.
+    ///
+    /// Each read is its own task, and `deadline` ends the answer, not the reads:
+    /// they go on behind the same permits and gates, so they add no load, and
+    /// what they find is there for the next call. Cancelling them would leave the
+    /// PRs at the end of the list unread for as long as coord stays slow.
+    async fn read_all<F, Fut>(
+        self: &Arc<Self>,
+        prs: &[PrRef],
+        fetch: F,
+        deadline: impl Future<Output = ()>,
+    ) -> Vec<PrCiRead>
     where
-        F: Fn(PrRef) -> Fut,
-        Fut: Future<Output = Fetched>,
+        F: Fn(PrRef) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Fetched> + Send + 'static,
     {
-        let fetch = &fetch;
-        let out = futures::future::join_all(prs.iter().map(|pr| self.read_one(pr, fetch))).await;
+        let fetch = Arc::new(fetch);
+        let mut out: Vec<Option<PrCiRead>> = prs.iter().map(|pr| self.cached(pr)).collect();
+        let mut reading: FuturesUnordered<_> = prs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| out[*i].is_none())
+            .map(|(i, pr)| {
+                let (reader, fetch, pr) = (Arc::clone(self), Arc::clone(&fetch), pr.clone());
+                let task = tokio::spawn(async move {
+                    let read = reader.read_one(&pr, &*fetch).await;
+                    reader.tidy();
+                    read
+                });
+                async move { (i, task.await) }
+            })
+            .collect();
+        tokio::pin!(deadline);
+        while !reading.is_empty() {
+            tokio::select! {
+                biased;
+                Some((i, joined)) = reading.next() => {
+                    out[i] = Some(joined.unwrap_or_else(|e| {
+                        PrCiRead::unknown(&prs[i], format!("read failed: {e}"))
+                    }));
+                }
+                _ = &mut deadline => break,
+            }
+        }
+        self.tidy();
+        out.into_iter()
+            .zip(prs)
+            .map(|(read, pr)| read.unwrap_or_else(|| PrCiRead::unknown(pr, "deadline")))
+            .collect()
+    }
+
+    /// Drop what nothing can use any more.
+    fn tidy(&self) {
         locked(&self.reads).retain(|_, (at, read)| at.elapsed() < ttl_of(read));
         // A gate only the map still holds has no reader.
         locked(&self.gates).retain(|_, gate| Arc::strong_count(gate) > 1);
-        out
     }
 
     async fn read_one<F, Fut>(&self, pr: &PrRef, fetch: &F) -> PrCiRead
@@ -458,9 +511,9 @@ impl PrCiReader {
     }
 }
 
-fn reader() -> &'static PrCiReader {
-    static READER: OnceLock<PrCiReader> = OnceLock::new();
-    READER.get_or_init(PrCiReader::new)
+fn reader() -> &'static Arc<PrCiReader> {
+    static READER: OnceLock<Arc<PrCiReader>> = OnceLock::new();
+    READER.get_or_init(|| Arc::new(PrCiReader::new()))
 }
 
 /// Dedupe `prs` (keeping request order) and split off the request cap.
@@ -478,7 +531,8 @@ pub fn plan_request(prs: Vec<PrRef>) -> (Vec<PrRef>, Vec<PrRef>) {
 
 /// `coord_pr_ci_states(prs)` — CI state per `(repo, number)`, from coord's PR
 /// twin. Never `Err`: an unreachable coord answers every PR `unknown` with
-/// the reason.
+/// the reason, and a slow one answers what it could within
+/// [`PR_CI_OVERALL_DEADLINE`].
 #[tauri::command]
 pub async fn coord_pr_ci_states(prs: Vec<PrRef>) -> Result<PrCiStatesResponse, String> {
     let (keep, over) = plan_request(prs);
@@ -489,12 +543,17 @@ pub async fn coord_pr_ci_states(prs: Vec<PrRef>) -> Result<PrCiStatesResponse, S
             .collect(),
         Some(client) => {
             let door = resolve_coord_mcp_door();
-            let url = door.url.as_str();
+            let url: Arc<str> = Arc::from(door.url.as_str());
             let pin = door.pin;
             reader()
-                .read_all(&keep, |pr| async move {
-                    fetch_card(client, url, pin, &pr).await
-                })
+                .read_all(
+                    &keep,
+                    move |pr| {
+                        let url = Arc::clone(&url);
+                        async move { fetch_card(client, &url, pin, &pr).await }
+                    },
+                    crate::off_runtime::deadline(PR_CI_OVERALL_DEADLINE),
+                )
                 .await
         }
     };
@@ -715,19 +774,68 @@ mod tests {
         }
     }
 
+    /// A call with no deadline.
+    async fn ask(reader: &Arc<PrCiReader>, coord: &Arc<FakeCoord>, prs: &[PrRef]) -> Vec<PrCiRead> {
+        ask_until(reader, coord, prs, std::future::pending()).await
+    }
+
+    async fn ask_until(
+        reader: &Arc<PrCiReader>,
+        coord: &Arc<FakeCoord>,
+        prs: &[PrRef],
+        deadline: impl Future<Output = ()>,
+    ) -> Vec<PrCiRead> {
+        let coord = Arc::clone(coord);
+        let fetch = move |pr| {
+            let coord = Arc::clone(&coord);
+            async move { coord.fetch(pr).await }
+        };
+        reader.read_all(prs, fetch, deadline).await
+    }
+
+    /// 12 PRs, 4 at a time, 8 s each: at 20 s two rounds have answered. The third
+    /// finishes on its own, and the next call finds it without asking again.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_coord_is_answered_at_the_deadline_and_its_reads_go_on() {
+        let reader = Arc::new(PrCiReader::new());
+        let coord = Arc::new(FakeCoord::new(Duration::from_secs(8), "green", true));
+        let wanted = prs(12);
+        let started = Instant::now();
+        let deadline = tokio::time::sleep(PR_CI_OVERALL_DEADLINE);
+        let got = ask_until(&reader, &coord, &wanted, deadline).await;
+        assert_eq!(started.elapsed(), PR_CI_OVERALL_DEADLINE);
+        assert!(got.iter().zip(&wanted).all(|(r, pr)| r.number == pr.number));
+        assert!(got[..8].iter().all(|r| r.state == "green"), "{got:?}");
+        assert!(got[8..]
+            .iter()
+            .all(|r| r.state == "unknown" && r.reason.as_deref() == Some("deadline")));
+        assert_eq!(
+            locked(&reader.gates).len(),
+            4,
+            "only running reads hold one"
+        );
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(locked(&reader.gates).is_empty(), "dropped with no new call");
+        let again = ask_until(&reader, &coord, &wanted, std::future::ready(())).await;
+        assert!(again.iter().all(|r| r.state == "green"), "{again:?}");
+        assert_eq!(coord.calls(), 12);
+        assert_eq!(coord.most_in_flight.load(SeqCst), PR_CI_CONCURRENCY);
+    }
+
     /// The flood of finding 251246bf: a batch slower than the poll interval
     /// was asked again in full by every poll that overlapped it.
     #[tokio::test(start_paused = true)]
     async fn overlapping_polls_of_a_slow_coord_ask_once_per_pr() {
-        let reader = PrCiReader::new();
-        let coord = FakeCoord::new(Duration::from_secs(2), "green", true);
+        let reader = Arc::new(PrCiReader::new());
+        let coord = Arc::new(FakeCoord::new(Duration::from_secs(2), "green", true));
         let wanted = prs(40);
         // 40 PRs, 4 at a time, 2 s each: 20 s per batch, polled every 5 s.
         futures::future::join_all((0..4u64).map(|n| {
             let (reader, coord, wanted) = (&reader, &coord, &wanted);
             async move {
                 tokio::time::sleep(Duration::from_secs(5 * n)).await;
-                let got = reader.read_all(wanted, |pr| coord.fetch(pr)).await;
+                let got = ask(reader, coord, wanted).await;
                 assert_eq!(got.len(), 40);
                 assert!(got.iter().zip(wanted).all(|(r, pr)| r.number == pr.number));
             }
@@ -742,30 +850,34 @@ mod tests {
     /// its batch took.
     #[tokio::test(start_paused = true)]
     async fn a_read_is_aged_from_its_arrival() {
-        let reader = PrCiReader::new();
-        let coord = FakeCoord::new(PR_CI_CACHE_TTL + Duration::from_secs(5), "green", true);
+        let reader = Arc::new(PrCiReader::new());
+        let coord = Arc::new(FakeCoord::new(
+            PR_CI_CACHE_TTL + Duration::from_secs(5),
+            "green",
+            true,
+        ));
         let one = prs(1);
-        reader.read_all(&one, |pr| coord.fetch(pr)).await;
+        ask(&reader, &coord, &one).await;
         tokio::time::advance(PR_CI_CACHE_TTL - Duration::from_secs(1)).await;
-        reader.read_all(&one, |pr| coord.fetch(pr)).await;
+        ask(&reader, &coord, &one).await;
         assert_eq!(coord.calls(), 1);
         tokio::time::advance(Duration::from_secs(1)).await;
-        reader.read_all(&one, |pr| coord.fetch(pr)).await;
+        ask(&reader, &coord, &one).await;
         assert_eq!(coord.calls(), 2);
     }
 
     /// Asks for one PR just before and just after `ttl`, and expects only the
     /// second to reach coord.
     async fn assert_reused_for(ttl: Duration, state: &'static str, answered: bool) {
-        let reader = PrCiReader::new();
-        let coord = FakeCoord::new(Duration::ZERO, state, answered);
+        let reader = Arc::new(PrCiReader::new());
+        let coord = Arc::new(FakeCoord::new(Duration::ZERO, state, answered));
         let one = prs(1);
-        reader.read_all(&one, |pr| coord.fetch(pr)).await;
+        ask(&reader, &coord, &one).await;
         tokio::time::advance(ttl - Duration::from_secs(1)).await;
-        reader.read_all(&one, |pr| coord.fetch(pr)).await;
+        ask(&reader, &coord, &one).await;
         assert_eq!(coord.calls(), 1, "{state}");
         tokio::time::advance(Duration::from_secs(2)).await;
-        reader.read_all(&one, |pr| coord.fetch(pr)).await;
+        ask(&reader, &coord, &one).await;
         assert_eq!(coord.calls(), 2, "{state}");
     }
 
@@ -785,10 +897,10 @@ mod tests {
     /// failure is twice as long, up to the cap; an answer ends it.
     #[tokio::test(start_paused = true)]
     async fn a_failing_coord_is_left_alone_for_growing_pauses() {
-        let reader = PrCiReader::new();
-        let coord = FakeCoord::new(Duration::from_millis(100), "unknown", false);
+        let reader = Arc::new(PrCiReader::new());
+        let coord = Arc::new(FakeCoord::new(Duration::from_millis(100), "unknown", false));
         let many = prs(100);
-        let first = reader.read_all(&many, |pr| coord.fetch(pr)).await;
+        let first = ask(&reader, &coord, &many).await;
         // The four, plus the few that took over a permit before the fourth failed.
         assert!(coord.calls() < 2 * PR_CI_CONCURRENCY, "{}", coord.calls());
         assert_eq!(first.len(), 100);
@@ -803,10 +915,10 @@ mod tests {
         for _ in 0..5 {
             let before = coord.calls();
             tokio::time::advance(pause - Duration::from_secs(1)).await;
-            reader.read_all(&many, |pr| coord.fetch(pr)).await;
+            ask(&reader, &coord, &many).await;
             assert_eq!(coord.calls(), before, "asked during a {pause:?} pause");
             tokio::time::advance(Duration::from_secs(1)).await;
-            reader.read_all(&many, |pr| coord.fetch(pr)).await;
+            ask(&reader, &coord, &many).await;
             let asked = coord.calls() - before;
             assert!((1..=PR_CI_CONCURRENCY).contains(&asked), "asked {asked}");
             pause = (pause * 2).min(PR_CI_PAUSE_MAX);
@@ -815,7 +927,7 @@ mod tests {
         coord.answered.store(true, SeqCst);
         tokio::time::advance(PR_CI_PAUSE_MAX).await;
         let before = coord.calls();
-        reader.read_all(&many, |pr| coord.fetch(pr)).await;
+        ask(&reader, &coord, &many).await;
         assert_eq!(coord.calls() - before, 100);
     }
 
