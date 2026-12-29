@@ -451,7 +451,7 @@ static LAST_FREE_PHYS: AtomicU64 = AtomicU64::new(0);
 static LAST_READING_AT_SECS: AtomicU64 = AtomicU64::new(0);
 
 /// Record a memory reading. Called by the bin's `fleet::resource_sample`
-/// every time it reads the OS — the spawn gate and the 30 s fleet publish —
+/// every time it reads the OS — the spawn gate, the 30 s fleet publish and `/health` —
 /// so the cache is as fresh as the runner's own sampling, at zero extra
 /// syscalls.
 pub fn note_memory_reading(r: MemoryReading) {

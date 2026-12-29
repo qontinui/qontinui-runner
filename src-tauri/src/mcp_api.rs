@@ -2120,6 +2120,28 @@ async fn health(
         .unwrap_or(crate::session::tenant_pin::TenantPin::Unresolvable);
     let (active_tenant_id_json, active_tenant_pin) = active_tenant_health_fields(pin);
 
+    // The machine's capability and the shadow ladder derived from it (plan
+    // 2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-
+    // spawns-are-ungated, Phases 1 and 2). Blocking (registry and pagefile stats
+    // on Windows, `/proc` on Linux), so it goes to the blocking pool like the
+    // pin read above. A join error established nothing: every field is UNKNOWN
+    // with that reason, never a zero. The ladder block reads settings.json, so it
+    // is built in the same task.
+    let (machine_capability, commit_ladder_shadow_json) = tokio::task::spawn_blocking(|| {
+        let capability = crate::fleet::machine_capability::probe();
+        let shadow = crate::resource_guard::commit_ladder::health_json(capability.ladder_basis);
+        (capability, shadow)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        let reason = format!("capability probe task failed: {e}");
+        let shadow = serde_json::json!({ "armed": false, "unknown": &reason });
+        (
+            crate::fleet::machine_capability::unknown_everywhere(&reason),
+            shadow,
+        )
+    });
+
     // AI provider circuit breaker states
     let ai_provider_states: Vec<serde_json::Value> =
         crate::ai_provider::circuit_breaker::all_provider_states()
@@ -2800,6 +2822,19 @@ async fn health(
         // only populates where the fleet resource sample publishes, and `null`
         // there means the 256/400 floor by design, not a fault.
         "threadCeilings": crate::resource_guard::thread_ceilings_health_json(),
+        // Plan 2026-09-23-resource-guard-floors-are-constants-and-the-runners-
+        // own-git-spawns-are-ungated, Phase 1: how big this machine is.
+        // `ladderBasis` is the total paired with the free reading the memory
+        // floors judge; `commitLimit` is the kernel's commit accounting, which
+        // on Linux is a different number. A null field is UNKNOWN and
+        // `capabilityUnknown` names why. See `fleet::machine_capability`.
+        "machineCapability": machine_capability,
+        // Same plan, Phase 2, SHADOW (`armed: false`: no verdict uses it): the
+        // scale and rungs the memory ladder WOULD have on this machine, and how
+        // often each candidate has disagreed with the shipped ladder since
+        // boot. `samples: 0` means nothing has been judged yet, not agreement.
+        // See `resource_guard::commit_ladder`.
+        "commitLadderShadow": commit_ladder_shadow_json,
         // Plan 2026-10-03-retire-the-continuation-session-cap-and-let-the-
         // queue-pre-check-read-both-resource-lanes, Phase 3: what unattended
         // admission (gate continuations, coord launches) would decide RIGHT
