@@ -1,3 +1,4 @@
 # lane ledger v1 lane=qontinui/qontinui-runner/auto-16
 # time	event	batch	stem	from	to	review_id	banner	tip	extra
 2026-12-29T12:40:11Z	open	1						0e31311987a71b6e3da39c68c8a92aa14d00ffd6	base=main
+2026-12-29T12:57:37Z	acquire	1	2026-09-17-a-sender-cannot-see-its-ack-and-recon-reads-answer-for-the-credentials-tenant					0e31311987a71b6e3da39c68c8a92aa14d00ffd6	session=87e4b3ec-9252-4300-838b-f7a139bd899e device=4b426e2b worktree=/home/jspinak/Projects/qontinui-root/agent-worktrees/01a2beff-2dca-7e51-9690-3a5fa33bb5f5/qontinui-runner
