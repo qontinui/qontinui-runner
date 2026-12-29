@@ -308,8 +308,8 @@ export function AuthProvider({ children }: AuthProviderProps) {
         // Definitive, unlike a failed probe: it must reach the sign-in screen.
         setProbeUnresolved(false);
         setAuthResolving(false);
-        // Leave only the re-check below able to answer.
-        probeLedger.accept(probeLedger.latestIssued);
+        // A fresh id, so only the re-check below can still answer.
+        if (probedMeanwhile) probeLedger.accept(probeLedger.issue());
       }
       setLoading(false);
       if (probedMeanwhile) void checkAuthStatus();
