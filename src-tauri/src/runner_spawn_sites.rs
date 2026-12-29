@@ -1530,3 +1530,23 @@ fn a_star_led_code_line_is_code_and_a_block_comment_is_not() {
         vec![false, false, true, true, true, true, true, false]
     );
 }
+
+#[test]
+fn a_brace_inside_a_string_literal_does_not_end_a_test_module_early() {
+    // The shape that broke the real scan: a lone `}` inside a test's string
+    // literal used to close the `#[cfg(test)] mod` span, so a later test's
+    // spawn primitive was reported as an unlisted production site.
+    let mut sources = BTreeMap::new();
+    sources.insert(
+        "shim.rs".to_string(),
+        "#[cfg(test)]\nmod tests {\n    fn a() {\n        assert!(b.contains(\"\\\"name\\\":\\\"anyhow\\\"}\"));\n    }\n\
+         fn b() { let r = r#\"}\"#; let c = '}'; let x = br#\"x\"y}\"#; }\n\
+         fn c() {\n        let _ = ClaudeSession::spawn(x);\n    }\n}\n"
+            .to_string(),
+    );
+    let found = scan_sites(&sources, &BTreeMap::new());
+    assert!(
+        found.is_empty(),
+        "a test-only spawn must not be found: {found:?}"
+    );
+}
