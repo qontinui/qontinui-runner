@@ -499,7 +499,7 @@ If `release.yml` is red on `windows-latest`, that's a release-time problem, not 
 
 GitHub caps Actions cache at **10 GB per repository** and evicts least-recently-used entries once you cross it. This repo lives close to that cap: a single `Swatinem/rust-cache` entry is ~2.3 GB and there are three of them from `main` alone (ubuntu `test`, windows `test`, `clippy-windows`). Two consequences worth knowing before you touch CI:
 
-- **Only `main` saves.** Every rust-cache step sets `save-if: ${{ github.ref == 'refs/heads/main' }}`. Merge-candidate and PR refs are one-shot, so a per-ref save buys nothing and used to evict the `main` cache that everything else restores from (observed 2026-07-17: main went cold, 1h39m vs 1h17m warm). Restore is unrestricted — candidates and PRs still read main's cache. If you add a job with a cargo build, add the same `save-if`.
+- **Only `main` saves.** Every rust-cache step that saves sets `save-if: ${{ github.ref == 'refs/heads/main' }}`; restore-only steps set `save-if: false`. Merge-candidate and PR refs are one-shot, so a per-ref save buys nothing and used to evict the `main` cache that everything else restores from (observed 2026-07-17: main went cold, 1h39m vs 1h17m warm). Restore is unrestricted — candidates and PRs still read main's cache. If you add a job with a cargo build, add the same `save-if`.
 - **A reverted cache-producing feature leaves its entries behind.** Removing the wiring from `ci.yml` does not evict what it already wrote; those keys keep occupying the cap and evicting the caches that still matter. When you revert something that wrote to the Actions cache, delete its keys too:
   ```bash
   gh api repos/qontinui/qontinui-runner/actions/cache/usage

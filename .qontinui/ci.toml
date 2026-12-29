@@ -243,12 +243,14 @@ cargo_build_jobs = 1
 #   one toolchain is that difference.
 #
 # - "Contract-smoke effect-probe verdict (PS 5.1)" (windows only),
-#   `powershell -File scripts/tests/test-effect-probe.ps1`, and
+#   `powershell -File scripts/tests/test-effect-probe.ps1`,
+# - "Contract-smoke component-capture verdicts (PS 5.1)" (windows only),
+#   `powershell -File scripts/tests/test-component-capture-probe.ps1`, and
 # - "Contract-smoke summary invariants (PS 5.1)" (windows only),
-#   `powershell -File scripts/tests/test-smoke-summary.ps1`: both must run
-#   under Windows PowerShell 5.1 specifically (the defects they pin are 5.1-
-#   only), and `powershell` does not exist on a non-Windows CI node, where
-#   the step would fail to spawn rather than skip. Pure-logic, ~1s each,
+#   `powershell -File scripts/tests/test-smoke-summary.ps1`: all must run
+#   under Windows PowerShell 5.1, the smoke's own interpreter (the defects the
+#   first and last pin are 5.1-only), and `powershell` does not exist on a non-Windows CI node, where
+#   the step would fail to spawn rather than skip. Seconds each, no runner,
 #   runnable on any Windows box by hand.
 #
 # - "SDK↔runner contract smoke (direct-exe)" (windows only): BOOTS the
