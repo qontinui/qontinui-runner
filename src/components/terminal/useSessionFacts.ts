@@ -5,11 +5,13 @@
  * BEFORE the facts are built:
  *
  *  - {@link useSessionInfoList}: ONE `session_info_list` call per refresh for
- *    every row's Claude session id (never one `session_info_get` per row).
+ *    every row's Claude session id (never one `session_info_get` per row), and
+ *    one for the whole window rather than one per page.
  *    `useSessionManager` reads each live row's finished marker from it
  *    (`finishedMarker`) and hands the same listing to the facts.
- *  - {@link useSessionFacts}: ONE `coord_pr_ci_states` call for the PRs the
- *    runner's own ledger has not already settled, then every row's facts.
+ *  - {@link useSessionFacts}: ONE `coord_pr_ci_states` call per listing for the
+ *    PRs the runner's own ledger has not already settled, then every row's
+ *    facts.
  *
  * Every failure is a stated state, never an empty one: a failed listing is
  * `{ phase: "unavailable", reason }`, under which every info-derived fact —
@@ -17,7 +19,7 @@
  * as it was (or `null`), under which PR CI is UNKNOWN.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 import { describeThrown } from "@/lib/utils";
@@ -32,6 +34,7 @@ import {
   type SessionInfoListView,
   type WorkingDirBranch,
 } from "./sessionFacts";
+import { createSharedPoll, useSharedPoll } from "./sharedPoll";
 import { normalizeSessionInfo, type SessionInfoState } from "./useSessionInfo";
 
 /** One row's inputs, minus the shared sources the hook supplies. */
@@ -129,47 +132,52 @@ export async function fetchSessionInfoList(ids: readonly string[]): Promise<Sess
   return normalizeInfoList(await invoke<unknown>("session_info_list", { ids }));
 }
 
+const INFO_POLL_MS = 30_000;
+
+const sessionInfoPoll = createSharedPoll<SessionInfoListView>({
+  initial: { phase: "loading" },
+  periodMs: INFO_POLL_MS,
+  async read(ids) {
+    try {
+      return await fetchSessionInfoList(ids);
+    } catch (e) {
+      return {
+        phase: "unavailable",
+        reason: `ipc_error: ${describeThrown(e, "session_info_list failed")}`,
+      };
+    }
+  },
+});
+
 /**
- * The batched session-info listing for `ids`, re-read when the set of ids
- * changes and every `pollMs` (default 30 s). A thrown IPC is `unavailable`
- * with its reason — never an empty listing.
+ * The batched session-info listing for `ids` and every other mounted page's,
+ * re-read when a page needs an id it does not cover and every 30 s. A thrown
+ * IPC is `unavailable` with its reason — never an empty listing.
  */
-export function useSessionInfoList(
-  ids: readonly string[],
-  pollMs: number = 30_000,
-): SessionInfoListState {
-  const [info, setInfo] = useState<SessionInfoListView>({ phase: "loading" });
-  const seq = useRef(0);
-  const idsKey = useMemo(() => [...new Set(ids)].sort().join("\n"), [ids]);
-
-  const refresh = useCallback(() => {
-    const mine = ++seq.current;
-    const wanted = idsKey === "" ? [] : idsKey.split("\n");
-    void (async () => {
-      let next: SessionInfoListView;
-      try {
-        next = await fetchSessionInfoList(wanted);
-      } catch (e) {
-        next = {
-          phase: "unavailable",
-          reason: `ipc_error: ${describeThrown(e, "session_info_list failed")}`,
-        };
-      }
-      if (mine === seq.current) setInfo(next);
-    })();
-  }, [idsKey]);
-
-  useEffect(() => {
-    refresh();
-    const t = setInterval(refresh, pollMs);
-    return () => clearInterval(t);
-  }, [refresh, pollMs]);
-
-  return { info, refresh };
+export function useSessionInfoList(ids: readonly string[]): SessionInfoListState {
+  return { info: useSharedPoll(sessionInfoPoll, ids), refresh: sessionInfoPoll.refresh };
 }
 
 /** The CI read of a listing that names no open PR: nothing to ask. */
 const NO_PR_CI: ReadonlyMap<string, PrCiRead> = new Map();
+
+/**
+ * The CI read each listing has had. The pages share a listing, so they share the
+ * read it needs; a listing nobody holds any more takes its read with it.
+ */
+const ciReads = new WeakMap<SessionInfoListView, Promise<Map<string, PrCiRead>>>();
+
+function prCiFor(
+  info: SessionInfoListView,
+  prs: readonly { repo: string; number: number }[],
+): Promise<Map<string, PrCiRead>> {
+  let read = ciReads.get(info);
+  if (!read) {
+    read = fetchPrCiStates(prs);
+    ciReads.set(info, read);
+  }
+  return read;
+}
 
 /** Every row's facts over `info`, with coord's CI read for the open PRs it names. */
 export function useSessionFacts({
@@ -187,14 +195,18 @@ export function useSessionFacts({
   useEffect(() => {
     const mine = ++seq.current;
     if (wanted === null || wanted.length === 0) return;
-    fetchPrCiStates(wanted)
+    prCiFor(info, wanted)
       .then((ci) => {
-        if (mine === seq.current) setPrCi(ci);
+        // Every page is waiting for this one answer: a task each, as in the
+        // shared poll, so that they do not all update in one go.
+        setTimeout(() => {
+          if (mine === seq.current) setPrCi(ci);
+        });
       })
       .catch((e: unknown) => {
         console.error("coord_pr_ci_states failed:", describeThrown(e, "unknown error"));
       });
-  }, [wanted]);
+  }, [info, wanted]);
   const effectivePrCi = wanted !== null && wanted.length === 0 ? NO_PR_CI : prCi;
 
   const facts = useMemo(() => {
