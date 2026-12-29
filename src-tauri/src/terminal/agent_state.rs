@@ -35,7 +35,9 @@ use session_lifecycle::verdict::{
 
 use qontinui_types::cli_session::FailureKind;
 
-use crate::process_capture::process_tree::ProcessSnapshot;
+use crate::process_capture::process_tree::{
+    may_be_js_runtime_claude, ProcessSnapshot, PID_REUSE_SKEW_MS,
+};
 use crate::session::failure::kind_word;
 use crate::terminal::agent_status_sideband::ObservedAgentState;
 use crate::terminal::graceful_exit::ProcIdentity;
@@ -192,9 +194,17 @@ impl AgentStateSlot {
         if self.own_claude == Some(claude) {
             self.own_claude = None;
             self.own_session = None;
+            self.forget_delivery();
             self.verdict
                 .observe_hook(HookSignal::Ended(EndReason::Other), now);
         }
+    }
+
+    /// The last `claude`'s events are no evidence about the next one's hooks.
+    fn forget_delivery(&mut self) {
+        self.delivery.last_event_ms = None;
+        self.delivery.unanswered_submit_ms = None;
+        self.delivery_checked = None;
     }
 
     /// The shim is starting a `claude` in the pane, with the runner's settings
@@ -209,10 +219,7 @@ impl AgentStateSlot {
             .last_reported(Source::Hook)
             .is_some_and(|(state, _)| matches!(state, AgentState::Ended { .. }));
         if ended {
-            // The last one's events are no evidence about this one's hooks.
-            self.delivery.last_event_ms = None;
-            self.delivery.unanswered_submit_ms = None;
-            self.delivery_checked = None;
+            self.forget_delivery();
             if settings_delivered {
                 self.verdict.observe_hook(HookSignal::Started, now);
             }
@@ -742,14 +749,29 @@ async fn end_the_gone(panes: Vec<(String, ProcIdentity)>) {
 }
 
 /// Is `claude` in `table`, as itself rather than as a reuse of its pid?
-/// `None` when the table cannot say.
+/// `None` when the table cannot say. A clock step can move the start time of
+/// one process between two reads (`ProcessSnapshot::start_ticks`), so a small
+/// difference is the same process and a large one on what can be a `claude` is
+/// UNKNOWN.
 pub(crate) fn still_runs(claude: ProcIdentity, table: &ProcessSnapshot) -> Option<bool> {
-    if table.stale || claude.started_at <= 0 {
+    if table.is_unknown() || claude.started_at <= 0 {
         return None;
     }
+    let name = table.names.get(&claude.pid);
     match table.creation_times.get(&claude.pid) {
-        Some(&at) if at > 0 => Some(at == claude.started_at),
-        _ if table.names.contains_key(&claude.pid) => None,
+        Some(&at) if at > 0 => {
+            let skew_ms = at.abs_diff(claude.started_at).saturating_mul(1_000);
+            if skew_ms <= PID_REUSE_SKEW_MS.unsigned_abs() {
+                Some(true)
+            } else if name.is_some_and(|n| n.to_ascii_lowercase().contains("claude"))
+                || may_be_js_runtime_claude(claude.pid, table)
+            {
+                None
+            } else {
+                Some(false)
+            }
+        }
+        _ if name.is_some() => None,
         _ => Some(false),
     }
 }

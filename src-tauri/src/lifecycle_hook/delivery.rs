@@ -32,7 +32,7 @@ pub struct DeliveryEvidence {
     pub shim_delivered: Option<bool>,
     pub last_event_ms: Option<u64>,
     /// The first prompt a runner producer submitted into the pane since the
-    /// last event, or since spawn.
+    /// last event, or since the pane's present `claude` started.
     pub unanswered_submit_ms: Option<u64>,
     /// The setting that disables hooks for this pane, and where.
     pub shadowed_by: Option<String>,

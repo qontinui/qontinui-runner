@@ -319,6 +319,7 @@ fn a_quiet_grid_is_read_once() {
 #[test]
 fn a_gone_claude_takes_its_ask_with_it() {
     let mut slot = asking(0);
+    slot.delivery.last_event_ms = Some(1);
     let ask = ask_id(&slot.verdict(t(1))).unwrap();
     assert_eq!(slot.claim_liveness_check(t(1)), Some(CLAUDE));
     assert_eq!(slot.claim_liveness_check(t(2)), None, "claimed");
@@ -328,7 +329,12 @@ fn a_gone_claude_takes_its_ask_with_it() {
     };
     slot.note_gone(other, t(3));
     assert!(slot.verdict(t(4)).is_authoritative_permission_ask());
+    assert!(slot.delivery.last_event_ms.is_some());
     slot.note_gone(CLAUDE, t(5));
+    assert_eq!(
+        slot.delivery.last_event_ms, None,
+        "no evidence for the next"
+    );
     assert!(matches!(slot.verdict(t(6)).state, AgentState::Ended { .. }));
     assert!(!slot.take_permission_ask(ask, t(6)));
     assert_eq!(slot.claim_liveness_check(t(LIVENESS_RECHECK_MS * 2)), None);
@@ -336,19 +342,31 @@ fn a_gone_claude_takes_its_ask_with_it() {
 
 #[test]
 fn still_runs_tells_gone_from_unknown() {
-    let table = |stale, times: &[(u32, i64)], names: &[u32]| ProcessSnapshot {
-        stale,
-        creation_times: times.iter().copied().collect(),
-        names: names.iter().map(|p| (*p, "claude".into())).collect(),
+    let no_processes = ProcessSnapshot {
+        stale: false,
         ..ProcessSnapshot::default()
     };
+    let table = |stale, times: &[(u32, i64)], names: &[(u32, &str)]| ProcessSnapshot {
+        stale,
+        parent_map: [(1, vec![2])].into_iter().collect(),
+        creation_times: times.iter().copied().collect(),
+        names: names.iter().map(|(p, n)| (*p, (*n).into())).collect(),
+        ..ProcessSnapshot::default()
+    };
+    let claude = &[(42, "claude.exe")];
     for (table, want) in [
-        (table(false, &[(42, 7)], &[42]), Some(true)),
-        (table(false, &[(42, 9)], &[42]), Some(false)),
+        (table(false, &[(42, 7)], claude), Some(true)),
+        // A clock step, and a large one.
+        (table(false, &[(42, 12)], claude), Some(true)),
+        (table(false, &[(42, 900)], claude), None),
+        (table(false, &[(42, 900)], &[(42, "node")]), None),
+        (table(false, &[(42, 900)], &[(42, "bash")]), Some(false)),
         (table(false, &[], &[]), Some(false)),
-        (table(false, &[], &[42]), None),
-        (table(false, &[(42, 0)], &[42]), None),
-        (table(true, &[(42, 7)], &[42]), None),
+        (table(false, &[], claude), None),
+        (table(false, &[(42, 0)], claude), None),
+        (table(true, &[(42, 7)], claude), None),
+        (ProcessSnapshot::default(), None),
+        (no_processes, None),
     ] {
         assert_eq!(still_runs(CLAUDE, &table), want);
     }

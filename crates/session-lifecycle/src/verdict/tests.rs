@@ -620,3 +620,19 @@ fn verdict_an_idle_notice_and_an_idle_registry_agree() {
     );
     assert_eq!(v.verdict(t(60_002)).disagreement, None);
 }
+
+/// What `/exit` leaves on the screen reads as work until the pane goes quiet.
+#[test]
+fn verdict_exit_text_does_not_keep_an_ended_agent_working() {
+    let why = EndReason::Other;
+    let state = |v: &VerdictSlot, at| v.verdict(t(at)).state;
+    let quiet = Reading::ScreenStability { busy: false };
+    let mut v = slot(all());
+    v.observe_hook(HookSignal::Ended(why), t(10));
+    v.observe(Reading::Regex(AgentState::Working), t(20), t(20));
+    assert_eq!(state(&v, 21), AgentState::Working);
+    v.observe(quiet, t(30), t(30));
+    assert_eq!(state(&v, 31), AgentState::Ended { why });
+    v.observe(Reading::Regex(AgentState::Working), t(40), t(40));
+    assert_eq!(state(&v, 41), AgentState::Working);
+}
