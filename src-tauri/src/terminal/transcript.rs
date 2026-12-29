@@ -6,6 +6,7 @@
 use crate::str_utils::truncate_str;
 use qontinui_runner_lib::file_tail::read_tail_lossy;
 use serde::{Deserialize, Serialize};
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -422,33 +423,36 @@ fn same_cwd(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
-/// Every `projects/<dir>/<session_id>.jsonl` under `config_dir`.
+/// The entries of `<config_dir>/projects/`: one folder per project path.
 ///
-/// A `projects/` that cannot be listed yields no copies, as an absent one
-/// does — but a failure other than "not found" is logged as what it is rather
-/// than read silently as absence (the re-bind gate's contract,
+/// A `projects/` that cannot be listed yields none, as an absent one does — but
+/// a failure other than "not found" is logged as what it is rather than read
+/// silently as absence (the re-bind gate's contract,
 /// `session::reconcile::rebind_transcript_exists`; round-21 review R6). An
 /// absent `projects/` is an account that never ran a session: normal, so not
 /// logged.
-fn transcript_copies_in(config_dir: &Path, session_id: &str) -> Vec<PathBuf> {
-    let file = format!("{session_id}.jsonl");
+fn project_entries(config_dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
     let projects = config_dir.join("projects");
     let entries = match fs::read_dir(&projects) {
-        Ok(entries) => entries,
+        Ok(entries) => Some(entries),
         Err(e) => {
             if e.kind() != std::io::ErrorKind::NotFound {
                 debug!(
-                    session_id,
                     path = %projects.display(),
                     error = %e,
                     "transcript lookup: listing projects/ failed — no copy read from it"
                 );
             }
-            return Vec::new();
+            None
         }
     };
-    entries
-        .flatten()
+    entries.into_iter().flatten().flatten()
+}
+
+/// Every `projects/<dir>/<session_id>.jsonl` under `config_dir`.
+fn transcript_copies_in(config_dir: &Path, session_id: &str) -> Vec<PathBuf> {
+    let file = format!("{session_id}.jsonl");
+    project_entries(config_dir)
         .map(|entry| entry.path().join(&file))
         .filter(|path| path.is_file())
         .collect()
@@ -496,6 +500,90 @@ fn newest_copy_among(config_dirs: &[PathBuf], session_id: &str) -> Option<PathBu
             .filter(|d| seen.insert(d.as_path()))
             .flat_map(|config_dir| transcript_copies_in(config_dir, session_id)),
     )
+}
+
+/// Transcript lookups for a caller that asks about MANY sessions at once (the
+/// Previous Sessions listing). It gives the answers [`find_transcript_config_dirs`]
+/// and [`find_transcript_by_session_id`] give, without paying for them per
+/// session: the config dirs are discovered once, and the `projects/` folders of
+/// a config dir are listed at most once, each on the first lookup that needs it.
+/// Asked one session at a time, a listing with many deleted transcripts walks
+/// every project folder on the machine once per missing transcript.
+///
+/// A snapshot of the disk, not a cache: build one per request and drop it.
+pub(crate) struct TranscriptFinder {
+    config_dirs: OnceCell<Vec<PathBuf>>,
+    /// Config dir -> session id -> that session's copies there, in the order
+    /// [`transcript_copies_in`] finds them.
+    listed: RefCell<HashMap<PathBuf, HashMap<String, Vec<PathBuf>>>>,
+}
+
+impl TranscriptFinder {
+    /// Over every Claude config dir on this machine, discovered on first use.
+    pub(crate) fn on_this_machine() -> Self {
+        Self {
+            config_dirs: OnceCell::new(),
+            listed: RefCell::default(),
+        }
+    }
+
+    /// Over exactly `config_dirs`.
+    #[cfg(test)]
+    pub(crate) fn over(config_dirs: Vec<PathBuf>) -> Self {
+        Self {
+            config_dirs: OnceCell::from(config_dirs),
+            listed: RefCell::default(),
+        }
+    }
+
+    pub(crate) fn config_dirs(&self) -> &[PathBuf] {
+        self.config_dirs.get_or_init(|| {
+            find_transcript_config_dirs(&qontinui_runner_lib::cli_profile::claude::PROFILE)
+        })
+    }
+
+    /// The newest `<session_id>.jsonl` under any of the config dirs, plus
+    /// `also_in` when the caller recorded one: [`find_transcript_by_session_id`]
+    /// over this finder's listing.
+    pub(crate) fn newest_copy(&self, also_in: Option<&Path>, session_id: &str) -> Option<PathBuf> {
+        let mut listed = self.listed.borrow_mut();
+        let mut seen = HashSet::new();
+        let mut copies = Vec::new();
+        for dir in self
+            .config_dirs()
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(also_in)
+        {
+            if !seen.insert(dir) {
+                continue;
+            }
+            let by_id = listed
+                .entry(dir.to_path_buf())
+                .or_insert_with(|| transcript_names_in(dir));
+            let found = by_id.get(session_id).into_iter().flatten();
+            copies.extend(found.filter(|path| path.is_file()).cloned());
+        }
+        newest(copies)
+    }
+}
+
+/// Every `projects/<dir>/<id>.jsonl` under `config_dir`, by id. Names only: a
+/// file is looked at when its session is asked for.
+fn transcript_names_in(config_dir: &Path) -> HashMap<String, Vec<PathBuf>> {
+    let mut by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for project in project_entries(config_dir) {
+        let Ok(files) = fs::read_dir(project.path()) else {
+            continue; // a plain file, or a folder that cannot be listed
+        };
+        for file in files.flatten() {
+            let name = file.file_name();
+            if let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".jsonl")) {
+                by_id.entry(id.to_string()).or_default().push(file.path());
+            }
+        }
+    }
+    by_id
 }
 
 /// The transcript a reader of one known session should open: the NEWEST copy
@@ -985,22 +1073,32 @@ pub fn extract_resume_name_from_path(path: &Path) -> Option<String> {
 /// if present, else the first-user-message preview ([`generate_display_name`]).
 /// `None` only when the file is unreadable/empty — the caller supplies its own
 /// title/date default.
+///
+/// The listing asks for every session the runner has seen, and few of them are
+/// still written to, so a file is read again only when it has changed.
 pub fn resume_or_preview_name_from_path(path: &Path) -> Option<String> {
-    if let Some(name) = extract_resume_name_from_path(path) {
-        return Some(name);
+    type Names = HashMap<PathBuf, ((SystemTime, u64), String)>;
+    static NAMES: once_cell::sync::Lazy<Mutex<Names>> = once_cell::sync::Lazy::new(Mutex::default);
+    let names = || NAMES.lock().unwrap_or_else(|e| e.into_inner());
+
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?;
+    let version = (modified, meta.len());
+    if let Some((_, name)) = names().get(path).filter(|(of, _)| *of == version) {
+        return Some(name.clone());
     }
-    let head = read_head_lines(path, 60)?;
-    let preview = extract_first_user_preview(&head);
-    let last_modified = fs::metadata(path)
-        .ok()
-        .and_then(|m| m.modified().ok())
-        .map(|t| {
-            chrono::DateTime::<chrono::Utc>::from(t)
+    let name = match extract_resume_name_from_path(path) {
+        Some(name) => name,
+        None => {
+            let preview = extract_first_user_preview(&read_head_lines(path, 60)?);
+            let last_modified = chrono::DateTime::<chrono::Utc>::from(modified)
                 .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-                .to_string()
-        })
-        .unwrap_or_default();
-    Some(generate_display_name(&preview, &last_modified))
+                .to_string();
+            generate_display_name(&preview, &last_modified)
+        }
+    };
+    names().insert(path.to_path_buf(), (version, name.clone()));
+    Some(name)
 }
 
 // ── Session Listing ──────────────────────────────────────────────────────────
@@ -3371,6 +3469,113 @@ mod tests {
             Some(stale.join("sess.jsonl"))
         );
         assert_eq!(newest_copy_among(&[old_cfg], "absent"), None);
+    }
+
+    /// The many-session lookup is an optimisation of the one-session sweep, so
+    /// it must answer every session as that sweep does: one copy, several copies
+    /// of different ages, none, one behind a link, and one that only a recorded
+    /// dir outside the discovered set holds.
+    #[test]
+    fn the_finder_answers_every_session_as_the_single_sweep_does() {
+        let temp = tempfile::tempdir().unwrap();
+        let cfg = |name: &str| temp.path().join(name);
+        let now = SystemTime::now();
+        let put = |config_dir: &Path, project: &str, id: &str, age_secs: u64| {
+            let dir = config_dir.join("projects").join(project);
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join(format!("{id}.jsonl"));
+            fs::write(&path, minimal_user_jsonl()).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(now - std::time::Duration::from_secs(age_secs))
+                .unwrap();
+        };
+        put(&cfg("a"), "-one", "single", 10);
+        put(&cfg("a"), "-one", "migrated", 500);
+        put(&cfg("b"), "-one", "migrated", 20);
+        put(&cfg("a"), "-one", "moved", 40);
+        put(&cfg("a"), "-two", "moved", 30);
+        put(&cfg("outside"), "-one", "outside-only", 5);
+        put(&cfg("outside"), "-one", "single", 1);
+        let mut held = vec!["single", "migrated", "moved", "outside-only"];
+        // None of these is a session's transcript.
+        let not_held = ["folder", "stray", "dangling", "absent"];
+        fs::create_dir_all(cfg("b").join("projects/-one/folder.jsonl")).unwrap();
+        fs::write(cfg("b").join("projects/stray.jsonl"), "").unwrap();
+        #[cfg(unix)]
+        {
+            let link = |to: PathBuf, from: &str| {
+                std::os::unix::fs::symlink(to, cfg("b").join("projects").join(from)).unwrap();
+            };
+            put(&cfg("elsewhere"), "-far", "in-a-linked-folder", 60);
+            put(&cfg("elsewhere"), "-far", "target", 60);
+            let far = cfg("elsewhere").join("projects/-far");
+            link(far.clone(), "-linked");
+            link(far.join("target.jsonl"), "-one/linked.jsonl");
+            link(far.join("deleted.jsonl"), "-one/dangling.jsonl");
+            held.extend(["in-a-linked-folder", "linked"]);
+        }
+
+        let discovered = vec![cfg("a"), cfg("b"), cfg("never-ran")];
+        let finder = TranscriptFinder::over(discovered.clone());
+        let mut found = HashSet::new();
+        for also_in in [None, Some(cfg("outside")), Some(cfg("a"))] {
+            let mut dirs = discovered.clone();
+            dirs.extend(also_in.clone());
+            for id in held.iter().copied().chain(not_held) {
+                let one = newest_copy_among(&dirs, id);
+                found.extend(one.is_some().then_some(id));
+                assert_eq!(finder.newest_copy(also_in.as_deref(), id), one, "{id}");
+            }
+        }
+        assert_eq!(found, HashSet::from_iter(held), "the fixture is wrong");
+    }
+
+    #[test]
+    fn a_name_is_read_again_only_when_the_transcript_changed() {
+        use std::io::Write;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("session.jsonl");
+        let renamed =
+            |to: &str| format!("{{\"type\":\"custom-title\",\"customTitle\":\"{to}\"}}\n");
+        let name = || resume_or_preview_name_from_path(&path);
+        fs::write(&path, renamed("first")).unwrap();
+        assert_eq!(name().as_deref(), Some("first"));
+
+        // As long as before and with the same time, it counts as unchanged.
+        let written = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, renamed("other")).unwrap();
+        let file = fs::File::options().append(true).open(&path).unwrap();
+        file.set_modified(written).unwrap();
+        assert_eq!(name().as_deref(), Some("first"), "read again");
+
+        // A later time alone is a change, and so is another length.
+        let later = written + std::time::Duration::from_secs(1);
+        file.set_modified(later).unwrap();
+        assert_eq!(name().as_deref(), Some("other"));
+        (&file).write_all(renamed("third").as_bytes()).unwrap();
+        file.set_modified(later).unwrap();
+        assert_eq!(name().as_deref(), Some("third"));
+    }
+
+    /// One listing serves the whole request: a file that appears after the
+    /// first lookup is not seen, because nothing is listed again.
+    #[test]
+    fn the_finder_lists_each_config_dir_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("projects").join("-one");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("first.jsonl"), minimal_user_jsonl()).unwrap();
+        let finder = TranscriptFinder::over(vec![temp.path().to_path_buf()]);
+        assert_eq!(finder.newest_copy(None, "absent"), None);
+        fs::write(project.join("later.jsonl"), minimal_user_jsonl()).unwrap();
+        assert_eq!(finder.newest_copy(None, "later"), None, "listed again");
+        assert_eq!(
+            finder.newest_copy(None, "first"),
+            Some(project.join("first.jsonl"))
+        );
     }
 
     /// When the computed dir misses but the session id is known, the readers
