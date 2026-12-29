@@ -45,7 +45,7 @@ unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR QONTINUI_PREPUSH_CARGO_GUARD QONTI
     QONTINUI_PREPUSH_TREE_GUARD_LIB_DIR QONTINUI_PREPUSH_TREE_LOCK_MAX_WAIT \
     CARGO_VERIFY_TREE_LOCK_HELD CARGO_VERIFY_TREE_LOCK_PROOF \
     CARGO_VERIFY_TREE_LOCK_MAX_WAIT CARGO_VERIFY_TREE_LOCK_MODE \
-    AGENT_BUILD_STALL_SECS AGENT_BUILD_MAX_WALL_SECS
+    AGENT_BUILD_STALL_SECS AGENT_BUILD_MAX_WALL_SECS AGENT_BUILD_STALL_COUNTS_QUEUE
 # The guard's "taking the tree lock" notice goes to /dev/tty; keep it off the
 # developer's terminal.
 export QONTINUI_PREPUSH_NO_TTY=1
@@ -317,8 +317,8 @@ FAKE_ABS="$ABS_ROOT/lib"
 mkdir -p "$FAKE_ABS"
 cat > "$FAKE_ABS/agent-build-scope.sh" <<'FAKE'
 abs_run() {
-    printf 'abs_run stall=%s wall=%s %s\n' "${AGENT_BUILD_STALL_SECS:-unset}" \
-        "${AGENT_BUILD_MAX_WALL_SECS:-unset}" "$*" >> "$FAKE_ABS_LOG"
+    printf 'abs_run stall=%s wall=%s counts_queue=%s %s\n' "${AGENT_BUILD_STALL_SECS:-unset}" \
+        "${AGENT_BUILD_MAX_WALL_SECS:-unset}" "${AGENT_BUILD_STALL_COUNTS_QUEUE:-unset}" "$*" >> "$FAKE_ABS_LOG"
     [ -n "${FAKE_ABS_RC:-}" ] && return "$FAKE_ABS_RC"
     "$@"
 }
@@ -343,8 +343,8 @@ abs_case() {
 }
 
 out="$(abs_case "$FAKE_ABS")"
-check "abs_run is invoked with the hook's own bounds (stall 600, wall 2700)" \
-    "abs_run stall=600 wall=2700 printf built\n" "$(cat "$FAKE_ABS_LOG")"
+check "abs_run is invoked with the hook's own bounds (stall 600, wall 2700, queued time counted)" \
+    "abs_run stall=600 wall=2700 counts_queue=1 printf built\n" "$(cat "$FAKE_ABS_LOG")"
 case "$out" in
     *"rc=0 stopped=0 tee=built reason="*) pass_note "and the build's output and status pass through tee" ;;
     *) fail_note "expected rc=0, not stopped, output captured; got: $out" ;;
@@ -354,9 +354,9 @@ case "$out" in
     *) pass_note "and no UNBOUNDED note is printed" ;;
 esac
 
-out="$(abs_case "$FAKE_ABS" AGENT_BUILD_STALL_SECS=30 AGENT_BUILD_MAX_WALL_SECS=90)"
-check "a caller's AGENT_BUILD_STALL_SECS / AGENT_BUILD_MAX_WALL_SECS win" \
-    "abs_run stall=30 wall=90 printf built\n" "$(cat "$FAKE_ABS_LOG")"
+out="$(abs_case "$FAKE_ABS" AGENT_BUILD_STALL_SECS=30 AGENT_BUILD_MAX_WALL_SECS=90 AGENT_BUILD_STALL_COUNTS_QUEUE=0)"
+check "a caller's AGENT_BUILD_STALL_SECS / _MAX_WALL_SECS / _STALL_COUNTS_QUEUE win" \
+    "abs_run stall=30 wall=90 counts_queue=0 printf built\n" "$(cat "$FAKE_ABS_LOG")"
 
 out="$(abs_case "$FAKE_ABS" FAKE_ABS_RC=124)"
 case "$out" in

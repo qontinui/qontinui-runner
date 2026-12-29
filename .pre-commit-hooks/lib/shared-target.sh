@@ -344,6 +344,15 @@ guard_shared_target() {
 # lock for an hour, so `guarded_build` passes TIGHTER defaults of its own —
 # stall 600 s, wall 2700 s — each still overridable by the caller's env.
 #
+# It also passes AGENT_BUILD_STALL_COUNTS_QUEUE=1. A library carrying plan
+# 2026-12-29-a-build-queued-on-cargos-target-lock-is-stopped-as-stalled pauses
+# its stall window while a build is queued on cargo's own target lock; an older
+# one ignores the variable and always counts that time. Pausing is right for a
+# build that holds nothing. This one normally waits while HOLDING the tree
+# lock, which is the 33 min case above, so its queued time still counts. On the
+# unguarded path (rc 10) it holds no lock, but a push is waiting on it, so the
+# same bound applies.
+#
 # Where the library or `abs_run` is absent (an open-source checkout, CI) the
 # build runs exactly as before, and one NOTE line says it is unbounded.
 SHARED_TARGET_ABS_LOADED=0
@@ -380,6 +389,7 @@ guarded_build() {
   if [ "$SHARED_TARGET_ABS_LOADED" = 1 ] && declare -F abs_run >/dev/null 2>&1; then
     AGENT_BUILD_STALL_SECS="${AGENT_BUILD_STALL_SECS:-$SHARED_TARGET_STALL_SECS_DEFAULT}" \
     AGENT_BUILD_MAX_WALL_SECS="${AGENT_BUILD_MAX_WALL_SECS:-$SHARED_TARGET_MAX_WALL_SECS_DEFAULT}" \
+    AGENT_BUILD_STALL_COUNTS_QUEUE="${AGENT_BUILD_STALL_COUNTS_QUEUE:-1}" \
       abs_run "$@" || rc=$?
     return "$rc"
   fi

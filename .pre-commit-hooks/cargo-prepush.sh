@@ -28,6 +28,12 @@
 #                                the holder deadline on the guarded clippy
 #                                (defaults here 600 / 2700; lib/shared-target.sh,
 #                                "Bounding the build").
+#   AGENT_BUILD_STALL_COUNTS_QUEUE=0
+#                                do not count time queued on cargo's target
+#                                lock as a stall (default here 1: the hook
+#                                normally holds the tree lock while it waits).
+#                                Needs a deadline library that reads it; an
+#                                older one always counts that time.
 #   git push --no-verify        skips both, because git never invokes the hook
 #                                at all. Nothing in this file can preserve fmt
 #                                for you in that case; prefer

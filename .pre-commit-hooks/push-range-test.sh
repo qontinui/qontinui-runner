@@ -60,7 +60,7 @@ unset CARGO_TARGET_DIR QONTINUI_PREPUSH_CARGO_GUARD QONTINUI_ROOT
 unset QONTINUI_PREPUSH_TREE_GUARD_LIB_DIR QONTINUI_PREPUSH_TREE_LOCK_MAX_WAIT \
     CARGO_VERIFY_TREE_LOCK_HELD CARGO_VERIFY_TREE_LOCK_PROOF CARGO_BUILD_TARGET_DIR \
     CARGO_VERIFY_TREE_LOCK_MAX_WAIT CARGO_VERIFY_TREE_LOCK_MODE \
-    AGENT_BUILD_STALL_SECS AGENT_BUILD_MAX_WALL_SECS
+    AGENT_BUILD_STALL_SECS AGENT_BUILD_MAX_WALL_SECS AGENT_BUILD_STALL_COUNTS_QUEUE
 # The guard's "taking the tree lock" notice goes to /dev/tty; ~20 hook runs
 # below must not write it onto the developer's terminal.
 export QONTINUI_PREPUSH_NO_TTY=1
@@ -761,14 +761,14 @@ echo "  -- the guarded clippy runs under the holder deadline (abs_run) --"
 # plan 2026-10-18-a-live-sessions-stalled-cargo-verify-holds-the-tree-lock-with-
 # no-deadline, Phase 1b. A clippy blocked on cargo's own target lock held the
 # tree lock with no bound (33 min measured, 2026-11-05). A stub
-# agent-build-scope.sh in the stub lib dir records `abs_run stall=… wall=…` into
+# agent-build-scope.sh in the stub lib dir records `abs_run stall=… wall=… counts_queue=…` into
 # the SAME ordered log, then runs the build — or returns STUB_ABS_RC without it.
 # shared-target-test.sh pins the library half (bounds, overrides, the verdict).
 stub_abs_fixture() {
     cat > "$STUB_LIB/agent-build-scope.sh" <<'STUBABS'
 abs_run() {
-    printf 'abs_run stall=%s wall=%s %s\n' "${AGENT_BUILD_STALL_SECS:-unset}" \
-        "${AGENT_BUILD_MAX_WALL_SECS:-unset}" "$*" >> "$STUB_LIB_LOG"
+    printf 'abs_run stall=%s wall=%s counts_queue=%s %s\n' "${AGENT_BUILD_STALL_SECS:-unset}" \
+        "${AGENT_BUILD_MAX_WALL_SECS:-unset}" "${AGENT_BUILD_STALL_COUNTS_QUEUE:-unset}" "$*" >> "$STUB_LIB_LOG"
     if [ -n "${STUB_ABS_RC:-}" ]; then echo "partial clippy output"; return "$STUB_ABS_RC"; fi
     "$@"
 }
@@ -785,8 +785,8 @@ STUBABS
 # inside the lock.
 worktree_fixture; stub_lib_fixture; stub_abs_fixture
 run_guarded_in_wt CARGO_TARGET_DIR=/caller/chose/this
-check "(i) clippy runs through abs_run (stall 600, wall 2700) under the lock" \
-    "cargo fmt held=no;acquire /caller/chose/this 300;refresh /caller/chose/this;abs_run stall=600 wall=2700 cargo clippy;cargo clippy held=yes;release" \
+check "(i) clippy runs through abs_run (stall 600, wall 2700, queued time counted) under the lock" \
+    "cargo fmt held=no;acquire /caller/chose/this 300;refresh /caller/chose/this;abs_run stall=600 wall=2700 counts_queue=1 cargo clippy;cargo clippy held=yes;release" \
     "$(lib_seq)"
 check "(i) and the push passes" "0" "$HOOK_RC"
 case "$HOOK_OUT" in
@@ -796,9 +796,9 @@ esac
 
 # (j) the caller's bounds win.
 worktree_fixture; stub_lib_fixture; stub_abs_fixture
-run_guarded_in_wt CARGO_TARGET_DIR=/caller/chose/this AGENT_BUILD_STALL_SECS=30 AGENT_BUILD_MAX_WALL_SECS=90
-check "(j) AGENT_BUILD_STALL_SECS / AGENT_BUILD_MAX_WALL_SECS override the hook's bounds" \
-    "abs_run stall=30 wall=90 cargo clippy" "$(grep '^abs_run' "$STUB_LIB_LOG")"
+run_guarded_in_wt CARGO_TARGET_DIR=/caller/chose/this AGENT_BUILD_STALL_SECS=30 AGENT_BUILD_MAX_WALL_SECS=90 AGENT_BUILD_STALL_COUNTS_QUEUE=0
+check "(j) AGENT_BUILD_STALL_SECS / _MAX_WALL_SECS / _STALL_COUNTS_QUEUE override the hook's bounds" \
+    "abs_run stall=30 wall=90 counts_queue=0 cargo clippy" "$(grep '^abs_run' "$STUB_LIB_LOG")"
 
 # (k) a deadline stop (exit 124) is the tree-lock-timeout decline: not a lint,
 # not blocking, the lock released.
@@ -815,7 +815,7 @@ case "$HOOK_OUT" in
     *) pass_note "(k) and it is not classified as a clippy FAIL" ;;
 esac
 check "(k) and the lock is released" \
-    "cargo fmt held=no;acquire /caller/chose/this 300;refresh /caller/chose/this;abs_run stall=600 wall=2700 cargo clippy;release" \
+    "cargo fmt held=no;acquire /caller/chose/this 300;refresh /caller/chose/this;abs_run stall=600 wall=2700 counts_queue=1 cargo clippy;release" \
     "$(lib_seq)"
 
 # (l) STRICT turns it into a refusal, as it does a lock timeout.
