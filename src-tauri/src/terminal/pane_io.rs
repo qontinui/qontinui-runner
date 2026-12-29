@@ -9,11 +9,9 @@
 //! so a pane whose bytes arrive from another machine can slot in later without
 //! the session layer learning a second byte source.
 //!
-//! [`LocalPty`] is the only implementation. Phase 1 of plan
-//! `2026-08-31-remote-session-tabs-in-runner-terminal` is deliberately a
-//! zero-behaviour-change refactor: the existing Rust suite is the regression
-//! gate, and every error string a caller could observe is the one the inline
-//! code produced before.
+//! Three panes implement it: [`LocalPty`] here, a PTY this process owns;
+//! `RemotePaneIo`, a terminal on another machine; and `DaemonPaneIo`, a PTY
+//! held by a separate `pty-holder` process.
 //!
 //! # What the trait carries on purpose
 //!
@@ -53,10 +51,15 @@
 //! it.
 
 use std::io::{Read, Write};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtyPair, PtySize};
+use qontinui_runner_lib::wedge_diagnostics::LOCAL_PTY_SESSION_THREAD_FAMILIES;
+use tracing::debug;
+
+use super::pane_output::{PaneChunks, PTY_READ_BYTES};
 
 /// How a [`PaneIo`] implementation discharged the credential-scrub obligation
 /// described in the module docs.
@@ -124,9 +127,14 @@ pub enum HolderLoss {
 /// The `String` error type is the session layer's own, so the seam adds no
 /// conversion at the call sites it replaced.
 pub trait PaneIo: Send + Sync {
-    /// A blocking reader over the pane's output. Called once per session;
-    /// the reader thread owns the result for the session's life.
-    fn reader(&self) -> Result<Box<dyn Read + Send>, String>;
+    /// The pane's output, as chunks the session's reader thread receives.
+    /// Called once per session; that thread owns the result for the session's
+    /// life.
+    ///
+    /// Not a blocking reader: the reader thread must also act when nothing
+    /// arrives (a held sync frame's time cap), so it needs a receive it can
+    /// bound. The stream closes when the pane's output has ended.
+    fn output(&self) -> Result<PaneChunks, String>;
 
     /// A writer into the pane's input. Called once per session.
     fn writer(&self) -> Result<Box<dyn Write + Send>, String>;
@@ -335,6 +343,7 @@ impl OpenedPty {
             #[cfg(windows)]
             root,
             master: Mutex::new(Some(pair.master)),
+            output_taken: AtomicBool::new(false),
             child: Mutex::new(Some(child)),
         })
     }
@@ -433,6 +442,39 @@ pub(crate) fn probe_launchable(program: &std::path::Path) -> Result<(), ExecFaul
     }
 }
 
+/// How many reads [`LocalPty`]'s pump may queue ahead of the session's reader
+/// thread. Bounded so a flood still backs up into the PTY (and the child) once
+/// the reader falls behind, as it did when that thread read the PTY itself.
+const LOCAL_OUTPUT_CHUNKS: usize = 32;
+
+/// Move a local PTY's output from its blocking `read()` into the channel the
+/// session's reader thread receives from. Ends at end of file, at a read error
+/// (how Windows reports the child's exit), or once nobody receives.
+///
+/// Its thread is named `terminal-output-<id>`: `terminal-output` is exactly the
+/// 15 bytes Linux keeps of a thread name, and the family is counted per session
+/// (`wedge_diagnostics::LOCAL_PTY_SESSION_THREAD_FAMILIES`).
+fn pump_output(label: &str, mut reader: Box<dyn Read + Send>, tx: &mpsc::SyncSender<Vec<u8>>) {
+    let mut buf = [0u8; PTY_READ_BYTES];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => {
+                debug!(terminal_id = %label, "PTY reader got EOF");
+                return;
+            }
+            Ok(n) => {
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    return;
+                }
+            }
+            Err(e) => {
+                debug!(terminal_id = %label, error = %e, "PTY read error (likely process exit)");
+                return;
+            }
+        }
+    }
+}
+
 /// The local `portable_pty` implementation of [`PaneIo`].
 pub struct LocalPty {
     /// Terminal id, for tracing fields only.
@@ -444,6 +486,9 @@ pub struct LocalPty {
     root: Option<qontinui_runner_win32::process_tree::OwnedProcess>,
     /// `None` once [`PaneIo::release`] has dropped the OS handle.
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    /// Set by the first successful [`PaneIo::output`]. A second pump would
+    /// split one byte stream between two receivers.
+    output_taken: AtomicBool,
     /// `None` once the waiter thread has taken it via [`PaneIo::wait`].
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
 }
@@ -468,17 +513,33 @@ impl LocalPty {
 }
 
 impl PaneIo for LocalPty {
-    fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
+    fn output(&self) -> Result<PaneChunks, String> {
         let master = self
             .master
             .lock()
             .map_err(|e| format!("Master lock poisoned: {}", e))?;
-        match master.as_ref() {
-            Some(m) => m
-                .try_clone_reader()
-                .map_err(|e| format!("Failed to clone PTY reader: {}", e)),
-            None => Err("PTY master already released".to_string()),
+        let Some(m) = master.as_ref() else {
+            return Err("PTY master already released".to_string());
+        };
+        // Checked and set under the master lock, so two callers cannot both
+        // pass.
+        if self.output_taken.load(Ordering::Acquire) {
+            return Err("PTY output already taken".to_string());
         }
+        let reader = m
+            .try_clone_reader()
+            .map_err(|e| format!("Failed to clone PTY reader: {}", e))?;
+        let (tx, rx) = mpsc::sync_channel(LOCAL_OUTPUT_CHUNKS);
+        let label = self.label.clone();
+        std::thread::Builder::new()
+            .name(format!(
+                "{}-{}",
+                LOCAL_PTY_SESSION_THREAD_FAMILIES[0], self.label
+            ))
+            .spawn(move || pump_output(&label, reader, &tx))
+            .map_err(|e| format!("Failed to spawn PTY output thread: {}", e))?;
+        self.output_taken.store(true, Ordering::Release);
+        Ok(PaneChunks::from_receiver(rx))
     }
 
     fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
@@ -624,9 +685,10 @@ impl PaneIo for LocalPty {
     }
 
     fn release(&self, budget: Duration) -> Result<(), String> {
-        // Dropping the master closes the OS pipe and unblocks a reader thread
-        // stuck in a blocking `read()`. Bounded: a lock held by a thread
-        // blocked on a full PTY must not park a shutdown past its slice.
+        // Dropping the master closes the OS pipe and unblocks the pump thread
+        // stuck in a blocking `read()`, which closes the pane's output.
+        // Bounded: a lock held by a thread blocked on a full PTY must not park
+        // a shutdown past its slice.
         match crate::safe_lock::lock_with_deadline(&self.master, "terminal master pty", budget) {
             Some(mut master) => {
                 drop(master.take());
@@ -641,14 +703,14 @@ impl PaneIo for LocalPty {
 }
 
 /// An inert [`PaneIo`] for session fixtures that never spawn threads: the
-/// reader is empty, the writer is a sink, everything else succeeds.
+/// output is empty, the writer is a sink, everything else succeeds.
 #[cfg(test)]
 pub(crate) struct InertPaneIo;
 
 #[cfg(test)]
 impl PaneIo for InertPaneIo {
-    fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
-        Ok(Box::new(std::io::empty()))
+    fn output(&self) -> Result<PaneChunks, String> {
+        Ok(PaneChunks::empty())
     }
     fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
         Ok(Box::new(std::io::sink()))
@@ -679,8 +741,29 @@ impl PaneIo for InertPaneIo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
+
+    /// A PTY that never stops writing must not keep its pump alive once the
+    /// pane's reader is gone, not even while the pump waits on a full channel.
+    #[test]
+    fn the_output_pump_ends_when_nobody_receives() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            pump_output("test", Box::new(std::io::repeat(b'x')), &tx);
+            let _ = done_tx.send(());
+        });
+        assert_eq!(rx.recv().unwrap(), vec![b'x'; PTY_READ_BYTES]);
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "the pump goes on while the channel has a receiver"
+        );
+        drop(rx);
+        done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the pump ends once the receiver is dropped");
+    }
 
     /// A scripted, in-memory [`PaneIo`]: output is a fixed byte script, input
     /// lands in a shared buffer, and every control call is recorded. Proves
@@ -726,8 +809,8 @@ mod tests {
     }
 
     impl PaneIo for ScriptedPaneIo {
-        fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
-            Ok(Box::new(std::io::Cursor::new(self.script.clone())))
+        fn output(&self) -> Result<PaneChunks, String> {
+            Ok(PaneChunks::from_bytes(self.script.clone()))
         }
         fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
             Ok(Box::new(SharedWriter(self.input.clone())))
@@ -766,7 +849,7 @@ mod tests {
         let pane: Arc<dyn PaneIo> = Arc::new(ScriptedPaneIo::new(b"hello from the pane\r\n", 7));
 
         // Read: the reader thread's loop shape, to EOF.
-        let mut reader = pane.reader().expect("reader");
+        let mut reader = pane.output().expect("output");
         let mut out = Vec::new();
         let mut buf = [0u8; 8];
         loop {
@@ -885,14 +968,14 @@ mod tests {
         let pane = InertPaneIo;
         pane.release(Duration::ZERO).expect("release");
         pane.resize(100, 40).expect("resize after release");
-        let mut reader = pane.reader().expect("reader");
+        let mut reader = pane.output().expect("output");
         let mut buf = [0u8; 4];
         assert_eq!(reader.read(&mut buf).expect("read"), 0);
         assert_eq!(pane.credential_scrub(), CredentialScrub::NoChildEnv);
     }
 
     /// A real local PTY through the seam: open, spawn a one-shot echo through
-    /// a sealed command, read its output via `reader()`, wait for exit via
+    /// a sealed command, read its output via `output()`, wait for exit via
     /// `wait()`, release. The same shape as `drive_real_pty_into` in
     /// `session.rs`, but with nothing but `dyn PaneIo` in the caller's hands.
     #[test]
@@ -929,10 +1012,14 @@ mod tests {
         assert_eq!(pane.credential_scrub(), CredentialScrub::InProcessEnv);
         assert!(pane.pid().is_some(), "a spawned child has a pid");
 
-        let mut reader = pane.reader().expect("reader");
+        let mut reader = pane.output().expect("output");
+        assert!(
+            pane.output().is_err(),
+            "the output is handed out once: a second pump would split it"
+        );
         let collected = Arc::new(Mutex::new(Vec::new()));
         let sink = collected.clone();
-        // Own thread, like production: on ConPTY `read()` keeps blocking after
+        // Own thread, like production: on ConPTY the output stays open after
         // the child exits until the MASTER is released.
         let reader_thread = std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -969,8 +1056,8 @@ mod tests {
         pane.resize(100, 40)
             .expect("resize after release is a successful no-op");
         assert!(
-            matches!(pane.reader(), Err(_)),
-            "no reader after the master is released"
+            pane.output().is_err(),
+            "no output after the master is released"
         );
     }
 
@@ -1006,7 +1093,7 @@ mod tests {
         );
         // Drain the reader so a full pipe can never wedge the wait — same
         // discipline as the round-trip test above.
-        let mut reader = pane.reader().expect("reader");
+        let mut reader = pane.output().expect("output");
         let reader_thread = std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             loop {

@@ -5,7 +5,7 @@
 //! for output and exit.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -24,6 +24,9 @@ use super::exit_notice::{ExitNoticeSink, TauriExitSink};
 use super::grid::{Grid, GridPerformer, GridSnapshot};
 use super::interceptor::OutputInterceptor;
 use super::pane_io::{LocalPty, PaneIo, ScrubbedCommand};
+use super::pane_output::PaneChunks;
+#[cfg(test)]
+use super::pane_output::PTY_READ_BYTES;
 use super::spawn_refusal::SpawnFailure;
 use super::types::{TerminalId, TerminalInfo};
 use super::visibility::{
@@ -497,18 +500,16 @@ fn digest_is_owed(tier: VisibilityTier, unwatched_interval: Option<Duration>) ->
 /// accumulated frame once it reaches this size even if `?2026l` hasn't
 /// arrived, so a runaway/never-closed `?2026h` block can't buffer unbounded.
 const SYNC_FLUSH_BYTE_CAP: usize = 256 * 1024;
-/// Size of one PTY read on the reader thread. A coalesced frame can overshoot
-/// [`SYNC_FLUSH_BYTE_CAP`] by up to one read, so this sets the largest chunk the
-/// emission gate admits, and with it how far past [`FLOW_HIGH_WATERMARK`] the
-/// gap can be when the gate pauses.
-const PTY_READ_BYTES: usize = 8192;
 /// Time cap for a held sync frame: flush once the block has been open this
 /// long, so a slow producer mid-frame can't stall output past ~one frame.
-pub(super) const SYNC_FLUSH_TIME_CAP: std::time::Duration = std::time::Duration::from_millis(50);
+const SYNC_FLUSH_TIME_CAP: std::time::Duration = std::time::Duration::from_millis(50);
+/// How long the reader thread waits for further output once the pane is no
+/// longer alive, before its exit flush (see [`drain_after_exit`]).
+const EXIT_DRAIN_TIME_CAP: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Synchronized-output (DEC 2026) frame coalescer for the reader thread.
 ///
-/// `pub(super)` (with [`SYNC_FLUSH_TIME_CAP`]) so `daemon_pane_io`'s Phase 2b
+/// `pub(super)` (with [`next_reader_event`]) so `daemon_pane_io`'s Phase 2b
 /// test can drive a restored holder stream through this exact pipeline.
 ///
 /// Full-screen TUIs (Claude Code) bracket each whole-frame redraw in
@@ -580,28 +581,93 @@ impl SyncFrameCoalescer {
         }
     }
 
-    /// Flush a held frame if it has been open at least [`SYNC_FLUSH_TIME_CAP`].
-    /// Called before each (blocking) read so a slow producer mid-frame still
-    /// flushes within ~one frame rather than waiting for the next byte.
-    pub(super) fn flush_if_timed_out<F: FnMut(&[u8], u64)>(&mut self, mut emit: F) {
-        if let Some(started) = self.started_at {
-            if started.elapsed() >= SYNC_FLUSH_TIME_CAP && !self.pending.is_empty() {
-                emit(&self.pending, self.pending_offset);
-                self.pending.clear();
-                self.started_at = None;
-            }
+    /// When the held frame must be flushed: [`SYNC_FLUSH_TIME_CAP`] after its
+    /// first byte. `None` while nothing is held, so a caller waiting on this
+    /// waits for the next chunk alone.
+    pub(super) fn deadline(&self) -> Option<std::time::Instant> {
+        if self.pending.is_empty() {
+            return None;
         }
+        self.started_at.map(|t| t + SYNC_FLUSH_TIME_CAP)
     }
 
-    /// Flush any remaining held frame (reader exit on EOF / read error) so the
-    /// last frame of a never-closed block isn't lost.
-    fn flush_remaining<F: FnMut(&[u8], u64)>(&mut self, mut emit: F) {
+    /// Emit whatever is held, now: at the frame's [`Self::deadline`], and when
+    /// the reader exits, so the last frame of a never-closed block isn't lost.
+    pub(super) fn flush_remaining<F: FnMut(&[u8], u64)>(&mut self, mut emit: F) {
         if !self.pending.is_empty() {
             emit(&self.pending, self.pending_offset);
             self.pending.clear();
             self.started_at = None;
         }
     }
+}
+
+/// What the reader thread has to act on next ([`next_reader_event`]).
+pub(super) enum ReaderEvent {
+    /// The pane produced output.
+    Chunk(Vec<u8>),
+    /// The held sync frame reached its [`SyncFrameCoalescer::deadline`].
+    DeadlinePassed,
+    /// The pane's output has ended.
+    Closed,
+}
+
+/// The reader thread's receive step: wait for the pane's next chunk, but no
+/// longer than the held sync frame may stay held.
+///
+/// The deadline is checked BEFORE the channel. `recv_timeout` returns a queued
+/// chunk even when no time is left, so a pane producing output without a pause
+/// inside an open block would otherwise never see its cap.
+pub(super) fn next_reader_event(
+    chunks: &mut PaneChunks,
+    coalescer: &SyncFrameCoalescer,
+) -> ReaderEvent {
+    use std::sync::mpsc::RecvTimeoutError;
+    let Some(deadline) = coalescer.deadline() else {
+        return match chunks.recv() {
+            Ok(chunk) => ReaderEvent::Chunk(chunk),
+            Err(_) => ReaderEvent::Closed,
+        };
+    };
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return ReaderEvent::DeadlinePassed;
+    }
+    match chunks.recv_timeout(left) {
+        Ok(chunk) => ReaderEvent::Chunk(chunk),
+        Err(RecvTimeoutError::Timeout) => ReaderEvent::DeadlinePassed,
+        Err(RecvTimeoutError::Disconnected) => ReaderEvent::Closed,
+    }
+}
+
+/// What the pane's output still holds once the pane is no longer alive.
+///
+/// The waiter clears the alive flag the moment the child exits, and a pane's
+/// output reaches the reader through a channel, so a short command's last
+/// output can still be queued, or just on its way, at that moment. This waits
+/// for more until `bound` is over and then takes only what is already queued,
+/// so a reader that was not scheduled in time loses nothing.
+///
+/// Two things keep the exit short. `bound` is needed because a descendant
+/// holding the PTY open keeps the channel open for as long as it lives. It
+/// stops at [`SYNC_FLUSH_BYTE_CAP`] because closing a flooding pane waits for
+/// the reader thread, which still has to process all of this. Consuming
+/// `chunks` drops the receiver before that processing starts, so a producer
+/// blocked on a full channel is released at once.
+fn drain_after_exit(mut chunks: PaneChunks, bound: std::time::Duration) -> Vec<Vec<u8>> {
+    let deadline = std::time::Instant::now() + bound;
+    let mut drained = Vec::new();
+    let mut bytes = 0;
+    while bytes < SYNC_FLUSH_BYTE_CAP {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        // With no time left this still returns a chunk that is queued.
+        let Ok(chunk) = chunks.recv_timeout(left) else {
+            break;
+        };
+        bytes += chunk.len();
+        drained.push(chunk);
+    }
+    drained
 }
 
 /// Tauri `terminal-output` wire shape: the shared `TerminalOutputEvent`
@@ -2622,12 +2688,12 @@ impl TerminalSession {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
-        // Get an output reader from the pane
-        let mut reader = io.reader().map_err(|e| {
+        // Get the pane's output
+        let mut chunks = io.output().map_err(|e| {
             abandon_pane(
                 io.as_ref(),
                 &id,
-                format!("Failed to open the pane's reader: {e}"),
+                format!("Failed to open the pane's output: {e}"),
             )
         })?;
 
@@ -2644,7 +2710,7 @@ impl TerminalSession {
             Mutex<Option<crate::terminal::session_start_sideband::SessionStartReport>>,
         > = Arc::new(Mutex::new(None));
 
-        // Spawn reader thread: reads PTY output → interceptor → scrollback + Tauri event
+        // Spawn reader thread: receives the pane's output → interceptor → scrollback + Tauri event
         let reader_id = id.clone();
         let reader_app = app_handle.clone();
         let reader_alive = is_alive.clone();
@@ -2676,7 +2742,6 @@ impl TerminalSession {
             .name(format!("terminal-reader-{}", &id))
             .spawn(move || {
                 let mut parser = vte::Parser::new();
-                let mut buf = [0u8; PTY_READ_BYTES];
                 // Phase 4 — sync-output (DEC 2026) frame coalescing. While the
                 // VT parser is inside a `?2026h … ?2026l` block (Claude's TUI
                 // brackets each full-frame redraw this way), accumulate the
@@ -2824,9 +2889,7 @@ impl TerminalSession {
                                 reader_background_flush_interval,
                                 reader_unwatched_flush_interval,
                             );
-                            if let Some((window, window_offset)) =
-                                hold.take_if_due(now, interval)
-                            {
+                            if let Some((window, window_offset)) = hold.take_if_due(now, interval) {
                                 emit_terminal_output(
                                     &reader_app,
                                     &reader_id,
@@ -2865,137 +2928,136 @@ impl TerminalSession {
                 };
                 let emit_chunk = |payload: &[u8], offset: u64| emit_impl(payload, offset, true);
 
+                // One chunk of pane output, through every consumer: the loop
+                // below and the exit drain after it both run exactly this.
+                let mut process_chunk = |raw: &[u8], coalescer: &mut SyncFrameCoalescer| {
+                    transport_stats::record_reader_chunk(raw.len());
+                    let data = interceptor.process(&reader_id, raw);
+
+                    // Tee processed output into the per-session
+                    // scrollback ring buffer + byte counter. Shared
+                    // with the distinct-buffers regression test so
+                    // both drive the identical teeing path. The
+                    // returned start offset is stamped onto the
+                    // event below for replay dedup.
+                    let chunk_offset = tee_into_scrollback(
+                        &reader_scrollback,
+                        &reader_total_bytes,
+                        &data,
+                        scrollback_capacity,
+                    );
+
+                    // Tee through the VT parser into the per-session cell grid.
+                    //
+                    // The OSC 9999 agent-status sideband (plan
+                    // `2026-08-11-coord-hook-sourced-agent-status`
+                    // Channel 2) uses a before/after shape: read
+                    // the monotonic sideband seq here, compare it after
+                    // the advance, and only clone/drain the payload when
+                    // it actually moved. The common case — no sideband in
+                    // this chunk — costs one extra `u64` read inside a
+                    // lock we were already taking, and no allocation.
+                    let sideband_seq_before = reader_grid
+                        .lock()
+                        .ok()
+                        .map(|g| g.agent_status_sideband_seq())
+                        .unwrap_or(0);
+                    advance_grid(
+                        &reader_grid,
+                        &reader_grid_generation,
+                        &mut parser,
+                        &data,
+                        chunk_offset,
+                    );
+
+                    // Sync-output-aware emit (Phase 4). Read the live
+                    // DEC-2026 state straight after the advance above:
+                    // if a `?2026h` is still open we're mid-frame, so
+                    // accumulate and defer the emit; otherwise flush
+                    // (any held prefix + this chunk) as one event.
+                    // The sideband's "after" read piggybacks on this
+                    // same lock so the no-sideband path takes no extra
+                    // one.
+                    let (in_sync, sideband_seq_after) = reader_grid
+                        .lock()
+                        .ok()
+                        .map(|g| (g.sync_output(), g.agent_status_sideband_seq()))
+                        .unwrap_or((false, sideband_seq_before));
+
+                    // OSC 9999 agent-status sideband — drain + forward.
+                    // Only reached when a payload actually arrived in
+                    // this chunk. `dispatch` parses in-thread (cheap,
+                    // panic-free, never logs the raw payload) and hands
+                    // everything past the rate limiter to the async
+                    // runtime, so the PTY hot path is never stalled by a
+                    // coord write.
+                    if sideband_seq_after != sideband_seq_before {
+                        let (payload, session_start) = reader_grid
+                            .lock()
+                            .ok()
+                            .map(|mut g| {
+                                (
+                                    g.take_agent_status_sideband(),
+                                    g.take_session_start_sideband(),
+                                )
+                            })
+                            .unwrap_or((None, None));
+                        // A `SessionStart` hook's report (plan Phase 6,
+                        // D11): the id a lost holder's session is
+                        // relaunched under. Parsed in-thread; the argv
+                        // write goes to the async runtime.
+                        if let Some(raw) = session_start {
+                            crate::terminal::session_start_sideband::dispatch(
+                                &reader_id,
+                                &reader_session_start_report,
+                                raw,
+                            );
+                        }
+                        if let Some(payload) = payload {
+                            crate::terminal::agent_status_sideband::dispatch(
+                                &reader_id,
+                                &reader_coord_session_id,
+                                &reader_agent_status_last,
+                                &reader_agent_status_limiter,
+                                payload,
+                            );
+                        }
+                    }
+
+                    // Coalesce sync-output frames (Phase 4). The
+                    // scrollback ring + total counter were already fed
+                    // per-read above, so total-byte accounting stays
+                    // correct whether or not the coalescer holds.
+                    coalescer.feed(&data, chunk_offset, in_sync, &emit_chunk);
+                };
+
                 loop {
                     if !reader_alive.load(Ordering::Relaxed) {
                         break;
                     }
-
-                    // Time-cap a held sync block: if the block has been open ≥
-                    // SYNC_FLUSH_TIME_CAP, flush it now rather than waiting for
-                    // the next read to return. (The read below blocks, so a
-                    // slow PTY mid-frame could otherwise hold a frame past one
-                    // frame interval until the next byte arrives.)
-                    coalescer.flush_if_timed_out(&emit_chunk);
-
-                    match reader.read(&mut buf) {
-                        Ok(0) => {
-                            debug!(terminal_id = %reader_id, "PTY reader got EOF");
-                            break;
-                        }
-                        Ok(n) => {
-                            transport_stats::record_reader_chunk(n);
-                            let data = interceptor.process(&reader_id, &buf[..n]);
-
-                            // Tee processed output into the per-session
-                            // scrollback ring buffer + byte counter. Shared
-                            // with the distinct-buffers regression test so
-                            // both drive the identical teeing path. The
-                            // returned start offset is stamped onto the
-                            // event below for replay dedup.
-                            let chunk_offset =
-                                tee_into_scrollback(
-                                    &reader_scrollback,
-                                    &reader_total_bytes,
-                                    &data,
-                                    scrollback_capacity,
-                                );
-
-                            // Tee through the VT parser into the per-session cell grid.
-                            //
-                            // The OSC 9999 agent-status sideband (plan
-                            // `2026-08-11-coord-hook-sourced-agent-status`
-                            // Channel 2) uses a before/after shape: read
-                            // the monotonic sideband seq here, compare it after
-                            // the advance, and only clone/drain the payload when
-                            // it actually moved. The common case — no sideband in
-                            // this chunk — costs one extra `u64` read inside a
-                            // lock we were already taking, and no allocation.
-                            let sideband_seq_before = reader_grid
-                                .lock()
-                                .ok()
-                                .map(|g| g.agent_status_sideband_seq())
-                                .unwrap_or(0);
-                            advance_grid(
-                                &reader_grid,
-                                &reader_grid_generation,
-                                &mut parser,
-                                &data,
-                                chunk_offset,
-                            );
-
-                            // Sync-output-aware emit (Phase 4). Read the live
-                            // DEC-2026 state straight after the advance above:
-                            // if a `?2026h` is still open we're mid-frame, so
-                            // accumulate and defer the emit; otherwise flush
-                            // (any held prefix + this chunk) as one event.
-                            // The sideband's "after" read piggybacks on this
-                            // same lock so the no-sideband path takes no extra
-                            // one.
-                            let (in_sync, sideband_seq_after) = reader_grid
-                                .lock()
-                                .ok()
-                                .map(|g| (g.sync_output(), g.agent_status_sideband_seq()))
-                                .unwrap_or((false, sideband_seq_before));
-
-                            // OSC 9999 agent-status sideband — drain + forward.
-                            // Only reached when a payload actually arrived in
-                            // this chunk. `dispatch` parses in-thread (cheap,
-                            // panic-free, never logs the raw payload) and hands
-                            // everything past the rate limiter to the async
-                            // runtime, so the PTY hot path is never stalled by a
-                            // coord write.
-                            if sideband_seq_after != sideband_seq_before {
-                                let (payload, session_start) = reader_grid
-                                    .lock()
-                                    .ok()
-                                    .map(|mut g| {
-                                        (
-                                            g.take_agent_status_sideband(),
-                                            g.take_session_start_sideband(),
-                                        )
-                                    })
-                                    .unwrap_or((None, None));
-                                // A `SessionStart` hook's report (plan Phase 6,
-                                // D11): the id a lost holder's session is
-                                // relaunched under. Parsed in-thread; the argv
-                                // write goes to the async runtime.
-                                if let Some(raw) = session_start {
-                                    crate::terminal::session_start_sideband::dispatch(
-                                        &reader_id,
-                                        &reader_session_start_report,
-                                        raw,
-                                    );
-                                }
-                                if let Some(payload) = payload {
-                                    crate::terminal::agent_status_sideband::dispatch(
-                                        &reader_id,
-                                        &reader_coord_session_id,
-                                        &reader_agent_status_last,
-                                        &reader_agent_status_limiter,
-                                        payload,
-                                    );
-                                }
-                            }
-
-                            // Coalesce sync-output frames (Phase 4). The
-                            // scrollback ring + total counter were already fed
-                            // per-read above, so total-byte accounting stays
-                            // correct whether or not the coalescer holds.
-                            coalescer.feed(&data, chunk_offset, in_sync, &emit_chunk);
-                        }
-                        Err(e) => {
-                            // On Windows, the PTY reader returns an error when the child exits
-                            debug!(terminal_id = %reader_id, error = %e, "PTY read error (likely process exit)");
+                    match next_reader_event(&mut chunks, &coalescer) {
+                        ReaderEvent::Chunk(raw) => process_chunk(&raw, &mut coalescer),
+                        // The held sync block has been open for
+                        // SYNC_FLUSH_TIME_CAP: ship it even though the child
+                        // has written nothing more. Gated, unlike the exit
+                        // flush: the pane lives on, and a frame the gate skips
+                        // is made up for by the resume marker of the next ack.
+                        ReaderEvent::DeadlinePassed => coalescer.flush_remaining(&emit_chunk),
+                        ReaderEvent::Closed => {
+                            debug!(terminal_id = %reader_id, "Pane output closed");
                             break;
                         }
                     }
                 }
+                // Returns at once when the output has closed.
+                for raw in drain_after_exit(chunks, EXIT_DRAIN_TIME_CAP) {
+                    process_chunk(&raw, &mut coalescer);
+                }
                 // Flush any frame still held in a never-closed sync block so
-                // the last frame isn't lost when the reader exits (EOF / read
-                // error on child exit). Ungated: after exit no further chunk
-                // can reveal an emission gap, so the final frame must reach
-                // the webview even when the gate is paused (bounded by
-                // SYNC_FLUSH_BYTE_CAP).
+                // the last frame isn't lost when the reader exits. Ungated:
+                // after exit no further chunk can reveal an emission gap, so
+                // the final frame must reach the webview even when the gate is
+                // paused (bounded by SYNC_FLUSH_BYTE_CAP).
                 coalescer.flush_remaining(|payload: &[u8], offset: u64| {
                     emit_impl(payload, offset, false)
                 });
@@ -3031,7 +3093,13 @@ impl TerminalSession {
                 }
                 debug!(terminal_id = %reader_id, "Reader thread exiting");
             })
-            .map_err(|e| abandon_pane(io.as_ref(), &id, format!("Failed to spawn reader thread: {e}")))?;
+            .map_err(|e| {
+                abandon_pane(
+                    io.as_ref(),
+                    &id,
+                    format!("Failed to spawn reader thread: {e}"),
+                )
+            })?;
 
         // R1 — shared slots the waiter thread reads on PTY exit so it can
         // close the coord session mirror immediately (vs. leaving it for
@@ -5111,7 +5179,7 @@ impl TerminalSession {
     /// Flush the held window if its configured spacing has elapsed (or its
     /// byte cap tripped). Driven by the visibility sweeper so the tail of a
     /// burst still lands when the session goes quiet mid-window — the reader
-    /// thread is parked in a blocking `read()` at exactly that moment and could
+    /// thread is parked waiting for output at exactly that moment and could
     /// only act on the next byte, which may never come.
     pub fn flush_background_window_if_due(&self) {
         self.flush_background_window(false);
@@ -6740,8 +6808,8 @@ pub(crate) mod tests {
     }
 
     impl crate::terminal::pane_io::PaneIo for AliveAtKillPaneIo {
-        fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
-            Ok(Box::new(std::io::empty()))
+        fn output(&self) -> Result<PaneChunks, String> {
+            Ok(PaneChunks::empty())
         }
         fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
             Ok(Box::new(std::io::sink()))
@@ -7417,8 +7485,8 @@ pub(crate) mod tests {
     }
 
     impl crate::terminal::pane_io::PaneIo for KillCountingPaneIo {
-        fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
-            Ok(Box::new(std::io::empty()))
+        fn output(&self) -> Result<PaneChunks, String> {
+            Ok(PaneChunks::empty())
         }
         fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
             Ok(Box::new(std::io::sink()))
@@ -7452,8 +7520,8 @@ pub(crate) mod tests {
     struct TeardownRecordingPaneIo(Mutex<Vec<&'static str>>);
 
     impl crate::terminal::pane_io::PaneIo for TeardownRecordingPaneIo {
-        fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
-            Ok(Box::new(std::io::empty()))
+        fn output(&self) -> Result<PaneChunks, String> {
+            Ok(PaneChunks::empty())
         }
         fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
             Ok(Box::new(std::io::sink()))
@@ -8332,10 +8400,14 @@ pub(crate) mod tests {
         // The TUI opens a frame and dies mid-frame: held, as designed.
         read(b"\x1b[?2026hHALF A FRAME", 0, &mut coalescer);
         assert!(emitted.lock().unwrap().is_empty(), "an open frame is held");
-        // Ship the orphaned half frame. This stands in for the pre-read time
-        // cap (`flush_if_timed_out`), which in the real loop can only fire once
-        // another read returns — a held frame cannot flush while the read is
-        // blocked. That gap is separate from the expiry pinned here.
+        // The dead TUI writes nothing more, but the pane stays open: the
+        // orphaned half frame ships on its deadline.
+        let (_open, rx) = std::sync::mpsc::channel();
+        let mut chunks = PaneChunks::from_receiver(rx);
+        assert!(matches!(
+            next_reader_event(&mut chunks, &coalescer),
+            ReaderEvent::DeadlinePassed
+        ));
         coalescer.flush_remaining(|p, o| emitted.lock().unwrap().push((p.to_vec(), o)));
         assert_eq!(emitted.lock().unwrap().len(), 1);
 
@@ -8351,6 +8423,116 @@ pub(crate) mod tests {
         assert_eq!(events.len(), 2, "emitted immediately: {events:?}");
         assert_eq!(events[1], (b"$ ".to_vec(), 20));
         assert!(!grid.lock().unwrap().sync_output());
+    }
+
+    /// How long a test waits before it calls a wait endless. The defect these
+    /// guard against never returns, so this is sized for a loaded machine.
+    const HANG: Duration = Duration::from_secs(30);
+
+    /// A coalescer holding `held`, as after a chunk that opened a block at
+    /// stream offset 100 and did not close it.
+    fn holding(held: &[u8]) -> SyncFrameCoalescer {
+        let mut coalescer = SyncFrameCoalescer::new();
+        coalescer.feed(held, 100, true, |_, _| panic!("an open frame is held"));
+        coalescer
+    }
+
+    /// Plan `2026-09-30-held-sync-frame-cannot-flush-during-a-blocked-pty-read`:
+    /// a held frame ships on its time cap while the pane is open and SILENT.
+    #[test]
+    fn a_held_sync_frame_flushes_at_its_deadline_while_the_pane_is_silent() {
+        let (open, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let mut chunks = PaneChunks::from_receiver(rx);
+        let mut coalescer = holding(b"\x1b[?2026hHALF");
+        let started = coalescer.started_at.expect("a frame is held");
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let event = next_reader_event(&mut chunks, &coalescer);
+            let returned = std::time::Instant::now();
+            let mut emitted = Vec::new();
+            coalescer.flush_remaining(|p, o| emitted.push((p.to_vec(), o)));
+            let _ = done_tx.send((event, returned, emitted, coalescer.deadline()));
+        });
+        let (event, returned, emitted, next_deadline) = done_rx
+            .recv_timeout(HANG)
+            .expect("the step returns although nothing is ever received");
+        assert!(matches!(event, ReaderEvent::DeadlinePassed));
+        assert!(returned >= started + SYNC_FLUSH_TIME_CAP, "not early");
+        assert_eq!(emitted, [(b"\x1b[?2026hHALF".to_vec(), 100)]);
+        assert_eq!(next_deadline, None, "nothing is held after the flush");
+        drop(open);
+    }
+
+    /// Continuous output must not starve the cap: an expired deadline is
+    /// served before a chunk that is already queued, which then follows.
+    #[test]
+    fn an_expired_sync_deadline_is_served_before_a_queued_chunk() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut chunks = PaneChunks::from_receiver(rx);
+        tx.send(b"queued".to_vec()).unwrap();
+        let mut coalescer = holding(b"HALF");
+        coalescer.started_at = std::time::Instant::now().checked_sub(SYNC_FLUSH_TIME_CAP);
+        assert!(matches!(
+            next_reader_event(&mut chunks, &coalescer),
+            ReaderEvent::DeadlinePassed
+        ));
+        coalescer.flush_remaining(|_, _| {});
+        match next_reader_event(&mut chunks, &coalescer) {
+            ReaderEvent::Chunk(chunk) => assert_eq!(chunk, b"queued"),
+            _ => panic!("the queued chunk comes next"),
+        }
+        drop(tx);
+        assert!(matches!(
+            next_reader_event(&mut chunks, &coalescer),
+            ReaderEvent::Closed
+        ));
+    }
+
+    /// A chunk the interceptor swallowed whole opens a frame with nothing in
+    /// it. It must not leave a deadline behind: flushing nothing would not
+    /// clear it, and the reader thread would spin.
+    #[test]
+    fn an_empty_chunk_inside_a_sync_block_arms_no_deadline() {
+        assert_eq!(holding(b"").deadline(), None);
+        assert!(holding(b"x").deadline().is_some());
+    }
+
+    /// What was queued when the pane exited is delivered even when the bound
+    /// has already passed, and a sender that never closes does not hold the
+    /// exit.
+    #[test]
+    fn the_exit_drain_delivers_queued_chunks_and_is_bounded() {
+        for bound in [Duration::ZERO, Duration::from_millis(20)] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            for i in 0..40u8 {
+                tx.send(vec![i]).unwrap();
+            }
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done_tx.send(drain_after_exit(PaneChunks::from_receiver(rx), bound));
+            });
+            let drained = done_rx
+                .recv_timeout(HANG)
+                .expect("an open sender does not hold the drain");
+            assert_eq!(drained.concat(), (0..40u8).collect::<Vec<_>>());
+            assert!(tx.send(vec![0]).is_err(), "the receiver is gone");
+        }
+    }
+
+    /// Closing a flooding pane processes a bounded amount, however much is
+    /// queued and however fast more arrives.
+    #[test]
+    fn the_exit_drain_stops_at_its_byte_cap() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for _ in 0..64 {
+            tx.send(vec![0u8; 64 * 1024]).unwrap();
+        }
+        let drained = drain_after_exit(PaneChunks::from_receiver(rx), HANG);
+        let bytes: usize = drained.iter().map(Vec::len).sum();
+        assert!(
+            (SYNC_FLUSH_BYTE_CAP..SYNC_FLUSH_BYTE_CAP + PTY_READ_BYTES).contains(&bytes),
+            "drained {bytes} bytes"
+        );
     }
 
     // ---- Phase 5: visibility-tiered webview admission ----
@@ -9348,8 +9530,8 @@ pub(crate) mod tests {
     struct PauseRecorder(Mutex<Vec<bool>>);
 
     impl PaneIo for PauseRecorder {
-        fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
-            Ok(Box::new(std::io::empty()))
+        fn output(&self) -> Result<PaneChunks, String> {
+            Ok(PaneChunks::empty())
         }
         fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
             Ok(Box::new(std::io::sink()))
@@ -9444,8 +9626,8 @@ pub(crate) mod tests {
     fn wire_flow_last_frame_matches_the_final_state_under_concurrency() {
         struct SlowSink(Mutex<Vec<bool>>, std::sync::mpsc::Sender<()>);
         impl PaneIo for SlowSink {
-            fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
-                Ok(Box::new(std::io::empty()))
+            fn output(&self) -> Result<PaneChunks, String> {
+                Ok(PaneChunks::empty())
             }
             fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
                 Ok(Box::new(std::io::sink()))
@@ -9535,8 +9717,8 @@ pub(crate) mod tests {
         }
         type StdAtomicBool2 = std::sync::atomic::AtomicBool;
         impl PaneIo for FailingSink {
-            fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
-                Ok(Box::new(std::io::empty()))
+            fn output(&self) -> Result<PaneChunks, String> {
+                Ok(PaneChunks::empty())
             }
             fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
                 Ok(Box::new(std::io::sink()))
@@ -11840,8 +12022,8 @@ pub(crate) mod tests {
             killed: AtomicU64,
         }
         impl PaneIo for CountingPane {
-            fn reader(&self) -> Result<Box<dyn std::io::Read + Send>, String> {
-                Ok(Box::new(std::io::empty()))
+            fn output(&self) -> Result<PaneChunks, String> {
+                Ok(PaneChunks::empty())
             }
             fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
                 Ok(Box::new(std::io::sink()))
@@ -11963,8 +12145,8 @@ pub(crate) mod tests {
     }
 
     impl crate::terminal::pane_io::PaneIo for FakeHolderIo {
-        fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
-            Ok(Box::new(std::io::empty()))
+        fn output(&self) -> Result<PaneChunks, String> {
+            Ok(PaneChunks::empty())
         }
         fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
             Ok(Box::new(std::io::sink()))
