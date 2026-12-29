@@ -19,6 +19,11 @@
  * newly-missed bytes existed, so silently declining would leave a hole that no
  * later gap detection can see (`nextExpectedOffset` keeps advancing across
  * drops, so the stream looks contiguous afterwards).
+ *
+ * A mount fills the hole in front of its grid paint itself, from one read
+ * ({@link RingResync.writeThrough}). Until it has painted, a pass reads nothing:
+ * the ring reaches past the snapshot, so its bytes would go in under the paint
+ * and once more behind it.
  */
 
 import type { ScrollbackRingWindow } from "./backends/types";
@@ -81,6 +86,67 @@ export class RingResync {
     private readonly maxAttempts: number = RESYNC_MAX_ATTEMPTS,
   ) {}
 
+  /**
+   * A mount is about to paint a grid snapshot that shows the stream up to
+   * `offset`. Write all of that in front of the paint: what the pane holds of it
+   * and, from the ring, what never came, because the runner's gate skipped it
+   * (the program prints faster than the pane renders) or because it was sent
+   * before a reconnecting pane attached. The paint restores the screen, but not
+   * the lines that were scrolled off it.
+   *
+   * The ring read resets the runner's counters, which reopens a paused gate
+   * without the marker that announces what it skipped. What the ring already
+   * has past `offset` is therefore replayed once the paint has settled.
+   */
+  async writeThrough(offset: number): Promise<void> {
+    const { stream, host } = this;
+    stream.catchUpTo(offset);
+    host.flushStaged();
+    if (stream.writtenThrough >= offset) return;
+    let ring: ScrollbackRingWindow | null | undefined;
+    // Behind the paint it is too late for these lines, so it is tried again here.
+    for (let attempt = 0; attempt < this.maxAttempts && !ring && !host.isDisposed(); attempt++) {
+      try {
+        ring = await host.backend()?.readScrollbackRing();
+      } catch (e) {
+        host.warn("reading the scrollback in front of the grid paint failed", e);
+      }
+    }
+    const b = host.backend();
+    if (host.isDisposed() || !b || !ring) return;
+    this.replay(b, ring, offset);
+    if (ring.endOffset > offset) stream.resyncOncePainted();
+  }
+
+  /** Write what `ring` has of the stream past what the pane has, through `end`. */
+  private replay(b: ResyncBackend, ring: ScrollbackRingWindow, end: number): void {
+    const { stream, host } = this;
+    // Ring overrun: the hole starts before the oldest byte the backend
+    // still holds, so those bytes are gone from every source and no retry
+    // can produce them. `resyncSliceStart` replays the whole ring, which
+    // would join the pane's last written byte straight to a later one,
+    // indistinguishable from continuous output. Say so in-band instead.
+    const ringWindow = { startOffset: Math.min(ring.startOffset, end), endOffset: end };
+    const lost = lostWindowBytes(ringWindow, stream.writtenThrough);
+    if (lost > 0) {
+      host.warn(
+        `scrollback ring overran the missed window; ${lost} bytes of output are unrecoverable`,
+      );
+      b.write(formatLostOutputMarker(lost));
+      // The lost bytes are OLDER than the slice below, so report the loss
+      // here, in front of it: the slice's own marks, if any, are current.
+      host.outputLost();
+    }
+    const from = resyncSliceStart(ringWindow, stream.writtenThrough);
+    const slice = ring.bytes.subarray(from, Math.max(from, end - ring.startOffset));
+    host.noteRingReplay(ring.bytes.length, slice.length);
+    // Direct write (not the coalesce queue): any pre-gap staged chunks
+    // flushed in an earlier microtask, and the held post-gap chunks drain
+    // AFTER this, so stream order holds.
+    if (slice.length > 0) b.write(slice);
+    stream.applyResyncRing(end);
+  }
+
   /** Run one pass, or queue one more if a pass is already running. */
   async run(): Promise<void> {
     const { stream, host } = this;
@@ -100,10 +166,14 @@ export class RingResync {
     // if none did, the gate may still be paused, so the `finally` falls back
     // to a bare reset.
     let ringRead = false;
+    // A mount waits for its paint. It asks for the rest itself once it has painted.
+    let leftToMount = false;
     try {
       for (let attempt = 0; attempt < this.maxAttempts; attempt++) {
         const source = host.backend();
         if (host.isDisposed() || !source) return;
+        leftToMount = !stream.mayResyncNow();
+        if (leftToMount) return;
         let ring: ScrollbackRingWindow | null;
         try {
           ring = await source.readScrollbackRing();
@@ -118,32 +188,7 @@ export class RingResync {
           continue;
         }
         ringRead = true;
-        const ringWindow = { startOffset: ring.startOffset, endOffset: ring.endOffset };
-        // Ring overrun: the hole starts before the oldest byte the backend
-        // still holds, so those bytes are gone from every source and no retry
-        // can produce them. `resyncSliceStart` replays the whole ring, which
-        // would join the pane's last written byte straight to a later one,
-        // indistinguishable from continuous output. Say so in-band instead.
-        const lost = lostWindowBytes(ringWindow, stream.writtenThrough);
-        if (lost > 0) {
-          host.warn(
-            `scrollback ring overran the missed window; ${lost} bytes of output are unrecoverable`,
-          );
-          b.write(formatLostOutputMarker(lost));
-          // The lost bytes are OLDER than the slice below, so report the loss
-          // here, in front of it: the slice's own marks, if any, are current.
-          host.outputLost();
-        }
-        const from = resyncSliceStart(ringWindow, stream.writtenThrough);
-        const slice = ring.bytes.subarray(from);
-        host.noteRingReplay(ring.bytes.length, slice.length);
-        if (slice.length > 0) {
-          // Direct write (not the coalesce queue): any pre-gap staged chunks
-          // flushed in an earlier microtask, and the held post-gap chunks drain
-          // AFTER this, so stream order holds.
-          b.write(slice);
-        }
-        stream.applyResyncRing(ringWindow.endOffset);
+        this.replay(b, ring, ring.endOffset);
         // Clears the pane's "behind" flag only if this ring window reached
         // every byte that was dropped. A chunk dropped while the fetch was in
         // flight sits beyond this (older) snapshot; the next attempt covers it.
@@ -168,7 +213,8 @@ export class RingResync {
       // is the retry, so don't declare the gap unrecovered yet.
       const disposed = host.isDisposed();
       const retryQueued = this.againRequested && !disposed;
-      if (!caughtUp && !disposed && !retryQueued) {
+      const last = !disposed && !retryQueued && !leftToMount;
+      if (!caughtUp && last) {
         // Stay armed so the next reveal tries again, and surface it, because
         // what the operator is looking at right now has a hole in it.
         host.noteResyncFailed();
@@ -182,7 +228,7 @@ export class RingResync {
         // everything written, so no earlier mark outlives it.
         host.outputLost();
       }
-      if (!ringRead && !disposed && !retryQueued) {
+      if (!ringRead && last) {
         // No ring read reset the counters. If the gate is paused, no chunk
         // will come to ask again, so reopen it without the replay.
         host.flowReset("resync fallback");

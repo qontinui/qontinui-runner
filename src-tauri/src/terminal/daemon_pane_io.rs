@@ -3011,7 +3011,7 @@ mod tests {
 
     /// Review finding 5: `resize` and `set_paused` never wait on the holder —
     /// a link whose writes hang (a wedged holder) does not hold the caller
-    /// (`terminal_resize` runs on the Tauri main thread).
+    /// (`terminal_resize` runs on the command thread that typing needs).
     #[test]
     fn pty_holder_resize_and_pause_do_not_block_on_a_wedged_link() {
         struct WedgedLink {

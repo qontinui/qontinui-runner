@@ -22,7 +22,7 @@
 //! keeps the module unit-testable without an `AppHandle`.
 //!
 //! ## Invariants
-//! - **Exactly one owner per session.** [`WindowAssignments::assign_session`] is
+//! - **Exactly one owner per session.** [`WindowAssignments::assign_session_if_open`] is
 //!   the only mutator of `session_owner`; a move is unmount-in-source /
 //!   mount-in-target driven by one `session-assignment-changed` event.
 //! - **No orphaned PTYs.** Closing a window reassigns its sessions to `"main"`
@@ -35,7 +35,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -391,35 +391,53 @@ impl WindowAssignments {
     /// PRIOR owner (`from`), which is `"main"` (the default) when the session
     /// wasn't explicitly owned before. Returns `None` only when the assignment
     /// is a no-op (already owned by `to`). Persists on change.
+    ///
+    /// Refused when the window has closed in the meantime: the session would be
+    /// shown nowhere.
+    pub fn assign_session_if_open(
+        &self,
+        session_id: &str,
+        to: &str,
+    ) -> Result<Option<WindowLabel>, String> {
+        let state = self.inner.lock().map_err(|e| e.to_string())?;
+        if to != MAIN_WINDOW_LABEL && !state.windows.contains_key(to) {
+            return Err(format!("the window {to} has closed"));
+        }
+        Ok(self.assign_in(state, session_id, to))
+    }
+
+    /// The same without the refusal, for tests that need such a session.
+    #[cfg(test)]
     pub fn assign_session(&self, session_id: &str, to: &str) -> Option<WindowLabel> {
-        let (from, snapshot) = {
-            let mut s = match self.inner.lock() {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(error = %e, "window_assignments: lock poisoned on assign_session");
-                    return None;
-                }
-            };
-            let prior = s
-                .session_owner
-                .get(session_id)
-                .cloned()
-                .unwrap_or_else(|| MAIN_WINDOW_LABEL.to_string());
-            if prior == to {
-                return None; // no-op
-            }
-            // Assigning back to "main" is represented by REMOVING the explicit
-            // entry, so the default-to-main rule keeps the map minimal.
-            if to == MAIN_WINDOW_LABEL {
-                s.session_owner.remove(session_id);
-            } else {
-                s.session_owner
-                    .insert(session_id.to_string(), to.to_string());
-            }
-            (prior, s.clone())
-        };
+        self.assign_in(self.inner.lock().unwrap(), session_id, to)
+    }
+
+    fn assign_in(
+        &self,
+        mut s: MutexGuard<'_, WindowAssignmentsState>,
+        session_id: &str,
+        to: &str,
+    ) -> Option<WindowLabel> {
+        let prior = s
+            .session_owner
+            .get(session_id)
+            .cloned()
+            .unwrap_or_else(|| MAIN_WINDOW_LABEL.to_string());
+        if prior == to {
+            return None; // no-op
+        }
+        // Assigning back to "main" is represented by REMOVING the explicit
+        // entry, so the default-to-main rule keeps the map minimal.
+        if to == MAIN_WINDOW_LABEL {
+            s.session_owner.remove(session_id);
+        } else {
+            s.session_owner
+                .insert(session_id.to_string(), to.to_string());
+        }
+        let snapshot = s.clone();
+        drop(s);
         self.persist(&snapshot);
-        Some(from)
+        Some(prior)
     }
 
     /// Close a window: reassign every session it owned to `"main"` and remove
@@ -923,6 +941,23 @@ mod tests {
         assert_eq!(from.as_deref(), Some("term-1"));
         assert_eq!(wa.owner_of("sess-A"), "main");
         assert!(!wa.snapshot().session_owner.contains_key("sess-A"));
+    }
+
+    /// A window closes at once, while a move that was asked for before may
+    /// still be waiting for its turn.
+    #[test]
+    fn a_session_is_not_moved_to_a_window_that_has_closed() {
+        let (_d, wa) = store();
+        let w = create_window(&wa, None, None, None, 10);
+        let empty = create_window(&wa, None, None, None, 11);
+        let from_main = Ok(Some("main".to_string()));
+        assert_eq!(wa.assign_session_if_open("sess-A", &w.label), from_main);
+
+        wa.close_window(&w.label);
+        assert!(wa.assign_session_if_open("sess-A", &w.label).is_err());
+        assert_eq!(wa.owner_of("sess-A"), "main");
+        assert_eq!(wa.assign_session_if_open("sess-A", "main"), Ok(None));
+        assert_eq!(wa.assign_session_if_open("sess-A", &empty.label), from_main);
     }
 
     #[test]

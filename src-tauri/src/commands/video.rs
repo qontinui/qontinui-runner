@@ -13,6 +13,8 @@ use tauri::Runtime;
 use tauri::State;
 use tracing::{error, info};
 
+use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
+
 use super::compartments::StorageCompartment;
 use super::CommandResponse;
 
@@ -71,8 +73,13 @@ fn start_video_recording_impl(
 /// * `Ok(CommandResponse)` - Success with saved video path
 /// * `Err(String)` - Error if recording fails to stop
 #[tauri::command]
-pub fn stop_video_recording(state: State<StorageCompartment>) -> Result<CommandResponse, String> {
-    stop_video_recording_impl(&state).map_err(String::from)
+pub async fn stop_video_recording(
+    state: State<'_, StorageCompartment>,
+) -> Result<CommandResponse, String> {
+    let storage = state.inner().clone();
+    spawn_blocking_tracked(move || stop_video_recording_impl(&storage).map_err(String::from))
+        .await
+        .map_err(|e| format!("stop recording task panicked: {e}"))?
 }
 
 fn stop_video_recording_impl(state: &StorageCompartment) -> Result<CommandResponse, AppError> {

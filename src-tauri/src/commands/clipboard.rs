@@ -209,9 +209,8 @@ pub async fn clipboard_write_text(text: String) -> Result<(), String> {
 /// the webview (WebView2, WebKitGTK) does not reliably give, so the terminal
 /// paste paths read through here first.
 ///
-/// `async` + [`run_system_clipboard`]: a sync command runs on the main thread,
-/// and when the runner's own webview owns the selection the reply it waits for
-/// is handled on that same thread.
+/// `async` + [`run_system_clipboard`]: it waits for the selection's owner, and a
+/// sync command would hold up what is typed meanwhile.
 #[tauri::command]
 pub async fn clipboard_read_text() -> Result<String, String> {
     run_system_clipboard(system_clipboard_read_text)

@@ -76,6 +76,38 @@ describe("PaneOutputStream — routing", () => {
     expect(h.stream.writtenThrough).toBe(550);
   });
 
+  it("holds what follows the output it dropped while hidden, and asks once", () => {
+    const h = harness(new RunnerGate());
+    h.stream.drainPending();
+    h.stream.receive(chunk(0, 50));
+    h.state.paused = true;
+    expect(h.stream.receive(chunk(50, 100))).toBe("drop");
+    h.state.paused = false;
+    expect(h.stream.receive(chunk(150, 50))).toBe("hold");
+    expect(h.hooks.requestResync).toHaveBeenCalledTimes(1);
+    // The resync is under way. It fills this gap, but not one that opens now.
+    h.stream.resyncInFlight = true;
+    h.stream.receive(chunk(200, 50));
+    expect(h.hooks.requestResync).toHaveBeenCalledTimes(1);
+    h.stream.receive(chunk(300, 50));
+    expect(h.hooks.requestResync).toHaveBeenCalledTimes(2);
+  });
+
+  it("holds what follows a hole behind the mount ring, until a resync has filled it", () => {
+    const h = harness(new RunnerGate());
+    h.stream.receive(chunk(900, 200)); // the ring has half of it
+    h.stream.receive(chunk(1_500, 100)); // the 400 bytes in between were never sent
+    h.stream.applyMountRing(1_000);
+    expect(h.stream.drainPending()).toBe(300);
+    expect(h.hooks.requestResync).toHaveBeenCalledTimes(1);
+    h.settle();
+    expect(h.sink.written).toEqual([100]);
+    h.stream.applyResyncRing(1_550);
+    expect(h.stream.drainHeld()).toBe(true);
+    h.settle();
+    expect(h.sink.written).toEqual([100, 50]);
+  });
+
   it("discards a chunk when the pane has no backend", () => {
     const gate = new RunnerGate();
     const writer = paneWriter(gate);
@@ -222,6 +254,175 @@ describe("PaneOutputStream — an empty mount ring still anchors the stream", ()
   });
 });
 
+describe("PaneOutputStream — a cold mount's paint", () => {
+  /** A cold mount up to its grid request: handler, ring read, drain, hold. */
+  function coldMount(gate: RunnerGate) {
+    const h = harness(gate);
+    gate.attach((c) => h.stream.receive(c));
+    gate.produce(1_000);
+    gate.flush(); // buffered: the backend is not ready
+    h.stream.applyMountRing(gate.readRing());
+    h.stream.drainPending();
+    h.settle();
+    expect(h.sink.written, "the ring replay showed it").toEqual([]);
+    h.stream.holdForPaint();
+    return h;
+  }
+
+  /**
+   * The pane is painted from the snapshot. Returns what was written before.
+   * Nothing brings what the pane has not received by then, as when the ring
+   * cannot be read (`RingResync.writeThrough`).
+   */
+  function paint(h: ReturnType<typeof harness>, snapshot: number) {
+    h.stream.catchUpTo(snapshot);
+    h.queue.flush(h.sink);
+    const before = [...h.sink.written];
+    return { before, ...h.stream.paintSettled(true, snapshot) };
+  }
+
+  it("lands behind what the snapshot shows and in front of what follows it", () => {
+    const gate = new RunnerGate();
+    const h = coldMount(gate);
+    gate.produce(300);
+    gate.flush();
+    const snapshot = gate.snapshotGrid(false);
+    gate.produce(40);
+    gate.flush();
+    h.settle();
+    expect(h.sink.written, "nothing is written while the paint is awaited").toEqual([]);
+
+    expect(paint(h, snapshot)).toEqual({ before: [300], behind: 0, skipped: 0 });
+    h.settle();
+    expect(h.sink.written).toEqual([300, 40]);
+    expect(h.stream.writtenThrough).toBe(gate.produced);
+    expect(gate.gap).toBe(0);
+    expect(h.hooks.requestResync).not.toHaveBeenCalled();
+    // The hold is over.
+    gate.produce(7);
+    gate.flush();
+    h.settle();
+    expect(h.sink.written).toEqual([300, 40, 7]);
+  });
+
+  it("cuts a chunk where the snapshot ends", () => {
+    const gate = new RunnerGate();
+    const h = coldMount(gate);
+    gate.produce(100);
+    gate.flush();
+    gate.gridBoundary = 1_060; // the last 40 bytes open a sequence
+    expect(paint(h, gate.snapshotGrid(false)).before).toEqual([60]);
+    h.settle();
+    expect(h.sink.written).toEqual([60, 40]);
+    expect(gate.gap, "both parts together ack the chunk").toBe(0);
+    expect(h.hooks.requestResync).not.toHaveBeenCalled();
+  });
+
+  it("waits for the bytes the snapshot shows that are still on their way", async () => {
+    const gate = new RunnerGate();
+    const h = coldMount(gate);
+    gate.deferDelivery = true;
+    gate.produce(50);
+    gate.flush();
+    const snapshot = gate.snapshotGrid(false);
+    const waiting = h.stream.receivedThrough(snapshot);
+    // The page is busy until after the wait would have ended; the event is next.
+    setTimeout(() => gate.deliver(), 110);
+    const busyUntil = performance.now() + 120;
+    while (performance.now() < busyUntil);
+    await waiting;
+    expect(paint(h, snapshot)).toEqual({ before: [50], behind: 0, skipped: 0 });
+    h.settle();
+    expect(gate.gap).toBe(0);
+  });
+
+  it("does not wait for them for ever, and they are not written once they come", async () => {
+    vi.useFakeTimers();
+    try {
+      const gate = new RunnerGate();
+      const h = coldMount(gate);
+      gate.deferDelivery = true;
+      gate.produce(50);
+      gate.flush();
+      const snapshot = gate.snapshotGrid(false);
+      const waiting = h.stream.receivedThrough(snapshot);
+      await vi.advanceTimersByTimeAsync(100);
+      await waiting;
+      expect(paint(h, snapshot)).toEqual({ before: [], behind: 0, skipped: 50 });
+      gate.deliver();
+      h.settle();
+      expect(h.sink.written).toEqual([]);
+      expect(gate.gap).toBe(0);
+      expect(h.hooks.requestResync).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not wait for what the pane has, nor without a snapshot", async () => {
+    vi.useFakeTimers();
+    try {
+      const h = coldMount(new RunnerGate());
+      await h.stream.receivedThrough(1_000);
+      await h.stream.receivedThrough(undefined);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("covers a hole in the held output, and only one behind it needs the ring", () => {
+    for (const [snapshot, skipped, resyncs, unacked] of [
+      [1_510, 500, 0, 0],
+      [1_200, 190, 1, 10],
+    ]) {
+      const gate = new RunnerGate();
+      const h = coldMount(gate);
+      // [1010, 1500) never came.
+      for (const offset of [1_000, 1_500]) {
+        gate.tryEmit(10);
+        h.stream.receive(chunk(offset, 10));
+      }
+      expect(h.hooks.requestResync, "not under the paint").not.toHaveBeenCalled();
+      expect(paint(h, snapshot)).toEqual({ before: [10], behind: 0, skipped });
+      expect(h.stream.writtenThrough).toBe(snapshot);
+      expect(h.hooks.requestResync).toHaveBeenCalledTimes(resyncs);
+      h.settle();
+      expect(gate.gap, "what the paint shows is acked, though not written").toBe(unacked);
+      h.stream.applyResyncRing(1_500);
+      expect(h.stream.drainHeld()).toBe(true);
+      h.settle();
+      expect(h.sink.written).toEqual(resyncs > 0 ? [10, 10] : [10]);
+      expect(gate.gap).toBe(0);
+    }
+  });
+
+  it("without a paint, lets the held output go and reads no ring", () => {
+    const gate = new RunnerGate();
+    const h = coldMount(gate);
+    gate.produce(30);
+    gate.flush();
+    h.stream.paintSettled(false, undefined); // the request failed, or the pane was hidden
+    h.settle();
+    expect(h.sink.written).toEqual([30]);
+    h.stream.holdForPaint();
+    h.stream.paintSettled(false, gate.snapshotGrid(false)); // the alternate screen
+    expect(h.hooks.requestResync).not.toHaveBeenCalled();
+    expect(gate.gap).toBe(0);
+  });
+
+  it("settles nothing when no paint was awaited", () => {
+    const h = harness(new RunnerGate());
+    h.stream.applyMountRing(1_000);
+    h.stream.drainPending();
+    expect(h.stream.paintSettled(false, undefined)).toEqual({ behind: 0, skipped: 0 });
+    h.stream.beginLateAttach();
+    h.stream.paintSettled(false, 1_000);
+    h.stream.paintSettled(false, undefined);
+    expect(h.hooks.requestResync).not.toHaveBeenCalled();
+  });
+});
+
 describe("PaneOutputStream — the reconnect path's late attach", () => {
   /**
    * The reconnect mount, in the runner's real order: whatever was produced
@@ -272,7 +473,7 @@ describe("PaneOutputStream — the reconnect path's late attach", () => {
       const h = reconnect(gate);
       gate.flush(); // counted after the ring read's reset, emitted to no handler
       const snapshot = attachAndSnapshot(gate, h, true);
-      expect(h.stream.lateAttachSettled(true, snapshot).behind).toBe(0);
+      expect(h.stream.paintSettled(true, snapshot).behind).toBe(0);
       h.settle();
       expect(gate.gap).toBe(0);
       sustainedOutput(gate, h);
@@ -291,7 +492,7 @@ describe("PaneOutputStream — the reconnect path's late attach", () => {
     const h = reconnect(gate);
     gate.flush();
     const snapshot = attachAndSnapshot(gate, h, false);
-    h.stream.lateAttachSettled(true, snapshot);
+    h.stream.paintSettled(true, snapshot);
     sustainedOutput(gate, h);
     laggingBurst(gate, h);
     // The pane acked everything it received, and the gap still sits at the
@@ -316,7 +517,7 @@ describe("PaneOutputStream — the reconnect path's late attach", () => {
 
     // The paint shows the 35 000 bytes the pane never parsed: reported as
     // skipped, so the caller can tell the shell-integration marks they are lost.
-    expect(h.stream.lateAttachSettled(true, snapshot)).toEqual({ behind: 0, skipped: 35_000 });
+    expect(h.stream.paintSettled(true, snapshot)).toEqual({ behind: 0, skipped: 35_000 });
 
     // No ring read: the paint covers everything up to the snapshot.
     expect(h.hooks.requestResync).not.toHaveBeenCalled();
@@ -338,7 +539,7 @@ describe("PaneOutputStream — the reconnect path's late attach", () => {
     expect(gate.paused).toBe(true);
     expect(gate.emissionSkipped).toBe(true);
     const snapshot = attachAndSnapshot(gate, h, true); // the grid absorbed all of it
-    h.stream.lateAttachSettled(true, snapshot);
+    h.stream.paintSettled(true, snapshot);
     h.settle();
     expect(gate.gap).toBe(0);
     expect(h.hooks.requestResync).not.toHaveBeenCalled();
@@ -354,11 +555,12 @@ describe("PaneOutputStream — the reconnect path's late attach", () => {
     gate.flush();
     const snapshot = attachAndSnapshot(gate, h, true);
     // Alt screen, or a runner that sends no stream offset: nothing painted.
-    h.stream.lateAttachSettled(false, snapshot);
+    h.stream.paintSettled(false, snapshot);
     expect(h.hooks.requestResync).toHaveBeenCalledTimes(1);
     // The resync's slice starts where the mount ring ended.
     expect(h.stream.writtenThrough).toBe(h.ringEnd);
-    h.stream.lateAttachSettled(false, undefined);
+    h.stream.beginLateAttach();
+    h.stream.paintSettled(false, undefined);
     expect(h.hooks.requestResync).toHaveBeenCalledTimes(2);
   });
 
@@ -370,7 +572,7 @@ describe("PaneOutputStream — the reconnect path's late attach", () => {
     h.stream.beginLateAttach();
     expect(h.stream.mayResyncNow()).toBe(false); // the pane was revealed meanwhile
     gate.attach((c) => h.stream.receive(c));
-    h.stream.lateAttachSettled(true, gate.snapshotGrid(true));
+    h.stream.paintSettled(true, gate.snapshotGrid(true));
     expect(h.hooks.requestResync).toHaveBeenCalledTimes(1);
     // The deferred resync replays from the snapshot, not the mount ring's end.
     expect(h.stream.writtenThrough).toBe(h.ringEnd + 30_000);
@@ -381,9 +583,10 @@ describe("PaneOutputStream — the reconnect path's late attach", () => {
     const gate = new RunnerGate();
     const h = reconnect(gate);
     const snapshot = attachAndSnapshot(gate, h, true);
-    h.stream.lateAttachSettled(false, snapshot);
+    h.stream.paintSettled(false, snapshot);
     expect(h.hooks.requestResync).not.toHaveBeenCalled();
-    h.stream.lateAttachSettled(true, snapshot);
+    h.stream.beginLateAttach();
+    h.stream.paintSettled(true, snapshot);
     expect(h.hooks.requestResync).not.toHaveBeenCalled();
     expect(gate.gap).toBe(0);
   });
@@ -392,7 +595,7 @@ describe("PaneOutputStream — the reconnect path's late attach", () => {
     const gate = new RunnerGate();
     const h = reconnect(gate);
     h.stream.beginLateAttach();
-    expect(h.stream.lateAttachSettled(true, h.ringEnd - 500).behind).toBe(500);
+    expect(h.stream.paintSettled(true, h.ringEnd - 500).behind).toBe(500);
     // Set to the snapshot, not left at the ring's end: the resync replays the
     // 500 bytes the paint does not show.
     expect(h.stream.writtenThrough).toBe(h.ringEnd - 500);
@@ -422,7 +625,7 @@ describe("PaneOutputStream — the reconnect path's late attach", () => {
     // The rest of the SGR arrives live.
     expect(h.stream.receive({ bytes: enc("196mworld"), offset: ring.length })).toBe("hold");
 
-    expect(h.stream.lateAttachSettled(true, snapshot).behind).toBe(7);
+    expect(h.stream.paintSettled(true, snapshot).behind).toBe(7);
 
     const writes: string[] = [];
     h.queue.flush({
@@ -484,7 +687,7 @@ describe("PaneOutputStream — the reconnect path's late attach", () => {
     resolveListen();
     const snapshot = await attached;
     expect(order).toEqual(["register", "live", "snapshot"]);
-    h.stream.lateAttachSettled(true, snapshot);
+    h.stream.paintSettled(true, snapshot);
     h.settle();
     expect(gate.gap).toBe(0);
     sustainedOutput(gate, h);
@@ -527,7 +730,7 @@ describe("PaneOutputStream — the reconnect path's late attach", () => {
     gate.produce(60_000);
     gate.flush();
     gate.goLive();
-    h.stream.lateAttachSettled(true, snapshot);
+    h.stream.paintSettled(true, snapshot);
     h.settle();
     // The TUI goes idle after one more line: skipped, so nothing arrives to
     // reveal a gap, and no ack can bring the gap under Low. Frozen.
@@ -660,9 +863,7 @@ describe("TerminalInstance routes every received byte through PaneOutputStream",
     expect(arrowBody("sendAck")).toMatch(
       /\.catch\(\(e\) => \{\s*console\.warn\([^;]*\);\s*if \(!disposed && !exitedRef\.current\) void resyncFromRing\(\);/,
     );
-    expect(code).toMatch(
-      /const resyncFromRing = async \(\) => \{\s*if \(stream\.mayResyncNow\(\)\) await ringResync\.run\(\);\s*\};/,
-    );
+    expect(code).toMatch(/const resyncFromRing = \(\) => ringResync\.run\(\);/);
     expect(code).toMatch(/requestResync: \(\) => void resyncFromRing\(\)/);
   });
 
@@ -690,15 +891,15 @@ describe("TerminalInstance routes every received byte through PaneOutputStream",
       /stream\.beginLateAttach\(\);\s*outputUnsub = registerTerminalOutputHandler\(terminalId, handleOutputPayload\);\s*await awaitOutputListener\("reconnect fallback"\);/,
     );
     const settle = code.indexOf(
-      "stream.lateAttachSettled(\n            lateAttachPaint.painted,\n            lateAttachPaint.offset,\n          );",
+      "stream.paintSettled(gridPaint.painted, gridPaint.offset);",
       fallback,
     );
     expect(settle).toBeGreaterThan(fallback);
     // A paint behind the mount ring is logged.
     expect(code.slice(settle, settle + 400)).toMatch(/if \(behind > 0\) \{\s*console\.warn\(/);
-    // On reconnect, paint only a snapshot that carries its stream offset.
-    expect(code).toMatch(/!isReconnecting \|\| offset !== undefined,/);
-    expect(code).toMatch(/lateAttachPaint = \{ painted, offset \};/);
+    // Paint only a snapshot that carries its stream offset.
+    expect(code).toMatch(/"mount-bootstrap",\s*offset !== undefined,/);
+    expect(code).toMatch(/gridPaint = \{ painted, offset \};/);
   });
 
   it("a listener that is not live is logged, never silently dropped", () => {

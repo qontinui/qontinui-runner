@@ -319,7 +319,7 @@ pub fn install_attribution(dir: std::path::PathBuf) {
         return;
     }
     let (tx, rx) = std::sync::mpsc::sync_channel::<CaptureRequest>(CAPTURE_QUEUE_CAPACITY);
-    let mut diag = crate::wedge_diagnostics::WedgeDiagnostics::new(dir);
+    let mut diag = crate::wedge_diagnostics::WedgeDiagnostics::new(dir, "runtime_lag");
     let spawned = std::thread::Builder::new()
         .name(CAPTURE_THREAD_NAME.to_string())
         .spawn(move || {
