@@ -12,10 +12,11 @@ use std::cell::{Cell, RefCell};
 use super::HarnessRequest;
 use super::{
     claim_gate_dispatch, claim_if_spawn_ready, classify_claim_send_error, claude_cli_readiness,
-    cli_readiness_for_harness, defer_continuation_unclaimed, failed_spawn_disposition,
-    headless_spawn_error, presentation_claude_bin, pty_spawn_error, send_continuation_claim,
-    settle_failed_gate_spawn, spawn_refusal_of, ClaimSent, CliReadiness, ConsumeTarget,
-    FailedSpawnDisposition, PreClaim, Presentation, SpawnDecision, SpawnReadiness, SpawnRefusal,
+    cli_readiness_for_harness, defer_continuation_unclaimed, failed_spawn_detail,
+    failed_spawn_disposition, headless_spawn_error, presentation_claude_bin, pty_spawn_error,
+    send_continuation_claim, settle_failed_gate_spawn, spawn_refusal_of, ClaimSent, CliReadiness,
+    ConsumeTarget, FailedSpawnDisposition, PreClaim, Presentation, SpawnDecision, SpawnReadiness,
+    SpawnRefusal,
 };
 use crate::resource_guard::{GateObservation, LaneMetric, SpawnGate};
 use crate::terminal::pane_io::{probe_launchable, ExecFault};
@@ -351,7 +352,7 @@ fn the_seam_error_keeps_its_text_verbatim_and_carries_the_typed_refusal() {
     assert_eq!(
         e.to_string(),
         "Failed to spawn shell: Unable to spawn /x/claude",
-        "the spawn_failed detail is a wire value and must not change"
+        "the seam text is embedded in a wire value and must not change"
     );
     assert_eq!(
         format!("{e:#}"),
@@ -440,8 +441,56 @@ async fn settle_failed_gate_spawn_wires_each_disposition_to_its_poster() {
         settle(Some(ClaimSent::Unknown), &e).await,
         (
             0,
-            vec!["Failed to spawn shell: Unable to spawn /x/claude".to_string()]
+            vec![
+                "claude_cli_unavailable:enoent: Failed to spawn shell: Unable to spawn /x/claude"
+                    .to_string()
+            ]
         )
+    );
+}
+
+/// The head is coord's retry token (qontinui-coord `continuation_spawn_retry.rs`,
+/// `CLAUDE_CLI_UNAVAILABLE_HEAD`), so it goes on transient CLI faults only, once.
+#[test]
+fn only_a_transient_cli_fault_gets_coords_retry_head() {
+    let cli = |text: &str, fault| {
+        failed_spawn_detail(&pty_spawn_error(
+            text.to_string(),
+            Some(SpawnSeamCause::ProgramUnlaunchable {
+                program: "/x/claude".to_string(),
+                fault,
+            }),
+            "/x/claude",
+        ))
+    };
+    let windows = "Failed to spawn shell: CreateProcessW failed: cannot find the file";
+    assert_eq!(
+        cli(windows, ExecFault::NotFound),
+        format!("claude_cli_unavailable:enoent: {windows}")
+    );
+    assert_eq!(
+        cli("boom", ExecFault::PermissionDenied),
+        "claude_cli_unavailable:eacces: boom"
+    );
+    assert_eq!(cli("boom", ExecFault::Errno(5)), "boom");
+    let tagged = "claude_cli_unavailable:enoent: spawn `/x/claude` in /w: gone";
+    assert_eq!(cli(tagged, ExecFault::NotFound), tagged);
+
+    let guard = "resource_guard:critical:thread_count: busy";
+    assert_eq!(
+        failed_spawn_detail(&pty_spawn_error(
+            guard.to_string(),
+            Some(SpawnSeamCause::ResourceGuard {
+                severity: "critical",
+                observation: threads_observation(),
+            }),
+            "/x/claude",
+        )),
+        guard
+    );
+    assert_eq!(
+        failed_spawn_detail(&anyhow::anyhow!("no account")),
+        "no account"
     );
 }
 

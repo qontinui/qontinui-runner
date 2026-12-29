@@ -6991,14 +6991,12 @@ async fn dispatch_gate_continuation(
         // without this stamp coord sees a pending row with a null reason — the
         // shape that stranded 51 continuations for two days.
         if let Some(gate_id) = payload.gate_id {
-            if should_post_deferred_stamp(gate_id, std::time::Instant::now()) {
-                post_continuation_deferred(
-                    gate_id,
-                    device_id,
-                    authorization_deferral_stamp_reason(&authz),
-                )
-                .await;
-            }
+            post_deferred_stamp_rate_limited(
+                gate_id,
+                device_id,
+                authorization_deferral_stamp_reason(&authz),
+            )
+            .await;
         }
         return DispatchOutcome::Denied;
     }
@@ -7610,7 +7608,8 @@ fn pass_order_line(device_id: uuid::Uuid, rows: &[PassRow]) -> String {
 /// How long a trigger waits for the pass it asked for, and how long the
 /// backstop waits before it treats a replay that has made NO progress as
 /// wedged. A pass can legitimately run for minutes: the first pass after boot,
-/// and the first each hour, stamps a deferral (a 5 s-bounded POST) on every row
+/// and the first each hour (each [`CONTINUATION_DEFERRED_STAMP_RETRY`] while
+/// coord answers no stamp), stamps a deferral (a 5 s-bounded POST) on every row
 /// the registry or a drain refuses, and a backlog runs to hundreds of rows. But
 /// it steps at least once per pull (bounded at [`PENDING_LIST_FETCH_TIMEOUT`])
 /// and once per row, so a replay with no step in ten fetch bounds is stuck.
@@ -8481,33 +8480,122 @@ async fn post_spawn_outcome_via(
 /// load stall would post ~576 stamps per gate.
 const CONTINUATION_DEFERRED_STAMP_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// Per-gate last-posted times for the deferred stamp (in-process rate limit).
-fn deferred_stamp_last_post(
+/// How long an attempt coord did NOT answer holds the gate's slot. Long enough
+/// that a failing stamp route costs each refused row one 5 s-bounded POST per
+/// two backstop re-lists rather than one per pass; short enough that a stamp
+/// lost to an outage is re-sent within minutes instead of the hour.
+const CONTINUATION_DEFERRED_STAMP_RETRY: Duration = Duration::from_secs(600);
+
+/// Per-gate instant until which another deferred stamp is suppressed
+/// (in-process rate limit).
+fn deferred_stamp_suppressed_until(
 ) -> &'static std::sync::Mutex<std::collections::HashMap<uuid::Uuid, std::time::Instant>> {
-    static LAST: std::sync::OnceLock<
+    static UNTIL: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<uuid::Uuid, std::time::Instant>>,
     > = std::sync::OnceLock::new();
-    LAST.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    UNTIL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 /// Decide-and-record: should a deferred stamp be posted for `gate_id` at
 /// `now`? `true` at most once per [`CONTINUATION_DEFERRED_STAMP_INTERVAL`] per
-/// gate (and records `now` as the last post when it says `true`). Takes `now`
-/// as a parameter so the rate-limit window is unit-testable.
+/// gate. A `true` takes the slot PROVISIONALLY for the whole interval;
+/// [`shorten_deferred_stamp_hold`] cuts that hold when coord never answered.
+/// Takes `now` as a parameter so the rate-limit window is unit-testable.
 fn should_post_deferred_stamp(gate_id: uuid::Uuid, now: std::time::Instant) -> bool {
-    let mut map = lock_recover(deferred_stamp_last_post(), "deferred_stamp_last_post");
-    if let Some(last) = map.get(&gate_id) {
-        if now.saturating_duration_since(*last) < CONTINUATION_DEFERRED_STAMP_INTERVAL {
-            return false;
+    let mut map = lock_recover(
+        deferred_stamp_suppressed_until(),
+        "deferred_stamp_suppressed_until",
+    );
+    if map.get(&gate_id).is_some_and(|until| now < *until) {
+        return false;
+    }
+    // Opportunistic bound: an elapsed entry can never suppress again — drop
+    // them once the map is large so it can't grow unboundedly.
+    if map.len() > 1024 {
+        map.retain(|_, until| now < *until);
+    }
+    map.insert(gate_id, now + CONTINUATION_DEFERRED_STAMP_INTERVAL);
+    true
+}
+
+/// What a `continuation-deferred` stamp POST achieved — the three answers the
+/// hourly rate limit treats differently.
+#[must_use = "an unanswered stamp must give up its hourly slot"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeferredStampPost {
+    /// coord recorded the stamp (2xx).
+    Posted,
+    /// coord answered and refused (any 4xx, including the 404 of a coord that
+    /// has not deployed the route). Re-posting within the hour would get the
+    /// same answer, so it holds the hour like a success.
+    Rejected,
+    /// No answer worth counting: a transport error, a 5xx, a redirect, any
+    /// other status, or no coord base / client to send with. The slot is held
+    /// only for [`CONTINUATION_DEFERRED_STAMP_RETRY`].
+    ///
+    /// coord MAY still have recorded it (a timeout or a 504 after the write),
+    /// so a re-post can count one deferral twice. That is accepted: a missing
+    /// reason hides a stuck row, while the retry interval bounds the extra.
+    Unreached,
+}
+
+/// PURE: classify a deferred-stamp POST's HTTP status (`None` = the request got
+/// no response at all).
+fn classify_deferred_stamp_status(status: Option<u16>) -> DeferredStampPost {
+    match status {
+        Some(s) if (200..300).contains(&s) => DeferredStampPost::Posted,
+        Some(s) if (400..500).contains(&s) => DeferredStampPost::Rejected,
+        _ => DeferredStampPost::Unreached,
+    }
+}
+
+/// Cut the PROVISIONAL hold [`should_post_deferred_stamp`] took at `claimed_at`
+/// to [`CONTINUATION_DEFERRED_STAMP_RETRY`] — only if it is still that hold (a
+/// later attempt owns the entry otherwise).
+///
+/// Plan `2026-11-04-gate-continuation-defers-unclaimed-on-unlaunchable-claude-cli-and-unsent-claim`
+/// D3: a stamp lost to a coord outage used to hold the full hour anyway, so
+/// coord saw a pending row with no reason for up to an hour.
+fn shorten_deferred_stamp_hold(gate_id: uuid::Uuid, claimed_at: std::time::Instant) {
+    let mut map = lock_recover(
+        deferred_stamp_suppressed_until(),
+        "deferred_stamp_suppressed_until",
+    );
+    if let Some(until) = map.get_mut(&gate_id) {
+        if *until == claimed_at + CONTINUATION_DEFERRED_STAMP_INTERVAL {
+            *until = claimed_at + CONTINUATION_DEFERRED_STAMP_RETRY;
         }
     }
-    // Opportunistic bound: entries older than the window can never suppress
-    // again — drop them once the map is large so it can't grow unboundedly.
-    if map.len() > 1024 {
-        map.retain(|_, t| now.saturating_duration_since(*t) < CONTINUATION_DEFERRED_STAMP_INTERVAL);
+}
+
+/// The rate-limited deferred stamp, the ONE place both halves meet: record
+/// provisionally ([`should_post_deferred_stamp`] — recording before the POST
+/// keeps concurrent deferrals for one gate from all posting at once), post, and
+/// settle the record by what the POST achieved. An attempt coord ANSWERED holds
+/// the hour; a [`DeferredStampPost::Unreached`] one holds only
+/// [`CONTINUATION_DEFERRED_STAMP_RETRY`].
+async fn post_deferred_stamp_rate_limited(
+    gate_id: uuid::Uuid,
+    device_id: uuid::Uuid,
+    reason: String,
+) {
+    let now = std::time::Instant::now();
+    stamp_within_window(gate_id, now, || {
+        post_continuation_deferred(gate_id, device_id, reason)
+    })
+    .await;
+}
+
+/// The body of [`post_deferred_stamp_rate_limited`] with the clock and the POST
+/// injected, so a test drives the real record / post / settle sequence.
+async fn stamp_within_window<F, Fut>(gate_id: uuid::Uuid, now: std::time::Instant, post: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = DeferredStampPost>,
+{
+    if should_post_deferred_stamp(gate_id, now) && post().await == DeferredStampPost::Unreached {
+        shorten_deferred_stamp_hold(gate_id, now);
     }
-    map.insert(gate_id, now);
-    true
 }
 
 /// Wire body for `POST /coord/gates/{gate_id}/continuation-deferred`.
@@ -8805,16 +8893,23 @@ fn spawn_authorization_stamp_reason(label: &str) -> String {
 /// rows that were merely deferred. The stamp leaves the gate's continuation
 /// lifecycle untouched (still pending, still re-deliverable) — it only gives
 /// coord an honest, queryable "a runner saw this and deferred it" signal.
-/// Rate-limited per gate via [`should_post_deferred_stamp`] (once per hour).
+/// Rate-limited per gate via [`post_deferred_stamp_rate_limited`] (once per
+/// hour, for an attempt coord answered).
 /// **Best-effort, but loud on loss**: a non-2xx or transport error is one
 /// `warn!` and we move on. A lost stamp is not cosmetic — coord's deferral
 /// escalation reads these stamps, so a silently failing post makes a stuck row
 /// look like one that was deferred once and is quietly waiting (plan
 /// `2026-10-09-a-re-listed-gate-continuation-is-silently-dropped-and-a-deferral-streak-has-no-clock`
-/// Phase 2). The success path stays `debug!`.
-async fn post_continuation_deferred(gate_id: uuid::Uuid, device_id: uuid::Uuid, reason: String) {
+/// Phase 2). The success path stays `debug!`. Returns what the attempt achieved
+/// ([`DeferredStampPost`]), so an attempt coord never answered does not hold
+/// the hour.
+async fn post_continuation_deferred(
+    gate_id: uuid::Uuid,
+    device_id: uuid::Uuid,
+    reason: String,
+) -> DeferredStampPost {
     let Some(base) = connected_coord_base() else {
-        return;
+        return classify_deferred_stamp_status(None);
     };
     let url = format!("{base}/coord/gates/{gate_id}/continuation-deferred");
     let Some(client) = crate::coord_http::coord_client() else {
@@ -8822,7 +8917,7 @@ async fn post_continuation_deferred(gate_id: uuid::Uuid, device_id: uuid::Uuid, 
             "agent_runtime: continuation-deferred: no shared coord client \
              gate_id={gate_id} — the deferral stamp did NOT land (continuing)"
         );
-        return;
+        return classify_deferred_stamp_status(None);
     };
     let body = ContinuationDeferredBody { device_id, reason };
     // coord-tenant-scope(device): ContinuationDeferredBody{device_id, reason} (:2529); same unauthenticated device-keyed posture, no tenant column.
@@ -8837,6 +8932,7 @@ async fn post_continuation_deferred(gate_id: uuid::Uuid, device_id: uuid::Uuid, 
                 "agent_runtime: continuation-deferred posted gate_id={gate_id} reason={}",
                 body.reason
             );
+            classify_deferred_stamp_status(Some(resp.status().as_u16()))
         }
         Ok(resp) => {
             warn!(
@@ -8845,12 +8941,16 @@ async fn post_continuation_deferred(gate_id: uuid::Uuid, device_id: uuid::Uuid, 
                 resp.status(),
                 body.reason
             );
+            classify_deferred_stamp_status(Some(resp.status().as_u16()))
         }
-        Err(e) => warn!(
-            "agent_runtime: continuation-deferred POST gate_id={gate_id} failed — the \
-             deferral stamp did NOT land (reason={}; continuing): {e:#}",
-            body.reason
-        ),
+        Err(e) => {
+            warn!(
+                "agent_runtime: continuation-deferred POST gate_id={gate_id} failed — the \
+                 deferral stamp did NOT land (reason={}; continuing): {e:#}",
+                body.reason
+            );
+            classify_deferred_stamp_status(None)
+        }
     }
 }
 
@@ -8944,7 +9044,7 @@ fn first_line(msg: &str) -> String {
 /// it polluted the agent-lifecycle channel with fake spawn failures for rows
 /// that were merely deferred. The honest signal is the NON-CONSUMING
 /// `continuation-deferred` stamp, rate-limited hourly per gate
-/// ([`should_post_deferred_stamp`]); without it coord sees a pending row with a
+/// ([`post_deferred_stamp_rate_limited`]); without it coord sees a pending row with a
 /// null reason, which is the exact shape that stranded 51 continuations for two
 /// days. The route is best-effort — it may 404 against an older coord.
 ///
@@ -8972,9 +9072,7 @@ async fn defer_continuation_unclaimed(
     reason: String,
 ) {
     if let ConsumeTarget::Gate(gate_id, _) = consume_target {
-        if should_post_deferred_stamp(gate_id, std::time::Instant::now()) {
-            post_continuation_deferred(gate_id, device_id, reason).await;
-        }
+        post_deferred_stamp_rate_limited(gate_id, device_id, reason).await;
     }
     release_local_dispatch_claim(consume_target);
 }
@@ -9218,7 +9316,8 @@ where
 /// A spawn-seam refusal an unattended continuation may RETRY, carried through
 /// `anyhow` beside the seam's unchanged message and found with `downcast_ref`
 /// — never by grepping the detail string, which is a wire value coord's
-/// re-drive classifier reads and is not reworded.
+/// re-drive classifier reads. It is not reworded; [`failed_spawn_detail`] may
+/// put coord's retry head in front of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SpawnRefusal {
     /// `admit_spawn`'s CRITICAL refusal at the PTY seam.
@@ -9299,8 +9398,8 @@ impl SpawnRefusal {
 /// A spawn error carrying the seam's text and, when there is one, its typed
 /// [`SpawnRefusal`]. Its `Display` is the text ALONE and it has no `source`,
 /// so `{e}` and `{e:#}` both print exactly what the untyped error printed —
-/// the `spawn_failed` detail, the scheduler's failure record and every log
-/// line are unchanged. The refusal is read with `downcast_ref::<SeamError>`.
+/// the scheduler's failure record and every log line are unchanged (the posted
+/// `spawn_failed` detail is [`failed_spawn_detail`]'s). The refusal is read with `downcast_ref::<SeamError>`.
 #[derive(Debug)]
 struct SeamError {
     message: String,
@@ -9395,6 +9494,33 @@ fn failed_spawn_disposition(
     }
 }
 
+/// PURE: the `spawn_failed` detail for a failed gate-continuation spawn.
+///
+/// A missing or non-executable `claude` leads with
+/// `claude_cli_unavailable:<enoent|eacces>: `, the head coord's
+/// `classify_spawn_failure` (qontinui-coord `continuation_spawn_retry.rs`)
+/// re-drives. The seam's own text is matched there only in portable-pty's unix
+/// wording, so a Windows `CreateProcessW` failure read as deterministic and was
+/// never retried. First, because coord keeps a detail's first 200 characters.
+/// Any other fault stays untagged: coord's contract reserves the head for
+/// transient kinds, and a tagged deterministic one would be retried in vain.
+fn failed_spawn_detail(error: &anyhow::Error) -> String {
+    use crate::terminal::pane_io::ExecFault;
+    let text = error.to_string();
+    match spawn_refusal_of(error) {
+        Some(SpawnRefusal::ClaudeCliUnlaunchable {
+            fault: fault @ (ExecFault::NotFound | ExecFault::PermissionDenied),
+            ..
+        }) if !text.starts_with(crate::claude_cli_spawn::CLI_UNAVAILABLE_HEAD) => {
+            format!(
+                "{}: {text}",
+                claude_cli_unavailable_stamp_reason(CliFault::Exec(*fault))
+            )
+        }
+        _ => text,
+    }
+}
+
 /// Step 4 for a gate continuation whose spawn FAILED: decide
 /// ([`failed_spawn_disposition`]) and act, through the injected posters.
 ///
@@ -9439,7 +9565,7 @@ where
             defer_unclaimed(stamp.clone()).await;
         }
         FailedSpawnDisposition::PostSpawnFailed => {
-            post_spawn_failed(first_line(&error.to_string())).await;
+            post_spawn_failed(first_line(&failed_spawn_detail(error))).await;
         }
     }
     disposition
@@ -32619,6 +32745,11 @@ mod gateway_spawn_refusal_tests {
 mod headless_refusal_tests;
 #[cfg(test)]
 mod pre_claim_readiness_tests;
+
+/// Plan `2026-11-04-gate-continuation-defers-unclaimed-on-unlaunchable-claude-cli-and-unsent-claim`
+/// D3: a stamp POST coord never answered does not hold the hourly slot.
+#[cfg(test)]
+mod deferred_stamp_window_tests;
 
 /// Plan `2026-11-26-runner-provisioned-subagent-definitions-dirty-every-tree-they-are-written-into`
 /// Phase 1: the subagent-definitions pass excludes what it writes from
