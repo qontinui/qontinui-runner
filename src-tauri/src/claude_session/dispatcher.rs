@@ -418,6 +418,22 @@ fn emit_state_if_possible(
     }
 }
 
+/// Announce what a frame did: a failure's text first, then the new state. A
+/// client that drops its busy mark on `ready`, and takes any later output as a
+/// new answer starting, must see `ready` last on an errored turn.
+fn announce_outcome(
+    outcome: &FrameOutcome,
+    report_failure: impl FnOnce(&FailureSignal),
+    emit_state: impl FnOnce(SessionState),
+) {
+    if let Some(ref signal) = outcome.failure {
+        report_failure(signal);
+    }
+    if let Some(state) = outcome.transitioned_to {
+        emit_state(state);
+    }
+}
+
 /// Configuration for the dispatcher.
 pub struct DispatcherConfig {
     /// App handle for emitting events.
@@ -497,11 +513,12 @@ pub fn dispatch_line(
     let outcome = observe_frame(ledger, &msg, line.len(), state_tracker);
     if let Some(state) = outcome.transitioned_to {
         release_interrupt_at_turn_end(permissions, state);
-        emit_state_if_possible(app_handle, session_ctx, state);
     }
-    if let Some(ref signal) = outcome.failure {
-        report_structured_failure(app_handle, session_ctx, ledger.session_key(), signal);
-    }
+    announce_outcome(
+        &outcome,
+        |signal| report_structured_failure(app_handle, session_ctx, ledger.session_key(), signal),
+        |state| emit_state_if_possible(app_handle, session_ctx, state),
+    );
     if outcome.turn_succeeded {
         failure_recovery::clear_on_evidence(ledger.session_key(), Evidence::TurnSucceeded);
     }
@@ -1639,6 +1656,31 @@ mod tests {
         );
         assert_eq!(idle.transitioned_to, None);
         assert!(idle.ready_for_next, "a queued message may still go on idle");
+    }
+
+    /// An errored turn that ends on its own `result` announces the failure
+    /// before `ready`, so `ready` is the last thing a client hears of it.
+    #[test]
+    fn an_errored_turn_announces_ready_last() {
+        let mut ledger = FrameLedger::new("announce-order");
+        let tracker = SessionStateTracker::new();
+        tracker.transition(SessionState::Initializing).unwrap();
+        tracker.transition(SessionState::Ready).unwrap();
+        tracker.transition(SessionState::Processing).unwrap();
+        let outcome = observe_one(
+            &mut ledger,
+            &tracker,
+            r#"{"type":"result","subtype":"error_during_execution","is_error":true}"#,
+        );
+        assert!(outcome.failure.is_some());
+
+        let heard = std::cell::RefCell::new(Vec::new());
+        announce_outcome(
+            &outcome,
+            |_| heard.borrow_mut().push("failure".to_string()),
+            |state| heard.borrow_mut().push(state.as_event_str().to_string()),
+        );
+        assert_eq!(*heard.borrow(), ["failure", "ready"]);
     }
 
     /// An interrupted turn and a turn that hit the session's own max-turns
