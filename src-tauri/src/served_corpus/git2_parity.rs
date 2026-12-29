@@ -787,7 +787,7 @@ fn link_dir(target: &Path, link: &Path) -> Result<(), String> {
 /// [`git`] for a step that may legitimately fail on this machine.
 #[cfg(test)]
 fn try_git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = Command::new("git")
+    let out = crate::process_helpers::no_window("git")
         .arg("-C")
         .arg(dir)
         .args([
@@ -801,9 +801,6 @@ fn try_git(dir: &Path, args: &[&str]) -> Result<String, String> {
             "user.name=t",
         ])
         .args(args)
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("run git: {e}"))?;

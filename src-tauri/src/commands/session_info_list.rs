@@ -475,7 +475,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
-        let ok = std::process::Command::new("git")
+        let ok = crate::process_helpers::no_window("git")
             .args(["init", "-q", "-b", "feature-x"])
             .current_dir(&repo)
             .status();

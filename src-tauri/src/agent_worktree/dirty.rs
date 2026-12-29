@@ -65,7 +65,7 @@ pub(crate) fn repo_with_hidden_untracked_file() -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     let p = dir.path().to_str().expect("utf-8 tempdir").to_string();
     let git = |args: &[&str]| -> String {
-        let out = std::process::Command::new("git")
+        let out = crate::process_helpers::no_window("git")
             .args(["-C", &p])
             .args(args)
             .output()

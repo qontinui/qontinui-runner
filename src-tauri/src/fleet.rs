@@ -9057,7 +9057,7 @@ mod tests {",
     /// Run git in `dir`, asserting success. Identity pinned per-invocation so
     /// the temp repos commit without global config.
     fn tgit(dir: &std::path::Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
+        let out = crate::process_helpers::no_window("git")
             .arg("-C")
             .arg(dir)
             .args([
@@ -14285,7 +14285,7 @@ mod dead_credential_helper_repair_tests {
     use std::path::{Path, PathBuf};
 
     fn git(dir: &Path, args: &[&str]) -> std::process::Output {
-        std::process::Command::new("git")
+        crate::process_helpers::no_window("git")
             .arg("-C")
             .arg(dir)
             .args(args)

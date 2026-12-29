@@ -1309,18 +1309,12 @@ mod git_watch_tests {
     /// environment: no global/system config, no injected `GIT_CONFIG_*`, no
     /// env that relocates the repository or changes its ref format.
     fn git(dir: &Path, args: &[&str]) {
-        let st = Command::new("git")
+        let st = super::build_script_git()
             .current_dir(dir)
             .args(args)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_COMMON_DIR")
-            .env_remove("GIT_INDEX_FILE")
             .env_remove("GIT_CONFIG_COUNT")
             .env_remove("GIT_CONFIG_PARAMETERS")
             .env_remove("GIT_DEFAULT_REF_FORMAT")
-            .env_remove("GIT_OBJECT_DIRECTORY")
-            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             // `GIT_CONFIG_GLOBAL` is git >= 2.32; an older git reads

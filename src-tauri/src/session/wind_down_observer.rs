@@ -1742,10 +1742,6 @@ impl GitCustodyProbe {
             .arg("-C")
             .arg(root)
             .args(args)
-            // An inherited GIT_DIR / GIT_WORK_TREE would point every probe at
-            // some other repository than the one named by `-C`.
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
             .env("GIT_OPTIONAL_LOCKS", "0")
             // A probe must never touch the network: in a partial clone a
             // missing object would otherwise be lazily fetched.
@@ -3314,7 +3310,7 @@ mod tests {
 
     /// Run git in `dir` with an identity and no hooks, panicking on failure.
     fn git(dir: &Path, args: &[&str]) {
-        let out = std::process::Command::new("git")
+        let out = crate::process_helpers::no_window("git")
             .arg("-C")
             .arg(dir)
             .args([
@@ -3330,8 +3326,6 @@ mod tests {
                 "init.defaultBranch=main",
             ])
             .args(args)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
             .output()
             .expect("git runs");
         assert!(

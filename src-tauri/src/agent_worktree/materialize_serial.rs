@@ -316,10 +316,9 @@ mod tests {
     /// on a blocking-pool thread.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn materialize_row_cuts_the_planned_worktree_off_the_async_workers() {
-        use std::process::Command;
         let src = tempfile::tempdir().unwrap();
         let git = |dir: &Path, args: &[&str]| -> String {
-            let out = Command::new("git")
+            let out = crate::process_helpers::no_window("git")
                 .args(args)
                 .current_dir(dir)
                 .output()
