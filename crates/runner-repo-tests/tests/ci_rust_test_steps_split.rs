@@ -793,36 +793,27 @@ fn the_build_half_prints_a_memory_heartbeat_on_hosted_linux_only() {
 
 /// Phase 5a of 2026-09-17-the-windows-test-gate-is-a-90-minute-build-wearing-a-test-shaped-bound:
 /// the JOB cap must contain the two Rust step bounds plus the measured time
-/// outside them (max 49.0 min over 881 windows jobs, 2026-09-24..10-07).
+/// outside them (max 143.7 min over 30 self-hosted Linux jobs, 2026-12-26..27;
+/// it was 49.0 over 881 hosted windows jobs, 2026-09-24..10-07).
 /// Otherwise a build that runs to its own bound becomes a job timeout, which
 /// GitHub concludes `cancelled`, and the `if: failure()` expiry summariser
 /// never runs — the attribution the build/run split exists to provide is
-/// erased one level up. 150 failed this: 90 + 20 + 49 = 159.
+/// erased one level up. 150 failed this: 90 + 20 + 49 = 159, and 215 cancelled
+/// job 161275828125, whose build and tests had passed.
 ///
-/// Steps added AFTER that measurement window cannot be inside its 49 minutes,
-/// so their own bounds join the floor (plan
-/// `2026-11-06-ci-node-provisioning-children-inherit-only-an-allowlisted-environment`,
-/// 2.6 and 4.1), read from the workflow so that raising one moves the floor.
+/// Nothing is added for the Unix-extractor and provisioning-e2e steps: they are
+/// inside the 143.7 minutes, or run on hosted machines only, where 49 minutes
+/// plus their 18 stay below it. A step added later, or one whose bound is raised, is not
+/// inside that figure: add its bound to the floor, or measure again.
 #[test]
 fn the_job_cap_contains_both_rust_step_bounds_plus_measured_overhead() {
-    const MEASURED_OVERHEAD_MAX_MINUTES: u64 = 50; // 49.0 measured, rounded up
-    const BOUNDED_AFTER_THE_MEASUREMENT: [&str; 4] = [
-        UNIX_EXTRACTOR_SENTINEL,
-        PROVISIONING_E2E_UNKNOWN,
-        PROVISIONING_E2E_SETUP,
-        PROVISIONING_E2E,
-    ];
+    const MEASURED_OVERHEAD_MAX_MINUTES: u64 = 144; // 143.7 measured, rounded up
     let doc = ci_workflow();
     let steps = job_steps(&doc, "test");
     let build_bound = timeout_minutes(find_step(&steps, BUILD), BUILD);
     let run_bound = timeout_minutes(find_step(&steps, RUN), RUN);
-    let added: u64 = BOUNDED_AFTER_THE_MEASUREMENT
-        .iter()
-        .map(|name| timeout_minutes(find_step(&steps, name), name))
-        .sum();
-    let floor = build_bound + run_bound + MEASURED_OVERHEAD_MAX_MINUTES + added;
-    // Both legs run these steps, so both carry the cap (the windows leg is the
-    // slower one the overhead was measured on).
+    let floor = build_bound + run_bound + MEASURED_OVERHEAD_MAX_MINUTES;
+    // Both legs run these steps, so both carry the cap.
     for job in ["test", "test-windows"] {
         let job_cap = doc
             .get("jobs")
@@ -835,8 +826,8 @@ fn the_job_cap_contains_both_rust_step_bounds_plus_measured_overhead() {
         assert!(
             job_cap >= floor,
             "job `{job}` timeout-minutes ({job_cap}) must be >= `{BUILD}` ({build_bound}) \
-             + `{RUN}` ({run_bound}) + measured non-Rust overhead ({MEASURED_OVERHEAD_MAX_MINUTES}) \
-             + the bounds of {BOUNDED_AFTER_THE_MEASUREMENT:?} ({added}) = {floor}. A smaller \
+             + `{RUN}` ({run_bound}) + measured time outside them \
+             ({MEASURED_OVERHEAD_MAX_MINUTES}) = {floor}. A smaller \
              cap turns a build-bound expiry into a job-level `cancelled`, which the \
              `if: failure()` expiry summariser never explains."
         );
