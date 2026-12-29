@@ -30,6 +30,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/gen-events-attribution.sh
 . "$SCRIPT_DIR/lib/gen-events-attribution.sh"
 
+# This suite is also a hook, and it has no `stages:`, so it runs at pre-push too.
+# A push of a plan lane's records lands no edit to the scripts it tests, while the
+# suite takes about 100 s on a busy Linux box and was stopped after 90 minutes,
+# unfinished, on a loaded Windows one. Asked here because the next lines drop the
+# stage environment and stdin, and in a subshell because push-range.sh keeps what
+# it read, while cases below feed it a stdin of their own.
+if LANE_NOTE="$(push_updates_only_lane_records && printf '%s' "$PUSH_LANE_NOTE")"; then
+    printf '%s. Nothing tested.\n' "$LANE_NOTE"
+    exit 0
+fi
+
 # MUST come before the first `git`. Every fixture below is a throwaway repo
 # addressed with `git -C "$WORK"` — and under a hook, GIT_DIR overrides `-C`, so
 # without this the fixtures commit into the REAL repository. That is not
@@ -43,8 +54,8 @@ gen_events_clear_inherited_git_env
 # GEN_EVENTS_STAGE_HINT. Every stage-sensitive case below would then read
 # `push` whatever it set up — measured: 8 failures under
 # `PRE_COMMIT_REMOTE_NAME=origin PRE_COMMIT_TO_REF=bbbb`. So the suite starts
-# from none of it, and never reads git's stdin: it neither needs it nor may
-# consume it. Cases that want a push stage set it themselves.
+# from none of it, and no case reads git's stdin: only the question above did,
+# from this hook's own copy. Cases that want a push stage set it themselves.
 #
 # Command-line git config too. Under `git -c k=v <cmd>` or `git --config-env
 # k=ENV <cmd>` git exports GIT_CONFIG_PARAMETERS to every hook, and it

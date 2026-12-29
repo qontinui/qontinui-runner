@@ -21,10 +21,24 @@
 #     the checker takes none — with no arguments it scans the whole discovered
 #     scope of the repo, which is what both callers need.
 #   * the checker's exit code is this script's exit code.
+#   * the one run without a checker: a push of a plan lane's records. The scan
+#     reads the checkout, not the push, and such a push lands no code. It exits 0
+#     and says why. Asked through `lib/push-range.sh` beside this script; without
+#     that file it scans.
 #
 # Run: bash .pre-commit-hooks/untimed-subprocess.sh [checker args...]
 
 set -uo pipefail
+
+PUSH_RANGE_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/push-range.sh"
+if [ -f "$PUSH_RANGE_LIB" ]; then
+    # shellcheck source=lib/push-range.sh
+    . "$PUSH_RANGE_LIB"
+    if push_updates_only_lane_records; then
+        echo "untimed-subprocess: $PUSH_LANE_NOTE. Nothing scanned."
+        exit 0
+    fi
+fi
 
 if [ -n "${QONTINUI_HOOK_REPO_ROOT:-}" ]; then
     ROOT="$QONTINUI_HOOK_REPO_ROOT"

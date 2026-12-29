@@ -135,7 +135,8 @@ pnpm run tauri dev
 `src-tauri/`, plus the Tauri event-bindings drift guard. It exists to turn an
 8-15 minute CI roundtrip into 60-90 seconds of local cycle time, and it is
 scoped: it only does the expensive work when `src-tauri/` actually changed in
-the range you are pushing.
+the range you are pushing. A push that sends nothing but a plan lane's ledger
+does none of it.
 
 Arming it is **opt-in**. The installer above wires this repo's git hooks and
 its `--check` reports whether the gate is armed and by which mechanism; run it

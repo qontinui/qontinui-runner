@@ -3,12 +3,13 @@
 # Tests for `untimed-subprocess.sh`, the bash entry the git-hooks shim can run.
 # Asserts the wrapper's contract: repo-root resolution (env var, then git, never
 # its own location), python3 -> python fallback, argument pass-through, exit
-# code preservation, and that the no-argument run (the shim's shape) scans the
-# real tree.
+# code preservation, that the no-argument run (the shim's shape) scans the
+# real tree, and that only a push of plan-lane records runs no checker.
 #
 # Run: bash .pre-commit-hooks/untimed-subprocess-test.sh
 
 set -uo pipefail
+exec </dev/null  # the wrapper reads git's ref list from stdin
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WRAPPER="$HERE/untimed-subprocess.sh"
 # Run as a pre-commit hook, git exports GIT_INDEX_FILE (and may export GIT_DIR
@@ -16,7 +17,8 @@ WRAPPER="$HERE/untimed-subprocess.sh"
 # test makes inside its scratch repos. The test's own location is a fine root
 # for the TEST — only the wrapper is forbidden from deriving it that way.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR \
-    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES QONTINUI_HOOK_REPO_ROOT
+    GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES QONTINUI_HOOK_REPO_ROOT \
+    PRE_COMMIT_REMOTE_BRANCH
 REPO_ROOT="$(cd "$HERE/.." && pwd)"
 
 pass=0; failn=0
@@ -88,6 +90,28 @@ if [ "$rc" -eq 0 ] && [ -s "$OUT" ] \
 else
     bad "git root resolution: rc=$rc cwd=$(head -1 "$OUT" 2>/dev/null)"
 fi
+
+# 3b. A push of a plan lane's ledger, named on git's stdin or by pre-commit, runs
+#     no checker. A branch beside it does, and so does a copy of the wrapper
+#     that has no library to ask with. The stub's exit 7 tells the two apart.
+SHA="1111111111111111111111111111111111111111"
+ZERO="0000000000000000000000000000000000000000"
+LEDGER_LINE="$SHA $SHA refs/lanes/auto-1/ledger $ZERO"
+BRANCH_LINE="refs/heads/topic $SHA refs/heads/topic $ZERO"
+pushed() {  # name, expected "<checker ran> <rc>", wrapper, lines of git's stdin...
+    local out rc
+    : >"$OUT"
+    out="$(STUB_OUT="$OUT" STUB_RC=7 QONTINUI_HOOK_REPO_ROOT="$FAKE" bash "$3" 2>&1 \
+        < <([ $# -lt 4 ] || printf '%s\n' "${@:4}"))"; rc=$?
+    case "$out" in *"refs/lanes/auto-1/ledger"*" Nothing scanned.") rc="$rc, says why" ;; esac
+    if [ "$([ -s "$OUT" ] && echo ran || echo no-run) $rc" = "$2" ]; then ok "$1"; else bad "$1: want $2, got rc=$rc: $out"; fi
+}
+pushed "a ledger alone -> no scan, exit 0" "no-run 0, says why" "$WRAPPER" "$LEDGER_LINE"
+pushed "a ledger beside a branch -> scan" "ran 7" "$WRAPPER" "$LEDGER_LINE" "$BRANCH_LINE"
+pushed "a ledger, but no library beside the wrapper -> scan" "ran 7" \
+    "$TMP/elsewhere/untimed-subprocess.sh" "$LEDGER_LINE"
+PRE_COMMIT_REMOTE_BRANCH=refs/lanes/auto-1/ledger \
+    pushed "a ledger named by pre-commit -> no scan, exit 0" "no-run 0, says why" "$WRAPPER"
 
 # 4. Neither env var nor a git work tree -> refuse with exit 2, never guess.
 mkdir -p "$TMP/nogit"

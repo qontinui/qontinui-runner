@@ -67,7 +67,7 @@ export QONTINUI_PREPUSH_NO_TTY=1
 # The pushed-range resolution reads these. A developer running the tests from
 # inside a real pre-commit pre-push invocation would otherwise have the RANGE
 # under test decided by their own push.
-unset PRE_COMMIT_FROM_REF PRE_COMMIT_TO_REF
+unset PRE_COMMIT_FROM_REF PRE_COMMIT_TO_REF PRE_COMMIT_REMOTE_BRANCH
 
 PASS=0
 FAIL=0
@@ -1113,6 +1113,16 @@ STALL_OUT="$(cd "$WORK" && bash -c '
         printf "refs/heads/b %s refs/heads/b %s\n" "$(printf '2%.0s' $(seq 40))" "$ZERO_SHA"))"
 check "a ref list that stalls mid-stream reads as INCOMPLETE" "rc=2 lines=1" "$STALL_OUT"
 
+# A last line without its newline was cut off too, and `read` ends on it with the
+# status it has at the end of a whole list.
+CUT_OUT="$(cd "$WORK" && bash -c '
+    . "'"$SCRIPT_DIR"'/lib/push-range.sh"
+    out="$(push_pushed_refs)"; rc=$?
+    printf "rc=%s lines=%s" "$rc" "$(printf "%s\n" "$out" | grep -c .)"
+  ' < <(printf 'refs/heads/a %s refs/heads/a %s\nrefs/heads/b %s refs/he' \
+        "$(printf '1%.0s' $(seq 40))" "$ZERO_SHA" "$(printf '2%.0s' $(seq 40))"))"
+check "a ref list cut off in its last line reads as INCOMPLETE" "rc=2 lines=1" "$CUT_OUT"
+
 # ...and it has to reach the HOOK. The library returning a typed 2 is worth
 # nothing if the caller maps it onto the same fallback as "no ref info at all":
 # that converts "I could not read the whole push" into "measure HEAD instead",
@@ -1140,6 +1150,135 @@ refs/heads/b $(printf '2%.0s' $(seq 40)) refs/heads/b $ZERO_SHA
 REFS
 )"
 check "a complete multi-ref list reads as COMPLETE" "rc=0 lines=2" "$WHOLE_OUT"
+
+echo "  -- a push of plan-lane records --"
+
+# A plan lane's ledger: one TSV in a commit without a parent, pushed to
+# refs/lanes/<name>/ledger. HEAD carries Rust that is not pushed in every case
+# below, so a gate that fell back to HEAD, or failed open on the missing
+# merge-base, would run cargo.
+LEDGER_REF="refs/lanes/auto-1/ledger"
+ledger_fixture() {
+    local blob tree
+    fixture
+    commit_change "src-tauri/src/lib.rs" "// rust on HEAD"
+    RUST_SHA="$(git -C "$WORK" rev-parse HEAD)"
+    blob="$(printf 'time\tevent\n' | git -C "$WORK" hash-object -w --stdin)"
+    tree="$(printf '100644 blob %s\tledger.tsv\n' "$blob" | git -C "$WORK" mktree)"
+    LEDGER_SHA="$(git -C "$WORK" commit-tree "$tree" -m "lane ledger: open")"
+    LEDGER_LINE="$LEDGER_SHA $LEDGER_SHA $LEDGER_REF $ZERO_SHA"
+    TOPIC_LINE="$(pushed_line topic "$RUST_SHA")"
+}
+ONLY_RECORDS="this push sends only plan-lane records, and nothing is built or landed from those:"
+ONE_OF_THEM="pre-commit names one ref of this push, $LEDGER_REF, a plan-lane record, from which nothing is built or landed (a branch sent behind it goes unchecked)"
+hook_says() {
+    case "$HOOK_OUT" in
+        *"$1."*) echo yes ;;
+        *) echo no ;;
+    esac
+}
+
+ledger_fixture
+check "fixture is honest -> the ledger shares no history with main" \
+    "" "$(git -C "$WORK" merge-base origin/main "$LEDGER_SHA")"
+run_prepush_with_stdin "$LEDGER_LINE"
+check "a ledger alone -> gate SKIPPED" "no" "$(cargo_ran)"
+check "and the hook exits 0" "0" "$HOOK_RC"
+check "and it names the ref as the reason" "yes" "$(hook_says "$ONLY_RECORDS $LEDGER_REF")"
+
+# Through git itself: git writes the line, nothing here fabricates it.
+ledger_fixture
+git -C "$WORK" config core.hooksPath "$HOOKS"
+HOOK_OUT="$(cd "$WORK" && CARGO_SHIM_LOG="$SHIM_LOG" PATH="$SHIM_BIN:$PATH" \
+    git push origin "$LEDGER_SHA:$LEDGER_REF" 2>&1)"
+HOOK_RC=$?
+check "real 'git push origin <sha>:$LEDGER_REF' -> the push succeeds" "0" "$HOOK_RC"
+check "and the ref is on the remote" "$LEDGER_SHA" "$(git -C "$UPSTREAM" rev-parse "$LEDGER_REF")"
+check "and the gate is SKIPPED, by name" \
+    "no yes" "$(cargo_ran) $(hook_says "$ONLY_RECORDS $LEDGER_REF")"
+
+# pre-commit's own case for a commit without a parent: it runs every hook over
+# all files and exports the remote's name for the ref, but no TO_REF.
+ledger_fixture
+HOOK_OUT="$(cd "$WORK" && CARGO_SHIM_LOG="$SHIM_LOG" PATH="$SHIM_BIN:$PATH" \
+    PRE_COMMIT_REMOTE_BRANCH="$LEDGER_REF" bash "$PREPUSH" 2>&1 </dev/null)"
+check "PRE_COMMIT_REMOTE_BRANCH names a ledger -> gate SKIPPED, and it says what it cannot see" \
+    "no yes" "$(cargo_ran) $(hook_says "$ONE_OF_THEM")"
+HOOK_OUT="$(cd "$WORK" && CARGO_SHIM_LOG="$SHIM_LOG" PATH="$SHIM_BIN:$PATH" \
+    PRE_COMMIT_REMOTE_BRANCH=refs/heads/topic bash "$PREPUSH" 2>&1 </dev/null)"
+check "PRE_COMMIT_REMOTE_BRANCH names a branch -> gate ATTEMPTED" "yes" "$(cargo_ran)"
+
+# One other ref in the push is enough to gate it, wherever it stands.
+ledger_fixture
+run_prepush_with_stdin "$LEDGER_LINE
+$TOPIC_LINE"
+check "a ledger, then a branch with Rust -> gate ATTEMPTED" "yes" "$(cargo_ran)"
+ledger_fixture
+run_prepush_with_stdin "$TOPIC_LINE
+$LEDGER_LINE"
+check "a branch with Rust, then a ledger -> gate ATTEMPTED" "yes" "$(cargo_ran)"
+ledger_fixture
+run_prepush_with_stdin "refs/tags/v1 $RUST_SHA refs/tags/v1 $ZERO_SHA"
+check "a tag with Rust -> gate ATTEMPTED" "yes" "$(cargo_ran)"
+# Code also travels outside branches and tags: coord lands what is sent here.
+ledger_fixture
+run_prepush_with_stdin "refs/heads/agent/m-a $RUST_SHA refs/agent/m-a $ZERO_SHA"
+check "Rust sent to refs/agent/ -> gate ATTEMPTED" "yes" "$(cargo_ran)"
+
+# A list that was not read in full may hide a branch, so it is no such push.
+ledger_fixture
+HOOK_OUT="$(cd "$WORK" && CARGO_SHIM_LOG="$SHIM_LOG" PATH="$SHIM_BIN:$PATH" \
+    bash "$PREPUSH" 2>&1 < <(printf '%s\n' "$LEDGER_LINE"; sleep 4))"
+check "a ledger on a list that stalls -> gate ATTEMPTED" "yes" "$(cargo_ran)"
+ledger_fixture
+run_prepush_with_stdin "$LEDGER_LINE
+refs/heads/topic $RUST_SHA refs/heads/topic"
+check "a ledger beside a malformed line -> gate ATTEMPTED" "yes" "$(cargo_ran)"
+ledger_fixture
+HOOK_OUT="$(cd "$WORK" && CARGO_SHIM_LOG="$SHIM_LOG" PATH="$SHIM_BIN:$PATH" \
+    bash "$PREPUSH" 2>&1 < <(printf '%s\n%s' "$LEDGER_LINE" "$TOPIC_LINE"))"
+check "a ledger before a branch whose line has no newline -> gate ATTEMPTED" "yes" "$(cargo_ran)"
+
+# The question reads stdin, and `push_pushed_refs` must still find the list.
+ask_then_list() {
+    bash -c '
+        . "'"$SCRIPT_DIR"'/lib/push-range.sh"
+        push_updates_only_lane_records; rc=$?
+        printf "rc=%s note=[%s] pairs=%s" "$rc" "$PUSH_LANE_NOTE" "$(push_pushed_refs | grep -c .)"
+    '
+}
+ONES="$(printf '1%.0s' $(seq 40))"
+SAVED_REF="refs/lanes/auto-2/resolved/3"
+check "every record is named, and the list stays readable" \
+    "rc=0 note=[$ONLY_RECORDS $LEDGER_REF $SAVED_REF] pairs=2" \
+    "$(printf '%s\n' "a $ONES $LEDGER_REF $ZERO_SHA" "b $ONES $SAVED_REF $ZERO_SHA" | ask_then_list)"
+check "beside a branch none is named, and the list stays readable" \
+    "rc=1 note=[] pairs=2" \
+    "$(printf '%s\n' "a $ONES $LEDGER_REF $ZERO_SHA" "b $ONES refs/heads/x $ZERO_SHA" | ask_then_list)"
+check "a branch deleted beside a record sends nothing, so the answer stays yes" \
+    "rc=0 note=[$ONLY_RECORDS $LEDGER_REF] pairs=1" \
+    "$(printf '%s\n' "(delete) $ZERO_SHA refs/heads/x $ONES" "a $ONES $LEDGER_REF $ZERO_SHA" | ask_then_list)"
+check "a push that only deletes is answered no" "rc=1 note=[] pairs=0" \
+    "$(printf '%s\n' "(delete) $ZERO_SHA $LEDGER_REF $ONES" | ask_then_list)"
+check "git's list goes before the name that pre-commit left" "rc=1 note=[] pairs=1" \
+    "$(printf '%s\n' "b $ONES refs/heads/x $ZERO_SHA" | PRE_COMMIT_REMOTE_BRANCH=$LEDGER_REF ask_then_list)"
+check "with no ref information at all the answer is no" \
+    "rc=1 note=[] pairs=0" "$(ask_then_list </dev/null)"
+# What a parent process exported is not a list that this process read...
+check "a reading left in the environment is not believed" "rc=1 note=[] pairs=1" \
+    "$(printf '%s\n' "b $ONES refs/heads/x $ZERO_SHA" | _PUSH_STDIN_STATE=complete \
+        _PUSH_STDIN_NAMES=$LEDGER_REF _PUSH_STDIN_PAIRS="$ONES $ZERO_SHA" ask_then_list)"
+# ...and the list that it did read outlives a second load of the library.
+check "loading the library again keeps the list" "rc=0 pairs=1" \
+    "$(printf '%s\n' "a $ONES $LEDGER_REF $ZERO_SHA" | bash -c '
+        . "'"$SCRIPT_DIR"'/lib/push-range.sh"
+        push_updates_only_lane_records; rc=$?
+        . "'"$SCRIPT_DIR"'/lib/push-range.sh"
+        printf "rc=%s pairs=%s" "$rc" "$(push_pushed_refs | grep -c .)"')"
+for OTHER in refs/agent/m-a refs/notes/ci refs/lanes refs/lanes/ refs/lanes-old/x refs/heads/refs/lanes/x/ledger lanes/x; do
+    check "'$OTHER' is no lane's record" "rc=1 note=[] pairs=0" \
+        "$(PRE_COMMIT_REMOTE_BRANCH=$OTHER ask_then_list </dev/null)"
+done
 
 echo "  -- everything the gate COMPILES is in scope, not just src-tauri/ --"
 

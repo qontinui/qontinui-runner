@@ -187,12 +187,14 @@ repos:
       # How the drift hook finds the repo root. The commit-sourced pre-push shim
       # may run it from an EXTRACTED copy of .pre-commit-hooks/, where
       # "$SCRIPT_DIR/.." is a temp dir; a root derived from there makes the hook
-      # report CANNOT EVALUATE and check nothing. Cheap: throwaway dirs only.
+      # report CANNOT EVALUATE and check nothing. Its second group: the hook and the
+      # attribution suite stop for a push of a plan lane's ledger. Cheap: throwaway
+      # dirs only.
       - id: gen-events-drift-root-test
         name: gen-events drift — repo-root resolution tests
         entry: bash .pre-commit-hooks/gen-events-drift-root-test.sh
         language: system
-        files: '^\.pre-commit-hooks/(gen-events-drift\.sh|gen-events-drift-root-test\.sh)$'
+        files: '^\.pre-commit-hooks/(lib/(push-range|gen-events-attribution)\.sh|gen-events-drift\.sh|gen-events-drift-(root|attribution)-test\.sh)$'
         pass_filenames: false
         # pre-commit only: adding a pre-push id would change the armed stage's id
         # set, which install-repo-git-hooks.sh --check reports as DRIFT.
@@ -244,8 +246,8 @@ repos:
 
       # Tests for the pre-push stash guard (first hook in this file) and for
       # cargo-prepush.sh's rule that a run WITHOUT the framework's stash never
-      # stages the caller's unstaged edits. One arm drives the real pre-commit
-      # framework end to end and is skipped with a stated reason when
+      # stages the caller's unstaged edits. Two groups drive the real pre-commit
+      # framework end to end and are skipped with a stated reason when
       # `pre_commit` is not importable. `stages: [pre-commit]` for the same
       # reason as push-range-test: it must not enlarge the pre-push stage.
       - id: prepush-stash-guard-test
@@ -254,7 +256,7 @@ repos:
         language: system
         stages: [pre-commit]
         verbose: true
-        files: '^\.pre-commit-hooks/(prepush-stash-guard(-test)?\.sh|cargo-prepush\.sh)$'
+        files: '^\.pre-commit-hooks/(lib/push-range\.sh|prepush-stash-guard(-test)?\.sh|cargo-prepush\.sh)$'
         pass_filenames: false
 
       # `lib/crate-inputs.sh` derives "which files outside src-tauri/ does the
@@ -503,7 +505,7 @@ repos:
         language: system
         stages: [pre-commit]
         verbose: true
-        files: '^(\.pre-commit-hooks/untimed-subprocess(-test)?\.sh|scripts/check_untimed_subprocess\.py)$'
+        files: '^(\.pre-commit-hooks/(lib/push-range|untimed-subprocess(-test)?)\.sh|scripts/check_untimed_subprocess\.py)$'
         pass_filenames: false
 
 ci:

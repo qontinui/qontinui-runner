@@ -454,7 +454,8 @@ _gen_events_canon_file() {
 # push reads as `commit`. Reads stdin through push-range.sh's
 # `push_pushed_refs`, which never blocks (a terminal stdin is skipped, reads
 # are time-bounded) and is safe to consume because the shim hands every hook
-# its own copy. Call it ONCE, before anything else reads stdin. Only a
+# its own copy. Call it ONCE, before anything but push-range.sh reads stdin
+# (that library keeps what it read, for its other functions). Only a
 # complete ref list (exit 0) counts: a stalled or malformed stream is not
 # evidence of a push. A DELETE-ONLY push reads as `commit` too:
 # push_pushed_refs drops zero-sha lines, since a deletion carries no commits.

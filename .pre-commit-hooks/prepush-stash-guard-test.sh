@@ -7,7 +7,7 @@
 #
 # Run: bash .pre-commit-hooks/prepush-stash-guard-test.sh
 #
-# Throwaway git repos under $TMPDIR. Three groups:
+# Throwaway git repos under $TMPDIR. Four groups:
 #   1. the guard against hand-made stash patches (no pre-commit needed);
 #   2. the guard under the REAL pre-commit framework, end to end: a real
 #      `pre-commit run --hook-stage pre-push --from-ref --to-ref` stashes, the
@@ -15,6 +15,10 @@
 #      SKIPPED WITH A STATED REASON when pre-commit is not importable;
 #   3. cargo-prepush.sh run with NO stash (the shim path) must not stage the
 #      caller's unstaged edits. `cargo` is a recording shim on PATH.
+#   4. cargo-prepush.sh under a real `git push` through an INSTALLED pre-commit
+#      hook: a push of a plan lane's ledger must skip the gate. It pins what the
+#      hook relies on, that pre-commit exports PRE_COMMIT_REMOTE_BRANCH for a
+#      commit without a parent too. Skipped like group 2.
 
 set -uo pipefail
 
@@ -32,7 +36,7 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
     GIT_INDEX_VERSION GIT_QUARANTINE_PATH GIT_PUSH_CERT \
     GIT_REFLOG_ACTION
 unset PRE_COMMIT PRE_COMMIT_HOME PRE_COMMIT_FROM_REF PRE_COMMIT_TO_REF \
-    QONTINUI_PREPUSH_ALLOW_STASH QONTINUI_PREPUSH_STASH_WINDOW_SECS \
+    PRE_COMMIT_REMOTE_BRANCH QONTINUI_PREPUSH_ALLOW_STASH QONTINUI_PREPUSH_STASH_WINDOW_SECS \
     QONTINUI_PREPUSH_STASH_STORE QONTINUI_PREPUSH_SKIP QONTINUI_PREPUSH_SKIP_ALL \
     QONTINUI_PREPUSH_STRICT CARGO_TARGET_DIR QONTINUI_PREPUSH_CARGO_GUARD QONTINUI_ROOT \
     QONTINUI_PREPUSH_TREE_GUARD_LIB_DIR SKIP
@@ -273,6 +277,70 @@ case "$PP_OUT" in
     *) ok "a dirty file fmt did NOT rewrite is not named" ;;
 esac
 check "and that file is not staged either" "fn c() {}" "$(git -C "$WORK" show :src-tauri/c.rs)"
+
+echo
+echo "cargo-prepush.sh: a push of a plan lane's ledger, through an installed pre-commit hook"
+
+if [ -z "$PY" ]; then
+    skip "real pre-commit push of a lane ledger" "pre_commit is not importable on this machine"
+else
+    new_repo
+    REMOTE="$(dirname "$WORK")/remote.git"
+    CARGO_LOG="$(dirname "$WORK")/cargo.log"
+    git init --quiet --bare "$REMOTE"
+    git -C "$WORK" remote add origin "$REMOTE"
+    mkdir -p "$WORK/.pre-commit-hooks"
+    cp "$PREPUSH" "$WORK/.pre-commit-hooks/"
+    cp -R "$SCRIPT_DIR/lib" "$WORK/.pre-commit-hooks/"
+    cat > "$WORK/.pre-commit-config.yaml" <<'CFG'
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-prepush
+        name: gate
+        entry: bash .pre-commit-hooks/cargo-prepush.sh
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+        always_run: true
+        verbose: true
+CFG
+    git -C "$WORK" add -A
+    git -C "$WORK" commit --quiet -m hooks
+    git -C "$WORK" push --quiet origin HEAD:refs/heads/main
+    git -C "$WORK" fetch --quiet origin
+    printf 'fn d() {}\n' > "$WORK/src-tauri/d.rs"
+    git -C "$WORK" add -A
+    git -C "$WORK" commit --quiet -m "rust that is not pushed"
+    TREE="$(printf '100644 blob %s\tledger.tsv\n' \
+        "$(printf 'time\tevent\n' | git -C "$WORK" hash-object -w --stdin)" | git -C "$WORK" mktree)"
+    LEDGER="$(git -C "$WORK" commit-tree "$TREE" -m "lane ledger: open")"
+    printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "$CARGO_LOG"\nexec bash "%s" "$@"\n' \
+        "$SHIM_BIN/cargo" > "$(dirname "$WORK")/cargo"
+    chmod +x "$(dirname "$WORK")/cargo"
+    # A global core.hooksPath makes pre-commit refuse to install, and git skip its hook.
+    INSTALL_OUT="$(cd "$WORK" && GIT_CONFIG_GLOBAL=/dev/null PRE_COMMIT_HOME="$STORE" \
+        "$PY" -m pre_commit install --hook-type pre-push 2>&1)"
+    check "pre-commit installs its pre-push hook" 0 "$?" "$INSTALL_OUT"
+    fw_push() {
+        : > "$CARGO_LOG"
+        FW_OUT="$(cd "$WORK" && GIT_CONFIG_GLOBAL=/dev/null CARGO_LOG="$CARGO_LOG" \
+            PATH="$(dirname "$WORK"):$PATH" PRE_COMMIT_HOME="$STORE" QONTINUI_PREPUSH_SKIP=1 \
+            git push origin "$1" 2>&1)"
+        FW_RC=$?
+    }
+    fw_push "$LEDGER:refs/lanes/auto-1/ledger"
+    check "the ledger is pushed" "0 $LEDGER" \
+        "$FW_RC $(git -C "$REMOTE" rev-parse refs/lanes/auto-1/ledger 2>/dev/null)" "$FW_OUT"
+    case "$FW_OUT" in
+        *"pre-commit names one ref of this push, refs/lanes/auto-1/ledger, "*) ok "the gate ran as a hook and says why it stops" ;;
+        *) bad "the gate ran as a hook and says why it stops" "$FW_OUT" ;;
+    esac
+    check "and cargo was not called" "" "$(cat "$CARGO_LOG")" "$FW_OUT"
+    fw_push HEAD:refs/heads/topic
+    check "the same checkout pushing a branch is gated: the push passes" 0 "$FW_RC" "$FW_OUT"
+    [ -s "$CARGO_LOG" ] && ok "and cargo was called" || bad "and cargo was called" "$FW_OUT"
+fi
 
 echo
 printf 'passed: %d  failed: %d  skipped: %d\n' "$PASS" "$FAIL" "$SKIPPED"
