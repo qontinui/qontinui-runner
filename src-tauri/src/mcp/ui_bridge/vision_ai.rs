@@ -607,8 +607,10 @@ fn classify_vlm_reply(raw_content: &str) -> (String, StructuredTwin) {
     }
 }
 
+/// Read from the endpoint's OpenAI-style `usage` block (snake_case) and written
+/// to the runner's own wire in camelCase.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all(serialize = "camelCase"))]
 pub struct VlmTokens {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
@@ -759,6 +761,20 @@ fn trunc(s: &str, n: usize) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vlm_tokens_reads_openai_usage_and_writes_camel_case() {
+        let usage = serde_json::json!({
+            "prompt_tokens": 1184, "completion_tokens": 41, "total_tokens": 1225
+        });
+        let tokens: VlmTokens = serde_json::from_value(usage).expect("OpenAI usage");
+        assert_eq!(
+            serde_json::to_value(tokens).expect("serialize"),
+            serde_json::json!({
+                "promptTokens": 1184, "completionTokens": 41, "totalTokens": 1225
+            })
+        );
+    }
 
     #[test]
     fn collapses_whitespace_runs() {
