@@ -211,10 +211,11 @@ const RUNG_PONG_POLL_MS: u64 = 250;
 ///   but healthy, so this bound has to be generous rather than tight — the
 ///   false-positive class [`verify_window_has_a_webview`] refuses to create.
 ///
-/// Two short waits of the recreate are not terms of their own, and that
-/// allowance absorbs them: the process-table reads around it (Linux; up to
-/// ~12 s when a slow walk is already running) and the 2 s [`captured_size`]
-/// waits for GTK.
+/// One short wait of the recreate is not a term of its own, and that allowance
+/// absorbs it: the process-table reads around it (Linux; up to ~12 s when a
+/// slow walk is already running). The reads of the old window
+/// ([`capture_placement`]) have no limit to add: they wait for as long as the
+/// event loop is stalled, and a stall past this threshold IS the wedge.
 ///
 /// `recovery_wedge_threshold_cannot_drift_from_the_ladder` pins both ends: it
 /// must exceed every bounded cost above, and it must stay strictly under
@@ -1139,6 +1140,73 @@ impl Drop for SwapGuard {
     }
 }
 
+/// The main window a recreate has begun to destroy and has not rebuilt yet.
+///
+/// [`WINDOW_SWAP_LATCH`] covers one recreate RUN. This covers the DEBT the run
+/// leaves when it fails: `WebviewWindow::destroy()` only queues the destroy, so
+/// a run that gives up (its label wait timed out, its rebuild failed) can be
+/// over before the event loop destroys the window and asks to exit. Set before
+/// the destroy is queued, cleared only by a successful rebuild, and never by an
+/// exit request (several destroys can yield one request, and a destroy with a
+/// pop-out open yields none until the pop-out closes) nor by finding the label
+/// registered (it stays registered until the queued destroy is processed).
+///
+/// It cannot make the process un-exitable: a requested quit outranks it in
+/// [`decide_exit_veto`]. Plan
+/// `2026-12-25-devops-a-ui-recovery-can-exit-the-runner-because-the-veto-ends-before-the-destroy`,
+/// Phase 3.
+struct OwedWindow {
+    owed: AtomicBool,
+    /// Where the window was when the first unfinished recreate read it. A retry
+    /// cannot read it again: that window is destroyed, or about to be.
+    /// Its size travels along, or a retry would restore the position alone.
+    captured: Mutex<Option<CapturedPlacement>>,
+}
+
+impl OwedWindow {
+    const fn new() -> Self {
+        Self {
+            owed: AtomicBool::new(false),
+            captured: Mutex::new(None),
+        }
+    }
+
+    fn captured_slot(&self) -> std::sync::MutexGuard<'_, Option<CapturedPlacement>> {
+        self.captured.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Record that a window is owed as `captured`. What a debt already
+    /// outstanding recorded wins.
+    fn owe(&self, captured: &CapturedPlacement) {
+        self.captured_slot().get_or_insert_with(|| captured.clone());
+        self.owed.store(true, Ordering::SeqCst);
+    }
+
+    /// The window is back.
+    fn settle(&self) {
+        self.owed.store(false, Ordering::SeqCst);
+        *self.captured_slot() = None;
+    }
+
+    /// Lock-free, because the exit handler asks on the UI thread.
+    fn is_owed(&self) -> bool {
+        self.owed.load(Ordering::SeqCst)
+    }
+
+    /// Where, and how large, the owed window must come back, while one is owed.
+    fn captured(&self) -> Option<CapturedPlacement> {
+        self.captured_slot().clone()
+    }
+}
+
+static MAIN_WINDOW_OWED: OwedWindow = OwedWindow::new();
+
+/// True from just before a recreate queues the main window's destroy until a
+/// recreate has rebuilt it, however many runs that takes.
+pub fn main_window_owed() -> bool {
+    MAIN_WINDOW_OWED.is_owed()
+}
+
 /// What to do with an observed `RunEvent::ExitRequested`.
 ///
 /// # Why this is not just [`window_swap_in_progress`]
@@ -1171,28 +1239,40 @@ impl Drop for SwapGuard {
 ///   age at which the swap started, so a PERMANENT `VetoSwapInFlight` is
 ///   legible on `/health` and in the veto log line — **reporting only; what
 ///   this function decides is unchanged.**
+/// * **A swap that FAILED still owes a window.** The flag is released when the
+///   run ends, and a run can end with the old window's destroy still queued
+///   and nothing rebuilt. [`OwedWindow`] answers that case, until a later
+///   recreate brings the window back. The process stays up without a window
+///   meanwhile, which is what the exhaustion notice promises: the sessions and
+///   the API are still running, and the heartbeat backstop keeps retrying.
 ///
-/// The two vetoes are complementary, not redundant: the flag covers the swap's
-/// interior, window-liveness covers everything after it, and together they
-/// leave no gap for a late event to land in.
+/// The three vetoes are complementary, not redundant: the flag covers the
+/// swap's interior, window-liveness covers everything after a successful one,
+/// and the owed window covers everything after a failed one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitVeto {
     /// A deliberate shutdown was requested — always honoured.
     AllowQuitRequested,
-    /// No main window and no swap in flight: the genuine last-window-closed
-    /// exit.
+    /// No main window, no swap in flight and none owed: the genuine
+    /// last-window-closed exit.
     AllowNoWindow,
     /// The recovery ladder is between `destroy()` and the rebuild.
     VetoSwapInFlight,
     /// A live main window exists and nobody asked to quit — a stale request
     /// left over from a swap's `destroy()`.
     VetoWindowAlive,
+    /// A recreate destroyed the main window (or queued its destroy) and has
+    /// not rebuilt it: the exit is that destroy's artifact.
+    VetoWindowOwed,
 }
 
 impl ExitVeto {
     /// True when the exit must be blocked with `api.prevent_exit()`.
     pub fn is_veto(self) -> bool {
-        matches!(self, Self::VetoSwapInFlight | Self::VetoWindowAlive)
+        matches!(
+            self,
+            Self::VetoSwapInFlight | Self::VetoWindowAlive | Self::VetoWindowOwed
+        )
     }
 
     /// Stable reason string for the log line.
@@ -1202,6 +1282,7 @@ impl ExitVeto {
             Self::AllowNoWindow => "no_window",
             Self::VetoSwapInFlight => "swap_in_flight",
             Self::VetoWindowAlive => "window_alive",
+            Self::VetoWindowOwed => "window_owed",
         }
     }
 }
@@ -1213,6 +1294,7 @@ const fn decide_exit_veto(
     quit_requested: bool,
     swap_in_progress: bool,
     main_window_alive: bool,
+    main_window_owed: bool,
 ) -> ExitVeto {
     if quit_requested {
         return ExitVeto::AllowQuitRequested;
@@ -1223,6 +1305,9 @@ const fn decide_exit_veto(
     if main_window_alive {
         return ExitVeto::VetoWindowAlive;
     }
+    if main_window_owed {
+        return ExitVeto::VetoWindowOwed;
+    }
     ExitVeto::AllowNoWindow
 }
 
@@ -1231,13 +1316,14 @@ const fn decide_exit_veto(
 pub fn should_veto_exit(app: &tauri::AppHandle) -> ExitVeto {
     use tauri::Manager;
 
-    // Server mode has no window and no swap, so this reduces to
+    // Server mode has no window, no swap and no debt, so this reduces to
     // `AllowQuitRequested`/`AllowNoWindow` — a headless runner is never vetoed.
     let label = qontinui_runner_lib::get_main_window_label();
     decide_exit_veto(
         crate::commands::terminal_windows::is_app_quitting(),
         window_swap_in_progress(),
         app.get_webview_window(label).is_some(),
+        main_window_owed(),
     )
 }
 
@@ -1309,9 +1395,11 @@ pub fn shutdown_diagnostics() -> String {
         }
     };
     format!(
-        "{guard_state} recovery_in_progress={} window_swap_in_progress={} server_mode={}",
+        "{guard_state} recovery_in_progress={} window_swap_in_progress={} \
+         main_window_owed={} server_mode={}",
         RECOVERY_LATCH.is_held(),
         WINDOW_SWAP_LATCH.is_held(),
+        main_window_owed(),
         is_server_mode(),
     )
 }
@@ -1567,10 +1655,27 @@ impl RecoveryOutcome {
 /// Plus the operator/debug HTTP route with [`RecoveryReason::Manual`].
 ///
 /// Inert in server mode and when no main window was ever built.
+///
+/// # The run does not belong to its caller
+///
+/// The ladder runs detached, so dropping this future (an HTTP client that
+/// disconnects from `POST /ui/recover`) abandons only the answer. Run inline, a
+/// drop released the swap latch with the old window's destroy already queued,
+/// and the exit that destroy provokes then ended the runner; it also released
+/// the single-flight latch under a `build_main_window` still running on the
+/// blocking pool. Plan
+/// `2026-12-25-devops-a-ui-recovery-can-exit-the-runner-because-the-veto-ends-before-the-destroy`,
+/// Phase 2.
 pub async fn trigger_ui_recovery(
     app: &tauri::AppHandle,
     reason: RecoveryReason,
 ) -> RecoveryOutcome {
+    let app = app.clone();
+    crate::spawn_off_worker::run_detached(async move { run_ui_recovery(&app, reason).await }).await
+}
+
+/// The body of [`trigger_ui_recovery`], which is its only caller.
+async fn run_ui_recovery(app: &tauri::AppHandle, reason: RecoveryReason) -> RecoveryOutcome {
     // ── Hard gate 1: headless runners have no webview, ever. ──────────────
     if is_server_mode() {
         debug!(
@@ -2537,31 +2642,20 @@ async fn recreate_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     let _swap = SwapGuard;
     RECREATES.fetch_add(1, Ordering::SeqCst);
 
-    // Preserve whatever the operator had on screen. These are tao/HWND reads,
-    // independent of the (dead) WebView2 host — but they are `window_getter!`
-    // round-trips that DO block on the tao event loop, with no timeout. A
-    // wedged loop therefore stalls the run here, before `destroy()`, with the
-    // old window still on screen (which `report_recovery_wedge` must allow for).
+    // On a blocking thread, untimed, for the same reason as the rebuild below:
+    // the placement reads wait on the event loop for as long as it is stalled.
     let mut spec = base_spec.clone();
     #[cfg(target_os = "linux")]
     let renderers_before = crate::renderer_process::before_recreate(app).await;
-    let mut unscaled_size = None;
-    if let Some(existing) = app.get_webview_window(label) {
-        (spec.placement, unscaled_size) = capture_placement(&existing, &base_spec.placement).await;
-        #[cfg(debug_assertions)]
-        crate::mcp::debug_wedge::wedge_before_destroy(app);
-        // Before `destroy()`, and on the same event-loop queue: destroying a
-        // WebKitGTK view only ASKS its renderer to leave, and one whose main
-        // thread is busy keeps its memory and its core (plan
-        // `2026-12-08-runner-webview-renderer-memory-is-bounded-and-self-checked`).
-        #[cfg(target_os = "linux")]
-        crate::renderer_process::terminate_web_process(&existing);
-        if let Err(e) = existing.destroy() {
-            warn!(error = %e, "UI recovery: destroy() of the dead main window failed — rebuilding anyway");
-        }
-    } else {
-        warn!("UI recovery: main window label was already free before recreate");
-    }
+    let app_for_retire = app.clone();
+    let boot_placement = base_spec.placement.clone();
+    let CapturedPlacement {
+        placement,
+        unscaled_size,
+    } = spawn_blocking_tracked(move || retire_main_window(&app_for_retire, label, &boot_placement))
+        .await
+        .map_err(|e| format!("retiring the old main window panicked: {e}"))?;
+    spec.placement = placement;
 
     // The cached main-window HWND now names a destroyed window. Forget it, or
     // the native-hang probe (`health_monitor::ui_thread_pumping`) keeps
@@ -2649,6 +2743,8 @@ async fn recreate_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     // the terminal rung of the ladder can no longer report success over a
     // hollow main window.
     let win = built?;
+    // The one place the debt is cleared: the window is back.
+    MAIN_WINDOW_OWED.settle();
 
     // `finalize` applied the size in pixels, which GTK divides by the NEW
     // window's scale. That scale can differ from the old window's while the
@@ -2694,12 +2790,66 @@ async fn recreate_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Queue the destroy of the old main window, and return where its replacement
+/// belongs.
+///
+/// Preserves whatever the operator had on screen. The reads are tao/HWND reads,
+/// independent of the (dead) WebView2 host — but they are `window_getter!`
+/// round-trips that DO block on the tao event loop, with no timeout, so this
+/// must run on a blocking thread. A wedged loop stalls the run here, before
+/// `destroy()`, with the old window still on screen (which
+/// [`report_recovery_wedge`] must allow for).
+///
+/// While a window is already owed, the reads are skipped: the window under the
+/// label is one an earlier run destroyed, and its answers would replace the
+/// real placement with the boot one.
+fn retire_main_window(
+    app: &tauri::AppHandle,
+    label: &str,
+    boot_placement: &WindowPlacement,
+) -> CapturedPlacement {
+    use tauri::Manager;
+
+    let owed = MAIN_WINDOW_OWED.captured();
+    let Some(existing) = app.get_webview_window(label) else {
+        warn!("UI recovery: main window label was already free before recreate");
+        return owed.unwrap_or_else(|| CapturedPlacement {
+            placement: boot_placement.clone(),
+            unscaled_size: None,
+        });
+    };
+    let captured = owed.unwrap_or_else(|| capture_placement(&existing, boot_placement));
+
+    // Before the destroy is queued: from that point an exit request can arrive
+    // whatever happens to this run.
+    MAIN_WINDOW_OWED.owe(&captured);
+    #[cfg(debug_assertions)]
+    crate::mcp::debug_wedge::wedge_before_destroy(app);
+    // Before `destroy()`, and on the same event-loop queue: destroying a
+    // WebKitGTK view only ASKS its renderer to leave, and one whose main
+    // thread is busy keeps its memory and its core (plan
+    // `2026-12-08-runner-webview-renderer-memory-is-bounded-and-self-checked`).
+    #[cfg(target_os = "linux")]
+    crate::renderer_process::terminate_web_process(&existing);
+    if let Err(e) = existing.destroy() {
+        warn!(error = %e, "UI recovery: destroy() of the dead main window failed — rebuilding anyway");
+    }
+    captured
+}
+
+/// Where the old main window was and how large, as its replacement needs it.
+#[derive(Debug, Clone)]
+struct CapturedPlacement {
+    placement: WindowPlacement,
+    /// The size before any monitor scale, where the platform keeps one and the
+    /// placement rebuilds the window at it ([`keeps_size`]).
+    unscaled_size: Option<tauri::LogicalSize<f64>>,
+}
+
 /// Best-effort: rebuild where the window actually is, not where it booted.
-async fn capture_placement(
-    win: &tauri::WebviewWindow,
-    fallback: &WindowPlacement,
-) -> (WindowPlacement, Option<tauri::LogicalSize<f64>>) {
-    let captured = captured_size(win).await;
+/// Waits on the event loop, so it belongs on a blocking thread.
+fn capture_placement(win: &tauri::WebviewWindow, fallback: &WindowPlacement) -> CapturedPlacement {
+    let captured = captured_size(win);
     let size = captured.map(|c| (c.pixels.width, c.pixels.height));
     let placement = placement_from_snapshot(
         win.is_minimized().unwrap_or(false),
@@ -2708,10 +2858,13 @@ async fn capture_placement(
         size,
         fallback,
     );
-    let unscaled = captured
+    let unscaled_size = captured
         .and_then(|c| c.unscaled)
         .filter(|_| keeps_size(&placement, size));
-    (placement, unscaled)
+    CapturedPlacement {
+        placement,
+        unscaled_size,
+    }
 }
 
 /// Whether `placement` rebuilds the window at the size just read from it,
@@ -2737,9 +2890,12 @@ struct CapturedSize {
 /// inverse of the `gtk_window_resize` behind `set_size`, while tao's
 /// `inner_size` is the raw configure event, which on Wayland also counts the
 /// title bar and shadow GTK draws itself. So there is no falling back to it: no
-/// answer is `None`, and the window is rebuilt at its recorded placement.
+/// answer is `None`, and the window is rebuilt at its recorded placement. The
+/// wait for it has no limit, like every other read of [`capture_placement`]: a
+/// stalled loop would otherwise cost the window its size AND its position, and
+/// the next read would wait for the same loop anyway.
 #[cfg(not(target_os = "linux"))]
-async fn captured_size(win: &tauri::WebviewWindow) -> Option<CapturedSize> {
+fn captured_size(win: &tauri::WebviewWindow) -> Option<CapturedSize> {
     let pixels = if cfg!(windows) {
         win.outer_size()
     } else {
@@ -2752,9 +2908,9 @@ async fn captured_size(win: &tauri::WebviewWindow) -> Option<CapturedSize> {
 }
 
 #[cfg(target_os = "linux")]
-async fn captured_size(win: &tauri::WebviewWindow) -> Option<CapturedSize> {
+fn captured_size(win: &tauri::WebviewWindow) -> Option<CapturedSize> {
     use gtk::prelude::{GtkWindowExt, WidgetExt};
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (tx, rx) = std::sync::mpsc::channel();
     let on_main = win.clone();
     let asked = win.run_on_main_thread(move || {
         let size = on_main
@@ -2764,13 +2920,13 @@ async fn captured_size(win: &tauri::WebviewWindow) -> Option<CapturedSize> {
         let _ = tx.send(size);
     });
     let answer = match asked {
-        Ok(()) => tokio::time::timeout(std::time::Duration::from_secs(2), rx).await,
+        Ok(()) => rx.recv(),
         Err(e) => {
             warn!("UI recovery: could not ask GTK for the main window's size: {e}");
             return None;
         }
     };
-    let Ok(Ok(Some(((width, height), scale)))) = answer else {
+    let Ok(Some(((width, height), scale))) = answer else {
         warn!(
             "UI recovery: GTK did not give the main window's size — rebuilding it at its \
              recorded placement"
@@ -3094,8 +3250,17 @@ pub struct RecoverUiResponse {
 /// reach the webview before — `ui_bridge_reload_webview` is a
 /// `#[tauri::command]` that is absent from the invoke allowlist, so `/reload`,
 /// `/ui/reload`, `/ui-bridge/reload` and `/api/reload` all 404 — and because a
-/// human diagnosing a blank window needs a lever that does not restart the
-/// process.
+/// human diagnosing a blank window needs a lever short of a restart.
+///
+/// # It must not end the process, and on older builds it could
+///
+/// The recreate rung destroys the last window, which Tauri answers with an exit
+/// request. That request is vetoed ([`ExitVeto`]) until the window is back, and
+/// a caller that disconnects abandons only the reply. A build without plan
+/// `2026-12-25-devops-a-ui-recovery-can-exit-the-runner-because-the-veto-ends-before-the-destroy`
+/// has neither guarantee: there, a client timeout or a stalled event loop can
+/// exit the runner, and every pane that is not in a protected PTY holder is
+/// lost with it.
 ///
 /// # Reading the reply when recovery is wedged
 ///
@@ -3972,28 +4137,40 @@ mod tests {
     /// or the window a different size, and no other test would notice.
     #[test]
     fn a_recreate_retires_the_renderer_before_destroying_its_window() {
-        let src = include_str!("webview_recovery.rs");
-        let body = src
-            .split("async fn recreate_main_window(")
-            .nth(1)
-            .and_then(|s| s.split("\n}\n").next())
-            .expect("recreate_main_window exists");
-        let at = |needle: &str| {
-            body.find(needle)
-                .unwrap_or_else(|| panic!("`{needle}` is gone from the recreate"))
+        use crate::spawn_off_worker::test_support::fn_body;
+        let in_order = |name: &str, steps: &[&str]| {
+            let body = fn_body(SOURCE, name).unwrap_or_else(|| panic!("fn {name} is gone"));
+            let at: Vec<usize> = steps
+                .iter()
+                .map(|step| {
+                    body.find(step)
+                        .unwrap_or_else(|| panic!("`{step}` is gone from {name}"))
+                })
+                .collect();
+            assert!(
+                at.is_sorted(),
+                "{name}: {steps:?} must run in this order, found at {at:?}"
+            );
         };
-        let steps = [
-            "renderer_process::before_recreate(app)",
-            "capture_placement(&existing",
-            "renderer_process::terminate_web_process(&existing)",
-            "existing.destroy()",
-            "build_main_window(&app_for_build",
-            "win.set_size(size)",
-            "renderer_process::reap_after_recreate(app",
-        ];
-        assert!(
-            steps.map(at).is_sorted(),
-            "{steps:?} must run in this order"
+        in_order(
+            "recreate_main_window",
+            &[
+                "renderer_process::before_recreate(app)",
+                "retire_main_window(",
+                "build_main_window(&app_for_build",
+                "win.set_size(size)",
+                "renderer_process::reap_after_recreate(app",
+            ],
+        );
+        in_order(
+            "retire_main_window",
+            &[
+                "capture_placement(&existing",
+                "MAIN_WINDOW_OWED.owe(",
+                "debug_wedge::wedge_before_destroy(app)",
+                "renderer_process::terminate_web_process(&existing)",
+                "existing.destroy()",
+            ],
         );
     }
 
@@ -4149,6 +4326,8 @@ mod tests {
 
     // ── exit veto ──────────────────────────────────────────────────────
 
+    const SOURCE: &str = include_str!("webview_recovery.rs");
+
     /// The regression this whole decision exists for. On 2026-08-06 the swap
     /// finished, the guard dropped, and the exit request arrived 64 ms later
     /// against a live, freshly rebuilt window — and was honoured. Window
@@ -4156,10 +4335,10 @@ mod tests {
     #[test]
     fn late_exit_after_a_completed_swap_is_vetoed() {
         assert_eq!(
-            decide_exit_veto(false, false, true),
+            decide_exit_veto(false, false, true, false),
             ExitVeto::VetoWindowAlive
         );
-        assert!(decide_exit_veto(false, false, true).is_veto());
+        assert!(decide_exit_veto(false, false, true, false).is_veto());
     }
 
     /// FINDING 2, stated as the arithmetic that caused it.
@@ -4178,23 +4357,23 @@ mod tests {
         // The shape of a force-close BEFORE the fix: no quit intent, no swap,
         // main window still on screen.
         assert_eq!(
-            decide_exit_veto(false, false, true),
+            decide_exit_veto(false, false, true, false),
             ExitVeto::VetoWindowAlive,
             "this is the veto that orphaned PostgreSQL on every force-close"
         );
         // …and with the flag the force-close path now sets first.
         assert_eq!(
-            decide_exit_veto(true, false, true),
+            decide_exit_veto(true, false, true, false),
             ExitVeto::AllowQuitRequested
         );
-        assert!(!decide_exit_veto(true, false, true).is_veto());
+        assert!(!decide_exit_veto(true, false, true, false).is_veto());
     }
 
     #[test]
     fn exit_during_the_swap_is_vetoed() {
         // Mid-swap the window is genuinely gone, so only the flag can answer.
         assert_eq!(
-            decide_exit_veto(false, true, false),
+            decide_exit_veto(false, true, false, false),
             ExitVeto::VetoSwapInFlight
         );
     }
@@ -4203,27 +4382,144 @@ mod tests {
     /// process un-exitable — the failure mode the original guard feared.
     #[test]
     fn a_requested_quit_is_never_vetoed() {
-        for &swap in &[false, true] {
-            for &alive in &[false, true] {
-                let d = decide_exit_veto(true, swap, alive);
-                assert_eq!(d, ExitVeto::AllowQuitRequested, "swap={swap} alive={alive}");
-                assert!(!d.is_veto(), "swap={swap} alive={alive}");
-            }
+        for bits in 0..8u8 {
+            let (swap, alive, owed) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            let d = decide_exit_veto(true, swap, alive, owed);
+            let case = format!("swap={swap} alive={alive} owed={owed}");
+            assert_eq!(d, ExitVeto::AllowQuitRequested, "{case}");
+            assert!(!d.is_veto(), "{case}");
+        }
+    }
+
+    /// Every unrequested exit, by state. Only "no window, no swap, none owed"
+    /// may exit.
+    #[test]
+    fn an_unrequested_exit_is_decided_by_the_whole_truth_table() {
+        use ExitVeto::*;
+        for (swap, alive, owed, want) in [
+            (false, false, false, AllowNoWindow),
+            (false, false, true, VetoWindowOwed),
+            (false, true, false, VetoWindowAlive),
+            (false, true, true, VetoWindowAlive),
+            (true, false, false, VetoSwapInFlight),
+            (true, false, true, VetoSwapInFlight),
+            (true, true, false, VetoSwapInFlight),
+            (true, true, true, VetoSwapInFlight),
+        ] {
+            let d = decide_exit_veto(false, swap, alive, owed);
+            let case = format!("swap={swap} alive={alive} owed={owed}");
+            assert_eq!(d, want, "{case}");
+            assert_eq!(d.is_veto(), want != AllowNoWindow, "{case}");
         }
     }
 
     #[test]
     fn genuine_last_window_closed_exit_is_allowed() {
-        let d = decide_exit_veto(false, false, false);
+        let d = decide_exit_veto(false, false, false, false);
         assert_eq!(d, ExitVeto::AllowNoWindow);
         assert!(!d.is_veto());
     }
 
-    /// A recreate that FAILED leaves no window and no swap in flight, so the
-    /// process is allowed to exit rather than lingering windowless forever.
+    /// A recreate that FAILED leaves no window and no swap in flight, but it
+    /// still owes the window it destroyed. Exiting there is how a label-wait
+    /// timeout ended the runner; it stays up, and the ladder retries.
     #[test]
-    fn failed_recreate_does_not_wedge_the_process_alive() {
-        assert!(!decide_exit_veto(false, false, false).is_veto());
+    fn a_failed_recreate_keeps_the_process_alive() {
+        let d = decide_exit_veto(false, false, false, true);
+        assert_eq!(d, ExitVeto::VetoWindowOwed);
+        assert!(d.is_veto());
+    }
+
+    /// Two failed runs and then a good one: the debt outlives the failures, the
+    /// first run's placement survives the retry, and only settling ends both.
+    #[test]
+    fn an_owed_window_keeps_its_first_placement_until_it_is_settled() {
+        let on_screen = WindowPlacement::Positioned {
+            x: 10,
+            y: 20,
+            w: 1300,
+            h: 800,
+        };
+        let size = tauri::LogicalSize::new(650.0, 400.0);
+        let owed = OwedWindow::new();
+        assert!(!owed.is_owed());
+        assert!(owed.captured().is_none());
+
+        owed.owe(&CapturedPlacement {
+            placement: on_screen,
+            unscaled_size: Some(size),
+        });
+        owed.owe(&CapturedPlacement {
+            placement: WindowPlacement::SecondaryDefault,
+            unscaled_size: None,
+        });
+        assert!(owed.is_owed());
+        let retry = owed.captured().expect("a debt is outstanding");
+        assert!(
+            matches!(
+                retry.placement,
+                WindowPlacement::Positioned {
+                    x: 10,
+                    y: 20,
+                    w: 1300,
+                    h: 800
+                }
+            ),
+            "a retry's fallback replaced the real placement: {retry:?}"
+        );
+        assert_eq!(
+            retry.unscaled_size,
+            Some(size),
+            "a retry restores the position and loses the size"
+        );
+
+        owed.settle();
+        assert!(!owed.is_owed());
+        assert!(
+            owed.captured().is_none(),
+            "a settled debt must not place the next recreate"
+        );
+    }
+
+    /// The recovery run must not be a child of the request that asked for it.
+    /// An `AppHandle` cannot be built here, so this pins the source.
+    #[test]
+    fn a_recovery_run_is_detached_from_its_caller() {
+        use crate::spawn_off_worker::test_support::{calls_inside_and_outside, fn_body};
+        let body = fn_body(SOURCE, "trigger_ui_recovery").expect("fn trigger_ui_recovery");
+        assert_eq!(
+            calls_inside_and_outside(&body, "run_detached", "run_ui_recovery"),
+            (1, 0),
+            "trigger_ui_recovery must run its body inside run_detached"
+        );
+    }
+
+    /// The order the owed state rests on, pinned in source: the debt is
+    /// recorded before the destroy is queued, off the async workers, and the
+    /// recreate settles it only after the rebuild succeeded.
+    #[test]
+    fn the_debt_is_recorded_before_the_destroy_and_settled_after_the_rebuild() {
+        use crate::spawn_off_worker::test_support::{calls_inside_and_outside, fn_body};
+        let retire = fn_body(SOURCE, "retire_main_window").expect("fn retire_main_window");
+        let owe = retire.find("MAIN_WINDOW_OWED.owe(").expect("owe");
+        let destroy = retire.find(".destroy()").expect("destroy");
+        assert!(
+            owe < destroy,
+            "the destroy is queued before the debt exists"
+        );
+
+        let recreate = fn_body(SOURCE, "recreate_main_window").expect("fn recreate_main_window");
+        assert_eq!(
+            calls_inside_and_outside(&recreate, "spawn_blocking_tracked", "retire_main_window"),
+            (1, 0)
+        );
+        assert!(!recreate.contains(".destroy()"));
+        let rebuilt = recreate.find("built?").expect("rebuild result");
+        let settle = recreate.find("MAIN_WINDOW_OWED.settle()").expect("settle");
+        assert!(rebuilt < settle, "a failed rebuild would clear the debt");
+
+        let production = SOURCE.split("\nmod tests {").next().expect("source");
+        assert_eq!(production.matches("MAIN_WINDOW_OWED.settle()").count(), 1);
     }
 
     // ── loop guard / backoff state machine ─────────────────────────────
