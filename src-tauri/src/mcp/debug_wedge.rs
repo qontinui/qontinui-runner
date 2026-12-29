@@ -34,6 +34,17 @@
 //! - The route reports the enqueue time and, once the closure lands, the time
 //!   the main thread actually entered the sleep — so a test can distinguish
 //!   "the wedge is armed" from "the wedge is in effect" instead of guessing.
+//!
+//! # The armed form (`at=before_destroy`)
+//!
+//! `POST /__debug/wedge-ui-thread?ms=8000&at=before_destroy` does not wedge
+//! anything yet. It stores the length, and the next webview-recovery recreate
+//! consumes it once, enqueuing the sleep immediately before it queues the old
+//! window's `destroy()` ([`wedge_before_destroy`]). The main-thread queue is
+//! ordered, so the destroy sits behind the sleep and the recreate's label wait
+//! times out with the destroy still pending. An HTTP client cannot hit that
+//! window by timing alone. Plan
+//! `2026-12-25-devops-a-ui-recovery-can-exit-the-runner-because-the-veto-ends-before-the-destroy`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -63,6 +74,13 @@ static WEDGE_RELEASED_AT_MS: AtomicU64 = AtomicU64::new(0);
 /// Unix-ms at which the most recent wedge was requested (HTTP thread).
 static WEDGE_REQUESTED_AT_MS: AtomicU64 = AtomicU64::new(0);
 
+/// Milliseconds the next recreate must stall the main thread for, right before
+/// its `destroy()`. Zero when nothing is armed.
+static BEFORE_DESTROY_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The one accepted value of the `at` query parameter.
+const AT_BEFORE_DESTROY: &str = "before_destroy";
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -74,6 +92,48 @@ fn now_ms() -> u64 {
 struct WedgeQuery {
     /// Milliseconds to block the UI thread for. Clamped to [`MAX_WEDGE_MS`].
     ms: Option<u64>,
+    /// Absent: wedge now. [`AT_BEFORE_DESTROY`]: arm the wedge for the next
+    /// recreate. Anything else is refused.
+    at: Option<String>,
+}
+
+/// Take the armed `at=before_destroy` length, disarming it.
+fn take_before_destroy(armed: &AtomicU64) -> Option<Duration> {
+    match armed.swap(0, Ordering::SeqCst) {
+        0 => None,
+        ms => Some(Duration::from_millis(ms)),
+    }
+}
+
+/// Enqueue a sleep of `duration` onto the tao main thread, stamping when it is
+/// requested, entered and released.
+fn enqueue_wedge(app: &tauri::AppHandle, duration: Duration) -> tauri::Result<()> {
+    WEDGE_REQUESTED_AT_MS.store(now_ms(), Ordering::SeqCst);
+    WEDGE_ENTERED_AT_MS.store(0, Ordering::SeqCst);
+    WEDGE_RELEASED_AT_MS.store(0, Ordering::SeqCst);
+    app.run_on_main_thread(move || {
+        WEDGE_ENTERED_AT_MS.store(now_ms(), Ordering::SeqCst);
+        std::thread::sleep(duration);
+        WEDGE_RELEASED_AT_MS.store(now_ms(), Ordering::SeqCst);
+    })
+}
+
+/// Consume an armed `at=before_destroy` wedge, if there is one.
+///
+/// Called by `webview_recovery`'s recreate immediately before it queues the
+/// `destroy()` of the old main window. Off the main thread this only enqueues,
+/// so the caller goes on to queue the destroy behind the sleep.
+pub(crate) fn wedge_before_destroy(app: &tauri::AppHandle) {
+    let Some(duration) = take_before_destroy(&BEFORE_DESTROY_MS) else {
+        return;
+    };
+    warn!(
+        wedge_ms = duration.as_millis() as u64,
+        "DEBUG: blocking the native UI thread ahead of a recreate's destroy() (debug builds only)"
+    );
+    if let Err(e) = enqueue_wedge(app, duration) {
+        warn!(error = %e, "DEBUG: the armed before-destroy wedge could not be enqueued");
+    }
 }
 
 /// `POST /__debug/wedge-ui-thread?ms=40000` (debug builds only).
@@ -91,23 +151,41 @@ async fn wedge_ui_thread_handler(
     let ms = requested.min(MAX_WEDGE_MS);
     let clamped = ms != requested;
 
-    let requested_at = now_ms();
-    WEDGE_REQUESTED_AT_MS.store(requested_at, Ordering::SeqCst);
-    WEDGE_ENTERED_AT_MS.store(0, Ordering::SeqCst);
-    WEDGE_RELEASED_AT_MS.store(0, Ordering::SeqCst);
+    match query.at.as_deref() {
+        None => {}
+        Some(AT_BEFORE_DESTROY) => {
+            BEFORE_DESTROY_MS.store(ms, Ordering::SeqCst);
+            warn!(
+                wedge_ms = ms,
+                "DEBUG: armed a UI-thread wedge for the next recreate's destroy()"
+            );
+            return Json(json!({
+                "success": true,
+                "enqueued": false,
+                "armed": AT_BEFORE_DESTROY,
+                "wedgeMs": ms,
+                "clamped": clamped,
+                "requestedMs": requested,
+                "maxWedgeMs": MAX_WEDGE_MS,
+            }));
+        }
+        Some(other) => {
+            return Json(json!({
+                "success": false,
+                "enqueued": false,
+                "error": format!(
+                    "unknown `at` value {other:?}; the only one is {AT_BEFORE_DESTROY:?}"
+                ),
+            }));
+        }
+    }
 
     warn!(
         wedge_ms = ms,
         "DEBUG: deliberately blocking the native UI thread (debug builds only)"
     );
 
-    let enqueued = state.app_handle.run_on_main_thread(move || {
-        WEDGE_ENTERED_AT_MS.store(now_ms(), Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(ms));
-        WEDGE_RELEASED_AT_MS.store(now_ms(), Ordering::SeqCst);
-    });
-
-    match enqueued {
+    match enqueue_wedge(&state.app_handle, Duration::from_millis(ms)) {
         Ok(()) => {
             info!("DEBUG: UI-thread wedge enqueued for {ms} ms");
             Json(json!({
@@ -116,7 +194,7 @@ async fn wedge_ui_thread_handler(
                 "wedgeMs": ms,
                 "clamped": clamped,
                 "requestedMs": requested,
-                "requestedAtMs": requested_at,
+                "requestedAtMs": WEDGE_REQUESTED_AT_MS.load(Ordering::SeqCst),
                 "maxWedgeMs": MAX_WEDGE_MS,
                 "note": "Sleep enqueued onto the tao main thread. GET this route \
                          for the entered/released stamps; the wedge always self-releases."
@@ -144,6 +222,7 @@ async fn wedge_status_handler() -> Json<Value> {
         "enteredAtMs": entered_at,
         "releasedAtMs": released_at,
         "inEffect": entered_at != 0 && released_at == 0,
+        "armedBeforeDestroyMs": BEFORE_DESTROY_MS.load(Ordering::SeqCst),
         "enqueueToEntryMs": if entered_at != 0 && requested_at != 0 {
             Some(entered_at.saturating_sub(requested_at))
         } else {
@@ -173,6 +252,18 @@ mod tests {
         let requested: u64 = 10_000_000;
         assert_eq!(requested.min(MAX_WEDGE_MS), MAX_WEDGE_MS);
         assert_eq!(1_000u64.min(MAX_WEDGE_MS), 1_000);
+    }
+
+    /// Consumed once: a second recreate must not be stalled by the first one's
+    /// wedge.
+    #[test]
+    fn the_before_destroy_wedge_is_consumed_once() {
+        let armed = AtomicU64::new(8_000);
+        assert_eq!(
+            take_before_destroy(&armed),
+            Some(Duration::from_millis(8_000))
+        );
+        assert_eq!(take_before_destroy(&armed), None);
     }
 
     /// The default must exceed the health monitor's worst-case detection

@@ -2548,6 +2548,8 @@ async fn recreate_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     let mut unscaled_size = None;
     if let Some(existing) = app.get_webview_window(label) {
         (spec.placement, unscaled_size) = capture_placement(&existing, &base_spec.placement).await;
+        #[cfg(debug_assertions)]
+        crate::mcp::debug_wedge::wedge_before_destroy(app);
         // Before `destroy()`, and on the same event-loop queue: destroying a
         // WebKitGTK view only ASKS its renderer to leave, and one whose main
         // thread is busy keeps its memory and its core (plan
