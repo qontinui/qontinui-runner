@@ -52,7 +52,7 @@ pub async fn cli_profile_availability(id: String) -> Result<CliAvailability, Str
         .first()
         .cloned()
         .ok_or_else(|| format!("the {id:?} profile names no program"))?;
-    tokio::task::spawn_blocking(move || probe(&id, &program))
+    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || probe(&id, &program))
         .await
         .map_err(|e| {
             format!(

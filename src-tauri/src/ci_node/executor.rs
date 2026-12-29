@@ -997,7 +997,7 @@ async fn run_step(
     // dispatch-root delete in `checkout`.
     let config_dir = {
         let root = dispatch_root.to_path_buf();
-        match tokio::task::spawn_blocking(move || {
+        match qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
             super::step_env::fresh_empty_config_dir(&root, step_index)
         })
         .await
