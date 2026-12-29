@@ -76,6 +76,36 @@ fn every_release_upload_names_the_tag() {
     );
 }
 
+/// [`TAG`] is only right while `create-release` makes its release under
+/// `v<release_version>`: both come from one `get_version` step, which writes
+/// the tag as `v` plus the version.
+#[test]
+fn create_release_makes_the_tag_the_uploads_name() {
+    let doc = parse(&release_yml());
+    let job = &doc["jobs"]["create-release"];
+    assert_eq!(
+        job["outputs"]["release_version"].as_str(),
+        Some("${{ steps.get_version.outputs.version }}")
+    );
+    let step = |id: &str| {
+        job["steps"]
+            .as_sequence()
+            .and_then(|steps| steps.iter().find(|s| s["id"].as_str() == Some(id)))
+            .unwrap_or_else(|| panic!("create-release has no step with id `{id}`"))
+    };
+    assert_eq!(
+        step("create-release")["with"]["tag_name"].as_str(),
+        Some("${{ steps.get_version.outputs.tag }}")
+    );
+    let script = step("get_version")["run"].as_str().expect("a run script");
+    for output in ["version=${version}", "tag=v${version}"] {
+        assert!(
+            script.contains(&format!("echo \"{output}\" >> \"$GITHUB_OUTPUT\"")),
+            "get_version no longer writes `{output}`"
+        );
+    }
+}
+
 /// Mutation check: dropping or changing any ONE step's `tag_name` is caught.
 #[test]
 fn a_missing_or_wrong_tag_is_caught() {
