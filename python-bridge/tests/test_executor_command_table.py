@@ -307,9 +307,17 @@ def test_ping_prints_pong_to_stdout_before_returning():
     keys = [k.value for k in assign.value.keys if isinstance(k, ast.Constant)]
     assert keys == ["type", "timestamp"]
     assert ast.literal_eval(assign.value.values[0]) == "pong"
-    # print(json.dumps(pong_message), flush=True)
-    assert isinstance(body[1], ast.Expr) and _is_pong_print(body[1].value)
-    assert ast.unparse(body[1].value.args[0].args[0]) == ast.unparse(assign.targets[0])
+    # Under the output lock, so that it cannot land inside an event's line:
+    # with self.event_manager._output_lock:
+    #     print(json.dumps(pong_message), flush=True)
+    locked = body[1]
+    assert isinstance(locked, ast.With) and len(locked.body) == 1
+    assert [ast.unparse(i.context_expr) for i in locked.items] == [
+        "self.event_manager._output_lock"
+    ]
+    pong = locked.body[0]
+    assert isinstance(pong, ast.Expr) and _is_pong_print(pong.value)
+    assert ast.unparse(pong.value.args[0].args[0]) == ast.unparse(assign.targets[0])
     # return {"success": True}
     assert isinstance(body[2], ast.Return)
     assert ast.literal_eval(body[2].value) == {"success": True}
@@ -420,8 +428,9 @@ def test_build_command_table_rejects_a_mixin_that_is_not_a_base():
 # 165 at the move, less the five GUI element-capture methods deleted after
 # qontinui-runner#2242 removed the html2canvas capture they depended on, the two
 # ``_cmd_test_results_*`` handlers deleted with the QA-results handler, and
-# `_handle_testing_run_test_case` (see test_snapshot_has_113_commands).
-PRE_MOVE_METHOD_COUNT = 157
+# `_handle_testing_run_test_case` (see test_snapshot_has_113_commands); plus the eleven
+# that give a run one start and one end (`_claim_run` to `_end_run`).
+METHOD_COUNT = 168
 QONTINUI_EXECUTOR_MAX_LINES = 1700
 MIXIN_MAX_LINES = 1000
 
@@ -489,10 +498,10 @@ def test_every_file_parses(path):
     ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
 
 
-def test_method_set_equals_pre_move_set():
-    """The executor's methods, across it and its mixins, equal the pre-move class's."""
+def test_method_set_equals_the_snapshot():
+    """No method of the executor, across it and its mixins, comes or goes unnoticed."""
     expected = METHODS_SNAPSHOT.read_text(encoding="utf-8").splitlines()
-    assert len(expected) == PRE_MOVE_METHOD_COUNT
+    assert len(expected) == METHOD_COUNT
     actual = sorted(m for _name, _file, cls in _executor_and_mixins() for m in _class_methods(cls))
     assert actual == expected, (
         f"missing: {sorted(set(expected) - set(actual))}; "

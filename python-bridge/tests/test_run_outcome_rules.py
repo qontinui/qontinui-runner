@@ -1,0 +1,282 @@
+"""What a run's end says case by case, and what happens when several ends compete."""
+
+from __future__ import annotations
+
+import threading
+
+import pytest
+from run_harness import (
+    PATIENCE_SECONDS,
+    Bridge,
+    Wire,
+    bridge_modules,
+    configuration,
+    label,
+    step,
+    verdict,
+)
+
+from run_outcome import Run, duration
+from step_failure import MAX_TEXT, NO_REASON, Step, StepFailure, plain
+
+GRACE = 10.0
+
+
+@pytest.fixture(scope="module")
+def modules():
+    with bridge_modules() as loaded:
+        yield loaded
+
+
+@pytest.fixture
+def bridge(modules, tmp_path):
+    bridge = Bridge(modules, Wire(), tmp_path)
+    yield bridge
+    bridge.close()
+
+
+def ended_run(*failed: bool, succeeded: bool = True) -> Run:
+    """A run whose steps have ended, each failed or not."""
+    run = Run("n", "wf")
+    for has_failed in failed:
+        number = run.end_step()
+        if has_failed:
+            run.note_failure(StepFailure(number, f"S{number}", "CLICK", "It broke."))
+    run.work_done(succeeded)
+    return run
+
+
+# -- the rules -----------------------------------------------------------------
+
+
+def test_what_comes_first_decides():
+    stopped = Run("n", "wf")
+    assert stopped.request_stop() is True
+    stopped.work_done(succeeded=True, problem="too late")
+    assert stopped.outcome(GRACE) == (
+        "cancelled",
+        "Stopped by the user before its first step had ended.",
+    )
+
+    done = ended_run(False)
+    assert done.request_stop() is False
+    assert done.outcome(GRACE) == ("completed", None)
+
+    late = Run("n", "wf", limit_seconds=0.0)
+    late.wait_over()
+    assert late.request_stop() is False
+    assert late.outcome(GRACE).status == "timeout"
+
+
+def test_exactly_one_of_many_competing_ends_wins():
+    run = Run("n", "wf")
+    together = threading.Barrier(8)
+    won: list[bool] = []
+
+    def stop() -> None:
+        together.wait()
+        won.append(run.request_stop())
+
+    threads = [threading.Thread(target=stop) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(won) == [False] * 7 + [True]
+
+
+def test_a_failure_in_the_last_step_does_not_claim_the_run_went_on():
+    assert ended_run(False, True).outcome(GRACE) == (
+        "failed",
+        "Step 2, 'S2' (CLICK), failed: It broke.",
+    )
+
+
+def test_a_workflow_without_steps_fails():
+    assert ended_run().outcome(GRACE) == (
+        "failed",
+        "No step was carried out: The workflow has no steps.",
+    )
+
+
+def test_a_run_that_did_not_succeed_is_never_completed():
+    assert ended_run(False, succeeded=False).outcome(GRACE) == (
+        "failed",
+        "The run did not succeed and gave no reason.",
+    )
+
+
+def test_a_reason_is_never_longer_than_its_limit():
+    run = Run("n", "wf")
+    run.note_failure(StepFailure(run.end_step(), "N" * 500, "SHELL", "x" * 5000))
+    run.end_step()
+    run.work_done(succeeded=False)
+    reason = run.outcome(GRACE).reason
+    assert len(reason) == MAX_TEXT
+    assert reason.endswith("… The run went on to its last step.")
+
+
+def test_a_duration_is_said_in_words():
+    said = [duration(s) for s in (600, 60, 90, 1, 0.5, 600.0)]
+    assert said == [
+        "10 minutes",
+        "1 minute",
+        "90 seconds",
+        "1 second",
+        "0.5 seconds",
+        "10 minutes",
+    ]
+
+
+# -- what a text may hold --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "quoted",
+    ["s3cret pä$$", "s3cret p?$$", repr("s3cret pä$$"), "line one", "line two"],
+)
+def test_a_setting_is_not_quoted_in_whatever_form(quoted):
+    config = {"text": "s3cret pä$$", "lines": [{"body": "line one\nline two"}]}
+    text = plain(f"cannot handle {quoted} here", config)
+    assert text.replace("'", "") == "cannot handle … here."
+
+
+def test_names_stay_readable():
+    config = {"workflowId": "login", "stateNames": ["Cart"], "note": "in"}
+    assert plain("no path in login to Cart", config) == "no path in login to Cart."
+
+
+def test_an_invalid_setting_is_named_without_its_value():
+    error = (
+        "2 validation errors for Config\n"
+        "url\n"
+        "  Field required [type=missing, input_value={'key': 'abc'}, input_type=dict]\n"
+        "login.0.password\n"
+        "  Input should be a valid string [type=string_type, input_value=12345, input_type=int]"
+    )
+    assert plain(error) == ("These settings are missing or not valid: 'url', 'login.0.password'.")
+
+
+def test_the_first_error_that_says_something_counts():
+    step_ = Step("Save", "CLICK")
+    step_.note_error("All retry attempts exhausted")
+    step_.note_error(None)
+    assert step_.failure_text() == NO_REASON
+    step_.note_look("Logo", found=False)
+    assert step_.failure_text() == "The image 'Logo' was not found on the screen."
+    step_.note_error("window is gone")
+    step_.note_error("something later")
+    assert step_.failure_text() == "window is gone."
+
+
+# -- the real start, stop and pause ----------------------------------------------
+
+
+@pytest.mark.parametrize("ending", ["stop", "limit"])
+def test_a_paused_run_ends(bridge, ending):
+    bridge.load(configuration(step("a", "Open"), step("b", "Save")))
+    first = bridge.blocker("a")
+    bridge.start(max_duration_seconds=0.5 if ending == "limit" else None)
+    first.wait_entered()
+    bridge.command("pause")
+    first.release.set()
+    bridge.wire.wait_for(lambda m: label(m) == "action_completed", "the end of the first step")
+    assert bridge.executor._is_paused is True
+
+    if ending == "stop":
+        bridge.command("stop")
+
+    end = bridge.only_end()
+    assert verdict(end) == ("cancelled" if ending == "stop" else "timeout", False)
+    assert bridge.library.done == ["a"]
+    assert bridge.executor._is_paused is False
+
+
+def test_a_paused_run_goes_on_when_it_is_resumed(bridge):
+    bridge.load(configuration(step("a", "Open"), step("b", "Save")))
+    first = bridge.blocker("a")
+    bridge.start()
+    first.wait_entered()
+    bridge.command("pause")
+    first.release.set()
+    bridge.wire.wait_for(lambda m: label(m) == "action_completed", "the end of the first step")
+    bridge.command("resume")
+    assert verdict(bridge.only_end()) == ("completed", True)
+    assert bridge.library.done == ["a", "b"]
+
+
+def test_a_stop_inside_a_called_workflow_ends_every_level(bridge):
+    bridge.load(
+        configuration(
+            step("in", "Log in", "RUN_WORKFLOW", workflowId="login"),
+            step("c", "Close"),
+            workflows=[
+                {"id": "login", "name": "Login", "actions": [step("x", "Name"), step("y", "Send")]}
+            ],
+        )
+    )
+    inner = bridge.blocker("x")
+    bridge.start()
+    inner.wait_entered()
+    bridge.command("stop")
+    inner.release.set()
+
+    assert bridge.only_end()["reason"] == "Stopped by the user after step 2."
+    assert bridge.library.done == ["x"]
+    ended = [m["node"]["id"] for m in bridge.wire.messages if label(m) == "workflow_failed"]
+    assert ended == ["login", "wf"]
+
+
+def test_a_stop_without_a_run_announces_nothing(bridge):
+    bridge.load(configuration(step("a")))
+    bridge.command("stop")
+    assert bridge.ends() == []
+    bridge.start()
+    assert verdict(bridge.only_end()) == ("completed", True)
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, "60", float("nan"), float("inf")])
+def test_a_limit_that_is_no_time_is_refused(bridge, limit):
+    bridge.load(configuration(step("a")))
+    answer = bridge.start(max_duration_seconds=limit)
+    assert answer == {
+        "success": False,
+        "error": "max_duration_seconds must be a positive number of seconds.",
+    }
+    assert bridge.start()["success"] is True
+    bridge.only_end()
+
+
+def test_a_run_whose_thread_cannot_start_still_ends(bridge, monkeypatch):
+    bridge.load(configuration(step("a")))
+
+    def no_thread(_thread: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, "start", no_thread)
+        bridge.start()
+    end = bridge.only_end()
+    assert verdict(end) == ("failed", False)
+    assert end["reason"] == "can't start new thread."
+    assert bridge.command("status")["is_running"] is False
+
+
+def test_an_action_by_itself_is_not_part_of_the_run_that_is_on(bridge):
+    bridge.load(configuration(step("a", "Open")))
+    first = bridge.blocker("a")
+    bridge.start()
+    first.wait_entered()
+    answers: list[dict] = []
+    asking = threading.Thread(
+        target=lambda: answers.append(bridge.command("execute_action", image_id="img"))
+    )
+    # Its lock keeps the run from ending before the action has been carried out.
+    with bridge.executor._run_lock:
+        asking.start()
+        first.release.set()
+        asking.join(PATIENCE_SECONDS)
+    assert verdict(bridge.only_end()) == ("completed", True)
+    assert [a["success"] for a in answers] == [True]
+    alone = [s for s in bridge.steps() if s["node"]["id"] != "a"]
+    assert [("run_number" in s, "step_number" in s) for s in alone] == [(False, False)]
