@@ -3623,6 +3623,37 @@ fn the_windows_tauri_build_and_contract_smoke_run_in_clippy_windows() {
          ~94.4 min estimate in the comment above it; re-derive both together"
     );
 
+    // Every rust-cache call exports CACHE_ON_FAILURE job-wide (default false),
+    // so the last call decides whether this job's OWN cache saves on a red main.
+    for step in clippy.iter().filter(|s| {
+        s.get("uses")
+            .and_then(|v| v.as_str())
+            .is_some_and(|u| u.starts_with("Swatinem/rust-cache@"))
+    }) {
+        assert_eq!(
+            step.get("with")
+                .and_then(|w| w.get("cache-on-failure"))
+                .and_then(|v| v.as_bool()),
+            Some(true),
+            "`{}` in `clippy-windows` must set `cache-on-failure: true`, or it turns the \
+             setting off for the job's own cache",
+            step_name(step).unwrap_or("<unnamed>")
+        );
+    }
+
+    // The harness checks run their own scripts under Windows PowerShell 5.1.
+    for (name, script) in [
+        (EFFECT, "test-effect-probe.ps1"),
+        (CAPTURE, "test-component-capture-probe.ps1"),
+        (SUMMARY, "test-smoke-summary.ps1"),
+    ] {
+        let cmd = command_lines(find_step(&clippy, name), name);
+        assert!(
+            cmd.trim_start().starts_with("powershell ") && cmd.contains(script),
+            "`{name}` must run `{script}` under `powershell` (5.1), not `pwsh`: {cmd}"
+        );
+    }
+
     // 9. No condition or tolerance that could drop a moved gate.
     for name in [TAURI_BUILD, ASSERT_EXE, EFFECT, CAPTURE, SUMMARY, SMOKE] {
         let step = find_step(&clippy, name);
