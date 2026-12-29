@@ -92,7 +92,7 @@
 //! [`PaneIo::holder_handoff`] is what that close reads to tell a holder pane
 //! from an in-process one.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -112,7 +112,7 @@ use qontinui_runner_lib::pty_holder::spawn::{
 use tracing::{debug, info, warn};
 
 use super::pane_io::{CredentialScrub, HolderLoss, PaneIo, ScrubbedCommand};
-use super::pane_output::PaneOutput;
+use super::pane_output::{PaneChunks, PaneOutput};
 use super::remote_pane_io::{DetachOutcome, DETACH_EXIT_CODE};
 use crate::settings::TerminalSettings;
 
@@ -677,11 +677,8 @@ pub struct WithNotice<P> {
 }
 
 impl<P: PaneIo> PaneIo for WithNotice<P> {
-    fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
-        let inner = self.inner.reader()?;
-        Ok(Box::new(
-            std::io::Cursor::new(self.notice.clone()).chain(inner),
-        ))
+    fn output(&self) -> Result<PaneChunks, String> {
+        Ok(self.inner.output()?.with_prefix(self.notice.clone()))
     }
     fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
         self.inner.writer()
@@ -2160,8 +2157,8 @@ impl Write for HolderInputWriter {
 }
 
 impl PaneIo for DaemonPaneIo {
-    fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
-        self.out.take_reader()
+    fn output(&self) -> Result<PaneChunks, String> {
+        self.out.take_chunks()
     }
 
     fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
@@ -2377,7 +2374,7 @@ fn kill_through(
 }
 
 /// Review round 2, N3: a pane dropped WITHOUT `release` — a `spawn_with_io`
-/// step that failed after the pane was built (`reader()?`, a thread spawn) —
+/// step that failed after the pane was built (`output()?`, a thread spawn) —
 /// must not orphan its holder and child. It is killed (bounded; out of band
 /// if the holder does not answer), then every connection is closed.
 ///
@@ -2478,6 +2475,7 @@ mod tests {
     }
 
     use super::*;
+    use std::io::Read;
 
     /// Records everything a pane sends.
     #[derive(Default)]
@@ -2740,7 +2738,7 @@ mod tests {
         assert_eq!(out.offset(), 4, "only stream bytes move the offset");
         out.settle(Ok(0));
         let mut got = Vec::new();
-        out.take_reader().unwrap().read_to_end(&mut got).unwrap();
+        out.take_chunks().unwrap().read_to_end(&mut got).unwrap();
         assert_eq!(got, b"\x1b[?1049htail\x1b[?2004h".to_vec());
     }
 
@@ -2782,7 +2780,7 @@ mod tests {
         pump.on_event(synthetic(SyntheticPart::Preamble, b"P2"), &mut restore);
         out.settle(Ok(0));
         let mut got = Vec::new();
-        out.take_reader().unwrap().read_to_end(&mut got).unwrap();
+        out.take_chunks().unwrap().read_to_end(&mut got).unwrap();
         let mut want = b"P1".to_vec();
         want.extend_from_slice(&holder_lost_output_marker(10));
         want.extend_from_slice(b"P2");
@@ -2980,7 +2978,7 @@ mod tests {
     fn pty_holder_exit_reported_after_release_budget_is_the_real_code() {
         let (link, pane) = recorded_pane();
         let pane = Arc::new(pane);
-        let mut reader = pane.reader().unwrap();
+        let mut reader = pane.output().unwrap();
         pane.kill(Duration::from_millis(10)).unwrap();
         let reporter = {
             let pane = pane.clone();
@@ -3225,7 +3223,7 @@ mod tests {
     fn pty_holder_failed_kill_then_release_is_not_a_detach() {
         let (link, pane) = recorded_pane();
         link.fail_kill.store(true, Ordering::SeqCst);
-        let mut reader = pane.reader().unwrap();
+        let mut reader = pane.output().unwrap();
         assert!(pane.kill(Duration::from_millis(10)).is_err());
         assert_eq!(
             link.terminations.load(Ordering::SeqCst),
@@ -3304,7 +3302,7 @@ mod tests {
         let (link, pane) = recorded_pane();
         link.fail_kill.store(true, Ordering::SeqCst);
         link.holder_gone.store(true, Ordering::SeqCst);
-        let mut reader = pane.reader().unwrap();
+        let mut reader = pane.output().unwrap();
         pane.kill(Duration::from_millis(10))
             .expect("a gone holder is a landed kill");
         assert!(
@@ -3397,7 +3395,7 @@ mod tests {
         assert_eq!(wire["notUpgradeSafe"]["kind"], "holder_binary_unavailable");
         let pane = spawned.io;
         assert_eq!(pane.credential_scrub(), CredentialScrub::InProcessEnv);
-        let mut reader = pane.reader().unwrap();
+        let mut reader = pane.output().unwrap();
         let collected = Arc::new(Mutex::new(Vec::new()));
         let sink = collected.clone();
         let t = std::thread::spawn(move || {
@@ -3507,7 +3505,7 @@ mod tests {
 
         /// Drain a pane's reader on a thread into a shared buffer.
         fn drain(pane: &DaemonPaneIo) -> (Arc<Mutex<Vec<u8>>>, std::thread::JoinHandle<()>) {
-            let mut reader = pane.reader().expect("reader");
+            let mut reader = pane.output().expect("reader");
             let collected = Arc::new(Mutex::new(Vec::new()));
             let sink = collected.clone();
             let t = std::thread::spawn(move || {
@@ -3619,7 +3617,7 @@ sleep 30
                 CredentialScrub::ScrubbedOutOfProcess,
                 "holder-backed, not LocalPty"
             );
-            let mut reader = spawned.io.reader().unwrap();
+            let mut reader = spawned.io.output().unwrap();
             let collected = Arc::new(Mutex::new(Vec::new()));
             let sink = collected.clone();
             let t = std::thread::spawn(move || {
@@ -3642,7 +3640,7 @@ sleep 30
         }
 
         /// Input typed into a `DaemonPaneIo` reaches the holder's child, the
-        /// child's output reaches `DaemonPaneIo::reader`, and the child's real
+        /// child's output reaches `DaemonPaneIo::output`, and the child's real
         /// exit code reaches `wait`.
         #[test]
         fn pty_holder_daemon_pane_input_reaches_child_and_output_reaches_reader() {
@@ -3684,7 +3682,7 @@ sleep 30
         }
 
         /// Byte fidelity end to end: holder PTY → output frame →
-        /// `PaneOutput` → `DaemonPaneIo::reader`, for all 256 byte values and
+        /// `PaneOutput` → `DaemonPaneIo::output`, for all 256 byte values and
         /// invalid UTF-8, in raw mode (the line discipline would otherwise
         /// translate — see the holder crate's own fidelity test). The input
         /// direction travels the same way and is checked through a file.
@@ -3737,7 +3735,7 @@ sleep 30
             assert_eq!(
                 *collected.lock().unwrap(),
                 expected,
-                "the child's PTY output reached DaemonPaneIo::reader byte-identical"
+                "the child's PTY output reached DaemonPaneIo::output byte-identical"
             );
             assert_eq!(
                 std::fs::read(&got_in).unwrap(),
@@ -4520,44 +4518,72 @@ sleep 30
         /// carried one either): it is a regression guard, not a reproduction.
         #[test]
         fn pty_holder_attach_tail_inside_an_open_2026_still_emits_within_the_cap() {
-            use crate::terminal::session::{SyncFrameCoalescer, SYNC_FLUSH_TIME_CAP};
+            use crate::terminal::session::{next_reader_event, ReaderEvent, SyncFrameCoalescer};
             let script = past_the_ring("\\033[?2004h", "\\033[?2026hFRAME");
             let (dir, id) = spawn_then_detach("sync", &script, b"FRAME");
 
-            let (_pane, got) = reattach_fresh(&dir, &id, |c| {
-                contains(c, b"FRAME") && contains(after(c, b"FRAME"), b"\x1b[?2004h")
-            });
+            let pane = Arc::new(
+                DaemonPaneIo::attach_existing(&dir, &id, None, Some((80, 24)))
+                    .expect("fresh reattach"),
+            );
+            let mut chunks = pane.output().expect("output");
+
+            // The session reader's pipeline, driven by its real receive step:
+            // feed the grid, then the coalescer with the grid's post-feed sync
+            // state, one chunk at a time. The child has gone quiet inside the
+            // open block and the pane stays attached, so nothing but the
+            // frame's own deadline can end the wait.
+            let mut grid = crate::terminal::grid::Grid::new(80, 24);
+            let mut parser = vte::Parser::new();
+            let mut coalescer = SyncFrameCoalescer::new();
+            let mut emitted: Vec<u8> = Vec::new();
+            let mut got: Vec<u8> = Vec::new();
+            let mut flushed = false;
+            let give_up = Instant::now() + Duration::from_secs(20);
+            // A slow box can split the tail across two deadlines.
+            while !(flushed && contains(after(&emitted, b"FRAME"), b"\x1b[?2004h")) {
+                assert!(
+                    Instant::now() < give_up,
+                    "the held frame never flushed; got {:?}",
+                    String::from_utf8_lossy(&got)
+                );
+                // Before the block opens nothing is held, so the step would
+                // wait without a bound: bound it here instead.
+                let event = if coalescer.deadline().is_some() {
+                    next_reader_event(&mut chunks, &coalescer)
+                } else {
+                    match chunks.recv_timeout(Duration::from_secs(20)) {
+                        Ok(chunk) => ReaderEvent::Chunk(chunk),
+                        Err(e) => panic!("no further output before the block opened: {e}"),
+                    }
+                };
+                match event {
+                    ReaderEvent::Chunk(chunk) => {
+                        grid.feed(&mut parser, &chunk);
+                        coalescer.feed(&chunk, got.len() as u64, grid.sync_output(), |d, _| {
+                            emitted.extend_from_slice(d)
+                        });
+                        assert!(
+                            flushed || !contains(&emitted, b"FRAME"),
+                            "the open block is held until its deadline"
+                        );
+                        got.extend_from_slice(&chunk);
+                    }
+                    ReaderEvent::DeadlinePassed => {
+                        coalescer.flush_remaining(|d, _| emitted.extend_from_slice(d));
+                        flushed = contains(&emitted, b"FRAME");
+                    }
+                    ReaderEvent::Closed => panic!("the pane is still attached"),
+                }
+            }
+            let got = strip_unprotected_notice(&pane, got);
             assert_eq!(
                 count(&got, b"\x1b[?2026"),
                 1,
                 "only the child's own ?2026h: nothing synthesized opens or closes a block"
             );
-
-            // The session reader's pipeline: feed the grid, then the coalescer
-            // with the grid's post-feed sync state, one read at a time.
-            let mut grid = crate::terminal::grid::Grid::new(80, 24);
-            let mut parser = vte::Parser::new();
-            let mut coalescer = SyncFrameCoalescer::new();
-            let mut emitted: Vec<u8> = Vec::new();
-            let mut offset = 0u64;
-            for read in got.chunks(16 * 1024) {
-                grid.feed(&mut parser, read);
-                coalescer.feed(read, offset, grid.sync_output(), |d, _| {
-                    emitted.extend_from_slice(d)
-                });
-                offset += read.len() as u64;
-            }
-            assert!(!contains(&emitted, b"FRAME"), "the open block is held");
-            let held_since = Instant::now();
-            while !contains(&emitted, b"FRAME") {
-                assert!(
-                    held_since.elapsed() < SYNC_FLUSH_TIME_CAP + Duration::from_millis(250),
-                    "the held frame did not flush within SYNC_FLUSH_TIME_CAP"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-                coalescer.flush_if_timed_out(|d, _| emitted.extend_from_slice(d));
-            }
-            assert!(contains(after(&emitted, b"FRAME"), b"\x1b[?2004h"));
+            pane.kill(Duration::from_secs(2)).unwrap();
+            let _ = wait_within(&pane, Duration::from_secs(10));
             let _ = std::fs::remove_dir_all(&dir);
         }
 

@@ -628,10 +628,14 @@ pub struct ThreadNameCensus {
     pub session_threads: usize,
     /// The subset of [`Self::session_threads`] in a holder-backed pane's
     /// families ([`HOLDER_SESSION_THREAD_FAMILIES`]) — two per holder-backed
-    /// terminal. Kept apart so `resource_guard` can size the per-session
-    /// multiplier from the HOLDER count alone: a leak in the in-process
-    /// `terminal-*` families then cannot loosen that multiplier at all.
+    /// terminal. This and [`Self::local_pty_session_threads`] are kept apart so
+    /// `resource_guard` can size the per-session multiplier from them alone: a
+    /// leak of `terminal-reader` / `-waiter` threads then cannot loosen that
+    /// multiplier at all.
     pub holder_session_threads: usize,
+    /// The subset of [`Self::session_threads`] in an in-process PTY pane's
+    /// family ([`LOCAL_PTY_SESSION_THREAD_FAMILIES`]) — one per such terminal.
+    pub local_pty_session_threads: usize,
     /// When the walk ran. Wall-clock, because the consumer is a `/health`
     /// reader comparing it against its own clock.
     pub sampled_at: std::time::SystemTime,
@@ -676,9 +680,17 @@ pub const IN_PROCESS_SESSION_THREAD_FAMILIES: &[&str] = &["terminal-reader", "te
 /// process and never appear in this census.
 pub const HOLDER_SESSION_THREAD_FAMILIES: &[&str] = &["pty-holder-ctl", "pty-holder-pump"];
 
+/// The thread-name prefix of the per-session family a pane adds when its PTY is
+/// owned by THIS process: `terminal/pane_io.rs`'s `LocalPty::output` spawns one
+/// `terminal-output-<id>` thread to move that PTY's blocking reads into the
+/// channel the session's reader thread receives from. A pane has this one or
+/// the [`HOLDER_SESSION_THREAD_FAMILIES`] pair, never both, and a remote pane
+/// has neither.
+pub const LOCAL_PTY_SESSION_THREAD_FAMILIES: &[&str] = &["terminal-output"];
+
 /// Every PER-SESSION family: [`IN_PROCESS_SESSION_THREAD_FAMILIES`] followed by
-/// [`HOLDER_SESSION_THREAD_FAMILIES`]. A test pins that this list is exactly
-/// that union.
+/// [`HOLDER_SESSION_THREAD_FAMILIES`] and [`LOCAL_PTY_SESSION_THREAD_FAMILIES`].
+/// A test pins that this list is exactly that union.
 ///
 /// These and nothing else, deliberately. `pipe-drain` is one
 /// TRANSIENT thread per piped child process and `transcript-scan` is a
@@ -691,13 +703,15 @@ pub const HOLDER_SESSION_THREAD_FAMILIES: &[&str] = &["pty-holder-ctl", "pty-hol
 ///
 /// Matched with `starts_with` over the raw names, which holds on both
 /// platforms: on Linux `comm`'s 15-byte truncation yields exactly
-/// `terminal-reader` / `terminal-waiter` / `pty-holder-ctl-` / `pty-holder-pump`,
+/// `terminal-reader` / `terminal-waiter` / `terminal-output` /
+/// `pty-holder-ctl-` / `pty-holder-pump`,
 /// and on Windows the full `terminal-reader-<uuid>` description survives.
 pub const SESSION_THREAD_FAMILIES: &[&str] = &[
     "terminal-reader",
     "terminal-waiter",
     "pty-holder-ctl",
     "pty-holder-pump",
+    "terminal-output",
 ];
 
 /// One direct child process.
@@ -1259,11 +1273,16 @@ pub fn finish_thread_name_census(names: Vec<String>) -> Option<ThreadNameCensus>
         .iter()
         .filter(|name| in_families(name, HOLDER_SESSION_THREAD_FAMILIES))
         .count();
+    let local_pty_session_threads = names
+        .iter()
+        .filter(|name| in_families(name, LOCAL_PTY_SESSION_THREAD_FAMILIES))
+        .count();
     Some(ThreadNameCensus {
         total: names.len(),
         by_name: collapse_thread_names(names.iter().map(String::as_str)),
         session_threads,
         holder_session_threads,
+        local_pty_session_threads,
         sampled_at: std::time::SystemTime::now(),
     })
 }
@@ -3691,7 +3710,8 @@ mod tests {
             SESSION_THREAD_FAMILIES,
             [
                 IN_PROCESS_SESSION_THREAD_FAMILIES,
-                HOLDER_SESSION_THREAD_FAMILIES
+                HOLDER_SESSION_THREAD_FAMILIES,
+                LOCAL_PTY_SESSION_THREAD_FAMILIES
             ]
             .concat()
             .as_slice()
@@ -3722,6 +3742,16 @@ mod tests {
         .expect("census");
         assert_eq!(c.session_threads, 2);
         assert_eq!(c.holder_session_threads, 2);
+
+        // An in-process PTY pane's output pump, in both shapes.
+        let c = finish_thread_name_census(vec![
+            "terminal-output".to_string(),
+            format!("terminal-output-{pane_id}"),
+        ])
+        .expect("census");
+        assert_eq!(c.session_threads, 2);
+        assert_eq!(c.local_pty_session_threads, 2);
+        assert_eq!(c.holder_session_threads, 0);
 
         // Not per-session: transient per-pane helpers and boot singletons.
         let c = finish_thread_name_census(vec![

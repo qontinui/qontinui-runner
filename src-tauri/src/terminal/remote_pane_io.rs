@@ -10,7 +10,7 @@
 //! - **Output** arrives as `remote_terminal_output` frames on the runner's one
 //!   backend socket (`mcp/backend_relay.rs`), routed here by `grant_jti` by
 //!   [`crate::mcp::remote_terminal::RemoteAttachClient`], base64-decoded, and
-//!   queued into a channel the [`PaneIo::reader`] drains. `remote_terminal_exit`
+//!   queued into a channel the [`PaneIo::output`] chunks come from. `remote_terminal_exit`
 //!   and `remote_terminal_error` close that channel (reader EOF) and settle the
 //!   exit code [`PaneIo::wait`] returns.
 //! - **Input** goes out as `remote_terminal_input` frames through a
@@ -36,7 +36,7 @@
 //! close as a failure. A `remote_terminal_error` settles it with
 //! [`ERROR_EXIT_CODE`] (`1`), matching `LocalPty`'s "non-zero falls back to 1".
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
@@ -47,7 +47,7 @@ use serde_json::{json, Value};
 use tracing::{debug, warn};
 
 use super::pane_io::{CredentialScrub, PaneIo};
-use super::pane_output::PaneOutput;
+use super::pane_output::{PaneChunks, PaneOutput};
 
 /// Exit code `wait` reports after a LOCAL detach (`kill`/`release`).
 pub const DETACH_EXIT_CODE: i32 = 0;
@@ -1528,8 +1528,8 @@ impl PaneIo for RemotePaneIo {
         g.writer_tag = Some(tag.to_string());
     }
 
-    fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
-        self.out.take_reader()
+    fn output(&self) -> Result<PaneChunks, String> {
+        self.out.take_chunks()
     }
 
     fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
@@ -1599,6 +1599,7 @@ impl PaneIo for RemotePaneIo {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::io::Read;
     use std::thread;
 
     /// Records every frame a pane sends, for assertions.
@@ -1625,7 +1626,7 @@ pub(crate) mod tests {
         RemotePaneIo::new("jti-1", "term-9", "grant.jwt", dyn_sink, 100, 40, seed)
     }
 
-    fn read_to_end_blocking(mut r: Box<dyn Read + Send>) -> Vec<u8> {
+    fn read_to_end_blocking(mut r: PaneChunks) -> Vec<u8> {
         let mut out = Vec::new();
         r.read_to_end(&mut out).expect("read to EOF");
         out
@@ -1648,7 +1649,7 @@ pub(crate) mod tests {
         assert_eq!(pane.remote_offset(), 105);
         assert_eq!(pane.history_range(), None);
 
-        let reader = pane.reader().expect("reader");
+        let reader = pane.output().expect("reader");
         let feeder = pane.clone();
         let t = thread::spawn(move || {
             feeder.push_output(b"hello ");
@@ -1663,7 +1664,7 @@ pub(crate) mod tests {
         assert_eq!(pane.wait(), Ok(7));
         assert!(pane.is_finished());
         // A second reader is refused — the first owns the channel.
-        assert!(pane.reader().is_err());
+        assert!(pane.output().is_err());
     }
 
     /// Every write becomes one `remote_terminal_input` frame carrying the
@@ -2040,7 +2041,7 @@ pub(crate) mod tests {
         assert_eq!(pane.pid(), None);
         assert_eq!(pane.credential_scrub(), CredentialScrub::NoChildEnv);
         // The reader sees EOF after release even with no exit frame.
-        let bytes = read_to_end_blocking(pane.reader().unwrap());
+        let bytes = read_to_end_blocking(pane.output().unwrap());
         assert!(bytes.is_empty());
     }
 
@@ -2166,7 +2167,7 @@ pub(crate) mod tests {
     fn remote_error_closes_reader_with_error_code() {
         let sink = Arc::new(RecordingSink::default());
         let pane = pane(&sink, AttachedRing::default());
-        let reader = pane.reader().unwrap();
+        let reader = pane.output().unwrap();
         pane.mark_error("session_not_local", "no such session here");
         // The close is announced in the pane before EOF — a dead tab says
         // why it is dead rather than leaving an older notice as its last line.
@@ -2184,7 +2185,7 @@ pub(crate) mod tests {
     fn a_reattach_after_a_lost_notice_announces_the_recovery() {
         let sink = Arc::new(RecordingSink::default());
         let pane = pane(&sink, AttachedRing::default());
-        let reader = pane.reader().unwrap();
+        let reader = pane.output().unwrap();
         pane.note_reattached(&pane.grant_jti());
         pane.note_relay_lost();
         pane.note_reattached(&pane.grant_jti());
@@ -2372,7 +2373,7 @@ pub(crate) mod tests {
                 history_start: Some(0),
             },
         ));
-        let reader = pane.reader().unwrap();
+        let reader = pane.output().unwrap();
         // Ring [5, 15): we have [0, 10) → only "ABCDE" is new.
         pane.splice_replay(&AttachedRing {
             buffer: b"56789ABCDE".to_vec(),
@@ -2580,7 +2581,7 @@ pub(crate) mod tests {
                 history_start: None,
             },
         ));
-        let reader = pane.reader().unwrap();
+        let reader = pane.output().unwrap();
         pane.note_relay_lost();
         assert!(!pane.is_finished());
         assert_eq!(pane.remote_offset(), 3);
@@ -2698,7 +2699,7 @@ pub(crate) mod tests {
             .sum();
         assert_eq!(sent, PARKED_INPUT_CAP);
         pane.mark_exit(0);
-        let out = read_to_end_blocking(pane.reader().unwrap());
+        let out = read_to_end_blocking(pane.output().unwrap());
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("2048 bytes of input"), "{text}");
     }
@@ -2714,7 +2715,7 @@ pub(crate) mod tests {
         w.write_all(b"lost?").unwrap();
         pane.mark_exit(0);
         assert!(input_frames(&sink).is_empty());
-        let out = read_to_end_blocking(pane.reader().unwrap());
+        let out = read_to_end_blocking(pane.output().unwrap());
         let text = String::from_utf8_lossy(&out);
         assert!(text.contains("5 bytes of input"), "{text}");
     }
@@ -2839,7 +2840,7 @@ pub(crate) mod tests {
         let pane = Arc::new(pane(&sink, AttachedRing::default()));
         let mut w = pane.writer().unwrap();
         pane.set_grant("jti-2", "grant-2.jwt", None);
-        let mut reader = pane.reader().unwrap();
+        let mut reader = pane.output().unwrap();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -2959,7 +2960,7 @@ pub(crate) mod tests {
             release_tx.send(()).unwrap();
             a.join().unwrap();
             b.join().unwrap();
-            let out = read_to_end_blocking(pane.reader().unwrap());
+            let out = read_to_end_blocking(pane.output().unwrap());
             let text = String::from_utf8_lossy(&out);
             assert!(text.contains("1 bytes of input"), "{text}");
         }
@@ -3029,7 +3030,7 @@ pub(crate) mod tests {
         w.write_all(b"y").unwrap();
         assert_eq!(sent_data(&sink), b"ay", "a clean bind resumes delivery");
         pane.mark_exit(0);
-        let out = read_to_end_blocking(pane.reader().unwrap());
+        let out = read_to_end_blocking(pane.output().unwrap());
         let text = String::from_utf8_lossy(&out);
         assert!(
             text.contains("not delivered until the tab reconnects"),
@@ -3052,7 +3053,7 @@ pub(crate) mod tests {
         pane.note_reattached(&pane.grant_jti());
         pane.note_grant_refused_unrenewable("attach_grant_expired");
         pane.mark_exit(0);
-        let out = read_to_end_blocking(pane.reader().unwrap());
+        let out = read_to_end_blocking(pane.output().unwrap());
         let text = String::from_utf8_lossy(&out);
         assert_eq!(
             text.matches("refused this tab's grant").count(),
