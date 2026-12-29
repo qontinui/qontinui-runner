@@ -24,7 +24,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use super::lease::{SlotHolder, LEASE_TTL_SECS};
+use super::lease::{AcquireOutcome, SlotHolder, LEASE_TTL_SECS};
 
 /// The coord read that names a claim's holder. `/coord`-prefixed: only the
 /// claim WRITE doors (`/claims/acquire|heartbeat|release`) are bare, and the
@@ -324,6 +324,28 @@ pub fn record_holder_view(last_by_key: &mut HolderViewsByKey, view: &SlotHolderV
     let changed = holder_changed(last_by_key.get(&view.resource_key), view);
     last_by_key.insert(view.resource_key.clone(), view.clone());
     changed
+}
+
+/// Did this slot walk find any slot Held so far?
+pub fn walk_saw_held(outcomes: &[(u32, AcquireOutcome)]) -> bool {
+    outcomes
+        .iter()
+        .any(|(_, o)| matches!(o, AcquireOutcome::Held { .. }))
+}
+
+/// Was every walked slot Held? False for a walk cut short by an acquire or an
+/// `Unavailable`, which says nothing about the keys it never reached.
+pub fn walk_all_held(outcomes: &[(u32, AcquireOutcome)]) -> bool {
+    outcomes
+        .iter()
+        .all(|(_, o)| matches!(o, AcquireOutcome::Held { .. }))
+}
+
+/// Keep only the entries for `walked` resource keys. A slot key that is no
+/// longer walked (the slot count shrank) is forgotten, so if it is walked
+/// again later its holder logs as a fresh edge instead of being skipped.
+pub fn retain_holder_keys(last_by_key: &mut HolderViewsByKey, walked: &[String]) {
+    last_by_key.retain(|k, _| walked.iter().any(|w| w == k));
 }
 
 #[cfg(test)]
@@ -743,5 +765,40 @@ mod tests {
         // A real change on one key is still an edge, and only for that key.
         assert!(record_holder_view(&mut last, &view(key1, "machine-c")));
         assert!(!record_holder_view(&mut last, &view(key0, "machine-a")));
+    }
+
+    /// A slot key dropped from the walk (slot count shrank) is pruned, so when
+    /// it is walked again its unchanged holder still logs.
+    #[test]
+    fn a_pruned_slot_key_logs_again_when_walked_later() {
+        let key0 = "role:t:merge_shepherd:0";
+        let key1 = "role:t:merge_shepherd:1";
+        let view = |key: &str| {
+            let obs = HolderObservation::from_acquire(h("machine-a"), Instant::now());
+            SlotHolderView::from_observation(key, &obs, OWN, OBSERVED_MS)
+        };
+        let mut last = HolderViewsByKey::new();
+        assert!(record_holder_view(&mut last, &view(key0)));
+        assert!(record_holder_view(&mut last, &view(key1)));
+        // Slot count drops to 1: only key0 is walked.
+        retain_holder_keys(&mut last, &[key0.to_string()]);
+        assert!(last.contains_key(key0));
+        assert!(!last.contains_key(key1));
+        // Slot count grows back: key1's unchanged holder is a fresh edge,
+        // key0's is not.
+        assert!(!record_holder_view(&mut last, &view(key0)));
+        assert!(record_holder_view(&mut last, &view(key1)));
+    }
+
+    #[test]
+    fn walk_predicates_separate_held_from_cut_short_walks() {
+        let held = || AcquireOutcome::Held { holder: None };
+        let down = || AcquireOutcome::Unavailable("coord status 502".into());
+        assert!(walk_all_held(&[(0, held()), (1, held())]));
+        assert!(!walk_all_held(&[(0, held()), (1, down())]));
+        assert!(!walk_all_held(&[(0, AcquireOutcome::Acquired)]));
+        assert!(walk_saw_held(&[(0, held()), (1, down())]));
+        assert!(!walk_saw_held(&[(0, down())]));
+        assert!(!walk_saw_held(&[]));
     }
 }
