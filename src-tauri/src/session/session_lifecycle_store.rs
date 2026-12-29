@@ -283,6 +283,12 @@ pub const CLOSE_REASON_WORKER_BIND_FAILED: &str =
 /// `terminal::launch_failure::LAUNCH_FAILED` is this constant.
 pub const CLOSE_REASON_LAUNCH_FAILED: &str = "launch-failed";
 
+/// The looping-agent supervisor closed the session's tab, or started another
+/// session in its place ([`SessionLifecycleStore::close_looping_agent_terminal`],
+/// [`SessionLifecycleStore::finalize_replaced_looping_agent`]). A looping agent
+/// resumes from its journal, so the old session is never restored.
+pub const CLOSE_REASON_LOOPING_AGENT_CLOSED: &str = "looping-agent-closed";
+
 /// [`TerminalSessionRecord::wind_down_outcome`] — the graceful exit landed and
 /// the pane was closed.
 pub const WIND_DOWN_CLOSED: &str = "closed";
@@ -1330,8 +1336,12 @@ pub struct TerminalSessionRecord {
 /// (see [`runner_restart_unreported_report`]). `poll-dead` and `launch-failed`
 /// are deliberately ABSENT: both are restorable, so the session may still be
 /// resumed.
-pub const NON_RESTORABLE_CLOSE_REASONS: &[&str] =
-    &["no-terminal", "never-started", "terminal-only-idle"];
+pub const NON_RESTORABLE_CLOSE_REASONS: &[&str] = &[
+    "no-terminal",
+    "never-started",
+    "terminal-only-idle",
+    "looping-agent-closed",
+];
 
 /// What the close observer posts for a continuation lost to a runner restart:
 /// the gate, the device that claimed it, and the outcome detail.
@@ -2986,6 +2996,88 @@ impl SessionLifecycleStore {
         if let Ok(mut set) = self.handed_off_terminals.lock() {
             set.remove(terminal_id.trim());
         }
+    }
+
+    /// Record every session on a tab the looping-agent supervisor is closing as
+    /// closed for good.
+    ///
+    /// EVERY open row, not the highest-ranked one: a `claude --resume` typed
+    /// into the tab leaves two. And rows a dying process already closed too: the
+    /// webview reports `pty-exit` before the supervisor's next tick, and a
+    /// restart inside its grace window would restore the session.
+    ///
+    /// A row that moved to another terminal is not touched, nor is an open row
+    /// whose terminal was handed off.
+    pub fn close_looping_agent_terminal(&self, terminal_id: &str) {
+        let tid = terminal_id.trim();
+        if tid.is_empty() {
+            return;
+        }
+        for rec in self.open_records() {
+            if rec.terminal_id == tid {
+                self.record_close_checked(
+                    &rec.claude_session_id,
+                    Some(tid),
+                    CLOSE_REASON_LOOPING_AGENT_CLOSED,
+                );
+            }
+        }
+        self.finalize_looping_agent_closes(|r| r.terminal_id == tid);
+    }
+
+    /// A looping agent's replacement has started: the session it replaces must
+    /// not be restored beside it, however its own row closed. For a tab that
+    /// was already gone when the supervisor looked, this is the only write.
+    /// An OPEN row is left alone.
+    pub fn finalize_replaced_looping_agent(&self, claude_session_id: &str) {
+        self.finalize_looping_agent_closes(|r| r.claude_session_id == claude_session_id);
+    }
+
+    /// Turn the restorable closes `admit` selects into
+    /// [`CLOSE_REASON_LOOPING_AGENT_CLOSED`]. The session already ended, so
+    /// `closed_at` stays and the close observer does not fire a second time.
+    fn finalize_looping_agent_closes(&self, admit: impl Fn(&TerminalSessionRecord) -> bool) {
+        let changed = {
+            let mut m = match self.map.lock() {
+                Ok(m) => m,
+                Err(e) => {
+                    warn!(error = %e, "session_lifecycle_store: lock poisoned on finalize_looping_agent_closes");
+                    return;
+                }
+            };
+            let mut changed: Vec<TerminalSessionRecord> = Vec::new();
+            for rec in m.values_mut() {
+                let restorable = rec.state == "closed"
+                    && matches!(
+                        rec.close_reason.as_deref(),
+                        Some(CLOSE_REASON_PTY_EXIT)
+                            | Some(CLOSE_REASON_POLL_DEAD)
+                            | Some(CLOSE_REASON_LAUNCH_FAILED)
+                    );
+                if restorable && admit(rec) {
+                    info!(
+                        claude_session_id = %rec.claude_session_id,
+                        terminal_id = %rec.terminal_id,
+                        was = rec.close_reason.as_deref().unwrap_or("<none>"),
+                        "session-close: a replaced looping-agent session is made final"
+                    );
+                    rec.close_reason = Some(CLOSE_REASON_LOOPING_AGENT_CLOSED.to_string());
+                    changed.push(rec.clone());
+                }
+            }
+            if changed.is_empty() {
+                return;
+            }
+            let deltas: Vec<LifecycleDelta> = changed
+                .iter()
+                .map(|rec| LifecycleDelta::Upsert {
+                    rec: Box::new(rec.clone()),
+                })
+                .collect();
+            self.persist(m, &deltas);
+            changed
+        };
+        self.snapshot_change(changed);
     }
 
     fn is_terminal_handed_off(&self, terminal_id: &str) -> bool {
@@ -14000,6 +14092,135 @@ mod tests {
         );
     }
 
+    /// Rows as every tab of one looping agent leaves them: same page, title and
+    /// folder, each on its own terminal.
+    fn looping_agent_store(dir: &std::path::Path, rows: &[(&str, &str)]) -> SessionLifecycleStore {
+        let store = SessionLifecycleStore::open(dir.join("terminal-sessions.json")).unwrap();
+        for (session, terminal) in rows {
+            let mut r = rec(session);
+            r.terminal_id = terminal.to_string();
+            store.record_open(r);
+        }
+        store
+    }
+
+    fn restorable_ids_no_marker(store: &SessionLifecycleStore) -> Vec<String> {
+        let mut ids: Vec<String> = store
+            .restorable_records(None, false)
+            .into_iter()
+            .map(|r| r.claude_session_id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn a_closed_looping_agent_tab_is_not_restored_and_its_successor_is() {
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempdir().unwrap();
+        let store = looping_agent_store(dir.path(), &[("old", "t-old"), ("new", "t-new")]);
+        assert_eq!(restorable_ids_no_marker(&store), ["new", "old"], "fixture");
+
+        store.close_looping_agent_terminal("t-old");
+        // The webview's report of the killed process arrives afterwards.
+        store.record_close_checked("old", Some("t-old"), CLOSE_REASON_PTY_EXIT);
+
+        assert_eq!(restorable_ids_no_marker(&store), ["new"]);
+        let reopened = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json"));
+        assert_eq!(
+            reopened
+                .unwrap()
+                .get("old")
+                .unwrap()
+                .close_reason
+                .as_deref(),
+            Some(CLOSE_REASON_LOOPING_AGENT_CLOSED),
+            "the reason survives a restart"
+        );
+    }
+
+    /// The process died by itself: its row is already closed, with a reason a
+    /// restart inside the grace window restores.
+    #[test]
+    fn a_looping_agent_that_died_by_itself_is_not_restored_once_replaced() {
+        let _amb = crate::test_env::isolated_ambient();
+        for reason in [
+            CLOSE_REASON_PTY_EXIT,
+            CLOSE_REASON_POLL_DEAD,
+            CLOSE_REASON_LAUNCH_FAILED,
+        ] {
+            for tab_still_there in [true, false] {
+                let dir = tempdir().unwrap();
+                let store = looping_agent_store(dir.path(), &[("old", "t-old"), ("new", "t-new")]);
+                store.record_close("old", reason);
+                let closed_at = store.get("old").unwrap().closed_at;
+                assert_eq!(
+                    restorable_ids_no_marker(&store),
+                    ["new", "old"],
+                    "fixture: {reason}"
+                );
+
+                if tab_still_there {
+                    store.close_looping_agent_terminal("t-old");
+                } else {
+                    store.finalize_replaced_looping_agent("old");
+                }
+                assert_eq!(restorable_ids_no_marker(&store), ["new"], "{reason}");
+                assert_eq!(store.get("old").unwrap().closed_at, closed_at);
+            }
+        }
+    }
+
+    /// `claude --resume` typed into the tab leaves two open rows on it.
+    #[test]
+    fn every_session_on_a_closed_looping_agent_tab_is_closed() {
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempdir().unwrap();
+        let store = looping_agent_store(
+            dir.path(),
+            &[("first", "t-1"), ("resumed", "t-2"), ("other", "t-3")],
+        );
+        store
+            .map
+            .lock()
+            .unwrap()
+            .get_mut("resumed")
+            .unwrap()
+            .terminal_id = "t-1".into();
+
+        store.close_looping_agent_terminal("t-1");
+        assert_eq!(restorable_ids_no_marker(&store), ["other"]);
+    }
+
+    /// Only what the supervisor ended is touched: not a session on another
+    /// terminal, not a live row, not another close reason, not a tab whose
+    /// process was handed to the next runner.
+    #[test]
+    fn closing_a_looping_agent_tab_leaves_other_rows_alone() {
+        let _amb = crate::test_env::isolated_ambient();
+        let dir = tempdir().unwrap();
+        let store = looping_agent_store(
+            dir.path(),
+            &[("live", "t-live"), ("exited", "t-x"), ("user", "t-u")],
+        );
+        store.record_close("exited", CLOSE_REASON_PTY_EXIT);
+        store.record_close("user", CLOSE_REASON_EXPLICIT);
+
+        store.close_looping_agent_terminal("");
+        store.close_looping_agent_terminal("t-unknown");
+        store.close_looping_agent_terminal("t-u");
+        store.finalize_replaced_looping_agent("live");
+        assert_eq!(restorable_ids_no_marker(&store), ["exited", "live"]);
+        assert_eq!(
+            store.get("user").unwrap().close_reason.as_deref(),
+            Some(CLOSE_REASON_EXPLICIT)
+        );
+
+        store.mark_terminal_handed_off("t-live");
+        store.close_looping_agent_terminal("t-live");
+        assert_eq!(store.get("live").unwrap().state, "open");
+    }
+
     #[test]
     fn mark_and_clear_restore_pending_round_trip_and_persist() {
         let dir = tempdir().unwrap();
@@ -18105,7 +18326,12 @@ mod gate_continuation_tests {
     fn non_restorable_close_reasons_exclude_poll_dead() {
         assert_eq!(
             NON_RESTORABLE_CLOSE_REASONS,
-            &["no-terminal", "never-started", "terminal-only-idle"]
+            &[
+                "no-terminal",
+                "never-started",
+                "terminal-only-idle",
+                "looping-agent-closed"
+            ]
         );
         // Every reason the dead-shell mapping can produce that the restore
         // pass will NOT pick up must be reportable, or a prior-generation

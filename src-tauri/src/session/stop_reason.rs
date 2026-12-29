@@ -23,7 +23,7 @@
 //!    stop and fall through.
 //! 2. **`state`** — `"open"` is not stopped: [`StopCode::Running`], or
 //!    [`StopCode::Finished`] when the work axis says the work is done.
-//! 3. **`close_reason`** on a `"closed"` record — the ten `CLOSE_REASON_*`
+//! 3. **`close_reason`** on a `"closed"` record — the eleven `CLOSE_REASON_*`
 //!    values in `session_lifecycle_store`, one code each. The census test
 //!    below pins every production site that writes one.
 //!
@@ -70,10 +70,11 @@ use qontinui_types::refusal::{NextAction, NextActionKind};
 
 use crate::session::session_lifecycle_store::{
     TerminalSessionRecord, CLOSE_REASON_EXPLICIT, CLOSE_REASON_LAUNCH_FAILED,
-    CLOSE_REASON_NEVER_STARTED, CLOSE_REASON_NO_TERMINAL, CLOSE_REASON_POLL_DEAD,
-    CLOSE_REASON_PTY_EXIT, CLOSE_REASON_SUPERSEDED, CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE,
-    CLOSE_REASON_TERMINAL_ONLY_IDLE, CLOSE_REASON_WORKER_BIND_FAILED, DEFAULT_PROVIDER,
-    WIND_DOWN_ARM_DRAIN, WIND_DOWN_ARM_FINISHED_CLOSE, WIND_DOWN_CLOSED, WIND_DOWN_CLOSE_REFUSED,
+    CLOSE_REASON_LOOPING_AGENT_CLOSED, CLOSE_REASON_NEVER_STARTED, CLOSE_REASON_NO_TERMINAL,
+    CLOSE_REASON_POLL_DEAD, CLOSE_REASON_PTY_EXIT, CLOSE_REASON_SUPERSEDED,
+    CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE, CLOSE_REASON_TERMINAL_ONLY_IDLE,
+    CLOSE_REASON_WORKER_BIND_FAILED, DEFAULT_PROVIDER, WIND_DOWN_ARM_DRAIN,
+    WIND_DOWN_ARM_FINISHED_CLOSE, WIND_DOWN_CLOSED, WIND_DOWN_CLOSE_REFUSED,
     WIND_DOWN_CLOSE_UNKNOWN,
 };
 
@@ -127,6 +128,9 @@ pub enum StopCode {
     /// [`CLOSE_REASON_LAUNCH_FAILED`] — the session's terminal died and the
     /// runner holds positive evidence its Claude CLI never launched there.
     LaunchFailed,
+    /// [`CLOSE_REASON_LOOPING_AGENT_CLOSED`] — the looping-agent supervisor
+    /// ended the session, to replace it or to stop the agent.
+    LoopingAgentClosed,
     /// The recorded reason is not in the enumerated set; the raw value is in
     /// `detail`.
     Unknown,
@@ -149,6 +153,7 @@ impl StopCode {
         StopCode::SupersededByNewSession,
         StopCode::WorkerBindFailed,
         StopCode::LaunchFailed,
+        StopCode::LoopingAgentClosed,
         StopCode::Unknown,
     ];
 
@@ -169,6 +174,7 @@ impl StopCode {
             StopCode::SupersededByNewSession => "superseded_by_new_session",
             StopCode::WorkerBindFailed => "worker_bind_failed",
             StopCode::LaunchFailed => "launch_failed",
+            StopCode::LoopingAgentClosed => "looping_agent_closed",
             StopCode::Unknown => "unknown",
         }
     }
@@ -206,6 +212,9 @@ impl StopCode {
             StopCode::LaunchFailed => {
                 "The session's terminal ended without the Claude CLI ever launching in it"
             }
+            StopCode::LoopingAgentClosed => {
+                "The runner closed this looping agent's session to replace it or to stop the agent"
+            }
             StopCode::Unknown => "The session stopped for a reason this version does not recognise",
         }
     }
@@ -226,7 +235,8 @@ impl StopCode {
             | StopCode::LaunchFailed => vec![AgentSession, SessionStatus],
             StopCode::NeverStarted
             | StopCode::SupersededProvisional
-            | StopCode::WorkerBindFailed => vec![AgentSession],
+            | StopCode::WorkerBindFailed
+            | StopCode::LoopingAgentClosed => vec![AgentSession],
             StopCode::Unknown => vec![AgentSession, GlossaryTerm::Unknown],
         }
     }
@@ -350,6 +360,7 @@ pub fn code_for_close_reason(reason: &str) -> Option<StopCode> {
         CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE => StopCode::SupersededByNewSession,
         CLOSE_REASON_WORKER_BIND_FAILED => StopCode::WorkerBindFailed,
         CLOSE_REASON_LAUNCH_FAILED => StopCode::LaunchFailed,
+        CLOSE_REASON_LOOPING_AGENT_CLOSED => StopCode::LoopingAgentClosed,
         _ => return None,
     })
 }
@@ -681,6 +692,17 @@ mod tests {
         );
     }
 
+    /// A looping agent resumes from its journal, so nothing is offered.
+    #[test]
+    fn a_closed_looping_agent_is_terminal() {
+        assert_closed(
+            CLOSE_REASON_LOOPING_AGENT_CLOSED,
+            StopCode::LoopingAgentClosed,
+            none(),
+            &[AgentSession],
+        );
+    }
+
     /// Every enumerated reason maps, and to a distinct code.
     #[test]
     fn the_enumeration_is_total_and_injective() {
@@ -695,6 +717,7 @@ mod tests {
             CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE,
             CLOSE_REASON_WORKER_BIND_FAILED,
             CLOSE_REASON_LAUNCH_FAILED,
+            CLOSE_REASON_LOOPING_AGENT_CLOSED,
         ];
         let codes: std::collections::HashSet<StopCode> = reasons
             .iter()
@@ -1531,6 +1554,16 @@ mod tests {
         // A new writer must be added here — deliberately: this list IS the
         // enumeration the plan asked for.
         const MINTS: &[(&str, &str, &str)] = &[
+            (
+                "session/session_lifecycle_store.rs",
+                "SessionLifecycleStore::close_looping_agent_terminal",
+                "CLOSE_REASON_LOOPING_AGENT_CLOSED",
+            ),
+            (
+                "session/session_lifecycle_store.rs",
+                "SessionLifecycleStore::finalize_looping_agent_closes",
+                "CLOSE_REASON_LOOPING_AGENT_CLOSED",
+            ),
             ("main.rs", "run_app", "CLOSE_REASON_NEVER_STARTED"),
             ("main.rs", "run_app", "CLOSE_REASON_NO_TERMINAL"),
             (

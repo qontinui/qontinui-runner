@@ -28,6 +28,7 @@ export const NON_RESTORABLE_CLOSE_REASONS: ReadonlySet<string> = new Set([
   "no-terminal",
   "never-started",
   "terminal-only-idle",
+  "looping-agent-closed",
 ]);
 
 const hasText = (v: string | undefined) => (v ?? "").trim() !== "";

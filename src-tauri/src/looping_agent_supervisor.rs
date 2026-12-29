@@ -1026,7 +1026,9 @@ async fn supervise_one(
                 live = %tid,
                 "looping_agent_supervisor: closing the exited tab the re-attach abandoned"
             );
-            if let Err(e) = tm.inner().close(stale) {
+            // The agent's own row is on the live tab, so only a session left
+            // behind on this one is recorded closed.
+            if let Err(e) = close_agent_tab(app, tm.inner(), stale) {
                 warn!(
                     agent = %rec.def.id,
                     terminal = %stale,
@@ -1305,7 +1307,7 @@ async fn supervise_one(
             let Some(tm) = app.try_state::<Arc<crate::terminal::TerminalManager>>() else {
                 return;
             };
-            if let Err(e) = tm.inner().close(tid) {
+            if let Err(e) = close_agent_tab(app, tm.inner(), tid) {
                 warn!(
                     agent = %rec.def.id,
                     terminal = %tid,
@@ -1377,7 +1379,7 @@ async fn supervise_one(
                         "looping_agent_supervisor: the agent's tab process EXITED — closing the \
                          stale tab and respawning"
                     );
-                    if let Err(e) = tm.close(stale) {
+                    if let Err(e) = close_agent_tab(app, tm, stale) {
                         warn!(
                             agent = %rec.def.id,
                             terminal = %stale,
@@ -1471,7 +1473,7 @@ async fn supervise_one(
                  re-read journal)"
             );
             if let Some(tm) = app.try_state::<Arc<crate::terminal::TerminalManager>>() {
-                if let Err(e) = tm.inner().close(tid) {
+                if let Err(e) = close_agent_tab(app, tm.inner(), tid) {
                     warn!(
                         agent = %rec.def.id,
                         terminal = %tid,
@@ -1485,6 +1487,27 @@ async fn supervise_one(
             do_spawn(app, registry, &rec.def, prompt, false, true).await;
         }
     }
+}
+
+/// Close a looping agent's tab, recording its sessions closed FIRST.
+///
+/// Every tab this supervisor closes goes through here.
+/// [`crate::terminal::TerminalManager::close`] writes nothing to the session
+/// registry, and the liveness poll does not reliably clean up after it: its
+/// `(page_id, title, working_dir)` fallback can match a dead agent's row to
+/// another tab of the same agent on that page, which keeps the row `open` for
+/// the next runner restart to resume.
+fn close_agent_tab(
+    app: &tauri::AppHandle,
+    tm: &crate::terminal::TerminalManager,
+    terminal_id: &str,
+) -> Result<(), String> {
+    if let Some(store) =
+        app.try_state::<Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>>()
+    {
+        store.inner().close_looping_agent_terminal(terminal_id);
+    }
+    tm.close(terminal_id)
 }
 
 /// The drain deferral key for a looping agent — its registry id.
@@ -2420,9 +2443,10 @@ async fn do_spawn(
             // a session that started. `observe_launch` clears it at the first
             // transcript turn (D6), so a `claude` that dies at startup keeps
             // backing off instead of respawning every tick.
+            let mut replaced = None;
             registry.update_runtime(&def.id, |rt| {
                 rt.terminal_id = Some(terminal_id.clone());
-                rt.claude_session_id = Some(claude_session_id.clone());
+                replaced = rt.claude_session_id.replace(claude_session_id.clone());
                 // No cycle is counted until the session's first transcript turn
                 // is observed (D6): a launch that hangs (on the trust prompt,
                 // say) must never read as progress. `observe_launch` counts it
@@ -2435,6 +2459,13 @@ async fn do_spawn(
                     rt.relaunch_count = rt.relaunch_count.saturating_add(1);
                 }
             });
+            if let (Some(old), Some(store)) = (
+                replaced,
+                app.try_state::<Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>>(
+                ),
+            ) {
+                store.inner().finalize_replaced_looping_agent(&old);
+            }
             if focus {
                 // First-ever spawn (operator just enabled it): surface the tab.
                 // Relaunches/respawns deliberately do NOT yank focus.
@@ -3758,5 +3789,40 @@ mod slot_holder_status_tests {
             v.get("slotHolder").is_none(),
             "no observed holder must omit the key, not serialize null"
         );
+    }
+}
+
+#[cfg(test)]
+mod closed_agent_tab_tests {
+    /// Every tab the supervisor closes must go through `close_agent_tab`, which
+    /// records the session closed BEFORE the kill. A bare `TerminalManager::close`
+    /// anywhere else brings the reopened-session defect back.
+    #[test]
+    fn close_agent_tab_is_the_only_caller_of_the_terminal_close() {
+        let src = include_str!("looping_agent_supervisor.rs");
+        let (code, _) = src.split_once("\n#[cfg(test)]").expect("a test module");
+        let closes: Vec<&str> = code
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with("//") && l.contains(".close("))
+            .collect();
+        assert_eq!(closes, ["tm.close(terminal_id)"]);
+
+        let (_, body) = code.split_once("fn close_agent_tab(").expect("the helper");
+        let recorded = body.find("close_looping_agent_terminal(").expect("records");
+        let killed = body.find("tm.close(").expect("kills");
+        assert!(recorded < killed, "the record must precede the kill");
+        assert_eq!(code.matches("close_agent_tab(app").count(), 4);
+
+        // A tab already gone at the respawn is never closed here, so the
+        // successful spawn is what makes the replaced session final.
+        let (_, spawn) = code.split_once("async fn do_spawn(").expect("the spawn");
+        let bound = spawn
+            .find("replaced = rt.claude_session_id.replace(")
+            .expect("keeps the replaced id");
+        let finalized = spawn
+            .find(".finalize_replaced_looping_agent(&old)")
+            .expect("finalizes it");
+        assert!(bound < finalized);
     }
 }
