@@ -20,3 +20,4 @@
 2026-12-28T04:12:45Z	gates	1							close_gate=f2b5d034-3406-4a9e-b976-e4ecd188a7d8 backstop_gate=bd988e30-47d3-4d69-a876-10eb723b6967 pr_gate=none
 2026-12-28T05:17:40Z	gates	1							close_gate=f2b5d034-3406-4a9e-b976-e4ecd188a7d8 backstop_gate=bd988e30-47d3-4d69-a876-10eb723b6967 pr_gate=0e6717c3-f9a3-4a0e-b4a6-cafc6338e127
 2026-12-28T11:54:17Z	open	2						e8a39340c5f4291934e053e1d70bda2194958e14	base=main
+2026-12-29T05:01:52Z	acquire	2	2026-12-25-the-runner-coord-mcp-proxy-forwards-coord-launch-ledger-record					e8a39340c5f4291934e053e1d70bda2194958e14	session=1a43d537-4a71-4cd8-a10b-225eb852cd6a device=c79a07d5 worktree=D:/qontinui-root/agent-worktrees/01a2c01d-ed9d-7311-b226-c3caf7da4f18/qontinui-runner
