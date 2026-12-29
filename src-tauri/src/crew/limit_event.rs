@@ -12,6 +12,12 @@
 //! | `holds_crew_lease: false` | as without the event |
 //! | 404 (a coord predating the door holds no leases) | as without the event |
 //! | any other 4xx, a transport failure or 5xx | never migrates when the session's durable record carries crew identity, else as without the event |
+//! | not asked: the stop is older than this runner process | as the row above |
+//!
+//! That last row is a gap to close before coord can answer `true`. Parks and
+//! answers live in memory, so a stop parked for its crew lease is read afresh
+//! after a runner restart and may migrate. The crew identity on the durable
+//! record ([`RECORD_CARRIES_CREW_IDENTITY`]) is what closes it.
 //!
 //! Two lanes post: a PTY pane from `terminal::limit_hint::run_hint`
 //! ([`report_pane_stop`]), and a stream-json session from
@@ -256,7 +262,8 @@ fn process_started_at_ms() -> Option<i64> {
 /// The stop is older than this runner process. Which account it was hit on is
 /// then unknown: a migration since is remembered only by the process that made
 /// it, and posting the old account's reset against the current account would
-/// have coord hold a healthy one. The process that saw the stop posted it.
+/// have coord hold a healthy one. So coord may never hear of a stop whose post
+/// failed, or that a pane hit while no runner was watching.
 fn predates_process(stop: &LimitStop, process_started_at_ms: Option<i64>) -> bool {
     matches!(
         (stop.stopped_at_ms, process_started_at_ms),

@@ -150,7 +150,7 @@ fn refuse_under_gateway(gateway_declared: bool) -> Result<(), PinRefusal> {
     }
     Err(PinRefusal {
         reason: PinRefusalReason::NoCredentials,
-        why: "a model gateway is declared, so no subscription account is used here".to_string(),
+        why: "a model gateway is declared, or its state is unreadable, so no subscription account is used here".to_string(),
     })
 }
 

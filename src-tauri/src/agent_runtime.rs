@@ -8463,8 +8463,8 @@ async fn post_spawn_outcome(
 
 /// Refuse a continuation whose account pin this device cannot honour: log it,
 /// post `spawn_failed` with the pin's typed detail against a gate (a unit
-/// dispatch has no outcome door, and is re-listed), and return the error the
-/// dispatcher releases its local claim on.
+/// dispatch has no outcome door, and is re-listed, so coord must not pin one),
+/// and return the error the dispatcher releases its local claim on.
 pub(crate) async fn refuse_account_pin(
     gate_id: Option<uuid::Uuid>,
     device_id: uuid::Uuid,
