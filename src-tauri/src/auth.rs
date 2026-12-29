@@ -564,7 +564,15 @@ pub struct AuthManager {
     /// [`Self::with_storage_no_keychain`].
     #[cfg(test)]
     force_keychain_disabled: bool,
+    /// Test-only stand-in for the OS keychain's token pair — see
+    /// [`Self::with_storage_fake_keychain`].
+    #[cfg(test)]
+    fake_keychain: Option<FakeKeychain>,
 }
+
+/// The `(access_token, refresh_token)` pair a fake keychain holds.
+#[cfg(test)]
+type FakeKeychain = std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>;
 
 impl AuthManager {
     /// Creates a new AuthManager instance.
@@ -582,11 +590,15 @@ impl AuthManager {
             force_keychain_enabled: false,
             #[cfg(test)]
             force_keychain_disabled: false,
+            #[cfg(test)]
+            fake_keychain: None,
         }
     }
 
     /// Instance-level "is the keychain enabled?" check consulted by every
-    /// keychain call site in this module. In order:
+    /// keychain call site in this module. An instance holding a
+    /// [`Self::with_storage_fake_keychain`] pair (tests only) is enabled: its
+    /// token calls end in memory. Otherwise, in order:
     /// 1. a [`Self::with_storage_force_keychain`] instance (tests only) is
     ///    enabled — the one explicit opt-in;
     /// 2. a [`Self::with_storage_no_keychain`] instance (tests only) is
@@ -595,6 +607,10 @@ impl AuthManager {
     ///    other instance is disabled, whatever the environment says;
     /// 4. otherwise [`keychain_enabled_env`] decides.
     fn keychain_enabled(&self) -> bool {
+        #[cfg(test)]
+        if self.fake_keychain.is_some() {
+            return true;
+        }
         #[cfg(test)]
         if self.force_keychain_enabled {
             debug_assert!(
@@ -640,6 +656,7 @@ impl AuthManager {
             machine_file: None,
             force_keychain_enabled: false,
             force_keychain_disabled: false,
+            fake_keychain: None,
         }
     }
 
@@ -682,6 +699,19 @@ impl AuthManager {
             machine_file: None,
             force_keychain_enabled: true,
             force_keychain_disabled: false,
+            fake_keychain: None,
+        }
+    }
+
+    /// As [`Self::with_storage`], with the keychain's token pair kept in memory:
+    /// the token store, read and clear behave as with a working keychain and
+    /// never call the OS one. The device-id entry is not faked, so do not call
+    /// the device-id methods on it.
+    #[cfg(test)]
+    fn with_storage_fake_keychain(secure_storage: SecureStorage) -> Self {
+        Self {
+            fake_keychain: Some(FakeKeychain::default()),
+            ..Self::with_storage(secure_storage)
         }
     }
 
@@ -699,6 +729,7 @@ impl AuthManager {
             machine_file: Some(machine_file),
             force_keychain_enabled: false,
             force_keychain_disabled: false,
+            fake_keychain: None,
         }
     }
 
@@ -929,6 +960,11 @@ impl AuthManager {
             );
             return Ok(());
         }
+        #[cfg(test)]
+        if let Some(fake) = &self.fake_keychain {
+            *fake.lock().unwrap() = Some((access_token.to_string(), refresh_token.to_string()));
+            return Ok(());
+        }
         let service_name = self.service_name.clone();
         let access_token = access_token.to_string();
         let refresh_token = refresh_token.to_string();
@@ -1060,6 +1096,11 @@ impl AuthManager {
                 "keychain disabled (QONTINUI_DISABLE_KEYCHAIN, or a test process)"
             ));
         }
+        #[cfg(test)]
+        if let Some(fake) = &self.fake_keychain {
+            let pair = fake.lock().unwrap().clone();
+            return pair.map(|p| p.0).context("fake keychain is empty");
+        }
         let service_name = self.service_name.clone();
         keyring_call_bounded("get_access_token", move || {
             let entry = Entry::new(&service_name, "access_token")
@@ -1113,6 +1154,11 @@ impl AuthManager {
             return Err(anyhow::anyhow!(
                 "keychain disabled (QONTINUI_DISABLE_KEYCHAIN, or a test process)"
             ));
+        }
+        #[cfg(test)]
+        if let Some(fake) = &self.fake_keychain {
+            let pair = fake.lock().unwrap().clone();
+            return pair.map(|p| p.1).context("fake keychain is empty");
         }
         let service_name = self.service_name.clone();
         keyring_call_bounded("get_refresh_token", move || {
@@ -1320,6 +1366,11 @@ impl AuthManager {
     /// Bounded — see [`keyring_call_bounded`].
     fn clear_tokens_from_keychain(&self) -> Result<()> {
         if !self.keychain_enabled() {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(fake) = &self.fake_keychain {
+            *fake.lock().unwrap() = None;
             return Ok(());
         }
         let service_name = self.service_name.clone();
@@ -4048,6 +4099,50 @@ mod tests {
         );
         let err = plain.get_access_token_from_keychain().unwrap_err();
         assert!(err.to_string().contains("keychain disabled"), "{err}");
+    }
+
+    /// The backup of a background mint runs after the store lock is released, so
+    /// a sign-out can clear the store AND the keychain first. The late copy must
+    /// not leave the credential that was given up in the keychain, where the
+    /// next start would read it back.
+    #[test]
+    fn a_keychain_backup_after_a_sign_out_leaves_the_keychain_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AuthManager::with_storage_fake_keychain(
+            SecureStorage::with_path(dir.path().join("signed_out.enc")).unwrap(),
+        );
+        mgr.store_tokens("held", "").unwrap();
+        let held = mgr.credential_snapshot();
+        assert!(mgr
+            .store_tokens_expecting_if_unchanged(&held, "minted", None, None)
+            .unwrap());
+        assert_eq!(
+            mgr.get_access_token_from_keychain().unwrap(),
+            "minted",
+            "with nothing in between, the mint is backed up"
+        );
+
+        mgr.clear_all_credentials().unwrap();
+        assert!(mgr.get_access_token_from_keychain().is_err());
+        mgr.back_up_to_keychain("minted");
+        assert!(
+            mgr.get_access_token_from_keychain().is_err(),
+            "the signed-out credential is back in the keychain"
+        );
+        assert!(mgr.get_access_token().is_err());
+    }
+
+    /// The same race with a sign-in instead: the keychain ends up with the
+    /// credential the store holds, not the older mint.
+    #[test]
+    fn a_keychain_backup_after_a_new_sign_in_keeps_the_new_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AuthManager::with_storage_fake_keychain(
+            SecureStorage::with_path(dir.path().join("signed_in.enc")).unwrap(),
+        );
+        mgr.store_tokens("new", "").unwrap();
+        mgr.back_up_to_keychain("minted");
+        assert_eq!(mgr.get_access_token_from_keychain().unwrap(), "new");
     }
 
     /// As [`create_test_auth_manager`], but with an explicit `machine.json`

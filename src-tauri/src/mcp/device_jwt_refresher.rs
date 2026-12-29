@@ -191,6 +191,30 @@ const REFRESH_CHECK_INTERVAL: Duration = Duration::from_secs(300);
 /// everything else.
 const PASS_BOUND: Duration = Duration::from_secs(180);
 
+/// How long the tenant-slot stage may keep STARTING slots. A coord that answers
+/// every request with a slow 5xx is answering, so it never counts as silent
+/// ([`HostTroubles`]), yet enough slots at just under 10 s each would use up
+/// [`PASS_BOUND`] before the legacy arm and the posture were reached. The slots
+/// left over keep their credential and wait for the next pass, which starts one
+/// slot further on ([`rotate_after`]).
+///
+/// The request timeouts of a worst-case pass, against [`PASS_BOUND`]'s 180 s:
+/// this budget, plus `LAST_SLOT_REQUESTS`, plus `LEGACY_ARM_REQUESTS`, is
+/// 150 s. The 30 s left are for what those leave out: waits for the credential
+/// store's lock, keychain calls, and the binding-gap seeds that run before the
+/// slots (up to 10 s of requests each, with no limit on their sum).
+const SLOT_STAGE_BUDGET: Duration = Duration::from_secs(45);
+
+/// What the slot already running when [`SLOT_STAGE_BUDGET`] ends can add: its
+/// refresh and its re-derive, 10 s each.
+#[cfg(test)]
+const LAST_SLOT_REQUESTS: Duration = Duration::from_secs(20);
+
+/// The legacy arm's request timeouts: self-refresh 10 s, Cognito refresh 30 s,
+/// pair-cli 30 s, machine-key exchange 10 s, status publish 5 s.
+#[cfg(test)]
+const LEGACY_ARM_REQUESTS: Duration = Duration::from_secs(85);
+
 /// Absolute ceiling on how long a coord `Retry-After` may keep one credential
 /// from being presented. Coord's refresh route has no rate limit today; this
 /// caps a malformed or hostile header. It is NOT what keeps the credential
@@ -245,6 +269,11 @@ pub(crate) enum KeptExistingCause {
         retry_after: Option<Duration>,
         credential_exp: Option<i64>,
     },
+    /// No request was made: this pass held the slot back, because the host it
+    /// needs was already in trouble ([`HostTroubles`]) or the slots' time was
+    /// used up ([`SLOT_STAGE_BUDGET`]). Its turn is still due, so it retries as
+    /// soon as a transient failure does.
+    NotAttempted,
     /// Any other non-success — nothing a faster retry would change.
     Other,
 }
@@ -329,10 +358,11 @@ pub(crate) enum PassRetryHint {
 
 /// Fold a pass's kept-existing causes into one hint.
 ///
-/// Only refresh ATTEMPTS produce a cause, and the pass attempts a slot only
-/// when its `exp` is inside the refresh window ([`plan_tenant_slot`]) and the
-/// legacy self-refresh only when the legacy JWT is (the `Pair` decision) — so a
-/// `Transport`/`Upstream5xx` here is always a credential inside its window.
+/// Only a slot that is DUE produces a cause: one whose `exp` is inside the
+/// refresh window or past ([`plan_tenant_slot`]), whether it was attempted or
+/// held back ([`KeptExistingCause::NotAttempted`]). The legacy self-refresh does
+/// only when the legacy JWT is inside its window (the `Pair` decision). So a
+/// transient hint here is never about a credential that is still fresh.
 ///
 /// A 429 gives no hint: it is about ONE credential, which is held back by its own
 /// not-before time ([`CredentialLimits`]), so another credential that failed
@@ -349,7 +379,9 @@ pub(crate) fn pass_retry_hint(
 /// cause to the slot pass's hint.
 pub(crate) fn fold_retry_hint(hint: PassRetryHint, cause: KeptExistingCause) -> PassRetryHint {
     match cause {
-        KeptExistingCause::Transport | KeptExistingCause::Upstream5xx => PassRetryHint::Transient,
+        KeptExistingCause::Transport
+        | KeptExistingCause::Upstream5xx
+        | KeptExistingCause::NotAttempted => PassRetryHint::Transient,
         KeptExistingCause::RateLimited { .. } | KeptExistingCause::Other => hint,
     }
 }
@@ -2387,7 +2419,7 @@ pub(crate) async fn attempt_pair_mint(
             .await
             {
                 DmkExchange::Minted(jwt) => Some(jwt),
-                DmkExchange::Failed | DmkExchange::Unreachable => None,
+                DmkExchange::Failed | DmkExchange::ServerError | DmkExchange::Unreachable => None,
             };
         }
     }
@@ -7128,16 +7160,16 @@ pub(crate) enum SlotClearAttempt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SlotClear {
     pub attempt: SlotClearAttempt,
-    /// The web backend did not answer the re-derive at all, so the pass should
-    /// not spend another request's timeout on the next slot.
-    pub unreachable: bool,
+    /// What was wrong with the web backend when the re-derive asked it, so the
+    /// pass can hold back the next slot that needs it.
+    pub trouble: Option<HostTrouble>,
 }
 
 impl From<SlotClearAttempt> for SlotClear {
     fn from(attempt: SlotClearAttempt) -> Self {
         Self {
             attempt,
-            unreachable: false,
+            trouble: None,
         }
     }
 }
@@ -7188,16 +7220,16 @@ async fn clear_and_rederive_tenant_slot_unit(
         }
     }
 
-    let cleared = |rederived, unreachable| SlotClear {
+    let cleared = |rederived, trouble| SlotClear {
         attempt: SlotClearAttempt::Done(TenantSlotOutcome::Cleared { cause, rederived }),
-        unreachable,
+        trouble,
     };
     if web_base.trim().is_empty() {
         warn!(
             "device_jwt_refresher: tenant {tenant} slot cleared but no web backend URL \
              is configured — cannot re-derive this pass"
         );
-        return cleared(false, false);
+        return cleared(false, None);
     }
     // expected_tenant = Some(t): a mismatched mint is already refused (both
     // slots) inside the exchange, so a mint here is guaranteed to be this
@@ -7213,10 +7245,11 @@ async fn clear_and_rederive_tenant_slot_unit(
                  device-machine-key exchange (len={})",
                 jwt.len()
             );
-            cleared(true, false)
+            cleared(true, None)
         }
-        DmkExchange::Failed => cleared(false, false),
-        DmkExchange::Unreachable => cleared(false, true),
+        DmkExchange::Failed => cleared(false, None),
+        DmkExchange::ServerError => cleared(false, Some(HostTrouble::WebServerError)),
+        DmkExchange::Unreachable => cleared(false, Some(HostTrouble::WebSilent)),
     }
 }
 
@@ -7305,8 +7338,63 @@ struct SlotTurn {
     outcome: TenantSlotOutcome,
     /// Health evidence.
     detail: String,
-    /// Coord or the web backend did not answer ([`is_unreachable`]).
-    unreachable: bool,
+    /// What was wrong with a host this turn asked, if anything.
+    trouble: Option<HostTrouble>,
+}
+
+/// What a slot's turn found wrong with one of the two hosts it can depend on:
+/// coord refreshes a credential that is still alive, the web backend re-derives
+/// a dead one (the device-machine-key exchange).
+///
+/// They are not independent. This runner can lose its route to coord while web
+/// keeps its own, and then a dead slot still recovers. But web asks coord for
+/// the token it hands out, so with coord itself down web answers 5xx.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostTrouble {
+    /// Coord did not answer ([`is_unreachable`]).
+    CoordSilent,
+    /// The web backend did not answer.
+    WebSilent,
+    /// The web backend answered 5xx.
+    WebServerError,
+}
+
+/// Every [`HostTrouble`] this pass has met so far.
+#[derive(Debug, Default, Clone, Copy)]
+struct HostTroubles {
+    coord_silent: bool,
+    web_silent: bool,
+    web_server_error: bool,
+}
+
+impl HostTroubles {
+    fn note(&mut self, trouble: HostTrouble) {
+        match trouble {
+            HostTrouble::CoordSilent => self.coord_silent = true,
+            HostTrouble::WebSilent => self.web_silent = true,
+            HostTrouble::WebServerError => self.web_server_error = true,
+        }
+    }
+
+    /// Would a slot with this plan open with a request that is not worth making?
+    /// Coord's silence alone is no reason to hold back a dead slot: its recovery
+    /// goes through the web backend. With a 5xx from web as well, coord itself is
+    /// probably down, and clearing another slot would recover nothing. Only a
+    /// live slot can find coord silent, so dead slots that come before one, or a
+    /// pass with no live slot left, are still cleared one after another.
+    ///
+    /// Only the FIRST request counts: a slot coord then rejects is still
+    /// re-derived through a silent web backend, bounded by
+    /// [`SLOT_STAGE_BUDGET`].
+    fn blocks(self, plan: TenantSlotPlan) -> bool {
+        match plan {
+            TenantSlotPlan::SkipFresh => false,
+            TenantSlotPlan::Refresh => self.coord_silent,
+            TenantSlotPlan::ClearAndRederive => {
+                self.web_silent || (self.coord_silent && self.web_server_error)
+            }
+        }
+    }
 }
 
 impl SlotTurn {
@@ -7314,7 +7402,7 @@ impl SlotTurn {
         Self {
             outcome,
             detail: detail.into(),
-            unreachable: false,
+            trouble: None,
         }
     }
 
@@ -7346,7 +7434,7 @@ async fn clear_slot_turn(
     SlotTurn {
         outcome,
         detail,
-        unreachable: cleared.unreachable,
+        trouble: cleared.trouble,
     }
 }
 
@@ -7439,7 +7527,7 @@ async fn refresh_one_tenant_slot(
                 crate::util::error_chain::error_chain(&e)
             );
             return SlotTurn {
-                unreachable: is_unreachable(&e),
+                trouble: is_unreachable(&e).then_some(HostTrouble::CoordSilent),
                 ..SlotTurn::kept(
                     kept_existing_cause_for_reqwest(&e),
                     format!("transport error ({e}) — UNKNOWN, slot untouched"),
@@ -7476,7 +7564,7 @@ async fn refresh_one_tenant_slot(
         Err(e) => {
             warn!("device_jwt_refresher: tenant {tenant} slot refresh body decode failed: {e}");
             return SlotTurn {
-                unreachable: is_unreachable(&e),
+                trouble: is_unreachable(&e).then_some(HostTrouble::CoordSilent),
                 ..SlotTurn::kept(
                     kept_existing_cause_for_reqwest(&e),
                     format!("body decode failed ({e})"),
@@ -7532,15 +7620,20 @@ async fn refresh_one_tenant_slot(
 /// independently, and the legacy `access_token` slot is never read here (only a
 /// re-derive writes it).
 ///
-/// One failure does stop the pass for the slots after it: a request that got no
-/// answer at all ([`is_unreachable`]). Each further slot would spend its own 10 s
-/// timeout on the same silent host, and on a device with many tenants that used
-/// up [`PASS_BOUND`] before the legacy arm and the posture were reached. The
-/// slots after it keep their credential, typed as transport, and each pass starts
-/// one slot further on ([`rotate_after`]), so no slot is always the one behind a
-/// timeout. A slot that is cleared or replaced during the pass stays as it was
-/// left: it is read again right before it is presented, and its new JWT is stored
-/// only if the slot still holds the one presented.
+/// One failure does hold back slots after it: a request that got no answer at
+/// all ([`is_unreachable`]). Each further slot that needs the SAME host would
+/// spend its own 10 s timeout on it, and on a device with many tenants that used
+/// up [`PASS_BOUND`] before the legacy arm and the posture were reached. Slots
+/// that need the other host still get their turn, unless coord is silent and web
+/// answers 5xx: then dead slots wait too ([`HostTroubles::blocks`]). Slow answers
+/// add up as well, so no slot is started once the slots have used
+/// [`SLOT_STAGE_BUDGET`]. The slots held back keep their credential, typed as
+/// not attempted ([`KeptExistingCause::NotAttempted`]), and each pass starts one
+/// slot further on ([`rotate_after`]), so no slot is always the one behind a
+/// timeout. A slot that is cleared or replaced
+/// during the pass stays as it was left: it is read again right before it is
+/// presented, and its new JWT is stored only if the slot still holds the one
+/// presented.
 ///
 /// Shipped behavior since Phase 8a (the Phase-1 `QONTINUI_MULTI_TENANT_JWT`
 /// flag gate is retired).
@@ -7579,6 +7672,31 @@ async fn refresh_one_tenant_slot(
 /// `state` carries the credentials coord rate-limited, and which slot the last
 /// pass started with.
 pub(crate) async fn refresh_tenant_slots_with(
+    auth_manager: &crate::auth::AuthManager,
+    coord_base: &str,
+    web_base: &str,
+    device_id: &str,
+    app: Option<&tauri::AppHandle>,
+    pins: PosturePinInputs,
+    state: &mut RefreshBackoff,
+) -> Vec<(uuid::Uuid, TenantSlotOutcome)> {
+    refresh_tenant_slots_within(
+        SLOT_STAGE_BUDGET,
+        auth_manager,
+        coord_base,
+        web_base,
+        device_id,
+        app,
+        pins,
+        state,
+    )
+    .await
+}
+
+/// [`refresh_tenant_slots_with`], with the slots' time budget as a parameter.
+#[allow(clippy::too_many_arguments)]
+async fn refresh_tenant_slots_within(
+    budget: Duration,
     auth_manager: &crate::auth::AuthManager,
     coord_base: &str,
     web_base: &str,
@@ -7686,27 +7804,48 @@ pub(crate) async fn refresh_tenant_slots_with(
         device_id,
         now,
     };
-    // Set once a request got no answer: the slots after it are not tried.
-    let mut unreachable = false;
+    let mut troubles = HostTroubles::default();
+    // Time spent on slots that were due. Zero until one has had its turn, so
+    // every pass tries at least one of them whatever the budget.
+    let mut spent = Duration::ZERO;
     for (tenant, read) in reads {
         let turn = match read {
             Ok(Some(raw)) if !raw.trim().is_empty() => {
                 let exp = crate::auth::decode_jwt_exp(raw.trim());
                 slot_seen.push((tenant, exp, true, false));
-                if unreachable && plan_tenant_slot(exp, now) != TenantSlotPlan::SkipFresh {
+                let plan = plan_tenant_slot(exp, now);
+                // Neither a fresh slot nor one coord rate-limited makes a
+                // request, so nothing holds its turn back.
+                let due = match plan {
+                    TenantSlotPlan::SkipFresh => false,
+                    TenantSlotPlan::Refresh => state.limits.not_before(raw.trim(), now).is_none(),
+                    TenantSlotPlan::ClearAndRederive => true,
+                };
+                if due && troubles.blocks(plan) {
                     SlotTurn::kept(
-                        KeptExistingCause::Transport,
-                        "not attempted — an earlier slot's request got no answer this pass",
+                        KeptExistingCause::NotAttempted,
+                        "not attempted — an earlier slot's request this pass showed the host \
+                         it needs is down",
+                    )
+                } else if due && spent > budget {
+                    SlotTurn::kept(
+                        KeptExistingCause::NotAttempted,
+                        "not attempted — earlier slots used up this pass's time",
                     )
                 } else {
-                    refresh_one_tenant_slot(
+                    let started = std::time::Instant::now();
+                    let turn = refresh_one_tenant_slot(
                         &pass,
                         tenant,
                         raw,
                         &mut state.limits,
                         &mut changed_under_us,
                     )
-                    .await
+                    .await;
+                    if due {
+                        spent += started.elapsed();
+                    }
+                    turn
                 }
             }
             Ok(_) => {
@@ -7727,7 +7866,9 @@ pub(crate) async fn refresh_tenant_slots_with(
                 )
             }
         };
-        unreachable |= turn.unreachable;
+        if let Some(trouble) = turn.trouble {
+            troubles.note(trouble);
+        }
         health.push(health_row(&tenant, turn.outcome, turn.detail));
         outcomes.push((tenant, turn.outcome));
     }
@@ -8089,7 +8230,11 @@ async fn exchange_device_machine_key(
             (true, line) => warn!("{line}"),
             (false, line) => info!("{line}"),
         }
-        return DmkExchange::Failed;
+        return if status.is_server_error() {
+            DmkExchange::ServerError
+        } else {
+            DmkExchange::Failed
+        };
     }
     let body: DeviceRefreshResponse = match resp.json().await {
         Ok(b) => b,
@@ -8176,7 +8321,7 @@ pub(crate) async fn try_device_machine_key_exchange(
     .await
     {
         DmkExchange::Minted(jwt) => Some(jwt),
-        DmkExchange::Failed | DmkExchange::Unreachable => None,
+        DmkExchange::Failed | DmkExchange::ServerError | DmkExchange::Unreachable => None,
     }
 }
 
@@ -8187,6 +8332,8 @@ enum DmkExchange {
     Minted(String),
     /// Nothing was stored: no key, a refusal, or an unusable answer.
     Failed,
+    /// Nothing was stored: the web backend answered 5xx.
+    ServerError,
     /// The web backend did not answer ([`is_unreachable`]).
     Unreachable,
 }
@@ -17705,7 +17852,11 @@ mod refresh_window_outage_tests {
 
     #[test]
     fn transport_and_5xx_wake_on_the_transient_backoff() {
-        for cause in [KeptExistingCause::Transport, KeptExistingCause::Upstream5xx] {
+        for cause in [
+            KeptExistingCause::Transport,
+            KeptExistingCause::Upstream5xx,
+            KeptExistingCause::NotAttempted,
+        ] {
             let hint = pass_retry_hint([cause]);
             assert_eq!(hint, PassRetryHint::Transient);
             let w = wait(Some(REFRESH_CHECK_INTERVAL), hint).unwrap();
@@ -18295,11 +18446,12 @@ mod refresh_window_outage_tests {
     /// where it would stop the very timer that bounds the pass.
     #[test]
     fn no_function_of_a_pass_touches_a_file_or_the_store_on_the_worker() {
-        const PASS_FNS: [&str; 26] = [
+        const PASS_FNS: [&str; 27] = [
             "refresher_pass",
             "heal_vanished_binding_store",
             "tenant_slot_stage",
             "refresh_tenant_slots_with",
+            "refresh_tenant_slots_within",
             "refresh_one_tenant_slot",
             "clear_slot_turn",
             "settle_clear_attempt",
@@ -20829,8 +20981,11 @@ mod credentials_changed_during_a_pass_tests {
     const CHANGED: TenantSlotOutcome = TenantSlotOutcome::KeptExisting {
         cause: KeptExistingCause::Other,
     };
-    const NOT_REACHED: TenantSlotOutcome = TenantSlotOutcome::KeptExisting {
+    const NO_ANSWER: TenantSlotOutcome = TenantSlotOutcome::KeptExisting {
         cause: KeptExistingCause::Transport,
+    };
+    const NOT_ATTEMPTED: TenantSlotOutcome = TenantSlotOutcome::KeptExisting {
+        cause: KeptExistingCause::NotAttempted,
     };
 
     /// Finding 1: refresh A and B; `change` runs on slot `victim` during A's
@@ -21171,8 +21326,8 @@ mod credentials_changed_during_a_pass_tests {
         reset_coord_credential_posture_for_test();
     }
 
-    /// Finding 4: a request nobody answers ends the slot attempts of that pass,
-    /// for dead slots too, and the next pass starts with another slot.
+    /// Finding 4: a request coord leaves unanswered ends the refresh attempts of
+    /// that pass, and the next pass starts with another slot.
     #[tokio::test]
     async fn an_unreachable_coord_stops_the_pass_and_the_next_one_starts_elsewhere() {
         let _serialised = posture_test_lock();
@@ -21180,7 +21335,7 @@ mod credentials_changed_during_a_pass_tests {
         let held = [
             jwt(Some(tenant(0)), 30, "a"),
             jwt(Some(tenant(1)), 30, "b"),
-            jwt(Some(tenant(2)), -1, "dead"),
+            jwt(Some(tenant(2)), 30, "c"),
         ];
         for (n, j) in held.iter().enumerate() {
             mgr.store_tenant_device_jwt(&tenant(n as u8), j)
@@ -21189,7 +21344,8 @@ mod credentials_changed_during_a_pass_tests {
         let mut state = RefreshBackoff::default();
         for first in [0usize, 1] {
             let outcomes = slot_pass(&mgr, REFUSED, "", &mut state).await;
-            let want: Vec<_> = (0..3).map(|n| (tenant(n), NOT_REACHED)).collect();
+            let mut want: Vec<_> = (0..3).map(|n| (tenant(n), NOT_ATTEMPTED)).collect();
+            want[first].1 = NO_ANSWER;
             assert_eq!(outcomes, want, "in tenant order, wherever it started");
             for (n, detail) in details().iter().enumerate() {
                 let tried = !detail.starts_with("not attempted");
@@ -21229,7 +21385,153 @@ mod credentials_changed_during_a_pass_tests {
             cause: SlotClearCause::DecodedExpiry,
             rederived: false,
         };
-        assert_eq!(outcomes, [(tenant(0), cleared), (tenant(1), NOT_REACHED)]);
+        assert_eq!(outcomes, [(tenant(0), cleared), (tenant(1), NOT_ATTEMPTED)]);
+    }
+
+    /// Coord's silence does not hold back a dead slot: its recovery goes through
+    /// the web backend, which answers. The live slot behind it is held back.
+    #[tokio::test]
+    async fn an_unreachable_coord_does_not_delay_a_dead_slots_recovery() {
+        let _serialised = posture_test_lock();
+        let (mgr, seed) = store("coord_down_web_up");
+        seed.store_device_machine_key("dmk_test").expect("dmk");
+        let held = [
+            jwt(Some(tenant(0)), 30, "live"),
+            jwt(Some(tenant(1)), -1, "dead"),
+            jwt(Some(tenant(2)), 30, "live"),
+        ];
+        for (n, j) in held.iter().enumerate() {
+            mgr.store_tenant_device_jwt(&tenant(n as u8), j)
+                .expect("slot");
+        }
+        let minted = jwt(Some(tenant(1)), 240, "minted");
+        let answer = minted.clone();
+        let (web, seen) = serve(move |_| (200, answer.clone())).await;
+        let outcomes = slot_pass(&mgr, REFUSED, &web, &mut RefreshBackoff::default()).await;
+        let recovered = TenantSlotOutcome::Cleared {
+            cause: SlotClearCause::DecodedExpiry,
+            rederived: true,
+        };
+        assert_eq!(
+            outcomes,
+            [
+                (tenant(0), NO_ANSWER),
+                (tenant(1), recovered),
+                (tenant(2), NOT_ATTEMPTED)
+            ]
+        );
+        assert_eq!(*seen.lock().unwrap(), ["dmk_test"]);
+        let slot = mgr.get_tenant_device_jwt(&tenant(1)).expect("read");
+        assert_eq!(slot, Some(minted));
+        assert!(
+            details()[2].starts_with("not attempted"),
+            "{:?}",
+            details()[2]
+        );
+    }
+
+    /// The other way round: a silent web backend does not hold back a live
+    /// slot's refresh, which goes to coord.
+    #[tokio::test]
+    async fn an_unreachable_web_backend_does_not_delay_a_live_slots_refresh() {
+        let _serialised = posture_test_lock();
+        let (mgr, seed) = store("web_down_coord_up");
+        seed.store_device_machine_key("dmk_test").expect("dmk");
+        let live = jwt(Some(tenant(1)), 30, "live");
+        mgr.store_tenant_device_jwt(&tenant(0), &jwt(Some(tenant(0)), -1, "dead"))
+            .expect("slot");
+        mgr.store_tenant_device_jwt(&tenant(1), &live)
+            .expect("slot");
+        let (coord, seen) = serve(|bearer| (200, format!("{bearer}.refreshed"))).await;
+        let outcomes = slot_pass(&mgr, &coord, REFUSED, &mut RefreshBackoff::default()).await;
+        assert_eq!(outcomes[1], (tenant(1), TenantSlotOutcome::Refreshed));
+        assert_eq!(*seen.lock().unwrap(), [live]);
+    }
+
+    /// Slots that are answered, but slowly, stop being started once the stage
+    /// has used its time. Each pass still tries one, and a different one.
+    #[tokio::test]
+    async fn slots_past_the_stage_budget_wait_for_the_next_pass() {
+        let _serialised = posture_test_lock();
+        let (mgr, _) = store("budget");
+        let held: Vec<_> = (0..3).map(|n| jwt(Some(tenant(n)), 30, "s")).collect();
+        for (n, j) in held.iter().enumerate() {
+            mgr.store_tenant_device_jwt(&tenant(n as u8), j)
+                .expect("slot");
+        }
+        let (base, seen) = serve(|_| (503, String::new())).await;
+        let mut state = RefreshBackoff::default();
+        for tried in 0..3usize {
+            let outcomes = refresh_tenant_slots_within(
+                Duration::ZERO,
+                &mgr,
+                &base,
+                "",
+                DID,
+                None,
+                PosturePinInputs::UNPINNED,
+                &mut state,
+            )
+            .await;
+            for (n, (_, outcome)) in outcomes.iter().enumerate() {
+                let cause = if n == tried {
+                    KeptExistingCause::Upstream5xx
+                } else {
+                    KeptExistingCause::NotAttempted
+                };
+                assert_eq!(*outcome, TenantSlotOutcome::KeptExisting { cause }, "{n}");
+            }
+        }
+        assert_eq!(*seen.lock().unwrap(), held);
+        // What a worst-case pass may spend on requests leaves some of it over.
+        assert!(SLOT_STAGE_BUDGET + LAST_SLOT_REQUESTS + LEGACY_ARM_REQUESTS < PASS_BOUND);
+    }
+
+    /// Coord itself down: it does not answer this runner, and web, which asks it
+    /// for every token, answers 5xx. Once a live slot has found coord silent,
+    /// clearing more dead slots recovers nothing, so the pass stops at the first.
+    /// A 5xx from web alone does not stop it.
+    #[tokio::test]
+    async fn a_coord_outage_seen_through_web_clears_one_dead_slot_a_pass() {
+        let _serialised = posture_test_lock();
+        let cleared = TenantSlotOutcome::Cleared {
+            cause: SlotClearCause::DecodedExpiry,
+            rederived: false,
+        };
+        for (first_minutes, third) in [(30, NOT_ATTEMPTED), (240, cleared)] {
+            let (mgr, seed) = store("coord_outage");
+            seed.store_device_machine_key("dmk_test").expect("dmk");
+            for (n, minutes) in [first_minutes, -1, -1].into_iter().enumerate() {
+                let t = tenant(n as u8);
+                mgr.store_tenant_device_jwt(&t, &jwt(Some(t), minutes, "s"))
+                    .expect("slot");
+            }
+            let (web, _) = serve(|_| (503, String::new())).await;
+            let outcomes = slot_pass(&mgr, REFUSED, &web, &mut RefreshBackoff::default()).await;
+            assert_eq!(outcomes[1], (tenant(1), cleared));
+            assert_eq!(outcomes[2], (tenant(2), third));
+            let kept = mgr.get_tenant_device_jwt(&tenant(2)).expect("read");
+            assert_eq!(kept.is_some(), third == NOT_ATTEMPTED);
+        }
+    }
+
+    /// A slot coord rate-limited reads as rate-limited, not as held back, when
+    /// an earlier slot found coord silent.
+    #[tokio::test]
+    async fn a_rate_limited_slot_is_not_reported_as_held_back() {
+        let _serialised = posture_test_lock();
+        let (mgr, _) = store("limited_and_silent");
+        mgr.store_tenant_device_jwt(&tenant(1), &jwt(Some(tenant(1)), 30, "limited"))
+            .expect("slot");
+        let mut state = RefreshBackoff::default();
+        let (coord, _) = serve(|_| (429, String::new())).await;
+        slot_pass(&mgr, &coord, "", &mut state).await;
+        mgr.store_tenant_device_jwt(&tenant(0), &jwt(Some(tenant(0)), 30, "live"))
+            .expect("slot");
+        state.last_first_slot = None;
+        let outcomes = slot_pass(&mgr, REFUSED, "", &mut state).await;
+        let limited = TenantSlotOutcome::SkippedRateLimited;
+        assert_eq!(outcomes, [(tenant(0), NO_ANSWER), (tenant(1), limited)]);
     }
 
     /// An answer with any status code does not stop the pass.
