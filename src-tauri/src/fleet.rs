@@ -62,6 +62,12 @@ pub(crate) mod imagegen_probe;
 /// Phase 1). Appended in [`host_capabilities`].
 pub(crate) mod android_device_probe;
 
+/// How big this machine is: the total the memory floors are a fraction of, the
+/// kernel's commit accounting, cores, and the Windows pagefile (plan
+/// `2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated`,
+/// Phase 1). Served on `/health` as `machineCapability`.
+pub(crate) mod machine_capability;
+
 /// The `cred` family's regional half: fetches coord's probe catalogue, treats it
 /// as untrusted input, and runs what may run through the family's probe machinery
 /// (plan `2026-10-09-coord-knows-which-box-holds-which-credential`, Phase 3).

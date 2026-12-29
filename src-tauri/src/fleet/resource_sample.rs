@@ -278,8 +278,10 @@ pub(crate) struct ResourceSample {
     pub(crate) mem_total_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) mem_available_bytes: Option<u64>,
-    /// Windows commit limit / free commit. `None` off Windows, where the
-    /// concept does not exist.
+    /// Windows commit limit / free commit. Off Windows the pair is `MemTotal` /
+    /// `MemAvailable`: [`memory_status`] writes the one physical reading into
+    /// both slots there. The Linux kernel's own `CommitLimit` is on `/health`
+    /// `machineCapability` ([`super::machine_capability`]), not on this wire.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) commit_total_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1067,16 +1069,18 @@ pub(crate) fn available_phys_bytes() -> Option<u64> {
 /// extra syscalls — which is the whole reason Phase 1 of plan
 /// `2026-08-08-memory-floors-watch-commit-and-physical` is behaviour-neutral.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MemoryStatus {
-    /// `ullTotalPageFile` — the commit limit.
-    commit_total: u64,
+pub(super) struct MemoryStatus {
+    /// `ullTotalPageFile` — the commit limit. Off Windows this is `MemTotal`,
+    /// NOT the kernel's `CommitLimit`: it is the total paired with
+    /// [`Self::commit_available`], which is what a ratio needs.
+    pub(super) commit_total: u64,
     /// `ullAvailPageFile` — free commit. Plan §A3's converged number.
-    commit_available: u64,
+    pub(super) commit_available: u64,
     /// `ullTotalPhys` — installed physical RAM visible to the OS.
-    phys_total: u64,
+    pub(super) phys_total: u64,
     /// `ullAvailPhys` — "Available" physical (free + zero + standby), NOT the
     /// `FreeAndZeroPageList` "Free" counter. See [`available_phys_bytes`].
-    phys_available: u64,
+    pub(super) phys_available: u64,
 }
 
 /// Both memory pairs in bytes, from ONE OS call. `None` when the call fails —
@@ -1088,9 +1092,9 @@ struct MemoryStatus {
 /// and may not call the OS or allocate — can report the last reading this
 /// runner took (plan
 /// `2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated`
-/// Phase 0). Zero extra syscalls: it records what the spawn gate and the
-/// publisher were reading anyway.
-fn memory_status() -> Option<MemoryStatus> {
+/// Phase 0). Zero extra syscalls: it records what the spawn gate, the publisher
+/// and `/health` ([`super::machine_capability::probe`]) were reading anyway.
+pub(super) fn memory_status() -> Option<MemoryStatus> {
     let m = read_memory_status()?;
     qontinui_runner_lib::util::resource_exhaustion::note_memory_reading(m.into());
     Some(m)
@@ -1393,7 +1397,10 @@ fn collect_host_lane() -> ResourceSample {
     // admission admits against: with the capacity model (plan 2026-11-05
     // Phase 7) an unset capacity follows the box's load, so busy can briefly
     // read above total after the model lowers it.
-    let ci = crate::settings::get_ci_node_settings();
+    //
+    // One settings load serves this block and the commit-ladder shadow below.
+    let settings = crate::settings::load_settings();
+    let ci = &settings.ci_node;
     let (running, queued) = crate::ci_node::admission::occupancy();
     if ci.enabled {
         s.build_slots_total =
@@ -1402,6 +1409,18 @@ fn collect_host_lane() -> ResourceSample {
     s.build_slots_busy = Some(running.min(i32::MAX as usize) as i32);
     s.build_queue_depth = Some(queued.min(i32::MAX as usize) as i32);
     s.ci_jobs_running = Some(running.min(i32::MAX as usize) as i32);
+
+    // Judge the reading this sample publishes against the shipped memory ladder
+    // and the two machine-scaled candidates, and count where they differ (plan
+    // `2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated`,
+    // Phase 2). SHADOW: it changes no verdict and adds nothing to the wire. It
+    // sits here because this loop already holds every input and is off every
+    // spawn path; it adds two short locks and no reading.
+    crate::resource_guard::commit_ladder::note_sample(
+        memory.map(|m| m.commit_total),
+        memory.map(|m| m.commit_available),
+        &settings.session_guard,
+    );
 
     // The spawn-pressure pair (plan
     // `2026-08-30-load-aware-spawn-admission-control`, Phase 3b). Pure
@@ -3196,6 +3215,22 @@ mod tests {
         // that same reading rather than a separate sysinfo refresh.
         assert!(host.mem_total_bytes.unwrap_or(0) > 0);
         assert!(host.mem_available_bytes.is_some());
+    }
+
+    /// Every host sample is judged by the shadow memory ladder, and `/health`
+    /// serves the count. Enters through the sampler, so removing its call reds
+    /// this. Other tests in this process sample too, so the count only has to
+    /// have moved.
+    #[test]
+    fn a_host_sample_reaches_the_shadow_ladder_counts() {
+        let judged = || {
+            let json = crate::resource_guard::commit_ladder::health_json(None);
+            let counts = &json["countsSinceBoot"];
+            counts["samples"].as_u64().unwrap() + counts["unreadable"].as_u64().unwrap()
+        };
+        let before = judged();
+        let _ = collect_host_lane();
+        assert!(judged() > before);
     }
 
     #[test]
