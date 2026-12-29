@@ -30,7 +30,7 @@ use crate::mcp::device_jwt_refresher::{refresh_cognito_bearer, RefreshClass};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 use tauri::plugin::{Builder as PluginBuilder, TauriPlugin};
-use tauri::Runtime;
+use tauri::{Emitter, Runtime};
 use tracing::{error, info, warn};
 
 use crate::api_config::get_api_base_url;
@@ -272,7 +272,7 @@ fn require_tier_2() -> Result<(), AppError> {
 }
 
 /// User information returned after login
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserInfo {
     pub id: String,
     pub email: String,
@@ -280,7 +280,7 @@ pub struct UserInfo {
 }
 
 /// Authentication status information
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthStatus {
     pub authenticated: bool,
     pub user: Option<UserInfo>,
@@ -464,9 +464,43 @@ pub async fn reset_credential_store() -> Result<(), String> {
 /// # Errors
 ///
 /// Returns an error string if the validation request fails on a transient error.
+///
+/// With a `probe_id`, the verdict is ALSO pushed to the asking webview
+/// as [`AUTH_STATUS_VERDICT_EVENT`], before the profile lookup. Command replies
+/// have been observed not to reach a busy page within its 15s timeout while
+/// events still did, which held a signed-in runner on "Checking
+/// authentication…" indefinitely.
 #[tauri::command]
-pub async fn check_auth_status() -> Result<AuthStatus, String> {
-    check_auth_status_impl().await.map_err(String::from)
+pub async fn check_auth_status(
+    webview: tauri::Webview,
+    probe_id: Option<u64>,
+) -> Result<AuthStatus, String> {
+    check_auth_status_impl(|status| {
+        let Some(probe_id) = probe_id else { return };
+        let verdict = AuthStatusVerdict { probe_id, status };
+        // Best-effort: the command's own reply still carries the verdict.
+        if let Err(e) = webview.emit_to(webview.label(), AUTH_STATUS_VERDICT_EVENT, verdict) {
+            warn!("check_auth_status: could not push the verdict event: {e}");
+        }
+    })
+    .await
+    .map_err(String::from)
+}
+
+/// The same verdict for in-process callers, which have no webview to notify.
+pub(crate) async fn current_auth_status() -> Result<AuthStatus, String> {
+    check_auth_status_impl(|_| {}).await.map_err(String::from)
+}
+
+/// Must match `AUTH_STATUS_VERDICT_EVENT` in `src/lib/authProbeLedger.ts`.
+const AUTH_STATUS_VERDICT_EVENT: &str = "auth-status-verdict";
+
+/// Payload of [`AUTH_STATUS_VERDICT_EVENT`]. `probe_id` is echoed so the page
+/// can drop an answer that a later probe or a sign-out has superseded.
+#[derive(Debug, Clone, Serialize)]
+struct AuthStatusVerdict {
+    probe_id: u64,
+    status: AuthStatus,
 }
 
 /// Wall-clock cap on the best-effort profile enrichment inside
@@ -488,7 +522,9 @@ const ENRICHMENT_BUDGET: std::time::Duration = std::time::Duration::from_secs(3)
 /// remaining budget on the profile fetch.
 const BEARER_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 
-async fn check_auth_status_impl() -> Result<AuthStatus, AppError> {
+async fn check_auth_status_impl(
+    on_verdict: impl FnOnce(AuthStatus),
+) -> Result<AuthStatus, AppError> {
     info!("Checking authentication status");
 
     // Tier 0/1 — never reach the backend, never touch the keychain.
@@ -544,13 +580,23 @@ async fn check_auth_status_impl() -> Result<AuthStatus, AppError> {
     // autonomy-preserving logout, but an unauthenticated status reports no
     // device by convention.
     if !auth_manager.is_interactively_signed_in() {
-        return Ok(AuthStatus {
+        let status = AuthStatus {
             authenticated: false,
             user: None,
             device_id: None,
             store_unreadable,
-        });
+        };
+        on_verdict(status.clone());
+        return Ok(status);
     }
+
+    // The verdict is final here; only the profile is still missing.
+    on_verdict(AuthStatus {
+        authenticated: true,
+        user: None,
+        device_id: device_id.clone(),
+        store_unreadable,
+    });
 
     // We ARE signed in. Best-effort: enrich the status with the user's
     // profile via `/api/v1/auth/users/me`. A failure here (network error, or

@@ -31,8 +31,10 @@ import {
   useRef,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import type { AuthStatus, AuthContextValue } from "../types";
 import { useRunnerTier } from "@/hooks/useRunnerTier";
+import { AUTH_STATUS_VERDICT_EVENT, AuthProbeLedger } from "@/lib/authProbeLedger";
 import { createLogger } from "@/lib/logger";
 import { withTimeout } from "@/lib/withTimeout";
 
@@ -130,6 +132,11 @@ export function AuthProvider({ children }: AuthProviderProps) {
   const refreshCallCountRef = useRef(0);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryAttemptRef = useRef(0);
+  const [probeLedger] = useState(() => new AuthProbeLedger());
+  // Newest probe already in flight when a signed-in verdict was applied (0 when
+  // the last verdict was not signed-in). Those probes have nothing left to
+  // resolve, so their timeouts must not restart the retry loop.
+  const signedInThroughProbeRef = useRef(0);
 
   // Log mount/unmount
   useEffect(() => {
@@ -157,28 +164,61 @@ export function AuthProvider({ children }: AuthProviderProps) {
    *
    * So: only a RESOLVED response mutates `authStatus`. An indeterminate one
    * leaves the previous state alone and schedules a backoff retry.
+   *
+   * The timeout bounds how long we WAIT, not how long an answer stays true. A
+   * reply that lands after it is still applied (see `AuthProbeLedger`), and the
+   * backend also pushes its verdict as an event, because command replies have
+   * been observed not to reach a busy page while events still did.
    */
-  const checkAuthStatusRef = useRef<(() => Promise<AuthStatus | null>) | null>(null);
-
-  const checkAuthStatus = useCallback(async () => {
-    log.debug("checkAuthStatus() called");
-    try {
-      setError(null);
-      const status = await withTimeout(
-        invoke<AuthStatus>("check_auth_status"),
-        AUTH_PROBE_TIMEOUT_MS,
-        "check_auth_status",
-      );
-      log.debug("checkAuthStatus() result:", status);
+  const applyVerdict = useCallback(
+    (probeId: number, status: AuthStatus, source: "reply" | "event"): boolean => {
+      if (!probeLedger.accept(probeId)) {
+        log.debug(`Ignoring superseded auth ${source} for probe #${probeId}`);
+        return false;
+      }
       if (retryTimerRef.current !== null) {
         clearTimeout(retryTimerRef.current);
         retryTimerRef.current = null;
       }
       retryAttemptRef.current = 0;
-      setAuthStatus(status);
+      signedInThroughProbeRef.current = status.authenticated ? probeLedger.latestIssued : 0;
+      setError(null);
+      setAuthStatus((prev) =>
+        // The event is sent before the profile lookup, so its missing `user`
+        // means "not looked up yet". Keep the profile already on screen.
+        source === "event" && status.authenticated && prev?.authenticated && !status.user
+          ? { ...status, user: prev.user }
+          : status,
+      );
       setProbeUnresolved(false);
-      return status;
+      setAuthResolving(false);
+      setLoading(false);
+      return true;
+    },
+    [probeLedger],
+  );
+
+  const checkAuthStatusRef = useRef<(() => Promise<AuthStatus | null>) | null>(null);
+
+  const checkAuthStatus = useCallback(async () => {
+    const probeId = probeLedger.issue();
+    log.debug(`checkAuthStatus() called (probe #${probeId})`);
+    try {
+      setError(null);
+      // Applied from the reply itself, not from the race below, so a reply that
+      // loses the race still counts.
+      const reply = invoke<AuthStatus>("check_auth_status", { probeId }).then((status) => {
+        log.debug("checkAuthStatus() result:", status);
+        applyVerdict(probeId, status, "reply");
+        return status;
+      });
+      return await withTimeout(reply, AUTH_PROBE_TIMEOUT_MS, "check_auth_status");
     } catch (err) {
+      if (probeLedger.isSettled(probeId) || probeId <= signedInThroughProbeRef.current) {
+        // Another answer already settled the state; only this reply is late.
+        log.debug(`Auth probe #${probeId} reply failed after the state was settled:`, err);
+        return null;
+      }
       // Indeterminate — keep whatever we knew before and try again shortly.
       log.error("Auth status probe failed (indeterminate — will retry):", err);
       setError(err as string);
@@ -196,13 +236,28 @@ export function AuthProvider({ children }: AuthProviderProps) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [applyVerdict, probeLedger]);
 
-  // `checkAuthStatus` is stable ([] deps); publish it for the retry timer,
+  // `checkAuthStatus` is stable (its deps never change); publish it for the retry timer,
   // which cannot close over the callback it is defined inside.
   useEffect(() => {
     checkAuthStatusRef.current = checkAuthStatus;
   }, [checkAuthStatus]);
+
+  // Declared before the mount probe so the subscription is requested first. A
+  // probe that still beats it is covered by its own reply and by the retries.
+  useEffect(() => {
+    const unlisten = listen<{ probe_id: number; status: AuthStatus }>(
+      AUTH_STATUS_VERDICT_EVENT,
+      ({ payload }) => {
+        applyVerdict(payload.probe_id, payload.status, "event");
+      },
+    );
+    unlisten.catch((err) => log.warn("Could not subscribe to auth verdict events:", err));
+    return () => {
+      unlisten.then((off) => off()).catch(() => {});
+    };
+  }, [applyVerdict]);
 
   // Never leave a retry armed past unmount (pop-out window closed mid-backoff).
   useEffect(
@@ -265,11 +320,14 @@ export function AuthProvider({ children }: AuthProviderProps) {
       });
     } finally {
       // An OPERATOR-requested sign-out is a definitive verdict — unlike a
-      // failed probe, it must reach the sign-in screen.
+      // failed probe, it must reach the sign-in screen, and a probe issued
+      // before it must not undo it.
+      probeLedger.supersedeAll();
+      signedInThroughProbeRef.current = 0;
       setProbeUnresolved(false);
       setLoading(false);
     }
-  }, []);
+  }, [probeLedger]);
 
   /**
    * Full sign-out that STOPS autonomous terminal sessions.
@@ -306,10 +364,12 @@ export function AuthProvider({ children }: AuthProviderProps) {
       });
     } finally {
       // Operator-requested — definitive, same as `logout`.
+      probeLedger.supersedeAll();
+      signedInThroughProbeRef.current = 0;
       setProbeUnresolved(false);
       setLoading(false);
     }
-  }, []);
+  }, [probeLedger]);
 
   /**
    * Check auth status on mount — Tier 2 only.
@@ -339,14 +399,16 @@ export function AuthProvider({ children }: AuthProviderProps) {
     // LONGER spurious sign-out prompt than before the retries existed.
     // eslint-disable-next-line react-hooks/set-state-in-effect -- must be set before the first probe's await, or the App gate renders LoginScreen for a frame
     setAuthResolving(true);
+    const firstProbeId = probeLedger.latestIssued + 1;
     const attempt = async (n: number) => {
-      if (cancelled) return;
+      // A late reply or a pushed verdict can settle the chain between attempts.
+      if (cancelled || probeLedger.isSettled(firstProbeId)) return;
       const status = await checkAuthStatus();
       // A non-null result is a definitive verdict — including a legitimate
       // `authenticated:false` from an explicit sign-out. Only a thrown/timed-out
       // probe (null) is worth retrying.
       if (cancelled) return;
-      if (status !== null) {
+      if (status !== null || probeLedger.isSettled(firstProbeId)) {
         setAuthResolving(false);
         return;
       }
@@ -374,7 +436,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       if (retryTimer) clearTimeout(retryTimer);
       setAuthResolving(false);
     };
-  }, [checkAuthStatus, isTier2, tierLoading]);
+  }, [checkAuthStatus, isTier2, probeLedger, tierLoading]);
 
   /**
    * Background recovery for an UNRESOLVED first probe.
