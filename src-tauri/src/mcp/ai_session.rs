@@ -1222,7 +1222,7 @@ pub(crate) async fn session_touched_files(
 pub(crate) async fn probe_commit_state(
     files: Vec<String>,
 ) -> Result<crate::git_status_subset::CommitState, (StatusCode, String)> {
-    tokio::task::spawn_blocking(move || commit_state_from_touched_files(files))
+    spawn_blocking_tracked(move || commit_state_from_touched_files(files))
         .await
         .map_err(|e| {
             (

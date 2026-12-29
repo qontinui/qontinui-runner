@@ -1115,17 +1115,21 @@ pub async fn retire_many_for_finish(
             .map(|_| NetsOutcome::unknown(why.clone()))
             .collect()
     };
-    let (ctx, jwt, base) =
-        match tokio::time::timeout(budget, tokio::task::spawn_blocking(read_context)).await {
-            Ok(Ok(parts)) => parts,
-            Ok(Err(e)) => return all_unknown(format!("the device context read panicked: {e}")),
-            Err(_) => {
-                return all_unknown(format!(
-                    "the device context read outlived the retire budget ({}s)",
-                    budget.as_secs()
-                ))
-            }
-        };
+    let (ctx, jwt, base) = match tokio::time::timeout(
+        budget,
+        qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(read_context),
+    )
+    .await
+    {
+        Ok(Ok(parts)) => parts,
+        Ok(Err(e)) => return all_unknown(format!("the device context read panicked: {e}")),
+        Err(_) => {
+            return all_unknown(format!(
+                "the device context read outlived the retire budget ({}s)",
+                budget.as_secs()
+            ))
+        }
+    };
     // No client-level timeout: every request carries its own [`CALL_CAP`].
     let client = match reqwest::Client::builder().build() {
         Ok(c) => c,

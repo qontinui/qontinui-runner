@@ -6,6 +6,7 @@
 //! channel, because `connect_with` owns the connection for exactly as long as
 //! its foreground closure runs.
 
+use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -335,7 +336,7 @@ async fn start_acp_session(
                 async move |req: ReadTextFileRequest, responder, _cx| {
                     // Blocking fs work stays off the connection's dispatch loop.
                     let root = fs_root.clone();
-                    let out = tokio::task::spawn_blocking(move || read_confined(&root, &req))
+                    let out = spawn_blocking_tracked(move || read_confined(&root, &req))
                         .await
                         .unwrap_or_else(|e| Err(fs_refusal(format!("read task failed: {e}"))));
                     match out {
@@ -348,7 +349,7 @@ async fn start_acp_session(
             .on_receive_request(
                 async move |req: WriteTextFileRequest, responder, _cx| {
                     let root = fs_root_w.clone();
-                    let out = tokio::task::spawn_blocking(move || write_confined(&root, &req))
+                    let out = spawn_blocking_tracked(move || write_confined(&root, &req))
                         .await
                         .unwrap_or_else(|e| Err(fs_refusal(format!("write task failed: {e}"))));
                     match out {

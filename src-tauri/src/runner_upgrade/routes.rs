@@ -212,7 +212,7 @@ async fn run_upgrade(
     let dir = sys::upgrades_dir();
     let listener_fds = super::listener_fds::registered();
     let guard_unit = req.guard_unit.clone();
-    let executed = tokio::task::spawn_blocking(move || {
+    let executed = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
         executor::execute(
             ExecuteParams {
                 report: &report,
@@ -327,7 +327,7 @@ pub async fn gather(
     let self_managed_fds = super::listener_fds::registered().len();
     let checked_at = super::record::rfc3339(chrono::Utc::now());
     let open_upgrades = super::record::open_upgrades(&sys::upgrades_dir(), chrono::Utc::now());
-    tokio::task::spawn_blocking(move || {
+    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
         preflight::evaluate(
             PreflightInputs {
                 candidate: &candidate,
