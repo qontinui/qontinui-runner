@@ -1364,10 +1364,12 @@ fn resolve_bash() -> Option<String> {
 }
 
 async fn poll_tenant(tenant: Uuid) -> Result<DesiredList, TenantPollStatus> {
-    let bearer = tokio::task::spawn_blocking(move || crate::auth::device_bearer_for(Some(&tenant)))
-        .await
-        .ok()
-        .flatten();
+    let bearer = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        crate::auth::device_bearer_for(Some(&tenant))
+    })
+    .await
+    .ok()
+    .flatten();
     let Some(bearer) = bearer else {
         return Err(TenantPollStatus::NoCredential);
     };
@@ -1409,7 +1411,7 @@ struct LogState {
 
 /// One reconcile pass.
 async fn reconcile_once(pg: &PgDb, log: &mut LogState) {
-    let bindings = tokio::task::spawn_blocking(read_bindings)
+    let bindings = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(read_bindings)
         .await
         .unwrap_or_else(|e| BindingsRead::Unknown(format!("binding read panicked: {e}")));
     let stored = match pg.get_all_stored_scheduled_tasks().await {
@@ -1440,14 +1442,16 @@ async fn reconcile_once(pg: &PgDb, log: &mut LogState) {
         }
     }
     let (workspace_root, bash) =
-        tokio::task::spawn_blocking(|| (read_workspace_root(), resolve_bash()))
-            .await
-            .unwrap_or_else(|e| {
-                (
-                    WorkspaceRootRead::Unknown(format!("settings read panicked: {e}")),
-                    None,
-                )
-            });
+        qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(|| {
+            (read_workspace_root(), resolve_bash())
+        })
+        .await
+        .unwrap_or_else(|e| {
+            (
+                WorkspaceRootRead::Unknown(format!("settings read panicked: {e}")),
+                None,
+            )
+        });
     let workspace_root_unknown = match &workspace_root {
         WorkspaceRootRead::Unknown(why) => Some(why.clone()),
         _ => None,

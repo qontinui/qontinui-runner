@@ -123,7 +123,7 @@ pub async fn idle_at_prompt_touches_handler(
         .map(|registry| registry.coord_sync().open_touches());
     // The grid observations take each pane's grid lock: keep them off the
     // async workers, as the touch watcher's own tick does.
-    let view = tokio::task::spawn_blocking(move || {
+    let view = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
         idle_touch_view(&manager, open_touches.as_deref(), filter.as_deref())
     })
     .await

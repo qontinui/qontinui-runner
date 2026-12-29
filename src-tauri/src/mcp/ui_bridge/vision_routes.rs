@@ -5271,21 +5271,23 @@ where
     let wants_props = components_needing_props(assertions);
     let lookup_pairs = pairs.clone();
     let (baselines, baseline_status) =
-        tokio::task::spawn_blocking(move || load_component_baselines(&store, &lookup_pairs))
-            .await
-            .unwrap_or_else(|e| {
-                let err = format!("baseline store read task failed: {e}");
-                let status = pairs
-                    .iter()
-                    .map(|(_, b)| {
-                        (
-                            b.clone(),
-                            (ComponentBaselineStatus::Unreadable, Some(err.clone())),
-                        )
-                    })
-                    .collect();
-                (std::collections::HashMap::new(), status)
-            });
+        qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+            load_component_baselines(&store, &lookup_pairs)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            let err = format!("baseline store read task failed: {e}");
+            let status = pairs
+                .iter()
+                .map(|(_, b)| {
+                    (
+                        b.clone(),
+                        (ComponentBaselineStatus::Unreadable, Some(err.clone())),
+                    )
+                })
+                .collect();
+            (std::collections::HashMap::new(), status)
+        });
 
     let mut captures = supplied.unwrap_or_default();
     let (to_fetch, mut capture_status) = plan_capture_fetches(&pairs, &captures, &baselines);
@@ -5425,7 +5427,7 @@ async fn vision_component_baseline_store_handler(
     };
     let store = baselines.0.clone();
     let summary = super::component_baseline_store::ComponentBaselineSummary::from(&baseline);
-    tokio::task::spawn_blocking(move || store.put(&baseline))
+    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || store.put(&baseline))
         .await
         .map_err(|e| {
             component_baseline_internal_error(format!("component baseline write task: {e}"))
@@ -5450,12 +5452,13 @@ async fn vision_component_baseline_get_handler(
 > {
     let store = baselines.0.clone();
     let name = q.name.clone();
-    let found = tokio::task::spawn_blocking(move || store.get(&name))
-        .await
-        .map_err(|e| {
-            component_baseline_internal_error(format!("component baseline read task: {e}"))
-        })?
-        .map_err(component_store_error)?;
+    let found =
+        qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || store.get(&name))
+            .await
+            .map_err(|e| {
+                component_baseline_internal_error(format!("component baseline read task: {e}"))
+            })?
+            .map_err(component_store_error)?;
     match found {
         Some(b) => Ok(Json(ApiResponse::success(b))),
         None => Err((
@@ -5477,12 +5480,13 @@ async fn vision_component_baselines_list_handler(
     (StatusCode, Json<ApiResponse<()>>),
 > {
     let store = baselines.0.clone();
-    let listing = tokio::task::spawn_blocking(move || store.list())
-        .await
-        .map_err(|e| {
-            component_baseline_internal_error(format!("component baseline list task: {e}"))
-        })?
-        .map_err(component_store_error)?;
+    let listing =
+        qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || store.list())
+            .await
+            .map_err(|e| {
+                component_baseline_internal_error(format!("component baseline list task: {e}"))
+            })?
+            .map_err(component_store_error)?;
     Ok(Json(ApiResponse::success(listing)))
 }
 

@@ -728,7 +728,7 @@ where
     let Some(guard) = InFlightRead::try_acquire(flag) else {
         return Err(RecordReadMiss::InFlight);
     };
-    let task = tokio::task::spawn_blocking(move || {
+    let task = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
         // Released when the read ENDS (or unwinds), not when the caller stops
         // waiting for it.
         let _guard = guard;
