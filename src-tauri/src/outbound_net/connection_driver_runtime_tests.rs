@@ -83,6 +83,21 @@ macro_rules! runtime {
     };
 }
 
+/// Wait until the only worker of a 1-worker runtime has run what was queued on
+/// it. A request returns as soon as its body is read, but the connection goes
+/// back to the pool a moment later, in a task on a runtime's own worker. On a
+/// loaded host the next request can win that race and open a second connection,
+/// which the accept counts below then report as a fixture error. Three round
+/// trips, because the hand-back takes more than one task turn.
+macro_rules! let_the_worker_catch_up {
+    ($rt:expr) => {
+        for _ in 0..3 {
+            $rt.block_on(async { tokio::spawn(async {}).await })
+                .expect("worker round trip");
+        }
+    };
+}
+
 /// Park the only worker of a 1-worker runtime; returns once it is parked.
 /// One worker, not two: with two, tokio may strand the second parker in a
 /// queue with no worker woken to run it.
@@ -124,12 +139,15 @@ fn a_pooled_connection_is_driven_by_the_runtime_that_opened_it() {
 
     // Open the connection from A, read the body so it returns to the pool.
     assert_eq!(rt_a.block_on(get(&shared, &url)), Ok("ok".into()));
+    let_the_worker_catch_up!(rt_a);
     // Control (i): from B on the pooled connection, A healthy.
     assert_eq!(
         rt_b.block_on(get(&shared, &url)),
         Ok("ok".into()),
         "control (i): a request from B on A's pooled connection succeeds while A is healthy"
     );
+    let_the_worker_catch_up!(rt_a);
+    let_the_worker_catch_up!(rt_b);
     assert_eq!(
         settled_accepts(&accepts),
         1,
