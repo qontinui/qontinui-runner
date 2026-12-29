@@ -89,8 +89,8 @@
 # because coord lands what agents push to `refs/agent/`.
 #
 # One kind of record brings code along: the second parent of `resolved/<n>` is the
-# head of a lane after its rebase. Those commits go to the lane's branch in a push
-# of their own, and that push is gated.
+# head of a lane after its rebase. What lands of it goes to the lane's branch in a
+# push of its own, and that push is gated.
 
 # Resolve the ref this push is measured against, for the repo at $1.
 # $2 — the commit the base must be an ancestry-relation of; defaults to HEAD.

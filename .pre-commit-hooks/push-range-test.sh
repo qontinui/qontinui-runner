@@ -29,6 +29,7 @@
 # TS-only ones — paid the full Rust gate. The first case below is that bug.
 
 set -uo pipefail
+exec </dev/null  # the hooks read git's ref list from stdin
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/push-range.sh
