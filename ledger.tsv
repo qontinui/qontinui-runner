@@ -1,3 +1,4 @@
 # lane ledger v1 lane=qontinui/qontinui-runner/auto-12
 # time	event	batch	stem	from	to	review_id	banner	tip	extra
 2026-12-29T07:30:59Z	open	1						e92c9cbe406ebdc0e9713db3e39a94645fe2bdc5	base=main
+2026-12-29T07:33:32Z	acquire	1	2026-12-27-the-runner-remediates-a-drift-that-coord-could-not-judge					e92c9cbe406ebdc0e9713db3e39a94645fe2bdc5	session=67d987b7-973a-40c5-9806-3c76856d35f2 device=bcf4751a worktree=/data/qontinui/agent-worktrees/01a2c035-bcac-74d1-824b-f34c8119995f/qontinui-runner
