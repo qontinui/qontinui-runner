@@ -698,7 +698,7 @@ impl ProcessFailureKind {
 ///   (`health_monitor::ui_thread_pumping`), plan
 ///   `2026-08-19-runner-blocked-ui-thread-cannot-be-closed` Phase 4. **Detect
 ///   and surface only**: see [`plan_action`] for why no action can help, and
-///   [`report_native_ui_thread_hang`] for the surface it does use.
+///   `crate::window_freeze_notice` for the surface it does use.
 /// * [`RecoveryReason::RendererMemoryPressure`] — the renderer-memory
 ///   self-watchdog (`crate::renderer_watchdog`), plan
 ///   `2026-06-09-runner-renderer-memory-watchdog-and-twin-slo` Phase 1. The
@@ -1100,17 +1100,7 @@ pub fn window_swap_report() -> LatchReport {
 /// attempt counter it belongs to.
 static EXHAUSTION_SURFACED: AtomicBool = AtomicBool::new(false);
 
-/// Same idea, one rung over: latches once the user has been told the native
-/// message loop is hung.
-///
-/// A **separate** latch from [`EXHAUSTION_SURFACED`], deliberately. The two
-/// incidents are independent (a dead WebView2 host and a blocked host thread
-/// are different failures with different text), so neither may silence the
-/// other. Cleared by [`clear_native_ui_thread_hang`] when the loop starts
-/// pumping again, which is that rung's equivalent of the incident reset.
-static NATIVE_HANG_SURFACED: AtomicBool = AtomicBool::new(false);
-
-/// And one more: latches once the user has been told a recovery run is
+/// Same idea: latches once the user has been told a recovery run is
 /// wedged — it has held the single-flight latch past the ladder's own maximum,
 /// blocked on the window system either before or after `destroy()` of the old
 /// main window.
@@ -1373,81 +1363,6 @@ fn surface_exhaustion_to_user(app: &tauri::AppHandle, attempts: u32) {
     }
 }
 
-/// The **third rung**: the native message loop has stopped pumping.
-///
-/// Called by `health_monitor`'s `WedgeKind::UiThread` detector once the probe
-/// has failed `WEDGE_FAILURE_THRESHOLD`-many consecutive samples, from that
-/// module's dedicated OS thread. Plan
-/// `2026-08-19-runner-blocked-ui-thread-cannot-be-closed`, Phase 4.
-///
-/// # Why this reports instead of recovering
-///
-/// [`plan_action`] maps [`RecoveryReason::NativeUiThreadHung`] to
-/// [`RecoveryAction::None`], so [`trigger_ui_recovery`] would (correctly) skip
-/// it as a no-op reason without telling anybody. Every rung of that ladder
-/// dispatches through the loop that is wedged, so attempting one would burn a
-/// timeout and change nothing — while spending attempt budget the
-/// [`LoopGuard`] is holding for a *real* webview crash, which is why this path
-/// deliberately does **not** consume it. What the user needs from this
-/// condition is the truth, delivered on a channel the hang cannot block.
-///
-/// # Which channels actually survive the hang
-///
-/// Checked in the plugin sources rather than assumed, because it decides
-/// whether this function does anything at all:
-///
-/// * **The breadcrumb** (`health_monitor`, `wedge-incidents.log`) always
-///   works — a plain file append from the monitor's own OS thread. It is the
-///   durable record, and the reason it matters is that `runner-lifecycle.log`
-///   is truncated at every runner startup, so a restart destroys the evidence
-///   of the wedge that provoked it.
-/// * **The notification** works on Windows 8+: `tauri-plugin-notification`'s
-///   `show()` goes to the OS toast API off the main thread.
-/// * **The dialog** does **not** work during the hang:
-///   `tauri-plugin-dialog`'s `show_message_dialog` wraps the whole call in
-///   `AppHandle::run_on_main_thread`, i.e. an enqueue onto the blocked loop.
-///   It is still dispatched (the enqueue is non-blocking and cannot make
-///   things worse) and will appear if the loop resumes — but it must never be
-///   counted on as *the* surface for this failure.
-///
-/// Best-effort by contract, like every other channel here.
-pub fn report_native_ui_thread_hang(app: &tauri::AppHandle, unresponsive_for_secs: u64) {
-    const TITLE: &str = "Qontinui Runner — the window has stopped responding";
-    let body = format!(
-        "The runner's window has not responded for {unresponsive_for_secs} seconds: its native \
-         message loop is blocked, so the window will not repaint and clicking it — including \
-         the X button — does nothing.\n\n\
-         Automation and the API on port 9876 are still running, and your sessions are NOT \
-         lost. The runner will not restart itself to clear this: that would destroy every \
-         session currently in flight.\n\n\
-         If the window does not come back on its own, end the Qontinui Runner process from \
-         Task Manager. An incident line has been written to wedge-incidents.log in the \
-         runner's dev-logs directory."
-    );
-
-    if surface_incident_to_user(
-        app,
-        &NATIVE_HANG_SURFACED,
-        TITLE,
-        &body,
-        IncidentChannels::NotificationAndDialog,
-    ) {
-        error!(
-            unresponsive_for_secs,
-            "Native UI thread hang surfaced to the user (notification always; dialog only if \
-             the loop resumes)"
-        );
-    }
-}
-
-/// Re-arm [`report_native_ui_thread_hang`] once the loop is pumping again.
-///
-/// Called from `health_monitor`'s recovery edge. Without it the first hang of
-/// a process's life would be the only one the user ever hears about.
-pub fn clear_native_ui_thread_hang() {
-    NATIVE_HANG_SURFACED.store(false, Ordering::SeqCst);
-}
-
 /// Which native channels [`surface_incident_to_user`] posts to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IncidentChannels {
@@ -1457,6 +1372,18 @@ enum IncidentChannels {
     /// The OS toast alone — for an incident whose text would be wrong by the
     /// time a loop-queued dialog could appear.
     NotificationOnly,
+}
+
+/// Post an OS notification. It goes to the OS off the main thread, so it works
+/// while that thread is blocked. A server-mode runner has no desktop for it.
+pub fn notify(app: &tauri::AppHandle, title: &str, body: &str) {
+    use tauri_plugin_notification::NotificationExt;
+    if is_server_mode() {
+        return;
+    }
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
+        warn!(error = %e, "UI incident: could not post the notification");
+    }
 }
 
 /// The one place an incident becomes an OS-native notification (+ dialog).
@@ -1482,12 +1409,7 @@ fn surface_incident_to_user(
         return false;
     }
 
-    {
-        use tauri_plugin_notification::NotificationExt;
-        if let Err(e) = app.notification().builder().title(title).body(body).show() {
-            warn!(error = %e, "UI incident: could not post the notification");
-        }
-    }
+    notify(app, title, body);
 
     if channels == IncidentChannels::NotificationAndDialog {
         use tauri_plugin_dialog::DialogExt;
@@ -2019,7 +1941,7 @@ async fn settle_late_pong(
 /// neither state is there a live webview to render a banner — and the
 /// supervisor is dev-only and must never carry user-facing behaviour (module
 /// docs). So it goes through [`surface_incident_to_user`], like the exhaustion
-/// and native-hang incidents, but **toast only**: the toast is posted off the
+/// incident, but **toast only**: the toast is posted off the
 /// main thread, whereas a dialog would be queued onto the stuck loop and could
 /// appear only after the wedge had ended — telling the user to end a process
 /// that had already recovered. Plan
@@ -3991,19 +3913,15 @@ mod tests {
     }
 
     #[test]
-    fn native_hang_surfacing_latch_is_independent_of_the_exhaustion_latch() {
-        // Two independent failures: a dead WebView2 host and a blocked host
-        // thread. Neither may silence the other's one-shot user notice.
-        EXHAUSTION_SURFACED.store(true, Ordering::SeqCst);
-        NATIVE_HANG_SURFACED.store(false, Ordering::SeqCst);
-        clear_native_ui_thread_hang();
-        assert!(!NATIVE_HANG_SURFACED.load(Ordering::SeqCst));
-        assert!(
-            EXHAUSTION_SURFACED.load(Ordering::SeqCst),
-            "clearing the native-hang latch must not clear the exhaustion latch"
-        );
-        // Leave the shared statics as we found them for the other tests.
-        EXHAUSTION_SURFACED.store(false, Ordering::SeqCst);
+    fn a_freeze_opens_no_dialog() {
+        // A dialog waits for the thread that is stuck, so it would open when the
+        // freeze is over and tell the user to wait for it.
+        let notice = include_str!("window_freeze_notice.rs");
+        let code = notice.split("\nmod tests {").next().expect("the code");
+        assert!(code.contains("notify(app, &title, &body)"), "told here");
+        for dialog in [".dialog()", "tauri_plugin_dialog"] {
+            assert!(!code.contains(dialog), "{dialog}");
+        }
     }
 
     #[tokio::test]

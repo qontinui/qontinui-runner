@@ -13,8 +13,9 @@
  *    the mount's ring read (a flow-control reset) and the attach reached no
  *    handler, and `nextExpectedOffset` was still null, so nothing noticed the
  *    hole. The grid paint that follows already shows those bytes, so the fix
- *    must not replay them either. See {@link PaneOutputStream.applyMountRing}
- *    and {@link PaneOutputStream.lateAttachSettled}.
+ *    must not replay them behind it either. See
+ *    {@link PaneOutputStream.applyMountRing} and
+ *    {@link PaneOutputStream.paintSettled}.
  *
  * The component keeps the side effects that need the backend: the resync's
  * ring read and write, and the flush. This class owns the bookkeeping those
@@ -51,11 +52,15 @@ export interface PaneOutputHooks {
   scheduleFlush(): void;
 }
 
-/** {@link PaneOutputStream.lateAttachSettled}'s result. */
-export interface LateAttachResult {
+/** How often, and how far apart, {@link PaneOutputStream.receivedThrough} looks. */
+const CATCH_UP_LOOKS = 5;
+const CATCH_UP_LOOK_MS = 20;
+
+/** {@link PaneOutputStream.paintSettled}'s result. */
+export interface PaintSettled {
   /** Bytes the snapshot is behind the mount ring's end; replayed by resync. */
   behind: number;
-  /** Bytes the paint showed past what the pane had written: never parsed. */
+  /** Bytes only the paint showed, for want of the ring: never parsed. */
   skipped: number;
 }
 
@@ -71,15 +76,17 @@ export class PaneOutputStream {
   backendReady = false;
   /** A resync's ring read is in flight. The component sets this. */
   resyncInFlight = false;
-  /** A late attach is holding live chunks until its grid paint lands. */
+  /** Live chunks are held until the mount's grid paint lands. */
   private awaitingPaint = false;
-  /** A resync was asked for while the late attach waited; run it once the paint settles. */
+  /** The handler was registered after the mount ring read ({@link beginLateAttach}). */
+  private attachedLate = false;
+  /** A resync was asked for while the paint was awaited; run it once the paint settles. */
   private resyncDeferred = false;
   /** Exclusive end of the newest ring replay written into the pane. */
   replayedThrough = 0;
   /** Exclusive end of the bytes the pane has (ring replays plus live chunks). */
   writtenThrough = 0;
-  /** Exclusive end of the last chunk observed. `null` means no baseline yet, so no gap can be seen. */
+  /** Exclusive end of the last chunk observed. `null` means there is no baseline yet. */
   nextExpectedOffset: number | null = null;
 
   constructor(
@@ -90,11 +97,13 @@ export class PaneOutputStream {
   /** Route one received chunk, and do the bookkeeping that route needs. */
   receive(chunk: OffsetChunk): ReceiveRoute {
     const { bytes, offset } = chunk;
-    // Emission-gap detection: the runner gates webview emission (never the PTY
-    // read) under backpressure, so a dropped chunk shows up as the next one
-    // starting past the end of the last. Pre-ready holes are covered wholesale
-    // by the mount ring replay, so only a ready pane looks.
-    const gapDetected = this.backendReady && isEmissionGap(this.nextExpectedOffset, offset);
+    // Gap detection: the runner gates webview emission (never the PTY read)
+    // under backpressure, and this pane drops what comes while it is hidden, so
+    // the next chunk can start past what the pane has. Before the pane is
+    // ready, `drainPending` looks instead.
+    const gapDetected = this.backendReady && isEmissionGap(this.writtenThrough, offset);
+    // A resync under way fills every gap but one that has only just opened.
+    const newGap = isEmissionGap(this.nextExpectedOffset, offset);
     // Advance in EVERY tier, hidden included: it is what stops the first chunk
     // after a reveal from reading as a fresh gap.
     if (offset !== undefined) {
@@ -105,7 +114,7 @@ export class PaneOutputStream {
       paused: this.hooks.isPaused(),
       backendReady: this.backendReady,
       gapDetected,
-      // A late attach holds like a resync does, until its paint lands.
+      // An awaited paint holds like a resync does, until it lands.
       resyncInFlight: this.resyncInFlight || this.awaitingPaint,
     });
 
@@ -123,9 +132,9 @@ export class PaneOutputStream {
     if (!this.hooks.hasBackend()) return "discard";
     if (route === "hold") {
       this.held.push(chunk);
-      // While a late attach waits for its paint, a gap is the paint's to
-      // settle: a resync now would replay bytes the paint is about to show.
-      if (gapDetected && !this.awaitingPaint) this.hooks.requestResync();
+      // While the paint is awaited, a gap is the paint's to settle: a resync
+      // now would replay bytes the paint is about to show.
+      if (!this.awaitingPaint && (newGap || !this.resyncInFlight)) this.hooks.requestResync();
       return route;
     }
     // A chunk emitted before a ring snapshot can still be DELIVERED after the
@@ -147,7 +156,7 @@ export class PaneOutputStream {
    * Seeding the offsets is what makes a late attach safe. The ring read reset
    * the runner's counters. Anything sent after it that reached no handler
    * leaves the first live chunk starting past `endOffset`, which reads as a
-   * gap, and a late attach that cannot paint ({@link lateAttachSettled})
+   * gap, and a late attach that cannot paint ({@link paintSettled})
    * replays from `writtenThrough`, so it starts exactly where this ring ended.
    */
   applyMountRing(endOffset: number): void {
@@ -159,26 +168,90 @@ export class PaneOutputStream {
   /**
    * The backend is ready: stage every chunk buffered during init (trimmed
    * against the mount ring, acked in full) and start routing live chunks to
-   * the write path. Returns the bytes drained. The caller flushes
+   * the write path. Returns the bytes buffered. The caller flushes
    * synchronously, so they land right behind the ring replay.
+   *
+   * There can be a hole behind the ring: while no pane shows a terminal, the
+   * runner sends nothing of it, and it may print between the mount's ring read
+   * and the moment the runner learns of this pane. What follows the hole stays
+   * held until a resync has filled it.
    */
   drainPending(): number {
-    let drained = 0;
-    for (const c of this.pending) {
-      this.queue.stageChunk(c, this.replayedThrough);
-      this.advanceWritten(c);
-      drained += c.bytes.length;
-    }
+    const received = this.pending.reduce((bytes, c) => bytes + c.bytes.length, 0);
+    this.held = this.pending;
     this.pending = [];
     this.backendReady = true;
-    return drained;
+    if (!this.drainHeld()) this.hooks.requestResync();
+    return received;
+  }
+
+  /**
+   * A cold mount is about to request the grid snapshot it paints. Live chunks
+   * are held from here until {@link paintSettled}: one written before the paint
+   * and past the snapshot would be painted over, and nothing repeats it.
+   *
+   * Its handler was registered before the mount ring was read, so what the
+   * snapshot shows is in the pane, held here, on its way here, or was never sent.
+   */
+  holdForPaint(): void {
+    this.awaitingPaint = true;
+  }
+
+  /**
+   * Resolves once the pane has received everything a snapshot at
+   * `snapshotOffset` shows, or after a tenth of a second.
+   *
+   * The grid absorbs a chunk before the runner emits it, and an answer can
+   * overtake an event, so the last bytes of a snapshot may still be on their way
+   * when it arrives. Waiting for them saves a read of the whole ring, which
+   * brings whatever has not come by then (`RingResync.writeThrough`). For a cold
+   * mount only: what a late attach has missed never comes.
+   *
+   * It looks again and again because one long timer that came due while the page
+   * was busy may run before the events that arrived meanwhile.
+   */
+  async receivedThrough(snapshotOffset: number | undefined): Promise<void> {
+    const missing = () => (this.nextExpectedOffset ?? 0) < (snapshotOffset ?? 0);
+    for (let look = 0; look < CATCH_UP_LOOKS && missing(); look++) {
+      await new Promise((resolve) => setTimeout(resolve, CATCH_UP_LOOK_MS));
+    }
+  }
+
+  /**
+   * Stage the part of the held chunks that a snapshot at `snapshotOffset`
+   * already shows. The caller flushes it and THEN paints: the paint restores
+   * the screen, but only what was written puts the lines it scrolled off into
+   * the scrollback, and only that is parsed for shell marks and for what the
+   * program asks the terminal. Stops at a hole.
+   *
+   * The snapshot's offset is a point where no escape sequence or character is
+   * open, so a chunk may be cut there.
+   */
+  catchUpTo(snapshotOffset: number): void {
+    const shown: OffsetChunk[] = [];
+    let rest = this.held;
+    while (rest.length > 0) {
+      const { bytes, offset } = rest[0];
+      if (offset === undefined || offset >= snapshotOffset) break;
+      const cut = snapshotOffset - offset;
+      shown.push({ bytes: bytes.subarray(0, cut), offset });
+      rest = rest.slice(1);
+      if (cut < bytes.length) {
+        rest = [{ bytes: bytes.subarray(cut), offset: snapshotOffset }, ...rest];
+        break;
+      }
+    }
+    const drained = drainHeldChunks(shown, this.writtenThrough, this.replayedThrough);
+    this.held = [...drained.reheld, ...rest];
+    this.writtenThrough = drained.writtenThrough;
+    this.queue.stage(drained.writable, drained.receivedBytes);
   }
 
   /**
    * The reconnect path is about to register its output handler, AFTER the
    * mount ring read (it defers the handler past the bootstrap resize) and
    * BEFORE it requests the grid snapshot it paints. Live chunks are held from
-   * here until {@link lateAttachSettled}, so none races the paint.
+   * here until {@link paintSettled}, so none races the paint.
    *
    * That snapshot request also resets the runner's flow-control counters
    * (`terminal_get_grid` with `resetFlowControl`), and {@link lateAttach}
@@ -193,6 +266,7 @@ export class PaneOutputStream {
    */
   beginLateAttach(): void {
     this.awaitingPaint = true;
+    this.attachedLate = true;
   }
 
   /**
@@ -223,19 +297,25 @@ export class PaneOutputStream {
   }
 
   /**
-   * Whether a resync may run now. While a late attach waits for its paint it
-   * may not: its ring replay would start at the mount ring's end, under bytes
-   * the paint is about to show. The request is remembered instead, and
-   * {@link lateAttachSettled} issues it once the offsets reflect the paint.
+   * Whether a resync may run now. While the paint is awaited it may not: its
+   * ring replay would start at the mount ring's end, under bytes the paint is
+   * about to show. The request is remembered instead, and {@link paintSettled}
+   * issues it once the offsets reflect the paint.
    */
   mayResyncNow(): boolean {
     if (!this.awaitingPaint) return true;
-    this.resyncDeferred = true;
+    this.resyncOncePainted();
     return false;
   }
 
+  /** Ask for a resync when the awaited paint has settled. */
+  resyncOncePainted(): void {
+    this.resyncDeferred = true;
+  }
+
   /**
-   * The reconnect path's grid paint landed, or was skipped.
+   * The mount's grid paint landed, or was skipped: held chunks go out, and live
+   * ones are written again. Nothing happens unless the paint was awaited.
    *
    * `snapshotOffset` is the snapshot's `stream_offset`: where the grid had
    * absorbed the stream, at a point no escape sequence was open.
@@ -255,18 +335,20 @@ export class PaneOutputStream {
    *   it (`196m`) as text. Anchored at the snapshot, the next chunk reads as a
    *   hole, and the resync replays from the boundary. Those bytes, [snapshot,
    *   ring end), were also written by the mount ring replay, so they may
-   *   appear twice in scrollback (a known limitation, like the scrollback
-   *   hole `TerminalSession::grid_snapshot` documents).
+   *   appear twice in scrollback (a known limitation).
    * - Not painted: replay from the mount ring's end, by resync, unless the
-   *   snapshot proves nothing was produced since the ring.
+   *   snapshot proves the pane has everything. Without a snapshot only a late
+   *   attach replays: a cold mount sees a hole in front of what it holds.
    *
    * Returns how far the snapshot is BEHIND the mount ring's end (`behind`, 0
    * normally: a positive value is replayed from the snapshot by the resync
    * requested here, and the caller logs it), and how many bytes the paint
-   * SKIPPED past what the pane had written (`skipped`): shown by the paint,
-   * never parsed, so whatever OSC 633 marks they carried are lost to the pane.
+   * SKIPPED past what the pane had written (`skipped`, 0 unless the ring could
+   * not be read): shown by the paint, never parsed, so whatever OSC 633 marks
+   * they carried are lost to the pane.
    */
-  lateAttachSettled(painted: boolean, snapshotOffset: number | undefined): LateAttachResult {
+  paintSettled(painted: boolean, snapshotOffset: number | undefined): PaintSettled {
+    if (!this.awaitingPaint) return { behind: 0, skipped: 0 };
     this.awaitingPaint = false;
     const deferred = this.resyncDeferred;
     this.resyncDeferred = false;
@@ -284,8 +366,9 @@ export class PaneOutputStream {
       return { behind, skipped };
     }
     const noneHeld = this.drainHeld();
-    const nothingMissed = snapshotOffset !== undefined && snapshotOffset <= this.writtenThrough;
-    if (!noneHeld || !nothingMissed || deferred) this.hooks.requestResync();
+    const missed =
+      snapshotOffset === undefined ? this.attachedLate : snapshotOffset > this.writtenThrough;
+    if (!noneHeld || missed || deferred) this.hooks.requestResync();
     return { behind: 0, skipped: 0 };
   }
 
@@ -298,9 +381,11 @@ export class PaneOutputStream {
 
   /**
    * Drain held chunks up to the first remaining hole, staging them (acked in
-   * full). Returns whether nothing is left held.
+   * full). Returns whether nothing is left held. Chunks held for the paint stay:
+   * a resync that was under way when it was requested would put them under it.
    */
   drainHeld(): boolean {
+    if (this.awaitingPaint) return true;
     const drained = drainHeldChunks(this.held, this.writtenThrough, this.replayedThrough);
     this.held = drained.reheld;
     this.writtenThrough = drained.writtenThrough;
@@ -316,6 +401,7 @@ export class PaneOutputStream {
    * hole may precede it (spliced beats frozen), acked in full.
    */
   releaseHeld(): void {
+    if (this.awaitingPaint) return;
     const rest = this.held;
     this.held = [];
     for (const c of rest) {

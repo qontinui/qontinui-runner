@@ -37,7 +37,7 @@ use crate::executor::{
 /// * `Err(String)` - Error if executor not running or workflow ID missing
 ///
 /// `async` with a blocking body: every command here waits on the bridge, and a
-/// sync command would wait on the main thread (plan
+/// sync command would hold up the ones behind it (plan
 /// `2026-11-04-runner-wedge-detector-reads-a-boot-as-a-wedge-and-never-bound-is-silent`
 /// Phase 3).
 #[tauri::command]

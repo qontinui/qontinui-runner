@@ -109,11 +109,12 @@ pub fn executor_lifecycle_lock() -> &'static tokio::sync::Mutex<()> {
 
 /// Run a blocking bridge operation off the calling thread.
 ///
-/// Tauri 2 runs a SYNC `#[tauri::command]` on the main (UI) thread, and every
+/// A SYNC `#[tauri::command]` holds up every command behind it
+/// (`command_lane.rs`), and every
 /// bridge helper here can wait: on the per-bridge lock while another caller's
 /// `send_command_and_wait` is in flight (up to its timeout), or on the Python
 /// round-trip itself. A command that touches the bridge is therefore `async`
-/// and runs its body through this, which keeps the main thread pumping (plan
+/// and runs its body through this, which lets the others go on (plan
 /// `2026-11-04-runner-wedge-detector-reads-a-boot-as-a-wedge-and-never-bound-is-silent`
 /// Phase 3: the post-boot ~45 s UI-thread freeze).
 pub async fn run_bridge_blocking<F, R>(f: F) -> Result<R, String>
@@ -412,9 +413,10 @@ mod tests {
         out
     }
 
-    /// Tauri 2 runs a SYNC `#[tauri::command]` on the main thread, so a sync
-    /// command that waits on the bridge freezes the window for as long as the
-    /// bridge is busy: the ~45 s post-boot freeze of plan
+    /// A SYNC `#[tauri::command]` that waits on the bridge holds up every
+    /// command behind it (`command_lane.rs`) for as long as the bridge is busy.
+    /// When such commands still ran on the main thread, one froze the window:
+    /// the ~45 s post-boot freeze of plan
     /// `2026-11-04-runner-wedge-detector-reads-a-boot-as-a-wedge-and-never-bound-is-silent`
     /// Phase 3 was `start_python_executor`. Such a command must be `async` and
     /// run its body through `run_bridge_blocking`. This pins it source-wide,
@@ -465,8 +467,8 @@ mod tests {
         );
         assert!(
             offenders.is_empty(),
-            "sync #[tauri::command]s that wait on the Python bridge (run on the \
-             main thread; make them async + run_bridge_blocking): {:#?}",
+            "sync #[tauri::command]s that wait on the Python bridge (they hold \
+             up every command behind them; make them async + run_bridge_blocking): {:#?}",
             offenders
         );
     }
