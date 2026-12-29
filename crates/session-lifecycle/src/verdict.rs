@@ -778,7 +778,12 @@ impl VerdictSlot {
                     )
                     && source != Source::Transcript;
                 if successor {
-                    level.reported <= hl.reported
+                    // Its screen going quiet ends it: a shell printed and
+                    // is back at its prompt.
+                    let quiet = self.live(Source::ScreenStability, now).is_some_and(|s| {
+                        s.state == AgentState::TurnEnded && s.reported >= level.reported
+                    });
+                    level.reported <= hl.reported || quiet
                 } else {
                     level.since <= hl.reported || (hl.fresh(higher, now) && expressible)
                 }

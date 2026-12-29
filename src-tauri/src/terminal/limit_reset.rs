@@ -35,6 +35,13 @@ use super::limit_stop::{LimitStop, LimitStopRead};
 /// probe and the CLI's own clock need not agree to the second.
 pub(crate) const LIMIT_RESET_MARGIN_MS: i64 = 120_000;
 
+/// A reset this close is waited for, not migrated away from, while the runner's
+/// own continue is on. Claude Code arms a countdown at a limit stop and, unless
+/// it is cancelled, continues the session when the limit resets; a migration
+/// keeps the old pane until the new one is proven, so one still running then
+/// would leave two panes on one conversation.
+pub(crate) const RESET_IMMINENT_MS: i64 = 300_000;
+
 /// Continue attempts per stop (one `entry_uuid`) before the runner stops
 /// trying. An attempt is spent only when the idle watcher ends without the
 /// prompt in the pane (it gave up, the pane went away, or the write failed).
@@ -241,7 +248,8 @@ pub(crate) struct HintInputs {
 pub(crate) enum ParkReason {
     /// The probe could not say whether the account is exhausted.
     ProbeUnknown,
-    /// The probe says not exhausted but the stop's `resetsAt` is still ahead.
+    /// The stop's `resetsAt` is still ahead and the probe says not exhausted, or
+    /// the reset is within [`RESET_IMMINENT_MS`] (or only just past).
     NotYetReset,
     /// Still exhausted and auto-migration is off.
     AutoMigrateOff,
@@ -416,7 +424,26 @@ pub(crate) fn decide(i: &HintInputs) -> LimitAction {
             if i.probe.known_exhausted || i.probe.unknown {
                 // An unknown probe beside a reset still ahead: the stop itself
                 // says the account is limited, as an errored probe row does.
-                return migrate_or_park(i, Some(exhausted_park_due_at(stop, &i.probe, i.now_ms)));
+                let due_at_ms = exhausted_park_due_at(stop, &i.probe, i.now_ms);
+                // `due_at_ms` counts the probe's window too: a countdown that
+                // fires into a longer one continues nothing.
+                // Waiting is only a choice where a migration was the other one,
+                // and only where the runner itself continues a session whose
+                // countdown was cancelled.
+                let countdown_possible = stop
+                    .resets_at_ms
+                    .is_some_and(|r| i.now_ms <= r + LIMIT_RESET_MARGIN_MS);
+                if can_migrate(i)
+                    && i.auto_continue
+                    && countdown_possible
+                    && due_at_ms <= i.now_ms + RESET_IMMINENT_MS + LIMIT_RESET_MARGIN_MS
+                {
+                    return LimitAction::Park {
+                        due_at_ms,
+                        reason: ParkReason::NotYetReset,
+                    };
+                }
+                return migrate_or_park(i, Some(due_at_ms));
             }
             if !reset_passed {
                 // The probe and the stop disagree: wait for the stop's reset.
@@ -445,11 +472,16 @@ fn migrated_since(stop: &LimitStop, migrated_at_ms: Option<i64>) -> Option<i64> 
     migrated_at_ms.filter(|m| stop.stopped_at_ms.is_none_or(|s| s <= *m))
 }
 
+/// The migration switch is on and there is another account to move to.
+fn can_migrate(i: &HintInputs) -> bool {
+    i.auto_migrate && i.config_dir_count >= 2
+}
+
 /// `action` (a probe-unknown park) when its re-entry can lead anywhere: a
 /// continue, or a migration once the probe answers exhausted (an errored probe
 /// is often the limit itself).
 fn retry_or_skip(i: &HintInputs, action: LimitAction) -> LimitAction {
-    if i.auto_continue || (i.auto_migrate && i.config_dir_count >= 2) {
+    if i.auto_continue || can_migrate(i) {
         action
     } else {
         LimitAction::Skip(SkipReason::ContinueDisabled)
