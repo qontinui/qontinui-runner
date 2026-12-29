@@ -1,3 +1,4 @@
 # lane ledger v1 lane=qontinui/qontinui-runner/auto-15
 # time	event	batch	stem	from	to	review_id	banner	tip	extra
 2026-12-29T12:42:58Z	open	1						0e31311987a71b6e3da39c68c8a92aa14d00ffd6	base=main
+2026-12-29T12:46:25Z	acquire	1	2026-11-09-runner-test-git-helpers-inherit-a-hooks-repo-local-git-env					0e31311987a71b6e3da39c68c8a92aa14d00ffd6	session=2f1ac505-894f-4af0-a6ac-29f0d7fe79a9 device=bcf4751a worktree=/data/qontinui/agent-worktrees/01a2c1c6-2637-75b2-9f37-9b24fedc9aa2/qontinui-runner
