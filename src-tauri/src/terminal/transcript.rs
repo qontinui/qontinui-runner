@@ -1738,26 +1738,138 @@ pub(crate) fn is_workflow_session_marker(content: &str) -> bool {
 
 /// Format messages as readable conversation text suitable for `inline_context`.
 pub fn extract_text_from_messages(messages: &[TranscriptMessage]) -> String {
-    let mut parts = Vec::new();
-
+    let mut out = String::new();
     for msg in messages {
-        let role = match msg.msg_type.as_str() {
-            "user" => "User",
-            "assistant" => "Assistant",
-            _ => &msg.msg_type,
-        };
+        append_message_text(&mut out, msg);
+    }
+    out
+}
 
-        // Include plan content if present
-        if let Some(ref plan) = msg.plan_content {
-            parts.push(format!("## {} (Plan)\n\n{}", role, plan));
+/// Append one message to an [`extract_text_from_messages`] rendering.
+fn append_message_text(out: &mut String, msg: &TranscriptMessage) {
+    let role = match msg.msg_type.as_str() {
+        "user" => "User",
+        "assistant" => "Assistant",
+        _ => &msg.msg_type,
+    };
+    let mut part = |heading: &str, body: &str| {
+        if !out.is_empty() {
+            out.push_str("\n\n---\n\n");
         }
+        out.push_str("## ");
+        out.push_str(role);
+        out.push_str(heading);
+        out.push_str("\n\n");
+        out.push_str(body);
+    };
+    // Include plan content if present
+    if let Some(ref plan) = msg.plan_content {
+        part(" (Plan)", plan);
+    }
+    if !msg.text.trim().is_empty() {
+        part("", &msg.text);
+    }
+}
 
-        if !msg.text.trim().is_empty() {
-            parts.push(format!("## {}\n\n{}", role, msg.text));
+/// Extracted text [`read_search_text`] keeps per transcript.
+pub const SEARCH_TEXT_CAP_BYTES: usize = 16 * 1024 * 1024;
+/// Longest JSONL line [`read_search_text`] holds in memory; a longer one is
+/// skipped.
+pub const SEARCH_LINE_CAP_BYTES: usize = 16 * 1024 * 1024;
+
+/// One transcript's searchable text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchText {
+    /// What [`extract_text_from_messages`] renders, or a prefix / subset of it.
+    pub text: String,
+    /// Some of the conversation is NOT in `text` (a cap was reached), so a term
+    /// it lacks may still be in the transcript.
+    pub capped: bool,
+}
+
+/// The text `transcript_search` matches against, streamed line by line in
+/// bounded memory. Same text as [`read_transcript_file`] +
+/// [`extract_text_from_messages`] unless `capped`. The viewer's readers are
+/// separate and uncapped.
+pub fn read_search_text(file_path: &Path) -> Result<SearchText, String> {
+    read_search_text_within(file_path, SEARCH_TEXT_CAP_BYTES, SEARCH_LINE_CAP_BYTES)
+}
+
+/// [`read_search_text`] under explicit caps — the tested core.
+fn read_search_text_within(
+    file_path: &Path,
+    text_cap: usize,
+    line_cap: usize,
+) -> Result<SearchText, String> {
+    use std::io::{BufRead, Read};
+    let failed =
+        |e: &dyn std::fmt::Display| format!("Failed to read session file {file_path:?}: {e}");
+    let file = fs::File::open(file_path).map_err(|e| failed(&e))?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = Vec::new();
+    let mut out = SearchText {
+        text: String::new(),
+        capped: false,
+    };
+    loop {
+        line.clear();
+        // One byte past the cap tells a line at the cap from a longer one.
+        let read = reader
+            .by_ref()
+            .take(line_cap as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .map_err(|e| failed(&e))?;
+        if read == 0 {
+            return Ok(out);
+        }
+        if read > line_cap && line.last() != Some(&b'\n') {
+            out.capped = true;
+            skip_rest_of_line(&mut reader).map_err(|e| failed(&e))?;
+            continue;
+        }
+        let trimmed = std::str::from_utf8(&line).map_err(|e| failed(&e))?.trim();
+        // Blank and malformed lines are skipped, as in `read_transcript_file`.
+        let Ok(record) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let message = match record.get("type").and_then(|t| t.as_str()) {
+            Some("user") => parse_user_record(&record),
+            Some("assistant") => parse_assistant_record(&record),
+            _ => None,
+        };
+        if let Some(message) = message {
+            append_message_text(&mut out.text, &message);
+        }
+        if out.text.len() > text_cap {
+            let mut end = text_cap;
+            while !out.text.is_char_boundary(end) {
+                end -= 1;
+            }
+            out.text.truncate(end);
+            out.capped = true;
+            return Ok(out);
         }
     }
+}
 
-    parts.join("\n\n---\n\n")
+/// Consume up to and including the next newline without keeping it.
+fn skip_rest_of_line(reader: &mut impl std::io::BufRead) -> std::io::Result<()> {
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            return Ok(());
+        }
+        if let Some(newline) = buf.iter().position(|b| *b == b'\n') {
+            reader.consume(newline + 1);
+            return Ok(());
+        }
+        let all = buf.len();
+        reader.consume(all);
+    }
 }
 
 /// Parse a `last_modified` string back into a `DateTime<Utc>`.
@@ -3317,6 +3429,74 @@ mod tests {
         assert!(text.contains("Build a calculator"));
         assert!(text.contains("## Assistant"));
         assert!(text.contains("I'll create a calculator app."));
+    }
+
+    fn search_fixture() -> String {
+        [
+            r#"{"type":"user","uuid":"u1","timestamp":"t","message":{"role":"user","content":"Build a calculator 😀"}}"#,
+            r#"{"type":"progress","uuid":"p1"}"#,
+            "not json",
+            "",
+            r#"{"type":"assistant","uuid":"a1","timestamp":"t","message":{"role":"assistant","content":[{"type":"text","text":"On it."},{"type":"tool_use","id":"x","name":"Bash","input":{}}]}}"#,
+            r#"{"type":"user","uuid":"u2","timestamp":"t","planContent":"The plan","message":{"role":"user","content":"Go"}}"#,
+        ]
+        .join("\n")
+    }
+
+    fn search_file(content: &[u8]) -> tempfile::NamedTempFile {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), content).unwrap();
+        file
+    }
+
+    #[test]
+    fn search_text_is_what_the_viewer_renders() {
+        let crlf = search_fixture().replace('\n', "\r\n") + "\r\n";
+        for content in [search_fixture(), crlf] {
+            let file = search_file(content.as_bytes());
+            let messages = read_transcript_file(file.path()).unwrap();
+            assert_eq!(messages.len(), 3);
+            let got = read_search_text(file.path()).unwrap();
+            assert_eq!(got.text, extract_text_from_messages(&messages));
+            assert!(got.text.contains("## User (Plan)\n\nThe plan"));
+            assert!(!got.capped);
+        }
+    }
+
+    #[test]
+    fn search_text_stops_at_the_text_cap_on_a_char_boundary() {
+        let file = search_file(search_fixture().as_bytes());
+        let whole = read_search_text(file.path()).unwrap().text;
+        for cap in 0..=whole.len() {
+            let got = read_search_text_within(file.path(), cap, 4096).unwrap();
+            assert!(whole.starts_with(&got.text) && got.text.len() <= cap);
+            assert!(got.text.len() + 4 > cap, "a cut loses less than one char");
+            assert_eq!(got.capped, cap < whole.len());
+        }
+    }
+
+    #[test]
+    fn search_text_skips_an_over_long_line_and_reads_the_rest() {
+        let long = format!(
+            r#"{{"type":"user","uuid":"u","timestamp":"t","message":{{"role":"user","content":"{}"}}}}"#,
+            "x".repeat(50_000)
+        );
+        let file = search_file(format!("{long}\n{}\n{long}", search_fixture()).as_bytes());
+        let got = read_search_text_within(file.path(), 1 << 20, 4096).unwrap();
+        assert!(got.capped);
+        assert!(got.text.contains("Build a calculator") && got.text.contains("Go"));
+        assert!(!got.text.contains("xxx"));
+        // A line of exactly the cap is read.
+        let exact = read_search_text_within(file.path(), 1 << 20, long.len()).unwrap();
+        assert!(!exact.capped && exact.text.contains("xxx"));
+    }
+
+    #[test]
+    fn search_text_fails_where_the_viewer_fails() {
+        let file = search_file(b"{}\n\xff\xfe\n");
+        assert!(read_transcript_file(file.path()).is_err());
+        assert!(read_search_text(file.path()).is_err());
+        assert!(read_search_text(Path::new("/nonexistent/x.jsonl")).is_err());
     }
 
     #[test]

@@ -170,7 +170,10 @@ export function searchPalette(
 ): PaletteMatch[] {
   const terms = paletteTerms(query);
   const snippets = new Map<string, string>();
-  for (const h of transcript?.hits ?? []) snippets.set(h.sessionId, h.snippet);
+  // Best first, so a session's first hit is the one to show.
+  for (const h of transcript?.hits ?? []) {
+    if (!snippets.has(h.sessionId)) snippets.set(h.sessionId, h.snippet);
+  }
 
   const matches: PaletteMatch[] = [];
   for (const entry of entries) {

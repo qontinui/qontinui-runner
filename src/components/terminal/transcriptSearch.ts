@@ -17,11 +17,12 @@ import { describeThrown } from "@/lib/utils";
 
 import type { TextSearchResult } from "./sessionQuery";
 
-/** Mirrors Rust `TranscriptSearchHit`. */
+/** Mirrors Rust `TranscriptSearchHit`: one per session, from its best file. */
 export interface TranscriptSearchHit {
   sessionId: string;
   configDir: string;
   path: string;
+  /** Occurrences in `path`; a lower bound when that file was too large to search whole. */
   hitCount: number;
   snippet: string;
   mtimeMs: number;
@@ -31,12 +32,13 @@ export interface TranscriptSearchHit {
 export interface TranscriptSearchResponse {
   terms: string[];
   hits: TranscriptSearchHit[];
+  /** Sessions, not files. */
   matched: number;
   scanned: number;
   total: number;
   failed: number;
   truncated: boolean;
-  /** `time_budget` | `limit` | `unreadable` | `not_run`. */
+  /** `time_budget` | `limit` | `unreadable` | `file_cap` (no match in the part of an over-large file that was searched) | `not_run`. */
   truncation: string[];
   notScanned: string[];
   missing: string[];

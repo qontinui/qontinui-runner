@@ -7,10 +7,14 @@
 //!
 //! Paths come from [`DiskTranscriptIndex::transcript_files`] (the same config
 //! dirs every other transcript reader discovers — no second walk of its own),
-//! and text from [`transcript::read_transcript_file`] →
-//! [`transcript::extract_text_from_messages`], so a hit means the words are in
-//! the conversation as the transcript viewer renders it: user and assistant
-//! text and plan content, not tool results or progress records.
+//! and text from [`transcript::read_search_text`], which streams what
+//! [`transcript::extract_text_from_messages`] renders, so a hit means the words
+//! are in the conversation as the transcript viewer renders it: user and
+//! assistant text and plan content, not tool results or progress records.
+//!
+//! One session can have several files (account migration leaves frozen copies
+//! behind). All terms must occur in ONE of them, and a session is one hit: its
+//! best file. Hits, `matched` and `limit` therefore count sessions.
 //!
 //! ## Matching
 //!
@@ -25,7 +29,7 @@
 //!
 //! Extracted text is cached per transcript keyed by `(path, mtime, size)`, so a
 //! repeat search re-parses only the files that changed; the cache is bounded
-//! by bytes and evicts the oldest entries first. A search over 200 synthetic
+//! by bytes and keeps the most recently modified transcripts. A search over 200 synthetic
 //! transcripts (~140 KB of JSONL each, ~28 MB in all) completes within the
 //! plan's 2 s budget, see `two_hundred_transcripts_search_within_the_budget`,
 //! so the on-disk inverted index the plan's Risks section reserved for a > 2 s
@@ -33,14 +37,16 @@
 //!
 //! A scan is bounded in time. Every response states `{scanned, total,
 //! truncated, elapsedMs}`, and a scan that stopped early (time budget), dropped
-//! hits (limit) or could not read a file says so in `truncation` — and, when
-//! the caller named sessions, lists the ones it did not scan in `notScanned`.
+//! hits (limit), could not read a file or found no match in one too large to
+//! read whole says so in `truncation` — and, when the caller named sessions,
+//! lists the ones it did not scan in `notScanned`.
 //! A capped scan is never presented as complete (served policy
 //! `verification-and-evidence` `unknown-must-not-render-as-a-default`): the
 //! frontend renders a session it did not scan as UNKNOWN for `text:`, never as
 //! "no match".
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -78,6 +84,9 @@ pub const TRUNCATED_TIME_BUDGET: &str = "time_budget";
 pub const TRUNCATED_LIMIT: &str = "limit";
 /// `truncation` reason: at least one transcript could not be read.
 pub const TRUNCATED_UNREADABLE: &str = "unreadable";
+/// `truncation` reason: at least one transcript is too large to search whole and
+/// the part that was searched does not match.
+pub const TRUNCATED_FILE_CAP: &str = "file_cap";
 /// `truncation` reason: the blocking pool never ran the scan.
 pub const TRUNCATED_NOT_RUN: &str = "not_run";
 
@@ -128,6 +137,8 @@ struct CachedText {
     size: u64,
     text: Arc<str>,
     lower: Arc<str>,
+    /// The text is not the whole conversation, so a miss in it proves nothing.
+    capped: bool,
 }
 
 impl CachedText {
@@ -137,11 +148,15 @@ impl CachedText {
 }
 
 /// Extracted text keyed by transcript path, bounded by
-/// [`TextCache::budget_bytes`] and evicted oldest-inserted first.
+/// [`TextCache::budget_bytes`]. Past the budget the oldest transcripts by mtime
+/// go first (then the last by path): a scan reads newest first, so on a repeated
+/// scan larger than the budget, insertion order — or LRU — would evict exactly
+/// the files the next scan reads first.
 #[derive(Debug)]
 pub struct TextCache {
     entries: HashMap<PathBuf, CachedText>,
-    order: VecDeque<PathBuf>,
+    /// Eviction order, first out first.
+    by_age: BTreeSet<(i64, Reverse<PathBuf>)>,
     bytes: usize,
     budget_bytes: usize,
 }
@@ -150,7 +165,7 @@ impl TextCache {
     pub fn new(budget_bytes: usize) -> Self {
         Self {
             entries: HashMap::new(),
-            order: VecDeque::new(),
+            by_age: BTreeSet::new(),
             bytes: 0,
             budget_bytes,
         }
@@ -166,17 +181,18 @@ impl TextCache {
     fn insert(&mut self, path: PathBuf, entry: CachedText) {
         if let Some(old) = self.entries.remove(&path) {
             self.bytes -= old.bytes();
-            self.order.retain(|p| p != &path);
+            self.by_age.remove(&(old.mtime_ms, Reverse(path.clone())));
         }
         // A single text larger than the whole budget is served once, uncached.
         if entry.bytes() > self.budget_bytes {
             return;
         }
         self.bytes += entry.bytes();
-        self.order.push_back(path.clone());
+        self.by_age.insert((entry.mtime_ms, Reverse(path.clone())));
         self.entries.insert(path, entry);
+        // The entry just inserted is itself first out when it is the oldest.
         while self.bytes > self.budget_bytes {
-            let Some(oldest) = self.order.pop_front() else {
+            let Some((_, Reverse(oldest))) = self.by_age.pop_first() else {
                 break;
             };
             if let Some(gone) = self.entries.remove(&oldest) {
@@ -207,14 +223,14 @@ fn text_for(file: &TranscriptFile, cache: &Mutex<TextCache>) -> Result<CachedTex
     if let Some(hit) = cache.lock().ok().and_then(|c| c.get(file)) {
         return Ok(hit);
     }
-    let messages = transcript::read_transcript_file(&file.path)?;
-    let text = transcript::extract_text_from_messages(&messages);
+    let transcript::SearchText { text, capped } = transcript::read_search_text(&file.path)?;
     let lower = text.to_ascii_lowercase();
     let entry = CachedText {
         mtime_ms: file.mtime_ms,
         size: file.size,
         text: Arc::from(text),
         lower: Arc::from(lower),
+        capped,
     };
     if let Ok(mut c) = cache.lock() {
         c.insert(file.path.clone(), entry.clone());
@@ -283,8 +299,10 @@ pub fn snippet_at(text: &str, at: usize, term_len: usize) -> String {
 pub struct TranscriptSearchHit {
     pub session_id: String,
     pub config_dir: String,
+    /// The session's best matching file: most occurrences, then newest.
     pub path: String,
-    /// Occurrences of every term, summed.
+    /// Occurrences of every term in `path`, summed. A lower bound when that file
+    /// is too large to search whole.
     pub hit_count: usize,
     pub snippet: String,
     pub mtime_ms: i64,
@@ -297,9 +315,10 @@ pub struct TranscriptSearchResponse {
     pub terms: Vec<String>,
     /// Best first: most occurrences, then most recently modified. At most `limit`.
     pub hits: Vec<TranscriptSearchHit>,
-    /// Transcripts that matched among those scanned (can exceed `hits.len()`).
+    /// Sessions that matched among those scanned (can exceed `hits.len()`).
     pub matched: usize,
-    /// Transcripts whose text was searched.
+    /// Transcripts whose text was searched. One that matched nothing and was too
+    /// large to search whole is not counted.
     pub scanned: usize,
     /// Transcripts in scope (all on disk, or those of the named sessions).
     pub total: usize,
@@ -308,10 +327,10 @@ pub struct TranscriptSearchResponse {
     /// True whenever the answer is not the complete one: see `truncation`.
     pub truncated: bool,
     /// Why: [`TRUNCATED_TIME_BUDGET`] | [`TRUNCATED_LIMIT`] |
-    /// [`TRUNCATED_UNREADABLE`] | [`TRUNCATED_NOT_RUN`].
+    /// [`TRUNCATED_UNREADABLE`] | [`TRUNCATED_FILE_CAP`] | [`TRUNCATED_NOT_RUN`].
     pub truncation: Vec<String>,
     /// Named sessions with a transcript that was NOT searched (time budget,
-    /// unreadable, or the scan never ran) — UNKNOWN for this query, never "no
+    /// unreadable, too large, or the scan never ran) — UNKNOWN for this query, never "no
     /// match".
     pub not_scanned: Vec<String>,
     /// Named sessions with no transcript on disk at all.
@@ -322,6 +341,7 @@ pub struct TranscriptSearchResponse {
 /// Search options; `limit` is already clamped.
 #[derive(Debug, Clone, Copy)]
 pub struct SearchOptions {
+    /// Sessions returned at most.
     pub limit: usize,
     pub time_budget: Duration,
 }
@@ -346,6 +366,8 @@ pub fn search_files(
     enum Outcome {
         Hit(TranscriptSearchHit),
         Miss,
+        /// No match in the part of an over-large file that was searched.
+        CappedMiss,
         Failed,
     }
     let next = AtomicUsize::new(0);
@@ -369,6 +391,7 @@ pub fn search_files(
                         Outcome::Failed
                     }
                     Ok(text) => match match_text(&text.lower, query) {
+                        None if text.capped => Outcome::CappedMiss,
                         None => Outcome::Miss,
                         Some((hit_count, at)) => Outcome::Hit(TranscriptSearchHit {
                             session_id: file.session_id.clone(),
@@ -395,6 +418,7 @@ pub fn search_files(
     let mut done = vec![false; total];
     let mut hits = Vec::new();
     let mut failed = 0;
+    let mut capped_missed = 0;
     for (i, outcome) in results {
         match outcome {
             Outcome::Hit(h) => {
@@ -402,17 +426,21 @@ pub fn search_files(
                 hits.push(h);
             }
             Outcome::Miss => done[i] = true,
+            Outcome::CappedMiss => capped_missed += 1,
             Outcome::Failed => failed += 1,
         }
     }
     let scanned = done.iter().filter(|d| **d).count();
     let unscanned = total - scanned;
     let mut truncation = Vec::new();
-    if unscanned > failed {
+    if unscanned > failed + capped_missed {
         truncation.push(TRUNCATED_TIME_BUDGET.to_string());
     }
     if failed > 0 {
         truncation.push(TRUNCATED_UNREADABLE.to_string());
+    }
+    if capped_missed > 0 {
+        truncation.push(TRUNCATED_FILE_CAP.to_string());
     }
     hits.sort_by(|a, b| {
         b.hit_count
@@ -420,6 +448,9 @@ pub fn search_files(
             .then_with(|| b.mtime_ms.cmp(&a.mtime_ms))
             .then_with(|| a.path.cmp(&b.path))
     });
+    // Best first, so the first hit of a session is its best file.
+    let mut seen = HashSet::new();
+    hits.retain(|h| seen.insert(h.session_id.clone()));
     let matched = hits.len();
     if matched > opts.limit {
         hits.truncate(opts.limit);
@@ -864,24 +895,163 @@ mod tests {
         assert_eq!(cache.lock().unwrap().len(), 1);
     }
 
-    #[test]
-    fn the_cache_evicts_oldest_past_its_byte_budget() {
-        let mut cache = TextCache::new(10);
-        let entry = |s: &str| CachedText {
-            mtime_ms: 1,
+    fn cached(text: &str, mtime_ms: i64) -> CachedText {
+        CachedText {
+            mtime_ms,
             size: 1,
-            text: Arc::from(s),
-            lower: Arc::from(s),
-        };
-        cache.insert(PathBuf::from("a"), entry("abc")); // 6 bytes
-        cache.insert(PathBuf::from("b"), entry("de")); // 4 → 10
+            text: Arc::from(text),
+            lower: Arc::from(text),
+            capped: false,
+        }
+    }
+
+    #[test]
+    fn the_cache_keeps_the_newest_transcripts_past_its_byte_budget() {
+        let mut cache = TextCache::new(10);
+        let has = |c: &TextCache, p: &str| c.entries.contains_key(&PathBuf::from(p));
+        cache.insert(PathBuf::from("new"), cached("abc", 30)); // 6 bytes
+        cache.insert(PathBuf::from("old"), cached("de", 10)); // 4 → 10
         assert_eq!(cache.len(), 2);
-        cache.insert(PathBuf::from("c"), entry("f")); // 2 → evicts a
-        assert_eq!(cache.len(), 2);
-        assert!(!cache.entries.contains_key(&PathBuf::from("a")));
+        // Newer than `old`, which goes although it was inserted last.
+        cache.insert(PathBuf::from("mid"), cached("fg", 20));
+        assert!(has(&cache, "new") && has(&cache, "mid") && !has(&cache, "old"));
+        // Older than everything held: served, not cached, and evicts nothing.
+        cache.insert(PathBuf::from("ancient"), cached("h", 1));
+        assert!(has(&cache, "new") && has(&cache, "mid") && !has(&cache, "ancient"));
         // Larger than the whole budget: served, never cached.
-        cache.insert(PathBuf::from("huge"), entry("0123456789"));
-        assert!(!cache.entries.contains_key(&PathBuf::from("huge")));
+        cache.insert(PathBuf::from("huge"), cached("0123456789", 99));
+        assert!(!has(&cache, "huge"));
+        assert_eq!(cache.len(), 2);
+        // A re-read replaces its own entry and leaves no stale age behind.
+        cache.insert(PathBuf::from("mid"), cached("fg", 40));
+        assert_eq!((cache.len(), cache.by_age.len(), cache.bytes), (2, 2, 10));
+        cache.insert(PathBuf::from("newest"), cached("i", 50));
+        assert!(has(&cache, "mid") && has(&cache, "newest") && !has(&cache, "new"));
+    }
+
+    fn set_mtime(config: &std::path::Path, project: &str, id: &str, secs: u64) {
+        let path = config
+            .join("projects")
+            .join(project)
+            .join(format!("{id}.jsonl"));
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    #[test]
+    fn two_scans_larger_than_the_cache_leave_the_newest_files_cached() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..6u64 {
+            let id = format!("s{i}");
+            write_transcript(tmp.path(), "p", &id, &[user_line("u", &"x".repeat(100))]);
+            set_mtime(tmp.path(), "p", &id, 1_700_000_000 + i);
+        }
+        let index = DiskTranscriptIndex::with_config_dirs(vec![tmp.path().to_path_buf()]);
+        // Two entries of ~2 × 109 bytes fit; six do not.
+        let cache = Mutex::new(TextCache::new(500));
+        let q = parse_search_query("needle");
+        for _ in 0..2 {
+            assert_eq!(run_search(&index, &q, None, opts(), &cache).scanned, 6);
+            let c = cache.lock().unwrap();
+            let mut held: Vec<_> = c
+                .entries
+                .keys()
+                .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+                .collect();
+            held.sort();
+            assert_eq!(held, vec!["s4", "s5"]);
+        }
+    }
+
+    /// Two files of one session are one hit — the better file — so they use one
+    /// place of the limit, and their counts are not summed.
+    #[test]
+    fn the_limit_counts_sessions_and_a_session_reports_its_best_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (project, id, text) in [
+            ("p1", "a", "needle needle needle"),
+            ("p2", "a", "needle"),
+            ("p1", "b", "needle needle"),
+            ("p2", "b", "needle needle"),
+        ] {
+            write_transcript(tmp.path(), project, id, &[user_line("u", text)]);
+        }
+        set_mtime(tmp.path(), "p1", "b", 1_700_000_000);
+        let index = DiskTranscriptIndex::with_config_dirs(vec![tmp.path().to_path_buf()]);
+        let cache = Mutex::new(TextCache::new(TEXT_CACHE_BUDGET_BYTES));
+        let q = parse_search_query("needle");
+        let run = |limit| {
+            let o = SearchOptions { limit, ..opts() };
+            run_search(&index, &q, None, o, &cache)
+        };
+        let r = run(2);
+        assert_eq!((r.matched, r.scanned, r.total), (2, 4, 4));
+        assert!(!r.truncated, "{:?}", r.truncation);
+        let got: Vec<_> = r
+            .hits
+            .iter()
+            .map(|h| (h.session_id.as_str(), h.hit_count))
+            .collect();
+        assert_eq!(got, vec![("a", 3), ("b", 2)]);
+        assert!(r.hits[0].path.contains("p1"));
+        assert!(
+            r.hits[1].path.contains("p2"),
+            "a tie goes to the newer file"
+        );
+        assert_eq!(run(1).truncation, vec![TRUNCATED_LIMIT]);
+    }
+
+    /// Terms must all occur in one file, not across a session's files.
+    #[test]
+    fn terms_split_across_a_sessions_files_do_not_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_transcript(tmp.path(), "p1", "a", &[user_line("u", "merge")]);
+        write_transcript(tmp.path(), "p2", "a", &[user_line("u", "train")]);
+        assert!(search(tmp.path(), "merge train", None).hits.is_empty());
+    }
+
+    /// `big` as a transcript that was cut at the cap, `small` as a whole one.
+    fn search_with_a_capped_file(q: &str, keys: Option<&[String]>) -> TranscriptSearchResponse {
+        let tmp = tempfile::tempdir().unwrap();
+        write_transcript(tmp.path(), "p", "big", &[user_line("u", "needle")]);
+        write_transcript(tmp.path(), "p", "small", &[user_line("u", "other")]);
+        let index = DiskTranscriptIndex::with_config_dirs(vec![tmp.path().to_path_buf()]);
+        let cache = Mutex::new(TextCache::new(TEXT_CACHE_BUDGET_BYTES));
+        run_search(&index, &parse_search_query("x"), None, opts(), &cache);
+        for (path, entry) in &mut cache.lock().unwrap().entries {
+            entry.capped = path.ends_with("big.jsonl");
+        }
+        run_search(&index, &parse_search_query(q), keys, opts(), &cache)
+    }
+
+    #[test]
+    fn a_miss_in_a_capped_file_is_not_scanned_whether_or_not_it_is_scoped() {
+        let keys = vec!["big".to_string(), "small".to_string()];
+        for scope in [None, Some(keys.as_slice())] {
+            let r = search_with_a_capped_file("absent", scope);
+            assert!(r.hits.is_empty());
+            assert_eq!((r.scanned, r.total, r.failed), (1, 2, 0));
+            assert_eq!(r.not_scanned, vec!["big"]);
+            assert!(r.truncated);
+            assert_eq!(r.truncation, vec![TRUNCATED_FILE_CAP]);
+        }
+    }
+
+    #[test]
+    fn a_hit_in_a_capped_file_is_an_ordinary_hit() {
+        let keys = vec!["big".to_string(), "small".to_string()];
+        for scope in [None, Some(keys.as_slice())] {
+            let r = search_with_a_capped_file("needle", scope);
+            assert_eq!(r.hits.len(), 1);
+            assert_eq!(r.hits[0].session_id, "big");
+            assert_eq!(r.scanned, 2);
+            assert!(r.not_scanned.is_empty());
+            assert!(!r.truncated, "{:?}", r.truncation);
+        }
     }
 
     #[test]

@@ -142,6 +142,19 @@ describe("searchPalette", () => {
     ]);
   });
 
+  it("shows a session's first hit, which is its best", () => {
+    const hit = (snippet: string) => ({
+      sessionId: ID_C,
+      configDir: "/c",
+      path: `/c/${snippet}.jsonl`,
+      hitCount: 1,
+      snippet,
+      mtimeMs: 0,
+    });
+    const m = searchPalette(entries, "flaky", transcript({ hits: [hit("best"), hit("worse")] }));
+    expect(m.map((x) => x.snippet)).toEqual(["best"]);
+  });
+
   it("a field-looking term is searched as literal text", () => {
     expect(paletteTerms('repo:coord "a b" -x "open')).toEqual(["repo:coord", "a b", "-x", "open"]);
   });
@@ -159,6 +172,11 @@ describe("transcriptCoverageNote", () => {
     );
     expect(cut).toContain("searched 4 of 10");
     expect(cut).toContain("incomplete (time_budget)");
+    const capped = transcriptCoverageNote(
+      transcript({ scanned: 9, truncated: true, truncation: ["file_cap"], notScanned: [ID_A] }),
+      "done",
+    );
+    expect(capped).toContain("incomplete (file_cap)");
   });
 });
 
