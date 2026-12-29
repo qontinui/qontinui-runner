@@ -24,12 +24,20 @@
 //! exit code is UNKNOWN (the session layer records `None`, never a fabricated
 //! number). First writer wins.
 
-use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use tracing::{debug, warn};
+
+/// Size of one PTY read, and the largest chunk [`PaneChunks`] ever yields. A
+/// coalesced sync frame can overshoot the session's `SYNC_FLUSH_BYTE_CAP` by up
+/// to one chunk, so this sets the largest frame the emission gate admits, and
+/// with it how far past the flow-control high watermark the gap can be when the
+/// gate pauses. Sources queue larger chunks than this (a holder ships up to
+/// 64 KiB, a remote seed is a whole ring), which is why the bound is enforced
+/// where chunks are taken rather than where they are queued.
+pub const PTY_READ_BYTES: usize = 8192;
 
 /// The in-band loss notice for `lost_bytes` bytes. A plain `fn` so a pane can
 /// carry its own wording without a closure allocation.
@@ -109,7 +117,7 @@ pub struct PaneOutput {
     /// Sender half of the output channel. `None` once closed — the reader
     /// sees EOF when the last sender drops.
     output_tx: Mutex<Option<OutputTx>>,
-    /// Receiver half, taken exactly once by [`Self::take_reader`].
+    /// Receiver half, taken exactly once by [`Self::take_chunks`].
     output_rx: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
     /// The settled exit; `wait` parks on the condvar until it is `Some`.
     exit: Mutex<Option<Result<i32, String>>>,
@@ -230,21 +238,21 @@ impl PaneOutput {
         self.offset.load(Ordering::Acquire)
     }
 
-    /// The blocking reader, handed out once.
-    pub fn take_reader(&self) -> Result<Box<dyn Read + Send>, String> {
+    /// The receiving side of the channel, handed out once.
+    pub fn take_chunks(&self) -> Result<PaneChunks, String> {
         let rx = self
             .output_rx
             .lock()
             .map_err(|e| format!("pane output reader lock poisoned: {e}"))?
             .take()
             .ok_or_else(|| "pane output reader already taken".to_string())?;
-        Ok(Box::new(ChannelReader {
+        Ok(PaneChunks {
             rx,
             pending: Vec::new(),
             pos: 0,
-            room: self.room.clone(),
-            _wake_on_drop: WakeOnDrop(self.room.clone()),
-        }))
+            room: Some(self.room.clone()),
+            _wake_on_drop: Some(WakeOnDrop(self.room.clone())),
+        })
     }
 
     /// Queue one chunk of SOURCE bytes, advancing the offset. Silently dropped
@@ -403,23 +411,30 @@ impl PaneOutput {
     }
 }
 
-/// Blocking `Read` over the output channel: yields queued chunks in order,
-/// EOF once every sender is gone.
-struct ChannelReader {
+/// A pane's output as a stream of chunks, each at most [`PTY_READ_BYTES`] long:
+/// what [`super::pane_io::PaneIo::output`] hands the session's reader thread.
+///
+/// A channel rather than a blocking `Read`, because the consumer has something
+/// to do when nothing arrives: a held synchronized-output frame must be flushed
+/// on its time cap even though the child has gone quiet, and a thread parked in
+/// `read()` cannot be told that. [`Self::recv_timeout`] can.
+pub struct PaneChunks {
     rx: mpsc::Receiver<Vec<u8>>,
+    /// Bytes already taken off the channel but not yet yielded.
     pending: Vec<u8>,
     pos: usize,
     /// Bumped on every chunk taken, so a producer waiting on a full bounded
-    /// channel retries at once.
-    room: Arc<Room>,
-    /// Bumps `room` once more when the reader is dropped. Declared AFTER `rx`
-    /// so it runs after the receiver is gone: the woken producer's retry then
-    /// sees the channel closed, not full, and returns at once instead of
-    /// sleeping out the backstop.
-    _wake_on_drop: WakeOnDrop,
+    /// [`PaneOutput`] retries at once. `None` when the producer blocks in the
+    /// channel's own `send`, which needs no waking.
+    room: Option<Arc<Room>>,
+    /// Bumps `room` once more when this is dropped. Declared AFTER `rx` so it
+    /// runs after the receiver is gone: the woken producer's retry then sees
+    /// the channel closed, not full, and returns at once instead of sleeping
+    /// out the backstop.
+    _wake_on_drop: Option<WakeOnDrop>,
 }
 
-/// See [`ChannelReader::_wake_on_drop`].
+/// See [`PaneChunks::_wake_on_drop`].
 struct WakeOnDrop(Arc<Room>);
 
 impl Drop for WakeOnDrop {
@@ -428,19 +443,95 @@ impl Drop for WakeOnDrop {
     }
 }
 
-impl Read for ChannelReader {
+impl PaneChunks {
+    /// Chunks from a channel whose producer blocks in `send` (or never blocks).
+    pub fn from_receiver(rx: mpsc::Receiver<Vec<u8>>) -> Self {
+        Self {
+            rx,
+            pending: Vec::new(),
+            pos: 0,
+            room: None,
+            _wake_on_drop: None,
+        }
+    }
+
+    /// These chunks with `prefix` yielded before anything not yet taken.
+    pub fn with_prefix(mut self, mut prefix: Vec<u8>) -> Self {
+        prefix.extend_from_slice(&self.pending[self.pos..]);
+        self.pending = prefix;
+        self.pos = 0;
+        self
+    }
+
+    /// The next chunk, waiting for as long as it takes. `Err` once every sender
+    /// is gone and everything queued has been yielded.
+    pub fn recv(&mut self) -> Result<Vec<u8>, mpsc::RecvError> {
+        while self.pos >= self.pending.len() {
+            let chunk = self.rx.recv()?;
+            self.took(chunk);
+        }
+        Ok(self.next_piece())
+    }
+
+    /// [`Self::recv`], giving up after `timeout`. A chunk that is already here
+    /// is returned even when `timeout` is zero.
+    pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Vec<u8>, mpsc::RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        while self.pos >= self.pending.len() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let chunk = self.rx.recv_timeout(left)?;
+            self.took(chunk);
+        }
+        Ok(self.next_piece())
+    }
+
+    /// An empty chunk carries nothing and is never yielded: both receive loops
+    /// go round again on one.
+    fn took(&mut self, chunk: Vec<u8>) {
+        self.pending = chunk;
+        self.pos = 0;
+        if let Some(room) = &self.room {
+            room.bump();
+        }
+    }
+
+    /// The next at most [`PTY_READ_BYTES`] of `pending`, which is not empty.
+    fn next_piece(&mut self) -> Vec<u8> {
+        if self.pos == 0 && self.pending.len() <= PTY_READ_BYTES {
+            return std::mem::take(&mut self.pending);
+        }
+        let end = (self.pos + PTY_READ_BYTES).min(self.pending.len());
+        let piece = self.pending[self.pos..end].to_vec();
+        self.pos = end;
+        piece
+    }
+}
+
+#[cfg(test)]
+impl PaneChunks {
+    /// Exactly `bytes`, then closed.
+    pub(crate) fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self::empty().with_prefix(bytes)
+    }
+
+    /// Closed from the start.
+    pub(crate) fn empty() -> Self {
+        Self::from_receiver(mpsc::channel().1)
+    }
+}
+
+/// Lets a test assert on the byte STREAM (`read_to_end`) without caring where
+/// its chunk boundaries fall. Test-only on purpose: a production consumer
+/// parked in `read()` is the defect [`PaneChunks`] exists to remove.
+#[cfg(test)]
+impl std::io::Read for PaneChunks {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
-        if self.pos >= self.pending.len() {
+        while self.pos >= self.pending.len() {
             match self.rx.recv() {
-                Ok(chunk) => {
-                    self.pending = chunk;
-                    self.pos = 0;
-                    self.room.bump();
-                }
-                // Every sender dropped: the pane exited or was released.
+                Ok(chunk) => self.took(chunk),
                 Err(mpsc::RecvError) => return Ok(0),
             }
         }
@@ -454,13 +545,14 @@ impl Read for ChannelReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
 
     fn marker(n: u64) -> Vec<u8> {
         format!("<lost {n}>").into_bytes()
     }
 
     fn drain(out: &PaneOutput) -> Vec<u8> {
-        let mut r = out.take_reader().unwrap();
+        let mut r = out.take_chunks().unwrap();
         let mut v = Vec::new();
         r.read_to_end(&mut v).unwrap();
         v
@@ -536,7 +628,7 @@ mod tests {
             out.offset() <= 30,
             "the producer ran ahead of a full channel"
         );
-        let mut r = out.take_reader().unwrap();
+        let mut r = out.take_chunks().unwrap();
         let mut buf = [0u8; 100];
         let mut got = 0;
         while got < 100 {
@@ -563,7 +655,7 @@ mod tests {
         // Long enough for the producer to be parked, well past several of the
         // old 2 ms polls; far short of a backstop multiple.
         std::thread::sleep(Duration::from_millis(50));
-        let mut r = out.take_reader().unwrap();
+        let mut r = out.take_chunks().unwrap();
         let mut one = [0u8; 1];
         let woke = Instant::now();
         r.read_exact(&mut one).unwrap();
@@ -580,13 +672,58 @@ mod tests {
         assert_eq!(rest, b"b");
     }
 
+    /// A queued chunk of any size comes out in pieces of at most
+    /// `PTY_READ_BYTES`, byte-identical and in order, before the next one.
+    #[test]
+    fn pane_chunks_yields_bounded_pieces_in_order() {
+        let out = PaneOutput::new("k", Vec::new(), 0, marker);
+        let big: Vec<u8> = (0..3 * PTY_READ_BYTES + 1).map(|i| i as u8).collect();
+        assert!(out.push_output(&big));
+        assert!(out.push_output(b"next"));
+        let mut chunks = out.take_chunks().unwrap();
+        let pieces: Vec<Vec<u8>> = (0..4).map(|_| chunks.recv().unwrap()).collect();
+        assert_eq!(
+            pieces.iter().map(Vec::len).collect::<Vec<_>>(),
+            [PTY_READ_BYTES, PTY_READ_BYTES, PTY_READ_BYTES, 1]
+        );
+        assert_eq!(pieces.concat(), big);
+        // A piece still pending is served without waiting, like a queued chunk.
+        assert_eq!(chunks.recv_timeout(Duration::ZERO).unwrap(), b"next");
+        assert_eq!(
+            chunks.recv_timeout(Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        out.settle(Ok(0));
+        assert_eq!(
+            chunks.recv_timeout(Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(chunks.recv().is_err());
+    }
+
+    /// A prefix comes before the pane's first byte, and an empty chunk is
+    /// skipped rather than read as the end of the stream.
+    #[test]
+    fn pane_chunks_prefix_comes_first_and_empty_chunks_are_skipped() {
+        let (tx, rx) = mpsc::channel();
+        for chunk in [&b""[..], b"one", b"", b"two"] {
+            tx.send(chunk.to_vec()).unwrap();
+        }
+        drop(tx);
+        let mut chunks = PaneChunks::from_receiver(rx).with_prefix(b"notice".to_vec());
+        assert_eq!(chunks.recv().unwrap(), b"notice");
+        assert_eq!(chunks.recv().unwrap(), b"one");
+        assert_eq!(chunks.recv_timeout(Duration::ZERO).unwrap(), b"two");
+        assert!(chunks.recv().is_err());
+    }
+
     /// A producer waiting on a full channel whose READER is dropped returns
     /// "not delivered" at once rather than after the backstop.
     #[test]
     fn pty_holder_dropped_reader_releases_a_waiting_producer() {
         let out = std::sync::Arc::new(PaneOutput::new_bounded("k", 0, marker, 1));
         assert!(out.push_output(b"a"));
-        let reader = out.take_reader().unwrap();
+        let reader = out.take_chunks().unwrap();
         let producer = {
             let out = out.clone();
             std::thread::spawn(move || out.push_output(b"b"))

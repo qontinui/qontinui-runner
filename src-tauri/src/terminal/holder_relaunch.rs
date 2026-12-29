@@ -894,12 +894,13 @@ mod tests {
     #[test]
     fn holder_relaunch_after_pane_exit_wires_only_a_holder_loss() {
         use crate::terminal::pane_io::{CredentialScrub, InertPaneIo};
-        use std::io::{Read, Write};
+        use crate::terminal::pane_output::PaneChunks;
+        use std::io::Write;
 
         struct Lost(HolderLoss);
         impl PaneIo for Lost {
-            fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
-                InertPaneIo.reader()
+            fn output(&self) -> Result<PaneChunks, String> {
+                InertPaneIo.output()
             }
             fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
                 InertPaneIo.writer()

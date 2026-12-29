@@ -421,7 +421,8 @@ pub(crate) const AT_REST_BASELINE_MAX: usize = 512;
 /// retired on 2026-10-03; it is kept here, beside the one constant that still
 /// consumes it.)
 /// The 2026-09-18 census finds only 2 NAMED per-session threads
-/// (`terminal-waiter`, `terminal-reader`) but also shows per-session
+/// (`terminal-waiter`, `terminal-reader`; the `terminal-output` pump came
+/// later) but also shows per-session
 /// `pipe-drain` and `transcript-scan`, so 2 is a floor and 3 is the measured
 /// figure.
 ///
@@ -657,8 +658,11 @@ pub(crate) fn record_at_rest_sample(total_threads: Option<usize>, live_sessions:
     // and are disjoint by construction: the pool rows are `app-rt` /
     // `tokio-rt-worker`, the session families are `terminal-*` and `pty-holder-ctl` / `-pump`.
     let census_session_threads = census.as_ref().map(|c| c.session_threads);
-    let census_holder_threads = census.as_ref().map(|c| c.holder_session_threads);
-    note_session_thread_sample(census_session_threads, census_holder_threads, live_sessions);
+    let census_pane_threads = census
+        .as_ref()
+        .zip(live_sessions)
+        .map(|(census, live)| pane_io_threads(census, live));
+    note_session_thread_sample(census_session_threads, census_pane_threads, live_sessions);
     let attributed = session_thread_attribution(census_session_threads, live_sessions);
     let Some(at_rest) = at_rest_estimate(total_threads, attributed) else {
         return;
@@ -732,9 +736,10 @@ fn census_misread(named: usize, sessions: usize) -> bool {
 pub(crate) const MIN_THREADS_PER_SESSION: usize =
     qontinui_runner_lib::wedge_diagnostics::IN_PROCESS_SESSION_THREAD_FAMILIES.len();
 
-/// The most threads one terminal can legitimately hold: every per-session
-/// family — the two in-process ones plus a holder-backed pane's
-/// `pty-holder-ctl` / `pty-holder-pump` — **4**.
+/// The most threads one terminal can legitimately hold: the two in-process
+/// ones plus a holder-backed pane's `pty-holder-ctl` / `pty-holder-pump` —
+/// **4**. An in-process PTY pane holds 3 (its `terminal-output` pump instead of
+/// that pair) and a remote pane 2; no pane has both kinds.
 ///
 /// A measured ratio above it is not a fatter terminal; it is a teardown race
 /// (threads of terminals the registry already dropped) or a leak in a
@@ -742,7 +747,7 @@ pub(crate) const MIN_THREADS_PER_SESSION: usize =
 /// must NOT loosen, and threads-per-session is a MULTIPLIER on the
 /// session-capacity arm of [`scaled_thread_ceilings`] — so it is capped here.
 pub(crate) const MAX_THREADS_PER_SESSION: usize =
-    qontinui_runner_lib::wedge_diagnostics::SESSION_THREAD_FAMILIES.len();
+    MIN_THREADS_PER_SESSION + HOLDER_THREADS_PER_SESSION;
 
 /// The threads-per-session [`scaled_thread_ceilings`] multiplies by when no
 /// fresh tick measured one: `min(THREADS_PER_SESSION, MIN_THREADS_PER_SESSION)`
@@ -764,12 +769,14 @@ pub(crate) const PER_SESSION_THREADS_FALLBACK: usize =
 /// cannot support any. PURE.
 ///
 /// **The answer is structural.** Every live terminal holds the
-/// [`MIN_THREADS_PER_SESSION`] in-process family threads, and a holder-backed
-/// one adds the runner-side `pty-holder-ctl` / `pty-holder-pump` pair, so a
-/// box's figure is `2 + (holder-family threads per terminal)`, and that second
-/// term lies in `[0, 2]`. Only the HOLDER count moves the answer:
+/// [`MIN_THREADS_PER_SESSION`] in-process family threads. A holder-backed one
+/// adds the runner-side `pty-holder-ctl` / `pty-holder-pump` pair and an
+/// in-process PTY one adds its `terminal-output` pump ([`pane_io_threads`]), so
+/// a box's figure is `2 + (pane-I/O threads per terminal)`, and that second
+/// term lies in `[0, 2]`. Only the pane-I/O count moves the answer; the rules
+/// below say "holder" for it, the pair that reaches the maximum:
 ///
-/// - **A leak in an in-process family** (`terminal-reader` / `-waiter`, a
+/// - **A leak in the pair every pane has** (`terminal-reader` / `-waiter`, a
 ///   teardown race, exited-but-open panes) cannot move it at all. The in-process
 ///   term is the constant 2 whatever the named total says.
 /// - **The holder term is rounded to NEAREST, ties DOWN** (`x.5 → x`), and is
@@ -801,24 +808,37 @@ pub(crate) const PER_SESSION_THREADS_FALLBACK: usize =
 /// the scaled term UNKNOWN through [`SESSION_CENSUS_MISREAD`].
 pub(crate) fn per_session_threads_from(
     census_session_threads: Option<usize>,
-    census_holder_threads: Option<usize>,
+    census_pane_threads: Option<usize>,
     live_sessions: Option<usize>,
 ) -> Option<usize> {
-    let (Some(named), Some(holder), Some(sessions)) =
-        (census_session_threads, census_holder_threads, live_sessions)
+    let (Some(named), Some(pane), Some(sessions)) =
+        (census_session_threads, census_pane_threads, live_sessions)
     else {
         return None;
     };
     if sessions == 0 || census_misread(named, sessions) {
         return None;
     }
-    // Every holder pane also holds an in-process pair, so a coherent census
-    // has `holder <= named - holder`; anything beyond that is not a pane.
-    let holder = holder.min(named.saturating_sub(holder));
-    // round_half_down(holder / sessions) == floor((2·holder + sessions − 1) / (2·sessions)).
-    let holder_per_session =
-        holder.saturating_mul(2).saturating_add(sessions - 1) / sessions.saturating_mul(2);
-    Some(MIN_THREADS_PER_SESSION.saturating_add(holder_per_session.min(HOLDER_THREADS_PER_SESSION)))
+    // Every pane also holds an in-process pair, so a coherent census has
+    // `pane <= named - pane`; anything beyond that is not a pane.
+    let pane = pane.min(named.saturating_sub(pane));
+    // round_half_down(pane / sessions) == floor((2·pane + sessions − 1) / (2·sessions)).
+    let pane_per_session =
+        pane.saturating_mul(2).saturating_add(sessions - 1) / sessions.saturating_mul(2);
+    Some(MIN_THREADS_PER_SESSION.saturating_add(pane_per_session.min(HOLDER_THREADS_PER_SESSION)))
+}
+
+/// The per-session threads that depend on a pane's I/O: a holder-backed pane's
+/// pair and an in-process PTY pane's `terminal-output` pump. Every other
+/// session thread is in the pair every pane holds.
+///
+/// A pane has one pump at most, so pumps beyond one per live terminal are
+/// leaked (a closed pane's grandchild can keep its PTY, and so its pump, alive)
+/// and do not count: they must not loosen the ceiling.
+fn pane_io_threads(census: &ThreadNameCensus, live_sessions: usize) -> usize {
+    census
+        .holder_session_threads
+        .saturating_add(census.local_pty_session_threads.min(live_sessions))
 }
 
 /// The runner threads a holder-backed pane adds over an in-process one
@@ -827,7 +847,7 @@ const HOLDER_THREADS_PER_SESSION: usize =
     qontinui_runner_lib::wedge_diagnostics::HOLDER_SESSION_THREAD_FAMILIES.len();
 
 /// The most recent tick's threads-per-session ([`per_session_threads_from`]:
-/// 2 plus the holder term, present only when the tick's census was coherent),
+/// 2 plus the pane-I/O term, present only when the tick's census was coherent),
 /// stamped with when it was taken.
 ///
 /// Recorded beside the at-rest window on the same 30 s
@@ -844,7 +864,7 @@ static SESSION_THREAD_SAMPLE: Mutex<Option<(std::time::Instant, usize)>> = Mutex
 /// previous sample to age out on its own rather than overwriting it.
 fn note_session_thread_sample(
     census_session_threads: Option<usize>,
-    census_holder_threads: Option<usize>,
+    census_pane_threads: Option<usize>,
     live_sessions: Option<usize>,
 ) {
     // The mis-read flag is set by an incoherent tick and cleared by any tick
@@ -856,7 +876,7 @@ fn note_session_thread_sample(
         }
     }
     let Some(per_session) =
-        per_session_threads_from(census_session_threads, census_holder_threads, live_sessions)
+        per_session_threads_from(census_session_threads, census_pane_threads, live_sessions)
     else {
         return;
     };
@@ -1547,7 +1567,8 @@ pub(crate) struct ScaledThreadCeilings {
 /// dialog-says-low-memory`, §3 "Session capacity". The runner's thread count
 /// measures two different things and this keeps them apart:
 ///
-/// 1. **Session threads** (2 per in-process terminal, 4 per holder-backed one)
+/// 1. **Session threads** (3 per in-process PTY terminal, 4 per holder-backed
+///    one, 2 per remote one)
 ///    are a stand-in for session LOAD, whose real limits are CPU and memory —
 ///    properties of the machine. So the session-capacity arm scales:
 ///    `baseline + per_session × min(SESSIONS_PER_CORE × cores, (MemTotal − reserve) / PER_SESSION_RSS)`.
@@ -1586,8 +1607,8 @@ pub(crate) fn scaled_thread_ceilings(
         .unwrap_or(CALIBRATION_BASELINE);
     // Capped even when "measured": the input is a plain field, and the cap is
     // what bounds a leaked or racing per-session thread's effect on this (the
-    // measured value itself is sized from the holder families alone, so a
-    // `terminal-*` leak cannot move it — see `per_session_threads_from`).
+    // measured value itself is sized from the pane-I/O families alone, so a
+    // `terminal-reader` / `-waiter` leak cannot move it — see `per_session_threads_from`).
     let per_session = inputs
         .per_session_threads
         .map(|n| n.min(MAX_THREADS_PER_SESSION))
@@ -3979,6 +4000,7 @@ mod tests {
                 .map(|(_, n)| n)
                 .sum(),
             holder_session_threads: 0,
+            local_pty_session_threads: 0,
             sampled_at: std::time::SystemTime::UNIX_EPOCH,
         }
     }
@@ -4857,9 +4879,69 @@ mod tests {
         );
     }
 
+    /// A census of `count` threads per name.
+    fn census_of(rows: &[(&str, usize)]) -> ThreadNameCensus {
+        let names = rows
+            .iter()
+            .flat_map(|(name, count)| vec![name.to_string(); *count])
+            .collect();
+        qontinui_runner_lib::wedge_diagnostics::finish_thread_name_census(names).expect("census")
+    }
+
+    /// The threads per session a census of `live` terminals gives.
+    fn measured_per_session(census: &ThreadNameCensus, live: usize) -> Option<usize> {
+        per_session_threads_from(
+            Some(census.session_threads),
+            Some(pane_io_threads(census, live)),
+            Some(live),
+        )
+    }
+
+    /// An in-process PTY pane holds a third thread, its `terminal-output` pump.
+    /// Uncounted, one per terminal would sit in the non-session remainder and
+    /// eat the pool arm's fixed headroom, as the holder families once did.
+    #[test]
+    fn local_pty_output_pumps_are_session_load_and_make_three_per_session() {
+        let census = census_of(&[
+            ("terminal-reader", 240),
+            ("terminal-waiter", 240),
+            ("terminal-output", 240),
+            ("worker", 154),
+        ]);
+        let attributed = session_thread_attribution(Some(census.session_threads), Some(240));
+        assert_eq!(at_rest_estimate(Some(874), attributed), Some(154));
+        assert_eq!(measured_per_session(&census, 240), Some(3));
+    }
+
+    /// Mixed panes average their pane-I/O threads: 20 holder panes, 10
+    /// in-process ones and 10 remote ones hold 50 between 40, which rounds to 1.
+    #[test]
+    fn mixed_panes_average_their_pane_io_threads() {
+        let census = census_of(&[
+            ("terminal-reader", 40),
+            ("terminal-waiter", 40),
+            ("pty-holder-ctl", 20),
+            ("pty-holder-pump", 20),
+            ("terminal-output", 10),
+        ]);
+        assert_eq!(measured_per_session(&census, 40), Some(3));
+    }
+
+    /// 20 live in-process panes and 20 closed ones whose threads survive: the
+    /// leaked pumps do not raise the multiplier past the 3 a live pane holds.
+    #[test]
+    fn leaked_output_pumps_do_not_loosen_the_multiplier() {
+        let census = census_of(&[
+            ("terminal-reader", 40),
+            ("terminal-waiter", 40),
+            ("terminal-output", 40),
+        ]);
+        assert_eq!(measured_per_session(&census, 20), Some(3));
+    }
+
     /// **A leak cannot loosen the ceiling.** 20 live sessions and 300 leaked
     /// `terminal-reader` threads (340 named): the multiplier is sized from the
-    /// HOLDER families only, so an in-process leak leaves it at 2. A holder
+    /// pane-I/O families only, so a reader leak leaves it at 2. A holder
     /// family leak is capped at the structural 4 — and even a raw 17 handed
     /// straight to the scaled term is capped there.
     #[test]

@@ -5826,7 +5826,7 @@ mod tests {
     use crate::terminal::remote_pane_io::{
         REATTACHED_MARKER, RELAY_LOST_MARKER, TARGET_NOT_CONNECTED_MARKER,
     };
-    use std::io::Write as _;
+    use std::io::{Read as _, Write as _};
     use std::sync::Mutex as StdMutex;
 
     /// Plan 2026-09-16 Phase 1: the pump state reads "attached" exactly while
@@ -8207,7 +8207,7 @@ mod tests {
         ));
         client.register_pane(pane.clone());
         assert_eq!(client.live_pane_count(), 1);
-        let reader = pane.reader().unwrap();
+        let reader = pane.output().unwrap();
 
         assert!(client.handle_inbound(
             "remote_terminal_output",
@@ -8277,7 +8277,7 @@ mod tests {
             },
         ));
         client.register_pane(pane.clone());
-        let reader = pane.reader().unwrap();
+        let reader = pane.output().unwrap();
 
         client.on_relay_connected();
         let frame = client.lock_outbound().await.try_recv().unwrap();
@@ -9165,7 +9165,7 @@ mod tests {
     }
 
     fn read_all(pane: &Arc<RemotePaneIo>) -> Vec<u8> {
-        let mut r = pane.reader().unwrap();
+        let mut r = pane.output().unwrap();
         let mut out = Vec::new();
         r.read_to_end(&mut out).unwrap();
         out
@@ -9355,8 +9355,7 @@ mod tests {
 
     /// Drain a settled pane's reader to EOF.
     fn read_pane_to_end(pane: &Arc<RemotePaneIo>) -> Vec<u8> {
-        use std::io::Read;
-        let mut r = pane.reader().expect("reader");
+        let mut r = pane.output().expect("reader");
         let mut out = Vec::new();
         let _ = r.read_to_end(&mut out);
         out

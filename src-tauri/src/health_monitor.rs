@@ -1945,9 +1945,9 @@ pub(crate) fn thread_name_census_memoized() -> Option<ThreadNameCensus> {
 }
 
 /// The memoized census as the `/health` object serves it under `threadCensus`:
-/// `{ total, byName: [{name, count}], sessionThreads, sampledAt }`, or JSON
-/// `null` when the
-/// census is UNKNOWN — never an empty list (served policy
+/// `{ total, byName: [{name, count}], sessionThreads, holderSessionThreads,
+/// localPtySessionThreads, sampledAt }`, or JSON `null` when the census is
+/// UNKNOWN — never an empty list (served policy
 /// `verification-and-evidence` `silent-empty-is-unknown`).
 pub(crate) fn thread_name_census_json() -> serde_json::Value {
     match thread_name_census_memoized() {
@@ -1968,11 +1968,14 @@ fn thread_name_census_to_json(census: &ThreadNameCensus) -> serde_json::Value {
             .map(|row| serde_json::json!({ "name": row.name, "count": row.count }))
             .collect::<Vec<_>>(),
         // The UNCAPPED per-session tally (`terminal-reader` + `terminal-waiter`,
-        // plus `pty-holder-ctl` + `pty-holder-pump` on holder-backed panes) the
-        // thread guard subtracts — `byName` is capped and must never be summed
-        // for it. `holderSessionThreads` is the holder-family subset.
+        // plus `pty-holder-ctl` + `pty-holder-pump` on holder-backed panes and
+        // `terminal-output` on in-process PTY panes) the thread guard subtracts
+        // — `byName` is capped and must never be summed for it.
+        // `holderSessionThreads` and `localPtySessionThreads` are the two
+        // pane-specific subsets.
         "sessionThreads": census.session_threads,
         "holderSessionThreads": census.holder_session_threads,
+        "localPtySessionThreads": census.local_pty_session_threads,
         "sampledAt": sampled_at,
     })
 }
@@ -2363,6 +2366,7 @@ mod tests {
                 .map(|(_, n)| n)
                 .sum(),
             holder_session_threads: 0,
+            local_pty_session_threads: 0,
             sampled_at: std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
         }
     }
@@ -2421,6 +2425,7 @@ mod tests {
         assert_eq!(v["sampledAt"], "2027-01-15T08:00:00+00:00");
         assert_eq!(v["sessionThreads"], 19);
         assert_eq!(v["holderSessionThreads"], 0);
+        assert_eq!(v["localPtySessionThreads"], 0);
         assert!(v.get("by_name").is_none(), "wire keys are camelCase");
     }
 
