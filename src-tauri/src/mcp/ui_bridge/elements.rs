@@ -650,9 +650,9 @@ pub async fn ui_bridge_batch_actions_handler(
 /// for autonomous loops (verified empirically 2026-05-21 with
 /// `action:"press"`).
 ///
-/// Exactly the SDK's built-in verbs, in its order: `SUPPORTED_ACTIONS` in
-/// `@qontinui/ui-bridge` `packages/ui-bridge/src/control/action-executor.ts`
-/// (0.46.0, ui-bridge `9f373a12`), which the SDK checks with an exact
+/// Exactly the SDK's built-in verbs, in its order: `BUILT_IN_ACTION_VERBS` in
+/// `@qontinui/ui-bridge` `packages/ui-bridge/src/core/action-verbs.ts`
+/// (0.91.0, ui-bridge `a07bb172`), which the SDK checks with an exact
 /// `Set.has` before dispatching anything. This is also the `allowedActions`
 /// list the shape-error hints serve (`types.rs`, `page.rs`), so every name in
 /// it must be one the SDK actually performs —
@@ -692,6 +692,9 @@ pub(crate) const SUPPORTED_ACTION_NAMES: &[&str] = &[
     "submit",
     "reset",
     "autocomplete",
+    // Attach files to a file input or a drop target. Added SDK-side after
+    // 0.88.0; forwarded as-is. A write verb (`recovery_executor::WRITE_ACTIONS`).
+    "setFiles",
 ];
 
 /// Spellings callers send that are NOT SDK verbs, each with the verb it means.
@@ -6515,9 +6518,9 @@ mod is_builtin_action_tests {
     //! gate's, tested in `action_vocabulary`.
     use super::{is_builtin_action, SUPPORTED_ACTION_ALIASES, SUPPORTED_ACTION_NAMES};
 
-    /// `SUPPORTED_ACTIONS` in `@qontinui/ui-bridge`
-    /// `packages/ui-bridge/src/control/action-executor.ts` at ui-bridge
-    /// `9f373a12` (0.46.0), in its order — the verbs the SDK accepts, checked
+    /// `BUILT_IN_ACTION_VERBS` in `@qontinui/ui-bridge`
+    /// `packages/ui-bridge/src/core/action-verbs.ts` at ui-bridge
+    /// `a07bb172` (0.91.0), in its order — the verbs the SDK accepts, checked
     /// with an exact `Set.has` before any dispatch. A literal, so a change on
     /// either side fails here rather than passing a tautology.
     const SDK_SUPPORTED_ACTIONS_0_46: &[&str] = &[
@@ -6544,6 +6547,7 @@ mod is_builtin_action_tests {
         "submit",
         "reset",
         "autocomplete",
+        "setFiles",
     ];
 
     #[test]

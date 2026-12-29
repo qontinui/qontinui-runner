@@ -31,7 +31,8 @@ function createMockTracker(overrides?: Partial<ChangeTrackerLike>): ChangeTracke
     waitForChange: vi.fn().mockResolvedValue(null),
     categorizeLastDiff: vi.fn().mockReturnValue({ category: "no-op", confidence: 1, diff: null }),
     scopedDiffFromBookmark: vi.fn().mockReturnValue(null),
-    summarizeDiff: vi.fn().mockReturnValue("2 elements changed"),
+    summarizeLastDiff: vi.fn().mockReturnValue(null),
+    summarizeDiffFromBookmark: vi.fn().mockReturnValue("2 elements changed"),
     enableBuffer: vi.fn(),
     disableBuffer: vi.fn(),
     drainBuffer: vi.fn().mockReturnValue({ changes: [], count: 0 }),
@@ -218,64 +219,87 @@ describe("handleChangeTrackingCommand (runner/snake_case)", () => {
   // =========================================================================
 
   describe("summarize_diff", () => {
-    it("uses fromBookmark when provided", async () => {
-      const diff = { changes: {} };
-      (ct.diffFromBookmark as ReturnType<typeof vi.fn>).mockReturnValue(diff);
-      (ct.summarizeDiff as ReturnType<typeof vi.fn>).mockReturnValue("1 button appeared");
+    const options = { budget: 100, includeIds: true, includeCategory: undefined };
 
+    it("summarizes from the bookmark's uncapped diff", async () => {
+      const ct = createMockTracker();
       const result = await handleChangeTrackingCommand(
         ct,
         "summarize_diff",
-        { budget: 200, fromBookmark: "snap1", includeIds: true },
-        deps,
+        { budget: 100, includeIds: true, fromBookmark: "bm" },
+        createMockDeps(),
       );
-
-      expect(ct.diffFromBookmark).toHaveBeenCalledWith("snap1");
-      expect(ct.summarizeDiff).toHaveBeenCalledWith(diff, {
-        budget: 200,
-        includeIds: true,
-        includeCategory: undefined,
-      });
-      expect(result).toEqual({ summary: "1 button appeared" });
+      expect(ct.summarizeDiffFromBookmark).toHaveBeenCalledWith("bm", options);
+      expect(result).toEqual({ summary: "2 elements changed" });
     });
 
-    it("falls back to categorizeLastDiff when no fromBookmark", async () => {
-      const diff = { changes: {} };
-      (ct.categorizeLastDiff as ReturnType<typeof vi.fn>).mockReturnValue({
-        category: "content-update",
-        diff,
+    it("falls back to the last diff when no fromBookmark", async () => {
+      const ct = createMockTracker({
+        summarizeLastDiff: vi.fn().mockReturnValue("content changed"),
       });
-      (ct.summarizeDiff as ReturnType<typeof vi.fn>).mockReturnValue("content changed");
-
-      const result = await handleChangeTrackingCommand(ct, "summarize_diff", { budget: 100 }, deps);
-
-      expect(ct.categorizeLastDiff).toHaveBeenCalled();
-      expect(ct.summarizeDiff).toHaveBeenCalledWith(diff, {
-        budget: 100,
-        includeIds: undefined,
-        includeCategory: undefined,
-      });
+      const result = await handleChangeTrackingCommand(
+        ct,
+        "summarize_diff",
+        { budget: 100, includeIds: true },
+        createMockDeps(),
+      );
+      expect(ct.summarizeLastDiff).toHaveBeenCalledWith(options);
       expect(result).toEqual({ summary: "content changed" });
     });
 
-    it("returns 'No changes detected' when no diff available", async () => {
-      (ct.categorizeLastDiff as ReturnType<typeof vi.fn>).mockReturnValue(null);
-
-      const result = await handleChangeTrackingCommand(ct, "summarize_diff", { budget: 100 }, deps);
-
+    it("returns 'No changes detected' when no diff is available", async () => {
+      const result = await handleChangeTrackingCommand(
+        createMockTracker(),
+        "summarize_diff",
+        { budget: 100 },
+        createMockDeps(),
+      );
       expect(result).toEqual({ summary: "No changes detected" });
-      expect(ct.summarizeDiff).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("buffered diffs are served capped", () => {
+    const rows = Array.from({ length: 30 }, (_, i) => ({
+      elementId: `el-${i}`,
+      type: "button",
+      description: `button ${i}`,
+    }));
+    const entry = {
+      recordedAt: 5,
+      diff: {
+        summary: "",
+        changes: { appeared: rows, disappeared: [], modified: [] },
+      },
+    };
+    type Served = {
+      diff: { summary: string; appearedTotal: number; changes: { appeared: unknown[] } };
+    };
+
+    it("get_changes_since caps each list and writes the summary", async () => {
+      const ct = createMockTracker({ peekBuffer: vi.fn().mockReturnValue([entry]) });
+      const result = (await handleChangeTrackingCommand(
+        ct,
+        "get_changes_since",
+        {},
+        createMockDeps(),
+      )) as { events: Served[] };
+      const { diff } = result.events[0];
+      expect(diff.changes.appeared).toHaveLength(20);
+      expect(diff.appearedTotal).toBe(30);
+      expect(diff.summary).not.toBe("");
     });
 
-    it("returns 'No changes detected' when categorizeLastDiff has null diff", async () => {
-      (ct.categorizeLastDiff as ReturnType<typeof vi.fn>).mockReturnValue({
-        category: "no-op",
-        diff: null,
-      });
-
-      const result = await handleChangeTrackingCommand(ct, "summarize_diff", { budget: 100 }, deps);
-
-      expect(result).toEqual({ summary: "No changes detected" });
+    it("get_element_history finds and keeps an id past the cap", async () => {
+      const ct = createMockTracker({ peekBuffer: vi.fn().mockReturnValue([entry]) });
+      const result = (await handleChangeTrackingCommand(
+        ct,
+        "get_element_history",
+        { params: { id: "el-29" } },
+        createMockDeps(),
+      )) as Served[];
+      expect(result).toHaveLength(1);
+      expect(result[0].diff.changes.appeared).toHaveLength(21);
+      expect(result[0].diff.changes.appeared.at(-1)).toEqual(rows[29]);
     });
   });
 
@@ -396,12 +420,10 @@ describe("handleChangeTrackingCommand (runner/snake_case)", () => {
       ];
       ct.peekBuffer = vi.fn().mockReturnValue(fixture);
 
-      const result = (await handleChangeTrackingCommand(
-        ct,
-        "get_changes_since",
-        {},
-        deps,
-      )) as { events: unknown[]; count: number };
+      const result = (await handleChangeTrackingCommand(ct, "get_changes_since", {}, deps)) as {
+        events: unknown[];
+        count: number;
+      };
 
       expect(result.count).toBe(2);
     });
@@ -435,7 +457,7 @@ describe("handleChangeTrackingCommand (runner/snake_case)", () => {
         {
           recordedAt: 200,
           diff: {
-            changes: {},
+            changes: { appeared: [], disappeared: [], modified: [] },
             contentChanges: {
               textChanges: [{ elementId: target }],
               metricChanges: [],
@@ -447,7 +469,7 @@ describe("handleChangeTrackingCommand (runner/snake_case)", () => {
         {
           recordedAt: 300,
           diff: {
-            changes: { modified: [{ elementId: "other-id" }] },
+            changes: { modified: [{ elementId: "other-id" }], appeared: [], disappeared: [] },
           },
         },
         // Route-change — must be excluded by type discriminator
