@@ -3,3 +3,4 @@
 2026-12-29T18:04:38Z	open	1						ea5a5292f04d7affd21743b8a31cb63a3f9dad22	base=main
 2026-12-29T18:44:40Z	acquire	1	2026-12-29-the-runner-reports-how-an-automation-run-really-ended					ea5a5292f04d7affd21743b8a31cb63a3f9dad22	session=389cbb00-d20b-41cb-916a-dc971f679e0f device=c79a07d5 worktree=D:/qontinui-root/agent-worktrees/01a2c2e8-13e4-7ac2-9837-3fb2fc243bfe/qontinui-runner
 2026-12-29T19:23:34Z	release	1	2026-12-29-the-runner-reports-how-an-automation-run-really-ended	ea5a5292f04d7affd21743b8a31cb63a3f9dad22	7beb34865aa6354ee0adac45800ef2e9d461d5be	review-arm:389cbb00-d20b-41cb-916a-dc971f679e0f@7beb34865aa6354ee0adac45800ef2e9d461d5be	test-verify: verdict=VERIFIED repo=qontinui-runner runner=pytest tests_ran=340 skipped=1 runner_exit=0 min_tests=none	7beb34865aa6354ee0adac45800ef2e9d461d5be	commits=5
+2026-12-29T19:24:38Z	gates	1							close_gate=9b328125-1591-44eb-b2ec-fb95303af593 backstop_gate=37bbb464-2db1-42de-b802-e0a0f812baa6 pr_gate=none
