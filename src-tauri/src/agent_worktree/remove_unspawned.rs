@@ -261,7 +261,10 @@ where
     };
     if report.removed_all() {
         let last = report.trees[0].0.clone();
-        report.agent_root_pruned = tokio::task::spawn_blocking(move || prune_agent_root(&last))
+        report.agent_root_pruned =
+            qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+                prune_agent_root(&last)
+            })
             .await
             .unwrap_or(false);
     }
@@ -346,7 +349,7 @@ where
     let lock = super::checkout_materialize_lock(&canonical);
     let _serialized = lock.lock().await;
     let agent_id = agent_id.to_string();
-    tokio::task::spawn_blocking(move || {
+    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
         let outcome = judge_and_remove(&agent_id, &base, &canonical, &allocated_root);
         if outcome == TreeOutcome::Removed {
             // The coord-mcp proxy nonce provisioned into the tree's `.mcp.json`
@@ -392,7 +395,7 @@ async fn restore_shared_checkout(
     };
     let lock = super::checkout_materialize_lock(&checkout);
     let _serialized = lock.lock().await;
-    tokio::task::spawn_blocking(move || {
+    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
         restore_refused_shared_branch(&checkout, &branch, &prior_ref, &switched_to_sha)
     })
     .await

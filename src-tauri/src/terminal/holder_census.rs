@@ -92,7 +92,7 @@ pub async fn take_in(
         .into_iter()
         .filter_map(|t| t.pid.filter(|&p| p > 0).map(|p| (t.id, p)))
         .collect();
-    let joined = tokio::task::spawn_blocking(move || {
+    let joined = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
         // Review F2: the skip set (panes being built) is read INSIDE the
         // walk, after the pane directory is enumerated and before any pane is
         // probed (`census_with_skip`), so a pane whose lock the walk saw and

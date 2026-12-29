@@ -313,9 +313,11 @@ pub async fn respond_session_permission(
     let session = session_manager
         .get(&session_id)
         .ok_or_else(|| format!("no live session {session_id}"))?;
-    tokio::task::spawn_blocking(move || session.respond_permission(&request_id, decision))
-        .await
-        .map_err(|e| format!("permission answer task failed: {e}"))?
+    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        session.respond_permission(&request_id, decision)
+    })
+    .await
+    .map_err(|e| format!("permission answer task failed: {e}"))?
 }
 
 /// The permission requests session `session_id` is waiting on, oldest first —
