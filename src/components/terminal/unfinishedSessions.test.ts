@@ -39,6 +39,7 @@ describe("isUnfinished", () => {
     expect(isUnfinished(s({ configDir: undefined }))).toBe(false);
     expect(isUnfinished(s({ workingDir: "  " }))).toBe(false);
     expect(isUnfinished(s({ closeReason: "terminal-only-idle" }))).toBe(false);
+    expect(isUnfinished(s({ closeReason: "looping-agent-closed" }))).toBe(false);
     expect(isUnfinished(s({ closeReason: "poll-dead" }))).toBe(true);
   });
   it("keeps a launch-failed row resumable: the CLI never ran, so nothing was lost", () => {
@@ -144,6 +145,8 @@ describe("NON_RESTORABLE_CLOSE_REASONS", () => {
     if (!m) throw new Error("NON_RESTORABLE_CLOSE_REASONS not found in session_lifecycle_store.rs");
     const rust = [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]);
     expect(rust.length).toBeGreaterThan(0);
+    // An entry spelled as a constant would be skipped by the regex above.
+    expect(m[1].replace(/"[^"]*"/g, "").replace(/[\s,]/g, "")).toBe("");
     expect([...NON_RESTORABLE_CLOSE_REASONS].sort()).toEqual([...rust].sort());
   });
 });
