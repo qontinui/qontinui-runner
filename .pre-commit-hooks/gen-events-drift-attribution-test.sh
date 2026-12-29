@@ -968,6 +968,15 @@ for AS_RUST in \
         "mine|yes|" "$ATTRIBUTION_STATE|$(bundle_reason_is "fleet_skills .sh/.py may reach schemas.json ("*)|$ATTRIBUTION_EXCLUDES_DROPPED_REASON"
 done
 
+# A test module declared by path beside a command line that ends in a script
+# name embeds nothing.
+fixture
+seed_base "src-tauri/src/schema.rs" '#[path = "slots_tests.rs"] mod t; const C: &str = "bash x.sh";'
+commit_change "$BUNDLE_SH" "#!/bin/sh"
+decide
+check "a path attribute beside a command line leaves the exclusion in force" "pre-existing|" \
+    "$ATTRIBUTION_STATE|$ATTRIBUTION_BUNDLE_EXCLUDES_DROPPED_REASON"
+
 # A build script that names the tree, filters a walk on the extension, or names
 # a .py path, under every directory input the guard's reach is derived from.
 for BUILD_DIR in "src-tauri" "${GEN_EVENTS_ATTRIBUTION_PATHS[@]}"; do
