@@ -141,6 +141,35 @@ def test_a_setting_is_not_quoted_in_whatever_form(quoted):
     assert text.replace("'", "") == "cannot handle … here."
 
 
+@pytest.mark.parametrize(
+    ("config", "said", "text"),
+    [
+        (
+            {"command": "login --user bob --password hunter2"},
+            "login: unexpected argument 'hunter2' after --password",
+            "login: unexpected argument '…' after --password.",
+        ),
+        ({"command": "TOKEN=abc123 deploy"}, "bad token abc123", "bad token …"),
+        ({"script": "cd shop\nsend 'pin 4711'"}, "send: 4711 refused", "send: … refused."),
+        ({"code": 'key = "s3cret"\nsend(key)'}, "send: s3cret refused", "send: … refused."),
+        ({"code": "send(4711)"}, "4711 refused", "… refused."),
+        ({"command": "mysql -phunter2 shop"}, "password hunter2", "password …"),
+        (
+            {"command": "curl https://bob:hunter2@shop.example/x"},
+            "bad password hunter2",
+            "bad password …",
+        ),
+        ({"command": "login --password P@55w0rd"}, "bad password P@55w0rd", "bad password …"),
+        ({"command": "login --password x9@k2"}, "bad password x9@k2", "bad password …"),
+        ({"command": "login --password 'ab;cd'"}, "bad password ab;cd", "bad password …"),
+        ({"text": 482913}, "cannot type 482913", "cannot type …"),
+        ({"environment": {"PIN": "4711"}}, "PIN 4711 refused", "PIN … refused."),
+    ],
+)
+def test_a_part_of_a_command_and_a_number_are_not_quoted(config, said, text):
+    assert plain(said, config) == text
+
+
 def test_names_stay_readable():
     config = {"workflowId": "login", "stateNames": ["Cart"], "note": "in"}
     assert plain("no path in login to Cart", config) == "no path in login to Cart."
@@ -176,7 +205,7 @@ def test_the_first_error_that_says_something_counts():
 def test_a_paused_run_ends(bridge, ending):
     bridge.load(configuration(step("a", "Open"), step("b", "Save")))
     first = bridge.blocker("a")
-    bridge.start(max_duration_seconds=0.5 if ending == "limit" else None)
+    bridge.start(max_duration_seconds=2 if ending == "limit" else None)
     first.wait_entered()
     bridge.command("pause")
     first.release.set()
@@ -241,7 +270,8 @@ def test_a_limit_that_is_no_time_is_refused(bridge, limit):
     answer = bridge.start(max_duration_seconds=limit)
     assert answer == {
         "success": False,
-        "error": "max_duration_seconds must be a positive number of seconds.",
+        "error": "max_duration_seconds must be a positive number of seconds, at most "
+        f"{int(threading.TIMEOUT_MAX)}.",
     }
     assert bridge.start()["success"] is True
     bridge.only_end()
@@ -280,3 +310,74 @@ def test_an_action_by_itself_is_not_part_of_the_run_that_is_on(bridge):
     assert [a["success"] for a in answers] == [True]
     alone = [s for s in bridge.steps() if s["node"]["id"] != "a"]
     assert [("run_number" in s, "step_number" in s) for s in alone] == [(False, False)]
+
+
+def test_a_loop_does_not_quote_the_settings_of_the_steps_inside_it(bridge):
+    bridge.load(
+        configuration(
+            step("again", "Again", "LOOP", actions=["enter"]),
+            workflows=[
+                {
+                    "id": "parts",
+                    "name": "Parts",
+                    "actions": [step("enter", "Enter", "TYPE", text="hunter3")],
+                }
+            ],
+        )
+    )
+
+    def fails() -> bool:
+        raise RuntimeError("cannot type 'hunter3'")
+
+    bridge.library.steps["again"] = fails
+    bridge.start()
+
+    assert bridge.only_end()["reason"] == "Step 1, 'Again' (LOOP), failed: cannot type '…'."
+
+
+def test_a_workflow_that_cannot_be_read_does_not_hide_why_a_step_failed(bridge):
+    bridge.load(configuration(step("a", "Open")))
+    bridge.executor.gui_automation.workflows["odd"] = {"actions": 5}
+    bridge.library.steps["a"] = lambda: False
+    bridge.start()
+
+    assert "gave no reason" in bridge.only_end()["reason"]
+    assert [s["node"]["status"] for s in bridge.steps()] == ["failed"]
+
+
+def test_a_stop_after_the_last_step_does_not_change_the_end(bridge):
+    bridge.load(configuration(step("a", "Open")))
+    # Longer than the test waits: a pause after the last step would hold the end back.
+    bridge.executor.gui_automation.pause_between_steps_seconds = PATIENCE_SECONDS * 2
+    bridge.start()
+    bridge.wire.wait_for(lambda m: label(m) == "workflow_completed", "the end of the workflow")
+    assert verdict(bridge.only_end()) == ("completed", True)
+
+
+def test_an_event_with_an_object_in_it_does_not_fail_the_step(bridge):
+    class Model:
+        def model_dump(self, **_how: object) -> dict:
+            return {"port": 1}
+
+    bridge.load(configuration(step("a", "Open")))
+
+    def tells() -> bool:
+        bridge.library.context.emit_event("told", {"model": Model(), "other": object()})
+        return True
+
+    bridge.library.steps["a"] = tells
+    bridge.start()
+
+    assert verdict(bridge.only_end()) == ("completed", True)
+    told = next(m for m in bridge.wire.messages if label(m) == "told")["data"]
+    assert (told["model"], told["other"]) == ({"port": 1}, "<object>")
+
+
+def test_a_navigation_without_a_configuration_does_not_block_the_next_run(bridge):
+    answer = bridge.command("navigate_to_state", target_state_id="Cart")
+    assert (answer["success"], answer["error"]) == (False, "No configuration is loaded.")
+    assert bridge.command("status")["is_running"] is False
+
+    bridge.load(configuration(step("a")))
+    assert bridge.start()["success"] is True
+    assert verdict(bridge.only_end()) == ("completed", True)
