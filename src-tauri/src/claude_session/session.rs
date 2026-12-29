@@ -110,6 +110,16 @@ fn mark_closed_then_close_input(state: &SessionStateTracker, close_input: impl F
     close_input();
 }
 
+/// What a session is told after a restart in place. It claims restored context
+/// only when there was a conversation to replay.
+fn restart_notice(account_label: &str, replayed: bool) -> String {
+    if replayed {
+        format!("Session restarted on account '{account_label}'. Conversation context restored.")
+    } else {
+        format!("Session restarted on account '{account_label}'. No earlier conversation was found to restore.")
+    }
+}
+
 /// Send an interrupt and settle what it overtakes. The broker stops parking and
 /// accepting answers BEFORE the interrupt goes out; the state moves right after
 /// the write, so the turn's result is read as an interrupt's; only then are the
@@ -858,6 +868,7 @@ impl ClaudeSession {
         let app_handle_heartbeat = app_handle.clone();
         let session_ctx_heartbeat = session_ctx.clone();
         let has_output_heartbeat = has_output.clone();
+        let state_for_heartbeat = state_tracker.clone();
         let start_time = Instant::now();
 
         let heartbeat_handle = thread::spawn(move || {
@@ -868,7 +879,11 @@ impl ClaudeSession {
                 }
                 thread::sleep(Duration::from_millis(100));
 
-                if has_output_heartbeat.load(Ordering::Relaxed) {
+                // Nothing to say once there is output, nor while the session is
+                // idle: text after `ready` reads as an answer in progress.
+                if has_output_heartbeat.load(Ordering::Relaxed)
+                    || !state_for_heartbeat.get().is_working()
+                {
                     continue;
                 }
 
@@ -2580,7 +2595,19 @@ impl ClaudeSession {
             sm.holds_live_session(session_id)
         });
 
-        // Emit state event so frontend knows the session is back
+        // The notice first, the state last: a client that takes output as an
+        // answer in progress stays busy on any text that follows `ready`.
+        if let Some(ctx) = session_ctx {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                emit_ai_output(
+                    app_handle,
+                    &restart_notice(&label, conversation_context.is_some()),
+                    "status",
+                    None,
+                    Some(ctx),
+                );
+            }));
+        }
         crate::commands::ai_session::emit_session_state_ex(
             app_handle,
             session_id,
@@ -2588,22 +2615,6 @@ impl ClaudeSession {
             new_session.state(),
             true, // resumed flag
         );
-
-        // Notify user
-        if let Some(ctx) = session_ctx {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                emit_ai_output(
-                    app_handle,
-                    &format!(
-                        "Session restarted on account '{}'. Conversation context restored.",
-                        label
-                    ),
-                    "status",
-                    None,
-                    Some(ctx),
-                );
-            }));
-        }
 
         info!(
             "Session {} successfully restarted on account '{}'",
@@ -2808,6 +2819,24 @@ fn commit_restart(
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_restart_claims_restored_context_only_when_it_replayed_one() {
+        assert!(super::restart_notice("a", true).contains("context restored"));
+        let bare = super::restart_notice("a", false);
+        assert!(bare.contains("account 'a'"), "{bare}");
+        assert!(!bare.contains("context restored"), "{bare}");
+    }
+
+    /// The restart's `ready` must be the last thing a client hears of it.
+    #[test]
+    fn a_restart_announces_its_state_after_its_notice() {
+        let src = include_str!("session.rs");
+        let body = src.split_once("\n    fn restart_in_place(").unwrap().1;
+        let notice = body.find("restart_notice(&label").unwrap();
+        let state = body.find("emit_session_state_ex(").unwrap();
+        assert!(notice < state);
+    }
 
     /// A deliberate close is Closed BEFORE the CLI's stdin closes, so a CLI
     /// that exits on the EOF finds the waiter reading a deliberate close —
