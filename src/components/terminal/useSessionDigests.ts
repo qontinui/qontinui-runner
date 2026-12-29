@@ -12,9 +12,10 @@
  * Phase 1). A row that still has no digest renders activity `Unknown`.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
+import { createSharedPoll, useIsReading, useSharedPoll } from "./sharedPoll";
 import type { CommandResponse } from "./types";
 import { isPossiblyLive, type SessionLocation } from "./sessionStatusModel";
 
@@ -131,74 +132,47 @@ export interface UseSessionDigestsResult {
   refresh: () => void;
 }
 
+/** One round over `ids`, a chunk at a time, folded into the previous entries. */
+async function readDigests(
+  ids: readonly string[],
+  previous: Readonly<Record<string, DigestEntry>>,
+): Promise<Record<string, DigestEntry>> {
+  const chunks: DigestChunkResult[] = [];
+  for (const chunk of chunkIds(ids)) {
+    try {
+      const result = await invoke<CommandResponse>("transcript_session_digests", {
+        sessionIds: chunk,
+      });
+      const ok = result?.success && Array.isArray(result.data);
+      chunks.push({ ids: chunk, data: ok ? (result.data as SessionDigest[]) : null });
+    } catch {
+      // A transport failure says nothing new about this chunk's ids.
+      chunks.push({ ids: chunk, data: null });
+    }
+  }
+  return mergeDigestRound(previous, ids, chunks, Date.now());
+}
+
+const digestPoll = createSharedPoll<Readonly<Record<string, DigestEntry>>>({
+  initial: {},
+  periodMs: DIGEST_POLL_MS,
+  read: readDigests,
+});
+
 /**
- * Digests for `ids`, re-fetched when the id set changes and every 30 s (the
- * activity a digest decides — idle vs. mid-tool — moves while a session runs).
- * Each chunk's answer is applied on its own; a failed chunk keeps its ids'
- * previous digests for at most {@link DIGEST_MAX_AGE_POLLS} poll periods
- * ({@link mergeDigestRound}), after which those rows read `Unknown`.
+ * Digests for `ids` and every other mounted page's, re-fetched when a page needs
+ * one the last round did not ask for and every 30 s (the activity a digest
+ * decides — idle vs. mid-tool — moves while a session runs). A failed chunk
+ * keeps its ids' previous digests for at most {@link DIGEST_MAX_AGE_POLLS} poll
+ * periods ({@link mergeDigestRound}), after which those rows read `Unknown`.
  */
 export function useSessionDigests(ids: readonly string[]): UseSessionDigestsResult {
-  const [entries, setEntries] = useState<Record<string, DigestEntry>>({});
-  const [loading, setLoading] = useState(false);
-  const key = ids.join("|");
-  const idsRef = useRef<readonly string[]>(ids);
-  const generation = useRef(0);
-  // Declared before the fetch effect so the ref is current when it runs.
-  useEffect(() => {
-    idsRef.current = ids;
-  }, [ids]);
-
-  const fetchDigests = useCallback(async () => {
-    const requested = idsRef.current;
-    const gen = ++generation.current;
-    if (requested.length === 0) {
-      setEntries({});
-      return;
-    }
-    setLoading(true);
-    try {
-      const chunks: DigestChunkResult[] = [];
-      for (const chunk of chunkIds(requested)) {
-        try {
-          const result = await invoke<CommandResponse>("transcript_session_digests", {
-            sessionIds: chunk,
-          });
-          const ok = result?.success && Array.isArray(result.data);
-          chunks.push({ ids: chunk, data: ok ? (result.data as SessionDigest[]) : null });
-        } catch {
-          // A transport failure says nothing new about this chunk's ids.
-          chunks.push({ ids: chunk, data: null });
-        }
-      }
-      // A newer request superseded this one while it ran.
-      if (gen === generation.current) {
-        const now = Date.now();
-        setEntries((prev) => mergeDigestRound(prev, requested, chunks, now));
-      }
-    } finally {
-      if (gen === generation.current) setLoading(false);
-    }
-  }, []);
-
+  const entries = useSharedPoll(digestPoll, ids);
+  const loading = useIsReading(digestPoll);
   const digests = useMemo(() => {
     const out: Record<string, SessionDigest> = {};
     for (const [id, e] of Object.entries(entries)) out[id] = e.digest;
     return out;
   }, [entries]);
-
-  useEffect(() => {
-    let cancelled = false;
-    void Promise.resolve().then(() => {
-      if (!cancelled) void fetchDigests();
-    });
-    const interval = setInterval(() => void fetchDigests(), DIGEST_POLL_MS);
-    return () => {
-      cancelled = true;
-      clearInterval(interval);
-    };
-    // `key` is the id set's identity; `ids` itself is read through the ref.
-  }, [key, fetchDigests]);
-
-  return { digests, loading, refresh: fetchDigests };
+  return { digests, loading, refresh: digestPoll.refresh };
 }

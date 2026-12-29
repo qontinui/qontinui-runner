@@ -28,7 +28,6 @@ import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } fr
 import { invoke } from "@tauri-apps/api/core";
 import { instanceStorage } from "@/lib/instance-storage";
 import { describeThrown } from "@/lib/utils";
-import { resolvePort } from "@/lib/runner-api";
 import type { TranscriptSession } from "./useTranscriptSessions";
 import type { TerminalTab } from "./useTerminalManager";
 import type { SessionState } from "./useZoneLayout";
@@ -56,6 +55,7 @@ import { focusedSessionKey, type UnseenVerdict } from "./sessionUnseen";
 import { useSessionFacts, useSessionInfoList, type SessionFactsRowInput } from "./useSessionFacts";
 import { useSessionQuery, type SessionQueryState } from "./useSessionQuery";
 import type { UnknownRow } from "./sessionQuery";
+import { createSharedPoll, useSharedPoll } from "./sharedPoll";
 import { digestRequestIds, useSessionDigests } from "./useSessionDigests";
 import { computeStatusCounts } from "./sessionCounts";
 import {
@@ -440,7 +440,6 @@ export interface UseSessionManagerReturn {
   launchCommands: Record<string, string>;
   /** Machine-global default AI launch command template (null = built-in default). */
   defaultLaunchCommand: string | null;
-  fileLocks: FileLockInfo[];
 
   // Filter: the one query string (D5), persisted per window.
   /** The query, its parse, the filter result and every chip's count. */
@@ -647,6 +646,22 @@ export function routeOpenSession(
 /** Where a resume of the row would open its terminal. */
 const folderOfTranscript = (row: UnifiedSession) => row._transcript?.project_path ?? null;
 
+/** What each account has used, asked for by config dir. */
+const accountUsagePoll = createSharedPoll<AccountUsageInfo[]>({
+  initial: [],
+  periodMs: 5 * 60 * 1000,
+  read: async (configDirs, previous) => {
+    if (configDirs.length === 0) return previous;
+    try {
+      const result = await invoke<CommandResponse>("check_accounts_usage", { configDirs });
+      if (result.success && result.data) return result.data as AccountUsageInfo[];
+    } catch {
+      // Silently fail
+    }
+    return previous;
+  },
+});
+
 export function useSessionManager(params: UseSessionManagerParams): UseSessionManagerReturn {
   const {
     tabs,
@@ -669,17 +684,11 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     focusedTabId = null,
   } = params;
 
-  // Account usage state
-  const [accountUsage, setAccountUsage] = useState<AccountUsageInfo[]>([]);
-
   // Per-account launch commands (e.g. "clg" for gmail, "clh" for hotmail)
   const [launchCommands, setLaunchCommands] = useState<Record<string, string>>({});
 
   // Machine-global default AI launch command template (null = built-in default)
   const [defaultLaunchCommand, setDefaultLaunchCommand] = useState<string | null>(null);
-
-  // Active file locks (for Launch Menu visibility)
-  const [fileLocks, setFileLocks] = useState<FileLockInfo[]>([]);
 
   // Filter/sort state (persisted across restarts)
   const STORAGE_PREFIX = "session-manager-";
@@ -760,73 +769,11 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     })();
   }, []);
 
-  // Stable key for config dirs so the interval doesn't reset on every session list change
-  const configDirsKey = useMemo(() => {
-    const fromSessions = transcriptSessions.map((s) => s.config_dir);
-    const dirs = [...new Set([...fromSessions, ...savedConfigDirs])].sort();
-    return dirs.join("|");
-  }, [transcriptSessions, savedConfigDirs]);
-
-  const configDirsRef = useRef<string[]>([]);
-  useEffect(() => {
-    configDirsRef.current = configDirsKey ? configDirsKey.split("|") : [];
-  }, [configDirsKey]);
-
-  const fetchAccountUsage = useCallback(async () => {
-    const configDirs = configDirsRef.current;
-    if (configDirs.length === 0) return;
-
-    try {
-      const result = await invoke<CommandResponse>("check_accounts_usage", {
-        configDirs,
-      });
-      if (result.success && result.data) {
-        setAccountUsage(result.data as AccountUsageInfo[]);
-      }
-    } catch {
-      // Silently fail
-    }
-  }, []);
-
-  useEffect(() => {
-    if (configDirsKey) {
-      fetchAccountUsage();
-      const interval = setInterval(fetchAccountUsage, 5 * 60 * 1000);
-      return () => clearInterval(interval);
-    }
-  }, [fetchAccountUsage, configDirsKey]);
-
-  // ── Fetch active file locks (every 10s) ────────────────────────────────────
-
-  const fetchFileLocks = useCallback(async () => {
-    try {
-      // Resolve at call time so secondary runners pick up the
-      // actually-bound port once `useApiReady` populates it (the
-      // `api-ready` event may arrive after this hook mounts).
-      const port = resolvePort();
-      const resp = await fetch(`http://127.0.0.1:${port}/file-locks/info`);
-      if (resp.ok) {
-        const data = (await resp.json()) as FileLockInfo[];
-        setFileLocks(data);
-      }
-    } catch {
-      // Silently fail — endpoint may not be available yet
-    }
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    // Defer via microtask so the effect body itself doesn't synchronously
-    // trigger setState inside fetchFileLocks.
-    void Promise.resolve().then(() => {
-      if (!cancelled) void fetchFileLocks();
-    });
-    const interval = setInterval(fetchFileLocks, 10_000);
-    return () => {
-      cancelled = true;
-      clearInterval(interval);
-    };
-  }, [fetchFileLocks]);
+  const configDirs = useMemo(
+    () => [...transcriptSessions.map((s) => s.config_dir), ...savedConfigDirs],
+    [transcriptSessions, savedConfigDirs],
+  );
+  const accountUsage = useSharedPoll(accountUsagePoll, configDirs);
 
   // ── Build tab lookup for live status correlation ───────────────────────────
 
@@ -1501,7 +1448,6 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     accountUsage,
     launchCommands,
     defaultLaunchCommand,
-    fileLocks,
     query,
     queryUnknown,
     liveFacts,

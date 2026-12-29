@@ -45,6 +45,8 @@ interface Backend {
   finished?: Record<string, boolean>;
   /** Who wrote the last message of these sessions; the session itself when not said. */
   lastMessageOf?: Record<string, "user">;
+  savedDirs?: string[];
+  usage?: "fail";
 }
 
 let container: HTMLDivElement;
@@ -172,6 +174,13 @@ function serve(backend: Backend) {
           })),
         });
       }
+      case "get_claude_config_dirs":
+        return Promise.resolve({ success: true, data: { dirs: backend.savedDirs ?? [] } });
+      case "check_accounts_usage": {
+        if (backend.usage === "fail") return Promise.resolve({ success: false });
+        const dirs = args?.configDirs as string[];
+        return Promise.resolve({ success: true, data: dirs.map((dir) => ({ config_dir: dir })) });
+      }
       default:
         return Promise.resolve(null);
     }
@@ -181,36 +190,44 @@ function serve(backend: Backend) {
 async function flush() {
   await act(async () => {
     for (let i = 0; i < 20; i++) await Promise.resolve();
+    // The shared polls hand each page its answer in a task of its own.
+    await new Promise((resolve) => setTimeout(resolve));
   });
+}
+
+interface PageOptions {
+  tabs?: TerminalTab[];
+  visible?: string[];
+  onCloseSessionTab?: (tabId: string) => unknown;
+}
+
+function pageOf(transcripts: TranscriptSession[], opts: PageOptions = {}) {
+  return {
+    tabs: opts.tabs ?? [],
+    sessionStates: {},
+    staleTabs: new Set<string>(),
+    transcriptSessions: transcripts,
+    sessionsLoading: false,
+    desktopNotify: false,
+    onRefreshSessions: () => {},
+    onResumeSession: async () => "resumed" as const,
+    onResumeTarget: async () => "resumed" as const,
+    onSelectSession: () => {},
+    onFocusSessionTab: () => {},
+    onGoToPane: () => "not-found" as const,
+    visibleTabIds: new Set(opts.visible ?? []),
+    onCloseSessionTab: opts.onCloseSessionTab as never,
+  };
 }
 
 async function mount(
   transcripts: TranscriptSession[],
-  opts: {
-    tabs?: TerminalTab[];
-    visible?: string[];
-    onCloseSessionTab?: (tabId: string) => unknown;
-  } = {},
+  opts: PageOptions = {},
 ): Promise<() => UseSessionManagerReturn> {
   let manager: UseSessionManagerReturn | null = null;
-  const visible = new Set(opts.visible ?? []);
+  const page = pageOf(transcripts, opts);
   function Page() {
-    manager = useSessionManager({
-      tabs: opts.tabs ?? [],
-      sessionStates: {},
-      staleTabs: new Set<string>(),
-      transcriptSessions: transcripts,
-      sessionsLoading: false,
-      desktopNotify: false,
-      onRefreshSessions: () => {},
-      onResumeSession: async () => "resumed",
-      onResumeTarget: async () => "resumed",
-      onSelectSession: () => {},
-      onFocusSessionTab: () => {},
-      onGoToPane: () => "not-found",
-      visibleTabIds: visible,
-      onCloseSessionTab: opts.onCloseSessionTab as never,
-    });
+    manager = useSessionManager(page);
     return null;
   }
   act(() => root.render(createElement(Page)));
@@ -399,5 +416,56 @@ describe("useSessionManager → sessionStatusModel wiring", () => {
       { sessionKey: "s-said", closedBy: "person", lastMessage: "digest of s-said" },
       { sessionKey: "s-asked", closedBy: "person", lastMessage: null },
     ]);
+  });
+});
+
+/** Every open Terminal page runs a Session Manager of its own. */
+describe("the polls of the open pages", () => {
+  let manager: UseSessionManagerReturn;
+  const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+
+  async function open(pages: number) {
+    const page = pageOf([transcript("s-1")]);
+    function Page() {
+      manager = useSessionManager(page);
+      return null;
+    }
+    act(() => root.render(Array.from({ length: pages }, (_, key) => createElement(Page, { key }))));
+    await pass(1_000);
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("ask the runner as often for three pages as for one", async () => {
+    serve({ registry: [], externalPids: [] });
+    /** What so many pages ask for in ten minutes, once they are open. */
+    async function askedBy(pages: number): Promise<string[]> {
+      await open(pages);
+      invokeMock.mockClear();
+      vi.mocked(fetch).mockClear();
+      await pass(10 * 60_000);
+      act(() => root.render(null));
+      const asked = [...invokeMock.mock.calls, ...vi.mocked(fetch).mock.calls];
+      return asked.map(([what]) => String(what)).sort();
+    }
+    const one = await askedBy(1);
+    expect(one.filter((command) => command === "check_accounts_usage")).toHaveLength(2);
+    expect(await askedBy(3)).toEqual(one);
+  });
+
+  it("keep what the accounts have used when it cannot be read again", async () => {
+    const backend: Backend = { registry: [], externalPids: [], savedDirs: ["/saved"] };
+    serve(backend);
+    await open(1);
+    const accounts = () => manager.accountUsage.map((account) => account.config_dir);
+    expect(accounts()).toEqual(["/saved", transcript("s-1").config_dir].sort());
+    backend.usage = "fail";
+    await pass(5 * 60_000);
+    expect(accounts()).toHaveLength(2);
   });
 });
