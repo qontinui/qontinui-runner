@@ -2501,6 +2501,8 @@ async fn recreate_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     let mut spec = base_spec.clone();
     if let Some(existing) = app.get_webview_window(label) {
         spec.placement = capture_placement(&existing, &base_spec.placement);
+        #[cfg(debug_assertions)]
+        crate::mcp::debug_wedge::wedge_before_destroy(app);
         if let Err(e) = existing.destroy() {
             warn!(error = %e, "UI recovery: destroy() of the dead main window failed — rebuilding anyway");
         }
