@@ -147,6 +147,7 @@ _initialize_unified_data_services
 _map_transitions_to_states
 _navigate_to_state
 _normalize_sm_config
+_nothing_loaded
 _process_click_capture_internal
 _refusal
 _run_on_loop

@@ -428,9 +428,9 @@ def test_build_command_table_rejects_a_mixin_that_is_not_a_base():
 # 165 at the move, less the five GUI element-capture methods deleted after
 # qontinui-runner#2242 removed the html2canvas capture they depended on, the two
 # ``_cmd_test_results_*`` handlers deleted with the QA-results handler, and
-# `_handle_testing_run_test_case` (see test_snapshot_has_113_commands); plus the eleven
-# that give a run one start and one end (`_claim_run` to `_end_run`).
-METHOD_COUNT = 168
+# `_handle_testing_run_test_case` (see test_snapshot_has_113_commands); plus the twelve
+# that give a run one start and one end (`_nothing_loaded` to `_end_run`).
+METHOD_COUNT = 169
 QONTINUI_EXECUTOR_MAX_LINES = 1700
 MIXIN_MAX_LINES = 1000
 

@@ -841,17 +841,21 @@ class QontinuiExecutor(
         if self._last_run is not None and not self._last_run.returned:
             return "The last step of the previous run has not returned yet."
         if not self.gui_automation:
-            why = self._load_error or self.executor_core.load_error
-            if why:
-                return f"No configuration is loaded. The last one could not be loaded: {why}"
-            return "No configuration is loaded."
+            return self._nothing_loaded()
         if max_duration_seconds is not None and not (
             isinstance(max_duration_seconds, int | float)
             and not isinstance(max_duration_seconds, bool)
             and 0 < max_duration_seconds <= threading.TIMEOUT_MAX
         ):
-            return "max_duration_seconds must be a positive number of seconds."
+            most = int(threading.TIMEOUT_MAX)
+            return f"max_duration_seconds must be a positive number of seconds, at most {most}."
         return None
+
+    def _nothing_loaded(self) -> str:
+        why = self._load_error or self.executor_core.load_error
+        if why:
+            return f"No configuration is loaded. The last one could not be loaded: {why}"
+        return "No configuration is loaded."
 
     def _claim_run(
         self,
@@ -1071,6 +1075,8 @@ class QontinuiExecutor(
 
         if not QONTINUI_AVAILABLE:
             return {"success": False, "error": "Qontinui library not available"}
+        if not self.gui_automation:
+            return {"success": False, "error": self._nothing_loaded()}
 
         try:
             # Create navigation node
@@ -1091,8 +1097,8 @@ class QontinuiExecutor(
             # is set running; a stop clears that.
             with self._run_lock:
                 was_navigating = self._navigating
-                self._navigating = True
                 self.gui_automation.set_running(True)
+                self._navigating = True
 
             # Navigate
             try:
