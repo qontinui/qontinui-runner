@@ -9,6 +9,7 @@ const entry = (over: Partial<Verdict> = {}): AgentTruthEntry => ({
     failureKind: null,
     source: "hook",
     sinceMs: 100,
+    askId: 100,
     confidence: "authoritative",
     disagreement: null,
     ...over,
@@ -21,7 +22,7 @@ describe("newPermissionAsks", () => {
     const first = { a: entry() };
     expect(newPermissionAsks({}, first)).toEqual(["a"]);
     expect(newPermissionAsks(first, { a: entry() })).toEqual([]);
-    expect(newPermissionAsks(first, { a: entry({ sinceMs: 200 }) })).toEqual(["a"]);
+    expect(newPermissionAsks(first, { a: entry({ askId: 200 }) })).toEqual(["a"]);
   });
 
   it("names an ask that replaces a screen-inferred needs-input", () => {
@@ -75,7 +76,7 @@ describe("watchAsk", () => {
 
   it("stops when the ask closes, even if another one opens", () => {
     const w = watch();
-    w.live.verdicts = { a: entry({ sinceMs: 200 }) };
+    w.live.verdicts = { a: entry({ askId: 200 }) };
     w.live.lines = ["Do you want to proceed?"];
     vi.advanceTimersByTime(60_000);
     expect(w.approve).not.toHaveBeenCalled();

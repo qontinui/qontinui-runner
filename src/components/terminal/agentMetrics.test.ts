@@ -125,6 +125,21 @@ describe("store", () => {
     unsub();
   });
 
+  it("keeps an event the initial snapshot resolves after", async () => {
+    let resolveRows: (rows: unknown[]) => void = () => {};
+    invokeMock.mockReturnValue(new Promise((r) => (resolveRows = r)));
+    const unsub = subscribeAgentMetrics(() => {});
+    const handler = listenMock.mock.calls[0][1] as (e: { payload: unknown }) => void;
+    handler({ payload: { terminalId: "a", metrics: metrics({ contextUsedPct: 77 }) } });
+    resolveRows([
+      { terminalId: "a", metrics: metrics({ contextUsedPct: 10 }) },
+      { terminalId: "b", metrics: metrics({ contextUsedPct: 20 }) },
+    ]);
+    await vi.waitFor(() => expect(getAgentMetrics("b")?.contextUsedPct).toBe(20));
+    expect(getAgentMetrics("a")?.contextUsedPct).toBe(77);
+    unsub();
+  });
+
   it("swallows a runner without the command or the event", async () => {
     invokeMock.mockRejectedValue(new Error("unknown command"));
     listenMock.mockRejectedValue(new Error("no bridge"));

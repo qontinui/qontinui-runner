@@ -101,9 +101,9 @@ fn headroom_waits_for_an_event_to_end_the_turn() {
     assert!(!at_turn_boundary(&slot.verdict(at)), "no evidence");
     slot.observe(Reading::Regex(AgentState::TurnEnded), at, at);
     assert!(!at_turn_boundary(&slot.verdict(at)), "read off the screen");
-    slot.observe_event(HookSignal::PromptSubmitted, at);
+    slot.observe_hook(HookSignal::PromptSubmitted, at);
     assert!(!at_turn_boundary(&slot.verdict(at)), "working");
-    slot.observe_event(HookSignal::TurnEnded, at);
+    slot.observe_hook(HookSignal::TurnEnded, at);
     assert!(at_turn_boundary(&slot.verdict(at)));
 }
 

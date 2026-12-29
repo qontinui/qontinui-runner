@@ -131,12 +131,12 @@ export function BatchActions() {
   const deliver = useCallback(
     async (tabId: string, text: string, verdict: SourceVerdict): Promise<number> => {
       const report = await deliverApprovals([tabId], terminalRefs.current, text, verdict, {
-        onlyIfAsking: true,
+        onlyAsksIn: agentVerdicts,
       });
       return report.delivered;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- terminalRefs is a stable ref object
-    [],
+    [agentVerdicts],
   );
 
   /**

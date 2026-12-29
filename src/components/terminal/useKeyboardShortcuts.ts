@@ -346,7 +346,7 @@ export function useKeyboardShortcuts({
           terminalRefs,
           "y\r",
           "operator_action",
-          { onlyIfAsking: true },
+          { onlyAsksIn: agentVerdicts },
         ).then((report) => {
           if (report.delivered > 0) incrementMetric("totalApprovals", report.delivered);
           addHistoryEvent(

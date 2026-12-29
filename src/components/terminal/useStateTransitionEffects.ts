@@ -213,7 +213,7 @@ export function useStateTransitionEffects(
       // `auto_approve`: the rule answered, not a person — the runner records
       // no operator input for it.
       void deliverApprovals([tabId], terminalRefs, "y\r", "auto_approve", {
-        onlyIfAsking: true,
+        onlyAsksIn: agentVerdicts,
       }).then((report) => {
         if (report.delivered === 0) return;
         setAutoApproveCount((c) => c + report.delivered);

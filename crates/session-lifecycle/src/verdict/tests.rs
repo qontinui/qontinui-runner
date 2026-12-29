@@ -555,3 +555,68 @@ fn verdict_property_is_pure_well_formed_and_authority_is_the_hooks() {
     }
     assert!(authoritative > 0, "the property was exercised");
 }
+
+/// The pad settling a parallel call leaves the question's dialog a question.
+#[test]
+fn verdict_a_settled_parallel_call_does_not_make_a_question_a_permission_ask() {
+    let question = NeedsYouReason::Question;
+    let mut v = slot(all());
+    v.observe_hook(HookSignal::Ask(question), t(0));
+    v.observe_hook(HookSignal::AskAnswered, t(1_000));
+    for at in [6_000, 7_000] {
+        v.observe_hook(HookSignal::PermissionPrompt, t(at));
+        v.observe_hook(HookSignal::ToolActivity, t(at + 100));
+        v.observe_hook(HookSignal::PermissionPrompt, t(at + 200));
+        let got = v.verdict(t(at + 201));
+        assert_eq!(got.state, AgentState::NeedsYou { reason: question });
+    }
+}
+
+/// `busy` before a first ask and still, freshly dated, `busy` after a second.
+#[test]
+fn verdict_a_repeated_busy_withdraws_authority_from_a_later_ask() {
+    let busy = Reading::Registry(AgentState::Working);
+    let mut v = slot(all());
+    v.observe(busy, t(5), t(5));
+    v.observe_hook(ASK, t(10));
+    assert!(v.verdict(t(11)).is_authoritative_permission_ask());
+    v.observe(busy, t(20), t(20));
+    assert!(!v.verdict(t(21)).is_authoritative_permission_ask());
+}
+
+#[test]
+fn verdict_an_ended_agent_does_not_mute_what_runs_there_next() {
+    let why = EndReason::Other;
+    let mut v = slot(all());
+    v.observe(Reading::Regex(AgentState::Working), t(0), t(0));
+    v.observe_hook(HookSignal::Ended(why), t(10));
+    assert_eq!(v.verdict(t(11)).state, AgentState::Ended { why });
+    for quiet in [
+        Reading::Transcript,
+        Reading::Regex(AgentState::TurnEnded),
+        Reading::Registry(AgentState::TurnEnded),
+    ] {
+        let mut v = v.clone();
+        v.observe(quiet, t(20), t(20));
+        assert_eq!(v.verdict(t(21)).state, AgentState::Ended { why });
+    }
+    v.observe(Reading::Regex(AgentState::Working), t(20), t(20));
+    let got = v.verdict(t(21));
+    assert_eq!(
+        (got.state, got.source),
+        (AgentState::Working, Some(Source::Regex))
+    );
+}
+
+#[test]
+fn verdict_an_idle_notice_and_an_idle_registry_agree() {
+    let mut v = slot(all());
+    v.observe_hook(HookSignal::TurnEnded, t(0));
+    v.observe_hook(HookSignal::IdlePrompt, t(60_000));
+    v.observe(
+        Reading::Registry(AgentState::TurnEnded),
+        t(60_001),
+        t(60_001),
+    );
+    assert_eq!(v.verdict(t(60_002)).disagreement, None);
+}

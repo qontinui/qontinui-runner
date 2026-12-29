@@ -129,7 +129,9 @@ describe("verdictToSessionState", () => {
       [{ state: "needs_you", reason: "question" }, "needs-input"],
       [{ state: "turn_ended" }, "idle"],
       [{ state: "failed", failureKind: "quota_exhausted" }, "error"],
-      [{ state: "ended", reason: "exit" }, "completed"],
+      // Its shell is alive; `completed` would let auto-restart close it.
+      [{ state: "ended", reason: "exit" }, "idle"],
+      [{ state: "needs_you", reason: "idle_prompt" }, "idle"],
     ];
     for (const [state, chip] of cases) {
       expect(verdictToSessionState(verdict(state))).toBe(chip);
@@ -151,6 +153,7 @@ describe("verdictToEventState (sessionStatusModel's `events`)", () => {
     expect(verdictToEventState(verdict({ state: "turn_ended" }))).toBe("idle");
     expect(verdictToEventState(verdict({ state: "failed" }))).toBeNull();
     expect(verdictToEventState(verdict({ state: "ended" }))).toBeNull();
+    expect(verdictToEventState(verdict({ reason: "idle_prompt" }))).toBe("idle");
   });
 });
 
@@ -158,6 +161,8 @@ describe("source / confidence predicates", () => {
   it("treats hook and sideband as event-sourced, everything else not", () => {
     expect(isEventSourced(verdict({ source: "hook" }))).toBe(true);
     expect(isEventSourced(verdict({ source: "sideband" }))).toBe(true);
+    // Nothing will report what runs in the pane after its agent ended.
+    expect(isEventSourced(verdict({ source: "hook", state: "ended" }))).toBe(false);
     for (const source of ["registry", "transcript", "screen_stability", "regex"] as const) {
       expect(isEventSourced(verdict({ source }))).toBe(false);
     }

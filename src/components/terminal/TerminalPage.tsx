@@ -1777,7 +1777,9 @@ function TerminalPageInner({
    * rather than intentions and an offscreen pane is actually approvable.
    */
   const approveAll = (tabIds: readonly string[], text: string) =>
-    deliverApprovals(tabIds, terminalRefs.current, text, "operator_action", { onlyIfAsking: true });
+    deliverApprovals(tabIds, terminalRefs.current, text, "operator_action", {
+      onlyAsksIn: stateTracking.agentVerdicts,
+    });
 
   useTerminalCommands({
     spawnPlain: handleQuickLaunch,

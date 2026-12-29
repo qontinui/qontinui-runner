@@ -79,7 +79,7 @@ fn agent_state_the_registry_is_asked_only_while_the_known_cli_waits() {
     let mut slot = asking(0);
     assert_eq!(slot.claim_registry_read(t(1)), Some(CLAUDE));
     assert_eq!(slot.claim_registry_read(t(2)), None, "claimed");
-    slot.observe_registry("busy", t(3));
+    slot.observe_registry("busy", None, t(3));
     assert!(
         !slot.verdict(t(4)).is_authoritative_permission_ask(),
         "a busy CLI withdraws keystroke authority"
@@ -186,9 +186,13 @@ fn a_permission_ask_is_answered_once_and_only_when_an_event_raised_it() {
         slot
     };
     let mut slot = ask(NeedsYouReason::Permission);
-    assert!(slot.take_permission_ask(at));
-    assert!(!slot.take_permission_ask(at), "already answered");
-    assert!(!ask(NeedsYouReason::Question).take_permission_ask(at));
+    let id = ask_id(&slot.verdict(at)).unwrap();
+    assert!(!slot.take_permission_ask(id + 1, at), "another ask");
+    assert!(slot.take_permission_ask(id, at));
+    assert!(!slot.take_permission_ask(id, at), "already answered");
+    let mut question = ask(NeedsYouReason::Question);
+    assert_eq!(ask_id(&question.verdict(at)), None);
+    assert!(!question.take_permission_ask(id, at));
 
     let mut inferred = AgentStateSlot::new("t");
     inferred.observe_webview(
@@ -201,7 +205,7 @@ fn a_permission_ask_is_answered_once_and_only_when_an_event_raised_it() {
         inferred.verdict(at).state,
         AgentState::NeedsYou { .. }
     ));
-    assert!(!inferred.take_permission_ask(at));
+    assert!(!inferred.take_permission_ask(at.0, at));
 }
 
 /// The shapes the webview sends (`agentTruth.ts` `AgentObservation`).
@@ -269,11 +273,15 @@ fn an_event_the_pads_ask_overtook_does_not_clear_it() {
 #[test]
 fn an_ask_whose_answer_was_not_written_is_open_again() {
     let mut slot = asking(0);
-    assert!(slot.take_permission_ask(t(10)));
+    let open = |slot: &AgentStateSlot, at| ask_id(&slot.verdict(at)).unwrap();
+    let first = open(&slot, t(10));
+    assert!(slot.take_permission_ask(first, t(10)));
     slot.restore_permission_ask(t(20));
     assert!(slot.verdict(t(21)).is_authoritative_permission_ask());
 
-    assert!(slot.take_permission_ask(t(30)));
+    assert!(!slot.take_permission_ask(first, t(30)), "a stale judgement");
+    let again = open(&slot, t(30));
+    assert!(slot.take_permission_ask(again, t(30)));
     slot.observe_event(HookSignal::TurnEnded, t(40));
     slot.restore_permission_ask(t(50));
     assert_eq!(slot.verdict(t(51)).state, AgentState::TurnEnded);
@@ -305,4 +313,83 @@ fn a_quiet_grid_is_read_once() {
     let first = slot.grid_idle;
     slot.observe_grid(Seen::Idle { since_ms: 5 }, t(99));
     assert_eq!(slot.grid_idle, first);
+}
+
+/// A killed `claude` sends no `SessionEnd`; its ask must not outlive it.
+#[test]
+fn a_gone_claude_takes_its_ask_with_it() {
+    let mut slot = asking(0);
+    let ask = ask_id(&slot.verdict(t(1))).unwrap();
+    assert_eq!(slot.claim_liveness_check(t(1)), Some(CLAUDE));
+    assert_eq!(slot.claim_liveness_check(t(2)), None, "claimed");
+    let other = ProcIdentity {
+        started_at: 8,
+        ..CLAUDE
+    };
+    slot.note_gone(other, t(3));
+    assert!(slot.verdict(t(4)).is_authoritative_permission_ask());
+    slot.note_gone(CLAUDE, t(5));
+    assert!(matches!(slot.verdict(t(6)).state, AgentState::Ended { .. }));
+    assert!(!slot.take_permission_ask(ask, t(6)));
+    assert_eq!(slot.claim_liveness_check(t(LIVENESS_RECHECK_MS * 2)), None);
+}
+
+#[test]
+fn still_runs_tells_gone_from_unknown() {
+    let table = |stale, times: &[(u32, i64)], names: &[u32]| ProcessSnapshot {
+        stale,
+        creation_times: times.iter().copied().collect(),
+        names: names.iter().map(|p| (*p, "claude".into())).collect(),
+        ..ProcessSnapshot::default()
+    };
+    for (table, want) in [
+        (table(false, &[(42, 7)], &[42]), Some(true)),
+        (table(false, &[(42, 9)], &[42]), Some(false)),
+        (table(false, &[], &[]), Some(false)),
+        (table(false, &[], &[42]), None),
+        (table(false, &[(42, 0)], &[42]), None),
+        (table(true, &[(42, 7)], &[42]), None),
+    ] {
+        assert_eq!(still_runs(CLAUDE, &table), want);
+    }
+}
+
+/// `busy` written before the ask is no news about it, however late it is read.
+#[test]
+fn the_registry_is_dated_by_its_own_record() {
+    let at = now();
+    let mut slot = AgentStateSlot::new("t");
+    slot.note_event_from(CLAUDE, Some("s"), at);
+    slot.observe_event(HookSignal::PermissionPrompt, at);
+    let before = i64::try_from(wall_ms()).unwrap() - 60_000;
+    slot.observe_registry("busy", Some(before), at);
+    assert!(slot.verdict(at).is_authoritative_permission_ask());
+    let later = Timestamp(at.0 + 1_000);
+    slot.observe_registry("busy", None, later);
+    assert!(!slot.verdict(later).is_authoritative_permission_ask());
+}
+
+#[test]
+fn a_late_event_of_the_last_conversation_does_not_rename_this_one() {
+    let mut slot = asking(0);
+    assert!(slot.note_event_from(CLAUDE, Some("new"), t(20)));
+    assert!(!slot.note_event_from(CLAUDE, Some("s"), t(10)));
+    slot.observe_event(HookSignal::PromptSubmitted, t(20));
+    slot.observe_pad(
+        HookSignal::Ask(NeedsYouReason::Permission),
+        Some("new"),
+        t(30),
+    );
+    assert!(slot.verdict(t(31)).is_authoritative_permission_ask());
+}
+
+#[test]
+fn hook_delivery_starts_over_with_the_next_claude() {
+    let mut slot = asking(0);
+    slot.observe_event(HookSignal::Ended(EndReason::Other), t(1));
+    slot.note_beacon(false, t(2));
+    assert!(!matches!(
+        slot.row("t", t(3)).hook_delivery,
+        HookDelivery::Observed { .. }
+    ));
 }
