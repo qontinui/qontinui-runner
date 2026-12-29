@@ -3408,7 +3408,7 @@ fn the_windows_deferral_selector_is_shadow_and_the_backstop_watches_main() {
 /// 3. nothing in `clippy-windows` reads `matrix.`: it has no matrix, so a
 ///    `matrix.platform == 'windows-latest'` gate carried over from the anchor
 ///    would evaluate false and SKIP the smoke, which coord reads as passing;
-/// 4. the order: the two cheap PS 5.1 harness checks first (they need no exe,
+/// 4. the order: the three cheap PS 5.1 harness checks first (they need no exe,
 ///    so a broken harness fails before ~1 h of compile and a clippy red cannot
 ///    skip them), then clippy, the build, the exe assert, the smoke, the
 ///    self-hosted cleanup, and the report last;
@@ -3430,6 +3430,7 @@ fn the_windows_tauri_build_and_contract_smoke_run_in_clippy_windows() {
     const TAURI_BUILD: &str = "Build Tauri app (development)";
     const ASSERT_EXE: &str = "Assert the Tauri build wrote the runner exe";
     const EFFECT: &str = "Contract-smoke effect-probe verdict (PS 5.1)";
+    const CAPTURE: &str = "Contract-smoke component-capture verdicts (PS 5.1)";
     const SUMMARY: &str = "Contract-smoke summary invariants (PS 5.1)";
     const SMOKE: &str = "SDK↔runner contract smoke (direct-exe)";
     const STOP: &str =
@@ -3447,14 +3448,22 @@ fn the_windows_tauri_build_and_contract_smoke_run_in_clippy_windows() {
 
     // 1. Once in `clippy-windows`, never in the anchor (`test` and
     //    `test-windows` share it, so reading `test` reads both).
-    for name in [TAURI_BUILD, ASSERT_EXE, EFFECT, SUMMARY, SMOKE, STOP] {
+    for name in [
+        TAURI_BUILD,
+        ASSERT_EXE,
+        EFFECT,
+        CAPTURE,
+        SUMMARY,
+        SMOKE,
+        STOP,
+    ] {
         assert_eq!(
             count(&clippy, name),
             1,
             "`{name}` must appear exactly once in `clippy-windows`"
         );
     }
-    for name in [EFFECT, SUMMARY, SMOKE, STOP] {
+    for name in [EFFECT, CAPTURE, SUMMARY, SMOKE, STOP] {
         assert_eq!(
             count(&test, name),
             0,
@@ -3464,7 +3473,7 @@ fn the_windows_tauri_build_and_contract_smoke_run_in_clippy_windows() {
     }
     // `test-windows` is `steps: *test-steps`, so it holds the same steps.
     let test_windows = job_steps(&doc, "test-windows");
-    for name in [EFFECT, SUMMARY, SMOKE, STOP] {
+    for name in [EFFECT, CAPTURE, SUMMARY, SMOKE, STOP] {
         assert_eq!(
             count(&test_windows, name),
             0,
@@ -3502,6 +3511,7 @@ fn the_windows_tauri_build_and_contract_smoke_run_in_clippy_windows() {
     let order = [
         "Build frontend",
         EFFECT,
+        CAPTURE,
         SUMMARY,
         CLIPPY,
         TAURI_BUILD,
@@ -3614,7 +3624,7 @@ fn the_windows_tauri_build_and_contract_smoke_run_in_clippy_windows() {
     );
 
     // 9. No condition or tolerance that could drop a moved gate.
-    for name in [TAURI_BUILD, ASSERT_EXE, EFFECT, SUMMARY, SMOKE] {
+    for name in [TAURI_BUILD, ASSERT_EXE, EFFECT, CAPTURE, SUMMARY, SMOKE] {
         let step = find_step(&clippy, name);
         for key in ["if", "continue-on-error"] {
             assert!(
