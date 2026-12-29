@@ -32929,7 +32929,7 @@ mod unspawned_door_tests {
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
+        let out = crate::process_helpers::no_window("git")
             .arg("-C")
             .arg(dir)
             .args([
@@ -33103,7 +33103,7 @@ mod unspawned_door_tests {
         let later = git(&upstream, &["rev-parse", "HEAD"]);
         let probe = format!("{later}^{{commit}}");
         assert!(
-            !std::process::Command::new("git")
+            !crate::process_helpers::no_window("git")
                 .args(["-C", &canonical.to_string_lossy(), "cat-file", "-e", &probe])
                 .status()
                 .expect("git runs")
@@ -33188,7 +33188,7 @@ mod unspawned_door_tests {
         git(&pusher, &["commit", "-q", "-am", "two"]);
         git(&pusher, &["push", "-q", "origin", "main"]);
         let sha = git(&pusher, &["rev-parse", "HEAD"]);
-        let unfetched = std::process::Command::new("git")
+        let unfetched = crate::process_helpers::no_window("git")
             .arg("-C")
             .arg(&canonical)
             .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])

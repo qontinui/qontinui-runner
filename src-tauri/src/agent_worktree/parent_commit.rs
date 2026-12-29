@@ -396,10 +396,9 @@ pub(crate) async fn fresh_origin_default_sha(checkout: &Path) -> Result<String, 
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    use std::process::Command;
 
     fn run(cwd: &Path, args: &[&str]) -> String {
-        let out = Command::new("git")
+        let out = crate::process_helpers::no_window("git")
             .args(args)
             .current_dir(cwd)
             .output()
@@ -471,7 +470,7 @@ mod tests {
 
     fn worktree_add(checkout: &Path, sha: &str) -> std::process::Output {
         let target = checkout.parent().unwrap().join("wt");
-        Command::new("git")
+        crate::process_helpers::no_window("git")
             .args([
                 "worktree",
                 "add",
