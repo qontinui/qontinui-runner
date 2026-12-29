@@ -1549,6 +1549,12 @@ pub fn app_runtime_starved_now() -> Option<bool> {
     qontinui_runner_lib::runtime_lag::app_runtime_starved()
 }
 
+/// Does one command hold a command thread, per the health monitor? `None`: the
+/// monitor does not run, so nobody looks.
+pub fn command_thread_wedged_now() -> Option<bool> {
+    crate::health_monitor::is_running().then(crate::health_monitor::command_thread_wedged)
+}
+
 /// Classify the native message loop. Pure — no clock, no atomics, no runtime.
 ///
 /// Ordering of the wedged reasons is by directness of evidence: the Win32
@@ -1821,6 +1827,11 @@ pub struct HealthInputs {
     /// `2026-10-19-runner-ui-wedge-signal-fires-when-the-app-runtime-is-starved-by-process-spawns`,
     /// Phase 3.
     pub app_runtime_starved: Option<bool>,
+    /// One command holds a command thread ([`command_thread_wedged_now`]), so
+    /// what was typed or clicked after it waits. `degraded`, never `errored`:
+    /// the window is alive, and recreating the webview would not end the
+    /// command.
+    pub command_thread_wedged: Option<bool>,
 }
 
 pub fn compute_derived_status(i: &HealthInputs) -> &'static str {
@@ -1836,6 +1847,7 @@ pub fn compute_derived_status(i: &HealthInputs) -> &'static str {
         || matches!(i.relay_connected, Some(false))
         || matches!(i.coord_credential_can_answer, Some(false))
         || matches!(i.app_runtime_starved, Some(true))
+        || matches!(i.command_thread_wedged, Some(true))
     {
         "degraded"
     } else {
@@ -2150,6 +2162,19 @@ mod tests {
             }),
             "errored"
         );
+    }
+
+    #[test]
+    fn a_held_up_command_thread_degrades_and_never_errors() {
+        let status = |command_thread_wedged| {
+            compute_derived_status(&HealthInputs {
+                command_thread_wedged,
+                ..Default::default()
+            })
+        };
+        assert_eq!(status(Some(true)), "degraded");
+        assert_eq!(status(Some(false)), "healthy");
+        assert_eq!(status(None), "healthy", "nobody looked");
     }
 
     #[tokio::test]

@@ -2350,6 +2350,7 @@ async fn health(
             .map(|s| s.posture.can_answer()),
         // A starved `app-rt` is DEGRADED, never errored (no recovery).
         app_runtime_starved,
+        command_thread_wedged: crate::ui_error::command_thread_wedged_now(),
     });
 
     // `frontendReady` is DERIVED, not latched (2026-08-05).
@@ -2561,6 +2562,13 @@ async fn health(
             "fdExhaustedErrors": fd_exhausted_errors,
             "lastFdExhausted": (fd_inputs.last_exhausted_ms > 0).then_some(fd_inputs.last_exhausted_ms),
             "fdStarvedSuppressed": fd_starved_suppressed,
+            // Whether one of the two threads the window's commands run on has
+            // been held for several probes: like `wedged`, an input to
+            // `derived_status`. `null`: not watched.
+            "commandsWedged": crate::ui_error::command_thread_wedged_now(),
+            // For each of them: the running command, how many wait for it, and
+            // the slow ones since the start. `null`: a runner without a window.
+            "commands": qontinui_runner_lib::command_lane::started().map(|lanes| lanes.report()),
         },
         // PR-credential surface (plan qontinui-pr-credential-provisioning,
         // Phase 0): cached `gh auth status` verdict. `state: "pending"` +

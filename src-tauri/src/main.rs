@@ -396,6 +396,7 @@ mod wake_handler; // Phase F.1 — qontinui:// custom-URL deep-link wake handler
 mod webview_recovery; // Dead-webview detection (WebView2 ProcessFailed) + in-process recovery
 mod win32_compat;
 mod window_assignments;
+mod window_freeze_notice; // What the person is told when the window freezes
 mod window_manager;
 mod window_placement;
 mod workflow;
@@ -629,6 +630,15 @@ mod shutdown_budget {
         pub fn sub_deadline(&self, max: Duration) -> Instant {
             Instant::now() + self.slice(max)
         }
+
+        /// What the steps before the terminals' teardown have left of their
+        /// own slices. A wait placed there may use it without taking time from
+        /// any later step.
+        pub fn spare_before_terminal_close(&self) -> Duration {
+            self.remaining()
+                .saturating_sub(TERMINAL_CLOSE_BUDGET + AI_KILL_BUDGET)
+                .saturating_sub(Duration::from_secs(MISC_SECS))
+        }
     }
 
     #[cfg(test)]
@@ -650,6 +660,18 @@ mod shutdown_budget {
                 sum, WORKER_BUDGET,
                 "shutdown step caps must add up to WORKER_BUDGET exactly"
             );
+        }
+
+        /// A wait before the terminals' teardown gets the join and drain slices
+        /// at most, and nothing once those are used up.
+        #[test]
+        fn the_spare_before_the_terminal_close_leaves_every_later_step_its_slice() {
+            let fresh = Budget::start(WORKER_BUDGET).spare_before_terminal_close();
+            assert!(fresh <= SHUTDOWN_JOIN_BUDGET + EXIT_DRAIN_BUDGET);
+            assert!(fresh > EXIT_DRAIN_BUDGET, "{fresh:?}");
+            let later_steps = WORKER_BUDGET - SHUTDOWN_JOIN_BUDGET - EXIT_DRAIN_BUDGET;
+            let used_up = Budget::start(later_steps).spare_before_terminal_close();
+            assert_eq!(used_up, Duration::ZERO);
         }
 
         /// The async-cleanup grace is spent inside the misc slice, not on top
@@ -3045,8 +3067,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             // untyped closure parameter (`move |invoke| { ... }`) — without
             // the explicit `impl Fn(...) -> bool` ascription the call to
             // `invoke.message.command()` is ambiguous.
-            let inner: Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> =
-                Box::new(tauri::generate_handler![
+            let inner: Arc<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> =
+                Arc::new(tauri::generate_handler![
             commands::accessibility::a11y_ai_context,
             commands::accessibility::a11y_capture,
             commands::accessibility::a11y_click,
@@ -4028,17 +4050,27 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             ]);
             move |invoke: tauri::ipc::Invoke<tauri::Wry>| -> bool {
                 tauri_command_audit::record(invoke.message.command());
-                // Route by name BEFORE calling: a generated handler consumes
-                // the `Invoke` even when it does not own the command, so
-                // handlers cannot be chained. Commands moved onto a module's
-                // `ipc_group!` dispatch through that group's small frame;
-                // the rest still go through the central list above until
-                // Phase 2c of plan 2026-10-02-split-run-app-invoke-handler
-                // deletes it.
-                match ipc_registry::lookup(invoke.message.command()) {
-                    Some(group) => group(invoke),
-                    None => inner(invoke),
-                }
+                // This closure is called on the window thread, and every
+                // command runs on a command thread: a command run here holds
+                // the window for as long as it takes (`command_lane`).
+                let inner = Arc::clone(&inner);
+                let resolver = invoke.resolver.clone();
+                qontinui_runner_lib::command_lane::global().submit(
+                    invoke.message.command().to_string(),
+                    // Route by name BEFORE calling: a generated handler
+                    // consumes the `Invoke` even when it does not own the
+                    // command, so handlers cannot be chained. Commands moved
+                    // onto a module's `ipc_group!` dispatch through that
+                    // group's small frame; the rest still go through the
+                    // central list above until Phase 2c of plan
+                    // 2026-10-02-split-run-app-invoke-handler deletes it.
+                    move |command| match ipc_registry::lookup(command) {
+                        Some(group) => group(invoke),
+                        None => inner(invoke),
+                    },
+                    move |message| resolver.reject(message),
+                );
+                true
             }
         })
         .manage(shared_app_state)
@@ -6452,6 +6484,25 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         placement,
                         is_secondary,
                     };
+
+                    window_freeze_notice::introduce_to_windows(&app.config().identifier);
+
+                    let page = app.handle().clone();
+                    let tell = move |held_up| {
+                        let event = qontinui_runner_lib::command_lane::HELD_UP_EVENT;
+                        if let Err(error) = tauri::Emitter::emit(&page, event, held_up) {
+                            warn!(%error, event, "could not tell the page");
+                        }
+                    };
+                    qontinui_runner_lib::command_lane::start(tell, || {
+                        logging::retract_last_crash_dump("command panic");
+                    });
+                    let page = app.handle().clone();
+                    let asked = qontinui_runner_lib::command_lane::ASK_EVENT;
+                    tauri::Listener::listen_any(app.handle(), asked, move |_| {
+                        qontinui_runner_lib::command_lane::global().tell_if_held_up(true);
+                        window_freeze_notice::tell_again(&page);
+                    });
 
                     boot_stage::stamp(boot_stage::BootStage::MainWindowBuild);
                     match webview_recovery::build_main_window(app.handle(), &spec) {

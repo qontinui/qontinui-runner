@@ -23,7 +23,7 @@ use tracing::{error, info};
 //
 // The extraction commands are `async` with their `*_impl` body on a blocking
 // thread: each locks the extraction executor and may start it or wait on its
-// Python process, and a sync command would do that on the main thread (plan
+// Python process, and a sync command would hold up the ones behind it (plan
 // `2026-11-04-runner-wedge-detector-reads-a-boot-as-a-wedge-and-never-bound-is-silent`
 // Phase 3).
 

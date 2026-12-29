@@ -3463,8 +3463,9 @@ mod tests {
         (registry, RegistryFixture { amb, _dir: dir })
     }
 
-    #[tokio::test]
-    async fn share_output_spawns_pipe_and_close_aborts_it() {
+    /// Outside any async runtime, like the command that starts a session.
+    #[test]
+    fn share_output_spawns_pipe_and_close_aborts_it() {
         let (reg, _fx) = make_tapping_registry();
         let mut intent = shell_intent();
         intent.share_output = true;

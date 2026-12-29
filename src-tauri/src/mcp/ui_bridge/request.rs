@@ -487,6 +487,7 @@ pub(super) async fn gather_ui_error_signals(
         pg_reachable,
         pg_schema_ok,
         app_runtime_starved,
+        command_thread_wedged: crate::ui_error::command_thread_wedged_now(),
         ..Default::default()
     });
     let json = match &ui_error {

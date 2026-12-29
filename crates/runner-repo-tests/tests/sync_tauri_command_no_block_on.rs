@@ -4,10 +4,12 @@
 //!
 //! ## Why this test exists
 //!
-//! Tauri invokes sync commands on a single-threaded WebView worker that has
-//! no ambient multi-thread tokio runtime. Any of the following patterns
-//! panic on that thread — and the panic crosses the WebView2 FFI boundary
-//! as a non-unwinding abort rather than a nice `Err`:
+//! Sync commands run on the runner's command threads (`src/command_lane.rs`),
+//! which have no ambient tokio runtime. `Handle::current()` panics there, so the
+//! first two of the following patterns fail every time. The third works, but
+//! every command behind it waits until the future is done. (Until those threads
+//! existed, sync commands ran on the WebView's own, where the panic crossed the
+//! WebView2 FFI boundary as a non-unwinding abort.)
 //!
 //! ```ignore
 //! tokio::task::block_in_place(|| Handle::current().block_on(...))
@@ -35,10 +37,10 @@
 //!   `handle.block_on`, `rt.block_on`, etc.)
 //!
 //! This is a **direct-call** check: if a sync command instead calls a
-//! *helper* that internally uses `block_in_place`, that still crashes at
-//! runtime but this test can't catch it. It's a backstop, not a proof of
-//! safety. Callers are responsible for using `*_async` helpers in their
-//! sync command bodies — or, preferably, making the whole command `async`.
+//! *helper* that does one of these, it fails or waits just the same, but this
+//! test can't catch it. It's a backstop, not a proof of safety. Callers are
+//! responsible for using `*_async` helpers in their sync command bodies — or,
+//! preferably, making the whole command `async`.
 //!
 //! ## Fixing a failure
 //!
@@ -281,7 +283,7 @@ fn no_sync_tauri_command_directly_calls_block_on_or_block_in_place() {
     assert!(
         violations.is_empty(),
         "sync `#[tauri::command]` functions must not call `block_on` or `block_in_place` \
-         (they crash the runner — see test docstring). Violations:\n  - {}",
+         (it panics or holds up other commands — see test docstring). Violations:\n  - {}",
         violations.join("\n  - ")
     );
 }
@@ -306,8 +308,8 @@ fn extractor_recognizes_sync_vs_async_commands() {
 
         #[tauri::command]
         pub async fn async_with_block_on() -> Result<(), String> {
-            // async commands are allowed to use block_on — they run on the
-            // multi-thread runtime. This must NOT show up in the sync extraction.
+            // This guard looks at sync commands only, so this must NOT show up
+            // in the extraction. `block_on` panics here too: await instead.
             Handle::current().block_on(async {});
             Ok(())
         }

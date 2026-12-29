@@ -118,7 +118,7 @@ export function lostWindowBytes(ring: RingWindow, writtenThrough: number): numbe
 export function formatLostOutputMarker(lostBytes: number): string {
   return (
     `\r\n\x1b[1;33m[qontinui] ${lostBytes} bytes of output were lost here — ` +
-    `the scrollback ring rolled past them while this pane was hidden\x1b[0m\r\n`
+    `the scrollback ring rolled past them before this pane could show them\x1b[0m\r\n`
   );
 }
 

@@ -5045,9 +5045,9 @@ impl TerminalSession {
         self.on_tier_changed(before, after);
     }
 
-    /// Drop reports from windows that no longer exist (driven by the sweeper on
-    /// the window-membership edge). A closed pop-out that last said `focused`
-    /// would otherwise pin its terminals at full rate forever.
+    /// Drop reports from windows that no longer exist (driven by the sweeper).
+    /// A closed pop-out that last said `focused` would otherwise pin its
+    /// terminals at full rate forever.
     pub fn retain_visibility_windows(&self, live: &BTreeSet<String>) {
         let before = self.visibility.tier();
         let after = self.visibility.retain_windows(live);
@@ -5314,13 +5314,13 @@ impl TerminalSession {
     /// runs before the lock is taken: it can reach a remote pane's source
     /// (`set_gate_paused`), which must not happen under the grid lock.
     ///
-    /// Known limitations of a painted reconnect: the paint restores the SCREEN
-    /// as of the snapshot. Lines that scrolled off it between the mount ring
-    /// read and the snapshot are in neither the ring the pane replayed nor the
-    /// paint, so the pane's scrollback has a hole there until it remounts. And
-    /// when the snapshot offset S is behind the mount ring's end E, the pane
-    /// replays [S, E) after the paint, so those bytes may appear twice in its
-    /// scrollback (once from the ring, once from the replay).
+    /// The paint restores the SCREEN as of the snapshot. Lines that scrolled off
+    /// it between the mount ring read and the snapshot are in neither, so the
+    /// pane reads the ring once more and writes them in front of the paint.
+    ///
+    /// Known limitation: when the snapshot offset S is behind the mount ring's
+    /// end E, the pane replays [S, E) after the paint, so those bytes may appear
+    /// twice in its scrollback (once from the ring, once from the replay).
     pub fn grid_snapshot(&self, reset_flow: bool) -> Result<GridSnapshot, String> {
         if reset_flow {
             self.reset_flow_control();

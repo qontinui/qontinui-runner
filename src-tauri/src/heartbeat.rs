@@ -185,6 +185,13 @@ pub(crate) struct HeartbeatUiThread {
     /// Recreates NOT performed because the runner was out of descriptors — the
     /// receive-side twin of `false_death_suppressed`.
     fd_starved_suppressed: u64,
+    /// The input to `derived_status` that no field above shows: one of the
+    /// threads the window's commands run on has been held for several probes
+    /// (`command_lane`). `null` = not watched.
+    commands_wedged: Option<bool>,
+    /// The command that has been running longest, and for how long. `null` = none.
+    running_command: Option<String>,
+    running_command_ms: Option<u64>,
 }
 
 /// Relay state on the heartbeat wire (RT6 of plan
@@ -263,6 +270,8 @@ impl HeartbeatUiThread {
         native: crate::ui_error::NativeUiLiveness,
         ping: crate::ui_error::PingDeliveryReport,
     ) -> Self {
+        let lanes = qontinui_runner_lib::command_lane::started();
+        let running = lanes.and_then(|lanes| lanes.running());
         Self {
             wedged: native.wedged,
             reason: native.reason,
@@ -281,6 +290,9 @@ impl HeartbeatUiThread {
             fd_exhausted_errors: ping.fd_exhausted_errors,
             last_fd_exhausted_age_ms: ping.last_fd_exhausted_age_ms,
             fd_starved_suppressed: ping.fd_starved_suppressed,
+            commands_wedged: crate::ui_error::command_thread_wedged_now(),
+            running_command_ms: running.as_ref().map(|running| running.running_ms),
+            running_command: running.map(|running| running.command),
         }
     }
 }
@@ -452,6 +464,7 @@ pub fn start_heartbeat(app_state: Arc<AppState>) {
                     pg_schema_ok,
                     relay_connected,
                     app_runtime_starved: crate::ui_error::app_runtime_starved_now(),
+                    command_thread_wedged: crate::ui_error::command_thread_wedged_now(),
                     ..Default::default()
                 });
 
@@ -1032,6 +1045,9 @@ mod tests {
             "fd_exhausted_errors",
             "last_fd_exhausted_age_ms",
             "fd_starved_suppressed",
+            "commands_wedged",
+            "running_command",
+            "running_command_ms",
         ] {
             assert!(ui_thread.contains_key(key), "missing key {key}");
         }
