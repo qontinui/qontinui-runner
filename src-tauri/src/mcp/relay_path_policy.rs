@@ -106,9 +106,10 @@
 //! * `GET /apps` (`useRunnerApps`) answers with whole `App` records
 //!   (`qontinui_types::apps::App`): each registered app's `repo_root` and
 //!   `ui_bridge_url`, and its `build_command` and `start_command`. Phase 6
-//!   was briefed to add the first two dashboard entries above, and the plan's app
-//!   registry is the web's own `/api/v1/fleet/apps`, which needs no relay. So
-//!   opening `GET /apps` was not Phase 6's decision to make.
+//!   was briefed to add the first two dashboard entries above, and the plan reads
+//!   apps from the web's `/api/v1/fleet/apps`, which needs no relay.
+//!   (`project.apps` itself is each machine's own registry, with no tenant
+//!   column.) So opening `GET /apps` was not Phase 6's decision to make.
 //!   qontinui-runner#2178 (plan `2026-10-12-digital-twin-runner-panels-end-to-end`)
 //!   proposes the entry, together with its reasoning about that exposure.
 //!
