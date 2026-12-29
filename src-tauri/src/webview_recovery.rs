@@ -1685,11 +1685,17 @@ pub fn recover_on_relaunch(app: &tauri::AppHandle) {
     if !main_window_owed() {
         return;
     }
-    info!("Relaunched while the main window is owed; starting a fresh UI recovery");
-    *LOOP_GUARD.lock().unwrap_or_else(|p| p.into_inner()) = LoopGuard::new();
+    info!("Relaunched while the main window is owed; asking for a fresh UI recovery");
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        trigger_ui_recovery(&app, RecoveryReason::Manual).await;
+        // Here rather than above: the caller is the UI thread, which must not
+        // wait on this lock.
+        *LOOP_GUARD.lock().unwrap_or_else(|p| p.into_inner()) = LoopGuard::new();
+        let outcome = trigger_ui_recovery(&app, RecoveryReason::Manual).await;
+        info!(
+            outcome = outcome.as_str(),
+            "UI recovery after a relaunch finished"
+        );
     });
 }
 
