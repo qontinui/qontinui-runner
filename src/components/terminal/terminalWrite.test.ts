@@ -189,7 +189,7 @@ describe("the terminal_write census", () => {
     expect(proxies.match(/"ui_bridge_action"/g)?.length).toBe(4);
     const autoApprove = read("components/terminal/useStateTransitionEffects.ts");
     expect(autoApprove).toMatch(
-      /deliverApprovals\(\[tabId\], terminalRefs, "y\\r", "auto_approve", \{\s*onlyIfAsking: true/,
+      /deliverApprovals\(\[tabId\], terminalRefs, "y\\r", "auto_approve", \{\s*onlyAsksIn: agentVerdicts/,
     );
     const pane = read("components/terminal/TerminalInstance.tsx");
     // The four custom actions a UI Bridge client drives on a mounted pane.

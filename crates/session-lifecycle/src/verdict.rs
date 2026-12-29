@@ -27,7 +27,8 @@
 //!    ScreenStability > Regex`. A lower source fills in only when its edge is
 //!    newer than the higher source's last report AND the higher source is stale
 //!    or cannot express that state ([`StateCapabilities`]). "No higher source
-//!    ever reported" is the degenerate case.
+//!    ever reported" is the degenerate case. An agent that ENDED blocks no
+//!    later sign of something else running in its pane.
 //! 4. **A contradicting lower source is recorded** as
 //!    [`Disagreement::Contradiction`]; it never overrides.
 //! 5. **The human answered.** A `NeedsYou` followed by a submit reads
@@ -39,8 +40,8 @@
 //!    of them itself. [`HookSignal::Ask`] is raised by the permission pad
 //!    answering "none"; [`HookSignal::PermissionPrompt`] by the CLI's own
 //!    notification that the dialog is still open.
-//! 8. **A registry `busy` newer than an ask withdraws keystroke authority.**
-//!    It never grants it.
+//! 8. **A registry `busy` dated after an ask withdraws keystroke authority**,
+//!    also when it was already `busy` before. It never grants it.
 //!
 //! Subagent events are never offered here: the verdict is the top-level
 //! session's.
@@ -308,6 +309,21 @@ impl AgentState {
         }
     }
 
+    /// Do two sources describe one situation? An idle notice and an ended turn
+    /// are both "at its prompt".
+    fn agrees_with(self, other: Self) -> bool {
+        let at_prompt = |s: Self| {
+            matches!(
+                s,
+                AgentState::TurnEnded
+                    | AgentState::NeedsYou {
+                        reason: NeedsYouReason::IdlePrompt
+                    }
+            )
+        };
+        self.class() == other.class() || (at_prompt(self) && at_prompt(other))
+    }
+
     /// The state's wire name.
     pub const fn as_str(self) -> &'static str {
         match self.class() {
@@ -561,8 +577,8 @@ impl VerdictSlot {
         self.levels[source.index()].map(|l| (l.state, l.reported))
     }
 
-    /// Fold one hook signal. The CLI posts a session's hooks one at a time, so
-    /// arrival order is event order; `now` never moves a level backwards.
+    /// Fold one hook signal, in the order the caller offers them; `now` never
+    /// moves a level backwards.
     pub fn observe_hook(&mut self, signal: HookSignal, now: Timestamp) {
         let prev = self.levels[Source::Hook.index()];
         let at = prev.map_or(now, |p| now.max(p.reported));
@@ -614,9 +630,8 @@ impl VerdictSlot {
             }
             HookSignal::PromptSubmitted => vec![EventKind::TurnStart, clear],
             HookSignal::ToolActivity | HookSignal::AskAnswered => {
-                if signal == HookSignal::ToolActivity {
-                    self.hook.asked = was.asked;
-                }
+                // Either may belong to a parallel call beside an open dialog.
+                self.hook.asked = was.asked;
                 vec![EventKind::ActivityRead(Activity::Turn), clear]
             }
             HookSignal::Ask(reason) => {
@@ -633,6 +648,7 @@ impl VerdictSlot {
                     Input::Dialog { kind, .. } if open => kind.clone(),
                     _ => was.asked.unwrap_or(NeedsYouReason::Permission).dialog(),
                 };
+                self.hook.asked = Some(NeedsYouReason::of_dialog(&kind));
                 vec![self.ask(kind, at)]
             }
             HookSignal::IdlePrompt => {
@@ -753,7 +769,19 @@ impl VerdictSlot {
                     .state
                     .class()
                     .is_some_and(|c| self.caps.can_express(higher, c));
-                level.since <= hl.reported || (hl.fresh(higher, now) && expressible)
+                // Whatever runs in a pane after its agent ended is news the
+                // ended agent cannot report. A transcript's last write is not.
+                let successor = matches!(hl.state, AgentState::Ended { .. })
+                    && matches!(
+                        level.state,
+                        AgentState::Working | AgentState::NeedsYou { .. }
+                    )
+                    && source != Source::Transcript;
+                if successor {
+                    level.reported <= hl.reported
+                } else {
+                    level.since <= hl.reported || (hl.fresh(higher, now) && expressible)
+                }
             });
             if !blocked {
                 best = Some((source, level));
@@ -773,7 +801,7 @@ impl VerdictSlot {
             source > Source::Registry
                 && matches!(state, AgentState::NeedsYou { .. })
                 && r.state == AgentState::Working
-                && r.since > level.since
+                && r.reported > level.since
                 && r.fresh(Source::Registry, now)
         });
         if registry_busy.is_some() {
@@ -786,7 +814,7 @@ impl VerdictSlot {
                     .into_iter()
                     .filter(|s| *s < source)
                     .filter_map(|s| Some((s, self.live(s, now)?)))
-                    .find(|(s, l)| l.fresh(*s, now) && l.state.class() != state.class())
+                    .find(|(s, l)| l.fresh(*s, now) && !l.state.agrees_with(state))
             })
             .map(|(lower, l)| Disagreement::Contradiction {
                 higher: source,

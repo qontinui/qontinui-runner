@@ -12,6 +12,7 @@
  * — the same leaf-module split as `terminalWriteResult.ts`.
  */
 
+import type { AgentTruthEntry } from "./agentTruth";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -253,19 +254,35 @@ describe("deliverApprovals — one verdict for every pane", () => {
   });
 });
 
-describe("deliverApprovals onlyIfAsking", () => {
+function askEntry(askId: number): AgentTruthEntry {
+  return {
+    verdict: {
+      state: "needs_you",
+      reason: "permission",
+      failureKind: null,
+      source: "hook",
+      sinceMs: askId,
+      askId,
+      confidence: "authoritative",
+      disagreement: null,
+    },
+    hookDelivery: { status: "unknown" },
+  };
+}
+
+describe("deliverApprovals onlyAsksIn", () => {
   it("answers through the runner's guarded door even for a mounted pane, and reports a refusal", async () => {
     const mounted = vi.fn();
-    const answered: string[] = [];
+    const answered: Array<[string, number | null]> = [];
     const report = await deliverApprovals(
       ["asking", "moved-on"],
       new Map([["asking", { current: { writeToTerminal: mounted } }]]),
       "y\r",
       "auto_approve",
       {
-        onlyIfAsking: true,
-        answerById: async (id) => {
-          answered.push(id);
+        onlyAsksIn: { asking: askEntry(7), "moved-on": askEntry(8) },
+        answerById: async (id, askId) => {
+          answered.push([id, askId]);
           return id === "asking"
             ? { success: true, bytes: 2 }
             : buildWriteFailure(id, null, "TERMINAL_NOT_ASKING: not asking");
@@ -273,7 +290,10 @@ describe("deliverApprovals onlyIfAsking", () => {
       },
     );
     expect(mounted).not.toHaveBeenCalled();
-    expect(answered).toEqual(["asking", "moved-on"]);
+    expect(answered).toEqual([
+      ["asking", 7],
+      ["moved-on", 8],
+    ]);
     expect(report.delivered).toBe(1);
     expect(report.deliveries[1]).toMatchObject({ delivered: false, code: "TERMINAL_NOT_ASKING" });
   });

@@ -5875,14 +5875,19 @@ impl TerminalSession {
     }
 
     /// [`write`](Self::write) an answer nobody chose for THIS pane (a bulk
-    /// approve, the auto-approve rule): only while an event says the pane is
-    /// asking for permission.
-    pub fn answer_permission(&self, data: &[u8], caller: PtyWriteCaller) -> Result<(), String> {
+    /// approve, the auto-approve rule): only while permission ask `ask` is the
+    /// one an event says is open.
+    pub fn answer_permission(
+        &self,
+        ask: u64,
+        data: &[u8],
+        caller: PtyWriteCaller,
+    ) -> Result<(), String> {
         let asking =
-            self.with_agent_state(|slot| slot.take_permission_ask(super::agent_state::now()));
+            self.with_agent_state(|slot| slot.take_permission_ask(ask, super::agent_state::now()));
         if asking != Some(true) {
             return Err(format!(
-                "TERMINAL_NOT_ASKING: terminal {} is not asking for permission; nothing was typed",
+                "TERMINAL_NOT_ASKING: terminal {} is not asking for that permission; nothing was typed",
                 self.id
             ));
         }

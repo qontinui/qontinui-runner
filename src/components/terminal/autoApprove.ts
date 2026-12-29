@@ -20,9 +20,9 @@ export const APPROVAL_LOOKS_MS: readonly number[] = [400, 1_200, 3_000];
 
 type Verdicts = Readonly<Record<string, AgentTruthEntry | undefined>>;
 
-/** The ask a pane has open, by when it began; `undefined` when it has none. */
+/** The ask a pane has open, by its id; `undefined` when it has none. */
 function openAsk(entry: AgentTruthEntry | undefined): number | null | undefined {
-  return isAuthoritativePermissionAsk(entry?.verdict) ? entry?.verdict.sinceMs : undefined;
+  return isAuthoritativePermissionAsk(entry?.verdict) ? entry?.verdict.askId : undefined;
 }
 
 /** Panes whose open permission ask is not the one in `prev`. */

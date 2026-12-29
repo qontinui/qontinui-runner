@@ -1161,6 +1161,8 @@ pub(crate) struct RegistryRecord {
     pub status: String,
     /// The record's `sessionId`, when it names one.
     pub session_id: Option<String>,
+    /// When `status` was last written (epoch millis), when the record says.
+    pub status_updated_at_ms: Option<i64>,
 }
 
 /// The raw status a reading carries, or why it carries none. Pure.
@@ -1174,6 +1176,7 @@ fn status_from_reading(
         Some(RecordReading::Parsed(evidence)) => Ok(RegistryRecord {
             status: evidence.status.clone(),
             session_id: evidence.session_id.clone(),
+            status_updated_at_ms: evidence.status_updated_at_ms,
         }),
         Some(RecordReading::Missing) => Err(format!("pid {pid} has no session record")),
         Some(RecordReading::Unlisted) => Err(format!(
@@ -5191,6 +5194,7 @@ mod tests {
                 Ok(RegistryRecord {
                     status: want.to_string(),
                     session_id: Some("s".to_string()),
+                    status_updated_at_ms: None,
                 })
             );
         }
@@ -5279,6 +5283,7 @@ mod tests {
             Ok(RegistryRecord {
                 status: "idle".to_string(),
                 session_id: Some("s".to_string()),
+                status_updated_at_ms: None,
             })
         );
         for reading in [

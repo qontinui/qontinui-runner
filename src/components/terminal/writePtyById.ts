@@ -53,10 +53,11 @@ export async function writePtyById(
  * {@link writePtyById} for an answer to a permission ask nobody read pane by
  * pane. The runner checks the ask and takes it in one step, so two answerers
  * cannot both type into one dialog, and refuses with `TERMINAL_NOT_ASKING`
- * when the pane is no longer asking.
+ * when ask `askId` is no longer the open one.
  */
 export async function answerPermissionById(
   terminalId: string,
+  askId: number | null,
   text: string,
   exit: { exitCode: number | null } | null,
   source: WriteSource,
@@ -65,7 +66,10 @@ export async function answerPermissionById(
   if (exit) return buildWriteFailure(terminalId, exit, null);
   const bytes = encoder.encode(text);
   try {
-    await invoker("terminal_answer_permission", terminalWriteArgs(terminalId, bytes, source));
+    await invoker("terminal_answer_permission", {
+      ...terminalWriteArgs(terminalId, bytes, source),
+      askId,
+    });
     return { success: true, bytes: bytes.length };
   } catch (err) {
     return buildWriteFailure(terminalId, exit, err);

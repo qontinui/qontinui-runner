@@ -29,12 +29,13 @@ use qontinui_runner_lib::lifecycle_hook::{
 };
 use session_lifecycle::state::Timestamp;
 use session_lifecycle::verdict::{
-    AgentState, Disagreement, FailureWord, GridIdle, HookSignal, NeedsYouReason, Reading, Source,
-    Verdict, VerdictSlot, QUIET_WHILE_WORKING_AFTER,
+    AgentState, Confidence, Disagreement, EndReason, FailureWord, GridIdle, HookSignal,
+    NeedsYouReason, Reading, Source, Verdict, VerdictSlot, QUIET_WHILE_WORKING_AFTER,
 };
 
 use qontinui_types::cli_session::FailureKind;
 
+use crate::process_capture::process_tree::ProcessSnapshot;
 use crate::session::failure::kind_word;
 use crate::terminal::agent_status_sideband::ObservedAgentState;
 use crate::terminal::graceful_exit::ProcIdentity;
@@ -46,6 +47,8 @@ pub const EVENT_NAME: &str = "terminal-agent-state";
 
 /// How often the carrier and the settings files are re-read per terminal.
 const DELIVERY_RECHECK_MS: u64 = 60_000;
+/// How often a pane's own `claude` is checked to be still running.
+const LIVENESS_RECHECK_MS: u64 = 5_000;
 /// How often the registry is asked about a terminal that waits for the human.
 const REGISTRY_RECHECK_MS: u64 = 5_000;
 /// How often the installed CLI's version is re-probed.
@@ -96,6 +99,7 @@ pub struct AgentStateSlot {
     delivery: DeliveryEvidence,
     delivery_checked: Option<Timestamp>,
     registry_checked: Option<Timestamp>,
+    liveness_checked: Option<Timestamp>,
     /// The `claude` a hook was admitted from: the pane's own CLI.
     own_claude: Option<ProcIdentity>,
     /// The conversation that `claude` runs.
@@ -121,6 +125,7 @@ impl AgentStateSlot {
             delivery: DeliveryEvidence::default(),
             delivery_checked: None,
             registry_checked: None,
+            liveness_checked: None,
             own_claude: None,
             own_session: None,
             grid_idle: None,
@@ -139,13 +144,17 @@ impl AgentStateSlot {
     }
 
     /// `claude` is the pane's own CLI, and an event of its arrived. `true`
-    /// when it runs another conversation than its last event did.
+    /// when it runs another conversation than its last event did. An event a
+    /// later one overtook says nothing about the conversation it runs NOW.
     pub fn note_event_from(
         &mut self,
         claude: ProcIdentity,
         session: Option<&str>,
         now: Timestamp,
     ) -> bool {
+        if self.delivery.last_event_ms.is_some_and(|last| last > now.0) {
+            return false;
+        }
         self.own_claude = Some(claude);
         self.delivery.last_event_ms = Some(now.0);
         self.delivery.unanswered_submit_ms = None;
@@ -176,6 +185,18 @@ impl AgentStateSlot {
         }
     }
 
+    /// `claude` no longer runs and sent no `SessionEnd` (it was killed, or it
+    /// crashed). Nothing it said last still holds: an ask left open would be
+    /// answered into the shell underneath.
+    pub fn note_gone(&mut self, claude: ProcIdentity, now: Timestamp) {
+        if self.own_claude == Some(claude) {
+            self.own_claude = None;
+            self.own_session = None;
+            self.verdict
+                .observe_hook(HookSignal::Ended(EndReason::Other), now);
+        }
+    }
+
     /// The shim is starting a `claude` in the pane, with the runner's settings
     /// or without them.
     pub fn note_beacon(&mut self, settings_delivered: bool, now: Timestamp) {
@@ -183,8 +204,18 @@ impl AgentStateSlot {
         // After an exit it says one thing more: the pane is live again. Only
         // then, because a nested launch sends the same beacon, and only for a
         // launch whose own hooks can move the state on.
-        if settings_delivered && matches!(self.verdict(now).state, AgentState::Ended { .. }) {
-            self.verdict.observe_hook(HookSignal::Started, now);
+        let ended = self
+            .verdict
+            .last_reported(Source::Hook)
+            .is_some_and(|(state, _)| matches!(state, AgentState::Ended { .. }));
+        if ended {
+            // The last one's events are no evidence about this one's hooks.
+            self.delivery.last_event_ms = None;
+            self.delivery.unanswered_submit_ms = None;
+            self.delivery_checked = None;
+            if settings_delivered {
+                self.verdict.observe_hook(HookSignal::Started, now);
+            }
         }
     }
 
@@ -208,15 +239,18 @@ impl AgentStateSlot {
             .is_some_and(|(v, _)| matches!(v.state, AgentState::NeedsYou { .. }))
     }
 
-    /// Take the open permission ask, if an event reported one: the caller is
-    /// about to answer it. Checked and taken under one lock, so two answerers
-    /// never both type into one dialog.
-    pub fn take_permission_ask(&mut self, now: Timestamp) -> bool {
-        let asking = self.verdict(now).is_authoritative_permission_ask();
-        if asking {
-            self.verdict.observe_submit(now, now);
+    /// Take permission ask `ask` ([`VerdictRow::ask_id`]) if it is the one
+    /// open: the caller is about to answer it. Checked and taken under one
+    /// lock, so two answerers never both type into one dialog, and an answer
+    /// judged for one ask never reaches the next.
+    pub fn take_permission_ask(&mut self, ask: u64, now: Timestamp) -> bool {
+        let taken = ask_id(&self.verdict(now)) == Some(ask);
+        if taken {
+            // Strictly after the ask, or it would not count as answered.
+            let at = now.max(Timestamp(ask + 1));
+            self.verdict.observe_submit(at, at);
         }
-        asking
+        taken
     }
 
     /// The answer to a taken ask never reached the pane, so it is open again,
@@ -262,9 +296,15 @@ impl AgentStateSlot {
         self.last_sideband.clone()
     }
 
-    fn observe_registry(&mut self, status: &str, now: Timestamp) {
+    /// The CLI's registry said `status`, since `updated` (wall millis) when
+    /// the record dates it. An undated one counts as new: for an open ask that
+    /// errs towards typing nothing.
+    fn observe_registry(&mut self, status: &str, updated: Option<i64>, now: Timestamp) {
         if let Some(state) = registry_state(status) {
-            self.verdict.observe(Reading::Registry(state), now, now);
+            let at = updated
+                .and_then(|ms| u64::try_from(ms).ok())
+                .map_or(now, |ms| from_wall(ms, now, wall_ms()));
+            self.verdict.observe(Reading::Registry(state), at, now);
         }
     }
 
@@ -303,6 +343,20 @@ impl AgentStateSlot {
         let waits = matches!(self.verdict(now).state, AgentState::NeedsYou { .. });
         (due && waits).then(|| {
             self.registry_checked = Some(now);
+            claude
+        })
+    }
+
+    /// The pane's own CLI, when a level it set still stands and nobody checked
+    /// lately that it runs. Claims the check.
+    fn claim_liveness_check(&mut self, now: Timestamp) -> Option<ProcIdentity> {
+        let claude = self.own_claude?;
+        let (state, _) = self.verdict.last_reported(Source::Hook)?;
+        let due = self
+            .liveness_checked
+            .is_none_or(|t| now.0.saturating_sub(t.0) >= LIVENESS_RECHECK_MS);
+        (due && !matches!(state, AgentState::Ended { .. })).then(|| {
+            self.liveness_checked = Some(now);
             claude
         })
     }
@@ -358,6 +412,14 @@ impl AgentStateSlot {
                 .collect(),
         }
     }
+}
+
+/// Names the open permission ask an event reported, if there is one.
+fn ask_id(v: &Verdict) -> Option<u64> {
+    v.is_authoritative_permission_ask()
+        .then_some(v.since)
+        .flatten()
+        .map(|t| t.0)
 }
 
 /// Do these bytes hold more than cursor movement, focus and mouse reports? An
@@ -484,6 +546,9 @@ pub struct VerdictRow {
     pub source: Option<&'static str>,
     /// Unix millis.
     pub since_ms: Option<u64>,
+    /// Names an open permission ask to `terminal_answer_permission`; `None`
+    /// for anything that may not be answered in bulk. Not a time.
+    pub ask_id: Option<u64>,
     pub confidence: Option<&'static str>,
     /// Another source says otherwise: `contradiction` or
     /// `quiet_while_working`.
@@ -520,6 +585,7 @@ impl VerdictRow {
             failure_kind,
             source: v.source.map(Source::as_str),
             since_ms: v.since.map(&wall),
+            ask_id: ask_id(v),
             confidence: v.confidence.map(|c| c.as_str()),
             disagreement: v.disagreement.map(|d| match d {
                 Disagreement::Contradiction {
@@ -603,6 +669,7 @@ pub fn sweep_once() {
     };
     refresh_cli_version_if_due();
     let mut carrier = None;
+    let mut unchecked = Vec::new();
     let sessions = tm.sessions_snapshot();
     let live = sessions.iter().map(|(id, _)| id.as_str()).collect();
     super::agent_metrics::retain_live(&live);
@@ -612,15 +679,17 @@ pub fn sweep_once() {
             continue;
         }
         let at = now();
-        let Some((check, grid, registry)) = session.with_agent_state(|slot| {
+        let Some((check, grid, registry, alive)) = session.with_agent_state(|slot| {
             (
                 slot.claim_delivery_check(at),
                 slot.wants_grid(at),
                 slot.claim_registry_read(at),
+                slot.claim_liveness_check(at),
             )
         }) else {
             continue;
         };
+        unchecked.extend(alive.map(|claude| (id.clone(), claude)));
         if check {
             let carrier = *carrier.get_or_insert_with(read_carrier);
             let shadowed = settings_shadow(&settings_files(session.working_dir()));
@@ -638,13 +707,61 @@ pub fn sweep_once() {
             tauri::async_runtime::spawn(async move {
                 let read = crate::terminal::graceful_exit::registry_status_for(claude).await;
                 if let Ok(record) = read {
-                    offer(&id, |slot| slot.observe_registry(&record.status, now()));
+                    offer(&id, |slot| {
+                        slot.observe_registry(&record.status, record.status_updated_at_ms, now());
+                    });
                 }
             });
         }
         publish(id, session);
         super::agent_metrics::sweep_pane(id, session.with_agent_state(|slot| slot.verdict(at)));
     }
+    if !unchecked.is_empty() {
+        tauri::async_runtime::spawn(end_the_gone(unchecked));
+    }
+}
+
+/// End the state of every pane whose own `claude` is gone. The shared table
+/// can predate a process, so an absence is confirmed on a fresh one.
+async fn end_the_gone(panes: Vec<(String, ProcIdentity)>) {
+    use crate::process_capture::process_tree as table;
+    let shared = table::snapshot_process_table_public().await;
+    let missing: Vec<_> = panes
+        .into_iter()
+        .filter(|(_, claude)| still_runs(*claude, &shared) != Some(true))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let fresh = table::snapshot_process_table_fresh().await;
+    for (id, claude) in missing {
+        if still_runs(claude, &fresh) == Some(false) {
+            offer(&id, |slot| slot.note_gone(claude, now()));
+        }
+    }
+}
+
+/// Is `claude` in `table`, as itself rather than as a reuse of its pid?
+/// `None` when the table cannot say.
+pub(crate) fn still_runs(claude: ProcIdentity, table: &ProcessSnapshot) -> Option<bool> {
+    if table.stale || claude.started_at <= 0 {
+        return None;
+    }
+    match table.creation_times.get(&claude.pid) {
+        Some(&at) if at > 0 => Some(at == claude.started_at),
+        _ if table.names.contains_key(&claude.pid) => None,
+        _ => Some(false),
+    }
+}
+
+/// Before an answer nobody chose pane by pane is typed into `session`: its own
+/// `claude` runs NOW. The sweep ends a dead one's ask, but only within seconds.
+pub async fn confirm_own_claude(session: &TerminalSession) -> bool {
+    let Some(claude) = session.with_agent_state(|slot| slot.own_claude()).flatten() else {
+        return false;
+    };
+    let fresh = crate::process_capture::process_tree::snapshot_process_table_fresh().await;
+    still_runs(claude, &fresh) == Some(true)
 }
 
 // ---------------------------------------------------------------------------

@@ -48,6 +48,7 @@
  * double keystroke is not.
  */
 
+import type { AgentTruthEntry } from "./agentTruth";
 import { answerPermissionById, writePtyById } from "./writePtyById";
 import type { TerminalWriteResult } from "./terminalWriteResult";
 import { takeSourceVerdict, type WriteSource } from "./terminalWrite";
@@ -111,6 +112,15 @@ export type WriteById = (
   source: WriteSource,
 ) => Promise<TerminalWriteResult>;
 
+/** {@link WriteById} for a named permission ask (`Verdict.askId`). */
+export type AnswerById = (
+  terminalId: string,
+  askId: number | null,
+  text: string,
+  exit: { exitCode: number | null } | null,
+  source: WriteSource,
+) => Promise<TerminalWriteResult>;
+
 /**
  * Read an unknown-shaped write return as an envelope. A handle predating the
  * envelope returns `undefined`; anything without a boolean `success` is
@@ -164,29 +174,38 @@ export async function deliverApprovals(
      * For a write nobody chose pane by pane (a bulk approve, the auto-approve
      * rule): the runner writes only if the pane is STILL asking for
      * permission, checked at the write. A pane that stopped asking since the
-     * caller looked is reported undelivered. Always by id, because the runner
-     * answers and a mounted pane has no such door.
+     * caller looked, or asks something else by now, is reported undelivered.
+     * The verdicts the caller judged by, read once at entry. Always by id,
+     * because the runner answers and a mounted pane has no such door.
      */
-    onlyIfAsking?: boolean;
-    answerById?: WriteById;
+    onlyAsksIn?: Readonly<Record<string, AgentTruthEntry | undefined>>;
+    answerById?: AnswerById;
     exitOf?: (tabId: string) => { exitCode: number | null } | null;
   } = {},
 ): Promise<ApprovalReport> {
   const verdict = takeSourceVerdict(source);
-  const writeById = opts.onlyIfAsking
-    ? (opts.answerById ?? answerPermissionById)
-    : (opts.writeById ?? writePtyById);
+  const writeById = opts.writeById ?? writePtyById;
+  const answerById = opts.answerById ?? answerPermissionById;
+  const asks = opts.onlyAsksIn;
   const deliveries: ApprovalDelivery[] = [];
 
   for (const tabId of tabIds) {
-    const mounted = opts.onlyIfAsking ? null : terminalRefs.get(tabId)?.current;
+    const mounted = asks ? null : terminalRefs.get(tabId)?.current;
     const route: DeliveryRoute = mounted ? "mounted" : "by-id";
     let envelope: TerminalWriteResult | null;
     try {
       envelope = readEnvelope(
         mounted
           ? await mounted.writeToTerminal(text, verdict)
-          : await writeById(tabId, text, opts.exitOf?.(tabId) ?? null, verdict),
+          : asks
+            ? await answerById(
+                tabId,
+                asks[tabId]?.verdict.askId ?? null,
+                text,
+                opts.exitOf?.(tabId) ?? null,
+                verdict,
+              )
+            : await writeById(tabId, text, opts.exitOf?.(tabId) ?? null, verdict),
       );
     } catch (err) {
       // A throw is a failed delivery like any other; it must not abort the

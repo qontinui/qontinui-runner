@@ -4570,6 +4570,7 @@ mod tests {
         Ok(RegistryRecord {
             status: status.to_string(),
             session_id: session.map(str::to_string),
+            status_updated_at_ms: None,
         })
     }
 

@@ -720,12 +720,14 @@ pub fn terminal_write(
 }
 
 /// [`terminal_write`] for an answer nobody chose pane by pane (a bulk approve,
-/// the auto-approve rule). Refused with `TERMINAL_NOT_ASKING` unless an event
-/// says this pane is asking for permission at the moment of the write.
+/// the auto-approve rule). Refused with `TERMINAL_NOT_ASKING` unless `ask_id`
+/// (the verdict's `askId`) is still the open permission ask at the moment of
+/// the write, and the `claude` that raised it still runs.
 #[tauri::command]
-pub fn terminal_answer_permission(
+pub async fn terminal_answer_permission(
     terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
     terminal_id: String,
+    ask_id: Option<u64>,
     data: String,
     source: Option<String>,
 ) -> Result<CommandResponse, String> {
@@ -735,7 +737,15 @@ pub fn terminal_answer_permission(
     let bytes = STANDARD
         .decode(&data)
         .map_err(|e| String::from(AppError::EncodingError(format!("Invalid base64 data: {e}"))))?;
+    let alive = crate::terminal::agent_state::confirm_own_claude(&session).await;
+    let ask = ask_id.filter(|_| alive).ok_or_else(|| {
+        format!(
+            "TERMINAL_NOT_ASKING: no running agent in terminal {terminal_id} is known to be \
+             asking; nothing was typed"
+        )
+    })?;
     session.answer_permission(
+        ask,
         &bytes,
         crate::terminal::write_source::TerminalWriteSource::from_wire(source.as_deref()).caller(),
     )?;

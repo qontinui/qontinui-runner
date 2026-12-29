@@ -92,7 +92,9 @@ describe("approval keystrokes", () => {
       "useKeyboardShortcuts.ts",
       "useStateTransitionEffects.ts",
     ]) {
-      expect(readFileSync(join(ROOT, rel), "utf8"), rel).toContain("onlyIfAsking: true");
+      expect(readFileSync(join(ROOT, rel), "utf8"), rel).toMatch(
+        /onlyAsksIn: (stateTracking\.)?agentVerdicts/,
+      );
     }
   });
 });

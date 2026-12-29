@@ -151,9 +151,12 @@ export async function fetchTerminalAgentMetrics(): Promise<unknown[]> {
 function startBridge(): () => void {
   let stopped = false;
   let unlisten: (() => void) | undefined;
+  // An event is newer than the snapshot, which may resolve after it.
+  const reported = new Set<string>();
   try {
     listen<unknown>(TERMINAL_AGENT_METRICS_EVENT, (event) => {
-      if (!stopped) applyAgentMetrics(event.payload);
+      if (stopped || !applyAgentMetrics(event.payload)) return;
+      reported.add((event.payload as { terminalId: string }).terminalId);
     })
       .then((fn) => {
         if (stopped) fn();
@@ -165,7 +168,10 @@ function startBridge(): () => void {
   }
   void fetchTerminalAgentMetrics().then((rows) => {
     if (stopped) return;
-    for (const row of rows) applyAgentMetrics(row);
+    for (const row of rows) {
+      const id = (row as { terminalId?: unknown } | null)?.terminalId;
+      if (typeof id !== "string" || !reported.has(id)) applyAgentMetrics(row);
+    }
   });
   return () => {
     stopped = true;
