@@ -48,6 +48,7 @@ mod coord_client;
 mod dry_run_invoke;
 mod importer_scan;
 pub mod intercept;
+mod nested_open;
 mod observe;
 pub mod parsers;
 mod pm;
@@ -73,6 +74,7 @@ use uuid::Uuid;
 use crate::mcp::types::{api_error, ApiResponse, ApiState};
 use coord_client::{CoordError, CoordInstallClient};
 use intercept::precontext::{self, PreContext};
+use nested_open::SessionOpenOutcome;
 use pm::PmError;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 use registry_creds::{RegistryCredentialStore, RegistryEnv, RegistryTokenLookup};
@@ -521,7 +523,9 @@ fn started_inside_another_session(
 /// AUTHORITATIVELY in the durable lifecycle store via the same writer the spawn
 /// path uses ([`crate::commands::terminal::record_pinned_session_open`]), then
 /// returns 200. The record carries `origin:"authoritative"` and the posted
-/// `provider`.
+/// `provider`. The one well-formed open it refuses to record is a startup from
+/// inside the pane's own live session ([`nested_open`]): still 200, with
+/// `recorded: false` in the reply.
 ///
 /// The lifecycle store is shared in Tauri state (`Arc<SessionLifecycleStore>`,
 /// managed in `main.rs`). When it isn't reachable (unit-test app handle / a
@@ -531,7 +535,7 @@ fn started_inside_another_session(
 async fn post_session_open(
     State(state): State<Arc<ApiState>>,
     Json(req): Json<SessionOpenRequest>,
-) -> Result<Json<ApiResponse<()>>, (StatusCode, Json<ApiResponse<()>>)> {
+) -> Result<Json<ApiResponse<SessionOpenOutcome>>, (StatusCode, Json<ApiResponse<()>>)> {
     use crate::session::session_lifecycle_store::{SessionLifecycleStore, DEFAULT_PROVIDER};
     use tauri::Manager;
 
@@ -539,7 +543,9 @@ async fn post_session_open(
         start_read_back(&state, &req, adapter);
         // 200 whatever happened: a start signal is best-effort and must never
         // delay the CLI the shim is about to exec.
-        return Ok(Json(ApiResponse::success(())));
+        return Ok(Json(ApiResponse::success(
+            SessionOpenOutcome::not_recorded("read_back_start_signal"),
+        )));
     }
     if let Some(msg) = session_open_rejection(&req) {
         return Err((StatusCode::BAD_REQUEST, Json(api_error(msg))));
@@ -559,13 +565,27 @@ async fn post_session_open(
 
     match store {
         Some(store) => {
+            let nesting = nested_open::check(&state.app_handle, &store, &req, &provider).await;
             // The page the hook's pane is on NOW — the layout fact the hook
             // itself cannot know, read from the pane rather than inherited.
+            // After the check, which may take seconds: a pane moved meanwhile
+            // must not be written back to the page it left.
             let live_page = state
                 .app_handle
                 .try_state::<Arc<crate::terminal::TerminalManager>>()
                 .and_then(|tm| tm.live_page_of(&req.terminal_id));
-            record_session_open_into(&store, &req, &provider, live_page.as_deref());
+            let outcome = nested_open::record_unless_nested(
+                &store,
+                &req,
+                &provider,
+                live_page.as_deref(),
+                &nesting,
+            );
+            if !outcome.recorded {
+                // A nested child: the pane, its tab, its coord row and its
+                // phantom watch all stay with the live session.
+                return Ok(Json(ApiResponse::success(outcome)));
+            }
             info!(
                 terminal_id = %req.terminal_id,
                 session_id = %req.session_id,
@@ -610,7 +630,7 @@ async fn post_session_open(
             emit_session_bound_for_open(&state.app_handle, &req, &provider, &recorded_config_dir);
             confirm_coord_harness_session_id(&state, &req);
             spawn_phantom_turn_watch(&state.app_handle, &store, &req, &provider);
-            Ok(Json(ApiResponse::success(())))
+            Ok(Json(ApiResponse::success(outcome)))
         }
         None => {
             warn!(
@@ -620,7 +640,9 @@ async fn post_session_open(
                  hook confirmation dropped (best-effort), identity still pinned at spawn"
             );
             // 200: the hook is confirmation-only; never wedge provider startup.
-            Ok(Json(ApiResponse::success(())))
+            Ok(Json(ApiResponse::success(
+                SessionOpenOutcome::not_recorded("lifecycle_store_unavailable"),
+            )))
         }
     }
 }

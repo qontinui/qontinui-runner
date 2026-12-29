@@ -97,6 +97,38 @@ pub fn untracked_backend_spawn_total() -> u64 {
     UNTRACKED_BACKEND_SPAWN_TOTAL.load(Ordering::Relaxed)
 }
 
+/// Log name of the counter of startup posts refused as a nested child's
+/// (`install_effects_producer::nested_open`). `/health` serves it as
+/// `sessionOpenNestedChildRefusedTotal`.
+pub const SESSION_OPEN_NESTED_CHILD_REFUSED: &str = "session_open_nested_child_refused_total";
+/// Log name of the counter of startup posts recorded because whether they were
+/// a nested child's could not be read. `/health` serves it as
+/// `sessionOpenNestingUnknownTotal`.
+pub const SESSION_OPEN_NESTING_UNKNOWN: &str = "session_open_nesting_unknown_total";
+
+static SESSION_OPEN_NESTED_CHILD_REFUSED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static SESSION_OPEN_NESTING_UNKNOWN_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Count one refused nested startup, returning the new total.
+pub fn note_session_open_nested_child_refused() -> u64 {
+    SESSION_OPEN_NESTED_CHILD_REFUSED_TOTAL.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Current value of [`SESSION_OPEN_NESTED_CHILD_REFUSED`].
+pub fn session_open_nested_child_refused_total() -> u64 {
+    SESSION_OPEN_NESTED_CHILD_REFUSED_TOTAL.load(Ordering::Relaxed)
+}
+
+/// Count one startup recorded on unreadable evidence, returning the new total.
+pub fn note_session_open_nesting_unknown() -> u64 {
+    SESSION_OPEN_NESTING_UNKNOWN_TOTAL.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+/// Current value of [`SESSION_OPEN_NESTING_UNKNOWN`].
+pub fn session_open_nesting_unknown_total() -> u64 {
+    SESSION_OPEN_NESTING_UNKNOWN_TOTAL.load(Ordering::Relaxed)
+}
+
 // ---------------------------------------------------------------------------
 // Headless-plane exemption registry (agent-runtime children)
 // ---------------------------------------------------------------------------
@@ -1512,9 +1544,12 @@ fn store_latest(report: TrackingHealthReport) {
 
 /// The `/health` `sessionTracking` object: last run timestamp + drift counts
 /// (fields null before the first pass), plus the untracked-backend-spawn
-/// counter (always live — it counts spawns, not checks).
+/// counter and the two nested session-open counters (always live — they count
+/// events, not checks).
 pub fn health_json() -> serde_json::Value {
     let counter = untracked_backend_spawn_total();
+    let nested_refused = session_open_nested_child_refused_total();
+    let nesting_unknown = session_open_nesting_unknown_total();
     match latest() {
         Some(r) => serde_json::json!({
             "lastCheckAt": r.checked_at_ms,
@@ -1544,12 +1579,16 @@ pub fn health_json() -> serde_json::Value {
             "undecidedTotal": r.undecided.len(),
             "undecidedDetail": r.undecided,
             "untrackedBackendSpawnsTotal": counter,
+            "sessionOpenNestedChildRefusedTotal": nested_refused,
+            "sessionOpenNestingUnknownTotal": nesting_unknown,
         }),
         None => serde_json::json!({
             "lastCheckAt": serde_json::Value::Null,
             "liveUntracked": serde_json::Value::Null,
             "trackedDead": serde_json::Value::Null,
             "untrackedBackendSpawnsTotal": counter,
+            "sessionOpenNestedChildRefusedTotal": nested_refused,
+            "sessionOpenNestingUnknownTotal": nesting_unknown,
         }),
     }
 }
@@ -3546,8 +3585,14 @@ mod tests {
     /// to concrete after a pass is stored.
     #[test]
     fn health_json_shape() {
-        let v = health_json();
-        assert!(v.get("untrackedBackendSpawnsTotal").is_some());
+        const COUNTERS: [&str; 3] = [
+            "untrackedBackendSpawnsTotal",
+            "sessionOpenNestedChildRefusedTotal",
+            "sessionOpenNestingUnknownTotal",
+        ];
+        for key in COUNTERS {
+            assert!(health_json().get(key).is_some(), "{key}");
+        }
 
         store_latest(TrackingHealthReport {
             checked_at_ms: 123,
@@ -3565,6 +3610,9 @@ mod tests {
         });
         let v = health_json();
         assert_eq!(v["lastCheckAt"], 123);
+        for key in COUNTERS {
+            assert!(v.get(key).is_some(), "{key}");
+        }
         assert_eq!(v["liveUntracked"], 0);
         assert_eq!(v["trackedDead"], 0);
         // The split is surfaced on /health too, so the two doors agree.
