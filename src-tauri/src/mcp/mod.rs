@@ -353,6 +353,14 @@ mod route_registration_tests {
         out
     }
 
+    /// Matches a module's `routes` definition, generic or not. A family whose
+    /// router is generic over its state (`fn routes<S>()`) is mounted like any
+    /// other, so it must be counted like any other.
+    fn defines_routes() -> regex::Regex {
+        regex::Regex::new(r"(?m)^\s*pub(?:\(crate\)|\(super\))?\s+fn\s+routes\s*(?:<[^>]*>)?\s*\(")
+            .expect("static pattern")
+    }
+
     /// The modules that define `routes()` and that NOTHING else calls.
     ///
     /// Pure over a source map so the control can be driven against a MUTATED
@@ -361,8 +369,7 @@ mod route_registration_tests {
     fn unmounted_modules(sources: &BTreeMap<PathBuf, String>) -> Vec<String> {
         // Anchored to a line start so a doc comment QUOTING `pub fn routes()`
         // cannot register a module that defines no such thing.
-        let defines = regex::Regex::new(r"(?m)^\s*pub(?:\(crate\)|\(super\))?\s+fn\s+routes\s*\(")
-            .expect("static pattern");
+        let defines = defines_routes();
         // Any `<module>::routes()` call site, however it is qualified:
         // `ai::routes()`, `crate::mcp::tauri_proxy::routes()`, and the arm of a
         // conditional merge alike — `trace_api` is mounted inside an `if`, so
@@ -407,8 +414,7 @@ mod route_registration_tests {
     /// silently matched nothing would leave every assertion below passing
     /// forever while testing nothing at all.
     fn definition_count(sources: &BTreeMap<PathBuf, String>) -> usize {
-        let defines = regex::Regex::new(r"(?m)^\s*pub(?:\(crate\)|\(super\))?\s+fn\s+routes\s*\(")
-            .expect("static pattern");
+        let defines = defines_routes();
         sources
             .iter()
             .filter(|(_, text)| defines.is_match(&strip_comments(text)))
@@ -438,6 +444,35 @@ mod route_registration_tests {
              family, `mcp/ui_bridge/mod.rs` for a UI Bridge one.",
             unmounted.join("\n  ")
         );
+    }
+
+    /// A family whose `routes` is generic is reported when nothing mounts it,
+    /// and is not reported once another file does.
+    #[test]
+    fn a_generic_routes_definition_is_held_to_the_same_control() {
+        for signature in [
+            "pub(crate) fn routes<S>() -> Router<S>",
+            "pub fn routes<S: Clone + Send + Sync + 'static>() -> Router<S>",
+        ] {
+            let mut sources = BTreeMap::new();
+            sources.insert(
+                PathBuf::from("mcp/generic_family.rs"),
+                format!("{signature} {{ Router::new() }}\n"),
+            );
+            assert_eq!(definition_count(&sources), 1, "{signature}");
+            assert_eq!(
+                unmounted_modules(&sources),
+                ["generic_family"],
+                "{signature}"
+            );
+
+            let family = "generic_family";
+            sources.insert(
+                PathBuf::from("mcp_api.rs"),
+                format!("app.merge(crate::mcp::{family}::routes())\n"),
+            );
+            assert!(unmounted_modules(&sources).is_empty(), "{signature}");
+        }
     }
 
     /// **The control can fail**, driven against a tree with the registration
