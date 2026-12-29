@@ -896,3 +896,34 @@ fn a_header_probe_row_parks_until_its_parsed_five_hour_reset() {
     );
     assert_eq!(exhausted_window_reset_ms(&row), Some(1_800_010_000_000));
 }
+
+/// Claude Code continues the session itself when the limit resets.
+#[test]
+fn a_reset_about_to_happen_is_waited_for_instead_of_migrated_away_from() {
+    let near = NOW + RESET_IMMINENT_MS;
+    assert_eq!(
+        decide(&inputs(stopped(Some(near)), DRY)),
+        LimitAction::Park {
+            due_at_ms: near + LIMIT_RESET_MARGIN_MS,
+            reason: ParkReason::NotYetReset,
+        }
+    );
+    let migrates = |i: HintInputs| matches!(decide(&i), LimitAction::Migrate { .. });
+    assert!(migrates(inputs(stopped(Some(near + 1)), DRY)));
+    // The five-hour window resets in a minute, the weekly one tomorrow.
+    let weekly = ProbeVerdict {
+        resets_at_ms: Some(NOW + 86_400_000),
+        ..DRY
+    };
+    assert!(migrates(inputs(stopped(Some(NOW + 60_000)), weekly)));
+    // Just past the reset the countdown may still be firing: the clocks differ.
+    let past = |ms| inputs(stopped(Some(NOW - ms)), DRY);
+    assert_eq!(
+        decide(&past(LIMIT_RESET_MARGIN_MS)),
+        LimitAction::Park {
+            due_at_ms: NOW + LIMIT_RESET_MARGIN_MS,
+            reason: ParkReason::NotYetReset,
+        }
+    );
+    assert!(migrates(past(LIMIT_RESET_MARGIN_MS + 1)));
+}

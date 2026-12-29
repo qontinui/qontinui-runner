@@ -177,6 +177,19 @@ export const REMOTE_PARITY_MATRIX: readonly ParityRow[] = [
     copyAudience: "api",
   },
   {
+    id: "bulk-approve",
+    affordance: "Bulk and automatic approval",
+    localEntry: "deliverApprovals({ onlyAsksIn }) -> terminal_answer_permission",
+    remotePath:
+      "skipped: the agent's hooks report to the runner on the machine it runs on, so this runner never holds an authoritative ask for the pane",
+    verdict: "different-by-design",
+    basis: "code-path",
+    evidence:
+      "agentTruth.ts partitionPermissionAsks keeps only hook-reported asks; agent_state.rs confirm_own_claude refuses a pane with no known local claude. A single pane's own Approve button still types through the pane.",
+    rosterIds: [],
+    operatorCopy: "no hook reported a permission ask there — answer it in the pane itself",
+  },
+  {
     id: "resume-closed",
     affordance: "Resume a closed session",
     localEntry: "Previous view / restore",
@@ -211,7 +224,8 @@ export const REMOTE_PARITY_MATRIX: readonly ParityRow[] = [
     evidence:
       "remoteCreate.ts; plan 2026-08-31-remote-session-tabs-in-runner-terminal Phases 3-5 (landed per that plan). The created tab carries the remote badge naming its machine.",
     rosterIds: [],
-    operatorCopy: "Remote tab — this session runs on device <deviceId> (coord session <sessionId>).",
+    operatorCopy:
+      "Remote tab — this session runs on device <deviceId> (coord session <sessionId>).",
   },
   {
     id: "maximize",
