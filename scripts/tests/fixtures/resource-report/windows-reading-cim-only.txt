@@ -1,3 +1,0 @@
-pagefile_alloc_mb=32768
-phys_mem_mb=0
-commit_limit_mb=49148
