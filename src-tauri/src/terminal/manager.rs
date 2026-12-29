@@ -1878,6 +1878,14 @@ impl TerminalManager {
                             summary.line()
                         );
                     }
+                    // A quit still revokes: the runner is exiting. A handoff
+                    // does not: the holder panes live on with their keys, which
+                    // the next runner must find in the store.
+                    if mode == CloseMode::Kill {
+                        crate::coord_mcp::release_all_terminal_bound_keys();
+                    } else {
+                        crate::coord_mcp::flush_terminal_bound_keys();
+                    }
                     return CloseAllOutcome {
                         complete: false,
                         handoff: summary,
@@ -1896,6 +1904,10 @@ impl TerminalManager {
             if mode == CloseMode::Handoff {
                 info!("{}", summary.line());
             }
+            // A key can outlive the map entry of the terminal it was minted for;
+            // the runner is exiting, so revoke whatever is still tracked. (The
+            // keys of panes already handed off are tracked no more.)
+            crate::coord_mcp::release_all_terminal_bound_keys();
             return CloseAllOutcome {
                 complete: true,
                 handoff: summary,
@@ -1969,6 +1981,13 @@ impl TerminalManager {
         if mode == CloseMode::Handoff {
             info!("{}", summary.line());
         }
+        // Every terminal-bound coord-mcp key the identity seam minted, revoked in
+        // ONE synchronous store write AFTER the kills above (the per-session
+        // close skips it under a deadline). Outside the per-pane kill budget:
+        // it runs once, after the loop, whatever the loop's deadline left. A pane
+        // whose process was handed off alive is not tracked any more
+        // (`coord_mcp::hand_off_terminal_bound_key`), so its key survives.
+        crate::coord_mcp::release_all_terminal_bound_keys();
         info!("All terminal sessions closed");
         // An abandoned (unreleased) holder pane is a teardown that did not
         // finish either, exactly like a kill-only fallback.

@@ -336,6 +336,7 @@ impl OpenedPty {
             root,
             master: Mutex::new(Some(pair.master)),
             child: Mutex::new(Some(child)),
+            reap_gate: ReapGate::default(),
         })
     }
 }
@@ -444,8 +445,47 @@ pub struct LocalPty {
     root: Option<qontinui_runner_win32::process_tree::OwnedProcess>,
     /// `None` once [`PaneIo::release`] has dropped the OS handle.
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
-    /// `None` once the waiter thread has taken it via [`PaneIo::wait`].
+    /// `None` once the waiter thread has taken it via [`PaneIo::wait`] — which
+    /// happens BEFORE it blocks, so `None` means "being waited on", not
+    /// "reaped". [`LocalPty::reap_gate`] is the reaped state.
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
+    /// Marked the moment [`PaneIo::wait`] returns (Ok or Err): the child has
+    /// been reaped and its pid may be reused. [`PaneIo::kill`] signals a bare
+    /// pid only while holding this gate and only if it is not marked.
+    reap_gate: ReapGate,
+}
+
+/// The reaped state of a pane's child, shared by the waiter (which marks it)
+/// and `kill` (which must never signal a reaped pid — the pid may already
+/// belong to an unrelated process, e.g. a live Claude Code session).
+///
+/// `kill` holds the gate for the whole signal, and `wait` marks it under the
+/// same lock as soon as the blocking wait returns, so a kill either signals
+/// before the waiter records the reap or sees the reap and does nothing.
+/// Residual, stated: the kernel reaps inside the blocking `waitpid`, a few
+/// instructions before the mark — a kill landing in exactly that window would
+/// still signal the just-freed pid, and only matters if the OS reused it that
+/// fast.
+#[derive(Default)]
+struct ReapGate(Mutex<bool>);
+
+impl ReapGate {
+    fn mark_reaped(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    }
+
+    /// Run `signal` unless the child is already reaped — then `Ok(())`, since
+    /// the tree is gone.
+    fn signal_unless_reaped(
+        &self,
+        signal: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let reaped = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *reaped {
+            return Ok(());
+        }
+        signal()
+    }
 }
 
 impl LocalPty {
@@ -464,6 +504,19 @@ impl LocalPty {
             label: label.to_string(),
             pair,
         })
+    }
+}
+
+/// Map a `kill(2)` return to the pane contract: `0` is success, `ESRCH` (the
+/// process is already gone) is success, anything else is an error the close
+/// path keys on — it keeps the terminal's coord-mcp key rather than revoking
+/// it under a process that may still be alive.
+#[cfg(not(target_os = "windows"))]
+fn kill_result(pid: u32, rc: i32, err: std::io::Error) -> Result<(), String> {
+    if rc == 0 || err.raw_os_error() == Some(libc::ESRCH) {
+        Ok(())
+    } else {
+        Err(format!("kill(SIGTERM) of pid {pid} failed: {err}"))
     }
 }
 
@@ -525,7 +578,11 @@ impl PaneIo for LocalPty {
         let Some(mut child) = child else {
             return Err("child already waited on".to_string());
         };
-        let status = child.wait().map_err(|e| e.to_string())?;
+        let waited = child.wait();
+        // Reaped (or the wait failed, which leaves no state we could safely
+        // signal either): `kill` must not touch this pid again.
+        self.reap_gate.mark_reaped();
+        let status = waited.map_err(|e| e.to_string())?;
         // Recover the real code (plan
         // 2026-08-27-operator-touch-observation-runner-emitter §2b) instead of
         // flattening every non-zero exit to a bare `1` — see the trait doc for
@@ -548,6 +605,11 @@ impl PaneIo for LocalPty {
         // 62.7 s (plan
         // `2026-10-19-served-corpus-probe-budget-excludes-process-creation`,
         // Phase 3). `budget` caps the walk's passes.
+        //
+        // Windows signals through a HANDLE wherever it has one, so a reused pid
+        // cannot be hit, and a root that already exited still has its live
+        // descendants ended. The bare-pid fallback there, and the Unix `kill`,
+        // go through [`ReapGate`]: a reaped child is never signalled.
         #[cfg(target_os = "windows")]
         {
             use qontinui_runner_win32::process_tree::{terminate_tree_of, OwnedProcess};
@@ -571,9 +633,21 @@ impl PaneIo for LocalPty {
                     });
                     fallback = match from_child {
                         Some(p) => p,
-                        None => OwnedProcess::open(pid).map_err(|e| {
-                            format!("pid {pid}: cannot open the pane's process: {e}")
-                        })?,
+                        None => {
+                            // Opened UNDER the gate; from here the handle is
+                            // the identity, whatever the waiter reaps next.
+                            let mut opened = None;
+                            self.reap_gate.signal_unless_reaped(|| {
+                                opened = Some(OwnedProcess::open(pid).map_err(|e| {
+                                    format!("pid {pid}: cannot open the pane's process: {e}")
+                                })?);
+                                Ok(())
+                            })?;
+                            match opened {
+                                Some(p) => p,
+                                None => return Ok(()),
+                            }
+                        }
                     };
                     &fallback
                 }
@@ -602,10 +676,12 @@ impl PaneIo for LocalPty {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = budget;
-            unsafe {
-                libc::kill(pid as i32, libc::SIGTERM);
-            }
-            Ok(())
+            self.reap_gate.signal_unless_reaped(|| {
+                // SAFETY: `kill(2)` with a plain pid and signal; no memory is
+                // touched.
+                let rc = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+                kill_result(pid, rc, std::io::Error::last_os_error())
+            })
         }
     }
 
@@ -681,6 +757,47 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    /// Round 6: once the child is reaped, `kill` never signals — the pid may
+    /// be reused — and reports the tree gone; before, it signals.
+    #[test]
+    fn the_reap_gate_never_signals_a_reaped_child() {
+        let gate = ReapGate::default();
+        let mut calls = 0;
+        assert!(gate
+            .signal_unless_reaped(|| {
+                calls += 1;
+                Ok(())
+            })
+            .is_ok());
+        assert_eq!(calls, 1, "a live child is signalled");
+        gate.mark_reaped();
+        let got = gate.signal_unless_reaped(|| {
+            calls += 1;
+            Err("must not be called".to_string())
+        });
+        assert_eq!(got, Ok(()), "a reaped child's tree is gone");
+        assert_eq!(calls, 1, "a reaped pid is never signalled");
+    }
+
+    /// `LocalPty::kill` no longer reports a failed `kill(2)` as success: `0`
+    /// and `ESRCH` (already gone) are `Ok`, any other errno is `Err` — the
+    /// close path keeps the terminal's coord-mcp key on `Err`.
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn a_failed_kill_syscall_is_an_error_not_a_success() {
+        let errno = |e| std::io::Error::from_raw_os_error(e);
+        assert!(kill_result(7, 0, errno(0)).is_ok());
+        assert!(kill_result(7, -1, errno(libc::ESRCH)).is_ok());
+        let err = kill_result(7, -1, errno(libc::EPERM)).unwrap_err();
+        assert!(err.contains("pid 7"), "{err}");
+        // And for real: signalling pid 1 as an unprivileged test process is
+        // EPERM (skipped when the suite runs as root, where it would succeed).
+        if unsafe { libc::geteuid() } != 0 {
+            let rc = unsafe { libc::kill(1, 0) };
+            assert!(kill_result(1, rc, std::io::Error::last_os_error()).is_err());
+        }
+    }
 
     /// A scripted, in-memory [`PaneIo`]: output is a fixed byte script, input
     /// lands in a shared buffer, and every control call is recorded. Proves
