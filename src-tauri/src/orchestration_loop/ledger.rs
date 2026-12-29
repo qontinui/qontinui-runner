@@ -160,7 +160,7 @@ pub struct Subtask {
     /// this build can act on). `None` until the gate is first polled.
     /// `cleared` ⇒ unblock + dispatch; `failed` ⇒ the subtask is failed (coord's
     /// `withdrawn` / `misconfigured` verdicts land here too — a gate that will
-    /// never clear); either coord-block token ⇒ the call is retried every tick
+    /// never clear); either coord-block token ⇒ the call is retried
     /// and the row COUNTS toward the run's stall fingerprint (it is not
     /// legitimately waiting on anything coord said), except that a drift verify
     /// which keeps getting `coord_error` fails by itself. The full token set is

@@ -45,7 +45,7 @@
 //!   the 500-row cap read as "not listed yet" either way.
 //! - drift verdict → `POST <coord>/mcp` JSON-RPC `tools/call <twin tool>`, one of
 //!   the tools whose answer carries a drift class ([`drift_subspace_tool`]). We
-//!   read class and coverage ([`interpret_drift_payload`]); an answer that
+//!   read class, coverage and age ([`interpret_drift_payload`]); an answer that
 //!   settles nothing is a typed error here too, neither drift nor its absence.
 //!
 //! Every live call is best-effort with short timeouts: coord may be unreachable,
@@ -207,8 +207,7 @@ impl GateStatus {
 /// records the runner-side block, the reconciler retries the call every tick,
 /// and the row counts toward the run's stall fingerprint (contract §3.5's
 /// exclusion covers a gate coord is genuinely holding open, not one the runner
-/// cannot even ask about). A UI reads it per-subtask as "blocked: coord
-/// unreachable".
+/// cannot even ask about). It means "blocked: coord unreachable".
 pub const GATE_STATUS_COORD_UNREACHABLE: &str = "coord_unreachable";
 
 /// The durable `orchestration.subtasks.gate_status` token for a subtask whose
@@ -220,11 +219,11 @@ pub const GATE_STATUS_COORD_UNREACHABLE: &str = "coord_unreachable";
 /// either, so it is NOT the legitimate "coord is holding this gate open" wait.
 /// The reconciler therefore treats the two tokens alike — retried every tick,
 /// not counted as progress, and INCLUDED in the stall fingerprint — with one
-/// exception: a drift verify that keeps getting THIS one fails by itself
-/// (`verdict_overdue` in the conductor) and is left out of the fingerprint. A
-/// sub-space coord cannot judge is a fact about the row, and an unreachable coord
-/// is one about the runner. A UI reads it per-subtask as "blocked: no answer from
-/// coord".
+/// exception: a drift verify that gets THIS one is asked about again after a
+/// pause, fails by itself when it keeps getting it (`verdict_overdue` in the
+/// conductor) and is left out of the fingerprint. A sub-space coord cannot judge
+/// is a fact about the row, and an unreachable coord is one about the runner. It means
+/// "blocked: no answer from coord".
 ///
 /// Without it a permanently-failing register/poll was invisible: the retry
 /// counted as progress, the row was excluded from the fingerprint, and the run
@@ -249,13 +248,12 @@ pub enum CoordGateError {
     /// the HTTP transport failed before coord answered (connect / timeout).
     /// Nothing about the gate itself is known.
     Unreachable(String),
-    /// Coord answered that this runner may not call the tool. Retried next tick
-    /// all the same: coord also says so while it cannot look up whose device is
-    /// asking.
+    /// Coord answered that this runner may not call the tool. Retried all the same:
+    /// coord also says so while it cannot look up whose device is asking.
     Refused(String),
     /// Coord answered, and either the call failed (non-2xx, JSON-RPC error, the
     /// tool's own error, malformed payload) or the answer holds no verdict this
-    /// build can act on. Coord is reachable; the call is retried next tick.
+    /// build can act on. Coord is reachable; the call is retried.
     Failed(String),
 }
 
@@ -314,6 +312,10 @@ fn drift_severity(class: &str) -> Option<u8> {
     })
 }
 
+/// The oldest reading that says anything about now, in seconds: coord's own fidelity
+/// run counts an older one as blind (`BOUND_SECS` in its `twin_fidelity_watcher.rs`).
+pub const MAX_DRIFT_READING_AGE_SECS: i64 = 3_600;
+
 /// Read a twin tool's answer as a verdict on `subspace` — the pure half of
 /// [`CoordGateClient::drift_verdict`].
 ///
@@ -327,12 +329,17 @@ fn drift_severity(class: &str) -> Option<u8> {
 /// remediate something nobody had seen; taken for its absence, it would pass the
 /// verify.
 ///
+/// Coord can answer from its last observation, which can be from before the work that
+/// the verify is about. A part older than `max_age_secs` settles nothing either,
+/// whatever its class.
+///
 /// The error names the classes and surfaces that settle nothing, with coord's
 /// `unknown_reason`, and leaves the rest of the answer out: it can be large, and
 /// the error is logged and stored on the row.
 fn interpret_drift_payload(
     subspace: &str,
     payload: &serde_json::Value,
+    max_age_secs: i64,
 ) -> Result<DriftClass, CoordGateError> {
     let parts: Vec<(String, &serde_json::Value)> =
         match payload.get("surfaces").and_then(|s| s.as_array()) {
@@ -381,7 +388,25 @@ fn interpret_drift_payload(
             .get("coverage")
             .and_then(|c| c.as_f64())
             .is_some_and(|c| c > 0.0);
+        // What coord looked at just now comes without an age. So do two things that it
+        // renews by itself: the copy of the repository that `deps` compares with (every
+        // two minutes) and the alerts behind `fleet` and `nats` in `health`. `schema`
+        // states the age of its copy, and `config` one for its secrets only. The age at
+        // the top of `route_serving` is its worst host's, and those of the other hosts
+        // are not read. Coord keeps the last two from devices.
+        let age = [
+            "/staleness_seconds",
+            "/components/declared_mirror_fetch_age_secs",
+            "/secret_staleness/staleness_seconds",
+        ]
+        .iter()
+        .filter_map(|at| part.pointer(at)?.as_i64())
+        .max()
+        .unwrap_or(0);
         match drift_severity(&class) {
+            Some(_) if age > max_age_secs => {
+                open.push(format!("{name}class `{class}` from {age}s ago"));
+            }
             Some(0) if looked => {}
             Some(0) => open.push(format!("{name}class `{class}` with no coverage")),
             Some(rank) => {
@@ -424,17 +449,18 @@ fn interpret_drift_payload(
 /// Classify a subtask's `expected_output` into an optional dispatch gate.
 ///
 /// Pattern rules (case-insensitive substring matching on the natural-language
-/// `expected_output` a planner/elaborator writes):
-/// - mentions **CI being green** (`ci` + `green`, or `ci green`/`ci is green`) →
-///   [`GatePredicateSpec::CiGreen`].
-/// - mentions a **PR being merged** (`pr` + `merge`, or `pull request` + `merge`)
-///   → [`GatePredicateSpec::PrMerged`].
+/// `expected_output` a planner/elaborator writes, `ci` and `pr` as words only):
+/// - mentions **CI being green** (`ci`, `CIs`, `cicd` or `circleci` + `green`, or
+///   `cigreen`) → [`GatePredicateSpec::CiGreen`].
+/// - mentions a **PR being merged** (`pr`, `prs`, `pr12` or `pull request` +
+///   `merge`, or `prmerged`, `mergedpr`) → [`GatePredicateSpec::PrMerged`].
 /// - mentions a **deploy being healthy** (`deploy` + `health`) →
 ///   [`GatePredicateSpec::DeployHealthy`].
 /// - otherwise → `None` (dispatch normally; the Phase-3 behavior).
 ///
 /// The DriftVerdict verify pattern is handled separately by [`classify_drift_verify`]
-/// — it is a verify-phase READ, not a dispatch gate, so it is NOT returned here.
+/// — it is a verify-phase READ, not a dispatch gate, so it is NOT returned here. Nor is
+/// anything else that says "no drift": the row's own work has to show that.
 ///
 /// ### How the predicate's concrete fields are filled
 ///
@@ -458,8 +484,10 @@ pub fn classify_gate(expected_output: &str, repo: Option<&str>) -> Option<GatePr
     let lower = expected_output.to_ascii_lowercase();
 
     // DriftVerdict is a verify READ, never a dispatch gate — exclude it here even
-    // if the text also mentions a gate keyword (the verify path owns it).
-    if is_drift_verify(&lower) {
+    // if the text also mentions a gate keyword (the verify path owns it). A row that has
+    // to show "no drift" in something else has work to do first, and behind a gate that
+    // work would not start.
+    if is_drift_verify(&lower) || lower.contains("no drift") {
         return None;
     }
 
@@ -468,11 +496,15 @@ pub fn classify_gate(expected_output: &str, repo: Option<&str>) -> Option<GatePr
         .or_else(|| parse_kv_token(expected_output, "repo"))
         .unwrap_or_else(|| "unknown".to_string());
 
+    // The letters of "CI" and "PR" stand in many other words ("specific",
+    // "production"), and a row that waits for a gate that nobody meant never starts.
+    let has_word = |is: fn(&str) -> bool| words(&lower).any(is);
+
     // CI green.
-    if (lower.contains("ci") && lower.contains("green"))
-        || lower.contains("ci green")
-        || lower.contains("ci is green")
-    {
+    let mentions_ci = has_word(|word| matches!(word, "ci" | "cicd" | "circleci"))
+        // Several of them. "CIS" is a security standard.
+        || words(expected_output).any(|word| word == "CIs");
+    if has_word(|word| word == "cigreen") || (mentions_ci && lower.contains("green")) {
         let head_sha = parse_kv_token(expected_output, "sha")
             .or_else(|| parse_kv_token(expected_output, "head_sha"))
             .unwrap_or_else(|| "HEAD".to_string());
@@ -483,7 +515,13 @@ pub fn classify_gate(expected_output: &str, repo: Option<&str>) -> Option<GatePr
     }
 
     // PR merged.
-    let mentions_pr = lower.contains("pr") || lower.contains("pull request");
+    let mentions_pr = lower.contains("pull request")
+        || has_word(|word| {
+            word == "mergedpr"
+                || word.strip_prefix("pr").is_some_and(|rest| {
+                    matches!(rest, "s" | "merged") || rest.bytes().all(|b| b.is_ascii_digit())
+                })
+        });
     if mentions_pr && lower.contains("merge") {
         let pr_number = parse_pr_number(expected_output).unwrap_or(0);
         return Some(GatePredicateSpec::PrMerged {
@@ -508,20 +546,101 @@ pub fn classify_gate(expected_output: &str, repo: Option<&str>) -> Option<GatePr
     None
 }
 
-/// `true` when `expected_output` describes the Digital-Twin DriftVerdict verify
-/// (`DriftVerdict shows no drift`, `drift verdict`, `no drift`). Used by the
-/// reconciler's verify path; case-insensitive. A row that only names the digital
-/// twin (work on its page, say) is no verify: its report completes it.
+/// The words of a text: runs of ASCII digits and of letters that have an upper and a lower
+/// case. "Prüfen" is one, and in "CI全部green" the "CI" is one.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_digit() || c.is_lowercase() || c.is_uppercase()))
+        .filter(|word| !word.is_empty())
+}
+
+/// `true` when `expected_output` asks for the Digital-Twin DriftVerdict verify. It has to do
+/// so by name: `DriftVerdict`, "drift verdict", "the digital twin's verdict", or "no drift"
+/// together with "digital twin" or with a sub-space ([`named_drift_subspace`]). Used by the
+/// reconciler's verify path; case-insensitive.
+///
+/// The list is short on purpose. A row that is taken for a check by mistake can fail,
+/// however good its work is: work on the digital twin's page, say, or "no drift" in a
+/// lockfile or between a script and its twin. A check that is missed completes on its
+/// worker's report, as every other row does.
+///
+/// The planner is not told of the check: coord answers no device outside the system
+/// tenant, so for every other tenant a row that asks for it fails. A plan gets one
+/// only when a row of it is worded like that.
 pub fn classify_drift_verify(expected_output: &str) -> bool {
     is_drift_verify(&expected_output.to_ascii_lowercase())
 }
 
 fn is_drift_verify(lower: &str) -> bool {
-    lower.contains("driftverdict")
-        || lower.contains("drift verdict")
-        || (lower.contains("drift") && lower.contains("no drift"))
-        || lower.contains("shows no drift")
-        || (lower.contains("digital twin") && lower.contains("verdict"))
+    let names = [
+        "driftverdict",
+        "drift verdict",
+        "digital twin verdict",
+        "digital twin's verdict",
+        "verdict of the digital twin",
+    ];
+    // With a hyphen or an underscore it is another name: `drift-verdict.md` is a file, and
+    // `drift_verdict` a function.
+    let prose = lower.replace('\u{2019}', "'");
+    let said = one_spelling(lower);
+    names.iter().any(|name| prose.contains(name))
+        || (lower.contains("no drift")
+            && (said.contains(" digital twin ")
+                || said.contains(" drift verdict ")
+                || named_drift_subspace(lower).is_some()))
+}
+
+/// The twin sub-space that a drift verify names. It is the id in a `subspace=<id>` token, or
+/// else in a `twin=<id>` token, whether this build knows it or not, or else a known one right
+/// beside the word: "sub-space: deps", "the deps sub-space". `None` when it names none: the
+/// verify then reads the fleet-wide [`DEFAULT_DRIFT_SUBSPACE`], as a check only.
+///
+/// Other words name none, such as "no drift for schema". The ids are common words, so a row
+/// can say one of something else ("ready for release"), and the verify would then judge, or
+/// have repaired, what nobody asked about.
+pub(super) fn named_drift_subspace(expected_output: &str) -> Option<String> {
+    let lower = expected_output.to_ascii_lowercase();
+    // What a sentence puts around the token is no part of it.
+    let bare = |s: &str| {
+        s.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_string()
+    };
+    let token = |key: &str| {
+        lower.split_whitespace().find_map(|token| {
+            let (k, id) = token.split_once('=').or_else(|| token.split_once(':'))?;
+            let same = bare(k).replace(['_', '-'], "") == key;
+            Some(bare(id)).filter(|id| same && !id.is_empty())
+        })
+    };
+    token("subspace")
+        .or_else(|| token("twin"))
+        .or_else(|| subspace_beside_the_word(&one_spelling(&lower)))
+}
+
+/// The first sub-space of [`DRIFT_SUBSPACE_TOOLS`] that stands right before or behind the
+/// word "subspace" in `said` ([`one_spelling`]).
+fn subspace_beside_the_word(said: &str) -> Option<String> {
+    let mut named = Vec::new();
+    for (id, _) in DRIFT_SUBSPACE_TOOLS {
+        let name = id.replace('_', " ");
+        for phrase in [format!(" {name} subspace "), format!(" subspace {name} ")] {
+            if let Some(at) = said.find(&phrase) {
+                // Of two at the same place the longer one: `infra_health`, not `infra`.
+                named.push((at, std::cmp::Reverse(id.len()), id));
+            }
+        }
+    }
+    named.into_iter().min().map(|(_, _, id)| id.to_string())
+}
+
+/// A lower-case text in one spelling: its words with one blank between two. `DigitalTwin`
+/// reads "digital twin", and "sub-space" "subspace". A comma and its like stay, so that no
+/// name is made of two clauses.
+fn one_spelling(lower: &str) -> String {
+    let clause = |clause: &str| words(clause).collect::<Vec<_>>().join(" ");
+    let said: Vec<String> = lower.split([',', ';', '.']).map(clause).collect();
+    format!(" {} ", said.join(" , "))
+        .replace(" digitaltwin ", " digital twin ")
+        .replace(" sub space ", " subspace ")
 }
 
 /// Parse a `key=value` or `key:value` token (whitespace-delimited) out of free
@@ -604,8 +723,13 @@ pub trait CoordGateClient: Send + Sync {
     async fn poll_gate(&self, gate_id: &str) -> Result<GateStatus, CoordGateError>;
 
     /// Read the Digital-Twin `DriftVerdict` for `subspace` (e.g. `health`,
-    /// `schema`, `release`) and return its normalized [`DriftClass`].
-    async fn drift_verdict(&self, subspace: &str) -> Result<DriftClass, CoordGateError>;
+    /// `schema`, `release`) and return its normalized [`DriftClass`]. What coord saw
+    /// more than `max_age_secs` ago is no verdict.
+    async fn drift_verdict(
+        &self,
+        subspace: &str,
+        max_age_secs: i64,
+    ) -> Result<DriftClass, CoordGateError>;
 }
 
 /// The twin sub-space a DriftVerdict verify reads when the `expected_output`
@@ -615,25 +739,27 @@ pub trait CoordGateClient: Send + Sync {
 /// remediated, since the plan did not ask for the fleet to be repaired.
 pub const DEFAULT_DRIFT_SUBSPACE: &str = "health";
 
-/// Map a twin sub-space id to the coord MCP tool that answers it with a drift
-/// class and needs no argument. `None` for every other sub-space, `worktree`
-/// among them: `coord_list_worktrees` is a listing and has no class. Which of
-/// these tools a runner may call is coord's to say, when it is called
-/// ([`CoordGateError::Refused`]).
+/// The twin sub-spaces that a verify can read, each with the coord MCP tool that answers it
+/// with a drift class and needs no argument. Every other one is missing, `worktree` among
+/// them: `coord_list_worktrees` is a listing and has no class. Which of these tools a
+/// runner may call is coord's to say, when it is called ([`CoordGateError::Refused`]).
+const DRIFT_SUBSPACE_TOOLS: [(&str, &str); 10] = [
+    ("release", "coord_query_release_state"),
+    ("schema", "coord_query_migration_state"),
+    ("infra", "coord_query_infra_drift"),
+    ("infra_health", "coord_query_infra_health_drift"),
+    ("config", "coord_query_config_state"),
+    ("health", "coord_query_health"),
+    ("deps", "coord_query_dependency_state"),
+    ("route_serving", "coord_query_route_serving_drift"),
+    ("auth", "coord_query_auth_drift"),
+    ("client_telemetry", "coord_query_client_telemetry_drift"),
+];
+
+/// The tool for a twin sub-space, `None` for one that is not in [`DRIFT_SUBSPACE_TOOLS`].
 pub(super) fn drift_subspace_tool(subspace: &str) -> Option<&'static str> {
-    Some(match subspace {
-        "release" => "coord_query_release_state",
-        "schema" => "coord_query_migration_state",
-        "infra" => "coord_query_infra_drift",
-        "infra_health" => "coord_query_infra_health_drift",
-        "config" => "coord_query_config_state",
-        "health" => "coord_query_health",
-        "deps" => "coord_query_dependency_state",
-        "route_serving" => "coord_query_route_serving_drift",
-        "auth" => "coord_query_auth_drift",
-        "client_telemetry" => "coord_query_client_telemetry_drift",
-        _ => return None,
-    })
+    let known = DRIFT_SUBSPACE_TOOLS.iter().find(|(id, _)| *id == subspace);
+    known.map(|(_, tool)| *tool)
 }
 
 /// Live coord client: reuses [`crate::coord_mcp`] for the base URL + device JWT
@@ -902,14 +1028,18 @@ impl CoordGateClient for LiveCoordGateClient {
         Ok(status)
     }
 
-    async fn drift_verdict(&self, subspace: &str) -> Result<DriftClass, CoordGateError> {
+    async fn drift_verdict(
+        &self,
+        subspace: &str,
+        max_age_secs: i64,
+    ) -> Result<DriftClass, CoordGateError> {
         let tool = drift_subspace_tool(subspace).ok_or_else(|| {
             CoordGateError::Failed(format!(
                 "coord_gate: no snapshot twin tool for drift sub-space {subspace:?}"
             ))
         })?;
         let payload = self.mcp_tools_call(tool, json!({})).await?;
-        interpret_drift_payload(subspace, &payload)
+        interpret_drift_payload(subspace, &payload, max_age_secs)
     }
 }
 
@@ -1018,12 +1148,150 @@ mod tests {
         assert!(classify_gate("DriftVerdict shows no drift", None).is_none());
         // A drift verify that ALSO says "CI green" must still not be a CI gate.
         assert!(classify_gate("digital twin DriftVerdict no drift, CI green", None).is_none());
+        assert!(classify_gate("the drift verdict is clean and CI is green", None).is_none());
         // Non-drift text is not a verify, the digital twin's own page included.
         assert!(!classify_drift_verify("a green PR"));
         assert!(classify_drift_verify("the digital twin verdict is clean"));
         assert!(!classify_drift_verify(
             "the Digital Twin page lists the new part"
         ));
+    }
+
+    /// Each name of the check, in the spellings that a planner may give it, and the
+    /// sub-space that the check then reads.
+    #[test]
+    fn a_drift_check_is_asked_for_by_name() {
+        for (check, subspace) in [
+            ("the drift verdict is clean", None),
+            ("the Digital Twin's verdict is clean", None),
+            ("the digital twin\u{2019}s verdict is clean", None),
+            ("the verdict of the digital twin is clean", None),
+            ("drift_verdict shows no drift", None),
+            ("the digital twin shows no drift", None),
+            ("the digital-twin check shows no drift", None),
+            ("DigitalTwin shows no drift", None),
+            // The names of the sub-spaces are common words, and a row can say one of something
+            // else. So they count only in a token or beside the word.
+            ("DriftVerdict shows no drift after the release", None),
+            (
+                "DriftVerdict shows no drift; the branch is ready for release",
+                None,
+            ),
+            (
+                "the tests for auth pass and DriftVerdict shows no drift",
+                None,
+            ),
+            ("DriftVerdict shows no drift for the release branch", None),
+            ("DriftVerdict: no drift for schema", None),
+            ("the schema drift verdict is clean", None),
+            (
+                "DriftVerdict: no drift for schema, subspace=deps",
+                Some("deps"),
+            ),
+            ("DriftVerdict in the schema sub-space", Some("schema")),
+            // `subspace=` goes first, wherever it stands.
+            ("DriftVerdict: twin=deps subspace=schema", Some("schema")),
+            (
+                "DriftVerdict of the deps sub-space, twin=schema",
+                Some("schema"),
+            ),
+            // "No drift" can be said of many things, so without the name it takes a
+            // sub-space with it.
+            ("No drift, subspace=deps", Some("deps")),
+            ("No drift, twin=deps", Some("deps")),
+            ("No drift, sub-space: Deps", Some("deps")),
+            ("No drift in subspace deps", Some("deps")),
+            ("No drift in the sub-space (deps)", Some("deps")),
+            ("No drift in sub-space infra health", Some("infra_health")),
+            (
+                "No drift in the deps sub-space, config unchanged",
+                Some("deps"),
+            ),
+            ("The infra health subspace: no drift", Some("infra_health")),
+            (
+                "After the release, sub-space deps shows no drift",
+                Some("deps"),
+            ),
+            (
+                "After the release; sub-space deps shows no drift",
+                Some("deps"),
+            ),
+            (
+                "It is after the release. Subspace deps: no drift",
+                Some("deps"),
+            ),
+            // One that this build does not know, too: the verify then says so.
+            (
+                "No drift (subspace=nope), as in subspace deps",
+                Some("nope"),
+            ),
+            ("No drift, sub_space:nope", Some("nope")),
+            ("No drift, sub-space=nope", Some("nope")),
+        ] {
+            assert!(classify_drift_verify(check), "{check}");
+            assert_eq!(named_drift_subspace(check).as_deref(), subspace, "{check}");
+        }
+    }
+
+    /// The letters or half the words of a check or a gate make none: such a row starts, and
+    /// its report completes it.
+    #[test]
+    fn what_only_resembles_a_check_or_a_gate_is_work() {
+        for work in [
+            "the page shows no drift",
+            "the report names subspace=deps",
+            "no drift in any sub-space",
+            "no drift in config between the two hosts",
+            "no drift between the script and its PowerShell twin",
+            "the script and its twin: no drift",
+            "the digital twin page shows the verdict of each surface",
+            "the digital-twin page shows the verdict of each surface",
+            "`drift_verdict` has a test",
+            "docs/drift-verdict.md is updated",
+            "`drift-verdict-badge.tsx` renders and its tests pass",
+            "the digital-twin-verdict page has its own route",
+            // Behind a gate, a row that has to show "no drift" would not start.
+            "CI green and no drift in the lockfile",
+            "CI green on sha=abc123 and no drift in the lockfile",
+            "the PR is merged and the schema shows no drift",
+            "the deploy is healthy and shows no drift",
+            "the CI workflow runs the new suite",
+            "the PR template names the plan",
+            "the production schema is right after the merge",
+            "the specific layout is there and its tests are green",
+            "the CIS benchmark checks are green",
+            "the `v2ci` column is green",
+            "den Merge prüfen",
+        ] {
+            assert!(!classify_drift_verify(work), "{work}");
+            assert_eq!(classify_gate(work, Some("r")), None, "{work}");
+        }
+    }
+
+    #[test]
+    fn ci_and_pr_name_a_gate_as_words() {
+        for gate in [
+            "PR merged",
+            "the PRs are merged",
+            "PR#12 is merged",
+            "pr12 merged",
+            "pr_number=12 is merged",
+            "pull request 7 merged",
+            "PrMerged #12",
+            "MergedPR #12",
+            "PR #12 on feat/drift-verdict-page merged",
+            "CI green",
+            "the CI is green",
+            "both CIs are green",
+            "CI/CD: green",
+            "CICD green",
+            "CircleCI is green",
+            "CI全部green",
+            "ci_green",
+            "CiGreen sha=abc123",
+        ] {
+            assert!(classify_gate(gate, Some("r")).is_some(), "{gate}");
+        }
     }
 
     // --- predicate JSON shape (matches coord's tagged GatePredicate) --------
@@ -1210,7 +1478,7 @@ mod tests {
     }
 
     fn verdict(payload: serde_json::Value) -> Result<DriftClass, String> {
-        interpret_drift_payload("deps", &payload).map_err(|e| {
+        interpret_drift_payload("deps", &payload, 600).map_err(|e| {
             assert!(!e.is_unreachable(), "coord did answer: {e}");
             e.to_string()
         })
@@ -1291,6 +1559,64 @@ mod tests {
                 ))
             );
         }
+    }
+
+    /// A reading older than the caller takes says nothing about now, drift or not.
+    #[test]
+    fn an_old_reading_settles_nothing() {
+        let read = |class: &str, age: serde_json::Value| json!({"drift_class": class, "coverage": 1.0, "staleness_seconds": age});
+        let settles_nothing = |missing: &str| {
+            Err(format!(
+                "coord's answer settles nothing about the twin sub-space `deps`: {missing}"
+            ))
+        };
+        // Without an age, coord has only just looked.
+        for age in [json!(null), json!(0), json!(600)] {
+            assert_eq!(verdict(read("none", age.clone())), Ok(DriftClass::NoDrift));
+            let pending = Ok(drift("pending", "`pending`"));
+            assert_eq!(verdict(read("pending", age)), pending);
+        }
+        for class in ["none", "pending"] {
+            assert_eq!(
+                verdict(read(class, json!(601))),
+                settles_nothing(&format!("class `{class}` from 601s ago"))
+            );
+        }
+        // Of `config`, only the secrets have an age.
+        let mut config = read("none", json!(null));
+        config["secret_staleness"] =
+            json!({"live_read_unavailable": true, "staleness_seconds": 900});
+        assert_eq!(
+            verdict(config.clone()),
+            settles_nothing("class `none` from 900s ago")
+        );
+        // Of two ages, the older one counts.
+        config["staleness_seconds"] = json!(30);
+        assert_eq!(
+            verdict(config),
+            settles_nothing("class `none` from 900s ago")
+        );
+        // `schema` was read just now, but the repository that it is compared with was not.
+        let mut schema = read("none", json!(null));
+        schema["components"] = json!({"declared_mirror_fetch_age_secs": 900});
+        assert_eq!(
+            verdict(schema),
+            settles_nothing("class `none` from 900s ago")
+        );
+        // One old surface is enough to leave "no drift" open, and hides no other drift.
+        let [old, fresh] = [900, 30].map(|age| {
+            let mut surface = read("pending", json!(age));
+            surface["components"] = json!({"surface": format!("s{age}")});
+            surface
+        });
+        assert_eq!(
+            verdict(json!({"surfaces": [old.clone(), read("none", json!(30))]})),
+            settles_nothing("s900 class `pending` from 900s ago")
+        );
+        assert_eq!(
+            verdict(json!({"surfaces": [old, fresh]})),
+            Ok(drift("pending", "s30 `pending`"))
+        );
     }
 
     /// `health` and `release` answer per surface: drift anywhere is drift, and

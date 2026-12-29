@@ -1066,8 +1066,8 @@ pub async fn stop_orchestration_run(
 /// derived from `run.status` and `error` carries `run.status_reason` (the
 /// fatal error, the stall evidence, the DESIGN failure). Per-subtask blocks are
 /// on the rows themselves — `gate_status = coord_unreachable` ("blocked: coord
-/// unreachable") and `coord_error` ("blocked: no answer from coord") are the two
-/// typed blocks a UI renders.
+/// unreachable") and `coord_error` ("blocked: no answer from coord"). No page
+/// shows them yet: `ConductorStatusStrip.tsx` does not read `gate_status`.
 pub async fn orchestration_run_status(
     states: SharedLoopStates,
     pg: &Arc<PgDb>,

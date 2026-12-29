@@ -88,9 +88,10 @@ use uuid::Uuid;
 
 use super::ai_session_executor::{self, can_complete, WorkerSignal};
 use super::coord_gate::{
-    classify_drift_verify, classify_gate, drift_subspace_tool, CoordGateClient, CoordGateError,
-    DriftClass, GatePredicateSpec, GateStatus, DEFAULT_DRIFT_SUBSPACE, GATE_STATUS_COORD_BLOCKS,
-    GATE_STATUS_COORD_ERROR, GATE_STATUS_COORD_UNREACHABLE,
+    classify_drift_verify, classify_gate, drift_subspace_tool, named_drift_subspace,
+    CoordGateClient, CoordGateError, DriftClass, GatePredicateSpec, GateStatus,
+    DEFAULT_DRIFT_SUBSPACE, GATE_STATUS_COORD_BLOCKS, GATE_STATUS_COORD_ERROR,
+    GATE_STATUS_COORD_UNREACHABLE, MAX_DRIFT_READING_AGE_SECS,
 };
 use super::ledger::{Subtask, SubtaskState};
 use super::loop_engine::SharedLoopState;
@@ -167,6 +168,9 @@ pub struct OrchestrationRunConfig {
     /// does not detect anything they would not have handled — it just declares
     /// the run dead first. (It used to be five identical ticks: 25 s against
     /// a 90 s report timeout, i.e. the two mechanisms contradicting each other.)
+    ///
+    /// Only time in which the row was stuck for a reason of its own counts. What it
+    /// waited for coord or for a slot before has the two windows below.
     ///
     /// The same number bounds how long coord may refuse every read of a
     /// DriftVerdict verify ([`ReadyIdleTimers::verdict_overdue`]).
@@ -329,6 +333,15 @@ pub fn all_terminal(subtasks: &[Subtask]) -> bool {
 // Phase 6 — gate-blocked predicates (read the durable gate_id/gate_status cols)
 // ============================================================================
 
+/// `true` when a row that has not started waits for a gate: its `expected_output` names one.
+/// The row's text decides, and not what stands in its gate columns. An older build of the
+/// runner can have left a gate, or the mark of a failed call, on a row that is plain work
+/// for this one.
+fn waits_for_gate(subtask: &Subtask) -> bool {
+    subtask.state == SubtaskState::Submitted
+        && classify_gate(&subtask.expected_output, subtask.repo.as_deref()).is_some()
+}
+
 /// `true` when this subtask is **blocked-on-gate**: it is `Submitted`, carries a
 /// registered `gate_id`, and the gate has NOT cleared (`gate_status` is anything
 /// other than `cleared`/`failed`). Such a row is NOT dispatchable this tick — the
@@ -340,7 +353,7 @@ pub fn all_terminal(subtasks: &[Subtask]) -> bool {
 /// instead (see [`compute_tick`]); a `cleared` gate is also not blocked — the
 /// subtask becomes dispatchable.
 pub fn gate_blocked(subtask: &Subtask) -> bool {
-    subtask.state == SubtaskState::Submitted
+    waits_for_gate(subtask)
         && subtask.gate_id.is_some()
         && !matches!(
             subtask.gate_status.as_deref(),
@@ -352,7 +365,7 @@ pub fn gate_blocked(subtask: &Subtask) -> bool {
 /// whose status says the gate FAILED — the subtask must be failed (its external
 /// pre-condition can never be met).
 pub fn gate_failed(subtask: &Subtask) -> bool {
-    subtask.state == SubtaskState::Submitted
+    waits_for_gate(subtask)
         && subtask.gate_id.is_some()
         && subtask.gate_status.as_deref() == Some("failed")
 }
@@ -361,9 +374,7 @@ pub fn gate_failed(subtask: &Subtask) -> bool {
 /// `expected_output` classifies to an observable external condition but it has no
 /// `gate_id` yet. The reconciler registers the gate (holding dispatch) this tick.
 pub fn needs_gate_registration(subtask: &Subtask) -> bool {
-    subtask.state == SubtaskState::Submitted
-        && subtask.gate_id.is_none()
-        && classify_gate(&subtask.expected_output, subtask.repo.as_deref()).is_some()
+    waits_for_gate(subtask) && subtask.gate_id.is_none()
 }
 
 /// The typed coord block on this row, if any: the `gate_status` token
@@ -374,22 +385,25 @@ pub fn needs_gate_registration(subtask: &Subtask) -> bool {
 ///
 /// It is deliberately NOT restricted to `Submitted`: a DriftVerdict verify
 /// subtask is `Working` while its verdict read keeps failing, and that row needs
-/// the same treatment — it is retried every tick, and while coord cannot be
-/// reached it has no bound of its own.
+/// the same treatment — it is retried, and while coord cannot be reached it has
+/// no bound of its own. On a row that asks coord for nothing the token is an older
+/// build's ([`waits_for_gate`]) and no block.
 pub fn coord_block(subtask: &Subtask) -> Option<&str> {
     let status = subtask.gate_status.as_deref()?;
-    GATE_STATUS_COORD_BLOCKS.contains(&status).then_some(status)
+    let asks_coord =
+        waits_for_gate(subtask) || (is_drift_verify(subtask) && subtask.artifact.is_some());
+    (asks_coord && GATE_STATUS_COORD_BLOCKS.contains(&status)).then_some(status)
 }
 
 /// `true` when a subtask is **blocked on coord** — [`coord_block`] is set.
 ///
-/// Such a row is still re-tried every tick (it stays in `to_register_gate` /
-/// `to_poll_gate` / `to_verify_drift`), but unlike a gate coord is genuinely
-/// holding open it is NOT "legitimately waiting": it is INCLUDED in the stall
-/// fingerprint and its retry does NOT count as progress, so a run wedged on an
-/// unpaired runner — or on a coord that keeps refusing the call — surfaces as
-/// `stalled` instead of ticking forever. A drift verify that coord answers is
-/// left out of the fingerprint: it fails by itself
+/// Such a row is still re-tried (it stays in `to_register_gate` / `to_poll_gate`,
+/// and in `to_verify_drift` unless coord has just answered), but unlike a gate
+/// coord is genuinely holding open it is NOT "legitimately waiting": it is
+/// INCLUDED in the stall fingerprint and its retry does NOT count as progress, so
+/// a run wedged on an unpaired runner — or on a coord that keeps refusing the call
+/// — surfaces as `stalled` instead of ticking forever. A drift verify that coord
+/// answers is left out of the fingerprint: it fails by itself
 /// ([`ReadyIdleTimers::verdict_overdue`]).
 pub fn blocked_on_coord(subtask: &Subtask) -> bool {
     coord_block(subtask).is_some()
@@ -428,6 +442,9 @@ fn drift_remediation_rounds(verify: &Subtask, by_id: &HashMap<&str, &Subtask>) -
         .count()
 }
 
+/// What the remediation of a verify is named after it.
+const REMEDIATION_PREFIX: &str = "remediate-";
+
 fn reverify_id(verify_id: &str) -> String {
     format!("reverify-{verify_id}")
 }
@@ -464,15 +481,28 @@ fn waits_for(row: &Subtask, other: &str, by_id: &HashMap<&str, &Subtask>) -> boo
 /// names, or for a verify its last re-verify.
 ///
 /// A verify that saw drift completes, because its remediation waits for it, and
-/// only its re-verify can say that the drift is gone. A row that the re-verify
-/// itself waits for does wait for the verify that it names, or the two would wait
-/// for each other. Those are the rows of the round, and whatever comes before them.
+/// only its re-verify can say that the drift is gone. A re-verify that itself waits
+/// for `subtask` cannot be waited for in turn, nor can a later one: then it is the
+/// row before that one. So the rows of a round, and whatever comes before them, wait
+/// for the verify that the round is about.
 fn dependency<'a>(
     subtask: &Subtask,
     dep: &str,
     by_id: &HashMap<&str, &'a Subtask>,
 ) -> Option<&'a Subtask> {
     let mut row = *by_id.get(dep)?;
+    // A remediation takes each row as it names it. A plan can have rows of its own
+    // with such names, and two of them, each behind both verifies, would wait for
+    // each other: `waits_for` sees only what the rows declare. Once the re-verify is
+    // there, the name alone decides, so such a row can start while the drift that another
+    // verify saw is still open, even where no two rows would wait for each other.
+    let verify = subtask.task_id.strip_prefix(REMEDIATION_PREFIX);
+    if verify
+        .and_then(|v| reverify_of(by_id.get(v)?, by_id))
+        .is_some()
+    {
+        return Some(row);
+    }
     while let Some(again) = reverify_of(row, by_id) {
         if again.task_id == subtask.task_id || waits_for(again, &subtask.task_id, by_id) {
             break;
@@ -889,17 +919,19 @@ pub struct TickPlan {
     /// Phase 6: `task_id`s of completed DriftVerdict **verify** subtasks whose
     /// verdict `apply_tick` must read — no-drift ⇒ complete; drift ⇒ splice a
     /// remediation subtask + store the verdict (which completes the verify too,
-    /// next tick: its remediation depends on it).
+    /// next tick: its remediation depends on it). One that coord has just answered
+    /// without a verdict is not in it ([`ReadyIdleTimers::answered_lately`]).
     pub to_verify_drift: Vec<String>,
     /// `task_id`s the runner has no coord ANSWER about ([`blocked_on_coord`]):
     /// the last register / poll / drift-verdict call either could not be made
     /// (`coord_unreachable`), or coord answered and refused it or gave no
     /// verdict (`coord_error`). They ALSO appear in `to_register_gate` /
-    /// `to_poll_gate` / `to_verify_drift` (the call is retried every tick), and
+    /// `to_poll_gate` / `to_verify_drift` when the call is retried this tick, and
     /// the rows are part of `stall_fingerprint`, so a run wedged on coord stalls
     /// visibly rather than ticking forever (a verify that coord answers is not,
-    /// it has a deadline of its own). The retry itself moves nothing, so it
-    /// produces no [`TickOutcome`] entry either.
+    /// it has a deadline of its own). The retry itself moves nothing; a row that
+    /// coord answers is in [`TickOutcome::answered`]. A verify whose worker is back
+    /// at work after its report is not in it: coord is asked once that worker is idle.
     pub blocked_on_coord: Vec<String>,
     /// `task_id`s the reconciler failed because the worker went SILENT while
     /// `Working` — no FSM edge and no CLI output for
@@ -910,9 +942,10 @@ pub struct TickPlan {
     /// `task_id`s failed because a dependency ([`dependency`]: for a verify, its
     /// last re-verify) ended `Failed`/`Canceled`
     /// (plan `2026-09-23-conductor-e2e-phase1-defects`, Phase 3, P1-3) — a
-    /// subset of [`Self::to_fail`], transitive within ONE tick. Before this a
-    /// dependent waited out the whole stall window as a `B:` row and the run
-    /// ended `stalled`, naming the symptom rather than the failure.
+    /// subset of [`Self::to_fail`], transitive within ONE tick, except that a row
+    /// behind a verify can come one tick later. Before this a dependent waited out
+    /// the whole stall window as a `B:` row and the run ended `stalled`, naming the
+    /// symptom rather than the failure.
     pub dependency_failed: Vec<String>,
     /// Why each row in [`Self::to_fail`] is being failed, one sentence each.
     /// `apply_tick` writes it to `orchestration.subtasks.state_reason`, and a
@@ -1030,6 +1063,14 @@ pub struct TickOutcome {
     /// the run ticked at `running` forever. The generous window forgives
     /// ordinary contention and bounds the rest.
     pub transient_failures: Vec<String>,
+    /// `task_id`s that coord answered this tick: a gate it registered or gave the
+    /// status of, and a verify it said anything about. The plan was made before the
+    /// call, so its fingerprint can still count such a row as blocked on coord, and
+    /// [`tick_exit`] takes it out.
+    pub answered: Vec<String>,
+    /// The verifies that got no verdict this tick and go on waiting for one, whether
+    /// coord answered them or not.
+    pub no_verdict: Vec<String>,
     /// `true` when the run is finished (mirrors [`TickPlan::done`], which reads
     /// committed rows).
     pub done: bool,
@@ -1075,6 +1116,9 @@ pub struct ReadyIdleTimers {
     first_working_at: HashMap<Uuid, i64>,
     /// The verifies coord has answered without a verdict.
     no_verdict: HashMap<Uuid, NoVerdict>,
+    /// Each verify coord was asked about: when it last was (epoch s), and how long
+    /// before that its worker had reported (seconds).
+    reported: HashMap<Uuid, (i64, i64)>,
 }
 
 /// How long coord has answered a verify without a verdict
@@ -1096,6 +1140,16 @@ struct NoVerdict {
 /// do not stretch a wait, while answers further apart than that do.
 const MIN_GAPS_PER_WINDOW: i64 = 6;
 
+impl NoVerdict {
+    /// Whether one of the two waits is over.
+    fn over(&self, config: &OrchestrationRunConfig) -> bool {
+        self.waited >= config.coord_block_stall_after_secs
+            || self
+                .refused
+                .is_some_and(|secs| secs >= config.stall_after_secs)
+    }
+}
+
 impl ReadyIdleTimers {
     /// Drop timers for task_run_ids no longer in-flight (housekeeping).
     fn retain_in_flight(&mut self, in_flight_ids: &HashSet<Uuid>) {
@@ -1106,6 +1160,7 @@ impl ReadyIdleTimers {
         self.first_working_at
             .retain(|k, _| in_flight_ids.contains(k));
         self.no_verdict.retain(|k, _| in_flight_ids.contains(k));
+        self.reported.retain(|k, _| in_flight_ids.contains(k));
     }
 
     /// Observe a worker seen `Working` this tick and return how long it has been
@@ -1128,6 +1183,27 @@ impl ReadyIdleTimers {
         let first_working = *self.first_working_at.entry(task_run_id).or_insert(now);
         let base = last_activity.unwrap_or(first_working);
         (now - base).max(0)
+    }
+
+    /// Observe that coord is asked about a verify, and return how long ago the
+    /// verify's worker reported (seconds). `written`, the row's last write, stands for
+    /// the report at the first ask only, because the reconciler writes to the row as
+    /// well. After that the gaps between the asks add up, each one up to a bound
+    /// ([`MIN_GAPS_PER_WINDOW`]), so a clock that is set changes little about it.
+    fn since_report(
+        &mut self,
+        task_run_id: Uuid,
+        written: i64,
+        now: i64,
+        config: &OrchestrationRunConfig,
+    ) -> i64 {
+        let (asked_at, ago) = self
+            .reported
+            .entry(task_run_id)
+            .or_insert((now, (now - written).max(0)));
+        *ago += (now - *asked_at).clamp(0, config.stall_after_secs / MIN_GAPS_PER_WINDOW);
+        *asked_at = now;
+        *ago
     }
 
     /// Observe that a verify's read ended in `err`, and return how long coord has
@@ -1162,9 +1238,26 @@ impl ReadyIdleTimers {
                 secs + gap.clamp(0, refusal_window / MIN_GAPS_PER_WINDOW)
             })
         });
-        let overdue =
-            seen.waited >= window || seen.refused.is_some_and(|secs| secs >= refusal_window);
-        overdue.then_some(seen.waited)
+        seen.over(config).then_some(seen.waited)
+    }
+
+    /// Whether coord answered this verify without a verdict only a moment ago and the
+    /// wait goes on. It is not asked again yet then, since an ask can make it look at
+    /// everything anew. The pause is half the longest gap that both waits count in full,
+    /// so it stretches neither.
+    fn answered_lately(
+        &self,
+        task_run_id: Uuid,
+        now: i64,
+        config: &OrchestrationRunConfig,
+    ) -> bool {
+        let shorter_window = config
+            .stall_after_secs
+            .min(config.coord_block_stall_after_secs);
+        let pause = shorter_window / MIN_GAPS_PER_WINDOW / 2;
+        self.no_verdict.get(&task_run_id).is_some_and(|seen| {
+            !seen.over(config) && (0..pause).contains(&(now - seen.answered_at))
+        })
     }
 
     /// Forget a worker's silence stretch — called on every non-`Working` signal,
@@ -1208,6 +1301,8 @@ pub fn compute_tick<S: SignalSource>(
     timers.retain_in_flight(&inflight_ids);
 
     let mut still_inflight = inflight.len();
+    // Rows whose worker is in the middle of a turn.
+    let mut at_work: HashSet<&str> = HashSet::new();
     for st in &inflight {
         let trid = match st.task_run_id {
             Some(id) => id,
@@ -1237,7 +1332,12 @@ pub fn compute_tick<S: SignalSource>(
                 && !drift_verdict_recorded(st)
                 && reverify_of(st, &by_id).is_none()
             {
-                plan.to_verify_drift.push(st.task_id.clone());
+                // No pause while the answer is not on the row: a write that failed is
+                // tried again every tick, or the stall watch loses sight of it.
+                let on_the_row = st.gate_status.as_deref() == Some(GATE_STATUS_COORD_ERROR);
+                if !(on_the_row && timers.answered_lately(trid, now, config)) {
+                    plan.to_verify_drift.push(st.task_id.clone());
+                }
                 timers.clear_working_silence(trid);
                 // Still in-flight for slot accounting until the verify resolves.
                 continue;
@@ -1274,9 +1374,12 @@ pub fn compute_tick<S: SignalSource>(
                 }
             }
             WorkerSignal::Working => {
+                at_work.insert(st.task_id.as_str());
                 // Active mid-turn — clear any stale ready/gone timers.
                 timers.first_ready_no_artifact_at.remove(&trid);
                 timers.first_gone_at.remove(&trid);
+                // It may report once more.
+                timers.reported.remove(&trid);
                 // ...and hold the only bound a mid-turn worker has, which
                 // reaches it only once it goes QUIET: every emitted line resets
                 // this clock, so a wedged-but-chatty CLI is bounded by nothing
@@ -1391,16 +1494,20 @@ pub fn compute_tick<S: SignalSource>(
     for st in gate_blocked_subtasks(subtasks, &order) {
         plan.to_poll_gate.push(st.task_id.clone());
     }
-    // Rows whose last gate call failed for want of coord itself. They are in
-    // one of the two lists above (retried), but tagged so the retry is not
-    // counted as life and the row is fingerprinted (`C:`, see
-    // `stall_fingerprint`; the retry lands in no `TickOutcome` either).
+    // Rows whose last call to coord brought no answer they can use. One of the lists
+    // above retries them (a verify after a pause, so not on every tick), but they are
+    // tagged so the retry is not counted as life and the row is fingerprinted (`C:`,
+    // see `stall_fingerprint`). Whether coord answers in this tick, the `TickOutcome` says.
     for &i in &order {
         let st = &subtasks[i];
         // Same predicate the fingerprint uses: a terminal row carrying a stale
         // token is history, not a block, and must not be named in a stall
         // reason.
-        if !is_terminal(st.state) && blocked_on_coord(st) && deps_satisfied(st, &by_id) {
+        if !is_terminal(st.state)
+            && blocked_on_coord(st)
+            && deps_satisfied(st, &by_id)
+            && !at_work.contains(st.task_id.as_str())
+        {
             plan.blocked_on_coord.push(st.task_id.clone());
         }
     }
@@ -1477,8 +1584,13 @@ pub fn compute_tick<S: SignalSource>(
     // a worker that is working) is excluded, and so is a verify that coord
     // answers, which has a deadline of its own; a row the runner has no coord
     // ANSWER about, a row whose dependency can NEVER be satisfied, and a row
-    // this tick decided to dispatch are included. See `stall_fingerprint`.
+    // this tick decided to dispatch are included. See `stall_fingerprint`, which
+    // knows the rows but not what their workers do: a verify can be back at work
+    // with the mark of an outage on it.
     plan.stall_fingerprint = stall_fingerprint(subtasks, &order, &plan.to_dispatch);
+    for task_id in at_work {
+        plan.stall_fingerprint.remove_key(task_id);
+    }
 
     // Catch-all (contract §3.5, the residual arm): a tick that decided NOTHING,
     // has NOTHING in flight, and is not done cannot be waiting on anything the
@@ -1565,11 +1677,12 @@ impl StallFingerprint {
     /// a sentence in the operator's stall reason about a row the watch is not
     /// watching.
     ///
-    /// Its one caller today is [`tick_exit`]'s transient arm, which does NOT
-    /// use it to forget a row: it removes and then pushes a single `T:` entry
-    /// back, so the row keeps a window but is RE-CLASSIFIED — the whole-row
-    /// removal is what discards the `R:` the same tick pushed, which is the
-    /// only way the row can end up carrying `T:` alone. See
+    /// [`tick_exit`] is its one caller: for a row that coord answered or that started
+    /// this tick ([`TickOutcome::answered`], [`TickOutcome::dispatched`]), and in its
+    /// transient arm. That one does NOT use it to forget a row: it removes and then
+    /// pushes a single `T:` entry back, so the row keeps a window but is
+    /// RE-CLASSIFIED — the whole-row removal is what discards the `R:` the same tick
+    /// pushed, which is the only way the row can end up carrying `T:` alone. See
     /// [`TickOutcome::transient_failures`] and [`Self::transient_only_keys`].
     pub fn remove_key(&mut self, key: &str) {
         self.rows.retain(|(k, _)| k != key);
@@ -2244,6 +2357,7 @@ async fn apply_tick<D: Dispatcher, G: CoordGateClient>(
         };
         match gate_client.register_gate(run_id, tid, &predicate).await {
             Ok(gate_id) => {
+                outcome.answered.push(tid.clone());
                 if let Err(e) = pg
                     .set_subtask_gate(run_id, tid, Some(&gate_id), Some("open"))
                     .await
@@ -2295,6 +2409,7 @@ async fn apply_tick<D: Dispatcher, G: CoordGateClient>(
         };
         match gate_client.poll_gate(gate_id).await {
             Ok(status) => {
+                outcome.answered.push(tid.clone());
                 let col = status.as_column();
                 // Only write when the status changed, to avoid needless updates.
                 if st.gate_status.as_deref() != Some(col) {
@@ -2338,13 +2453,14 @@ async fn apply_tick<D: Dispatcher, G: CoordGateClient>(
     //     It does fail when that path is closed: MAX_DRIFT_REMEDIATION_ROUNDS are
     //     behind it, or the plan names no sub-space, so there is nothing it asked
     //     to have remediated.
-    //   - NO VERDICT → ask again next tick, and fail the verify once coord has
-    //     answered without one for long enough (`ReadyIdleTimers::verdict_overdue`).
+    //   - NO VERDICT → ask again after a pause (`ReadyIdleTimers::answered_lately`),
+    //     and fail the verify once coord has answered without one for long enough
+    //     (`ReadyIdleTimers::verdict_overdue`).
     for tid in &plan.to_verify_drift {
         let Some(st) = by_id.get(tid.as_str()) else {
             continue;
         };
-        let named = named_drift_subspace(st);
+        let named = named_drift_subspace(&st.expected_output);
         let subspace = named.as_deref().unwrap_or(DEFAULT_DRIFT_SUBSPACE);
         if drift_subspace_tool(subspace).is_none() {
             // No answer can ever come, so there is nothing to wait for.
@@ -2353,7 +2469,19 @@ async fn apply_tick<D: Dispatcher, G: CoordGateClient>(
             fail_verify(pg, run_id, tid, &reason, &mut outcome).await;
             continue;
         }
-        match gate_client.drift_verdict(subspace).await {
+        // Coord can answer from its last observation. One from before the row's worker
+        // reported shows neither what that worker did nor what a remediation before it did.
+        let written = st.updated_at.timestamp();
+        let reported = |worker| timers.since_report(worker, written, plan.now, config);
+        let max_age = st
+            .task_run_id
+            .map_or(0, reported)
+            .min(MAX_DRIFT_READING_AGE_SECS);
+        let answer = gate_client.drift_verdict(subspace, max_age).await;
+        if !matches!(&answer, Err(e) if e.is_unreachable()) {
+            outcome.answered.push(tid.clone());
+        }
+        match answer {
             Ok(DriftClass::NoDrift) => {
                 clear_coord_block(pg, run_id, st, &mut outcome).await;
                 if let Err(e) = store_drift_verdict(pg, run_id, st, subspace, "none").await {
@@ -2407,8 +2535,10 @@ async fn apply_tick<D: Dispatcher, G: CoordGateClient>(
                     }
                 }
                 if let Err(e) = store_drift_verdict(pg, run_id, st, subspace, &class).await {
-                    // Not the shape of the no-drift arm: the next tick completes the
-                    // verify without another read.
+                    // Not the shape of the no-drift arm: with its re-verify in the
+                    // ledger the verify completes next tick without another read. (A
+                    // row of the plan that has the re-verify's name is none, and then
+                    // it is read again.)
                     warn!("apply_tick: store drift verdict for {tid}: {e}");
                     outcome.apply_failures.push(format!("drift_store:{tid}"));
                 }
@@ -2437,6 +2567,8 @@ async fn apply_tick<D: Dispatcher, G: CoordGateClient>(
                 if let Some(waited) = overdue {
                     let reason = format!("no drift verdict after {waited}s of waiting: {e}");
                     fail_verify(pg, run_id, tid, &reason, &mut outcome).await;
+                } else {
+                    outcome.no_verdict.push(tid.clone());
                 }
             }
         }
@@ -2720,8 +2852,8 @@ impl std::fmt::Display for StallEvidence {
 /// `loop_engine`'s workflow/pipeline loops, whose actions really are discrete
 /// repeated steps.
 ///
-/// One piece of cross-tick memory, rebuilt from empty on restart (the worst case
-/// is that the window restarts, which errs toward NOT declaring a stall).
+/// Its cross-tick memory is rebuilt from empty on restart (the worst case is that
+/// the windows restart, which errs toward NOT declaring a stall).
 ///
 /// **It tracks each stuck row SEPARATELY, and there is no run-wide progress
 /// veto.** Both properties exist because a single run-wide window is maskable:
@@ -2739,6 +2871,10 @@ pub struct StallWatch {
     /// A key absent from a tick's fingerprint is dropped, so re-appearing
     /// restarts its window.
     seen_since: HashMap<String, i64>,
+    /// Per key stuck for a reason of its own, the epoch second since which that has
+    /// been so without a break. Dropped as soon as the key only waits, for coord or
+    /// for a slot.
+    own_since: HashMap<String, i64>,
     /// The stuck-key set [`tick_exit`]'s in-flight-worker guard last ANNOUNCED
     /// it was holding the run open on, or `None` when the guard is not
     /// currently holding it open.
@@ -2806,21 +2942,17 @@ impl StallWatch {
     /// (a key's entries all share one prefix or it takes the default), so the
     /// order of the first two arms is immaterial.
     ///
-    /// All three run off the SAME continuity memory: a key's `seen_since` is
-    /// set on the tick it ENTERS the stuck set and survives every later tick
-    /// it is present for, whichever class it carries then. So a row that is
-    /// coord blocked for a while and then stuck for a reason of its own does
-    /// not get a fresh window.
+    /// The two long windows run off ONE continuity memory: a key's `seen_since`
+    /// is set on the tick it ENTERS the stuck set and survives every later tick
+    /// it is present for, whichever class it carries then. So a row whose reason
+    /// keeps changing is still bounded, by a long window.
     ///
-    /// The deadline that continuity is measured against, though, moves in
-    /// EITHER direction, because the class is re-read every tick. Shortening
-    /// is the case above. It also lengthens, and `tick_exit` produces that
-    /// routinely: a row carrying `E:dispatch:A` plus `R:A` on one tick (the
-    /// 300 s row window) that transient-fails on the next has its entries
-    /// REPLACED by `T:A` alone, so the same unbroken `seen_since` is suddenly
-    /// measured against 1800 s. Benign, and in the conservative direction — a
-    /// longer deadline can only delay ending a run, never end a healthy one —
-    /// but it is not "only shortens", which is what this said before.
+    /// The row-sized window is measured from [`Self::own_since`] instead, which
+    /// leaves out what the key waited for coord or for a slot before. Measured
+    /// from the start of that wait, a row that had waited longer than this window
+    /// ended the run the moment it was no longer waiting: one failed write after
+    /// an outage did it, and so did the `R:` of the very dispatch that succeeded
+    /// at last, whose worker was then orphaned.
     pub fn observe(
         &mut self,
         fingerprint: &StallFingerprint,
@@ -2832,17 +2964,21 @@ impl StallWatch {
         let transient_only = fingerprint.transient_only_keys();
         // Drop anything no longer stuck — that row moved, so its window is over.
         self.seen_since.retain(|k, _| keys.contains(k));
+        self.own_since.retain(|k, _| {
+            keys.contains(k) && !coord_only.contains(k) && !transient_only.contains(k)
+        });
         let mut fired: Vec<(String, i64)> = Vec::new();
         for key in &keys {
-            let since = *self.seen_since.entry(key.clone()).or_insert(now);
-            let stuck_for = now - since;
-            let window = if coord_only.contains(key) {
-                windows.coord
+            let seen_since = *self.seen_since.entry(key.clone()).or_insert(now);
+            let (since, window) = if coord_only.contains(key) {
+                (seen_since, windows.coord)
             } else if transient_only.contains(key) {
-                windows.transient
+                (seen_since, windows.transient)
             } else {
-                windows.row
+                let own_since = *self.own_since.entry(key.clone()).or_insert(now);
+                (own_since, windows.row)
             };
+            let stuck_for = now - since;
             if stuck_for >= window {
                 fired.push((key.clone(), stuck_for));
             }
@@ -2891,8 +3027,7 @@ impl StallWatch {
 }
 
 /// Decide whether this tick ENDS the run. Pure over the plan, the tick's APPLIED
-/// [`TickOutcome`] and the watch's one piece of memory, so tests drive it tick by
-/// tick:
+/// [`TickOutcome`] and the watch's memory, so tests drive it tick by tick:
 ///
 /// - a fatal plan (a DAG cycle) → [`RunExit::Failed`] with the error;
 /// - any single stuck row held for `config.stall_after_secs` → [`RunExit::Stalled`]
@@ -2913,6 +3048,10 @@ impl StallWatch {
 /// row-sized default. It is no longer REMOVED: an exemption is only sound while
 /// the transient condition clears, and one that never did left the run
 /// unbounded and invisible to this function entirely.
+///
+/// A row that coord ANSWERED or that STARTED this tick ([`TickOutcome::answered`],
+/// [`TickOutcome::dispatched`]) is removed. The plan counted it as stuck before the
+/// call was made, and the run must not end in the very tick in which the wait does.
 ///
 /// A tick whose only "no progress" is legitimate waiting — a working worker, an
 /// open gate, a dependency that can still be satisfied, a saturated concurrency
@@ -2974,6 +3113,12 @@ pub fn tick_exit(
         return Some(RunExit::failed(fatal.clone()));
     }
     let mut fingerprint = plan.stall_fingerprint.clone();
+    // The plan is from before this tick: a row that coord has answered or that has
+    // started since is not stuck. That comes before the failures of this tick, because
+    // a row whose answer could not be written is stuck, on its own account.
+    for tid in outcome.answered.iter().chain(&outcome.dispatched) {
+        fingerprint.remove_key(tid);
+    }
     for failure in &outcome.apply_failures {
         // `<op>:<task_id>` — the key is the row, so a row that fails a dispatch
         // one tick and a state write the next is continuously stuck, not two
@@ -2999,7 +3144,14 @@ pub fn tick_exit(
         watch.clear_held_open();
         return None;
     };
-    if !plan.in_flight_workers.is_empty() {
+    // The plan does not know of a worker that has started in this very tick.
+    let live: Vec<&str> = plan
+        .in_flight_workers
+        .iter()
+        .chain(&outcome.dispatched)
+        .map(String::as_str)
+        .collect();
+    if !live.is_empty() {
         let coord_only = fingerprint.coord_only_keys();
         let transient_only = fingerprint.transient_only_keys();
         if evidence
@@ -3020,8 +3172,8 @@ pub fn tick_exit(
                  ({}). Neither alone ends a run with work in flight; the window keeps \
                  running underneath.",
                 evidence,
-                plan.in_flight_workers.len(),
-                plan.in_flight_workers.join(",")
+                live.len(),
+                live.join(",")
             );
             if watch.announce_held_open(&evidence.stuck_keys) {
                 warn!("conductor: {message}");
@@ -3032,7 +3184,10 @@ pub fn tick_exit(
         }
     }
     watch.clear_held_open();
-    Some(RunExit::stalled(evidence, &plan.blocked_on_coord))
+    let mut blocked_on_coord = plan.blocked_on_coord.clone();
+    blocked_on_coord
+        .retain(|tid| !outcome.answered.contains(tid) || outcome.no_verdict.contains(tid));
+    Some(RunExit::stalled(evidence, &blocked_on_coord))
 }
 
 /// Write a run's terminal outcome — the durable row FIRST (`status` +
@@ -3078,29 +3233,6 @@ async fn finish_run(pg: &Arc<PgDb>, loop_state: &SharedLoopState, run_id: Uuid, 
     st.error = exit.reason().map(str::to_string);
     st.phase = exit.loop_phase();
     st.running = false;
-}
-
-/// The twin sub-space a verify subtask names, in a `subspace=<id>` / `twin=<id>`
-/// token of its `expected_output`. `None` when it names none: it then reads the
-/// fleet-wide [`DEFAULT_DRIFT_SUBSPACE`], as a check only.
-fn named_drift_subspace(subtask: &Subtask) -> Option<String> {
-    // What a sentence puts around the token is no part of it.
-    let bare = |s: &str| {
-        s.trim_matches(|c: char| !c.is_ascii_alphanumeric())
-            .to_ascii_lowercase()
-    };
-    for key in ["subspace", "twin", "sub_space"] {
-        for tok in subtask.expected_output.split_whitespace() {
-            let kv = tok.split_once('=').or_else(|| tok.split_once(':'));
-            if let Some((k, v)) = kv {
-                let named = bare(v);
-                if bare(k) == key && !named.is_empty() {
-                    return Some(named);
-                }
-            }
-        }
-    }
-    None
 }
 
 /// Store a read DriftVerdict on a verify subtask's artifact under
@@ -3161,7 +3293,7 @@ async fn splice_drift_remediation(
     drift_class: &str,
     seen: &str,
 ) -> Result<u64, String> {
-    let remediate_id = format!("remediate-{}", verify.task_id);
+    let remediate_id = format!("{REMEDIATION_PREFIX}{}", verify.task_id);
     let seeds = vec![
         OrgChartSeed {
             id: remediate_id.clone(),
@@ -4410,6 +4542,8 @@ mod tests {
         registered: GateMutex<Vec<String>>,
         polled: GateMutex<Vec<String>>,
         verdict_subspaces: GateMutex<Vec<String>>,
+        /// The age up to which each of those reads takes a reading.
+        max_ages: GateMutex<Vec<i64>>,
         next_gate_id: String,
         poll_status: GateMutex<Option<GateStatus>>,
         drift: GateMutex<Option<DriftClass>>,
@@ -4477,11 +4611,16 @@ mod tests {
             }
             Ok(self.poll_status.lock().unwrap().unwrap_or(GateStatus::Open))
         }
-        async fn drift_verdict(&self, subspace: &str) -> Result<DriftClass, CoordGateError> {
+        async fn drift_verdict(
+            &self,
+            subspace: &str,
+            max_age_secs: i64,
+        ) -> Result<DriftClass, CoordGateError> {
             self.verdict_subspaces
                 .lock()
                 .unwrap()
                 .push(subspace.to_string());
+            self.max_ages.lock().unwrap().push(max_age_secs);
             if let Some(e) = self.gate_err() {
                 return Err(e);
             }
@@ -5522,6 +5661,18 @@ mod tests {
         assert_eq!(ev.stuck_keys, vec!["x".to_string()]);
         assert_eq!(ev.unchanged_for_secs, 300);
         assert_eq!(ev.fingerprint, "C:x");
+
+        // The same for a reason of the row's own, which the short window times.
+        let mut w = StallWatch::default();
+        let own = || fp(&[("x", "E:complete:x")]);
+        for now in [0, 10] {
+            assert_eq!(w.observe(&own(), now, windows), None, "at {now}");
+        }
+        assert_eq!(w.observe(&StallFingerprint::default(), 11, windows), None);
+        for now in [12, 22] {
+            assert_eq!(w.observe(&own(), now, windows), None, "at {now}");
+        }
+        assert!(w.observe(&own(), 23, windows).is_some());
     }
 
     /// **SHOULD-FIX 4 of round 2.** An OSCILLATING reason must not defeat the
@@ -5595,6 +5746,103 @@ mod tests {
             }
         }
         assert_eq!(fired, Some(305), "first seen at t=5");
+    }
+
+    /// What a row waited for coord or for a slot before does not count towards the
+    /// short window. A row that keeps changing between the two kinds of reason is
+    /// still bounded, by a long window.
+    #[test]
+    fn the_short_window_leaves_out_an_earlier_wait() {
+        let windows = StallWindows {
+            row: 300,
+            coord: 1_800,
+            transient: 1_800,
+        };
+        let own = "E:complete:x";
+        for waiting in ["C:coord_unreachable:x", "T:x"] {
+            let mut w = StallWatch::default();
+            for (now, entry) in [(0, waiting), (1_000, waiting), (1_005, own), (1_304, own)] {
+                let seen = w.observe(&fp(&[("x", entry)]), now, windows);
+                assert_eq!(seen, None, "{entry} at {now}");
+            }
+            let ev = w.observe(&fp(&[("x", own)]), 1_305, windows);
+            assert_eq!(ev.expect("300 s of its own").unchanged_for_secs, 300);
+
+            let mut w = StallWatch::default();
+            let fired = (0..9_000).step_by(5).find(|now| {
+                let entry = if now % 10 == 0 { waiting } else { own };
+                w.observe(&fp(&[("x", entry)]), *now, windows).is_some()
+            });
+            assert_eq!(fired, Some(1_800), "{waiting} every other tick");
+        }
+    }
+
+    /// A row that coord answered this tick is not blocked on it any more, and one that
+    /// started is not stuck, whatever the plan of the tick says. If the answer could not
+    /// be written, that is what the row is stuck on.
+    #[test]
+    fn an_answer_or_a_start_takes_its_row_out_of_the_stuck_set() {
+        let c = cfg();
+        let on_coord = ["answered", "unwritten", "silent"];
+        let mut stuck = on_coord.map(|row| (row, "C:coord_unreachable")).to_vec();
+        stuck.push(("started", "R:started"));
+        let plan = TickPlan {
+            stall_fingerprint: fp(&stuck),
+            blocked_on_coord: on_coord.map(String::from).to_vec(),
+            ..Default::default()
+        };
+        let mut watch = StallWatch::default();
+        let nothing = TickOutcome::default();
+        assert_eq!(tick_exit(&plan, &nothing, &mut watch, 0, &c), None);
+        let outcome = TickOutcome {
+            answered: vec!["answered".to_string(), "unwritten".to_string()],
+            dispatched: vec!["started".to_string()],
+            apply_failures: vec!["gate_persist:unwritten".to_string()],
+            ..Default::default()
+        };
+        let now = c.coord_block_stall_after_secs;
+        // A worker that has just started is in flight, so the run goes on.
+        assert_eq!(tick_exit(&plan, &outcome, &mut watch, now, &c), None);
+        assert_eq!(watch.watching(), vec!["silent", "unwritten"]);
+        let outcome = TickOutcome {
+            dispatched: Vec::new(),
+            ..outcome
+        };
+        let plan = TickPlan {
+            stall_fingerprint: fp(&stuck[..3]),
+            ..plan
+        };
+        let exit =
+            tick_exit(&plan, &outcome, &mut watch, now + 5, &c).expect("coord is silent on one");
+        let reason = exit.reason().unwrap();
+        assert!(reason.contains("silent stuck for 1805s"), "{reason}");
+        assert!(reason.ends_with("; blocked on coord: silent"), "{reason}");
+        assert_eq!(watch.watching(), vec!["silent", "unwritten"]);
+    }
+
+    /// A verify that coord answered without a verdict still waits for coord, and the
+    /// reason of a run that ends in that tick says so.
+    #[tokio::test]
+    async fn the_reason_names_a_verify_that_still_waits() {
+        let mut run = VerifyRun::new("DriftVerdict shows no drift subspace=deps").await;
+        *run.gate.err.lock().unwrap() = Some(CoordGateError::Failed("no verdict".into()));
+        let (outcome, _) = run.tick(0).await;
+        assert_eq!(outcome.answered, vec!["verify"]);
+        let plan = TickPlan {
+            stall_fingerprint: fp(&[("other", "C:coord_unreachable")]),
+            blocked_on_coord: vec!["other".to_string(), "verify".to_string()],
+            ..Default::default()
+        };
+        let mut watch = StallWatch::default();
+        let c = cfg();
+        assert_eq!(tick_exit(&plan, &outcome, &mut watch, 0, &c), None);
+        let now = c.coord_block_stall_after_secs;
+        let exit = tick_exit(&plan, &outcome, &mut watch, now, &c).expect("one is stuck");
+        let reason = exit.reason().unwrap();
+        assert!(
+            reason.ends_with("; blocked on coord: other, verify"),
+            "{reason}"
+        );
     }
 
     // --- the transient window (plan
@@ -6363,6 +6611,8 @@ mod tests {
             failed: vec![],
             apply_failures: vec!["dispatch:c".to_string()],
             transient_failures: vec!["d".to_string()],
+            answered: vec!["e".to_string()],
+            no_verdict: vec![],
             done: false,
         };
         assert_eq!(
@@ -6602,12 +6852,13 @@ mod tests {
         let rows = pg.list_subtasks(run_id).await.unwrap();
         let plan = compute_tick(&rows, &signals, &mut timers, &c, 1);
         assert!(plan.stall_fingerprint.is_empty());
+        assert!(plan.to_verify_drift.is_empty(), "coord has just answered");
 
         // The twin answers → block cleared and the verdict lands.
         gate.set_failed(false);
         gate.set_drift(DriftClass::NoDrift);
         let rows = pg.list_subtasks(run_id).await.unwrap();
-        let plan = compute_tick(&rows, &signals, &mut timers, &c, 2);
+        let plan = compute_tick(&rows, &signals, &mut timers, &c, 60);
         apply_tick(
             &plan,
             &rows,
@@ -6729,16 +6980,16 @@ mod tests {
         }
     }
 
-    /// Ticks from `from` to before `to`, no further apart than a verify's wait
-    /// counts in full.
+    /// The ticks from `from` to before `to` at which a verify without a verdict is
+    /// asked about again.
     fn answers(from: i64, to: i64) -> impl Iterator<Item = i64> {
-        let gap = cfg().coord_block_stall_after_secs / MIN_GAPS_PER_WINDOW;
-        (from..to).step_by(gap as usize)
+        let pause = cfg().stall_after_secs / MIN_GAPS_PER_WINDOW / 2;
+        (from..to).step_by(pause as usize)
     }
 
     /// Coord answers and never says anything about the verify's sub-space. The
     /// verify fails when its wait is over, with coord's answer as its reason, and
-    /// the row that waited for its slot is dispatched.
+    /// the row that waited for its slot is dispatched. Coord is not asked every tick.
     #[tokio::test]
     async fn a_verify_that_never_gets_a_verdict_fails_alone() {
         let mut run = VerifyRun::new("DriftVerdict shows no drift subspace=deps").await;
@@ -6750,15 +7001,19 @@ mod tests {
         run.gate.set_failed(true);
         let wait = run.config.coord_block_stall_after_secs;
 
-        for now in answers(0, wait).chain([wait - 1]) {
+        for now in (0..wait).step_by(5) {
             let (outcome, exit) = run.tick(now).await;
             assert!(outcome.failed.is_empty(), "waits at {now}");
+            assert_eq!(outcome.no_verdict, outcome.answered, "waits at {now}");
             assert!(exit.is_none(), "waits at {now}: {exit:?}");
         }
         assert_eq!(run.row("verify").await.state, SubtaskState::Working);
+        let asked = run.gate.verdict_subspaces.lock().unwrap().len();
+        assert_eq!(asked, answers(0, wait).count());
 
         let (outcome, exit) = run.tick(wait).await;
         assert_eq!(outcome.failed, vec!["verify".to_string()]);
+        assert!(outcome.no_verdict.is_empty(), "it waits no more");
         assert!(exit.is_none(), "the run goes on: {exit:?}");
         assert_eq!(
             run.row("verify").await.state_reason,
@@ -6816,7 +7071,52 @@ mod tests {
             other => panic!("expected a stall, got {other:?}"),
         }
         assert_eq!(run.row("verify").await.state, SubtaskState::Working);
+        let asked = run.gate.verdict_subspaces.lock().unwrap().len();
+        assert_eq!(asked, 3, "a coord nobody can reach is tried every tick");
         drop_run(&run.pg, run.run_id).await;
+    }
+
+    /// A verify whose worker goes back to work after its report is not stuck, however long
+    /// that takes. Coord is asked again once the worker is idle.
+    #[tokio::test]
+    async fn a_verify_whose_worker_is_back_at_work_is_not_stuck() {
+        let mut run = VerifyRun::new("DriftVerdict shows no drift subspace=deps").await;
+        run.gate.set_unreachable(true);
+        run.tick(0).await;
+        let worker = run.row("verify").await.task_run_id.expect("a worker");
+        run.signals.0.insert(worker, WorkerSignal::Working);
+        run.gate.set_unreachable(false);
+        // How long a worker may be silent is not the point here.
+        run.config.working_silence_secs *= 2;
+        let wait = run.config.coord_block_stall_after_secs;
+        for now in [1, 1 + wait] {
+            let (outcome, exit) = run.tick(now).await;
+            assert!(outcome.failed.is_empty(), "works at {now}");
+            assert!(exit.is_none(), "works at {now}: {exit:?}");
+        }
+        run.signals.0.insert(worker, WorkerSignal::ReadyIdle);
+        run.tick(2 + wait).await;
+        assert_eq!(run.row("verify").await.state, SubtaskState::Completed);
+        drop_run(&run.pg, run.run_id).await;
+    }
+
+    /// Coord answers in the tick in which the outage would end the run, with a verdict
+    /// or without one.
+    #[tokio::test]
+    async fn an_answer_in_the_last_tick_of_an_outage_saves_the_run() {
+        for verdict in [true, false] {
+            let mut run = VerifyRun::new("DriftVerdict shows no drift subspace=deps").await;
+            run.gate.set_unreachable(true);
+            for now in [0, 1] {
+                assert!(run.tick(now).await.1.is_none());
+            }
+            run.gate.set_failed(!verdict);
+            let now = 1 + run.config.coord_block_stall_after_secs;
+            assert_eq!(run.tick(now).await.1, None);
+            let state = run.row("verify").await.state;
+            assert_eq!(state == SubtaskState::Completed, verdict);
+            drop_run(&run.pg, run.run_id).await;
+        }
     }
 
     /// An outage nearly as long as the wait does not fail a verify, and once coord
@@ -6851,6 +7151,34 @@ mod tests {
         drop_run(&run.pg, run.run_id).await;
     }
 
+    /// Coord refuses a row's gate, at registration or at every poll. That is no
+    /// answer: the row stays stuck, and the run ends.
+    #[tokio::test]
+    async fn a_gate_that_coord_refuses_ends_the_run() {
+        for gate_id in [None, Some("gate-1")] {
+            let mut run = VerifyRun::new("DriftVerdict shows no drift").await;
+            run.pg
+                .set_subtask_state(run.run_id, "verify", SubtaskState::Completed)
+                .await
+                .expect("complete");
+            let status = gate_id.map(|_| "open");
+            run.add(mk_gated("gated", 1, &[], "CI green", gate_id, status))
+                .await;
+            run.gate.set_failed(true);
+            let wait = run.config.coord_block_stall_after_secs;
+            let mut ended = None;
+            for now in (0..=2 * wait).step_by(5) {
+                if let (_, Some(exit)) = run.tick(now).await {
+                    ended = Some((now, exit.status()));
+                    break;
+                }
+            }
+            let stalled = (wait + 5, RunExit::STATUS_STALLED);
+            assert_eq!(ended, Some(stalled), "gate {gate_id:?}");
+            drop_run(&run.pg, run.run_id).await;
+        }
+    }
+
     /// What lies between two answers without a verdict (reads that get none, a
     /// worker busy again, a machine asleep, a clock set back) counts up to a
     /// bound.
@@ -6875,9 +7203,22 @@ mod tests {
             let seen = timers.no_verdict.get(&worker).map(|seen| seen.waited);
             assert_eq!(seen, waited, "at {now}");
         }
+        // Coord is asked again after a pause, and at once when the clock is set back.
+        for (now, pauses) in [(5404, false), (5405, true), (5429, true), (5430, false)] {
+            assert_eq!(timers.answered_lately(worker, now, &c), pauses, "at {now}");
+        }
         // The row is over, and so is its wait.
+        timers.since_report(worker, 0, 5410, &c);
         compute_tick(&[], &FakeSignals(Map::new()), &mut timers, &c, 5410);
-        assert!(timers.no_verdict.is_empty());
+        assert!(timers.no_verdict.is_empty() && timers.reported.is_empty());
+        assert!(!timers.answered_lately(worker, 5410, &c));
+
+        // The shorter of the two waits sets the pause: half a sixth of 60 s.
+        let mut c = cfg();
+        c.coord_block_stall_after_secs = 60;
+        assert_eq!(timers.verdict_overdue(worker, &answer, 0, &c), None);
+        assert!(timers.answered_lately(worker, 4, &c));
+        assert!(!timers.answered_lately(worker, 5, &c));
     }
 
     /// Coord's own trouble can end in refusals. What came before the first of them
@@ -6923,7 +7264,7 @@ mod tests {
         let refused = CoordGateError::Refused("not for this device".to_string());
         *run.gate.err.lock().unwrap() = Some(refused);
         let wait = 50 + run.config.stall_after_secs;
-        for now in (50..wait).step_by(50).chain([wait - 1]) {
+        for now in answers(50, wait) {
             assert!(run.tick(now).await.0.failed.is_empty(), "waits at {now}");
         }
         let (outcome, _) = run.tick(wait).await;
@@ -6970,7 +7311,7 @@ mod tests {
             let mut verify = mk("verify", 0, &[], SubtaskState::Submitted);
             verify.expected_output = expected_output.to_string();
             assert_eq!(
-                named_drift_subspace(&verify).as_deref(),
+                named_drift_subspace(&verify.expected_output).as_deref(),
                 named,
                 "{expected_output}"
             );
@@ -6978,25 +7319,75 @@ mod tests {
     }
 
     /// A verify whose failure cannot be written is stuck from that write on, not
-    /// from the start of its wait, so one failed write does not end the run. Right
-    /// after an outage it can: the stall watch counts from the start of that.
+    /// from the start of its wait, so one failed write does not end the run. So is one
+    /// whose answer cannot be written, also right after an outage. Neither pauses, or
+    /// the stall watch would lose sight of it.
     #[tokio::test]
-    async fn a_verify_that_cannot_be_failed_is_timed_from_the_failed_write() {
+    async fn a_verify_that_cannot_be_written_is_timed_from_the_failed_write() {
+        for (outage, answered_for, failure) in [
+            (false, 0, "gate_persist:verify"),
+            (true, 0, "gate_persist:verify"),
+            (false, 1_800, "fail:verify"),
+        ] {
+            let mut run = VerifyRun::new("DriftVerdict shows no drift subspace=deps").await;
+            if outage {
+                run.gate.set_unreachable(true);
+                run.tick(0).await;
+            }
+            run.gate.set_failed(true);
+            for now in answers(0, answered_for) {
+                run.tick(now).await;
+            }
+            let rows = run.rows().await;
+            drop_run(&run.pg, run.run_id).await;
+            let end = answered_for + run.config.stall_after_secs;
+            for now in [answered_for, answered_for + 5, end - 1, end] {
+                let (outcome, exit) = run.tick_on(&rows, now).await;
+                assert_eq!(outcome.apply_failures, vec![failure], "at {now}");
+                assert!(outcome.failed.is_empty(), "nothing was written at {now}");
+                assert_eq!(exit.is_some(), now == end, "{now}: {exit:?}");
+            }
+        }
+    }
+
+    /// The work that a verify is about may be only just done, so a reading that coord
+    /// took before the row's worker reported is no verdict on it. What the reconciler
+    /// writes to the row after that changes nothing about it, and a clock that is set
+    /// changes little.
+    #[tokio::test]
+    async fn a_verify_takes_no_reading_from_before_its_report() {
         let mut run = VerifyRun::new("DriftVerdict shows no drift subspace=deps").await;
         run.gate.set_failed(true);
-        let wait = run.config.coord_block_stall_after_secs;
-        for now in answers(0, wait) {
-            run.tick(now).await;
+        let mut rows = run.rows().await;
+        let worker = rows[0].task_run_id.unwrap();
+        let report = rows[0].updated_at;
+        rows[0].created_at -= chrono::TimeDelta::seconds(1_000);
+        // When the tick is, when the row was last written, how old a reading may be:
+        // seconds, the first two from the report on.
+        for (now, written, age) in [
+            (-5, 0, 0),
+            (30, 0, 35),
+            (75, 70, 80),
+            (-3_600, 70, 80),
+            (-3_595, 70, 85),
+            (90_000, 70, 135),
+        ] {
+            rows[0].updated_at = report + chrono::TimeDelta::seconds(written);
+            run.tick_on(&rows, report.timestamp() + now).await;
+            let taken = run.gate.max_ages.lock().unwrap().pop();
+            assert_eq!(taken, Some(age), "at {now}");
         }
-        let rows = run.rows().await;
+        // The runner starts again.
+        run.timers = ReadyIdleTimers::default();
+        run.tick_on(&rows, report.timestamp() + 90_005).await;
+        // The worker goes on, and reports once more.
+        run.signals.0.insert(worker, WorkerSignal::Working);
+        run.tick_on(&rows, report.timestamp() + 90_010).await;
+        run.signals.0.insert(worker, WorkerSignal::ReadyIdle);
+        rows[0].updated_at = report + chrono::TimeDelta::seconds(90_015);
+        run.tick_on(&rows, report.timestamp() + 90_020).await;
+        assert_eq!(*run.gate.max_ages.lock().unwrap(), vec![3_600, 5]);
         drop_run(&run.pg, run.run_id).await;
-        let end = wait + run.config.stall_after_secs;
-        for now in [wait, end - 1, end] {
-            let (outcome, exit) = run.tick_on(&rows, now).await;
-            assert_eq!(outcome.apply_failures, vec!["fail:verify".to_string()]);
-            assert!(outcome.failed.is_empty(), "nothing was written at {now}");
-            assert_eq!(exit.is_some(), now == end, "{now}: {exit:?}");
-        }
     }
 
     /// Drift nobody can end gets its remediation rounds and no more: the verify
@@ -7106,6 +7497,9 @@ mod tests {
         let mut child = mk("child", 10, &["verify"], SubtaskState::Submitted);
         child.produced_by = Some("verify".to_string());
         rows.push(child);
+        // Named like a remediation, but of a row that is no verify.
+        let submitted = SubtaskState::Submitted;
+        rows.push(mk("remediate-announce", 11, &["verify"], submitted));
         let ids = by_id(&rows);
         for (row, dep, means) in [
             (
@@ -7114,6 +7508,11 @@ mod tests {
                 Some("reverify-reverify-reverify-verify"),
             ),
             ("child", "verify", Some("reverify-reverify-reverify-verify")),
+            (
+                "remediate-announce",
+                "verify",
+                Some("reverify-reverify-reverify-verify"),
+            ),
             ("announce", "other", None),
             ("remediate-verify", "verify", Some("verify")),
             ("reverify-verify", "verify", Some("verify")),
@@ -7174,7 +7573,8 @@ mod tests {
     }
 
     /// Only the row that a drift added is a re-verify. A planned row that happens to
-    /// have its name holds nobody back, whoever planned it.
+    /// have its name holds nobody back, unless the verify planned it and it is a verify
+    /// too.
     #[test]
     fn a_planned_row_with_the_name_of_a_re_verify_is_none() {
         let verify = "DriftVerdict shows no drift subspace=deps";
@@ -7210,7 +7610,7 @@ mod tests {
         rows[1].produced_by = None;
         let submitted = SubtaskState::Submitted;
         rows.push(mk("announce", 9, &["verify"], submitted));
-        rows.push(mk("review", 10, &["announce", "verify"], submitted));
+        rows.push(mk("review", 10, &["verify", "announce"], submitted));
         rows.push(mk("later", 11, &["review", "verify"], submitted));
         let ids = by_id(&rows);
         for (row, means) in [
@@ -7221,6 +7621,36 @@ mod tests {
             let found = dependency(ids[row], "verify", &ids).map(|d| d.task_id.as_str());
             assert_eq!(found, Some(means), "{row}");
         }
+    }
+
+    /// The plan has rows of its own with the names of two remediations, each behind both
+    /// verifies. Neither waits for the re-verify of the other one's verify, which waits
+    /// for that other one.
+    #[test]
+    fn planned_remediations_do_not_wait_for_each_other() {
+        let submitted = SubtaskState::Submitted;
+        let verify = |id: &str, deps: &[&str], state: SubtaskState| {
+            let mut row = mk(id, 0, deps, state);
+            row.expected_output = "DriftVerdict shows no drift subspace=deps".to_string();
+            row
+        };
+        let mut rows = Vec::new();
+        for id in ["a", "b"] {
+            let fix = format!("remediate-{id}");
+            let mut again = verify(&reverify_id(id), &[&fix, id], submitted);
+            again.produced_by = Some(id.to_string());
+            rows.push(verify(id, &[], SubtaskState::Completed));
+            rows.push(mk(&fix, 1, &["a", "b"], submitted));
+            rows.push(again);
+        }
+        let mut timers = ReadyIdleTimers::default();
+        let mut plan = compute_tick(&rows, &FakeSignals(Map::new()), &mut timers, &cfg(), 0);
+        plan.to_dispatch.sort();
+        assert_eq!(plan.to_dispatch, vec!["remediate-a", "remediate-b"]);
+        // `a` showed no drift, so the row with its name waits for `reverify-b` like any other.
+        rows.retain(|row| row.task_id != "reverify-a");
+        let plan = compute_tick(&rows, &FakeSignals(Map::new()), &mut timers, &cfg(), 0);
+        assert_eq!(plan.to_dispatch, vec!["remediate-b"]);
     }
 
     /// The remediation is in the ledger, but the write of the verdict failed: the
@@ -7331,6 +7761,93 @@ mod tests {
             let (outcome, _) = run.tick_on(&rows, 0).await;
             assert_eq!(outcome.apply_failures, vec!["drift_store:gone".to_string()]);
             drop_run(&run.pg, run.run_id).await;
+        }
+    }
+
+    /// An older build took these rows for gates, and one for a gate that is a verify now.
+    /// What it left on them holds none of them back: they start without a word to coord, and
+    /// their workers count as live, after the report as well. Then only the verify asks coord.
+    #[test]
+    fn what_an_older_build_left_on_a_row_does_not_hold_it() {
+        let texts = [
+            "the production schema is right",
+            "DriftVerdict shows no drift",
+        ];
+        let left = [
+            (None, GATE_STATUS_COORD_UNREACHABLE),
+            (Some("old-gate"), GATE_STATUS_COORD_ERROR),
+            (Some("old-gate"), "open"),
+            (Some("old-gate"), "failed"),
+        ];
+        for (text, (gate_id, status)) in texts.iter().flat_map(|t| left.map(|l| (*t, l))) {
+            let mut row = mk_gated("row", 0, &[], text, gate_id, Some(status));
+            let signals = FakeSignals(Map::new());
+            let mut timers = ReadyIdleTimers::default();
+            let plan = compute_tick(&[row.clone()], &signals, &mut timers, &cfg(), 0);
+            assert_eq!(
+                plan.to_dispatch,
+                vec!["row"],
+                "{text}, {gate_id:?} {status}"
+            );
+            assert!(plan.to_poll_gate.is_empty(), "{text}, {gate_id:?} {status}");
+            assert!(plan.to_fail.is_empty(), "{text}, {gate_id:?} {status}");
+            assert!(plan.blocked_on_coord.is_empty(), "{text}, {status}");
+            assert_eq!(
+                plan.stall_fingerprint.evidence(),
+                "R:row",
+                "{text}, {status}"
+            );
+
+            let worker = Uuid::new_v4();
+            row.state = SubtaskState::Working;
+            row.task_run_id = Some(worker);
+            let signals = FakeSignals(Map::from([(worker, WorkerSignal::Working)]));
+            let plan = compute_tick(&[row.clone()], &signals, &mut timers, &cfg(), 1);
+            assert_eq!(plan.in_flight_workers, vec!["row"], "{text}, {status}");
+            // It has reported, and works on.
+            row.artifact = Some(report());
+            let plan = compute_tick(&[row.clone()], &signals, &mut timers, &cfg(), 2);
+            assert_eq!(plan.in_flight_workers, vec!["row"], "{text}, {status}");
+            assert!(plan.stall_fingerprint.is_empty(), "{text}, {status}");
+            // Then it is idle: the plain row completes, and the verify asks coord.
+            let signals = FakeSignals(Map::from([(worker, WorkerSignal::ReadyIdle)]));
+            let plan = compute_tick(&[row.clone()], &signals, &mut timers, &cfg(), 3);
+            let (asks, completes): (&[&str], &[&str]) = match is_drift_verify(&row) {
+                true => (&["row"], &[]),
+                false => (&[], &["row"]),
+            };
+            assert_eq!(plan.to_verify_drift, asks, "{text}, {status}");
+            assert_eq!(plan.to_complete, completes, "{text}, {status}");
+            assert!(
+                plan.blocked_on_coord.len() <= asks.len(),
+                "{text}, {status}"
+            );
+        }
+    }
+
+    /// The other way round: a row that an older build started as plain work can name a gate
+    /// for this one. It has started, so no gate is registered or polled for it any more.
+    #[test]
+    fn a_row_that_has_started_waits_for_no_gate() {
+        for (gate_id, status) in [
+            (None, None),
+            (None, Some(GATE_STATUS_COORD_UNREACHABLE)),
+            (Some("gate-1"), Some("open")),
+        ] {
+            let worker = Uuid::new_v4();
+            let mut row = mk_gated("row", 0, &[], "CI green", gate_id, status);
+            row.state = SubtaskState::Working;
+            row.task_run_id = Some(worker);
+            let signals = FakeSignals(Map::from([(worker, WorkerSignal::Working)]));
+            let mut timers = ReadyIdleTimers::default();
+            let plan = compute_tick(&[row], &signals, &mut timers, &cfg(), 0);
+            assert!(plan.to_register_gate.is_empty(), "{gate_id:?} {status:?}");
+            assert!(plan.to_poll_gate.is_empty(), "{gate_id:?} {status:?}");
+            assert_eq!(
+                plan.in_flight_workers,
+                vec!["row"],
+                "{gate_id:?} {status:?}"
+            );
         }
     }
 
@@ -7786,6 +8303,87 @@ mod tests {
         );
     }
 
+    /// A row waits longer for a slot than the short window, or cannot be started for as
+    /// long as that window, and starts at last. That tick does not end the run, which
+    /// would leave the new worker behind.
+    #[tokio::test]
+    async fn a_row_that_starts_at_last_does_not_end_the_run() {
+        let c = cfg();
+        let short = c.stall_after_secs;
+        for (error, start) in [
+            (DispatchError::Transient("full".to_string()), 2 * short),
+            (DispatchError::Failed("no worktree".to_string()), short),
+        ] {
+            let (pg, run_id, rows) = one_row_in_memory(mk("A", 0, &[], SubtaskState::Submitted));
+            let gate = FakeCoordGateClient::default();
+            let failing = FakeDispatcher::dispatch_failing(error);
+            let working = FakeDispatcher::default();
+            let mut timers = ReadyIdleTimers::default();
+            let mut watch = StallWatch::default();
+            for (now, dispatcher) in [(0, &failing), (start, &working)] {
+                let plan = compute_tick(&rows, &FakeSignals(Map::new()), &mut timers, &c, now);
+                let outcome = apply_tick(
+                    &plan,
+                    &rows,
+                    run_id,
+                    &pg,
+                    dispatcher,
+                    &gate,
+                    &c,
+                    &mut timers,
+                )
+                .await
+                .expect("apply_tick");
+                assert_eq!(tick_exit(&plan, &outcome, &mut watch, now, &c), None);
+            }
+            assert_eq!(*working.dispatched.lock().unwrap(), vec!["A".to_string()]);
+        }
+    }
+
+    /// Nobody could ask about a gate for as long as an outage may last. Then coord
+    /// answers, and neither that tick nor the one in which the row starts ends the run.
+    #[tokio::test]
+    async fn a_gate_answered_in_the_last_tick_of_an_outage_goes_on() {
+        for gate_id in [None, Some("gate-1")] {
+            let expected = "CI green on this repo";
+            let row = mk_gated("X", 0, &[], expected, gate_id, gate_id.map(|_| "open"));
+            let (pg, run_id, _) = one_row_run(row).await;
+            let c = cfg();
+            let gate = FakeCoordGateClient::with_gate_id("gate-1");
+            gate.set_poll(GateStatus::Cleared);
+            let dispatcher = FakeDispatcher::default();
+            let mut timers = ReadyIdleTimers::default();
+            let mut watch = StallWatch::default();
+            let end = 5 + c.coord_block_stall_after_secs;
+            let mut ticks = [0, 5].into_iter().chain((end..).step_by(5));
+            while dispatcher.dispatched.lock().unwrap().is_empty() {
+                let now = ticks.next().unwrap();
+                assert!(now < end + 15, "the row starts");
+                gate.set_unreachable(now < end);
+                let rows = pg.list_subtasks(run_id).await.expect("list");
+                let plan = compute_tick(&rows, &FakeSignals(Map::new()), &mut timers, &c, now);
+                let outcome = apply_tick(
+                    &plan,
+                    &rows,
+                    run_id,
+                    &pg,
+                    &dispatcher,
+                    &gate,
+                    &c,
+                    &mut timers,
+                )
+                .await
+                .expect("apply_tick");
+                assert_eq!(
+                    tick_exit(&plan, &outcome, &mut watch, now, &c),
+                    None,
+                    "{now}"
+                );
+            }
+            drop_run(&pg, run_id).await;
+        }
+    }
+
     /// A re-prompt that will not land is recorded. It is the one side effect
     /// nothing else bounds: `reprompted_at` is inserted only on success, so the
     /// §5 deadline that FAILS the row is never armed, the row is `Working` with a
@@ -8099,11 +8697,13 @@ mod tests {
         let c = cfg();
         let trid = Uuid::new_v4();
         let mut verify = mk("V", 0, &[], SubtaskState::Working);
+        verify.expected_output = "DriftVerdict shows no drift".to_string();
         verify.task_run_id = Some(trid);
+        verify.artifact = Some(report());
         verify.gate_status = Some(GATE_STATUS_COORD_UNREACHABLE.to_string());
         let rows = vec![verify];
         let mut sigs = Map::new();
-        sigs.insert(trid, WorkerSignal::Working);
+        sigs.insert(trid, WorkerSignal::ReadyIdle);
         let signals = FakeSignals(sigs);
         let mut timers = ReadyIdleTimers::default();
         let plan = compute_tick(&rows, &signals, &mut timers, &c, 0);
