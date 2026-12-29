@@ -15,14 +15,16 @@
 # Every Get-*Problems function returns [string[]], one line per problem, empty
 # when the probe passes, behind the unary comma -- so do NOT wrap a call in @().
 
-# The capture notes that leave a live self-comparison `unknown` by design: a
-# node whose owning component has no readable name, and, from an SDK before the
-# `caveats` split, the heuristic-owner note on every component capture. Any
-# other note (no owning component resolved, portals, truncation, geometry)
-# still fails the probe.
+# The notes an `unknown` live self-comparison may carry by design: a node whose
+# owning component has no readable name; a capture caveat, which vision-core
+# lists among the report's `unknownChecks` but which never decides an outcome;
+# and, from an SDK before the `caveats` split, the heuristic-owner note on every
+# component capture. Any other note (no owning component resolved, portals,
+# truncation, geometry) still fails the probe.
 $NameNotePatterns = @(
     '*capture: componentName: unreadable*',
     '*child_identity: componentName unreadable*',
+    '* capture caveat: *',
     '*capture: componentName/props: the component fiber is resolved heuristically*'
 )
 
