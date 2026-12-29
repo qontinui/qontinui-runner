@@ -140,7 +140,7 @@ def test_full_action_recording_flow(
     mock_state_memory.remove_state("FormVisible")
 
     # Step 4: Create record
-    end_time = time.time()
+    end_time = start_time + 0.25
     record = data_collector.create_record(
         action_type="TYPE_AND_CLICK",
         config={"target": "email_field", "button": "submit"},
@@ -160,8 +160,7 @@ def test_full_action_recording_flow(
     # Verify timing
     assert record.start_time == start_time
     assert record.end_time == end_time
-    assert record.duration_ms is not None
-    assert record.duration_ms > 0
+    assert record.duration_ms == pytest.approx(250)
 
     # Verify state capture
     assert "Login" in record.active_states_before
