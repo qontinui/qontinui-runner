@@ -16723,6 +16723,13 @@ pub(crate) fn finalize_headless_child_env(
     );
     cmd.env("QONTINUI_RUNNER_API_PORT", runner_api_port.to_string());
 
+    // A runner started from a Claude Code session inherits its nesting markers.
+    // This child is a session of its own, and the identity shim passes a marked
+    // launch through unpinned.
+    for marker in qontinui_runner_lib::claude_env::INHERITED_SESSION_MARKERS {
+        cmd.env_remove(marker);
+    }
+
     // Full non-interactive git credential posture — all three prompt layers,
     // every host. Applied HERE rather than inline in `spawn_claude_child`
     // (where it lived, untestable, since P7) for the same reason the rest of
@@ -20251,6 +20258,24 @@ mod tests {
     // tail of `spawn_claude_child`. Deleting the `scrub_credential_env_tokio`
     // call from it reddens this test.
     // =======================================================================
+
+    #[test]
+    fn headless_finalize_child_env_strips_the_nesting_markers() {
+        let markers = qontinui_runner_lib::claude_env::INHERITED_SESSION_MARKERS;
+        let mut cmd = tokio::process::Command::new("dummy");
+        for name in markers {
+            cmd.env(name, "1");
+        }
+        finalize_headless_child_env(
+            &mut cmd,
+            crate::coord_mcp::CoordMcpDelivery::Unprovisioned,
+            &crate::served_corpus::ServedCorpus::unknown("test"),
+        );
+        for name in markers {
+            let set = cmd.as_std().get_envs().find(|(k, _)| k == name);
+            assert_eq!(set, Some((std::ffi::OsStr::new(name), None)), "{name}");
+        }
+    }
 
     #[test]
     fn headless_finalize_child_env_scrubs_credential_values() {

@@ -17,9 +17,10 @@ rem     -> run the REAL provider without it.
 rem   * FAIL-CLOSED on the argument check: arguments that cannot be captured
 rem     and read back as written are refused (exit 255, nothing run).
 rem   * TRANSPARENT: stdio inherited; the user sees the real exit code.
-rem   * RECURSION-GUARD: QONTINUI_INSTALL_INTERCEPT_GUARD=1 -> passthrough, checked
-rem     AFTER the argument capture and operator check, so a nested call whose
-rem     arguments fail that check is refused (exit 255) like any other.
+rem   * RECURSION-GUARD: QONTINUI_INSTALL_INTERCEPT_GUARD=1, or a Claude Code
+rem     session marker defined (CLAUDECODE, CLAUDE_CODE_CHILD_SESSION) ->
+rem     passthrough, checked AFTER the argument capture and operator check, so a
+rem     nested call whose arguments fail that check is refused (exit 255) like any other.
 rem   * DON'T DOUBLE-PIN: user already chose a session (--session-id, --resume,
 rem     --continue, --from-pr, ...) -> passthrough.
 rem
@@ -452,9 +453,23 @@ rem passthrough too, which dispatches the same way. The passthrough appends
 rem SETTINGS_ARGS and MCPCFG_ARGS, set above for a run of our own: clear them,
 rem so a nested claude is handed the arguments alone, as the exe and bash
 rem guards hand them.
-if "%QONTINUI_INSTALL_INTERCEPT_GUARD%"=="1" (
+rem The two markers are Claude Code's own: it sets them in its tools' environment
+rem and the runner strips them from every session it starts, so one defined here
+rem means a claude is this process's ancestor. cmd cannot hold an empty variable,
+rem so an empty marker reads as absent here only. The names are
+rem INHERITED_SESSION_MARKERS in src/claude_env.rs, which a test there holds
+rem this file to. The parent's launch argv and policy marker are dropped too.
+set "QSHIM_NESTED="
+if defined CLAUDECODE set "QSHIM_NESTED=1"
+if defined CLAUDE_CODE_CHILD_SESSION set "QSHIM_NESTED=1"
+if "%QONTINUI_INSTALL_INTERCEPT_GUARD%"=="1" set "QSHIM_NESTED=1"
+if defined QSHIM_NESTED (
+  set "QSHIM_NESTED="
   set "SETTINGS_ARGS="
   set "MCPCFG_ARGS="
+  set "QONTINUI_LAUNCH_ARGV="
+  set "QONTINUI_POLICY_DELIVERED_SHA="
+  set "QONTINUI_POLICY_DELIVERED_FILE="
   goto :passthrough
 )
 
@@ -479,9 +494,10 @@ rem ---- spawn-time policy delivery marker -------------------------------------
 rem QONTINUI_POLICY_DELIVERED_SHA says THIS claude received the policy body in
 rem its system prompt, and QONTINUI_POLICY_DELIVERED_FILE names the composed
 rem file it rode in. Only a claude whose argv passes THAT file to
-rem --append-system-prompt-file did; an inherited marker on a nested claude
+rem --append-system-prompt-file did; an inherited marker on any other claude
 rem (bare, or with its own --append-system-prompt-file) would make the policy
-rem hook skip a body that session never got. The scan above checks both
+rem hook skip a body that session never got. A nested run left above without it.
+rem The scan above checks both
 rem spellings: `--append-system-prompt-file x` and `--append-system-prompt-file=x`.
 rem A REPLACEMENT prompt (--system-prompt[-file], either spelling) withholds it
 rem as well: whether Claude Code still applies the append file beside one is

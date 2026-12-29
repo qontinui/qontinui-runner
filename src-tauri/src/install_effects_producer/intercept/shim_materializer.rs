@@ -3396,7 +3396,10 @@ mod cmd_resolve_tests {
                 // Case-insensitive on Windows: this replaces the inherited `Path`.
                 .env("PATH", &path)
                 .env("QONTINUI_SHIM_RESOLVE_WAIT_SECS", "0");
-            for var in AMBIENT_SHIM_ENV {
+            for var in AMBIENT_SHIM_ENV
+                .iter()
+                .chain(qontinui_runner_lib::claude_env::INHERITED_SESSION_MARKERS)
+            {
                 cmd.env_remove(var);
             }
             let label = format!("{script} via {}", shim_dir.display());
@@ -3835,6 +3838,10 @@ mod cmd_shim_tests {
             if upper.starts_with("QONTINUI_") || upper == "TOOL" || upper == "REAL" {
                 cmd.env_remove(k);
             }
+        }
+        // A test run from a Claude Code session's shell is not a nested launch.
+        for marker in qontinui_runner_lib::claude_env::INHERITED_SESSION_MARKERS {
+            cmd.env_remove(marker);
         }
         cmd.env("PATH", format!("{};{sysroot}\\system32", path.join(";")))
             .env("QONTINUI_PINNED_SESSION_ID", PIN)
@@ -4470,6 +4477,45 @@ mod cmd_shim_tests {
                 rec.text
             );
             assert_ne!(code, Some(255), "{argline}: {out}");
+        }
+    }
+
+    /// A `claude` started inside a Claude Code session runs with its own argv
+    /// (plan `2026-11-06-nested-claude-rebinds-its-parent-pane`): no pin, no
+    /// settings (not even one a parent left in the shim's own variables), no
+    /// policy marker. Without a marker the same launch is pinned.
+    #[test]
+    fn identity_cmd_nested_launch_is_a_passthrough() {
+        let rig = rig("claude");
+        let dir = rig.root.join("qontinui-identity-a");
+        let a = shim_dir(
+            &rig,
+            "qontinui-identity-a",
+            &render_identity(IDENTITY_SHIM_CMD, "claude", &dir),
+            "claude",
+        );
+        let path = [s(&a), s(&rig.real)];
+        let out = run_line(&rig, "call claude -p x", &path);
+        let rec = recorded(&rig).unwrap_or_else(|| panic!("never ran: {out}"));
+        assert!(has_pin(&rec.argv), "{}", rec.text);
+        for extra in [
+            &[
+                ("QONTINUI_INSTALL_INTERCEPT_GUARD", "1"),
+                ("SETTINGS_ARGS", "--settings leaked"),
+                ("MCPCFG_ARGS", "--mcp-config leaked"),
+            ][..],
+            &[("CLAUDECODE", "1")][..],
+            &[("CLAUDE_CODE_CHILD_SESSION", "1")][..],
+            &[("CLAUDECODE", "1"), ("CLAUDE_CODE_CHILD_SESSION", "1")][..],
+        ] {
+            for args in [&["-p", "x"][..], &["--session-id", "own", "-p", "x"][..]] {
+                let line = format!("call claude {}", args.join(" "));
+                let out = run_line_env(&rig, &line, &path, extra);
+                let rec = recorded(&rig).unwrap_or_else(|| panic!("{extra:?}: never ran: {out}"));
+                assert_eq!(rec.argv, args, "{extra:?}: {}", rec.text);
+                assert_eq!(rec.sha, "SHA=[]", "{extra:?}: {}", rec.text);
+                assert_eq!(run_count(&rig), 1, "{extra:?}: {out}");
+            }
         }
     }
 

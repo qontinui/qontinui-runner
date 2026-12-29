@@ -1235,6 +1235,25 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// The script shims spell the nesting markers themselves. Each one must be
+    /// tested by both, or a `claude` carrying only that marker rebinds its
+    /// parent's pane under one shim and not the other.
+    #[test]
+    fn script_shims_test_every_nesting_marker() {
+        const BASH: &str = include_str!("../resources/intercept/identity_shim.bash");
+        const CMD: &str = include_str!("../resources/intercept/identity_shim.cmd");
+        for marker in INHERITED_SESSION_MARKERS {
+            let bash = format!("[ -n \"${{{marker}+x}}\" ]");
+            assert!(
+                BASH.lines()
+                    .any(|l| !l.trim_start().starts_with('#') && l.contains(&bash)),
+                "bash: {bash}"
+            );
+            let cmd = format!("if defined {marker} set \"QSHIM_NESTED=1\"");
+            assert!(CMD.lines().any(|l| l.trim() == cmd), "cmd: {cmd}");
+        }
+    }
+
     /// The script shims carry their own copies of the value-option list and
     /// of the session-choice set. Every option the Rust scan skips must be
     /// skipped by both scripts too, and every choice it recognises must be

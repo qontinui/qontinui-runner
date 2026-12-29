@@ -21,8 +21,12 @@
 #     shell must NEVER be bricked by session-restore being unavailable.
 #   * TRANSPARENT: stdio is inherited (exec), so the provider sees its TTY and
 #     the user sees byte-identical output + exit code.
-#   * RECURSION-GUARD: QONTINUI_INSTALL_INTERCEPT_GUARD=1 already set -> pure
-#     passthrough (a nested invocation, e.g. a subagent, must not re-pin).
+#   * RECURSION-GUARD: QONTINUI_INSTALL_INTERCEPT_GUARD=1 already set, or a
+#     Claude Code session marker present (CLAUDECODE, CLAUDE_CODE_CHILD_SESSION)
+#     -> pure passthrough: a nested invocation, e.g. from a session's own Bash
+#     tool, must not re-pin. The guard alone misses most of them: the runner
+#     starts a pane's claude directly (`direct_spawn_settings_args`), so only a
+#     claude this shim exec'd has it.
 #   * DON'T DOUBLE-PIN: if the user already passed --session-id/--resume/
 #     --continue, do NOT append our id — their explicit choice wins. (A bare
 #     `resume` is a prompt: Claude Code has no `resume` subcommand.)
@@ -284,8 +288,8 @@ resolve_real_waiting() {
 # Defined up here because the guard passthrough reaches report_unresolved long
 # before notify_shim_beacon is defined.
 #
-# Only a TOP-LEVEL invocation posts. A nested `claude` (a subagent's, under an
-# INHERITED guard) must never mark its parent's pane, which may be running
+# Only a TOP-LEVEL invocation posts. A nested `claude` (SHIM_NESTED) must
+# never mark its parent's pane, which may be running
 # fine. SHIM_NESTED is captured once, below, before anything here can run.
 # Nor does a non-session invocation (`claude --version`, SHIM_NON_SESSION, set
 # where it is detected): it launches no session, so it must not close the
@@ -346,7 +350,16 @@ report_unresolved() {
 # exec_with_retry …`, and bash keeps a prefix assignment in force inside the
 # function it calls, so inside exec_with_retry the guard reads 1 even for a
 # top-level invocation. Both launch-failure call sites gate on this instead.
+#
+# The two markers are Claude Code's own: it sets them in its tools' environment,
+# and the runner strips them from every session it starts, so one present here
+# means a claude is this process's ancestor. PRESENT counts, empty included.
+# The names are `INHERITED_SESSION_MARKERS` in src/claude_env.rs; a test there
+# holds this file to that list.
 SHIM_NESTED="${QONTINUI_INSTALL_INTERCEPT_GUARD:-}"
+if [ -n "${CLAUDECODE+x}" ] || [ -n "${CLAUDE_CODE_CHILD_SESSION+x}" ]; then
+  SHIM_NESTED=1
+fi
 # Set to 1 only where a non-session invocation is detected, below. Cleared
 # here, before anything can reach notify_launch_failure (report_unresolved and
 # exec_with_retry, both through exec_real below, the guard passthrough's
@@ -414,9 +427,10 @@ exec_real() {
 # Recursion guard: a nested invocation is a pure passthrough — never re-pin.
 # It also must not inherit its PARENT's launch argv (below): its own
 # SessionStart hook would otherwise report the parent's flags under the nested
-# session's id.
-if [ "${QONTINUI_INSTALL_INTERCEPT_GUARD:-}" = "1" ]; then
+# session's id. Nor its parent's policy marker: this run was given no body.
+if [ "$SHIM_NESTED" = "1" ]; then
   unset QONTINUI_LAUNCH_ARGV
+  unset QONTINUI_POLICY_DELIVERED_SHA QONTINUI_POLICY_DELIVERED_FILE
   exec_real "$@"
 fi
 
@@ -715,10 +729,11 @@ fi
 # body rode in. Both are inherited by every descendant, but only a `claude`
 # whose argv passes THAT file to --append-system-prompt-file (either spelling)
 # actually received the body — a nested `claude --append-system-prompt-file
-# ./eval.md` did not. This shim is what delivers the hook (--settings) to a
-# nested `claude` typed inside a session, so it is where an inherited marker
-# must be dropped — otherwise that nested session would be told it has a body
-# it was never given. A REPLACEMENT prompt (--system-prompt[-file], ahead of
+# ./eval.md` did not. A nested one returned above, its marker dropped. One can
+# still be inherited here, from a shell that outlived the session it was set
+# for, and this shim delivers the hook (--settings) to that launch — so it is
+# dropped here too, or the new session would be told it has a body it was
+# never given. A REPLACEMENT prompt (--system-prompt[-file], ahead of
 # `--`) drops it too: whether Claude Code still applies the append file beside
 # one is not behaviourally verified, so the rule every path shares withholds it.
 if [ "$TOOL" = "claude" ]; then

@@ -23,6 +23,8 @@
 //! - **Recursion guard.** `QONTINUI_INSTALL_INTERCEPT_GUARD=1` already set ⇒
 //!   pure passthrough (no runner contact); the guard is set on the real-tool
 //!   child so an install script that re-invokes the tool does not re-enter.
+//!   Identity mode also treats an inherited Claude Code session marker as
+//!   nested (see "IDENTITY mode").
 //! - **Short connect timeout.** The pre-call uses a 3s connect timeout (plan §4
 //!   Phase 4) via a dependency-free `std::net` HTTP/1.1 POST — no `reqwest`
 //!   (heavy/async, wrong for a tiny synchronous stub) and no extra crates.
@@ -51,7 +53,11 @@
 //! our own dir(s), honor the recursion guard, deliver the claude `--settings`
 //! hook, best-effort POST `/control/session-open`, and append
 //! `--session-id $QONTINUI_PINNED_SESSION_ID` unless the user already chose a
-//! session. It exists as a NATIVE exe because a `.cmd` batch shim is launched
+//! session. A launch from inside a Claude Code session (its Bash tool sets
+//! `CLAUDECODE` / `CLAUDE_CODE_CHILD_SESSION`, `claude_env`'s
+//! `INHERITED_SESSION_MARKERS`) is nested, exactly as under the recursion guard:
+//! it runs with its own argv and posts nothing, because the pane, its pin and
+//! its terminal id are the outer session's. It exists as a NATIVE exe because a `.cmd` batch shim is launched
 //! via cmd.exe, which CANNOT accept multi-line (or cmd-metachar) arguments —
 //! the runner's shell integration passes a multi-line `--append-system-prompt`,
 //! so the `.cmd`-only identity shim broke EVERY pane `claude` launch on
@@ -507,11 +513,13 @@ pub fn identity_settings_args(tool: IdentityTool, settings_path: Option<&str>) -
 /// carrier the policy body rode. The marker tells the runner's SessionStart
 /// policy hook that the body is already in this session's system prompt, so the
 /// hook sends a short confirmation instead of the body. It is inherited by
-/// every descendant process, and this shim is exactly what delivers the hook
-/// (`--settings`) to a NESTED `claude` typed inside a session; keeping the
-/// marker there would tell that nested session it holds a body it was never
-/// given — including a nested `claude --append-system-prompt-file ./eval.md`,
-/// whose file is not the composed one. So everything else drops it. No
+/// every descendant process. A nested `claude` never reaches this rule
+/// ([`run_identity`] drops the marker for it), but a shell that outlived the
+/// session it was set for still carries it, and this shim delivers the hook
+/// (`--settings`) to what that shell starts; keeping the marker there would
+/// tell the new session it holds a body it was never given — including a
+/// `claude --append-system-prompt-file ./eval.md`, whose file is not the
+/// composed one. So everything else drops it. No
 /// inherited file, or Gemini (no such flag), never keeps it.
 ///
 /// A launch whose argv also carries a REPLACEMENT prompt (`--system-prompt` /
@@ -797,12 +805,29 @@ fn run_identity(tool: IdentityTool, args: &[String]) -> Option<i32> {
     let real = resolve_real_settled_waiting(tool.program(), &own_dirs, IDENTITY_RESOLVE_WAIT);
 
     // Recursion guard: a nested invocation never re-pins — pure passthrough.
+    // The guard is on only a claude a shim started, and the runner starts most
+    // panes' claude directly, so a Claude Code session marker says nested too:
+    // it sets them for its tools, and the runner strips them from every session
+    // it starts.
     // Nor does it report a launch failure: a nested `claude` must never mark
     // its parent's pane, which may be running fine. Nor does it inherit its
     // parent's launch argv: its own SessionStart hook would report the
-    // parent's flags under the nested session's id.
-    if env::var(GUARD_ENV).ok().as_deref() == Some("1") {
-        return exec_real_child_env(&real, tool.program(), args, &[LAUNCH_ARGV_ENV], &[]);
+    // parent's flags under the nested session's id. Nor its parent's policy
+    // marker: it was given no policy body.
+    let nested = env::var(GUARD_ENV).ok().as_deref() == Some("1")
+        || !qontinui_runner_lib::claude_env::inherited_session_markers().is_empty();
+    if nested {
+        return exec_real_child_env(
+            &real,
+            tool.program(),
+            args,
+            &[
+                POLICY_DELIVERED_SHA_ENV,
+                POLICY_DELIVERED_FILE_ENV,
+                LAUNCH_ARGV_ENV,
+            ],
+            &[],
+        );
     }
 
     // Non-session invocation (`claude --version`, `claude mcp list`): the same
@@ -4174,6 +4199,8 @@ mod tests {
             .env("QONTINUI_E2E_ARGS_OUT", &args_out)
             .env("QONTINUI_PINNED_SESSION_ID", "e2e-pin-1")
             .env_remove("QONTINUI_INSTALL_INTERCEPT_GUARD")
+            .env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_CHILD_SESSION")
             .env_remove("QONTINUI_INSTALL_INTERCEPT_PORT")
             .env_remove("QONTINUI_INSTALL_INTERCEPT_SHIM_DIR")
             .env_remove("QONTINUI_CLAUDE_HOOK_SETTINGS")
@@ -4194,5 +4221,198 @@ mod tests {
             ],
             "argv must arrive byte-exact (multi-line arg intact) + pinned id"
         );
+    }
+
+    // ---- nested launches (plan 2026-11-06-nested-claude-rebinds-its-parent-pane) ----
+
+    /// Set only on the re-executed child of [`identity_run`]: the argv to give
+    /// [`run_identity`], `\x1f`-terminated.
+    #[cfg(unix)]
+    const ENTRY_ARGV_ENV: &str = "QONTINUI_TEST_IDENTITY_ARGV";
+
+    /// [`run_identity`] in a process of its own, whose environment the caller
+    /// controls entirely. Not a test by itself: without [`ENTRY_ARGV_ENV`]
+    /// (`--ignored` over the whole suite) it does nothing.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "the child process of the nested-launch tests"]
+    fn nested_launch_entry() {
+        let Ok(argv) = env::var(ENTRY_ARGV_ENV) else {
+            return;
+        };
+        // `run_identity` may export variables.
+        let _env = qontinui_runner_lib::ambient::test_support::env_lock();
+        let args: Vec<String> = argv.split_terminator('\x1f').map(str::to_string).collect();
+        assert_eq!(run_identity(IdentityTool::claude(), &args), Some(0));
+    }
+
+    /// What one identity launch did.
+    #[cfg(unix)]
+    struct IdentityRun {
+        /// The real tool's argv.
+        argv: Vec<String>,
+        /// Its policy marker and launch argv, `unset` when absent.
+        inherited: String,
+        /// The paths posted to the runner, in order.
+        posts: Vec<String>,
+        settings: String,
+        mcp_config: String,
+    }
+
+    /// Run `claude <args>` through [`run_identity`] in a runner pane's
+    /// environment plus `extra`, against a loopback listener for the runner
+    /// and a fake real tool.
+    #[cfg(unix)]
+    fn identity_run(args: &[&str], extra: &[(&str, &str)]) -> IdentityRun {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |name: &str| tmp.path().join(name).display().to_string();
+        std::fs::create_dir(at("real")).unwrap();
+        // Written by a child, so no thread of this process can hold it open
+        // for writing across a fork while another execs it (ETXTBSY).
+        let fake = format!(
+            "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\037' \"$a\"; done > '{}'\n\
+             printf '%s %s %s' \"${{{POLICY_DELIVERED_SHA_ENV}-unset}}\" \
+             \"${{{POLICY_DELIVERED_FILE_ENV}-unset}}\" \"${{{LAUNCH_ARGV_ENV}-unset}}\" > '{}'\n",
+            at("argv"),
+            at("inherited"),
+        );
+        let wrote = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '%s' \"$1\" > \"$2\" && chmod 755 \"$2\"",
+                "sh",
+            ])
+            .args([&fake, &at("real/claude")])
+            .status()
+            .unwrap();
+        assert!(wrote.success());
+        for name in ["settings.json", "mcp.json"] {
+            std::fs::write(at(name), "{}").unwrap();
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let done = Arc::new(AtomicBool::new(false));
+        let server = std::thread::spawn({
+            let done = Arc::clone(&done);
+            move || {
+                let mut posts = Vec::new();
+                loop {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        if done.load(Ordering::SeqCst) {
+                            return posts;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(10)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !request.ends_with(b"\r\n\r\n")
+                        && stream.read(&mut byte).unwrap_or(0) == 1
+                    {
+                        request.push(byte[0]);
+                    }
+                    let request = String::from_utf8_lossy(&request).into_owned();
+                    let length = request
+                        .lines()
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, v)| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    let _ = stream.read_exact(&mut vec![0u8; length]);
+                    posts.push(request.split(' ').nth(1).unwrap_or_default().to_string());
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    );
+                }
+            }
+        });
+
+        let argv: String = args.iter().map(|a| format!("{a}\x1f")).collect();
+        let out = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "tests::nested_launch_entry", "--ignored"])
+            .env_clear()
+            .env("PATH", at("real"))
+            .env(ENTRY_ARGV_ENV, argv)
+            .env(RESOLVE_WAIT_ENV, "0")
+            .env("QONTINUI_INSTALL_INTERCEPT_PORT", port)
+            .env("QONTINUI_TERMINAL_ID", "term-nested")
+            .env(PINNED_SESSION_ENV, "pin-1")
+            .env(CLAUDE_HOOK_SETTINGS_ENV, at("settings.json"))
+            .env(MCP_CONFIG_ENV, at("mcp.json"))
+            .env(POLICY_DELIVERED_SHA_ENV, "parentsha")
+            .env(POLICY_DELIVERED_FILE_ENV, "/parent/prompt")
+            .env(LAUNCH_ARGV_ENV, "[\"--from-the-parent\"]")
+            .envs(extra.iter().copied())
+            .output()
+            .unwrap();
+        done.store(true, Ordering::SeqCst);
+        let posts = server.join().unwrap();
+        let recorded = std::fs::read_to_string(at("argv")).unwrap_or_else(|e| {
+            panic!(
+                "the real tool never ran ({e}): {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+        assert!(out.status.success());
+        IdentityRun {
+            argv: recorded
+                .split_terminator('\x1f')
+                .map(str::to_string)
+                .collect(),
+            inherited: std::fs::read_to_string(at("inherited")).unwrap(),
+            posts,
+            settings: at("settings.json"),
+            mcp_config: at("mcp.json"),
+        }
+    }
+
+    /// A `claude` started inside a Claude Code session runs with its own argv
+    /// and tells the runner nothing. The same launch without a marker is
+    /// pinned, given the hook and reported, so the silence is the marker's.
+    #[cfg(unix)]
+    #[test]
+    fn identity_shim_nested_launch_is_a_passthrough() {
+        let top = identity_run(&["-p", "x"], &[]);
+        assert_eq!(
+            top.argv,
+            [
+                "-p",
+                "x",
+                "--settings",
+                &top.settings,
+                "--mcp-config",
+                &top.mcp_config,
+                "--session-id",
+                "pin-1",
+            ]
+        );
+        for path in ["/control/shim-beacon", "/control/session-open"] {
+            assert!(top.posts.iter().any(|p| p == path), "{:?}", top.posts);
+        }
+
+        for extra in [
+            &[(GUARD_ENV, "1")][..],
+            &[("CLAUDECODE", "1")][..],
+            &[("CLAUDE_CODE_CHILD_SESSION", "1")][..],
+            &[("CLAUDECODE", "1"), ("CLAUDE_CODE_CHILD_SESSION", "1")][..],
+            &[("CLAUDECODE", "")][..],
+        ] {
+            for args in [&["-p", "x"][..], &["--session-id", "own", "-p", "x"][..]] {
+                let run = identity_run(args, extra);
+                assert_eq!(run.argv, args, "{extra:?}");
+                assert!(run.posts.is_empty(), "{extra:?}: {:?}", run.posts);
+                assert_eq!(run.inherited, "unset unset unset", "{extra:?}");
+            }
+        }
     }
 }

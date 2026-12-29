@@ -190,6 +190,12 @@ struct ShimRun {
     stderr: String,
     posts: Vec<Post>,
     ran: bool,
+    /// What [`Real::Working`] recorded: the policy marker it inherited (sha,
+    /// file; `unset` when absent), then its argv.
+    real_run: Vec<String>,
+    /// The hook settings and MCP config files this run's shim was given.
+    settings: String,
+    mcp_config: String,
 }
 
 impl ShimRun {
@@ -210,17 +216,27 @@ impl ShimRun {
     }
 }
 
-/// `claude --resume sess-1` through the rendered shim in a runner-terminal
-/// environment (port, terminal id, pin, hook settings), with a 1 s resolve
-/// wait. `nested` sets an INHERITED recursion guard, as a `claude` started
-/// inside another `claude` has.
-fn run_shim(real: Real, nested: bool) -> ShimRun {
-    run_shim_with(real, nested, true)
+/// What says a run is inside another `claude`.
+#[derive(Debug, Clone, Copy)]
+enum Nesting {
+    None,
+    /// An INHERITED recursion guard: an ancestor `claude` came from a shim.
+    Guard,
+    /// Claude Code's own session markers, as its Bash tool sets them: the only
+    /// sign when the runner started the ancestor `claude` directly.
+    Markers(&'static [(&'static str, &'static str)]),
 }
 
-/// [`run_shim`], with the SessionStart hook's settings file delivered
-/// (`QONTINUI_CLAUDE_HOOK_SETTINGS`) only when `hook` is set.
-fn run_shim_with(real: Real, nested: bool, hook: bool) -> ShimRun {
+/// `claude --resume sess-1` through the rendered shim in a runner-terminal
+/// environment (port, terminal id, pin, hook settings), with a 1 s resolve
+/// wait.
+fn run_shim(real: Real, nesting: Nesting) -> ShimRun {
+    run_shim_with(real, nesting, true, &RESUME_ARGS)
+}
+
+/// [`run_shim`] with other `args`, and with the SessionStart hook's settings
+/// file delivered (`QONTINUI_CLAUDE_HOOK_SETTINGS`) only when `hook` is set.
+fn run_shim_with(real: Real, nesting: Nesting, hook: bool, args: &[&str]) -> ShimRun {
     let _serial = exe_guard();
     let tmp = tempfile::tempdir().unwrap();
     let (shim_dir, real_dir) = (tmp.path().join("shim"), tmp.path().join("real"));
@@ -237,11 +253,17 @@ fn run_shim_with(real: Real, nested: bool, hook: bool) -> ShimRun {
         }
         Real::Working => write_exe(
             &real_claude,
-            &format!("#!/bin/sh\necho ran > '{}'\n", marker.display()),
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"${{QONTINUI_POLICY_DELIVERED_SHA-unset}}\" \
+                 \"${{QONTINUI_POLICY_DELIVERED_FILE-unset}}\" \"$@\" > '{}'\n",
+                marker.display()
+            ),
         ),
     }
     let settings = tmp.path().join("hook-settings.json");
     std::fs::write(&settings, "{}").unwrap();
+    let mcp_config = tmp.path().join("mcp.json");
+    std::fs::write(&mcp_config, "{}").unwrap();
 
     let listener = BeaconListener::start();
     let path = format!(
@@ -250,16 +272,25 @@ fn run_shim_with(real: Real, nested: bool, hook: bool) -> ShimRun {
         bin.display(),
         real_dir.display()
     );
-    let mut cmd = identity_shim_cmd(&shim_dir, &RESUME_ARGS, &path, "1");
+    let mut cmd = identity_shim_cmd(&shim_dir, args, &path, "1");
     cmd.current_dir(tmp.path())
         .env("QONTINUI_INSTALL_INTERCEPT_PORT", listener.port.to_string())
         .env("QONTINUI_TERMINAL_ID", "term-launch")
-        .env("QONTINUI_PINNED_SESSION_ID", "pin-1");
+        .env("QONTINUI_PINNED_SESSION_ID", "pin-1")
+        .env("QONTINUI_MCP_CONFIG", &mcp_config)
+        .env("QONTINUI_POLICY_DELIVERED_SHA", "parentsha")
+        .env("QONTINUI_POLICY_DELIVERED_FILE", "/parent/prompt");
     if hook {
         cmd.env("QONTINUI_CLAUDE_HOOK_SETTINGS", &settings);
     }
-    if nested {
-        cmd.env("QONTINUI_INSTALL_INTERCEPT_GUARD", "1");
+    match nesting {
+        Nesting::None => {}
+        Nesting::Guard => {
+            cmd.env("QONTINUI_INSTALL_INTERCEPT_GUARD", "1");
+        }
+        Nesting::Markers(markers) => {
+            cmd.envs(markers.iter().copied());
+        }
     }
     let out = crate::process_helpers::output_with_timeout(cmd, BUDGET).unwrap();
     ShimRun {
@@ -268,6 +299,13 @@ fn run_shim_with(real: Real, nested: bool, hook: bool) -> ShimRun {
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         posts: listener.posts(),
         ran: marker.exists(),
+        real_run: std::fs::read_to_string(&marker)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect(),
+        settings: settings.display().to_string(),
+        mcp_config: mcp_config.display().to_string(),
     }
 }
 
@@ -277,7 +315,7 @@ fn run_shim_with(real: Real, nested: bool, hook: bool) -> ShimRun {
 /// the registry (`terminal::launch_failure`'s tests).
 #[test]
 fn resolve_failed_is_reported_before_the_fall_through() {
-    let run = run_shim(Real::Absent, false);
+    let run = run_shim(Real::Absent, Nesting::None);
     assert_eq!(
         run.code,
         Some(127),
@@ -306,7 +344,7 @@ fn resolve_failed_is_reported_before_the_fall_through() {
 /// true), so the failure beacon claimed a hook the shim never delivered.
 #[test]
 fn a_launch_failure_without_the_hook_reports_settings_false() {
-    let run = run_shim_with(Real::Absent, false, false);
+    let run = run_shim_with(Real::Absent, Nesting::None, false, &RESUME_ARGS);
     assert_eq!(run.code, Some(127), "{}", run.stderr);
     assert_eq!(
         run.beacon_bodies(),
@@ -319,48 +357,50 @@ fn a_launch_failure_without_the_hook_reports_settings_false() {
 /// own status, and exits with that status.
 #[test]
 fn exec_failed_is_reported_once_with_the_exec_status() {
-    let run = run_shim(Real::NotExecutable, false);
+    let run = run_shim(Real::NotExecutable, Nesting::None);
     assert_eq!(run.code, Some(126), "{}", run.stderr);
     assert!(!run.stdout.contains("NOT-EXECUTABLE-RAN"), "{}", run.stdout);
     assert_eq!(run.beacon_bodies(), [INVOKED_BODY, EXEC_FAILED_BODY]);
 }
 
-/// A nested `claude` (an INHERITED recursion guard) reports neither give-up,
+/// A nested `claude` (either sign of one) reports neither give-up,
 /// so it can never mark a parent pane that may be running fine. Each arm runs
 /// top-level first and must see the failure POST there, so the nested arm's
-/// silence is the guard's doing and not a harness that cannot see a POST.
+/// silence is the nesting check's doing and not a harness that cannot see a POST.
 #[test]
 fn a_nested_invocation_never_reports_a_launch_failure() {
     for (real, failure, code) in [
         (Real::Absent, RESOLVE_FAILED_BODY, 127),
         (Real::NotExecutable, EXEC_FAILED_BODY, 126),
     ] {
-        let top = run_shim(real, false);
+        let top = run_shim(real, Nesting::None);
         assert_eq!(
             top.failure_bodies(),
             [failure],
             "{real:?} top-level: {}",
             top.stderr
         );
-        let nested = run_shim(real, true);
-        assert_eq!(
-            nested.code,
-            Some(code),
-            "{real:?} nested: {}",
-            nested.stderr
-        );
-        assert!(
-            nested.posts.is_empty(),
-            "{real:?}: a nested invocation posts nothing at all: {:?}",
-            nested.posts
-        );
+        for nesting in [Nesting::Guard, Nesting::Markers(&[("CLAUDECODE", "1")])] {
+            let nested = run_shim(real, nesting);
+            assert_eq!(
+                nested.code,
+                Some(code),
+                "{real:?} {nesting:?}: {}",
+                nested.stderr
+            );
+            assert!(
+                nested.posts.is_empty(),
+                "{real:?} {nesting:?}: a nested invocation posts nothing at all: {:?}",
+                nested.posts
+            );
+        }
     }
 }
 
 /// A launch that works reports no failure: the `invoked` beacon alone.
 #[test]
 fn a_launch_that_works_reports_no_failure() {
-    let run = run_shim(Real::Working, false);
+    let run = run_shim(Real::Working, Nesting::None);
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     assert!(run.ran, "the real claude never ran: {}", run.stderr);
     assert_eq!(run.beacon_bodies(), [INVOKED_BODY]);
@@ -372,7 +412,7 @@ fn a_launch_that_works_reports_no_failure() {
 /// still runs.
 #[test]
 fn the_guard_passthrough_under_set_u_still_reaches_the_fall_through() {
-    let run = run_shim(Real::Absent, true);
+    let run = run_shim(Real::Absent, Nesting::Guard);
     assert!(!run.stderr.contains("unbound variable"), "{}", run.stderr);
     assert!(
         run.stderr.contains("exec: claude: not found"),
@@ -380,4 +420,50 @@ fn the_guard_passthrough_under_set_u_still_reaches_the_fall_through() {
         run.stderr
     );
     assert_eq!(run.code, Some(127), "{}", run.stderr);
+}
+
+/// A `claude` started inside a Claude Code session runs with its own argv and
+/// tells the runner nothing (plan
+/// `2026-11-06-nested-claude-rebinds-its-parent-pane`): the pane, its pin and
+/// its terminal id are the outer session's. The same launch without a marker is
+/// pinned, given the hook and reported, so the silence is the marker's.
+#[test]
+fn identity_shim_nested_launch_is_a_passthrough() {
+    let top = run_shim_with(Real::Working, Nesting::None, true, &["-p", "x"]);
+    assert_eq!(
+        top.real_run,
+        [
+            "unset",
+            "unset",
+            "-p",
+            "x",
+            "--settings",
+            &top.settings,
+            "--mcp-config",
+            &top.mcp_config,
+            "--session-id",
+            "pin-1"
+        ],
+        "{}",
+        top.stderr
+    );
+    for path in [BEACON_PATH, "/control/session-open"] {
+        assert!(top.posts.iter().any(|p| p.path == path), "{:?}", top.posts);
+    }
+
+    for nesting in [
+        Nesting::Guard,
+        Nesting::Markers(&[("CLAUDECODE", "1")]),
+        Nesting::Markers(&[("CLAUDE_CODE_CHILD_SESSION", "1")]),
+        Nesting::Markers(&[("CLAUDECODE", "1"), ("CLAUDE_CODE_CHILD_SESSION", "1")]),
+        Nesting::Markers(&[("CLAUDECODE", "")]),
+    ] {
+        for args in [&["-p", "x"][..], &["--session-id", "own", "-p", "x"][..]] {
+            let run = run_shim_with(Real::Working, nesting, true, args);
+            assert_eq!(run.code, Some(0), "{nesting:?}: {}", run.stderr);
+            assert_eq!(run.real_run[..2], ["unset", "unset"], "{nesting:?}");
+            assert_eq!(run.real_run[2..], *args, "{nesting:?}");
+            assert!(run.posts.is_empty(), "{nesting:?}: {:?}", run.posts);
+        }
+    }
 }
