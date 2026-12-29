@@ -2,3 +2,4 @@
 # time	event	batch	stem	from	to	review_id	banner	tip	extra
 2026-12-28T18:06:21Z	open	1						75b054dc3c6b9e9b4b9f3b508f7fdfd7937adefd	base=main
 2026-12-28T18:23:51Z	acquire	1	2026-12-21-kernel-pool-banner-advises-restart-for-a-self-clearing-file-cache					75b054dc3c6b9e9b4b9f3b508f7fdfd7937adefd	session=20aafc5f-44bd-4784-bba3-fec41dfcaa11 worktree=D:/qontinui-root/agent-worktrees/01a2bd44-a674-7bb2-9c6f-4fcc0d6d547d/qontinui-runner
+2026-12-29T01:08:08Z	evict	1	2026-12-21-kernel-pool-banner-advises-restart-for-a-self-clearing-file-cache	75b054dc3c6b9e9b4b9f3b508f7fdfd7937adefd	74ae08d95128628361b334aba3b4a0ed26d1f352			75b054dc3c6b9e9b4b9f3b508f7fdfd7937adefd	ref=lane-evict/2026-12-21-kernel-pool-banner-advises-restart-for-a-self-clearing-file-cache/20aafc5f evicted_session=20aafc5f-44bd-4784-bba3-fec41dfcaa11 left_on=none device=c79a07d5 worktree=D:/qontinui-root/agent-worktrees/01a2bd44-a674-7bb2-9c6f-4fcc0d6d547d/qontinui-runner
