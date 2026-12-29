@@ -39,9 +39,11 @@ pub(crate) async fn kill_tree_by_pid_async(
     pid: u32,
     budget: Duration,
 ) -> Result<TreeKillReport, String> {
-    tokio::task::spawn_blocking(move || kill_tree_by_pid(pid, budget))
-        .await
-        .map_err(|e| format!("pid {pid}: tree-kill task failed: {e}"))?
+    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        kill_tree_by_pid(pid, budget)
+    })
+    .await
+    .map_err(|e| format!("pid {pid}: tree-kill task failed: {e}"))?
 }
 
 /// End `child` and its descendants, rooted at the child's own handle.

@@ -1559,14 +1559,14 @@ impl CliOps for RealOps {
     }
 
     async fn setting(&self) -> Option<bool> {
-        tokio::task::spawn_blocking(runner_manages_cli_updates)
+        qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(runner_manages_cli_updates)
             .await
             .ok()
             .flatten()
     }
 
     async fn config_opt_out(&self) -> Option<String> {
-        tokio::task::spawn_blocking(|| {
+        qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(|| {
             let home_default = dirs_home_default();
             config_dirs().iter().find_map(|d| {
                 let settings = std::fs::read_to_string(d.join("settings.json")).ok();
@@ -1610,7 +1610,7 @@ impl CliOps for RealOps {
     }
 
     async fn non_default_channel(&self) -> Option<String> {
-        tokio::task::spawn_blocking(|| {
+        qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(|| {
             // The FIRST file that names a channel decides (the runner's own
             // `$CLAUDE_CONFIG_DIR` before `~/.claude`; no per-account dir),
             // `latest` included.
@@ -1625,7 +1625,7 @@ impl CliOps for RealOps {
     }
 
     async fn locate(&self) -> Option<NpmGlobalInstall> {
-        tokio::task::spawn_blocking(locate_npm_global_install)
+        qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(locate_npm_global_install)
             .await
             .ok()
             .flatten()
