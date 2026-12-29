@@ -329,7 +329,9 @@ jobs:
   build:
     needs: [create-release, build-python-executor]
     # Run even if build-python-executor was skipped (when include_bundled_python is false)
-    if: ${{ always() && needs.create-release.result == 'success' }}
+    # `!cancelled()`, not `always()`: a skipped need still lets this run, but
+    # cancelling the run stops it.
+    if: ${{ !cancelled() && needs.create-release.result == 'success' }}
     strategy:
       # Don't let one platform's failure cancel the others — a broken macOS leg
       # must not take down healthy Windows/Linux builds.
@@ -769,6 +771,7 @@ jobs:
         if: matrix.platform == 'ubuntu-22.04'
         uses: softprops/action-gh-release@v1
         with:
+          tag_name: v${{ needs.create-release.outputs.release_version }}
           draft: true
           prerelease: true
           files: |
@@ -782,6 +785,7 @@ jobs:
         if: runner.os == 'macOS'
         uses: softprops/action-gh-release@v1
         with:
+          tag_name: v${{ needs.create-release.outputs.release_version }}
           draft: true
           prerelease: true
           files: |
@@ -828,6 +832,7 @@ jobs:
         if: runner.os == 'Windows'
         uses: softprops/action-gh-release@v1
         with:
+          tag_name: v${{ needs.create-release.outputs.release_version }}
           draft: true
           prerelease: true
           files: |
@@ -844,10 +849,11 @@ jobs:
     # Run even when the non-blocking (continue-on-error) macOS/Linux legs fail.
     # A failed leg makes `needs.build` non-success, which was SILENTLY SKIPPING
     # this whole job — so releases never actually auto-published (v1.0.0 and
-    # v1.0.1 both had to be un-drafted by hand). `always()` lets it run; the
+    # v1.0.1 both had to be un-drafted by hand). `!cancelled()` lets it run after
+    # a failed leg while a cancelled run still stops before publishing; the
     # asset-verify step below still guarantees we never publish an assetless
     # release, keeping Windows the sole hard gate.
-    if: ${{ always() && needs.create-release.result == 'success' }}
+    if: ${{ !cancelled() && needs.create-release.result == 'success' }}
 
     steps:
       - uses: actions/checkout@v5
