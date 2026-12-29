@@ -70,6 +70,10 @@ use std::path::{Path, PathBuf};
 
 use crate::runner_close_sites::child_module_files;
 
+// In a file of its own because its fixtures spell out path attributes, and this
+// file names a script: the gen-events premise check refuses the two together.
+mod path_attribute_tests;
+
 const SITES_REL: &str = "src/runner_spawn_sites.txt";
 const SELF_FILE: &str = "runner_spawn_sites.rs";
 const CLASSES: &[&str] = &["autonomous", "operator", "helper", "exempt"];
@@ -1456,57 +1460,6 @@ fn a_test_module_in_its_own_file_is_not_a_spawn_site() {
         .map(|(file, _)| file)
         .collect();
     assert_eq!(found, vec!["door/after.rs", "door/real.rs", "shared.rs"]);
-}
-
-/// A file is scanned, never skipped, when production code may declare it in a
-/// way the scan does not resolve, or when no test attribute reaches it.
-#[test]
-fn a_file_production_code_may_declare_is_never_skipped_as_a_test_module() {
-    let spawn = "fn go() {\n    ClaudeSession::spawn(x);\n}\n";
-    let test_decl = "#[cfg(test)]\nmod t;\n";
-    for (why, door, main) in [
-        (
-            "an attribute on its item's line",
-            "#[cfg(test)] use x::Y;\nmod t;\n",
-            "",
-        ),
-        ("a compound cfg", "#[cfg(any(test, unix))]\nmod t;\n", ""),
-        (
-            "a test module moved by #[path]",
-            "#[cfg(test)]\n#[path = \"u.rs\"]\nmod t;\n",
-            "",
-        ),
-        (
-            "a production #[path]",
-            test_decl,
-            "#[path = \"./door/t.rs\"]\nmod other;\n",
-        ),
-        (
-            "a production path on a line of its own",
-            test_decl,
-            "#[cfg_attr(\n    unix,\n    path = \"door/t.rs\"\n)]\nmod other;\n",
-        ),
-        (
-            "a production inline module",
-            test_decl,
-            "mod door {\n    pub mod t;\n}\n",
-        ),
-        (
-            "a restricted visibility",
-            "#[cfg(test)]\nmod t;\n#[cfg(unix)]\npub(in crate::a) mod t;\n",
-            "",
-        ),
-    ] {
-        let sources: Sources = [("door.rs", door), ("main.rs", main), ("door/t.rs", spawn)]
-            .into_iter()
-            .map(|(file, src)| (file.to_string(), src.to_string()))
-            .collect();
-        let found = scan_sites(&sources, &BTreeMap::new());
-        assert!(
-            found.contains(&("door/t.rs".to_string(), "go".to_string())),
-            "{why}: the spawn site was skipped"
-        );
-    }
 }
 
 /// The test-module span ends at the `mod` line's own-indentation `}` — not
