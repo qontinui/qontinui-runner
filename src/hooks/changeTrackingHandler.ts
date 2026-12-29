@@ -5,6 +5,15 @@
  * Dispatches snake_case change tracking commands to a ChangeTracker instance.
  */
 
+import { capDiff, type SemanticDiff } from "@qontinui/ui-bridge/ai";
+
+/**
+ * How many entries of each change list a buffered diff is answered with: the
+ * SDK's own door default. Its buffer keeps every diff uncapped, with an empty
+ * summary, so a non-draining read has to cap (and so summarize) what it serves.
+ */
+const BUFFERED_DIFF_CAP = 20;
+
 // ---------------------------------------------------------------------------
 // Minimal interface describing the ChangeTracker methods used by dispatch.
 // ---------------------------------------------------------------------------
@@ -19,14 +28,8 @@ export interface ChangeTrackerLike {
   waitForChange(predicate: unknown, options?: unknown): Promise<unknown>;
   categorizeLastDiff(): { diff: unknown } | null;
   scopedDiffFromBookmark(bookmarkName: string, scope: string): unknown;
-  summarizeDiff(
-    diff: unknown,
-    options: {
-      budget: number;
-      includeIds?: boolean;
-      includeCategory?: boolean;
-    },
-  ): string;
+  summarizeLastDiff(options: SummaryOptions): string | null;
+  summarizeDiffFromBookmark(name: string, options: SummaryOptions): string | null;
   enableBuffer(): void;
   disableBuffer(): void;
   drainBuffer(): unknown;
@@ -42,6 +45,41 @@ export interface ChangeTrackerLike {
    * `[]` when the method is absent.
    */
   peekBuffer?(): unknown[];
+}
+
+export interface SummaryOptions {
+  budget: number;
+  includeIds?: boolean;
+  includeCategory?: boolean;
+}
+
+/** `entry` with its diff capped; a route-change entry has none and passes through. */
+function cappedEntry<T extends { diff?: unknown }>(entry: T): T {
+  return entry.diff
+    ? { ...entry, diff: capDiff(entry.diff as SemanticDiff, BUFFERED_DIFF_CAP) }
+    : entry;
+}
+
+/** {@link cappedEntry}, keeping `id`'s own rows even when they fall past the cap. */
+function cappedEntryFor<T extends { diff?: unknown }>(entry: T, id: string): T {
+  if (!entry.diff) return entry;
+  const full = entry.diff as SemanticDiff;
+  const capped = capDiff(full, BUFFERED_DIFF_CAP);
+  const keep = <E extends { elementId?: string }>(all: E[], shown: E[]): E[] => [
+    ...shown,
+    ...all.slice(shown.length).filter((e) => e.elementId === id),
+  ];
+  return {
+    ...entry,
+    diff: {
+      ...capped,
+      changes: {
+        appeared: keep(full.changes.appeared, capped.changes.appeared),
+        disappeared: keep(full.changes.disappeared, capped.changes.disappeared),
+        modified: keep(full.changes.modified, capped.changes.modified),
+      },
+    },
+  };
 }
 
 /** Dependencies needed only for the `structured_changes` command. */
@@ -121,25 +159,15 @@ export async function handleChangeTrackingCommand(
       return null;
     }
     case "summarize_diff": {
-      const sumBody = payload as {
-        budget: number;
-        includeIds?: boolean;
-        includeCategory?: boolean;
-        fromBookmark?: string;
-      };
-      const diff = sumBody.fromBookmark
-        ? ct.diffFromBookmark(sumBody.fromBookmark)
-        : (ct.categorizeLastDiff()?.diff ?? null);
-      if (!diff) {
-        return { summary: "No changes detected" };
-      }
-      return {
-        summary: ct.summarizeDiff(diff, {
-          budget: sumBody.budget,
-          includeIds: sumBody.includeIds,
-          includeCategory: sumBody.includeCategory,
-        }),
-      };
+      const { fromBookmark, budget, includeIds, includeCategory } =
+        payload as unknown as SummaryOptions & { fromBookmark?: string };
+      // The SDK's summarizers read the UNCAPPED diff; summarizing a diff a door
+      // answered would drop whatever sits past its cap.
+      const options = { budget, includeIds, includeCategory };
+      const summary = fromBookmark
+        ? ct.summarizeDiffFromBookmark(fromBookmark, options)
+        : ct.summarizeLastDiff(options);
+      return { summary: summary ?? "No changes detected" };
     }
     case "structured_changes": {
       const scPayload = payload as { fromBookmark?: string };
@@ -193,8 +221,11 @@ export async function handleChangeTrackingCommand(
         (payload.params as { since?: string | number; limit?: string | number } | undefined) ?? {};
       const since = Number(params.since ?? 0);
       const limit = Number(params.limit ?? 100);
-      const buffer = (ct.peekBuffer?.() ?? []) as Array<{ recordedAt: number }>;
-      const events = buffer.filter((e) => e.recordedAt > since).slice(-limit);
+      const buffer = (ct.peekBuffer?.() ?? []) as Array<{ recordedAt: number; diff?: unknown }>;
+      const events = buffer
+        .filter((e) => e.recordedAt > since)
+        .slice(-limit)
+        .map(cappedEntry);
       return { events, count: events.length };
     }
     case "get_element_history": {
@@ -243,9 +274,10 @@ export async function handleChangeTrackingCommand(
       };
 
       const buffer = (ct.peekBuffer?.() ?? []) as CandidateEntry[];
-      return buffer.filter(
-        (e) => e.type !== "route-change" && mentionsId(e.diff),
-      );
+      // Matched on the uncapped lists, so an id past the cap is still found.
+      return buffer
+        .filter((e) => e.type !== "route-change" && mentionsId(e.diff))
+        .map((e) => cappedEntryFor(e, id));
     }
     default:
       return undefined;
