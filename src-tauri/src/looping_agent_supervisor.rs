@@ -392,21 +392,25 @@ async fn observe_slot_holder(
 
 /// The last slot-holder view per agent: `agent_id -> SlotHolderView`, served
 /// as `LoopingAgentStatus.slotHolder`. With more than one held slot it is the
-/// LAST slot walked this tick.
+/// last slot found Held in the walk.
 ///
 /// Cleared whenever the agent is not currently looking at a held slot: on
-/// acquire, on a clean stop, on an `Unavailable` acquire, on an agent-registry
-/// refusal, and when the slot cannot be named (no role / tenant / session
-/// registry). So the field is `None` whenever this runner holds the slot, has
-/// not yet observed a Held, or could not look this tick — never a stale holder.
+/// acquire, on a clean stop, on an `Unavailable` acquire when no earlier slot
+/// in that walk was Held, on an `acquire_permitted` refusal (agent registry, device
+/// drain, spawn backoff, orphan cooldown), and when the slot
+/// cannot be named (no role / tenant / session registry). So the field is
+/// `None` whenever this runner holds the slot or no slot could be observed
+/// this tick. A view can be up to about one lease TTL old;
+/// `observedAtUnixMs` says when it was observed.
 static LAST_SLOT_HOLDER: Mutex<Option<HashMap<String, SlotHolderView>>> = Mutex::new(None);
 
 /// The last-LOGGED holder per agent per slot resource key — the INFO edge.
 /// Kept apart from `LAST_SLOT_HOLDER` because the edge must be per slot: a
 /// per-agent memo compared slot 1's holder against slot 0's and logged a
-/// "change" on every tick once two slots were held. Cleared only on acquire
-/// and clean stop (so the next Held logs again), NOT on a coord blip — a
-/// transient `Unavailable` must not re-log an unchanged holder.
+/// "change" on every tick once two slots were held. Cleared on acquire and
+/// clean stop (so the next Held logs again), and pruned to the walked keys
+/// after a walk in which every slot was Held. An `Unavailable` acquire never
+/// touches it, so a transient one does not re-log an unchanged holder.
 static LAST_LOGGED_HOLDER: Mutex<Option<HashMap<String, HolderViewsByKey>>> = Mutex::new(None);
 
 fn last_slot_holder_for(agent_id: &str) -> Option<SlotHolderView> {
@@ -428,6 +432,14 @@ fn forget_slot_holder(agent_id: &str) {
     let mut guard = LAST_LOGGED_HOLDER.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = guard.as_mut() {
         map.remove(agent_id);
+    }
+}
+
+/// Keep only the INFO-memo entries for `walked` resource keys.
+fn prune_logged_holder_keys(agent_id: &str, walked: &[String]) {
+    let mut guard = LAST_LOGGED_HOLDER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(per_key) = guard.as_mut().and_then(|m| m.get_mut(agent_id)) {
+        holder::retain_holder_keys(per_key, walked);
     }
 }
 
@@ -1885,6 +1897,9 @@ async fn reconcile_slot_lease(
         return NOT_HELD;
     }
     let mut outcomes: Vec<(u32, lease::AcquireOutcome)> = Vec::new();
+    // Keys found Held this walk: a later `Unavailable` must not erase a holder
+    // just observed, and the INFO memo is pruned to the keys walked.
+    let mut walked_held: Vec<String> = Vec::new();
     for slot in lease::candidate_slots(effective.slots, None) {
         let resource_key = lease::slot_resource_key(&tenant_id.to_string(), role, slot);
         let outcome = crate::looping_agent_coord::acquire_slot(
@@ -1953,6 +1968,7 @@ async fn reconcile_slot_lease(
                     ),
                 }
                 note_slot_holder(agent_id, view);
+                walked_held.push(resource_key.clone());
                 false
             }
             lease::AcquireOutcome::Unavailable(e) => {
@@ -1964,7 +1980,11 @@ async fn reconcile_slot_lease(
                     error = %e,
                     "looping_agent_supervisor: slot acquire unavailable — not spawning"
                 );
-                clear_slot_holder_status(agent_id);
+                // A held slot 0 followed by an unreachable slot 1 still has
+                // an observed holder to show.
+                if !holder::walk_saw_held(&outcomes) {
+                    clear_slot_holder_status(agent_id);
+                }
                 true
             }
             // `spawn_permitted` already covered Acquired.
@@ -1974,6 +1994,12 @@ async fn reconcile_slot_lease(
         if stop {
             break;
         }
+    }
+    // Every walked slot was Held: drop memo entries for keys no longer walked
+    // (the slot count shrank), so a later regrowth logs again. A walk that was
+    // cut short says nothing about the keys it never reached.
+    if holder::walk_all_held(&outcomes) {
+        prune_logged_holder_keys(agent_id, &walked_held);
     }
     lease::LeaseTick::walked(lease::walk_verdict(&outcomes))
 }
