@@ -1452,7 +1452,7 @@ fn prepare_coord_credential_publish(
 /// This device's id: the `QONTINUI_MACHINE_ID` env override first
 /// (multi-instance / test), else `machine.json`. Reads a file, so a pass calls
 /// it on the blocking pool ([`PASS_BOUND`]).
-fn local_device_id() -> Option<String> {
+pub(crate) fn local_device_id() -> Option<String> {
     std::env::var("QONTINUI_MACHINE_ID")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -8364,7 +8364,7 @@ fn persist_cognito_refresh(
 /// behaviour change: the refresher used to ignore `web_integration.enabled`
 /// and now falls back to the relay's base instead. Otherwise `("", None)`:
 /// callers keep their empty-means-unconfigured guard.
-fn resolve_pair_base(
+pub(crate) fn resolve_pair_base(
     settings: &crate::settings::Settings,
 ) -> (String, Option<crate::api_config::ApiBaseUrlArm>) {
     if let Some((url, arm)) = crate::api_config::configured_api_base_from(settings) {
@@ -8848,6 +8848,14 @@ async fn refresher_loop(
             return;
         };
         let wait = wait_for_pass_result(result, &mut backoff, chrono::Utc::now().timestamp());
+        // Every automatic recovery has had its turn: if the credential is still
+        // unusable, collect a re-pair an operator authorized on the web. It
+        // finishes in its own task, so stopping this refresher does not lose a
+        // collected code (exiting the process still can).
+        tokio::select! {
+            _ = shutdown_rx.changed() => continue,
+            () = crate::mcp::pending_redeem::claim_after_pass() => {}
+        }
         if wait_with_signals(wait, &mut shutdown_rx, &mut kick_rx).await {
             info!("Device-JWT refresher shutting down");
             return;
@@ -15030,7 +15038,7 @@ mod tenant_slot_refresh_tests {
             ("src/commands/auth.rs", "async fn finalize_signed_in("),
             (
                 "src/commands/web_integration.rs",
-                "pub async fn redeem_pair_code(",
+                "pub(crate) async fn persist_redeemed_pairing(",
             ),
         ] {
             // From CARGO_MANIFEST_DIR, never the CWD: a test binary can be run

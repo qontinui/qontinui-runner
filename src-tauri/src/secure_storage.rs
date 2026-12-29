@@ -634,6 +634,15 @@ struct StoredTokens {
     /// per-tenant slots are refreshed independently by the per-slot pass.
     #[serde(default)]
     device_machine_key: Option<String>,
+    /// device id → the newest device JWT held for it that qontinui-web's
+    /// `pending-redeem` door would accept ([`pending_redeem_anchor_claims`]),
+    /// kept after the slot it came from is cleared. It is what a runner whose
+    /// credential died presents to collect a re-pair an operator authorized
+    /// (`mcp::pending_redeem`); no other caller may use it as a bearer.
+    /// Maintained by [`Self::remember_redeem_anchors`] on every write. A full
+    /// sign-out wipes it. `#[serde(default)]` keeps older `.enc` files reading.
+    #[serde(default)]
+    redeem_anchors: std::collections::BTreeMap<String, String>,
     /// Whether the operator has explicitly logged out of the INTERACTIVE
     /// session while leaving the autonomy credentials in place.
     ///
@@ -672,6 +681,85 @@ struct StoredTokens {
     /// themselves.
     #[serde(default)]
     interactive_signed_out: bool,
+}
+
+/// What [`SecureStorage::store_unattended_pairing`] stores.
+pub struct UnattendedPairing<'a> {
+    pub tenant_id: uuid::Uuid,
+    /// The device JWT the pairing minted.
+    pub token: &'a str,
+    /// The tenant is the default binding, so the legacy `access_token` slot
+    /// takes the JWT too.
+    pub is_default: bool,
+    pub device_id: Option<&'a str>,
+    pub device_machine_key: Option<&'a str>,
+}
+
+/// How long past `exp` qontinui-web's `pending-redeem` door accepts a device JWT
+/// (`PENDING_REDEEM_EXPIRED_GRACE`).
+pub const REDEEM_ANCHOR_GRACE_SECS: i64 = 30 * 24 * 3600;
+
+/// What a device JWT says about itself, once it has the shape the
+/// `pending-redeem` door requires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedeemAnchorClaims {
+    pub device_id: uuid::Uuid,
+    pub exp: i64,
+}
+
+/// `Some` when `token` is a paired device's own JWT as coord mints it:
+/// `sub_type` `device`, `sub` `device:<device_id>`, a `user_id`, and a
+/// `mint_provenance` that is absent or `paired`. Decoded, NOT verified: web
+/// verifies the signature. An agent token, a push token, a bootstrap-minted JWT
+/// or an opaque legacy token is `None`, because web refuses each of them.
+pub fn pending_redeem_anchor_claims(token: &str) -> Option<RedeemAnchorClaims> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let payload = token.trim().split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let text = |k: &str| claims.get(k).and_then(|v| v.as_str());
+    let device_id = text("device_id")?;
+    let well_formed = text("sub_type") == Some("device")
+        && text("sub").and_then(|s| s.strip_prefix("device:")) == Some(device_id)
+        && text("user_id").is_some_and(|u| uuid::Uuid::parse_str(u).is_ok())
+        && match claims.get("mint_provenance") {
+            None | Some(serde_json::Value::Null) => true,
+            Some(p) => p.as_str() == Some("paired"),
+        };
+    if !well_formed {
+        return None;
+    }
+    Some(RedeemAnchorClaims {
+        device_id: uuid::Uuid::parse_str(device_id).ok()?,
+        exp: claims.get("exp")?.as_i64()?,
+    })
+}
+
+impl StoredTokens {
+    /// Fold the live device-JWT slots into `redeem_anchors`: per device the
+    /// token with the latest `exp` stays, and one past the grace window is
+    /// dropped.
+    fn remember_redeem_anchors(&mut self) {
+        let oldest_exp = chrono::Utc::now().timestamp() - REDEEM_ANCHOR_GRACE_SECS;
+        let held = std::mem::take(&mut self.redeem_anchors).into_values();
+        let slots = self
+            .access_token
+            .iter()
+            .chain(self.tenant_device_jwts.values())
+            .cloned();
+        let mut newest = std::collections::BTreeMap::<String, (i64, String)>::new();
+        for token in held.chain(slots) {
+            let Some(claims) = pending_redeem_anchor_claims(&token) else {
+                continue;
+            };
+            let device = claims.device_id.to_string();
+            let known = newest.get(&device).map_or(oldest_exp, |(exp, _)| *exp);
+            if claims.exp > known {
+                newest.insert(device, (claims.exp, token.trim().to_string()));
+            }
+        }
+        self.redeem_anchors = newest.into_iter().map(|(d, (_, t))| (d, t)).collect();
+    }
 }
 
 /// The credentials the store held at one moment, taken by a background mint
@@ -1007,6 +1095,19 @@ impl SecureStorage {
         Ok(())
     }
 
+    /// The newest device JWT held for `device_id`, expired or not, that
+    /// qontinui-web's `pending-redeem` door would accept. Read from the live
+    /// slots and the kept anchors, so a store no write has touched since the
+    /// upgrade answers too.
+    pub fn pending_redeem_anchor(&self, device_id: &str) -> Result<Option<String>> {
+        let Ok(device_id) = uuid::Uuid::parse_str(device_id.trim()) else {
+            return Ok(None);
+        };
+        let mut tokens = self.load_tokens()?;
+        tokens.remember_redeem_anchors();
+        Ok(tokens.redeem_anchors.remove(&device_id.to_string()))
+    }
+
     /// The advisory lock file beside the store: `auth_tokens.enc.lock`.
     fn lock_path(&self) -> PathBuf {
         self.lock_file.clone()
@@ -1039,7 +1140,11 @@ impl SecureStorage {
     ) -> Result<R> {
         let _guard = self.lock_store()?;
         let mut tokens = load(self)?;
+        // Before AND after: a slot this write clears is remembered, and so is
+        // one it stores.
+        tokens.remember_redeem_anchors();
         let out = modify(&mut tokens);
+        tokens.remember_redeem_anchors();
         self.save_tokens(&tokens)?;
         Ok(out)
     }
@@ -1057,9 +1162,49 @@ impl SecureStorage {
         if !unchanged(&tokens) {
             return Ok(false);
         }
+        tokens.remember_redeem_anchors();
         modify(&mut tokens);
+        tokens.remember_redeem_anchors();
         self.save_tokens(&tokens)?;
         Ok(true)
+    }
+
+    /// Store everything a pairing answered with in ONE locked write, unless the
+    /// local user has signed out: the sign-out marker is read under the store
+    /// lock, so no sign-out can land between that check and the write.
+    /// `Ok(false)` = signed out, nothing stored. Refuses over an unreadable
+    /// store, like every background write.
+    pub fn store_unattended_pairing(&self, pairing: &UnattendedPairing<'_>) -> Result<bool> {
+        let stored = self.locked_write_if(
+            |now| !now.interactive_signed_out,
+            |tokens| {
+                tokens.tenant_device_jwts.insert(
+                    Self::tenant_device_jwt_key(&pairing.tenant_id),
+                    pairing.token.trim().to_string(),
+                );
+                if pairing.is_default {
+                    tokens.access_token = Some(pairing.token.to_string());
+                    tokens.refresh_token = Some(String::new());
+                }
+                if let Some(id) = pairing.device_id {
+                    tokens.device_id = Some(id.to_string());
+                }
+                if let Some(key) = pairing.device_machine_key {
+                    tokens.device_machine_key = Some(key.to_string());
+                }
+            },
+        )?;
+        if stored {
+            info!(
+                "Unattended pairing stored in secure file storage (tenant={} default={} \
+                 machine_key={} {})",
+                pairing.tenant_id,
+                pairing.is_default,
+                pairing.device_machine_key.is_some(),
+                process_attribution()
+            );
+        }
+        Ok(stored)
     }
 
     /// The credentials the store holds now. See [`CredentialSnapshot`].
@@ -1313,6 +1458,7 @@ impl SecureStorage {
         // NOT touch these, so autonomy survives a default logout.
         tokens.device_machine_key = None;
         tokens.agent_machine_key = None;
+        tokens.redeem_anchors.clear();
         // Belt-and-braces: with every credential gone the presence check
         // already reports signed-out, but keep the flag consistent so a
         // partially-failed wipe can't leave the UI showing signed-in.
@@ -1946,6 +2092,7 @@ impl SecureStorage {
         }
         let _guard = self.lock_store()?;
         let mut tokens = self.load_tokens_for_write()?;
+        tokens.remember_redeem_anchors();
         let mut out = Vec::with_capacity(expected.len());
         for (tenant_id, observed) in expected {
             let key = Self::tenant_device_jwt_key(tenant_id);
@@ -2251,6 +2398,123 @@ mod tests {
         // Clean up any existing file from previous test runs
         let _ = fs::remove_file(&storage_path);
         SecureStorage::with_path(storage_path).unwrap()
+    }
+
+    const ANCHOR_DEVICE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+    fn unsigned_jwt(claims: &serde_json::Value) -> String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+        format!("e30.{payload}.sig")
+    }
+
+    fn anchor_claims(device: &str, exp: i64) -> serde_json::Value {
+        serde_json::json!({
+            "sub": format!("device:{device}"),
+            "sub_type": "device",
+            "device_id": device,
+            "user_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            "mint_provenance": "paired",
+            "exp": exp,
+        })
+    }
+
+    fn device_jwt_expiring(device: &str, exp: i64) -> String {
+        unsigned_jwt(&anchor_claims(device, exp))
+    }
+
+    /// The door's accept rule, claim by claim.
+    #[test]
+    fn redeem_anchor_claims_accept_only_a_paired_devices_own_jwt() {
+        let with = |key: &str, value: Option<serde_json::Value>| {
+            let mut c = anchor_claims(ANCHOR_DEVICE, 1_800_000_000);
+            match value {
+                Some(v) => c[key] = v,
+                None => {
+                    c.as_object_mut().unwrap().remove(key);
+                }
+            }
+            pending_redeem_anchor_claims(&unsigned_jwt(&c))
+        };
+        let expected = RedeemAnchorClaims {
+            device_id: ANCHOR_DEVICE.parse().unwrap(),
+            exp: 1_800_000_000,
+        };
+        assert_eq!(
+            with("exp", Some(1_800_000_000.into())),
+            Some(expected.clone())
+        );
+        assert_eq!(with("mint_provenance", None), Some(expected));
+        for (key, value) in [
+            ("mint_provenance", Some("bootstrap".into())),
+            ("sub_type", Some("agent".into())),
+            ("sub_type", None),
+            ("sub", Some("push:abc".into())),
+            (
+                "sub",
+                Some("device:dddddddd-dddd-4ddd-8ddd-dddddddddddd".into()),
+            ),
+            ("user_id", None),
+            ("user_id", Some("not-a-uuid".into())),
+            ("device_id", None),
+            ("exp", None),
+        ] {
+            assert_eq!(with(key, value.clone()), None, "{key} = {value:?}");
+        }
+        assert_eq!(pending_redeem_anchor_claims("qontinui_runner_opaque"), None);
+    }
+
+    /// The anchor outlives every clear but a full sign-out, the newest token
+    /// wins, another device's is never served, and a dead one is dropped.
+    #[test]
+    fn the_redeem_anchor_survives_slot_clears_and_not_a_full_sign_out() {
+        let storage = create_test_storage("redeem_anchor_lifecycle");
+        let now = chrono::Utc::now().timestamp();
+        let tenant = uuid::Uuid::new_v4();
+        let other = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+        let anchor = |s: &SecureStorage| s.pending_redeem_anchor(ANCHOR_DEVICE).unwrap();
+        assert_eq!(anchor(&storage), None);
+
+        let past_grace = device_jwt_expiring(ANCHOR_DEVICE, now - REDEEM_ANCHOR_GRACE_SECS - 60);
+        storage.store_tokens(&past_grace, "").unwrap();
+        assert_eq!(anchor(&storage), None);
+
+        let older = device_jwt_expiring(ANCHOR_DEVICE, now - 7200);
+        let newer = device_jwt_expiring(ANCHOR_DEVICE, now - 3600);
+        storage.store_tenant_device_jwt(&tenant, &newer).unwrap();
+        storage.store_tokens(&older, "").unwrap();
+        assert_eq!(anchor(&storage), Some(newer.clone()));
+        assert_eq!(storage.pending_redeem_anchor(other).unwrap(), None);
+        assert_eq!(storage.pending_redeem_anchor("not-a-uuid").unwrap(), None);
+
+        storage
+            .clear_tenant_device_jwts_if_unchanged(&[(tenant, newer.clone())])
+            .unwrap();
+        storage.clear_interactive_session().unwrap();
+        assert_eq!(anchor(&storage), Some(newer));
+
+        storage.clear_tokens().unwrap();
+        assert_eq!(anchor(&storage), None);
+    }
+
+    /// A store written before the anchors existed: the first write on this build
+    /// may be the one that clears the slot, and the token is still remembered.
+    #[test]
+    fn a_slot_cleared_by_the_first_write_is_remembered() {
+        let storage = create_test_storage("redeem_anchor_upgrade");
+        let tenant = uuid::Uuid::new_v4();
+        let token = device_jwt_expiring(ANCHOR_DEVICE, chrono::Utc::now().timestamp() - 60);
+        let mut tokens = StoredTokens::default();
+        tokens
+            .tenant_device_jwts
+            .insert(SecureStorage::tenant_device_jwt_key(&tenant), token.clone());
+        storage.save_tokens(&tokens).unwrap();
+        storage.clear_tenant_device_jwt(&tenant).unwrap();
+        assert_eq!(storage.get_tenant_device_jwt(&tenant).unwrap(), None);
+        assert_eq!(
+            storage.pending_redeem_anchor(ANCHOR_DEVICE).unwrap(),
+            Some(token)
+        );
     }
 
     #[test]

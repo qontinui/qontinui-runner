@@ -913,9 +913,7 @@ pub async fn redeem_pair_code(
     code: String,
     backend_url: Option<String>,
 ) -> Result<RedeemPairCodeResponse, String> {
-    use qontinui_runner_lib::pair::{
-        pair_with_pair_code, persist_pairing, read_device_id_from_disk,
-    };
+    use qontinui_runner_lib::pair::{pair_with_pair_code, read_device_id_from_disk};
 
     let code_trimmed = code.trim().to_string();
     if code_trimmed.is_empty() {
@@ -969,32 +967,7 @@ pub async fn redeem_pair_code(
     .await
     .map_err(|e| format!("pair-code redeem task panicked: {e}"))??;
 
-    // Parse the tenant_id off the response so we can pass it through to
-    // persist_pairing.
-    let tenant_id_str = resp
-        .tenant_id
-        .as_deref()
-        .ok_or_else(|| "server omitted tenant_id in pair-code redeem response".to_string())?;
-    let tenant_id = uuid::Uuid::parse_str(tenant_id_str.trim())
-        .map_err(|e| format!("server returned malformed tenant_id: {e}"))?;
-
-    // Blocking file + lock I/O (it may wait on a heartbeat reconcile): off the runtime.
-    let resp_for_persist = resp.clone();
-    let persisted = spawn_blocking_tracked(move || persist_pairing(&resp_for_persist, tenant_id))
-        .await
-        .map_err(|e| format!("persist pairing task panicked: {e}"))?
-        .map_err(|e| format!("persist pairing: {}", e))?;
-    notify_tenant_bindings_changed();
-
-    // A NEW credential is in `tenant_id`'s slot (and in the legacy slot when that
-    // tenant is the default), so every rejection coord recorded against the OLD
-    // one is spent. Without this, re-pairing by code on `dark(upstream_401)`
-    // stores a working credential and the next refresher pass re-reads the stale
-    // streak and republishes `dark`. Same derivation as `finalize_signed_in`.
-    crate::mcp::device_jwt_refresher::retire_rejection_streaks_after_pairing(
-        tenant_id,
-        crate::auth::default_binding_tenant(),
-    );
+    let persisted = persist_redeemed_pairing(&resp, RedeemedBy::LocalUser).await?;
 
     // Redeeming a pair code IS an explicit interactive credential acquisition —
     // the operator typed a code that a signed-in web session minted — so it ends
@@ -1018,6 +991,82 @@ pub async fn redeem_pair_code(
         warn!("redeem_pair_code: could not clear the interactive sign-out marker: {e}");
     }
 
+    bring_online_after_redeem("redeem_pair_code").await;
+
+    let response_device_id = resp.device_id.clone().unwrap_or_else(|| device_id.clone());
+    let tenant_id = resp.tenant_id.unwrap_or_default();
+
+    info!(
+        "redeem_pair_code: device paired (user_id={}, tenant_id={}, device_id={}, dmk_stored={})",
+        resp.user_id, tenant_id, response_device_id, persisted.dmk_stored
+    );
+
+    Ok(RedeemPairCodeResponse {
+        user_id: resp.user_id,
+        tenant_id,
+        device_id: response_device_id,
+        dmk_stored: persisted.dmk_stored,
+    })
+}
+
+/// Who a redeem acts for, which decides how its pairing may be stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RedeemedBy {
+    /// Someone typed the code into this runner. It may rebuild an unreadable
+    /// credential store, and it ends a local logout.
+    LocalUser,
+    /// An operator authorized it on qontinui-web, with nobody at this runner.
+    /// It may do neither.
+    WebOperator,
+}
+
+/// Store the pairing a redeemed code answered with: the half every redeem door
+/// shares before it goes online ([`bring_online_after_redeem`]). The doors are
+/// [`redeem_pair_code`] and the background `mcp::pending_redeem`.
+///
+/// The interactive sign-out marker is NOT touched here: only the interactive
+/// door may end a local logout, and `RedeemedBy::WebOperator` stores nothing
+/// over one.
+pub(crate) async fn persist_redeemed_pairing(
+    resp: &qontinui_runner_lib::pair::PairCompleteResponse,
+    by: RedeemedBy,
+) -> Result<qontinui_runner_lib::pair::PairingPersisted, String> {
+    use qontinui_runner_lib::pair::{persist_pairing, persist_pairing_unattended};
+
+    let tenant_id_str = resp
+        .tenant_id
+        .as_deref()
+        .ok_or_else(|| "server omitted tenant_id in pair-code redeem response".to_string())?;
+    let tenant_id = uuid::Uuid::parse_str(tenant_id_str.trim())
+        .map_err(|e| format!("server returned malformed tenant_id: {e}"))?;
+
+    // Blocking file + lock I/O (it may wait on a heartbeat reconcile): off the runtime.
+    let resp_for_persist = resp.clone();
+    let persisted = spawn_blocking_tracked(move || match by {
+        RedeemedBy::LocalUser => persist_pairing(&resp_for_persist, tenant_id),
+        RedeemedBy::WebOperator => persist_pairing_unattended(&resp_for_persist, tenant_id),
+    })
+    .await
+    .map_err(|e| format!("persist pairing task panicked: {e}"))?
+    .map_err(|e| format!("persist pairing: {e}"))?;
+    notify_tenant_bindings_changed();
+
+    // A NEW credential is in `tenant_id`'s slot (and in the legacy slot when that
+    // tenant is the default), so every rejection coord recorded against the OLD
+    // one is spent. Without this, re-pairing by code on `dark(upstream_401)`
+    // stores a working credential and the next refresher pass re-reads the stale
+    // streak and republishes `dark`. Same derivation as `finalize_signed_in`.
+    crate::mcp::device_jwt_refresher::retire_rejection_streaks_after_pairing(
+        tenant_id,
+        crate::auth::default_binding_tenant(),
+    );
+    Ok(persisted)
+}
+
+/// Bring the runner online on a pairing [`persist_redeemed_pairing`] stored:
+/// promote the tier, then kick the relay and the refresher. `caller` names the
+/// door in the logs.
+pub(crate) async fn bring_online_after_redeem(caller: &str) {
     // Promote to Tier 2 (qontinui_account) now that a device JWT is in
     // hand. Redeeming a pair code IS a cloud-account bind, so the runner
     // must leave Tier Local for the WS relay to come online. Defensive:
@@ -1039,12 +1088,12 @@ pub async fn redeem_pair_code(
     match settings::promote_tier_to_account() {
         Ok((qontinui_runner_lib::profiles::TierWrite::Written, path)) => {
             info!(
-                "redeem_pair_code: promoted runner to Tier QontinuiAccount in {}",
+                "{caller}: promoted runner to Tier QontinuiAccount in {}",
                 path.display()
             );
         }
         Ok((qontinui_runner_lib::profiles::TierWrite::Unchanged, _)) => {
-            debug!("redeem_pair_code: runner already at Tier QontinuiAccount — no settings write");
+            debug!("{caller}: runner already at Tier QontinuiAccount — no settings write");
         }
         Ok((qontinui_runner_lib::profiles::TierWrite::SkippedSecondary, _)) => {
             // A secondary must never write the shared settings.json (it would
@@ -1056,13 +1105,13 @@ pub async fn redeem_pair_code(
             // inferred promotion, and that precedence must not be inverted.
             if settings::in_memory_tier().is_none() {
                 settings::set_in_memory_tier(settings::RunnerTier::QontinuiAccount);
-                warn!("redeem_pair_code: secondary runner — applying tier in-memory only, skipping the settings.json write");
+                warn!("{caller}: secondary runner — applying tier in-memory only, skipping the settings.json write");
             } else {
-                warn!("redeem_pair_code: secondary runner with an explicit runtime tier override — leaving it alone");
+                warn!("{caller}: secondary runner with an explicit runtime tier override — leaving it alone");
             }
         }
         Err(e) => {
-            warn!("redeem_pair_code: tier promotion persist failed (continuing): {e}");
+            warn!("{caller}: tier promotion persist failed (continuing): {e}");
         }
     }
 
@@ -1078,21 +1127,7 @@ pub async fn redeem_pair_code(
     // to a connected relay just re-evaluates its idle gate.
     crate::mcp::backend_relay::commands::kick_cloud_relay().await;
     crate::mcp::device_jwt_refresher::commands::kick_device_jwt_refresher().await;
-    info!("redeem_pair_code: kicked relay + device-JWT refresher to pick up the fresh pairing");
-
-    let response_device_id = resp.device_id.clone().unwrap_or_else(|| device_id.clone());
-
-    info!(
-        "redeem_pair_code: device paired (user_id={}, tenant_id={}, device_id={}, dmk_stored={})",
-        resp.user_id, tenant_id_str, response_device_id, persisted.dmk_stored
-    );
-
-    Ok(RedeemPairCodeResponse {
-        user_id: resp.user_id,
-        tenant_id: tenant_id_str.to_string(),
-        device_id: response_device_id,
-        dmk_stored: persisted.dmk_stored,
-    })
+    info!("{caller}: kicked relay + device-JWT refresher to pick up the fresh pairing");
 }
 
 /// Tauri plugin exposing all web-integration commands.
@@ -1583,7 +1618,7 @@ mod tenant_bindings_event_tests {
             ("src/commands/auth.rs", "async fn finalize_signed_in("),
             (
                 "src/commands/web_integration.rs",
-                "pub async fn redeem_pair_code(",
+                "pub(crate) async fn persist_redeemed_pairing(",
             ),
         ] {
             // Production code only, so the item can never be found in this

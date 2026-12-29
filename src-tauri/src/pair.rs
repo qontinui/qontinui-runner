@@ -3316,8 +3316,45 @@ pub fn pair_with_pair_code(
     code: &str,
     device_id: &str,
 ) -> Result<PairCompleteResponse, String> {
+    try_pair_with_pair_code(base, code, device_id).map_err(|e| e.message)
+}
+
+/// Why a pair-code redeem failed. `message` may embed the code (its URL does).
+#[derive(Clone, PartialEq, Eq)]
+pub struct PairCodeError {
+    pub message: String,
+    /// The same code may still redeem: web never answered, or answered that it
+    /// or coord is unavailable. Web spends a code only when coord has paired.
+    pub transient: bool,
+}
+
+/// Can the same code outlive this redeem answer? A 5xx means web or coord could
+/// not serve the redeem, except for the 502s that relay a decision: coord's own
+/// 4xx (web names it in `coord_status`) and a pairing coord made for another
+/// device. Every other refusal names the code or the device.
+fn pair_code_failure_is_transient(status: u16, body: &str) -> bool {
+    let outage = |s: u64| matches!(s, 408 | 429 | 500..=599);
+    if !outage(status.into()) {
+        return false;
+    }
+    let body: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+    let relayed = body.get("coord_status").and_then(|v| v.as_u64());
+    relayed.is_none_or(outage)
+        && body.get("error").and_then(|v| v.as_str()) != Some("coord_device_mismatch")
+}
+
+/// [`pair_with_pair_code`], saying whether a failure is worth another try.
+pub fn try_pair_with_pair_code(
+    base: &str,
+    code: &str,
+    device_id: &str,
+) -> Result<PairCompleteResponse, PairCodeError> {
+    let fatal = |message: String| PairCodeError {
+        message,
+        transient: false,
+    };
     if code.trim().is_empty() {
-        return Err("pair code is empty".to_string());
+        return Err(fatal("pair code is empty".to_string()));
     }
     let url = format!(
         "{}/api/v1/devices/pair-codes/{}/redeem",
@@ -3328,14 +3365,17 @@ pub fn pair_with_pair_code(
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .map_err(|e| format!("reqwest client build failed: {}", e))?;
+        .map_err(|e| fatal(format!("reqwest client build failed: {}", e)))?;
     // coord-auth-exempt(not-coord): `qontinui-web` `/api/v1/devices/pair-codes/
     // {code}/redeem`. Not a coord route; the pair CODE is the credential.
     let resp = client
         .post(&url)
         .json(&body)
         .send()
-        .map_err(|e| format!("POST {} failed: {}", url, e))?;
+        .map_err(|e| PairCodeError {
+            message: format!("POST {} failed: {}", url, e),
+            transient: true,
+        })?;
     let status = resp.status();
     if !status.is_success() {
         let body_text = resp
@@ -3344,11 +3384,14 @@ pub fn pair_with_pair_code(
         // Translate the web's structured-detail shape into a friendlier
         // single-line operator message. We don't need to JSON-decode it
         // — the calling UI surfaces the raw string verbatim.
-        return Err(format!("POST {} -> HTTP {}: {}", url, status, body_text));
+        return Err(PairCodeError {
+            transient: pair_code_failure_is_transient(status.as_u16(), &body_text),
+            message: format!("POST {} -> HTTP {}: {}", url, status, body_text),
+        });
     }
     let redeem: PairCodeRedeemResponse = resp
         .json()
-        .map_err(|e| format!("decode redeem response failed: {}", e))?;
+        .map_err(|e| fatal(format!("decode redeem response failed: {}", e)))?;
     Ok(redeem.into_pair_complete())
 }
 
@@ -3725,7 +3768,8 @@ pub fn pair_via_browser(
 /// EXPLICIT-ONLY. Every caller is an interactive credential acquisition
 /// (`finalize_signed_in`, `redeem_pair_code`, CLI `device pair`) — the
 /// background device-JWT refresher writes these slots directly, never through
-/// here. Because of that, the credential writes below use the `*_fresh`
+/// here, and a redeem an operator authorized on the web goes through
+/// [`persist_pairing_unattended`]. Because of that, the credential writes below use the `*_fresh`
 /// (overwrite-a-present-but-unreadable-store) methods: the operator is
 /// deliberately re-establishing credentials, so an undecryptable `.enc` (from a
 /// hostname change / disk move) is healed rather than dead-ending them at the
@@ -3772,6 +3816,73 @@ pub fn persist_pairing(
         false
     };
     Ok(PairingPersisted { dmk_stored })
+}
+
+/// [`persist_pairing`] for a pairing no local user is present for: a redeem an
+/// operator authorized on qontinui-web (`mcp::pending_redeem`).
+///
+/// It stores nothing, and answers `Err`, when the local user has signed out or
+/// the credential store cannot be read. Both are decided inside the store lock
+/// by the single write that stores every credential, so a sign-out either
+/// precedes the pairing and stops it, or follows it and wipes it whole.
+///
+/// A `paired_user.json` that exists but cannot be read is left alone: rewriting
+/// it here would drop the other tenants' bindings and take over the default
+/// with nobody present. The credential still lands in its tenant's slot, which
+/// [`heal_vanished_paired_user`] rebuilds the file from. A failed write of the
+/// file is left to that heal too, since the pairing itself has landed.
+pub fn persist_pairing_unattended(
+    resp: &PairCompleteResponse,
+    tenant_id: uuid::Uuid,
+) -> Result<PairingPersisted, String> {
+    let path = paired_user_path().ok_or_else(|| "could not resolve data_local_dir".to_string())?;
+    persist_pairing_unattended_with(&crate::auth::AuthManager::new(), &path, resp, tenant_id)
+}
+
+/// Parameterized core of [`persist_pairing_unattended`], for hermetic tests.
+pub(crate) fn persist_pairing_unattended_with(
+    mgr: &crate::auth::AuthManager,
+    path: &std::path::Path,
+    resp: &PairCompleteResponse,
+    tenant_id: uuid::Uuid,
+) -> Result<PairingPersisted, String> {
+    let _reconcile_lock = lock_binding_reconcile(path, PAIRING_RECONCILE_LOCK_WAIT)?;
+    let merged = matches!(
+        paired_user_vanished_cause(path),
+        Ok(None | Some("absent" | "blank"))
+    )
+    .then(|| bindings_with_pairing(path, resp, tenant_id));
+    let machine_key = resp
+        .device_machine_key
+        .as_deref()
+        .filter(|k| !k.trim().is_empty());
+    let stored = mgr
+        .store_unattended_pairing(&crate::secure_storage::UnattendedPairing {
+            tenant_id,
+            token: &resp.token,
+            is_default: merged.as_ref().is_some_and(|(_, d)| *d == tenant_id),
+            device_id: resp.device_id.as_deref(),
+            device_machine_key: machine_key,
+        })
+        .map_err(|e| format!("store the pairing failed: {e:#}"))?;
+    if !stored {
+        return Err("the local user has signed out; nothing was stored".to_string());
+    }
+    reset_omission_streak(path, &tenant_id);
+    let written = match &merged {
+        Some((file, _)) => write_paired_user_file(path, file),
+        None => Err("it exists but cannot be read".to_string()),
+    };
+    if let Err(e) = written {
+        tracing::warn!(
+            "unattended pairing for tenant {tenant_id}: the credential is stored but {} was not \
+             updated ({e}); the binding heal rebuilds it",
+            path.display()
+        );
+    }
+    Ok(PairingPersisted {
+        dmk_stored: machine_key.is_some(),
+    })
 }
 
 /// What [`persist_pairing`] wrote beyond the mandatory device-JWT persist.
@@ -3849,6 +3960,28 @@ pub(crate) fn persist_pairing_with(
         .map_err(|e| format!("store_tenant_device_jwt failed: {e}"))?;
     reset_omission_streak(path, &tenant_id);
 
+    // 2-4 and the file of step 6.
+    let (pf, default_tenant) = bindings_with_pairing(path, resp, tenant_id);
+
+    // 5. Legacy access_token slot = the DEFAULT binding's JWT (D4). `_fresh`
+    //    for the same reason as step 1 (explicit acquisition may overwrite an
+    //    unreadable store); by here step 1 has already healed it, so this merges.
+    if default_tenant == tenant_id {
+        mgr.store_tokens_fresh(&resp.token, "")
+            .map_err(|e| format!("AuthManager::store_tokens failed: {e}"))?;
+    }
+
+    // 6. Write the v2 file with legacy mirrors tracking the default.
+    write_paired_user_file(path, &pf)
+}
+
+/// `paired_user.json` as it reads once this pairing is added, and the default
+/// tenant it names. Writes nothing. Caller holds the reconcile lock.
+fn bindings_with_pairing(
+    path: &std::path::Path,
+    resp: &PairCompleteResponse,
+    tenant_id: uuid::Uuid,
+) -> (PairedUserFile, uuid::Uuid) {
     // 2. Load + migrate the existing file (missing → fresh; unparseable
     //    → start over, same clobber posture the pre-8a writer had).
     let existing = match std::fs::read(path) {
@@ -3900,15 +4033,7 @@ pub(crate) fn persist_pairing_with(
         })
         .unwrap_or(tenant_id);
 
-    // 5. Legacy access_token slot = the DEFAULT binding's JWT (D4). `_fresh`
-    //    for the same reason as step 1 (explicit acquisition may overwrite an
-    //    unreadable store); by here step 1 has already healed it, so this merges.
-    if default_tenant == tenant_id {
-        mgr.store_tokens_fresh(&resp.token, "")
-            .map_err(|e| format!("AuthManager::store_tokens failed: {e}"))?;
-    }
-
-    // 6. Write the v2 file with legacy mirrors tracking the default.
+    // The v2 file's legacy mirrors track the default.
     let default_user_id = bindings
         .iter()
         .find(|b| uuid::Uuid::parse_str(b.tenant_id.trim()).ok() == Some(default_tenant))
@@ -3920,7 +4045,7 @@ pub(crate) fn persist_pairing_with(
         bindings,
         default_tenant_id: Some(default_tenant.to_string()),
     };
-    write_paired_user_file(path, &pf)
+    (pf, default_tenant)
 }
 
 // ============================================================================
@@ -5009,6 +5134,155 @@ mod tests {
             Some("jwt.a.1")
         );
         assert_eq!(mgr.get_access_token().unwrap(), "jwt.a.1");
+    }
+
+    /// An unattended pairing stores all it was answered with, in the slots an
+    /// interactive one uses.
+    #[test]
+    fn an_unattended_pairing_stores_every_slot() {
+        let dir = temp_dir_for("persist_unattended");
+        let mgr = test_mgr(&dir);
+        let path = dir.join("paired_user.json");
+        let mut resp = pair_resp("jwt.a.1");
+        resp.device_machine_key = Some("dmk_a".to_string());
+
+        let persisted =
+            persist_pairing_unattended_with(&mgr, &path, &resp, ta()).expect("persist A");
+
+        assert!(persisted.dmk_stored);
+        assert_eq!(read_file(&path).default_tenant_id.as_deref(), Some(T_A));
+        let storage =
+            crate::secure_storage::SecureStorage::with_path(dir.join("tokens.enc")).unwrap();
+        assert_eq!(
+            storage.get_device_machine_key().unwrap().as_deref(),
+            Some("dmk_a")
+        );
+        assert_eq!(
+            mgr.get_tenant_device_jwt(&ta()).unwrap().as_deref(),
+            Some("jwt.a.1")
+        );
+        assert_eq!(mgr.get_access_token().unwrap(), "jwt.a.1");
+
+        // A second tenant neither steals the default nor its legacy slot, and an
+        // answer with no machine key leaves the held one.
+        let persisted = persist_pairing_unattended_with(&mgr, &path, &pair_resp("jwt.b.1"), tb())
+            .expect("persist B");
+        assert!(!persisted.dmk_stored);
+        assert_eq!(read_file(&path).default_tenant_id.as_deref(), Some(T_A));
+        assert_eq!(read_file(&path).bindings.len(), 2);
+        assert_eq!(mgr.get_access_token().unwrap(), "jwt.a.1");
+        assert_eq!(
+            storage.get_device_machine_key().unwrap().as_deref(),
+            Some("dmk_a")
+        );
+    }
+
+    /// Whichever way the local user signed out, an unattended pairing stores no
+    /// credential and no binding, and the sign-out stands.
+    #[test]
+    fn an_unattended_pairing_never_undoes_a_sign_out() {
+        for full in [false, true] {
+            let dir = temp_dir_for(&format!("persist_unattended_signed_out_{full}"));
+            let mgr = test_mgr(&dir);
+            let path = dir.join("paired_user.json");
+            persist_pairing_with(&mgr, &path, &pair_resp("jwt.a.1"), ta()).unwrap();
+            if full {
+                mgr.clear_all_credentials().unwrap();
+            } else {
+                mgr.clear_interactive_session().unwrap();
+            }
+            let file_before = std::fs::read(&path).unwrap();
+            let slot_before = mgr.get_tenant_device_jwt(&ta()).unwrap();
+            let mut resp = pair_resp("jwt.a.2");
+            resp.device_machine_key = Some("dmk_a".to_string());
+
+            assert!(persist_pairing_unattended_with(&mgr, &path, &resp, ta()).is_err());
+
+            let storage =
+                crate::secure_storage::SecureStorage::with_path(dir.join("tokens.enc")).unwrap();
+            assert_eq!(storage.get_device_machine_key().unwrap(), None);
+            assert_eq!(mgr.get_tenant_device_jwt(&ta()).unwrap(), slot_before);
+            assert!(storage.get_access_token().is_err());
+            assert!(mgr.is_interactive_signed_out());
+            assert_eq!(std::fs::read(&path).unwrap(), file_before);
+        }
+    }
+
+    /// Unlike an interactive pairing, an unattended one never rebuilds a store
+    /// it cannot read.
+    #[test]
+    fn an_unattended_pairing_refuses_an_unreadable_store() {
+        let dir = temp_dir_for("persist_unattended_unreadable");
+        let mgr = test_mgr(&dir);
+        let path = dir.join("paired_user.json");
+        let enc = dir.join("tokens.enc");
+        std::fs::write(&enc, b"not-a-valid-aes-gcm-ciphertext").unwrap();
+
+        assert!(persist_pairing_unattended_with(&mgr, &path, &pair_resp("jwt.a.1"), ta()).is_err());
+
+        assert_eq!(
+            std::fs::read(&enc).unwrap(),
+            b"not-a-valid-aes-gcm-ciphertext"
+        );
+        assert!(!path.exists());
+    }
+
+    /// A binding file that cannot be parsed is not rewritten from nothing: the
+    /// credential lands in its slot and the default's legacy slot is untouched.
+    #[test]
+    fn an_unattended_pairing_leaves_an_unreadable_binding_file_alone() {
+        let dir = temp_dir_for("persist_unattended_bad_file");
+        let mgr = test_mgr(&dir);
+        let path = dir.join("paired_user.json");
+        persist_pairing_with(&mgr, &path, &pair_resp("jwt.a.1"), ta()).unwrap();
+        std::fs::write(&path, b"{ torn").unwrap();
+
+        persist_pairing_unattended_with(&mgr, &path, &pair_resp("jwt.b.1"), tb())
+            .expect("the credential lands");
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ torn");
+        assert_eq!(
+            mgr.get_tenant_device_jwt(&tb()).unwrap().as_deref(),
+            Some("jwt.b.1")
+        );
+        assert_eq!(mgr.get_access_token().unwrap(), "jwt.a.1");
+    }
+
+    /// Only an answer that leaves the code unspent is worth another try.
+    #[test]
+    fn a_pair_code_outlives_an_unavailable_server_and_nothing_else() {
+        for status in [408, 429, 500, 502, 503, 504] {
+            assert!(pair_code_failure_is_transient(status, ""), "{status}");
+        }
+        for status in [400, 401, 403, 404, 409, 410, 422] {
+            assert!(!pair_code_failure_is_transient(status, ""), "{status}");
+        }
+        // Web's 502 envelopes: the relayed coord status decides.
+        for (body, transient) in [
+            (r#"{"error":"X","coord_status":500}"#, true),
+            (r#"{"error":"X","coord_status":429}"#, true),
+            (
+                r#"{"error":"X","coord_status":403,"coord_body":"b"}"#,
+                false,
+            ),
+            (r#"{"error":"coord_device_mismatch"}"#, false),
+            (
+                r#"{"error":"X","message":"Coord pair-cli returned non-JSON."}"#,
+                true,
+            ),
+        ] {
+            assert_eq!(
+                pair_code_failure_is_transient(502, body),
+                transient,
+                "{body}"
+            );
+        }
+        // Nothing listens: web never answered.
+        let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", refused.local_addr().unwrap());
+        drop(refused);
+        let err = try_pair_with_pair_code(&base, "ABC123", USER).unwrap_err();
+        assert!(err.transient, "{}", err.message);
     }
 
     /// REGRESSION (this branch's finalize/pair path over a corrupt store):
