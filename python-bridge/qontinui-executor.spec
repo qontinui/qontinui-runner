@@ -50,7 +50,6 @@ hidden_imports = [
     'execution_tree',
     'action_definitions',
     'event_emitter',
-    'executor_wrapper',
     'services',
     'services.unified_data_collector',
     'services.screenshot_service',
