@@ -19,13 +19,13 @@ use crate::meta_optimizer::types::{
 
 // ── Recommendations ────────────────────────────────────────────────────
 
-// These commands MUST be `async`. They were originally sync, which caused the
-// runner to hard-crash when the Cost Control page invoked them: Tauri executes
-// sync commands on a single-threaded WebView worker, and the
-// `tokio::task::block_in_place` + `Handle::current().block_on(...)` pattern in
-// the underlying helpers panics on a thread with no ambient multi-thread
-// runtime. That panic crosses the WebView2 FFI boundary and aborts the process
-// rather than unwinding. Async commands run on Tauri's tokio multi-thread
+// These commands MUST be `async`. A sync command runs on a command thread
+// (`command_lane.rs`), and the `tokio::task::block_in_place` +
+// `Handle::current().block_on(...)` pattern in the underlying helpers panics on a
+// thread with no ambient multi-thread runtime, so every call would fail. (They
+// were originally sync, and ran on the WebView's own thread then: that panic
+// crossed the WebView2 FFI boundary and aborted the process whenever the Cost
+// Control page was opened.) Async commands run on Tauri's tokio multi-thread
 // runtime, so we call `_async` helpers that `.await` PG calls directly.
 #[tauri::command]
 pub async fn get_meta_optimizer_recommendations(

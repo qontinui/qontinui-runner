@@ -78,7 +78,13 @@ pub async fn devenv_enroll(
 
 /// Read the current enrollment status (mirrors `qontinui_profile env show`).
 #[tauri::command]
-pub fn devenv_enroll_status() -> Result<CommandResponse, String> {
+pub async fn devenv_enroll_status() -> Result<CommandResponse, String> {
+    spawn_blocking_tracked(enroll_status)
+        .await
+        .map_err(|e| format!("enroll status task panicked: {e}"))?
+}
+
+fn enroll_status() -> Result<CommandResponse, String> {
     use qontinui_runner_lib::env_agent::config::EnvAgentConfig;
 
     let cfg = EnvAgentConfig::load();

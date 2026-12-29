@@ -9,6 +9,7 @@ import {
 } from "react";
 import { FilePathLinkProvider } from "./FilePathLinkProvider";
 import { invoke } from "@tauri-apps/api/core";
+import type { TerminalExitEvent } from "@qontinui/shared-types/tauri-events";
 import { useUIBridgeOptional } from "@qontinui/ui-bridge";
 import { createTerminalBackend } from "./backends";
 import type {
@@ -212,6 +213,10 @@ const TERMINAL_OPTIONS = {
  * scrollback is persisted Rust-side for session restore regardless).
  */
 const DEAD_TERMINAL_SCROLLBACK = 2000;
+
+/** How often, and how many times, an exit looks whether the pane is filled: 10 s. */
+const EXIT_LOOK_MS = 20;
+const EXIT_LOOKS = 500;
 
 /**
  * Title-poll cadence for a pane in the hidden ("quiet") visibility tier.
@@ -518,7 +523,6 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       let disposed = false;
       const disposables: Array<{ dispose(): void }> = [];
       let outputUnsub: (() => void) | null = null;
-      let exitUnsub: (() => void) | null = null;
       let ackTimer: ReturnType<typeof setInterval> | null = null;
       let quietTitleTimer: ReturnType<typeof setInterval> | null = null;
       let observer: ResizeObserver | null = null;
@@ -733,10 +737,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
             ? console.warn(`[Terminal ${terminalId}] ${message}`)
             : console.warn(`[Terminal ${terminalId}] ${message}:`, error),
       });
-      // Deferred while a reconnect waits for its grid paint (see `mayResyncNow`).
-      const resyncFromRing = async () => {
-        if (stream.mayResyncNow()) await ringResync.run();
-      };
+      const resyncFromRing = () => ringResync.run();
 
       // ── Visibility tier (Phase 2 / A4) ──────────────────────────────────
       // Everything a pane costs while the operator cannot see it lives behind
@@ -879,6 +880,44 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           bytesReceivedRef.current += chunk.bytes.length;
         }
       };
+
+      /** Shows an exit and tells the page of it; set once the pane is filled. */
+      let showExit: ((payload: TerminalExitEvent) => void) | null = null;
+      // Process-exit handler — demuxed alongside `terminal-output`, so a
+      // window installs one `terminal-exit` listener no matter how many
+      // panes are mounted. Runs in every visibility tier: a hidden pane
+      // must still record the exit and release its scrollback. Registered
+      // before any await, since nothing repeats an exit that no pane heard.
+      // Fresh backend for this pane → no recorded exit yet. (A restart
+      // allocates a NEW terminal id, but a reconnect re-runs this setup for
+      // the same one, and a stale `exitedRef` would refuse writes forever.)
+      exitedRef.current = null;
+      refusalNoticeShownRef.current = false;
+      const exitUnsub = registerTerminalExitHandler(terminalId, async (payload) => {
+        // A pane can be told about its exit TWICE, and that is by design on
+        // the Rust side: the waiter thread announces "the child process
+        // ended", and `close_with_deadline` announces "the session is gone"
+        // — two different facts, and the webview needs both, because only
+        // the second one arrives after `terminal_list` has stopped listing
+        // the terminal (see `terminal::exit_notice`). Only the FIRST is
+        // news to this pane, though: repeating the notice would print a
+        // second "[Process exited]" line and re-trim a scrollback that is
+        // already trimmed.
+        if (exitedRef.current) return;
+        // Record it BEFORE painting: every write path reads this to refuse
+        // (and explain) instead of resolving into a dead PTY.
+        exitedRef.current = { exitCode: payload.exitCode ?? null };
+        refusalNoticeShownRef.current = false;
+        // The notice goes behind the output that a mount still filling the pane,
+        // or a resync, brings. The page is told in any case: when neither ends,
+        // and by a pane that is gone.
+        const filling = () => !showExit || stream.resyncInFlight;
+        for (let look = 0; look < EXIT_LOOKS && !disposed && filling(); look++) {
+          await new Promise((resolve) => setTimeout(resolve, EXIT_LOOK_MS));
+        }
+        if (showExit && !disposed) showExit(payload);
+        else onExitRef.current?.(payload.exitCode ?? null);
+      });
 
       // Cold-mount path: register the output handler IMMEDIATELY — before any
       // awaits — so we don't lose bytes during the backend's async init.
@@ -1395,8 +1434,8 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           behind: paneService.behind,
         });
 
-        /** The reconnect path's paint: whether it ran, and the snapshot's stream offset. */
-        let lateAttachPaint: { painted: boolean; offset: number | undefined } = {
+        /** The grid paint: whether it ran, and the snapshot's stream offset. */
+        let gridPaint: { painted: boolean; offset: number | undefined } = {
           painted: false,
           offset: undefined,
         };
@@ -1435,23 +1474,34 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           // The mount ring read's reset could not: no listener existed yet,
           // so a frame tee'd into the ring before it but counted after it
           // went to nobody (see `PaneOutputStream.beginLateAttach`).
+          //
+          // A cold mount holds its live chunks for the paint too, and gives the
+          // last bytes the snapshot shows a moment to arrive.
           if (bootstrapPlan.paint) {
             const fetchGrid = () =>
               invoke<{ success: boolean; data: GridSnapshot | null }>("terminal_get_grid", {
                 terminalId,
                 resetFlowControl: isReconnecting,
               });
-            const result =
-              isReconnecting && !outputUnsub
-                ? await stream.lateAttach({
-                    register: () => {
-                      outputUnsub = registerTerminalOutputHandler(terminalId, handleOutputPayload);
-                    },
-                    listening: () => awaitOutputListener("reconnect"),
-                    isCancelled: () => disposed,
-                    snapshot: fetchGrid,
-                  })
-                : await fetchGrid();
+            let result: Awaited<ReturnType<typeof fetchGrid>> | undefined;
+            if (isReconnecting) {
+              result = await stream.lateAttach({
+                register: () => {
+                  outputUnsub = registerTerminalOutputHandler(terminalId, handleOutputPayload);
+                },
+                listening: () => awaitOutputListener("reconnect"),
+                isCancelled: () => disposed,
+                snapshot: fetchGrid,
+              });
+            } else {
+              stream.holdForPaint();
+              result = await fetchGrid();
+              await stream.receivedThrough(result.data?.stream_offset);
+            }
+            // What the snapshot shows of the output goes in FIRST, so the paint
+            // lands on top of it.
+            const offset = result?.data?.stream_offset;
+            if (offset !== undefined && !disposed) await ringResync.writeThrough(offset);
             if (
               result?.success &&
               result.data &&
@@ -1465,16 +1515,14 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
                 behind: paneService.behind,
               }).paint
             ) {
-              // On reconnect, paint only a snapshot that says which stream bytes
-              // it reflects; otherwise the replay below covers them, and doing
-              // both would apply relative output twice.
-              const offset = result.data.stream_offset;
+              // Not from a snapshot that does not say what it shows: what
+              // follows it could then be applied twice.
               const painted = bootstrapPaint(
                 result.data,
                 isReconnecting ? "reconnect-bootstrap" : "mount-bootstrap",
-                !isReconnecting || offset !== undefined,
+                offset !== undefined,
               );
-              lateAttachPaint = { painted, offset };
+              gridPaint = { painted, offset };
             }
           }
         } catch (err) {
@@ -1482,36 +1530,30 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         }
         if (disposed) return;
 
-        if (isReconnecting) {
-          // Registered here only if the bootstrap above threw first or skipped
-          // its paint (a pane reconnected while hidden). The
-          // resync this then requests resets the counters, so it too waits
-          // for the listener.
-          if (!outputUnsub) {
-            stream.beginLateAttach();
-            outputUnsub = registerTerminalOutputHandler(terminalId, handleOutputPayload);
-            await awaitOutputListener("reconnect fallback");
-            if (disposed) return;
-          }
-          // The bytes the runner sent between the mount ring read and the
-          // attach reached no handler; the snapshot's reset covered them. If
-          // the paint shows them, they are skipped; if not, they are replayed
-          // from the ring (a resync), unless the snapshot proves there were
-          // none.
-          const { behind, skipped } = stream.lateAttachSettled(
-            lateAttachPaint.painted,
-            lateAttachPaint.offset,
-          );
-          // Bytes the paint showed but this pane never parsed: their marks
-          // (a 633;C among them) are lost, so the replay's are not current.
-          if (skipped > 0) shellMarks.outputLost();
-          if (behind > 0) {
-            console.warn(
-              `[Terminal ${terminalId}] reconnect paint is ${behind} bytes behind the mount ring; replaying them from the paint`,
-            );
-          }
+        // Registered here only if the bootstrap above threw first or skipped
+        // its paint (a pane reconnected while hidden). The resync this then
+        // requests resets the counters, so it too waits for the listener.
+        if (isReconnecting && !outputUnsub) {
+          stream.beginLateAttach();
+          outputUnsub = registerTerminalOutputHandler(terminalId, handleOutputPayload);
+          await awaitOutputListener("reconnect fallback");
+          if (disposed) return;
         }
-        if (disposed) return;
+        // Whatever came of the paint, the held chunks go out now. On reconnect,
+        // the bytes the runner sent between the mount ring read and the attach
+        // reached no handler; the snapshot's reset covered them. In front of a
+        // paint they came from the ring. Without one a resync replays them,
+        // unless the snapshot proves there were none.
+        const { behind, skipped } = stream.paintSettled(gridPaint.painted, gridPaint.offset);
+        // Bytes the paint showed but this pane never parsed (the ring could not
+        // be read): their marks (a 633;C among them) are lost, so the replay's
+        // are not current.
+        if (skipped > 0) shellMarks.outputLost();
+        if (behind > 0) {
+          console.warn(
+            `[Terminal ${terminalId}] grid paint is ${behind} bytes behind what the pane has; replaying them from the paint`,
+          );
+        }
 
         // (Phase 2) The periodic idle re-paint heartbeat that used to be
         // primed here was retired — forward motion is owned by the live
@@ -1524,30 +1566,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           onReconnectedRef.current?.();
         }
 
-        // Process-exit handler — demuxed alongside `terminal-output`, so a
-        // window installs one `terminal-exit` listener no matter how many
-        // panes are mounted. Runs in every visibility tier: a hidden pane
-        // must still record the exit and release its scrollback.
-        // Fresh backend for this pane → no recorded exit yet. (A restart
-        // allocates a NEW terminal id, but a reconnect re-runs this setup for
-        // the same one, and a stale `exitedRef` would refuse writes forever.)
-        exitedRef.current = null;
-        refusalNoticeShownRef.current = false;
-        exitUnsub = registerTerminalExitHandler(terminalId, (payload) => {
-          // A pane can be told about its exit TWICE, and that is by design on
-          // the Rust side: the waiter thread announces "the child process
-          // ended", and `close_with_deadline` announces "the session is gone"
-          // — two different facts, and the webview needs both, because only
-          // the second one arrives after `terminal_list` has stopped listing
-          // the terminal (see `terminal::exit_notice`). Only the FIRST is
-          // news to this pane, though: repeating the notice would print a
-          // second "[Process exited]" line and re-trim a scrollback that is
-          // already trimmed.
-          if (exitedRef.current) return;
-          // Record it BEFORE painting: every write path reads this to refuse
-          // (and explain) instead of resolving into a dead PTY.
-          exitedRef.current = { exitCode: payload.exitCode ?? null };
-          refusalNoticeShownRef.current = false;
+        showExit = (payload) => {
           backend.write(
             `\r\n\x1b[90m[Process exited with code ${payload.exitCode ?? "unknown"}]\x1b[0m\r\n`,
           );
@@ -1557,8 +1576,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           // finished sessions stay mounted. See DEAD_TERMINAL_SCROLLBACK.
           backend.setScrollback(DEAD_TERMINAL_SCROLLBACK);
           onExitRef.current?.(payload.exitCode ?? null);
-        });
-        if (disposed) return;
+        };
 
         // Backend is live: the visibility tier may now run its services (the
         // ResizeObserver + the ack-floor/title-poll timer). A pane that
@@ -1605,7 +1623,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         }
         for (const d of disposables) d.dispose();
         outputUnsub?.();
-        exitUnsub?.();
+        exitUnsub();
         // Hand consumption over to the per-page tap: this pane's render-acks
         // strand on dispose (the final write's completion callback never
         // fires), and if the emission gate is paused right now the tab would

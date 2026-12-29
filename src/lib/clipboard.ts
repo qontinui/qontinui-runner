@@ -29,6 +29,13 @@ function browserReadTextFallback(): Promise<string> {
 }
 
 /**
+ * The page's copies, one behind the other. A paste waits for them: the runner
+ * starts the two commands in order but does not finish them in order, and the
+ * paste would bring what was copied before.
+ */
+let copies: Promise<unknown> = Promise.resolve();
+
+/**
  * Write text to the OS clipboard reliably from within the Tauri webview.
  *
  * Why not `navigator.clipboard.writeText`? The browser Async Clipboard API is
@@ -47,7 +54,13 @@ function browserReadTextFallback(): Promise<string> {
  *   throws — callers can rely on the boolean to decide whether to show
  *   success/failure feedback.
  */
-export async function writeClipboard(text: string): Promise<boolean> {
+export function writeClipboard(text: string): Promise<boolean> {
+  const copy = copies.then(() => copyNow(text));
+  copies = copy;
+  return copy;
+}
+
+async function copyNow(text: string): Promise<boolean> {
   try {
     await invoke("clipboard_write_text", { text });
     return true;
@@ -78,6 +91,7 @@ export async function writeClipboard(text: string): Promise<boolean> {
  *   tell a failed read from an empty clipboard.
  */
 export async function readClipboard(): Promise<string> {
+  await copies;
   try {
     const text = await invoke<unknown>("clipboard_read_text");
     if (typeof text !== "string") throw new Error("clipboard_read_text returned a non-string");

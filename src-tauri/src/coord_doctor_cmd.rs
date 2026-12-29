@@ -15,6 +15,7 @@
 //! phase.
 
 use qontinui_runner_lib::coord_doctor::{diagnose, DoctorInputs, DoctorReport};
+use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 /// Run the full `coord doctor` self-check and return the structured report.
 /// Reuses the live bound API port so check 6 (`.mcp.json` port == bound port)
@@ -22,17 +23,19 @@ use qontinui_runner_lib::coord_doctor::{diagnose, DoctorInputs, DoctorReport};
 /// link as unverifiable). The frontend renders `DoctorReport`; the
 /// `render()`-formatted text is available via [`coord_doctor_text`].
 #[tauri::command]
-pub fn coord_doctor_run() -> DoctorReport {
+pub async fn coord_doctor_run() -> Result<DoctorReport, String> {
     let inputs = DoctorInputs {
         bound_api_port: crate::coord_mcp::resolve_bound_api_port(),
         claude_config_dir: None,
     };
-    diagnose(&inputs)
+    spawn_blocking_tracked(move || diagnose(&inputs))
+        .await
+        .map_err(|e| format!("coord doctor task panicked: {e}"))
 }
 
 /// Same self-check, returned as the copy-pasteable text report (identical to
 /// the standalone bin's stdout). Convenient for a "copy report" button.
 #[tauri::command]
-pub fn coord_doctor_text() -> String {
-    coord_doctor_run().render()
+pub async fn coord_doctor_text() -> Result<String, String> {
+    Ok(coord_doctor_run().await?.render())
 }

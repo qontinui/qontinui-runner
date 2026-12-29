@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
+use crate::window_freeze_notice;
+use qontinui_runner_lib::command_lane::{self, RunningCommand};
 use qontinui_runner_lib::wedge_diagnostics::{capture_thread_name_census, ThreadNameCensus};
 
 /// Interval between health checks in seconds
@@ -97,6 +99,9 @@ const WEDGE_FAILURE_THRESHOLD: u32 = 3;
 /// Re-escalate every N further consecutive failures (≈5 min at a 5s probe)
 /// so a long wedge stays visible without flooding the log.
 const WEDGE_REESCALATION_EVERY: u32 = 60;
+
+/// The failed probe at which a wedge is first reported again.
+const FIRST_REESCALATION: u32 = WEDGE_FAILURE_THRESHOLD + WEDGE_REESCALATION_EVERY;
 
 /// Per-sample timeout for the native message-loop probe, in milliseconds.
 ///
@@ -207,6 +212,10 @@ const WATCHDOG_REPEAT_SECS: i64 = 300;
 /// Set while the *native message loop* is believed hung, so other in-process
 /// surfaces can read it without waiting on the monitor thread.
 static UI_THREAD_WEDGED: AtomicBool = AtomicBool::new(false);
+
+/// Set while one command is believed to hold a command thread (`command_lane`),
+/// for the same readers.
+static COMMAND_THREAD_WEDGED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the monitor currently believes the HTTP surface is wedged.
 ///
@@ -361,6 +370,12 @@ impl LivezProber {
 /// report from any thread, including one that cannot touch the event loop.
 pub fn ui_thread_wedged() -> bool {
     UI_THREAD_WEDGED.load(Ordering::SeqCst)
+}
+
+/// Whether the monitor currently believes that one command holds a command
+/// thread, so that what was typed or clicked after it waits.
+pub fn command_thread_wedged() -> bool {
+    COMMAND_THREAD_WEDGED.load(Ordering::SeqCst)
 }
 
 /// Blocking `/livez` probe.
@@ -550,10 +565,32 @@ pub fn ui_thread_pumping() -> Option<UiThreadSample> {
     None
 }
 
+/// Whether the window's commands are being answered, given the one that has been
+/// running longest. The bound is the one of the window's own probe: before
+/// commands had threads of their own, this command would have held the window,
+/// and that probe would have reported it.
+fn commands_answering(running: Option<&RunningCommand>) -> bool {
+    running.is_none_or(|command| command.running_ms < u64::from(UI_THREAD_PROBE_TIMEOUT_MS))
+}
+
+/// One look at the command threads. It waits for nothing, so it costs the loop
+/// it is called from nothing.
+fn look_at_commands(
+    detector: &mut WedgeDetector,
+    lanes: Option<&command_lane::CommandLanes>,
+    at: Instant,
+) {
+    let Some(lanes) = lanes else {
+        return detector.observe_unknown_at(at);
+    };
+    lanes.tell_if_held_up(false);
+    detector.observe_at(commands_answering(lanes.running().as_ref()), at);
+}
+
 /// Which liveness rung an observation belongs to.
 ///
-/// The two rungs share **one** state machine on purpose. The noise-floor
-/// argument is identical for both — [`WEDGE_FAILURE_THRESHOLD`] consecutive
+/// The rungs share **one** state machine on purpose. The noise-floor
+/// argument is identical for all — [`WEDGE_FAILURE_THRESHOLD`] consecutive
 /// samples, so a single dropped connection or a single long repaint cannot
 /// escalate — and a second hand-rolled copy of it would be free to drift.
 /// Only the side effects at the escalation edge differ.
@@ -567,6 +604,10 @@ enum WedgeKind {
     /// window does not repaint and the X button does nothing, while `/livez`
     /// and `/health` keep answering `200`.
     UiThread,
+    /// A command thread (`command_lane`) is held: what was typed or clicked
+    /// after the running command waits for it. By itself that stops neither the
+    /// window nor `/health`.
+    Commands,
 }
 
 impl WedgeKind {
@@ -577,10 +618,20 @@ impl WedgeKind {
     /// answered the 2026-08-19 incident were destroyed within a day —
     /// `runner-lifecycle.log` is truncated at every runner startup, so a
     /// restart erases the record of the wedge that provoked it.
-    fn breadcrumb_reason(self) -> &'static str {
+    const fn breadcrumb_reason(self) -> &'static str {
         match self {
             Self::Backend => "backend_wedged",
             Self::UiThread => "ui_thread_wedged",
+            Self::Commands => "command_thread_wedged",
+        }
+    }
+
+    /// The token of the line that says it is over, and after how long.
+    const fn recovered_reason(self) -> &'static str {
+        match self {
+            Self::Backend => "backend_recovered",
+            Self::UiThread => "ui_thread_recovered",
+            Self::Commands => "command_thread_recovered",
         }
     }
 }
@@ -667,6 +718,64 @@ enum WedgeAction {
         /// Real elapsed from the first failed probe to the latch release.
         unresponsive_for: Duration,
     },
+}
+
+/// What the person is told about the window at one step of its detector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FreezeNotice {
+    Froze(Duration),
+    StillFrozen(Duration),
+    Over(Duration),
+}
+
+impl WedgeAction {
+    /// The window rung only: of a busy command the page tells by itself, and a
+    /// silent HTTP surface is nothing the person at the window can see. Two
+    /// notifications per freeze, however long it lasts.
+    fn notice(self, kind: WedgeKind) -> Option<FreezeNotice> {
+        if kind != WedgeKind::UiThread {
+            return None;
+        }
+        match self {
+            Self::Escalate {
+                unresponsive_for, ..
+            } => Some(FreezeNotice::Froze(unresponsive_for)),
+            Self::ReEscalate {
+                consecutive_failures: FIRST_REESCALATION,
+                unresponsive_for,
+            } => Some(FreezeNotice::StillFrozen(unresponsive_for)),
+            Self::Recovered {
+                unresponsive_for, ..
+            } => Some(FreezeNotice::Over(unresponsive_for)),
+            Self::ReEscalate { .. } | Self::LatchReleasedUnknown { .. } | Self::None => None,
+        }
+    }
+
+    /// The line `wedge-incidents.log` gets: its token and its text. None for a
+    /// released latch, because nothing was observed.
+    fn incident(self, kind: WedgeKind) -> Option<(&'static str, String)> {
+        match self {
+            Self::Escalate {
+                unresponsive_for, ..
+            }
+            | Self::ReEscalate {
+                unresponsive_for, ..
+            } => Some((
+                kind.breadcrumb_reason(),
+                wedge_detail(kind, unresponsive_for.as_secs()),
+            )),
+            Self::Recovered {
+                unresponsive_for, ..
+            } => Some((
+                kind.recovered_reason(),
+                format!(
+                    "answering again after {}s (measured from the first failed probe)",
+                    unresponsive_for.as_secs()
+                ),
+            )),
+            Self::LatchReleasedUnknown { .. } | Self::None => None,
+        }
+    }
 }
 
 impl WedgeDetector {
@@ -768,6 +877,7 @@ impl WedgeDetector {
                 MONITOR_HEARTBEAT_MS.store(monotonic_now_ms(), Ordering::SeqCst);
             }
             WedgeKind::UiThread => UI_THREAD_WEDGED.store(wedged, Ordering::SeqCst),
+            WedgeKind::Commands => COMMAND_THREAD_WEDGED.store(wedged, Ordering::SeqCst),
         }
     }
 
@@ -853,6 +963,14 @@ impl WedgeDetector {
     /// whose subscriber was parked.
     fn dispatch(&mut self, action: WedgeAction) {
         self.publish();
+        // Breadcrumb FIRST, log second. `error!` goes through the
+        // tracing subscriber — a writer, a bounded channel, a file
+        // mutex — none of which is guaranteed to be schedulable in the
+        // condition we are reporting. The durable record must not sit
+        // behind it.
+        if let Some((reason, detail)) = action.incident(self.kind) {
+            append_wedge_incident(reason, &detail);
+        }
         match action {
             WedgeAction::None => {}
             WedgeAction::Escalate {
@@ -869,12 +987,6 @@ impl WedgeDetector {
                 // `error!`, so a figure derived at this point would time the
                 // reporting rather than the outage.
                 let secs = unresponsive_for.as_secs();
-                // Breadcrumb FIRST, log second. `error!` goes through the
-                // tracing subscriber — a writer, a bounded channel, a file
-                // mutex — none of which is guaranteed to be schedulable in the
-                // condition we are reporting. The durable record must not sit
-                // behind it.
-                write_wedge_breadcrumb(self.kind, secs);
                 // Then the structured census (Phase 4). Also ahead of `error!`,
                 // and bounded per step so the detector's own thread keeps
                 // ticking. Runs on THIS thread — the dedicated OS thread the
@@ -914,20 +1026,16 @@ impl WedgeDetector {
                              and is an explicit non-goal.",
                         );
                     }
-                }
-
-                if self.kind == WedgeKind::UiThread {
-                    // Third rung into the SHIPPED recovery surface, not a
-                    // fourth parallel mechanism: `webview_recovery` owns the
-                    // one user-visible escalation. It deliberately attempts no
-                    // recovery ACTION here — every rung of that ladder
-                    // dispatches through the loop that is wedged.
-                    if let Some(app) = crate::tauri_app_handle::current() {
-                        crate::webview_recovery::report_native_ui_thread_hang(&app, secs);
+                    WedgeKind::Commands => {
+                        error!(
+                            consecutive_failures,
+                            unresponsive_for_secs = secs,
+                            commands = ?command_lane::started().map(|lanes| lanes.report()),
+                            "COMMAND THREAD WEDGED: one command, or several in a row, have \
+                             kept a command thread busy for {secs}s. The sessions keep \
+                             running, but what is typed or clicked waits."
+                        );
                     }
-                    // No `AppHandle` means no Tauri runtime (still starting, or
-                    // a unit-test context). The breadcrumb above is already on
-                    // disk, so the incident is recorded either way.
                 }
             }
             WedgeAction::Recovered {
@@ -946,11 +1054,17 @@ impl WedgeDetector {
                     }
                     WedgeKind::UiThread => {
                         UI_THREAD_WEDGED.store(false, Ordering::SeqCst);
-                        crate::webview_recovery::clear_native_ui_thread_hang();
                         warn!(
                             was_failing_for_secs = secs,
                             "UI thread recovered: the native message loop is pumping again \
                              after {secs}s"
+                        );
+                    }
+                    WedgeKind::Commands => {
+                        COMMAND_THREAD_WEDGED.store(false, Ordering::SeqCst);
+                        warn!(
+                            was_failing_for_secs = secs,
+                            "Command thread recovered: commands are answered again after {secs}s"
                         );
                     }
                 }
@@ -962,10 +1076,8 @@ impl WedgeDetector {
                 let secs = unresponsive_for.as_secs();
                 match self.kind {
                     WedgeKind::Backend => BACKEND_WEDGED.store(false, Ordering::SeqCst),
-                    WedgeKind::UiThread => {
-                        UI_THREAD_WEDGED.store(false, Ordering::SeqCst);
-                        crate::webview_recovery::clear_native_ui_thread_hang();
-                    }
+                    WedgeKind::UiThread => UI_THREAD_WEDGED.store(false, Ordering::SeqCst),
+                    WedgeKind::Commands => COMMAND_THREAD_WEDGED.store(false, Ordering::SeqCst),
                 }
                 // Deliberately NOT phrased as a recovery, and deliberately no
                 // breadcrumb: nothing was observed. The latch is released
@@ -978,6 +1090,20 @@ impl WedgeDetector {
                      be asked (UNKNOWN). NOT an observed recovery — the surfaces that read \
                      the latch now report UNKNOWN instead of a wedge nobody is still watching."
                 );
+            }
+        }
+        // Tell the person, and attempt no recovery: every rung of
+        // `webview_recovery`'s ladder dispatches through the loop that is
+        // wedged. No `AppHandle` means no Tauri runtime (still starting, or a
+        // unit-test context); the breadcrumb is on disk either way.
+        let notice = action.notice(self.kind);
+        if let (Some(notice), Some(app)) = (notice, crate::tauri_app_handle::current()) {
+            match notice {
+                FreezeNotice::Froze(so_far) => window_freeze_notice::froze(&app, so_far),
+                FreezeNotice::StillFrozen(so_far) => {
+                    window_freeze_notice::still_frozen(&app, so_far);
+                }
+                FreezeNotice::Over(after) => window_freeze_notice::over(&app, after),
             }
         }
     }
@@ -997,9 +1123,11 @@ impl WedgeDetector {
         consecutive_failures: u32,
         unresponsive_for: Duration,
     ) {
+        let kind = self.kind;
         let rig = self.diagnostics.get_or_insert_with(|| {
             qontinui_runner_lib::wedge_diagnostics::WedgeDiagnostics::new(
                 crate::paths::get_dev_logs_dir(),
+                kind.breadcrumb_reason(),
             )
         });
         rig.capture_and_append(event, consecutive_failures, unresponsive_for);
@@ -1036,6 +1164,7 @@ impl WedgeDetector {
             diagnostics: Some(
                 qontinui_runner_lib::wedge_diagnostics::WedgeDiagnostics::new(
                     crate::paths::get_dev_logs_dir(),
+                    kind.breadcrumb_reason(),
                 ),
             ),
             ..Self::default()
@@ -1043,7 +1172,7 @@ impl WedgeDetector {
     }
 }
 
-/// Append a durable on-disk record of the wedge.
+/// The text of a wedge's durable on-disk record.
 ///
 /// **This is the load-bearing half of the escalation, not the log line.** The
 /// monitor already logged a thread-leak warning every 60s for days before
@@ -1051,16 +1180,13 @@ impl WedgeDetector {
 /// signal. This breadcrumb survives the process, sits in a file whose only
 /// content is incidents, and is the first thing to read after an unexplained
 /// outage.
-///
-/// Best-effort by contract: the process is already sick, so a failure to
-/// write must never make it worse.
-fn write_wedge_breadcrumb(kind: WedgeKind, unresponsive_for_secs: u64) {
+fn wedge_detail(kind: WedgeKind, unresponsive_for_secs: u64) -> String {
     // "measured from the first failed probe" is not decoration. Until Phase 3
     // this figure was `consecutive_failures × 5s` — a nominal estimate that
     // undercounted the real onset by ~68 minutes during the 2026-08-30
     // incident — and every historical line in this file carries that estimate.
     // The wording is what tells a reader which of the two they are looking at.
-    let detail = match kind {
+    match kind {
         WedgeKind::Backend => format!(
             "runner backend wedged — /livez silent for {unresponsive_for_secs}s (measured \
              from the first failed probe)"
@@ -1070,8 +1196,18 @@ fn write_wedge_breadcrumb(kind: WedgeKind, unresponsive_for_secs: u64) {
              (the HTTP surface, including /livez, was still answering; measured from the \
              first failed probe)"
         ),
-    };
-    append_wedge_incident(kind.breadcrumb_reason(), &detail);
+        WedgeKind::Commands => {
+            let running = command_lane::started().and_then(|lanes| lanes.running());
+            format!(
+                "command thread wedged — busy for {unresponsive_for_secs}s (measured from the \
+                 first failed probe), and the commands behind wait; running now: {}",
+                running.map_or_else(
+                    || "nothing".to_string(),
+                    |r| format!("{} for {} ms", r.command, r.running_ms)
+                )
+            )
+        }
+    }
 }
 
 /// Append one line to `wedge-incidents.log`.
@@ -1114,7 +1250,8 @@ fn write_wedge_breadcrumb(kind: WedgeKind, unresponsive_for_secs: u64) {
 /// and must not be read as one.
 ///
 /// `reason` is the stable, greppable token (`backend_wedged`,
-/// `ui_thread_wedged`, `recovery_wedged`, `coord_unreachable`,
+/// `ui_thread_wedged`, `command_thread_wedged`, the `_recovered` of each,
+/// `recovery_wedged`, `coord_unreachable`,
 /// `coord_worker_dead`, `coord_no_leader`, `coord_liveness_unknown`; plus,
 /// through `alloc_breadcrumb`'s own handle, the exhaustion tokens listed
 /// above);
@@ -2133,6 +2270,7 @@ pub fn start_health_monitor() {
         // eager diagnostics rig too — a UI-thread wedge is exactly as
         // undiagnosable after the fact as a backend one.
         let mut ui_wedge = WedgeDetector::with_diagnostics(WedgeKind::UiThread);
+        let mut command_wedge = WedgeDetector::with_diagnostics(WedgeKind::Commands);
         let mut prober = LivezProber::new();
         while MONITOR_RUNNING.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_secs(SELF_PROBE_INTERVAL_SECS));
@@ -2175,6 +2313,8 @@ pub fn start_health_monitor() {
                 }
                 None => ui_wedge.observe_unknown_at(probe_started),
             }
+
+            look_at_commands(&mut command_wedge, command_lane::started(), probe_started);
         }
         info!("Health monitor livez probe stopped");
     });
@@ -2227,6 +2367,7 @@ pub fn stop_health_monitor() {
     WATCHDOG_STOP.store(true, Ordering::SeqCst);
     BACKEND_WEDGED.store(false, Ordering::SeqCst);
     UI_THREAD_WEDGED.store(false, Ordering::SeqCst);
+    COMMAND_THREAD_WEDGED.store(false, Ordering::SeqCst);
 }
 
 /// Check if the health monitor is running
@@ -3287,10 +3428,137 @@ mod tests {
         // truncates `runner-lifecycle.log`. These tokens are its grep keys.
         assert_eq!(WedgeKind::Backend.breadcrumb_reason(), "backend_wedged");
         assert_eq!(WedgeKind::UiThread.breadcrumb_reason(), "ui_thread_wedged");
-        assert_ne!(
-            WedgeKind::Backend.breadcrumb_reason(),
-            WedgeKind::UiThread.breadcrumb_reason()
+        assert_eq!(
+            WedgeKind::Commands.breadcrumb_reason(),
+            "command_thread_wedged"
         );
+        for kind in [WedgeKind::Backend, WedgeKind::UiThread, WedgeKind::Commands] {
+            // Or whoever counts the incidents counts each of them twice.
+            assert!(!kind.recovered_reason().contains(kind.breadcrumb_reason()));
+        }
+    }
+
+    #[test]
+    fn a_command_that_holds_the_command_thread_is_a_failed_sample() {
+        let running_for = |running_ms| {
+            Some(RunningCommand {
+                command: "terminal_session_list_history".to_string(),
+                running_ms,
+            })
+        };
+        assert!(commands_answering(None), "an idle command thread is fine");
+        assert!(commands_answering(running_for(2_999).as_ref()));
+        assert!(!commands_answering(running_for(3_000).as_ref()));
+        let page_is_told_after = command_lane::HELD_UP.as_millis();
+        assert_eq!(page_is_told_after, u128::from(UI_THREAD_PROBE_TIMEOUT_MS));
+    }
+
+    #[test]
+    fn the_command_detector_follows_the_command_that_is_running() {
+        let _g = WEDGE_ATOMS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut detector = WedgeDetector::new(WedgeKind::Commands);
+        detector.step(false);
+        look_at_commands(&mut detector, None, Instant::now());
+        assert_eq!(detector.consecutive_failures, 0, "no window, no commands");
+
+        let (tell, told) = std::sync::mpsc::channel();
+        command_lane::start(move |held_up| drop(tell.send(held_up.by)), || {});
+        let lanes = command_lane::global();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let slow = move |_: &str| released.recv().is_err();
+        lanes.submit("slow".to_string(), slow, |_| {});
+        lanes.submit("behind it".to_string(), |_| true, |_| {});
+        std::thread::sleep(command_lane::HELD_UP + Duration::from_millis(200));
+        assert!(told.try_recv().is_err(), "nobody has looked since");
+        look_at_commands(&mut detector, Some(lanes), Instant::now());
+        assert_eq!(detector.consecutive_failures, 1);
+        let by = told.try_recv().expect("the page is told").expect("by whom");
+        assert_eq!(by.command, "slow");
+        drop(release);
+        assert!(lanes.flush(Duration::from_secs(30)));
+        look_at_commands(&mut detector, Some(lanes), Instant::now());
+        assert_eq!(detector.consecutive_failures, 0);
+    }
+
+    /// `/health` and the heartbeat read it, and only while somebody looks.
+    #[test]
+    fn a_held_command_thread_is_published_while_the_monitor_runs() {
+        let _g = WEDGE_ATOMS_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let was_running = MONITOR_RUNNING.swap(true, Ordering::SeqCst);
+        let mut detector = WedgeDetector::new(WedgeKind::Commands);
+        let mut read_after = |answered, looks| {
+            // Not `observe`: it would write to this machine's incident log.
+            for _ in 0..looks {
+                detector.step(answered);
+            }
+            detector.publish();
+            crate::ui_error::command_thread_wedged_now()
+        };
+        let below = WEDGE_FAILURE_THRESHOLD - 1;
+        assert_eq!(read_after(false, below), Some(false));
+        assert_eq!(read_after(false, 1), Some(true));
+        assert!(!ui_thread_wedged(), "the window's flag is its own");
+        assert_eq!(read_after(true, 1), Some(false));
+        MONITOR_RUNNING.store(false, Ordering::SeqCst);
+        assert_eq!(read_after(true, 1), None);
+        MONITOR_RUNNING.store(was_running, Ordering::SeqCst);
+    }
+
+    /// Two notifications, the first as soon as a freeze is certain and the
+    /// second when it has lasted for minutes, then the page's own line.
+    #[test]
+    fn a_freeze_is_announced_twice_and_called_over_once() {
+        let started = Instant::now();
+        let at = |second| started + Duration::from_secs(second);
+        let steps = || (1..=200).map(|n| (n, n != 200));
+        let told = |kind| {
+            let mut detector = WedgeDetector::new(kind);
+            steps()
+                .filter_map(|(second, frozen)| {
+                    let notice = detector.step_at(!frozen, at(second)).notice(kind)?;
+                    Some((second, notice))
+                })
+                .collect::<Vec<_>>()
+        };
+        let lasted = Duration::from_secs;
+        assert_eq!(
+            told(WedgeKind::UiThread),
+            [
+                (3, FreezeNotice::Froze(lasted(2))),
+                (63, FreezeNotice::StillFrozen(lasted(62))),
+                (200, FreezeNotice::Over(lasted(199))),
+            ]
+        );
+        assert_eq!(told(WedgeKind::Backend), []);
+        assert_eq!(told(WedgeKind::Commands), []);
+    }
+
+    #[test]
+    fn an_incident_is_written_down_when_it_begins_goes_on_and_ends() {
+        for kind in [WedgeKind::Backend, WedgeKind::UiThread, WedgeKind::Commands] {
+            let started = Instant::now();
+            let at = |second| started + Duration::from_secs(second);
+            let mut detector = WedgeDetector::new(kind);
+            let mut lines: Vec<(u64, &str, String)> = Vec::new();
+            for second in 1..=70 {
+                let action = detector.step_at(second == 70, at(second));
+                if let Some((reason, detail)) = action.incident(kind) {
+                    lines.push((second, reason, detail));
+                }
+            }
+            let written: Vec<_> = lines.iter().map(|(at, reason, _)| (*at, *reason)).collect();
+            assert_eq!(
+                written,
+                [
+                    (3, kind.breadcrumb_reason()),
+                    (63, kind.breadcrumb_reason()),
+                    (70, kind.recovered_reason()),
+                ]
+            );
+            for ((_, _, detail), secs) in lines.iter().zip(["2s", "62s", "69s"]) {
+                assert!(detail.contains(secs), "{detail}");
+            }
+        }
     }
 
     #[test]
@@ -3429,6 +3697,7 @@ mod tests {
         let was_running = is_running();
         BACKEND_WEDGED.store(true, Ordering::SeqCst);
         UI_THREAD_WEDGED.store(true, Ordering::SeqCst);
+        COMMAND_THREAD_WEDGED.store(true, Ordering::SeqCst);
         assert!(backend_wedged() && ui_thread_wedged(), "precondition");
 
         stop_health_monitor();
@@ -3438,6 +3707,7 @@ mod tests {
             "a stopped monitor must not keep asserting a UI-thread wedge nobody is watching"
         );
         assert!(!backend_wedged(), "same for the backend rung");
+        assert!(!command_thread_wedged(), "same for the command rung");
         MONITOR_RUNNING.store(was_running, Ordering::SeqCst);
     }
 
@@ -3626,7 +3896,8 @@ mod tests {
         );
 
         // And recovery clears it.
-        d.observe(true);
+        d.step(true);
+        d.publish();
         assert!(!BACKEND_WEDGED.load(Ordering::SeqCst));
         assert_eq!(MONITOR_CONSECUTIVE_FAILURES.load(Ordering::SeqCst), 0);
 
@@ -3752,6 +4023,10 @@ mod tests {
             body.contains("WedgeDetector::with_diagnostics(WedgeKind::UiThread)"),
             "the probe loop no longer builds the UI-thread rung's Phase-4 rig eagerly — \
              see the backend-rung assertion above for why that matters"
+        );
+        assert!(
+            body.contains("WedgeDetector::with_diagnostics(WedgeKind::Commands)"),
+            "the same for the command rung"
         );
         assert!(
             !body.contains("WedgeDetector::default()"),
