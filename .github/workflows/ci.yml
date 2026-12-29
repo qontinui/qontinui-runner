@@ -540,7 +540,24 @@ jobs:
     # bounded steps) = 212, rounded up to 215, which bounds a genuine hang at
     # 3 h 35 min. The "200" / "30 (run)" paragraph above is the derivation as
     # it stood before that re-size.
-    timeout-minutes: 215
+    #
+    # 320 since 2026-12-28, for two reasons. `Build Rust tests` was re-sized
+    # from 90 to 120 (its own comment carries the measurements), and the 49
+    # minutes of overhead above were measured on hosted Windows jobs. On our own
+    # Linux servers, 30 jobs of 2026-12-26 and 12-27 spent up to 143.7 minutes
+    # outside the two Rust steps (job 160694757206: clippy 23, sidecar release
+    # build 23, Tauri build 92), and the 215 cap cancelled a merge candidate
+    # whose build and tests had both passed (job 161275828125, run 52140082085).
+    # The four later steps are inside that figure or, on hosted machines, well
+    # below it (49 + 18), so nothing is added for them: 120 (build) + 45 (run)
+    # + 144 (measured overhead) + 10 (classifier allowance) = 319, rounded up to
+    # 320. Clippy and the Tauri build have no bound of their own, so a hang in
+    # one of them now costs up to 5 h 20 min.
+    # coord calls a candidate hung after 325 minutes (qontinui-stack, 19500 s),
+    # so raise that first if this ever has to grow. The "215" / "90 (build)"
+    # paragraph above is the derivation as it stood, and the test now pins
+    # build + run + 144, not "build + run + 50 + the bounds of those four".
+    timeout-minutes: 320
 
     steps: &test-steps
       # Full history, blobless: workspace_assumptions_are_enumerated.rs takes its
@@ -1542,7 +1559,8 @@ jobs:
       # cannot attribute its own expiry; split, each bound is named for what it
       # actually bounds.
       #
-      # THE BOUNDS ARE NOT A TUNING CHANGE. 90 stays on the build half — the
+      # THE BOUNDS ARE NOT A TUNING CHANGE (as of the split; the build half has
+      # been 120 since 2026-12-28, see the end). 90 stays on the build half — the
       # whole measured distribution already fits under it (44 windows samples
       # after 2026-09-08: p50 50, p90 63, max(success) 82) and the plan ranks
       # raising a bound LAST, after Phases 1-3 have moved the distribution
@@ -1562,9 +1580,26 @@ jobs:
       # Variance is dominated by hosted-runner load + cache state. 90 min =
       # p90 + 20 min headroom covers the slow tail without hiding genuine
       # regressions.
+      #
+      # 120 SINCE 2026-12-28, PROVISIONAL. Our own Linux servers no longer fit
+      # under 90. Of nawa's six builds of this step on 2026-12-26 and 12-27,
+      # three finished, in 75, 81 and just under 90 minutes, and three were
+      # stopped at 90 (runs 51861139693, 51977280695, 51986182495). nilan's took
+      # 27 to 82 minutes, and one was stopped at 90 (run 51985941720).
+      # They look slow rather than stuck: two of the stopped runs (51977280695
+      # and 51986182495) ended green on a later attempt, and the build that
+      # took 89 min 47 s (run 52076127449) went silent at the same place, after
+      # the helper programs were built, for 80 minutes before it completed. On
+      # nawa a heat guard held ALL CI jobs together to 32 of 128 cores in
+      # nearly every minute of those builds; nilan has no such log here.
+      # 120 is an estimate, because nobody knows how long the stopped builds
+      # needed: measure again from builds that were not cut off. The value is
+      # shared with the Windows leg, which did not need it. Nothing watches
+      # this step for a slow drift between 90 and 120.
+      # Older notes below that say "90-minute build bound" predate this.
       - name: Build Rust tests
         id: build_rust_tests
-        timeout-minutes: 90
+        timeout-minutes: 120
         env:
           # `auth::tests::test_device_id_*` and `test_token_storage` exercise
           # `AuthManager::get_device_id` / `store_tokens`, which fall through
@@ -2821,7 +2856,7 @@ jobs:
     # coord-pools: [self-hosted, Windows, X64, qontinui-runner-ci-windows, ram-40g] | [windows-latest]
     runs-on: ${{ fromJSON((github.run_attempt == 1 && github.event_name != 'pull_request' && vars.RUNNER_CI_WINDOWS_LANE == 'self-hosted' && '["self-hosted","Windows","X64","qontinui-runner-ci-windows","ram-40g"]') || (github.run_attempt == 1 && needs['route-windows'].outputs.labels) || '["windows-latest"]') }}
     # The same cap as `test`, derived there (pinned equal).
-    timeout-minutes: 215
+    timeout-minutes: 320
     steps: *test-steps
 
   # Windows clippy, split OUT of what was then the matrix `test` job (its
