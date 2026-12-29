@@ -7865,7 +7865,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::logging::flush_ai_output_log();
             return;
         }
-        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
             // Dead-webview recovery (plan
             // 2026-08-01-runner-dead-webview-is-invisible-to-health, Phase 2)
             // destroys the main window and immediately rebuilds it. Tauri
@@ -7879,14 +7879,17 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             // rebuild finishes, which is exactly how the runner killed itself
             // on 2026-08-06. See `webview_recovery::ExitVeto`.
             let veto = webview_recovery::should_veto_exit(app_handle);
+            // Logged on both arms: which state an exit was decided on is what a
+            // reader of an unexplained restart needs, and the swap latch's AGE
+            // makes a PERMANENT `VetoSwapInFlight` legible rather than an
+            // unexplained un-exitable process. Reporting only.
+            let swap = webview_recovery::window_swap_report();
+            let window_owed = webview_recovery::main_window_owed();
             if veto.is_veto() {
-                // The swap latch's AGE, so a PERMANENT `VetoSwapInFlight` is
-                // legible rather than an unexplained un-exitable process. This
-                // is reporting only — `should_veto_exit` decides exactly what
-                // it decided before.
-                let swap = webview_recovery::window_swap_report();
                 info!(
                     reason = veto.as_str(),
+                    ?code,
+                    window_owed,
                     swap_in_flight_ms = ?swap.in_flight_ms,
                     swap_wedged = swap.wedged,
                     "Exit request vetoed: no shutdown was requested and this exit \
@@ -7895,7 +7898,13 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 api.prevent_exit();
                 return;
             }
-            info!(reason = veto.as_str(), "Application exit requested");
+            info!(
+                reason = veto.as_str(),
+                ?code,
+                window_owed,
+                swap_in_flight_ms = ?swap.in_flight_ms,
+                "Application exit requested"
+            );
             // Phase 2: ensure the shutdown flag is set on ANY exit path (incl.
             // a programmatic `app.exit(0)` that didn't route through the main
             // window's close handler), so pop-out teardown preserves records.
