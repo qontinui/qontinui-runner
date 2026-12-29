@@ -646,9 +646,11 @@ fn judge_block(
 /// asked.
 pub(crate) async fn sweep_checkout(checkout: std::path::PathBuf, coord_base: Option<String>) {
     let probe = checkout.clone();
-    let branches = tokio::task::spawn_blocking(move || block_branches(&probe))
-        .await
-        .unwrap_or_default();
+    let branches = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        block_branches(&probe)
+    })
+    .await
+    .unwrap_or_default();
     if branches.is_empty() {
         return;
     }
@@ -663,7 +665,7 @@ pub(crate) async fn sweep_checkout(checkout: std::path::PathBuf, coord_base: Opt
         }
         None => HolderState::Unknown("no coord base configured".into()),
     };
-    let _ = tokio::task::spawn_blocking(move || {
+    let _ = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
         sweep_stale_blocks(&checkout, |branch| {
             if live_here().contains(&live_key(&checkout, branch)) {
                 HolderState::Held

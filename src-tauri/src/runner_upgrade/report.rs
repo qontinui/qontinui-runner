@@ -170,7 +170,11 @@ pub async fn report_record(path: &Path, rec: &mut UpgradeRecord) {
             // ~20 s, and a guard may have concluded the record meanwhile.
             let now = chrono::Utc::now();
             let (p, state) = (path.to_path_buf(), rec.state);
-            match tokio::task::spawn_blocking(move || record::mark_reported(&p, state, now)).await {
+            match qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+                record::mark_reported(&p, state, now)
+            })
+            .await
+            {
                 Ok(Ok(true)) => {
                     rec.reported_state = Some(rec.state);
                     rec.reported_at = Some(record::rfc3339(now));

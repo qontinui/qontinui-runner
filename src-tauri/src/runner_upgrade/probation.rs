@@ -271,7 +271,7 @@ impl ProbationEnv for LiveProbationEnv {
     }
 
     async fn holder_sweep_settled(&self, timeout: Duration) -> bool {
-        tokio::task::spawn_blocking(move || {
+        qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
             crate::terminal::holder_boot_sweep::wait_settled(timeout)
         })
         .await
@@ -384,7 +384,11 @@ async fn successor_boot(app: &tauri::AppHandle, port: u16, path: &Path, mut rec:
             Ok(fp) => {
                 rec.to_pg_schema = Some(fp.clone());
                 let (p, f) = (path.to_path_buf(), fp);
-                match tokio::task::spawn_blocking(move || record_successor_schema(&p, f)).await {
+                match qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+                    record_successor_schema(&p, f)
+                })
+                .await
+                {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => {
                         warn!(error = %e, "runner upgrade: could not record the successor's schema")
@@ -410,7 +414,11 @@ async fn successor_boot(app: &tauri::AppHandle, port: u16, path: &Path, mut rec:
     // Under the record lock: the guard may have acted while probation ran,
     // and must not act between this re-read and the conclusion.
     let lock_path = path.to_path_buf();
-    let lock = match tokio::task::spawn_blocking(move || record::lock_record(&lock_path)).await {
+    let lock = match qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        record::lock_record(&lock_path)
+    })
+    .await
+    {
         Ok(Ok(l)) => l,
         Ok(Err(e)) => {
             warn!(error = %e, "runner upgrade: the record lock was not taken; probation is not recorded and the guard decides");
