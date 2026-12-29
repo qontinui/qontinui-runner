@@ -1831,6 +1831,28 @@ impl AuthManager {
         self.secure_storage.get_tenant_device_jwt(tenant_id)
     }
 
+    /// [`SecureStorage::store_unattended_pairing`], plus the keychain backup of
+    /// a default binding's token.
+    pub fn store_unattended_pairing(
+        &self,
+        pairing: &crate::secure_storage::UnattendedPairing<'_>,
+    ) -> Result<bool> {
+        let stored = self
+            .secure_storage
+            .store_unattended_pairing(pairing)
+            .context("Failed to store the pairing in secure storage")?;
+        if stored && pairing.is_default {
+            self.back_up_to_keychain(pairing.token);
+        }
+        Ok(stored)
+    }
+
+    /// The newest device JWT held for `device_id`, expired or not. See
+    /// [`SecureStorage::pending_redeem_anchor`].
+    pub fn pending_redeem_anchor(&self, device_id: &str) -> Result<Option<String>> {
+        self.secure_storage.pending_redeem_anchor(device_id)
+    }
+
     /// Remove one tenant's device-JWT slot. Idempotent; never touches the
     /// legacy `access_token` slot or any other tenant's slot.
     #[track_caller]
