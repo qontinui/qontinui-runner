@@ -164,6 +164,17 @@ describe("AuthProvider with slow or missing replies", () => {
     expect(auth.authStatus?.authenticated).toBe(false);
   });
 
+  it("lets only the re-check answer when a probe overlapped the sign-out", async () => {
+    await reply(probes[0]!, SIGNED_IN);
+    await act(async () => void auth.logout());
+    await act(async () => void window.dispatchEvent(new Event("runner-tier-changed")));
+    await act(async () => finishLogout());
+    await reply(probes[1]!, SIGNED_IN);
+    expect(auth.authStatus?.authenticated).toBe(false);
+    await reply(probes[2]!, SIGNED_IN);
+    expect(auth.authStatus?.authenticated).toBe(true);
+  });
+
   it("keeps checking, and never reads as signed out, while nothing answers", async () => {
     await advance(300_000);
     expect(stillChecking()).toBe(true);
