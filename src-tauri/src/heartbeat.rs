@@ -517,8 +517,16 @@ pub fn start_heartbeat(app_state: Arc<AppState>) {
             // times and raised 7 native dialogs. Same rule: positive evidence
             // only; an unmeasured headroom is `Unknown` and RECOVERS.
             let mut ping_report = crate::ui_error::ping_delivery_report_now();
-            let recover = ui_dead && !ping_report.delivery.suppresses_recovery();
-            if ui_dead && !recover {
+            let wants_recovery = crate::webview_recovery::heartbeat_wants_recovery(
+                ui_dead,
+                app_state
+                    .ui_bridge_last_pong
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    > 0,
+                crate::webview_recovery::main_window_owed(),
+            );
+            let recover = wants_recovery && !ping_report.delivery.suppresses_recovery();
+            if wants_recovery && !recover {
                 crate::ui_error::record_suppression(ping_report.delivery);
                 // Re-read only the counters we may just have moved, so this
                 // tick's heartbeat carries THIS tick's suppression rather than
