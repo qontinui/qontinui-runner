@@ -1097,8 +1097,8 @@ pub fn window_swap_report() -> LatchReport {
 }
 /// Latches once the user has been told this incident is terminal, so repeated
 /// `ProcessFailed` events cannot spam a dialog at someone whose UI is already
-/// gone. Cleared by [`LoopGuard::decide`]'s incident reset, alongside the
-/// attempt counter it belongs to.
+/// gone. Cleared once [`exhaustion_notice_rearms`] says the incident is over,
+/// and by [`recover_on_relaunch`].
 static EXHAUSTION_SURFACED: AtomicBool = AtomicBool::new(false);
 
 /// Same idea: latches once the user has been told a recovery run is
@@ -1245,7 +1245,8 @@ pub fn main_window_owed() -> bool {
 ///   and nothing rebuilt. [`OwedWindow`] answers that case, until a later
 ///   recreate brings the window back. The process stays up without a window
 ///   meanwhile, which is what the exhaustion notice promises: the sessions and
-///   the API are still running, and the heartbeat backstop keeps retrying.
+///   the API are still running, and the heartbeat backstop keeps retrying
+///   ([`heartbeat_wants_recovery`]).
 ///
 /// The three vetoes are complementary, not redundant: the flag covers the
 /// swap's interior, window-liveness covers everything after a successful one,
@@ -1430,11 +1431,18 @@ fn now_ms() -> u64 {
 /// desktop must never turn "we could not tell the user" into a second failure.
 fn surface_exhaustion_to_user(app: &tauri::AppHandle, attempts: u32) {
     const TITLE: &str = "Qontinui Runner — the window stopped working";
+    // With the window owed there is nothing to close, and a launch brings it
+    // back ([`recover_on_relaunch`]). "Restart" would read as "end it first".
+    let way_back = if main_window_owed() {
+        "To get the window back, open Qontinui Runner again. Do not end the running process: \
+         your sessions are in it."
+    } else {
+        "To get the window back, restart the Qontinui Runner application."
+    };
     let body = format!(
         "The runner's UI host crashed and could not be restarted after {attempts} attempts.\n\n\
          Automation and the API on port 9876 are still running — your sessions are NOT lost.\n\n\
-         To get the window back, restart the Qontinui Runner application. If it keeps \
-         happening, updating the Microsoft Edge WebView2 Runtime is the fix, since the \
+         {way_back} If it keeps happening, updating the Microsoft Edge WebView2 Runtime is the fix, since the \
          crash originates inside WebView2 rather than in Qontinui."
     );
 
@@ -1691,12 +1699,37 @@ pub fn recover_on_relaunch(app: &tauri::AppHandle) {
         // Here rather than above: the caller is the UI thread, which must not
         // wait on this lock.
         *LOOP_GUARD.lock().unwrap_or_else(|p| p.into_inner()) = LoopGuard::new();
+        // The user is back at the machine: if this fails too, tell them again.
+        EXHAUSTION_SURFACED.store(false, Ordering::SeqCst);
         let outcome = trigger_ui_recovery(&app, RecoveryReason::Manual).await;
         info!(
             outcome = outcome.as_str(),
             "UI recovery after a relaunch finished"
         );
     });
+}
+
+/// Whether the heartbeat backstop asks for a recovery: the UI stopped ponging,
+/// or the main window is owed and no UI ever ponged. Staleness needs a first
+/// pong, so a recreate that fails during boot would otherwise leave the process
+/// up without a window and with nothing retrying.
+///
+/// An owed window whose UI has ponged waits for the staleness verdict like any
+/// other dead UI, so a stalled event loop does not burn the attempt budget.
+pub const fn heartbeat_wants_recovery(
+    ui_dead: bool,
+    ever_ponged: bool,
+    main_window_owed: bool,
+) -> bool {
+    ui_dead || (main_window_owed && !ever_ponged)
+}
+
+/// Whether a new exhaustion may notify the user again. Leaving the exhausted
+/// state is not enough: while the main window is still owed, the guard's quiet
+/// reset only starts another round of the same incident, and the native dialogs
+/// would pile up on an unattended box.
+const fn exhaustion_notice_rearms(exhausted: bool, main_window_owed: bool) -> bool {
+    !exhausted && !main_window_owed
 }
 
 /// The body of [`trigger_ui_recovery`], which is its only caller.
@@ -1768,10 +1801,9 @@ async fn run_ui_recovery(app: &tauri::AppHandle, reason: RecoveryReason) -> Reco
         let decision = guard.decide(now_ms());
         // Any transition OUT of the exhausted state — `decide`'s long-quiet
         // incident reset, or a recovery that later succeeds — re-arms the
-        // user-facing notice so a genuinely new incident can speak up again.
-        // Reading it off the guard keeps one source of truth: the latch can
-        // only be set while `is_exhausted()` holds.
-        if !guard.is_exhausted() {
+        // user-facing notice so a genuinely new incident can speak up again,
+        // unless the main window is still owed.
+        if exhaustion_notice_rearms(guard.is_exhausted(), main_window_owed()) {
             EXHAUSTION_SURFACED.store(false, Ordering::SeqCst);
         }
         decision
@@ -4551,6 +4583,32 @@ mod tests {
             .and_then(|rest| rest.split("handle_args_from_secondary_instance").next())
             .expect("single-instance callback");
         assert!(single_instance.contains("webview_recovery::recover_on_relaunch(app)"));
+    }
+
+    /// A recreate that fails before the first pong leaves no staleness for the
+    /// backstop to see, so the debt itself must ask.
+    #[test]
+    fn an_owed_window_that_never_ponged_still_gets_a_retry() {
+        assert!(heartbeat_wants_recovery(false, false, true));
+        // Booting, or server mode: nothing is owed.
+        assert!(!heartbeat_wants_recovery(false, false, false));
+        // Has ponged: the staleness verdict decides.
+        assert!(!heartbeat_wants_recovery(false, true, true));
+        assert!(heartbeat_wants_recovery(true, true, false));
+
+        let heartbeat = include_str!("heartbeat.rs");
+        assert_eq!(heartbeat.matches("heartbeat_wants_recovery(").count(), 1);
+        assert!(heartbeat.contains("let recover = wants_recovery && "));
+    }
+
+    /// The guard re-arms every quiet window, so without the owed term a window
+    /// that can never be rebuilt would raise another dialog each time.
+    #[test]
+    fn one_unrepaired_incident_notifies_once() {
+        assert!(exhaustion_notice_rearms(false, false));
+        assert!(!exhaustion_notice_rearms(false, true));
+        assert!(!exhaustion_notice_rearms(true, false));
+        assert!(!exhaustion_notice_rearms(true, true));
     }
 
     /// The order the owed state rests on, pinned in source: the debt is
