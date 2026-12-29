@@ -1549,8 +1549,12 @@ export function useTerminalPages() {
   // read, even an incomplete read; only a COMPLETE read goes on to the
   // auto-prune (`pruneAndRepair`). A failed invoke must not throw out of the
   // effect.
+  const reads = useRef({ started: 0, applied: 0 });
   const reconcile = useCallback(async () => {
+    const read = ++reads.current.started;
     const { ids, complete } = await readOccupiedPageIds();
+    if (read < reads.current.applied) return; // a later read has answered already
+    reads.current.applied = read;
 
     // Record occupancy from the SAME unioned id set: `ids` is exactly the page
     // ids that currently host ≥1 live terminal (terminal_list) or restorable
@@ -1595,11 +1599,6 @@ export function useTerminalPages() {
     let timer: ReturnType<typeof setTimeout> | null = null;
     let disposed = false;
 
-    // `reconcile` is async: its `setPages` only runs AFTER both awaited invokes
-    // resolve (a future microtask), never synchronously during this effect's
-    // render pass — so the cascading-render concern the rule guards against does
-    // not apply here.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
     void reconcile();
 
     const schedule = () => {

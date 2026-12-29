@@ -63,15 +63,20 @@
 //! The probe is optional ([`TranscriptProbe`]); unattached, both fields are
 //! omitted from the JSON entirely (`null` ⇒ "not probed", never "false").
 
+use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
+use std::fs::File;
 use std::hash::{Hash, Hasher};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::Instant;
 
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::session::session_lifecycle_store::TerminalSessionRecord;
 
@@ -293,6 +298,8 @@ struct Inner {
     last_append_ms: i64,
     /// Appends since the last compaction check (amortization counter).
     appends_since_compact: usize,
+    /// The compaction last started; one runs at a time.
+    compaction: Option<JoinHandle<()>>,
 }
 
 /// Append-only JSONL writer for session-layout snapshot history. Cheap to
@@ -303,7 +310,8 @@ struct Inner {
 #[derive(Debug)]
 pub struct SnapshotHistory {
     path: PathBuf,
-    inner: Mutex<Inner>,
+    /// Shared with the compaction thread.
+    inner: Arc<Mutex<Inner>>,
     /// `ts` of the file's last line as it stood when this process opened it —
     /// the PREVIOUS process's last append (a change or the ~5-minute
     /// heartbeat). Latched at [`Self::open`], so this process's own appends
@@ -316,8 +324,7 @@ impl SnapshotHistory {
     /// Scans any existing file once to seed the record count and — from the
     /// last line — the dedupe key + heartbeat clock, so a restart neither
     /// duplicates the last snapshot on the first re-assert nor heartbeats
-    /// immediately. Runs one compaction pass if the file is over the
-    /// trigger.
+    /// immediately. Starts one compaction if the file is over the trigger.
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
@@ -328,22 +335,17 @@ impl SnapshotHistory {
             last_key: None,
             last_append_ms: 0,
             appends_since_compact: 0,
+            compaction: None,
         };
         if path.exists() {
-            match std::fs::read_to_string(&path) {
-                Ok(contents) => {
-                    let mut last_line: Option<&str> = None;
-                    for line in contents.lines().filter(|l| !l.trim().is_empty()) {
-                        inner.line_count += 1;
-                        last_line = Some(line);
-                    }
-                    if let Some(line) = last_line {
-                        if let Ok(rec) = serde_json::from_str::<SnapshotRecord>(line) {
-                            inner.last_append_ms = rec.ts;
-                            let mut sessions = rec.sessions;
-                            sort_sessions(&mut sessions);
-                            inner.last_key = Some(content_key(&sessions));
-                        }
+            match count_lines_and_read_last(&path) {
+                Ok((line_count, last_line)) => {
+                    inner.line_count = line_count;
+                    if let Ok(rec) = serde_json::from_slice::<SnapshotRecord>(&last_line) {
+                        inner.last_append_ms = rec.ts;
+                        let mut sessions = rec.sessions;
+                        sort_sessions(&mut sessions);
+                        inner.last_key = Some(content_key(&sessions));
                     }
                 }
                 Err(e) => {
@@ -361,7 +363,7 @@ impl SnapshotHistory {
         let prior_last_append_ms = (inner.last_append_ms > 0).then_some(inner.last_append_ms);
         let history = Self {
             path,
-            inner: Mutex::new(inner),
+            inner: Arc::new(Mutex::new(inner)),
             prior_last_append_ms,
         };
         {
@@ -393,6 +395,15 @@ impl SnapshotHistory {
     /// (order-insensitive) — re-asserts and no-op refreshes stay silent.
     pub fn record_change(&self, sessions: Vec<SnapshotSession>) {
         self.record_change_at(Utc::now().timestamp_millis(), sessions);
+    }
+
+    /// Whether [`Self::record_heartbeat`] would append now. A caller asks before
+    /// it builds the snapshot, whose restorability stamps read the disk once per
+    /// session. `false` when the lock is poisoned: nothing would be appended.
+    pub fn heartbeat_due(&self) -> bool {
+        self.inner
+            .lock()
+            .is_ok_and(|inner| is_heartbeat_due(&inner, Utc::now().timestamp_millis()))
     }
 
     /// Record a HEARTBEAT snapshot: appended only when at least
@@ -428,7 +439,7 @@ impl SnapshotHistory {
                 return;
             }
         };
-        if now_ms - inner.last_append_ms < HEARTBEAT_MIN_INTERVAL_MS {
+        if !is_heartbeat_due(&inner, now_ms) {
             return; // a recent snapshot (change or heartbeat) already exists
         }
         let key = content_key(&sessions);
@@ -452,19 +463,14 @@ impl SnapshotHistory {
             reason: reason.to_string(),
             sessions: sessions.to_vec(),
         };
-        let line = match serde_json::to_string(&record) {
+        let line = match serde_json::to_vec(&record) {
             Ok(l) => l,
             Err(e) => {
                 warn!(error = %e, "snapshot_history: serialize failed — snapshot dropped");
                 return;
             }
         };
-        let write = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .and_then(|mut f| writeln!(f, "{line}"));
-        if let Err(e) = write {
+        if let Err(e) = append_line(&self.path, line) {
             warn!(
                 error = %e,
                 path = %self.path.display(),
@@ -482,6 +488,10 @@ impl SnapshotHistory {
     /// Ring/time-window compaction, amortized: only runs when the file holds
     /// more than [`COMPACT_TRIGGER_RECORDS`] records and (unless `force`)
     /// only every [`COMPACT_CHECK_EVERY`] appends.
+    ///
+    /// It runs on a thread of its own. The append that makes it due may come
+    /// from the thread that serves the app's commands, and rewriting a file of
+    /// a few hundred megabytes takes seconds.
     fn maybe_compact_locked(&self, inner: &mut Inner, now_ms: i64, force: bool) {
         if inner.line_count <= COMPACT_TRIGGER_RECORDS {
             return;
@@ -489,16 +499,44 @@ impl SnapshotHistory {
         if !force && inner.appends_since_compact < COMPACT_CHECK_EVERY {
             return;
         }
+        if inner.compaction.as_ref().is_some_and(|c| !c.is_finished()) {
+            return;
+        }
         inner.appends_since_compact = 0;
-        match compact_file(&self.path, now_ms, MIN_KEEP_RECORDS, RETENTION_WINDOW_MS) {
-            Ok(kept) => inner.line_count = kept,
-            Err(e) => warn!(
-                error = %e,
-                path = %self.path.display(),
-                "snapshot_history: compaction failed — file left as-is"
-            ),
+        let (path, shared) = (self.path.clone(), Arc::clone(&self.inner));
+        let started = std::thread::Builder::new()
+            .name("snapshot-compaction".to_string())
+            .spawn(move || {
+                let started_at = Instant::now();
+                match compact_file(
+                    &path,
+                    &shared,
+                    now_ms,
+                    MIN_KEEP_RECORDS,
+                    RETENTION_WINDOW_MS,
+                ) {
+                    Ok(Compacted { kept, dropped }) => info!(
+                        kept,
+                        dropped,
+                        elapsed_ms = started_at.elapsed().as_millis(),
+                        "snapshot_history: compacted"
+                    ),
+                    Err(e) => warn!(
+                        error = %e,
+                        path = %path.display(),
+                        "snapshot_history: compaction failed — file left as-is"
+                    ),
+                }
+            });
+        match started {
+            Ok(thread) => inner.compaction = Some(thread),
+            Err(e) => warn!(error = %e, "snapshot_history: no thread to compact on"),
         }
     }
+}
+
+fn is_heartbeat_due(inner: &Inner, now_ms: i64) -> bool {
+    now_ms - inner.last_append_ms >= HEARTBEAT_MIN_INTERVAL_MS
 }
 
 /// Stable snapshot ordering: (page, zone, session id). Applied before
@@ -523,53 +561,216 @@ fn content_key(sessions: &[SnapshotSession]) -> u64 {
     hasher.finish()
 }
 
+/// Append `line`. Where an earlier append was cut off, by a full disk or a kill,
+/// this one starts a new line, or both would be lost.
+fn append_line(path: &Path, mut line: Vec<u8>) -> std::io::Result<()> {
+    let mut history = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?;
+    let mut last = [b'\n'];
+    if history.seek(SeekFrom::End(-1)).is_ok() {
+        history.read_exact(&mut last)?;
+    }
+    if last != [b'\n'] {
+        line.insert(0, b'\n');
+    }
+    line.push(b'\n');
+    history.write_all(&line)
+}
+
 fn rfc3339(ts_ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ts_ms)
         .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true))
         .unwrap_or_default()
 }
 
+/// One non-blank line of the history file.
+struct LineAt {
+    offset: u64,
+    len: usize,
+    /// The record's `ts`; `None` for a line that carries none (unusable junk).
+    ts: Option<i64>,
+}
+
+/// The history file as it is now: lines appended later are not looked at.
+struct Settled {
+    file: File,
+    len: u64,
+}
+
+impl Settled {
+    fn now(path: &Path) -> std::io::Result<Self> {
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(Self { file, len })
+    }
+
+    fn lines(&self) -> std::io::Result<Vec<LineAt>> {
+        #[cfg(test)]
+        tests::WHILE_READING.with_borrow(|look| look());
+        index_lines((&self.file).take(self.len))
+    }
+
+    /// Read the line `at` into `line`, replacing what it held.
+    fn read_line(&mut self, at: &LineAt, line: &mut Vec<u8>) -> std::io::Result<()> {
+        line.resize(at.len, 0);
+        self.file.seek(SeekFrom::Start(at.offset))?;
+        self.file.read_exact(line)
+    }
+}
+
+/// Every non-blank line `history` holds, in file order, one line in memory at a
+/// time.
+fn index_lines(history: impl Read) -> std::io::Result<Vec<LineAt>> {
+    let mut reader = BufReader::with_capacity(1 << 20, history);
+    let mut lines = Vec::new();
+    let mut line = Vec::new();
+    let mut offset = 0;
+    loop {
+        line.clear();
+        let len = reader.read_until(b'\n', &mut line)?;
+        if len == 0 {
+            return Ok(lines);
+        }
+        if !line.trim_ascii().is_empty() {
+            let ts = line_ts(&line);
+            lines.push(LineAt { offset, len, ts });
+        }
+        offset += len as u64;
+    }
+}
+
+/// How many records the file holds, and its last line (empty for an empty file).
+fn count_lines_and_read_last(path: &Path) -> std::io::Result<(usize, Vec<u8>)> {
+    let mut history = Settled::now(path)?;
+    let lines = history.lines()?;
+    let mut last = Vec::new();
+    if let Some(at) = lines.last() {
+        history.read_line(at, &mut last)?;
+    }
+    Ok((lines.len(), last))
+}
+
+/// The `ts` of a snapshot line, which `append_locked` writes first.
+fn line_ts(line: &[u8]) -> Option<i64> {
+    let digits = line
+        .strip_prefix(b"{\"ts\":")?
+        .split(|b| *b == b',')
+        .next()?;
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
 /// Rewrite the history keeping every record inside the retention window OR
 /// inside the last-`min_keep` suffix — the union, so the kept set is "last
 /// `retention_ms` or last `min_keep` records, whichever is larger". The most
 /// recent record is always inside the suffix (`min_keep >= 1`), so a
-/// compaction can NEVER drop the latest complete snapshot. A malformed line
-/// outside the suffix is dropped (it is unusable junk); inside the suffix it
-/// is kept verbatim (never destroy recent data on a parse hiccup). Atomic
-/// via temp-file + rename. Returns the kept record count.
+/// compaction can NEVER drop the latest complete snapshot. A line without a
+/// timestamp outside the suffix is dropped (it is unusable junk); inside the
+/// suffix it is kept verbatim (never destroy recent data on a parse hiccup).
+/// Atomic via temp-file + rename.
+///
+/// Appends go on while it runs: `inner`'s lock is held to see how long the file
+/// is and, in [`Rewrite::swap_in`], to replace it — never while the bulk of the
+/// file is read or written.
 fn compact_file(
     path: &Path,
+    inner: &Mutex<Inner>,
     now_ms: i64,
     min_keep: usize,
     retention_ms: i64,
-) -> std::io::Result<usize> {
-    let contents = std::fs::read_to_string(path)?;
-    let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
-    let suffix_start = lines.len().saturating_sub(min_keep.max(1));
+) -> std::io::Result<Compacted> {
+    // Appends are written under the lock, so none is half written here.
+    let history = {
+        let _no_append = lock_for_compaction(inner)?;
+        Settled::now(path)?
+    };
+    let mut lines = history.lines()?;
+    let total = lines.len();
+    let suffix_start = total.saturating_sub(min_keep.max(1));
     let cutoff = now_ms - retention_ms;
-    let kept: Vec<&str> = lines
-        .iter()
-        .enumerate()
-        .filter(|(i, line)| {
-            *i >= suffix_start
-                || serde_json::from_str::<serde_json::Value>(line)
-                    .ok()
-                    .and_then(|v| v.get("ts").and_then(serde_json::Value::as_i64))
-                    .is_some_and(|ts| ts >= cutoff)
+    let mut position = 0;
+    lines.retain(|line| {
+        position += 1;
+        position > suffix_start || line.ts.is_some_and(|ts| ts >= cutoff)
+    });
+    let dropped = total - lines.len();
+    if dropped == 0 {
+        // Nothing to drop — skip the rewrite.
+        return Ok(Compacted {
+            kept: total,
+            dropped,
+        });
+    }
+    let copy_path = path.with_extension("jsonl.tmp");
+    let rewritten = Rewrite::of(copy_path.clone(), history, &lines)
+        .and_then(|rewrite| rewrite.swap_in(path, inner));
+    if rewritten.is_err() {
+        // Half a copy is of no use, and a full disk is one way to get here.
+        let _ = std::fs::remove_file(&copy_path);
+    }
+    rewritten.map(|kept| Compacted { kept, dropped })
+}
+
+/// What a compaction did, in records.
+#[derive(Debug, PartialEq, Eq)]
+struct Compacted {
+    /// In the file now, those appended meanwhile included.
+    kept: usize,
+    dropped: usize,
+}
+
+/// A shortened copy of the history, written beside it.
+struct Rewrite {
+    /// What it was made from.
+    history: Settled,
+    copy: File,
+    copy_path: PathBuf,
+    kept: usize,
+}
+
+impl Rewrite {
+    fn of(copy_path: PathBuf, mut history: Settled, kept: &[LineAt]) -> std::io::Result<Self> {
+        let mut copy = std::io::BufWriter::new(File::create(&copy_path)?);
+        let mut line = Vec::new();
+        for at in kept {
+            history.read_line(at, &mut line)?;
+            copy.write_all(&line)?;
+        }
+        let copy = copy.into_inner().map_err(|e| e.into_error())?;
+        // It will replace the only history there is, so it has to be on the disk
+        // before that. Not in `swap_in`, which holds the lock appends wait for.
+        copy.sync_data()?;
+        Ok(Self {
+            history,
+            copy,
+            copy_path,
+            kept: kept.len(),
         })
-        .map(|(_, line)| *line)
-        .collect();
-    if kept.len() == lines.len() {
-        return Ok(kept.len()); // nothing to drop — skip the rewrite
     }
-    let tmp = path.with_extension("jsonl.tmp");
-    let mut body = kept.join("\n");
-    if !body.is_empty() {
-        body.push('\n');
+
+    /// Carry over what was appended since, then put the copy in the history's
+    /// place.
+    fn swap_in(mut self, path: &Path, inner: &Mutex<Inner>) -> std::io::Result<usize> {
+        let mut inner = lock_for_compaction(inner)?;
+        let mut appended = Vec::new();
+        let Settled { mut file, len } = self.history;
+        file.seek(SeekFrom::Start(len))?;
+        file.read_to_end(&mut appended)?;
+        self.copy.write_all(&appended)?;
+        // Windows may refuse to replace a file that is still open.
+        drop((file, self.copy));
+        std::fs::rename(&self.copy_path, path)?;
+        inner.line_count = self.kept + index_lines(appended.as_slice())?.len();
+        Ok(inner.line_count)
     }
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(kept.len())
+}
+
+fn lock_for_compaction(inner: &Mutex<Inner>) -> std::io::Result<MutexGuard<'_, Inner>> {
+    inner
+        .lock()
+        .map_err(|e| std::io::Error::other(format!("lock poisoned: {e}")))
 }
 
 // ── Display-only reader (previous-sessions listing) ──────────────────────────
@@ -606,36 +807,54 @@ fn compact_file(
 ///
 /// MUST NOT be called from any restore path — see the section comment above and
 /// the module invariant. Fail-open by construction: a missing/empty file → an
-/// empty vec (no error), and a malformed line is skipped, never fatal.
+/// empty vec (no error), and a malformed line is skipped, never fatal. Of a line
+/// that was cut off, the entries before the cut count.
 pub fn read_all_snapshot_sessions(path: &Path) -> Vec<SnapshotSession> {
-    let contents = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(), // missing / unreadable — fail open
-    };
-    // Track the newest record `ts` seen per session id so a later snapshot
-    // overwrites an earlier one.
-    let mut latest: std::collections::HashMap<String, (i64, SnapshotSession)> =
-        std::collections::HashMap::new();
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let rec: SnapshotRecord = match serde_json::from_str(line) {
-            Ok(r) => r,
-            Err(_) => continue, // skip a corrupt line — do not abort
-        };
-        for s in rec.sessions {
-            let is_newer = latest
-                .get(&s.claude_session_id)
-                .map(|(ts, _)| rec.ts >= *ts)
-                .unwrap_or(true);
-            if is_newer {
-                latest.insert(s.claude_session_id.clone(), (rec.ts, s));
+    read_latest_sessions(path).map_or_else(|_| Vec::new(), |(sessions, _)| sessions)
+}
+
+/// The newest entry of each session, and how many entries were parsed for them.
+///
+/// A line has an entry for every session the registry holds, often hundreds, and
+/// a busy runner writes thousands of lines in the fourteen days: parsing them all
+/// takes many seconds. Read from the newest line back, the first entry of a
+/// session is the one that counts, so the others are only looked at for their id.
+/// One line is in memory at a time, never the whole file.
+fn read_latest_sessions(path: &Path) -> std::io::Result<(Vec<SnapshotSession>, usize)> {
+    /// How `append_locked` starts an entry. No text inside one looks like this:
+    /// its quotes are escaped.
+    const ENTRY: &str = "{\"claudeSessionId\":\"";
+    let mut history = Settled::now(path)?;
+    let mut lines = history.lines()?;
+    lines.retain(|at| at.ts.is_some());
+    // Of two lines with one timestamp, the later in the file is the newer.
+    lines.sort_unstable_by_key(|at| std::cmp::Reverse((at.ts, at.offset)));
+    let mut latest: HashMap<String, SnapshotSession> = HashMap::new();
+    let mut parsed = 0;
+    let mut line = Vec::new();
+    for at in &lines {
+        history.read_line(at, &mut line)?;
+        // A line that was cut off inside a character has whole entries, too.
+        let text = std::str::from_utf8(&line)
+            .map_or_else(|_| String::from_utf8_lossy(&line), Cow::Borrowed);
+        for (start, _) in text.match_indices(ENTRY) {
+            let (_, entry) = text.split_at(start);
+            let (_, id) = entry.split_at(ENTRY.len());
+            if latest.contains_key(id.split('"').next().unwrap_or_default()) {
+                continue;
+            }
+            parsed += 1;
+            // Parses one entry and does not look at what follows it.
+            let mut entries = serde_json::Deserializer::from_str(entry).into_iter();
+            if let Some(Ok(session)) = entries.next() {
+                let session: SnapshotSession = session;
+                latest
+                    .entry(session.claude_session_id.clone())
+                    .or_insert(session);
             }
         }
     }
-    latest.into_values().map(|(_, s)| s).collect()
+    Ok((latest.into_values().collect(), parsed))
 }
 
 // ── Terminal tree-reset reports (P0 tree-reset observability) ────────────────
@@ -841,7 +1060,15 @@ fn record_tree_reset_at(path: &Path, now_ms: i64, report: TreeResetReport) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashSet;
+    use std::rc::Rc;
     use tempfile::tempdir;
+
+    thread_local! {
+        /// Runs whenever this thread starts to read a whole history.
+        pub(super) static WHILE_READING: RefCell<Box<dyn Fn()>> = RefCell::new(Box::new(|| ()));
+    }
 
     fn sess(id: &str, zone: i32) -> SnapshotSession {
         SnapshotSession {
@@ -991,26 +1218,221 @@ mod tests {
         }
         // 6 lines on disk (1 garbage + 5 records). min_keep=2 → suffix is the
         // last 2 records; window (10s) admits only the fresh one.
-        let kept = compact_file(&path, now, 2, retention).unwrap();
-        assert_eq!(kept, 2, "suffix of 2 wins over 1-record window");
+        let compact = |now, min_keep, retention| {
+            let Compacted { kept, dropped } =
+                compact_file(&path, &h.inner, now, min_keep, retention).unwrap();
+            (kept, dropped)
+        };
+        assert_eq!(
+            compact(now, 2, retention),
+            (2, 4),
+            "suffix of 2 wins over 1-record window"
+        );
         let recs = read_records(&path);
         assert_eq!(recs.len(), 2);
         assert_eq!(recs[1].sessions[0].claude_session_id, "s4");
         assert_eq!(recs[1].ts, now - 1_000, "most recent snapshot survives");
 
         // Window larger than the suffix: everything inside stays.
-        let kept = compact_file(&path, now, 1, 60_000).unwrap();
-        assert_eq!(kept, 2, "window keeps both — nothing dropped");
+        assert_eq!(compact(now, 1, 60_000), (2, 0), "window keeps both");
 
         // Even when EVERYTHING is out-of-window, min_keep floors at the
         // latest record.
-        let kept = compact_file(&path, now + 1_000_000, 1, retention).unwrap();
-        assert_eq!(kept, 1);
+        assert_eq!(compact(now + 1_000_000, 1, retention), (1, 1));
         assert_eq!(
             read_records(&path)[0].ts,
             now - 1_000,
             "the most recent complete snapshot is NEVER dropped"
         );
+    }
+
+    /// Reading a few hundred megabytes takes seconds, and the next append may come
+    /// from the thread that serves the app's commands.
+    #[test]
+    fn an_append_does_not_wait_while_a_compaction_reads_the_file() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("session-snapshots.jsonl");
+        let h = SnapshotHistory::open(&path).unwrap();
+        h.record_change_at(1_000, vec![sess("old", 0)]);
+        h.record_change_at(2_000, vec![sess("kept", 0)]);
+
+        let reads = Rc::new(Cell::new(0));
+        let look = {
+            let (inner, reads) = (Arc::clone(&h.inner), Rc::clone(&reads));
+            move || {
+                assert!(inner.try_lock().is_ok(), "an append would have to wait");
+                reads.set(reads.get() + 1);
+            }
+        };
+        WHILE_READING.set(Box::new(look));
+        let compacted = compact_file(&path, &h.inner, 10_000, 1, 0).unwrap();
+        assert_eq!((compacted.kept, reads.get()), (1, 1));
+    }
+
+    /// Nor while it copies, which takes as long. The copy is a pipe here, so the
+    /// compaction stands still while nobody reads it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_append_does_not_wait_while_a_compaction_copies_the_file() {
+        use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("session-snapshots.jsonl");
+        let h = SnapshotHistory::open(&path).unwrap();
+        h.record_change_at(1_000, vec![sess("old", 0)]);
+        let mut more_than_a_pipe_holds = sess("kept", 0);
+        more_than_a_pipe_holds.title = Some("x".repeat(1 << 20));
+        h.record_change_at(2_000, vec![more_than_a_pipe_holds]);
+
+        let copy = path.with_extension("jsonl.tmp");
+        let name = std::ffi::CString::new(copy.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path; mkfifo touches nothing else.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let compaction = {
+            let (path, inner) = (path.clone(), Arc::clone(&h.inner));
+            std::thread::spawn(move || compact_file(&path, &inner, 10_000, 1, 0))
+        };
+        let mut pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&copy)
+            .unwrap();
+        let mut copied = vec![0; 1 << 10];
+        while !matches!(pipe.read(&mut copied), Ok(1..)) {
+            assert!(!compaction.is_finished(), "nothing was copied");
+            std::thread::yield_now();
+        }
+        assert!(h.inner.try_lock().is_ok(), "an append would have to wait");
+        h.record_change_at(3_000, vec![sess("meanwhile", 0)]);
+
+        while !compaction.is_finished() {
+            let _ = pipe.read(&mut copied);
+        }
+        assert!(compaction.join().unwrap().is_err(), "a pipe has no disk");
+        assert!(!copy.exists());
+        assert_eq!(read_records(&path).len(), 3, "the history is as it was");
+    }
+
+    /// Nothing appended while the file is rewritten is lost, or miscounted.
+    #[test]
+    fn a_snapshot_appended_during_a_compaction_is_carried_over() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("session-snapshots.jsonl");
+        let h = SnapshotHistory::open(&path).unwrap();
+        for i in 0..5 {
+            h.record_change_at(1_000 + i, vec![sess(&format!("s{i}"), 0)]);
+        }
+        let history = Settled::now(&path).unwrap();
+        h.record_change_at(2_000, vec![sess("before-the-read", 0)]);
+        let kept = history.lines().unwrap().split_off(3);
+        let rewrite = Rewrite::of(path.with_extension("jsonl.tmp"), history, &kept).unwrap();
+        h.record_change_at(3_000, vec![sess("before-the-swap", 0)]);
+        assert_eq!(read_records(&path).len(), 7, "appended to the old file");
+
+        assert_eq!(rewrite.swap_in(&path, &h.inner).unwrap(), 4);
+        h.record_change_at(4_000, vec![sess("after", 0)]);
+        let ids: Vec<String> = read_records(&path)
+            .iter()
+            .map(|r| r.sessions[0].claude_session_id.clone())
+            .collect();
+        assert_eq!(
+            ids,
+            ["s3", "s4", "before-the-read", "before-the-swap", "after"]
+        );
+        assert_eq!(h.inner.lock().unwrap().line_count, 5);
+    }
+
+    #[test]
+    fn an_append_that_was_cut_off_does_not_take_the_next_one_with_it() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("session-snapshots.jsonl");
+        let history = SnapshotHistory::open(&path).unwrap();
+        history.record_change_at(1_000, vec![sess("a", 0)]);
+        history.record_change_at(2_000, vec![sess("whole", 0), sess("cut off", 1)]);
+        let written = std::fs::read(&path).unwrap();
+        std::fs::write(&path, &written[..written.len() - 20]).unwrap();
+
+        history.record_change_at(3_000, vec![sess("b", 1)]);
+        history.record_change_at(4_000, vec![sess("c", 2)]);
+        let ids: HashSet<_> = read_all_snapshot_sessions(&path)
+            .into_iter()
+            .map(|s| s.claude_session_id)
+            .collect();
+        assert_eq!(
+            ids,
+            HashSet::from(["a", "whole", "b", "c"].map(String::from))
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 4);
+    }
+
+    /// A full disk is one way a rewrite fails, and a half-written copy left
+    /// behind would keep it full.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rewrite_that_cannot_be_written_leaves_the_history_alone() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("session-snapshots.jsonl");
+        let h = SnapshotHistory::open(&path).unwrap();
+        for i in 0..5 {
+            h.record_change_at(1_000 + i, vec![sess(&format!("s{i}"), 0)]);
+        }
+        let before = std::fs::read(&path).unwrap();
+        let copy = path.with_extension("jsonl.tmp");
+        std::os::unix::fs::symlink("/dev/full", &copy).unwrap();
+
+        let failed = compact_file(&path, &h.inner, 1_000_000, 2, 0).unwrap_err();
+        assert_eq!(failed.kind(), std::io::ErrorKind::StorageFull);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(copy.symlink_metadata().is_err(), "the half copy is gone");
+
+        let compacted = compact_file(&path, &h.inner, 1_000_000, 2, 0).unwrap();
+        assert_eq!((compacted.kept, compacted.dropped), (2, 3));
+    }
+
+    /// A file over the trigger is compacted by a thread `open` starts, not by
+    /// the caller of `open`, and the count follows.
+    #[test]
+    fn a_long_history_is_compacted_on_a_thread_of_its_own() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("session-snapshots.jsonl");
+        let old = |i: usize| {
+            format!("{{\"ts\":{i},\"at\":\"\",\"reason\":\"change\",\"sessions\":[]}}\n")
+        };
+        let over_trigger: String = (1..=COMPACT_TRIGGER_RECORDS + 1).map(old).collect();
+        std::fs::write(&path, over_trigger).unwrap();
+
+        let h = SnapshotHistory::open(&path).unwrap();
+        let compaction = h.inner.lock().unwrap().compaction.take();
+        let thread = compaction.expect("a compaction was started");
+        assert_eq!(thread.thread().name(), Some("snapshot-compaction"));
+        thread.join().unwrap();
+
+        let left = read_records(&path);
+        assert_eq!(left.len(), MIN_KEEP_RECORDS);
+        assert_eq!(left.last().unwrap().ts, COMPACT_TRIGGER_RECORDS as i64 + 1);
+        assert_eq!(h.inner.lock().unwrap().line_count, MIN_KEEP_RECORDS);
+
+        // Back under the trigger, so another append starts nothing.
+        h.record_change_at(9_999, vec![sess("a", 1)]);
+        assert!(h.inner.lock().unwrap().compaction.is_none());
+    }
+
+    /// Two at once would write the same copy.
+    #[test]
+    fn no_compaction_starts_while_one_is_running() {
+        let dir = tempdir().unwrap();
+        let h = SnapshotHistory::open(dir.path().join("session-snapshots.jsonl")).unwrap();
+        let (finish, running) = std::sync::mpsc::channel::<()>();
+        let compaction = std::thread::spawn(move || {
+            let _ = running.recv();
+        });
+        let id = compaction.thread().id();
+
+        let mut inner = h.inner.lock().unwrap();
+        inner.line_count = COMPACT_TRIGGER_RECORDS + 1;
+        inner.compaction = Some(compaction);
+        h.maybe_compact_locked(&mut inner, 0, true);
+        assert_eq!(inner.compaction.as_ref().unwrap().thread().id(), id);
+        drop(finish);
     }
 
     /// `open` counts existing records and seeds the heartbeat clock from the
@@ -1024,7 +1446,13 @@ mod tests {
             let h = SnapshotHistory::open(&path).unwrap();
             h.record_change_at(t0, vec![sess("a", 1)]);
         }
+        append_line(&path, Vec::new()).unwrap();
         let h = SnapshotHistory::open(&path).unwrap();
+        assert_eq!(
+            h.inner.lock().unwrap().line_count,
+            1,
+            "a blank line is none"
+        );
         h.record_heartbeat_at(t0 + 45_000, vec![sess("a", 1)]);
         assert_eq!(
             read_records(&path).len(),
@@ -1138,7 +1566,7 @@ mod tests {
 
     /// A probe stub whose answer is fixed per session id.
     #[derive(Debug)]
-    struct FakeProbe(std::collections::HashSet<String>);
+    struct FakeProbe(HashSet<String>);
     impl TranscriptProbe for FakeProbe {
         fn transcript_exists(&self, session_id: &str, _wd: Option<&str>) -> bool {
             self.0.contains(session_id)
@@ -1274,9 +1702,38 @@ mod tests {
         std::fs::write(&path, lines.join("\n") + "\n").unwrap();
 
         let out = read_all_snapshot_sessions(&path);
-        let ids: std::collections::HashSet<_> =
-            out.iter().map(|s| s.claude_session_id.as_str()).collect();
+        let ids: HashSet<_> = out.iter().map(|s| s.claude_session_id.as_str()).collect();
         assert!(ids.contains("good1") && ids.contains("good2"));
+    }
+
+    /// The next append used to land on the line of one that was cut off. And
+    /// without a time a line cannot be the newest word on anything.
+    #[test]
+    fn of_a_damaged_line_the_whole_entries_count() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("session-snapshots.jsonl");
+        let line = |ts, id| {
+            let record = SnapshotRecord {
+                ts,
+                at: String::new(),
+                reason: REASON_CHANGE.to_string(),
+                sessions: vec![sess(id, 0)],
+            };
+            serde_json::to_string(&record).unwrap()
+        };
+        let cut_off = line(1, "cut öff");
+        let inside_the_letter = cut_off.find('ö').unwrap() + 1;
+        let no_time = line(3, "when?").replacen("\"ts\":3,", "", 1);
+        let written = [
+            &cut_off.as_bytes()[..inside_the_letter],
+            format!("{}\n{no_time}\n", line(2, "behind it")).as_bytes(),
+        ]
+        .concat();
+        std::fs::write(&path, written).unwrap();
+
+        let out = read_all_snapshot_sessions(&path);
+        let ids: Vec<_> = out.iter().map(|s| s.claude_session_id.as_str()).collect();
+        assert_eq!(ids, ["behind it"]);
     }
 
     /// A missing file returns an empty vec (no error).
@@ -1285,6 +1742,106 @@ mod tests {
         let dir = tempdir().unwrap();
         let path = dir.path().join("does-not-exist.jsonl");
         assert!(read_all_snapshot_sessions(&path).is_empty());
+    }
+
+    /// What the reader must equal: every line parsed in file order, the newest
+    /// `ts` per id winning and the later line winning a tie.
+    fn every_line_parsed(path: &Path) -> HashMap<String, SnapshotSession> {
+        let mut latest: HashMap<String, (i64, SnapshotSession)> = HashMap::new();
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let Ok(rec) = serde_json::from_str::<SnapshotRecord>(line.trim()) else {
+                continue;
+            };
+            for s in rec.sessions {
+                if latest
+                    .get(&s.claude_session_id)
+                    .is_none_or(|(ts, _)| rec.ts >= *ts)
+                {
+                    latest.insert(s.claude_session_id.clone(), (rec.ts, s));
+                }
+            }
+        }
+        latest.into_iter().map(|(id, (_, s))| (id, s)).collect()
+    }
+
+    /// Skipping entries must never change the answer: generated histories with
+    /// repeated and out-of-order timestamps, junk and blank lines, ids that JSON
+    /// escapes, and titles that look like an entry.
+    #[test]
+    fn the_reader_equals_parsing_every_line() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("session-snapshots.jsonl");
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let odd_ids = ["quote\"d", "back\\slash", "tab\t", "ünïcode", ""];
+        let mut entries = 0;
+        for _ in 0..300 {
+            let mut file = String::new();
+            for _ in 0..below(14) {
+                // By id, like the registry the lines are written from.
+                let mut sessions = HashMap::new();
+                for _ in 0..below(6) {
+                    let mut s = sess(&format!("id-{}", below(9)), below(1_000) as i32);
+                    if below(12) == 0 {
+                        s.claude_session_id = odd_ids[below(5) as usize].to_string();
+                    }
+                    if below(6) == 0 {
+                        s.title = Some("a {\"claudeSessionId\":\"id-99\"} b".to_string());
+                    }
+                    sessions.insert(s.claude_session_id.clone(), s);
+                }
+                let record = SnapshotRecord {
+                    ts: below(5) as i64,
+                    at: String::new(),
+                    reason: REASON_CHANGE.to_string(),
+                    sessions: sessions.into_values().collect(),
+                };
+                let line = serde_json::to_string(&record).unwrap();
+                file.push_str(&match below(10) {
+                    0 => String::new(),
+                    1 => "{ this is not json".to_string(),
+                    2 => format!("{line}  "),
+                    _ => line,
+                });
+                file.push('\n');
+            }
+            if below(3) == 0 {
+                file.pop(); // the last line may lack its newline
+            }
+            std::fs::write(&path, &file).unwrap();
+            let got: HashMap<_, _> = read_all_snapshot_sessions(&path)
+                .into_iter()
+                .map(|s| (s.claude_session_id.clone(), s))
+                .collect();
+            let want = every_line_parsed(&path);
+            assert_eq!(got, want, "{file}");
+            entries += want.len();
+        }
+        assert!(entries > 500, "only {entries} entries were compared");
+    }
+
+    /// A busy runner names a new session in every second line, each among
+    /// hundreds it has named before. Only the new ones may be parsed.
+    #[test]
+    fn each_session_is_parsed_once() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("session-snapshots.jsonl");
+        let h = SnapshotHistory::open(&path).unwrap();
+        for tick in 0..100 {
+            let first = tick / 2;
+            let open = (first..first + 20).map(|n| sess(&format!("s{n}"), tick));
+            h.record_heartbeat_at(
+                (i64::from(tick) + 1) * HEARTBEAT_MIN_INTERVAL_MS,
+                open.collect(),
+            );
+        }
+        let (sessions, parsed) = read_latest_sessions(&path).unwrap();
+        assert_eq!((sessions.len(), parsed), (69, 69));
     }
 
     #[test]

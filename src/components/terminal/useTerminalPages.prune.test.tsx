@@ -19,14 +19,18 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
-vi.mock("@tauri-apps/api/window", async () =>
-  (await import("@/lib/__test-helpers__/tauri-window-bus")).tauriWindowModule);
+vi.mock(
+  "@tauri-apps/api/window",
+  async () => (await import("@/lib/__test-helpers__/tauri-window-bus")).tauriWindowModule,
+);
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
 // The roster-saved broadcast (`terminalPagesSync`) is recorded but not delivered
 // here (`bus.deliverEmits = false`); the cross-window resync has its own tests
 // (`useTerminalPages.resync.test.tsx`).
-vi.mock("@tauri-apps/api/event", async () =>
-  (await import("@/lib/__test-helpers__/tauri-window-bus")).tauriEventModule);
+vi.mock(
+  "@tauri-apps/api/event",
+  async () => (await import("@/lib/__test-helpers__/tauri-window-bus")).tauriEventModule,
+);
 
 import { bus, fireLast, resetBus, windowLabel } from "@/lib/__test-helpers__/tauri-window-bus";
 import {
@@ -194,6 +198,27 @@ const persisted = () => instanceStorage.getJSON<TerminalPageConfig[]>(PAGES_STOR
 
 const ids = (pages: TerminalPageConfig[]) => pages.map((p) => p.id);
 const names = (pages: TerminalPageConfig[]) => pages.map((p) => p.name);
+
+describe("two reads of the backend at once", () => {
+  it("ignores what a read answers after a later one has", async () => {
+    await mount();
+    const serveNow = invokeMock.getMockImplementation()!;
+    let answerLate: (() => void) | null = null;
+    invokeMock.mockImplementation((cmd: string) => {
+      if (cmd !== "terminal_session_list_open" || answerLate) return serveNow(cmd);
+      return new Promise((resolve) => {
+        answerLate = () => resolve({ success: true, data: { sessions: [{ pageId: "closed" }] } });
+      });
+    });
+
+    await terminalExit(); // the read that answers late
+    await terminalExit(); // the one that overtakes it
+    await act(async () => answerLate!());
+    await settle();
+
+    expect(ids(persisted())).not.toContain("closed");
+  });
+});
 
 describe("the auto-prune over the 2026-11-05 roster", () => {
   it("leaves default, the operator pages and the populated pages, with no duplicate names", async () => {
