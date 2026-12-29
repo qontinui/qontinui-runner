@@ -2458,6 +2458,7 @@ async fn health(
         // `{inFlight, inFlightMs, wedged}` — see the derivation comment above.
         "uiRecovery": ui_recovery_latch,
         "windowSwap": window_swap_latch,
+        "mainWindowOwed": crate::webview_recovery::main_window_owed(),
         // "A UI-Bridge request/response round-trip has completed since boot."
         // NOT readiness — externally driven and one-way. See the derivation
         // comment above.

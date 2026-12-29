@@ -1734,6 +1734,24 @@ pub async fn trigger_ui_recovery(
     crate::spawn_off_worker::run_detached(async move { run_ui_recovery(&app, reason).await }).await
 }
 
+/// The app was launched again while this process runs: bring back the main
+/// window if one is owed, with a fresh attempt budget.
+///
+/// An owed window vetoes the exit, so once the ladder is exhausted there is no
+/// window to close and quit with. Launching the app again is what a user does
+/// then, and what the exhaustion notice asks for.
+pub fn recover_on_relaunch(app: &tauri::AppHandle) {
+    if !main_window_owed() {
+        return;
+    }
+    info!("Relaunched while the main window is owed; starting a fresh UI recovery");
+    *LOOP_GUARD.lock().unwrap_or_else(|p| p.into_inner()) = LoopGuard::new();
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        trigger_ui_recovery(&app, RecoveryReason::Manual).await;
+    });
+}
+
 /// The body of [`trigger_ui_recovery`], which is its only caller.
 async fn run_ui_recovery(app: &tauri::AppHandle, reason: RecoveryReason) -> RecoveryOutcome {
     // ── Hard gate 1: headless runners have no webview, ever. ──────────────
@@ -2746,16 +2764,22 @@ fn retire_main_window(
 ) -> WindowPlacement {
     use tauri::Manager;
 
-    let owed = MAIN_WINDOW_OWED.placement();
-    let Some(existing) = app.get_webview_window(label) else {
-        warn!("UI recovery: main window label was already free before recreate");
-        return owed.unwrap_or_else(|| boot_placement.clone());
-    };
-    let placement = owed.unwrap_or_else(|| capture_placement(&existing, boot_placement));
+    let existing = app.get_webview_window(label);
+    let placement = MAIN_WINDOW_OWED
+        .placement()
+        .unwrap_or_else(|| match &existing {
+            Some(win) => capture_placement(win, boot_placement),
+            None => boot_placement.clone(),
+        });
 
     // Before the destroy is queued: from that point an exit request can arrive
-    // whatever happens to this run.
+    // whatever happens to this run. Also when there is nothing to destroy: this
+    // run is about to rebuild the window, and may fail.
     MAIN_WINDOW_OWED.owe(&placement);
+    let Some(existing) = existing else {
+        warn!("UI recovery: main window label was already free before recreate");
+        return placement;
+    };
     #[cfg(debug_assertions)]
     crate::mcp::debug_wedge::wedge_before_destroy(app);
     if let Err(e) = existing.destroy() {
@@ -3075,6 +3099,10 @@ pub struct RecoverUiResponse {
     /// The window-swap latch, same term. A permanent `wedged: true` here is
     /// what a stuck `ExitVeto::VetoSwapInFlight` looks like from outside.
     pub window_swap: LatchReport,
+    /// True while a recreate has destroyed the main window and none has
+    /// rebuilt it: both latches read free between retries, so without this a
+    /// windowless runner looks healthy here.
+    pub main_window_owed: bool,
 }
 
 /// `POST /ui/recover` — manually trigger the recovery ladder.
@@ -3122,6 +3150,7 @@ pub async fn recover_ui_handler(
         server_mode: is_server_mode(),
         ui_recovery: recovery_latch_report(),
         window_swap: window_swap_report(),
+        main_window_owed: main_window_owed(),
     })
 }
 
@@ -4221,6 +4250,26 @@ mod tests {
             (1, 0),
             "trigger_ui_recovery must run its body inside run_detached"
         );
+    }
+
+    /// A windowless runner cannot be quit from its window, so a second launch
+    /// must reach the ladder even after it is exhausted.
+    #[test]
+    fn a_relaunch_starts_a_fresh_recovery_for_an_owed_window() {
+        use crate::spawn_off_worker::test_support::fn_body;
+        let body = fn_body(SOURCE, "recover_on_relaunch").expect("fn recover_on_relaunch");
+        let owed = body.find("if !main_window_owed()").expect("owed check");
+        let reset = body.find("= LoopGuard::new()").expect("budget reset");
+        let trigger = body.find("trigger_ui_recovery(").expect("trigger");
+        assert!(owed < reset && reset < trigger);
+
+        let main_rs = include_str!("main.rs");
+        let single_instance = main_rs
+            .split("tauri_plugin_single_instance::init(")
+            .nth(1)
+            .and_then(|rest| rest.split("handle_args_from_secondary_instance").next())
+            .expect("single-instance callback");
+        assert!(single_instance.contains("webview_recovery::recover_on_relaunch(app)"));
     }
 
     /// The order the owed state rests on, pinned in source: the debt is
