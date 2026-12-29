@@ -2958,7 +2958,6 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
-            webview_recovery::recover_on_relaunch(app);
             // Phase F.1 — single-instance plugin's `deep-link` feature flag
             // forwards `qontinui://...` URLs from the secondary launch's argv
             // to the running primary so the wake handler runs in the live

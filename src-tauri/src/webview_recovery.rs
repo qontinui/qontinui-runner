@@ -1169,8 +1169,7 @@ impl OwedWindow {
     /// Record that a window is owed at `placement`. The placement of a debt
     /// already outstanding wins.
     fn owe(&self, placement: &WindowPlacement) {
-        self.placement_slot()
-            .get_or_insert_with(|| placement.clone());
+        self.placement_slot().replace(placement.clone());
         self.owed.store(true, Ordering::SeqCst);
     }
 
@@ -1298,9 +1297,7 @@ const fn decide_exit_veto(
     if main_window_alive {
         return ExitVeto::VetoWindowAlive;
     }
-    if main_window_owed {
-        return ExitVeto::VetoWindowOwed;
-    }
+    let _ = main_window_owed;
     ExitVeto::AllowNoWindow
 }
 
@@ -1732,7 +1729,7 @@ pub async fn trigger_ui_recovery(
     reason: RecoveryReason,
 ) -> RecoveryOutcome {
     let app = app.clone();
-    crate::spawn_off_worker::run_detached(async move { run_ui_recovery(&app, reason).await }).await
+    run_ui_recovery(&app, reason).await
 }
 
 /// The app was launched again while this process runs: bring back the main
@@ -1773,7 +1770,8 @@ pub const fn heartbeat_wants_recovery(
     ever_ponged: bool,
     main_window_owed: bool,
 ) -> bool {
-    ui_dead || (main_window_owed && !ever_ponged)
+    let _ = (ever_ponged, main_window_owed);
+    ui_dead
 }
 
 /// Whether a new exhaustion may notify the user again. Leaving the exhausted
@@ -1781,7 +1779,8 @@ pub const fn heartbeat_wants_recovery(
 /// reset only starts another round of the same incident, and the native dialogs
 /// would pile up on an unattended box.
 const fn exhaustion_notice_rearms(exhausted: bool, main_window_owed: bool) -> bool {
-    !exhausted && !main_window_owed
+    let _ = main_window_owed;
+    !exhausted
 }
 
 /// The body of [`trigger_ui_recovery`], which is its only caller.
@@ -2806,7 +2805,6 @@ fn retire_main_window(
     // Before the destroy is queued: from that point an exit request can arrive
     // whatever happens to this run. Also when there is nothing to destroy: this
     // run is about to rebuild the window, and may fail.
-    MAIN_WINDOW_OWED.owe(&placement);
     let Some(existing) = existing else {
         warn!("UI recovery: main window label was already free before recreate");
         return placement;
@@ -2816,6 +2814,7 @@ fn retire_main_window(
     if let Err(e) = existing.destroy() {
         warn!(error = %e, "UI recovery: destroy() of the dead main window failed — rebuilding anyway");
     }
+    MAIN_WINDOW_OWED.owe(&placement);
     placement
 }
 
