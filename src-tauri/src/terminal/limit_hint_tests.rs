@@ -34,6 +34,7 @@ struct Calls {
     skips: Vec<SkipReason>,
     parks: Vec<(i64, ParkReason)>,
     forgets: u32,
+    reported: u32,
     continued: Vec<LimitStop>,
 }
 
@@ -48,6 +49,7 @@ struct Fake {
     finished: bool,
     migrated_at: Option<i64>,
     unknown_parks: Mutex<u32>,
+    crew_lease: CrewLease,
     calls: Mutex<Calls>,
 }
 
@@ -65,6 +67,7 @@ impl Fake {
             finished: false,
             migrated_at: None,
             unknown_parks: Mutex::new(0),
+            crew_lease: CrewLease::NotHeld,
             calls: Mutex::new(Calls::default()),
         }
     }
@@ -90,6 +93,10 @@ impl HintEnv for Fake {
     }
     async fn read_stop(&self) -> LimitStopRead {
         self.read.clone()
+    }
+    async fn report_limit(&self, _stop: &LimitStop) -> CrewLease {
+        self.calls().reported += 1;
+        self.crew_lease
     }
     async fn roster_probe(&self) -> Vec<AccountUsageInfo> {
         self.calls().roster_probes += 1;
@@ -249,6 +256,41 @@ async fn an_exhausted_stop_is_handed_back_for_the_migration() {
         }
         HintFlow::Done(_) => panic!("expected the migration"),
     }
+}
+
+/// A held crew lease turns the migration, and only the migration, into a park.
+#[tokio::test]
+async fn a_held_crew_lease_parks_instead_of_migrating() {
+    let mut env = Fake::new(LimitStopRead::Stopped(stop(Some(NOW + 600_000))));
+    env.known_exhausted = true;
+    env.crew_lease = CrewLease::Held;
+    let flow = run_hint(&env, SRC).await;
+    assert!(matches!(flow, HintFlow::Done(HintEnd::Parked)));
+    assert_eq!(
+        env.calls().parks,
+        vec![(NOW + 600_000 + 120_000, ParkReason::CrewLease)]
+    );
+
+    let mut reset = Fake::new(reset_stop());
+    reset.crew_lease = CrewLease::Held;
+    let flow = run_hint(&reset, SRC).await;
+    assert!(matches!(flow, HintFlow::Done(HintEnd::Continued)));
+}
+
+/// A stop hit on the account the session was migrated FROM is not reported
+/// against the one it runs on now; nor is a read that is no stop.
+#[tokio::test]
+async fn a_carried_stop_and_a_non_stop_are_not_reported() {
+    let mut carried = Fake::new(reset_stop());
+    carried.migrated_at = Some(NOW - 5_000_000);
+    run_hint(&carried, SRC).await;
+    assert_eq!(carried.calls().reported, 0);
+    let echoed = Fake::new(LimitStopRead::NotStopped);
+    run_hint(&echoed, SRC).await;
+    assert_eq!(echoed.calls().reported, 0);
+    let own = Fake::new(reset_stop());
+    run_hint(&own, SRC).await;
+    assert_eq!(own.calls().reported, 1);
 }
 
 #[tokio::test]

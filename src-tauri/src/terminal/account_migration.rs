@@ -1034,6 +1034,13 @@ impl super::limit_hint::HintEnv for ProdHintEnv<'_> {
         read_limit_stop(self.record, self.src).await
     }
 
+    async fn report_limit(
+        &self,
+        stop: &super::limit_stop::LimitStop,
+    ) -> crate::crew::limit_event::CrewLease {
+        crate::crew::limit_event::report_pane_stop(self.record, self.src, stop).await
+    }
+
     async fn roster_probe(&self) -> Vec<crate::commands::ai_settings::AccountUsageInfo> {
         crate::commands::ai_settings::refresh_account_usage_snapshot().await
     }

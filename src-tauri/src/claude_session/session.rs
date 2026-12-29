@@ -61,6 +61,8 @@ pub struct WorktreeInfo {
 struct StructuredLaneRestart {
     app: tauri::AppHandle,
     session_id: String,
+    /// The id the dead child's CLI ran under (`--session-id` / `--resume`).
+    cli_session_id: String,
     session_ctx: Option<AiSessionContext>,
     working_dir: String,
     /// The account the dead session ran under, in the form a respawn
@@ -97,6 +99,17 @@ impl crate::session::failure_recovery::StructuredRestart for StructuredLaneResta
             self.permission.clone(),
             &self.dead_instance,
         )
+    }
+
+    fn limit_subject(&self) -> Option<crate::crew::limit_event::LaneSubject> {
+        Some(crate::crew::limit_event::LaneSubject {
+            pane_session_id: self.cli_session_id.clone(),
+            config_dir: crate::terminal::transcript::child_config_dir(
+                self.account
+                    .as_ref()
+                    .map(crate::ai_provider::AccountChoice::dir),
+            )?,
+        })
     }
 }
 
@@ -455,6 +468,9 @@ impl ClaudeSession {
         // the id is in argv where the session census reads it (see
         // `runner::CliPin`).
         let cli_pin = cli_session_pin(cli_session_ctx);
+        let cli_session_id_for_waiter = match &cli_pin {
+            CliPin::Resume(id) | CliPin::New(id) => id.clone(),
+        };
         match &cli_pin {
             CliPin::Resume(id) => info!(
                 "Resuming Claude CLI session {} for interactive session {}",
@@ -1487,6 +1503,7 @@ impl ClaudeSession {
                 let restart = Arc::new(StructuredLaneRestart {
                     app: app_handle_for_waiter.clone(),
                     session_id: session_id_for_waiter.clone(),
+                    cli_session_id: cli_session_id_for_waiter,
                     session_ctx: session_ctx_for_waiter.clone(),
                     working_dir: working_dir_for_waiter.clone(),
                     account: account_for_waiter.clone(),

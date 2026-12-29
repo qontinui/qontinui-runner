@@ -4357,6 +4357,7 @@ pub async fn heartbeat_to_coord() -> Result<crate::coord_drain_state::HeartbeatO
         crate::fleet_skills::skill_is_served,
         device_jwt_live,
     ));
+    capabilities.extend(crate::crew::account_pin::frame_capabilities());
     let ci_runner_labels = if ci.enabled {
         ci_node_labels()
     } else {

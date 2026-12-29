@@ -978,6 +978,9 @@ const EXPECTED_TENANT_SCOPES: &[(&str, &str, usize)] = &[
     ("coord_http.rs", "escalated", 1),
     ("coord_http.rs", "session-noop", 1),
     ("coord_questions.rs", "session-noop", 1),
+    // The usage-limit event: coord keys it on an account this device itself
+    // reports, and the device's usage report presents the same slot.
+    ("crew/limit_event.rs", "device", 1),
     ("fleet.rs", "device", 4),
     ("looping_agent_coord.rs", "device", 5),
     ("mcp/plan_library.rs", "work-owed", 5),
@@ -1131,8 +1134,12 @@ const EXPECTED_TENANT_SCOPES: &[(&str, &str, usize)] = &[
 /// `spawn-failed` sibling: keyed by the path `agent_id`, the tenant resolved
 /// server-side. So `session-noop` 12 -> 13 (main's 12 already counts
 /// `agent_runtime/pending_launches.rs`'s consumed ack).
+///
+/// Plan `2026-12-09-coord-dispatch-placement-is-model-blind-so-spawns-land-on-capped-accounts`
+/// Phase 4 adds the usage-limit event (`crew/limit_event.rs`), `device` like the
+/// account-usage report it is admitted against. So `device` 24 -> 25.
 const EXPECTED_TENANT_SCOPE_TOTALS: &[(&str, usize)] = &[
-    ("device", 24),
+    ("device", 25),
     ("session-noop", 13),
     ("session-owed", 0),
     ("work-owed", 9),

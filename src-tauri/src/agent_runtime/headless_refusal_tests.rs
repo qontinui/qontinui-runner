@@ -192,6 +192,7 @@ async fn refuse_headless(
                 uuid::Uuid::new_v4(),
                 Some(f.ctx),
                 &super::LaunchFrame::default(),
+                None,
             )
             .await;
             (res, OBSERVED_REMOVAL.with(|slot| slot.borrow_mut().take()))

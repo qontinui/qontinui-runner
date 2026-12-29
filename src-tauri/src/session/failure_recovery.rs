@@ -90,6 +90,11 @@ pub trait StructuredRestart: Send + Sync {
     /// Returns once the new process has answered its `initialize` — that
     /// answer is the evidence the replacement works.
     fn restart(&self, rotate_account: bool) -> Result<(), String>;
+    /// The dead child's harness session id and account, for the limit event a
+    /// rotating restart posts first. `None` = nothing to report it under.
+    fn limit_subject(&self) -> Option<crate::crew::limit_event::LaneSubject> {
+        None
+    }
 }
 
 /// Where a failure happened, carrying what its recovery needs.
@@ -861,6 +866,15 @@ fn carry_out(
             if let Err(why) = restart.still_wanted() {
                 declined(sink, &key, &failure.id, &why);
                 return;
+            }
+            if rotate {
+                if let Err(why) = crate::crew::limit_event::before_rotating_restart(
+                    restart.limit_subject(),
+                    failure.reset_at.as_deref(),
+                ) {
+                    declined(sink, &key, &failure.id, &why);
+                    return;
+                }
             }
             match restart.restart(rotate) {
                 Ok(()) => clear_on_evidence_with(sink, &key, Evidence::SessionReplaced),
