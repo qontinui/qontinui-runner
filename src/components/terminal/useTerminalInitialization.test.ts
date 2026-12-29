@@ -516,6 +516,31 @@ describe("runVerifiedResume", () => {
     expect(await askedDir("/home/u/.claude-x")).toBe("/home/u/.claude-x");
   });
 
+  // The backend finds the transcript whose model and effort it re-applies by the
+  // dir the session ran in, so a restore has to say which one that was.
+  it("tells the backend the dir the restored session ran in, or null when no record says", async () => {
+    const askedWorkingDir = async (recordOpen?: SessionOpenArgs) => {
+      mockInvoke.mockClear();
+      await runVerifiedResume({
+        terminalRefs: refsWithHandle([]),
+        tabId: "tab-1",
+        claudeSessionId: "sess-1",
+        updateTab: vi.fn(),
+        recordOpen,
+        verifyOptions: {
+          settleMs: 1,
+          timeoutMs: 50,
+          intervalMs: 1,
+          readTail: async () => CLAUDE_UI,
+        },
+      });
+      const call = mockInvoke.mock.calls.find(([cmd]) => cmd === "build_ai_resume_command");
+      return (call?.[1] as { workingDir?: string | null } | undefined)?.workingDir;
+    };
+    expect(await askedWorkingDir({ ...RECORD_OPEN, workingDir: "/work/a" })).toBe("/work/a");
+    expect(await askedWorkingDir()).toBeNull();
+  });
+
   it("verified handshake → clears isReconnecting AND the backend restore-pending marker", async () => {
     const writes: string[] = [];
     const updateTab = vi.fn();
@@ -1138,6 +1163,7 @@ describe("buildResumeCmd (backend-rendered resume)", () => {
       sessionId: "sess-1",
       provider: "claude",
       configDir: null,
+      workingDir: null,
       isWindows: true,
       fullResume: false,
     });
@@ -1155,6 +1181,7 @@ describe("buildResumeCmd (backend-rendered resume)", () => {
       sessionId: "sess-1",
       provider: "claude",
       configDir: "C:/claude/.claude-hotmail",
+      workingDir: null,
       isWindows: false,
       fullResume: true,
     });
@@ -1167,6 +1194,7 @@ describe("buildResumeCmd (backend-rendered resume)", () => {
       sessionId: "sess-1",
       provider: "claude",
       configDir: null,
+      workingDir: null,
       isWindows: false,
       fullResume: false,
     });
@@ -1181,6 +1209,7 @@ describe("buildResumeCmd (backend-rendered resume)", () => {
       sessionId: "sess-1",
       provider: "gemini",
       configDir: null,
+      workingDir: null,
       isWindows: false,
       fullResume: false,
     });
@@ -1243,6 +1272,7 @@ describe("buildResumeCmd (gate continuation identity)", () => {
       sessionId: "sess-1",
       provider: "claude",
       configDir: null,
+      workingDir: null,
       isWindows: false,
       fullResume: false,
       gateId: GATE,
@@ -1259,6 +1289,7 @@ describe("buildResumeCmd (gate continuation identity)", () => {
       sessionId: "sess-1",
       provider: "claude",
       configDir: null,
+      workingDir: null,
       isWindows: false,
       fullResume: false,
     });
@@ -1349,6 +1380,7 @@ describe("relaunch from the persisted launch argv (Phase 6)", () => {
         sessionId: "sess-1",
         provider: "claude",
         configDir: null,
+        workingDir: null,
         isWindows: false,
         fullResume: false,
         resumeArgs: ["--model", "opus"],
@@ -1359,6 +1391,7 @@ describe("relaunch from the persisted launch argv (Phase 6)", () => {
         sessionId: "sess-1",
         provider: "claude",
         configDir: null,
+        workingDir: null,
         isWindows: false,
         fullResume: false,
       });

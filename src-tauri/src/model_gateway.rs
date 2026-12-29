@@ -2070,7 +2070,7 @@ mod wiring_tests {
         let _amb = crate::test_env::isolated_ambient();
         let g = helper_gateway().resolve().unwrap().unwrap();
         write_marker_at(&gateway_dir().unwrap(), &g).unwrap();
-        let err = crate::commands::config::build_ai_resume_command(
+        let err = tauri::async_runtime::block_on(crate::commands::config::build_ai_resume_command(
             "sess-1".to_string(),
             None,
             None,
@@ -2079,7 +2079,8 @@ mod wiring_tests {
             None,
             None,
             None,
-        )
+            None,
+        ))
         .unwrap_err();
         assert!(err.contains("model gateway"), "{err}");
     }

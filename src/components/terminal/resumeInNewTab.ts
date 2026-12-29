@@ -338,6 +338,8 @@ export async function runVerifiedFork(params: {
   tabId: string;
   claudeSessionId: string;
   configDir?: string;
+  /** Where the forked session ran: how the backend finds its transcript. */
+  workingDir?: string;
   provider?: string;
   updateTab: ResumeInNewTabDeps["updateTab"];
   defaultConfigHome?: () => Promise<string | null>;
@@ -370,6 +372,9 @@ export async function runVerifiedFork(params: {
       typedConfigDir(params.configDir, home),
       policy,
       provider,
+      undefined,
+      undefined,
+      params.workingDir,
     );
     cmd = withForkSession(resumeCmd, claudeSessionId);
   } catch (err: unknown) {
@@ -422,6 +427,7 @@ export async function forkInNewTab(
     tabId,
     claudeSessionId,
     configDir: dirs.typedDir,
+    workingDir: target.workingDir,
     provider: target.provider,
     updateTab: deps.updateTab,
     defaultConfigHome: deps.defaultConfigHome,

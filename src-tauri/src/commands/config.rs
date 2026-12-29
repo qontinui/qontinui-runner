@@ -11,6 +11,7 @@ use crate::config::{ConfigLoader, QontinuiConfig};
 use crate::error::AppError;
 use crate::executor::file_logger;
 use crate::settings;
+use crate::terminal::resume_facts::{effort_for_resume, sniff_resume_facts, ResumeFacts};
 use tauri::plugin::{Builder as PluginBuilder, TauriPlugin};
 use tauri::Runtime;
 use tauri::State;
@@ -781,9 +782,15 @@ fn gateway_launch_dir(
 ///
 /// `resume_args` are the persisted launch's replayable flags (see
 /// [`replayable_resume_args`]); absent or empty types the default resume.
+///
+/// `working_dir` is where the session ran, which names its transcript; without
+/// it the transcript is found by id. The resume carries the model and effort
+/// that transcript last recorded ([`render_ai_resume_command`]). Async, because
+/// a synchronous command runs on the main thread and that read can be tens of
+/// megabytes.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn build_ai_resume_command(
+pub async fn build_ai_resume_command(
     session_id: String,
     provider: Option<String>,
     config_dir: Option<String>,
@@ -792,21 +799,36 @@ pub fn build_ai_resume_command(
     gate_id: Option<String>,
     gate_device_id: Option<String>,
     resume_args: Option<Vec<String>>,
+    working_dir: Option<String>,
 ) -> Result<CommandResponse, String> {
     if let Some(refusal) = crate::model_gateway::spawn_refusal() {
         return Err(refusal);
     }
+    let provider = provider.as_deref().unwrap_or("claude");
+    let gateway_declared = crate::model_gateway::gateway_declared();
     let gateway_dir = crate::model_gateway::session_config_dir_override();
+    let facts = resume_command_facts(
+        &session_id,
+        provider,
+        resume_config_dir(
+            config_dir.as_deref(),
+            gateway_declared,
+            gateway_dir.as_deref(),
+        )?,
+        working_dir.as_deref(),
+    )
+    .await;
     let command = render_ai_resume_command(
         &session_id,
-        provider.as_deref().unwrap_or("claude"),
+        provider,
         config_dir.as_deref(),
-        crate::model_gateway::gateway_declared(),
+        gateway_declared,
         gateway_dir.as_deref(),
         is_windows,
         full_resume,
         &settings::get_claude_session_permission(),
         resume_args.as_deref().unwrap_or_default(),
+        &facts,
     )?;
     let (gate_prefix, gate_suffix) =
         resume_gate_env(gate_id.as_deref(), gate_device_id.as_deref(), is_windows);
@@ -816,6 +838,50 @@ pub fn build_ai_resume_command(
         message: None,
         data: Some(serde_json::json!({ "command": command })),
     })
+}
+
+/// What the session's transcript says its resume must re-apply. The id and the
+/// provider arrive over IPC, so a file is looked for only for an id that is
+/// safe to put in a path and a provider whose transcripts have the layout the
+/// reader knows (a row recorded before providers existed is Claude's); anything
+/// else knows nothing, and the renderer decides whether to refuse it.
+async fn resume_command_facts(
+    session_id: &str,
+    provider: &str,
+    config_dir: Option<&str>,
+    working_dir: Option<&str>,
+) -> ResumeFacts {
+    use qontinui_runner_lib::cli_profile;
+    let profile_id = match provider.trim() {
+        "" => cli_profile::claude::ID,
+        named => named,
+    };
+    let readable = cli_profile::profile_for(profile_id)
+        .is_some_and(qontinui_runner_lib::session_archive::discovery::sweeps_profile);
+    if !readable || !cli_profile::is_valid_session_id(session_id) {
+        return ResumeFacts::default();
+    }
+    sniff_resume_facts(config_dir, working_dir, session_id).await
+}
+
+/// The config dir a typed resume runs under: a declared gateway's own dir wins
+/// over whatever account the tab recorded, and a declared gateway without a
+/// prepared dir refuses (review N1). `None` = the shell's ambient account.
+fn resume_config_dir<'a>(
+    recorded: Option<&'a str>,
+    gateway_declared: bool,
+    gateway_config_dir: Option<&'a str>,
+) -> Result<Option<&'a str>, String> {
+    let dir = if gateway_declared {
+        Some(gateway_config_dir.ok_or_else(|| {
+            "refusing to resume: a model gateway is declared but its session config dir could \
+             not be prepared"
+                .to_string()
+        })?)
+    } else {
+        recorded
+    };
+    Ok(dir.map(str::trim).filter(|d| !d.is_empty()))
 }
 
 /// The gate-identity env a resumed continuation is typed with, as a
@@ -863,12 +929,14 @@ pub(crate) fn resume_gate_env(
 
 /// The persisted launch's flags a resume replays (plan
 /// `2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions`, Phase 6
-/// / D11), split into the `extra_required` tail and the replayed permission
-/// mode.
+/// / D11), split into the `extra_required` tail and the two flags the renderer
+/// decides itself.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct ReplayedResume {
-    /// Every replayed flag except `--permission-mode`.
+    /// Every replayed flag except `--permission-mode` and `--model`.
     pub(crate) flags: Vec<String>,
+    /// The replayed `--model` value, when the launch named one.
+    pub(crate) model: Option<String>,
     /// The replayed `--permission-mode` value, when the launch named one.
     pub(crate) permission_mode: Option<String>,
 }
@@ -898,6 +966,10 @@ pub(crate) fn replayable_resume_args(
             out.permission_mode = args.next();
         } else if let Some(mode) = arg.strip_prefix("--permission-mode=") {
             out.permission_mode = Some(mode.to_string());
+        } else if arg == "--model" {
+            out.model = args.next();
+        } else if let Some(model) = arg.strip_prefix("--model=") {
+            out.model = Some(model.to_string());
         } else {
             out.flags.push(arg);
         }
@@ -932,7 +1004,28 @@ fn apply_replayed_permission_mode(
     Ok(body.replacen(SITE_DEFAULT, &format!("--permission-mode {mode}"), 1))
 }
 
+/// The `--model` a typed resume renders.
+///
+/// - After a `/model` switch no turn has followed, the account's default is the
+///   switched model and every id at hand is older, so no flag is rendered.
+/// - `opusplan` names a policy (one model to plan, another to execute), and the
+///   transcript records only whichever model answered last. A launch that chose
+///   it keeps it, even when turns followed a later `/model` switch: the read
+///   stops at the last turn and does not see that switch.
+/// - Otherwise the transcript's model, else the launch's.
+fn resume_model(launched: Option<String>, facts: &ResumeFacts) -> Option<String> {
+    match launched {
+        _ if facts.model_since_saved_as_default => None,
+        Some(policy) if policy.starts_with("opusplan") => Some(policy),
+        launched => facts.model.clone().or(launched),
+    }
+}
+
 /// Pure core of [`build_ai_resume_command`].
+///
+/// `facts` are what the session's transcript last recorded. Its model beats a
+/// replayed launch `--model`, which is older ([`resume_model`]). Its effort renders through the one rule every resume shares
+/// ([`effort_for_resume`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_ai_resume_command(
     session_id: &str,
@@ -944,6 +1037,7 @@ pub(crate) fn render_ai_resume_command(
     full_resume: bool,
     posture: &crate::session::launch_spec::SessionPermissionSetting,
     resume_args: &[String],
+    facts: &ResumeFacts,
 ) -> Result<String, String> {
     use crate::session::launch_spec::{
         render_pty_command, LaunchConfig, LaunchSpec, PermissionMode,
@@ -985,19 +1079,7 @@ pub(crate) fn render_ai_resume_command(
              conversation back by id"
         ));
     }
-    // The gateway dir wins over whatever account the tab recorded, and a
-    // declared gateway without a prepared dir refuses (review N1).
-    let config_dir = if gateway_declared {
-        Some(gateway_config_dir.ok_or_else(|| {
-            "refusing to resume: a model gateway is declared but its session config dir could \
-             not be prepared"
-                .to_string()
-        })?)
-    } else {
-        recorded_config_dir
-    }
-    .map(str::trim)
-    .filter(|d| !d.is_empty());
+    let config_dir = resume_config_dir(recorded_config_dir, gateway_declared, gateway_config_dir)?;
     if let Some(dir) = config_dir {
         crate::session::launch_spec::check_shell_safe_path(dir)?;
     }
@@ -1007,6 +1089,8 @@ pub(crate) fn render_ai_resume_command(
         config_dir: config_dir.map(str::to_string),
         permission: PermissionMode::BypassPermissions,
         resume_id: Some(session_id.to_string()),
+        model: resume_model(replayed.model, facts),
+        effort: effort_for_resume(None, &facts.effort),
         extra_required: replayed.flags,
         ..Default::default()
     };
@@ -1073,8 +1157,18 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
 
 #[cfg(test)]
 mod resume_render_tests {
-    use super::{render_ai_resume_command, resume_gate_env};
+    use super::{
+        build_ai_resume_command, render_ai_resume_command, resume_command_facts, resume_config_dir,
+        resume_gate_env,
+    };
     use crate::session::launch_spec::SessionPermissionSetting;
+    use crate::terminal::resume_facts::{ResumeFacts, TranscriptEffort};
+
+    const NOTHING_KNOWN: ResumeFacts = ResumeFacts {
+        model: None,
+        model_since_saved_as_default: false,
+        effort: TranscriptEffort::NoRecord,
+    };
 
     const SID: &str = "230feb99-2dd7-42d7-92bc-6d36c1883089";
 
@@ -1086,7 +1180,18 @@ mod resume_render_tests {
     fn replayed_launch_args_ride_the_resume_under_the_rendered_posture() {
         let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let render = |a: &[String], posture: &SessionPermissionSetting| {
-            render_ai_resume_command(SID, "claude", None, false, None, false, false, posture, a)
+            render_ai_resume_command(
+                SID,
+                "claude",
+                None,
+                false,
+                None,
+                false,
+                false,
+                posture,
+                a,
+                &NOTHING_KNOWN,
+            )
         };
         let site = SessionPermissionSetting::default();
 
@@ -1136,6 +1241,180 @@ mod resume_render_tests {
         assert!(render(&args(&["--add-dir", "/srv/my project"]), &site).is_err());
     }
 
+    fn facts(model: Option<&str>, effort: TranscriptEffort) -> ResumeFacts {
+        ResumeFacts {
+            model: model.map(str::to_string),
+            effort,
+            ..NOTHING_KNOWN
+        }
+    }
+
+    fn render_with(resume_args: &[&str], facts: &ResumeFacts) -> String {
+        let args: Vec<String> = resume_args.iter().map(|s| s.to_string()).collect();
+        let site = SessionPermissionSetting::SiteDefault;
+        render_ai_resume_command(
+            SID, "claude", None, false, None, false, false, &site, &args, facts,
+        )
+        .expect("renders")
+    }
+
+    /// The resume carries the model and effort the transcript recorded, each
+    /// once and ahead of `--resume`; what it does not know renders no flag.
+    #[test]
+    fn the_transcripts_model_and_effort_ride_the_resume() {
+        let cmd = render_with(
+            &[],
+            &facts(Some("claude-opus-5-5"), TranscriptEffort::Level("max")),
+        );
+        assert!(
+            cmd.ends_with(&format!(
+                "--model claude-opus-5-5 --effort max --resume {SID}"
+            )),
+            "{cmd}"
+        );
+        for unknown in [
+            TranscriptEffort::NoRecord,
+            TranscriptEffort::Unrecognised("--dangerously-skip-permissions".to_string()),
+        ] {
+            let cmd = render_with(&[], &facts(None, unknown));
+            assert!(
+                !cmd.contains("--effort") && !cmd.contains("--model") && !cmd.contains("dangerous"),
+                "{cmd}"
+            );
+        }
+    }
+
+    /// The CLI takes the last `--model`, so two would resume a session that
+    /// switched models on the one it was launched with.
+    #[test]
+    fn the_transcripts_model_replaces_the_launch_one() {
+        let known = facts(Some("claude-opus-5-5"), TranscriptEffort::NoRecord);
+        for launch in [&["--model", "sonnet"][..], &["--model=sonnet"][..]] {
+            let mut args = launch.to_vec();
+            args.extend(["--fallback-model", "haiku"]);
+
+            let cmd = render_with(&args, &known);
+            assert_eq!(cmd.matches("--model").count(), 1, "{cmd}");
+            assert!(cmd.contains("--model claude-opus-5-5"), "{cmd}");
+            assert!(cmd.contains("--fallback-model haiku"), "{cmd}");
+
+            let cmd = render_with(&args, &NOTHING_KNOWN);
+            assert_eq!(cmd.matches("--model").count(), 1, "{cmd}");
+            assert!(cmd.contains("--model sonnet"), "{cmd}");
+            assert!(cmd.contains("--fallback-model haiku"), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_launch_policy_and_a_later_switch_beat_the_transcripts_model() {
+        let known = facts(Some("claude-opus-5-5"), TranscriptEffort::Level("high"));
+        let cmd = render_with(&["--model", "opusplan"], &known);
+        assert_eq!(cmd.matches("--model").count(), 1, "{cmd}");
+        assert!(cmd.contains("--model opusplan"), "{cmd}");
+
+        let switched = ResumeFacts {
+            model_since_saved_as_default: true,
+            ..known
+        };
+        for launch in [
+            &[][..],
+            &["--model", "sonnet"][..],
+            &["--model", "opusplan"][..],
+        ] {
+            let cmd = render_with(launch, &switched);
+            assert!(!cmd.contains("--model"), "{cmd}");
+            assert!(cmd.contains("--effort high"), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_declared_gateways_dir_is_where_the_transcript_is_read() {
+        assert_eq!(
+            resume_config_dir(Some("/account"), true, Some("/gateway")),
+            Ok(Some("/gateway"))
+        );
+        assert_eq!(
+            resume_config_dir(Some("/account"), false, Some("/gateway")),
+            Ok(Some("/account"))
+        );
+        assert_eq!(resume_config_dir(Some("  "), false, None), Ok(None));
+        assert!(resume_config_dir(Some("/account"), true, None).is_err());
+    }
+
+    fn write_transcript(config_dir: &std::path::Path, cwd: &str, id: &str) {
+        let path = crate::terminal::transcript::session_transcript_path(config_dir, cwd, id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let entry = serde_json::json!({"type": "assistant", "effort": "max",
+            "message": {"model": "claude-opus-5-5", "content": []}});
+        std::fs::write(path, format!("{entry}\n")).unwrap();
+    }
+
+    /// The whole command, off a transcript on disk: found by the working dir,
+    /// or by id without one, with the gate identity still around it.
+    #[test]
+    fn build_ai_resume_command_reads_the_sessions_transcript() {
+        let _amb = crate::test_env::isolated_ambient();
+        let account = tempfile::tempdir().unwrap();
+        let build = |working_dir: Option<&str>| {
+            let response = tauri::async_runtime::block_on(build_ai_resume_command(
+                SID.to_string(),
+                None,
+                account.path().to_str().map(str::to_string),
+                false,
+                false,
+                Some(GATE.to_string()),
+                Some(DEVICE.to_string()),
+                None,
+                working_dir.map(str::to_string),
+            ))
+            .expect("renders");
+            response.data.unwrap()["command"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let cmd = build(Some("/work/a"));
+        assert!(
+            !cmd.contains("--effort") && !cmd.contains("--model"),
+            "no transcript: {cmd}"
+        );
+        write_transcript(account.path(), "/work/a", SID);
+        for working_dir in [Some("/work/a"), Some("/moved"), None] {
+            let cmd = build(working_dir);
+            assert!(
+                cmd.starts_with(&format!("QONTINUI_GATE_ID=\"{GATE}\" ")),
+                "{cmd}"
+            );
+            assert!(
+                cmd.ends_with(&format!(
+                    "--model claude-opus-5-5 --effort max --resume {SID}"
+                )),
+                "{working_dir:?}: {cmd}"
+            );
+        }
+    }
+
+    /// The id and provider come over IPC: neither a path in the id nor another
+    /// provider's session makes the runner read a file.
+    #[test]
+    fn resume_facts_are_read_only_for_a_safe_id_and_a_known_layout() {
+        let _amb = crate::test_env::isolated_ambient();
+        let account = tempfile::tempdir().unwrap();
+        let dir = account.path().to_str();
+        let read = |id: &str, provider: &str| {
+            tauri::async_runtime::block_on(resume_command_facts(id, provider, dir, Some("/work/a")))
+        };
+        write_transcript(account.path(), "/work/a", SID);
+        write_transcript(account.path(), "/work/a", "../outside");
+        assert_eq!(read(SID, "claude").effort, TranscriptEffort::Level("max"));
+        assert_eq!(read(SID, "").effort, TranscriptEffort::Level("max"));
+        assert_eq!(read("../outside", "claude"), NOTHING_KNOWN);
+        assert_eq!(
+            read(SID, qontinui_runner_lib::cli_profile::codex::ID),
+            NOTHING_KNOWN
+        );
+    }
+
     /// The non-gateway, bypass case types exactly what the frontend used to.
     #[test]
     fn default_resume_matches_the_historical_typed_command() {
@@ -1149,6 +1428,7 @@ mod resume_render_tests {
             true,
             &SessionPermissionSetting::SiteDefault,
             &[],
+            &NOTHING_KNOWN,
         )
         .unwrap();
         assert_eq!(
@@ -1170,6 +1450,7 @@ mod resume_render_tests {
             false,
             &Default::default(),
             &[],
+            &NOTHING_KNOWN,
         )
         .unwrap();
         assert_eq!(
@@ -1192,6 +1473,7 @@ mod resume_render_tests {
             false,
             &Default::default(),
             &[],
+            &NOTHING_KNOWN,
         )
         .unwrap();
         // After the vendor-env scrub prefix (review N2), the gateway dir.
@@ -1208,9 +1490,19 @@ mod resume_render_tests {
         let posture = SessionPermissionSetting::AllowList {
             tools: vec!["Read".to_string()],
         };
-        let cmd =
-            render_ai_resume_command(SID, "claude", None, false, None, true, true, &posture, &[])
-                .unwrap();
+        let cmd = render_ai_resume_command(
+            SID,
+            "claude",
+            None,
+            false,
+            None,
+            true,
+            true,
+            &posture,
+            &[],
+            &NOTHING_KNOWN,
+        )
+        .unwrap();
         assert!(
             cmd.starts_with("$env:CLAUDE_CODE_RESUME_TOKEN_THRESHOLD=\"999999999\"; "),
             "{cmd}"
@@ -1239,6 +1531,7 @@ mod resume_render_tests {
             true,
             &Default::default(),
             &[],
+            &NOTHING_KNOWN,
         )
         .unwrap_err();
         assert!(err.contains("gateway"), "{err}");
@@ -1258,6 +1551,7 @@ mod resume_render_tests {
             false,
             &Default::default(),
             &[],
+            &NOTHING_KNOWN,
         )
         .unwrap();
         assert!(posix.starts_with("env -u ANTHROPIC_API_KEY "), "{posix}");
@@ -1272,6 +1566,7 @@ mod resume_render_tests {
             false,
             &Default::default(),
             &[],
+            &NOTHING_KNOWN,
         )
         .unwrap();
         assert!(
@@ -1289,6 +1584,7 @@ mod resume_render_tests {
             false,
             &Default::default(),
             &[],
+            &NOTHING_KNOWN,
         )
         .unwrap();
         assert!(!plain.contains("env -u"));
@@ -1308,6 +1604,7 @@ mod resume_render_tests {
             false,
             &Default::default(),
             &[],
+            &NOTHING_KNOWN,
         )
         .unwrap_err();
         assert!(err.contains("gemini"), "{err}");
@@ -1329,6 +1626,7 @@ mod resume_render_tests {
                 false,
                 &Default::default(),
                 &[],
+                &NOTHING_KNOWN,
             )
         };
         let codex = render(qontinui_runner_lib::cli_profile::codex::ID).unwrap_err();
@@ -1352,12 +1650,22 @@ mod resume_render_tests {
             true,
             &p,
             &[],
+            &NOTHING_KNOWN,
         )
         .is_err());
-        assert!(
-            render_ai_resume_command("", "claude", None, false, None, false, true, &p, &[],)
-                .is_err()
-        );
+        assert!(render_ai_resume_command(
+            "",
+            "claude",
+            None,
+            false,
+            None,
+            false,
+            true,
+            &p,
+            &[],
+            &NOTHING_KNOWN
+        )
+        .is_err());
         for dir in [
             "/x\"; evil",
             "/x$(evil)",
@@ -1378,6 +1686,7 @@ mod resume_render_tests {
                     true,
                     &p,
                     &[],
+                    &NOTHING_KNOWN,
                 )
                 .is_err(),
                 "{dir}"

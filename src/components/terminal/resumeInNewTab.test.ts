@@ -656,6 +656,7 @@ describe("forkInNewTab (the resume-live dialog's 'Fork as a new conversation')",
       tabId: "tab-1",
       claudeSessionId: "abc-123",
       configDir: "C:/claude/.claude-gmail",
+      workingDir: "D:/repo",
     });
   });
 
@@ -693,6 +694,7 @@ describe("runVerifiedFork", () => {
     tabId: "tab-1",
     claudeSessionId: "abc-123",
     configDir: "C:/claude/.claude-gmail",
+    workingDir: "D:/repo",
     defaultConfigHome: async () => HOME,
   };
 
@@ -707,6 +709,8 @@ describe("runVerifiedFork", () => {
     ).resolves.toBe("verified");
     expect(buildCommand.mock.calls[0][0]).toBe("abc-123");
     expect(buildCommand.mock.calls[0][1]).toBe("C:/claude/.claude-gmail");
+    // The fork renders through the same command, so it re-applies the same facts.
+    expect(buildCommand.mock.calls[0][6]).toBe("D:/repo");
     expect(typeAndVerify.mock.calls[0][2]).toBe(
       "claude --dangerously-skip-permissions --resume abc-123 --fork-session\r",
     );

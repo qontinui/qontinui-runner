@@ -822,6 +822,10 @@ export function replacesDeadPane(action: RestoreAction): boolean {
  *
  * A non-Claude provider is rendered there too (review N7): the backend
  * applies the gateway's provider refusal and validates/quotes the session id.
+ *
+ * `workingDir` is where the session ran. The backend finds the transcript with
+ * it and resumes at the model and effort that transcript last recorded; without
+ * it the backend looks the transcript up by id.
  */
 export async function buildResumeCmd(
   sessionId: string,
@@ -830,6 +834,7 @@ export async function buildResumeCmd(
   provider?: string,
   gate?: ResumeGateIdentity,
   resumeArgs?: readonly string[],
+  workingDir?: string,
 ): Promise<string> {
   // Every provider is rendered by the backend (review N7): a provider that
   // cannot route through a declared model gateway is refused there, and the
@@ -850,6 +855,7 @@ export async function buildResumeCmd(
     sessionId,
     provider: resumeProvider,
     configDir: configDir ?? null,
+    workingDir: workingDir ?? null,
     isWindows,
     fullResume: policy === "full",
     ...gateArgs,
@@ -959,6 +965,7 @@ export async function runVerifiedResume(params: {
       provider,
       gate,
       resumeArgs,
+      params.recordOpen?.workingDir,
     );
   } catch (err) {
     // The backend refused to render a resume (e.g. an unresolved model
