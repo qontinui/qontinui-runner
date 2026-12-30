@@ -806,7 +806,14 @@ pub struct ChildProcess {
     /// ten seconds on a box up for five days reads as ~0.0. Both are the same
     /// defect: the field could not distinguish a spinning child from an idle
     /// one, which is the ONLY question a wedge record wants it for.
-    /// [`capture_child_census`] therefore refreshes twice.
+    /// `collect_children` therefore refreshes each child's CPU twice.
+    ///
+    /// The exceptions are a child that is gone by the second refresh and one
+    /// that started after the first: neither has two readings to compare. The
+    /// first is still counted, at `0.0` on Linux and at the first refresh's
+    /// lifetime-over-uptime ratio on Windows. The second is counted at `0.0` on
+    /// Linux and is missing on Windows, so a brand-new child's `0.0` does not
+    /// mean idle.
     pub cpu_percent: f32,
 }
 
@@ -1555,49 +1562,21 @@ fn looks_like_thread_id(segment: &str) -> bool {
 /// `sysinfo` is used rather than a second hand-rolled `CreateToolhelp32Snapshot`
 /// walk because it is already a dependency, is native (Toolhelp /
 /// `NtQuerySystemInformation` on Windows, `/proc` on Linux — never WMI), and
-/// gives name, start time and CPU in one pass on every platform. The Windows
-/// thread census below cannot use it only because `sysinfo` has no per-thread
-/// API at all.
-/// **Two refreshes, deliberately.** See [`ChildProcess::cpu_percent`]: one
-/// refresh cannot produce a CPU figure at all. The pause between them is
-/// `sysinfo`'s own documented minimum and costs
-/// [`CPU_SAMPLE_INTERVAL`], which sits comfortably inside this step's
-/// [`CAPTURE_STEP_DEADLINE_SECS`] budget — and it is paid on the capture WORKER
-/// thread, under that deadline, never on the watchdog thread.
-/// Enumerate this process's direct children, **uncapped and unsorted**.
+/// gives name, start time and CPU on every platform. The Windows thread census
+/// below cannot use it only because `sysinfo` has no per-thread API at all.
 ///
-/// Split out from [`capture_child_census`] so a test can assert on the CPU
-/// sampling itself rather than on the capped `oldest` projection. That
-/// distinction is not academic: `oldest` keeps only the
-/// [`MAX_CHILDREN_LISTED`] oldest children, so a freshly-spawned child is the
-/// FIRST thing the cap discards — a test that spawns one and then looks for it
-/// in `oldest` passes when the process happens to have few children and fails
-/// under a full test run, which is the worst kind of flake.
-fn collect_children() -> Vec<ChildProcess> {
-    use sysinfo::{ProcessesToUpdate, System};
-
-    let me = sysinfo::Pid::from_u32(std::process::id());
-    let mut sys = System::new();
-    // First refresh: establishes the baseline CPU counters. Every `cpu_usage()`
-    // read against it alone would be 0.0 (Linux) or a lifetime-vs-uptime ratio
-    // (Windows).
-    sys.refresh_processes(ProcessesToUpdate::All, true);
-    std::thread::sleep(CPU_SAMPLE_INTERVAL);
-    // Second refresh: `cpu_usage()` is now a real diff over the interval.
-    sys.refresh_processes(ProcessesToUpdate::All, true);
-
-    sys.processes()
-        .values()
-        .filter(|p| p.parent() == Some(me))
-        .map(|p| ChildProcess {
-            pid: p.pid().as_u32(),
-            name: p.name().to_string_lossy().to_string(),
-            elapsed_secs: p.run_time(),
-            cpu_percent: p.cpu_usage(),
-        })
-        .collect()
-}
-
+/// **Two CPU refreshes, deliberately.** See [`ChildProcess::cpu_percent`]: one
+/// refresh cannot produce a CPU figure at all. The pause between them is
+/// `sysinfo`'s own documented minimum, [`CPU_SAMPLE_INTERVAL`], and it is paid
+/// on the capture WORKER thread, never on the watchdog thread.
+///
+/// **And no wider than the question.** The CPU read is the expensive part on
+/// Windows, where it is made once per refreshed process. Two default refreshes
+/// of every process took 29 to 36 s on a saturated box with about 2400
+/// processes, against this step's [`CAPTURE_STEP_DEADLINE_SECS`], so the census
+/// timed out on exactly the box a wedge record is for. Listing every process
+/// without CPU took under 0.1 s there, so Windows lists them all once and reads
+/// CPU for our own children only.
 pub fn capture_child_census() -> Option<ChildCensus> {
     let mut kids = collect_children();
 
@@ -1620,6 +1599,63 @@ pub fn capture_child_census() -> Option<ChildCensus> {
         by_name: cap_tally(by_name, MAX_CHILD_NAMES),
         oldest: kids,
     })
+}
+
+/// Enumerate this process's direct children, **uncapped and unsorted**.
+///
+/// Split out from [`capture_child_census`] so a test can assert on the CPU
+/// sampling itself rather than on the capped `oldest` projection. That
+/// distinction is not academic: `oldest` keeps only the
+/// [`MAX_CHILDREN_LISTED`] oldest children, so a freshly-spawned child is the
+/// FIRST thing the cap discards — a test that spawns one and then looks for it
+/// in `oldest` passes when the process happens to have few children and fails
+/// under a full test run, which is the worst kind of flake.
+fn collect_children() -> Vec<ChildProcess> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+
+    let me = sysinfo::Pid::from_u32(std::process::id());
+    let with_cpu = ProcessRefreshKind::new().with_cpu();
+    let mut sys = System::new();
+
+    // The first CPU refresh only sets the baseline counters: read alone, every
+    // `cpu_usage()` would be 0.0 (Linux) or a lifetime-over-uptime ratio
+    // (Windows). After the second it is a real diff over the interval. The
+    // second keeps dead processes, so a child that exits meanwhile is counted.
+    if cfg!(windows) {
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::new());
+        let kids: Vec<sysinfo::Pid> = sys
+            .processes()
+            .values()
+            .filter(|p| p.parent() == Some(me))
+            .map(|p| p.pid())
+            .collect();
+        if kids.is_empty() {
+            return Vec::new();
+        }
+        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&kids), false, with_cpu);
+        std::thread::sleep(CPU_SAMPLE_INTERVAL);
+        sys.refresh_processes_specifics(ProcessesToUpdate::Some(&kids), false, with_cpu);
+    } else {
+        // Not the narrowed form above: on Linux `sysinfo` computes CPU in
+        // `update_procs_cpu`, which it calls for `ProcessesToUpdate::All` only,
+        // so `Some` would leave every child at 0.0.
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, with_cpu);
+        std::thread::sleep(CPU_SAMPLE_INTERVAL);
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, false, with_cpu);
+    }
+
+    sys.processes()
+        .values()
+        // `thread_kind`: on Linux our own threads are listed too, as processes
+        // whose parent is us.
+        .filter(|p| p.parent() == Some(me) && p.thread_kind().is_none())
+        .map(|p| ChildProcess {
+            pid: p.pid().as_u32(),
+            name: p.name().to_string_lossy().to_string(),
+            elapsed_secs: p.run_time(),
+            cpu_percent: p.cpu_usage(),
+        })
+        .collect()
 }
 
 /// Native Windows per-thread wait-reason enumeration.
@@ -4431,21 +4467,49 @@ mod tests {
         }
     }
 
+    /// Kills and reaps its child on drop, so a failed assertion leaves nothing
+    /// running.
+    struct KillOnDrop(std::process::Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
     #[test]
     fn the_child_census_runs_and_counts_a_real_child() {
-        let mut child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "sleep" })
-            .args(if cfg!(windows) {
-                vec!["/C", "ping -n 6 127.0.0.1 >NUL"]
-            } else {
-                vec!["5"]
-            })
-            .spawn()
-            .expect("spawn a child");
+        // Spawned directly, with no shell between, so `kill()` ends it; and it
+        // lives far longer than a census takes, so a miss is the census's.
+        let (cmd, args): (&str, &[&str]) = if cfg!(windows) {
+            ("ping", &["-n", "60", "127.0.0.1"])
+        } else {
+            ("sleep", &["60"])
+        };
+        let child = KillOnDrop(
+            std::process::Command::new(cmd)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn a child"),
+        );
+        let pid = child.0.id();
 
+        // By pid, on the uncapped list: another test's child can satisfy a
+        // count, and the cap discards the youngest child first.
+        let kids = collect_children();
+        assert!(
+            kids.iter().any(|k| k.pid == pid),
+            "the census missed the child this test just spawned (pid {pid}) among {} children",
+            kids.len()
+        );
+
+        // The child is still alive, so none of these can be empty.
         let c = capture_child_census().expect("a native child census");
         assert!(
-            c.total >= 1,
-            "the census missed a child this test just spawned"
+            c.total >= 1 && !c.oldest.is_empty() && !c.by_name.is_empty(),
+            "the census lost every child: {c:?}"
         );
         assert!(
             c.oldest.len() <= MAX_CHILDREN_LISTED,
@@ -4455,9 +4519,34 @@ mod tests {
             c.by_name.len() <= MAX_CHILD_NAMES,
             "the name-tally cap is not holding"
         );
+    }
 
-        let _ = child.kill();
-        let _ = child.wait();
+    /// On Linux `sysinfo` lists our own threads as processes whose parent is
+    /// us. None of them is a child process.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn our_own_threads_are_not_counted_as_children() {
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _ = parked.recv();
+        });
+        let threads: Vec<u32> = std::fs::read_dir("/proc/self/task")
+            .expect("read /proc/self/task")
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse().ok())
+            .collect();
+
+        let kids = collect_children();
+        drop(release);
+        handle.join().expect("the parked thread");
+
+        assert!(threads.len() >= 2, "expected a parked thread: {threads:?}");
+        let counted: Vec<&ChildProcess> =
+            kids.iter().filter(|k| threads.contains(&k.pid)).collect();
+        assert!(
+            counted.is_empty(),
+            "our own threads were counted as child processes: {counted:?}"
+        );
     }
 
     /// **A spinning child must not report 0.0%.**
@@ -4468,26 +4557,36 @@ mod tests {
     /// are both zero), and on Windows a lifetime-over-uptime ratio that rounds
     /// to ~0 on a long-lived box. Either way the field could not tell a child
     /// pinning a core from an idle one — the one question a wedge record wants
-    /// it for. [`capture_child_census`] therefore refreshes twice, separated by
+    /// it for. `collect_children` therefore refreshes CPU twice, separated by
     /// [`CPU_SAMPLE_INTERVAL`].
     ///
-    /// Neuter check: delete the second `refresh_processes` and this test reads
-    /// 0.0 for a child burning a whole core.
+    /// Neuter check, once per arm of `collect_children`: delete its second CPU
+    /// refresh. On Linux the child then reads exactly 0.0. On Windows it reads
+    /// its CPU time over the uptime. The bar there is its age over the uptime,
+    /// which is higher unless the box slept for much of that uptime, and is far
+    /// below a real sample once the box has been up for some minutes.
     ///
-    /// Linux-only assertion: the Windows arm needs a real Windows box, and a
-    /// test that silently passes on the platform it cannot measure is worse
-    /// than one that says so.
+    /// Not measured on other platforms, and ignored there: a test that silently
+    /// passes where it cannot measure is worse than one that says so.
     #[test]
     #[cfg_attr(
-        not(target_os = "linux"),
-        ignore = "the busy-child CPU assertion is measured on Linux only"
+        not(any(target_os = "linux", windows)),
+        ignore = "the busy-child CPU assertion is measured on Linux and Windows only"
     )]
     fn a_spinning_child_reports_meaningful_cpu() {
-        let mut child = std::process::Command::new("sh")
-            .args(["-c", "while :; do :; done"])
-            .spawn()
-            .expect("spawn a spinning child");
-        let pid = child.id();
+        let (cmd, args) = if cfg!(windows) {
+            ("cmd", ["/c", "for /L %i in (0,0,1) do @rem"])
+        } else {
+            ("sh", ["-c", "while :; do :; done"])
+        };
+        let started = std::time::Instant::now();
+        let child = KillOnDrop(
+            std::process::Command::new(cmd)
+                .args(args)
+                .spawn()
+                .expect("spawn a spinning child"),
+        );
+        let pid = child.0.id();
         // Let it actually get on a core before the first refresh reads it.
         std::thread::sleep(Duration::from_millis(200));
 
@@ -4496,7 +4595,7 @@ mod tests {
         // children, so this just-spawned child is the first one the cap
         // discards. Asserting through `oldest` passed in isolation and failed
         // under the full suite, where the process has many live children.
-        // Sample up to ATTEMPTS times and keep the best reading.
+        // Sample up to ATTEMPTS times and stop at the first reading above the bar.
         //
         // WHY NOT ONE SAMPLE AT A 5% FLOOR, which is what this was: that
         // assertion assumes an IDLE machine. Under the full suite on a CI
@@ -4517,45 +4616,47 @@ mod tests {
         // WHAT THE ASSERTION IS ACTUALLY FOR, per its own message and the
         // neuter check above: separating a real two-refresh diff from the
         // single-refresh reading, which is EXACTLY 0.0 on Linux. `> 0.0` is
-        // therefore the honest discriminator — deleting the second
-        // `refresh_processes` still fails this test, which is the property that
+        // therefore the honest discriminator there — deleting the second
+        // CPU refresh still fails this test, which is the property that
         // matters. The old `5.0` was headroom on top of that discriminator, and
         // headroom is precisely what a loaded runner does not have.
         const ATTEMPTS: usize = 5;
         let mut samples = Vec::with_capacity(ATTEMPTS);
-        let mut seen = None;
+        let mut seen = false;
+        let mut measured = false;
         for _ in 0..ATTEMPTS {
             let kids = collect_children();
-            match kids.iter().find(|c| c.pid == pid) {
-                Some(c) => {
-                    samples.push(c.cpu_percent);
-                    seen = Some(c.clone());
-                    if c.cpu_percent > 0.0 {
-                        break;
-                    }
-                }
-                None => samples.push(f32::NAN),
+            // Above what a single refresh reads; see the neuter check.
+            let single_refresh_bar = if cfg!(windows) {
+                let uptime = sysinfo::System::uptime().max(1) as f64;
+                (100.0 * started.elapsed().as_secs_f64() / uptime) as f32
+            } else {
+                0.0
+            };
+            let Some(c) = kids.iter().find(|c| c.pid == pid) else {
+                samples.push((f32::NAN, single_refresh_bar));
+                continue;
+            };
+            seen = true;
+            samples.push((c.cpu_percent, single_refresh_bar));
+            if c.cpu_percent > single_refresh_bar {
+                measured = true;
+                break;
             }
         }
+        drop(child);
 
-        let _ = child.kill();
-        let _ = child.wait();
-
-        let mine = seen.unwrap_or_else(|| {
-            panic!(
-                "the spinning child (pid {pid}) was not among the direct children \
-                 enumerated in any of {ATTEMPTS} attempts — the census could not \
-                 see it at all"
-            )
-        });
-        let best = samples.iter().copied().fold(0.0f32, f32::max);
         assert!(
-            best > 0.0,
-            "a child spinning a core flat out reported {samples:?}% CPU across \
-             {ATTEMPTS} samples (best {best}%, last seen pid {}) — that is the \
-             single-refresh `sysinfo` reading, which is exactly 0.0 on Linux and \
-             cannot distinguish a spinning child from an idle one",
-            mine.pid
+            seen,
+            "the spinning child (pid {pid}) was not among the direct children \
+             enumerated in any of {ATTEMPTS} attempts — the census could not \
+             see it at all"
+        );
+        assert!(
+            measured,
+            "a child spinning a core flat out (pid {pid}) never read more than a \
+             single `sysinfo` refresh can, so it cannot be told from an idle one; \
+             (CPU %, single-refresh bar) per sample: {samples:?}"
         );
     }
 
