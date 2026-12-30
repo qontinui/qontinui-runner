@@ -1944,7 +1944,8 @@ mod tests {
     /// A cycle that panics after the built-in half refreshed `ran_at` (here, in
     /// the catalogue fetch) must not leave the PREVIOUS cycle's regional marker
     /// advertised beside that fresh `ran_at`: the marker is withdrawn on unwind.
-    /// The built-in marker and the earned regional tokens keep their memos.
+    /// The built-in marker keeps its memo, and an earned regional token is held
+    /// for one TTL of unfinished cycles and then dropped, as for a failed fetch.
     #[test]
     fn a_cycle_that_panics_withdraws_the_regional_marker() {
         let (tmp, bin) = tmp_with_bin();
@@ -1958,24 +1959,34 @@ mod tests {
             "control: a fully measured cycle advertises the marker: {before:?}"
         );
 
-        let t1 = t0 + CRED_TEST_TTL;
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_cred_refresh_cycle(
-                &cache,
-                &env,
-                || panic!("catalogue fetch blew up"),
-                t1,
-                CRED_TEST_TTL,
-            );
-        }));
-        assert!(outcome.is_err(), "control: the cycle did panic");
+        let panicking_cycle = |at: Instant| {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_cred_refresh_cycle(
+                    &cache,
+                    &env,
+                    || panic!("catalogue fetch blew up"),
+                    at,
+                    CRED_TEST_TTL,
+                );
+            }));
+            assert!(outcome.is_err(), "control: the cycle did panic");
+        };
 
+        let t1 = t0 + CRED_TEST_TTL;
+        panicking_cycle(t1);
         let g = cache.lock().unwrap_or_else(|p| p.into_inner());
         assert_eq!(g.ran_at, Some(t1), "control: the built-in half did run");
         let after = cred_payload_capabilities(&g).0;
         assert!(!after.contains(&REGIONAL_MARKER.to_string()), "{after:?}");
         assert!(after.contains(&CRED_PROBES_MARKER.to_string()), "{after:?}");
         assert!(after.contains(&SSM_EU.to_string()), "{after:?}");
+        drop(g);
+
+        panicking_cycle(t1 + CRED_TEST_TTL);
+        let g = cache.lock().unwrap_or_else(|p| p.into_inner());
+        let later = cred_payload_capabilities(&g).0;
+        assert!(!later.contains(&SSM_EU.to_string()), "{later:?}");
+        assert!(later.contains(&"cred:aws-sts".to_string()), "{later:?}");
     }
 
     /// D2 per token: an Absent retracts on the next payload, an Unknown (the SSM
