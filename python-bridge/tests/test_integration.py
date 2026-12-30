@@ -124,7 +124,7 @@ def test_full_action_recording_flow(
     mock_state_memory.set_active_states(["Login", "FormVisible"])
 
     # Step 1: Start action
-    start_time = time.time()
+    start_time = 1000.0
     data_collector.start_action(
         action_id="action-001", parent_action_id=None, workflow_id="login-workflow", nesting_level=0
     )
@@ -140,7 +140,7 @@ def test_full_action_recording_flow(
     mock_state_memory.remove_state("FormVisible")
 
     # Step 4: Create record
-    end_time = time.time()
+    end_time = 1000.5
     record = data_collector.create_record(
         action_type="TYPE_AND_CLICK",
         config={"target": "email_field", "button": "submit"},
