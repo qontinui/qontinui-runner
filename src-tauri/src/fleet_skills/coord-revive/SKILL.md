@@ -846,7 +846,7 @@ it does not work yet" until 2026-09-13; L5 has answered `200` from three boxes
 since 2026-09-04.) The design question
 this rung answers is whether a *credential-minting* route may be anonymous at
 all. Shipped plan `2026-08-14-runner-unauthenticated-coord-writers` drove bare
-coord writes 63 → 0 and left `src-tauri/tests/coord_auth_pin.rs` as the durable
+coord writes 63 → 0 and left `crates/runner-repo-tests/tests/coord_auth_pin.rs` as the durable
 guard — and it sanctioned exactly one carve-out shape,
 coord's own anonymous device-pairing surfaces — `post_pair_start` / `post_pair_complete` / `post_pair_cli` (`crates/coord/src/routes_phase3.rs`), registered ungated at `/coord/devices/pair-start|pair-complete|pair-cli` in `crates/coord/src/routes.rs`, which are anonymous **because they mint the
 credential, so requiring one is circular.** (That sentence cited

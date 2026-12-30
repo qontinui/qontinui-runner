@@ -80,8 +80,8 @@ pushes or opens a PR:
    any commit since the run's first commit there is not this run's. A commit is
    this run's ONLY when it is listed in `$R/own-commits`. The record snippet
    appends it there after verifying that its parent is the HEAD it committed
-   on. A `Session-Id:` trailer does not count, because sibling subagents share
-   it. Otherwise Step 16 prints `SKIP -- foreign commit since run start`. It
+   on and its tree is the index snapshot it checked. A `Session-Id:` trailer
+   does not count, because sibling subagents share it. Otherwise Step 16 prints `SKIP -- foreign commit since run start`. It
    also refuses a repo whose checkout has moved: the default branch must be
    checked out, and the run's start must be an ancestor of HEAD. Otherwise it
    prints `SKIP -- checkout moved since run start`. In either case it touches
@@ -125,9 +125,12 @@ fence is never clean. Resolve it before reporting, and never output
 `[TASK_COMPLETE]` after an unresolved UNKNOWN.
 
 **Record snippet.** Stage your paths first. Then run this whole snippet, which
-ends with the commit itself, in ONE Bash call from inside the repo. It records
-the new commit as this run's only when its parent is the HEAD the snippet read
-before committing. Otherwise a peer committed in between: it writes
+ends with the commit itself, in ONE Bash call from inside the repo. It snapshots
+the index with `git write-tree`, checks that snapshot's paths, and exits
+`nothing staged` (recording nothing) when there is nothing to commit outside a
+merge. It records the new commit as this run's only when its parent is the HEAD
+the snippet read before committing AND its tree is that snapshot. Otherwise a
+peer committed or staged in between (or a hook re-staged a file): it writes
 `UNKNOWN <repo path>`, and Step 16 will not ship that repo:
 
 ```bash
@@ -139,16 +142,34 @@ gd=$(git rev-parse --path-format=absolute --git-dir) && cd_=$(git rev-parse --pa
 repo=$(basename "$top")
 case " $(tr '\n' ' ' < "$R/other-products") " in *" $repo "*) echo "REFUSE -- $repo is another product's repo (Safety Rule 4)"; exit 1 ;; esac
 grep -qxF -- "$repo" "$R/classified" || { echo "REFUSE -- $repo was not classified (a repo that appeared after Step 1): run Step 4 first"; exit 1; }
-staged=$(mktemp) && git diff --cached --name-only -z > "$staged" || { echo "record: UNKNOWN staged set -- do not commit"; exit 1; }
+# Snapshot the index FIRST and check the snapshot, so the set checked is the set committed: the
+# commit counts as this run's only if it carries exactly this tree, and a path a peer stages
+# after the snapshot leaves it UNKNOWN, never shipped.
+tree=$(git write-tree) || { echo "record: UNKNOWN index -- do not commit"; exit 1; }
+staged=$(mktemp) && git diff-tree -r --no-renames --name-only -z "$head" "$tree" > "$staged" || { echo "record: UNKNOWN staged set -- do not commit"; exit 1; }
 while IFS= read -r -d '' p; do
   grep -qxF -- "$repo"$'\t'"$p" "$R/not-this-runs" "$R/carved" 2>/dev/null &&
     { echo "REFUSE -- staged path is NOT THIS RUN'S or carved out: $p (unstage it; Safety Rule 3)"; exit 1; }
 done < "$staged"
+# A merge in progress is committed even when its resolution changes nothing, as /clean-commit does.
+[ -s "$staged" ] || [ -e "$(git rev-parse --git-path MERGE_HEAD)" ] || { echo "nothing staged: nothing to commit"; exit 1; }
 cut -d' ' -f2- "$R/changed-repos" | grep -qxF -- "$top" || printf '%s %s\n' "$head" "$top" >> "$R/changed-repos"   # <HEAD before this run's first commit> <repo path>
 git commit -m "<type>: <summary>" || { echo "commit failed (fix the hook rejection; never --no-verify): nothing recorded"; exit 1; }
-new=$(git rev-parse HEAD) && [ "$(git rev-parse "$new^" 2>/dev/null)" = "$head" ] && printf '%s\n' "$new" >> "$R/own-commits" ||
-  { printf 'UNKNOWN %s\n' "$top" >> "$R/own-commits"; echo "UNKNOWN -- HEAD moved around this commit in $top: this repo will not ship"; }
+new=$(git rev-parse HEAD) && [ "$(git rev-parse "$new^" 2>/dev/null)" = "$head" ] &&
+  [ "$(git rev-parse "$new^{tree}")" = "$tree" ] && printf '%s\n' "$new" >> "$R/own-commits" ||
+  { printf 'UNKNOWN %s\n' "$top" >> "$R/own-commits"; echo "UNKNOWN -- HEAD moved or the index changed around this commit in $top: this repo will not ship"
+    # Durable across runs and worktrees: /clean-commit reads this file and never ships these as pre-run.
+    unv="$(git rev-parse --path-format=absolute --git-common-dir)/clean-commit-unverified"
+    { [ -n "$new" ] && git rev-list "$head..$new" >> "$unv"; } || echo "  recording it in $unv FAILED -- report the sha"
+    # Name what differs, so a pre-commit hook that re-stages files can be told from a peer.
+    git diff-tree -r --no-renames --name-only "$tree" "$new" 2>/dev/null | sed 's/^/  differs from the snapshot: /'
+    exit 1; }
 ```
+
+When every `differs from the snapshot:` path is one this run staged, a
+pre-commit hook rewrote it. The repo still does not ship: report it as
+unshipped with those paths and the commit sha. Never append the sha to
+`own-commits` by hand, and never amend or `--no-verify` to make the trees match.
 
 ---
 
@@ -225,8 +246,14 @@ if [ -n "$CONFIG_REPO" ]; then top="$BASE/$CONFIG_REPO"
 else top=$(git -C "$(readlink -f "$BASE/.claude")" rev-parse --show-toplevel 2>/dev/null); fi
 [ -n "$top" ] && [ -d "$top" ] && REF=$(gh_owner) || { echo "UNKNOWN -- no reference owner (${REF:-no configuration repo}): name CONFIG_REPO"; exit 1; }
 # A fresh directory per run (a nonce), never keyed by session: sibling subagents share one
-# session id. Init creates it and never removes any other directory.
-mkdir -p "$HOME/.qontinui/improve-all-run" && R=$(mktemp -d "$HOME/.qontinui/improve-all-run/XXXXXXXX") || { echo "UNKNOWN -- cannot create a run directory"; exit 1; }
+# session id. Prune first: a run directory none of whose files changed in 14 days belongs to
+# no live run, so it is removed. Nothing newer is touched, whoever made it.
+mkdir -p "$HOME/.qontinui/improve-all-run" || { echo "UNKNOWN -- cannot create the run-directory root"; exit 1; }
+for old in "$HOME/.qontinui/improve-all-run"/*/; do
+  old=${old%/}; [ -d "$old" ] && [ ! -L "$old" ] || continue   # never follow a link out of the run root
+  recent=$(find "$old" -mtime -14 -print -quit) && [ -z "$recent" ] && rm -rf -- "$old"   # a find that fails keeps it
+done
+R=$(mktemp -d "$HOME/.qontinui/improve-all-run/XXXXXXXX") || { echo "UNKNOWN -- cannot create a run directory"; exit 1; }
 printf '%s\n' "$BASE" > "$R/base"
 printf '%s\n' "$CONFIG_REPO $NOTES_REPO" > "$R/special-repos"
 printf '%s\n' "$REF" > "$R/ref-owner"; printf '%s\n' "$OTHER_EXPLICIT" > "$R/other-explicit"; printf '%s\n' "$SAME_EXPLICIT" > "$R/same-explicit"

@@ -523,7 +523,7 @@ per the 2026-08-20 fleet sweep **14** such runs were `CI` on `main` in
 `qontinui-coord`, i.e. train-holding. The discriminator is one level down:
 
 ```bash
-gh api "repos/OWNER/REPO/actions/runs/<run_id>/jobs?per_page=100" --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | {name, conclusion, failed_steps: [(.steps // [])[] | select(.conclusion == "failure") | .name]}'
+gh api --paginate "repos/OWNER/REPO/actions/runs/<run_id>/jobs?per_page=30" --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | {name, conclusion, failed_steps: [(.steps // [])[] | select(.conclusion == "failure") | .name]}'
 ```
 
 ⚠️ **`(.steps // [])` is load-bearing, and CI guards the bracket spelling

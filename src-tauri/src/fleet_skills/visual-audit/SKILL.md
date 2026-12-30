@@ -1,20 +1,23 @@
 ---
 name: visual-audit
-description: Run a declarative visual audit on a UI Bridge-connected page. Combines six vision-core analyzers (layout, typography, color, dynamic, elements, image) with the assertion DSL, whose authority is vision-core's `enum Assertion` (qontinui-schemas `rust-vision-core/src/assertions/mod.rs`) — geometry and text (no_overlap, element_above, contains_text, text_fits_container, aligned_*, no_clipping, no_layout_shift_since), colour and type (color_within, typography_consistent, contrast_meets_wcag), the timeline assertions (animation_settled, settled_within, state_entered_within), the L1 image assertions over the frame, and the L0 image assertions over the page's media facts. Returns structured findings, per-image values + a three-way outcome (passed/failed/unknown) per assertion — never pixels. Use as the canonical "audit this page for visual regressions / a11y violations / layout bugs" entrypoint. Its image arm operates a candidate image IN SITU — swapped into its real slot (the SDK media override, through ui-bridge-inject) across the capture matrix, hover, a throttled network and the loading-to-loaded timeline — then restores the page and proves it did.
+description: Run a declarative visual audit on a UI Bridge-connected page. Combines six vision-core analyzers (layout, typography, color, dynamic, elements, image) with the assertion DSL, whose authority is vision-core's `enum Assertion` (qontinui-schemas `rust-vision-core/src/assertions/mod.rs`) — geometry and text (no_overlap, element_above, contains_text, text_fits_container, aligned_*, no_clipping, no_layout_shift_since), colour and type (color_within, typography_consistent, contrast_meets_wcag), the timeline assertions (animation_settled, settled_within, state_entered_within), the L1 image assertions over the frame, the L0 image assertions over the page's media facts, and matches_isolated_render, which compares a component's in-situ render with its isolated (Storybook) baseline. Returns structured findings, per-image values + a three-way outcome (passed/failed/unknown) per assertion — never pixels. Use as the canonical "audit this page for visual regressions / a11y violations / layout bugs" entrypoint. Its image arm operates a candidate image IN SITU — swapped into its real slot (the SDK media override, through ui-bridge-inject) across the capture matrix, hover, a throttled network and the loading-to-loaded timeline — then restores the page and proves it did.
 user-invocable: true
 ---
 
 # Visual Audit
 
-Phase 6 of the UI Bridge Vision Pipeline. The runner exposes four endpoints
+Phase 6 of the UI Bridge Vision Pipeline. The runner exposes these endpoints
 that turn declarative visual questions into structured answers:
 
 | Endpoint | What it does |
 |---|---|
 | `POST /ui-bridge/vision/analyze` | Run one of the six analyzers (layout/typography/color/dynamic/elements/image). Returns `verdict` (READ THIS FIRST — see below), `analyzer` (echoed back), `findings: [{kind, severity, analyzer?, region?, detail, elements?, confidence}]`, `imageValues?` (the `image` analyzer's measurements — see below), and the provenance set: `coverage?`, `frame?`, `frameError?`, `evaluatedAt`, `snapshotAttribution`. |
-| `POST /ui-bridge/vision/assert` | Evaluate a list of declarative assertions over the caller-supplied snapshot (plus OCR blocks and the baseline registry). **Only the L1 image assertions read the frame** (see the DSL table), and the three timeline assertions read the interaction timeline named by `timelineRef` — every other assertion evaluates from the snapshot, and for those the captured frame is reported as provenance but consulted by no verdict. Returns `results: [{passed, outcome, detail?, assertion, confidence}]` — `outcome` is three-way, not pass/fail — plus `allPassed`, the same provenance set, and `timelineRef` (how the ref resolved) when one was sent. |
+| `POST /ui-bridge/vision/assert` | Evaluate a list of declarative assertions over the caller-supplied snapshot (plus OCR blocks and the baseline registry). **Only the L1 image assertions read the frame** (see the DSL table), the three timeline assertions read the interaction timeline named by `timelineRef`, and `matches_isolated_render` (Phase 3 runner) reads component captures and the component-baseline store — every other assertion evaluates from the snapshot, and for those the captured frame is reported as provenance but consulted by no verdict. Returns `results: [{passed, outcome, code?, detail?, assertion, confidence}]` (`code` only on an unknown outcome) — `outcome` is three-way, not pass/fail — plus `allPassed`, the same provenance set, `timelineRef` (how the ref resolved) when one was sent, and — on a Phase 3 runner, when the request carries a `matches_isolated_render` — `componentInputs`: one entry per distinct (component, baseline) pair with `baselineStatus` (`loaded` / `not_registered` / `unreadable`), `capture` (`supplied` / `fetched` / `absent` / `not_needed` — no baseline for it loaded, so nothing was fetched / `over_limit` — past 16 fetches in one request) and `baselineError` / `captureError`, which is what explains its `unknown`. On a Phase 3 runner this route, the component-baseline routes and the capture routes are credential doors: a non-browser caller (an agent, a script, curl) and the runner's own webview reach them, and a configured, extension or foreign browser origin is refused. |
 | `POST /ui-bridge/vision/baseline` | Capture a baseline image + register the snapshot's element bboxes under `name`. |
 | `GET  /ui-bridge/vision/baselines` | List registered baselines. |
+| `POST /ui-bridge/vision/component-baseline` | Store a durable component baseline (a `ComponentCapture`) under `name` for `matches_isolated_render`. Arrives with plan `2026-11-13-ui-bridge-matches-isolated-render-assertion` Phase 3; a 404 is an older build. |
+| `GET  /ui-bridge/vision/component-baseline?name=` | Read one stored component baseline back; 404 when nothing is stored under `name`. Phase 3, like the row above. |
+| `GET  /ui-bridge/vision/component-baselines` | List stored component baselines (provenance only, no capture bodies) plus any file that could not be read. Phase 3, like the rows above. |
 
 `/control/visibility`, discussed later, is **not** among them — it is a
 UI Bridge control route, served by the web UI Bridge SDK and, on the runner,
@@ -216,7 +219,9 @@ else
     -d "$(jq -nc --argjson s "$SNAP" '{analyzer:"layout", snapshot:$s, target:"<device-id>"}')" \
     | jq '.data.findings[]'
 
-  # assert + baseline take `target` the same way
+  # assert + baseline take `target` the same way. `no_clipping` reads each
+  # element's `parent_id`; this native payload carries none, so here it answers
+  # `outcome: "unknown"`, not a pass.
   curl -sS -X POST http://127.0.0.1:9876/ui-bridge/vision/assert \
     -H "Content-Type: application/json" \
     -d "$(jq -nc --argjson s "$SNAP" '{snapshot:$s, target:"<device-id>", assertions:[{"type":"no_clipping"}]}')"
@@ -374,7 +379,7 @@ Each assertion is a tagged-JSON object:
 | `color_within` | `{"type":"color_within","element":"logo","expected":{"r":255,"g":51,"b":51},"delta_e_max":5}` |
 | `typography_consistent` | `{"type":"typography_consistent","elements":["h1","h2"],"dimensions":["font_family"]}` |
 | `no_layout_shift_since` | `{"type":"no_layout_shift_since","baseline":"v1.0-home","tolerance_px":2}` |
-| `no_clipping` | `{"type":"no_clipping","region":{"x":0,"y":0,"w":1280,"h":720}}` |
+| `no_clipping` | `{"type":"no_clipping","region":{"x":0,"y":0,"w":1280,"h":720}}` — compares each child's box with its nearest clipping ancestor, found through `parent_id`. A snapshot with no `parent_id` (including the projection script's output), or with no comparable child/ancestor pair, answers `unknown`. |
 | `animation_settled` | `{"type":"animation_settled","region":null}` — no CSS animation or transition is still running when the interaction's timeline ended. A `region` set while one is still running answers `unknown` (the timeline names targets by fingerprint, not geometry). A `settle_frames` key is ignored if sent. Reads the timeline. |
 | `settled_within` | `{"type":"settled_within","ms":500}` — the timeline's `summary.settleMs` is at most `ms`. A recording that covered `ms` and never settled fails; one that stopped short of `ms` without settling is `unknown`. `ms` is the caller's bound; there is no default. Reads the timeline. |
 | `state_entered_within` | `{"type":"state_entered_within","state":"saved-toast","ms":2000}` — the declared UI state became active within `ms` of the action (the timeline's `summary.expectedStates` entry, requested with `expectStates` + `withinMs`, else its `state-entered` events). A state already active throughout FAILS. Reads the timeline. |
@@ -398,6 +403,7 @@ Each assertion is a tagged-JSON object:
 | `image_weight_within` | `{"type":"image_weight_within","max_bytes":500000}` — `transfer_bytes` is at most `max_bytes`. A hidden image is still weighed. An unfinished off-screen lazy image with a non-zero box is left out with its weight unseen; any other lazy image with no measured weight answers `unknown`. |
 | `offscreen_image_lazy` | `{"type":"offscreen_image_lazy"}` — an `img`/`picture` outside the viewport is lazy. The LCP element is left out. |
 | `no_duplicate_images` | `{"type":"no_duplicate_images"}` — no two rendered images display the same source (`src_digest`). Only valid against an SDK containing ui-bridge `1667c24`: an older one registers each `<picture>` twice, so every `<picture>` reads as a duplicate. Perceptual copies are `no_near_duplicate_images`. |
+| `matches_isolated_render` | `{"type":"matches_isolated_render","component":"date-range-picker","baseline":"storybook/DateRangePicker--default@<sha>","size_tolerance_pct":5,"style_props":["display","fontSize","color","overflow"],"compare_props":false}` — the component rendered in situ matches its isolated (Storybook) render, stored as a component baseline. It compares two `ComponentCapture`s by STRUCTURE, never pixels: nodes pair by tree path and node geometry is root-relative, so a viewport mismatch is reported and never fails alone. `size_tolerance_pct` defaults 5, `style_props` defaults to the four shown, `compare_props` defaults false; an explicit `null` on any of them takes the default. Typed findings: `size`, `clipped`, `child_identity`, `style_delta`, `props_delta`, `portal_mismatch`. `size` fires only when, on one axis, BOTH the absolute root size AND the root-to-parent-content-box fill ratio differ beyond the tolerance (exclusive, with an epsilon: a difference exactly at the tolerance passes); where the absolute size differs but a side has no usable `parentContentBox`, `size` is undecided, never failed on absolute size alone. `clipped` is decided per axis (x and y) on both sides: a node cut off in situ on an axis where isolation did not cut it off. Only `hidden` / `clip` overflow clips; `auto` / `scroll` / `overlay` scrolls and yields a note, not a finding; an ancestor whose overflow is unreported leaves `clipped` undecided. **Early `unknown`, before any comparison, only for:** no component baselines supplied or `baseline` not registered, no in-situ capture for `component`, or either capture's `schemaVersion` absent or not `1` (all `code: "input_missing"`); and BOTH source shas known and different (`code: "stale_input"`; a baseline's own `sourceSha` wins over its capture's). **Otherwise every check that has its inputs runs, and a failure outranks an undecided check:** any finding is `failed`, with each check that could not run listed in the report's `unknownChecks`; the answer is `unknown` (`input_missing`) only when nothing failed AND some check could not run. Checks that cannot run: `size` and `clipped` when a side lacks root geometry; `size` under a negative or non-finite tolerance; the per-node checks when a side has no node tree or no root node; `props_delta` when `compare_props` is set and a side has no props; and every check a capture lists in its own `unknownChecks`. A component name the comparison finds unreadable (minified or redacted) skips only the NAME comparison at those paths, as a note; tag changes and missing or extra nodes are still `child_identity` findings. In a capture, an explicit `null` field takes its default and a `null` coordinate counts as unmeasured. A capture's `caveats` (limits on a fact that WAS read, such as how an owner name was resolved) never decide the outcome: a vision-core carrying qontinui-schemas#390 lists them in `unknownChecks` prefixed `baseline capture caveat:` / `in-situ capture caveat:`, and an older one ignores them — and a runner on an older one drops them when it stores a baseline, so re-capture baselines after upgrading to see theirs. Every outcome that reached the comparison carries a JSON `ComponentDiffReport` string in `detail` (passes included) — parse `detail` to read the findings. **Runner-evaluated only** — not evaluated in-tab, and only on a runner build carrying plan `2026-11-13-ui-bridge-matches-isolated-render-assertion` Phase 3 (an older runner rejects the type or answers it `unknown`). Reads component captures, not the snapshot or the frame; recipe under "Component baselines" below. |
 
 The authority for the variant set is vision-core's `enum Assertion`
 (qontinui-schemas `rust-vision-core/src/assertions/mod.rs`); when the two
@@ -472,6 +478,14 @@ analyzer's per-image `textContrast`, answer `unknown{needs_multi_frame_input}`.
 | `POST /ui-bridge/vision/analyze\|assert`, a frame you captured | `"textHiddenFrame": {"pngBase64": "…"}` (or `"sha256"`), and optionally `"textHiddenIds"`. Exclusive with `captureTextHidden`. |
 
 Only text the snapshot holds is measured: a text with no row is read by no check.
+The snapshot says how many rows it left out: ui-bridge's `registration.contentDropped`
+(optional; **absent is UNKNOWN, never zero**), and vision-core answers
+`text_over_image_contrast` Unknown when it is above 0. `uibridge-to-elementsnapshot.py`
+carries the source's `registration` and `snapshotId` into the snapshot it emits, so
+a payload that was truncated at the source reaches the analyzer as truncated; it
+invents neither, so a source that reports no count projects to a snapshot that
+reports none. `/verify-web`'s summary prints `content rows dropped:` per capture,
+and the verdict's `captures[].contentDropped` is the number or `null` (not reported).
 Capture frames losslessly: on a noisy capture ordinary text reads `unknown`, by
 design.
 
@@ -508,7 +522,8 @@ Response:
       "detail": "button-terminal-1 and button-terminal-2 overlap by 1632 px²",
       "assertion": { "type": "no_overlap", "elements": ["button-terminal-1","button-terminal-2"] },
       "confidence": null },
-    { "passed": true, "outcome": "passed", "assertion": { "type": "no_clipping" },
+    { "passed": false, "outcome": "unknown", "assertion": { "type": "no_clipping" },
+      "detail": "no element in the snapshot carries a `parent_id`, ... nothing was checked",
       "confidence": null },
     { "passed": true, "outcome": "passed",
       "assertion": { "type": "aligned_horizontally", "elements": [...] },
@@ -538,14 +553,15 @@ the key. Do not strip it and do not treat it as missing data.
 **`assert` carries `coverage` too, and you must read it here for the same
 reason you read it on `analyze`.** Every assertion in the DSL reads the
 snapshot (the image assertions too, to find the image's box), so
-`allPassed: true` over a snapshot with `withGeometry: 0` is a vacuous pass:
-`no_clipping` skips every element that carries no `bbox` and then returns a
-**genuine** `passed` over the emptiness it was left holding.
+`allPassed: true` over a snapshot with `withGeometry: 0` can be a vacuous pass:
+an assertion that skips elements carrying no `bbox` can be left with nothing to
+check. (`no_clipping` is not one of these: it answers `unknown` when it compared
+no child/ancestor pair.)
 
 Each result also carries `outcome` — `"passed"`, `"failed"` or `"unknown"` —
 and it is worth reading, but it does NOT catch that case. `outcome: "unknown"`
 (deliberately `passed: false`) means an assertion could not be evaluated
-because an INPUT was absent; the vacuous pass above is an assertion that
+because an INPUT was absent; a vacuous pass is an assertion that
 evaluated fine over nothing. `coverage` is what separates the two, and there is
 no analyzer-level `verdict` on this route to do it for you.
 
@@ -633,9 +649,98 @@ Later, assert nothing has shifted:
 { "type": "no_layout_shift_since", "baseline": "home-v1.2", "tolerance_px": 2 }
 ```
 
-Baselines live in-process; they do **not** persist across runner
+These bbox baselines live in-process; they do **not** persist across runner
 restarts. Use them for in-session regression checks, not durable
-artifacts. List with `GET /ui-bridge/vision/baselines`.
+artifacts. List with `GET /ui-bridge/vision/baselines`. Component baselines
+(next section) are the durable kind.
+
+## Component baselines: capture the story, store the baseline, assert in situ
+
+`matches_isolated_render` compares a component on a real page against the same
+component rendered alone in Storybook. Three steps:
+
+1. **Capture the story — on the STORY's surface, not the runner's.** Open the
+   Storybook story wrapped in `UIBridgeProvider` in a browser the web SDK
+   serves (for example driven through `ui-bridge-inject`, as the image arm
+   below does, or registered with a relay), and call the SDK route on THAT
+   surface: `GET /control/component/:id/capture` (or
+   `GET /control/element/:id/capture`). The runner's own
+   `:9876/ui-bridge/control/...` capture captures the component as the
+   runner's WebView renders it — that is an in-situ capture, and storing it as
+   the baseline makes the assertion compare a page with itself and pass
+   vacuously. The body is a
+   `ComponentCapture`: root bbox and parent content box, the node tree with
+   relative bboxes, whitelisted computed styles, React component names, portals,
+   clipping ancestors and the app's `sourceSha`. It must carry `schemaVersion: 1`
+   (absent or any other value answers `unknown`), and any check the SDK lists in
+   its own `unknownChecks` is a check the assertion could not run either — so an
+   otherwise clean comparison answers `unknown`, not a pass (its `caveats` do not
+   do this; see the DSL row). Component props are captured
+   only on request — add `?props=true` on BOTH sides when the assertion sets
+   `compare_props`; a side without props leaves `props_delta` undecided, which
+   answers `unknown` unless another check failed. An unknown or
+   unmounted id answers a typed refusal with top-level `error:
+   "component_capture_refused"` and `reason` (`not_found` → 404 /
+   `no_mounted_elements` → 422).
+2. **Store the baseline.**
+   `POST /ui-bridge/vision/component-baseline {"name":"<story-id>@<sha>","capture":<ComponentCapture>}`,
+   plus the optional body fields `sourceSha` and `storyId`.
+   On a runner carrying Phase 3 it is stored durably per runner instance (in the instance's vision cache
+   root), so it survives a runner restart — unlike the in-memory bbox baselines
+   above. A temp runner does not see the primary's component baselines.
+   Staleness (`stale_input`) is judged from `sourceSha` values, never from the
+   `@<sha>` in the name, and only when BOTH sides have a known sha. On the
+   baseline side the body's `sourceSha` wins over the capture's own; with
+   neither, or with no sha on the in-situ capture, a stale baseline cannot be
+   detected.
+3. **Assert in situ.** On the real page, `POST /ui-bridge/vision/assert` with
+   the `matches_isolated_render` assertion naming the component id and the
+   baseline name. On a Phase 3 runner the in-situ capture comes from one of
+   two places. Either supply it as `componentCaptures` (keyed by component id)
+   in the request body, taken from the page's own SDK surface the same way as
+   step 1, or leave it out and the runner fetches it — only for components
+   whose baseline loaded, at most 16 per request. With a request `target` that
+   is a registered device, it fetches
+   `{base}/ui-bridge/control/component/{id}/capture` with the device's signed
+   client; with a live app it goes through the SDK dispatch (HTTP or
+   WebSocket); either adds `?props=true` (or `props: true`) when
+   `compare_props` is set. With no `target`, it captures from its own WebView.
+   A refusal or a non-capture answer is never taken as a capture: it answers
+   `unknown`, and `componentInputs` says why.
+
+```bash
+# STORY_BASE = the SDK surface serving the Storybook tab (NOT the runner's :9876),
+# INCLUDING its /ui-bridge prefix, e.g. <storybook app url>/ui-bridge, the same
+# base the runner's own fetch builds: {base}/ui-bridge/control/component/{id}/capture
+# No -f: a refusal (404/422) carries a typed body worth reading.
+RESP=$(curl -sS "$STORY_BASE/control/component/date-range-picker/capture")
+if [ "$(printf '%s' "$RESP" | jq -r '.success // empty' 2>/dev/null)" = true ]; then
+  # stdin, not argv: a large capture would exceed the per-argument limit
+  printf '%s' "$RESP" |
+    jq -c '{name: "storybook/DateRangePicker--default@<sha>", capture: .data}' |  # envelope-ok: .data of the SDK's own {success, data} answer, success checked true above
+    curl -fsS -X POST http://127.0.0.1:9876/ui-bridge/vision/component-baseline \
+        -H "Content-Type: application/json" --data-binary @- |
+    jq -er '.data.name // empty'  # envelope-ok: prints the stored name; -e exits non-zero when curl failed or data.name is absent
+elif [ -z "$RESP" ]; then
+  echo "empty capture response (transport failure?)" >&2
+else
+  # a typed refusal ({error: "component_capture_refused", reason}), another error envelope, or a non-JSON body
+  printf '%s\n' "$RESP" | jq '{error, reason, code}' 2>/dev/null || printf '%s\n' "$RESP"
+fi
+```
+
+The runner routes ship with plan
+`2026-11-13-ui-bridge-matches-isolated-render-assertion` Phase 3
+(qontinui-runner#3252), so an older runner build does not have them. Check a build
+by probing the store route:
+`curl -sS -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:9876/ui-bridge/vision/component-baseline -H "Content-Type: application/json" -d '{}'`.
+A 404 there means the build predates Phase 3; a 422 (missing `name`/`capture`) means the route
+exists and refused the empty body. Only a 404 from the runner's POST
+`component-baseline` or its `component-baselines` list route says that. Other
+404s mean something else: the SDK capture route answers 404 with `reason:
+"not_found"` for an unknown component id, and `GET
+/ui-bridge/vision/component-baseline?name=` answers 404 for a name nothing is
+stored under.
 
 ## Canonical Audit Recipe (the original motivating use case)
 
@@ -669,7 +774,9 @@ curl -fsS -X POST http://127.0.0.1:9876/ui-bridge/vision/analyze \
   -d "$(jq -nc --argjson s "$SNAP" '{analyzer:"color",snapshot:$s}')" \
   | jq '.data.findings[]'
 
-# 4. A default assertion bundle for every interactive page
+# 4. A default assertion bundle for every interactive page. Read `outcome`, not
+# `allPassed` alone: a projected snapshot carries no `parent_id`, so
+# `no_clipping` answers `unknown` over it — not a clipping failure.
 curl -fsS -X POST http://127.0.0.1:9876/ui-bridge/vision/assert \
   -H "Content-Type: application/json" \
   -d "$(jq -nc --argjson s "$SNAP" '{
@@ -677,7 +784,7 @@ curl -fsS -X POST http://127.0.0.1:9876/ui-bridge/vision/assert \
         assertions: [
           { "type": "no_clipping" }
         ]
-      }')" | jq '.data.allPassed'
+      }')" | jq '.data.results[] | {outcome, detail}'  # envelope-ok: the assert reply is printed for a human to read per result, never parsed into a verdict here
 ```
 
 The terminal-tab overlap bug that triggered the whole Phase 6 design
@@ -896,7 +1003,7 @@ checks and a11y gates, not for ad-hoc exploration.
 ## Configuration
 
 No env-var configuration — the endpoints route through the same
-in-process state (cache, semaphore, baselines map) as the rest of the
+in-process state (cache, semaphore, bbox baselines map) as the rest of the
 vision pipeline. The OCR + VLM client envs (`QONTINUI_VISION_OCR_*`,
 `QONTINUI_VISION_VLM_*` from Phase 4) apply if a `contains_text`
 assertion needs to fall back to OCR.

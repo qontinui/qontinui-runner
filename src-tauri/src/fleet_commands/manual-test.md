@@ -456,13 +456,41 @@ read the status, do not just grep the JSON:
 | `4` | no `vision-audit` at the pinned SHA (the error prints the build command) |
 | `127` | local environment fault |
 
-Notes that matter, all of them measured:
+Notes that matter, measured unless a note says it was read from code:
 
 - **The transport is `ui-bridge-inject --exec-stdin`** — NDJSON, one
   `{"action":…,"payload":…}` per line. No relay, so neither relay auth nor LNA
-  applies. Payload shape for element actions is `{id, request:{action, value?}}`
-  (`ui-bridge/packages/ui-bridge/src/react/commandHandlers.ts`, the
-  `executeElementAction` handler); sub-actions include click, hoverClick, focus,
+  applies. Payload shape for element actions is
+  `{id, request:{action, value?, text?, params?}}`
+  (the `executeElementAction` handler in `ui-bridge/packages/ui-bridge/src/react/commandHandlers.ts`).
+  **The text key, and the level it sits at, depend on the verb** (the rules
+  that follow are the injected bundle's before SDK 0.88.0; from 0.88.0 it
+  folds a flat key into `params` and refuses a `type` with no `params.text`
+  or a `select` with no value instead of answering `success: true`, and its
+  `sendKeys` edits a text field's value; read from code and not measured, and
+  the requests given here are valid on both):
+  `type` reads `params.text` (or a flat `text`); `setValue` reads
+  `params.value` (or a flat `value`: that form was read from code, not
+  measured); `select` on a native `<select>` reads ONLY the
+  flat `request.value`. Sent `params.value`, that `select` sets the control to
+  `""`, fires `change` and still answers `success: true` (this `select` rule
+  was read from code, not measured). So send `select` as
+  `{"id":"<el>","request":{"action":"select","value":"<option>","params":{"value":"<option>"}}}`:
+  the flat key is what this arm reads, and `params.value` is what the
+  executor reads when it is called in process before 0.88.0 (the runner's own door folds a
+  flat key into `params`, so either reaches it there; the executor and the
+  fold were read from code, not measured). Read the selection back. Sent
+  only `params.value`, `type` types the empty string and still answers
+  `success: true` (a flat `value` takes the same path by the code, and was
+  not driven), so `readValue` stays empty and the page looks as if
+  the row does not exist. `type` also APPENDS unless `params.clear` is `true`;
+  `setValue` replaces (read from code, not measured: every case ran on a
+  fresh page). Before 0.88.0 `sendKeys` enters no text that React sees, and
+  `sendKeysToPage` enters none on any release. To fill a search box, send
+  `{"id":"<el>","request":{"action":"setValue","params":{"value":"<text>"}}}`,
+  then confirm with `readValue` and an element only the filtered state renders,
+  never by the table alone.
+  Sub-actions include click, hoverClick, focus,
   blur, hover, unhover, scrollIntoView, scroll, toggle, doubleClick, rightClick,
   middleClick, type, clear, setValue, select, check, uncheck, submit, reset,
   sendKeys, drag, autocomplete, alongside top-level `clickByText`,
@@ -725,11 +753,15 @@ refresh_idt || exit 1
 #    before the write: the fence can die before step 6, and a deferred restore
 #    waits for a later run, so a shell variable would not do.
 #
-#    The tab reads below go through the typed envelope reader the
-#    command-scripts skill carries: an absent key prints NOTHING on stdout, an
-#    `UNKNOWN:` line on stderr, and exits 3, so a misread body is UNKNOWN, never
-#    "no tabs". It is resolved BEFORE the preference write, so a box without it
-#    stops with nothing changed.
+#    The whole co-pilot duty (the typed tab census, the preference flip, the
+#    new-tab pick with its confirm window, and the restore) is ONE tested helper
+#    the command-scripts skill carries, copilot-tab-duty.py; /manual-test-coord
+#    calls the same one. Each call prints ONE typed line and this fence `case`s
+#    over it. Its relay reads go through the typed envelope reader beside it, so
+#    anything but three lists of ids is UNKNOWN, never "no tabs". It reads the
+#    IdToken from $IDT_HDRP, the header file step 2 staged, and mints nothing.
+#    It is resolved BEFORE the preference write, so a box without it stops with
+#    nothing changed.
 command_script() {  # print the path of helper $CS_REL, carried by the command-scripts skill
   local d="$PWD" c
   while :; do
@@ -742,80 +774,42 @@ command_script() {  # print the path of helper $CS_REL, carried by the command-s
   echo "command-scripts: _scripts/$CS_REL not found in .claude/skills/command-scripts/ under $PWD, any parent of it, or $HOME -- the command-scripts skill is not provisioned here" >&2
   return 1
 }
-ENV_PY=$(CS_REL=lib/envelope.py command_script) || { echo "STOP: no envelope reader on this box — nothing written"; exit 1; }
-command -v cygpath >/dev/null 2>&1 && ENV_PY=$(cygpath -m "$ENV_PY")
-EDIR=$(dirname "$ENV_PY")
-# Prints UNKNOWN on any read failure: an empty answer would read as "no tabs".
-# The reader prints `data.connectedTabs` (SSE tabs), `data.parkedTabs` (a tab
-# mid-reconnect; a relay at ui-bridge 0.51.0 or later always serves it) and
-# `data.wsClientIds` (WebSocket tabs) as JSON or nothing at all; anything but
-# three lists of ids (nothing, `null`, another shape) is UNKNOWN.
-tabs_now() {
-  local health c p w
-  health=$(curl -s -m 10 -H @"$IDT_HDRP" "https://qontinui.io/api/ui-bridge/health")
-  c=$(printf '%s' "$health" | python "$EDIR/envelope.py" require --door relay-health --key data.connectedTabs)
-  p=$(printf '%s' "$health" | python "$EDIR/envelope.py" require --door relay-health --key data.parkedTabs)
-  w=$(printf '%s' "$health" | python "$EDIR/envelope.py" require --door relay-health --key data.wsClientIds)
-  C="$c" P="$p" W="$w" python -c "import os,json
-def ids(s):
-    try: t=json.loads(s)
-    except Exception: return None
-    return t if isinstance(t, list) and all(isinstance(x, str) for x in t) else None
-c=ids(os.environ['C']); p=ids(os.environ['P']); w=ids(os.environ['W'])
-print('UNKNOWN' if None in (c, p, w) else ','.join(dict.fromkeys(c+p+w)))" || echo UNKNOWN
-}
-# Tabs of this account that exist BEFORE we park ours, so step 5 can take
-# exactly the one that appears after it. Read BEFORE the preference write, so an
-# unreadable list stops the run with nothing changed.
-# Only a gated relay filters /health to this account: without a bearer it must
-# answer 401. Any other answer (200 from an ungated relay, or no answer) stops
-# here, because the tab list would not be this account's.
-GATE_CODE=$(curl -s -m 10 -o /dev/null -w '%{http_code}' "https://qontinui.io/api/ui-bridge/health")
-[ "$GATE_CODE" = 401 ] || { echo "STOP: the relay's /health answered ${GATE_CODE:-nothing} without a bearer, not 401: its tab list is not this account's — nothing written"; exit 1; }
-BEFORE_TABS=$(tabs_now)
-[ "$BEFORE_TABS" = UNKNOWN ] && { echo "STOP: cannot read this account's tabs before parking — nothing written"; exit 1; }
-# The preference is read and written through the same typed reader: an answer's
-# `ui_bridge_co_pilot_enabled` must be a JSON boolean, and anything else (absent,
-# null, a number, an unreadable body) is UNKNOWN. The write's own answer is read
-# too, so a refused write is seen at once, not as a tab that never registers.
-as_bool() { python -c "import sys
-v=sys.stdin.read().strip()
-print(v if v in ('true','false') else 'UNKNOWN')"; }
-read_copilot_pref() {   # prints true | false | UNKNOWN
-  curl -s -m 20 -H @"$IDT_HDRP" "https://api.qontinui.io/api/v1/users/me/preferences" \
-    | python "$EDIR/envelope.py" require --door 'GET /api/v1/users/me/preferences' --key ui_bridge_co_pilot_enabled \
-    | as_bool
-}
-set_copilot_pref() {    # PREF_TO=true|false set_copilot_pref; prints what the write's answer says: true | false | UNKNOWN
-  curl -s -m 20 -X PUT -H @"$IDT_HDRP" -H "Content-Type: application/json" \
-    -d "{\"ui_bridge_co_pilot_enabled\": $PREF_TO}" "https://api.qontinui.io/api/v1/users/me/preferences" \
-    | python "$EDIR/envelope.py" require --door 'PUT /api/v1/users/me/preferences' --key ui_bridge_co_pilot_enabled \
-    | as_bool
-}
-# One duty file per account on this box: a deferred restore (step 6) waits for
-# the next run of the account on this box; a run on another box does not see it.
-# The name hashes the account with the python this recipe already needs, and an
-# empty hash refuses the write.
+CT=$(CS_REL=copilot-tab-duty.py command_script) || { echo "STOP: no copilot-tab-duty helper on this box — nothing written"; exit 1; }
+command -v cygpath >/dev/null 2>&1 && CT=$(cygpath -m "$CT")
+RELAY_HEALTH="https://qontinui.io/api/ui-bridge/health"
+PREF_URL="https://api.qontinui.io/api/v1/users/me/preferences"
+# One duty file and one state file per account on this box, both at paths built
+# from the account's hash alone, so a later shell finds them with no exported
+# variable. A deferred restore (step 6) waits for the next run of the account on
+# this box; a run on another box does not see it. The state file (0600, owned by
+# the helper) records whether this run wrote the preference, the pre-launch tab
+# list at that write, and every tab this run took. An empty hash refuses the write.
 COPILOT_ACCT=$(E="$EMAIL" python -c 'import hashlib,os; print(hashlib.sha256(os.environ["E"].encode()).hexdigest()[:16])')
 [ -n "$COPILOT_ACCT" ] || { echo "STOP: cannot derive the co-pilot duty file's name — nothing written"; exit 1; }
 COPILOT_DUTY="$HOME/.qontinui/manual-test/copilot-restore-$COPILOT_ACCT.json"
+COPILOT_STATE="$HOME/.qontinui/manual-test/copilot-state-$COPILOT_ACCT.json"
+COPILOT_DUTYP=$COPILOT_DUTY; COPILOT_STATEP=$COPILOT_STATE   # python cannot open an MSYS path
+command -v cygpath >/dev/null 2>&1 && { COPILOT_DUTYP=$(cygpath -m "$COPILOT_DUTY"); COPILOT_STATEP=$(cygpath -m "$COPILOT_STATE"); }
 
 # Per-run state the teardown reads, reset here so a same-shell re-run never
-# signals the previous run's PID or excludes its tab. login-web's result goes to
-# a PRIVATE per-run directory: a fixed park.json in a shared cwd would let a
-# concurrent run's result pass step 5's checks.
-PARK_PID=; TAB=; PARK_DIR=; PARK_DIRP=; COPILOT_WROTE=
+# signals the previous run's PID. login-web's result goes to a PRIVATE per-run
+# directory: a fixed park.json in a shared cwd would let a concurrent run's
+# result pass step 5's checks.
+PARK_PID=; TAB=; PARK_DIR=; PARK_DIRP=
 
 # ── TEARDOWN, as a function so every STOP after the write (steps 3 and 5) runs
-#    the SAME teardown in the same shell (it needs refresh_idt, tabs_now and
-#    $COPILOT_DUTY). It kills the parked tab, then restores the co-pilot
-#    preference if a run of this account turned it on. It DEFERS while another
-#    live tab of the account exists (turning it off would unmount that tab's
-#    listener mid-run); our own tab may linger in the tab list after its
-#    browser dies, so a tab whose id this run knows does not count. A preference that already reads false
-#    is a met duty, and a duty older than 24 h is reported, never acted on (the
-#    preference may have been turned on deliberately since). It keeps the duty
-#    file on any residue, and returns 1 then, so name the file in the report.
+#    the SAME teardown in the same shell. It kills the parked tab, then runs the
+#    helper's restore, which turns the preference back off if a run of this
+#    account turned it on. The restore DEFERS while another live tab of the
+#    account exists (turning it off would unmount that tab's listener mid-run) or
+#    the tab list is UNKNOWN; this run's own tabs (in the state file) do not
+#    count, and when this run wrote the preference neither do the tabs listed
+#    before that write. A preference that already reads false is a met duty, and
+#    a duty older than 24 h is reported, never acted on (the preference may have
+#    been turned on deliberately since). It prints RESTORED, DUTY_MET, NO_DUTY,
+#    DEFERRED:<why>, NOT_ATTEMPTED:<why> or NOT_CONFIRMED write=<x> readback=<y>,
+#    the residue lines ending `duty kept at <path>`, and returns non-zero then:
+#    name the file in the report.
 teardown_run() {
   # Signal PARK_PID only while it still names the login-web harness: bash frees
   # an exited child's PID at once, so the number may name another process.
@@ -825,48 +819,29 @@ teardown_run() {
     echo "park PID $PARK_PID does not name a login-web process (it exited, or was reused) — not signalled"
   fi
   [ -n "${PARK_DIR:-}" ] && rm -f -- "$PARK_DIR/park.json" "$PARK_DIR/park.log" && rmdir -- "$PARK_DIR" 2>/dev/null
-  [ -s "$COPILOT_DUTY" ] || { echo "co-pilot: no restore duty for this account"; return 0; }
-  refresh_idt || { echo "co-pilot restore NOT attempted (no fresh IdToken); duty kept at $COPILOT_DUTY — report it as residue"; return 1; }
-  if [ "$(read_copilot_pref)" = false ]; then rm -f "$COPILOT_DUTY"; echo "co-pilot preference already reads false — duty met"; return 0; fi
-  # Before WRITING false, a duty older than 24 h is reported, not acted on: the
-  # preference may have been turned on deliberately since.
-  DUTYP=$COPILOT_DUTY; command -v cygpath >/dev/null 2>&1 && DUTYP=$(cygpath -m "$COPILOT_DUTY")
-  DUTY="$DUTYP" python -c "import datetime,json,os,sys
-try:
-  w=json.load(open(os.environ['DUTY'])).get('written_at')  # envelope-ok: this run's own duty file, not a fleet door
-  t=datetime.datetime.strptime(w,'%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=datetime.timezone.utc)
-  sys.exit(0 if (datetime.datetime.now(datetime.timezone.utc)-t).total_seconds()<86400 else 1)
-except Exception: sys.exit(1)" || {
-    echo "co-pilot restore NOT attempted: the duty at $COPILOT_DUTY is older than 24 h (or unreadable), so the preference may have been turned on deliberately since — check it, then delete the file. Report it as residue."; return 1; }
-  # UNKNOWN (an unreadable tab list) defers too: it may hide a live tab.
-  # When THIS run wrote the duty, the preference read false at the pre-launch
-  # read. A tab in BEFORE_TABS is then a zombie, or a tab whose listener mounted
-  # under an earlier true and lasts only until its next preference refetch.
-  # Restoring false returns either to the state it was found in, so neither
-  # defers the restore.
-  [ "${COPILOT_WROTE:-}" = 1 ] && SKIP="${TAB:-},${BEFORE_TABS:-}" || SKIP="${TAB:-}"
-  OTHERS=$(NOW="$(tabs_now)" SKIP="$SKIP" python -c "import os
-now=os.environ['NOW']
-skip=set(os.environ['SKIP'].split(','))-{''}
-print(now if now=='UNKNOWN' else ','.join(t for t in now.split(',') if t and t not in skip))") || OTHERS=UNKNOWN
-  if [ "$OTHERS" = UNKNOWN ]; then echo "co-pilot restore DEFERRED (the tab list is UNKNOWN, which may hide a live tab); duty kept at $COPILOT_DUTY"; return 1; fi
-  if [ -n "$OTHERS" ]; then echo "co-pilot restore DEFERRED (other live tabs: $OTHERS); duty kept at $COPILOT_DUTY"; return 1; fi
-  SET=$(PREF_TO=false set_copilot_pref); AFTER=$(read_copilot_pref)   # the read-back decides; the write's answer is reported
-  if [ "$AFTER" = false ]; then rm -f "$COPILOT_DUTY"; echo "co-pilot preference restored (read back false)"
-  else echo "co-pilot restore NOT confirmed (write answered: $SET, read back: $AFTER); duty kept at $COPILOT_DUTY — report it as residue"; return 1; fi
+  if [ -s "$COPILOT_DUTY" ] && ! refresh_idt; then echo "NOT_ATTEMPTED:no_fresh_idtoken duty kept at $COPILOT_DUTY"; return 1; fi
+  python "$CT" restore --state "$COPILOT_STATEP" --duty "$COPILOT_DUTYP" --pref-url "$PREF_URL" \
+    --pref-auth-header-file "$IDT_HDRP" --health-url "$RELAY_HEALTH" --relay-auth-header-file "$IDT_HDRP"
 }
 
-case "$(read_copilot_pref)" in
-  true)  echo "co-pilot already on — no write (an earlier run's $COPILOT_DUTY, if present, still stands)";;
-  false) mkdir -p "$(dirname "$COPILOT_DUTY")" \
-           && printf '{"restore_to":false,"written_at":"%s"}\n' "$(date -u +%FT%TZ)" > "$COPILOT_DUTY" \
-           || { echo "could not record the co-pilot restore duty — not writing the preference"; exit 1; }
-         COPILOT_WROTE=1
-         SET=$(PREF_TO=true set_copilot_pref); AFTER=$(read_copilot_pref)
-         if [ "$AFTER" != true ]; then
-           echo "STOP: the co-pilot preference did not read back true after the write (the write answered: $SET, read back: $AFTER)"; teardown_run; exit 1
-         fi;;
-  *)     echo "co-pilot preference UNKNOWN (unreadable) — not writing a value we cannot restore"; exit 1;;
+# A NEW run: forget an earlier run's state file (its duty file, if any, still stands).
+[ "$(python "$CT" reset --state "$COPILOT_STATEP")" = RESET ] || { echo "STOP: could not reset the co-pilot state file $COPILOT_STATE — nothing written"; exit 1; }
+# `arm` runs the order #3109 fixed, inside one program: the gate probe (only a
+# gated relay filters /health to this account, so anything but a 401 without a
+# bearer stops it), the pre-launch tab read (the tabs of this account that exist
+# BEFORE we park ours, so step 5 can take exactly the one that appears after it;
+# an unreadable list stops it), the preference read, then, on false, the duty
+# file, the state record, the write, and the write's read-back. The preference
+# and both answers must be JSON booleans; anything else is UNKNOWN.
+ARM=$(python "$CT" arm --state "$COPILOT_STATEP" --duty "$COPILOT_DUTYP" --account-sha "$COPILOT_ACCT" \
+  --health-url "$RELAY_HEALTH" --relay-auth-header-file "$IDT_HDRP" \
+  --pref-url "$PREF_URL" --pref-auth-header-file "$IDT_HDRP")
+echo "co-pilot arm: ${ARM:-<no verdict line>}"
+case "$ARM" in
+  "ARMED "*) ;;
+  "ALREADY_ON "*) echo "co-pilot already on — no write (an earlier run's $COPILOT_DUTY, if present, still stands)";;
+  NOTHING_WRITTEN:*) echo "STOP: the co-pilot arm stopped before any write ($ARM) — nothing written"; exit 1;;
+  *) echo "STOP: the co-pilot arm did not complete ($ARM)"; teardown_run; exit 1;;
 esac
 PARK_DIR=$(mktemp -d) || { echo "STOP: mktemp failed"; teardown_run; exit 1; }
 PARK_DIRP=$PARK_DIR; command -v cygpath >/dev/null 2>&1 && PARK_DIRP=$(cygpath -m "$PARK_DIR")
@@ -911,14 +886,6 @@ PARK_PID=$!
 #    own -m bound: 10 s for a tab read and 20 s for every other call).
 #    Run the fence with the tool's maximum timeout (600000 ms): a shell killed
 #    before teardown_run leaves the parked browser and the preference behind.
-new_tab() {   # prints THE single new tab id, AMBIGUOUS, UNKNOWN, or nothing yet
-  BEFORE="$BEFORE_TABS" NOW="$(tabs_now)" python -c "import os
-now=os.environ['NOW']
-if now=='UNKNOWN': print('UNKNOWN'); raise SystemExit
-b=set(os.environ['BEFORE'].split(','))-{''}
-n=[t for t in now.split(',') if t and t not in b]
-print(n[0] if len(n)==1 else ('AMBIGUOUS' if n else ''))" || echo UNKNOWN
-}
 # park.json is written once the login and the consent click are done. Without
 # an observed click our tab cannot register, so any new tab would be another
 # run's: stop before reading the relay at all.
@@ -928,42 +895,30 @@ try: d=json.load(open(os.environ['PJ']))
 except Exception: d={}
 print('ok' if d.get('ok') is True and d.get('postLoginClicked') is True else 'ok=%s postLoginClicked=%s' % (d.get('ok'), d.get('postLoginClicked')))")
 [ "$PARKED" = ok ] || { echo "STOP: park.json does not show ok:true and postLoginClicked:true ($PARKED) — no new tab can be attributed to this run"; teardown_run; exit 1; }
-TAB=; SEEN=; POLL_END=$((SECONDS+60))
-while [ "$SECONDS" -lt "$POLL_END" ]; do
-  TAB=$(new_tab)
-  case "$TAB" in ""|UNKNOWN) sleep 2;; *) break;; esac
-done
-case "$TAB" in ""|UNKNOWN|AMBIGUOUS) ;; *)
-  # The confirm is a WINDOW, not one read: one /health answer is one relay
-  # instance's sample, and a tab drops out of connectedTabs during a stream
-  # reconnect. Read every 5 s up to the 30 s mark, then every 2 s up to 90 s; a
-  # read at or past 30 s that shows the same single new tab takes it; any read
-  # showing a different or a second new tab is AMBIGUOUS; a window with no
-  # readable read at or past 30 s is UNKNOWN; otherwise it is "not seen again",
-  # a stop, never a wrong tab. An estimate, not a measurement: if each read lands
-  # on one of five relay instances at random and takes about a second, about 1
-  # healthy run in 100 still ends as "not seen again", and about 1 in 30 never
-  # sees the tab in the 60 s poll before it (13-17 reads after registration).
-  SEEN=$TAB; TAB=; CONFIRM_READ=; CONFIRM_FROM=$((SECONDS+30)); CONFIRM_END=$((SECONDS+90))
-  while [ "$SECONDS" -lt "$CONFIRM_END" ]; do
-    if [ "$SECONDS" -lt "$CONFIRM_FROM" ]; then sleep 5; else sleep 2; fi
-    AGAIN=$(new_tab)
-    [ "$AGAIN" != UNKNOWN ] && [ "$SECONDS" -ge "$CONFIRM_FROM" ] && CONFIRM_READ=1
-    case "$AGAIN" in
-      "$SEEN") [ "$SECONDS" -ge "$CONFIRM_FROM" ] && { TAB=$SEEN; break; };;
-      ""|UNKNOWN) ;;
-      *) TAB=AMBIGUOUS; break;;
-    esac
-  done
-  [ -z "$TAB" ] && [ -z "$CONFIRM_READ" ] && TAB=UNKNOWN;;
-esac
-case "$TAB" in
-  "")        if [ -n "$SEEN" ]; then TAB=$SEEN   # the only new tab is ours: the restore skips it
-               echo "STOP: tab $SEEN registered, then was not seen again in the 30-90 s confirm window — not driving it (reads on another relay instance, an estimated 1 healthy run in 100; a stream reconnect; or a dropped transport)"
-             else echo "STOP: no new tab was seen on any read in ~60 s after step 4 — each read is one relay instance's sample, so this is not proof it never registered (an estimated 1 healthy run in 30 ends here on five evenly-spread instances); re-run once"; fi
-             teardown_run; exit 1;;
-  UNKNOWN)   echo "STOP: our tab is UNKNOWN (the tab list was unreadable on the last poll read, or on every confirm read from 30 s on)"; TAB=${SEEN:-}; teardown_run; exit 1;;
-  AMBIGUOUS) echo "STOP: more than one new tab registered after step 4 — another run of this account is live; not guessing which is ours"; TAB=; teardown_run; exit 1;;
+# `capture` polls for 60 s by the clock, then confirms over a WINDOW, not one
+# read: one /health answer is one relay instance's sample, and a tab drops out of
+# connectedTabs during a stream reconnect. It reads every 5 s up to the 30 s mark,
+# then every 2 s up to 90 s; a read at or past 30 s that shows the same single new
+# tab takes it; any read showing a different or a second new tab is AMBIGUOUS; a
+# window with no readable read at or past 30 s is UNKNOWN; otherwise it is "not
+# seen again", a stop, never a wrong tab. It records every tab it saw or took in
+# the state file, so the restore never defers on our own tab. An estimate, not a
+# measurement: if each read lands on one of five relay instances at random and
+# takes about a second, about 1 healthy run in 100 still ends as "not seen
+# again", and about 1 in 30 never sees the tab in the 60 s poll before it (13-17
+# reads after registration).
+CAP=$(python "$CT" capture --state "$COPILOT_STATEP" --health-url "$RELAY_HEALTH" --auth-header-file "$IDT_HDRP")
+case "$CAP" in
+  "TAB "*)            TAB=${CAP#TAB };;
+  "NOT_SEEN_AGAIN "*) echo "STOP: tab ${CAP#NOT_SEEN_AGAIN } registered, then was not seen again in the 30-90 s confirm window — not driving it (reads on another relay instance, an estimated 1 healthy run in 100; a stream reconnect; or a dropped transport)"
+                      teardown_run; exit 1;;
+  NONE)               echo "STOP: no new tab was seen on any read in ~60 s after step 4 — each read is one relay instance's sample, so this is not proof it never registered (an estimated 1 healthy run in 30 ends here on five evenly-spread instances); re-run once"
+                      teardown_run; exit 1;;
+  AMBIGUOUS:*)        echo "STOP: more than one new tab registered after step 4 (${CAP#AMBIGUOUS:}) — another run of this account is live; not guessing which is ours"
+                      teardown_run; exit 1;;
+  UNKNOWN*)           echo "STOP: our tab is UNKNOWN ($CAP: the tab list was unreadable on the last poll read, or on every confirm read from 30 s on)"
+                      teardown_run; exit 1;;
+  *)                  echo "STOP: the tab capture printed no verdict"; teardown_run; exit 1;;
 esac
 curl -s -m 20 -H @"$IDT_HDRP" "https://qontinui.io/api/ui-bridge/control/snapshot?tabId=$TAB"
 curl -s -m 20 -X POST -H @"$IDT_HDRP" -H "Content-Type: application/json" \
@@ -973,8 +928,9 @@ curl -s -m 20 -X POST -H @"$IDT_HDRP" -H "Content-Type: application/json" \
   "https://qontinui.io/api/ui-bridge/control/page/navigate?tabId=$TAB"
 
 # ── 6. TEARDOWN. kill $PARK_PID (SIGTERM) — otherwise a Chromium leaks — and
-#    restore the co-pilot preference (teardown_run, defined in step 3). It
-#    returns 1 when a restore is deferred or unconfirmed: report the duty file.
+#    restore the co-pilot preference (teardown_run, defined in step 3). Its
+#    restore line is the helper's typed verdict; anything but RESTORED,
+#    DUTY_MET or NO_DUTY is residue: report the duty file it names.
 teardown_run
 ```
 

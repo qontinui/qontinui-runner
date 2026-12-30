@@ -764,8 +764,9 @@ only for what it sends you to fix:
   the red run, once. `steps` is OPTIONAL on GitHub's job object, so the `// []`
   matters: a bare `.steps[]` aborts the whole filter mid-stream on exactly the
   job Tier 2 exists to catch, printing a partial list that reads like a complete
-  one. `per_page=100` matters for the same reason — the default 30 silently
-  truncates a wide matrix. **Empty output is UNKNOWN, not “real failure”**: it
+  one. `--paginate` matters for the same reason — one page silently
+  truncates a wide matrix — and `per_page=30` because GitHub can answer a 100-job
+  page of a large run HTTP 502. **Empty output is UNKNOWN, not “real failure”**: it
   means no `failure`/`cancelled` job on this run, so go back and re-read the
   run's own conclusion before concluding anything.
 
@@ -781,7 +782,7 @@ only for what it sends you to fix:
 
   ```bash
   # FALLBACK (spends the shared user token) — only when coord_ci_run_jobs could not answer.
-  gh api "repos/OWNER/REPO/actions/runs/<run_id>/jobs?per_page=100" --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | {name, conclusion, steps: [(.steps // [])[] | {name, conclusion}]}'
+  gh api --paginate "repos/OWNER/REPO/actions/runs/<run_id>/jobs?per_page=30" --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | {name, conclusion, steps: [(.steps // [])[] | {name, conclusion}]}'
   ```
 
   **Coord doors for job and log reads.** Plan `2026-11-05-agent-github-reads-go-through-coord-not-the-shared-user-token`

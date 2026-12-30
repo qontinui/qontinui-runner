@@ -1825,9 +1825,10 @@ python3 -I <workspace-root>/qontinui-claude-config/scripts/sweep-token-budget.py
 ```
 
 and branch on its second line, `REPO_INTAKE repo=<r> verdict=<v> … reason=<why>
-[client_unanswerable=1] reads=<n> intake_basis=<b> direct_advances=<n|unknown>`,
-ignoring the account line above it and the exit code (both are the budget gate's
-business, not this step's). The script re-reads a transient read failure itself and reports `reads=<n>`; this step
+[client_unanswerable=1] reads=<n> intake_basis=<b> direct_advances=<n|unknown>
+lands_age_secs=<n|measured|unknown>`, ignoring the account line above it and the
+exit code (both are the budget gate's business, not this step's). The script
+re-reads a transient read failure itself and reports `reads=<n>`; this step
 carries no reason list of its own, so the two cannot drift.
 
 **When the script cannot answer, ask coord's MCP door instead.** That is: the line

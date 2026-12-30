@@ -35,10 +35,23 @@ The mobile app uses `ui-bridge-native` (`UIBridgeNativeProvider`) which runs an 
 
 - **Emulator**: Run `adb forward tcp:8087 tcp:8087` to forward the port to localhost
 - **Physical device**: `adb forward tcp:8087 tcp:8087` over USB, the same as the emulator (measured on an emulator only; on a physical phone it is unmeasured, see below). The device's LAN IP takes a hand `curl` only on an app older than device pairing; on a newer one, pair and connect through the runner. Device pairing: once the app runs `@qontinui/ui-bridge-native` 0.11.0 or later (read `data.uiBridge.version` from `GET /ui-bridge/health`), its server refuses an unsigned off-device caller on every route except `GET /ui-bridge/health` and, with a code armed in the app, `POST /ui-bridge/pair`: control routes answer `401 PAIRING_REQUIRED`, or `PAIRING_UNCONFIGURED` on an app with no pairing store, unless the app sets `allowUnauthenticatedNetwork`. A hand `curl` cannot sign, so a phone's LAN IP then cannot drive the app; the runner can. Over Wi-Fi, go through it: `GET http://127.0.0.1:9876/ui-bridge/devices` for the phone's `{id}`, `POST /ui-bridge/devices/{id}/pair` with `{}` over a USB cable or `{"code": "<6 digits>"}` armed in the app's Settings (add `"replace": true` after a revoke in Settings; prefer the cable, because a Wi-Fi pairing is plain HTTP), then `POST /ui-bridge/devices/{id}/connect` (its response's `authPath` reads `device-signed`) and drive it through the runner's `/ui-bridge/sdk/*` routes. The runner's `ui_bridge_mobile` context has the full flow. qontinui-mobile master passes the socket peer and ships the Settings pairing section; Play release versionCode 98 most likely predates both (its recorded AAB mtime is 2026-11-14, not yet checked against Play; the SDK bump reached master 2026-12-05). `adb forward` is admitted as on-device only when the app's server adapter passes the socket's `remoteAddress` (measured on an Android 11 emulator; physical phones unmeasured). See ui-bridge `docs-site/docs/guides/mobile.md#device-pairing`.
-- **Fallback**: If the native HTTP server is unavailable, use screenshot-based verification instead:
+- **Fallback**: If the native HTTP server is unavailable, use screenshot-based verification instead.
+  `mobile-feedback.py` is carried by the `command-scripts` skill; it needs Python 3 and Android `adb`:
   ```bash
-  python <workspace-root>/qontinui-claude-config/scripts/mobile-feedback.py capture
-  # Then read .dev-logs/mobile/screenshots/latest.png under your workspace root
+  command_script() {  # print the path of helper $CS_REL, carried by the command-scripts skill
+    local d="$PWD" c
+    while :; do
+      c="$d/.claude/skills/command-scripts/_scripts/$CS_REL"
+      [ -f "$c" ] && { printf '%s\n' "$c"; return 0; }
+      [ "$d" = / ] && break; d=$(dirname "$d")
+    done
+    c="$HOME/.claude/skills/command-scripts/_scripts/$CS_REL"
+    [ -f "$c" ] && { printf '%s\n' "$c"; return 0; }
+    echo "command-scripts: _scripts/$CS_REL not found in .claude/skills/command-scripts/ under $PWD, any parent of it, or $HOME -- the command-scripts skill is not provisioned here" >&2
+    return 1
+  }
+  MF=$(CS_REL=mobile-feedback.py command_script) && python3 "$MF" capture
+  # It prints the path of each file it saved; read the screenshot it names.
   ```
 
 ## SDK vs Control Endpoints
@@ -436,12 +449,14 @@ Pick a variant:
   node "${WS:?set WS to your workspace root, the directory holding your checkouts}/ui-bridge/packages/ui-bridge-wrapper/dist/inject-cli.cjs" \
     --url "<bare-page-url>" --relay "$RELAY_BASE" --ready-timeout 30000 &
   # Prints one stdout JSON line {"tabId":..,"uiBridgeRegistered":..,"url":..} then stays
-  # alive until SIGTERM. Set BASE="$RELAY_BASE", capture tabId (or poll the runner's /tabs),
-  # and drive with the normal /control/* snapshot/interact calls above (pin ?tabId=<id> if
-  # multiple tabs are connected). SIGTERM the CLI when done — it does not exit on its own.
+  # alive until SIGTERM. Capture tabId (or poll the runner's /tabs) and drive the tab by
+  # POSTing {"tabId":..,"action":..,"payload":..} to "$RELAY_BASE/relay/dispatch" (tabId may
+  # be omitted when one tab is connected). The /control/* routes go over IPC to the temp
+  # runner's own webview and never reach the tab. SIGTERM the CLI when done — it does not
+  # exit on its own.
   ```
 
-Then snapshot/interact exactly as in Snapshot/Interact Mode. The injected runtime waits for the DOM to **settle** (content painted + quiet, or a hard cap) before `ready()` returns, so on a client-rendered SPA (e.g. prod `qontinui.io/login`, a Next.js page) the first `snapshot`/`find` right after the CLI's ready line already sees the pre-auth controls — no manual poll needed. (Tune via `--settle-quiet`/`--settle-timeout`; `--no-settle` reverts to the old ready-only gate, which would need a poll.) If the target control mounts *lazily* after unrelated chrome paints, pass `--expect-selector '<css>'` so settle waits for that element specifically. If the controls still don't appear (`registration.totalRegistered: 0`, `elements: []`) or `ready()` throws `INJECTED_EXPECT_SELECTOR_UNMET` / `INJECTED_RUNTIME_NOT_SETTLED` (inject failed, slow hydration — raise `--settle-timeout`, or wrong selector), report **BLOCKED/UNVERIFIED**, not success. If you fill credentials into the page, **verify any authed result by observing the authed DOM on the page** (`snapshot`/`find`) — never infer success from a 2xx/redirect. Against a prod `--url` (`qontinui.io/login`), never complete a destructive register/signup, and confirm with the operator first.
+Then snapshot/interact with the same actions as Snapshot/Interact Mode, sent through `relay/dispatch` (the route-to-action mapping is in `/test-ui-bridge`'s injected-target section). The injected runtime waits for the DOM to **settle** (content painted + quiet, or a hard cap) before `ready()` returns, so on a client-rendered SPA (e.g. prod `qontinui.io/login`, a Next.js page) the first `snapshot`/`find` right after the CLI's ready line already sees the pre-auth controls — no manual poll needed. (Tune via `--settle-quiet`/`--settle-timeout`; `--no-settle` reverts to the old ready-only gate, which would need a poll.) If the target control mounts *lazily* after unrelated chrome paints, pass `--expect-selector '<css>'` so settle waits for that element specifically. If the controls still don't appear (`registration.totalRegistered: 0`, `elements: []`) or `ready()` throws `INJECTED_EXPECT_SELECTOR_UNMET` / `INJECTED_RUNTIME_NOT_SETTLED` (inject failed, slow hydration — raise `--settle-timeout`, or wrong selector), report **BLOCKED/UNVERIFIED**, not success. If you fill credentials into the page, **verify any authed result by observing the authed DOM on the page** (`snapshot`/`find`) — never infer success from a 2xx/redirect. Against a prod `--url` (`qontinui.io/login`), never complete a destructive register/signup, and confirm with the operator first.
 
 ### Authenticated Web Pages — autonomous (login-walled deployed routes)
 
