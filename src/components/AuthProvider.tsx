@@ -198,6 +198,13 @@ export function AuthProvider({ children }: AuthProviderProps) {
     [probeLedger],
   );
 
+  /** True once a failure of `probeId` tells us nothing: the state is settled. */
+  const hasNothingToResolve = useCallback(
+    (probeId: number) =>
+      probeLedger.isSettled(probeId) || probeId <= signedInThroughProbeRef.current,
+    [probeLedger],
+  );
+
   const checkAuthStatusRef = useRef<(() => Promise<AuthStatus | null>) | null>(null);
 
   const checkAuthStatus = useCallback(async () => {
@@ -216,7 +223,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       });
       return await withTimeout(reply, AUTH_PROBE_TIMEOUT_MS, "check_auth_status");
     } catch (err) {
-      if (probeLedger.isSettled(probeId) || probeId <= signedInThroughProbeRef.current) {
+      if (hasNothingToResolve(probeId)) {
         // Another answer already settled the state; only this reply is late.
         log.debug(`Auth probe #${probeId} reply failed after the state was settled:`, err);
         return null;
@@ -238,7 +245,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
     } finally {
       setLoading(false);
     }
-  }, [applyVerdict, probeLedger]);
+  }, [applyVerdict, hasNothingToResolve, probeLedger]);
 
   // `checkAuthStatus` is stable (its deps never change); publish it for the retry timer,
   // which cannot close over the callback it is defined inside.
@@ -308,11 +315,14 @@ export function AuthProvider({ children }: AuthProviderProps) {
         // Definitive, unlike a failed probe: it must reach the sign-in screen.
         setProbeUnresolved(false);
         setAuthResolving(false);
-        // A fresh id, so only the re-check below can still answer.
-        if (probedMeanwhile) probeLedger.accept(probeLedger.issue());
       }
       setLoading(false);
-      if (probedMeanwhile) void checkAuthStatus();
+      if (probedMeanwhile) {
+        // A fresh id, so only the re-check can still answer. Needed even when a
+        // probe's event outranked the sign-out: that probe's reply is still due.
+        probeLedger.accept(probeLedger.issue());
+        void checkAuthStatus();
+      }
     },
     [checkAuthStatus, probeLedger],
   );
@@ -402,13 +412,13 @@ export function AuthProvider({ children }: AuthProviderProps) {
     const firstProbeId = probeLedger.latestIssued + 1;
     const attempt = async (n: number) => {
       // A late reply or a pushed verdict can settle the chain between attempts.
-      if (cancelled || probeLedger.isSettled(firstProbeId)) return;
+      if (cancelled || hasNothingToResolve(firstProbeId)) return;
       const status = await checkAuthStatus();
       // A non-null result is a definitive verdict — including a legitimate
       // `authenticated:false` from an explicit sign-out. Only a thrown/timed-out
       // probe (null) is worth retrying.
       if (cancelled) return;
-      if (status !== null || probeLedger.isSettled(firstProbeId)) {
+      if (status !== null || hasNothingToResolve(firstProbeId)) {
         setAuthResolving(false);
         return;
       }
@@ -436,7 +446,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
       if (retryTimer) clearTimeout(retryTimer);
       setAuthResolving(false);
     };
-  }, [checkAuthStatus, isTier2, probeLedger, tierLoading]);
+  }, [checkAuthStatus, hasNothingToResolve, isTier2, probeLedger, tierLoading]);
 
   /**
    * Background recovery for an UNRESOLVED first probe.
