@@ -1416,7 +1416,9 @@ pub(crate) mod fake_coord {
         }
     }
 
-    async fn read_request(sock: &mut tokio::net::TcpStream) -> Option<(String, JsonValue)> {
+    pub(crate) async fn read_request(
+        sock: &mut tokio::net::TcpStream,
+    ) -> Option<(String, JsonValue)> {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         let header_end = loop {

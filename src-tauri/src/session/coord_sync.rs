@@ -16,7 +16,9 @@
 //!    `event_kind`, and ACKs them back into the outbox's drain cursor.
 //!    Records for one session go out serially (seq order is part of the
 //!    contract); up to [`MAX_CONCURRENT_PUSH_CHAINS`] different sessions are
-//!    pushed concurrently. Tick: 1s when there are undelivered rows, 5s when
+//!    pushed concurrently, in the order [`super::drain_order`] gives (dispatch
+//!    reports first, the rest rotating from tick to tick).
+//!    Tick: 1s when there are undelivered rows, 5s when
 //!    caught up. Backs off to 60s ceiling on repeated transport errors so
 //!    coord-down sessions don't burn the CPU.
 //!
@@ -186,6 +188,10 @@ use uuid::Uuid;
 use crate::auth::TenantScope;
 
 use super::closeout_spool::{classify_coord_write_status, CoordWriteClass};
+use super::drain_order::{
+    dispatch_report_health, is_dispatch_report_kind, next_cursor, order_chains, Chain, ChainKey,
+    ChainRun, DispatchReportHealth,
+};
 use super::local_store::{OutboxEvent, OutboxRecord, OutboxWriter};
 use super::{SessionEventKind, SessionRegistry, SessionState};
 
@@ -915,6 +921,15 @@ pub(crate) struct SessionOutboxHealth {
     /// arm, so it never reaches `last_failure`; without this field it would be
     /// visible only in the log.
     pub usage_totals_dropped_4xx: u64,
+    /// Pending rows that tell coord what became of a dispatch
+    /// ([`is_dispatch_report_kind`]).
+    pub dispatch_reports_pending: u64,
+    /// `recorded_at` of the oldest of them.
+    pub oldest_dispatch_report_at: Option<DateTime<Utc>>,
+    /// The oldest whose lane the drain has not tried (in this process, since
+    /// that lane was last empty). An attempted row keeps ageing while coord
+    /// fails, so only this one tells starvation from an outage.
+    pub oldest_unattempted_at: Option<DateTime<Utc>>,
 }
 
 /// Copy the heartbeat-drop totals and the sidecar rotation count into a health snapshot. Both snapshot
@@ -925,6 +940,14 @@ fn snapshot_heartbeat_drops(h: &mut SessionOutboxHealth) {
     h.heartbeats_dropped_on_failure = HEARTBEATS_DROPPED_ON_FAILURE.load(Ordering::Relaxed);
     h.heartbeats_dropped_on_failure_by_kind = heartbeats_dropped_on_failure_by_kind();
     h.quarantine_rotations = QUARANTINE_ROTATIONS.load(Ordering::Relaxed);
+}
+
+/// Copy a tick's dispatch-report summary into a health snapshot. Both snapshot
+/// writes in `drain_tick` go through this.
+fn snapshot_dispatch_reports(h: &mut SessionOutboxHealth, reports: DispatchReportHealth) {
+    h.dispatch_reports_pending = reports.pending;
+    h.oldest_dispatch_report_at = reports.oldest_at;
+    h.oldest_unattempted_at = reports.oldest_unattempted_at;
 }
 
 fn session_outbox_health_cell() -> &'static Mutex<SessionOutboxHealth> {
@@ -1015,6 +1038,12 @@ pub(crate) fn render_session_outbox_health(h: &SessionOutboxHealth) -> JsonValue
         "finishedUnconfirmed": counted(h.finished_unconfirmed),
         // A process counter, not a drain observation: 0 is a real zero.
         "usageTotalsDropped4xx": h.usage_totals_dropped_4xx,
+        // Rows that tell coord what became of a dispatch it made. The two
+        // timestamps are `null` both before the first tick and with no such
+        // row; `dispatchReportsPending` says which.
+        "dispatchReportsPending": counted(h.dispatch_reports_pending),
+        "oldestDispatchReportAt": h.oldest_dispatch_report_at,
+        "oldestUnattemptedAt": h.oldest_unattempted_at,
         "observedAt": h.observed_at,
     })
 }
@@ -1695,6 +1724,13 @@ struct ChainOutcome {
     /// The chain stopped because ANOTHER chain tripped the abort flag, not
     /// because of anything about this session — its retry state is untouched.
     aborted: bool,
+    /// The chain handed at least one row to [`push_record`]. False only when it
+    /// stopped before its first row.
+    attempted: bool,
+    /// The chain's index in the tick's order, and whether it was in the front
+    /// share (both set by the caller) — see [`next_cursor`].
+    position: usize,
+    front: bool,
     /// The [`classify_push_failure`] kind of every heartbeat this chain
     /// ACK-dropped after a failed push (one entry per row, also in
     /// `succeeded`). Counted by the tick once the ACK lands.
@@ -1739,6 +1775,9 @@ async fn push_chain(
         blocked_on: None,
         blocked_row: None,
         aborted: false,
+        attempted: false,
+        position: 0,
+        front: false,
         heartbeat_failure_drops: Vec::new(),
         operator_input_fates: Vec::new(),
         keepalive: false,
@@ -1752,6 +1791,7 @@ async fn push_chain(
             out.aborted = true;
             break;
         }
+        out.attempted = true;
         match push_record(&inner, &rec).await {
             PushOutcome::Acked => {
                 out.acked_by_coord = true;
@@ -2027,6 +2067,12 @@ struct DrainState {
     /// Per-row backoff of `usage_totals` rows that failed transiently, keyed
     /// by (session_id, seq). Pruned every tick to the rows still pending.
     usage_retry: HashMap<(Uuid, i64), UsageRetry>,
+    /// The chain the next tick's rotation resumes after ([`next_cursor`]).
+    cursor: Option<ChainKey>,
+    /// Dispatch-report lanes this drain has tried, for `/health`
+    /// `oldestUnattemptedAt`. Pruned every tick to the lanes with rows still
+    /// pending, so a lane that emptied and was written to again reads untried.
+    attempted_reports: HashSet<Uuid>,
 }
 
 /// One `usage_totals` row's retry state ([`usage_totals_backoff`]).
@@ -2061,6 +2107,9 @@ struct TickResult {
     /// call, so a test can assert its own drops without racing a sibling
     /// test that bumps the same process-global counter.
     finished_unconfirmed_dropped: u64,
+    /// The dispatch reports still pending after this tick, as `/health` got
+    /// them. Per call, so a test need not read the process-global snapshot.
+    dispatch_reports: DispatchReportHealth,
 }
 
 impl TickResult {
@@ -2073,6 +2122,7 @@ impl TickResult {
             heartbeats_dropped_on_failure: 0,
             heartbeats_dropped_on_failure_by_kind: BTreeMap::new(),
             finished_unconfirmed_dropped: 0,
+            dispatch_reports: DispatchReportHealth::default(),
         }
     }
 }
@@ -2165,6 +2215,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
     state.retry.retain(|sid, _| pending_sessions.contains(sid));
     if pending.is_empty() {
         let quarantined = state.quarantined.len() as u64;
+        state.attempted_reports.clear();
         with_outbox_health(|h| {
             h.observed_at = Some(Utc::now());
             h.pending = 0;
@@ -2172,6 +2223,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
             h.retrying_sessions = 0;
             h.quarantined_sessions = quarantined;
             snapshot_heartbeat_drops(h);
+            snapshot_dispatch_reports(h, DispatchReportHealth::default());
             h.finished_unconfirmed =
                 super::coord_sync_finish_ack::FINISHED_UNCONFIRMED_DROPPED.load(Ordering::Relaxed);
         });
@@ -2184,10 +2236,17 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
     // counter, so it can never quarantine anything.
     let ack_ticks_at_start = state.ack_ticks;
 
-    // (key, recorded_at) of every pending row, for the health snapshot.
-    let pending_meta: Vec<((Uuid, i64), DateTime<Utc>)> = pending
+    // (key, recorded_at, is a dispatch report) of every pending row, for the
+    // health snapshot.
+    let pending_meta: Vec<((Uuid, i64), DateTime<Utc>, bool)> = pending
         .iter()
-        .map(|r| ((r.session_id, r.seq), r.recorded_at))
+        .map(|r| {
+            (
+                (r.session_id, r.seq),
+                r.recorded_at,
+                is_dispatch_report_kind(&r.event_kind),
+            )
+        })
         .collect();
 
     // A heartbeat is superseded by the next one: a pending heartbeat whose
@@ -2380,16 +2439,29 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
     // is not longer, so gating the
     // heartbeat behind it would let the live session's coord row lapse.
     let ran_any = !chains.is_empty() || !front_heartbeat.is_empty();
-    let chains: Vec<(bool, Vec<OutboxRecord>)> = chains
-        .into_iter()
-        .map(|c| (false, c))
-        .chain(front_heartbeat.into_values().map(|hb| (true, vec![hb])))
-        .collect();
+    // Order decides who is attempted: an abort stops every chain that has not
+    // started yet.
+    let chains = order_chains(
+        chains
+            .into_iter()
+            .map(|c| Chain::new(false, c))
+            .chain(
+                front_heartbeat
+                    .into_values()
+                    .map(|hb| Chain::new(true, vec![hb])),
+            )
+            .collect(),
+        |sid| state.retry.get(&sid).map_or(0, |r| r.failures),
+        state.cursor,
+    );
 
     let abort = Arc::new(AtomicBool::new(false));
     let outcomes: Vec<ChainOutcome> =
-        futures::stream::iter(chains.into_iter().map(|(keepalive, chain)| {
-            let sid = chain[0].session_id;
+        futures::stream::iter(chains.into_iter().enumerate().map(|(position, chain)| {
+            let ChainKey {
+                keepalive,
+                session_id: sid,
+            } = chain.key();
             let session_attempts: HashMap<(Uuid, i64), u32> = state
                 .best_effort_attempts
                 .iter()
@@ -2403,14 +2475,38 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
             let inner = inner.clone();
             let abort = abort.clone();
             async move {
-                let mut out = push_chain(inner, chain, session_attempts, abort, trip_abort).await;
+                let mut out =
+                    push_chain(inner, chain.records, session_attempts, abort, trip_abort).await;
                 out.keepalive = keepalive;
+                out.position = position;
+                out.front = chain.front;
                 out
             }
         }))
         .buffer_unordered(MAX_CONCURRENT_PUSH_CHAINS)
         .collect()
         .await;
+
+    state.cursor = next_cursor(
+        state.cursor,
+        outcomes.iter().map(|o| ChainRun {
+            key: ChainKey {
+                keepalive: o.keepalive,
+                session_id: o.session_id,
+            },
+            position: o.position,
+            front: o.front,
+            attempted: o.attempted,
+        }),
+    );
+    // Every attempted lane; the prune at the snapshot below keeps only the
+    // dispatch reports still pending.
+    state.attempted_reports.extend(
+        outcomes
+            .iter()
+            .filter(|o| o.attempted)
+            .map(|o| o.session_id),
+    );
 
     let mut had_transport_error = false;
     // `delivered`: coord took a row of some session's BACKLOG — the serving
@@ -2672,9 +2768,19 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
     let acked: HashSet<(Uuid, i64)> = succeeded.iter().copied().collect();
     let remaining: Vec<&DateTime<Utc>> = pending_meta
         .iter()
-        .filter(|(k, _)| !acked.contains(k))
-        .map(|(_, at)| at)
+        .filter(|(k, _, _)| !acked.contains(k))
+        .map(|(_, at, _)| at)
         .collect();
+    let reports: Vec<(Uuid, DateTime<Utc>)> = pending_meta
+        .iter()
+        .filter(|(k, _, is_report)| *is_report && !acked.contains(k))
+        .map(|((lane, _), at, _)| (*lane, *at))
+        .collect();
+    let report_lanes: HashSet<Uuid> = reports.iter().map(|(lane, _)| *lane).collect();
+    state
+        .attempted_reports
+        .retain(|lane| report_lanes.contains(lane));
+    let dispatch_reports = dispatch_report_health(reports, &state.attempted_reports);
     let retrying = state.retry.len() as u64;
     let quarantined = state.quarantined.len() as u64;
     with_outbox_health(|h| {
@@ -2684,6 +2790,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
         h.retrying_sessions = retrying;
         h.quarantined_sessions = quarantined;
         snapshot_heartbeat_drops(h);
+        snapshot_dispatch_reports(h, dispatch_reports);
         h.finished_unconfirmed =
             super::coord_sync_finish_ack::FINISHED_UNCONFIRMED_DROPPED.load(Ordering::Relaxed);
     });
@@ -2701,6 +2808,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
         heartbeats_dropped_on_failure,
         heartbeats_dropped_on_failure_by_kind,
         finished_unconfirmed_dropped: finished_unconfirmed_dropped_acked,
+        dispatch_reports,
     }
 }
 
@@ -4988,6 +5096,10 @@ mod tests {
     // not-move-session-status: drain-level tests of the observed finish ACK:
     // `session/coord_sync/tests/finish_ack_drain_tests.rs`.
     mod finish_ack_drain_tests;
+
+    // Which chains a tick runs first, and for how long:
+    // `session/coord_sync/tests/drain_order_tests.rs`.
+    mod drain_order_tests;
 
     /// Every kind the coord session drain pushes — shared by the dispatch-arm
     /// guard and the credential-scope test so the two cannot cover different
@@ -9617,7 +9729,7 @@ mod tests {
         // renders are compared against it EXACTLY: indexing an absent key
         // yields `Null`, so an `is_null()` check on a key the render no longer
         // emits passes forever. A renamed, added or deleted key must red here.
-        const KEYS: [&str; 13] = [
+        const KEYS: [&str; 16] = [
             "pending",
             "oldestUnackedAt",
             "lastAckAt",
@@ -9630,6 +9742,9 @@ mod tests {
             "quarantineRotations",
             "finishedUnconfirmed",
             "usageTotalsDropped4xx",
+            "dispatchReportsPending",
+            "oldestDispatchReportAt",
+            "oldestUnattemptedAt",
             "observedAt",
         ];
         let expected_keys: std::collections::BTreeSet<String> =
@@ -9664,6 +9779,8 @@ mod tests {
         let oldest_unacked_at = observed_at - chrono::Duration::seconds(30);
         let last_ack_at = observed_at - chrono::Duration::seconds(20);
         let failed_at = observed_at - chrono::Duration::seconds(10);
+        let oldest_dispatch_report_at = observed_at - chrono::Duration::seconds(25);
+        let oldest_unattempted_at = observed_at - chrono::Duration::seconds(15);
         let observed = render_session_outbox_health(&SessionOutboxHealth {
             observed_at: Some(observed_at),
             pending: 3,
@@ -9685,6 +9802,9 @@ mod tests {
             quarantine_rotations: 7,
             finished_unconfirmed: 8,
             usage_totals_dropped_4xx: 9,
+            dispatch_reports_pending: 10,
+            oldest_dispatch_report_at: Some(oldest_dispatch_report_at),
+            oldest_unattempted_at: Some(oldest_unattempted_at),
         });
         assert_eq!(
             rendered_keys(&observed),
@@ -9704,6 +9824,15 @@ mod tests {
         );
         assert_eq!(observed["quarantineRotations"], 7);
         assert_eq!(observed["finishedUnconfirmed"], 8);
+        assert_eq!(observed["dispatchReportsPending"], 10);
+        assert_eq!(
+            observed["oldestDispatchReportAt"],
+            json!(oldest_dispatch_report_at)
+        );
+        assert_eq!(
+            observed["oldestUnattemptedAt"],
+            json!(oldest_unattempted_at)
+        );
         assert_eq!(observed["observedAt"], json!(observed_at));
         assert_eq!(
             observed["lastFailure"],
@@ -9727,6 +9856,7 @@ mod tests {
             "heartbeatsDroppedOnFailure",
             "quarantineRotations",
             "finishedUnconfirmed",
+            "dispatchReportsPending",
         ] {
             assert_eq!(
                 quiet[key], 0,
@@ -9734,7 +9864,13 @@ mod tests {
             );
         }
         assert_eq!(quiet["heartbeatsDroppedOnFailureByKind"], json!({}));
-        for key in ["oldestUnackedAt", "lastAckAt", "lastFailure"] {
+        for key in [
+            "oldestUnackedAt",
+            "lastAckAt",
+            "lastFailure",
+            "oldestDispatchReportAt",
+            "oldestUnattemptedAt",
+        ] {
             assert!(quiet[key].is_null(), "an unset sessionOutbox.{key} is null");
         }
         assert_eq!(quiet["observedAt"], json!(observed_at));
