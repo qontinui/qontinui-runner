@@ -674,6 +674,11 @@ pub(crate) struct PipeDrain {
 
 impl PipeDrain {
     fn spawn<R: WaitablePipe>(pipe: Option<R>) -> Self {
+        Self::keeping(pipe, MAX_CAPTURED_BYTES)
+    }
+
+    /// [`Self::spawn`] with `most` in place of [`MAX_CAPTURED_BYTES`].
+    fn keeping<R: WaitablePipe>(pipe: Option<R>, most: usize) -> Self {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
 
@@ -716,7 +721,7 @@ impl PipeDrain {
                             match pipe.read(&mut chunk) {
                                 Ok(0) => break,
                                 Ok(n) => {
-                                    let room = MAX_CAPTURED_BYTES.saturating_sub(captured);
+                                    let room = most.saturating_sub(captured);
                                     if room < n {
                                         truncated_t.store(true, Ordering::Release);
                                     }
@@ -772,11 +777,12 @@ impl PipeDrain {
     }
 
     /// Start draining both of `child`'s captured streams — the stdout drain
-    /// first, then the stderr one — exactly as [`run_with_timeout`] does.
-    pub(crate) fn for_child(child: &mut std::process::Child) -> (Self, Self) {
+    /// first, then the stderr one — exactly as [`run_with_timeout`] does, but
+    /// keeping up to `most` bytes of each.
+    pub(crate) fn for_child(child: &mut std::process::Child, most: usize) -> (Self, Self) {
         (
-            Self::spawn(child.stdout.take()),
-            Self::spawn(child.stderr.take()),
+            Self::keeping(child.stdout.take(), most),
+            Self::keeping(child.stderr.take(), most),
         )
     }
 

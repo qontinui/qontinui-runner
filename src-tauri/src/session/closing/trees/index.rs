@@ -5,6 +5,10 @@ use super::git::Git;
 /// Windows takes no more than 32,000 characters for one command.
 const AT_ONCE: usize = 50;
 
+/// How much of the list of all files is kept. One takes about 100 bytes, and some
+/// repositories have half a million.
+const LONGEST: usize = 64 * 1024 * 1024;
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Index {
     /// The folders of its submodules, checked out or not.
@@ -15,7 +19,7 @@ pub(super) struct Index {
 }
 
 pub(super) fn of(git: &Git) -> Result<Index, String> {
-    let printed = git.ask(&["ls-files", "--stage", "-v", "-z"])?;
+    let printed = git.ask_for(&["ls-files", "--stage", "-v", "-z"], LONGEST)?;
     if printed.cut {
         return Err("git ls-files listed more files than can be kept".into());
     }
@@ -60,5 +64,38 @@ impl Index {
             changed.extend(differ.map(|((path, _), _)| path.clone()));
         }
         Ok(changed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::{git, soon, World};
+    use super::*;
+    use crate::process_helpers::{no_window, run_with_timeout_input, MAX_CAPTURED_BYTES};
+
+    /// The list of all its files is longer than what is kept of other answers.
+    #[test]
+    fn a_repository_with_very_many_files_is_read_to_its_end() {
+        let world = World::new();
+        let tree = world.worktree("a");
+        let id_of = |what: &str| git(&tree.path, &["rev-parse", what]);
+        let (file, commit) = (id_of("HEAD:read.me"), id_of("HEAD"));
+        let folder = "a-folder-with-a-rather-long-name/".repeat(6);
+        let mut entries: String = (0..20_000)
+            .map(|n| format!("100644 {file} 0\t{folder}{n}\n"))
+            .collect();
+        entries += &format!("160000 {commit} 0\tz-the-last-one\n");
+        let mut fill = no_window("git");
+        fill.current_dir(&tree.path)
+            .args(["update-index", "--index-info"]);
+        run_with_timeout_input(fill, std::time::Duration::from_secs(60), entries.into()).unwrap();
+
+        let git = Git {
+            tree: &tree,
+            until: soon(),
+        };
+        let list = git.ask(&["ls-files", "--stage", "-v", "-z"]).unwrap();
+        assert!(list.cut && list.out.len() == MAX_CAPTURED_BYTES);
+        assert_eq!(of(&git).unwrap().modules, ["z-the-last-one"]);
     }
 }

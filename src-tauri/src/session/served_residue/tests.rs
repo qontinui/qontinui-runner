@@ -136,7 +136,12 @@ impl Fixture {
         );
 
         Self {
-            refs: ServedRefs::under(Some(ws)),
+            refs: ServedRefs {
+                // Nothing of the computer the test runs on.
+                mirror: None,
+                account: Vec::new(),
+                ..ServedRefs::under(Some(ws))
+            },
             sha12,
             primary,
             tree,
@@ -328,6 +333,78 @@ fn unverifiable_helper_is_unknown() {
         assert!(why.contains("source=served"), "{why}");
     }
     assert_eq!(others(&found), helpers);
+}
+
+/// A helper of the account's own skill. When it is not as the runner keeps it,
+/// nobody can say whether the session or the account changed it.
+#[test]
+fn an_accounts_helper_is_compared_with_what_the_runner_keeps() {
+    let mut fx = Fixture::new(&[]);
+    fx.provision();
+    write(
+        &fx.tree.join(".claude/skills/demo/SKILL.md"),
+        with_provenance(&skill_canonical("demo"), SKILL_BODY, "disk_cache", None).as_bytes(),
+    );
+    fx.refs.account = vec![embedded_demo()];
+    let found = fx.judge();
+    assert!(others(&found).is_empty(), "{found:?}");
+
+    let [changed, new] = [
+        ".claude/skills/demo/helper.sh",
+        ".claude/skills/demo/new.sh",
+    ];
+    for helper in [changed, new] {
+        std::fs::write(fx.tree.join(helper), "#!/bin/sh\necho mine\n").unwrap();
+    }
+    let found = fx.judge();
+    for helper in [changed, new] {
+        let why = unsure(&found, helper);
+        assert!(why.contains("source=disk_cache"), "{why}");
+    }
+    assert_eq!(others(&found), [changed, new]);
+}
+
+/// The runner serves from its own mirror. The checkout may be behind that one,
+/// or not there.
+#[test]
+fn a_commit_the_checkout_does_not_hold_is_read_in_the_runners_mirror() {
+    let mut fx = Fixture::new(&[]);
+    fx.provision();
+    let workspace = fx.primary.parent().unwrap();
+    let origin = workspace.join("ccfg-origin");
+    let helper = ".claude/skills/demo/helper.sh";
+    let newer = "#!/bin/sh\necho newer\n";
+    write(&origin.join(helper), newer.as_bytes());
+    git(&origin, &["commit", "--quiet", "-am", "newer"]);
+    let sha12 = git(&origin, &["rev-parse", "--short=12", "HEAD"]);
+    let manifest = with_provenance(
+        &skill_canonical("demo"),
+        SKILL_BODY,
+        "canonical",
+        Some(&sha12),
+    );
+    write(
+        &fx.tree.join(".claude/skills/demo/SKILL.md"),
+        manifest.as_bytes(),
+    );
+    write(&fx.tree.join(helper), newer.as_bytes());
+    let why = unsure(&fx.judge(), helper).to_string();
+    assert!(why.contains("is not a commit in"), "{why}");
+
+    let mirror = workspace.join("mirror.git");
+    git(workspace, &["init", "--bare", "--quiet", "mirror.git"]);
+    let newest = ["fetch", "--quiet", "--depth=1", "../ccfg-origin", "main"];
+    git(&mirror, &newest);
+    fx.refs.mirror = Some(mirror);
+    let found = fx.judge();
+    assert!(others(&found).is_empty(), "{found:?}");
+    let checkout = fx.refs.ccfg.take();
+    assert_eq!(fx.judge()[helper], Verdict::Residue);
+    fx.refs.ccfg = checkout;
+    write(&fx.tree.join(helper), HELPER.as_bytes());
+    let found = fx.judge();
+    work(&found, helper);
+    assert_eq!(others(&found), [helper]);
 }
 
 /// A helper whose bytes differ from the commit its skill's stamp names.
