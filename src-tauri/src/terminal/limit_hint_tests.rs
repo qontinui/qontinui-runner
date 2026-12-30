@@ -280,31 +280,42 @@ async fn a_held_crew_lease_parks_instead_of_migrating() {
     assert!(matches!(flow, HintFlow::Done(HintEnd::Continued)));
 }
 
-/// A session coord said held a lease is not moved because its transcript
-/// failed to read once; without a lease the same read migrates as before.
+/// A session coord said held a lease is not moved by a read that has no stop to
+/// ask about: a transcript that failed to read, or a turn taken since. Without
+/// a lease the same read migrates as before.
 #[tokio::test]
-async fn a_held_lease_is_not_migrated_on_an_unreadable_transcript() {
-    let unreadable = || {
-        let mut env = Fake::new(LimitStopRead::Unreadable("sharing violation".into()));
-        env.known_exhausted = true;
-        env.roster = Vec::new();
-        env
-    };
-    let free = unreadable();
-    let flow = run_hint(&free, SRC).await;
-    assert!(matches!(flow, HintFlow::Migrate { .. }), "{flow:?}");
+async fn a_held_lease_is_not_migrated_without_a_stop() {
+    for (read, forgets) in [
+        (LimitStopRead::Unreadable("sharing violation".into()), 0),
+        (LimitStopRead::NotStopped, 1),
+    ] {
+        let exhausted = || {
+            let mut env = Fake::new(read.clone());
+            env.known_exhausted = true;
+            env.roster = Vec::new();
+            env
+        };
+        let free = exhausted();
+        let flow = run_hint(&free, SRC).await;
+        assert!(matches!(flow, HintFlow::Migrate { .. }), "{flow:?}");
 
-    let mut held = unreadable();
-    held.crew_lease = CrewLease::Held;
-    let flow = run_hint(&held, SRC).await;
-    assert!(
-        matches!(
-            flow,
-            HintFlow::Done(HintEnd::Skipped(SkipReason::TranscriptUnreadable))
-        ),
-        "{flow:?}"
-    );
-    assert_eq!(held.calls().reported, 0, "there is no stop to report");
+        let mut held = exhausted();
+        held.crew_lease = CrewLease::Held;
+        let flow = run_hint(&held, SRC).await;
+        assert!(
+            matches!(
+                flow,
+                HintFlow::Done(HintEnd::Skipped(SkipReason::CrewLeaseHeld))
+            ),
+            "{flow:?}"
+        );
+        let calls = held.calls();
+        assert_eq!(calls.reported, 0, "there is no stop to report");
+        assert_eq!(
+            calls.forgets, forgets,
+            "a failed read keeps the pending park"
+        );
+    }
 }
 
 /// A stop hit on the account the session was migrated FROM is not reported

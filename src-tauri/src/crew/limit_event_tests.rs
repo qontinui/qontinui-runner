@@ -361,6 +361,15 @@ fn a_stop_from_before_the_process_is_reported_unless_another_account_hit_it() {
     assert!(!carried(), "moved before the stop, which was hit here");
     write(".claude-here", "{\"uuid\":\"earlier\"}\n");
     assert!(carried(), "a stop neither file has cannot be placed");
+    // A background subagent's stop is only in that subagent's own file.
+    let subagents = dirs[0].join("projects/-work-tree/s1/subagents");
+    std::fs::create_dir_all(&subagents).unwrap();
+    std::fs::write(subagents.join("agent-1.jsonl"), &stop_line).unwrap();
+    assert!(!carried(), "a subagent's stop here is this account's");
+    // The other copy cannot be read as a file, so it settles nothing.
+    let other = dirs[1].join("projects/-work-tree/s1/subagents/agent-1.jsonl");
+    std::fs::create_dir_all(&other).unwrap();
+    assert!(carried());
 }
 
 #[test]
@@ -375,14 +384,14 @@ fn a_stop_older_than_the_process_is_checked_before_it_is_posted() {
     assert!(!predates_process(&stop(Some(1_000)), Some(1_000)));
     assert!(!predates_process(&stop(None), Some(1_000)));
     assert!(!predates_process(&stop(Some(999)), None));
-    let source = include_str!("limit_event.rs");
-    let (_, reporter) = source
+    let (_, reporter) = include_str!("limit_event.rs")
         .split_once("pub(crate) async fn report_pane_stop(")
         .expect("the reporter");
-    let guard = reporter
-        .find("if predates_process(stop, process_started_at_ms()) {")
-        .expect("the reporter asks");
-    assert!(guard < reporter.find("ANSWERED.lock()").expect("the post"));
+    assert!(reporter
+        .split_once("\n}")
+        .expect("its end")
+        .0
+        .contains("predates_process(stop, process_started_at_ms())"));
 }
 
 #[test]
@@ -439,6 +448,43 @@ fn fail_with(child: &Arc<Child>, stderr: &str) {
         FailureSignal::Stderr(stderr.into()),
         |_| {},
     );
+}
+
+/// Coord's answer for a stop outlives the files it was placed by, and its
+/// latest answer decides for a stop that is not this account's to report.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answered_stop_is_not_placed_again() {
+    let _amb = crate::test_env::isolated_ambient();
+    let coord = FakeCoord::holding(serde_json::json!(true)).await;
+    let (root, dir) = account_dir();
+    let pane = Pane::new(&dir, &coord);
+    let own = PathBuf::from(&dir);
+    let other = root.path().join(".claude-other");
+    let ask = |stop: LimitStop, dirs: Vec<PathBuf>| {
+        let (record, dir) = (pane.record.clone(), dir.clone());
+        async move { report_stop(&record, &dir, &stop, true, move |_| dirs).await }
+    };
+
+    assert_eq!(
+        ask(pane.stop.clone(), vec![own.clone()]).await,
+        CrewLease::Held
+    );
+    assert_eq!(coord.events().len(), 1);
+
+    let project = other.join("projects").join("-work-tree");
+    std::fs::create_dir_all(&project).unwrap();
+    let copy = project.join(format!("{}.jsonl", pane.record.claude_session_id));
+    std::fs::write(&copy, format!("{{\"uuid\":\"{STOP_UUID}\"}}\n")).unwrap();
+    let dirs = vec![own, other];
+    assert_eq!(
+        ask(pane.stop.clone(), dirs.clone()).await,
+        CrewLease::Held,
+        "answered already, so the other account's copy is not asked"
+    );
+    let mut carried = pane.stop.clone();
+    carried.entry_uuid = "another-stop".to_string();
+    assert_eq!(ask(carried, dirs).await, CrewLease::Held);
+    assert_eq!(coord.events().len(), 1, "a carried stop is not posted");
 }
 
 /// The structured lane posts before the restart that rotates the account, and

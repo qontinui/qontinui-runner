@@ -410,7 +410,7 @@ fn dir_records_cwd(dir: &Path, cwd: &str) -> bool {
 
 /// Two cwd spellings name the same dir: trailing separators ignored, `\\` and
 /// `/` equal, and on Windows (case-insensitive paths) case ignored.
-pub(crate) fn same_cwd(a: &str, b: &str) -> bool {
+fn same_cwd(a: &str, b: &str) -> bool {
     fn norm(p: &str) -> String {
         let p = p.trim_end_matches(['/', '\\']).replace('\\', "/");
         if cfg!(windows) {

@@ -749,6 +749,9 @@ fn hint_end_outcome(end: super::limit_hint::HintEnd) -> HintOutcome {
         HintEnd::Skipped(SkipReason::TranscriptUnreadable) => {
             HintOutcome::NotApplicable("the session's transcript could not be read")
         }
+        HintEnd::Skipped(SkipReason::CrewLeaseHeld) => {
+            HintOutcome::NotApplicable("the session held a crew lease, so it is not moved")
+        }
         HintEnd::Skipped(SkipReason::ContinueDisabled) => {
             HintOutcome::NotApplicable("continuing after a limit reset is disabled")
         }
@@ -1177,6 +1180,9 @@ fn skip_message(why: super::limit_reset::SkipReason) -> &'static str {
         }
         SkipReason::TranscriptUnreadable => {
             "limit stop UNKNOWN — transcript unreadable; account not exhausted, so nothing is typed"
+        }
+        SkipReason::CrewLeaseHeld => {
+            "account exhausted, but the session held a crew lease and no limit stop could be read — not migrating it"
         }
         SkipReason::ContinueDisabled => {
             "limit stop that only a reset-continue could resolve, and auto_continue_after_limit_reset is disabled in settings"

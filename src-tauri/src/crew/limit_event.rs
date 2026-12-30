@@ -12,7 +12,8 @@
 //! | `holds_crew_lease: false` | as without the event |
 //! | 404 (a coord predating the door holds no leases) | as without the event |
 //! | any other 4xx, a transport failure or 5xx | never migrates when the session's durable record carries crew identity, else as without the event |
-//! | not asked: the stop was hit on another account ([`carried_here`]), or which session the pane runs is not proven | as without the event |
+//! | not asked: the stop was hit on another account ([`carried_here`]) | coord's latest answer for the session decides ([`known_lease`]) |
+//! | not asked: which session the pane runs is not proven | as without the event, which moves no such pane |
 //!
 //! Answers live in memory. A stop that is still there after a runner restart is
 //! asked about again, so coord may hear of it once per runner process; it is
@@ -37,7 +38,7 @@ use tracing::{debug, info, warn};
 use crate::session::session_lifecycle_store::TerminalSessionRecord;
 use crate::terminal::limit_stop::{transcript_limit_stop, LimitStop, LimitStopRead};
 use crate::terminal::transcript::{
-    session_transcript_path, transcript_copies_in, transcript_search_dirs,
+    same_dir, session_transcript_path, transcript_copies_in, transcript_search_dirs,
 };
 
 /// The post sits in front of the limit decision, so it is bounded short.
@@ -178,15 +179,54 @@ fn model_family(model: &str) -> Option<&'static str> {
 /// transcript. `None` when the stop is not in that file: a background
 /// subagent's stop, whose model the session's turns do not say.
 fn stopped_model_family(transcript: &Path, entry_uuid: &str) -> Option<&'static str> {
-    if !std::fs::read_to_string(transcript)
-        .ok()?
-        .contains(entry_uuid)
-    {
+    if !file_names(transcript, entry_uuid).ok()? {
         return None;
     }
-    model_family(&crate::terminal::account_migration::transcript_last_model(
-        transcript,
-    )?)
+    model_family(&crate::terminal::resume_facts::resume_facts(transcript).model?)
+}
+
+/// Whether any line of the file at `path` names `entry_uuid`. Read a line at a
+/// time, since a transcript can run to tens of megabytes; a line that is not
+/// UTF-8 fails nothing, as in the stop's own parser.
+fn file_names(path: &Path, entry_uuid: &str) -> std::io::Result<bool> {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
+    let mut line = Vec::new();
+    while reader.read_until(b'\n', &mut line)? > 0 {
+        if String::from_utf8_lossy(&line).contains(entry_uuid) {
+            return Ok(true);
+        }
+        line.clear();
+    }
+    Ok(false)
+}
+
+/// Whether the session copy at `transcript` has the stop: in its own file, or
+/// in one of its background subagents' files beside it, where a subagent's stop
+/// is recorded.
+fn copy_has_stop(transcript: &Path, entry_uuid: &str) -> std::io::Result<bool> {
+    if file_names(transcript, entry_uuid)? {
+        return Ok(true);
+    }
+    let subagents = match std::fs::read_dir(transcript.with_extension("").join("subagents")) {
+        Ok(entries) => entries,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(false)
+        }
+        Err(e) => return Err(e),
+    };
+    for entry in subagents {
+        let path = entry?.path();
+        if path.extension().is_some_and(|x| x == "jsonl") && file_names(&path, entry_uuid)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// An event for the session `pane_session_id` under `config_dir`. `None` when
@@ -257,6 +297,9 @@ type AnsweredCell = Arc<tokio::sync::OnceCell<CrewLease>>;
 static ANSWERED: LazyLock<Mutex<HashMap<(String, String), AnsweredCell>>> =
     LazyLock::new(Default::default);
 
+/// Coord's latest answer for each session, whichever stop it was about.
+static LATEST_ANSWER: LazyLock<Mutex<HashMap<String, CrewLease>>> = LazyLock::new(Default::default);
+
 /// When this runner process started, epoch ms; `None` when never anchored.
 fn process_started_at_ms() -> Option<i64> {
     let uptime = i64::try_from(crate::util::egress_context::process_uptime_ms()?).ok()?;
@@ -287,12 +330,10 @@ fn carried_here(
     entry_uuid: &str,
     search_dirs: &[PathBuf],
 ) -> bool {
-    let has_stop =
-        |copy: &PathBuf| std::fs::read_to_string(copy).map(|text| text.contains(entry_uuid));
     let own = Path::new(config_dir);
     let elsewhere: Vec<PathBuf> = search_dirs
         .iter()
-        .filter(|dir| !crate::terminal::transcript::same_cwd(&dir.to_string_lossy(), config_dir))
+        .filter(|dir| !same_dir(dir, own))
         .flat_map(|dir| transcript_copies_in(dir, session_id))
         .collect();
     if elsewhere.is_empty() {
@@ -300,25 +341,22 @@ fn carried_here(
     }
     let here = transcript_copies_in(own, session_id)
         .iter()
-        .any(|copy| matches!(has_stop(copy), Ok(true)));
+        .any(|copy| matches!(copy_has_stop(copy, entry_uuid), Ok(true)));
     !here
         || elsewhere
             .iter()
-            .any(|copy| !matches!(has_stop(copy), Ok(false)))
+            .any(|copy| !matches!(copy_has_stop(copy, entry_uuid), Ok(false)))
 }
 
-/// What coord last said about a session whose stop cannot be read just now:
-/// [`CrewLease::Held`] when any stop of it was answered so.
+/// Coord's latest answer for a session, for a hint that has no stop of its own
+/// to ask about. [`CrewLease::NotHeld`] when coord was never asked.
 pub(crate) fn known_lease(session_id: &str) -> CrewLease {
-    let answered = ANSWERED.lock().unwrap_or_else(|e| e.into_inner());
-    let held = answered
-        .iter()
-        .any(|((session, _), cell)| session == session_id && cell.get() == Some(&CrewLease::Held));
-    if held {
-        CrewLease::Held
-    } else {
-        CrewLease::NotHeld
-    }
+    LATEST_ANSWER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(session_id)
+        .copied()
+        .unwrap_or(CrewLease::NotHeld)
 }
 
 /// Post a pane's stop, once, and say whether its crew lease decides it.
@@ -327,32 +365,55 @@ pub(crate) async fn report_pane_stop(
     config_dir: &str,
     stop: &LimitStop,
 ) -> CrewLease {
-    if predates_process(stop, process_started_at_ms()) {
-        let (session, dir, entry) = (
-            record.claude_session_id.clone(),
+    let unremembered = predates_process(stop, process_started_at_ms());
+    report_stop(
+        record,
+        config_dir,
+        stop,
+        unremembered,
+        transcript_search_dirs,
+    )
+    .await
+}
+
+/// [`report_pane_stop`]; `unremembered` says a migration since the stop would
+/// not be known, and `search_dirs` lists the accounts to look in then.
+async fn report_stop(
+    record: &TerminalSessionRecord,
+    config_dir: &str,
+    stop: &LimitStop,
+    unremembered: bool,
+    search_dirs: impl FnOnce(Option<&str>) -> Vec<PathBuf> + Send + 'static,
+) -> CrewLease {
+    let session = &record.claude_session_id;
+    let cell = {
+        let mut answered = ANSWERED.lock().unwrap_or_else(|e| e.into_inner());
+        answered
+            .entry((session.clone(), stop.entry_uuid.clone()))
+            .or_default()
+            .clone()
+    };
+    // A stop coord has answered for keeps that answer: the files are not read
+    // again, so one that cannot be read later changes nothing.
+    if unremembered && cell.get().is_none() {
+        let (id, dir, entry) = (
+            session.clone(),
             config_dir.to_string(),
             stop.entry_uuid.clone(),
         );
         let carried = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
-            carried_here(&session, &dir, &entry, &transcript_search_dirs(Some(&dir)))
+            carried_here(&id, &dir, &entry, &search_dirs(Some(&dir)))
         })
         .await
         .unwrap_or(true);
         if carried {
             debug!(
-                session = record.claude_session_id,
+                session,
                 "limit stop may have been hit on another account: no limit event"
             );
-            return CrewLease::NotHeld;
+            return known_lease(session);
         }
     }
-    let cell = {
-        let mut answered = ANSWERED.lock().unwrap_or_else(|e| e.into_inner());
-        answered
-            .entry((record.claude_session_id.clone(), stop.entry_uuid.clone()))
-            .or_default()
-            .clone()
-    };
     let posted = cell
         .get_or_try_init(|| async {
             let (record, config_dir, stop) = (record.clone(), config_dir.to_string(), stop.clone());
@@ -370,7 +431,13 @@ pub(crate) async fn report_pane_stop(
                 return Err(CrewLease::NotHeld);
             };
             match post(&base, &event).await {
-                PostOutcome::Answered(lease) => Ok(lease),
+                PostOutcome::Answered(lease) => {
+                    LATEST_ANSWER
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(session.clone(), lease);
+                    Ok(lease)
+                }
                 unanswered => Err(unanswered.lease(RECORD_CARRIES_CREW_IDENTITY)),
             }
         })
@@ -393,7 +460,7 @@ pub(crate) struct LaneSubject {
 }
 
 /// How old a transcript's stop may be and still be the failure a restart is
-/// about. The restart may have waited out a backoff first.
+/// about.
 const LANE_STOP_MAX_AGE_MS: i64 = 15 * 60 * 1000;
 
 /// The stop a structured session just failed on, from its transcript. The
