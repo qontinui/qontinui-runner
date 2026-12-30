@@ -57,7 +57,6 @@ import {
   useState,
   useCallback,
   useEffect,
-  useLayoutEffect,
   useRef,
   useMemo,
   createRef,
@@ -68,6 +67,7 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useWindowAssignments, ownedTabs } from "./WindowAssignmentsContext";
+import { usePageRegistry } from "./usePageRegistry";
 import { MAIN_WINDOW_LABEL } from "@/lib/windowLabel";
 import {
   subscribeTerminalOutputStream,
@@ -199,8 +199,8 @@ export const TerminalSessionContext = createContext<TerminalSessionContextValue 
  * still has a live `zoneLayout` and `tabs`; this is how `/layout --page` sets
  * that page's grid without switching the operator's view to it.
  *
- * The getter is stable and reads a ref, so consumers do not re-render whenever
- * some other page's state moves.
+ * The getter is stable and reads the page registry, so consumers do not
+ * re-render whenever some other page's state moves.
  */
 export type PageSessionGetter = (pageId: string) => TerminalSessionContextValue | null;
 
@@ -246,15 +246,15 @@ interface PageSessionScopeProps {
  * it via `register`; the lifted provider routes the active page's value into
  * the `TerminalSessionContext` the page tree consumes.
  */
-// React.memo so a re-render of the lifted provider (driven by its own
-// `setValues` when ANY page publishes a new value) does NOT cascade back into
-// every scope. Without this, each scope re-renders on every provider render,
-// recomputes its (ref-unstable) `value`, re-`register`s it → `setValues` →
-// provider re-renders → … a self-sustaining infinite render loop (introduced
-// when #476 lifted the provider + added the register feedback path). Props are
-// stable (pageId, the useCallback `register`, and App's memoized nav handlers),
-// so memo short-circuits the cascade; the scope still re-renders normally when
-// its OWN session hooks change.
+// React.memo so a re-render of the lifted provider (which happens when the
+// ACTIVE page publishes a new value) does NOT cascade back into every scope.
+// Without this, each scope re-renders with the provider, recomputes its
+// (ref-unstable) `value` and re-`register`s it; the active page's register
+// re-renders the provider, and so on: an infinite render loop (introduced when
+// #476 lifted the provider + added the register feedback path). Props are
+// stable (pageId, the stable `register`, and App's memoized nav handlers), so
+// memo short-circuits the cascade; the scope still re-renders normally when its
+// OWN session hooks change.
 /** Written-vs-bound reporting for the profile-resume OPEN record. */
 const recordOpenLogger = createLogger("TerminalSession");
 
@@ -1105,20 +1105,11 @@ export function TerminalSessionProvider({
   onNavigateToActive,
   children,
 }: TerminalSessionProviderProps) {
-  const [values, setValues] = useState<Record<string, TerminalSessionContextValue | null>>({});
-
-  const register = useCallback((pageId: string, value: TerminalSessionContextValue | null) => {
-    setValues((prev) => {
-      if (value === null) {
-        if (!(pageId in prev)) return prev;
-        const next = { ...prev };
-        delete next[pageId];
-        return next;
-      }
-      if (prev[pageId] === value) return prev;
-      return { ...prev, [pageId]: value };
-    });
-  }, []);
+  const {
+    register,
+    getPage: getPageSession,
+    activeValue,
+  } = usePageRegistry<TerminalSessionContextValue>(activePageId);
 
   // Always mount the active page even if it isn't yet in `pages` (e.g. a page
   // removed from the list while still selected, mid-transition) so the page
@@ -1130,20 +1121,6 @@ export function TerminalSessionProvider({
     }
     return scoped;
   }, [pages, activePageId]);
-
-  const activeValue = values[activePageId] ?? null;
-
-  // Layout effect, not a passive one, so the ref matches what the provider last
-  // committed. A scope publishes its value from a passive effect, so a lookup
-  // can still trail that scope by one render; callers read the result back.
-  const valuesRef = useRef(values);
-  useLayoutEffect(() => {
-    valuesRef.current = values;
-  }, [values]);
-  const getPageSession = useCallback<PageSessionGetter>(
-    (pageId) => valuesRef.current[pageId] ?? null,
-    [],
-  );
 
   return (
     <PageSessionGetterContext.Provider value={getPageSession}>
