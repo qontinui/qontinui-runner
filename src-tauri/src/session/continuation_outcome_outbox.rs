@@ -1107,14 +1107,25 @@ pub enum ReplayAnswer {
     SupersededByWork(String),
     /// 2xx, and some OTHER standing value: our write did not land.
     Superseded(String),
-    /// 2xx with `outcome_recorded: null`: a foreign consumer, a rerouted row,
-    /// or a stale episode. D3's duplicate-run evidence.
+    /// 2xx, `consumed: true`, and coord's `consumed_by_other_device` block:
+    /// another device is the row's consumer, so our outcome is not recorded.
+    /// The work ran on both (plan
+    /// `2026-12-29-a-queued-continuation-outcome-is-starved-by-heartbeat-timeouts-and-loses-to-the-stranded-reroute`,
+    /// Phase 5).
+    ConsumedByOther(OtherConsumer),
+    /// 2xx with `consumed: false` and a string `refused`: coord refused this
+    /// outcome for the reason the tag names, and will refuse it again.
+    RefusedByCoord(String),
+    /// 2xx with `outcome_recorded: null` and no block naming the owner: a
+    /// foreign consumer, a rerouted row, or a stale episode. D3's
+    /// duplicate-run evidence.
     NullEcho,
     /// 2xx, `consumed: true`, and no `outcome_recorded` field: a coord that
     /// predates the echo took it.
     NoEcho,
-    /// 2xx whose body is not JSON carrying `consumed: true`: nothing confirms
-    /// the write landed, so it is retried.
+    /// 2xx whose body is not JSON carrying `consumed: true`, and is not
+    /// [`Self::RefusedByCoord`]: nothing confirms the write landed, so it is
+    /// retried.
     Unconfirmed,
     /// 409 `{"error": "cancelled"}`.
     Cancelled(Option<String>),
@@ -1127,6 +1138,41 @@ pub enum ReplayAnswer {
     RefusedRetry(u16),
     /// A status coord will repeat for this body (400, 404, 422).
     DropStatus(u16),
+}
+
+/// The device coord names as a continuation row's consumer when it is not the
+/// one that posted: the `consumed_by_other_device` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherConsumer {
+    pub consumed_by: Uuid,
+    /// coord's timestamp, verbatim. `None` when it sent none (or not a string):
+    /// the owner is what a reader acts on, so that alone does not void the block.
+    pub consumed_at: Option<String>,
+}
+
+impl std::fmt::Display for OtherConsumer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "device {} (consumed_at {})",
+            self.consumed_by,
+            self.consumed_at.as_deref().unwrap_or("<not sent>")
+        )
+    }
+}
+
+/// Read the `consumed_by_other_device` block of coord's parsed answer. `None`
+/// when it is absent or names no device uuid, so a malformed block reads as the
+/// plain null echo it rides beside. Shared by the drain and the direct post.
+pub fn other_consumer(answer: &JsonValue) -> Option<OtherConsumer> {
+    let block = answer.get("consumed_by_other_device")?;
+    Some(OtherConsumer {
+        consumed_by: Uuid::parse_str(block.get("consumed_by")?.as_str()?).ok()?,
+        consumed_at: block
+            .get("consumed_at")
+            .and_then(JsonValue::as_str)
+            .map(str::to_string),
+    })
 }
 
 fn marker_matches(marker: &str, recorded: &str) -> bool {
@@ -1150,13 +1196,23 @@ pub fn classify_replay_answer(
 ) -> ReplayAnswer {
     let parsed: Option<JsonValue> = serde_json::from_str(body).ok();
     if (200..300).contains(&status) {
-        let confirmed = parsed
+        let consumed = parsed
             .as_ref()
             .and_then(|v| v.get("consumed"))
-            .and_then(JsonValue::as_bool)
-            == Some(true);
-        if !confirmed {
-            return ReplayAnswer::Unconfirmed;
+            .and_then(JsonValue::as_bool);
+        let refused = parsed
+            .as_ref()
+            .and_then(|v| v.get("refused"))
+            .and_then(JsonValue::as_str);
+        match (consumed, refused) {
+            (Some(true), _) => {}
+            (Some(false), Some(tag)) => return ReplayAnswer::RefusedByCoord(tag.to_string()),
+            _ => return ReplayAnswer::Unconfirmed,
+        }
+        // Before the echo: with another device as the consumer, no echo can be
+        // about our record.
+        if let Some(owner) = parsed.as_ref().and_then(other_consumer) {
+            return ReplayAnswer::ConsumedByOther(owner);
         }
         return match parsed.as_ref().and_then(|v| v.get("outcome_recorded")) {
             Some(JsonValue::Null) => ReplayAnswer::NullEcho,
@@ -1198,15 +1254,18 @@ pub fn classify_replay_answer(
 
 /// Map an answer onto the drain verdict, and whether it is ERROR-worthy (a
 /// terminal answer that means the consume did NOT land the way the runner
-/// recorded it, or a retry someone has to fix). Pure, so the ACK/retry/drop
-/// table is pinned by a test.
+/// recorded it, or a retry someone has to fix). `ConsumedByOther` is not: it
+/// names its owner, and gets its own WARN line ([`log_consumed_by_other`]).
+/// Pure, so the ACK/retry/drop table is pinned by a test.
 pub fn disposition(answer: &ReplayAnswer, body: &str) -> (ReplayVerdict, bool) {
     match answer {
-        ReplayAnswer::Recorded | ReplayAnswer::SupersededByWork(_) | ReplayAnswer::NoEcho => {
-            (ReplayVerdict::Acked, false)
-        }
+        ReplayAnswer::Recorded
+        | ReplayAnswer::SupersededByWork(_)
+        | ReplayAnswer::NoEcho
+        | ReplayAnswer::ConsumedByOther(_) => (ReplayVerdict::Acked, false),
         ReplayAnswer::Superseded(_)
         | ReplayAnswer::NullEcho
+        | ReplayAnswer::RefusedByCoord(_)
         | ReplayAnswer::Cancelled(_)
         | ReplayAnswer::Conflict(_) => (ReplayVerdict::Acked, true),
         ReplayAnswer::Unconfirmed => (
@@ -1305,6 +1364,18 @@ fn coord_detail(body: &str) -> String {
     }
 }
 
+/// The one line for a replayed outcome coord refused because another device
+/// consumed the row. The direct post's callers log their own.
+fn log_consumed_by_other(rec: &ContinuationOutcomeRecord, owner: &OtherConsumer) {
+    tracing::warn!(
+        "continuation-outcome replay gate_id={} outcome={} device_id={} NOT recorded — the \
+         continuation was consumed by {owner}; the work ran on both devices; terminal, not retried",
+        rec.gate_id,
+        rec.outcome,
+        rec.device_id,
+    );
+}
+
 fn log_terminal_error(
     rec: &ContinuationOutcomeRecord,
     status: u16,
@@ -1334,6 +1405,9 @@ fn log_replay(
     is_error: bool,
     body: &str,
 ) {
+    if let ReplayAnswer::ConsumedByOther(owner) = answer {
+        return log_consumed_by_other(rec, owner);
+    }
     match verdict {
         ReplayVerdict::Retry(_) if is_error => tracing::error!(
             "continuation-outcome replay gate_id={} outcome={} device_id={} answered HTTP \
@@ -1416,6 +1490,8 @@ pub(crate) mod fake_coord {
         }
     }
 
+    /// One HTTP/1.1 request's path and JSON body; `None` if the peer closed
+    /// before sending a whole head.
     pub(crate) async fn read_request(
         sock: &mut tokio::net::TcpStream,
     ) -> Option<(String, JsonValue)> {
@@ -1937,6 +2013,143 @@ mod tests {
         let next_seq = s.lock().by_gate[&g][0].1;
         s.settle(&next, next_seq);
         assert!(!s.has_pending(g));
+    }
+
+    /// coord's typed refusal: another device consumed the row.
+    fn consumed_by_other_body(owner: Uuid) -> String {
+        json!({
+            "consumed": true,
+            "outcome_recorded": null,
+            "consumed_by_other_device": {
+                "consumed_by": owner,
+                "consumed_at": "2026-12-29T16:31:00+00:00",
+            },
+        })
+        .to_string()
+    }
+
+    /// A 200 naming another device as the consumer is terminal and names the
+    /// owner; it is not a bare null echo.
+    #[test]
+    fn a_row_consumed_by_another_device_is_terminal_and_names_the_owner() {
+        let owner = Uuid::new_v4();
+        let body = consumed_by_other_body(owner);
+        let answer = classify_replay_answer(&record(Uuid::new_v4(), "spawned", None), 200, &body);
+        assert_eq!(
+            answer,
+            ReplayAnswer::ConsumedByOther(OtherConsumer {
+                consumed_by: owner,
+                consumed_at: Some("2026-12-29T16:31:00+00:00".into()),
+            })
+        );
+        assert_eq!(
+            disposition(&answer, &body),
+            (ReplayVerdict::Acked, false),
+            "terminal, never retried"
+        );
+    }
+
+    /// A block that names no device uuid is a bare null echo; a missing or
+    /// malformed timestamp costs only the timestamp.
+    #[test]
+    fn a_malformed_consumed_by_other_device_is_a_null_echo() {
+        let rec = record(Uuid::new_v4(), "spawned", None);
+        let answer = |block: JsonValue| {
+            let body = json!({
+                "consumed": true,
+                "outcome_recorded": null,
+                "consumed_by_other_device": block,
+            });
+            classify_replay_answer(&rec, 200, &body.to_string())
+        };
+        for block in [
+            JsonValue::Null,
+            json!("a device"),
+            json!([]),
+            json!({}),
+            json!({"consumed_by": null}),
+            json!({"consumed_by": 7, "consumed_at": "2026-12-29T16:31:00Z"}),
+            json!({"consumed_by": "not-a-uuid"}),
+        ] {
+            assert_eq!(answer(block.clone()), ReplayAnswer::NullEcho, "{block}");
+        }
+        let owner = Uuid::new_v4();
+        for block in [
+            json!({"consumed_by": owner}),
+            json!({"consumed_by": owner, "consumed_at": 5}),
+        ] {
+            assert_eq!(
+                answer(block.clone()),
+                ReplayAnswer::ConsumedByOther(OtherConsumer {
+                    consumed_by: owner,
+                    consumed_at: None
+                }),
+                "{block}"
+            );
+        }
+    }
+
+    /// `consumed: false` with a string `refused` is coord's verdict and ends
+    /// the row; without one, nothing was decided and it still retries.
+    #[test]
+    fn a_tagged_consumed_false_is_terminal_and_an_untagged_one_retries() {
+        let rec = record(Uuid::new_v4(), "work_unreported", None);
+        let body = r#"{"consumed":false,"outcome_recorded":null,"refused":"abandoned_session"}"#;
+        let answer = classify_replay_answer(&rec, 200, body);
+        assert_eq!(
+            answer,
+            ReplayAnswer::RefusedByCoord("abandoned_session".into())
+        );
+        assert_eq!(disposition(&answer, body), (ReplayVerdict::Acked, true));
+
+        for body in [
+            r#"{"consumed":false}"#,
+            r#"{"consumed":false,"refused":null}"#,
+            r#"{"consumed":false,"refused":true}"#,
+            r#"{"consumed":false,"refused":{"tag":"x"}}"#,
+            r#"{"refused":"abandoned_session"}"#,
+        ] {
+            let answer = classify_replay_answer(&rec, 200, body);
+            assert_eq!(answer, ReplayAnswer::Unconfirmed, "{body}");
+            assert!(
+                matches!(disposition(&answer, body).0, ReplayVerdict::Retry(_)),
+                "{body}"
+            );
+        }
+    }
+
+    /// The replay's one line for a row another device consumed: WARN, naming
+    /// the gate, the owner and the posted outcome. The direct post leaves the
+    /// line to its caller, and still settles the written-ahead row.
+    #[test]
+    fn a_row_consumed_by_another_device_is_logged_once_with_its_owner() {
+        let gate = Uuid::new_v4();
+        let owner = Uuid::new_v4();
+        let rec = record(gate, "spawned", None);
+        let body = consumed_by_other_body(owner);
+        let answer = classify_replay_answer(&rec, 200, &body);
+        let (verdict, is_error) = disposition(&answer, &body);
+        let ((), logs) = crate::resource_guard::capture_logs(|| {
+            log_replay(&rec, 200, &answer, &verdict, is_error, &body);
+        });
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        assert!(logs.contains("WARN"), "{logs}");
+        for part in [
+            gate.to_string(),
+            owner.to_string(),
+            "outcome=spawned".into(),
+        ] {
+            assert!(logs.contains(&part), "{part} missing: {logs}");
+        }
+
+        let (inst, outbox, _d) = installed();
+        let wa = inst.write_ahead(&rec, true);
+        let (terminal, logs) = crate::resource_guard::capture_logs(|| {
+            handle_direct_answer(&inst, &wa, &rec, 200, &body)
+        });
+        assert!(terminal);
+        assert_eq!(logs, "", "the caller logs it at its own level");
+        assert!(outbox.pending().unwrap().is_empty());
     }
 
     #[test]
