@@ -307,6 +307,20 @@ all means the step did not run.
 | `proceed` | `CCFG` is a config checkout (it has the file the block probes, which only the config repo carries and which predates the checker; a `scripts/README.md` alone is another repo and refuses) that carries no checker script, and the block printed `WARNING: ... no checker on this box` | proceed, and report `closeable: UNKNOWN (no checker on this box) — finished`. A deployment property, not a failed judge: refusing here would block every finish on a box whose checkout predates the script |
 | none | no `DECISION` line: the shell printed `SID: no session id: step 0.6 did NOT run` or `CCFG: fill CCFG ...: step 0.6 did NOT run` | **the step did not run.** Never proceed past it: fill `CCFG` (or resolve the session id) and re-run this step |
 
+**Before you act on `proceed`, sort the gates the check passed with a NOTE**, once
+per gate: each `NOTE owed_state_overrides_verdict "gates" ... state=watched` line.
+A gate there with no continuation, or only a `notify_only` or cancelled one, has
+nothing to act when it clears. Sort it by `_gate-registration.md` "At session
+close the default flips" (discharged, still owed, not this session's, only a land
+watch). To arm one that is still owed, register the same predicate and anchor with
+a `run_skill` continuation that does the work, and require `has_continuation` and
+`will_dispatch` both true on read-back. After changing any gate, re-run this step
+once and act on a refusal. If the work is still owed and no gate reads back armed
+for it, do not finish: report the gate and what was tried. Otherwise go on; the
+NOTE may stay. When the id did not come
+from `$CLAUDE_CODE_SESSION_ID`, do this only after step 1a confirms it is yours,
+because the gates may be a peer's.
+
 Report the closeable axis in exactly those words and nothing else: no
 paraphrase, and no sentence of your own about whether the session can be
 closed. `/close-finished-sessions` reads any negated, conditional, hedged or
@@ -510,7 +524,7 @@ it works from any harness with no MCP client. Read the verdict from both exit co
 
 | Signal | Meaning | Action |
 |---|---|---|
-| door exit 0, read exit 0, `coord_session_id` non-null, **no** `reason`, echoing the id you sent | the id is yours | **proceed**, then apply any verdict step 0.6 held: a held `NOT_CLOSEABLE` is now yours, so do not finish |
+| door exit 0, read exit 0, `coord_session_id` non-null, **no** `reason`, echoing the id you sent | the id is yours | **proceed**, then apply any verdict step 0.6 held: a held `NOT_CLOSEABLE` is now yours, so do not finish; and do the gate sort step 0.6 postponed |
 | door exit 0, read exit 0, **any** `reason` (`session_not_owned_by_caller`, `caller_owns_no_active_session`, …) | coord answered and refused | **REFUSE** |
 | door exit 0, read exit 0, but the id echoed is not the one you sent | you are reading somebody else's answer | **REFUSE** |
 | door exit 0, read exit non-zero — `3` (no `your_session` block, an `isError` result, a body that is not JSON) or `127` (no usable JSON reader on this box: no `jq`, and the python arm finds no `envelope.py` beside `envelope.sh`) | the answer could not be read as a `your_session` block | **UNKNOWN — REFUSE** |

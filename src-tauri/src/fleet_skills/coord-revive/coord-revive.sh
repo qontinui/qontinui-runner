@@ -3469,7 +3469,7 @@ if [ $# -gt 0 ]; then
       exit 7 ;;
     13)
       rm -f "$TMPD/vhdr" "$TMPD/vdoorhdr"
-      echo "coord-revive: $VERB -> CALL_BUDGET_EXHAUSTED (the COORD_REVIVE_CALL_TIMEOUT budget of ${CALL_TIMEOUT}s was spent before the identity pre-flight over $CFG_URL could run; NOTHING was sent - re-issue with a larger budget or once the door answers faster)" >&2
+      echo "coord-revive: $VERB -> CALL_BUDGET_EXHAUSTED (the COORD_REVIVE_CALL_TIMEOUT budget of ${CALL_TIMEOUT}s was spent before the identity pre-flight over $CFG_URL could run; NOTHING was sent - re-issue with a larger budget)" >&2
       exit 1 ;;
     10)
       CFG_URL="$PX_URL"; CFG_KEY="$PX_KEY"; CFG_KEY_HEADER="$PX_KEY_HEADER"
@@ -3520,15 +3520,15 @@ if [ $# -gt 0 ]; then
     # gets here). What spent the budget is the
     # DOOR, so the verdict is the door's own (a TIMEOUT, exit 1) - "a
     # not-carried pre-flight gets the door's own verdict" - and the call was
-    # NOT sent. CALL_BUDGET_EXHAUSTED is kept for a budget spent before
-    # anything reached the door (the census).
+    # NOT sent. CALL_BUDGET_EXHAUSTED is for a budget that ran out without the
+    # door failing: before anything was sent, or while it answered late.
     rm -f "$TMPD/vhdr" "$TMPD/vdoorhdr"
     v_take_preflight_verdict
     break
   fi
   if [ "$V_BUDGET" = 0 ]; then
     rm -f "$TMPD/vhdr" "$TMPD/vdoorhdr"
-    echo "coord-revive: $VERB -> CALL_BUDGET_EXHAUSTED (the COORD_REVIVE_CALL_TIMEOUT budget of ${CALL_TIMEOUT}s was spent before the call over $CFG_URL could be sent (by the census, and by the identity pre-flight for a call that runs one); NOTHING was sent - re-issue with a larger budget or once the door answers faster)" >&2
+    echo "coord-revive: $VERB -> CALL_BUDGET_EXHAUSTED (the COORD_REVIVE_CALL_TIMEOUT budget of ${CALL_TIMEOUT}s was spent before the call over $CFG_URL could start, so the call was NOT sent - re-issue with a larger budget)" >&2
     exit 1
   fi
   CR_RPC_BUDGET="$V_BUDGET"

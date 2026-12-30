@@ -3592,6 +3592,13 @@ def zombie_live_selftest(bad):
                 pass
 
 
+def _live_tail_atom(path):
+    """`_atom` on a one-line grep wait over a real file, read live."""
+    table = {1: (0, ["/sbin/init"]), 40: (1, ["bash", "-c", "x"])}
+    pipe = [(["tail", "-n1", path], []), (["grep", "-qx", "done"], [])]
+    return _atom(table, 40, pipe, ProcFacts(table, self_pids=set()), 15)
+
+
 def end_strays_selftest(bad):
     """close_one's signalling half, end_strays(), on wait loops this test starts
     itself (Linux only; skipped elsewhere). It signals nothing but its own children
@@ -3683,6 +3690,43 @@ def end_strays_selftest(bad):
             pass
         if msg != f"; stray pid {a.pid} outlived the pane close; ended" or a.poll() is None:
             bad.append(f"end_strays did not end a recorded, unchanged stray: {msg!r}")
+        # A real file with a CR: the read must keep it visible, or grep's one line reads
+        # as two and the condition's status is wrong. Only a live read can see this.
+        n += 1
+        cr = os.path.join(d, "progress.log")
+        with open(cr, "w", encoding="utf-8", newline="") as fh:
+            fh.write("50%\rdone\n")
+        os.utime(cr, (time.time() - 7200, time.time() - 7200))
+        got = _live_tail_atom(cr)
+        if got is not None:
+            bad.append(f"a real file holding a CR was judged: {got!r}")
+        # comm is cut at 15 bytes, which can split a character: such a process must stay
+        # in the table, or a loop waiting on it reads as having no live target, and the
+        # group walk that reads every process's stat must not raise on it.
+        if os.path.exists("/bin/sleep"):
+            n += 1
+            split = os.path.join(d, "aaaaaaaaaaaaaa\u00e9")
+            try:
+                shutil.copy("/bin/sleep", split)
+                kid = subprocess.Popen([split, "3600"], start_new_session=True, stdin=subprocess.DEVNULL,
+                                       preexec_fn=die_with_parent, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except (OSError, UnicodeError):
+                kid = None  # a noexec temp dir, or a locale that cannot spell the name: not testable here
+            if kid is not None:
+                kids.append(kid)
+                for _ in range(600):
+                    try:
+                        with open(f"/proc/{kid.pid}/cmdline", "rb") as fh:
+                            if fh.read().endswith(b"3600\0"):
+                                break
+                    except OSError:
+                        pass
+                    time.sleep(0.05)
+                table = proc_table()
+                if not table or kid.pid not in table or proc_start(kid.pid) is None:
+                    bad.append(f"a process whose comm is not UTF-8 left the table: pid {kid.pid}")
+                elif not _group_is_the_loop(table, kid.pid):
+                    bad.append("the group walk misread a process whose comm is not UTF-8")
     finally:
         for kid in kids:  # this test's own children, each in its own session: never anything else
             if kid.poll() is None:
@@ -3818,6 +3862,15 @@ def stray_selftest(bad, empty_prompt=EMPTY_PROMPT_SCREEN):
                                                   dirs=set(), zombies=zs), 15)
             if got[0] is not want:
                 bad.append(f"an empty-argv child with zombies={zs}: {got}, want stray={want}")
+        # int() raises on both of these. stray_verdict would hide that as "not judged", so call the parse itself.
+        for count in ("²", "9" * 5000):
+            n += 1
+            try:
+                refused = _zero_or_negative(count)
+            except ValueError as exc:
+                refused = f"raised {type(exc).__name__}"
+            if refused is not True:
+                bad.append(f"grep -m count {count[:4]!r}: want refused, got {refused}")
         # The classifier, case by case: (want_stray, class or None, command, extra, files, start, kids).
         census = "/s/census/cargo.log"
         old, held = (now - 3 * 3600, set(), "Compiling x\n"), (now - 3 * 3600, {950}, "Compiling x\n")
@@ -3826,6 +3879,28 @@ def stray_selftest(bad, empty_prompt=EMPTY_PROMPT_SCREEN):
         esc = (f"L={census}; until grep -qE 'test result|^error|could not compile' $L || ! pgrep -f "
                "'cargo test -- zz_census' >/dev/null; do sleep 15; done; tail -8 $L")
         cases = [
+            # a condition with no grep stage: `cat` of an empty file exits 0, so the loop has ended
+            (False, None, "until cat /s/e.log >/dev/null; do sleep 5; done; ./deploy.sh", None,
+             {"/s/e.log": (now - 7200, set(), "")}, None, ()),
+            (False, None, "until tail -n1 /s/e.log >/dev/null; do sleep 5; done; ./deploy.sh", None,
+             {"/s/e.log": (now - 7200, set(), "")}, None, ()),
+            # tail -n0 prints nothing, and a \r is not a line ending to grep: neither is judged
+            (False, None, "until tail -n0 /s/a.log | grep -q done; do sleep 5; done", None,
+             {"/s/a.log": (now - 7200, set(), "x\n")}, None, ()),
+            (False, None, "while grep -qm0 x /s/a.log; do sleep 5; done; sleep 600", None,
+             {"/s/a.log": (now - 7200, set(), "x\n")}, None, ()),  # -m 0 exits 1: this loop has ended
+            # The same on a harness task file, which is exempt from "it passes now, so it can only
+            # change or go": read as a match, the old model called this ended loop frozen and stray.
+            (False, None, f"while grep -qm0 x {task}; do sleep 5; done; sleep 600", None,
+             {task: (now - 7200, set(), "x\n")}, None, ()),
+            (False, None, f"while grep -q --max-count=0 x {task}; do sleep 5; done; sleep 600", None,
+             {task: (now - 7200, set(), "x\n")}, None, ()),
+            (False, None, f"while grep -q -m 0 x {task}; do sleep 5; done; sleep 600", None,
+             {task: (now - 7200, set(), "x\n")}, None, ()),
+            (False, None, "until tail -n1 /s/a.log | grep -qx done; do sleep 5; done", None,
+             {"/s/a.log": (now - 7200, set(), "50%\rdone\n")}, None, ()),
+            (True, "b-file", "until tail -n1 /s/a.log | grep -qx done; do sleep 5; done", None,
+             {"/s/a.log": (now - 7200, set(), "50%\nnot yet\n")}, None, ()),
             # (5) a tasks/<id>.output marker wait
             (True, "b-file", twait, None, {task: old}, None, (("sleep", "20"),)),
             (False, None, twait, None, {task: held}, None, (("sleep", "20"),)),  # a process holds it open
@@ -4786,7 +4861,10 @@ def proc_table():
         if not d.isdigit():
             continue
         try:
-            stat = open(f"/proc/{d}/stat").read()
+            # bytes: a command name that is not valid UTF-8 (`comm` is cut at a fixed byte
+            # length) must not drop the process, or a live target reads as gone.
+            with open(f"/proc/{d}/stat", "rb") as fh:
+                stat = fh.read().decode(errors="replace")
             ppid = int(stat.rsplit(")", 1)[1].split()[1])
             argv = open(f"/proc/{d}/cmdline", "rb").read().decode(errors="replace").split("\0")
         except (OSError, ValueError, IndexError):
@@ -5472,7 +5550,8 @@ def proc_stat(pid):
     """/proc/<pid>/stat's fields after the command name, so index 0 is field 3
     (state): ppid is [1], pgid [2], start time in clock ticks [19]. None when unreadable."""
     try:
-        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+        with open(f"/proc/{pid}/stat", "rb") as fh:  # bytes: see proc_table
+            return fh.read().decode(errors="replace").rsplit(")", 1)[1].split()
     except (OSError, IndexError):
         return None
 
@@ -5543,6 +5622,13 @@ def posix_re(pat, ere):
     return "".join(out)
 
 
+def _zero_or_negative(count):
+    """A grep -m count that is not plainly positive: 0, 00, +0, or a negative or unread one."""
+    digits = count[1:] if count.startswith("+") else count
+    # isdigit() admits `²` and any length, and int() raises on both.
+    return not re.fullmatch(r"[0-9]{1,18}", digits) or int(digits) == 0
+
+
 def grep_spec(words):
     """(patterns, mode, icase, invert, wordx, files) of a grep command's literal
     words, or None for options this does not model."""
@@ -5562,7 +5648,13 @@ def grep_spec(words):
             name, _, val = a[2:].partition("=")
             if name in ("quiet", "silent", "count", "no-messages", "line-number", "with-filename", "no-filename",
                         "files-with-matches", "only-matching", "color", "colour", "max-count"):
-                i += name == "max-count" and not val
+                if name == "max-count":
+                    if "=" in a and not val:
+                        return None
+                    count = val or (words[i] if i < len(words) else None)
+                    if count is None or _zero_or_negative(count):
+                        return None  # -m 0 exits 1 whatever the file holds
+                    i += not val
                 continue
             flag = {"invert-match": "v", "ignore-case": "i", "word-regexp": "w", "line-regexp": "x",
                     "extended-regexp": "E", "fixed-strings": "F", "basic-regexp": "G"}.get(name)
@@ -5591,6 +5683,8 @@ def grep_spec(words):
                     i += 1
                 if f == "e":
                     pats.append(val)
+                elif _zero_or_negative(val):
+                    return None  # -m 0 exits 1 whatever the file holds
                 break
             else:
                 return None  # -f, -r, -z, -P, -L, context lines ...: not modelled
@@ -5793,7 +5887,9 @@ class ProcFacts:
         text = None
         if st.st_size <= FILE_MAX:
             try:
-                with open(path, encoding="utf-8", errors="replace") as fh:
+                # newline="": grep and tail split on \n alone, so a \r must stay visible
+                # for _atom to refuse it.
+                with open(path, encoding="utf-8", errors="replace", newline="") as fh:
                     text = fh.read()
             except OSError:
                 return None
@@ -5995,12 +6091,19 @@ def _atom(table, shell, pipe, facts, idle_min):
                 else:
                     files.append(a)
                 k += 1
+            if n == 0:
+                return None  # `tail -n0` prints nothing, and `lines[-0:]` is every line
             filters = [(base, 10 if n is None else n)]
         for words2, inputs2 in pipe[1:]:
             spec = grep_spec(words2) if exe_base(words2[0]) in PROBES else None
             if spec is None or spec[5] or inputs2:
                 return None
             filters.append(spec)
+        if not any(f[0] not in ("cat", "tail", "head") for f in filters):
+            # No grep stage. `cat` of an empty file exits 0, so "it printed nothing" is
+            # not a failed condition: a loop that really ended, now in its post-loop
+            # `sleep`, would read as still waiting.
+            return None
     else:
         return None
     if not files:
@@ -6046,8 +6149,8 @@ def _atom(table, shell, pipe, facts, idle_min):
                 and not HARNESS_TASK_FILE_RE.search(f):
             return 1, False, "b-file", f"{f} passes its test now: this waits for it to go"
         if test is None:
-            if text is None:
-                return None
+            if text is None or "\r" in text:
+                return None  # too large, or a line ending this does not model
             lines += _lines(text)
     if test is not None:
         # texts[0]: False = gone; None = present but too large to read (so not empty)
@@ -6063,10 +6166,6 @@ def _atom(table, shell, pipe, facts, idle_min):
                 return None
             lines = [ln for ln in lines if m(ln)]
         status = 0 if lines else 1
-        # A bare read that printed nothing: its status is its exit code, not its output,
-        # 0 on an empty file and 1 on a gone one. Not modelled.
-        if len(filters) == 1 and filters[0][0] in ("cat", "tail", "head") and not lines:
-            return 1, False, "b-file", f"{files[0]} reads empty: a bare read's status is not known"
         # The same wait written as a read: it passes now, so it ends only when a file
         # changes or goes (`while grep -q holder lock`), and `grep -v` waits for its
         # matching lines to go. Nothing here can rule either out.

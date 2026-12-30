@@ -1076,8 +1076,8 @@ if ($absentNames -eq 2) {
   # The old path read $null off a HEALTHY runner and then threw 'signed out?' -
   # telling the operator to sign in a runner that was already holding a valid
   # token. Fallback kept so this resolves against either envelope.
-  # Every reader with a bash or python arm goes through scripts/lib/envelope.py
-  # / envelope.sh (its docstring is where the key table lives); PowerShell has
+  # Every reader with a bash or python arm goes through .claude/skills/command-scripts/_scripts/lib/envelope.py
+  # (carried; its docstring is where the key table lives) or its shell twin envelope.sh (not carried); PowerShell has
   # no arm, so these two reads carry the marker and lint-jwt-cascade-parity
   # A3 pins their order.
   $jwt = [string]$r.data.value  # envelope-ok: PowerShell has no envelope arm; live-first order pinned by lint-jwt-cascade-parity A3

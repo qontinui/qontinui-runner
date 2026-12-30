@@ -106,9 +106,25 @@ Arguments:
 
 ### Step 1: Ensure Config is Loaded
 
+`qontinui-http.py` is carried by the `command-scripts` skill (Python 3 plus the
+`qontinui-mcp` package, installed from source). The block prints its path as
+`QH=<path>`; any later call runs that exact path:
+
 ```bash
+command_script() {  # print the path of helper $CS_REL, carried by the command-scripts skill
+  local d="$PWD" c
+  while :; do
+    c="$d/.claude/skills/command-scripts/_scripts/$CS_REL"
+    [ -f "$c" ] && { printf '%s\n' "$c"; return 0; }
+    [ "$d" = / ] && break; d=$(dirname "$d")
+  done
+  c="$HOME/.claude/skills/command-scripts/_scripts/$CS_REL"
+  [ -f "$c" ] && { printf '%s\n' "$c"; return 0; }
+  echo "command-scripts: _scripts/$CS_REL not found in .claude/skills/command-scripts/ under $PWD, any parent of it, or $HOME -- the command-scripts skill is not provisioned here" >&2
+  return 1
+}
 # Check current config
-python $PWD/qontinui-claude-config/scripts/qontinui-http.py status
+QH=$(CS_REL=qontinui-http.py command_script) && echo "QH=$QH" && python3 "$QH" status
 ```
 
 If no config is loaded, inform the user to load one first with `/run-automation`.

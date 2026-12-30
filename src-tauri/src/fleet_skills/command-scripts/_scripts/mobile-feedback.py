@@ -9,11 +9,43 @@ Usage:
     python mobile-feedback.py screenshot          # Capture screenshot
     python mobile-feedback.py logs                # Capture recent logs
     python mobile-feedback.py capture             # Capture both
-    python mobile-feedback.py watch               # Watch mode: capture on file changes
+    python mobile-feedback.py watch [N]           # Capture every N seconds (default 5)
     python mobile-feedback.py devices             # List connected devices
     python mobile-feedback.py start-emulator      # Start the default emulator
+    python mobile-feedback.py clear-logs          # Clear the logcat buffer
+
+`-s <serial>` names the device for any verb that drives one (screenshot, logs,
+capture, watch, clear-logs); without it the one ready device is used.
+
+Exit codes: 0 done; 1 an error (adb missing, wedged or failing, or an answer
+with no device listing, or an adb that exists but cannot be run, or an emulator
+that start-emulator could not bring up); 2 a usage
+error (an unknown verb, a bare -s, a watch interval that is not a positive
+integer, more than one ready device and no -s, or several ready transports
+sharing the one serial asked for, with or without -s, which -s cannot tell
+apart); 3 NO READY
+DEVICE -- adb answered, but no device (or not the `-s` one) is in state
+`device`; the line printed names what adb showed for each serial
+(`unauthorized`, `offline`, `no permissions (udev)`, or nothing attached).
+
+adb is resolved in this order: $QONTINUI_ADB, `adb` on PATH, then
+`platform-tools/adb` (`adb.exe` on Windows) under $ANDROID_HOME,
+$ANDROID_SDK_ROOT, %LOCALAPPDATA%\\Android\\Sdk, ~/AppData/Local/Android/Sdk (Windows with
+LOCALAPPDATA unset), ~/Android/Sdk,
+~/Library/Android/sdk (Android Studio's default on macOS) and
+~/.local/android-build/sdk. `devices` and the error lines name the adb chosen.
+The runner resolves adb for its `device:android` capability in the same order,
+but does not search ~/Library/Android/sdk or ~/AppData/Local/Android/Sdk, so
+where adb is only under one of those this script finds it and the runner does not. An SDK-root candidate counts only when THIS process
+may execute it (os.access X_OK), so a non-executable `adb` under an earlier root
+does not shadow a working one under a later root. That is stricter than the
+runner's test, which accepts any execute bit (mode & 0o111): an adb another
+user owns at mode 0744 is the runner's pick and is skipped here.
 """
 
+from __future__ import annotations
+
+import re
 import shutil
 import subprocess
 import sys
@@ -43,44 +75,71 @@ def ensure_dir(path: Path) -> Path:
     return path
 
 
+#: Exit code for "adb answered, and no device is ready to drive". Distinct from
+#: 1 (an error) so a caller -- `/mobile-verify` -- can tell "this box has no
+#: phone" from "the capture broke", and register a wait for a box that has one.
+NO_READY_DEVICE_EXIT = 3
+
+#: The adb state of a device that can be driven.
+READY_STATE = "device"
+
+
+def _sdk_roots() -> list[Path]:
+    """The Android SDK roots searched after PATH, in order."""
+    roots: list[Path] = []
+    for var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        value = os.environ.get(var)
+        if value:
+            roots.append(Path(value))
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        roots.append(Path(local_app_data) / "Android" / "Sdk")
+    home = Path.home()
+    # Windows with LOCALAPPDATA unset (a service or a stripped environment).
+    roots.append(home / "AppData" / "Local" / "Android" / "Sdk")
+    roots.append(home / "Android" / "Sdk")
+    roots.append(home / "Library" / "Android" / "sdk")
+    roots.append(home / ".local" / "android-build" / "sdk")
+    return roots
+
+
+def _resolve_sdk_tool(name: str, subdir: str, override_env: str | None = None) -> str:
+    """Resolve an SDK tool: the override, PATH, then `<root>/<subdir>/<name>`
+    under each SDK root (`.exe` on Windows). Falls back to the bare name, so a
+    missing tool fails at the call with a FileNotFoundError naming it."""
+    if override_env:
+        explicit = os.environ.get(override_env, "").strip()
+        if explicit:
+            return explicit
+    on_path = shutil.which(name)
+    if on_path:
+        return on_path
+    exe = f"{name}.exe" if os.name == "nt" else name
+    for root in _sdk_roots():
+        candidate = root / subdir / exe
+        if _is_runnable_file(candidate):
+            return str(candidate)
+    return name
+
+
+def _is_runnable_file(path: Path) -> bool:
+    """A regular file this process may execute. Stricter than the runner's
+    `is_runnable_file` (`src-tauri/src/mcp/adb_helper.rs`), which accepts any
+    execute bit; see the module docstring. Windows has no execute bit, so there
+    a regular file is enough."""
+    if not path.is_file():
+        return False
+    return os.name == "nt" or os.access(path, os.X_OK)
+
+
 def get_adb_path() -> str:
-    """Find ADB executable path."""
-    # Check if adb is in PATH
-    adb_in_path = shutil.which("adb")
-    if adb_in_path:
-        return adb_in_path
-
-    # Check default Android SDK locations
-    sdk_locations = [
-        Path(os.environ.get("ANDROID_HOME", "")) / "platform-tools" / "adb.exe",
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Android" / "Sdk" / "platform-tools" / "adb.exe",
-        Path.home() / "AppData" / "Local" / "Android" / "Sdk" / "platform-tools" / "adb.exe",
-    ]
-
-    for sdk_path in sdk_locations:
-        if sdk_path.exists():
-            return str(sdk_path)
-
-    return "adb"  # Fall back to PATH lookup
+    """Find the adb executable ($QONTINUI_ADB, PATH, then the SDK roots)."""
+    return _resolve_sdk_tool("adb", "platform-tools", override_env="QONTINUI_ADB")
 
 
 def get_emulator_path() -> str:
-    """Find emulator executable path."""
-    emulator_in_path = shutil.which("emulator")
-    if emulator_in_path:
-        return emulator_in_path
-
-    sdk_locations = [
-        Path(os.environ.get("ANDROID_HOME", "")) / "emulator" / "emulator.exe",
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Android" / "Sdk" / "emulator" / "emulator.exe",
-        Path.home() / "AppData" / "Local" / "Android" / "Sdk" / "emulator" / "emulator.exe",
-    ]
-
-    for sdk_path in sdk_locations:
-        if sdk_path.exists():
-            return str(sdk_path)
-
-    return "emulator"
+    """Find the emulator executable (PATH, then the SDK roots)."""
+    return _resolve_sdk_tool("emulator", "emulator")
 
 
 ADB_PATH = get_adb_path()
@@ -117,33 +176,174 @@ def run_adb(args: list[str], check: bool = True) -> subprocess.CompletedProcess:
         print(
             f"ERROR: `adb {' '.join(args)}` did not answer within its "
             f"{ADB_TIMEOUT_S}s bound. That is UNKNOWN, not an empty answer -- "
-            "adb is most likely wedged. Try `adb kill-server` and re-run."
+            "adb is most likely wedged. Try `adb kill-server` and re-run. "
+            f"(adb: {ADB_PATH})"
         )
         sys.exit(1)
-    except FileNotFoundError:
-        print(f"ERROR: ADB not found at {ADB_PATH}. Please install Android Studio and run setup-android-path.ps1")
+    except subprocess.CalledProcessError as exc:
+        said = (exc.stderr or "").strip() or (exc.stdout or "").strip() or "it printed nothing"
+        print(f"ERROR: `adb {' '.join(args)}` exited {exc.returncode}: {said} (adb: {ADB_PATH})")
         sys.exit(1)
+    except FileNotFoundError:
+        print(
+            f"ERROR: ADB not found (tried {ADB_PATH}). Install the Android SDK "
+            "platform-tools, or point $QONTINUI_ADB or $ANDROID_HOME at it."
+        )
+        sys.exit(1)
+    except OSError as exc:
+        print(
+            f"ERROR: cannot run adb at {ADB_PATH}: {exc.strerror or exc}. "
+            "Point $QONTINUI_ADB at the adb executable itself."
+        )
+        sys.exit(1)
+
+
+#: The states adb prints for a transport, besides `no permissions`.
+ADB_STATES = frozenset({
+    "authorizing", "bootloader", "connecting", "detached", "device", "host",
+    "offline", "recovery", "rescue", "sideload", "unauthorized", "unknown",
+})
+
+
+def _split_device_line(line: str) -> tuple[str, str, list[str]] | None:
+    """`(serial, state, fields)` of one listing line, or None when it is too
+    short to be one.
+
+    A serial may contain spaces (a wireless-debugging name such as
+    `adb-R58 (2)._adb-tls-connect._tcp`), so the state is found by matching
+    adb's own state words, never by position. What follows a state is only
+    `key:value` fields (or, after `no permissions`, free text), which tells the
+    state from the same word inside a serial. A line holding no known state is
+    read by position, so a state adb adds later is still reported. That reading
+    is a guess, so it never answers `device`: a line nobody understood must not
+    make a phone ready. It says `unknown` instead. `no device` is not the state
+    `device` either.
+    """
+    parts = line.split()
+    if len(parts) < 2:
+        return None
+    for i in range(1, len(parts)):
+        rest = parts[i + 1:]
+        if parts[i] == "no" and rest and rest[0].startswith("permissions"):
+            state = "no permissions"
+        elif parts[i] == READY_STATE and parts[i - 1] == "no":
+            continue
+        elif parts[i] in ADB_STATES and all(":" in field for field in rest):
+            state = parts[i]
+        else:
+            continue
+        # The serial as printed: everything before the state word.
+        before = re.match(r"\s*" + r"\s+".join([r"\S+"] * i), line)
+        return before.group(0).strip(), state, rest
+    state = "unknown" if parts[1] == READY_STATE else parts[1]
+    return parts[0], state, parts[2:]
+
+
+def parse_adb_devices(stdout: str) -> list[dict] | None:
+    """Parse `adb devices -l` output into one entry per serial, with its STATE.
+
+    `_split_device_line` finds the state. Never match the substring "device"
+    anywhere in a line: `-l` adds a `device:<name>` field, and a
+    `no permissions` line carries a `device.html` URL, so a substring test
+    reads a line's fields instead of its state and can count a phone that
+    cannot be driven as ready.
+    Lines before the `List of devices attached` header (the daemon's
+    `* daemon started successfully *`) are ignored, and so is any output that
+    has no header at all -- that returns None: adb did not answer with a
+    listing, which is UNKNOWN, never "nothing attached".
+    """
+    lines = [line.rstrip("\r").rstrip() for line in stdout.splitlines()]
+    try:
+        start = next(i for i, line in enumerate(lines) if line.strip() == "List of devices attached")
+    except StopIteration:
+        return None
+    devices = []
+    for line in lines[start + 1:]:
+        if not line.strip() or line.lstrip().startswith("*"):
+            continue
+        split = _split_device_line(line)
+        if split is None:
+            continue
+        device_id, state, fields = split
+        model = ""
+        for part in fields:
+            if part.startswith("model:"):
+                model = part.split(":", 1)[1]
+        devices.append({
+            "id": device_id,
+            "type": "emulator" if device_id.startswith("emulator") else "physical",
+            "model": model,
+            "state": state,
+        })
+    return devices
+
+
+def list_adb_devices() -> list[dict]:
+    """Every serial adb lists, in any state. Exits 1 when adb's answer carries
+    no listing at all (UNKNOWN, not "nothing attached")."""
+    result = run_adb(["devices", "-l"])
+    devices = parse_adb_devices(result.stdout)
+    if devices is None:
+        print(
+            "ERROR: `adb devices -l` answered without a device listing, so which "
+            f"devices are attached is UNKNOWN: {result.stdout.strip()[:200]!r} (adb: {ADB_PATH})"
+        )
+        sys.exit(1)
+    return devices
 
 
 def get_devices() -> list[dict]:
-    """Get list of connected devices/emulators."""
-    result = run_adb(["devices", "-l"])
-    devices = []
-    for line in result.stdout.strip().split("\n")[1:]:
-        if line.strip() and "device" in line:
-            parts = line.split()
-            device_id = parts[0]
-            device_type = "emulator" if device_id.startswith("emulator") else "physical"
-            model = ""
-            for part in parts:
-                if part.startswith("model:"):
-                    model = part.split(":")[1]
-            devices.append({
-                "id": device_id,
-                "type": device_type,
-                "model": model
-            })
-    return devices
+    """The devices ready to drive (state `device`)."""
+    return [d for d in list_adb_devices() if d["state"] == READY_STATE]
+
+
+def describe_not_ready(devices: list[dict], device_id: str | None = None) -> str:
+    """One line naming why no device (or not `device_id`) is ready. Pure."""
+    if device_id is not None:
+        match = [d for d in devices if d["id"] == device_id]
+        if not match:
+            return f"no ready device: adb does not list {device_id}"
+        return f"no ready device: {device_id} is {_state_label(match[0]['state'])}"
+    if not devices:
+        return "no ready device: adb lists nothing attached"
+    named = ", ".join(f"{d['id']} {_state_label(d['state'])}" for d in devices)
+    return f"no ready device: {named}"
+
+
+def _state_label(state: str) -> str:
+    return "no permissions (udev)" if state == "no permissions" else state
+
+
+def require_ready_device(device_id: str | None = None) -> str:
+    """The serial to capture from. Exits NO_READY_DEVICE_EXIT, before any
+    capture directory exists, when no device (or not `device_id`) is in state
+    `device`.
+
+    With no `device_id`, adb itself would pick among EVERY listed transport --
+    unauthorized and offline ones included -- and fail "more than one device"
+    mid-capture. So the one ready serial is returned and pinned with `-s`, and
+    more than one ready device exits 2: asking for `-s`, or, when every ready
+    transport reports the same serial, saying `-s` cannot tell them apart.
+    """
+    devices = list_adb_devices()
+    ready = [d for d in devices if d["state"] == READY_STATE]
+    if device_id is not None:
+        ready = [d for d in ready if d["id"] == device_id]
+    if not ready:
+        print(f"{describe_not_ready(devices, device_id)} (adb: {ADB_PATH})")
+        sys.exit(NO_READY_DEVICE_EXIT)
+    if len(ready) > 1:
+        serials = [d["id"] for d in ready]
+        if len(set(serials)) == 1:
+            print(
+                f"ERROR: {len(ready)} ready transports share the serial {serials[0]}, so -s "
+                "cannot tell them apart; disconnect all but one, or drive adb with "
+                "`-t <transport_id>` (adb devices -l) yourself"
+            )
+        else:
+            print(f"ERROR: more than one ready device ({', '.join(serials)}); name one with -s <serial>")
+        sys.exit(2)
+    return ready[0]["id"]
 
 
 def capture_screenshot(device_id: str = None, suffix: str = "") -> Path:
@@ -226,35 +426,51 @@ def capture_all(device_id: str = None) -> dict:
     return summary
 
 
-def list_emulators() -> list[str]:
-    """List available AVDs (Android Virtual Devices)."""
+def list_emulators() -> list[str] | None:
+    """The AVDs (Android Virtual Devices) defined here, or None when the list
+    could not be read -- UNKNOWN, after an ERROR line saying why. `[]` means it
+    was read and is empty."""
     try:
         result = subprocess.run(
             [EMULATOR_PATH, "-list-avds"], capture_output=True, text=True,
             timeout=EMULATOR_LIST_TIMEOUT_S,
         )
+        if result.returncode != 0:
+            said = result.stderr.strip() or result.stdout.strip() or "it printed nothing"
+            print(
+                f"ERROR: `emulator -list-avds` exited {result.returncode}, so the AVD "
+                f"list is UNKNOWN -- not empty: {said} (emulator: {EMULATOR_PATH})"
+            )
+            return None
         avds = [line.strip() for line in result.stdout.strip().split("\n") if line.strip()]
         return avds
     except subprocess.TimeoutExpired:
-        # `[]` is this function's "no AVDs are defined", and `start_emulator`
-        # prints exactly that advice ("Create one in Android Studio"). A timeout
-        # must not be answered with instructions to create something that
-        # already exists.
+        # Never `[]`: `start_emulator` answers that with "Create one in Android
+        # Studio", which is wrong advice about a list nobody read.
         print(
             f"ERROR: `emulator -list-avds` did not answer within its "
             f"{EMULATOR_LIST_TIMEOUT_S}s bound, so the AVD list is UNKNOWN -- "
-            "not empty."
+            f"not empty. (emulator: {EMULATOR_PATH})"
         )
-        return []
+        return None
     except FileNotFoundError:
-        print(f"ERROR: Emulator not found at {EMULATOR_PATH}. Please install Android Studio and run setup-android-path.ps1")
-        return []
+        print(
+            f"ERROR: Emulator not found (tried {EMULATOR_PATH}). Install the "
+            "Android SDK emulator, or point $ANDROID_HOME at the SDK."
+        )
+        return None
+    except OSError as exc:
+        print(f"ERROR: cannot run the emulator at {EMULATOR_PATH}: {exc.strerror or exc}.")
+        return None
 
 
 def start_emulator(avd_name: str = None) -> bool:
-    """Start an Android emulator."""
+    """Start an Android emulator. True only once one has booted; every False
+    has printed why."""
     avds = list_emulators()
 
+    if avds is None:
+        return False
     if not avds:
         print("No AVDs found. Create one in Android Studio: Tools > Device Manager")
         return False
@@ -309,10 +525,10 @@ def watch_mode(device_id: str = None, interval: int = 5):
         print("\nWatch mode stopped.")
 
 
-def clear_logs():
-    """Clear the logcat buffer."""
-    run_adb(["logcat", "-c"])
-    print("Logcat buffer cleared.")
+def clear_logs(device_id: str):
+    """Clear the logcat buffer of the ready device `device_id`."""
+    run_adb(["-s", device_id, "logcat", "-c"])
+    print(f"Logcat buffer cleared on {device_id}.")
 
 
 def main():
@@ -323,18 +539,39 @@ def main():
     command = sys.argv[1]
     device_id = None
 
-    # Check for -s device flag
-    if "-s" in sys.argv:
-        idx = sys.argv.index("-s")
-        if idx + 1 < len(sys.argv):
-            device_id = sys.argv[idx + 1]
+    # `-s <serial>` may sit anywhere after the command; take it out before the
+    # positional arguments (watch's interval, start-emulator's AVD) are read.
+    rest = sys.argv[2:]
+    if "-s" in rest:
+        idx = rest.index("-s")
+        if idx + 1 >= len(rest):
+            print("ERROR: -s needs a device serial")
+            sys.exit(2)
+        device_id = rest[idx + 1]
+        del rest[idx:idx + 2]
+
+    # Every argument is read before the device gate, so a usage error is
+    # reported as one (exit 2) whatever the device state.
+    interval = 5
+    if command == "watch" and rest:
+        try:
+            interval = int(rest[0])
+        except ValueError:
+            interval = 0
+        if interval < 1:
+            print(f"ERROR: the watch interval must be a positive integer of seconds, got {rest[0]!r}")
+            sys.exit(2)
+
+    if command in ("screenshot", "logs", "capture", "watch", "clear-logs"):
+        device_id = require_ready_device(device_id)
 
     if command == "devices":
-        devices = get_devices()
+        devices = list_adb_devices()
+        print(f"adb: {ADB_PATH}")
         if devices:
             print("Connected devices:")
             for d in devices:
-                print(f"  {d['id']} ({d['type']}) {d['model']}")
+                print(f"  {d['id']} ({d['type']}) {d['model']} [{_state_label(d['state'])}]")
         else:
             print("No devices connected.")
 
@@ -354,20 +591,20 @@ def main():
         capture_all(device_id)
 
     elif command == "watch":
-        interval = int(sys.argv[2]) if len(sys.argv) > 2 else 5
         watch_mode(device_id, interval)
 
     elif command == "start-emulator":
-        avd_name = sys.argv[2] if len(sys.argv) > 2 else None
-        start_emulator(avd_name)
+        avd_name = rest[0] if rest else None
+        if not start_emulator(avd_name):
+            sys.exit(1)
 
     elif command == "clear-logs":
-        clear_logs()
+        clear_logs(device_id)
 
     else:
         print(f"Unknown command: {command}")
         print(__doc__)
-        sys.exit(1)
+        sys.exit(2)
 
 
 if __name__ == "__main__":
