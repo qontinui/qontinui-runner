@@ -3000,9 +3000,13 @@ enum OutcomeAck {
     /// reads now (a `null` echo becomes `"<null>"`).
     Superseded(String),
     /// coord named ANOTHER device as the row's consumer
-    /// (`consumed_by_other_device`): our write did not land, and the work ran
-    /// on both.
+    /// (`consumed_by_other_device`): our write did not land. Whether anything
+    /// ran here is the posted outcome's to say.
     ConsumedByOther(crate::session::continuation_outcome_outbox::OtherConsumer),
+    /// coord refused the post for good, under this `refused` tag
+    /// ([`final_refusal`](crate::session::continuation_outcome_outbox::final_refusal)):
+    /// nothing was recorded, and it is not retried.
+    RefusedByCoord(String),
     /// No verdict is available: no coord base or client, a transport failure, a
     /// non-2xx, an unparseable body, or a 200 with no `outcome_recorded` field.
     /// **UNKNOWN, never "recorded"** — the transport-level cause is logged where
@@ -6319,6 +6323,14 @@ async fn post_work_unreported_fallback(
                  work_unreported not recorded; the continuation was consumed by {owner}"
             );
         }
+        // The session was abandoned by a misroute re-open, so its fallback is
+        // not an answer to the gate's current episode.
+        OutcomeAck::RefusedByCoord(tag) => {
+            info!(
+                "agent_runtime: continuation terminal_id={terminal_id} gate_id={gate_id} exited — \
+                 work_unreported refused by coord ({tag}); the gate's current episode is untouched"
+            );
+        }
         // Transport/contract failure — already logged at the POST. Say plainly
         // that the outcome is UNKNOWN rather than letting the silence read as
         // success.
@@ -6404,6 +6416,12 @@ pub(crate) async fn post_runner_restart_unreported(
             info!(
                 "agent_runtime: continuation gate_id={gate_id} lost to a runner restart — \
                  work_unreported not recorded; the continuation was consumed by {owner}"
+            );
+        }
+        OutcomeAck::RefusedByCoord(tag) => {
+            info!(
+                "agent_runtime: continuation gate_id={gate_id} lost to a runner restart — \
+                 work_unreported refused by coord ({tag}); the gate's current episode is untouched"
             );
         }
         OutcomeAck::NoVerdict => {
@@ -8414,16 +8432,21 @@ fn classify_session_binding(body: &str) -> SessionBinding {
 /// Read coord's 200 body and say whether `posted` actually landed.
 ///
 /// Pure over (`posted`, response body) so the refused / accepted / silent-coord
-/// arms are unit-testable without a live coord. A `consumed_by_other_device`
-/// block is read first ([`OutcomeAck::ConsumedByOther`]). A body with no
-/// `outcome_recorded` key, or a `null` one we cannot attribute, is
-/// [`OutcomeAck::NoVerdict`] — UNKNOWN, never "recorded".
+/// arms are unit-testable without a live coord. A final refusal
+/// ([`OutcomeAck::RefusedByCoord`]) and a `consumed_by_other_device` block
+/// ([`OutcomeAck::ConsumedByOther`]) are read first. After those, an explicit
+/// `null` in `outcome_recorded` is [`OutcomeAck::Superseded`] with `"<null>"`:
+/// coord says nothing stands. A body with no such key, or one that is neither
+/// a string nor `null`, is [`OutcomeAck::NoVerdict`] — UNKNOWN, never
+/// "recorded".
 fn classify_outcome_ack(posted: ContinuationOutcome, body: &str) -> OutcomeAck {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
         return OutcomeAck::NoVerdict;
     };
-    // Before the echo: with another device as the consumer, no echo can be
-    // about our record.
+    // Both before the echo, whose `null` says less than either.
+    if let Some(tag) = crate::session::continuation_outcome_outbox::final_refusal(&v) {
+        return OutcomeAck::RefusedByCoord(tag.to_string());
+    }
     if let Some(owner) = crate::session::continuation_outcome_outbox::other_consumer(&v) {
         return OutcomeAck::ConsumedByOther(owner);
     }
@@ -8452,7 +8475,8 @@ fn classify_outcome_ack(posted: ContinuationOutcome, body: &str) -> OutcomeAck {
 /// [`OutcomeAck::Superseded`] here is genuinely surprising — a duplicate
 /// dispatch, a foreign device holding the claim, or (rarely) a session so
 /// short-lived that the exit fallback beat this POST. An
-/// [`OutcomeAck::ConsumedByOther`] is the foreign device, named. Always `warn!`.
+/// [`OutcomeAck::ConsumedByOther`] is the foreign device, named, and an
+/// [`OutcomeAck::RefusedByCoord`] a session coord abandoned. Always `warn!`.
 async fn post_spawn_outcome(
     gate_id: uuid::Uuid,
     device_id: uuid::Uuid,
@@ -8523,7 +8547,12 @@ async fn post_spawn_outcome_via(
         ),
         OutcomeAck::ConsumedByOther(owner) => warn!(
             "agent_runtime: continuation-outcome gate_id={gate_id} NOT recorded — posted {} but \
-             the continuation was consumed by {owner}; this device's run is a duplicate",
+             the continuation was consumed by {owner}",
+            outcome.wire()
+        ),
+        OutcomeAck::RefusedByCoord(tag) => warn!(
+            "agent_runtime: continuation-outcome gate_id={gate_id} NOT recorded — coord refused \
+             {} ({tag}): the post is from a session a misroute re-open abandoned",
             outcome.wire()
         ),
         OutcomeAck::Recorded | OutcomeAck::NoVerdict => {}
@@ -29780,6 +29809,21 @@ mod tests {
             ),
             OutcomeAck::Superseded("<null>".to_string())
         );
+        // A final refusal carries its tag; an unknown tag is not one.
+        assert_eq!(
+            classify_outcome_ack(
+                Spawned,
+                r#"{"consumed":false,"outcome_recorded":null,"refused":"misrouted_session_abandoned"}"#
+            ),
+            OutcomeAck::RefusedByCoord("misrouted_session_abandoned".to_string())
+        );
+        assert_eq!(
+            classify_outcome_ack(
+                Spawned,
+                r#"{"consumed":false,"outcome_recorded":null,"refused":"a_later_coords_tag"}"#
+            ),
+            OutcomeAck::Superseded("<null>".to_string())
+        );
         // No field at all (a coord predating the echo) is UNKNOWN, never
         // "recorded".
         assert_eq!(
@@ -33616,13 +33660,10 @@ mod outcome_wiring_tests {
         )
     }
 
-    /// A `spawned` coord refuses because another device consumed the row is one
-    /// WARN line naming that device, and nothing stays queued.
-    #[test]
-    fn a_spawned_consumed_by_another_device_warns_with_the_owner() {
-        let _amb = crate::test_env::isolated_ambient();
+    /// Post `outcome` at spawn resolution, answer it with `reply`, and return
+    /// the lines logged about its gate and how many rows stayed queued.
+    fn spawn_outcome_lines(outcome: ContinuationOutcome, reply: Reply) -> (Vec<String>, usize) {
         let gate = uuid::Uuid::new_v4();
-        let owner = uuid::Uuid::new_v4();
         let (queued, logs) = block_on_captured(|| async {
             let (base, script) = fake_coord::spawn().await;
             let r = rig(base);
@@ -33630,12 +33671,12 @@ mod outcome_wiring_tests {
                 .lock()
                 .await
                 .replies
-                .insert(gate, VecDeque::from([consumed_by_other(owner)]));
+                .insert(gate, VecDeque::from([reply]));
             post_spawn_outcome_via(
                 &door(&r),
                 gate,
                 uuid::Uuid::from_u128(0xeb21_55ed),
-                ContinuationOutcome::Spawned,
+                outcome,
                 None,
                 None,
                 None,
@@ -33644,11 +33685,52 @@ mod outcome_wiring_tests {
             .await;
             pending_for(&r, gate).len()
         });
-        assert_eq!(queued, 0, "terminal: nothing left to replay");
         let lines = lines_for(&logs, gate);
-        assert_eq!(lines.len(), 1, "{logs}");
-        assert!(lines[0].contains("WARN"), "{logs}");
-        assert!(lines[0].contains(&owner.to_string()), "{logs}");
+        (lines.into_iter().map(str::to_string).collect(), queued)
+    }
+
+    /// A spawn outcome coord does not record because another device consumed the
+    /// row is one WARN line naming that device, and nothing stays queued. The
+    /// line claims no run here: `spawn_failed` gets the same answer.
+    #[test]
+    fn a_spawn_outcome_consumed_by_another_device_warns_with_the_owner() {
+        let _amb = crate::test_env::isolated_ambient();
+        for outcome in [
+            ContinuationOutcome::Spawned,
+            ContinuationOutcome::SpawnFailed,
+        ] {
+            let owner = uuid::Uuid::new_v4();
+            let (lines, queued) = spawn_outcome_lines(outcome, consumed_by_other(owner));
+            assert_eq!(queued, 0, "terminal: nothing left to replay");
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            for part in ["WARN", outcome.wire(), &owner.to_string()] {
+                assert!(lines[0].contains(part), "{part} missing: {lines:?}");
+            }
+            assert!(!lines[0].contains("duplicate"), "{lines:?}");
+        }
+    }
+
+    /// coord's final refusal of a direct post is one line carrying its tag, not
+    /// a second one reading a `<null>` echo.
+    #[test]
+    fn a_final_refusal_of_a_direct_post_is_logged_once_with_its_tag() {
+        let _amb = crate::test_env::isolated_ambient();
+        let refusal = Reply::Status(
+            200,
+            json!({
+                "consumed": false,
+                "outcome_recorded": null,
+                "refused": "misrouted_session_abandoned",
+            }),
+        );
+        let (lines, queued) = spawn_outcome_lines(ContinuationOutcome::Spawned, refusal);
+        assert_eq!(queued, 0, "terminal: nothing left to replay");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("WARN"), "{lines:?}");
+        assert!(
+            lines[0].contains("misrouted_session_abandoned"),
+            "{lines:?}"
+        );
     }
 
     /// The exit fallback's `work_unreported` refused the same way is one INFO

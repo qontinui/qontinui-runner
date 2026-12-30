@@ -1108,13 +1108,14 @@ pub enum ReplayAnswer {
     /// 2xx, and some OTHER standing value: our write did not land.
     Superseded(String),
     /// 2xx, `consumed: true`, and coord's `consumed_by_other_device` block:
-    /// another device is the row's consumer, so our outcome is not recorded.
-    /// The work ran on both (plan
+    /// another device consumed the continuation, so our outcome is not
+    /// recorded. Whether anything ran here is the posted outcome's to say: a
+    /// `spawn_failed` gets this answer too (plan
     /// `2026-12-29-a-queued-continuation-outcome-is-starved-by-heartbeat-timeouts-and-loses-to-the-stranded-reroute`,
     /// Phase 5).
     ConsumedByOther(OtherConsumer),
-    /// 2xx with `consumed: false` and a string `refused`: coord refused this
-    /// outcome for the reason the tag names, and will refuse it again.
+    /// 2xx with `consumed: false` and a `refused` tag this runner knows
+    /// ([`MISROUTED_SESSION_ABANDONED`]): coord's final answer to this record.
     RefusedByCoord(String),
     /// 2xx with `outcome_recorded: null` and no block naming the owner: a
     /// foreign consumer, a rerouted row, or a stale episode. D3's
@@ -1124,8 +1125,8 @@ pub enum ReplayAnswer {
     /// predates the echo took it.
     NoEcho,
     /// 2xx whose body is not JSON carrying `consumed: true`, and is not
-    /// [`Self::RefusedByCoord`]: nothing confirms the write landed, so it is
-    /// retried.
+    /// [`Self::RefusedByCoord`] — a `refused` tag this runner does not know
+    /// included: nothing confirms the write landed, so it is retried.
     Unconfirmed,
     /// 409 `{"error": "cancelled"}`.
     Cancelled(Option<String>),
@@ -1175,6 +1176,26 @@ pub fn other_consumer(answer: &JsonValue) -> Option<OtherConsumer> {
     })
 }
 
+/// The `refused` tag of a post coord attributed to a session that a
+/// `work_misrouted` re-open abandoned. Retrying it is wrong, not just useless.
+/// A `work_unreported` that names no session is refused because the row still
+/// owed one such fallback, and the refusal SPENDS it: the same post sent again
+/// would be accepted, and would record the abandoned session's exit on the
+/// episode that replaced it. (A post naming an abandoned session is refused
+/// every time.)
+const MISROUTED_SESSION_ABANDONED: &str = "misrouted_session_abandoned";
+
+/// The tag when coord's parsed answer is a refusal this runner knows to be
+/// final: `consumed: false` with that `refused` tag. Any other tag is `None`,
+/// so its row is retried: the row may be the only record of the consume, and a
+/// needless retry costs less than losing it. Shared by the drain and the direct
+/// post.
+pub fn final_refusal(answer: &JsonValue) -> Option<&str> {
+    let refused = answer.get("refused")?.as_str()?;
+    (answer.get("consumed")?.as_bool() == Some(false) && refused == MISROUTED_SESSION_ABANDONED)
+        .then_some(refused)
+}
+
 fn marker_matches(marker: &str, recorded: &str) -> bool {
     recorded == marker
         || recorded
@@ -1196,18 +1217,16 @@ pub fn classify_replay_answer(
 ) -> ReplayAnswer {
     let parsed: Option<JsonValue> = serde_json::from_str(body).ok();
     if (200..300).contains(&status) {
-        let consumed = parsed
+        if let Some(tag) = parsed.as_ref().and_then(final_refusal) {
+            return ReplayAnswer::RefusedByCoord(tag.to_string());
+        }
+        let confirmed = parsed
             .as_ref()
             .and_then(|v| v.get("consumed"))
-            .and_then(JsonValue::as_bool);
-        let refused = parsed
-            .as_ref()
-            .and_then(|v| v.get("refused"))
-            .and_then(JsonValue::as_str);
-        match (consumed, refused) {
-            (Some(true), _) => {}
-            (Some(false), Some(tag)) => return ReplayAnswer::RefusedByCoord(tag.to_string()),
-            _ => return ReplayAnswer::Unconfirmed,
+            .and_then(JsonValue::as_bool)
+            == Some(true);
+        if !confirmed {
+            return ReplayAnswer::Unconfirmed;
         }
         // Before the echo: with another device as the consumer, no echo can be
         // about our record.
@@ -1254,18 +1273,18 @@ pub fn classify_replay_answer(
 
 /// Map an answer onto the drain verdict, and whether it is ERROR-worthy (a
 /// terminal answer that means the consume did NOT land the way the runner
-/// recorded it, or a retry someone has to fix). `ConsumedByOther` is not: it
-/// names its owner, and gets its own WARN line ([`log_consumed_by_other`]).
-/// Pure, so the ACK/retry/drop table is pinned by a test.
+/// recorded it, or a retry someone has to fix). `ConsumedByOther` and
+/// `RefusedByCoord` are not: each says why, on its own line ([`log_replay`],
+/// or the direct post's caller). Pure, so the ACK/retry/drop table is pinned by a test.
 pub fn disposition(answer: &ReplayAnswer, body: &str) -> (ReplayVerdict, bool) {
     match answer {
         ReplayAnswer::Recorded
         | ReplayAnswer::SupersededByWork(_)
         | ReplayAnswer::NoEcho
-        | ReplayAnswer::ConsumedByOther(_) => (ReplayVerdict::Acked, false),
+        | ReplayAnswer::ConsumedByOther(_)
+        | ReplayAnswer::RefusedByCoord(_) => (ReplayVerdict::Acked, false),
         ReplayAnswer::Superseded(_)
         | ReplayAnswer::NullEcho
-        | ReplayAnswer::RefusedByCoord(_)
         | ReplayAnswer::Cancelled(_)
         | ReplayAnswer::Conflict(_) => (ReplayVerdict::Acked, true),
         ReplayAnswer::Unconfirmed => (
@@ -1369,7 +1388,20 @@ fn coord_detail(body: &str) -> String {
 fn log_consumed_by_other(rec: &ContinuationOutcomeRecord, owner: &OtherConsumer) {
     tracing::warn!(
         "continuation-outcome replay gate_id={} outcome={} device_id={} NOT recorded — the \
-         continuation was consumed by {owner}; the work ran on both devices; terminal, not retried",
+         continuation was consumed by {owner}; terminal, not retried",
+        rec.gate_id,
+        rec.outcome,
+        rec.device_id,
+    );
+}
+
+/// The one line for a replayed outcome coord refused for good
+/// ([`final_refusal`]). The direct post's callers log their own.
+fn log_refused_by_coord(rec: &ContinuationOutcomeRecord, tag: &str) {
+    tracing::warn!(
+        "continuation-outcome replay gate_id={} outcome={} device_id={} REFUSED by coord ({tag}) \
+         — it is from a session a misroute re-open abandoned, not the gate's current episode; \
+         terminal, not retried",
         rec.gate_id,
         rec.outcome,
         rec.device_id,
@@ -1405,8 +1437,10 @@ fn log_replay(
     is_error: bool,
     body: &str,
 ) {
-    if let ReplayAnswer::ConsumedByOther(owner) = answer {
-        return log_consumed_by_other(rec, owner);
+    match answer {
+        ReplayAnswer::ConsumedByOther(owner) => return log_consumed_by_other(rec, owner),
+        ReplayAnswer::RefusedByCoord(tag) => return log_refused_by_coord(rec, tag),
+        _ => {}
     }
     match verdict {
         ReplayVerdict::Retry(_) if is_error => tracing::error!(
@@ -2089,25 +2123,37 @@ mod tests {
         }
     }
 
-    /// `consumed: false` with a string `refused` is coord's verdict and ends
-    /// the row; without one, nothing was decided and it still retries.
+    /// coord's refusal of a post from an abandoned misrouted session.
+    fn abandoned_session_body() -> String {
+        json!({
+            "consumed": false,
+            "outcome_recorded": null,
+            "refused": MISROUTED_SESSION_ABANDONED,
+        })
+        .to_string()
+    }
+
+    /// The refusal tag coord means as final ends the row. Any other
+    /// `consumed: false` still retries, a tag this runner does not know
+    /// included.
     #[test]
-    fn a_tagged_consumed_false_is_terminal_and_an_untagged_one_retries() {
+    fn only_a_known_refusal_tag_is_terminal() {
         let rec = record(Uuid::new_v4(), "work_unreported", None);
-        let body = r#"{"consumed":false,"outcome_recorded":null,"refused":"abandoned_session"}"#;
-        let answer = classify_replay_answer(&rec, 200, body);
+        let body = abandoned_session_body();
+        let answer = classify_replay_answer(&rec, 200, &body);
         assert_eq!(
             answer,
-            ReplayAnswer::RefusedByCoord("abandoned_session".into())
+            ReplayAnswer::RefusedByCoord("misrouted_session_abandoned".into())
         );
-        assert_eq!(disposition(&answer, body), (ReplayVerdict::Acked, true));
+        assert_eq!(disposition(&answer, &body), (ReplayVerdict::Acked, false));
 
         for body in [
             r#"{"consumed":false}"#,
+            r#"{"consumed":false,"refused":"a_later_coords_tag"}"#,
             r#"{"consumed":false,"refused":null}"#,
             r#"{"consumed":false,"refused":true}"#,
             r#"{"consumed":false,"refused":{"tag":"x"}}"#,
-            r#"{"refused":"abandoned_session"}"#,
+            r#"{"refused":"misrouted_session_abandoned"}"#,
         ] {
             let answer = classify_replay_answer(&rec, 200, body);
             assert_eq!(answer, ReplayAnswer::Unconfirmed, "{body}");
@@ -2118,14 +2164,45 @@ mod tests {
         }
     }
 
+    /// The replay logs a final refusal once, with the tag; the direct post
+    /// leaves the line to its caller, and settles the written-ahead row.
+    #[test]
+    fn a_final_refusal_is_logged_once_with_its_tag() {
+        let rec = record(Uuid::new_v4(), "work_unreported", None);
+        let body = abandoned_session_body();
+        let answer = classify_replay_answer(&rec, 200, &body);
+        let (verdict, is_error) = disposition(&answer, &body);
+        let ((), logs) = crate::resource_guard::capture_logs(|| {
+            log_replay(&rec, 200, &answer, &verdict, is_error, &body);
+        });
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        assert!(logs.contains("misrouted_session_abandoned"), "{logs}");
+        assert!(logs.contains(&rec.gate_id.to_string()), "{logs}");
+
+        let (inst, outbox, _d) = installed();
+        let wa = inst.write_ahead(&rec, true);
+        let (terminal, logs) = crate::resource_guard::capture_logs(|| {
+            handle_direct_answer(&inst, &wa, &rec, 200, &body)
+        });
+        assert!(terminal);
+        assert_eq!(logs, "", "the caller logs it");
+        assert!(outbox.pending().unwrap().is_empty());
+    }
+
     /// The replay's one line for a row another device consumed: WARN, naming
     /// the gate, the owner and the posted outcome. The direct post leaves the
     /// line to its caller, and still settles the written-ahead row.
     #[test]
     fn a_row_consumed_by_another_device_is_logged_once_with_its_owner() {
+        for outcome in ["spawned", "spawn_failed"] {
+            assert_consumed_by_other_is_logged_once(outcome);
+        }
+    }
+
+    fn assert_consumed_by_other_is_logged_once(outcome: &str) {
         let gate = Uuid::new_v4();
         let owner = Uuid::new_v4();
-        let rec = record(gate, "spawned", None);
+        let rec = record(gate, outcome, None);
         let body = consumed_by_other_body(owner);
         let answer = classify_replay_answer(&rec, 200, &body);
         let (verdict, is_error) = disposition(&answer, &body);
@@ -2137,10 +2214,14 @@ mod tests {
         for part in [
             gate.to_string(),
             owner.to_string(),
-            "outcome=spawned".into(),
+            format!("outcome={outcome}"),
         ] {
             assert!(logs.contains(&part), "{part} missing: {logs}");
         }
+        assert!(
+            !logs.contains("both devices"),
+            "a spawn_failed ran nothing here: {logs}"
+        );
 
         let (inst, outbox, _d) = installed();
         let wa = inst.write_ahead(&rec, true);
