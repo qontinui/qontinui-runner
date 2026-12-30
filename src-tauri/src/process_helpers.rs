@@ -649,8 +649,9 @@ impl<T: std::io::Read + std::os::windows::io::AsRawHandle + Send + 'static> Wait
 /// Three bounds, because "the caller returns promptly" is not on its own a
 /// statement about what the reader keeps consuming afterwards:
 ///
-/// - **Memory** — the buffer never exceeds [`MAX_CAPTURED_BYTES`]; past that
-///   the reader drains and discards, and sets [`Self::was_truncated`].
+/// - **Memory** — the buffer never exceeds what the caller wants kept,
+///   [`MAX_CAPTURED_BYTES`] unless it named another limit; past that the reader
+///   drains and discards, and sets [`Self::was_truncated`].
 /// - **Thread** — dropping the handle sets `abandoned`, and the reader checks
 ///   it at least every [`READER_ABANDON_POLL`], so a reader outlives its call
 ///   by at most one poll no matter what still holds the write ends.
@@ -674,6 +675,11 @@ pub(crate) struct PipeDrain {
 
 impl PipeDrain {
     fn spawn<R: WaitablePipe>(pipe: Option<R>) -> Self {
+        Self::keeping(pipe, MAX_CAPTURED_BYTES)
+    }
+
+    /// [`Self::spawn`] with `most` in place of [`MAX_CAPTURED_BYTES`].
+    fn keeping<R: WaitablePipe>(pipe: Option<R>, most: usize) -> Self {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
 
@@ -716,7 +722,7 @@ impl PipeDrain {
                             match pipe.read(&mut chunk) {
                                 Ok(0) => break,
                                 Ok(n) => {
-                                    let room = MAX_CAPTURED_BYTES.saturating_sub(captured);
+                                    let room = most.saturating_sub(captured);
                                     if room < n {
                                         truncated_t.store(true, Ordering::Release);
                                     }
@@ -772,11 +778,12 @@ impl PipeDrain {
     }
 
     /// Start draining both of `child`'s captured streams — the stdout drain
-    /// first, then the stderr one — exactly as [`run_with_timeout`] does.
-    pub(crate) fn for_child(child: &mut std::process::Child) -> (Self, Self) {
+    /// first, then the stderr one — exactly as [`run_with_timeout`] does, but
+    /// keeping up to `most` bytes of each.
+    pub(crate) fn for_child(child: &mut std::process::Child, most: usize) -> (Self, Self) {
         (
-            Self::spawn(child.stdout.take()),
-            Self::spawn(child.stderr.take()),
+            Self::keeping(child.stdout.take(), most),
+            Self::keeping(child.stderr.take(), most),
         )
     }
 
@@ -879,8 +886,9 @@ pub enum Truncation {
     /// child wrote before the grace expired is present; anything it wrote after
     /// is absent and will never arrive.
     DrainGraceExpired,
-    /// The child wrote more than [`MAX_CAPTURED_BYTES`] on one stream. The
-    /// first `MAX_CAPTURED_BYTES` are present; the rest was read and discarded.
+    /// The child wrote more on one stream than is kept of it:
+    /// [`MAX_CAPTURED_BYTES`], or the limit the caller named. The first part is
+    /// present; the rest was read and discarded.
     ByteCap,
     /// No reader THREAD could be created for one of the streams, so it was
     /// never read at all. The captured bytes for it are empty — which is a
