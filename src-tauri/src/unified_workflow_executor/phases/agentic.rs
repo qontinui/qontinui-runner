@@ -21,7 +21,7 @@ use super::{
     build_compressed_iteration_history, build_execution_timing_context, build_llm_metrics,
     decode_journalled_ai_output, execute_prompt_response_mode, extract_and_preread_failure_files,
     get_active_sdk_app_name, journalled_step, preread_previously_edited_files,
-    record_phase_token_usage, record_phase_token_usage_with_cache, REFLECTION_MODE_PREAMBLE,
+    record_phase_token_usage_with_cache, REFLECTION_MODE_PREAMBLE,
 };
 use crate::step_executor::get_parent_task_id;
 

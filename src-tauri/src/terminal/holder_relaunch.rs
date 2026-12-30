@@ -159,7 +159,6 @@ pub struct HeldPane {
     pub session_id: String,
     #[serde(skip)]
     pub terminal_id: String,
-    pub page_id: String,
     pub state: HeldState,
     /// Set when `state` is `withheld`.
     pub reason: Option<WithheldReason>,
@@ -205,7 +204,6 @@ fn register(terminal_id: &str, target: &RelaunchTarget) -> Arc<AtomicBool> {
         pane: HeldPane {
             session_id: target.session_id.clone(),
             terminal_id: terminal_id.to_string(),
-            page_id: target.page_id.clone(),
             state: HeldState::Pending,
             reason: None,
         },
@@ -1084,7 +1082,6 @@ mod tests {
         let pane = HeldPane {
             session_id: "s".into(),
             terminal_id: "t".into(),
-            page_id: "p".into(),
             state: HeldState::Withheld,
             reason: Some(WithheldReason::LivenessUnknown),
         };
@@ -1092,7 +1089,6 @@ mod tests {
             serde_json::to_value(&pane).unwrap(),
             serde_json::json!({
                 "sessionId": "s",
-                "pageId": "p",
                 "state": "withheld",
                 "reason": "liveness-unknown",
             })
