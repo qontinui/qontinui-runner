@@ -1772,11 +1772,12 @@ fn parse_iso_to_unix_secs(s: &str) -> Option<i64> {
 /// whose anchor is UNDECIDED (a `node`/`bun` the registry could not settle may
 /// be the older `claude`): an unresolved anchor binds nothing.
 ///
-/// The look counts every profiled AI CLI, so the oldest one in the subtree can
-/// be another CLI's (Codex). Such a pane keeps `ai_pid: None` too
-/// ([`runs_another_cli`]): everything read through this anchor is Claude
-/// Code's own evidence, and a transcript of a `claude` in the same directory
-/// says nothing about a Codex pane.
+/// The look counts every profiled AI CLI, so a pid in the subtree can be another
+/// CLI's (Codex). Neither it nor anything it launched is an anchor
+/// ([`PaneLook::claude_anchor`]), and a pane with nothing else keeps `ai_pid: None`:
+/// everything read through this anchor is Claude Code's own evidence, and a
+/// transcript of a `claude` in the same directory says nothing about a Codex
+/// pane.
 ///
 /// An UNKNOWN snapshot ([`ProcessSnapshot::is_unknown`]: a failed read, or the
 /// last good table served `stale`) anchors NOTHING: its processes may have
@@ -1795,9 +1796,6 @@ fn anchor_live_ptys(live: &[LivePty], look: &PaneLook) -> Vec<LivePty> {
         }
         let Some(root) = pty.pid else { continue };
         if let Ok(Some((ai_pid, ai_start))) = look.claude_anchor(root) {
-            if runs_another_cli(ai_pid, look.snapshot()) {
-                continue;
-            }
             pty.ai_pid = Some(ai_pid);
             // An unknown (0) creation time is NOT an anchor — leave it None so
             // the shell-start fallback applies.
@@ -1805,19 +1803,6 @@ fn anchor_live_ptys(live: &[LivePty], look: &PaneLook) -> Vec<LivePty> {
         }
     }
     out
-}
-
-/// Whether `pid`'s image is that of a profiled CLI other than Claude Code. An
-/// image no profile claims (the `node` of an npm-installed Claude Code) is
-/// not: only Claude Code's session registry can have named such a pid as an
-/// anchor.
-fn runs_another_cli(pid: u32, snapshot: &ProcessSnapshot) -> bool {
-    snapshot
-        .names
-        .get(&pid)
-        .and_then(|image| qontinui_runner_lib::cli_profile::profile_for_program(image))
-        // Claude Code by name: it is the one CLI whose evidence the binder reads.
-        .is_some_and(|profile| profile.id != qontinui_runner_lib::cli_profile::claude::ID)
 }
 
 /// Claude anchor pid -> terminal id for every live PTY in `live` whose anchor
@@ -3586,6 +3571,40 @@ mod tests {
         assert_eq!(run("codex.exe", RegistryWitness::naming(&[])), None);
         assert_eq!(run("claude", RegistryWitness::naming(&[])), bound);
         assert_eq!(run("node", RegistryWitness::naming(&[5151])), bound);
+    }
+
+    /// An older Codex in the pane does not hide a `claude` started beside it
+    /// (Codex suspended, then `claude` in the same shell), and a `claude` the
+    /// Codex itself launched is never taken for the pane's session.
+    #[test]
+    fn a_claude_beside_an_older_codex_anchors_and_one_under_it_does_not() {
+        use crate::terminal::graceful_exit::{PaneLook, RegistryWitness};
+        let anchor = |claude_parent: u32| {
+            let mut snapshot = ProcessSnapshot {
+                stale: false,
+                ..Default::default()
+            };
+            snapshot.parent_map.insert(1, vec![4242]);
+            snapshot.parent_map.insert(4242, vec![5151]);
+            snapshot
+                .parent_map
+                .entry(claude_parent)
+                .or_default()
+                .push(6161);
+            for (pid, name, started) in [
+                (4242, "bash", 900),
+                (5151, "codex", 1_000),
+                (6161, "claude", 2_000),
+            ] {
+                snapshot.names.insert(pid, name.to_string());
+                snapshot.creation_times.insert(pid, started);
+            }
+            let look = PaneLook::over_whole_table(snapshot, RegistryWitness::naming(&[]));
+            let anchored = anchor_live_ptys(&[pty("term", Some(4242), "C:/repo")], &look);
+            (anchored[0].ai_pid, anchored[0].ai_start_unix)
+        };
+        assert_eq!(anchor(4242), (Some(6161), Some(2_000)));
+        assert_eq!(anchor(5151), (None, None));
     }
 
     /// The KEPT fallback: a claude image WAS found (`ai_pid: Some`) but its own
