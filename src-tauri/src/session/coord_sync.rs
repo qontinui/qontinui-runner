@@ -1150,9 +1150,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// one push after its budget.
 const TICK_BUDGET: Duration = Duration::from_secs(30);
 
-/// Failed attempts — counted only when coord took some OTHER row since the
-/// session's previous failure — after which a session's queue is quarantined to the sidecar rather
-/// than retried forever. With the per-session backoff (1 s doubling to
+/// Failed attempts of ONE head row — counted only when coord took some OTHER row
+/// since the session's previous failure — after which a session's queue is
+/// quarantined to the sidecar rather than retried forever. With the per-session backoff (1 s doubling to
 /// [`MAX_BACKOFF`]) this is roughly three minutes of a row coord keeps refusing
 /// while it accepts everything else.
 const QUARANTINE_AFTER_SERVING_FAILURES: u32 = 8;
@@ -1165,7 +1165,12 @@ const SERVING_WINDOW: Duration = Duration::from_secs(120);
 /// its failures happened while coord was serving other rows.
 #[derive(Debug, Clone)]
 struct SessionRetry {
+    /// Failed attempts in a row, whichever row failed: what the backoff grows
+    /// on.
     failures: u32,
+    /// Failures of the row now at the head while coord was serving others: what
+    /// quarantine counts. Zeroed when that row leaves the queue
+    /// ([`ChainOutcome::progressed`]).
     serving_failures: u32,
     next_attempt_at: Instant,
     /// [`DrainState::ack_ticks`] as of the START of the tick this session last
@@ -1673,6 +1678,14 @@ fn is_best_effort_kind(kind: &str) -> bool {
         || kind == SessionEventKind::OperatorTouchClose.as_str()
 }
 
+/// Can a failure of this kind stop its session's chain (and so be what the
+/// session's [`SessionRetry`] counts)? The others are skipped or dropped.
+fn blocks_its_chain(kind: &str) -> bool {
+    !is_best_effort_kind(kind)
+        && !is_usage_totals_kind(kind)
+        && kind != SessionEventKind::Heartbeat.as_str()
+}
+
 /// The fate of a dropped `operator_input` row, for `/health`
 /// `operatorInput.delivery` (`None` for every other kind): the emitter's own
 /// `emitted` stops at the outbox, so a drop here is otherwise invisible.
@@ -1754,12 +1767,19 @@ struct ChainOutcome {
     blocked_on: Option<String>,
     /// The row `blocked_on` is about.
     blocked_row: Option<OutboxRecord>,
+    /// A row that can block a chain ([`blocks_its_chain`]) left the queue. Rows
+    /// go in seq order, so the first such row is the one an earlier tick was
+    /// blocked on: the session is past it, and the quarantine count starts
+    /// afresh however this chain ended.
+    progressed: bool,
     /// The chain stopped because ANOTHER chain tripped the abort flag, not
-    /// because of anything about this session — its retry state is untouched.
+    /// because of anything about this session — which keeps its retry state
+    /// unless the chain [`Self::progressed`].
     aborted: bool,
     /// The chain stopped because the TICK ran out of time ([`TICK_BUDGET`]),
-    /// with rows still to push. Says nothing about this session or coord: its
-    /// retry state is untouched and the tick is no outage.
+    /// with rows still to push. Says nothing about this session or coord: the
+    /// tick is no outage, and the session keeps its retry state unless the
+    /// chain [`Self::progressed`].
     budget_stopped: bool,
     /// The chain handed at least one row to [`push_record`]. False only when it
     /// stopped before its first row.
@@ -1815,6 +1835,7 @@ async fn push_chain_until(
         had_transport_error: false,
         blocked_on: None,
         blocked_row: None,
+        progressed: false,
         aborted: false,
         budget_stopped: false,
         attempted: false,
@@ -2075,6 +2096,8 @@ async fn push_chain_until(
                 }
             }
         }
+        // Every arm that leaves the row queued has continued or broken out.
+        out.progressed |= blocks_its_chain(&rec.event_kind);
     }
 
     out.attempts = attempts;
@@ -2655,9 +2678,20 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
             continue;
         }
         match outcome.blocked_on {
-            Some(err) => blocked.push((outcome.session_id, err, outcome.blocked_row)),
-            None if !outcome.aborted && !outcome.budget_stopped => {
-                // Ran to the end: whatever blocked it before has cleared.
+            Some(err) => {
+                if outcome.progressed {
+                    // A later row failed. Added to the old row's count,
+                    // unrelated blips with progress between them would
+                    // quarantine a healthy session. The backoff
+                    // (`SessionRetry::failures`) does carry over.
+                    if let Some(retry) = state.retry.get_mut(&outcome.session_id) {
+                        retry.serving_failures = 0;
+                    }
+                }
+                blocked.push((outcome.session_id, err, outcome.blocked_row));
+            }
+            None if outcome.progressed || !(outcome.aborted || outcome.budget_stopped) => {
+                // Past the row that blocked it before, or run to the end.
                 state.retry.remove(&outcome.session_id);
             }
             None => {}
