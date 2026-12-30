@@ -688,6 +688,7 @@ pub(crate) fn claim_after_pass() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::condition_secrets::test_support::LogCapture;
     use axum::{
         extract::{Path, State},
         http::{HeaderMap, StatusCode},
@@ -1337,13 +1338,7 @@ mod tests {
             }
         }
 
-        let capture = Capture::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(capture.clone())
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let capture = LogCapture::start();
 
         for (status, body, want) in [
             (503, "{}", PassResult::RedeemDeferred),
@@ -1377,7 +1372,7 @@ mod tests {
             assert_eq!(state.held.is_some(), want == PassResult::RedeemDeferred);
         }
 
-        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let logs = capture.text();
         assert_eq!(logs.matches("<code>").count(), 3, "{logs}");
         assert!(!logs.to_uppercase().contains(CODE), "leaked: {logs}");
     }
@@ -1499,39 +1494,12 @@ mod tests {
         assert!(!out.to_lowercase().contains("q7xk2p"), "{out}");
     }
 
-    /// A `MakeWriter` that appends every formatted log line to a shared buffer.
-    #[derive(Clone, Default)]
-    struct Capture(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Capture {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
-        type Writer = Capture;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
     /// Neither the pair code nor the anchor token may appear in any log line, on
     /// the success path or on a failed redeem whose error embeds the code.
     /// Current-thread runtime, so the thread-local subscriber sees every poll.
     #[tokio::test(flavor = "current_thread")]
     async fn the_code_and_the_token_never_reach_the_logs() {
-        let capture = Capture::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(capture.clone())
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
+        let capture = LogCapture::start();
 
         let web = spawn_web(StatusCode::OK, Some(serde_json::json!({"code": CODE})));
         let anchor = device_jwt(DID, now_unix() - 600);
@@ -1543,7 +1511,7 @@ mod tests {
         let r = run_pass(EXPIRED, &mut PollState::default(), Instant::now(), &io).await;
         assert_eq!(r, PassResult::RedeemFailed);
 
-        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let logs = capture.text();
         assert!(
             logs.contains("pending_redeem"),
             "the capture saw the module's lines: {logs}"
