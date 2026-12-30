@@ -1844,13 +1844,33 @@ impl PaneLook {
     /// correlation anchor the session binder and account migration use. When
     /// several live there (a resume relaunched `claude` under the same
     /// shell), the oldest is the session that has been running. A known
-    /// (`> 0`) time sorts before an unknown one. `Ok(None)` when the subtree
-    /// hosts no `claude`; `Err` (undecided) when [`Self::claude_pids`] is, since
-    /// an unsettled pid may be the older `claude`.
+    /// (`> 0`) time sorts before an unknown one.
+    ///
+    /// [`Self::claude_pids`] counts every profiled AI CLI; an anchor is Claude
+    /// Code only. A pid of another CLI ([`runs_another_cli`]) is not one, and
+    /// neither is anything it launched: a `claude` under a Codex pane is that
+    /// Codex's child, while one started beside a suspended Codex is the pane's
+    /// own.
+    ///
+    /// `Ok(None)` when the subtree hosts no such `claude`; `Err` (undecided)
+    /// when [`Self::claude_pids`] is, since an unsettled pid may be the older
+    /// `claude`.
     pub fn claude_anchor(&self, root_pid: u32) -> Result<Option<(u32, i64)>, String> {
-        Ok(self
-            .claude_pids(root_pid)?
+        let pids = self.claude_pids(root_pid)?;
+        let mut under_another = std::collections::HashSet::new();
+        let mut queue: Vec<u32> = pids
+            .iter()
+            .copied()
+            .filter(|&pid| runs_another_cli(pid, &self.snapshot))
+            .collect();
+        while let Some(pid) = queue.pop() {
+            if under_another.insert(pid) {
+                queue.extend(self.snapshot.parent_map.get(&pid).into_iter().flatten());
+            }
+        }
+        Ok(pids
             .into_iter()
+            .filter(|pid| !under_another.contains(pid))
             .map(|pid| {
                 (
                     pid,
@@ -1871,6 +1891,19 @@ impl PaneLook {
             )
         })
     }
+}
+
+/// Whether `pid`'s image is that of a profiled CLI other than Claude Code. An
+/// image no profile claims (the `node` of an npm-installed Claude Code) is
+/// not: only Claude Code's session registry can have named such a pid as an
+/// anchor.
+fn runs_another_cli(pid: u32, snapshot: &ProcessSnapshot) -> bool {
+    snapshot
+        .names
+        .get(&pid)
+        .and_then(|image| qontinui_runner_lib::cli_profile::profile_for_program(image))
+        // Claude Code by name: the anchor keys reads of Claude Code's own evidence.
+        .is_some_and(|profile| profile.id != qontinui_runner_lib::cli_profile::claude::ID)
 }
 
 /// Child → parent, inverted once from the snapshot's parent → children index.

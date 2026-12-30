@@ -6820,6 +6820,26 @@ mod tests {
         );
     }
 
+    /// The old writer of a pane holding a suspended Codex and a newer `claude`
+    /// is the `claude`: only it writes the transcript the sync waits on.
+    #[test]
+    fn an_older_codex_in_the_pane_is_not_the_old_writer() {
+        use crate::terminal::graceful_exit::{PaneLook, RegistryWitness};
+        let mut snap = npm_pane_table();
+        snap.names.insert(50, "codex".to_string());
+        snap.parent_map.insert(5, vec![50, 60]);
+        snap.names.insert(60, "claude".to_string());
+        snap.creation_times.insert(60, 1_100);
+        let look = PaneLook::over_whole_table(snap, RegistryWitness::naming(&[]));
+        assert_eq!(
+            pane_claude_anchor(&look, 5),
+            Some(ProcIdentity {
+                pid: 60,
+                started_at: 1_100
+            })
+        );
+    }
+
     /// The follow-up reads the transcript tail only when the delta sync's
     /// report proves the old writer gone. Mutation check: widening
     /// `writer_proven_gone` to `WriterNotGone` (or to any gate) fails here.
