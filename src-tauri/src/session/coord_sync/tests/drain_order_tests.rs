@@ -1,6 +1,6 @@
-// Drain-level tests of which chains a tick runs first (plan
+// Drain-level tests of which chains a tick runs first, and for how long (plan
 // `2026-12-29-a-queued-continuation-outcome-is-starved-by-heartbeat-timeouts-and-loses-to-the-stranded-reroute`,
-// Phase 1). A child of `coord_sync::tests`, so it drives the real drain
+// Phases 1 and 2). A child of `coord_sync::tests`, so it drives the real drain
 // without growing `coord_sync.rs`. The pure ordering rules have their own tests
 // in `session::drain_order`.
 
@@ -24,6 +24,7 @@ enum Answer {
     DropAndRelease,
     Ok,
     OkAfterDrop,
+    OkAfter(Duration),
 }
 
 /// Every request path the fake has read, in arrival order.
@@ -61,6 +62,7 @@ async fn spawn_ruled_coord(
                     Answer::OkAfterDrop => {
                         let _ = released.wait_for(|open| *open).await;
                     }
+                    Answer::OkAfter(delay) => tokio::time::sleep(delay).await,
                 }
                 let body = r#"{"consumed":true,"outcome_recorded":"spawned"}"#;
                 let reply = format!(
@@ -439,4 +441,154 @@ async fn a_cursor_whose_session_has_gone_does_not_reset_the_rotation() {
         .count();
     assert_eq!(early, 0, "the rotation restarted from the first session");
     assert_eq!(count(&paths, &sessions[20].to_string()), 1);
+}
+
+/// How long the slow fake takes over each push, and the budget its ticks get.
+const SLOW_PUSH: Duration = Duration::from_millis(400);
+const SMALL_BUDGET: Duration = Duration::from_millis(500);
+
+/// A [`rig`] whose ticks get [`SMALL_BUDGET`].
+fn budget_rig(base: String) -> Rig {
+    let mut r = rig(base.clone());
+    r.coord = CoordSync::new_for_test_with_tick_budget(r.outbox.clone(), base, SMALL_BUDGET);
+    r
+}
+
+fn retry_due_now(failures: u32, serving_failures: u32) -> SessionRetry {
+    SessionRetry {
+        failures,
+        serving_failures,
+        next_attempt_at: Instant::now(),
+        failed_at_ack_tick: 0,
+        unconfirmed_finish: None,
+    }
+}
+
+/// A tick against a slow coord stops starting rows at its budget, so an outcome
+/// queued while it ran is among the NEXT tick's first requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_tick_ends_on_its_budget_and_the_next_one_serves_a_new_outcome() {
+    let _amb = crate::test_env::isolated_ambient();
+    let (base, paths) = spawn_ruled_coord(|_| Answer::OkAfter(SLOW_PUSH)).await;
+    let r = budget_rig(base);
+    heartbeats(&r.outbox, &low_sessions(60));
+
+    let mut state = DrainState::default();
+    let started = Instant::now();
+    let gate = Uuid::new_v4();
+    let queue_mid_tick = async {
+        while paths.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        queue_outcome(&r.outbox, gate);
+    };
+    tokio::join!(drain_tick(&r.coord.inner, &mut state), queue_mid_tick);
+    let elapsed = started.elapsed();
+    let first_tick = paths.lock().unwrap().len();
+
+    // Two rounds of eight fit: they start at 0 and 400 ms, and the third would
+    // start past the 500 ms budget.
+    assert!(
+        first_tick <= 2 * MAX_CONCURRENT_PUSH_CHAINS,
+        "the tick kept starting chains past its budget: {first_tick} of 60 pushed"
+    );
+    // The whole backlog takes eight rounds, 3.2 s; the slack is for a loaded box.
+    assert!(
+        elapsed < SMALL_BUDGET + SLOW_PUSH + Duration::from_secs(1),
+        "the tick outlasted its budget plus one push: {elapsed:?}"
+    );
+
+    drain_tick(&r.coord.inner, &mut state).await;
+    let all = paths.lock().unwrap().clone();
+    assert!(
+        all[first_tick..]
+            .iter()
+            .take(MAX_CONCURRENT_PUSH_CHAINS)
+            .any(|p| p.contains(&gate.to_string())),
+        "the outcome queued during the slow tick was not among the next tick's first requests"
+    );
+}
+
+/// A budget stop is not a failure: the tick is no outage, and a stopped chain
+/// (one stopped mid-way, one never started) keeps its rows and its exact retry
+/// state, one failure short of quarantine. The next tick resumes at the first
+/// session that got no request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_budget_stop_leaves_rows_and_retry_state_and_the_rotation_resumes() {
+    let _amb = crate::test_env::isolated_ambient();
+    let (base, paths) = spawn_ruled_coord(|_| Answer::OkAfter(SLOW_PUSH)).await;
+    let r = budget_rig(base);
+    let sessions = low_sessions(60);
+    let (midway, unstarted) = (sessions[0], sessions[59]);
+    let m = Uuid::new_v4();
+    for _ in 0..5 {
+        r.outbox
+            .record(
+                m,
+                midway,
+                SessionEventKind::StateChange,
+                json!({ "state": "active" }),
+            )
+            .unwrap();
+    }
+    heartbeats(&r.outbox, &sessions[1..]);
+    let nearly = QUARANTINE_AFTER_SERVING_FAILURES - 1;
+    let mut state = DrainState::default();
+    for sid in [midway, unstarted] {
+        state.retry.insert(sid, retry_due_now(9, nearly));
+    }
+
+    let tick = drain_tick(&r.coord.inner, &mut state).await;
+
+    assert!(tick.budget_stops > 0, "precondition: the budget ran out");
+    assert_eq!(state.budget_stops, tick.budget_stops);
+    assert!(!tick.outage, "running out of time is not an outage");
+    assert!(tick.ran_any);
+    let sent = count(&paths, &midway.to_string());
+    assert!((1..5).contains(&sent), "stopped mid-way: {sent} of 5 sent");
+    assert_eq!(pending_of(&r.outbox, midway).len(), 5 - sent);
+    assert_eq!(pending_of(&r.outbox, unstarted).len(), 1);
+    assert_eq!(count(&paths, &unstarted.to_string()), 0);
+    for sid in [midway, unstarted] {
+        let retry = &state.retry[&sid];
+        assert_eq!((retry.failures, retry.serving_failures), (9, nearly));
+    }
+    assert!(state.quarantined.is_empty());
+
+    let reached = sessions
+        .iter()
+        .take_while(|s| count(&paths, &s.to_string()) > 0)
+        .count();
+    assert_eq!(state.cursor, session_key(sessions[reached - 1]));
+    let before = paths.lock().unwrap().len();
+    drain_tick(&r.coord.inner, &mut state).await;
+    let next: HashSet<String> = paths.lock().unwrap()[before..]
+        .iter()
+        .take(MAX_CONCURRENT_PUSH_CHAINS)
+        .cloned()
+        .collect();
+    let want: HashSet<String> = sessions[reached..reached + MAX_CONCURRENT_PUSH_CHAINS]
+        .iter()
+        .map(|s| format!("/sessions/{s}"))
+        .collect();
+    assert_eq!(next, want, "resumes at the first session with no request");
+}
+
+/// A tick that finishes inside its budget is unchanged: every row goes out, no
+/// stop is counted, and a chain that ran to its end clears its retry state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tick_inside_its_budget_is_unchanged() {
+    let _amb = crate::test_env::isolated_ambient();
+    let (base, paths) = spawn_ruled_coord(|_| Answer::Ok).await;
+    let r = rig(base);
+    let sessions = low_sessions(20);
+    heartbeats(&r.outbox, &sessions);
+    let mut state = DrainState::default();
+    state.retry.insert(sessions[3], retry_due_now(2, 0));
+    let tick = drain_tick(&r.coord.inner, &mut state).await;
+    assert_eq!(paths.lock().unwrap().len(), 20);
+    assert_eq!((tick.budget_stops, state.budget_stops), (0, 0));
+    assert!(!tick.outage);
+    assert!(state.retry.is_empty());
+    assert!(r.outbox.pending().unwrap().is_empty());
 }
