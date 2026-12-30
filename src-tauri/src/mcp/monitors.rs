@@ -8,6 +8,7 @@ use std::sync::Arc;
 use tauri::Manager;
 
 use crate::mcp::types::{api_error, ApiResponse, ApiState, MonitorInfoResponse, MonitorsResponse};
+use crate::screen::library_order::in_library_order;
 
 // ============================================================================
 // Handlers
@@ -34,6 +35,7 @@ pub async fn get_monitors(
             Json(api_error(format!("Failed to get monitors: {}", e))),
         )
     })?;
+    let monitors = in_library_order(monitors);
 
     let primary_monitor = window.current_monitor().map_err(|e| {
         (

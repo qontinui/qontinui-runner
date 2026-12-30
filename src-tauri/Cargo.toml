@@ -380,6 +380,7 @@ zbus = "4"
 # Same reason: `gtk_window_get_size` is the inverse of the resize tao applies.
 gtk = "0.18"
 webkit2gtk = { version = "=2.0.2", features = ["v2_34"] }
+x11rb = { version = "0.13", features = ["randr"] }  # RandR monitor names, for the library's monitor order
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"  # SIGTERM/SIGKILL via libc::kill in cfg(not(windows)) blocks
