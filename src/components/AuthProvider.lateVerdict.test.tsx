@@ -15,6 +15,7 @@ import type { AuthContextValue, AuthStatus } from "../types";
 type Handler = (e: { payload: unknown }) => void;
 const listeners = new Map<string, Set<Handler>>();
 const invokeMock = vi.fn();
+let tier: string;
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: (cmd: string, args?: unknown) => invokeMock(cmd, args),
@@ -29,7 +30,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 }));
 vi.mock("@/hooks/useRunnerTier", () => ({
   useRunnerTier: () => ({
-    tier: "qontinui_account",
+    tier,
     tierKnown: true,
     loading: false,
     error: null,
@@ -71,6 +72,18 @@ const push = (probeToken: string, status: AuthStatus) =>
       handler({ payload: { probe_token: probeToken, status } });
     }
   });
+const render = () =>
+  act(async () =>
+    root.render(
+      <AuthProvider>
+        <Capture />
+      </AuthProvider>,
+    ),
+  );
+const switchTier = (next: string) => {
+  tier = next;
+  return render();
+};
 const stillChecking = () => auth.loading || auth.authResolving || auth.authProbeUnresolved;
 
 beforeEach(async () => {
@@ -85,14 +98,9 @@ beforeEach(async () => {
       probes.push({ token: args!.probeToken, reply: resolve });
     });
   });
+  tier = "qontinui_account";
   root = createRoot(document.createElement("div"));
-  await act(async () =>
-    root.render(
-      <AuthProvider>
-        <Capture />
-      </AuthProvider>,
-    ),
-  );
+  await render();
 });
 
 afterEach(async () => {
@@ -172,6 +180,36 @@ describe("AuthProvider with slow or missing replies", () => {
     await reply(probes[1]!, SIGNED_IN);
     expect(auth.authStatus?.authenticated).toBe(false);
     await reply(probes[2]!, SIGNED_IN);
+    expect(auth.authStatus?.authenticated).toBe(true);
+  });
+
+  it("keeps re-checking when an overlapping probe was answered by event before the sign-out", async () => {
+    await reply(probes[0]!, SIGNED_IN);
+    await act(async () => void auth.logout());
+    await act(async () => void window.dispatchEvent(new Event("runner-tier-changed")));
+    await push(probes[1]!.token, SIGNED_IN_NO_PROFILE);
+    await act(async () => finishLogout());
+    expect(probes.length).toBe(3);
+    // The same probe's reply may predate the sign-out, so it settles nothing:
+    // the re-check must still be retried when its own answer never comes.
+    await reply(probes[1]!, SIGNED_IN);
+    await advance(60_000);
+    expect(probes.length).toBeGreaterThan(3);
+    await reply(probes.at(-1)!, { ...SIGNED_IN, authenticated: false, user: null });
+    expect(auth.authStatus?.authenticated).toBe(false);
+  });
+
+  it("does not return to checking when a tier switch re-probes a signed-in runner", async () => {
+    await reply(probes[0]!, SIGNED_IN);
+    await switchTier("local");
+    await act(async () => void window.dispatchEvent(new Event("runner-tier-changed")));
+    await switchTier("qontinui_account");
+    expect(probes.length).toBe(3);
+    await reply(probes[1]!, SIGNED_IN);
+    // The newest probe never answers; the signed-in verdict already stands.
+    await advance(120_000);
+    expect(probes.length).toBe(3);
+    expect(stillChecking()).toBe(false);
     expect(auth.authStatus?.authenticated).toBe(true);
   });
 
