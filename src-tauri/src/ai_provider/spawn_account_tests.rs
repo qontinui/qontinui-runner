@@ -107,8 +107,8 @@ fn write_roster(mode: AccountSelectionMode, dirs: &[String], config_dir: Option<
 
 /// What the spawn seams decide: the production resolution, pick included, then
 /// the refusal helper.
-fn the_spawn_would_proceed(rt: &tokio::runtime::Runtime) -> bool {
-    let resolved = rt.block_on(crate::agent_runtime::resolve_account_for_spawn(None));
+async fn the_spawn_would_proceed() -> bool {
+    let resolved = crate::agent_runtime::resolve_account_for_spawn(None).await;
     spawn_account_refusal(resolved.dir.as_deref()).is_none()
 }
 
@@ -247,7 +247,7 @@ fn spawn_account_ready_agrees_with_the_spawn_across_the_whole_table() {
                         );
                         assert_eq!(ready, expected, "spawn_account_ready: {case}");
                         assert_eq!(
-                            the_spawn_would_proceed(&rt),
+                            rt.block_on(the_spawn_would_proceed()),
                             ready,
                             "the spawn disagreed: {case}"
                         );
