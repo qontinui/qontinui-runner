@@ -281,6 +281,32 @@ mod route_registration_tests {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
+    /// The type list of a router that has one, `<S: AsRef<T>>` or `<()>`. The
+    /// shortest: a greedy one would run on to the `>()` of the next call.
+    const TYPE_LIST: &str = r"<(?:[^()]|\(\s*\))*?>";
+
+    /// The definition of a router, with or without type parameters:
+    /// `pub fn routes()`, `pub fn routes<S: Clone>()`.
+    ///
+    /// Anchored to a line start so a doc comment QUOTING `pub fn routes()`
+    /// cannot register a module that defines no such thing.
+    pub(super) fn routes_definition() -> regex::Regex {
+        regex::Regex::new(&format!(
+            r"(?m)^\s*pub(?:\(crate\)|\(super\))?\s+fn\s+routes\s*(?:{TYPE_LIST}\s*)?\("
+        ))
+        .expect("static pattern")
+    }
+
+    /// Whether `code` merges the router of `family`: `.merge(f::routes())` or,
+    /// naming the type, `.merge(f::routes::<S>())`.
+    pub(super) fn merges_routes_of(code: &str, family: &str) -> bool {
+        regex::Regex::new(&format!(
+            r"\.merge\(\s*{family}::routes\s*(?:::\s*{TYPE_LIST}\s*)?\(\s*\)\s*\)"
+        ))
+        .expect("static pattern")
+        .is_match(code)
+    }
+
     /// The name a module is spelled with at a call site: the file stem, or the
     /// DIRECTORY name for a `mod.rs`. `ui_bridge/mod.rs` is merged as
     /// `ui_bridge::routes()` and never as `mod::routes()`.
@@ -361,16 +387,16 @@ mod route_registration_tests {
     /// tree and shown to fail, rather than only against the healthy one where
     /// a broken control and a working one look identical.
     fn unmounted_modules(sources: &BTreeMap<PathBuf, String>) -> Vec<String> {
-        // Anchored to a line start so a doc comment QUOTING `pub fn routes()`
-        // cannot register a module that defines no such thing.
-        let defines = regex::Regex::new(r"(?m)^\s*pub(?:\(crate\)|\(super\))?\s+fn\s+routes\s*\(")
-            .expect("static pattern");
+        let defines = routes_definition();
         // Any `<module>::routes()` call site, however it is qualified:
-        // `ai::routes()`, `crate::mcp::tauri_proxy::routes()`, and the arm of a
-        // conditional merge alike — `trace_api` is mounted inside an `if`, so
-        // matching only `.merge(<name>::routes())` would call it unmounted.
-        let references =
-            regex::Regex::new(r"\b([a-z_][a-z_0-9]*)::routes\s*\(\s*\)").expect("static pattern");
+        // `ai::routes()`, `crate::mcp::tauri_proxy::routes()`, one that names
+        // its type, `ai::routes::<S>()`, and the arm of a conditional merge
+        // alike — `trace_api` is mounted inside an `if`, so matching only
+        // `.merge(<name>::routes())` would call it unmounted.
+        let references = regex::Regex::new(&format!(
+            r"\b([a-z_][a-z_0-9]*)::routes\s*(?:::\s*{TYPE_LIST}\s*)?\(\s*\)"
+        ))
+        .expect("static pattern");
 
         let mut definitions: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         let mut referenced_in: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
@@ -409,8 +435,7 @@ mod route_registration_tests {
     /// silently matched nothing would leave every assertion below passing
     /// forever while testing nothing at all.
     fn definition_count(sources: &BTreeMap<PathBuf, String>) -> usize {
-        let defines = regex::Regex::new(r"(?m)^\s*pub(?:\(crate\)|\(super\))?\s+fn\s+routes\s*\(")
-            .expect("static pattern");
+        let defines = routes_definition();
         sources
             .iter()
             .filter(|(_, text)| defines.is_match(&strip_comments(text)))
@@ -522,5 +547,32 @@ mod route_registration_tests {
             "fn build() { let _ = crate::mcp::lonely::routes(); }\n".to_string(),
         );
         assert!(unmounted_modules(&sources).is_empty());
+    }
+
+    /// A router with type parameters is a router. `fleet_capacity_api` is
+    /// written `routes<S: …>()`, and this control did not see it: deleting its
+    /// `.merge` would have passed.
+    #[test]
+    fn a_router_with_type_parameters_is_seen() {
+        let mut sources: BTreeMap<PathBuf, String> = BTreeMap::new();
+        for name in ["lonely", "lonelier"] {
+            sources.insert(
+                PathBuf::from(format!("src/mcp/{name}.rs")),
+                "pub fn routes<S: AsRef<str> + 'static>() -> Router<S> {\n    Router::new()\n}\n"
+                    .to_string(),
+            );
+        }
+        assert_eq!(definition_count(&sources), 2);
+        assert_eq!(unmounted_modules(&sources), ["lonelier", "lonely"]);
+
+        // Two calls in a row: the type list of the first has to end before the
+        // second begins.
+        let calls = "let a = lonely::routes::<Arc<T>>(); let b = lonelier::routes::<()>();";
+        sources.insert(PathBuf::from("src/mcp_api.rs"), calls.to_string());
+        assert!(unmounted_modules(&sources).is_empty());
+
+        let merge = "Router::new().merge(lonely::routes::<Arc<T>>())";
+        assert!(merges_routes_of(merge, "lonely"));
+        assert!(!merges_routes_of(merge, "only") && !merges_routes_of(calls, "lonely"));
     }
 }
