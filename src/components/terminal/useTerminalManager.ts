@@ -128,7 +128,6 @@ export type RelaunchWithheldReason =
  */
 export interface HeldRelaunch {
   sessionId: string;
-  pageId: string;
   state: "pending" | "withheld" | "released";
   reason: Exclude<RelaunchWithheldReason, "restore-declined"> | null;
 }

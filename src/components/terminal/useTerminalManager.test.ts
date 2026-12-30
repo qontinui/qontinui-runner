@@ -677,7 +677,6 @@ describe("applyHeldBanners", () => {
   const held = (state: "pending" | "withheld" | "released") => ({
     t: {
       sessionId: "s",
-      pageId: "p",
       state,
       reason: state === "withheld" ? ("still-hosted" as const) : null,
     },

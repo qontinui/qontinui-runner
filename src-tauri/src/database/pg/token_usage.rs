@@ -13,12 +13,12 @@ pub struct PhaseSpendTotals {
     pub phase: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
-    /// Integer cents, as stored. `phase_token_usage.cost_cents` is a bigint and
+    /// Integer cents. `phase_token_usage.cost_cents` is a bigint and
     /// the writer ROUNDS to the nearest cent (`f64::round`, not truncation),
     /// so a call under half a cent contributes 0 while one just over it
-    /// contributes 1. This total is therefore an approximation in both
-    /// directions, not a floor. The sub-cent figure lives in `cost_microusd`,
-    /// which this reload does not read.
+    /// contributes 1. The reload therefore sums the sub-cent `cost_microusd`
+    /// (falling back to `cost_cents` on rows without it) and rounds once, over
+    /// the whole phase.
     ///
     /// Per row the figure is either the CLI-REPORTED cost (`cost_source =
     /// 'reported'`) or an ESTIMATE (`'estimated'`): `record_phase_token_usage_with_cache`
@@ -309,7 +309,7 @@ impl PgDb {
                 r#"SELECT phase,
                           COALESCE(SUM(input_tokens), 0)::bigint  AS total_input_tokens,
                           COALESCE(SUM(output_tokens), 0)::bigint AS total_output_tokens,
-                          COALESCE(SUM(cost_cents), 0)::bigint    AS total_cost_cents
+                          COALESCE(ROUND(SUM(COALESCE(cost_microusd, cost_cents::bigint * 10000)) / 10000.0), 0)::bigint AS total_cost_cents
                    FROM phase_token_usage
                    WHERE task_run_id = $1
                    GROUP BY phase"#,
