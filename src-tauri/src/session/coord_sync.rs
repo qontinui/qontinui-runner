@@ -946,9 +946,10 @@ pub(crate) struct SessionOutboxHealth {
     pub dispatch_reports_pending: u64,
     /// `recorded_at` of the oldest of them.
     pub oldest_dispatch_report_at: Option<DateTime<Utc>>,
-    /// The oldest whose lane the drain has not tried (in this process, since
-    /// that lane was last empty). An attempted row keeps ageing while coord
-    /// fails, so only this one tells starvation from an outage.
+    /// The oldest whose lane this process has not tried since that lane was
+    /// last empty. Starvation, an outage and a restart all age it: read it
+    /// beside `last_ack_at` and `last_failure`
+    /// ([`DispatchReportHealth::oldest_unattempted_at`]).
     pub oldest_unattempted_at: Option<DateTime<Utc>>,
     /// Chains stopped by [`TICK_BUDGET`] with rows still to push, process
     /// lifetime.

@@ -143,9 +143,12 @@ pub(super) fn next_cursor(
 pub(super) struct DispatchReportHealth {
     pub(super) pending: u64,
     pub(super) oldest_at: Option<DateTime<Utc>>,
-    /// The oldest pending report whose lane the drain has not tried. A report
-    /// that was tried keeps ageing while coord fails, so only this one tells
-    /// starvation from an outage.
+    /// The oldest pending report whose lane this process has not tried since
+    /// the lane was last empty. A starved lane ages it, but so do an outage (a
+    /// tick stops at its first unanswered push) and a restart (nothing is tried
+    /// yet). Ageing while `/health` `lastAckAt` stays recent is starvation;
+    /// ageing beside a stale `lastAckAt` and a recent `lastFailure` is an
+    /// outage.
     pub(super) oldest_unattempted_at: Option<DateTime<Utc>>,
 }
 
