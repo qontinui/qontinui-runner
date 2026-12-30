@@ -549,7 +549,9 @@ fn shared_client() -> Result<reqwest::Client, reqwest::Error> {
     if let Some(c) = CLIENT.get() {
         return Ok(c.clone());
     }
-    let c = reqwest::Client::builder().timeout(FETCH_TIMEOUT).build()?;
+    let c = qontinui_runner_lib::outbound_net::client_builder()
+        .timeout(FETCH_TIMEOUT)
+        .build()?;
     Ok(CLIENT.get_or_init(|| c).clone())
 }
 
@@ -1539,7 +1541,7 @@ mod tests {
         let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         let _runner = crate::mcp::policy_tenant::test_support::two_tenant_runner(a, b);
         let request = build_work_status_get(
-            &reqwest::Client::new(),
+            &qontinui_runner_lib::outbound_net::client(),
             work_status_url("https://coord.example.com", "x"),
             owned(b),
             None,
@@ -1566,7 +1568,7 @@ mod tests {
         let auth_b = tenant_credential_lookup(base, Some(b), now).expect("B's own slot");
         assert!(auth_b.is_sensitive(), "a cached bearer never prints");
         let request = build_work_status_get(
-            &reqwest::Client::new(),
+            &qontinui_runner_lib::outbound_net::client(),
             work_status_url(base, "x"),
             owned(b),
             Some(auth_b),
@@ -1579,7 +1581,7 @@ mod tests {
 
         let auth_a = tenant_credential_lookup(base, Some(a), now).expect("A's own slot");
         let refused = build_work_status_get(
-            &reqwest::Client::new(),
+            &qontinui_runner_lib::outbound_net::client(),
             work_status_url(base, "x"),
             owned(b),
             Some(auth_a),
@@ -1615,7 +1617,7 @@ mod tests {
         let _store = crate::mcp::policy_tenant::test_support::isolated_store();
         let t = uuid::Uuid::new_v4();
         let refused = build_work_status_get(
-            &reqwest::Client::new(),
+            &qontinui_runner_lib::outbound_net::client(),
             work_status_url("https://coord.example.com", "x"),
             owned(t),
             None,

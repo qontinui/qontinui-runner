@@ -399,7 +399,7 @@ async fn probe_account_usage_uncached(config_dir: String) -> AccountUsageInfo {
     // OAuth tokens (`sk-ant-oat*`) must go via `Authorization: Bearer` +
     // `anthropic-beta: oauth-2025-04-20`; API keys (`sk-ant-api*`) go via
     // `x-api-key`. `anthropic_auth::apply_async` dispatches on token prefix.
-    let client = reqwest::Client::new();
+    let client = qontinui_runner_lib::outbound_net::client();
     // Not a coord write: Anthropic's API, authenticated by the operator's own
     // OAuth/API credential via `anthropic_auth::apply_async`.
     // Always the vendor route: this measures a subscription account's own quota,
