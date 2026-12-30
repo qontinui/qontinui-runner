@@ -3709,9 +3709,12 @@ fn run_cred_refresh_cycle(
 ///
 /// A cycle that does not reach its final fold (a panic anywhere in it, the
 /// regional half above all, which runs after the built-in half has already
-/// refreshed `ran_at`) withdraws [`CRED_REGIONAL_PROBES_MARKER`] on unwind:
-/// otherwise the PREVIOUS cycle's marker would stay advertised beside a fresh
-/// `ran_at`, attesting a measurement this cycle never made.
+/// refreshed `ran_at`) folds the regional half as
+/// [`cred_probe_specs::RegionalCycle::NoAnswer`] on unwind. That withdraws
+/// [`CRED_REGIONAL_PROBES_MARKER`], which would otherwise stay advertised beside
+/// a fresh `ran_at`, attesting a measurement this cycle never made, and it ages
+/// every earned regional token, which would otherwise be advertised for as long
+/// as the cycle kept panicking.
 fn run_cred_refresh_cycle_scoped(
     cache: &Mutex<CredFamilyState>,
     env: &CredProbeEnv,
@@ -3720,12 +3723,14 @@ fn run_cred_refresh_cycle_scoped(
     ttl: Duration,
     single_tenant: bool,
 ) {
-    /// Clears `regional_measured` when dropped while still armed.
-    struct WithdrawRegionalMarkerUnlessCompleted<'a> {
+    /// Folds the regional half as unanswered when dropped while still armed.
+    struct FoldRegionalUnansweredUnlessCompleted<'a> {
         cache: &'a Mutex<CredFamilyState>,
+        started: std::time::Instant,
+        ttl: Duration,
         armed: bool,
     }
-    impl Drop for WithdrawRegionalMarkerUnlessCompleted<'_> {
+    impl Drop for FoldRegionalUnansweredUnlessCompleted<'_> {
         fn drop(&mut self) {
             if self.armed {
                 // A poisoned lock (the panic hit inside a fold) is still ours to
@@ -3733,15 +3738,25 @@ fn run_cred_refresh_cycle_scoped(
                 self.cache
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .regional_measured = false;
+                    .apply_regional(
+                        &cred_probe_specs::RegionalCycle::NoAnswer,
+                        self.started,
+                        self.ttl,
+                    );
                 warn!(
                     "host_capabilities: cred refresh cycle did not complete; \
-                     {CRED_REGIONAL_PROBES_MARKER} withdrawn"
+                     {CRED_REGIONAL_PROBES_MARKER} withdrawn, earned regional tokens folded as \
+                     unanswered"
                 );
             }
         }
     }
-    let mut withdraw = WithdrawRegionalMarkerUnlessCompleted { cache, armed: true };
+    let mut unfinished = FoldRegionalUnansweredUnlessCompleted {
+        cache,
+        started,
+        ttl,
+        armed: true,
+    };
 
     let verdicts = probe_cred_family(env);
     cache
@@ -3754,7 +3769,7 @@ fn run_cred_refresh_cycle_scoped(
     // Under the same lock, so no heartbeat reads the marker in between.
     state.regional_measured &= single_tenant;
     // The cycle completed; `state` (declared after the guard) unlocks first.
-    withdraw.armed = false;
+    unfinished.armed = false;
 }
 
 /// Whether this device is bound to exactly ONE tenant, by BOTH reads: the local
