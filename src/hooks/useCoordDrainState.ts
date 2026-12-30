@@ -51,6 +51,12 @@ export interface CoordDrainSnapshot {
   dispatchRoleSource?: "coord" | "persisted" | "not_enrolled" | "unknown";
   /** When coord served that role (for `coord` and `persisted`). */
   dispatchRoleObservedAt?: string | null;
+  /**
+   * Whether this runner is the device's primary. The drain is device-wide, so a
+   * secondary reads the primary's no-account hold. Optional: a runner predating
+   * the field sends nothing, which is unknown, not "secondary".
+   */
+  ownsSharedRootState?: boolean;
   until: string | null;
   reason: string | null;
   /** For `unknown`: since when. */

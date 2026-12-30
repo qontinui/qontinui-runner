@@ -79,6 +79,14 @@ mod cred_probe_specs;
 pub(crate) mod heartbeat_loop;
 pub use heartbeat_loop::spawn_heartbeat;
 
+/// The account hold: while no Claude account here is credential-valid, this
+/// runner holds its own agent lane in coord, and releases it on the first valid
+/// login (plan
+/// `2026-11-03-a-runner-with-no-logged-in-claude-account-keeps-an-open-agent-lane-so-coord-burns-spawns-on-it`,
+/// Phase 3). Primary only; see the module docs.
+pub(crate) mod claude_account_hold;
+pub use claude_account_hold::spawn_claude_account_hold;
+
 /// Per-machine resource samples (plan §A1/§A2). Driven from
 /// [`spawn_budget_republisher`] so it inherits that function's
 /// shared-machine-state ownership gate instead of restating it — see the

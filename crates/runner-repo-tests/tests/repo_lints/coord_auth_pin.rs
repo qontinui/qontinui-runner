@@ -968,12 +968,6 @@ const EXPECTED_TENANT_SCOPES: &[(&str, &str, usize)] = &[
     ("commands/ai_settings.rs", "device", 1),
     ("commands/tenant.rs", "device", 1),
     ("commands/claims.rs", "session-noop", 1),
-    // `GET /coord/devices/me/drain` (plan
-    // `2026-09-13-drained-runner-never-reaches-idle`): `me` resolves to the
-    // device the JWT is for, the drain row is keyed by device_id, and the
-    // request carries no tenant field — `device` by construction, and it stays
-    // correct however many tenants this device is paired with.
-    ("coord_drain_state.rs", "device", 1),
     ("coord_http.rs", "device", 1),
     ("coord_http.rs", "escalated", 1),
     ("coord_http.rs", "session-noop", 1),
@@ -1131,8 +1125,14 @@ const EXPECTED_TENANT_SCOPES: &[(&str, &str, usize)] = &[
 /// `spawn-failed` sibling: keyed by the path `agent_id`, the tenant resolved
 /// server-side. So `session-noop` 12 -> 13 (main's 12 already counts
 /// `agent_runtime/pending_launches.rs`'s consumed ack).
+///
+/// Plan `2026-11-05-account-hold-me-drain-read-uses-the-dead-default-binding-and-re-reads-a-reasonless-drain`
+/// then moved `coord_drain_state.rs`'s `GET /coord/devices/me/drain` onto the
+/// stating seam: it presents the register heartbeat's bearer
+/// (`LocalBindingSet::bearer_scope`), because the default binding's slot can be
+/// dead while a per-tenant slot is live. So `device` 24 -> 23.
 const EXPECTED_TENANT_SCOPE_TOTALS: &[(&str, usize)] = &[
-    ("device", 24),
+    ("device", 23),
     ("session-noop", 13),
     ("session-owed", 0),
     ("work-owed", 9),
@@ -1294,8 +1294,8 @@ fn every_defaulting_call_site_declares_its_tenant_scope() {
         "every scanned defaulting call site should have been classified"
     );
     assert_eq!(
-        sites, 47,
-        "expected 47 defaulting call sites (+1 over 46: commands/tenant.rs get_tenant_slugs, the device-scoped tenant-binding read behind /spawn-ai tenant names). Earlier history: 46 — the Phase-2 census's 52 at ebbd3c70 minus the 12 \
+        sites, 46,
+        "expected 46 defaulting call sites. History: the 47th was commands/tenant.rs get_tenant_slugs, the device-scoped tenant-binding read behind /spawn-ai tenant names, and the last sentence below takes one away again. Before both, 46 — the Phase-2 census's 52 at ebbd3c70 minus the 12 \
          session-scoped ones Phase 5 moved onto the tenant-STATING seam (52 - 12 = 40), plus 1 \
          new work-owed defaulting call site (mcp/plan_library.rs's upstream_get_raw, the \
          body-export forward, which shares upstream_get's qontinui-web base and its \
@@ -1362,7 +1362,10 @@ fn every_defaulting_call_site_declares_its_tenant_scope() {
          2026-10-21-a-silent-red-main-fixer-is-unobservable-and-its-page-has-no-consumer \
          Phase 4 then added agent_runtime's spawn_exited_request device-token fallback (POST \
          /agents/{{agent_id}}/spawn-exited, session-noop, the spawn-failed sibling's posture): \
-         45 to 46. Found {sites}. A change here \
+         45 to 46. With get_tenant_slugs, 47. Plan \
+         2026-11-05-account-hold-me-drain-read-uses-the-dead-default-binding-and-re-reads-a-reasonless-drain \
+         then moved coord_drain_state.rs's `GET /coord/devices/me/drain` onto the stating seam \
+         (it presents the register heartbeat's bearer): 47 - 1 = 46. Found {sites}. A change here \
          is fine — it just has \
          to be deliberate. It goes DOWN when a site adopts \
          `attach_device_auth_for(.., TenantScope)`, and UP only when someone adds a new \
@@ -1489,6 +1492,15 @@ const EXPECTED_UNGATED_SITES: &[(&str, usize, &str)] = &[
         "the Session Manager's PR CI READ: a `/mcp` `tools/call` of \
          `coord_pr_status` whose arguments are `{repo, number}` only, so the body \
          carries no tenant; the door's pin only selects the bearer it presents.",
+    ),
+    (
+        "coord_drain_state.rs",
+        1,
+        "the account hold's release under a named tenant, `POST \
+         /coord/devices/me/release`: first the tenant coord recorded the hold \
+         under, then each other bound tenant, because the hold may sit in \
+         another tenant's drain map. The body is `{prepare_id}` only; the \
+         tenant just selects the bearer.",
     ),
     (
         "coord_outside_observer.rs",
@@ -1668,9 +1680,9 @@ fn every_ungated_tenant_scope_construction_is_a_reviewed_exception() {
 
     let total: usize = found.values().sum();
     assert_eq!(
-        total, 31,
-        "expected 31 ungated `TenantScope` spellings in production code — 5 in auth.rs \
-         (the type's own module) and 26 reviewed exceptions, every one of them a route whose \
+        total, 32,
+        "expected 32 ungated `TenantScope` spellings in production code — 5 in auth.rs \
+         (the type's own module) and 27 reviewed exceptions, every one of them a route whose \
          body carries no tenant, a caller-named read, a gate's own internals, or a match \
          pattern over an already-resolved scope. Found \
          {total}. It goes DOWN when a site adopts a gated \
