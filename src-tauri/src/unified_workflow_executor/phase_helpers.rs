@@ -3,7 +3,7 @@
 //! Contains free functions that support the phase executors but are not
 //! phase executors themselves:
 //!
-//! - **Token usage tracking** — `record_phase_token_usage()`
+//! - **Token usage tracking** — `record_phase_token_usage_with_cache()`
 //! - **LLM metrics conversion** — build_llm_metrics() for Opik integration
 //! - **Reflection mode preamble** — `REFLECTION_MODE_PREAMBLE` constant
 //! - **UI Bridge integration** — console error fetching, health checks, browser events, network failures
@@ -36,40 +36,6 @@ pub(super) fn get_active_sdk_app_name(app_state: &crate::commands::AppState) -> 
         mgr.active_connection()
             .map(|conn| conn.app_info.app_name.clone())
     })
-}
-
-/// Record token usage for a phase to the database.
-/// Uses PostgreSQL when available (non-blocking async write), falls back to SQLite.
-/// Silently ignores errors (best-effort tracking).
-pub(super) fn record_phase_token_usage(
-    pg_db: &std::sync::Arc<PgDb>,
-    task_run_id: &str,
-    phase: &str,
-    stage_index: Option<u32>,
-    iteration: Option<u32>,
-    model_used: Option<&str>,
-    provider_used: Option<&str>,
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    duration_ms: Option<u64>,
-) {
-    record_phase_token_usage_with_cache(
-        pg_db,
-        task_run_id,
-        phase,
-        stage_index,
-        iteration,
-        model_used,
-        provider_used,
-        input_tokens,
-        output_tokens,
-        duration_ms,
-        None,
-        None,
-        None,
-        None,
-        None,
-    );
 }
 
 /// Decide the cost triple a `phase_token_usage` row records.

@@ -32830,7 +32830,7 @@ mod unspawned_door_tests {
     /// A coord-served parent that landed upstream AFTER the box's checkout was
     /// last fetched is fetched once and the worktree is cut from it, instead of
     /// `git worktree add` refusing with `invalid reference` (coord finding
-    /// `5ee03a46`). MUTATION: drop the `ensure_parent_commit` call in
+    /// `5ee03a46`). MUTATION: drop the `ensure_allocated_parent` call in
     /// `parent_commit::add_worktree_serialized` and the add fails with
     /// `fatal: invalid reference`.
     #[tokio::test]
@@ -32896,7 +32896,7 @@ mod unspawned_door_tests {
     /// checkout has never fetched. Driven through `materialize_worktrees` —
     /// the function `run_launch` calls — with a coord launch payload, so the
     /// checkout is resolved by the production resolver. Kills the mutant that
-    /// skips `ensure_parent_commit` in `add_worktree_serialized` (and the
+    /// skips `ensure_allocated_parent` in `add_worktree_serialized` (and the
     /// pre-fix launch path): the add then fails with
     /// `fatal: invalid reference: <sha>`.
     #[tokio::test]

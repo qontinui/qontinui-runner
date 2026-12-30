@@ -2502,7 +2502,6 @@ describe("applyNeedsAccountNote (mark: false never touches the registry row)", (
 describe("splitHeldRelaunches", () => {
   const pane = (sessionId: string, state: "pending" | "withheld" | "released") => ({
     sessionId,
-    pageId: "p",
     state,
     reason: state === "withheld" ? ("still-hosted" as const) : null,
   });
