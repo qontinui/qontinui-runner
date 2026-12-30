@@ -1114,6 +1114,11 @@ CREATE TABLE agent.work_artifact_edges (
     size_class text,
     size_class_source text,
     unanchored_reason text,
+    source text,
+    corrected_at timestamp with time zone,
+    corrected_by text,
+    corrected_reason text,
+    corrected_replaced jsonb,
     CONSTRAINT ck_work_artifact_edges_dismissed_reason CHECK (((resolution IS DISTINCT FROM 'dismissed'::text) OR ((resolution_note IS NOT NULL) AND (btrim(resolution_note, ' 	
 v'::text) <> ''::text)))),
     CONSTRAINT ck_work_artifact_edges_followup_note CHECK (((relation <> 'spawned_followup'::text) OR ((note IS NOT NULL) AND (btrim(note, ' 	
@@ -1133,6 +1138,7 @@ CREATE TABLE agent.work_artifact_edges (
     CONSTRAINT ck_work_artifact_edges_size_class CHECK ((size_class = ANY (ARRAY['trivial'::text, 'small'::text, 'plan_sized'::text]))),
     CONSTRAINT ck_work_artifact_edges_size_class_paired CHECK (((size_class IS NULL) = (size_class_source IS NULL))),
     CONSTRAINT ck_work_artifact_edges_size_class_source CHECK ((size_class_source = ANY (ARRAY['declared'::text, 'sweep'::text]))),
+    CONSTRAINT ck_work_artifact_edges_source CHECK (((source IS NULL) OR (source = 'corrected'::text))),
     CONSTRAINT ck_work_artifact_edges_unanchored_reason_nonblank CHECK (((unanchored_reason IS NULL) OR (btrim(unanchored_reason, ' 	
 v'::text) <> ''::text)))
 );
@@ -1553,7 +1559,8 @@ CREATE TABLE auth.push_devices (
     device_name character varying(255),
     is_active boolean DEFAULT true NOT NULL,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
-    updated_at timestamp with time zone DEFAULT now() NOT NULL
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    client_build integer
 );
 
 
@@ -1668,8 +1675,8 @@ CREATE TABLE auth.users (
     username character varying NOT NULL,
     full_name character varying,
     is_beta boolean NOT NULL,
-    created_at timestamp without time zone NOT NULL,
-    updated_at timestamp without time zone NOT NULL,
+    created_at timestamp with time zone NOT NULL,
+    updated_at timestamp with time zone NOT NULL,
     company character varying,
     phone character varying,
     avatar_url character varying,
@@ -1677,7 +1684,7 @@ CREATE TABLE auth.users (
     subscription_tier character varying NOT NULL,
     login_count integer NOT NULL,
     remember_me_usage_count integer NOT NULL,
-    last_login_at timestamp without time zone,
+    last_login_at timestamp with time zone,
     last_device_fingerprint text,
     automation_streaming_enabled boolean NOT NULL,
     automation_sessions_limit integer,
@@ -1784,6 +1791,27 @@ CREATE SEQUENCE cloud.subscriptions_id_seq
 --
 
 ALTER SEQUENCE cloud.subscriptions_id_seq OWNED BY cloud.subscriptions.id;
+
+
+--
+-- Name: account_tenant_consents; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.account_tenant_consents (
+    operator_id uuid NOT NULL,
+    tenant_id uuid NOT NULL,
+    accepted_at timestamp with time zone DEFAULT now() NOT NULL,
+    accepted_via text NOT NULL,
+    withdrawn_at timestamp with time zone,
+    CONSTRAINT ck_account_tenant_consents_accepted_via CHECK ((accepted_via = ANY (ARRAY['web'::text, 'runner'::text, 'tenant_create'::text, 'backfill'::text])))
+);
+
+
+--
+-- Name: TABLE account_tenant_consents; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.account_tenant_consents IS 'One row per (account, tenant) consent: the account accepted membership of the tenant. Live while withdrawn_at IS NULL AND accepted_at >= MIN(operator_roles.granted_at) for that pair, so a re-add after removal requires a fresh accept. Written only by the account itself over a user-bearing credential. Plan 2026-11-07-pair-a-runner-once-to-the-account-and-reach-every-tenant.';
 
 
 --
@@ -2828,6 +2856,9 @@ CREATE TABLE coord.canonical_repos (
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     ci_lane text DEFAULT 'github'::text NOT NULL,
     ci_node_required_capabilities jsonb DEFAULT '[]'::jsonb,
+    bare_dir text,
+    effective_dir text GENERATED ALWAYS AS (COALESCE(bare_dir, repo)) STORED,
+    CONSTRAINT ck_canonical_repos_bare_dir_safe CHECK (((bare_dir IS NULL) OR ((bare_dir ~ '^[^:/\\.][^:/\\]*/[^:/\\.][^:/\\]*$'::text) AND (strpos(bare_dir, '..'::text) = 0)))),
     CONSTRAINT ck_canonical_repos_ci_lane CHECK ((ci_lane = ANY (ARRAY['github'::text, 'shadow'::text, 'runner'::text]))),
     CONSTRAINT ck_canonical_repos_ci_node_required_capabilities CHECK (((ci_node_required_capabilities IS NOT NULL) AND (jsonb_typeof(ci_node_required_capabilities) = 'array'::text) AND (NOT jsonb_path_exists(ci_node_required_capabilities, 'strict $[*]?(@.type() != "string")'::jsonpath, silent => true))))
 );
@@ -2838,6 +2869,20 @@ CREATE TABLE coord.canonical_repos (
 --
 
 COMMENT ON COLUMN coord.canonical_repos.ci_node_required_capabilities IS 'JSON array of capability tokens (e.g. os:windows) a device must advertise in coord.devices.capabilities to be electable for this repo''s ci_node lane; coord select_ci_node_device filters with capabilities @> this. [] = no requirement; NULL is refused by the CHECK. The repo allowlist is matched separately via the device''s ci_repo:<repo> token, not stored here.';
+
+
+--
+-- Name: COLUMN canonical_repos.bare_dir; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.canonical_repos.bare_dir IS 'Where this repo''s canonical bare lives under the coord git root (owner/name, no .git), when that is not the directory repo derives. Set by the repository rename re-key to the directory the bare already occupies (a rename never moves a bare), and by registration when the derived directory is another row''s. NULL means derive it from repo. Plan 2026-11-02-coord-follows-a-repository-rename-or-transfer.';
+
+
+--
+-- Name: COLUMN canonical_repos.effective_dir; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.canonical_repos.effective_dir IS 'Generated: the directory this row resolves to (bare_dir, else repo). Unique across rows. Never written directly.';
 
 
 --
@@ -5339,6 +5384,95 @@ COMMENT ON COLUMN coord.data_plane_write_auth_daily.updated_at IS 'The default c
 
 
 --
+-- Name: data_truth_eval_hourly; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.data_truth_eval_hourly (
+    tenant_id uuid NOT NULL,
+    count_id text NOT NULL,
+    observer text NOT NULL,
+    hour timestamp with time zone NOT NULL,
+    evaluations bigint DEFAULT 0 NOT NULL,
+    resolved bigint DEFAULT 0 NOT NULL,
+    failed_no_tenant bigint DEFAULT 0 NOT NULL,
+    failed_pool_unavailable bigint DEFAULT 0 NOT NULL,
+    failed_statement_timeout bigint DEFAULT 0 NOT NULL,
+    failed_query_failed bigint DEFAULT 0 NOT NULL,
+    failed_undefined_result bigint DEFAULT 0 NOT NULL,
+    failed_out_of_range bigint DEFAULT 0 NOT NULL,
+    failed_arg_not_in_tenant bigint DEFAULT 0 NOT NULL,
+    failed_arg_invalid bigint DEFAULT 0 NOT NULL,
+    failed_fleet_scope_withheld bigint DEFAULT 0 NOT NULL,
+    failed_computed_unsupported bigint DEFAULT 0 NOT NULL,
+    memo_hits bigint DEFAULT 0 NOT NULL,
+    duration_ms_sum bigint DEFAULT 0 NOT NULL,
+    duration_ms_max bigint DEFAULT 0 NOT NULL,
+    covered_secs integer NOT NULL,
+    CONSTRAINT ck_data_truth_eval_hourly_covered_secs CHECK (((covered_secs >= 0) AND (covered_secs <= 3600))),
+    CONSTRAINT ck_data_truth_eval_hourly_max_within_sum CHECK ((duration_ms_max <= duration_ms_sum)),
+    CONSTRAINT ck_data_truth_eval_hourly_non_negative CHECK ((LEAST(evaluations, resolved, failed_no_tenant, failed_pool_unavailable, failed_statement_timeout, failed_query_failed, failed_undefined_result, failed_out_of_range, failed_arg_not_in_tenant, failed_arg_invalid, failed_fleet_scope_withheld, failed_computed_unsupported, memo_hits, duration_ms_sum, duration_ms_max) >= 0)),
+    CONSTRAINT ck_data_truth_eval_hourly_observer CHECK ((observer = ANY (ARRAY['reading_pass'::text, 'claims_pass'::text, 'gate_sweep'::text, 'gate_progress'::text, 'on_demand'::text]))),
+    CONSTRAINT ck_data_truth_eval_hourly_outcomes_within_evaluations CHECK ((((((((((((resolved + failed_no_tenant) + failed_pool_unavailable) + failed_statement_timeout) + failed_query_failed) + failed_undefined_result) + failed_out_of_range) + failed_arg_not_in_tenant) + failed_arg_invalid) + failed_fleet_scope_withheld) + failed_computed_unsupported) <= evaluations)),
+    CONSTRAINT ck_data_truth_eval_hourly_whole_hour CHECK ((date_trunc('hour'::text, (hour AT TIME ZONE 'UTC'::text)) = (hour AT TIME ZONE 'UTC'::text)))
+);
+
+
+--
+-- Name: TABLE data_truth_eval_hourly; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.data_truth_eval_hourly IS 'How often a count was read in one hour, how the reads ended and how long they took. No row = unread (UNKNOWN); a row of zeros = idle; covered_secs under 3600 = a partial hour. Kept 400 days. Plan 2026-12-24-nobody-can-say-how-long-a-row-invariant-stayed-broken-or-how-often-its-check-went-unread (D2, D4, D6).';
+
+
+--
+-- Name: data_truth_transitions; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.data_truth_transitions (
+    id bigint NOT NULL,
+    tenant_id uuid NOT NULL,
+    subject_kind text NOT NULL,
+    subject_key text NOT NULL,
+    count_id text NOT NULL,
+    observer text NOT NULL,
+    from_state text NOT NULL,
+    to_state text NOT NULL,
+    reason text,
+    support_class text,
+    at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_data_truth_transitions_from_state CHECK ((from_state = ANY (ARRAY['unread'::text, 'clean'::text, 'violated'::text, 'unresolved'::text]))),
+    CONSTRAINT ck_data_truth_transitions_observer CHECK ((observer = ANY (ARRAY['reading_pass'::text, 'claims_pass'::text, 'gate_sweep'::text]))),
+    CONSTRAINT ck_data_truth_transitions_reason CHECK (((reason IS NULL) OR (reason = ANY (ARRAY['no_tenant'::text, 'pool_unavailable'::text, 'statement_timeout'::text, 'query_failed'::text, 'undefined_result'::text, 'out_of_range'::text, 'arg_not_in_tenant'::text, 'arg_invalid'::text, 'fleet_scope_withheld'::text, 'computed_unsupported'::text])))),
+    CONSTRAINT ck_data_truth_transitions_reason_only_unresolved CHECK (((reason IS NULL) OR (to_state = 'unresolved'::text))),
+    CONSTRAINT ck_data_truth_transitions_state_changes CHECK ((from_state <> to_state)),
+    CONSTRAINT ck_data_truth_transitions_subject_kind CHECK ((subject_kind = ANY (ARRAY['roster'::text, 'claim'::text, 'gate'::text]))),
+    CONSTRAINT ck_data_truth_transitions_support_class CHECK (((support_class IS NULL) OR (support_class = ANY (ARRAY['empty'::text, 'non_empty'::text, 'unknown'::text])))),
+    CONSTRAINT ck_data_truth_transitions_to_state CHECK ((to_state = ANY (ARRAY['clean'::text, 'violated'::text, 'unresolved'::text, 'retired'::text])))
+);
+
+
+--
+-- Name: TABLE data_truth_transitions; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.data_truth_transitions IS 'One row each time a roster invariant, claim or gate changes verdict; unresolved is a state. Holds no count and no stored value, by design. Kept 400 days, except a subject''s newest row and the opening row of an open episode. Plan 2026-12-24-nobody-can-say-how-long-a-row-invariant-stayed-broken-or-how-often-its-check-went-unread (D1, D4, D6).';
+
+
+--
+-- Name: data_truth_transitions_id_seq; Type: SEQUENCE; Schema: coord; Owner: -
+--
+
+ALTER TABLE coord.data_truth_transitions ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME coord.data_truth_transitions_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: db_scope_census; Type: TABLE; Schema: coord; Owner: -
 --
 
@@ -5380,6 +5514,122 @@ CREATE TABLE coord.db_scope_census_flushes (
 --
 
 COMMENT ON TABLE coord.db_scope_census_flushes IS 'One row per (replica_id, day) that a coord replica flushed its scope census, written even when every count is zero, so a day with no unscoped checkouts can be told apart from a day nobody measured. system_only: the tenant roles hold no privilege on it.';
+
+
+--
+-- Name: dependency_advisories; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.dependency_advisories (
+    tenant_id uuid NOT NULL,
+    repo text NOT NULL,
+    ecosystem text NOT NULL,
+    advisory_id text NOT NULL,
+    package text NOT NULL,
+    version text NOT NULL,
+    patched text[] DEFAULT '{}'::text[] NOT NULL,
+    severity text,
+    ignored boolean DEFAULT false NOT NULL,
+    first_seen_at timestamp with time zone NOT NULL,
+    last_seen_at timestamp with time zone NOT NULL,
+    resolved_at timestamp with time zone
+);
+
+
+--
+-- Name: TABLE dependency_advisories; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.dependency_advisories IS 'One row per advisory per package per repo lockfile, updated in place on re-observation. resolved_at IS NULL = still open. Plan 2026-11-02-rust-advisories-have-no-fleet-consumer.';
+
+
+--
+-- Name: COLUMN dependency_advisories.version; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.dependency_advisories.version IS 'The locked versions carrying this advisory for this package: sorted, de-duplicated, joined with '', ''. Rewritten on every re-observation.';
+
+
+--
+-- Name: COLUMN dependency_advisories.patched; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.dependency_advisories.patched IS 'The advisory patched version ranges, verbatim. Empty = no fix is published.';
+
+
+--
+-- Name: COLUMN dependency_advisories.ignored; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.dependency_advisories.ignored IS 'true = the repo audit config ignores this advisory. The row stays, so an accepted advisory is still visible.';
+
+
+--
+-- Name: COLUMN dependency_advisories.resolved_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.dependency_advisories.resolved_at IS 'Set when a census that READ the repo no longer sees the hit; an unknown census resolves nothing. Cleared if the hit reappears.';
+
+
+--
+-- Name: dependency_census; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.dependency_census (
+    tenant_id uuid NOT NULL,
+    repo text NOT NULL,
+    ecosystem text NOT NULL,
+    sha text,
+    db_commit text,
+    state text NOT NULL,
+    reason text,
+    advisory_count integer DEFAULT 0 NOT NULL,
+    observed_at timestamp with time zone NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_dependency_census_state CHECK ((state = ANY (ARRAY['clean'::text, 'vulnerable'::text, 'not_applicable'::text, 'unknown'::text])))
+);
+
+
+--
+-- Name: TABLE dependency_census; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.dependency_census IS 'The latest dependency-advisory census of one repo lockfile, one row per (tenant, repo, ecosystem). A repo with no row was never censused and reads UNKNOWN, never clean. Plan 2026-11-02-rust-advisories-have-no-fleet-consumer.';
+
+
+--
+-- Name: COLUMN dependency_census.sha; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.dependency_census.sha IS 'The origin/main commit whose lockfile was audited. NULL = not established (an unknown census).';
+
+
+--
+-- Name: COLUMN dependency_census.db_commit; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.dependency_census.db_commit IS 'The advisory-db commit the audit was read against, so two censuses of one sha are comparable. NULL = not established, or not applicable: npm and pypi audits query a live service and pin no database.';
+
+
+--
+-- Name: COLUMN dependency_census.state; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.dependency_census.state IS 'clean | vulnerable | not_applicable | unknown. unknown = the census ran but could not read the repo (see reason); it is a real row, not an absence.';
+
+
+--
+-- Name: COLUMN dependency_census.advisory_count; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.dependency_census.advisory_count IS 'Open advisories this census saw. 0 on an unknown row means not counted, not none found: read it with state.';
+
+
+--
+-- Name: COLUMN dependency_census.updated_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.dependency_census.updated_at IS 'When coord last wrote this row. No trigger maintains it: the writer (coord /coord/dependency-advisories) MUST set it explicitly on every upsert; the now() default covers the first insert only.';
 
 
 --
@@ -6486,9 +6736,9 @@ CREATE TABLE coord.devices (
     ui_thread jsonb,
     credential_revoked_at timestamp with time zone,
     metadata jsonb DEFAULT '{}'::jsonb NOT NULL,
-    membership_autobind text DEFAULT 'created'::text NOT NULL,
+    membership_autobind text DEFAULT 'account'::text NOT NULL,
     ci_reserved_gib integer,
-    CONSTRAINT ck_devices_membership_autobind CHECK ((membership_autobind = ANY (ARRAY['created'::text, 'off'::text]))),
+    CONSTRAINT ck_devices_membership_autobind CHECK ((membership_autobind = ANY (ARRAY['account'::text, 'off'::text]))),
     CONSTRAINT coord_devices_accept_remote_attach_check CHECK ((accept_remote_attach = ANY (ARRAY['same_user'::text, 'tenant'::text, 'off'::text]))),
     CONSTRAINT coord_devices_accept_remote_create_check CHECK ((accept_remote_create = ANY (ARRAY['off'::text, 'same_user'::text, 'tenant'::text]))),
     CONSTRAINT devices_role_chk CHECK (((role IS NULL) OR (role = ANY (ARRAY['agent'::text, 'build'::text, 'cache'::text, 'coord'::text])))),
@@ -6535,7 +6785,7 @@ COMMENT ON COLUMN coord.devices.credential_revoked_at IS 'Device-scoped credenti
 -- Name: COLUMN devices.membership_autobind; Type: COMMENT; Schema: coord; Owner: -
 --
 
-COMMENT ON COLUMN coord.devices.membership_autobind IS 'Standing consent for the unattended membership bind. created = it may bind tenants the device owner created; off = it binds nothing for this device. Plan 2026-10-17-runner-credential-for-every-account-tenant, D2.';
+COMMENT ON COLUMN coord.devices.membership_autobind IS 'Standing consent for the unattended membership bind. account = it may bind every tenant the device owner account has a live consent row for; off = it binds nothing for this device. Plan 2026-11-07-pair-a-runner-once-to-the-account-and-reach-every-tenant.';
 
 
 --
@@ -8197,6 +8447,149 @@ CREATE TABLE coord.handoff_requests (
     expires_at timestamp with time zone NOT NULL,
     resolved_at timestamp with time zone
 );
+
+
+--
+-- Name: harness_coverage_samples; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.harness_coverage_samples (
+    device_id uuid NOT NULL,
+    sampled_at timestamp with time zone NOT NULL,
+    ingest_tenant_id uuid,
+    live_sessions integer NOT NULL,
+    observed_sessions integer NOT NULL,
+    sdk_cli_sessions integer NOT NULL,
+    unresolved_sessions integer NOT NULL,
+    reader_advertised boolean NOT NULL,
+    CONSTRAINT ck_harness_coverage_samples_observed CHECK (((observed_sessions >= 0) AND (observed_sessions <= live_sessions))),
+    CONSTRAINT ck_harness_coverage_samples_sdk_cli CHECK ((sdk_cli_sessions >= 0)),
+    CONSTRAINT ck_harness_coverage_samples_unresolved CHECK ((unresolved_sessions >= 0))
+);
+
+
+--
+-- Name: TABLE harness_coverage_samples; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.harness_coverage_samples IS 'Per device, how many live interactive sessions had a current harness_segments emission. sdk_cli_sessions and unresolved_sessions are counted beside live_sessions, never inside it.';
+
+
+--
+-- Name: harness_segments; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.harness_segments (
+    id bigint NOT NULL,
+    tenant_id uuid NOT NULL,
+    device_id uuid NOT NULL,
+    claude_code_session_id uuid NOT NULL,
+    segment_key bigint NOT NULL,
+    through_offset bigint NOT NULL,
+    start_unknown boolean DEFAULT false NOT NULL,
+    emitted_at timestamp with time zone NOT NULL,
+    started_at timestamp with time zone NOT NULL,
+    ended_at timestamp with time zone,
+    received_at timestamp with time zone DEFAULT now() NOT NULL,
+    harness_kind text NOT NULL,
+    entrypoint text,
+    cli_version text,
+    model_served text,
+    effort text,
+    ultracode boolean,
+    permission_mode text,
+    tool_digest text,
+    boundary text NOT NULL,
+    counts jsonb NOT NULL,
+    components jsonb NOT NULL,
+    terminal_id text,
+    reader_build text NOT NULL,
+    source_key text NOT NULL,
+    CONSTRAINT ck_harness_segments_boundary CHECK ((boundary = ANY (ARRAY['start'::text, 'fallback'::text, 'model_change'::text, 'effort_change'::text, 'ultracode_enter'::text, 'ultracode_exit'::text, 'resume_binary'::text, 'permission_change'::text, 'settings_change'::text, 'tool_delta'::text, 'overflow'::text, 'end'::text]))),
+    CONSTRAINT ck_harness_segments_segment_key CHECK ((segment_key >= 0)),
+    CONSTRAINT ck_harness_segments_started_before_ended CHECK ((started_at <= ended_at)),
+    CONSTRAINT ck_harness_segments_through_offset CHECK ((through_offset >= segment_key))
+);
+
+
+--
+-- Name: TABLE harness_segments; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.harness_segments IS 'Append-only emissions of the configuration a session''s main thread ran with: identifiers, versions and counts, never transcript text. The newest row per (claude_code_session_id, segment_key) is that segment''s state. A NULL component was not observed.';
+
+
+--
+-- Name: harness_segments_id_seq; Type: SEQUENCE; Schema: coord; Owner: -
+--
+
+CREATE SEQUENCE coord.harness_segments_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: harness_segments_id_seq; Type: SEQUENCE OWNED BY; Schema: coord; Owner: -
+--
+
+ALTER SEQUENCE coord.harness_segments_id_seq OWNED BY coord.harness_segments.id;
+
+
+--
+-- Name: harness_verdicts; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.harness_verdicts (
+    id bigint NOT NULL,
+    tenant_id uuid NOT NULL,
+    claude_code_session_id uuid NOT NULL,
+    emission_id bigint NOT NULL,
+    segment_key bigint NOT NULL,
+    evaluated_at timestamp with time zone NOT NULL,
+    drift_class text NOT NULL,
+    subclasses text[] NOT NULL,
+    d3_outcome text NOT NULL,
+    outcome_override_reason text,
+    coverage double precision NOT NULL,
+    staleness_seconds integer,
+    declared_digest text NOT NULL,
+    declared jsonb NOT NULL,
+    components jsonb NOT NULL,
+    trigger text NOT NULL,
+    CONSTRAINT ck_harness_verdicts_coverage CHECK (((coverage >= (0)::double precision) AND (coverage <= (1)::double precision))),
+    CONSTRAINT ck_harness_verdicts_drift_class CHECK ((drift_class = ANY (ARRAY['none'::text, 'benign_add'::text, 'pending'::text, 'in_place'::text, 'active_negation'::text, 'divergent'::text, 'unknown'::text]))),
+    CONSTRAINT ck_harness_verdicts_outcome_override CHECK (((outcome_override_reason IS NULL) OR ((drift_class = 'in_place'::text) AND (d3_outcome = 'Contradiction'::text)))),
+    CONSTRAINT ck_harness_verdicts_trigger CHECK ((trigger = ANY (ARRAY['segment'::text, 'declared_late'::text, 'recheck'::text])))
+);
+
+
+--
+-- Name: TABLE harness_verdicts; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.harness_verdicts IS 'Declared-vs-actual verdicts on harness_segments emissions (emission_id), evaluated against the declaration in force at evaluated_at. Appended, never rewritten.';
+
+
+--
+-- Name: harness_verdicts_id_seq; Type: SEQUENCE; Schema: coord; Owner: -
+--
+
+CREATE SEQUENCE coord.harness_verdicts_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: harness_verdicts_id_seq; Type: SEQUENCE OWNED BY; Schema: coord; Owner: -
+--
+
+ALTER SEQUENCE coord.harness_verdicts_id_seq OWNED BY coord.harness_verdicts.id;
 
 
 --
@@ -10602,6 +10995,107 @@ ALTER TABLE coord.outbound_budget_windows ALTER COLUMN id ADD GENERATED ALWAYS A
 
 
 --
+-- Name: outbound_call_coverage; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.outbound_call_coverage (
+    id bigint NOT NULL,
+    dependency text NOT NULL,
+    replica_id uuid NOT NULL,
+    day date NOT NULL,
+    process_started_at timestamp with time zone NOT NULL,
+    present_from timestamp with time zone,
+    present_until timestamp with time zone,
+    first_fold_at timestamp with time zone,
+    last_fold_at timestamp with time zone,
+    carried_from timestamp with time zone,
+    fold_seq bigint DEFAULT 0 NOT NULL,
+    fold_count bigint DEFAULT 0 NOT NULL,
+    calls_dropped bigint DEFAULT 0 NOT NULL,
+    CONSTRAINT ck_outbound_call_coverage_fold_seq_nonneg CHECK ((fold_seq >= 0))
+);
+
+
+--
+-- Name: TABLE outbound_call_coverage; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.outbound_call_coverage IS 'Which coord processes recorded outbound calls on which UTC day: one row per (dependency, replica_id, day). A row with null first_fold_at/last_fold_at is a process that was present and never folded, so its day is incomplete. A day with no row was not recorded: its counts are UNKNOWN, not zero. Counts in coord.outbound_call_daily are increments summed over these processes. Plan 2026-12-24-coord-keeps-daily-github-call-counts-per-template-across-replicas.';
+
+
+--
+-- Name: COLUMN outbound_call_coverage.fold_seq; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.outbound_call_coverage.fold_seq IS 'Sequence of the last batch this process committed to this day; 0 = none. Counts up for the life of the process and does not restart at midnight. The fold''s first statement advances it only when the batch''s sequence is greater, so a resent batch is applied once.';
+
+
+--
+-- Name: COLUMN outbound_call_coverage.calls_dropped; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.outbound_call_coverage.calls_dropped IS 'Calls (not keys) the in-process histogram''s key cap refused on this day. Above 0, the day''s counts are incomplete.';
+
+
+--
+-- Name: outbound_call_coverage_id_seq; Type: SEQUENCE; Schema: coord; Owner: -
+--
+
+ALTER TABLE coord.outbound_call_coverage ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME coord.outbound_call_coverage_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
+-- Name: outbound_call_daily; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.outbound_call_daily (
+    id bigint NOT NULL,
+    dependency text NOT NULL,
+    day date NOT NULL,
+    installation_id text NOT NULL,
+    resource text NOT NULL,
+    template text NOT NULL,
+    method text NOT NULL,
+    class text NOT NULL,
+    outcome text NOT NULL,
+    cache_mode text NOT NULL,
+    caller text NOT NULL,
+    call_count bigint NOT NULL,
+    first_observed_at timestamp with time zone NOT NULL,
+    last_observed_at timestamp with time zone NOT NULL,
+    CONSTRAINT ck_outbound_call_daily_call_count_pos CHECK ((call_count > 0))
+);
+
+
+--
+-- Name: TABLE outbound_call_daily; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.outbound_call_daily IS 'Coord''s outbound calls per UTC day and attribution key. call_count is increments summed over processes: every replica adds its own, none replaces another''s. An absent row is UNKNOWN, not zero, unless coord.outbound_call_coverage shows the day was recorded. Plan 2026-12-24-coord-keeps-daily-github-call-counts-per-template-across-replicas.';
+
+
+--
+-- Name: outbound_call_daily_id_seq; Type: SEQUENCE; Schema: coord; Owner: -
+--
+
+ALTER TABLE coord.outbound_call_daily ALTER COLUMN id ADD GENERATED ALWAYS AS IDENTITY (
+    SEQUENCE NAME coord.outbound_call_daily_id_seq
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1
+);
+
+
+--
 -- Name: overlap_detections; Type: TABLE; Schema: coord; Owner: -
 --
 
@@ -11846,6 +12340,179 @@ CREATE TABLE coord.prompt_injection_events (
 
 
 --
+-- Name: propagation_lag_ledger; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.propagation_lag_ledger (
+    week_start date NOT NULL,
+    surface_class text NOT NULL,
+    surface text NOT NULL,
+    gates_registered integer NOT NULL,
+    gates_cleared integer NOT NULL,
+    wait_hours_anchored double precision NOT NULL,
+    wait_hours_misanchored double precision NOT NULL,
+    wait_hours_dark double precision NOT NULL,
+    wait_hours_unknown double precision NOT NULL,
+    commits_landed integer,
+    surface_count double precision,
+    price_bound double precision,
+    debt_hours double precision,
+    price_avg double precision,
+    skew_incidents bigint,
+    rework_incidents bigint,
+    detail jsonb DEFAULT '{}'::jsonb NOT NULL,
+    computed_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT propagation_lag_ledger_commits_landed_nonneg CHECK ((commits_landed >= 0)),
+    CONSTRAINT propagation_lag_ledger_debt_hours_finite_nonneg CHECK (((debt_hours >= (0)::double precision) AND (debt_hours < 'Infinity'::double precision))),
+    CONSTRAINT propagation_lag_ledger_gates_cleared_nonneg CHECK ((gates_cleared >= 0)),
+    CONSTRAINT propagation_lag_ledger_gates_registered_nonneg CHECK ((gates_registered >= 0)),
+    CONSTRAINT propagation_lag_ledger_price_avg_finite_nonneg CHECK (((price_avg >= (0)::double precision) AND (price_avg < 'Infinity'::double precision))),
+    CONSTRAINT propagation_lag_ledger_price_bound_finite_nonneg CHECK (((price_bound >= (0)::double precision) AND (price_bound < 'Infinity'::double precision))),
+    CONSTRAINT propagation_lag_ledger_rework_incidents_nonneg CHECK ((rework_incidents >= 0)),
+    CONSTRAINT propagation_lag_ledger_skew_incidents_nonneg CHECK ((skew_incidents >= 0)),
+    CONSTRAINT propagation_lag_ledger_surface_count_finite_nonneg CHECK (((surface_count >= (0)::double precision) AND (surface_count < 'Infinity'::double precision))),
+    CONSTRAINT propagation_lag_ledger_wait_hours_anchored_finite_nonneg CHECK (((wait_hours_anchored >= (0)::double precision) AND (wait_hours_anchored < 'Infinity'::double precision))),
+    CONSTRAINT propagation_lag_ledger_wait_hours_dark_finite_nonneg CHECK (((wait_hours_dark >= (0)::double precision) AND (wait_hours_dark < 'Infinity'::double precision))),
+    CONSTRAINT propagation_lag_ledger_wait_hours_misanchored_finite_nonneg CHECK (((wait_hours_misanchored >= (0)::double precision) AND (wait_hours_misanchored < 'Infinity'::double precision))),
+    CONSTRAINT propagation_lag_ledger_wait_hours_unknown_finite_nonneg CHECK (((wait_hours_unknown >= (0)::double precision) AND (wait_hours_unknown < 'Infinity'::double precision))),
+    CONSTRAINT propagation_lag_ledger_week_start_monday CHECK ((isfinite(week_start) AND (EXTRACT(isodow FROM week_start) = (1)::numeric)))
+);
+
+
+--
+-- Name: TABLE propagation_lag_ledger; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.propagation_lag_ledger IS 'What landed-not-live lag cost, one row per ISO week and platform surface. Rows are fleet aggregates over the gates of all tenants, with no tenant column, no host or device identifier, and no retention sweep (four rows a week). A NULL in any column is UNKNOWN, never zero; its reason is in detail. Written by the coord leader worker propagation_lag_ledger, which upserts on the primary key; alembic authors the DDL. Plan 2026-12-09-propagation-the-price-of-lag-sets-coord-deploy-spacing-and-lag-alerts, Phase 2.';
+
+
+--
+-- Name: COLUMN propagation_lag_ledger.week_start; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.propagation_lag_ledger.week_start IS 'Monday of the ISO week, UTC.';
+
+
+--
+-- Name: COLUMN propagation_lag_ledger.surface_class; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.propagation_lag_ledger.surface_class IS 'service_deploy | runner_host | runner_release. Text with no CHECK; the closed set lives in the Rust enum that writes it.';
+
+
+--
+-- Name: COLUMN propagation_lag_ledger.surface; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.propagation_lag_ledger.surface IS 'coord | web | runner_fleet | runner_release. Text with no CHECK; the closed set lives in the Rust enum that writes it.';
+
+
+--
+-- Name: COLUMN propagation_lag_ledger.gates_registered; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.propagation_lag_ledger.gates_registered IS 'Propagation gates registered in the week. A zero is a measured zero.';
+
+
+--
+-- Name: COLUMN propagation_lag_ledger.gates_cleared; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.propagation_lag_ledger.gates_cleared IS 'Propagation gates cleared in the week. A zero is a measured zero.';
+
+
+--
+-- Name: COLUMN propagation_lag_ledger.wait_hours_anchored; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.propagation_lag_ledger.wait_hours_anchored IS 'Gate-wait hours whose awaited sha is on main by content. The only bucket that is priced. A zero on a surface with no sha-bearing gate kind is by construction, not measured; detail says so.';
+
+
+--
+-- Name: COLUMN propagation_lag_ledger.wait_hours_misanchored; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.propagation_lag_ledger.wait_hours_misanchored IS 'Gate-wait hours on a sha main never carried. Reported apart, never priced.';
+
+
+--
+-- Name: COLUMN propagation_lag_ledger.wait_hours_dark; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.propagation_lag_ledger.wait_hours_dark IS 'Gate-wait hours of runner gates on a stale or unreported device. Reported apart, never priced.';
+
+
+--
+-- Name: COLUMN propagation_lag_ledger.wait_hours_unknown; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.propagation_lag_ledger.wait_hours_unknown IS 'Gate-wait hours whose anchoring could not be determined, including every release_in_sync wait, which names no awaited sha. Reported apart, never priced.';
+
+
+--
+-- Name: COLUMN propagation_lag_ledger.commits_landed; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.propagation_lag_ledger.commits_landed IS 'First-parent commits landed on the surface repo in the week. NULL is UNKNOWN, never zero.';
+
+
+--
+-- Name: COLUMN propagation_lag_ledger.surface_count; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.propagation_lag_ledger.surface_count IS 'Surfaces the row sums, 1 for a service or the release and a mean over hourly samples for the runner fleet. NULL is UNKNOWN, never zero.';
+
+
+--
+-- Name: COLUMN propagation_lag_ledger.price_bound; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.propagation_lag_ledger.price_bound IS 'Anchored registrations / (surface_count x commits_landed). NULL is UNKNOWN, never zero.';
+
+
+--
+-- Name: COLUMN propagation_lag_ledger.debt_hours; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.propagation_lag_ledger.debt_hours IS 'Landed-not-live debt summed over the week, in commit-hours (commit-host-hours for the runner fleet). NULL is UNKNOWN, never zero.';
+
+
+--
+-- Name: COLUMN propagation_lag_ledger.price_avg; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.propagation_lag_ledger.price_avg IS 'wait_hours_anchored / debt_hours, set only when both are known. NULL is UNKNOWN, never zero.';
+
+
+--
+-- Name: COLUMN propagation_lag_ledger.skew_incidents; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.propagation_lag_ledger.skew_incidents IS 'Version-skew incidents in the week. NULL is UNKNOWN, never zero; the reason is in detail.';
+
+
+--
+-- Name: COLUMN propagation_lag_ledger.rework_incidents; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.propagation_lag_ledger.rework_incidents IS 'Stale-premise rework incidents in the week. NULL is UNKNOWN, never zero; the reason is in detail.';
+
+
+--
+-- Name: COLUMN propagation_lag_ledger.detail; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.propagation_lag_ledger.detail IS 'Bases, coverage, hourly samples, and the reason for each NULL column. Names no host or device.';
+
+
+--
+-- Name: COLUMN propagation_lag_ledger.computed_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.propagation_lag_ledger.computed_at IS 'Last recompute. The default covers INSERT only; there is no trigger, so the upsert must set it explicitly.';
+
+
+--
 -- Name: recurring_agent_device_status; Type: TABLE; Schema: coord; Owner: -
 --
 
@@ -12045,6 +12712,79 @@ COMMENT ON COLUMN coord.recurring_agents.version IS 'Bumped by coord on every wr
 
 
 --
+-- Name: registrations; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.registrations (
+    tenant_id uuid NOT NULL,
+    registration_id uuid DEFAULT gen_random_uuid() NOT NULL,
+    subject_kind text NOT NULL,
+    subject_key text NOT NULL,
+    frozen_text text NOT NULL,
+    frozen_digest text NOT NULL,
+    payload jsonb NOT NULL,
+    grammar_version text,
+    registered_at timestamp with time zone NOT NULL,
+    registered_by text NOT NULL,
+    amendments jsonb DEFAULT '[]'::jsonb NOT NULL,
+    source text NOT NULL,
+    CONSTRAINT ck_registrations_amendments CHECK ((jsonb_typeof(amendments) = 'array'::text)),
+    CONSTRAINT ck_registrations_frozen_digest CHECK ((frozen_digest = encode(sha256(convert_to(frozen_text, 'UTF8'::name)), 'hex'::text))),
+    CONSTRAINT ck_registrations_frozen_text CHECK ((frozen_text ~ '\S'::text)),
+    CONSTRAINT ck_registrations_grammar_version CHECK ((((subject_kind <> 'promise'::text) OR (grammar_version IS NOT NULL)) AND (grammar_version ~ '\S'::text))),
+    CONSTRAINT ck_registrations_payload CHECK ((jsonb_typeof(payload) = 'object'::text)),
+    CONSTRAINT ck_registrations_registered_by CHECK ((registered_by ~ '\S'::text)),
+    CONSTRAINT ck_registrations_source CHECK ((source = ANY (ARRAY['authoring'::text, 'vet'::text, 'ledger_import'::text, 'metadata_import'::text]))),
+    CONSTRAINT ck_registrations_subject_key CHECK ((subject_key ~ '\S'::text)),
+    CONSTRAINT ck_registrations_subject_kind CHECK ((subject_kind = ANY (ARRAY['promise'::text, 'client_summary'::text, 'preregister'::text])))
+);
+
+
+--
+-- Name: TABLE registrations; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.registrations IS 'One frozen text per subject, with its appended amendments: plan promises, client summaries and pre-registrations (plan 2026-12-09-outcome-review-coord-serves-the-promise-register). Written by coord; alembic authors the DDL. The door only inserts a row or appends an amendment. Whether a row was registered before the work began is computed on read, never stored here.';
+
+
+--
+-- Name: COLUMN registrations.frozen_text; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.registrations.frozen_text IS 'The text as first registered. Never updated: a correction is an entry in amendments.';
+
+
+--
+-- Name: COLUMN registrations.registered_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.registrations.registered_at IS 'Stamped by coord, except where source is ledger_import or metadata_import: there the caller supplies it, with its evidence in payload.import_source.';
+
+
+--
+-- Name: release_asset_download_samples; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.release_asset_download_samples (
+    repo text NOT NULL,
+    tag text NOT NULL,
+    asset_name text NOT NULL,
+    sample_date date NOT NULL,
+    download_count bigint NOT NULL,
+    release_published_at timestamp with time zone,
+    observed_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT release_asset_download_samples_download_count_check CHECK ((download_count >= 0))
+);
+
+
+--
+-- Name: TABLE release_asset_download_samples; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.release_asset_download_samples IS 'One row per published GitHub release asset per UTC day: the cumulative download_count GitHub served at the last read of that day, written only by coord (release_observer). observed_at is the last read that saw the row and moves even when the count does not. Fleet-global, so no tenant_id. Plan 2026-12-09-propagation-the-published-runner-releases-on-a-regular-cadence-and-its-adoption-is-measured, Phase 1.';
+
+
+--
 -- Name: release_observations; Type: TABLE; Schema: coord; Owner: -
 --
 
@@ -12166,6 +12906,55 @@ COMMENT ON COLUMN coord.repo_branches.touched_files_authoritative_at IS 'Set by 
 --
 
 COMMENT ON COLUMN coord.repo_branches.pr_state_observed_at IS 'When a PR-state authority (a GitHub pull_request webhook, a live GitHub read, or coord''s own land record) last observed this row''s pr_state. NULL = not observed since the column existed; a non-authority pr_state write clears it.';
+
+
+--
+-- Name: repo_identities; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.repo_identities (
+    github_repo_id bigint NOT NULL,
+    repo text NOT NULL,
+    observed_at timestamp with time zone DEFAULT now() NOT NULL,
+    moved_at timestamp with time zone,
+    CONSTRAINT ck_repo_identities_github_repo_id_positive CHECK ((github_repo_id > 0)),
+    CONSTRAINT ck_repo_identities_repo_nonblank CHECK ((btrim(repo) <> ''::text))
+);
+
+
+--
+-- Name: TABLE repo_identities; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.repo_identities IS 'GitHub''s stable numeric repository id mapped to the owner/name coord last observed for it. A repo keeps its id across a rename or a transfer, so a later observation of the same id under another name is that rename. Written by coord enrollment and by the repository webhook arm (renamed, transferred); read by the identity sweep that detects a rename coord missed, and by the rename handler. Plan 2026-11-02-coord-follows-a-repository-rename-or-transfer.';
+
+
+--
+-- Name: COLUMN repo_identities.github_repo_id; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.repo_identities.github_repo_id IS 'GitHub repository.id: global across GitHub and stable across rename and transfer, hence no tenant column.';
+
+
+--
+-- Name: COLUMN repo_identities.repo; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.repo_identities.repo IS 'The owner/name coord last observed for this id, case as GitHub spelled it. Looked up by lower(repo); not unique, since a stale row may briefly share a name with a newer repo created under it.';
+
+
+--
+-- Name: COLUMN repo_identities.observed_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.repo_identities.observed_at IS 'When coord observed repo for this id. The newest observation wins, so a delayed event cannot roll a rename back.';
+
+
+--
+-- Name: COLUMN repo_identities.moved_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.repo_identities.moved_at IS 'GitHub''s time (repository.updated_at) of the last rename or transfer coord applied for this id. A repository webhook older than this is a replay and is refused, so replaying A to B after A to B to A cannot roll the second move back. NULL until a move is applied.';
 
 
 --
@@ -12309,6 +13098,25 @@ CREATE TABLE coord.restack_verifications (
     CONSTRAINT restack_verifications_d3_chk CHECK ((d3_outcome = ANY (ARRAY['Confirmed'::text, 'Surprise'::text, 'Failure'::text, 'Contradiction'::text, 'Partial'::text]))),
     CONSTRAINT restack_verifications_drift_chk CHECK ((worst_drift_class = ANY (ARRAY['none'::text, 'benign_add'::text, 'pending'::text, 'in_place'::text, 'active_negation'::text, 'divergent'::text, 'unknown'::text])))
 );
+
+
+--
+-- Name: retired_bare_dirs; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.retired_bare_dirs (
+    bare_dir text NOT NULL,
+    repo text NOT NULL,
+    retired_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_retired_bare_dirs_bare_dir_safe CHECK (((bare_dir ~ '^[^:/\\.][^:/\\]*/[^:/\\.][^:/\\]*$'::text) AND (strpos(bare_dir, '..'::text) = 0)))
+);
+
+
+--
+-- Name: TABLE retired_bare_dirs; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.retired_bare_dirs IS 'Bare directories of deleted canonical_repos rows that had a bare_dir (a renamed repo kept its old name''s directory), claimed for good: registration never gives such a directory to a new repo, so a repository created under a renamed repo''s old name cannot adopt the bare left on disk. Written by the un-enrollment delete. Plan 2026-11-02-coord-follows-a-repository-rename-or-transfer.';
 
 
 --
@@ -12968,7 +13776,10 @@ CREATE TABLE coord.session_census (
     page_id text,
     page_name text,
     page_name_withheld boolean,
-    page_window text
+    page_window text,
+    cli_version text,
+    first_seen_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ck_session_census_cli_version_length CHECK ((char_length(cli_version) <= 64))
 );
 
 
@@ -12987,6 +13798,13 @@ COMMENT ON COLUMN coord.session_census.page_name_withheld IS 'True when coord re
 
 
 --
+-- Name: COLUMN session_census.first_seen_at; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.session_census.first_seen_at IS 'When coord first saw this (session_id, pid), by its own clock, once the snapshot replace carries it over. A writer that does not resets it on every census post, and a session older than the first writer that does reads later than its true first sight.';
+
+
+--
 -- Name: session_census_device; Type: TABLE; Schema: coord; Owner: -
 --
 
@@ -12998,8 +13816,19 @@ CREATE TABLE coord.session_census_device (
     row_count integer NOT NULL,
     account_homes integer NOT NULL,
     runner_build text,
-    complete boolean DEFAULT false NOT NULL
+    complete boolean DEFAULT false NOT NULL,
+    declared_host jsonb,
+    declared_host_dropped text,
+    CONSTRAINT ck_session_census_device_declared_host_dropped CHECK ((declared_host_dropped = 'oversize'::text)),
+    CONSTRAINT ck_session_census_device_declared_host_size CHECK ((octet_length((declared_host)::text) <= 16384))
 );
+
+
+--
+-- Name: COLUMN session_census_device.declared_host; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.session_census_device.declared_host IS 'The configuration this host declares, as its runner reports it. NULL when not reported, or when too large to store (declared_host_dropped says so). At most 16384 bytes of declared_host::text, which is longer than compact JSON.';
 
 
 --
@@ -14081,7 +14910,7 @@ CREATE TABLE coord.tenant_device_unbinds (
     unbound_at timestamp with time zone DEFAULT now() NOT NULL,
     unbound_by_operator_id uuid,
     reason text DEFAULT 'operator_unbind'::text NOT NULL,
-    CONSTRAINT ck_tenant_device_unbinds_reason CHECK ((reason = ANY (ARRAY['operator_unbind'::text, 'owner_declined'::text])))
+    CONSTRAINT ck_tenant_device_unbinds_reason CHECK ((reason = ANY (ARRAY['operator_unbind'::text, 'owner_declined'::text, 'owner_withdrew'::text])))
 );
 
 
@@ -14096,7 +14925,7 @@ COMMENT ON TABLE coord.tenant_device_unbinds IS 'Sticky tenant-binding removals.
 -- Name: COLUMN tenant_device_unbinds.reason; Type: COMMENT; Schema: coord; Owner: -
 --
 
-COMMENT ON COLUMN coord.tenant_device_unbinds.reason IS 'operator_unbind = an operator removed the binding (unbound_by_operator_id names them); owner_declined = the device owner left the tenant unticked at sign-in (unbound_by_operator_id is NULL).';
+COMMENT ON COLUMN coord.tenant_device_unbinds.reason IS 'operator_unbind = an operator removed the binding (unbound_by_operator_id names them); owner_declined = the device owner left the tenant unticked at sign-in; owner_withdrew = the device owner account withdrew its consent to the tenant (unbound_by_operator_id is NULL for both owner reasons).';
 
 
 --
@@ -19119,7 +19948,7 @@ CREATE TABLE project.error_monitor_entries (
     id uuid DEFAULT gen_random_uuid() NOT NULL,
     created_by_user_id uuid NOT NULL,
     project_id uuid,
-    task_run_id uuid,
+    task_run_id text,
     error_type character varying(255) NOT NULL,
     message text NOT NULL,
     stack_trace text,
@@ -21224,7 +22053,6 @@ CREATE TABLE project.pr_watch_state (
     last_review_status text DEFAULT 'pending'::text NOT NULL,
     auto_resume_count integer DEFAULT 0 NOT NULL,
     max_auto_resumes integer DEFAULT 10 NOT NULL,
-    github_token text DEFAULT ''::text NOT NULL,
     auto_resume_enabled boolean DEFAULT true NOT NULL,
     completed_at timestamp with time zone,
     completion_reason text,
@@ -23356,7 +24184,7 @@ CREATE TABLE project.task_run_automation (
 
 CREATE TABLE project.task_run_automations (
     id uuid DEFAULT gen_random_uuid() NOT NULL,
-    task_run_id uuid NOT NULL,
+    task_run_id text NOT NULL,
     workflow_name character varying(255),
     started_at timestamp with time zone DEFAULT now() NOT NULL,
     ended_at timestamp with time zone,
@@ -23720,7 +24548,7 @@ CREATE TABLE project.task_run_screenshots (
 
 CREATE TABLE project.task_run_sessions (
     id uuid DEFAULT gen_random_uuid() NOT NULL,
-    task_run_id uuid NOT NULL,
+    task_run_id text NOT NULL,
     session_number integer NOT NULL,
     started_at timestamp with time zone DEFAULT now() NOT NULL,
     ended_at timestamp with time zone,
@@ -23756,7 +24584,7 @@ COMMENT ON COLUMN project.task_run_sessions.output_summary IS 'Summary of sessio
 
 CREATE TABLE project.task_run_verification_results (
     id uuid DEFAULT gen_random_uuid() NOT NULL,
-    task_run_id uuid NOT NULL,
+    task_run_id text NOT NULL,
     iteration integer NOT NULL,
     all_passed boolean NOT NULL,
     total_steps integer NOT NULL,
@@ -25038,8 +25866,8 @@ CREATE TABLE project.workflow_variables (
     value json,
     scope public.variablescope NOT NULL,
     description character varying,
-    created_at timestamp without time zone DEFAULT now() NOT NULL,
-    updated_at timestamp without time zone DEFAULT now() NOT NULL
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
 );
 
 
@@ -25504,6 +26332,20 @@ ALTER TABLE ONLY coord.git_write_ledger ALTER COLUMN id SET DEFAULT nextval('coo
 --
 
 ALTER TABLE ONLY coord.gui_lock ALTER COLUMN id SET DEFAULT nextval('coord.gui_lock_id_seq'::regclass);
+
+
+--
+-- Name: harness_segments id; Type: DEFAULT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.harness_segments ALTER COLUMN id SET DEFAULT nextval('coord.harness_segments_id_seq'::regclass);
+
+
+--
+-- Name: harness_verdicts id; Type: DEFAULT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.harness_verdicts ALTER COLUMN id SET DEFAULT nextval('coord.harness_verdicts_id_seq'::regclass);
 
 
 --
@@ -26352,6 +27194,14 @@ ALTER TABLE ONLY cloud.subscriptions
 
 
 --
+-- Name: account_tenant_consents account_tenant_consents_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.account_tenant_consents
+    ADD CONSTRAINT account_tenant_consents_pkey PRIMARY KEY (operator_id, tenant_id);
+
+
+--
 -- Name: account_usage_samples account_usage_samples_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -27016,6 +27866,22 @@ ALTER TABLE ONLY coord.data_plane_write_auth_daily
 
 
 --
+-- Name: data_truth_eval_hourly data_truth_eval_hourly_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.data_truth_eval_hourly
+    ADD CONSTRAINT data_truth_eval_hourly_pkey PRIMARY KEY (tenant_id, count_id, observer, hour);
+
+
+--
+-- Name: data_truth_transitions data_truth_transitions_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.data_truth_transitions
+    ADD CONSTRAINT data_truth_transitions_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: db_scope_census_flushes db_scope_census_flushes_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -27029,6 +27895,22 @@ ALTER TABLE ONLY coord.db_scope_census_flushes
 
 ALTER TABLE ONLY coord.db_scope_census
     ADD CONSTRAINT db_scope_census_pkey PRIMARY KEY (day, scope, source, label, site);
+
+
+--
+-- Name: dependency_advisories dependency_advisories_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.dependency_advisories
+    ADD CONSTRAINT dependency_advisories_pkey PRIMARY KEY (tenant_id, repo, ecosystem, advisory_id, package);
+
+
+--
+-- Name: dependency_census dependency_census_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.dependency_census
+    ADD CONSTRAINT dependency_census_pkey PRIMARY KEY (tenant_id, repo, ecosystem);
 
 
 --
@@ -27445,6 +28327,30 @@ ALTER TABLE ONLY coord.gui_lock
 
 ALTER TABLE ONLY coord.handoff_requests
     ADD CONSTRAINT handoff_requests_pkey PRIMARY KEY (request_id);
+
+
+--
+-- Name: harness_coverage_samples harness_coverage_samples_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.harness_coverage_samples
+    ADD CONSTRAINT harness_coverage_samples_pkey PRIMARY KEY (device_id, sampled_at);
+
+
+--
+-- Name: harness_segments harness_segments_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.harness_segments
+    ADD CONSTRAINT harness_segments_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: harness_verdicts harness_verdicts_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.harness_verdicts
+    ADD CONSTRAINT harness_verdicts_pkey PRIMARY KEY (id);
 
 
 --
@@ -28010,6 +28916,38 @@ ALTER TABLE ONLY coord.outbound_budget_windows
 
 
 --
+-- Name: outbound_call_coverage outbound_call_coverage_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.outbound_call_coverage
+    ADD CONSTRAINT outbound_call_coverage_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: outbound_call_coverage outbound_call_coverage_replica_day_uq; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.outbound_call_coverage
+    ADD CONSTRAINT outbound_call_coverage_replica_day_uq UNIQUE (dependency, replica_id, day);
+
+
+--
+-- Name: outbound_call_daily outbound_call_daily_key_uq; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.outbound_call_daily
+    ADD CONSTRAINT outbound_call_daily_key_uq UNIQUE (dependency, day, installation_id, resource, template, method, class, outcome, cache_mode, caller);
+
+
+--
+-- Name: outbound_call_daily outbound_call_daily_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.outbound_call_daily
+    ADD CONSTRAINT outbound_call_daily_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: overlap_detections overlap_detections_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -28412,6 +29350,14 @@ ALTER TABLE ONLY coord.prompt_injection_events
 
 
 --
+-- Name: propagation_lag_ledger propagation_lag_ledger_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.propagation_lag_ledger
+    ADD CONSTRAINT propagation_lag_ledger_pkey PRIMARY KEY (week_start, surface_class, surface);
+
+
+--
 -- Name: recurring_agent_device_status recurring_agent_device_status_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -28444,6 +29390,22 @@ ALTER TABLE ONLY coord.recurring_agents
 
 
 --
+-- Name: registrations registrations_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.registrations
+    ADD CONSTRAINT registrations_pkey PRIMARY KEY (registration_id);
+
+
+--
+-- Name: release_asset_download_samples release_asset_download_samples_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.release_asset_download_samples
+    ADD CONSTRAINT release_asset_download_samples_pkey PRIMARY KEY (repo, tag, asset_name, sample_date);
+
+
+--
 -- Name: release_observations release_observations_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -28465,6 +29427,14 @@ ALTER TABLE ONLY coord.replica_presence
 
 ALTER TABLE ONLY coord.repo_branches
     ADD CONSTRAINT repo_branches_pkey PRIMARY KEY (repo, branch);
+
+
+--
+-- Name: repo_identities repo_identities_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.repo_identities
+    ADD CONSTRAINT repo_identities_pkey PRIMARY KEY (github_repo_id);
 
 
 --
@@ -28513,6 +29483,14 @@ ALTER TABLE ONLY coord.restack_signatures
 
 ALTER TABLE ONLY coord.restack_verifications
     ADD CONSTRAINT restack_verifications_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: retired_bare_dirs retired_bare_dirs_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.retired_bare_dirs
+    ADD CONSTRAINT retired_bare_dirs_pkey PRIMARY KEY (bare_dir);
 
 
 --
@@ -29318,6 +30296,14 @@ ALTER TABLE ONLY coord.fleet_runtime_policy_versions
 
 
 --
+-- Name: harness_segments uq_harness_segments_tenant_source_key; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.harness_segments
+    ADD CONSTRAINT uq_harness_segments_tenant_source_key UNIQUE (tenant_id, source_key);
+
+
+--
 -- Name: improvement_candidates uq_improvement_candidates_tenant_identity; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -29494,6 +30480,14 @@ ALTER TABLE ONLY coord.recurring_agents
 
 
 --
+-- Name: registrations uq_registrations_subject; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.registrations
+    ADD CONSTRAINT uq_registrations_subject UNIQUE (tenant_id, subject_kind, subject_key);
+
+
+--
 -- Name: resource_pressure_stop_events uq_resource_pressure_stop_events_client_event; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -29651,6 +30645,14 @@ ALTER TABLE ONLY coord.work_items
 
 ALTER TABLE ONLY coord.user_overrides
     ADD CONSTRAINT user_overrides_pkey PRIMARY KEY (override_id);
+
+
+--
+-- Name: canonical_repos ux_canonical_repos_effective_dir; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.canonical_repos
+    ADD CONSTRAINT ux_canonical_repos_effective_dir UNIQUE (effective_dir) DEFERRABLE;
 
 
 --
@@ -34231,6 +35233,13 @@ CREATE INDEX idx_claims_audit_resource ON coord.claims_audit USING btree (claim_
 
 
 --
+-- Name: idx_claims_audit_resource_nonheartbeat; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_claims_audit_resource_nonheartbeat ON coord.claims_audit USING btree (claim_kind, resource_key, occurred_at DESC) WHERE (event <> 'heartbeat'::text);
+
+
+--
 -- Name: idx_client_telemetry_obs_best_evidence; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -34438,6 +35447,27 @@ CREATE INDEX idx_csd_obs_hash ON coord.coordinator_shadow_decisions USING btree 
 --
 
 CREATE INDEX idx_csd_taken_at ON coord.coordinator_shadow_decisions USING btree (taken_at DESC);
+
+
+--
+-- Name: idx_data_truth_eval_hourly_hour; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_data_truth_eval_hourly_hour ON coord.data_truth_eval_hourly USING btree (hour);
+
+
+--
+-- Name: idx_data_truth_transitions_at; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_data_truth_transitions_at ON coord.data_truth_transitions USING btree (at);
+
+
+--
+-- Name: idx_data_truth_transitions_subject_at; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_data_truth_transitions_subject_at ON coord.data_truth_transitions USING btree (tenant_id, subject_kind, subject_key, at DESC, id DESC);
 
 
 --
@@ -34933,6 +35963,41 @@ CREATE INDEX idx_handoff_requests_tenant_status ON coord.handoff_requests USING 
 --
 
 CREATE INDEX idx_handoff_requests_work_unit ON coord.handoff_requests USING btree (work_unit_id);
+
+
+--
+-- Name: idx_harness_segments_device_emitted; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_harness_segments_device_emitted ON coord.harness_segments USING btree (tenant_id, device_id, emitted_at);
+
+
+--
+-- Name: idx_harness_segments_session_received; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_harness_segments_session_received ON coord.harness_segments USING btree (claude_code_session_id, received_at DESC);
+
+
+--
+-- Name: idx_harness_segments_session_segment; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_harness_segments_session_segment ON coord.harness_segments USING btree (tenant_id, claude_code_session_id, segment_key, emitted_at DESC);
+
+
+--
+-- Name: idx_harness_verdicts_session_segment; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_harness_verdicts_session_segment ON coord.harness_verdicts USING btree (tenant_id, claude_code_session_id, segment_key, evaluated_at DESC);
+
+
+--
+-- Name: idx_harness_verdicts_tenant_evaluated; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_harness_verdicts_tenant_evaluated ON coord.harness_verdicts USING btree (tenant_id, evaluated_at);
 
 
 --
@@ -35514,6 +36579,20 @@ CREATE INDEX idx_origin_resolution_observations_observed_at ON coord.origin_reso
 --
 
 CREATE INDEX idx_outbound_budget_windows_last_observed ON coord.outbound_budget_windows USING btree (last_observed_at);
+
+
+--
+-- Name: idx_outbound_call_coverage_day; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_outbound_call_coverage_day ON coord.outbound_call_coverage USING btree (day);
+
+
+--
+-- Name: idx_outbound_call_daily_day; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_outbound_call_daily_day ON coord.outbound_call_daily USING btree (day);
 
 
 --
@@ -37043,6 +38122,13 @@ CREATE INDEX idx_wush_unit_status_time ON coord.work_unit_status_history USING b
 
 
 --
+-- Name: ix_account_tenant_consents_tenant; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_account_tenant_consents_tenant ON coord.account_tenant_consents USING btree (tenant_id);
+
+
+--
 -- Name: ix_account_usage_samples_device_label_sampled; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -37218,6 +38304,20 @@ CREATE INDEX ix_ci_runs_schedule_observed ON coord.ci_runs USING btree (observed
 
 
 --
+-- Name: ix_ci_runs_workflow_run_latest; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_ci_runs_workflow_run_latest ON coord.ci_runs USING btree (repo, workflow_name, run_id DESC) WHERE ((event = 'workflow_run'::text) AND (status = 'completed'::text));
+
+
+--
+-- Name: ix_ci_runs_workflow_run_observed; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_ci_runs_workflow_run_observed ON coord.ci_runs USING btree (observed_at) WHERE ((event = 'workflow_run'::text) AND (status = 'completed'::text));
+
+
+--
 -- Name: ix_ci_slot_desired_pool_tenant; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -37383,6 +38483,13 @@ CREATE INDEX ix_coord_work_units_derive_checked_at ON coord.work_units USING btr
 --
 
 CREATE INDEX ix_coord_work_units_tenant_authored_slug ON coord.work_units USING btree (tenant_id, authored_at DESC NULLS LAST, slug);
+
+
+--
+-- Name: ix_dependency_advisories_tenant_open; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_dependency_advisories_tenant_open ON coord.dependency_advisories USING btree (tenant_id) WHERE (resolved_at IS NULL);
 
 
 --
@@ -38233,6 +39340,20 @@ CREATE INDEX ix_recurring_agent_versions_tenant_name ON coord.recurring_agent_ve
 
 
 --
+-- Name: ix_registrations_tenant_registered_at; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_registrations_tenant_registered_at ON coord.registrations USING btree (tenant_id, registered_at);
+
+
+--
+-- Name: ix_repo_identities_repo_lower; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX ix_repo_identities_repo_lower ON coord.repo_identities USING btree (lower(repo));
+
+
+--
 -- Name: ix_resource_pressure_stop_events_observed_at; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -38457,6 +39578,13 @@ CREATE INDEX ix_webhook_deliveries_unprocessed ON coord.webhook_deliveries USING
 
 
 --
+-- Name: release_asset_download_samples_repo_observed_at_idx; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX release_asset_download_samples_repo_observed_at_idx ON coord.release_asset_download_samples USING btree (repo, observed_at DESC);
+
+
+--
 -- Name: replica_presence_heartbeat_at_idx; Type: INDEX; Schema: coord; Owner: -
 --
 
@@ -38608,6 +39736,13 @@ CREATE UNIQUE INDEX uq_expedited_land_requests_live_per_pr ON coord.expedited_la
 --
 
 CREATE UNIQUE INDEX uq_fleet_runtime_policy_scope ON coord.fleet_runtime_policy USING btree (tenant_id, domain, scope_band, COALESCE(scope_key, ''::text));
+
+
+--
+-- Name: uq_harness_verdicts_segment_emission; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_harness_verdicts_segment_emission ON coord.harness_verdicts USING btree (tenant_id, emission_id) WHERE (trigger = 'segment'::text);
 
 
 --
@@ -45049,6 +46184,22 @@ ALTER TABLE ONLY cloud.subscriptions
 
 
 --
+-- Name: account_tenant_consents account_tenant_consents_operator_id_fkey; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.account_tenant_consents
+    ADD CONSTRAINT account_tenant_consents_operator_id_fkey FOREIGN KEY (operator_id) REFERENCES coord.operators(operator_id) ON DELETE CASCADE;
+
+
+--
+-- Name: account_tenant_consents account_tenant_consents_tenant_id_fkey; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.account_tenant_consents
+    ADD CONSTRAINT account_tenant_consents_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES coord.tenants(tenant_id) ON DELETE CASCADE;
+
+
+--
 -- Name: agent_logs agent_logs_tenant_id_fkey; Type: FK CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -45518,6 +46669,14 @@ ALTER TABLE ONLY coord.notification_reads
 
 ALTER TABLE ONLY coord.overlord_pass_rows
     ADD CONSTRAINT fk_overlord_pass_rows_pass FOREIGN KEY (pass_id, tenant_id) REFERENCES coord.overlord_passes(pass_id, tenant_id) ON DELETE CASCADE;
+
+
+--
+-- Name: registrations fk_registrations_tenant; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.registrations
+    ADD CONSTRAINT fk_registrations_tenant FOREIGN KEY (tenant_id) REFERENCES coord.tenants(tenant_id) ON DELETE CASCADE;
 
 
 --
@@ -46977,6 +48136,14 @@ ALTER TABLE ONLY project.error_monitor_entries
 
 
 --
+-- Name: error_monitor_entries error_monitor_entries_task_run_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
+--
+
+ALTER TABLE ONLY project.error_monitor_entries
+    ADD CONSTRAINT error_monitor_entries_task_run_id_fkey FOREIGN KEY (task_run_id) REFERENCES project.task_runs(id) ON DELETE SET NULL;
+
+
+--
 -- Name: evaluation_experiments evaluation_experiments_dataset_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
 --
 
@@ -47253,7 +48420,7 @@ ALTER TABLE ONLY project.training_jobs
 --
 
 ALTER TABLE ONLY project.workflow_variables
-    ADD CONSTRAINT fk_workflow_variables_project_id FOREIGN KEY (project_id) REFERENCES project.projects(id);
+    ADD CONSTRAINT fk_workflow_variables_project_id FOREIGN KEY (project_id) REFERENCES project.projects(id) ON DELETE CASCADE;
 
 
 --
@@ -47977,6 +49144,14 @@ ALTER TABLE ONLY project.scheduled_workflow_runs
 
 
 --
+-- Name: scheduled_workflow_runs scheduled_workflow_runs_workflow_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
+--
+
+ALTER TABLE ONLY project.scheduled_workflow_runs
+    ADD CONSTRAINT scheduled_workflow_runs_workflow_id_fkey FOREIGN KEY (workflow_id) REFERENCES project.unified_workflows(id) ON DELETE CASCADE;
+
+
+--
 -- Name: scheduler_history scheduler_history_task_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
 --
 
@@ -48233,6 +49408,14 @@ ALTER TABLE ONLY project.task_run_automation
 
 
 --
+-- Name: task_run_automations task_run_automations_task_run_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
+--
+
+ALTER TABLE ONLY project.task_run_automations
+    ADD CONSTRAINT task_run_automations_task_run_id_fkey FOREIGN KEY (task_run_id) REFERENCES project.task_runs(id) ON DELETE CASCADE;
+
+
+--
 -- Name: task_run_awas_steps task_run_awas_steps_task_run_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
 --
 
@@ -48318,6 +49501,22 @@ ALTER TABLE ONLY project.task_run_screenshots
 
 ALTER TABLE ONLY project.task_run_screenshots
     ADD CONSTRAINT task_run_screenshots_task_run_id_fkey FOREIGN KEY (task_run_id) REFERENCES project.task_runs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: task_run_sessions task_run_sessions_task_run_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
+--
+
+ALTER TABLE ONLY project.task_run_sessions
+    ADD CONSTRAINT task_run_sessions_task_run_id_fkey FOREIGN KEY (task_run_id) REFERENCES project.task_runs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: task_run_verification_results task_run_verification_results_task_run_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
+--
+
+ALTER TABLE ONLY project.task_run_verification_results
+    ADD CONSTRAINT task_run_verification_results_task_run_id_fkey FOREIGN KEY (task_run_id) REFERENCES project.task_runs(id) ON DELETE CASCADE;
 
 
 --
@@ -48486,6 +49685,14 @@ ALTER TABLE ONLY project.ui_bridge_state_domain_knowledge
 
 ALTER TABLE ONLY project.unified_workflows
     ADD CONSTRAINT unified_workflows_generated_by_task_run_id_fkey FOREIGN KEY (generated_by_task_run_id) REFERENCES project.task_runs(id) ON DELETE SET NULL;
+
+
+--
+-- Name: variable_history variable_history_variable_id_fkey; Type: FK CONSTRAINT; Schema: project; Owner: -
+--
+
+ALTER TABLE ONLY project.variable_history
+    ADD CONSTRAINT variable_history_variable_id_fkey FOREIGN KEY (variable_id) REFERENCES project.workflow_variables(id) ON DELETE CASCADE;
 
 
 --
