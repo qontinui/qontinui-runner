@@ -50,13 +50,5 @@
  "generated": {},
  "read_beside": {},
  "not_regenerated": [],
- "items": [],
- "hints": {
-  "missing_lines": [],
-  "test_guard": {
-   "state": "unknown",
-   "why": "guard_test_weakening.py is not there",
-   "hits": []
-  }
- }
+ "items": []
 }
