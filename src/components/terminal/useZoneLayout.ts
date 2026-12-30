@@ -319,7 +319,7 @@ export function reconcileAssignments(
   tabIds: string[],
   maxZones: number,
   reservedZones: ReadonlySet<number> = new Set(),
-  /** Tabs placed in a zone before `tabIds` first listed them: not closed, still arriving. */
+  /** Tabs just placed in a zone that `tabIds` does not list yet: not read as closed. */
   arrivingTabs: ReadonlySet<string> = new Set(),
 ): ZoneAssignments {
   const isDead = (tabId: string) => !tabIds.includes(tabId) && !arrivingTabs.has(tabId);
@@ -664,14 +664,16 @@ export function useZoneLayout(
   // handler, never during render, where a ref read is stale-by-design.
   const getReservedZones = useCallback((): ReadonlySet<number> => reservedZonesRef.current, []);
 
-  // Tabs `assignTabToZone` placed before any reconcile saw them in `tabIds`. A
-  // tab created and placed in one turn is queued behind the reconcile of the
-  // PREVIOUS commit when that effect has not run yet, and that reconcile's tab
-  // list predates the tab: without this it reads the tab as closed, drops its
-  // zone, and the next pass auto-fills it into the first empty one. Only a tab
-  // no reconcile has EVER seen is arriving, so a closed tab never holds a zone.
-  const seenTabsRef = useRef<Set<string>>(new Set());
-  const arrivingTabsRef = useRef<Set<string>>(new Set());
+  // Tabs `assignTabToZone` placed since the last reconcile. A tab created (or
+  // brought back by an undo) and placed in one turn can be queued AHEAD of the
+  // previous commit's reconcile, when that effect has not run yet, and that
+  // reconcile's tab list predates the tab: read as closed, it would lose its
+  // zone and be auto-filled into the first empty one. So a reconcile keeps a
+  // just-placed tab it does not list, for that ONE pass. Every placement also
+  // asks for a pass of its own (`settlePass`): it has the current list, drops a
+  // tab that really is gone, and leaves no mark behind for a later close.
+  const justPlacedRef = useRef<Set<string>>(new Set());
+  const [settlePass, setSettlePass] = useState(0);
 
   // Resolve through `resolveLayout` so a persisted/auto-grown `flow-grid` id
   // materializes a synthesized preset sized to the CURRENT live tabs, instead
@@ -740,11 +742,8 @@ export function useZoneLayout(
   // The MRU is read from the ref rather than keyed on: an MRU update must not
   // re-run this with a tab list that predates the tab it just recorded.
   useEffect(() => {
-    for (const id of tabIds) {
-      seenTabsRef.current.add(id);
-      arrivingTabsRef.current.delete(id);
-    }
-    const arriving = new Set(arrivingTabsRef.current);
+    const arriving = new Set([...justPlacedRef.current].filter((id) => !tabIds.includes(id)));
+    justPlacedRef.current.clear();
     setAssignments((prev) =>
       workMode === "tmux"
         ? reconcileTmuxAssignments(
@@ -752,6 +751,7 @@ export function useZoneLayout(
             tabIds,
             committedRef.current.mru,
             tabFactsRef.current.liveTabIds ?? null,
+            arriving,
           )
         : reconcileAssignments(
             prev,
@@ -761,7 +761,7 @@ export function useZoneLayout(
             arriving,
           ),
     );
-  }, [tabIds, layout.zones.length, workMode]);
+  }, [tabIds, layout.zones.length, workMode, settlePass]);
 
   // tmux mode: keep the grid snapshot, the MRU and the shown session pointing
   // at the tabs that exist now. A runner restart cold-resumes every session
@@ -1216,7 +1216,8 @@ export function useZoneLayout(
     // tab is mid-creation (restore path). Cleared in the setter below once the
     // zone holds its intended tab.
     if (zoneIndex >= 0) reservedZonesRef.current.add(zoneIndex);
-    if (!seenTabsRef.current.has(tabId)) arrivingTabsRef.current.add(tabId);
+    justPlacedRef.current.add(tabId);
+    setSettlePass((n) => n + 1);
     setAssignments((prev) => {
       const next = { ...prev };
       // If this tab is already in another zone, swap

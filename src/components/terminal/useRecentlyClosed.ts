@@ -12,7 +12,9 @@ import { useCallback, useMemo } from "react";
 
 import { loadCliProfiles } from "./providerAdapter";
 import {
+  PROFILES_UNREAD,
   lastReopenable,
+  planReopen,
   reopenClosedSession,
   type ReopenResult,
   type ReopenRow,
@@ -42,7 +44,7 @@ export interface UseRecentlyClosedDeps<R extends ReopenRow> {
 export interface UseRecentlyClosedResult {
   recentlyClosed: RecentlyClosedView;
   reopenClosed: (entry: ClosedSession) => Promise<ReopenResult>;
-  /** The chord: reopen the newest entry that can be reopened; `null` = none can. */
+  /** The chord: reopen the newest entry that can be reopened; `null` = none can, `not-done` = not known yet. */
   reopenLastClosed: () => Promise<ReopenResult | null>;
 }
 
@@ -74,11 +76,17 @@ export function useRecentlyClosed<R extends ReopenRow>({
     [rows, known, applyOrg, resume, focus],
   );
 
-  const reopenLastClosed = useCallback(async () => {
+  const reopenLastClosed = useCallback(async (): Promise<ReopenResult | null> => {
     if (!known) return null;
     await loadCliProfiles();
     const next = lastReopenable(known.recentlyClosed, rows, known);
-    return next ? run(next.entry) : null;
+    if (next) return run(next.entry);
+    // An entry held back only by unread profiles is not "none can be reopened".
+    const heldBack = known.recentlyClosed.some((entry) => {
+      const plan = planReopen(entry, rows, known);
+      return plan.kind === "refused" && plan.reason === PROFILES_UNREAD;
+    });
+    return heldBack ? { state: "not-done", detail: PROFILES_UNREAD } : null;
   }, [known, rows, run]);
 
   return { recentlyClosed, reopenClosed: run, reopenLastClosed };

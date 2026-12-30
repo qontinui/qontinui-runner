@@ -76,6 +76,10 @@ export function groupRestore(
   };
 }
 
+/** Why nothing can be resumed while the CLI profiles have not loaded. */
+export const PROFILES_UNREAD =
+  "how its CLI resumes a session could not be read from the runner — try again";
+
 /**
  * What reopening `entry` would do, given the rows the manager lists now and the
  * CLI profiles loaded so far (`loadCliProfiles`).
@@ -104,7 +108,7 @@ export function planReopen<R extends ReopenRow>(
   if (!cliProfilesLoaded()) {
     return {
       kind: "refused",
-      reason: "how its CLI resumes a session could not be read from the runner — try again",
+      reason: PROFILES_UNREAD,
     };
   }
   if (resumeCommandText(row.provider, row.sessionId) === null) {
