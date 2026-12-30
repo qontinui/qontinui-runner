@@ -1981,6 +1981,8 @@ mod script_tests {
         include_str!("../../resources/session-restore/claude_precompact_hook.sh");
     const PERMISSION_REQUEST_HOOK: &str =
         include_str!("../../resources/session-restore/claude_permission_request_hook.sh");
+    const BASH_GUARD_HOOK: &str =
+        include_str!("../../resources/session-restore/claude_bash_guard_hook.sh");
 
     /// Every rung of the cascade, exercised unconditionally. `jq` is rung ONE
     /// -- the rung most production boxes actually run -- so skipping it when the
@@ -2836,6 +2838,7 @@ mod script_tests {
             ("claude_stop_hook.sh", STOP_HOOK),
             ("claude_precompact_hook.sh", PRECOMPACT_HOOK),
             ("claude_permission_request_hook.sh", PERMISSION_REQUEST_HOOK),
+            ("claude_bash_guard_hook.sh", BASH_GUARD_HOOK),
         ] {
             // Strip comments FIRST. Every literal below also appears in the
             // prose explaining the defect, so a grep over the raw file is
@@ -3195,6 +3198,7 @@ mod script_tests {
             ("claude_session_hook.sh", SESSION_HOOK),
             ("claude_precompact_hook.sh", PRECOMPACT_HOOK),
             ("claude_stop_hook.sh", STOP_HOOK),
+            ("claude_bash_guard_hook.sh", BASH_GUARD_HOOK),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let (bin, bash) = isolated_bin(
