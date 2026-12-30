@@ -257,6 +257,9 @@ pub(crate) enum ParkReason {
     /// A stop carried by a migration whose own continue nudge may still be
     /// running: looked at again once that nudge cannot be.
     MigrationNudgeWait,
+    /// Still exhausted, and the session held a crew task lease, or coord could
+    /// not say: never moved to another account.
+    CrewLease,
 }
 
 impl ParkReason {
@@ -270,6 +273,7 @@ impl ParkReason {
             Self::NoUsableTarget => "no-usable-target",
             Self::ContinueRetry => "continue-retry",
             Self::MigrationNudgeWait => "migration-nudge-wait",
+            Self::CrewLease => "crew-lease",
         }
     }
 }
@@ -441,7 +445,7 @@ pub(crate) fn decide(i: &HintInputs) -> LimitAction {
 /// timestamp beside a recorded migration is read the same way: the migration
 /// path owns that session's continue, and a second prompt would race it.
 /// Returns the migration's time when it came after the stop.
-fn migrated_since(stop: &LimitStop, migrated_at_ms: Option<i64>) -> Option<i64> {
+pub(super) fn migrated_since(stop: &LimitStop, migrated_at_ms: Option<i64>) -> Option<i64> {
     migrated_at_ms.filter(|m| stop.stopped_at_ms.is_none_or(|s| s <= *m))
 }
 

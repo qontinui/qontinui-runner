@@ -122,6 +122,7 @@ mod crash_observability;
 #[cfg(test)]
 mod crate_roots_ratchet;
 mod credential_helper;
+mod crew; // Plan 2026-12-09-coord-dispatch-placement-is-model-blind-so-spawns-land-on-capped-accounts Phase 4 — the per-child account pin and the limit event
 mod database;
 mod debug_lifecycle;
 mod deconflict;

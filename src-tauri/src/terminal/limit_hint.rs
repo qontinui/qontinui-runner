@@ -14,10 +14,12 @@
 use std::future::Future;
 
 use crate::commands::ai_settings::AccountUsageInfo;
+use crate::crew::limit_event::CrewLease;
 
 use super::limit_reset::{
-    decide, hint_wanted, probe_source, roster_probe_needed, row_for, unknown_park_backoff_ms,
-    HintInputs, LimitAction, ParkReason, ProbeSource, ProbeVerdict, SkipReason,
+    decide, hint_wanted, migrated_since, probe_source, roster_probe_needed, row_for,
+    unknown_park_backoff_ms, HintInputs, LimitAction, ParkReason, ProbeSource, ProbeVerdict,
+    SkipReason,
 };
 use super::limit_stop::{LimitStop, LimitStopRead};
 
@@ -31,6 +33,12 @@ pub(crate) trait HintEnv {
     fn config_dir_count(&self) -> usize;
     /// The session transcript's limit-stop read.
     fn read_stop(&self) -> impl Future<Output = LimitStopRead> + Send;
+    /// Post this stop to coord, once, and say whether the session's crew lease
+    /// decides it ([`crate::crew::limit_event`]).
+    fn report_limit(&self, stop: &LimitStop) -> impl Future<Output = CrewLease> + Send;
+    /// What coord last said about this session's crew lease, for a read that
+    /// could not say whether the stop is still there.
+    fn known_crew_lease(&self) -> CrewLease;
     /// The roster probe (every configured account; none below two).
     fn roster_probe(&self) -> impl Future<Output = Vec<AccountUsageInfo>> + Send;
     /// A probe of the session's own account.
@@ -125,6 +133,19 @@ pub(crate) async fn run_hint(env: &impl HintEnv, config_dir: &str) -> HintFlow {
     if matches!(read, LimitStopRead::NotStopped) {
         env.forget_park();
     }
+    // Coord hears of the stop before anything is decided about it. A stop a
+    // migration carried here was hit on the OLD account, so it is not this
+    // account's to report. (Migration times are kept in memory only;
+    // `report_pane_stop` tells the two apart for a stop older than this
+    // process.)
+    let migrated_at = env.migrated_at();
+    let crew_lease = match &read {
+        LimitStopRead::Stopped(stop) if migrated_since(stop, migrated_at).is_none() => {
+            env.report_limit(stop).await
+        }
+        LimitStopRead::Unreadable(_) => env.known_crew_lease(),
+        _ => CrewLease::NotHeld,
+    };
     let config_dir_count = env.config_dir_count();
     // CONFIRM with a fresh probe: conversation text can quote a limit, and a
     // resume repaint can re-render a historical one.
@@ -154,7 +175,7 @@ pub(crate) async fn run_hint(env: &impl HintEnv, config_dir: &str) -> HintFlow {
         auto_migrate,
         auto_continue,
         config_dir_count,
-        migrated_at_ms: env.migrated_at(),
+        migrated_at_ms: migrated_at,
         continue_after_migration,
     });
     match action {
@@ -187,6 +208,25 @@ pub(crate) async fn run_hint(env: &impl HintEnv, config_dir: &str) -> HintFlow {
         LimitAction::Park { due_at_ms, reason } => {
             env.park(due_at_ms, reason);
             HintFlow::Done(HintEnd::Parked)
+        }
+        // Coord re-opens a crew task elsewhere, so a session that held one is
+        // never moved: it waits for its own account's reset. Telling it then
+        // that its task is gone is the yield marker's job (the plan's crew
+        // `yield_marker`), which must land before coord can answer `true`.
+        LimitAction::Migrate {
+            park_fallback: Some(due_at_ms),
+        } if crew_lease == CrewLease::Held => {
+            env.park(due_at_ms, ParkReason::CrewLease);
+            HintFlow::Done(HintEnd::Parked)
+        }
+        // The same session when its transcript could not be read this time:
+        // there is no reset to wait for, so nothing is done, and a pending park
+        // stays and brings the session back.
+        LimitAction::Migrate {
+            park_fallback: None,
+        } if crew_lease == CrewLease::Held => {
+            env.skip(SkipReason::TranscriptUnreadable, &read);
+            HintFlow::Done(HintEnd::Skipped(SkipReason::TranscriptUnreadable))
         }
         LimitAction::Continue(stop) => HintFlow::Done(env.continue_stop(stop).await),
         LimitAction::Migrate { park_fallback } => HintFlow::Migrate {
