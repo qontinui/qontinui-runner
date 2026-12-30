@@ -168,8 +168,10 @@ fn frame_account_pin_advertised_only_with_per_child_dir() {
         .and_then(|(_, rest)| rest.split_once("\n}\n"))
         .expect("the heartbeat")
         .0;
-    assert!(heartbeat
-        .contains("\n    capabilities.extend(crate::crew::account_pin::frame_capabilities());\n"));
+    let heartbeat: String = heartbeat.split_whitespace().collect();
+    assert!(heartbeat.contains(
+        "capabilities.extend(spawn_blocking_tracked(crate::crew::account_pin::frame_capabilities)"
+    ));
 }
 
 /// A pin this device cannot honour is a typed refusal, posted against the

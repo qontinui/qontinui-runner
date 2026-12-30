@@ -288,6 +288,9 @@ pub(crate) enum SkipReason {
     /// The transcript could not be read, and the account is fine. UNKNOWN,
     /// so nothing is typed.
     TranscriptUnreadable,
+    /// The account is exhausted, the session held a crew lease, and there is no
+    /// stop to wait out: it is not moved, and nothing is typed.
+    CrewLeaseHeld,
     /// A stop that only a reset-continue could resolve (its account has
     /// reset, or will before anything else can move it), and the operator
     /// turned the reset-continue off.

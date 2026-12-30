@@ -36,8 +36,8 @@ pub(crate) trait HintEnv {
     /// Post this stop to coord, once, and say whether the session's crew lease
     /// decides it ([`crate::crew::limit_event`]).
     fn report_limit(&self, stop: &LimitStop) -> impl Future<Output = CrewLease> + Send;
-    /// What coord last said about this session's crew lease, for a read that
-    /// could not say whether the stop is still there.
+    /// Coord's latest answer about this session's crew lease, for a read with
+    /// no stop of this account's to ask about.
     fn known_crew_lease(&self) -> CrewLease;
     /// The roster probe (every configured account; none below two).
     fn roster_probe(&self) -> impl Future<Output = Vec<AccountUsageInfo>> + Send;
@@ -143,8 +143,9 @@ pub(crate) async fn run_hint(env: &impl HintEnv, config_dir: &str) -> HintFlow {
         LimitStopRead::Stopped(stop) if migrated_since(stop, migrated_at).is_none() => {
             env.report_limit(stop).await
         }
-        LimitStopRead::Unreadable(_) => env.known_crew_lease(),
-        _ => CrewLease::NotHeld,
+        // Nothing to ask about: a stop carried here, one that could not be
+        // read, or none. A session that held a lease is still not moved.
+        _ => env.known_crew_lease(),
     };
     let config_dir_count = env.config_dir_count();
     // CONFIRM with a fresh probe: conversation text can quote a limit, and a
@@ -219,14 +220,15 @@ pub(crate) async fn run_hint(env: &impl HintEnv, config_dir: &str) -> HintFlow {
             env.park(due_at_ms, ParkReason::CrewLease);
             HintFlow::Done(HintEnd::Parked)
         }
-        // The same session when its transcript could not be read this time:
-        // there is no reset to wait for, so nothing is done, and a pending park
-        // stays and brings the session back.
+        // The same session with no stop read: there is no reset to wait for. A
+        // transcript that could not be read keeps its pending park, which
+        // brings the session back; a session that has taken a turn since comes
+        // back with its next stop.
         LimitAction::Migrate {
             park_fallback: None,
         } if crew_lease == CrewLease::Held => {
-            env.skip(SkipReason::TranscriptUnreadable, &read);
-            HintFlow::Done(HintEnd::Skipped(SkipReason::TranscriptUnreadable))
+            env.skip(SkipReason::CrewLeaseHeld, &read);
+            HintFlow::Done(HintEnd::Skipped(SkipReason::CrewLeaseHeld))
         }
         LimitAction::Continue(stop) => HintFlow::Done(env.continue_stop(stop).await),
         LimitAction::Migrate { park_fallback } => HintFlow::Migrate {
