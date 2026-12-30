@@ -3175,6 +3175,26 @@ mod tests {
             format!("until grep -q DONE {}; do sleep 1; done", file.display())
         }
 
+        /// Ask `ask` again while it answers empty. A re-proof answers empty when it
+        /// runs past [`REPROVE_BUDGET`] or finds the last one still running, and on a
+        /// loaded box one read of the process table per entry takes that long. Only
+        /// the empty answer is asked again: a wrong non-empty one comes back at once.
+        /// So a re-proof that is empty only sometimes passes here.
+        async fn past_budget<T, F>(mut ask: impl FnMut() -> F) -> T
+        where
+            T: Default + PartialEq,
+            F: std::future::Future<Output = T>,
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(120);
+            loop {
+                let answer = ask().await;
+                if answer != T::default() || std::time::Instant::now() >= deadline {
+                    return answer;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+
         /// Reap it, so a zombie's still-present pid cannot read as alive.
         fn reaped_shortly(child: &mut Reaped) -> bool {
             for _ in 0..40 {
@@ -3218,13 +3238,13 @@ mod tests {
             let mut wrong_class = stray.clone();
             wrong_class.class = "b-file".to_string();
             assert_eq!(
-                reprove_strays(vec![
-                    wrong_start,
+                past_budget(|| reprove_strays(vec![
+                    wrong_start.clone(),
                     stray.clone(),
-                    wrong_argv,
-                    gone,
-                    wrong_class
-                ])
+                    wrong_argv.clone(),
+                    gone.clone(),
+                    wrong_class.clone()
+                ]))
                 .await,
                 vec![stray.clone()],
                 "only the unchanged stray of the same class is re-proven"
@@ -3237,9 +3257,12 @@ mod tests {
             use crate::terminal::graceful_exit::ChildExemptions;
             let other = stray.pid.wrapping_add(1);
             assert_eq!(
-                ChildExemptions::from_strays(vec![stray.clone()])
-                    .admitted(None, &[stray.pid, other])
-                    .await,
+                past_budget(|| async {
+                    ChildExemptions::from_strays(vec![stray.clone()])
+                        .admitted(None, &[stray.pid, other])
+                        .await
+                })
+                .await,
                 std::collections::BTreeSet::from([stray.pid]),
                 "a re-proven stray among the children is admitted"
             );
@@ -3268,11 +3291,15 @@ mod tests {
             let flips = format!("{}; sleep 3600", poll_file_loop(&file));
             let (_flipping, polled) = start_loop(other.path(), &flips, "b-file");
             assert_eq!(
-                reprove_strays_at(vec![polled.clone()], 0).await,
+                past_budget(|| reprove_strays_at(vec![polled.clone()], 0)).await,
                 vec![polled.clone()],
                 "frozen at a floor of 0: still a stray"
             );
             std::fs::write(&file, "DONE\n").unwrap();
+            // Judged without the budget first: past it, the empty answer below
+            // would say nothing about the loop.
+            let why = live::still_stray(&polled, 0).unwrap_err();
+            assert!(why.starts_with("no longer a b-file stray"), "{why}");
             assert!(
                 reprove_strays_at(vec![polled], 0).await.is_empty(),
                 "a loop whose condition flipped is work, not a stray"
@@ -3286,9 +3313,20 @@ mod tests {
             std::fs::write(&file, "Compiling\n").unwrap();
             let (mut child, stray) = start_loop(dir.path(), &poll_file_loop(&file), "b-file");
 
-            // The classifier reads the real process as a stray ...
-            let table = live::read_table().unwrap();
-            let verdict = stray_verdict(&table, stray.pid, &live::LiveFacts::new(), 0);
+            // The classifier reads the real process as a stray, once a sample lands
+            // outside [`BETWEEN_STEPS`] (bounded, as in the self-matching test below) ...
+            let read = || {
+                let table = live::read_table().unwrap();
+                stray_verdict(&table, stray.pid, &live::LiveFacts::new(), 0)
+            };
+            let mut verdict = read();
+            for _ in 0..100 {
+                if verdict.why != BETWEEN_STEPS {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+                verdict = read();
+            }
             assert!(verdict.stray, "{verdict:?}");
             assert_eq!(verdict.class.as_deref(), Some("b-file"));
 
