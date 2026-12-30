@@ -411,7 +411,7 @@ fn dir_records_cwd(dir: &Path, cwd: &str) -> bool {
 
 /// Two cwd spellings name the same dir: trailing separators ignored, `\\` and
 /// `/` equal, and on Windows (case-insensitive paths) case ignored.
-fn same_cwd(a: &str, b: &str) -> bool {
+pub(crate) fn same_cwd(a: &str, b: &str) -> bool {
     fn norm(p: &str) -> String {
         let p = p.trim_end_matches(['/', '\\']).replace('\\', "/");
         if cfg!(windows) {
@@ -450,7 +450,7 @@ fn project_entries(config_dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
 }
 
 /// Every `projects/<dir>/<session_id>.jsonl` under `config_dir`.
-fn transcript_copies_in(config_dir: &Path, session_id: &str) -> Vec<PathBuf> {
+pub(crate) fn transcript_copies_in(config_dir: &Path, session_id: &str) -> Vec<PathBuf> {
     let file = format!("{session_id}.jsonl");
     project_entries(config_dir)
         .map(|entry| entry.path().join(&file))

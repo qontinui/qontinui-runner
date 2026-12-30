@@ -867,6 +867,7 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: Strin
         app: &app,
         record: &hint_record,
         src: &src,
+        identity_proven: subject.is_ok(),
         matched_pattern,
     };
     let (park_fallback, usage) = match super::limit_hint::run_hint(&env, &src).await {
@@ -1014,6 +1015,10 @@ struct ProdHintEnv<'a> {
     app: &'a tauri::AppHandle,
     record: &'a TerminalSessionRecord,
     src: &'a str,
+    /// The pane provably runs `record`'s session. When it does not, the
+    /// session may be at work elsewhere, so its old stop is not posted: coord
+    /// would end the live one's crew lease. No migration runs then either.
+    identity_proven: bool,
     matched_pattern: &'a str,
 }
 
@@ -1032,6 +1037,20 @@ impl super::limit_hint::HintEnv for ProdHintEnv<'_> {
 
     async fn read_stop(&self) -> super::limit_stop::LimitStopRead {
         read_limit_stop(self.record, self.src).await
+    }
+
+    async fn report_limit(
+        &self,
+        stop: &super::limit_stop::LimitStop,
+    ) -> crate::crew::limit_event::CrewLease {
+        if !self.identity_proven {
+            return crate::crew::limit_event::CrewLease::NotHeld;
+        }
+        crate::crew::limit_event::report_pane_stop(self.record, self.src, stop).await
+    }
+
+    fn known_crew_lease(&self) -> crate::crew::limit_event::CrewLease {
+        crate::crew::limit_event::known_lease(&self.record.claude_session_id)
     }
 
     async fn roster_probe(&self) -> Vec<crate::commands::ai_settings::AccountUsageInfo> {

@@ -195,6 +195,7 @@ async fn refuse_headless(
                 crate::session::run_record_emitter::SpawnFacts::new(
                     crate::coord_drain_state::SpawnOrigin::GateContinuation,
                 ),
+                None,
             )
             .await;
             (res, OBSERVED_REMOVAL.with(|slot| slot.borrow_mut().take()))

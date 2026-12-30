@@ -349,7 +349,7 @@ pub struct GateContinuationPayload {
     /// **This field is the OTHER HALF of a two-repo seam, and without it the
     /// coord key is a silent no-op.** This struct has no
     /// `#[serde(deny_unknown_fields)]`, so serde discards every key it does not
-    /// name with no error and no log line — `delivery`, `allocation` and
+    /// name with no error and no log line — `delivery` and
     /// `required_capabilities` are dropped from coord's own frame that way
     /// today. A coord-side additive key therefore reaches the agent as NOTHING
     /// unless a field here reads it.
@@ -421,6 +421,28 @@ pub struct GateContinuationPayload {
     /// harness_unreadable: ...`), never read as "no harness".
     #[serde(default, deserialize_with = "deserialize_lenient_harness")]
     pub harness: Option<HarnessRequest>,
+    /// The Claude account coord placed this continuation on, by the label this
+    /// device reports for it. Sent only to a device advertising
+    /// [`crate::crew::account_pin::FRAME_ACCOUNT_PIN_CAPABILITY`], and only on
+    /// the pushed frame. The child of either arm runs under it, or the spawn is
+    /// refused (`spawn_failed: account_pin_refused: ...`); it is never replaced
+    /// by this runner's own pick. Absent = the runner picks.
+    ///
+    /// Never fails the frame, and an unreadable value is refused rather than
+    /// read as absent ([`crate::crew::account_pin::deserialize_pin_key`]).
+    #[serde(
+        default,
+        deserialize_with = "crate::crew::account_pin::deserialize_pin_key"
+    )]
+    pub account: Option<String>,
+    /// The identity hash of [`Self::account`] coord booked. The account's
+    /// config dir must hold the same one
+    /// ([`crate::commands::ai_settings::account_hash_for`]).
+    #[serde(
+        default,
+        deserialize_with = "crate::crew::account_pin::deserialize_pin_key"
+    )]
+    pub account_hash: Option<String>,
     /// The `dispatched_at` coord served beside this row in
     /// `pending-continuations` — the dispatch EPISODE the consume record names
     /// (plan `2026-10-29-a-gate-continuation-spawned-through-a-claim-error-never-records-its-consume`,
@@ -8463,6 +8485,60 @@ async fn post_spawn_outcome(
     .await;
 }
 
+/// Refuse a continuation whose account pin this device cannot honour: log it,
+/// post `spawn_failed` with the pin's typed detail against a gate (a unit
+/// dispatch has no outcome door, and is re-listed, so coord must not pin one),
+/// and return the error the dispatcher releases its local claim on.
+pub(crate) async fn refuse_account_pin(
+    gate_id: Option<uuid::Uuid>,
+    device_id: uuid::Uuid,
+    dispatched_at: Option<String>,
+    claim_confirmed: bool,
+    refusal: &crate::crew::account_pin::PinRefusal,
+) -> anyhow::Error {
+    let detail = refusal.detail();
+    warn!(
+        "agent_runtime: gate-continuation refused: {detail} (gate_id={gate_id:?}): {}",
+        refusal.why
+    );
+    if let Some(gate_id) = gate_id {
+        post_spawn_outcome(
+            gate_id,
+            device_id,
+            ContinuationOutcome::SpawnFailed,
+            Some(detail.clone()),
+            None,
+            dispatched_at,
+            claim_confirmed,
+        )
+        .await;
+    }
+    anyhow::anyhow!(detail)
+}
+
+/// [`run_continuation_headless`] for `crew::account_pin`'s test, whose module
+/// cannot name this one's private types. `Ok(true)` = the child exited cleanly.
+#[cfg(test)]
+pub(crate) async fn run_headless_continuation_for_test(
+    workdir: &str,
+    claude_bin: &str,
+    account_pin: Option<&crate::ai_provider::AccountChoice>,
+) -> anyhow::Result<bool> {
+    run_continuation_headless(
+        uuid::Uuid::now_v7(),
+        workdir,
+        "p",
+        claude_bin,
+        AnchorReservation::none(),
+        uuid::Uuid::new_v4(),
+        None,
+        &LaunchFrame::default(),
+        account_pin,
+    )
+    .await
+    .map(|exit| exit == HeadlessExit::Clean)
+}
+
 /// [`post_spawn_outcome`] through an explicit [`OutcomeDoor`] — the seam the
 /// wiring tests drive, so the `claim_confirmed` gate is covered.
 #[allow(clippy::too_many_arguments)]
@@ -9913,6 +9989,15 @@ async fn run_gate_continuation_inner(
     // own (`probe_for_spawn`) and the CLI verdict is the seam's own predicate
     // over the exact string the spawn will exec (plan
     // `2026-09-30-a-gate-continuation-is-claimed-before-the-resource-guard-and-the-claude-cli-check`).
+    //
+    // The frame's account pin is resolved first, so a refusal costs no
+    // worktree. It is REPORTED after the claim: coord records an outcome only
+    // against a claimed gate.
+    let account_pin = crate::crew::account_pin::resolve_frame_pin(
+        payload.account.as_deref(),
+        payload.account_hash.as_deref(),
+    )
+    .await;
     let resource = crate::resource_guard::probe_for_spawn();
     let decision = match claim_if_spawn_ready(
         consume_target,
@@ -10048,6 +10133,33 @@ async fn run_gate_continuation_inner(
         }
     };
 
+    let account_pin = match account_pin {
+        Ok(pin) => pin,
+        // An ACP agent has no Claude account, so there is nothing to refuse.
+        Err(refusal) if acp_agent.is_some() => {
+            warn!(
+                "agent_runtime: gate-continuation runs an ACP agent; its unusable account pin \
+                 is ignored: {}",
+                refusal.why
+            );
+            None
+        }
+        Err(refusal) => {
+            let gate_id = match consume_target {
+                ConsumeTarget::Gate(gate_id, _) => Some(gate_id),
+                _ => None,
+            };
+            return Err(refuse_account_pin(
+                gate_id,
+                device_id,
+                payload.dispatched_at.clone(),
+                claim_confirmed,
+                &refusal,
+            )
+            .await);
+        }
+    };
+
     // Step 3: acquire a device-local worktree (+ claim heartbeat). The `ctx`
     // owns the claim heartbeat task. For the HEADLESS path it stays bound here
     // so its heartbeat runs for the whole subprocess and the claim releases on
@@ -10172,6 +10284,7 @@ async fn run_gate_continuation_inner(
                 reservation,
                 pinned_session_id,
                 no_worktree_cause.as_deref(),
+                account_pin,
             )
             .await;
             let res = res.map(|start| {
@@ -10233,6 +10346,7 @@ async fn run_gate_continuation_inner(
                         ctx,
                         &payload.launch,
                         continuation_run_facts(&payload, agent_id),
+                        account_pin.as_ref(),
                     )
                     .await
                 }
@@ -10240,6 +10354,12 @@ async fn run_gate_continuation_inner(
                 // agent does not exit at `end_turn`, so "at exit" would be
                 // never) and its own verdict at the end.
                 HeadlessHarness::Acp(launch) => {
+                    if account_pin.is_some() {
+                        warn!(
+                            "agent_runtime: gate-continuation runs an ACP agent, which has no \
+                             Claude account: the frame's account pin does not apply"
+                        );
+                    }
                     acp_continuation::run_continuation_acp(
                         acp_continuation::AcpArm {
                             agent_id,
@@ -10702,6 +10822,9 @@ async fn run_continuation_terminal(
     // fallback cwd because of it; `None` when a worktree was acquired or none
     // was intended. Becomes the runner's note in the system prompt.
     no_worktree_cause: Option<&str>,
+    // The account coord pinned this continuation to
+    // ([`crate::crew::account_pin`]); `None` = this spawn takes its own pick.
+    account_pin: Option<crate::ai_provider::AccountChoice>,
 ) -> anyhow::Result<TerminalStart> {
     use std::sync::Arc;
 
@@ -10802,14 +10925,15 @@ async fn run_continuation_terminal(
     // as `CLAUDE_CONFIG_DIR` via `capture_hint.config_dir` (consumed by
     // `create_terminal_session_backend`) AND resolves the per-account operator
     // launch template for the shared launch seam below. Resolved BEFORE the argv
-    // build so its per-account command can layer in. The account is this
-    // spawn's OWN pick (`resolve_account_for_spawn`), never the shared resolved
-    // dir read back after it.
+    // build so its per-account command can layer in. The account is the frame's
+    // pin, else this spawn's OWN pick (`resolve_account_for_spawn`), never the
+    // shared resolved dir read back after it. Resolved once, ahead of the start
+    // attempts, so a never-started retry runs under the same account.
     let crate::ai_provider::ResolvedSpawnAccount {
         dir: selected_config_dir,
         source: config_dir_source,
         ..
-    } = resolve_account_for_spawn(None).await;
+    } = resolve_account_for_spawn(account_pin).await;
     // The `--add-dir` siblings as the launch names them, for the stall report's
     // per-sibling trust readings.
     let add_dirs: Vec<String> = add_dir_args
@@ -14371,9 +14495,12 @@ async fn run_continuation_headless(
     // child has no lifecycle record, so its run rides the agentic plane:
     // started once the child exists, ended when it exits.
     run_facts: crate::session::run_record_emitter::SpawnFacts,
+    // The account coord pinned this continuation to
+    // ([`crate::crew::account_pin`]); `None` = `spawn_claude_child` takes this
+    // spawn's own pick.
+    account_pin: Option<&crate::ai_provider::AccountChoice>,
 ) -> anyhow::Result<HeadlessExit> {
     let log_path = agent_log_path(agent_id);
-    // No account pick here: `spawn_claude_child` takes this spawn's own pick.
     // The same session-cwd provisioning the terminal arm does: the named-subagent
     // defs (embedded floor + checkout overlay), the fleet commands and the fleet
     // skills. Without the defs a headless continuation cannot spawn
@@ -14410,8 +14537,6 @@ async fn run_continuation_headless(
     let coord_mcp =
         crate::coord_mcp::provision_coord_mcp_for_session_off_worker(workdir, bound_port, None)
             .await;
-    // No per-spawn pin here: a gate continuation carries no account field —
-    // `spawn_claude_child`'s own pick is the whole selection.
     let launch = launch.resolve();
     launch.log(
         LaunchSeam::Headless,
@@ -14428,7 +14553,7 @@ async fn run_continuation_headless(
     match spawn_claude_child(
         workdir,
         initial_prompt,
-        None,
+        account_pin,
         coord_mcp,
         &session_args,
         false,
@@ -16908,7 +17033,7 @@ pub(crate) async fn resolve_account_for_spawn(
 /// sibling's draw between this spawn's pick and its resolution. The pick and
 /// resolution run on the blocking pool (the selector reads settings and
 /// cooldown state).
-async fn resolve_account_for_spawn_with<P>(
+pub(crate) async fn resolve_account_for_spawn_with<P>(
     caller: Option<crate::ai_provider::AccountChoice>,
     pick: P,
 ) -> crate::ai_provider::ResolvedSpawnAccount
@@ -25132,6 +25257,8 @@ mod tests {
             allocation: None,
             launch: LaunchFrame::default(),
             harness: None,
+            account: None,
+            account_hash: None,
             dispatched_at: None,
             precedence: None,
         };
@@ -25145,6 +25272,7 @@ mod tests {
             None,
             AnchorReservation::none(),
             uuid::Uuid::new_v4(),
+            None,
             None,
         )
         .await;
@@ -25286,6 +25414,7 @@ mod tests {
             crate::session::run_record_emitter::SpawnFacts::new(
                 crate::coord_drain_state::SpawnOrigin::GateContinuation,
             ),
+            None,
         )
         .await;
         assert!(
@@ -31274,6 +31403,8 @@ mod tests {
                 allocation: None,
                 launch: LaunchFrame::default(),
                 harness: None,
+                account: None,
+                account_hash: None,
                 dispatched_at: None,
                 precedence: None,
             }
@@ -32911,6 +33042,7 @@ mod unspawned_door_tests {
             Some(ctx),
             AnchorReservation::none(),
             uuid::Uuid::new_v4(),
+            None,
             None,
         )
         .await;

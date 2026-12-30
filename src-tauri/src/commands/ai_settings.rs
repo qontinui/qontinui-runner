@@ -1618,7 +1618,7 @@ async fn refresh_usage(caller: UsageRefreshCaller) -> Vec<AccountUsageInfo> {
 /// failure is a `warn!` and a return. A coord that predates the
 /// `/coord/claude-accounts/usage` route 404s — silently tolerated so the
 /// runner PR can land independently of the coord one.
-mod usage_twin_report {
+pub(crate) mod usage_twin_report {
     use serde::Serialize;
     use tracing::{debug, info, warn};
 
@@ -1744,7 +1744,7 @@ mod usage_twin_report {
     /// The label as sent, or `None` for a label that is not a bare name: the
     /// wire never carries a local path ([`super::account_label`] keeps one for
     /// a dir with no final component).
-    fn wire_label(label: &str) -> Option<&str> {
+    pub(crate) fn wire_label(label: &str) -> Option<&str> {
         let bare = !label.is_empty()
             && label != "."
             && label != ".."
