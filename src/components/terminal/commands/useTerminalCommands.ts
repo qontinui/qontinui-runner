@@ -200,7 +200,8 @@ export interface TerminalCommandsContext {
 }
 
 /** `/copy-names` stand-in for a session with no resume line. */
-const NO_RESUME_LINE = "no resume line — the account or the working directory is unknown";
+const NO_RESUME_LINE =
+  "no resume line — the account or directory is unknown or cannot be quoted, or this CLI has no resume by id";
 
 /**
  * Every layout id `zoneLayout.setLayoutId` will actually accept — the
