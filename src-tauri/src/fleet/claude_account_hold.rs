@@ -1067,15 +1067,15 @@ pub(crate) async fn account_hold_tick(
         (HoldAction::Release { tenant }, DrainView::Read { lane, .. }) => {
             write_release(mem, env, &base, *tenant, lane, now).await;
         }
-        (HoldAction::Nothing(Idle::OperatorUndrained { until }), _) => {
-            if mem.undrain_logged_for != Some(*until) {
-                mem.undrain_logged_for = Some(*until);
-                info!(
-                    "fleet::claude_account_hold: the agent lane reads clear while this runner's \
-                     no-account hold runs to {until}: an operator undrained it. Not re-holding \
-                     before then; the pre-claim check still defers continuations meanwhile."
-                );
-            }
+        (HoldAction::Nothing(Idle::OperatorUndrained { until }), _)
+            if mem.undrain_logged_for != Some(*until) =>
+        {
+            mem.undrain_logged_for = Some(*until);
+            info!(
+                "fleet::claude_account_hold: the agent lane reads clear while this runner's \
+                 no-account hold runs to {until}: an operator undrained it. Not re-holding \
+                 before then; the pre-claim check still defers continuations meanwhile."
+            );
         }
         _ => {}
     }

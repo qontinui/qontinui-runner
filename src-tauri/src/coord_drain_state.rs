@@ -2272,7 +2272,8 @@ pub(crate) async fn post_device_json(
 /// [`post_device_json`] under ONE named tenant's credential, for the account
 /// hold's release. A self-hold lives in the drain map of the tenant whose token
 /// wrote it, so a release presented under another tenant's token answers
-/// `absent`. The first release names the tenant coord recorded the hold under,
+/// `absent`, or `not_owner` when that tenant's lane has a drain of its own.
+/// The first release names the tenant coord recorded the hold under,
 /// when one is known; the later attempts name each other bound tenant.
 pub(crate) async fn post_device_json_for_tenant(
     base: &str,
