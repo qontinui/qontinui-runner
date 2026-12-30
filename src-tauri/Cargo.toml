@@ -367,6 +367,7 @@ core-foundation-sys = "0.8"
 [target.'cfg(target_os = "linux")'.dependencies]
 atspi = "0.22"
 zbus = "4"
+x11rb = { version = "0.13", features = ["randr"] }  # RandR monitor names, for the library's monitor order
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"  # SIGTERM/SIGKILL via libc::kill in cfg(not(windows)) blocks
