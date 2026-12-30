@@ -364,7 +364,7 @@ def test_a_step_whose_image_is_not_found_says_so(bridge):
 def test_a_navigation_outside_a_run_still_carries_out_its_steps_and_can_be_stopped(bridge):
     bridge.load(configuration(*THREE_STEPS))
     # The library navigates by handing a transition's workflow back to the bridge.
-    bridge.navigation.open_state = lambda _name: bridge.executor.execute_workflow(
+    bridge.navigation.open_states = lambda _names, _monitor: bridge.executor.execute_workflow(
         "wf", {"transition_id": "t1", "transition_name": "Outgoing Transition"}
     )
 
