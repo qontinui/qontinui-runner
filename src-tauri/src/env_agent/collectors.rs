@@ -6447,6 +6447,35 @@ dependencies = [
         );
     }
 
+    /// Ends the background `sleep 300` whose pid is in this file, on drop.
+    ///
+    /// The command line is checked first, so a pid that has been reused is left
+    /// alone. With no pidfile, or no `ps`, nothing is signalled and the sleeper
+    /// ends by itself.
+    #[cfg(not(windows))]
+    struct SleeperReaper(std::path::PathBuf);
+
+    #[cfg(not(windows))]
+    impl Drop for SleeperReaper {
+        fn drop(&mut self) {
+            let Ok(text) = std::fs::read_to_string(&self.0) else {
+                return;
+            };
+            let pid = text.trim();
+            if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+                return;
+            }
+            let args = std::process::Command::new("ps")
+                .args(["-o", "args=", "-p", pid])
+                .output();
+            if args.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "sleep 300") {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", pid])
+                    .status();
+            }
+        }
+    }
+
     /// A child that EXITS while a grandchild still holds the pipe write ends
     /// must not hang the capture.
     ///
@@ -6460,24 +6489,49 @@ dependencies = [
     #[test]
     fn a_grandchild_holding_the_pipe_cannot_hang_the_exit_path() {
         // The parent prints its version and exits IMMEDIATELY; the background
-        // child inherits both pipes and sits on them.
+        // child inherits both pipes and sits on them for 300 s, far past the
+        // bound below. That gap is what separates a wait on the grandchild from
+        // a shell that a starved box was slow to run.
         #[cfg(windows)]
-        let (cmd, args) = ("cmd", ["/c", "echo 1.2.3 & start /b ping -n 30 127.0.0.1"]);
+        let (cmd, args) = ("cmd", ["/c", "echo 1.2.3 & start /b ping -n 300 127.0.0.1"]);
         #[cfg(not(windows))]
-        let (cmd, args) = ("sh", ["-c", "echo 1.2.3; sleep 30 &"]);
+        let dir = tempfile::tempdir().unwrap();
+        // Declared after `dir`, so it drops while the pidfile still exists. On
+        // Windows the probe's own `ChildTreeGuard` normally ends the grandchild;
+        // one that starts before the guard attaches ends by itself after 300 s.
+        #[cfg(not(windows))]
+        let reaper = SleeperReaper(dir.path().join("sleeper.pid"));
+        #[cfg(not(windows))]
+        let script = format!(
+            "echo 1.2.3; sleep 300 & echo $! > '{0}.tmp'; mv '{0}.tmp' '{0}'",
+            reaper.0.display()
+        );
+        #[cfg(not(windows))]
+        let (cmd, args) = ("sh", ["-c", script.as_str()]);
+
+        // The probe may spend its whole budget waiting for the shell to exit,
+        // and then the grace; the rest is slack for a loaded box.
+        let bound = TEST_PROBE_BUDGET + READER_DRAIN_GRACE + Duration::from_secs(30);
+        assert!(
+            bound < Duration::from_secs(240),
+            "the bound ({bound:?}) must stay well under the grandchild's 300 s life, or this \
+             test cannot tell a wait on the grandchild from a slow box"
+        );
 
         let started = std::time::Instant::now();
         let outcome = version_of_within(cmd, &args, None, TEST_PROBE_BUDGET);
         let elapsed = started.elapsed();
 
+        assert!(
+            elapsed < bound,
+            "the exit path must be BOUNDED; took {elapsed:?}, so it waited on the grandchild"
+        );
         assert_eq!(
             outcome,
             ProbeOutcome::Measured("1.2.3".to_string()),
-            "the tool ANSWERED — a grandchild sitting on the pipe must not lose that"
-        );
-        assert!(
-            elapsed < READER_DRAIN_GRACE + Duration::from_secs(20),
-            "the exit path must be BOUNDED; took {elapsed:?}"
+            "the tool ANSWERED — a grandchild sitting on the pipe must not lose that (took \
+             {elapsed:?}; `TimedOut` at about {TEST_PROBE_BUDGET:?} means the shell itself did \
+             not exit in time: a starved box, not a hang in the exit path)"
         );
         // …and it must have BEEN the blocked case. If the background child did
         // not actually inherit the pipes, the readers hit EOF immediately, this
