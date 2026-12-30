@@ -3022,7 +3022,8 @@ mod tests {
 
     #[test]
     fn parse_mcp_json_proxy_reads_port_and_nonce() {
-        let dir = std::env::temp_dir().join("qontinui_doctor_test_mcp");
+        let dir_guard = tempfile::TempDir::new().expect("tempdir");
+        let dir = dir_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".mcp.json");
         std::fs::write(
@@ -3046,7 +3047,8 @@ mod tests {
     /// the configs this phase produces.
     #[test]
     fn parse_mcp_json_proxy_reads_the_authorization_shape_too() {
-        let dir = std::env::temp_dir().join("qontinui_doctor_test_mcp_auth");
+        let dir_guard = tempfile::TempDir::new().expect("tempdir");
+        let dir = dir_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".mcp.json");
         std::fs::write(
@@ -3085,7 +3087,8 @@ mod tests {
     /// and it is exactly the one check 6 passes.
     #[test]
     fn parse_mcp_json_proxy_reports_a_legacy_only_config_as_escalating() {
-        let dir = std::env::temp_dir().join("qontinui_doctor_test_mcp_legacy_shape");
+        let dir_guard = tempfile::TempDir::new().expect("tempdir");
+        let dir = dir_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".mcp.json");
         std::fs::write(
@@ -3114,7 +3117,8 @@ mod tests {
     /// healthy agent workdir as "nonce is not a registered proxy key".
     #[test]
     fn parse_mcp_json_proxy_distinguishes_an_agent_marked_config() {
-        let dir = std::env::temp_dir().join("qontinui_doctor_test_mcp_agent_marker");
+        let dir_guard = tempfile::TempDir::new().expect("tempdir");
+        let dir = dir_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".mcp.json");
 
@@ -3198,7 +3202,8 @@ mod tests {
 
     #[test]
     fn parse_mcp_json_proxy_none_for_static_bearer_config() {
-        let dir = std::env::temp_dir().join("qontinui_doctor_test_mcp2");
+        let dir_guard = tempfile::TempDir::new().expect("tempdir");
+        let dir = dir_guard.path().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".mcp.json");
         // Agent/static-bearer shape has no loopback url → not a proxy config.

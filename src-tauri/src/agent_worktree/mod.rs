@@ -4416,9 +4416,10 @@ mod tests {
                 enc(b"sig")
             )
         };
-        let store_path = std::env::temp_dir()
-            .join("qontinui_test_p5b_allocate_scope")
-            .join(format!("{}.enc", uuid::Uuid::new_v4()));
+        // A private directory per run: a fixed name under /tmp belongs to
+        // whichever user created it first and fails for everyone else.
+        let store_dir = tempfile::TempDir::new().expect("tempdir");
+        let store_path = store_dir.path().join("store.enc");
         let mgr = AuthManager::with_storage(
             crate::secure_storage::SecureStorage::with_path(store_path).unwrap(),
         );

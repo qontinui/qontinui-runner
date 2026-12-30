@@ -215,9 +215,10 @@ mod tests {
     use super::*;
 
     fn temp_file(tag: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join("qontinui-fs-perms-tests");
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join(format!("{tag}-{}.txt", uuid::Uuid::new_v4()))
+        std::env::temp_dir().join(format!(
+            "qontinui-fs-perms-tests-{tag}-{}.txt",
+            uuid::Uuid::new_v4()
+        ))
     }
 
     /// Cross-platform smoke: the write lands, content round-trips, and the
@@ -256,9 +257,10 @@ mod tests {
     /// fail the very write it exists to protect.
     #[test]
     fn restrict_dir_to_owner_keeps_the_dir_usable_by_its_owner() {
-        let dir = std::env::temp_dir()
-            .join("qontinui-fs-perms-tests")
-            .join(format!("dir-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!(
+            "qontinui-fs-perms-tests-dir-{}",
+            uuid::Uuid::new_v4()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
 
         restrict_dir_to_owner(&dir).expect("restrict_dir_to_owner");
