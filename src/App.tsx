@@ -495,7 +495,7 @@ function AppContent() {
   // Stable nav handlers — passed into TerminalSessionProvider/PageSessionScope,
   // which is React.memo'd. Inline arrows here would change identity every
   // AppContent render, defeating the memo and (via the scope's register →
-  // setValues → provider re-render feedback) driving an infinite render loop.
+  // active page's provider re-render) driving an infinite render loop.
   const navigateToBuilder = useCallback(
     () => setActiveTab("unified-workflow-builder"),
     [setActiveTab],
