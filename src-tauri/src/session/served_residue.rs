@@ -43,6 +43,9 @@
 //!    (different bytes, a path the binary does not provision) falls through to
 //!    the checkout rule, so a session-added or edited helper is never residue.
 //!    Bytes that differ from what this very build wrote there are `U`.
+//!    Runner-only too: a `canonical_sha` the checkout does not hold is read in
+//!    the runner's own mirror ([`crate::canonical_corpus::mirror_dir`]), which
+//!    the body came from.
 //! 4. Runner-only, first: an unstamped agent def this binary or an earlier one
 //!    wrote ([`crate::fleet_agents::shipped_agents`]) is residue. One that none
 //!    of them wrote is `U` where there is no checkout to have copied it from.
@@ -55,6 +58,10 @@
 //!    `served_residue_pyc.py`, a verbatim copy of the script's `pyc_*`
 //!    functions, run under `python3 -I`.
 //! 6. An account source, a missing object, no reference checkout → `K`.
+//!    Runner-only, before that: a helper of an account's skill byte-equal to
+//!    what the runner keeps of that skill on disk
+//!    ([`crate::agent_skills::kept_skills`]) is residue. Different bytes stay
+//!    `K`: the account may have changed the skill since.
 //! 7. An unstamped `.claude/commands/*` → `U`.
 //! 8. A path no provisioner's source history ever held → `U` (both histories
 //!    read; a shallow one is named in the reason).
@@ -128,6 +135,9 @@ pub(crate) struct ServedRefs {
     /// The qontinui-claude-config checkout (the agent overlay's source, and the
     /// repository a `source=canonical` stamp's `canonical_sha` is read in).
     pub ccfg: Option<PathBuf>,
+    /// The runner's own mirror of that repository, for a `canonical_sha` the
+    /// checkout does not hold.
+    pub mirror: Option<PathBuf>,
     /// The qontinui-runner checkout (where a builtin stamp's build sha is read).
     pub runner: Option<PathBuf>,
     /// The builtin skills this binary embeds, as the provisioner writes them
@@ -135,6 +145,8 @@ pub(crate) struct ServedRefs {
     /// reference checkout (every end-user box); empty means "judge against the
     /// checkouts only".
     pub builtin: Vec<crate::agent_skills::ResolvedSkill>,
+    /// The account's own skills as the runner keeps them on disk.
+    pub account: Vec<crate::agent_skills::ResolvedSkill>,
     /// The agent definitions this binary and earlier ones wrote; empty means
     /// "judge against the checkout only".
     pub agents: Vec<crate::fleet_agents::ShippedAgent>,
@@ -149,12 +161,14 @@ enum Wrote {
 
 impl ServedRefs {
     /// The two checkouts under a workspace root, as the fleet lays them out,
-    /// plus this binary's own embedded builtin skills.
+    /// plus what this runner has itself.
     pub(crate) fn under(workspace_root: Option<&Path>) -> Self {
         Self {
             ccfg: workspace_root.map(|w| w.join("qontinui-claude-config")),
+            mirror: crate::canonical_corpus::mirror_dir(),
             runner: workspace_root.map(|w| w.join("qontinui-runner")),
             builtin: crate::fleet_skills::embedded_skills(),
+            account: crate::agent_skills::kept_skills(),
             agents: crate::fleet_agents::shipped_agents(),
         }
     }
@@ -171,15 +185,19 @@ impl ServedRefs {
         let before = blobs.iter().any(|blob| shipped.ever.contains(blob));
         before.then_some(Wrote::Before)
     }
+}
 
-    /// The bytes this binary provisions at `<rest>` of builtin skill `name`.
-    fn builtin_file(&self, name: &str, rest: &str) -> Option<&[u8]> {
-        self.builtin
-            .iter()
-            .find(|s| s.name == name)
-            .and_then(|s| s.files.get(rest))
-            .map(|text| text.as_bytes())
-    }
+/// The bytes the runner writes at `<rest>` of the skill `name`.
+fn file_of<'s>(
+    skills: &'s [crate::agent_skills::ResolvedSkill],
+    name: &str,
+    rest: &str,
+) -> Option<&'s [u8]> {
+    skills
+        .iter()
+        .find(|s| s.name == name)
+        .and_then(|s| s.files.get(rest))
+        .map(|text| text.as_bytes())
 }
 
 /// One file's verdict.
@@ -630,6 +648,15 @@ impl<'a> Classifier<'a> {
         answer
     }
 
+    /// Where to read the canonical commit `prefix`: the checkout, or the
+    /// runner's mirror when only that one holds it.
+    fn canonical_repo(&mut self, prefix: &str) -> Option<PathBuf> {
+        let refs = self.refs;
+        let mut places = refs.ccfg.iter().chain(&refs.mirror);
+        let found = places.find(|repo| self.commit_of(repo, prefix).is_ok());
+        found.or(refs.ccfg.as_ref()).cloned()
+    }
+
     /// `{path: (type, oid)}` under `base` at `rev`, or `None` (`tree`).
     fn tree(
         &mut self,
@@ -965,13 +992,15 @@ impl<'a> Classifier<'a> {
                     }
                     SkillStamp::Fields(fields) => {
                         let source = fields["source"].as_str();
+                        let refs = self.refs;
                         if source == "canonical" {
+                            let sha = fields["canonical_sha"].clone();
                             helpers.insert(
                                 rel.clone(),
                                 (
-                                    self.refs.ccfg.clone(),
+                                    self.canonical_repo(&sha),
                                     "qontinui-claude-config",
-                                    fields["canonical_sha"].clone(),
+                                    sha,
                                     CCFG_SKILLS.to_string(),
                                     rel.clone(),
                                 ),
@@ -981,8 +1010,7 @@ impl<'a> Classifier<'a> {
                             // path: residue with no checkout needed. Not a
                             // path rule — different bytes, or a path the
                             // binary does not provision, fall through.
-                            let refs = self.refs;
-                            if let Some(ours) = refs.builtin_file(name, rest) {
+                            if let Some(ours) = file_of(&refs.builtin, name, rest) {
                                 let have = self.whole(rel);
                                 if have.as_deref() == Some(ours) {
                                     verdict.insert(rel.clone(), Verdict::Residue);
@@ -1033,12 +1061,16 @@ impl<'a> Classifier<'a> {
                                 }
                             }
                         } else {
-                            verdict.insert(
-                                rel.clone(),
+                            let ours = file_of(&refs.account, name, rest);
+                            let as_kept = ours.is_some() && self.whole(rel).as_deref() == ours;
+                            let v = if as_kept {
+                                Verdict::Residue
+                            } else {
                                 Verdict::Unknown(format!(
-                                    "its skill's SKILL.md stamp is source={source}, which no local checkout holds"
-                                )),
-                            );
+                                    "its skill's SKILL.md stamp is source={source}, and the runner keeps no such text of it"
+                                ))
+                            };
+                            verdict.insert(rel.clone(), v);
                         }
                     }
                 }

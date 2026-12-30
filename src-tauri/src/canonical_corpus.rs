@@ -976,12 +976,16 @@ pub(crate) fn latest() -> Option<Arc<CanonicalCorpus>> {
     LATEST.get()
 }
 
-/// The production mirror: under the per-instance runner config dir, fetching
-/// the URL [`resolve_url`] names. `None` when the platform has no config dir.
-fn default_mirror() -> Option<Mirror> {
+/// Where the production mirror is, or will be: under the per-instance runner
+/// config dir. `None` when the platform has no config dir.
+pub(crate) fn mirror_dir() -> Option<PathBuf> {
     let base = qontinui_runner_lib::instance_env::runner_config_base()?;
-    let git_dir = crate::instance::scope_path(&base).join(MIRROR_DIR);
-    Some(Mirror::new(git_dir, resolve_url()))
+    Some(crate::instance::scope_path(&base).join(MIRROR_DIR))
+}
+
+/// The production mirror, fetching the URL [`resolve_url`] names.
+fn default_mirror() -> Option<Mirror> {
+    Some(Mirror::new(mirror_dir()?, resolve_url()))
 }
 
 /// The clone URL: [`URL_ENV`] when set, else the workspace's own

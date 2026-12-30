@@ -56,6 +56,7 @@ use std::time::{Duration, Instant};
 use crate::process_helpers::{
     park_detached, program_label, reap_detached_children, truncation_of, wait_for_drain,
     ChildTreeGuard, PipeDrain, Truncation, COMPLETED_DRAIN_GRACE, KILLED_DRAIN_GRACE,
+    MAX_CAPTURED_BYTES,
 };
 
 /// How far past its deadline a run can still return on the kill path: the
@@ -127,9 +128,28 @@ pub fn run_with_deadline_detailed(cmd: Command, deadline: Instant) -> io::Result
 
 /// [`run_with_deadline_detailed`] with the [`Spawner`] as a parameter.
 pub fn run_with_deadline_spawner(
+    cmd: Command,
+    deadline: Instant,
+    spawner: Spawner,
+) -> io::Result<DeadlineRun> {
+    run(cmd, deadline, spawner, MAX_CAPTURED_BYTES)
+}
+
+/// [`run_with_deadline_detailed`] for a child that may print more than
+/// [`MAX_CAPTURED_BYTES`]: up to `most` bytes of each stream are kept.
+pub fn run_with_deadline_keeping(
+    cmd: Command,
+    deadline: Instant,
+    most: usize,
+) -> io::Result<DeadlineRun> {
+    run(cmd, deadline, Command::spawn, most)
+}
+
+fn run(
     mut cmd: Command,
     deadline: Instant,
     spawner: Spawner,
+    most: usize,
 ) -> io::Result<DeadlineRun> {
     reap_detached_children();
 
@@ -149,7 +169,7 @@ pub fn run_with_deadline_spawner(
     let helper_label = label.clone();
     std::thread::Builder::new()
         .name("deadline-spawn".to_string())
-        .spawn(move || spawn_into_slot(cmd, spawner, &helper_slot, &helper_label))
+        .spawn(move || spawn_into_slot(cmd, spawner, most, &helper_slot, &helper_label))
         .map_err(|e| {
             io::Error::new(
                 e.kind(),
@@ -253,11 +273,11 @@ impl Slot {
 
 /// The helper thread's whole job: create the child, guard it, start draining
 /// it, then hand it over — or, if the caller has already gone, end it.
-fn spawn_into_slot(mut cmd: Command, spawner: Spawner, slot: &Slot, label: &str) {
+fn spawn_into_slot(mut cmd: Command, spawner: Spawner, most: usize, slot: &Slot, label: &str) {
     let began = Instant::now();
     let result = spawner(&mut cmd).map(|mut child| {
         let tree = ChildTreeGuard::attach_armed(&child);
-        let (stdout, stderr) = PipeDrain::for_child(&mut child);
+        let (stdout, stderr) = PipeDrain::for_child(&mut child, most);
         Started {
             child,
             tree,

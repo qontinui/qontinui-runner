@@ -5,7 +5,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::checkout::Checkout;
-use crate::process_deadline::{run_with_deadline_detailed, DeadlineOutcome, NotStarted};
+use crate::process_deadline::{run_with_deadline_keeping, DeadlineOutcome, NotStarted};
+use crate::process_helpers::MAX_CAPTURED_BYTES;
 use crate::session::served_residue::{probe_env, stderr_gist};
 
 /// Long, because git is slow on a computer that is busy with something else.
@@ -40,9 +41,14 @@ pub(super) fn command() -> Command {
 /// Run `git` to its end. `Err` when it has none by `until`; it is killed then,
 /// with everything it started.
 pub(super) fn run(git: Command, until: Instant) -> Result<Printed, String> {
+    run_keeping(git, until, MAX_CAPTURED_BYTES)
+}
+
+/// The same, with up to `most` bytes of what it prints.
+fn run_keeping(git: Command, until: Instant, most: usize) -> Result<Printed, String> {
     let given = until.saturating_duration_since(Instant::now());
-    let run =
-        run_with_deadline_detailed(git, until).map_err(|e| format!("could not be started: {e}"))?;
+    let run = run_with_deadline_keeping(git, until, most)
+        .map_err(|e| format!("could not be started: {e}"))?;
     match run.outcome {
         DeadlineOutcome::Completed(output) => Ok(Printed {
             ok: output.status.success(),
@@ -70,9 +76,14 @@ pub(super) struct Git<'a> {
 impl Git<'_> {
     /// What git prints when it succeeds.
     pub fn ask(&self, args: &[&str]) -> Result<Printed, String> {
+        self.ask_for(args, MAX_CAPTURED_BYTES)
+    }
+
+    /// The same, for an answer that may be long: up to `most` bytes are kept.
+    pub fn ask_for(&self, args: &[&str], most: usize) -> Result<Printed, String> {
         let name = args.first().copied().unwrap_or_default();
         let until = self.until.min(Instant::now() + ONE_QUESTION);
-        let printed = run(self.about_the_tree(args), until);
+        let printed = run_keeping(self.about_the_tree(args), until, most);
         match printed.map_err(|why| format!("git {name} {why}"))? {
             printed if printed.ok => Ok(printed),
             printed => Err(format!("git {name} failed: {}", printed.why())),
