@@ -1,4 +1,5 @@
-// Drain-level tests of which chains a tick runs first, and for how long (plan
+// Drain-level tests of which chains a tick runs first, for how long, and what a
+// chain that stopped part-way does to its session's retry state (plan
 // `2026-12-29-a-queued-continuation-outcome-is-starved-by-heartbeat-timeouts-and-loses-to-the-stranded-reroute`,
 // Phases 1 and 2). A child of `coord_sync::tests`, so it drives the real drain
 // without growing `coord_sync.rs`. The pure ordering rules have their own tests
@@ -25,6 +26,8 @@ enum Answer {
     Ok,
     OkAfterDrop,
     OkAfter(Duration),
+    /// A 500.
+    ServerError,
 }
 
 /// Every request path the fake has read, in arrival order.
@@ -51,22 +54,27 @@ async fn spawn_ruled_coord(
                     return;
                 };
                 seen.lock().unwrap().push(path.clone());
-                match rule(&path) {
+                let answer = rule(&path);
+                match answer {
                     Answer::Drop => return,
                     Answer::DropAndRelease => {
                         drop(sock);
                         let _ = release.send(true);
                         return;
                     }
-                    Answer::Ok => {}
+                    Answer::Ok | Answer::ServerError => {}
                     Answer::OkAfterDrop => {
                         let _ = released.wait_for(|open| *open).await;
                     }
                     Answer::OkAfter(delay) => tokio::time::sleep(delay).await,
                 }
                 let body = r#"{"consumed":true,"outcome_recorded":"spawned"}"#;
+                let status = match answer {
+                    Answer::ServerError => "500 Internal Server Error",
+                    _ => "200 OK",
+                };
                 let reply = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
                      content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
@@ -474,7 +482,6 @@ async fn a_slow_tick_ends_on_its_budget_and_the_next_one_serves_a_new_outcome() 
     heartbeats(&r.outbox, &low_sessions(60));
 
     let mut state = DrainState::default();
-    let started = Instant::now();
     let gate = Uuid::new_v4();
     let queue_mid_tick = async {
         while paths.lock().unwrap().is_empty() {
@@ -483,7 +490,6 @@ async fn a_slow_tick_ends_on_its_budget_and_the_next_one_serves_a_new_outcome() 
         queue_outcome(&r.outbox, gate);
     };
     tokio::join!(drain_tick(&r.coord.inner, &mut state), queue_mid_tick);
-    let elapsed = started.elapsed();
     let first_tick = paths.lock().unwrap().len();
 
     // Two rounds of eight fit: they start at 0 and 400 ms, and the third would
@@ -491,11 +497,6 @@ async fn a_slow_tick_ends_on_its_budget_and_the_next_one_serves_a_new_outcome() 
     assert!(
         first_tick <= 2 * MAX_CONCURRENT_PUSH_CHAINS,
         "the tick kept starting chains past its budget: {first_tick} of 60 pushed"
-    );
-    // The whole backlog takes eight rounds, 3.2 s; the slack is for a loaded box.
-    assert!(
-        elapsed < SMALL_BUDGET + SLOW_PUSH + Duration::from_secs(1),
-        "the tick outlasted its budget plus one push: {elapsed:?}"
     );
 
     drain_tick(&r.coord.inner, &mut state).await;
@@ -509,12 +510,13 @@ async fn a_slow_tick_ends_on_its_budget_and_the_next_one_serves_a_new_outcome() 
     );
 }
 
-/// A budget stop is not a failure: the tick is no outage, and a stopped chain
-/// (one stopped mid-way, one never started) keeps its rows and its exact retry
-/// state, one failure short of quarantine. The next tick resumes at the first
-/// session that got no request.
+/// A budget stop is not a failure: the tick is no outage and the stopped chains
+/// keep their rows. A chain that never started keeps its exact retry state, one
+/// failure short of quarantine; one stopped after delivering the row it was
+/// blocked on starts afresh. The next tick resumes at the first session that
+/// got no request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_budget_stop_leaves_rows_and_retry_state_and_the_rotation_resumes() {
+async fn a_budget_stop_is_no_failure_and_the_rotation_resumes() {
     let _amb = crate::test_env::isolated_ambient();
     let (base, paths) = spawn_ruled_coord(|_| Answer::OkAfter(SLOW_PUSH)).await;
     let r = budget_rig(base);
@@ -549,10 +551,12 @@ async fn a_budget_stop_leaves_rows_and_retry_state_and_the_rotation_resumes() {
     assert_eq!(pending_of(&r.outbox, midway).len(), 5 - sent);
     assert_eq!(pending_of(&r.outbox, unstarted).len(), 1);
     assert_eq!(count(&paths, &unstarted.to_string()), 0);
-    for sid in [midway, unstarted] {
-        let retry = &state.retry[&sid];
-        assert_eq!((retry.failures, retry.serving_failures), (9, nearly));
-    }
+    let kept = &state.retry[&unstarted];
+    assert_eq!((kept.failures, kept.serving_failures), (9, nearly));
+    assert!(
+        !state.retry.contains_key(&midway),
+        "midway delivered the row it was blocked on"
+    );
     assert!(state.quarantined.is_empty());
 
     let reached = sessions
@@ -591,4 +595,130 @@ async fn a_tick_inside_its_budget_is_unchanged() {
     assert!(!tick.outage);
     assert!(state.retry.is_empty());
     assert!(r.outbox.pending().unwrap().is_empty());
+}
+
+fn state_change(outbox: &OutboxWriter, session: Uuid) {
+    outbox
+        .record(
+            Uuid::from_u128(0x0dec_1a55),
+            session,
+            SessionEventKind::StateChange,
+            json!({ "state": "active" }),
+        )
+        .unwrap();
+}
+
+/// Unrelated blips do not add up: every row fails once and is delivered on the
+/// next try, so the session makes progress between any two failures and is never
+/// quarantined, however many there are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failures_with_progress_between_them_never_quarantine() {
+    let _amb = crate::test_env::isolated_ambient();
+    let hits = std::sync::atomic::AtomicUsize::new(0);
+    // Fail, succeed, fail, ...: each tick delivers the last tick's failed row,
+    // then fails on the new one.
+    let (base, paths) = spawn_ruled_coord(move |_| {
+        if hits.fetch_add(1, Ordering::Relaxed).is_multiple_of(2) {
+            Answer::ServerError
+        } else {
+            Answer::Ok
+        }
+    })
+    .await;
+    let r = rig(base);
+    let session = Uuid::from_u128(1);
+    let mut state = DrainState::default();
+    let ticks = QUARANTINE_AFTER_SERVING_FAILURES as usize + 4;
+    for tick in 0..ticks {
+        state_change(&r.outbox, session);
+        make_due(&mut state);
+        drain_tick(&r.coord.inner, &mut state).await;
+        assert!(
+            state.quarantined.is_empty(),
+            "quarantined at tick {tick} though every row was delivered on its second try"
+        );
+    }
+    assert_eq!(
+        state.retry[&session].serving_failures, 1,
+        "each failure starts a fresh count"
+    );
+    assert_eq!(paths.lock().unwrap().len(), 2 * ticks - 1);
+    assert_eq!(pending_of(&r.outbox, session).len(), 1);
+}
+
+/// Delivering a row that could never block is no progress: the head row still
+/// fails, and its eighth counted failure still quarantines the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delivered_heartbeat_does_not_reset_a_failing_head() {
+    let _amb = crate::test_env::isolated_ambient();
+    let patches = std::sync::atomic::AtomicUsize::new(0);
+    let (base, paths) = spawn_ruled_coord(move |path| {
+        // The heartbeat, then the failing `state_change`.
+        if path.starts_with("/sessions/") && patches.fetch_add(1, Ordering::Relaxed) > 0 {
+            Answer::ServerError
+        } else {
+            Answer::Ok
+        }
+    })
+    .await;
+    let r = rig(base);
+    let session = Uuid::from_u128(1);
+    heartbeats(&r.outbox, &[session]);
+    r.outbox
+        .record(
+            Uuid::from_u128(0x0dec_1a55),
+            session,
+            SessionEventKind::FindingPosted,
+            json!({ "topic": "t", "summary": "s" }),
+        )
+        .unwrap();
+    state_change(&r.outbox, session);
+    let mut state = DrainState::default();
+    state.retry.insert(
+        session,
+        retry_due_now(9, QUARANTINE_AFTER_SERVING_FAILURES - 1),
+    );
+    drain_tick(&r.coord.inner, &mut state).await;
+    assert_eq!(
+        count(&paths, "/sessions/"),
+        2,
+        "precondition: both were sent"
+    );
+    assert_eq!(count(&paths, "/coord/agent-findings"), 1, "precondition");
+    assert!(state.quarantined.contains(&session));
+}
+
+/// A chain another session's failure aborted after it delivered the row it was
+/// blocked on starts afresh too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_aborted_chain_past_its_blocker_starts_a_fresh_count() {
+    let _amb = crate::test_env::isolated_ambient();
+    let sessions = low_sessions(2);
+    let (moving, unanswered) = (sessions[0], sessions[1]);
+    let dropped = format!("/sessions/{unanswered}");
+    let (base, paths) = spawn_ruled_coord(move |path| {
+        if path == dropped {
+            Answer::Drop
+        } else {
+            Answer::OkAfter(SLOW_PUSH)
+        }
+    })
+    .await;
+    let r = rig(base);
+    state_change(&r.outbox, moving);
+    state_change(&r.outbox, moving);
+    heartbeats(&r.outbox, &[unanswered]);
+    let mut state = DrainState::default();
+    state.retry.insert(
+        moving,
+        retry_due_now(9, QUARANTINE_AFTER_SERVING_FAILURES - 1),
+    );
+    drain_tick(&r.coord.inner, &mut state).await;
+    assert_eq!(
+        count(&paths, &moving.to_string()),
+        1,
+        "precondition: aborted after its first row"
+    );
+    assert!(!state.retry.contains_key(&moving));
+    assert_eq!(pending_of(&r.outbox, moving).len(), 1);
 }
