@@ -123,6 +123,34 @@ describe("the reopen shortcut", () => {
     });
   });
 
+  it("says to try again when the CLI profiles could not be read, and resumes once they load", async () => {
+    resetCliProfiles();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    invoke.mockRejectedValue(new Error("ipc down"));
+    await over([closed("new", false)], 1);
+    expect(await result.reopenLastClosed()).toEqual({
+      state: "not-done",
+      detail: expect.stringContaining("try again"),
+    });
+    expect(resume).not.toHaveBeenCalled();
+
+    invoke.mockImplementation(async (command) =>
+      command === "terminal_cli_profiles" ? served : false,
+    );
+    expect(await result.reopenLastClosed()).toMatchObject({ state: "done" });
+    expect(resume).toHaveBeenCalledTimes(1);
+    warn.mockRestore();
+  });
+
+  it("says that there is none when the only entry is refused for another reason", async () => {
+    resetCliProfiles();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    invoke.mockRejectedValue(new Error("ipc down"));
+    await over([closed("again", false)], 1, [row("again", "tab")]);
+    expect(await result.reopenLastClosed()).toBeNull();
+    warn.mockRestore();
+  });
+
   it("says that there is none when all were looked at", async () => {
     await over([closed("gone", false)], 1);
     expect(await result.reopenLastClosed()).toBeNull();

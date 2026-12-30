@@ -15,8 +15,10 @@ import { loadCliProfiles } from "./providerAdapter";
 import type { ClickResumeOptions, ResumeOutcome } from "./resumeGate";
 import type { ResumeTarget } from "./resumeInNewTab";
 import {
+  PROFILES_UNREAD,
   hasNoWayBack,
   lastReopenable,
+  planReopen,
   reopenClosedSession,
   runsHere,
   type ReopenResult,
@@ -70,7 +72,7 @@ export interface UseRecentlyClosedDeps<R extends ReopenRow> {
 export interface UseRecentlyClosedResult {
   recentlyClosed: RecentlyClosedView;
   reopenClosed: (entry: ClosedSession) => Promise<ReopenResult>;
-  /** The chord: reopen the newest entry that can be reopened; `null` = none can. */
+  /** The chord: reopen the newest entry that can be reopened; `null` = none can, `not-done` = not known yet. */
   reopenLastClosed: () => Promise<ReopenResult | null>;
 }
 
@@ -147,16 +149,25 @@ export function useRecentlyClosed<R extends ReopenRow>({
     if (!known) return { state: "unknown", detail: `Not reopened: ${unknownReason}` };
     await loadCliProfiles();
     const { recentlyClosed: newest, recentlyClosedTotal: total } = known;
-    let next = lastReopenable(newest, whereabouts(), known);
+    const whereIs = whereabouts();
+    let lookedAt = newest;
+    let next = lastReopenable(newest, whereIs, known);
     if (next === null && newest.length < total) {
       const all = await readClosed(total).catch(() => null);
       if (all === null) {
         const detail = "Not reopened: the older closed sessions could not be read";
         return { state: "unknown", detail };
       }
-      next = lastReopenable(all, whereabouts(), known);
+      lookedAt = all;
+      next = lastReopenable(all, whereIs, known);
     }
-    return next ? run(next, startedByPerson) : null;
+    if (next) return run(next, startedByPerson);
+    // An entry held back only by unread profiles is not "none can be reopened".
+    const heldBack = lookedAt.some((entry) => {
+      const plan = planReopen(entry, whereIs(entry), known);
+      return plan.kind === "refused" && plan.reason === PROFILES_UNREAD;
+    });
+    return heldBack ? { state: "not-done", detail: PROFILES_UNREAD } : null;
   }, [known, unknownReason, readClosed, whereabouts, run]);
 
   return { recentlyClosed, reopenClosed: run, reopenLastClosed };
