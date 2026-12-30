@@ -234,16 +234,17 @@ const record = (sid: string, terminalId: string, zoneIndex: number) => ({
 /** The holder of `id` is lost: the pane is dead and its decision is running. */
 function loseHolder(id: string, sessionId: string) {
   be.panes = panes().map((p) => (p.id === id ? { ...p, isAlive: false } : p));
-  held()[id] = { sessionId, pageId: PAGE, state: "pending", reason: null };
+  held()[id] = { sessionId, state: "pending", reason: null };
 }
 function release(id: string) {
-  const { sessionId, pageId } = held()[id];
-  held()[id] = { sessionId, pageId, state: "released", reason: null };
+  const { sessionId } = held()[id];
+  const pageId = panes().find((p) => p.id === id)?.pageId ?? PAGE;
+  held()[id] = { sessionId, state: "released", reason: null };
   emit("pty-holder-session-released", { sessionId, terminalId: id, pageId });
 }
 function withhold(id: string, reason: "still-hosted" | "liveness-unknown", announce = true) {
   const { sessionId } = held()[id];
-  held()[id] = { sessionId, pageId: PAGE, state: "withheld", reason };
+  held()[id] = { sessionId, state: "withheld", reason };
   if (announce) {
     emit("pty-holder-relaunch-withheld", { sessionId, terminalId: id, pageId: PAGE, reason });
   }
@@ -428,7 +429,6 @@ describe("two PTY holders lost together", () => {
     await settle(50);
 
     loseHolder("b", SID.b);
-    held().b.pageId = OTHER_PAGE;
     be.live = [SID.a];
     await act(async () => release("b"));
     await settle(50);

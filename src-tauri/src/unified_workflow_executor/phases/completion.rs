@@ -13,7 +13,7 @@ use crate::AppState;
 
 use super::super::phase_configs::{CompletionConfig, CompletionResult};
 use super::super::phase_helpers::{
-    build_llm_metrics, execute_prompt_response_mode, record_phase_token_usage,
+    build_llm_metrics, execute_prompt_response_mode, record_phase_token_usage_with_cache,
 };
 use super::{decode_journalled_ai_output, decode_journalled_step_result, journalled_step};
 
@@ -582,7 +582,7 @@ impl CompletionExecutor {
                     {
                         Ok(resp) => {
                             let duration_ms = start.elapsed().as_millis() as u64;
-                            record_phase_token_usage(
+                            record_phase_token_usage_with_cache(
                                 &self.app_state.pg_db,
                                 execution_id,
                                 "completion",
@@ -593,6 +593,11 @@ impl CompletionExecutor {
                                 resp.input_tokens,
                                 resp.output_tokens,
                                 Some(duration_ms),
+                                resp.cache_creation_tokens,
+                                resp.cache_read_tokens,
+                                None,
+                                None,
+                                None,
                             );
                             let llm_metrics = build_llm_metrics(
                                 step_model.as_deref(),
@@ -857,6 +862,25 @@ impl CompletionExecutor {
                         )
                         .await;
                         let duration_ms = duration_ms as i64;
+                        // A failed session was still billed, so record before
+                        // looking at `success`.
+                        record_phase_token_usage_with_cache(
+                            &self.app_state.pg_db,
+                            execution_id,
+                            "completion",
+                            stage_index,
+                            None,
+                            config.model_override.as_deref(),
+                            provider_override.as_deref(),
+                            result.input_tokens,
+                            result.output_tokens,
+                            Some(duration_ms.max(0) as u64),
+                            result.cache_creation_tokens,
+                            result.cache_read_tokens,
+                            result.reported_cost_usd,
+                            None,
+                            None,
+                        );
                         // Use Some(0) instead of None for iteration to ensure SQLite's
                         // UNIQUE constraint works correctly (NULL != NULL in SQLite)
                         let mut ai_completion_checkpoint = StepCheckpoint::new(

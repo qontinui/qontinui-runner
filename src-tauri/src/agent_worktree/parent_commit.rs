@@ -24,7 +24,8 @@
 //! by-sha fetch), the launch path ([`add_worktree_serialized`], which also holds
 //! the materialise lock across its `git worktree add`) and the sibling store's
 //! `ensure_commit`. The shared-branch arm (`git checkout -b` in the shared
-//! checkout) does not use it. In order:
+//! checkout) goes through [`ensure_allocated_parent`] too, when it has to
+//! create the branch. In order:
 //!
 //! 0. Refuse a `sha` that is not 40 or 64 hex digits before any git call — it
 //!    reaches git's argv, so an option-shaped value (`--upload-pack=…`) must
@@ -335,7 +336,7 @@ where
     .map_err(|e| e.to_string())
 }
 
-/// The coord-dispatched launch's add: [`ensure_parent_commit`] and then
+/// The coord-dispatched launch's add: [`ensure_allocated_parent`] and then
 /// `git worktree add -b <branch> -- <target> <sha>`, both on the blocking pool
 /// under ONE hold of the checkout's materialise lock — the same guard the
 /// allocate path holds across its fetch and add.
@@ -352,7 +353,7 @@ pub(crate) async fn add_worktree_serialized(
         target.to_string_lossy().into_owned(),
     );
     serialized_blocking(checkout, move || {
-        let source = ensure_parent_commit(&c, &s).map_err(WorktreeAddError::Parent)?;
+        let source = ensure_allocated_parent(&c, &s).map_err(WorktreeAddError::Parent)?;
         crate::worktree::run_git_command(&c, &["worktree", "add", "-b", &b, "--", &t, &s])
             .map_err(|e| WorktreeAddError::Add(scrub(&e)))?;
         Ok(source)

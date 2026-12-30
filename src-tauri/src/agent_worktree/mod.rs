@@ -3553,6 +3553,9 @@ fn checkout_shared_branch(
     if exists {
         run_git_command(canonical, &["checkout", branch]).map(|_| false)
     } else {
+        // Only a new branch forks from `parent_sha`, so only this arm needs it
+        // present (and hex-checked before it reaches git's argv).
+        parent_commit::ensure_allocated_parent(canonical, parent_sha).map_err(|e| e.to_string())?;
         run_git_command(canonical, &["checkout", "-b", branch, parent_sha]).map(|_| true)
     }
 }
