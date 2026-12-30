@@ -16,9 +16,10 @@ const logger = createLogger("SessionPersistence");
  * keeps a tab resumable across a close→reopen even if its in-memory id was lost.
  *
  * A live id nothing named a provider for is `unknown`. A recalled entry written
- * before the field existed keeps NO provider: its session may be any CLI's, and
- * only the runner's record can say (`resolveSavedProvider`, for whoever would
- * resume it).
+ * before the field existed takes the tab's own provider, and with none there
+ * either it is saved with NO provider: its session may be any CLI's, and only
+ * the runner's record can say (`resolveSavedProvider`, for whoever would resume
+ * it).
  */
 function resolveSessionId(tab: {
   id: string;

@@ -229,16 +229,18 @@ export function tmuxMountedTabIds(
  * stays on screen as its tombstone — the operator sees how it ended); when it
  * is gone (or zone 0 is empty) the next shown tab comes from
  * {@link nextShownAfterClose} — live tabs first, the MRU before creation
- * order. Returns `prev` (same identity) when nothing changed.
+ * order. A tab in `arrivingTabs` was just shown and is not listed yet: it is
+ * kept, not read as gone. Returns `prev` (same identity) when nothing changed.
  */
 export function reconcileTmuxAssignments(
   prev: ZoneAssignments,
   tabIds: readonly string[],
   mru: readonly string[],
   alive: AliveTabs = null,
+  arrivingTabs: ReadonlySet<string> = new Set(),
 ): ZoneAssignments {
   const shown = prev[0];
-  const shownPresent = shown !== undefined && tabIds.includes(shown);
+  const shownPresent = shown !== undefined && (tabIds.includes(shown) || arrivingTabs.has(shown));
   const onlyZoneZero = Object.keys(prev).every((z) => z === "0");
   if (shownPresent && onlyZoneZero) return prev;
   const next = shownPresent ? shown : nextShownAfterClose(mru, tabIds, shown ?? null, alive);
