@@ -1294,7 +1294,8 @@ new file mode 100644
         // The core cross-repo fix: an explicit existing dir with NO tsconfig must
         // resolve to a raw multi-language project root AT that dir — not silently
         // fall back to the runner's default TS frontend (the prior single-repo bug).
-        let tmp = std::env::temp_dir().join("qontinui_xrepo_api_test_root");
+        let tmp_guard = tempfile::TempDir::new().expect("tempdir");
+        let tmp = tmp_guard.path().to_path_buf();
         std::fs::create_dir_all(&tmp).unwrap();
         let s = resolve_project_scope(Some(tmp.to_str().unwrap()), None).expect("scope resolves");
         assert_eq!(s.language, "mixed");
