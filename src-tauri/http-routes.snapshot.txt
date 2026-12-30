@@ -545,6 +545,7 @@ GET /terminal-layout terminal_layout_handler
 GET /terminal-pages list_terminal_pages_handler
 GET /terminal/session-org get_session_org_handler
 GET /terminals list_terminals_handler
+GET /terminals/agent-state list_agent_states_handler
 GET /terminals/cli-profiles list_cli_profiles_handler
 GET /terminals/transport-stats get_transport_stats_handler
 GET /terminals/{id}/buffer get_buffer_handler
@@ -960,6 +961,7 @@ MERGE keyboard::routes
 MERGE knowledge::routes
 MERGE knowledge_acquisition_api::routes
 MERGE layer_observer::routes
+MERGE lifecycle::routes
 MERGE log_sources::routes
 MERGE macros::routes
 MERGE mcp_servers::routes
@@ -1224,6 +1226,7 @@ POST /knowledge/research-error research_error
 POST /knowledge/search-vulnerabilities search_vulnerabilities
 POST /knowledge/search-web search_web
 POST /launch-debug-chrome launch_debug_chrome
+POST /lifecycle/hook/{event} receive
 POST /load-config load_config
 POST /load-last-config load_last_config
 POST /log-sources/migrate migrate_from_projects
