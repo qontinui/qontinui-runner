@@ -4835,9 +4835,11 @@ mod tests {
     }
 
     fn temp_dir_for(test: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join("qontinui_test_paired_v2")
-            .join(format!("{test}_{}", uuid::Uuid::now_v7()));
+        // No shared parent under /tmp: it would belong to whichever user made it.
+        let dir = std::env::temp_dir().join(format!(
+            "qontinui_test_paired_v2_{test}_{}",
+            uuid::Uuid::now_v7()
+        ));
         std::fs::create_dir_all(&dir).expect("mkdir tempdir");
         dir
     }

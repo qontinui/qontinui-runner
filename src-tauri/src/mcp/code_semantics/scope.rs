@@ -386,7 +386,8 @@ mod tests {
     fn repo_dir_resolves_name_slug_prefix_and_override() {
         // A temp workspace: a `qontinui-coord` sibling + a `qontinui-web` override
         // pointing at a non-conventional dir.
-        let base = std::env::temp_dir().join("qontinui_xrepo_scope_test");
+        let base_guard = tempfile::TempDir::new().expect("tempdir");
+        let base = base_guard.path().to_path_buf();
         let coord = base.join("qontinui-coord");
         std::fs::create_dir_all(&coord).unwrap();
         let web = base.join("custom-web-dir");

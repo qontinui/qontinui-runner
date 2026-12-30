@@ -266,7 +266,8 @@ mod tests {
     #[test]
     fn write_panic_log_creates_file_with_expected_content() {
         let _amb = isolated_ambient();
-        let tmp = std::env::temp_dir().join("qontinui-startup-panic-test-write");
+        let tmp_guard = tempfile::TempDir::new().expect("tempdir");
+        let tmp = tmp_guard.path().to_path_buf();
         let _ = std::fs::remove_dir_all(&tmp);
         std::env::set_var("QONTINUI_RUNNER_LOG_DIR", &tmp);
         std::env::set_var("QONTINUI_RUNNER_ID", "unit-test");
@@ -291,7 +292,8 @@ mod tests {
     #[test]
     fn write_panic_log_overwrites_existing_file() {
         let _amb = isolated_ambient();
-        let tmp = std::env::temp_dir().join("qontinui-startup-panic-test-overwrite");
+        let tmp_guard = tempfile::TempDir::new().expect("tempdir");
+        let tmp = tmp_guard.path().to_path_buf();
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         std::env::set_var("QONTINUI_RUNNER_LOG_DIR", &tmp);

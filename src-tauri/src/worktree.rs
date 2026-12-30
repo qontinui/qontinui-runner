@@ -371,7 +371,7 @@ pub fn merge_worktree(
             merge_commit: None,
             conflicts: vec![],
             summary: format!(
-                "Merge blocked: {} file(s) in '{}' have uncommitted changes that would be overwritten. \
+                "Merge blocked: {} file(s) in '{}' have uncommitted or ignored local content that would be overwritten. \
                  Commit/stash them, or call force-merge to auto-stash.",
                 conflicting_files.len(),
                 source_branch,
@@ -388,7 +388,7 @@ pub fn merge_worktree(
     }
 
     // Try the merge
-    let merge_result = run_git_command_with_status(repo_path, &["merge", branch_name, "--no-edit"]);
+    let merge_result = run_merge(repo_path, branch_name);
 
     match merge_result {
         Ok(output) => {
@@ -452,7 +452,9 @@ pub fn merge_worktree(
 /// would refuse to clobber. Untracked entries (`??`) are added when
 /// `include_untracked` is set; that's the safer default since the pre-merge
 /// check is exactly the place to catch "scratch file the user hasn't added
-/// yet that the merge will overwrite".
+/// yet that the merge will overwrite". `include_untracked` also adds the
+/// git-ignored files the merge would overwrite (see [`untracked_in_the_way`]):
+/// status never lists them, and `git merge` replaces them without a word.
 pub(crate) fn compute_premerge_conflicts(
     repo_path: &Path,
     source_branch: &str,
@@ -501,9 +503,247 @@ pub(crate) fn compute_premerge_conflicts(
         parse_dirty_paths(&status_output, include_untracked);
 
     // Intersection, sorted for determinism.
-    let mut overlap: Vec<String> = incoming.intersection(&dirty).cloned().collect();
-    overlap.sort();
-    Ok(overlap)
+    let mut overlap: std::collections::BTreeSet<String> =
+        incoming.intersection(&dirty).cloned().collect();
+    if include_untracked {
+        overlap.extend(untracked_in_the_way(repo_path, source_branch)?);
+    }
+    Ok(overlap.into_iter().collect())
+}
+
+/// Local paths git does not track that sit where the merge would write,
+/// ignored ones included (`.env` and the like), which `git status` never lists
+/// and `git merge` overwrites without asking. Returned relative to the top of
+/// the working tree.
+///
+/// "Would write" is read off the merge's own result (`merge-tree`), not off
+/// either side's diff: a directory renamed on HEAD moves the branch's new files
+/// somewhere neither diff names, and a file HEAD renamed is written at its new
+/// path only. A file HEAD stopped tracking and the branch never touched is
+/// absent from the result, so the usual "untrack and ignore it" commit does not
+/// block later merges. A local file standing where the merge needs a directory
+/// is reported under its own name.
+fn untracked_in_the_way(repo_path: &Path, source_branch: &str) -> Result<Vec<String>, String> {
+    let root = worktree_root(repo_path)?;
+    let range = match merge_result_tree(&root, source_branch)? {
+        Some(tree) => vec!["HEAD".to_string(), tree],
+        // Older git cannot compute the result: what the branch changed since
+        // the fork is the closest answer, and misses directory renames.
+        None => {
+            warn!("WORKTREE: git is older than 2.38; directory renames are not followed");
+            vec![format!("HEAD...{source_branch}")]
+        }
+    };
+    let mut args = vec!["diff", "--raw", "--no-renames", "--diff-filter=d", "-z"];
+    args.extend(range.iter().map(String::as_str));
+    let changes = run_git_command(&root, &args)?;
+    // `-z --raw` alternates `:<old mode> <new mode> .. <status>` and the path.
+    let mut fields = changes.split('\0');
+    let mut written: Vec<(bool, &str)> = Vec::new();
+    while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+        let mut modes = meta.split_whitespace();
+        let is_submodule = modes.nth(1) == Some("160000");
+        written.push((is_submodule, path));
+    }
+    // On a case-insensitive checkout `Foo` on disk IS the tracked `foo`.
+    let ignore_case = run_git_command(&root, &["config", "--bool", "core.ignorecase"])
+        .is_ok_and(|v| v.trim() == "true");
+    let fold = |p: &str| {
+        if ignore_case {
+            p.to_lowercase()
+        } else {
+            p.to_string()
+        }
+    };
+    let index: std::collections::HashSet<String> = run_git_command(&root, &["ls-files", "-z"])?
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(fold)
+        .collect();
+
+    let mut found = std::collections::BTreeSet::new();
+    for (is_submodule, path) in written {
+        // Walk `a`, `a/b`, `a/b/c`: the first non-directory ends the walk.
+        let ends = path.match_indices('/').map(|(i, _)| i).chain([path.len()]);
+        for end in ends {
+            let Some(part) = path.get(..end) else {
+                break;
+            };
+            let Ok(meta) = std::fs::symlink_metadata(root.join(part)) else {
+                break;
+            };
+            if !meta.is_dir() {
+                if !index.contains(&fold(part)) {
+                    found.insert(part.to_string());
+                }
+                break;
+            }
+            // A directory where the merge has a file: whatever untracked
+            // content it holds goes when the file replaces it. A submodule is
+            // itself a directory, so git leaves that content alone.
+            if end == path.len() && !is_submodule {
+                let spec = format!(":(literal){part}");
+                let inside = run_git_command(&root, &["ls-files", "--others", "-z", "--", &spec])?;
+                // The parent lists nothing inside a submodule, so each one at
+                // or under this path is asked itself.
+                let mut lost = !inside.is_empty();
+                for sm in submodules_under(&root, part)? {
+                    let dir = root.join(&sm);
+                    lost = lost || (dir.is_dir() && submodule_has_local_changes(&dir)?);
+                }
+                if lost {
+                    found.insert(part.to_string());
+                }
+            }
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
+/// The top of the working tree `repo_path` is in: the base of every path git
+/// reports, which is not `repo_path` when that is a subdirectory.
+fn worktree_root(repo_path: &Path) -> Result<PathBuf, String> {
+    let out = run_git_command(repo_path, &["rev-parse", "--show-toplevel"])?;
+    Ok(PathBuf::from(out.trim_end_matches(['\n', '\r'])))
+}
+
+/// The submodules the index records at or under `path`.
+fn submodules_under(root: &Path, path: &str) -> Result<Vec<String>, String> {
+    let spec = format!(":(literal){path}");
+    let staged = run_git_command(root, &["ls-files", "-s", "-z", "--", &spec])?;
+    Ok(staged
+        .split('\0')
+        .filter(|e| e.starts_with("160000 "))
+        .filter_map(|e| e.split_once('\t'))
+        .map(|(_, sm)| sm.to_string())
+        .collect())
+}
+
+/// Whether replacing the submodule at `dir` would lose anything: edits, staged
+/// changes, untracked and ignored files, here or in a submodule of its own. A
+/// directory with no repository in it (not initialised) counts when it holds
+/// anything at all, because no git command reports what is there.
+fn submodule_has_local_changes(dir: &Path) -> Result<bool, String> {
+    if !dir.join(".git").exists() {
+        let mut entries =
+            std::fs::read_dir(dir).map_err(|e| format!("Failed to read {}: {e}", dir.display()))?;
+        return Ok(entries.next().is_some());
+    }
+    // A repository kept inside the submodule (not under the parent's
+    // `.git/modules`) goes with it, local commits, branches and stashes too.
+    if dir.join(".git").is_dir() {
+        return Ok(true);
+    }
+    let status = run_git_command(
+        dir,
+        &[
+            "status",
+            "--porcelain",
+            "--ignored",
+            "--untracked-files=all",
+        ],
+    )?;
+    if !status.is_empty() {
+        return Ok(true);
+    }
+    // `status` does not look for ignored files inside a nested submodule.
+    let staged = run_git_command(dir, &["ls-files", "-s", "-z"])?;
+    for entry in staged.split('\0').filter(|e| e.starts_with("160000 ")) {
+        let Some((_, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        let nested = dir.join(path);
+        if nested.is_dir() && submodule_has_local_changes(&nested)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `git merge <branch_name>` into the current branch. The branch's configured
+/// `mergeoptions` (`-s resolve`, `-Xno-renames`) are cleared, so the merge
+/// writes what [`merge_result_tree`] predicted.
+fn run_merge(repo_path: &Path, branch_name: &str) -> Result<String, String> {
+    let current = get_current_branch(repo_path)?;
+    let no_options = format!("branch.{current}.mergeoptions=");
+    run_git_command_with_status(
+        repo_path,
+        &["-c", &no_options, "merge", branch_name, "--no-edit"],
+    )
+}
+
+/// The tree `git merge <source_branch>` would check out, conflicted paths
+/// included. Touches neither the index nor the working tree. `merge-tree` exits
+/// 1 when there are conflicts and still prints the tree. `None` on a git older
+/// than 2.38, which rejects the option with exit 129.
+fn merge_result_tree(root: &Path, source_branch: &str) -> Result<Option<String>, String> {
+    let mut cmd = crate::process_helpers::no_window("git");
+    cmd.args([
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        "HEAD",
+        source_branch,
+    ])
+    .current_dir(root);
+    let output = crate::process_helpers::output_with_timeout(cmd, WORKTREE_GIT_TIMEOUT)
+        .map_err(|e| format!("Failed to run git: {}", e))?;
+    let tree = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    match output.status.code() {
+        Some(0 | 1) if !tree.is_empty() => Ok(Some(tree)),
+        Some(129) => Ok(None),
+        _ => Err(format!(
+            "git merge-tree failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
+}
+
+/// Whether a git repository sits anywhere inside the directory `dir`. `stash`
+/// does not save one, yet the merge that replaces `dir` deletes it. An
+/// unreadable directory is an error, never "none".
+fn holds_git_repo(dir: &Path) -> std::io::Result<bool> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == ".git" {
+            return Ok(true);
+        }
+        if entry.file_type()?.is_dir() && holds_git_repo(&entry.path())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Refuse a force-merge that would delete a nested git repository.
+fn refuse_unstashable(repo_path: &Path, source_branch: &str) -> Result<(), String> {
+    let root = worktree_root(repo_path)?;
+    for path in untracked_in_the_way(repo_path, source_branch)? {
+        let full = root.join(&path);
+        let inside_repo = full
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| *dir != root.as_path())
+            .any(|dir| dir.join(".git").exists());
+        let holds = !submodules_under(&root, &path)?.is_empty()
+            || inside_repo
+            || (std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir())
+                && holds_git_repo(&full).map_err(|e| {
+                    format!("force-merge: cannot read {path} (merge NOT attempted): {e}")
+                })?);
+        if holds {
+            return Err(format!(
+                "force-merge: {path} is or holds part of a nested git repository, which the stash \
+                 cannot save and the merge would overwrite (merge NOT attempted). Move it out of \
+                 the way first."
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Parse `git status --porcelain -z` (v1, NUL-delimited) output into a set
@@ -613,22 +853,28 @@ pub fn merge_worktree_force(
             branch_name,
             uuid::Uuid::new_v4()
         );
-        // `stash push --include-untracked -m <msg> -- <files>` is the most
-        // surgical form: only the listed paths are stashed. We don't want
+        // `stash push --all -m <msg> -- <files>` is the most
+        // surgical form (`--all`, not `--include-untracked`, so an ignored file
+        // in the way is saved too): only the listed paths are stashed. We don't want
         // to wholesale-stash the user's working tree because it may contain
         // unrelated work we don't need to disturb. Each path is passed as a
         // `:(literal)` pathspec so a file named `[ab].rs` or `*.rs` stashes
         // itself and nothing else.
+        refuse_unstashable(repo_path, branch_name)?;
         let stash_before = stash_entries(repo_path)?;
         let mut args: Vec<String> = vec![
             "stash".into(),
             "push".into(),
-            "--include-untracked".into(),
+            "--all".into(),
             "-m".into(),
             stash_msg.clone(),
             "--".into(),
         ];
-        args.extend(conflicting_files.iter().map(|f| format!(":(literal){f}")));
+        args.extend(
+            conflicting_files
+                .iter()
+                .map(|f| format!(":(top,literal){f}")),
+        );
         let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
         // Find OUR entry: new since `stash_before` and carrying our message.
         // The stash stack is shared by every worktree of the repo, so the top
@@ -687,7 +933,7 @@ pub fn merge_worktree_force(
     // Now do the actual merge. We don't call `merge_worktree` here because
     // the guard would re-fire (it doesn't know we just stashed) — go
     // directly to the git layer.
-    let merge_result = run_git_command_with_status(repo_path, &["merge", branch_name, "--no-edit"]);
+    let merge_result = run_merge(repo_path, branch_name);
 
     match merge_result {
         Ok(output) => {
@@ -904,7 +1150,7 @@ pub fn start_merge_with_conflicts(
     repo_path: &Path,
     branch_name: &str,
 ) -> Result<MergeResult, String> {
-    let result = run_git_command_with_status(repo_path, &["merge", branch_name, "--no-edit"]);
+    let result = run_merge(repo_path, branch_name);
 
     match result {
         Ok(output) => {
@@ -1582,6 +1828,405 @@ mod tests {
             &["stash", "show", "--include-untracked", "--name-only"],
         );
         assert!(stashed.contains("newdir/added.rs"), "{stashed}");
+    }
+
+    /// A repo whose branch adds `local.cfg`, `gen/out.rs` and `slot`, while the
+    /// destination holds ignored local content at each: a file, a file where a
+    /// directory is needed, and a directory where a file is needed.
+    fn init_repo_with_ignored_files_in_the_way() -> (TempDir, PathBuf, String) {
+        let (dir, path, branch) = init_repo_with_branch();
+        run(&path, &["checkout", "-q", &branch]);
+        fs::create_dir(path.join("gen")).unwrap();
+        for f in ["local.cfg", "gen/out.rs", "slot"] {
+            fs::write(path.join(f), "// from branch\n").unwrap();
+        }
+        run(&path, &["add", "."]);
+        run(&path, &["commit", "-q", "-m", "add"]);
+        run(&path, &["checkout", "-q", "main"]);
+
+        fs::create_dir_all(path.join(".git/info")).unwrap();
+        fs::write(
+            path.join(".git/info/exclude"),
+            "local.cfg\ngen\nslot/\nkeep.ign\n",
+        )
+        .unwrap();
+        fs::write(path.join("local.cfg"), "mine\n").unwrap();
+        fs::write(path.join("gen"), "mine\n").unwrap();
+        fs::create_dir(path.join("slot")).unwrap();
+        fs::write(path.join("slot/inner"), "mine\n").unwrap();
+        fs::write(path.join("keep.ign"), "unrelated\n").unwrap();
+        (dir, path, branch)
+    }
+
+    #[test]
+    fn test_merge_is_blocked_by_ignored_files_in_the_way() {
+        let (_dir, path, branch) = init_repo_with_ignored_files_in_the_way();
+
+        let result = merge_worktree(&path, &branch, "main").expect("merge_worktree");
+
+        assert!(!result.success);
+        assert_eq!(
+            result.blocked.expect("blocked").conflicting_files,
+            vec!["gen", "local.cfg", "slot"]
+        );
+        assert_eq!(
+            fs::read_to_string(path.join("local.cfg")).unwrap(),
+            "mine\n"
+        );
+    }
+
+    #[test]
+    fn test_force_merge_saves_ignored_files_before_overwriting_them() {
+        let (_dir, path, branch) = init_repo_with_ignored_files_in_the_way();
+
+        let result = merge_worktree_force(&path, &branch, "main").expect("force merge");
+
+        assert!(result.merge.success, "{}", result.merge.summary);
+        let sha = result.stash_ref.expect("stash");
+        for saved in ["local.cfg", "gen", "slot/inner"] {
+            assert_eq!(run(&path, &["show", &format!("{sha}^3:{saved}")]), "mine\n");
+        }
+        assert_eq!(
+            fs::read_to_string(path.join("keep.ign")).unwrap(),
+            "unrelated\n",
+            "an ignored file the merge does not write is left alone"
+        );
+    }
+
+    #[test]
+    fn test_premerge_ignores_a_file_the_destination_untracked_and_the_branch_never_touched() {
+        let (_dir, path, branch) = init_repo_with_branch();
+        // main stops tracking bar.rs and ignores it; feat-x still carries it,
+        // unchanged since the fork, so the merge will not write it.
+        run(&path, &["rm", "-q", "--cached", "bar.rs"]);
+        run(&path, &["commit", "-q", "-m", "untrack bar"]);
+        fs::create_dir_all(path.join(".git/info")).unwrap();
+        fs::write(path.join(".git/info/exclude"), "bar.rs\n").unwrap();
+
+        let overlap = compute_premerge_conflicts(&path, &branch, true).expect("premerge");
+
+        assert!(overlap.is_empty(), "{overlap:?}");
+    }
+
+    #[test]
+    fn test_premerge_follows_a_directory_renamed_on_the_destination() {
+        let (_dir, path, _) = init_repo_with_branch();
+        fs::create_dir(path.join("old")).unwrap();
+        fs::write(path.join("old/f"), "// f\n").unwrap();
+        run(&path, &["add", "."]);
+        run(&path, &["commit", "-q", "-m", "old"]);
+        run(&path, &["checkout", "-q", "-b", "adds"]);
+        fs::write(path.join("old/x"), "// from branch\n").unwrap();
+        run(&path, &["add", "."]);
+        run(&path, &["commit", "-q", "-m", "add x"]);
+        run(&path, &["checkout", "-q", "main"]);
+        run(&path, &["mv", "old", "new"]);
+        run(&path, &["commit", "-q", "-m", "rename"]);
+        fs::create_dir_all(path.join(".git/info")).unwrap();
+        fs::write(path.join(".git/info/exclude"), "new/x\n").unwrap();
+        fs::write(path.join("new/x"), "mine\n").unwrap();
+
+        let overlap = compute_premerge_conflicts(&path, "adds", true).expect("premerge");
+
+        assert_eq!(overlap, vec!["new/x"]);
+    }
+
+    #[test]
+    fn test_force_merge_from_a_subdirectory_saves_ignored_files() {
+        let (_dir, path, branch) = init_repo_with_ignored_files_in_the_way();
+        let sub = path.join("sub");
+        fs::create_dir(&sub).unwrap();
+
+        let result = merge_worktree_force(&sub, &branch, "main").expect("force merge");
+
+        assert!(result.merge.success, "{}", result.merge.summary);
+        let sha = result.stash_ref.expect("stash");
+        assert_eq!(
+            run(&path, &["show", &format!("{sha}^3:local.cfg")]),
+            "mine\n"
+        );
+    }
+
+    #[test]
+    fn test_force_merge_refuses_to_delete_a_nested_repository() {
+        let (_dir, path, branch) = init_repo_with_ignored_files_in_the_way();
+        let nested = path.join("slot/clone");
+        fs::create_dir(&nested).unwrap();
+        run(&nested, &["init", "-q"]);
+        fs::write(nested.join("work"), "mine\n").unwrap();
+
+        let err = merge_worktree_force(&path, &branch, "main")
+            .err()
+            .expect("must refuse");
+
+        assert!(err.contains("nested git repository"), "{err}");
+        assert!(nested.join("work").exists());
+        assert!(run(&path, &["stash", "list"]).is_empty());
+        assert_eq!(
+            fs::read_to_string(path.join("local.cfg")).unwrap(),
+            "mine\n"
+        );
+    }
+
+    #[test]
+    fn test_premerge_ignores_the_old_name_of_a_file_the_destination_renamed() {
+        let (_dir, path, branch) = init_repo_with_branch();
+        run(&path, &["mv", "foo.rs", "moved.rs"]);
+        run(&path, &["commit", "-q", "-m", "rename foo"]);
+        fs::create_dir_all(path.join(".git/info")).unwrap();
+        fs::write(path.join(".git/info/exclude"), "foo.rs\n").unwrap();
+        fs::write(path.join("foo.rs"), "mine\n").unwrap();
+
+        let overlap = compute_premerge_conflicts(&path, &branch, true).expect("premerge");
+
+        assert!(overlap.is_empty(), "{overlap:?}");
+    }
+
+    #[test]
+    fn test_premerge_leaves_a_directory_alone_where_the_branch_adds_a_submodule() {
+        let (_dir, path, _) = init_repo_with_branch();
+        let head = run(&path, &["rev-parse", "HEAD"]);
+        run(&path, &["checkout", "-q", "-b", "adds-sm"]);
+        let entry = format!("160000,{},sm", head.trim());
+        run(&path, &["update-index", "--add", "--cacheinfo", &entry]);
+        run(&path, &["commit", "-q", "-m", "submodule"]);
+        run(&path, &["checkout", "-q", "-f", "main"]);
+        let _ = fs::remove_dir(path.join("sm"));
+        fs::create_dir(path.join("sm")).unwrap();
+        fs::write(path.join("sm/local"), "mine\n").unwrap();
+
+        let overlap = compute_premerge_conflicts(&path, "adds-sm", true).expect("premerge");
+
+        assert!(overlap.is_empty(), "{overlap:?}");
+    }
+
+    #[test]
+    fn test_force_merge_refuses_to_overwrite_a_file_in_a_nested_repository() {
+        let (_dir, path, _) = init_repo_with_branch();
+        run(&path, &["checkout", "-q", "-b", "adds"]);
+        fs::create_dir(path.join("vendor")).unwrap();
+        fs::write(path.join("vendor/x"), "// from branch\n").unwrap();
+        fs::write(path.join("local.cfg"), "// from branch\n").unwrap();
+        run(&path, &["add", "."]);
+        run(&path, &["commit", "-q", "-m", "add"]);
+        run(&path, &["checkout", "-q", "main"]);
+        fs::create_dir_all(path.join(".git/info")).unwrap();
+        fs::write(path.join(".git/info/exclude"), "vendor/\nlocal.cfg\n").unwrap();
+        fs::create_dir(path.join("vendor")).unwrap();
+        run(&path.join("vendor"), &["init", "-q"]);
+        fs::write(path.join("vendor/x"), "mine\n").unwrap();
+        fs::write(path.join("local.cfg"), "mine\n").unwrap();
+
+        let err = merge_worktree_force(&path, "adds", "main")
+            .err()
+            .expect("must refuse");
+
+        assert!(err.contains("nested git repository"), "{err}");
+        assert_eq!(fs::read_to_string(path.join("vendor/x")).unwrap(), "mine\n");
+        assert!(run(&path, &["stash", "list"]).is_empty());
+    }
+
+    #[test]
+    fn test_premerge_blocks_replacing_a_submodule_that_holds_ignored_files() {
+        let (_dir, path, _) = init_repo_with_branch();
+        fs::create_dir(path.join("sm")).unwrap();
+        let sm = path.join("sm");
+        let git_home = TempDir::new().expect("tempdir");
+        let git_dir = git_home.path().join("sm.git");
+        let separate = format!("--separate-git-dir={}", git_dir.display());
+        run(&sm, &["init", "-q", &separate]);
+        run(&sm, &["config", "user.email", "test@example.com"]);
+        run(&sm, &["config", "user.name", "Test User"]);
+        run(&sm, &["config", "commit.gpgsign", "false"]);
+        run(&sm, &["commit", "-q", "--allow-empty", "-m", "sm"]);
+        let entry = format!("160000,{},sm", run(&sm, &["rev-parse", "HEAD"]).trim());
+        run(&path, &["update-index", "--add", "--cacheinfo", &entry]);
+        run(&path, &["commit", "-q", "-m", "submodule"]);
+        // The branch replaces the submodule with a plain file.
+        run(&path, &["checkout", "-q", "-b", "replaces"]);
+        run(&path, &["rm", "-q", "--cached", "sm"]);
+        fs::rename(&sm, path.join("sm.aside")).unwrap();
+        fs::write(&sm, "// file\n").unwrap();
+        run(&path, &["add", "sm"]);
+        run(&path, &["commit", "-q", "-m", "file"]);
+        fs::remove_file(&sm).unwrap();
+        fs::rename(path.join("sm.aside"), &sm).unwrap();
+        run(&path, &["reset", "-q"]);
+        run(&path, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        run(&path, &["reset", "-q"]);
+        // A custom init template may ship no `info/`.
+        fs::create_dir_all(git_dir.join("info")).unwrap();
+        fs::write(git_dir.join("info/exclude"), ".env\n").unwrap();
+        fs::write(sm.join(".env"), "mine\n").unwrap();
+
+        let overlap = compute_premerge_conflicts(&path, "replaces", true).expect("premerge");
+
+        assert_eq!(overlap, vec!["sm"]);
+    }
+
+    #[test]
+    fn test_merge_ignores_per_branch_merge_options() {
+        let (_dir, path, branch) = init_repo_with_branch();
+        // Diverge, so the merge needs a commit that `--no-commit` would withhold.
+        fs::write(path.join("bar.rs"), "// main moved\n").unwrap();
+        run(&path, &["commit", "-q", "-am", "main moves"]);
+        run(
+            &path,
+            &["config", "branch.main.mergeoptions", "--no-commit"],
+        );
+
+        let result = merge_worktree(&path, &branch, "main").expect("merge_worktree");
+
+        assert!(result.success, "{}", result.summary);
+        assert!(run(&path, &["status", "--porcelain"]).is_empty());
+    }
+
+    #[test]
+    fn test_force_merge_refuses_to_replace_a_submodule_with_local_edits() {
+        let (_dir, path, _) = init_repo_with_branch();
+        let sm = path.join("sm");
+        fs::create_dir(&sm).unwrap();
+        let git_home = TempDir::new().expect("tempdir");
+        let git_dir = git_home.path().join("sm.git");
+        let separate = format!("--separate-git-dir={}", git_dir.display());
+        run(&sm, &["init", "-q", &separate]);
+        run(&sm, &["config", "user.email", "test@example.com"]);
+        run(&sm, &["config", "user.name", "Test User"]);
+        run(&sm, &["config", "commit.gpgsign", "false"]);
+        fs::write(sm.join("f"), "committed\n").unwrap();
+        run(&sm, &["add", "f"]);
+        run(&sm, &["commit", "-q", "-m", "sm"]);
+        let entry = format!("160000,{},sm", run(&sm, &["rev-parse", "HEAD"]).trim());
+        run(&path, &["update-index", "--add", "--cacheinfo", &entry]);
+        run(&path, &["commit", "-q", "-m", "submodule"]);
+        // The branch replaces the submodule with a file and adds another file.
+        run(&path, &["checkout", "-q", "-b", "replaces"]);
+        run(&path, &["rm", "-q", "--cached", "sm"]);
+        fs::rename(&sm, path.join("sm.aside")).unwrap();
+        fs::write(&sm, "// file\n").unwrap();
+        fs::write(path.join("local.cfg"), "// from branch\n").unwrap();
+        run(&path, &["add", "sm", "local.cfg"]);
+        run(&path, &["commit", "-q", "-m", "file"]);
+        fs::remove_file(&sm).unwrap();
+        fs::remove_file(path.join("local.cfg")).unwrap();
+        fs::rename(path.join("sm.aside"), &sm).unwrap();
+        run(&path, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        run(&path, &["reset", "-q"]);
+        fs::write(sm.join("f"), "edited\n").unwrap();
+        fs::write(path.join("local.cfg"), "mine\n").unwrap();
+
+        let err = merge_worktree_force(&path, "replaces", "main")
+            .err()
+            .expect("must refuse");
+
+        assert!(err.contains("nested git repository"), "{err}");
+        assert_eq!(fs::read_to_string(sm.join("f")).unwrap(), "edited\n");
+        assert!(run(&path, &["stash", "list"]).is_empty());
+    }
+
+    #[test]
+    fn test_force_merge_refuses_to_replace_an_uninitialised_submodule_with_files() {
+        let (_dir, path, _) = init_repo_with_branch();
+        let head = run(&path, &["rev-parse", "HEAD"]);
+        let entry = format!("160000,{},sm", head.trim());
+        run(&path, &["update-index", "--add", "--cacheinfo", &entry]);
+        run(&path, &["commit", "-q", "-m", "submodule"]);
+        run(&path, &["checkout", "-q", "-b", "replaces"]);
+        run(&path, &["rm", "-q", "--cached", "sm"]);
+        fs::write(path.join("sm"), "// file\n").unwrap();
+        fs::write(path.join("local.cfg"), "// from branch\n").unwrap();
+        run(&path, &["add", "sm", "local.cfg"]);
+        run(&path, &["commit", "-q", "-m", "file"]);
+        fs::remove_file(path.join("sm")).unwrap();
+        fs::remove_file(path.join("local.cfg")).unwrap();
+        fs::create_dir(path.join("sm")).unwrap();
+        run(&path, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        run(&path, &["reset", "-q"]);
+        fs::write(path.join("sm/stray"), "mine\n").unwrap();
+        fs::write(path.join("local.cfg"), "mine\n").unwrap();
+
+        let err = merge_worktree_force(&path, "replaces", "main")
+            .err()
+            .expect("must refuse");
+
+        assert!(err.contains("nested git repository"), "{err}");
+        assert_eq!(fs::read_to_string(path.join("sm/stray")).unwrap(), "mine\n");
+        assert!(run(&path, &["stash", "list"]).is_empty());
+    }
+
+    #[test]
+    fn test_force_merge_refuses_to_replace_a_directory_holding_a_submodule() {
+        let (_dir, path, _) = init_repo_with_branch();
+        fs::create_dir_all(path.join("d/sm")).unwrap();
+        fs::write(path.join("d/a"), "// a\n").unwrap();
+        let sm = path.join("d/sm");
+        let git_home = TempDir::new().expect("tempdir");
+        let git_dir = git_home.path().join("sm.git");
+        let separate = format!("--separate-git-dir={}", git_dir.display());
+        run(&sm, &["init", "-q", &separate]);
+        run(&sm, &["config", "user.email", "test@example.com"]);
+        run(&sm, &["config", "user.name", "Test User"]);
+        run(&sm, &["config", "commit.gpgsign", "false"]);
+        run(&sm, &["commit", "-q", "--allow-empty", "-m", "sm"]);
+        let entry = format!("160000,{},d/sm", run(&sm, &["rev-parse", "HEAD"]).trim());
+        run(&path, &["add", "d/a"]);
+        run(&path, &["update-index", "--add", "--cacheinfo", &entry]);
+        run(&path, &["commit", "-q", "-m", "submodule"]);
+        // The branch replaces all of `d` with a file and adds another file.
+        run(&path, &["checkout", "-q", "-b", "replaces"]);
+        run(&path, &["rm", "-r", "-q", "--cached", "d"]);
+        fs::rename(path.join("d"), path.join("d.aside")).unwrap();
+        fs::write(path.join("d"), "// file\n").unwrap();
+        fs::write(path.join("local.cfg"), "// from branch\n").unwrap();
+        run(&path, &["add", "d", "local.cfg"]);
+        run(&path, &["commit", "-q", "-m", "file"]);
+        fs::remove_file(path.join("d")).unwrap();
+        fs::remove_file(path.join("local.cfg")).unwrap();
+        fs::rename(path.join("d.aside"), path.join("d")).unwrap();
+        run(&path, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        run(&path, &["reset", "-q"]);
+        // A custom init template may ship no `info/`.
+        fs::create_dir_all(git_dir.join("info")).unwrap();
+        fs::write(git_dir.join("info/exclude"), ".env\n").unwrap();
+        fs::write(sm.join(".env"), "mine\n").unwrap();
+        fs::write(path.join("local.cfg"), "mine\n").unwrap();
+
+        let err = merge_worktree_force(&path, "replaces", "main")
+            .err()
+            .expect("must refuse");
+
+        assert!(err.contains("nested git repository"), "{err}");
+        assert_eq!(fs::read_to_string(sm.join(".env")).unwrap(), "mine\n");
+        assert!(run(&path, &["stash", "list"]).is_empty());
+    }
+
+    #[test]
+    fn test_premerge_blocks_replacing_a_clean_submodule_that_keeps_its_own_repository() {
+        let (_dir, path, _) = init_repo_with_branch();
+        let sm = path.join("sm");
+        fs::create_dir(&sm).unwrap();
+        run(&sm, &["init", "-q"]);
+        run(&sm, &["config", "user.email", "test@example.com"]);
+        run(&sm, &["config", "user.name", "Test User"]);
+        run(&sm, &["config", "commit.gpgsign", "false"]);
+        run(&sm, &["commit", "-q", "--allow-empty", "-m", "sm"]);
+        let entry = format!("160000,{},sm", run(&sm, &["rev-parse", "HEAD"]).trim());
+        run(&path, &["update-index", "--add", "--cacheinfo", &entry]);
+        run(&path, &["commit", "-q", "-m", "submodule"]);
+        run(&path, &["checkout", "-q", "-b", "replaces"]);
+        run(&path, &["rm", "-q", "--cached", "sm"]);
+        fs::rename(&sm, path.join("sm.aside")).unwrap();
+        fs::write(&sm, "// file\n").unwrap();
+        run(&path, &["add", "sm"]);
+        run(&path, &["commit", "-q", "-m", "file"]);
+        fs::remove_file(&sm).unwrap();
+        fs::rename(path.join("sm.aside"), &sm).unwrap();
+        run(&path, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        run(&path, &["reset", "-q"]);
+
+        let overlap = compute_premerge_conflicts(&path, "replaces", true).expect("premerge");
+
+        assert_eq!(overlap, vec!["sm"]);
     }
 
     #[test]
