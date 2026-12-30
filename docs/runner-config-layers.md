@@ -78,7 +78,7 @@ configuration served by coord rather than held locally — fetched over the netw
 
 ## 10. Fleet policy dial (TIME-VARYING) (`fleet_policy_dial`)
 
-three process-global caches refreshed by one supervised poll loop — this layer's value can change with NO restart of anything, which is why every reading in this report carries a capture time
+process-global caches refreshed by one supervised poll loop — this layer's value can change with NO restart of anything, which is why every reading in this report carries a capture time
 
 - Resolved by: `mcp::fleet_policy_poller::dial_snapshot`
 - Owned by: bin

@@ -1389,8 +1389,9 @@ pub(crate) fn fleet_policy_dial_reading(
     let value = format!(
         "install_interception={}{} | session floors host warn={} crit={}, wsl warn={} crit={}, \
          thread ceilings warn={} crit={} | \
-         plan_capture={}{} (armed at {:?}; {}) | account_selection_mode={} | briefings: {} | poll \
-         interval {} ms | last refresh of the value-only caches (all but the briefings): {}",
+         plan_capture={}{} (armed at {:?}; {}) | account_selection_mode={} | \
+         command_safety_rewrite={} (default {}; Bash guard {} new carriers; {}) | \
+         briefings: {} | poll interval {} ms | last refresh of the value-only caches (all but the briefings): {}",
         dial.install_intercept_mode,
         ambiguous(&dial.install_intercept_mode, dial.install_intercept_default),
         floor(dial.host_warn_free_bytes),
@@ -1413,6 +1414,19 @@ pub(crate) fn fleet_policy_dial_reading(
         // that is not there.
         dial.account_selection_mode
             .unwrap_or("(no fleet opinion — the local mode governs)"),
+        dial.command_safety_rewrite_level,
+        dial.command_safety_rewrite_default,
+        if dial.command_safety_rewrite_guard_active {
+            "registered in"
+        } else {
+            "omitted from"
+        },
+        if dial.command_safety_rewrite_answered {
+            "coord has answered"
+        } else {
+            "coord has NOT answered this process — the level is its last answer before the \
+             restart, or the default"
+        },
         briefings,
         dial.poll_interval_ms,
         if dial.caches_expose_refresh_time {
@@ -1424,7 +1438,7 @@ pub(crate) fn fleet_policy_dial_reading(
     );
     LayerReading::known(
         value,
-        "mcp::fleet_policy_poller::dial_snapshot (five process-global caches, one poll loop — \
+        "mcp::fleet_policy_poller::dial_snapshot (six process-global caches, one poll loop — \
          TIME-VARYING with no restart)",
         captured_at,
     )
@@ -1460,7 +1474,7 @@ pub(crate) fn fleet_policy_dial_reading(
 ///
 /// # Why this does not call `materialize`
 ///
-/// `materialize` WRITES — four scripts, a settings file and up to three
+/// `materialize` WRITES — six scripts, a settings file and up to six
 /// `chmod`s. A diagnostic that materializes the thing it is describing changes
 /// the answer by asking the question, and would report `exists: true` on a
 /// machine where the spawn path had never succeeded. So the path comes from
@@ -1468,6 +1482,7 @@ pub(crate) fn fleet_policy_dial_reading(
 /// the writer itself uses, and the existence bit comes from a plain `stat`.
 pub(crate) fn claude_settings_carrier_reading(
     reg: crate::session::claude_hook::StopHookRegistration,
+    guard: crate::session::claude_hook::BashGuard,
     path: &std::path::Path,
     exists: bool,
     env_injected: Option<&str>,
@@ -1490,13 +1505,15 @@ pub(crate) fn claude_settings_carrier_reading(
     };
     LayerReading::known(
         format!(
-            "{} — on disk: {}; variant `{}`. Two appenders read this ONE file: the identity \
+            "{} — on disk: {}; variant `{}`, Bash guard `{}`. Two appenders read this ONE file: the identity \
              shim, for a PATH-resolved `claude`, and \
              `claude_hook::direct_spawn_settings_args`, for an autonomous spawn that execs \
              `claude` directly with no shim in the chain. BOTH append `--settings` ONLY when \
              that file exists (fail-open), so a `false` here means spawned sessions get NO \
              hook: no SessionStart confirmation, no SessionStart policy injection, no \
-             PreCompact, and no Stop. A GATE continuation (the `dispatch_gate_continuation` \
+             PreCompact, no Stop, and no PreToolUse Bash guard — unless the guard script could \
+             not be written (logged as a warning): then they get the same carrier without the \
+             guard, under the name without `-bg`. A GATE continuation (the `dispatch_gate_continuation` \
              spawn and its account-migration respawn) does NOT follow this variant: it is \
              Stop-armed unless the flag is explicitly `off` \
              (`claude_hook::spawn_settings_args(true)`), so on a box where this reads \
@@ -1504,13 +1521,15 @@ pub(crate) fn claude_settings_carrier_reading(
             path.display(),
             exists,
             reg.as_str(),
+            guard.as_str(),
             injected,
         ),
         format!(
             "session::claude_hook::settings_path(session_restore_dir(), \
-             StopHookRegistration::from_env(), LifecycleHooks::from_env()) — the Stop variant \
-             read live from env {}; the lifecycle variant from LIFECYCLE_HOOK_ROUTE_SERVED and \
-             the bound API port",
+             StopHookRegistration::from_env(), LifecycleHooks::from_env(), \
+             BashGuard::from_active(..)) — the Stop variant read live from env {}; the lifecycle \
+             variant from LIFECYCLE_HOOK_ROUTE_SERVED and the bound API port; the Bash guard from \
+             the cached command_safety_rewrite dial (see the fleet_policy_dial row)",
             crate::mcp::continuation_verdict::FLAG_ENV
         ),
         captured_at,
@@ -1872,10 +1891,17 @@ pub(crate) fn config_report_inputs() -> ConfigReportInputs {
     // rather than materialized: see `claude_settings_carrier_reading` on why a
     // diagnostic must not write the file it is describing.
     let hook_reg = crate::session::claude_hook::StopHookRegistration::from_env();
+    // ONE dial read feeds both the carrier row and the dial row, so the two
+    // cannot describe different polls.
+    let dial = crate::mcp::fleet_policy_poller::dial_snapshot();
+    let hook_guard = crate::session::claude_hook::BashGuard::from_active(
+        dial.command_safety_rewrite_guard_active,
+    );
     let hook_path = crate::session::claude_hook::settings_path(
         &crate::session::claude_hook::session_restore_dir(),
         hook_reg,
         crate::session::claude_hook::LifecycleHooks::from_env(),
+        hook_guard,
     );
     let hook_exists = hook_path.is_file();
     let hook_env = std::env::var(crate::session::claude_hook::CLAUDE_SETTINGS_ENV).ok();
@@ -1909,12 +1935,10 @@ pub(crate) fn config_report_inputs() -> ConfigReportInputs {
             crate::prompt_library::cache_health(),
             now,
         )),
-        fleet_policy_dial: Some(fleet_policy_dial_reading(
-            &crate::mcp::fleet_policy_poller::dial_snapshot(),
-            now,
-        )),
+        fleet_policy_dial: Some(fleet_policy_dial_reading(&dial, now)),
         claude_settings_carrier: Some(claude_settings_carrier_reading(
             hook_reg,
+            hook_guard,
             &hook_path,
             hook_exists,
             hook_env.as_deref(),
@@ -3297,6 +3321,10 @@ mod tests {
             plan_capture_record_level: "record",
             plan_capture_answered: true,
             account_selection_mode: None,
+            command_safety_rewrite_level: "on",
+            command_safety_rewrite_default: "on",
+            command_safety_rewrite_guard_active: true,
+            command_safety_rewrite_answered: true,
             briefings,
             caches_expose_refresh_time: false,
         }
@@ -3463,6 +3491,38 @@ mod tests {
         assert!(value.contains("writes are held"), "got {value}");
     }
 
+    /// The Bash-guard dial's four facts reach the row, each in its own words.
+    #[test]
+    fn config_report_fleet_dial_row_reports_the_command_safety_dial() {
+        let row = |level, active, answered| {
+            let mut d = dial("off", "record", (None, None, None, None), Vec::new());
+            d.command_safety_rewrite_level = level;
+            d.command_safety_rewrite_guard_active = active;
+            d.command_safety_rewrite_answered = answered;
+            let LayerReading::Known { value, .. } = fleet_policy_dial_reading(&d, fixed_stamp())
+            else {
+                panic!("the runner app always resolves layer 10");
+            };
+            value
+        };
+        let off = row("off", false, true);
+        assert!(
+            off.contains(
+                "command_safety_rewrite=off (default on; Bash guard omitted from new carriers; \
+                 coord has answered)"
+            ),
+            "got {off}"
+        );
+        let cold = row("on", true, false);
+        assert!(
+            cold.contains(
+                "command_safety_rewrite=on (default on; Bash guard registered in new carriers; \
+                 coord has NOT answered"
+            ),
+            "got {cold}"
+        );
+    }
+
     // =======================================================================
     // Phase 4 — the CARRIERS (12, 13, 14).
     // =======================================================================
@@ -3471,11 +3531,12 @@ mod tests {
     /// and names the variant that produced the file name.
     #[test]
     fn config_report_settings_carrier_row_states_existence_and_variant() {
-        use crate::session::claude_hook::StopHookRegistration;
+        use crate::session::claude_hook::{BashGuard, StopHookRegistration};
         use std::path::Path;
 
         let armed = claude_settings_carrier_reading(
             StopHookRegistration::Registered,
+            BashGuard::Registered,
             Path::new("C:/hooks/claude_hook_settings.json"),
             true,
             None,
@@ -3489,7 +3550,11 @@ mod tests {
             "got {value}"
         );
         assert!(value.contains("on disk: true"), "got {value}");
-        assert!(value.contains("variant `registered`"), "got {value}");
+        assert!(
+            value.contains("variant `registered`, Bash guard `registered`"),
+            "got {value}"
+        );
+        assert!(value.contains("no PreToolUse Bash guard"), "got {value}");
         assert!(
             value.contains("BOTH append `--settings` ONLY when that file exists (fail-open)"),
             "the row must state WHY existence is the load-bearing fact: {value}"
@@ -3511,6 +3576,7 @@ mod tests {
         // spawned sessions get no hook at all.
         let dark = claude_settings_carrier_reading(
             StopHookRegistration::Omitted,
+            BashGuard::Omitted,
             Path::new("C:/hooks/claude_hook_settings-nostop.json"),
             false,
             None,
@@ -3524,7 +3590,10 @@ mod tests {
             "got {value}"
         );
         assert!(value.contains("on disk: false"), "got {value}");
-        assert!(value.contains("variant `omitted`"), "got {value}");
+        assert!(
+            value.contains("variant `omitted`, Bash guard `omitted`"),
+            "got {value}"
+        );
         assert!(
             value.contains("a `false` here means spawned sessions get NO hook"),
             "got {value}"
@@ -3581,7 +3650,7 @@ mod tests {
     /// arm this test exists to pin.
     #[test]
     fn config_report_carrier_rows_withhold_a_credential_shaped_value() {
-        use crate::session::claude_hook::StopHookRegistration;
+        use crate::session::claude_hook::{BashGuard, StopHookRegistration};
         use std::path::Path;
 
         let jwt = "eyJhbGciOiJFZERTQSJ9.cGF5bG9hZA.c2ln";
@@ -3603,6 +3672,7 @@ mod tests {
 
         let LayerReading::Known { value, .. } = claude_settings_carrier_reading(
             StopHookRegistration::Registered,
+            BashGuard::Registered,
             Path::new("C:/hooks/claude_hook_settings.json"),
             true,
             Some(jwt),

@@ -158,7 +158,7 @@
 //!
 //! `captured_at` is on **every** [`LayerReading`], including `Unknown` and
 //! `Withheld`. This is not future-proofing: layer 10
-//! (`mcp/fleet_policy_poller`) refreshes three process-global caches on a poll
+//! (`mcp/fleet_policy_poller`) refreshes process-global caches on a poll
 //! interval with **no restart of anything**, so a report without a per-layer
 //! capture time is already wrong for a layer that exists today. A reading is a
 //! statement about a moment, and a report that cannot say which moment cannot
@@ -384,7 +384,7 @@ pub const LAYER_SPECS: &[LayerSpec] = &[
     LayerSpec {
         name: "fleet_policy_dial",
         title: "Fleet policy dial (TIME-VARYING)",
-        describes: "three process-global caches refreshed by one supervised poll \
+        describes: "process-global caches refreshed by one supervised poll \
                     loop — this layer's value can change with NO restart of \
                     anything, which is why every reading in this report carries a \
                     capture time",
@@ -716,7 +716,7 @@ pub struct ConfigReportInputs {
     /// Resolved in the bin by `config_report_cmd::coord_prompt_documents_reading`;
     /// `prompt_library` is a bin-only module.
     pub coord_prompt_documents: Option<LayerReading>,
-    /// Layer 10 (`fleet_policy_dial`): the five process-global caches one
+    /// Layer 10 (`fleet_policy_dial`): the six process-global caches one
     /// supervised poll loop refreshes, as they stand right now. TIME-VARYING
     /// with no restart of anything — the layer this module's per-reading
     /// `captured_at` was put there for. Resolved in the bin by
