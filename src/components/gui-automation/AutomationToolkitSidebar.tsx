@@ -236,7 +236,8 @@ export function AutomationToolkitSidebar({
         body: JSON.stringify({
           target_state_ids: [selectedStateId],
           target_state_names: [state.name],
-          monitor_index: selectedMonitors[0] ?? 0,
+          // Omitted when nothing is selected, so every monitor is searched.
+          monitor_index: selectedMonitors[0],
         }),
       });
 
