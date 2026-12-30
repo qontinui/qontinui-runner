@@ -2657,7 +2657,9 @@ async fn health(
         // ack, a spawn failure), `oldestDispatchReportAt` the oldest of them;
         // `oldestUnattemptedAt` is the oldest whose lane the drain has not
         // tried, so its age means starvation while the other's can be coord
-        // failing.
+        // failing. `tickBudgetStops` counts the chains a drain tick left for
+        // the next one because its time budget ran out: it rises while coord
+        // is slow.
         "sessionOutbox": crate::session::coord_sync::session_outbox_health_json(),
         // The finish heal (plan 2026-11-05-finish-synced-is-stamped-on-a-2xx-
         // that-did-not-move-session-status, Phase 5): boot sweeps and finish

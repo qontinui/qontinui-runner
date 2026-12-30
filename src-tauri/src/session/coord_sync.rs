@@ -299,6 +299,8 @@ struct CoordSyncInner {
     /// outbox so a restart does not orphan them. See
     /// [`crate::session::operator_touch_close`].
     open_touches: Arc<crate::session::operator_touch_close::OpenTouchStore>,
+    /// [`TICK_BUDGET`], or a test's own.
+    tick_budget: Duration,
 }
 
 /// Boxed `finished`-ACK callback (see `CoordSyncInner::finished_ack_observer`).
@@ -368,6 +370,7 @@ impl CoordSync {
                 // Cached: this is asked once per outbox RECORD.
                 binding_check: crate::auth::device_holds_usable_binding_cached,
                 open_touches,
+                tick_budget: TICK_BUDGET,
             }),
         }
     }
@@ -427,8 +430,24 @@ impl CoordSync {
                 rekeys: Arc::default(),
                 binding_check,
                 open_touches,
+                tick_budget: TICK_BUDGET,
             }),
         }
+    }
+
+    /// [`CoordSync::new_for_test`] with the drain's [`TICK_BUDGET`] replaced.
+    #[cfg(test)]
+    pub(crate) fn new_for_test_with_tick_budget(
+        outbox: Arc<OutboxWriter>,
+        coord_url: String,
+        tick_budget: Duration,
+    ) -> Self {
+        let idle = Duration::from_secs(3600);
+        let mut coord = Self::new_for_test(outbox, coord_url, idle, idle);
+        Arc::get_mut(&mut coord.inner)
+            .expect("a new CoordSync has one owner")
+            .tick_budget = tick_budget;
+        coord
     }
 
     /// coord's answers to harness-id re-keys — see `CoordSyncInner::rekeys`.
@@ -930,6 +949,9 @@ pub(crate) struct SessionOutboxHealth {
     /// that lane was last empty). An attempted row keeps ageing while coord
     /// fails, so only this one tells starvation from an outage.
     pub oldest_unattempted_at: Option<DateTime<Utc>>,
+    /// Chains stopped by [`TICK_BUDGET`] with rows still to push, process
+    /// lifetime.
+    pub tick_budget_stops: u64,
 }
 
 /// Copy the heartbeat-drop totals and the sidecar rotation count into a health snapshot. Both snapshot
@@ -1044,6 +1066,9 @@ pub(crate) fn render_session_outbox_health(h: &SessionOutboxHealth) -> JsonValue
         "dispatchReportsPending": counted(h.dispatch_reports_pending),
         "oldestDispatchReportAt": h.oldest_dispatch_report_at,
         "oldestUnattemptedAt": h.oldest_unattempted_at,
+        // Chains a tick left for the next one because its time budget ran out
+        // (process lifetime). Rises while coord is slow.
+        "tickBudgetStops": counted(h.tick_budget_stops),
         "observedAt": h.observed_at,
     })
 }
@@ -1116,6 +1141,13 @@ const TICK_BUSY: Duration = Duration::from_secs(1);
 const TICK_IDLE: Duration = Duration::from_secs(5);
 /// Max backoff after repeated transport errors.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// How long one drain tick may start new rows. A row queued during a tick waits
+/// for that tick to end, so without this a slow coord holds a new dispatch
+/// report behind every pending session (plan
+/// `2026-12-29-a-queued-continuation-outcome-is-starved-by-heartbeat-timeouts-and-loses-to-the-stranded-reroute`,
+/// Phase 2). A request already in flight is never cut short, so a tick can end
+/// one push after its budget.
+const TICK_BUDGET: Duration = Duration::from_secs(30);
 
 /// Failed attempts — counted only when coord took some OTHER row since the
 /// session's previous failure — after which a session's queue is quarantined to the sidecar rather
@@ -1724,6 +1756,10 @@ struct ChainOutcome {
     /// The chain stopped because ANOTHER chain tripped the abort flag, not
     /// because of anything about this session — its retry state is untouched.
     aborted: bool,
+    /// The chain stopped because the TICK ran out of time ([`TICK_BUDGET`]),
+    /// with rows still to push. Says nothing about this session or coord: its
+    /// retry state is untouched and the tick is no outage.
+    budget_stopped: bool,
     /// The chain handed at least one row to [`push_record`]. False only when it
     /// stopped before its first row.
     attempted: bool,
@@ -1757,12 +1793,16 @@ struct ChainOutcome {
 /// retry is how one poisoned row used to stall every session on the box. Any
 /// other failure still trips it, so an outage stays bounded to
 /// [`MAX_CONCURRENT_PUSH_CHAINS`] requests a tick.
-async fn push_chain(
+///
+/// No row starts at or past `deadline` (`None` = no budget); the rest of the
+/// chain waits for a later tick.
+async fn push_chain_until(
     inner: Arc<CoordSyncInner>,
     records: Vec<OutboxRecord>,
     mut attempts: HashMap<(Uuid, i64), u32>,
     abort: Arc<AtomicBool>,
     trip_abort: bool,
+    deadline: Option<Instant>,
 ) -> ChainOutcome {
     let mut out = ChainOutcome {
         session_id: records.first().map(|r| r.session_id).unwrap_or_default(),
@@ -1775,6 +1815,7 @@ async fn push_chain(
         blocked_on: None,
         blocked_row: None,
         aborted: false,
+        budget_stopped: false,
         attempted: false,
         position: 0,
         front: false,
@@ -1789,6 +1830,10 @@ async fn push_chain(
             // Another chain hit a transport failure while coord may be down —
             // do not add to the pile.
             out.aborted = true;
+            break;
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            out.budget_stopped = true;
             break;
         }
         out.attempted = true;
@@ -2035,6 +2080,18 @@ async fn push_chain(
     out
 }
 
+/// [`push_chain_until`] with no time budget.
+#[cfg(test)]
+async fn push_chain(
+    inner: Arc<CoordSyncInner>,
+    records: Vec<OutboxRecord>,
+    attempts: HashMap<(Uuid, i64), u32>,
+    abort: Arc<AtomicBool>,
+    trip_abort: bool,
+) -> ChainOutcome {
+    push_chain_until(inner, records, attempts, abort, trip_abort, None).await
+}
+
 /// Past this size the quarantine sidecar rotates to `.quarantine.1.jsonl`
 /// (replacing any earlier generation) and starts afresh, so it never fills the
 /// disk and never discards the newest rows.
@@ -2073,6 +2130,8 @@ struct DrainState {
     /// `oldestUnattemptedAt`. Pruned every tick to the lanes with rows still
     /// pending, so a lane that emptied and was written to again reads untried.
     attempted_reports: HashSet<Uuid>,
+    /// Chains [`TICK_BUDGET`] has stopped since this drain started.
+    budget_stops: u64,
 }
 
 /// One `usage_totals` row's retry state ([`usage_totals_backoff`]).
@@ -2110,6 +2169,9 @@ struct TickResult {
     /// The dispatch reports still pending after this tick, as `/health` got
     /// them. Per call, so a test need not read the process-global snapshot.
     dispatch_reports: DispatchReportHealth,
+    /// Chains this tick stopped on its budget — its share of
+    /// [`DrainState::budget_stops`].
+    budget_stops: u64,
 }
 
 impl TickResult {
@@ -2123,6 +2185,7 @@ impl TickResult {
             heartbeats_dropped_on_failure_by_kind: BTreeMap::new(),
             finished_unconfirmed_dropped: 0,
             dispatch_reports: DispatchReportHealth::default(),
+            budget_stops: 0,
         }
     }
 }
@@ -2215,6 +2278,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
     state.retry.retain(|sid, _| pending_sessions.contains(sid));
     if pending.is_empty() {
         let quarantined = state.quarantined.len() as u64;
+        let budget_stops = state.budget_stops;
         state.attempted_reports.clear();
         with_outbox_health(|h| {
             h.observed_at = Some(Utc::now());
@@ -2224,6 +2288,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
             h.quarantined_sessions = quarantined;
             snapshot_heartbeat_drops(h);
             snapshot_dispatch_reports(h, DispatchReportHealth::default());
+            h.tick_budget_stops = budget_stops;
             h.finished_unconfirmed =
                 super::coord_sync_finish_ack::FINISHED_UNCONFIRMED_DROPPED.load(Ordering::Relaxed);
         });
@@ -2456,6 +2521,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
     );
 
     let abort = Arc::new(AtomicBool::new(false));
+    let deadline = now + inner.tick_budget;
     let outcomes: Vec<ChainOutcome> =
         futures::stream::iter(chains.into_iter().enumerate().map(|(position, chain)| {
             let ChainKey {
@@ -2475,8 +2541,15 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
             let inner = inner.clone();
             let abort = abort.clone();
             async move {
-                let mut out =
-                    push_chain(inner, chain.records, session_attempts, abort, trip_abort).await;
+                let mut out = push_chain_until(
+                    inner,
+                    chain.records,
+                    session_attempts,
+                    abort,
+                    trip_abort,
+                    Some(deadline),
+                )
+                .await;
                 out.keepalive = keepalive;
                 out.position = position;
                 out.front = chain.front;
@@ -2515,6 +2588,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
     let mut delivered = false;
     let mut took_any = false;
     let mut answered = false;
+    let mut budget_stops: u64 = 0;
     let mut blocked: Vec<(Uuid, String, Option<OutboxRecord>)> = Vec::new();
     let mut heartbeat_failure_drops: Vec<&'static str> = Vec::new();
     let mut operator_input_fates: Vec<crate::terminal::operator_input::Delivery> = Vec::new();
@@ -2535,6 +2609,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
         operator_input_fates.extend(outcome.operator_input_fates);
         succeeded.extend(outcome.succeeded);
         had_transport_error |= outcome.had_transport_error;
+        budget_stops += u64::from(outcome.budget_stopped);
         for (key, attempts) in outcome.attempts {
             state.best_effort_attempts.insert(key, attempts);
         }
@@ -2580,13 +2655,15 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
         }
         match outcome.blocked_on {
             Some(err) => blocked.push((outcome.session_id, err, outcome.blocked_row)),
-            None if !outcome.aborted => {
+            None if !outcome.aborted && !outcome.budget_stopped => {
                 // Ran to the end: whatever blocked it before has cleared.
                 state.retry.remove(&outcome.session_id);
             }
             None => {}
         }
     }
+
+    state.budget_stops += budget_stops;
 
     if delivered {
         state.last_ack = Some(now);
@@ -2783,6 +2860,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
     let dispatch_reports = dispatch_report_health(reports, &state.attempted_reports);
     let retrying = state.retry.len() as u64;
     let quarantined = state.quarantined.len() as u64;
+    let total_budget_stops = state.budget_stops;
     with_outbox_health(|h| {
         h.observed_at = Some(Utc::now());
         h.pending = remaining.len() as u64;
@@ -2791,6 +2869,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
         h.quarantined_sessions = quarantined;
         snapshot_heartbeat_drops(h);
         snapshot_dispatch_reports(h, dispatch_reports);
+        h.tick_budget_stops = total_budget_stops;
         h.finished_unconfirmed =
             super::coord_sync_finish_ack::FINISHED_UNCONFIRMED_DROPPED.load(Ordering::Relaxed);
     });
@@ -2809,6 +2888,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
         heartbeats_dropped_on_failure_by_kind,
         finished_unconfirmed_dropped: finished_unconfirmed_dropped_acked,
         dispatch_reports,
+        budget_stops,
     }
 }
 
@@ -9729,7 +9809,7 @@ mod tests {
         // renders are compared against it EXACTLY: indexing an absent key
         // yields `Null`, so an `is_null()` check on a key the render no longer
         // emits passes forever. A renamed, added or deleted key must red here.
-        const KEYS: [&str; 16] = [
+        const KEYS: [&str; 17] = [
             "pending",
             "oldestUnackedAt",
             "lastAckAt",
@@ -9745,6 +9825,7 @@ mod tests {
             "dispatchReportsPending",
             "oldestDispatchReportAt",
             "oldestUnattemptedAt",
+            "tickBudgetStops",
             "observedAt",
         ];
         let expected_keys: std::collections::BTreeSet<String> =
@@ -9805,6 +9886,7 @@ mod tests {
             dispatch_reports_pending: 10,
             oldest_dispatch_report_at: Some(oldest_dispatch_report_at),
             oldest_unattempted_at: Some(oldest_unattempted_at),
+            tick_budget_stops: 11,
         });
         assert_eq!(
             rendered_keys(&observed),
@@ -9825,6 +9907,7 @@ mod tests {
         assert_eq!(observed["quarantineRotations"], 7);
         assert_eq!(observed["finishedUnconfirmed"], 8);
         assert_eq!(observed["dispatchReportsPending"], 10);
+        assert_eq!(observed["tickBudgetStops"], 11);
         assert_eq!(
             observed["oldestDispatchReportAt"],
             json!(oldest_dispatch_report_at)
@@ -9857,6 +9940,7 @@ mod tests {
             "quarantineRotations",
             "finishedUnconfirmed",
             "dispatchReportsPending",
+            "tickBudgetStops",
         ] {
             assert_eq!(
                 quiet[key], 0,
