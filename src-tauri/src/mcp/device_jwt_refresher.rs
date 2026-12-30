@@ -38,6 +38,7 @@ use tauri::Emitter;
 use tokio::sync::{watch, Mutex};
 use tracing::{debug, info, warn};
 
+use crate::mcp::machine_key_exchange;
 use crate::mcp::types::ApiState;
 use crate::settings::{self, RunnerTier};
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
@@ -6234,7 +6235,9 @@ pub struct CoordCredentialStatus {
     /// legacy slot still serves unpinned sessions (review finding 3); and,
     /// when no arm set one, [`recovery_detail`]'s text — the missing
     /// recoveries on `unrefreshable`, and on an answering posture the warning
-    /// that no automatic recovery is left.
+    /// that no automatic recovery is left. When web last refused this device's
+    /// machine key because its owner is not a member of the tenant,
+    /// [`machine_key_exchange::refusal_detail`] goes before that text.
     pub detail: Option<String>,
 }
 
@@ -6437,6 +6440,7 @@ pub(crate) fn reset_coord_credential_posture_for_test() {
     *DEFAULT_SLOT_RECOVERY
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = None;
+    machine_key_exchange::reset_for_test();
     POSTURE_TRANSITIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -6644,13 +6648,18 @@ pub(crate) fn derive_and_publish_posture(
     pins: PosturePinInputs,
     now: i64,
 ) -> Option<PostureTransition> {
-    derive_and_publish_posture_core(
+    let transition = derive_and_publish_posture_core(
         observations,
         pins,
         &default_binding_verdict(),
         &recovery_inventory(),
+        machine_key_exchange::last_answer().as_ref(),
         now,
-    )
+    );
+    if coord_credential_posture().is_some_and(|c| c.posture.can_answer()) {
+        machine_key_exchange::credential_works();
+    }
+    transition
 }
 
 /// [`derive_and_publish_posture`] with the default-binding verdict supplied
@@ -6666,17 +6675,20 @@ pub(crate) fn derive_and_publish_posture_with(
         pins,
         default_binding,
         &RecoveryInventory::UNKNOWN,
+        None,
         now,
     )
 }
 
-/// [`derive_and_publish_posture_with`] with the [`RecoveryInventory`] supplied
-/// too: the inventory fills `detail` when no arm set one ([`recovery_detail`]).
+/// [`derive_and_publish_posture_with`] with the [`RecoveryInventory`] and the
+/// last machine-key exchange answer supplied too: they fill `detail` when no
+/// arm set one ([`machine_key_exchange::refusal_detail`], [`recovery_detail`]).
 pub(crate) fn derive_and_publish_posture_core(
     observations: &[SlotObservation],
     pins: PosturePinInputs,
     default_binding: &DefaultBindingVerdict,
     inventory: &RecoveryInventory,
+    last_exchange: Option<&machine_key_exchange::ExchangeAnswer>,
     now: i64,
 ) -> Option<PostureTransition> {
     /// One entry in the `worst` fold, carrying everything the publish needs.
@@ -6788,10 +6800,30 @@ pub(crate) fn derive_and_publish_posture_core(
             if c.detail.is_none() && c.posture.can_answer() {
                 c.detail = binding_note.clone();
             }
-            // What recovery is missing (P2.1 on `unrefreshable`; P2.3 as a
-            // warning on an answering posture), when nothing above said more.
+            // When nothing above said more: why web last refused the machine
+            // key, then what recovery is missing (P2.1 on `unrefreshable`;
+            // P2.3 as a warning on an answering posture). The unserved pin
+            // gets it too: once the refused slot is cleared, that arm is what
+            // speaks for its tenant. No refusal where it is not the cause: on
+            // a runner known to hold no key (signed out), and on a pin whose
+            // legacy token names another tenant.
             if c.detail.is_none() {
-                c.detail = recovery_detail(c.posture, inventory);
+                let other_cause = inventory.device_machine_key == Some(false)
+                    || (c.pin_arm.is_some()
+                        && matches!(
+                            pins.pin_served,
+                            Some(Err(
+                                crate::auth::NoCredential::DefaultBindingClaimMismatch { .. }
+                            ))
+                        ));
+                let refusal = (!other_cause)
+                    .then(|| machine_key_exchange::refusal_detail(c.posture, last_exchange))
+                    .flatten();
+                let missing = recovery_detail(c.posture, inventory);
+                c.detail = match (refusal, missing) {
+                    (Some(refusal), Some(missing)) => Some(format!("{refusal}; {missing}")),
+                    (refusal, missing) => refusal.or(missing),
+                };
             }
             c
         });
@@ -7875,6 +7907,14 @@ pub(crate) struct ExchangeRefusal {
     pub(crate) coord_reason: Option<String>,
 }
 
+impl ExchangeRefusal {
+    /// Coord refused to mint because it does not accept the device's owner as
+    /// a member of the device's home tenant. Asking again does not repair that.
+    pub(crate) fn is_owner_not_member(&self) -> bool {
+        self.coord_code.as_deref() == Some("owner_not_member")
+    }
+}
+
 /// A body larger than this is not a refusal envelope; it is not parsed.
 const EXCHANGE_REFUSAL_BODY_MAX: usize = 16 * 1024;
 
@@ -7933,7 +7973,7 @@ pub(crate) fn exchange_refusal_log(
     refusal: &ExchangeRefusal,
 ) -> (bool, String) {
     let shown = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".to_owned());
-    if refusal.coord_code.as_deref() == Some("owner_not_member") {
+    if refusal.is_owner_not_member() {
         (
             true,
             format!(
@@ -8089,6 +8129,7 @@ async fn exchange_device_machine_key(
             (true, line) => warn!("{line}"),
             (false, line) => info!("{line}"),
         }
+        machine_key_exchange::record_refused(status, refusal);
         return DmkExchange::Failed;
     }
     let body: DeviceRefreshResponse = match resp.json().await {
@@ -8102,6 +8143,7 @@ async fn exchange_device_machine_key(
         warn!("device_jwt_refresher: dmk exchange returned an empty token");
         return DmkExchange::Failed;
     }
+    machine_key_exchange::record_minted();
     // Persist into the access_token slot (refresh-token slot stays empty — the
     // device-JWT lifecycle is coord-owned). Guarded by `expected_tenant`: see
     // the doc comment above for why a mismatch here is exactly the incident
@@ -17433,6 +17475,172 @@ mod device_machine_key_exchange_tests {
         );
     }
 
+    const OWNER_NOT_MEMBER_BODY: &str = r#"{"error":"coord_mint_rejected","code":"coord_mint_rejected","coord_code":"owner_not_member","coord_reason":"no_membership","message":"x"}"#;
+    const OWNER_NOT_MEMBER_CAUSE: &str =
+        "device owner is no longer a member of the device's home tenant \
+         (owner_not_member) — an admin of that tenant must restore membership";
+
+    /// What the heartbeat publishes for the posture on record.
+    fn published_bag() -> super::CoordCredentialBag {
+        let status = super::coord_credential_posture().expect("a published posture");
+        super::coord_credential_bag(&super::CoordCredentialHealth::ok(), Some(&status))
+    }
+
+    /// Plan 2026-11-25-owner-not-member-refusal-surfaced-on-runner-health, over
+    /// the pass that runs in production: an expired tenant slot, web refusing
+    /// the machine key, and what the heartbeat and `/health` then say.
+    #[tokio::test]
+    async fn a_slot_pass_refused_as_owner_not_member_names_the_cause_until_a_mint() {
+        let _serialised = super::posture_test_lock();
+        super::reset_coord_credential_posture_for_test();
+        let tenant = uuid::Uuid::from_bytes([0x5e; 16]);
+        let mgr = setup("dmk_slot_pass_refused", Some("dmk_fixture_key"), None);
+        let now = chrono::Utc::now().timestamp();
+        let expired = synth_jwt_with_tenant(&tenant, now - 60);
+        let fresh = synth_jwt_with_tenant(&tenant, now + 4 * 60 * 60);
+        let dead = "http://127.0.0.1:9";
+        let pass_with = |slot: &str, web: &str| {
+            let (mgr, slot, web) = (mgr.clone(), slot.to_owned(), web.to_owned());
+            async move {
+                mgr.store_tenant_device_jwt(&tenant, &slot).expect("slot");
+                let pins = super::PosturePinInputs::UNPINNED;
+                super::refresh_tenant_slots(&mgr, dead, &web, DID, None, pins).await;
+                published_bag()
+            }
+        };
+        let pass = |web: &str| pass_with(&expired, web);
+
+        // Web unreachable: no answer, so the state stays UNKNOWN and the
+        // reason names no membership.
+        let bag = pass(dead).await;
+        assert_eq!(
+            super::machine_key_exchange::health_json()["state"],
+            "unknown"
+        );
+        assert!(!bag.ok);
+        assert!(!bag.reason.expect("a reason").contains("owner_not_member"));
+
+        let (refusing, cap, _shutdown) =
+            spawn_mock(StatusCode::FORBIDDEN, OWNER_NOT_MEMBER_BODY.into());
+        let bag = pass(&refusing).await;
+        assert_eq!(*cap.hits.lock().unwrap(), 1, "the exchange was asked");
+        assert!(!bag.ok);
+        let reason = bag.reason.expect("a reason");
+        assert!(reason.contains(OWNER_NOT_MEMBER_CAUSE), "{reason}");
+        let health = super::machine_key_exchange::health_json();
+        assert_eq!(health["state"], "refused");
+        assert_eq!(health["coordCode"], "owner_not_member");
+        assert!(!health.to_string().contains("dmk_fixture_key"));
+        let posture = super::coord_credential_posture()
+            .expect("posture")
+            .to_json();
+        let detail = posture["detail"].as_str().expect("a detail");
+        assert!(detail.starts_with(OWNER_NOT_MEMBER_CAUSE), "{detail}");
+        // `/whereami` cuts this object at its first `}`.
+        for (key, value) in posture.as_object().expect("object") {
+            assert!(!value.is_object() && !value.is_array(), "{key} is a scalar");
+        }
+
+        // An unanswered exchange does not take the refusal back...
+        let bag = pass(dead).await;
+        assert!(bag
+            .reason
+            .expect("a reason")
+            .contains(OWNER_NOT_MEMBER_CAUSE));
+
+        // ...but a credential that works again by another route (a sign-in)
+        // ends that outage, and the next one is not blamed on the refusal.
+        assert!(pass_with(&fresh, dead).await.ok);
+        let bag = pass(dead).await;
+        assert!(!bag.reason.expect("a reason").contains("owner_not_member"));
+        assert_eq!(
+            super::machine_key_exchange::health_json()["state"],
+            "refused"
+        );
+
+        // Refused again, then a mint.
+        let bag = pass(&refusing).await;
+        assert!(bag
+            .reason
+            .expect("a reason")
+            .contains(OWNER_NOT_MEMBER_CAUSE));
+        let body = serde_json::json!({ "token": fresh }).to_string();
+        let (minting, _cap, _shutdown) = spawn_mock(StatusCode::OK, body);
+        let bag = pass(&minting).await;
+        assert!(bag.ok, "{bag:?}");
+        assert_eq!(bag.reason, None);
+        let health = super::machine_key_exchange::health_json();
+        assert_eq!(health["state"], "minted");
+        assert!(health["coordCode"].is_null());
+        assert!(!health.to_string().contains(&fresh));
+        let bag = pass(dead).await;
+        assert!(!bag.reason.expect("a reason").contains("owner_not_member"));
+        super::reset_coord_credential_posture_for_test();
+    }
+
+    /// The other caller: the `Pair` arm on a runner whose credential is the
+    /// legacy slot.
+    #[tokio::test]
+    async fn a_pair_tick_refused_as_owner_not_member_names_the_cause() {
+        let _serialised = super::posture_test_lock();
+        super::reset_coord_credential_posture_for_test();
+        let expired = synth_jwt(chrono::Utc::now().timestamp() - 60);
+        let mgr = setup("dmk_pair_tick_refused", Some("dmk_x"), Some(&expired));
+        let (web, cap, _shutdown) = spawn_mock(StatusCode::FORBIDDEN, OWNER_NOT_MEMBER_BODY.into());
+        let bearer = super::PairBearer::DeadSlot(expired);
+        super::run_pair_tick(
+            &mgr,
+            super::PairMintRequest {
+                pair_base: &web,
+                pair_base_arm: None,
+                bearer: &bearer,
+                refresh_class: super::RefreshClass::NoSession,
+                device_id: DID,
+                user_id: "u",
+                machine_tenant: None,
+                held: mgr.credential_snapshot(),
+                dmk_device_id: Some(DID),
+                stage: None,
+            },
+            super::PassPosture {
+                publish_legacy: true,
+                pins: super::PosturePinInputs::UNPINNED,
+                app: None,
+            },
+        )
+        .await;
+        assert_eq!(*cap.hits.lock().unwrap(), 1, "the exchange was asked");
+        let bag = published_bag();
+        assert!(!bag.ok);
+        let reason = bag.reason.expect("a reason");
+        assert!(reason.contains(OWNER_NOT_MEMBER_CAUSE), "{reason}");
+        super::reset_coord_credential_posture_for_test();
+    }
+
+    /// A refusal beside a credential that still works raises no alert: `ok`
+    /// stays true. Only `/health` shows it.
+    #[tokio::test]
+    async fn a_refusal_beside_a_live_credential_leaves_the_bag_ok() {
+        let _serialised = super::posture_test_lock();
+        super::reset_coord_credential_posture_for_test();
+        let now = chrono::Utc::now().timestamp();
+        let live = synth_jwt(now + 3 * 60 * 60);
+        let mgr = setup("dmk_refused_while_live", Some("dmk_x"), Some(&live));
+        let (web, _cap, _shutdown) =
+            spawn_mock(StatusCode::FORBIDDEN, OWNER_NOT_MEMBER_BODY.into());
+        try_device_machine_key_exchange(&mgr, &web, DID, None).await;
+        super::derive_and_publish_legacy_posture(&mgr, super::PosturePinInputs::UNPINNED, None);
+        let bag = published_bag();
+        assert_eq!(bag.posture, "live");
+        assert!(bag.ok);
+        assert_eq!(bag.reason, None);
+        assert_eq!(
+            super::machine_key_exchange::health_json()["state"],
+            "refused"
+        );
+        super::reset_coord_credential_posture_for_test();
+    }
+
     #[test]
     fn refusal_reads_web_spread_top_level_shape() {
         let body = r#"{"error":"coord_mint_rejected","code":"coord_mint_rejected","coord_code":"owner_not_member","coord_reason":"no_membership","message":"x","timestamp":1.0,"path":"/p"}"#;
@@ -20453,6 +20661,7 @@ mod recovery_inventory_tests {
             PosturePinInputs::UNPINNED,
             &DefaultBindingVerdict::NoCredential,
             &NONE_HELD,
+            None,
             now,
         );
         let status = coord_credential_posture().expect("a published posture");
@@ -20464,6 +20673,109 @@ mod recovery_inventory_tests {
             .as_str()
             .unwrap_or_default()
             .contains(MISSING_COGNITO_SESSION));
+        reset_coord_credential_posture_for_test();
+    }
+
+    /// The posture published after an `owner_not_member` refusal.
+    fn published_after_a_refusal(
+        observations: &[SlotObservation],
+        inventory: &RecoveryInventory,
+        pins: PosturePinInputs,
+    ) -> CoordCredentialStatus {
+        reset_coord_credential_posture_for_test();
+        let refused = machine_key_exchange::ExchangeAnswer::Refused {
+            at: 0,
+            http_status: 403,
+            refusal: ExchangeRefusal {
+                coord_code: Some("owner_not_member".into()),
+                coord_reason: Some("no_membership".into()),
+                ..ExchangeRefusal::default()
+            },
+            outage_over: false,
+        };
+        derive_and_publish_posture_core(
+            observations,
+            pins,
+            &DefaultBindingVerdict::NoCredential,
+            inventory,
+            Some(&refused),
+            chrono::Utc::now().timestamp(),
+        );
+        coord_credential_posture().expect("a published posture")
+    }
+
+    /// A refusal and missing recoveries are both said, the refusal first; on a
+    /// runner that holds no key any more the refusal is left out.
+    #[test]
+    fn an_owner_not_member_refusal_goes_before_the_missing_recoveries() {
+        let _serialised = posture_test_lock();
+        let key_only = RecoveryInventory {
+            cognito_session: Some(false),
+            device_machine_key: Some(true),
+        };
+        let unpinned = PosturePinInputs::UNPINNED;
+        let dead_slot = [unrefreshable_slot("c231d9da-0ca8-4fe4-bd81-0e3d6c20339a")];
+        let status = published_after_a_refusal(&dead_slot, &key_only, unpinned);
+        let detail = status.detail.clone().expect("a detail");
+        let refusal_at = detail.find("owner_not_member").expect("the refusal");
+        let missing_at = detail.find(MISSING_COGNITO_SESSION).expect("the recovery");
+        assert!(refusal_at < missing_at, "{detail}");
+        // Coord keeps 512 characters of the heartbeat reason.
+        assert!(status.reason().chars().count() < 512, "{}", status.reason());
+
+        let no_key = published_after_a_refusal(&dead_slot, &NONE_HELD, unpinned);
+        assert!(!no_key.reason().contains("owner_not_member"));
+        reset_coord_credential_posture_for_test();
+    }
+
+    /// Once the refused slot is cleared nothing observes it, and the unserved
+    /// pin speaks for its tenant beside another tenant's live slot. The cause
+    /// must not be lost there, except where the pin has another one.
+    #[test]
+    fn an_unserved_pin_keeps_the_owner_not_member_cause() {
+        let _serialised = posture_test_lock();
+        let key_only = RecoveryInventory {
+            cognito_session: Some(false),
+            device_machine_key: Some(true),
+        };
+        let live_sibling = SlotObservation {
+            tenant_id: Some(uuid::Uuid::from_u128(8).to_string()),
+            exp: Some(chrono::Utc::now().timestamp() + 3 * 60 * 60),
+            present: true,
+            unknown: false,
+            outcome: None,
+            recovery: None,
+        };
+        let absent = crate::auth::SlotState::Absent;
+        let published = |cause| {
+            let pins = PosturePinInputs {
+                machine_pin: crate::session::tenant_pin::TenantPin::Pinned(uuid::Uuid::from_u128(
+                    7,
+                )),
+                pin_served: Some(Err(cause)),
+            };
+            let status =
+                published_after_a_refusal(std::slice::from_ref(&live_sibling), &key_only, pins);
+            assert_eq!(status.posture, CoordCredentialPosture::Absent);
+            assert!(status.pinned_tenant);
+            status.reason()
+        };
+        for cause in [
+            crate::auth::NoCredential::Slot(absent),
+            crate::auth::NoCredential::DefaultBindingFallback {
+                own: absent,
+                legacy: absent,
+            },
+        ] {
+            let reason = published(cause);
+            assert!(reason.contains("must restore membership"), "{reason}");
+            assert!(reason.chars().count() < 512, "{reason}");
+        }
+        let mismatch = published(crate::auth::NoCredential::DefaultBindingClaimMismatch {
+            own: absent,
+            claimed: None,
+        });
+        assert!(!mismatch.contains("owner_not_member"), "{mismatch}");
         reset_coord_credential_posture_for_test();
     }
 }

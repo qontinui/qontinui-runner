@@ -106,6 +106,7 @@ pub mod interaction_recording;
 pub mod knowledge;
 pub mod knowledge_acquisition_api;
 pub mod log_sources;
+pub mod machine_key_exchange;
 pub mod macros;
 pub mod mcp_servers;
 pub mod memory_consolidation_api;

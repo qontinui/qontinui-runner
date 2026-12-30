@@ -2707,6 +2707,16 @@ async fn health(
                 "reason": "no device-JWT refresher pass has completed in this process yet \
                            — UNKNOWN, never 'healthy'",
             })),
+        // What web last answered to this device's machine-key exchange (plan
+        // 2026-11-25-owner-not-member-refusal-surfaced-on-runner-health): the
+        // refusal codes, the HTTP status and the time, never key or token
+        // material. `state: unknown` means no exchange in this process has
+        // ended in a mint or a refusal, NOT that none was asked. A `refused`
+        // here can stand beside a `live` `coordCredential`: that credential
+        // works, and web last refused to renew it with the machine key (`at`
+        // says when). A key of its own because `/whereami` cuts
+        // `coordCredential` at the first `}`.
+        "machineKeyExchange": crate::mcp::machine_key_exchange::health_json(),
         // Semantic recall (plan 2026-07-30, Phase 3): how each proxied
         // `coord_memory_search` ended — did it get a query vector or not.
         // Non-search traffic is neither touched nor counted, so `enriched`
@@ -22378,6 +22388,29 @@ mod coord_provision_session_gate_tests {
             crate::mcp::ui_bridge::vision_frame_source::VISION_FRAME_SOURCES
                 .contains(&"websocket_relay")
         );
+    }
+
+    /// Plan `2026-11-25-owner-not-member-refusal-surfaced-on-runner-health`
+    /// Phase 2: `/health` carries the last machine-key exchange answer in a
+    /// block of its own, and before any exchange that block says `unknown`
+    /// (same source-scan technique as the tests around it).
+    #[test]
+    fn the_health_handler_emits_the_machine_key_exchange_block() {
+        let region = crate::mcp_api::mcp_api_item_source("async fn health(")
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            region.contains(
+                "\"machineKeyExchange\": crate::mcp::machine_key_exchange::health_json()"
+            ),
+            "{region}"
+        );
+        // The record is per thread under test, so this thread has none.
+        let block = crate::mcp::machine_key_exchange::health_json();
+        assert_eq!(block["state"], "unknown");
+        assert!(block["at"].is_null() && block["coordCode"].is_null());
     }
 
     /// Plan `2026-11-12-transcript-autobind-adopts-a-previous-boot-row-that-a-live-pane-has-replaced`
