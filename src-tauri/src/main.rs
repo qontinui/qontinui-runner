@@ -2306,6 +2306,11 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // boot resume awaits it; the heartbeat below keeps it fresh.
                 tokio::spawn(coord_drain_state::boot_read());
                 fleet::spawn_heartbeat();
+                // Holds this runner's own agent lane while no Claude account
+                // here is credential-valid (plan 2026-11-03-a-runner-with-no-
+                // logged-in-claude-account-keeps-an-open-agent-lane-so-coord-
+                // burns-spawns-on-it). It waits for the boot drain read above.
+                fleet::spawn_claude_account_hold();
                 // Budget re-assert rides THIS thread, not `fleet-publishers`,
                 // for the same reason the heartbeat does: the publisher
                 // runtime's sweeps block their only worker for minutes at a
