@@ -65,6 +65,7 @@ use tokio_tungstenite::tungstenite::{
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::error_text_egress::{text_to_send, without_error_texts, ErrorTexts};
 use crate::mcp::task_supervisor;
 use crate::mcp::types::ApiState;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
@@ -1687,6 +1688,13 @@ impl RelayWriter {
         })
     }
 
+    /// [`Self::try_send_reply`] for a JSON reply. Every JSON reply takes this
+    /// door: it is where the message of a panic is cut out ([`text_to_send`]).
+    #[must_use = "a full reply lane must end the connection, not be ignored"]
+    fn try_send_json_reply(&self, reply: &Value) -> Result<(), RelayWriteError> {
+        self.try_send_reply(Message::Text(text_to_send(reply).into()))
+    }
+
     /// Enqueue a bulk-lane frame, waiting when the lane is full.
     ///
     /// Blocking the producer is the intended behaviour here, and it is safe for
@@ -2001,7 +2009,6 @@ async fn handle_inbound<S>(
 
                     let response = handle_relay_command(&api_state, msg_type, &data).await;
                     if let Some(response) = response {
-                        let response_text = serde_json::to_string(&response).unwrap_or_default();
                         // Non-blocking by construction: this is the read loop,
                         // and a read loop that parks stops seeing the server's
                         // PING, which kills the connection just as dead as the
@@ -2016,7 +2023,7 @@ async fn handle_inbound<S>(
                         // `total_bytes_produced` with it, and the consumer
                         // splices from those offsets rather than from arrival
                         // order.
-                        if let Err(e) = writer.try_send_reply(Message::Text(response_text.into())) {
+                        if let Err(e) = writer.try_send_json_reply(&response) {
                             warn!("Failed to send relay response: {}", e);
                             return;
                         }
@@ -2199,6 +2206,35 @@ async fn handle_connected_message(api_state: &Arc<ApiState>, data: &Value) {
     tokio::spawn(crate::commands::remote_create::mirror_create_preference_logged(coord_base));
 }
 
+/// The relay's `{"type": "heartbeat"}` message.
+///
+/// snake_case, because that is what the backend actually reads
+/// (`devices_ws._handle_heartbeat`: `msg.get("derived_status")` / `"ui_error"` /
+/// `"recent_crash"`). These were camelCase, so all three were silently dropped
+/// and `device_crud.heartbeat_device` fell back to writing the LITERAL "healthy"
+/// every 30s — clobbering the correct verdict the HTTP operations heartbeat had
+/// just written. A dead WebView with a live relay was stamped healthy on the
+/// next tick.
+#[derive(serde::Serialize)]
+struct RelayHeartbeat {
+    r#type: &'static str,
+    derived_status: String,
+    /// `ui_error` and `recent_crash`; both `null` while Telemetry is off.
+    #[serde(flatten)]
+    error_texts: ErrorTexts<crate::crash_dumps::RecentCrash>,
+    /// Native message-loop liveness, so the backend can tell a wedged UI thread
+    /// from a healthy runner that merely stopped repainting — plus the
+    /// ping-deliverability half, so it can tell a UI that is dead from one this
+    /// runner merely could not reach.
+    ///
+    /// The operations heartbeat's own type rather than fields listed here. They
+    /// WERE listed here, and that is precisely how they went stale: when the
+    /// ping-deliverability fields were added to the typed block, THIS path —
+    /// the one whose `derived_status` actually reaches the database — kept
+    /// publishing the native half alone.
+    ui_thread: crate::heartbeat::HeartbeatUiThread,
+}
+
 /// Heartbeat sender. Every 30s, write a `{"type": "heartbeat"}` message.
 /// The backend's `last_heartbeat` updates from this. On send failure the
 /// task ends, which causes the parent `tokio::select!` to drop the
@@ -2255,39 +2291,15 @@ async fn run_heartbeat_sender(api_state: Arc<ApiState>, writer: RelayWriter) {
             })
             .to_string();
 
-        let payload = serde_json::json!({
-            "type": "heartbeat",
-            // snake_case, because that is what the backend actually reads
-            // (`devices_ws._handle_heartbeat`: `msg.get("derived_status")` /
-            // `"ui_error"` / `"recent_crash"`). These were camelCase, so all
-            // three were silently dropped and `device_crud.heartbeat_device`
-            // fell back to writing the LITERAL "healthy" every 30s —
-            // clobbering the correct verdict the HTTP operations heartbeat had
-            // just written. A dead WebView with a live relay was stamped
-            // healthy on the next tick. Same defect class this commit exists
-            // to fix, on the adjacent path.
-            "derived_status": derived_status,
-            "ui_error": ui_error_snapshot,
-            "recent_crash": recent_crash_snapshot,
-            // Native message-loop liveness, so the backend can tell a wedged
-            // UI thread from a healthy runner that merely stopped repainting —
-            // plus the ping-deliverability half, so it can tell a UI that is
-            // dead from one this runner merely could not reach.
-            //
-            // Built from `HeartbeatUiThread` rather than hand-rolled here. It
-            // WAS hand-rolled, and that is precisely how it went stale: when
-            // the ping-deliverability fields were added to the typed block for
-            // the operations heartbeat, a `json!` literal could not be asked
-            // for them, so THIS path — the one whose `derived_status` actually
-            // reaches the database — kept publishing the native half alone.
-            // The struct serializes snake_case field names as written, which
-            // is what the Python side reads by name, so the wire shape for the
-            // original five keys is unchanged.
-            "ui_thread": crate::heartbeat::HeartbeatUiThread::new(
+        let payload = RelayHeartbeat {
+            r#type: "heartbeat",
+            derived_status,
+            error_texts: ErrorTexts::if_permitted(ui_error_snapshot, recent_crash_snapshot),
+            ui_thread: crate::heartbeat::HeartbeatUiThread::new(
                 native_ui,
                 crate::ui_error::ping_delivery_report_now(),
             ),
-        });
+        };
         let text = match serde_json::to_string(&payload) {
             Ok(t) => t,
             Err(e) => {
@@ -2392,7 +2404,7 @@ async fn run_remote_attach_pump(writer: RelayWriter) {
     let mut rx = client.lock_outbound().await;
     crate::mcp::remote_terminal::RemoteAttachClient::discard_backlog(&mut rx);
     while let Some(frame) = rx.recv().await {
-        let text = serde_json::to_string(&frame).unwrap_or_default();
+        let text = text_to_send(&frame);
         // One ordered queue in, one ordered lane out. Every `remote_terminal_*`
         // frame stays on the bulk lane: the pump drains a single ordered queue
         // whose frames form per-pane streams (`attached` -> `buffer` ->
@@ -2544,7 +2556,7 @@ async fn handle_outbound(
                     _ => continue,
                 };
 
-                let text = serde_json::to_string(&relay_msg).unwrap_or_default();
+                let text = text_to_send(&relay_msg);
                 // Bulk lane. When it is full this `await` parks, which stops
                 // draining `event_broadcast` and pushes the overload onto that
                 // channel's existing, deliberate lossy behaviour (the
@@ -3659,7 +3671,9 @@ fn http_relay_error(request_id: &Value, status: u16, message: &str) -> Value {
 ///
 /// | Route | Gate |
 /// |---|---|
-/// | `GET /health`, `/status` | none — device status |
+/// | every route | telemetry, cut a panic's message out of the texts that give a reason ([`without_error_texts`]) |
+/// | `GET /health` | device status; telemetry, redact the text of a UI error, a crash and a worker's panic ([`without_error_texts`]) |
+/// | `GET /status` | device status |
 /// | `GET /apps/{app_id}/spec/list`, `/spec/graph` | none — app specs, not session content |
 /// | `GET /ui-bridge/control/snapshot` | terminal stream, strictest, refuse — the runner UI shows session panes |
 /// | `GET /ui-bridge/control/components` | none — relayed, it carries the runner's own registry only: `ui_bridge::elements::ComponentSources` withholds every WebSocket-registered app's reply from a request bearing `relay_path_policy::RELAYED_REQUEST_HEADER`. What remains is `serializeComponent` metadata (ids, names, descriptions, actions with declared effects) and no component state; some names embed a saved project's name, or a registered app's self-declared name while the runner's UI Bridge integration page lists that app |
@@ -3691,6 +3705,9 @@ fn http_relay_error(request_id: &Value, status: u16, message: &str) -> Value {
 /// | `GET/PUT /settings/*`, `POST /settings/*` | none — settings |
 /// | `GET /analytics/*` | none — usage counters |
 /// | `GET /terminal-layout` | terminal stream, per record (the session row's terminal → its lifecycle record's `tenant_id`, [`crate::egress::terminal_session_tenant`]; the strictest bound tenant when it cannot be attributed), redact `title` (→ `null`, `titleWithheld: true`) — a terminal title is PTY-derived (OSC 0/2); ids, accounts, names, tab labels and finished markers pass. Matched in [`relay_content_route`], like the other per-record rows |
+///
+/// A `/ui-bridge/control/*` read the window never became ready for answers with
+/// the UI error that stopped it: telemetry, redact, as for `/health`.
 ///
 /// A run id resolves through [`crate::egress::task_run_session_tenant`]; an
 /// id this runner did not register is judged by the strictest bound tenant.
@@ -4502,6 +4519,7 @@ async fn relay_http_to_base(base: &str, data: &Value) -> Value {
             return egress_off_http_response(&request_id, crate::egress::Flow::TerminalStream)
         }
     };
+    let resp_body = without_error_texts(raw_path, status, &resp_body).unwrap_or(resp_body);
     let body_out = STANDARD.encode(&resp_body);
     http_relay_response(&request_id, status, Value::Object(headers_obj), body_out)
 }
@@ -5526,8 +5544,7 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = ()>,
 {
-    let text = serde_json::to_string(response).unwrap_or_default();
-    let Err(e) = writer.try_send_reply(Message::Text(text.into())) else {
+    let Err(e) = writer.try_send_json_reply(response) else {
         return false;
     };
     let orphan = (response.get("type").and_then(Value::as_str) == Some("terminal_created")
@@ -10791,6 +10808,36 @@ mod remote_create_registration_tests {
         assert_eq!(closed.lock().unwrap().as_deref(), Some("term-9"));
     }
 
+    /// The two replies that give a panic as their `reason`, built as in the
+    /// relay and read off the lane the socket writer reads.
+    #[tokio::test]
+    async fn a_reply_leaves_without_the_message_of_a_panic() {
+        use crate::egress::{test_support::pin, Flow, Level};
+        let join_error = tokio::spawn(async { panic!("SECRET panic") })
+            .await
+            .unwrap_err();
+        let failed = format!("close task failed: {join_error}");
+        let verdict = crate::mcp::remote_terminal::close_verdict(Err(failed), "close");
+        let ended = crate::mcp::remote_terminal::terminal_ended_frame(
+            &serde_json::json!({"request_id": "r"}),
+            None,
+            Some("t"),
+            &verdict,
+        );
+        let enrolled = devenv_enroll_ack_err(format!("enroll task panicked: {join_error}"), None);
+        for reply in [ended, enrolled] {
+            assert!(reply["reason"].as_str().unwrap().contains("SECRET"));
+            let (writer, mut lanes) = RelayWriter::new();
+            let _pin = pin(Flow::Telemetry, Level::Off);
+            writer.try_send_json_reply(&reply).unwrap();
+            let Ok(Message::Text(sent)) = lanes.reply.try_recv() else {
+                panic!("a text frame");
+            };
+            assert!(!sent.contains("SECRET"), "{sent}");
+            assert!(sent.contains("panicked (see the runner's log)"), "{sent}");
+        }
+    }
+
     /// A FULL reply lane both closes the orphan and asks the read loop to end
     /// the connection — `try_send_reply`'s contract.
     #[tokio::test]
@@ -11324,6 +11371,65 @@ mod egress_tests {
 
     fn dashboard_frame(method: &str, path: &str) -> serde_json::Value {
         serde_json::json!({"request_id": "rq", "method": method, "path": path})
+    }
+
+    /// `/health` through the relay loses its error text while Telemetry is off.
+    /// Which answer loses what is tested in `error_text_egress`; this pins that
+    /// a relayed answer goes through it.
+    #[tokio::test]
+    async fn a_relayed_health_leaves_without_its_error_text_while_telemetry_is_off() {
+        let broken = serde_json::json!({
+            "derived_status": "errored",
+            "ui_error": {"message": "SECRET"},
+        });
+        let withheld = serde_json::json!({"derived_status": "errored", "ui_error": null});
+        let server = RecordingServer::start(broken.to_string());
+        for (level, expected) in [(Level::Off, withheld), (Level::On, broken)] {
+            let _telemetry = pin(Flow::Telemetry, level);
+            let reply = relay_http_to_base(&server.base, &dashboard_frame("GET", "/health")).await;
+            assert_eq!(reply["status"], 200, "{reply}");
+            let body = base64::engine::general_purpose::STANDARD
+                .decode(reply["body_b64"].as_str().expect("a body"))
+                .expect("valid base64");
+            let sent: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(sent, expected);
+        }
+    }
+
+    /// The names `devices_ws._handle_heartbeat` reads. A field under any other
+    /// name is dropped there without an error.
+    #[test]
+    fn the_relay_heartbeat_has_the_names_the_backend_reads() {
+        let heartbeat = RelayHeartbeat {
+            r#type: "heartbeat",
+            derived_status: "healthy".to_string(),
+            error_texts: ErrorTexts::if_permitted(None, None),
+            ui_thread: crate::heartbeat::HeartbeatUiThread::new(
+                crate::ui_error::classify_native_ui(crate::ui_error::NativeUiInputs {
+                    probe_wedged: Some(false),
+                    window_getter_unresponsive: false,
+                    last_pong: 1,
+                    pong_age_ms: 0,
+                    last_event_pong: 1,
+                    event_pong_age_ms: 0,
+                    ping: crate::ui_error::PingAsk::NONE,
+                }),
+                crate::ui_error::ping_delivery_report_now(),
+            ),
+        };
+        let sent = serde_json::to_value(&heartbeat).unwrap();
+        let mut names: Vec<&String> = sent.as_object().unwrap().keys().collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "derived_status",
+                "recent_crash",
+                "type",
+                "ui_error",
+                "ui_thread"
+            ]
+        );
     }
 
     /// Page health is refused with the terminal-stream verdict while a bound
@@ -12260,11 +12366,15 @@ mod egress_tests {
         let dispatch = cmd.find("match msg_type.as_str()").unwrap();
         assert!(gate < dispatch);
         let out = src.split_once("\nasync fn handle_outbound(").unwrap().1;
+        // To its end, or this test would find its own words.
+        let out = out.split_once("\n}\n").unwrap().0;
         let gate = out
             .find("outbound_egress_permitted(channel, &event)")
             .unwrap();
         let build = out.find("let relay_msg = match channel").unwrap();
         assert!(gate < build);
+        let text = out.find("let text = text_to_send(&relay_msg);").unwrap();
+        assert!(build < text);
     }
 }
 

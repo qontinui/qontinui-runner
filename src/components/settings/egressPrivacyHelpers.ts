@@ -48,7 +48,7 @@ export const EGRESS_FLOWS = [
     id: "telemetry",
     label: "Telemetry",
     description:
-      "Crash reports, OpenTelemetry traces, and UI-error / crash notices forwarded to the web console.",
+      "Crash reports, OpenTelemetry traces, and the text of UI errors and crashes shown in the web console. When you switch it off, those texts stop within about a minute, and crash reports and traces at the next start. The runner still reports that something is wrong.",
   },
   {
     id: "update_check",

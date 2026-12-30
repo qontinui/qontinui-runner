@@ -279,10 +279,13 @@ pub(crate) fn report_details(build: impl FnOnce() -> Value) -> Map<String, Value
             );
         }
         Err(payload) => {
-            let why = format!(
-                "building the database report panicked: {}",
+            // The key raises the alert; what the panic said is telemetry.
+            let said = if crate::egress::permit_or_count(crate::egress::Flow::Telemetry) {
                 crate::worker_supervisor::panic_payload_message(payload.as_ref())
-            );
+            } else {
+                "see the runner's log".to_string()
+            };
+            let why = format!("building the database report panicked: {said}");
             details.insert(
                 RUNNER_DATABASE_ERROR_KEY.to_string(),
                 Value::String(bounded_runner_text(&why)),
@@ -703,6 +706,16 @@ mod tests {
     /// production line spells a null at all.
     #[test]
     fn the_post_path_never_sends_a_null_runner_database() {
+        use crate::egress::{test_support::pin, Flow, Level};
+        {
+            let _pin = pin(Flow::Telemetry, Level::Off);
+            let panicked = report_details(|| panic!("boom"));
+            assert_eq!(
+                panicked[RUNNER_DATABASE_ERROR_KEY],
+                "building the database report panicked: see the runner's log"
+            );
+        }
+        let _pin = pin(Flow::Telemetry, Level::On);
         let ok = report_details(|| json!({"arm": "degraded"}));
         assert_eq!(ok.len(), 1);
         assert!(ok[RUNNER_DATABASE_KEY].is_object());

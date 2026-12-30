@@ -157,6 +157,7 @@ pub(crate) use qontinui_runner_lib::embedded_pg;
 pub(crate) use qontinui_runner_lib::cargo_target_marker;
 mod error;
 mod error_monitor; // Must be declared before error (error re-exports ErrorSeverity from error_monitor)
+mod error_text_egress;
 mod event_system;
 mod execution_context;
 mod execution_core;

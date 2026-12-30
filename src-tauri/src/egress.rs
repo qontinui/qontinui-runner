@@ -11,7 +11,7 @@
 //! | `TranscriptSync` | `egress_transcript_sync` | AI session transcripts, tenant memory records and memory queries, to coord / qontinui-web |
 //! | `CodeMirror` | `egress_code_mirror` | agent branches, `git push`ed to coord's git origin |
 //! | `TerminalStream` | `egress_terminal_stream` | raw terminal (PTY) output to coord and through the web relay, remote terminal attach, AND the relay's AI-session content (`ai-output` / `session-state` forwards, `chat_get_output`) |
-//! | `Telemetry` | `egress_telemetry` | crash reports (Sentry), OTLP spans, and the relay's `ui-error` / `recent-crash` forwards |
+//! | `Telemetry` | `egress_telemetry` | crash reports (Sentry), OTLP spans, and the text of UI errors and crashes: the relay's `ui-error` / `recent-crash` forwards, both heartbeats, relayed answers and events, and the database report to coord |
 //! | `UpdateCheck` | `egress_update_check` | the updater's request for the latest release manifest |
 //! | `SkillMirror` | `egress_skill_mirror` | the `git fetch` of the canonical skill/command corpus |
 //!
@@ -143,8 +143,9 @@
 //!   `/worktrees/diff`) in the tenant of the session working in that path's
 //!   closest enclosing directory ([`path_session_tenant`]), else the
 //!   strictest bound tenant;
-//! - telemetry: the `sentry::init` block in `main`, `otel::init_otel`, and the
-//!   relay's `ui-error` / `recent-crash` forwards;
+//! - telemetry: the `sentry::init` block in `main`, `otel::init_otel`, the
+//!   relay's `ui-error` / `recent-crash` forwards, and
+//!   [`crate::error_text_egress`] (heartbeats, relayed answers);
 //! - update check: `check_for_updates` / `install_update`;
 //! - skill mirror: `canonical_corpus::refresh_into`.
 //!
@@ -259,9 +260,10 @@ impl Flow {
     /// Whether a flip of this flow takes effect only at the runner's NEXT start.
     ///
     /// Only telemetry: crash reporting and the OTLP exporter are installed once
-    /// at boot. The relay's `ui-error` / `recent-crash` forwards — also
-    /// telemetry — re-check live, but the flow as a whole is honest only as
-    /// "applies at next start". Every other flow re-checks on each send.
+    /// at boot. The texts of UI errors and crashes (the relay's forwards, the
+    /// heartbeats, relayed answers) re-check live, but the flow as a whole is
+    /// honest only as "applies at next start". Every other flow re-checks on
+    /// each send.
     pub(crate) const fn applies_at_next_start(self) -> bool {
         matches!(self, Flow::Telemetry)
     }

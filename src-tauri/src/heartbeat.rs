@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 use serde::Serialize;
 
 use crate::commands::AppState;
-use crate::ui_error::UiError;
+use crate::error_text_egress::ErrorTexts;
 
 #[derive(Debug, Serialize)]
 struct HeartbeatPayload {
@@ -40,15 +40,14 @@ struct HeartbeatPayload {
     /// has not yet been cleared OR a fresh Rust crash dump is present
     /// (post-3J follow-up).
     derived_status: String,
-    /// Phase 3J.2 — latest UI error snapshot. Serialized as `null` when no
-    /// error is tracked (always present as a key so consumers can assume
-    /// the shape).
-    ui_error: Option<UiError>,
-    /// Post-3J follow-up — most recent Rust crash dump surfaced by the
-    /// startup scanner. `null` when no fresh dump is present. Independent
-    /// of `ui_error`: non-unwinding panics abort the process before the
-    /// React boundary can report them.
-    recent_crash: Option<HeartbeatRecentCrash>,
+    /// `ui_error`, the latest UI error, and `recent_crash`, the most recent
+    /// Rust crash dump surfaced by the startup scanner. The two are
+    /// independent: non-unwinding panics abort the process before the React
+    /// boundary can report them. Both keys are always present, so consumers can
+    /// assume the shape; `null` when there is none, and while the Telemetry
+    /// switch is off.
+    #[serde(flatten)]
+    error_texts: ErrorTexts<HeartbeatRecentCrash>,
     /// Phase 5 of the blocked-UI-thread plan — native message-loop liveness.
     /// See [`HeartbeatUiThread`]; `wedged: true` is the 2026-08-19 failure
     /// (window frozen, X button dead) that every other field reports as
@@ -643,8 +642,10 @@ pub fn start_heartbeat(app_state: Arc<AppState>) {
                     running_task_count: task_count,
                     running_task_ids: task_ids.clone(),
                     derived_status: derived_status.clone(),
-                    ui_error: ui_error_snapshot.clone(),
-                    recent_crash: recent_crash_snapshot.clone(),
+                    error_texts: ErrorTexts::if_permitted(
+                        ui_error_snapshot.clone(),
+                        recent_crash_snapshot.clone(),
+                    ),
                     ui_thread: HeartbeatUiThread::new(native_ui, ping_report),
                     relay: relay.clone(),
                     app_runtime: qontinui_runner_lib::runtime_lag::app_runtime_episodes(),
@@ -841,8 +842,7 @@ mod tests {
             running_task_count: 0,
             running_task_ids: vec![],
             derived_status: "healthy".to_string(),
-            ui_error: None,
-            recent_crash: None,
+            error_texts: ErrorTexts::if_permitted(None, None),
             ui_thread: HeartbeatUiThread::new(
                 crate::ui_error::classify_native_ui(crate::ui_error::NativeUiInputs {
                     probe_wedged: Some(false),
@@ -994,8 +994,7 @@ mod tests {
             running_task_count: 0,
             running_task_ids: vec![],
             derived_status: "errored".to_string(),
-            ui_error: None,
-            recent_crash: None,
+            error_texts: ErrorTexts::if_permitted(None, None),
             ui_thread: HeartbeatUiThread::new(native, no_ping_evidence()),
             relay: parked_relay(),
             app_runtime: None,
@@ -1202,8 +1201,7 @@ mod tests {
             running_task_count: 0,
             running_task_ids: vec![],
             derived_status: "healthy".to_string(),
-            ui_error: None,
-            recent_crash: None,
+            error_texts: ErrorTexts::if_permitted(None, None),
             ui_thread: HeartbeatUiThread::new(
                 crate::ui_error::classify_native_ui(crate::ui_error::NativeUiInputs {
                     probe_wedged: Some(false),

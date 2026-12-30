@@ -20,6 +20,7 @@ use super::types::{
 };
 
 use crate::commands::AppState;
+use crate::error_text_egress::why_task_ended;
 use crate::executor::with_default_bridge;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
@@ -363,7 +364,7 @@ impl ExplorationTask {
             })?
         })
         .await
-        .map_err(|e| format!("spawn_blocking error: {}", e))??;
+        .map_err(|e| format!("spawn_blocking error: {}", why_task_ended(&e)))??;
 
         // Wait a bit for config to load (lock is now released)
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -632,7 +633,7 @@ impl ExplorationTask {
             })?
         })
         .await
-        .map_err(|e| format!("spawn_blocking error: {}", e))??;
+        .map_err(|e| format!("spawn_blocking error: {}", why_task_ended(&e)))??;
 
         if result.success {
             Ok(result.data.unwrap_or(serde_json::json!({})))
@@ -664,7 +665,7 @@ impl ExplorationTask {
             })?
         })
         .await
-        .map_err(|e| format!("spawn_blocking error: {}", e))??;
+        .map_err(|e| format!("spawn_blocking error: {}", why_task_ended(&e)))??;
 
         if result.success {
             Ok(result.data.unwrap_or(serde_json::json!({})))
@@ -833,7 +834,7 @@ impl ExplorationTask {
             })?
         })
         .await
-        .map_err(|e| format!("spawn_blocking error: {}", e))??;
+        .map_err(|e| format!("spawn_blocking error: {}", why_task_ended(&e)))??;
 
         if response.success {
             Ok(())
