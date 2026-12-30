@@ -10,6 +10,8 @@ import {
   drainBannerModel,
   deferredLabel,
   liveDismissal,
+  NO_ACCOUNT_HEADING,
+  PRIMARY_NO_ACCOUNT_HEADING,
   RESTORE_NOTE,
   ROLE_RESTORE_NOTE,
   ROLE_UNKNOWN_HEADING,
@@ -154,6 +156,53 @@ describe("drainBannerModel", () => {
     expect(m?.heading).toMatch(/drained by coord/);
     expect(m?.detail).toMatch(/^until .+ · rebuild runner$/);
     expect(m?.deferredLabel).toBe("3 deferred work items");
+  });
+
+  it("names the runner's own no-account hold instead of blaming coord", () => {
+    const held = {
+      state: "drained",
+      autonomousSpawnsAllowed: false,
+      until: "2026-11-05T12:00:00Z",
+      reason:
+        "restart-hold:no-claude-account: no authenticated Claude account on this runner — run /login",
+      deferredCount: 2,
+    } as const;
+    const m = drainBannerModel(snap(held));
+    expect(m?.kind).toBe("drained");
+    expect(m?.status).toBe("warning");
+    expect(m?.heading).toBe(
+      "No Claude account on this runner — run /login; autonomous spawns deferred",
+    );
+    expect(m?.heading).toBe(NO_ACCOUNT_HEADING);
+    expect(m?.detail).toMatch(/^until /);
+    expect(m?.detail).not.toMatch(/restart-hold/);
+    expect(m?.deferredLabel).toBe("2 deferred work items");
+    expect(m?.restoreNote).toBe(RESTORE_NOTE);
+    // The drain is device-wide: a secondary reads the primary's hold.
+    expect(drainBannerModel(snap({ ...held, ownsSharedRootState: true }))?.heading).toBe(
+      NO_ACCOUNT_HEADING,
+    );
+    const secondary = drainBannerModel(snap({ ...held, ownsSharedRootState: false }));
+    expect(secondary?.heading).toBe(PRIMARY_NO_ACCOUNT_HEADING);
+    expect(secondary?.heading).toMatch(/on the primary runner/);
+    // The heartbeat enters `drained` before the reason is read: same episode, so
+    // a dismissal made in that window holds.
+    const unread = drainBannerModel(snap({ ...held, reason: null }));
+    expect(unread?.heading).toMatch(/drained by coord/);
+    expect(unread?.episodeKey).toBe(m?.episodeKey);
+    // A closing role outlasts the hold, so no promise that a login restores tabs.
+    expect(drainBannerModel(snap({ ...held, agentLaneClosedByRole: true }))?.restoreNote).toBe(
+      ROLE_RESTORE_NOTE,
+    );
+
+    // Another prepare's restart hold, and an operator drain, keep the coord heading.
+    for (const reason of ["restart-hold:prep-42: rebuilding", "disk replacement"]) {
+      const other = drainBannerModel(
+        snap({ state: "drained", autonomousSpawnsAllowed: false, reason }),
+      );
+      expect(other?.heading).toMatch(/drained by coord/);
+      expect(other?.detail).toBe(reason);
+    }
   });
 
   it("carries the exact unknown copy and the cause", () => {

@@ -53,6 +53,28 @@ export interface DrainBannerModel {
 /** The copy the UNKNOWN state must carry, verbatim (plan Phase 3). */
 export const UNKNOWN_HEADING = "drain state unknown — autonomous spawns paused";
 
+/**
+ * The reason prefix of the runner's OWN no-account hold (plan
+ * `2026-11-03-a-runner-with-no-logged-in-claude-account-keeps-an-open-agent-lane-so-coord-burns-spawns-on-it`,
+ * Phase 3): coord stores `restart-hold:<prepare_id>: <reason>`, and the runner
+ * holds with `prepare_id` `no-claude-account` while no Claude account is
+ * credential-valid. "Drained by coord" would be false for it — the runner held
+ * itself — and the fix is a `/login`, not waiting on an operator. The Rust twin
+ * is `OWN_REASON_PREFIX` in `fleet/claude_account_hold.rs`.
+ */
+export const NO_ACCOUNT_REASON_PREFIX = "restart-hold:no-claude-account:";
+
+/** The heading the no-account self-hold carries, verbatim (plan Phase 3). */
+export const NO_ACCOUNT_HEADING =
+  "No Claude account on this runner — run /login; autonomous spawns deferred";
+
+/**
+ * The same hold read by a secondary runner. The drain is device-wide but only
+ * the primary writes this hold, so it says nothing about this runner's accounts.
+ */
+export const PRIMARY_NO_ACCOUNT_HEADING =
+  "No Claude account on the primary runner — run /login there; autonomous spawns deferred";
+
 /** The heading while the drain is clear but the dispatch role is unknown. */
 export const ROLE_UNKNOWN_HEADING = "dispatch role unknown — autonomous spawns paused";
 
@@ -93,11 +115,17 @@ export function drainBannerModel(s: CoordDrainSnapshot | null): DrainBannerModel
   if (s.state === "drained") {
     const parts: string[] = [];
     if (s.until) parts.push(`until ${formatUntil(s.until)}`);
-    if (s.reason) parts.push(s.reason);
+    const noAccount = s.reason?.startsWith(NO_ACCOUNT_REASON_PREFIX) ?? false;
+    // The self-hold's reason restates the heading, so only the deadline stays.
+    if (s.reason && !noAccount) parts.push(s.reason);
     return {
       kind: "drained",
       status: "warning",
-      heading: "Runner drained by coord — autonomous spawns deferred",
+      heading: noAccount
+        ? s.ownsSharedRootState === false
+          ? PRIMARY_NO_ACCOUNT_HEADING
+          : NO_ACCOUNT_HEADING
+        : "Runner drained by coord — autonomous spawns deferred",
       detail: parts.length > 0 ? parts.join(" · ") : null,
       deferredLabel: deferredLabel(s.deferredCount, s.deferredCapped ?? false),
       // Lifting the drain does not lift a closing dispatch role, so do not

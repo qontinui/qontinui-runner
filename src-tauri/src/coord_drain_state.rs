@@ -553,8 +553,10 @@ pub enum CoordDrainState {
     Clear,
     Drained {
         until: Option<DateTime<Utc>>,
-        /// Served only by `GET /coord/devices/me/drain`; `None` until that
-        /// read lands (or when the operator gave none).
+        /// Served only by `GET /coord/devices/me/drain` (and the `read_back` of
+        /// a `me/hold` / `me/release` answer). `None` both before that read
+        /// lands and when the operator gave no reason;
+        /// [`current_with_reason_read`] tells the two apart.
         reason: Option<String>,
     },
     Unknown {
@@ -709,6 +711,13 @@ pub fn parse_me_drain_response(body: &str) -> DrainObservation {
     }
 }
 
+/// PURE: one drain object as coord serves it (`DeviceDrainWire`), wherever it
+/// is nested, with the dispatch role beside it — e.g. the `read_back` of a
+/// `me/hold` or `me/release` answer.
+pub(crate) fn parse_drain_object(value: &serde_json::Value) -> (DrainObservation, ServedRole) {
+    (observation_from_wire(value), role_from_wire(value))
+}
+
 /// What one fold changed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Transition {
@@ -731,6 +740,12 @@ pub struct DrainTracker {
     /// same drain comes back this is where its reason is found. Otherwise the
     /// banner would depend on one `me/drain` read that is never retried.
     interrupted_drain: Option<(Option<DateTime<Utc>>, Option<String>)>,
+    /// The `until` of the drain whose reason a `me/drain` read has supplied
+    /// ([`Self::observe_read`]), so a `reason: None` under it means "the
+    /// operator gave none" rather than "not read yet". Forgotten by
+    /// [`Self::replace_state`] whenever the state leaves `Drained` or its
+    /// `until` moves.
+    reason_read_for: Option<Option<DateTime<Utc>>>,
 }
 
 impl DrainTracker {
@@ -743,11 +758,23 @@ impl DrainTracker {
             },
             misses: 0,
             interrupted_drain: None,
+            reason_read_for: None,
         }
     }
 
-    /// The single writer of `state`, which keeps `interrupted_drain` in step.
+    /// The single writer of `state`, which keeps `interrupted_drain` and
+    /// `reason_read_for` in step.
     fn replace_state(&mut self, next: CoordDrainState) {
+        let same_drain = matches!(
+            (&self.state, &next),
+            (
+                CoordDrainState::Drained { until: a, .. },
+                CoordDrainState::Drained { until: b, .. },
+            ) if a == b
+        );
+        if !same_drain {
+            self.reason_read_for = None;
+        }
         match (&self.state, &next) {
             (CoordDrainState::Drained { until, reason }, CoordDrainState::Unknown { .. }) => {
                 self.interrupted_drain = Some((*until, reason.clone()));
@@ -770,6 +797,16 @@ impl DrainTracker {
 
     pub fn state(&self) -> &CoordDrainState {
         &self.state
+    }
+
+    /// Whether the current state is `Drained` and a `me/drain` read has
+    /// supplied the reason for THIS drain (same `until`) — so its `reason` is
+    /// what coord serves, including `None` for a drain given no reason.
+    pub fn reason_read(&self) -> bool {
+        matches!(
+            &self.state,
+            CoordDrainState::Drained { until, .. } if self.reason_read_for == Some(*until)
+        )
     }
 
     fn unknown_since(&self, now: DateTime<Utc>) -> DateTime<Utc> {
@@ -822,6 +859,33 @@ impl DrainTracker {
 
     /// Fold one successful read.
     pub fn observe(&mut self, obs: DrainObservation, now: DateTime<Utc>) -> Transition {
+        self.fold(obs, now, true)
+    }
+
+    /// Fold one successful `me/drain` read and — when the folded state is
+    /// `Drained` — record that this drain's reason has been read. Unlike
+    /// [`Self::observe`] it carries no earlier reason forward: the read's
+    /// reason is what coord serves now, so a reason coord stopped serving for
+    /// the same `until` is dropped rather than kept and marked read. The
+    /// register heartbeat never carries `reason`, so it folds through plain
+    /// [`Self::observe`] and leaves the mark alone.
+    pub fn observe_read(&mut self, obs: DrainObservation, now: DateTime<Utc>) -> Transition {
+        let t = self.fold(obs, now, false);
+        if let CoordDrainState::Drained { until, .. } = &self.state {
+            self.reason_read_for = Some(*until);
+        }
+        t
+    }
+
+    /// The shared fold. `carry_reason` keeps the remembered reason for the same
+    /// drain when the observation has none — right for the register heartbeat,
+    /// wrong for a `me/drain` read (see [`Self::observe_read`]).
+    fn fold(
+        &mut self,
+        obs: DrainObservation,
+        now: DateTime<Utc>,
+        carry_reason: bool,
+    ) -> Transition {
         self.misses = 0;
         let next = match obs {
             DrainObservation::Clear => CoordDrainState::Clear,
@@ -833,7 +897,10 @@ impl DrainTracker {
                     // The heartbeat never carries `reason`; keep the one the
                     // last me/drain read supplied for this same drain, also
                     // across an `Unknown` that interrupted it.
-                    let reason = reason.or_else(|| self.remembered_reason(until));
+                    let reason = match reason {
+                        None if carry_reason => self.remembered_reason(until),
+                        served => served,
+                    };
                     CoordDrainState::Drained { until, reason }
                 }
             }
@@ -1111,10 +1178,30 @@ pub fn current() -> CoordDrainState {
 /// pair a state from before it with a role from after it, and allow a spawn
 /// that neither reading allows.
 pub fn current_with_role() -> (CoordDrainState, RoleReading) {
-    let (state, role, emit) = {
+    let (state, role, ()) = current_and(|_| ());
+    (state, role)
+}
+
+/// [`current`] plus whether its reason has been read
+/// ([`DrainTracker::reason_read`]): `true` only when the returned state is
+/// `Drained` and that drain's `me/drain` read has landed, so its
+/// `reason: None` means the operator gave none. Both come from ONE lock; the
+/// flag is forced `false` when staleness or expiry turned the returned state
+/// into something other than `Drained`.
+pub(crate) fn current_with_reason_read() -> (CoordDrainState, bool) {
+    let (state, _, read) = current_and(|inner| inner.tracker.reason_read());
+    let read = read && matches!(state, CoordDrainState::Drained { .. });
+    (state, read)
+}
+
+/// The current state, the cached dispatch role and `also(inner)`, read under
+/// ONE lock, publishing a staleness flip a reader observed.
+fn current_and<T>(also: impl FnOnce(&Inner) -> T) -> (CoordDrainState, RoleReading, T) {
+    let (state, role, extra, emit) = {
         let mut inner = lock_inner();
         let (state, emit) = read_locked(&mut inner, Instant::now(), Utc::now(), stale_after());
         let role = inner.dispatch_role;
+        let extra = also(&inner);
         if emit {
             // Published under the lock, so a fold that lands right after this
             // read cannot have its newer state overwritten by this older one.
@@ -1122,14 +1209,14 @@ pub fn current_with_role() -> (CoordDrainState, RoleReading) {
             // held across a call into this module.
             global().tx.send_replace(state.clone());
         }
-        (state, role, emit)
+        (state, role, extra, emit)
     };
     if emit {
         // A staleness flip observed by a reader, not by a fold.
         log_transition(&state, role);
         emit_snapshot();
     }
-    (state, role)
+    (state, role, extra)
 }
 
 /// PURE: [`current`]'s locked half at an explicit clock. Returns the state and
@@ -1180,6 +1267,10 @@ pub struct CoordDrainSnapshot {
     /// `true` when that role closes the agent lane, which defers every
     /// autonomous spawn whatever `state` says.
     pub agent_lane_closed_by_role: bool,
+    /// Whether THIS runner owns the device's shared root state (the primary).
+    /// The drain is device-wide, so a secondary reads the primary's account hold;
+    /// the banner needs this to say whose accounts it is about.
+    pub owns_shared_root_state: bool,
     pub until: Option<DateTime<Utc>>,
     pub reason: Option<String>,
     /// For `unknown`: since when.
@@ -1226,6 +1317,7 @@ fn snapshot_of(state: &CoordDrainState, inner: &Inner) -> CoordDrainSnapshot {
         // `gate_with_role_at`), so the banner must not say it does.
         agent_lane_closed_by_role: !matches!(state, CoordDrainState::NotEnrolled { .. })
             && inner.dispatch_role.closes_agent_lane(),
+        owns_shared_root_state: crate::instance::owns_shared_root_state(),
         until,
         reason,
         since,
@@ -2077,20 +2169,57 @@ fn enrollment() -> Enrollment {
     }
 }
 
-/// `GET {base}/coord/devices/me/drain` → an observation, or the failure cause.
-async fn read_me_drain(base: &str) -> Result<(DrainObservation, ServedRole), String> {
-    let url = format!("{}/coord/devices/me/drain", base.trim_end_matches('/'));
-    // A per-read client, like the heartbeat's: the caller may run on the
-    // heartbeat's dedicated current-thread runtime, and a pooled connection
-    // must not outlive the runtime that opened it.
-    // OS resolver (outbound_net::os_dns): the hickory resolver this replaced
-    // spent the whole timeout on DNS on a VPN box.
-    let client = qontinui_runner_lib::outbound_net::os_dns::client_builder()
+/// The coord base when this runner is positively an enrolled coord device, else
+/// `None` (not enrolled, or the local files could not answer).
+pub(crate) fn enrolled_coord_base() -> Option<String> {
+    match enrollment() {
+        Enrollment::Enrolled(base) => Some(base),
+        Enrollment::NotEnrolled(_) | Enrollment::Indeterminate(_) => None,
+    }
+}
+
+/// A per-call client for this module's coord calls.
+///
+/// Per call, like the heartbeat's: the caller may run on the heartbeat's
+/// dedicated current-thread runtime, and a pooled connection must not outlive
+/// the runtime that opened it. OS resolver (`outbound_net::os_dns`): the
+/// hickory resolver this replaced spent the whole timeout on DNS on a VPN box.
+fn device_client() -> Result<reqwest::Client, String> {
+    qontinui_runner_lib::outbound_net::os_dns::client_builder()
         .timeout(ME_DRAIN_TIMEOUT)
         .build()
-        .map_err(|e| format!("reqwest builder: {e}"))?;
-    // coord-tenant-scope(device): the route answers for the device JWT's own device; there is no tenant in the request.
-    let resp = crate::auth::attach_device_auth(client.get(&url))
+        .map_err(|e| format!("reqwest builder: {e}"))
+}
+
+/// The bearer scope this module's device-level coord calls present: the one the
+/// register heartbeat presents ([`crate::fleet::LocalBindingSet::bearer_scope`]).
+/// The `me/drain` read and the account hold's `me/hold` / `me/release` writes all
+/// go out under it, so a device whose binding set came from the per-tenant slots
+/// (its legacy slot dead or empty) sends a live per-tenant token rather than
+/// none. With no binding set resolvable the default binding is the only choice
+/// left.
+fn heartbeat_bearer_scope() -> crate::auth::TenantScope {
+    heartbeat_bearer_scope_with(&crate::fleet::BindingSources::production())
+}
+
+/// [`heartbeat_bearer_scope`] over injected binding sources.
+fn heartbeat_bearer_scope_with(src: &crate::fleet::BindingSources<'_>) -> crate::auth::TenantScope {
+    crate::fleet::resolve_heartbeat_binding_set_with(src)
+        .map(|b| b.bearer_scope())
+        .unwrap_or(crate::auth::TenantScope::Device)
+}
+
+/// `GET {base}/coord/devices/me/drain` → an observation and the dispatch role
+/// served beside it, or the failure cause.
+///
+/// Presented under [`heartbeat_bearer_scope`]. coord answers `me/drain` for the
+/// DEVICE the JWT names, over every tenant's drain map, so the scope decides only
+/// which credential authenticates the read, never which drain it returns (plan
+/// `2026-11-05-account-hold-me-drain-read-uses-the-dead-default-binding-and-re-reads-a-reasonless-drain`).
+pub(crate) async fn read_me_drain(base: &str) -> Result<(DrainObservation, ServedRole), String> {
+    let url = format!("{}/coord/devices/me/drain", base.trim_end_matches('/'));
+    let client = device_client()?;
+    let resp = crate::auth::attach_device_auth_for(client.get(&url), heartbeat_bearer_scope())
         .send()
         .await
         .map_err(|e| format!("GET {url}: {e}"))?;
@@ -2101,6 +2230,74 @@ async fn read_me_drain(base: &str) -> Result<(DrainObservation, ServedRole), Str
         return Err(format!("GET {url} returned {status}: {excerpt}"));
     }
     Ok((parse_me_drain_response(&body), parse_me_drain_role(&body)))
+}
+
+/// Send a JSON POST and hand back the status and body as coord gave them (any
+/// status — the caller maps them), or the transport failure.
+async fn send_device_json(
+    rb: reqwest::RequestBuilder,
+    url: &str,
+    body: &serde_json::Value,
+) -> Result<(u16, String), String> {
+    let resp = rb
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| format!("POST {url}: {e}"))?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    Ok((status, text))
+}
+
+/// `POST {base}{path}` with a JSON body under the device JWT → the status and
+/// body as coord gave them, or the transport failure. For the account hold's
+/// `me/hold` and `me/release`.
+///
+/// coord writes a self-hold into the drain map of the bearer's TENANT, so the
+/// bearer is [`heartbeat_bearer_scope`]: the hold lands in the tenant the
+/// heartbeat reports the lane under, and a device whose legacy slot is dead still
+/// sends a live per-tenant token. The `me/drain` read the hold makes before every
+/// write goes out under the same scope ([`read_me_drain`]).
+pub(crate) async fn post_device_json(
+    base: &str,
+    path: &str,
+    body: &serde_json::Value,
+) -> Result<(u16, String), String> {
+    let url = format!("{}{path}", base.trim_end_matches('/'));
+    let client = device_client()?;
+    let rb = crate::auth::attach_device_auth_for(client.post(&url), heartbeat_bearer_scope());
+    send_device_json(rb, &url, body).await
+}
+
+/// [`post_device_json`] under ONE named tenant's credential, for the account
+/// hold's release. A self-hold lives in the drain map of the tenant whose token
+/// wrote it, so a release presented under another tenant's token answers
+/// `absent`. The first release names the tenant coord recorded the hold under,
+/// when one is known; the later attempts name each other bound tenant.
+pub(crate) async fn post_device_json_for_tenant(
+    base: &str,
+    path: &str,
+    body: &serde_json::Value,
+    tenant: uuid::Uuid,
+) -> Result<(u16, String), String> {
+    let url = format!("{}{path}", base.trim_end_matches('/'));
+    let client = device_client()?;
+    let scope = crate::auth::TenantScope::Owned(tenant);
+    let rb = crate::auth::attach_device_auth_for(client.post(&url), scope);
+    send_device_json(rb, &url, body).await
+}
+
+/// Fold one successful `me/drain` read, with the dispatch role served beside it.
+/// Also what the account hold calls after each of its writes, so the cached state
+/// and the banner follow the write at once rather than a heartbeat later.
+///
+/// A me/drain read (or the `read_back` of a hold / release answer, which coord
+/// builds from the same drain wire) carries the reason, so it marks this drain's
+/// reason as read.
+pub(crate) fn observe_me_drain(obs: DrainObservation, role: ServedRole) {
+    ensure_seeded();
+    let update = role_update_for(&obs, role);
+    fold_with_role(update, |tr, now| tr.observe_read(obs, now));
 }
 
 /// Fold one heartbeat tick's result. Reads `me/drain` when the tick shows a
@@ -2120,10 +2317,7 @@ pub async fn note_heartbeat(outcome: HeartbeatOutcome) {
         }
         HeartbeatOutcome::NotSent { why } => match enrollment() {
             Enrollment::Enrolled(base) => match read_me_drain(&base).await {
-                Ok((obs, role)) => {
-                    let update = role_update_for(&obs, role);
-                    fold_with_role(update, |tr, now| tr.observe(obs, now));
-                }
+                Ok((obs, role)) => observe_me_drain(obs, role),
                 Err(e) => {
                     fold(|tr, now| tr.miss(&format!("{why}; me/drain: {e}"), now));
                 }
@@ -2159,8 +2353,7 @@ async fn refresh_reason() {
     };
     match read_me_drain(&base).await {
         Ok((obs @ (DrainObservation::Drained { .. } | DrainObservation::Clear), role)) => {
-            let update = role_update_for(&obs, role);
-            fold_with_role(update, |tr, now| tr.observe(obs, now));
+            observe_me_drain(obs, role);
         }
         Ok(other) => debug!("coord_drain_state: me/drain reason read answered {other:?}; kept the heartbeat's state"),
         Err(e) => debug!("coord_drain_state: me/drain reason read failed ({e}); kept the heartbeat's state"),
@@ -2180,10 +2373,7 @@ pub async fn boot_read() {
     }
     match enrollment() {
         Enrollment::Enrolled(base) => match read_me_drain(&base).await {
-            Ok((obs, role)) => {
-                let update = role_update_for(&obs, role);
-                fold_with_role(update, |tr, now| tr.observe(obs, now));
-            }
+            Ok((obs, role)) => observe_me_drain(obs, role),
             Err(e) => {
                 fold(|tr, now| tr.miss(&format!("boot read: {e}"), now));
             }
@@ -3025,6 +3215,7 @@ mod tests {
         assert_eq!(json["deferredCount"], 3);
         assert_eq!(json["deferredByOrigin"]["looping_agent"], 2);
         assert_eq!(json["deferredByOrigin"]["steward"], 1);
+        assert!(json["ownsSharedRootState"].is_boolean(), "{json}");
     }
 
     #[test]
@@ -3846,5 +4037,232 @@ mod tests {
             Some(now + chrono::Duration::minutes(5)),
             now
         ));
+    }
+
+    // -----------------------------------------------------------------------
+    // The bearer of this module's device-level calls (plan
+    // 2026-11-05-account-hold-me-drain-read-uses-the-dead-default-binding-and-re-reads-a-reasonless-drain)
+    // -----------------------------------------------------------------------
+
+    fn tenant(n: u128) -> uuid::Uuid {
+        uuid::Uuid::from_u128(n)
+    }
+
+    /// The binding set came from the per-tenant slots (no file, the legacy slot
+    /// empty or dead): the default's own slot, never the dead legacy one.
+    #[test]
+    fn the_bearer_is_the_default_tenants_slot_when_the_set_came_from_the_tenant_slots() {
+        for legacy in [None, Some((tenant(9), false))] {
+            let legacy_fn = move || legacy;
+            let scope = heartbeat_bearer_scope_with(&crate::fleet::BindingSources {
+                file: &|| None,
+                legacy: &legacy_fn,
+                slots: &|| Some(vec![tenant(4), tenant(5)]),
+                bound: &|| qontinui_runner_lib::pair::CoordBoundTenantsRead::Unknown("unrecorded"),
+                active: &|| None,
+            });
+            assert_eq!(
+                scope,
+                crate::auth::TenantScope::Owned(tenant(5)),
+                "{legacy:?}"
+            );
+        }
+    }
+
+    /// `paired_user.json` or the legacy slot's claim answered: the legacy slot
+    /// can answer, so the default binding (`Device`); and with no source at all
+    /// the default binding is the only choice left.
+    #[test]
+    fn the_bearer_is_the_default_binding_for_the_file_the_legacy_claim_and_no_source() {
+        let file = crate::fleet::BindingSources {
+            file: &|| Some((tenant(1), vec![tenant(1), tenant(2)])),
+            legacy: &|| None,
+            slots: &|| panic!("the slots are not read when the file answers"),
+            bound: &|| panic!("the bound set is not read when the file answers"),
+            active: &|| panic!("the active tenant is not read when the file answers"),
+        };
+        assert_eq!(
+            heartbeat_bearer_scope_with(&file),
+            crate::auth::TenantScope::Device,
+            "PairedUserFile"
+        );
+        for legacy in [(tenant(3), true), (tenant(3), false)] {
+            let legacy_fn = move || Some(legacy);
+            let scope = heartbeat_bearer_scope_with(&crate::fleet::BindingSources {
+                file: &|| None,
+                legacy: &legacy_fn,
+                slots: &|| None,
+                bound: &|| qontinui_runner_lib::pair::CoordBoundTenantsRead::Unknown("unrecorded"),
+                active: &|| None,
+            });
+            assert_eq!(
+                scope,
+                crate::auth::TenantScope::Device,
+                "LegacySlotClaim {legacy:?}"
+            );
+        }
+        let nothing = crate::fleet::BindingSources {
+            file: &|| None,
+            legacy: &|| None,
+            slots: &|| None,
+            bound: &|| qontinui_runner_lib::pair::CoordBoundTenantsRead::Unknown("unrecorded"),
+            active: &|| None,
+        };
+        assert_eq!(
+            heartbeat_bearer_scope_with(&nothing),
+            crate::auth::TenantScope::Device,
+            "no binding set"
+        );
+    }
+
+    /// The fake coord in the account hold's tests does not check
+    /// `Authorization`, so this pins the wiring: the `me/drain` read and the
+    /// hold's writes both present [`heartbeat_bearer_scope`], and neither goes
+    /// through the defaulting `attach_device_auth`.
+    #[test]
+    fn the_me_drain_read_and_the_hold_writes_present_the_heartbeat_bearer() {
+        let src = include_str!("coord_drain_state.rs");
+        let body_of = |sig: &str| -> &str {
+            let at = src.find(sig).unwrap_or_else(|| panic!("`{sig}` not found"));
+            let rest = src.get(at..).expect("a char boundary");
+            let end = rest.find("\n}\n").expect("the fn's closing brace");
+            rest.get(..end).expect("a char boundary")
+        };
+        for sig in [
+            "pub(crate) async fn read_me_drain(",
+            "pub(crate) async fn post_device_json(",
+        ] {
+            let body = body_of(sig);
+            assert!(
+                body.contains("attach_device_auth_for(")
+                    && body.contains("heartbeat_bearer_scope()"),
+                "`{sig}` must present heartbeat_bearer_scope() through attach_device_auth_for:\n{body}"
+            );
+            assert!(
+                !body.contains("attach_device_auth("),
+                "`{sig}` must not take the defaulting attach_device_auth:\n{body}"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Whether a drain's reason has been read
+    // -----------------------------------------------------------------------
+
+    fn drained(until: Option<DateTime<Utc>>, reason: Option<&str>) -> DrainObservation {
+        DrainObservation::Drained {
+            until,
+            reason: reason.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_drain_folded_only_from_the_heartbeat_has_no_reason_read() {
+        let mut tr = DrainTracker::new(t0());
+        assert!(!tr.reason_read(), "the boot state");
+        let until = Some(t0() + chrono::Duration::hours(2));
+        tr.observe(drained(until, None), t0());
+        assert!(
+            !tr.reason_read(),
+            "the register heartbeat carries no reason"
+        );
+    }
+
+    #[test]
+    fn a_me_drain_read_marks_the_reason_read_with_or_without_a_reason() {
+        let until = Some(t0() + chrono::Duration::hours(2));
+        for reason in [None, Some("operator: disk replacement")] {
+            let mut tr = DrainTracker::new(t0());
+            tr.observe(drained(until, None), t0());
+            tr.observe_read(drained(until, reason), t0());
+            assert!(tr.reason_read(), "{reason:?}");
+            assert!(matches!(
+                tr.state(),
+                CoordDrainState::Drained { reason: r, .. } if r.as_deref() == reason
+            ));
+        }
+        // A read that is the first fold of the drain marks it too.
+        let mut tr = DrainTracker::new(t0());
+        tr.observe_read(drained(None, None), t0());
+        assert!(tr.reason_read(), "an open-ended drain");
+    }
+
+    #[test]
+    fn a_register_heartbeat_of_the_same_drain_keeps_the_mark() {
+        let until = Some(t0() + chrono::Duration::hours(2));
+        let mut tr = DrainTracker::new(t0());
+        tr.observe_read(drained(until, None), t0());
+        tr.observe(drained(until, None), t0());
+        assert!(tr.reason_read());
+    }
+
+    #[test]
+    fn a_me_drain_read_that_serves_no_reason_drops_the_one_it_had() {
+        // A read is coord's answer now: a reason it stopped serving for the
+        // same `until` must not be carried forward and marked read (an own
+        // hold's stale prefix would otherwise force a read every tick).
+        let until = Some(t0() + chrono::Duration::hours(2));
+        let mut tr = DrainTracker::new(t0());
+        tr.observe_read(drained(until, Some("operator: disk replacement")), t0());
+        tr.observe_read(drained(until, None), t0());
+        assert!(tr.reason_read());
+        assert!(matches!(
+            tr.state(),
+            CoordDrainState::Drained { reason: None, .. }
+        ));
+        // The heartbeat path still carries a read reason forward.
+        let mut tr = DrainTracker::new(t0());
+        tr.observe_read(drained(until, Some("operator: disk replacement")), t0());
+        tr.observe(drained(until, None), t0());
+        assert!(matches!(
+            tr.state(),
+            CoordDrainState::Drained {
+                reason: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_moved_until_or_a_cleared_drain_forgets_the_mark() {
+        let until = Some(t0() + chrono::Duration::hours(2));
+        let mut tr = DrainTracker::new(t0());
+        tr.observe_read(drained(until, None), t0());
+        tr.observe(drained(Some(t0() + chrono::Duration::hours(3)), None), t0());
+        assert!(!tr.reason_read(), "the until moved: a different drain");
+        // Moving back is still a new drain, so the clear in `replace_state`
+        // must have run.
+        tr.observe(drained(until, None), t0());
+        assert!(
+            !tr.reason_read(),
+            "moved back to the first until: still unread"
+        );
+
+        let mut tr = DrainTracker::new(t0());
+        tr.observe_read(drained(until, None), t0());
+        tr.observe(DrainObservation::Clear, t0());
+        tr.observe(drained(until, None), t0());
+        assert!(
+            !tr.reason_read(),
+            "cleared then re-drained with the SAME until: a new drain, unread"
+        );
+    }
+
+    #[test]
+    fn a_miss_keeps_the_mark_until_the_one_that_turns_the_state_unknown() {
+        let until = Some(t0() + chrono::Duration::hours(2));
+        let mut tr = DrainTracker::new(t0());
+        tr.observe_read(drained(until, None), t0());
+        for _ in 1..MISSED_HEARTBEATS_TO_UNKNOWN {
+            tr.miss("x", t0());
+            assert!(tr.reason_read(), "a miss below the threshold");
+        }
+        tr.miss("x", t0());
+        assert!(matches!(tr.state(), CoordDrainState::Unknown { .. }));
+        assert!(!tr.reason_read());
+        // The same drain observed again by the heartbeat reads unread again.
+        tr.observe(drained(until, None), t0());
+        assert!(matches!(tr.state(), CoordDrainState::Drained { .. }));
+        assert!(!tr.reason_read(), "the Unknown in between forgot the read");
     }
 }
