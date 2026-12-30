@@ -11,11 +11,13 @@ use std::cell::{Cell, RefCell};
 
 use super::HarnessRequest;
 use super::{
-    claim_gate_dispatch, claim_if_spawn_ready, classify_claim_send_error, claude_cli_readiness,
+    account_readiness_for_harness, claim_dispatch_dispatch, claim_gate_dispatch,
+    claim_if_spawn_ready, classify_claim_send_error, claude_cli_readiness,
     cli_readiness_for_harness, defer_continuation_unclaimed, failed_spawn_disposition,
-    headless_spawn_error, presentation_claude_bin, pty_spawn_error, send_continuation_claim,
-    settle_failed_gate_spawn, spawn_refusal_of, ClaimSent, CliReadiness, ConsumeTarget,
-    FailedSpawnDisposition, PreClaim, Presentation, SpawnDecision, SpawnReadiness, SpawnRefusal,
+    headless_spawn_error, presentation_claude_bin, pty_spawn_error, release_dispatch_dispatch,
+    release_gate_dispatch, send_continuation_claim, settle_failed_gate_spawn, spawn_refusal_of,
+    AccountReadiness, ClaimSent, CliReadiness, ConsumeTarget, FailedSpawnDisposition, PreClaim,
+    Presentation, SpawnDecision, SpawnReadiness, SpawnRefusal,
 };
 use crate::resource_guard::{GateObservation, LaneMetric, SpawnGate};
 use crate::terminal::pane_io::{probe_launchable, ExecFault};
@@ -43,6 +45,7 @@ fn ready() -> SpawnReadiness {
     SpawnReadiness {
         resource: SpawnGate::Proceed,
         cli: CliReadiness::Ready,
+        account: AccountReadiness::Ready,
     }
 }
 
@@ -180,6 +183,7 @@ async fn a_tripped_resource_lane_defers_before_the_claim_and_releases_the_dispat
             SpawnReadiness {
                 resource: gate,
                 cli: CliReadiness::Ready,
+                account: AccountReadiness::Ready,
             },
         )
         .await;
@@ -212,6 +216,7 @@ async fn an_unlaunchable_cli_defers_before_the_claim_with_its_fault() {
             SpawnReadiness {
                 resource: SpawnGate::Proceed,
                 cli: CliReadiness::Unlaunchable(fault),
+                account: AccountReadiness::Ready,
             },
         )
         .await;
@@ -230,6 +235,7 @@ async fn an_unresolved_cli_defers_on_unix() {
         SpawnReadiness {
             resource: SpawnGate::Proceed,
             cli: claude_cli_readiness("claude", &probe_launchable),
+            account: AccountReadiness::Ready,
         },
     )
     .await;
@@ -250,6 +256,7 @@ async fn an_unresolved_cli_proceeds_on_windows() {
         SpawnReadiness {
             resource: SpawnGate::Proceed,
             cli: claude_cli_readiness("claude", &probe_launchable),
+            account: AccountReadiness::Ready,
         },
     )
     .await;
@@ -266,6 +273,7 @@ async fn a_real_cli_file_is_probed_by_the_production_predicate() {
     let readiness = SpawnReadiness {
         resource: SpawnGate::Proceed,
         cli: claude_cli_readiness(&exec, &probe_launchable),
+        account: AccountReadiness::Ready,
     };
     let (result, claims, _) = run_pre_claim(
         ConsumeTarget::Gate(uuid::Uuid::now_v7(), 0),
@@ -285,6 +293,7 @@ async fn a_real_cli_file_is_probed_by_the_production_predicate() {
     let readiness = SpawnReadiness {
         resource: SpawnGate::Proceed,
         cli: claude_cli_readiness(&exec, &probe_launchable),
+        account: AccountReadiness::Ready,
     };
     let (_, claims, stamps) = run_pre_claim(
         ConsumeTarget::Gate(uuid::Uuid::now_v7(), 0),
@@ -323,6 +332,7 @@ async fn a_ready_gate_claims_exactly_once_and_the_legacy_path_is_never_checked()
         SpawnReadiness {
             resource: SpawnGate::Critical(threads_observation()),
             cli: CliReadiness::Unlaunchable(ExecFault::NotFound),
+            account: AccountReadiness::Ready,
         },
     )
     .await;
@@ -668,4 +678,231 @@ fn the_pre_claim_load_deferral_records_a_deferred_continuation() {
     assert!(arm.contains("resource.tripped()"));
     assert!(arm.contains("StopKind::DeferredContinuation"));
     assert!(arm.contains("WhatClass::GateContinuation"));
+}
+
+// ---------------------------------------------------------------------------
+// The account lane (plan
+// `2026-11-03-a-runner-with-no-logged-in-claude-account-keeps-an-open-agent-lane-so-coord-burns-spawns-on-it`
+// Phase 2). The deferring tests hold an isolated ambient: the stamp carries
+// the instance name, which the fixture leaves unset (`primary`).
+// ---------------------------------------------------------------------------
+
+const NO_ACCOUNT_STAMP: &str = "no_authenticated_account:primary";
+
+fn no_account() -> SpawnReadiness {
+    SpawnReadiness {
+        account: AccountReadiness::NoValidAccount,
+        ..ready()
+    }
+}
+
+#[tokio::test]
+async fn a_gate_with_no_account_defers_before_its_claim_and_releases_the_dispatch() {
+    let _amb = crate::test_env::isolated_ambient();
+    let gate_id = uuid::Uuid::now_v7();
+    assert!(claim_gate_dispatch(gate_id), "the dispatcher claims the id");
+
+    let (result, claims, stamps) =
+        run_pre_claim(ConsumeTarget::Gate(gate_id, 0), "/x/claude", no_account()).await;
+
+    assert_eq!(claims, 0, "a missing account must not post the claim");
+    assert_eq!(stamps, vec![NO_ACCOUNT_STAMP.to_string()]);
+    assert_eq!(
+        result,
+        PreClaim::Deferred {
+            stamp: NO_ACCOUNT_STAMP.to_string()
+        }
+    );
+    assert!(
+        claim_gate_dispatch(gate_id),
+        "the deferral must release the in-process claim so a re-delivery dispatches"
+    );
+    release_gate_dispatch(gate_id);
+}
+
+/// The stamp names the instance, as the refusal's detail does.
+#[tokio::test]
+async fn the_no_account_stamp_names_a_secondary_instance() {
+    let _amb = crate::test_env::isolated_ambient();
+    std::env::set_var("QONTINUI_INSTANCE_NAME", "test-9877");
+    let (_, claims, stamps) = run_pre_claim(
+        ConsumeTarget::Gate(uuid::Uuid::now_v7(), 0),
+        "/x/claude",
+        no_account(),
+    )
+    .await;
+    assert_eq!(claims, 0);
+    assert_eq!(
+        stamps,
+        vec!["no_authenticated_account:test-9877".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn a_unit_dispatch_with_no_account_is_released_without_a_claim() {
+    let _amb = crate::test_env::isolated_ambient();
+    let dispatch_id = uuid::Uuid::now_v7();
+    assert!(
+        claim_dispatch_dispatch(dispatch_id),
+        "the dispatcher claims the id"
+    );
+
+    let (result, claims, stamps) = run_pre_claim(
+        ConsumeTarget::Dispatch(dispatch_id),
+        "/x/claude",
+        no_account(),
+    )
+    .await;
+
+    assert_eq!(claims, 0);
+    assert_eq!(stamps.len(), 1, "it goes through the deferral poster");
+    assert!(matches!(result, PreClaim::Deferred { .. }), "{result:?}");
+    assert!(
+        claim_dispatch_dispatch(dispatch_id),
+        "the deferral must release the in-process claim"
+    );
+    release_dispatch_dispatch(dispatch_id);
+}
+
+/// The legacy target has no re-delivery, so a deferral would be a silent drop.
+#[tokio::test]
+async fn the_legacy_target_passes_through_with_no_account() {
+    let (result, claims, stamps) =
+        run_pre_claim(ConsumeTarget::None, "/x/claude", no_account()).await;
+    assert_eq!((claims, stamps.len()), (0, 0));
+    assert_eq!(result, PreClaim::Ready { decision: None });
+}
+
+#[tokio::test]
+async fn a_gate_whose_account_reads_ready_claims_exactly_once() {
+    let readiness = SpawnReadiness {
+        account: account_readiness_for_harness(None, || true).await,
+        ..ready()
+    };
+    let (result, claims, stamps) = run_pre_claim(
+        ConsumeTarget::Gate(uuid::Uuid::now_v7(), 0),
+        "/x/claude",
+        readiness,
+    )
+    .await;
+    assert_eq!((claims, stamps.len()), (1, 0));
+    assert_eq!(
+        result,
+        PreClaim::Ready {
+            decision: Some(SpawnDecision::Spawn)
+        }
+    );
+}
+
+/// A continuation that names a harness never execs `claude`, so a runner with
+/// no Claude account still claims it, and the account is not read at all. The
+/// control is the same read with no harness.
+#[tokio::test]
+async fn a_harness_continuation_claims_with_no_claude_account() {
+    for harness in [
+        HarnessRequest::Acp("codex".to_string()),
+        HarnessRequest::Unreadable("{}".to_string()),
+    ] {
+        let read = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = read.clone();
+        let account = account_readiness_for_harness(Some(&harness), move || {
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+            false
+        })
+        .await;
+        assert!(!read.load(std::sync::atomic::Ordering::SeqCst));
+        let (_, claims, stamps) = run_pre_claim(
+            ConsumeTarget::Gate(uuid::Uuid::now_v7(), 0),
+            "/x/claude",
+            SpawnReadiness { account, ..ready() },
+        )
+        .await;
+        assert_eq!((claims, stamps.len()), (1, 0), "{harness:?}");
+    }
+    assert_eq!(
+        account_readiness_for_harness(None, || false).await,
+        AccountReadiness::NoValidAccount
+    );
+}
+
+/// Load, then the CLI, then the account: the first failing lane is the stamp.
+#[tokio::test]
+async fn a_load_or_cli_fault_is_stamped_ahead_of_a_missing_account() {
+    let _amb = crate::test_env::isolated_ambient();
+    for (readiness, want_head) in [
+        (
+            SpawnReadiness {
+                resource: SpawnGate::Critical(threads_observation()),
+                ..no_account()
+            },
+            "thread_pressure:critical:",
+        ),
+        (
+            SpawnReadiness {
+                cli: CliReadiness::Unlaunchable(ExecFault::NotFound),
+                ..no_account()
+            },
+            "claude_cli_unavailable:enoent",
+        ),
+    ] {
+        let (_, claims, stamps) = run_pre_claim(
+            ConsumeTarget::Gate(uuid::Uuid::now_v7(), 0),
+            "/x/claude",
+            readiness,
+        )
+        .await;
+        assert_eq!(claims, 0);
+        assert_eq!(stamps.len(), 1);
+        assert!(stamps[0].starts_with(want_head), "stamp {:?}", stamps[0]);
+    }
+}
+
+/// The read is blocking I/O, so it leaves the async worker. One that panicked
+/// is no evidence about the accounts, so it proceeds to the claim.
+#[tokio::test]
+async fn the_account_read_runs_off_the_worker_and_a_panicked_read_proceeds() {
+    let worker = std::thread::current().id();
+    assert_eq!(
+        account_readiness_for_harness(None, move || std::thread::current().id() != worker).await,
+        AccountReadiness::Ready,
+        "the read ran on the async worker"
+    );
+    assert_eq!(
+        account_readiness_for_harness(None, || panic!("the read blew up")).await,
+        AccountReadiness::Ready
+    );
+}
+
+/// The production call hands the real account verdict to the readiness it
+/// claims on. The tests above drive the pure parts; a call site passing a
+/// constant would leave every one of them green. Comments and whitespace are
+/// dropped first, so a commented-out read does not satisfy the pin.
+#[test]
+fn the_gate_continuation_reads_the_account_and_passes_it_to_its_claim() {
+    let body: String = source_fn_body(
+        include_str!("../agent_runtime.rs"),
+        "async fn run_gate_continuation_inner(",
+    )
+    .lines()
+    .map(|line| line.split_once("//").map_or(line, |(code, _)| code))
+    .flat_map(str::chars)
+    .filter(|c| !c.is_whitespace())
+    .collect();
+    let at = |needle: &str| {
+        assert_eq!(body.matches(needle).count(), 1, "exactly one `{needle}`");
+        body.find(needle).unwrap_or_default()
+    };
+    let authorized = at("crate::agent_authorization::authorize_spawn(");
+    let read = at(
+        "letaccount_readiness=account_readiness_for_harness(payload.harness.as_ref(),\
+         crate::ai_provider::spawn_account_ready,).await;",
+    );
+    let claim = at("claim_if_spawn_ready(");
+    let passed = at("account:account_readiness,");
+    let poster = at("post_continuation_claim(");
+    assert!(authorized < read && read < claim, "read before the claim");
+    assert!(
+        claim < passed && passed < poster,
+        "the verdict is in the readiness the claim is decided on"
+    );
 }

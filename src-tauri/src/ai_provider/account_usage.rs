@@ -166,25 +166,7 @@ const _: () = assert!(BURST_WINDOW.as_secs() <= HANDOFF_WINDOW.as_secs());
 /// effective mode is `Manual`, no dirs are configured, or no account is
 /// credential-valid.
 pub fn pick_best_account() -> Option<String> {
-    // Subscription accounts are off while a model gateway is declared: there
-    // is nothing to pick between (`crate::model_gateway`).
-    if crate::model_gateway::gateway_declared() {
-        return None;
-    }
-    // The EFFECTIVE mode — the local roster/settings mode resolved against the
-    // fleet's `account_selection_mode` policy and this machine's pin — never
-    // the raw settings field: the spawn path (`config::get_effective_config_dir`)
-    // and the per-device account report read the same resolver, so the picker
-    // cannot rotate under one mode while the spawn honours another.
-    let mode = crate::claude_accounts::effective_selection_mode();
-    if mode == AccountSelectionMode::Manual {
-        return None;
-    }
-
-    let config_dirs = settings::get_claude_config_dirs();
-    if config_dirs.is_empty() {
-        return None;
-    }
+    let (mode, config_dirs) = pickable_roster()?;
 
     let chosen = match mode {
         AccountSelectionMode::WeightedRandom => {
@@ -227,6 +209,53 @@ pub fn pick_best_account() -> Option<String> {
     };
 
     publish_pick(chosen)
+}
+
+/// The mode and roster an auto pick chooses from, or `None` when nothing may be
+/// picked: a model gateway is declared, the effective mode is `Manual`, or no
+/// dirs are configured. Shared by [`pick_best_account`] and
+/// [`first_credentialed_account`] so the two cannot disagree on when a pick
+/// applies.
+fn pickable_roster() -> Option<(AccountSelectionMode, Vec<String>)> {
+    // Subscription accounts are off while a model gateway is declared: there
+    // is nothing to pick between (`crate::model_gateway`).
+    if crate::model_gateway::gateway_declared() {
+        return None;
+    }
+    // The EFFECTIVE mode — the local roster/settings mode resolved against the
+    // fleet's `account_selection_mode` policy and this machine's pin — never
+    // the raw settings field: the spawn path (`config::get_effective_config_dir`)
+    // and the per-device account report read the same resolver, so the picker
+    // cannot rotate under one mode while the spawn honours another.
+    let mode = crate::claude_accounts::effective_selection_mode();
+    if mode == AccountSelectionMode::Manual {
+        return None;
+    }
+
+    let config_dirs = settings::get_claude_config_dirs();
+    if config_dirs.is_empty() {
+        return None;
+    }
+    Some((mode, config_dirs))
+}
+
+/// The first roster dir that holds live credentials: whether
+/// [`pick_best_account`] would find an account, without picking one. It
+/// publishes nothing, draws nothing and logs no pick, so a readiness read never
+/// moves the displayed account.
+///
+/// `Some` exactly when [`pick_best_account`] would answer `Some`: every mode
+/// filters on `has_valid_credentials` alone and falls back to a cooled or
+/// exhausted account rather than to none. WHICH dir comes back is not the pick,
+/// so a spawn must never run under this one.
+///
+/// Like any credential check, it can start a deduplicated, backed-off background
+/// token refresh for a login near or past expiry.
+pub(crate) fn first_credentialed_account() -> Option<String> {
+    let (_mode, config_dirs) = pickable_roster()?;
+    config_dirs
+        .into_iter()
+        .find(|d| super::oauth_refresh::has_valid_credentials(d))
 }
 
 /// Publish one pick to `RESOLVED_CONFIG_DIR` and hand the SAME value back to

@@ -475,6 +475,61 @@ pub fn get_effective_config_dir_for(
     }
 }
 
+/// The refusal a Claude spawn seam raises when it would otherwise start a
+/// `claude` that dies with `401 ... Please run /login`, or `None` when the spawn
+/// may proceed. `selected_config_dir` is the seam's own resolved dir: `None`
+/// there leaves `CLAUDE_CONFIG_DIR` unset, which is safe only when the ambient
+/// default location holds a live login.
+///
+/// The detail is a WIRE value: a gate continuation's caller posts it as
+/// `spawn_failed: <detail>` and coord's re-drive classifier reads it, so it
+/// stays byte-identical.
+///
+/// Blocking (file reads, and a Keychain subprocess on macOS). The four agent
+/// spawn seams call it inline from async fns, as they did before it was one
+/// helper.
+pub fn spawn_account_refusal(selected_config_dir: Option<&str>) -> Option<String> {
+    if selected_config_dir.is_some()
+        || super::oauth_refresh::default_location_has_valid_credentials()
+    {
+        return None;
+    }
+    let instance = crate::instance::instance_name().unwrap_or_else(|| "primary".to_string());
+    Some(format!(
+        "no authenticated Claude account on this runner — run /login (instance={instance})"
+    ))
+}
+
+/// Would a session spawned on this runner right now land on a credential-valid
+/// account? `false` means [`spawn_account_refusal`] would refuse it.
+///
+/// The spawn's own predicate ([`resolve_spawn_account_choice`] with no caller
+/// choice, then the refusal), with
+/// [`first_credentialed_account`](super::account_usage::first_credentialed_account)
+/// in place of the pick: asking publishes nothing, draws nothing and logs no
+/// pick. A first `/login` into a roster dir reads ready on the next call.
+///
+/// A declared or unresolved model gateway reads ready: subscription accounts
+/// are off there, so the account is not what would stop the spawn. An
+/// unresolved one is stopped elsewhere: the headless seam refuses it
+/// ([`crate::model_gateway::spawn_refusal`]), and a terminal session runs under
+/// the gateway config dir, whose settings route nowhere. The one `true` that
+/// [`spawn_account_refusal`] can still refuse is a gateway whose config dir
+/// cannot be resolved at all, which leaves the spawn no dir.
+///
+/// The credential check can start a background token refresh for a login near or
+/// past expiry (deduplicated and backed off, as for a spawn); it never waits for
+/// one. Blocking, like the refusal: call it on the blocking pool.
+pub fn spawn_account_ready() -> bool {
+    if crate::model_gateway::gateway_declared() {
+        return true;
+    }
+    let cli = settings::get_ai_settings().claude_cli;
+    let resolved =
+        resolve_spawn_account_choice(&cli, None, super::account_usage::first_credentialed_account);
+    spawn_account_refusal(resolved.dir.as_deref()).is_none()
+}
+
 /// Mark an account as rate-limited with the default cooldown duration.
 ///
 /// Used by paths that don't have access to a precise `Retry-After` value
