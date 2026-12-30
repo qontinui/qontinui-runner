@@ -4720,7 +4720,9 @@ impl Default for WorldStateVerifierSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MonitorDescriptor {
-    /// 0-based index into Tauri's `available_monitors()` list.
+    /// 0-based index into Tauri's `available_monitors()` list. On Linux/X11
+    /// this is not necessarily the `GET /monitors` index, which follows the
+    /// automation library's order (`screen::library_order`).
     Index { index: usize },
     /// Spatial role: "primary", "left", "right", "center".
     /// Resolved against the same labeling logic the runner uses
