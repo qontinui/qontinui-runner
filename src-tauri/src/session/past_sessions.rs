@@ -467,7 +467,7 @@ fn past_from_snapshot(s: &SnapshotSession, finder: &TranscriptFinder) -> PastSes
 /// pruned.
 enum Source {
     Registry(Box<TerminalSessionRecord>),
-    Snapshot(SnapshotSession),
+    Snapshot(Box<SnapshotSession>),
 }
 
 impl Source {
@@ -575,7 +575,7 @@ fn list_sources(
     let mut by_id: HashMap<String, Source> = HashMap::new();
     for source in snapshots
         .into_iter()
-        .map(Source::Snapshot)
+        .map(|s| Source::Snapshot(Box::new(s)))
         .chain(records.into_iter().map(|r| Source::Registry(Box::new(r))))
     {
         by_id.insert(source.id().to_string(), source);
@@ -814,11 +814,15 @@ mod tests {
         opts: &PastSessionsOpts,
     ) -> Vec<PastSession> {
         let mut by_id: HashMap<String, PastSession> = HashMap::new();
-        for source in snapshots.iter().cloned().map(Source::Snapshot).chain(
-            records
-                .iter()
-                .map(|r| Source::Registry(Box::new(r.clone()))),
-        ) {
+        for source in snapshots
+            .iter()
+            .map(|s| Source::Snapshot(Box::new(s.clone())))
+            .chain(
+                records
+                    .iter()
+                    .map(|r| Source::Registry(Box::new(r.clone()))),
+            )
+        {
             by_id.insert(source.id().to_string(), enriched(&source));
         }
         let mut out: Vec<PastSession> = by_id.into_values().collect();
