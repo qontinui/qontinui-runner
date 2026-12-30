@@ -924,8 +924,14 @@ class QontinuiExecutor(
 
             self.event_manager.emit_event(EventType.EXECUTION_RESUMED, {"paused": False})
 
-    def navigate_to_state(self, target_state_id: str) -> dict[str, Any]:
-        """Navigate to a target state via navigation API."""
+    def navigate_to_state(
+        self, target_state_id: str, monitor_index: int | None = None
+    ) -> dict[str, Any]:
+        """Navigate to a target state via navigation API.
+
+        ``monitor_index`` is the monitor to search for an image that is not
+        configured to be on one; None searches all monitors.
+        """
         self.event_manager.emit_log(
             "info", f"[NAVIGATE] navigate_to_state called: {target_state_id}"
         )
@@ -957,7 +963,7 @@ class QontinuiExecutor(
 
             # Navigate
             try:
-                result = navigation_api.open_state(target_state_id)
+                result = navigation_api.open_states([target_state_id], monitor_index)
 
                 # Update node status
                 success = result.get("success", False) if isinstance(result, dict) else result
@@ -1207,7 +1213,7 @@ class QontinuiExecutor(
         state_id = params.get("target_state_id") or params.get("state_id")
         if not state_id:
             return {"success": False, "error": "target_state_id (or state_id) is required"}
-        return self.navigate_to_state(state_id)
+        return self.navigate_to_state(state_id, params.get("monitor_index"))
 
     def _start_async_loop(self):
         """Start the async event loop in a background thread."""

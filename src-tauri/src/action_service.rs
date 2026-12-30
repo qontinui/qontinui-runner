@@ -432,7 +432,7 @@ impl UnifiedActionService {
     /// # Arguments
     /// * `state_id` - The target state ID to navigate to
     /// * `config` - Optional additional configuration parameters
-    /// * `monitor_index` - Optional monitor index (defaults to 0)
+    /// * `monitor_index` - Optional monitor index (None searches all monitors)
     /// * `timeout_seconds` - Optional maximum time to wait for completion (None = no timeout)
     ///
     /// # Returns
@@ -459,22 +459,7 @@ impl UnifiedActionService {
             .map(Duration::from_secs)
             .unwrap_or(Duration::from_secs(u64::MAX / 2));
 
-        // Build navigation parameters
-        let mut params = serde_json::json!({
-            "target_state_id": state_id,
-            "monitor_index": monitor_index.unwrap_or(0)
-        });
-
-        // Merge additional config if provided
-        if let Some(extra_config) = config {
-            if let (Some(params_obj), Some(config_obj)) =
-                (params.as_object_mut(), extra_config.as_object())
-            {
-                for (key, value) in config_obj {
-                    params_obj.insert(key.clone(), value.clone());
-                }
-            }
-        }
+        let params = navigate_to_state_params(state_id, config, monitor_index);
 
         let state_id_clone = state_id.to_string();
         let app_state = self.app_state.clone();
@@ -724,9 +709,49 @@ pub async fn load_config_from_storage(
     Ok(summary)
 }
 
+/// Parameters of the executor's `navigate_to_state` command.
+///
+/// `monitor_index` is left out when the caller named none: the executor then
+/// searches all monitors.
+fn navigate_to_state_params(
+    state_id: &str,
+    config: Option<&serde_json::Value>,
+    monitor_index: Option<i32>,
+) -> serde_json::Value {
+    let mut params = serde_json::Map::new();
+    params.insert("target_state_id".to_string(), state_id.into());
+    if let Some(index) = monitor_index {
+        params.insert("monitor_index".to_string(), index.into());
+    }
+    // Merge additional config if provided
+    if let Some(config_obj) = config.and_then(|c| c.as_object()) {
+        for (key, value) in config_obj {
+            params.insert(key.clone(), value.clone());
+        }
+    }
+    params.into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigate_params_leave_out_an_absent_monitor_index() {
+        let params = navigate_to_state_params("Login", None, None);
+        assert_eq!(params, serde_json::json!({ "target_state_id": "Login" }));
+    }
+
+    #[test]
+    fn navigate_params_carry_a_given_monitor_index() {
+        for index in [0, 1] {
+            let params = navigate_to_state_params("Login", None, Some(index));
+            assert_eq!(
+                params,
+                serde_json::json!({ "target_state_id": "Login", "monitor_index": index })
+            );
+        }
+    }
 
     #[test]
     fn test_action_result_success() {
