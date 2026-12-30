@@ -54,6 +54,7 @@
 
 pub mod captured;
 pub mod dpi;
+pub mod library_order;
 pub mod monitor;
 
 pub use captured::{CapturedScreenshot, PixelSpace};

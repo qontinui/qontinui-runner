@@ -2,6 +2,7 @@
 //!
 //! Commands for querying executor status, detecting monitors, and managing input capture.
 
+use crate::screen::library_order::in_library_order;
 use tauri::{AppHandle, Manager, State};
 use tracing::{debug, info, warn};
 
@@ -109,6 +110,7 @@ pub fn get_monitors(app_handle: AppHandle) -> Result<CommandResponse, String> {
     let monitors = window
         .available_monitors()
         .map_err(|e| format!("Failed to get monitors: {}", e))?;
+    let monitors = in_library_order(monitors);
 
     // Get current monitor (primary)
     let current_monitor = window

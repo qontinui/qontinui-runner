@@ -6820,6 +6820,7 @@ dependencies = [
  "windows-core 0.58.0",
  "windows-sys 0.59.0",
  "winreg 0.55.0",
+ "x11rb",
  "xcap",
  "zbus 4.4.0",
  "zip",
