@@ -15,7 +15,7 @@
 //! courtesy backstop, documented as such in the settings UI copy.
 
 use once_cell::sync::Lazy;
-use regex::Regex;
+use regex::{Captures, Regex};
 
 /// Secret-redaction regex (plan §D11). Masks `key = value` / `key: value`
 /// fragments whose key looks like a credential, including the JSON-quoted
@@ -65,9 +65,11 @@ static PROXY_HEADER_RE: Lazy<Regex> = Lazy::new(|| {
 
 /// Bearer-token sweep: masks the token following a `Bearer` scheme keyword
 /// (`Authorization: Bearer eyJhbGci…`). The minimum-length bound keeps prose
-/// like "the bearer of" unmasked.
+/// like "the bearer of" unmasked. The keyword may also follow an escaped line
+/// break: raw transcript JSONL spells one as `\` + `n`, and that `n` is a word
+/// character, so there is no `\b` after it.
 static BEARER_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)\b(bearer)(\s+)([A-Za-z0-9\-._~+/=]{8,})")
+    Regex::new(r"(?i)(?:\b|\\[nrt])(bearer)(\s+)([A-Za-z0-9\-._~+/=]{8,})")
         .expect("bearer redaction regex is a valid literal")
 });
 
@@ -76,8 +78,10 @@ static BEARER_RE: Lazy<Regex> = Lazy::new(|| {
 /// `Bearer` keyword (plan
 /// `2026-10-14-permission-prompts-are-never-recorded-so-guard-rules-grow-on-anecdote`
 /// D6). The signature segment may be empty (an unsigned `alg: none` token).
+/// Group 1 is an escaped line break in front of the token (see [`BEARER_RE`]),
+/// which stays.
 static JWT_RE: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*")
+    Regex::new(r"(\b|\\[nrt])eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*")
         .expect("jwt redaction regex is a valid literal")
 });
 
@@ -243,7 +247,7 @@ pub fn redact_secrets(bytes: &[u8]) -> Vec<u8> {
     // it whole before the other sweeps keeps them from half-matching it.
     let masked = redact_pem(&text);
     let masked = mask_values(&masked);
-    let masked = JWT_RE.replace_all(&masked, MASK);
+    let masked = JWT_RE.replace_all(&masked, |caps: &Captures<'_>| format!("{}{MASK}", &caps[1]));
     masked.into_owned().into_bytes()
 }
 
@@ -335,8 +339,8 @@ fn redact_pem(text: &str) -> std::borrow::Cow<'_, str> {
     };
     let mut spans: Vec<(usize, usize)> = Vec::new();
     for (stripped, from, to) in views {
-        // Every span starts and ends on an ASCII byte (or a whole CSI), so
-        // both mapped ends are char boundaries of `text`.
+        // Every span starts and ends on a character (or a whole CSI), so both
+        // mapped ends are char boundaries of `text`.
         spans.extend(
             pem_spans(&stripped)
                 .into_iter()
@@ -1329,6 +1333,34 @@ mod tests {
             "{out:?}"
         );
         assert!(out.contains("\x1b[5;1Hdone"), "{out:?}");
+    }
+
+    #[test]
+    fn a_token_after_an_escaped_line_break_is_masked() {
+        let redact_str = |s: &str| String::from_utf8(redact_secrets(s.as_bytes())).unwrap();
+        let jwt = format!(
+            "eyJ{}.eyJ{}.{}",
+            "a".repeat(20),
+            "b".repeat(20),
+            "c".repeat(20)
+        );
+        let opaque = "d".repeat(24);
+        let key = format!("-----BEGIN RSA PRIVATE KEY-----\\n{}", "A".repeat(64));
+        for before in ["x", "x\\r", key.as_str()] {
+            for br in ["\\n", "\\\\n", "\n"] {
+                let out = redact_str(&format!("{before}{br}{jwt} end"));
+                assert!(!out.contains("eyJ"), "{before:?} {br:?}: {out}");
+                assert!(out.contains(&format!("{br}{MASK} end")), "{br:?}: {out}");
+                let out = redact_str(&format!("{before}{br}Bearer {opaque} end"));
+                assert!(!out.contains(&opaque), "{before:?} {br:?}: {out}");
+                assert!(
+                    out.contains(&format!("{br}Bearer {MASK} end")),
+                    "{br:?}: {out}"
+                );
+            }
+        }
+        // A word that merely ends in `n` is still no line break.
+        assert_eq!(redact_str(&format!("n{jwt}")), format!("n{jwt}"));
     }
 
     #[test]
