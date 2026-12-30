@@ -37,6 +37,8 @@ pub(crate) mod pi_cli;
 pub(crate) mod process;
 pub mod retry;
 pub(crate) mod routing;
+#[cfg(test)]
+mod spawn_account_tests;
 mod types;
 pub mod usage_probe;
 
@@ -52,8 +54,9 @@ pub use config::{
     account_known_exhausted, get_account_statuses, get_effective_config_dir,
     get_effective_config_dir_for, get_resolved_config_dir, mark_account_rate_limited_at_least,
     mark_account_rate_limited_with_duration, record_account_usage, resolve_spawn_account_choice,
-    rotate_account_on_rate_limit, set_resolved_config_dir, switch_to_account,
-    time_until_cooled_down, AccountChoice, ClaudeConfigDirSource, ResolvedSpawnAccount,
+    rotate_account_on_rate_limit, set_resolved_config_dir, spawn_account_ready,
+    spawn_account_refusal, switch_to_account, time_until_cooled_down, AccountChoice,
+    ClaudeConfigDirSource, ResolvedSpawnAccount,
 };
 pub use multimodal::{ContentBlock, ImageSource, MultimodalPrompt};
 pub use oneshot::{

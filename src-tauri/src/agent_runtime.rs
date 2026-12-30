@@ -8876,6 +8876,7 @@ fn spawn_authorization_stamp_reason(label: &str) -> String {
 /// | `thread_pressure:<severity>:<observed>_over_<limit>` | the machine is out of OS threads (`severity` = `warn` \| `critical`) | [`thread_pressure_stamp_reason`] |
 /// | `commit_pressure:<severity>:<observed>_under_<limit>` | the machine is short of free memory (bytes of free commit; `MemAvailable` off Windows) | [`commit_pressure_stamp_reason`] |
 /// | `claude_cli_unavailable:<enoent\|eacces\|not_on_path\|errno_N>` | the `claude` CLI this continuation would exec is not launchable — before the claim, or at the seam after a claim that never reached coord | [`claude_cli_unavailable_stamp_reason`] |
+/// | `no_authenticated_account:<instance>` | no Claude account on this runner is credential-valid, so the spawn would be refused after its claim | [`no_account_stamp_reason`] |
 /// | `device_drain:<class>` | coord holds this device drained | [`drain_stamp_reason`] |
 /// | `spawn_authorization_<label>` | the agent registry refused the spawn | [`spawn_authorization_stamp_reason`] |
 ///
@@ -9063,9 +9064,10 @@ fn first_line(msg: &str) -> String {
 /// inline. All follow `<class>:<detail>` (`duplicate_anchor:<tid>:work_identity=...`,
 /// `thread_pressure:<severity>:<observed>_over_<limit>`,
 /// `commit_pressure:<severity>:<observed>_under_<limit>`,
-/// `claude_cli_unavailable:<kind>`, `device_drain:<class>`)
-/// except `spawn_authorization_<label>`, which predates the grammar. Callers log their own
-/// human-readable line first, at the severity their verdict deserves.
+/// `claude_cli_unavailable:<kind>`, `no_authenticated_account:<instance>`,
+/// `device_drain:<class>`) except `spawn_authorization_<label>`, which predates
+/// the grammar. Callers log their own human-readable line first, at the
+/// severity their verdict deserves.
 async fn defer_continuation_unclaimed(
     consume_target: ConsumeTarget,
     device_id: uuid::Uuid,
@@ -9187,7 +9189,51 @@ fn cli_readiness_for_harness(
     }
 }
 
-/// The two local conditions the spawn seam refuses on, read immediately
+/// The stamp for a runner with no credential-valid Claude account:
+/// `no_authenticated_account:<instance>`, the same instance name the refusal's
+/// detail carries.
+fn no_account_stamp_reason(instance: &str) -> String {
+    format!("no_authenticated_account:{instance}")
+}
+
+/// Whether a session spawned here would land on a credential-valid account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccountReadiness {
+    Ready,
+    /// [`crate::ai_provider::spawn_account_refusal`] would refuse the spawn.
+    NoValidAccount,
+}
+
+/// The account half of the pre-claim readiness, given the continuation's
+/// requested `harness`: the rule of [`cli_readiness_for_harness`]. A
+/// continuation that names ANY harness never execs `claude`, so its account is
+/// not even read.
+///
+/// `read` is [`crate::ai_provider::spawn_account_ready`] in production. It is
+/// file I/O, and a Keychain subprocess on macOS, so it runs on the blocking
+/// pool. A read that did not finish says nothing about the accounts, so it is
+/// [`AccountReadiness::Ready`]: the spawn seam still refuses.
+async fn account_readiness_for_harness<R>(
+    harness: Option<&HarnessRequest>,
+    read: R,
+) -> AccountReadiness
+where
+    R: FnOnce() -> bool + Send + 'static,
+{
+    if harness.is_some() {
+        return AccountReadiness::Ready;
+    }
+    match spawn_blocking_tracked(read).await {
+        Ok(true) => AccountReadiness::Ready,
+        Ok(false) => AccountReadiness::NoValidAccount,
+        Err(e) => {
+            warn!("agent_runtime: the account readiness read did not finish ({e}); proceeding");
+            AccountReadiness::Ready
+        }
+    }
+}
+
+/// The three local conditions the spawn path refuses on, read immediately
 /// before the consume claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SpawnReadiness {
@@ -9196,6 +9242,8 @@ struct SpawnReadiness {
     resource: crate::resource_guard::SpawnGate,
     /// The resolved CLI's launchability ([`claude_cli_readiness`]).
     cli: CliReadiness,
+    /// Whether an account could run it ([`account_readiness_for_harness`]).
+    account: AccountReadiness,
 }
 
 /// A readiness failure: the stamp coord groups on, and the sentence the log
@@ -9206,9 +9254,10 @@ struct ReadinessDeferral {
     why: String,
 }
 
-/// PURE: does `readiness` defer this continuation? Load first (any tripped
-/// severity defers — the queue doctrine on [`evaluate_continuation_guard`]),
-/// then the CLI.
+/// Does `readiness` defer this continuation? Load first (any tripped severity
+/// defers — the queue doctrine on [`evaluate_continuation_guard`]), then the
+/// CLI, then the account. PURE but for the instance name the account stamp
+/// carries.
 fn spawn_readiness_deferral(
     readiness: &SpawnReadiness,
     claude_bin: &str,
@@ -9219,7 +9268,7 @@ fn spawn_readiness_deferral(
             why: observation.clause(severity),
         });
     }
-    match readiness.cli {
+    let cli = match readiness.cli {
         CliReadiness::Ready => None,
         CliReadiness::Unlaunchable(fault) => Some(ReadinessDeferral {
             stamp: claude_cli_unavailable_stamp_reason(CliFault::Exec(fault)),
@@ -9229,6 +9278,21 @@ fn spawn_readiness_deferral(
             ),
         }),
         CliReadiness::Unresolved => unresolved_cli_deferral(claude_bin),
+    };
+    cli.or_else(|| account_deferral(readiness.account))
+}
+
+fn account_deferral(account: AccountReadiness) -> Option<ReadinessDeferral> {
+    match account {
+        AccountReadiness::Ready => None,
+        AccountReadiness::NoValidAccount => {
+            let instance =
+                crate::instance::instance_name().unwrap_or_else(|| "primary".to_string());
+            Some(ReadinessDeferral {
+                stamp: no_account_stamp_reason(&instance),
+                why: "no authenticated Claude account on this runner; run /login".to_string(),
+            })
+        }
     }
 }
 
@@ -9264,9 +9328,9 @@ enum PreClaim {
 ///
 /// Why here: a gate continuation that is claimed and then refused at the spawn
 /// seam is recorded `spawn_failed` — the claim is what burns it (coord finding
-/// `baf7fd74`). The two seam refusals (the resource guard, an unlaunchable
-/// `claude`) are LOCAL conditions, so like every other local guard they are
-/// checked BEFORE the claim and defer UNCLAIMED, stamped, through
+/// `baf7fd74`). The spawn path's refusals (the resource guard, an unlaunchable
+/// `claude`, no credential-valid account) are LOCAL conditions, so like every
+/// other local guard they are checked BEFORE the claim and defer UNCLAIMED, stamped, through
 /// [`defer_continuation_unclaimed`]. This is the latest point that is still
 /// before the claim, so the check-to-claim gap is as small as it can be — it
 /// narrows the race with the seam, it does not remove it (see
@@ -9876,6 +9940,11 @@ async fn run_gate_continuation_inner(
         &crate::terminal::pane_io::probe_launchable,
     );
     let cli_readiness = cli_readiness_for_harness(payload.harness.as_ref(), cli_readiness);
+    let account_readiness = account_readiness_for_harness(
+        payload.harness.as_ref(),
+        crate::ai_provider::spawn_account_ready,
+    )
+    .await;
 
     // Step 1c + 2: spawn readiness, then CLAIM-before-spawn (only with a
     // gate_id / coord configured). The claim is posted AFTER every local guard
@@ -9895,6 +9964,7 @@ async fn run_gate_continuation_inner(
         SpawnReadiness {
             resource: resource.clone(),
             cli: cli_readiness,
+            account: account_readiness,
         },
         |gate_id| post_continuation_claim(gate_id, device_id),
         |stamp| defer_continuation_unclaimed(consume_target, device_id, stamp),
@@ -9905,7 +9975,8 @@ async fn run_gate_continuation_inner(
             // A LOAD deferral is a pressure stop like step 1's, so it reaches
             // coord's pressure-stop ledger. Recorded here, at the production
             // call site, rather than inside `claim_if_spawn_ready`, whose unit
-            // tests drive tripped lanes. A CLI deferral is not a load stop.
+            // tests drive tripped lanes. A CLI or account deferral is not a
+            // load stop.
             if let Some((severity, observation)) = resource.tripped() {
                 crate::pressure_stop::record_observation(
                     crate::pressure_stop::StopKind::DeferredContinuation,
@@ -10813,13 +10884,8 @@ async fn run_continuation_terminal(
     // `claude` that immediately dies with `401 ... Please run /login`, leaving a
     // dead terminal the operator can't diagnose. Abort with an actionable
     // reason so coord/the operator sees WHY instead of a blank 401 pane.
-    if selected_config_dir.is_none()
-        && !crate::ai_provider::oauth_refresh::default_location_has_valid_credentials()
+    if let Some(reason) = crate::ai_provider::spawn_account_refusal(selected_config_dir.as_deref())
     {
-        let instance = crate::instance::instance_name().unwrap_or_else(|| "primary".to_string());
-        let reason = format!(
-            "no authenticated Claude account on this runner — run /login (instance={instance})"
-        );
         warn!("agent_runtime: gate-continuation terminal aborted — {reason}");
         remove_unspawned_continuation(ctx, false, &reason).await;
         report_spawn_failed(agent_id, &reason, None, 0, None).await;
@@ -13571,13 +13637,8 @@ async fn run_condition_check_terminal(
         crate::session::spawn_prompt::delivery_unless_replacement(policy_delivery, &argv);
     let command = Some(argv);
 
-    if selected_config_dir.is_none()
-        && !crate::ai_provider::oauth_refresh::default_location_has_valid_credentials()
+    if let Some(reason) = crate::ai_provider::spawn_account_refusal(selected_config_dir.as_deref())
     {
-        let instance = crate::instance::instance_name().unwrap_or_else(|| "primary".to_string());
-        let reason = format!(
-            "no authenticated Claude account on this runner — run /login (instance={instance})"
-        );
         warn!("agent_runtime: condition-check aborted — {reason}");
         report_condition_run_failed(&payload, format!("spawn_failed: {reason}")).await;
         return Err(anyhow::anyhow!(reason));
@@ -16978,12 +17039,8 @@ pub(crate) async fn spawn_claude_child(
             Some(dir.to_string())
         }
         None => {
-            if !crate::ai_provider::oauth_refresh::default_location_has_valid_credentials() {
-                let instance =
-                    crate::instance::instance_name().unwrap_or_else(|| "primary".to_string());
-                return Err(anyhow::anyhow!(
-                    "no authenticated Claude account on this runner — run /login (instance={instance})"
-                ));
+            if let Some(reason) = crate::ai_provider::spawn_account_refusal(None) {
+                return Err(anyhow::anyhow!(reason));
             }
             // None + ambient default has live creds → inherit it (single-account
             // / unset-CLAUDE_CONFIG_DIR default — unchanged behavior).
