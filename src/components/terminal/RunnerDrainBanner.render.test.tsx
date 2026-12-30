@@ -1,11 +1,12 @@
 /**
- * RunnerDrainBanner, rendered — what the operator reads for each kind of drain.
- * The model's own cases are in `RunnerDrainBanner.test.tsx`; here only the Tauri
- * boundary is faked, so the snapshot takes the real path: the
- * `coord_drain_state_get` answer, the shared hook, the banner's markup.
+ * RunnerDrainBanner, rendered — what the operator reads while the lane is
+ * drained. The model's own cases are in `RunnerDrainBanner.test.tsx`; here the
+ * Tauri boundary (and the hook's poll timer) is faked and nothing else, so the
+ * snapshot takes the real path: the `coord_drain_state_get` answer, the shared
+ * hook, the banner's markup.
  */
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -34,6 +35,12 @@ async function bannerFor(over: Record<string, unknown>): Promise<string> {
 }
 
 describe("RunnerDrainBanner rendered", () => {
+  // The first import loads the banner's packages. Paid here, under the longer
+  // hook timeout, it cannot time out a test on a loaded machine.
+  beforeAll(async () => {
+    await import("./RunnerDrainBanner");
+  });
+
   beforeEach(() => {
     // The hook keeps its last snapshot and its poll in module state.
     vi.resetModules();
