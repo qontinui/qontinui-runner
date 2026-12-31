@@ -14,8 +14,8 @@ use super::CommandResponse;
 use crate::database::{CreateVerificationTestInput, TriggerPoint, VerificationTest};
 use crate::executor::{is_default_bridge_running_compartment, with_default_bridge_compartment};
 use crate::test_executor::{
-    execute_test, execute_test_suite, RepoTestConfig, TestCategory, TestDefinition,
-    TestExecutionResult, TestStatus, TestSuiteSummary, TestType, VisionConfig,
+    execute_test, execute_test_off_worker, execute_test_suite, RepoTestConfig, TestCategory,
+    TestDefinition, TestExecutionResult, TestStatus, TestSuiteSummary, TestType, VisionConfig,
 };
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 use serde::{Deserialize, Serialize};
@@ -536,7 +536,7 @@ pub async fn execute_test_by_id(
 
     // Convert to executor type and execute
     let test_def = db_test_to_definition(&test);
-    let exec_result = execute_test(&test_def);
+    let exec_result = execute_test_off_worker(test_def).await;
 
     // Persist the test result so it shows up in history.
     if let Err(e) = persist_test_result(db, &test.id, task_run_id.as_deref(), &exec_result).await {
@@ -594,7 +594,7 @@ pub async fn execute_tests_by_ids(
 
         // Execute test
         let test_def = db_test_to_definition(&test);
-        let exec_result = execute_test(&test_def);
+        let exec_result = execute_test_off_worker(test_def).await;
 
         // Persist the test result so it shows up in history.
         if let Err(e) =

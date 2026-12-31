@@ -80,7 +80,10 @@
 # 207 -> 206 (qontinui-runner#2920): claude_resume_sniff.rs is_claude_program's
 # unreviewed suffix list went with the move to CLI profiles; its successor,
 # cli_profile program_stem, is reviewed below as fallback_correct. A fall, held.
-unreviewed_ceiling = 206
+# 206 -> 204 (plan 2026-12-31-runner-3844-review-leftovers): the two rows of
+# playwright/executor.rs run_script_inline went with the function, which nothing
+# called. A fall, held.
+unreviewed_ceiling = 204
 
 # First triage pass (plan 2026-09-20-published-runner-parity-count-comes-from-a-run-not-from-reports Phase 4):
 # every supervisor_dependency, tenant_literal and machine_path key. The

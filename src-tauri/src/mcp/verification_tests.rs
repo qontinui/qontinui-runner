@@ -13,15 +13,17 @@ use std::sync::Arc;
 use tracing::{info, warn};
 
 use crate::commands::testing::{
-    execute_verification_test, execute_verification_test_suite, ExecuteTestResponse,
-    ExecuteTestSuiteRequest, ExecuteTestSuiteResponse,
+    execute_verification_test_suite, ExecuteTestResponse, ExecuteTestSuiteRequest,
+    ExecuteTestSuiteResponse,
 };
 use crate::database::pg::verification_tests::VerificationTestFilter;
 use crate::database::CreateVerificationTestInput;
 use crate::mcp::types::{api_error, ApiResponse, ApiState};
 use crate::test_executor::{
-    RepoTestConfig, TestCategory, TestDefinition, TestStatus, TestType, VisionConfig,
+    execute_test_off_worker, RepoTestConfig, TestCategory, TestDefinition, TestStatus, TestType,
+    VisionConfig,
 };
+use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 // ============================================================================
 // Types
@@ -157,11 +159,27 @@ pub async fn delete_test(
     }
 }
 
+fn run_died(e: tokio::task::JoinError) -> (StatusCode, Json<ApiResponse<()>>) {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(api_error(format!("The test run died: {e}"))),
+    )
+}
+
 /// Execute a verification test by ID
 pub async fn execute_test_by_id(
     State(state): State<Arc<ApiState>>,
     Path(id): Path<String>,
     Json(request): Json<ExecuteTestByIdRequest>,
+) -> Result<Json<ApiResponse<ExecuteTestResponse>>, (StatusCode, Json<ApiResponse<()>>)> {
+    // Detached: a client that disconnects during the run must not lose the result.
+    crate::spawn_off_worker::run_detached(run_and_store_test(state, id, request)).await
+}
+
+async fn run_and_store_test(
+    state: Arc<ApiState>,
+    id: String,
+    request: ExecuteTestByIdRequest,
 ) -> Result<Json<ApiResponse<ExecuteTestResponse>>, (StatusCode, Json<ApiResponse<()>>)> {
     // Get the test from PG
     let test = match state.app_state.pg_db.get_verification_test(&id).await {
@@ -188,8 +206,11 @@ pub async fn execute_test_by_id(
         test.name, test.test_type
     );
 
-    // Execute the test
-    let response = execute_verification_test(test_def);
+    let result = execute_test_off_worker(test_def).await;
+    let response = ExecuteTestResponse {
+        success: matches!(result.status, TestStatus::Passed),
+        result,
+    };
 
     // Persist the result so history/listing endpoints can see it.
     let exec = &response.result;
@@ -239,7 +260,9 @@ pub async fn execute_test_suite_handler(
         request.parallel
     );
 
-    let response = execute_verification_test_suite(request);
+    let response = spawn_blocking_tracked(move || execute_verification_test_suite(request))
+        .await
+        .map_err(run_died)?;
     Ok(Json(ApiResponse::success(response)))
 }
 

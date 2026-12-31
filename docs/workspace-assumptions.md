@@ -16,7 +16,7 @@ Dispositions: `unreviewed` (not yet triaged), `fallback_correct` (the assumption
 | `fleet_host_name` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `fleet_device_uuid` | 0 | 0 | 0 | 0 | 0 | 0 |
 | `plans_dir` | 34 | 35 | 34 | 0 | 0 | 0 |
-| `os_bound_tooling` | 135 | 136 | 95 | 39 | 1 | 0 |
+| `os_bound_tooling` | 133 | 134 | 93 | 39 | 1 | 0 |
 
 ## `repo_layout` (76 rows)
 
@@ -255,7 +255,7 @@ _No hits._
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `let existing = get_setting::<PathSettings>().plans_dir;` | 1 | unreviewed |
 | `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `update_setting::<PathSettings, _>(\|paths\| paths.plans_dir = Some(value.clone()))?;` | 1 | unreviewed |
 
-## `os_bound_tooling` (135 rows)
+## `os_bound_tooling` (133 rows)
 
 | file | symbol | excerpt | n | disposition |
 |---|---|---|---:|---|
@@ -332,8 +332,6 @@ _No hits._
 | `src/mcp/ui_bridge/screenshots.rs` | `read_capture_stream` | `cfg(windows)-only fn 'read_capture_stream' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |
 | `src/playwright/executor.rs` | `run_script` | `"Running Playwright via cmd.exe in dir {}: {}",` | 1 | unreviewed |
 | `src/playwright/executor.rs` | `run_script` | `.map_err(\|e\| format!("Failed to execute playwright via cmd.exe: {}", e))?` | 1 | unreviewed |
-| `src/playwright/executor.rs` | `run_script_inline` | `"Running inline Playwright via cmd.exe in dir {}: {}",` | 1 | unreviewed |
-| `src/playwright/executor.rs` | `run_script_inline` | `.map_err(\|e\| format!("Failed to execute playwright via cmd.exe: {}", e))?` | 1 | unreviewed |
 | `src/process_capture/manager.rs` | `expected_node_bin` | `.or_else(\|\| after.strip_suffix(".ps1"))` | 1 | unreviewed |
 | `src/process_capture/process_tree.rs` | `command_lines_for_pids_powershell` | `cfg(windows)-only fn 'command_lines_for_pids_powershell' has no cfg(not(windows)) sibling in this file` | 1 | fallback_correct — The Windows-only WMI command-line query, reached only through process_table's circuit when the in-process sysinfo cmd() read fails. Unix reads /proc/<pid>/cmdline in-process. |
 | `src/process_capture/process_tree.rs` | `parse_command_lines_json` | `cfg(windows)-only fn 'parse_command_lines_json' has no cfg(not(windows)) sibling in this file` | 1 | unreviewed |

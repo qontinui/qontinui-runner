@@ -881,22 +881,6 @@
     },
     {
       "class": "os_bound_tooling",
-      "file": "src/playwright/executor.rs",
-      "symbol": "run_script_inline",
-      "excerpt": "\"Running inline Playwright via cmd.exe in dir {}: {}\",",
-      "count": 1,
-      "disposition": "unreviewed"
-    },
-    {
-      "class": "os_bound_tooling",
-      "file": "src/playwright/executor.rs",
-      "symbol": "run_script_inline",
-      "excerpt": ".map_err(|e| format!(\"Failed to execute playwright via cmd.exe: {}\", e))?",
-      "count": 1,
-      "disposition": "unreviewed"
-    },
-    {
-      "class": "os_bound_tooling",
       "file": "src/process_capture/manager.rs",
       "symbol": "expected_node_bin",
       "excerpt": ".or_else(|| after.strip_suffix(\".ps1\"))",

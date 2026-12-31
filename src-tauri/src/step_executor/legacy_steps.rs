@@ -105,45 +105,6 @@ impl StepExecutor {
         }
     }
 
-    /// Run inline Playwright script content (for combined scripts)
-    ///
-    /// This runs script content directly without needing a script ID.
-    /// Used for combined setup+verification scripts.
-    #[tracing::instrument(
-        name = "playwright.test.inline",
-        skip(self, content),
-        fields(
-            test_name = %script_name,
-            content_length = %content.len(),
-            target_url = ?target_url
-        )
-    )]
-    pub(crate) async fn run_playwright_inline(
-        &self,
-        content: &str,
-        target_url: Option<&str>,
-        script_name: &str,
-    ) -> (bool, Option<String>, Option<String>) {
-        info!(
-            "Running inline Playwright script: {} ({} chars)",
-            script_name,
-            content.len()
-        );
-
-        // Run the inline script using the playwright executor
-        match crate::playwright::run_script_inline(content, target_url, script_name) {
-            Ok(result) => {
-                let error = if !result.passed {
-                    result.error.clone()
-                } else {
-                    None
-                };
-                (result.passed, error, None)
-            }
-            Err(e) => (false, Some(format!("Inline Playwright error: {}", e)), None),
-        }
-    }
-
     /// Execute a verification test by ID and return the full TestExecutionResult
     ///
     /// This provides rich details for verification phase context building.
@@ -199,8 +160,7 @@ impl StepExecutor {
             config: verification_test.config.clone(),
         };
 
-        // Execute the test (synchronous)
-        let result = test_executor::execute_test(&test_def);
+        let result = test_executor::execute_test_off_worker(test_def).await;
 
         Ok(result)
     }

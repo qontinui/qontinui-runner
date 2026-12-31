@@ -8480,7 +8480,8 @@ async fn post_spawn_outcome_via(
 /// load stall would post ~576 stamps per gate.
 const CONTINUATION_DEFERRED_STAMP_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// How long an attempt coord did NOT answer holds the gate's slot. Long enough
+/// How long an attempt coord did NOT answer, or answered with "try again" (408,
+/// 429), holds the gate's slot. Long enough
 /// that a failing stamp route costs each refused row one 5 s-bounded POST per
 /// two backstop re-lists rather than one per pass; short enough that a stamp
 /// lost to an outage is re-sent within minutes instead of the hour.
@@ -8499,8 +8500,8 @@ fn deferred_stamp_suppressed_until(
 /// Decide-and-record: should a deferred stamp be posted for `gate_id` at
 /// `now`? `true` at most once per [`CONTINUATION_DEFERRED_STAMP_INTERVAL`] per
 /// gate. A `true` takes the slot PROVISIONALLY for the whole interval;
-/// [`shorten_deferred_stamp_hold`] cuts that hold when coord never answered.
-/// Takes `now` as a parameter so the rate-limit window is unit-testable.
+/// [`shorten_deferred_stamp_hold`] cuts that hold when coord never answered,
+/// or answered 408 or 429. Takes `now` as a parameter so the rate-limit window is unit-testable.
 fn should_post_deferred_stamp(gate_id: uuid::Uuid, now: std::time::Instant) -> bool {
     let mut map = lock_recover(
         deferred_stamp_suppressed_until(),
@@ -8525,12 +8526,13 @@ fn should_post_deferred_stamp(gate_id: uuid::Uuid, now: std::time::Instant) -> b
 enum DeferredStampPost {
     /// coord recorded the stamp (2xx).
     Posted,
-    /// coord answered and refused (any 4xx, including the 404 of a coord that
-    /// has not deployed the route). Re-posting within the hour would get the
-    /// same answer, so it holds the hour like a success.
+    /// coord answered and refused (any 4xx but 408 and 429, including the 404 of
+    /// a coord that has not deployed the route). Re-posting within the hour would
+    /// get the same answer, so it holds the hour like a success.
     Rejected,
-    /// No answer worth counting: a transport error, a 5xx, a redirect, any
-    /// other status, or no coord base / client to send with. The slot is held
+    /// No answer worth counting: a transport error, a 5xx, a 408 or 429 (both
+    /// say "try again"), a redirect, any other status, or no coord base /
+    /// client to send with. The slot is held
     /// only for [`CONTINUATION_DEFERRED_STAMP_RETRY`].
     ///
     /// coord MAY still have recorded it (a timeout or a 504 after the write),
@@ -8544,6 +8546,7 @@ enum DeferredStampPost {
 fn classify_deferred_stamp_status(status: Option<u16>) -> DeferredStampPost {
     match status {
         Some(s) if (200..300).contains(&s) => DeferredStampPost::Posted,
+        Some(408 | 429) => DeferredStampPost::Unreached,
         Some(s) if (400..500).contains(&s) => DeferredStampPost::Rejected,
         _ => DeferredStampPost::Unreached,
     }
@@ -8571,8 +8574,8 @@ fn shorten_deferred_stamp_hold(gate_id: uuid::Uuid, claimed_at: std::time::Insta
 /// The rate-limited deferred stamp, the ONE place both halves meet: record
 /// provisionally ([`should_post_deferred_stamp`] — recording before the POST
 /// keeps concurrent deferrals for one gate from all posting at once), post, and
-/// settle the record by what the POST achieved. An attempt coord ANSWERED holds
-/// the hour; a [`DeferredStampPost::Unreached`] one holds only
+/// settle the record by what the POST achieved. An attempt coord recorded or
+/// refused holds the hour; a [`DeferredStampPost::Unreached`] one holds only
 /// [`CONTINUATION_DEFERRED_STAMP_RETRY`].
 async fn post_deferred_stamp_rate_limited(
     gate_id: uuid::Uuid,
@@ -8894,15 +8897,15 @@ fn spawn_authorization_stamp_reason(label: &str) -> String {
 /// lifecycle untouched (still pending, still re-deliverable) — it only gives
 /// coord an honest, queryable "a runner saw this and deferred it" signal.
 /// Rate-limited per gate via [`post_deferred_stamp_rate_limited`] (once per
-/// hour, for an attempt coord answered).
+/// hour, for an attempt coord recorded or refused).
 /// **Best-effort, but loud on loss**: a non-2xx or transport error is one
 /// `warn!` and we move on. A lost stamp is not cosmetic — coord's deferral
 /// escalation reads these stamps, so a silently failing post makes a stuck row
 /// look like one that was deferred once and is quietly waiting (plan
 /// `2026-10-09-a-re-listed-gate-continuation-is-silently-dropped-and-a-deferral-streak-has-no-clock`
 /// Phase 2). The success path stays `debug!`. Returns what the attempt achieved
-/// ([`DeferredStampPost`]), so an attempt coord never answered does not hold
-/// the hour.
+/// ([`DeferredStampPost`]), so an attempt coord neither recorded nor refused
+/// does not hold the hour.
 async fn post_continuation_deferred(
     gate_id: uuid::Uuid,
     device_id: uuid::Uuid,

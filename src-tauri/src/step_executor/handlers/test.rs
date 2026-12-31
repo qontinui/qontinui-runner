@@ -11,7 +11,7 @@ use super::{HandlerContext, StepHandler, StepHandlerResult};
 use crate::database::TestType as DbTestType;
 use crate::step_executor::ExecutionStepConfig;
 use crate::test_executor::{
-    execute_test, RepoTestConfig, TestCategory, TestDefinition, TestStatus,
+    execute_test_off_worker, RepoTestConfig, TestCategory, TestDefinition, TestStatus,
     TestType as ExecutorTestType, VisionConfig,
 };
 
@@ -145,8 +145,8 @@ impl TestHandler {
             config: verification_test.config.clone(),
         };
 
-        // Execute the test (synchronous call)
-        let result = execute_test(&test_def);
+        // Execute the test
+        let result = execute_test_off_worker(test_def).await;
 
         // Build result metadata
         let result_metadata = json!({
@@ -294,7 +294,7 @@ impl TestHandler {
         };
 
         // Execute the test
-        let result = execute_test(&test_def);
+        let result = execute_test_off_worker(test_def).await;
 
         // Build result metadata
         let result_metadata = json!({

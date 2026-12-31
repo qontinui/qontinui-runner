@@ -123,6 +123,35 @@ describe("finished pane scrollback", () => {
     expect(p.setScrollback).toHaveBeenCalledTimes(1);
   });
 
+  it("forgets the value once no pane is left to follow it", () => {
+    const p = pane("t1", true);
+    ingestTerminalWorkStatus({ finished: { t1: true } });
+    p.release();
+    expect(terminalFinished("t1")).toBeNull();
+    const next = pane("t1", false);
+    next.apply();
+    expect(next.setScrollback).not.toHaveBeenCalled();
+  });
+
+  it("forgets every terminal once the last pane goes, also one named after its own pane went", () => {
+    const first = pane("t1", true);
+    const last = pane("t2", true);
+    first.release();
+    ingestTerminalWorkStatus({ finished: { t1: true, t2: true } });
+    last.release();
+    expect(terminalFinished("t1")).toBeNull();
+    expect(terminalFinished("t2")).toBeNull();
+  });
+
+  it("keeps the value while another pane still follows it", () => {
+    const p = pane("t1", true);
+    const other = pane("t1", false);
+    ingestTerminalWorkStatus({ finished: { t1: true } });
+    p.release();
+    expect(terminalFinished("t1")).toBe(true);
+    expect(other.setScrollback.mock.calls).toEqual([[TRIMMED]]);
+  });
+
   it("is wired into the pane at mount, on hide and on the event", () => {
     const src = readFileSync(join(__dirname, "TerminalInstance.tsx"), "utf8");
     expect(src).toContain("watchTerminalFinished(terminalId, applyScrollbackCap)");

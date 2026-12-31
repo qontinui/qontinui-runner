@@ -119,6 +119,8 @@ impl SessionEntry {
         if let Some(why) = self.launcher.ended() {
             self.session.status = "exited".to_string();
             self.session.error = Some(why);
+        } else if self.session.status == "opening" && self.launcher.page_is_open() {
+            self.session.status = "launched".to_string();
         }
         self.session.clone()
     }
@@ -149,7 +151,8 @@ static SESSION_MANAGER: once_cell::sync::Lazy<HeadlessSessionManager> =
 const LAUNCHER_SCRIPT: &str = "scripts/headless-launcher.js";
 
 /// How long a launch may wait for the page to open, or for the reason why it
-/// does not. After that, only the list of sessions shows the reason.
+/// does not. After that the launch answers `opening`, and only the list of
+/// sessions shows that the page opened, or the reason.
 const OPEN_WAIT: Duration = Duration::from_secs(8);
 
 /// How long a launcher may take to end its browser before it is killed. Longer
@@ -164,6 +167,16 @@ enum Opened {
     NoPage,
     /// The page was open, and the other condition did not hold.
     NotConnected,
+}
+
+impl Opened {
+    /// The status of a session whose launch ended its wait with this.
+    fn launch_status(&self) -> &'static str {
+        match self {
+            Opened::NoPage => "opening",
+            Opened::Yes | Opened::NotConnected => "launched",
+        }
+    }
 }
 
 /// A running `headless-launcher.js`, which keeps one browser open.
@@ -363,7 +376,7 @@ pub async fn launch_headless(
     let cmd = launcher_command(&script, &request.url, headless, timeout);
     let launched_at = chrono::Utc::now().to_rfc3339();
     let mut launcher = Launcher::start(cmd).map_err(server_error)?;
-    launcher
+    let opened = launcher
         .opened(OPEN_WAIT, || async { true })
         .await
         .map_err(server_error)?;
@@ -374,7 +387,7 @@ pub async fn launch_headless(
         url: request.url.clone(),
         pid,
         launched_at,
-        status: "launched".to_string(),
+        status: opened.launch_status().to_string(),
         app_id: None, // Legacy launch_headless doesn't track app connection
         error: None,
     };
@@ -392,8 +405,8 @@ pub async fn launch_headless(
     }
 
     info!(
-        "Headless browser launched: session={}, pid={}, url={}",
-        session_id, pid, request.url
+        "Headless browser {}: session={}, pid={}, url={}",
+        session.status, session_id, pid, request.url
     );
 
     Ok(Json(ApiResponse::success(session)))
@@ -785,6 +798,45 @@ mod tests {
             let why = listed.error.unwrap();
             assert!(why.ends_with(reason), "{why}");
         }
+    }
+
+    #[test]
+    fn a_launch_says_launched_only_when_the_page_opened() {
+        assert_eq!(Opened::NoPage.launch_status(), "opening");
+        assert_eq!(Opened::Yes.launch_status(), "launched");
+        assert_eq!(Opened::NotConnected.launch_status(), "launched");
+    }
+
+    #[tokio::test]
+    async fn a_session_is_listed_as_opening_until_its_page_opens() {
+        // It prints nothing, and ends with its stdin.
+        let Some((_sandbox, silent)) = stand_in("process.stdin.resume()") else {
+            return;
+        };
+        let session = HeadlessSession {
+            session_id: "s".to_string(),
+            url: "about:blank".to_string(),
+            pid: 1,
+            launched_at: String::new(),
+            status: "opening".to_string(),
+            app_id: None,
+            error: None,
+        };
+        let mut entry = SessionEntry {
+            session,
+            launcher: silent,
+        };
+        assert_eq!(entry.current().status, "opening");
+        entry.launcher.close().await;
+
+        let Some((_sandbox, _dir, launcher)) = start_launcher("about:blank") else {
+            return;
+        };
+        entry.launcher = launcher;
+        wait_until_open(&mut entry.launcher).await;
+        assert_eq!(entry.current().status, "launched");
+        entry.launcher.close().await;
+        assert_eq!(entry.current().status, "exited");
     }
 
     #[tokio::test]

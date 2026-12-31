@@ -203,18 +203,6 @@
       "reason": "Runs a Playwright test script via `npx` (twice: the Windows and non-Windows arms). A browser test legitimately runs for minutes and already carries its own `timeout_ms`. User/agent-initiated per run, never periodic."
     },
     {
-      "site": "src-tauri/src/playwright/executor.rs::run_script_inline",
-      "waits": [
-        "npx",
-        "npx"
-      ],
-      "reason_covers_waits": [
-        "npx",
-        "npx"
-      ],
-      "reason": "Same as `run_script`, for the inline-script form: two `npx` invocations across the platform arms, the Playwright run owns its own timeout, and it is user/agent-initiated per run."
-    },
-    {
       "site": "src-tauri/src/profile_cli.rs::read_path_scope",
       "waits": [
         "powershell"

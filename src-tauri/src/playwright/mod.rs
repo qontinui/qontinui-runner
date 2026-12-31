@@ -48,9 +48,7 @@ pub use script_storage::{
 // Re-export execution functions from executor module
 #[cfg(test)]
 pub use executor::checkout_with_playwright;
-pub use executor::{
-    find_playwright_dir, run_flow_script, run_script, run_script_inline, FlowScriptRun,
-};
+pub use executor::{find_playwright_dir, run_flow_script, run_script, FlowScriptRun};
 
 #[cfg(test)]
 mod tests {
@@ -76,5 +74,40 @@ mod tests {
             "chromium".to_string(),
         );
         assert!(!script.id.is_empty());
+    }
+
+    /// A run waits for a browser for minutes and deletes old results before it.
+    /// On an async worker, that would stall every other task there. The walk sees
+    /// a call written with its `playwright::` path, as every caller does today.
+    #[test]
+    fn every_script_run_is_off_the_async_workers() {
+        use crate::spawn_off_worker::test_support::calls_inside_and_outside;
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = 0;
+        let (mut inside, mut outside) = (0, Vec::new());
+        for entry in walkdir::WalkDir::new(&root).into_iter().map(Result::unwrap) {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            files += 1;
+            let src = std::fs::read_to_string(path).unwrap();
+            let code: Vec<&str> = src
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .collect();
+            for call in ["playwright::run_script", "playwright::run_flow_script"] {
+                let (off, on) =
+                    calls_inside_and_outside(&code.join("\n"), "spawn_blocking_tracked", call);
+                inside += off;
+                if on > 0 {
+                    outside.push(format!("{}: {call}", path.display()));
+                }
+            }
+        }
+        assert!(files > 100, "the walk found only {files} files");
+        assert!(outside.is_empty(), "on an async worker: {outside:?}");
+        assert_eq!(inside, 2);
     }
 }

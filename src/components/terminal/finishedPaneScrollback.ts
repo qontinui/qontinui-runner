@@ -92,6 +92,8 @@ export function watchTerminalFinished(terminalId: string, watcher: () => void): 
   return () => {
     set.delete(watcher);
     if (set.size === 0 && watchers.get(terminalId) === set) watchers.delete(terminalId);
+    // Without any pane nobody hears the next event, so these could go stale.
+    if (watchers.size === 0) known.clear();
     release();
   };
 }
