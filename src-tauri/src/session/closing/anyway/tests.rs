@@ -56,7 +56,7 @@ impl OneTab {
 
     pub(crate) async fn order(&self, order: Order) -> Answer {
         let session = Some(self.session.as_str());
-        carry_out(&self.manager, &self.records, &self.id, session, order).await
+        end_with_its_session(&self.manager, &self.records, &self.id, session, order).await
     }
 
     /// Claude Code leaves as soon as `now` holds.
@@ -213,7 +213,7 @@ async fn another_session_in_the_tab_is_not_ended() {
 #[tokio::test(start_paused = true)]
 async fn a_tab_that_belongs_to_no_session_ends_as_well() {
     let tab = OneTab::with(live_claude_pane());
-    let order = carry_out(&tab.manager, &tab.records, &tab.id, None, Order::Anyway);
+    let order = end_with_its_session(&tab.manager, &tab.records, &tab.id, None, Order::Anyway);
     let (answer, ()) = tokio::join!(order, tab.leaves_when(exit_typed));
     assert_eq!(answer, Answer::Ended(Way::Exit));
     assert!(!tab.is_there());
