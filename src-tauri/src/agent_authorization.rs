@@ -4077,6 +4077,7 @@ mod drain_tests {
         for (wire, role) in [
             ("ci_node", DispatchRole::CiNode),
             ("bench", DispatchRole::Bench),
+            ("testbed", DispatchRole::Bench),
         ] {
             // The register response shape coord serves (the role inside the
             // `drain` object, the drain itself clear), parsed the way
