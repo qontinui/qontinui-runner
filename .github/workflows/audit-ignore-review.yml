@@ -6,10 +6,10 @@ name: audit ignore review
 # Cargo.lock. scripts/ci-audit-ignore-review.mjs upserts one issue for it.
 #
 # THE NIGHTLY GATES NOTHING, deliberately. A check on a date reds with no change
-# in the tree, and it would red every open PR at once. That is the failure the
-# `security` job already has when an advisory lands (#2501 fixed the latest one),
-# and it is not worth copying to enforce a comment. A red nightly means only that
-# the check is blind: see the script's exit codes.
+# in the tree, and it would red every open PR at once. The `security` job can
+# still do that, once an advisory is past the cargo audit gate's 7-day grace, and
+# it is not worth copying to enforce a comment. A red nightly means only that the
+# check is blind: see the script's exit codes.
 #
 # The unit tests can red a PR, but only one that edits this tool or ci.yml, and
 # never because of the date. ci.yml is in `paths` because the script parses it,
