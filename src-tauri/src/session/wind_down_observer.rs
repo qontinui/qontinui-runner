@@ -12,8 +12,9 @@
 //!   extends on an observation — see `wind_down::GridIdleTracker`).
 //!
 //! The closer of finished sessions ([`crate::session::closing`]) acts on none of
-//! these verdicts. It gathers its own facts, and from here it takes two readings:
-//! [`looping_terminal_ids`] and [`work_status_for`].
+//! these verdicts. It gathers its own facts, and from here it takes two readings,
+//! [`looping_terminal_ids`] and [`work_status_for`], and the event that tells the
+//! window which sessions are finished ([`TerminalWorkStatusEvent`]).
 //!
 //! **The grid read is sleep-free.** Each pane is observed with ONE grid snapshot
 //! bracketed by two reads of its grid generation (`TerminalSession::
@@ -370,10 +371,10 @@ pub const TERMINAL_WORK_STATUS_EVENT: &str = "terminal-work-status";
 
 /// Payload of [`TERMINAL_WORK_STATUS_EVENT`].
 ///
-/// The same coord-resolved value `/restart-readiness` reports, from the same
-/// pass, never a second source. It is therefore sent only when a pass runs:
-/// on the finished-session wind-down's own timer while that is on, and on
-/// every `/restart-readiness` read.
+/// Always coord's word on the session, read by the pass that sends it: the
+/// closer's every 30 seconds, whether or not closing is switched on, that of
+/// every `/restart-readiness` read, and those of the drain arm while the
+/// computer is drained.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalWorkStatusEvent {
@@ -382,6 +383,24 @@ pub struct TerminalWorkStatusEvent {
     /// session, or one that cannot be told, is absent, and absent is unknown:
     /// each event is the whole picture, so an empty one is sent too.
     pub finished: std::collections::BTreeMap<String, Option<bool>>,
+}
+
+impl TerminalWorkStatusEvent {
+    pub fn send(&self, app: &tauri::AppHandle) {
+        use tauri::Emitter;
+        if let Err(e) = app.emit(TERMINAL_WORK_STATUS_EVENT, self) {
+            tracing::debug!(error = %e, "emitting {TERMINAL_WORK_STATUS_EVENT} failed");
+        }
+    }
+}
+
+/// Coord's word on a session as [`TerminalWorkStatusEvent`] says it.
+pub fn finished_or_unknown(coords_word: Option<&str>) -> Option<bool> {
+    match work_status_of(coords_word) {
+        WorkStatus::Finished => Some(true),
+        WorkStatus::NotFinished => Some(false),
+        WorkStatus::Unknown => None,
+    }
 }
 
 /// Pure half of [`publish_work_status`]. Several sessions on one terminal: it
@@ -399,11 +418,7 @@ fn terminal_work_status(
         else {
             continue;
         };
-        let finished = match work_status_for(process) {
-            WorkStatus::Finished => Some(true),
-            WorkStatus::NotFinished => Some(false),
-            WorkStatus::Unknown => None,
-        };
+        let finished = finished_or_unknown(process.session_status.as_deref());
         event
             .finished
             .entry(terminal.clone())
@@ -418,12 +433,8 @@ fn publish_work_status(
     pass: Option<&TrackingHealthPass>,
     observed: &ObservedInputs,
 ) {
-    use tauri::Emitter;
     let Some(pass) = pass else { return };
-    let event = terminal_work_status(&pass.report.terminal_hosted, &observed.terminal_by_session);
-    if let Err(e) = app.emit(TERMINAL_WORK_STATUS_EVENT, &event) {
-        tracing::debug!(error = %e, "emitting {TERMINAL_WORK_STATUS_EVENT} failed");
-    }
+    terminal_work_status(&pass.report.terminal_hosted, &observed.terminal_by_session).send(app);
 }
 
 /// Re-derive ONE session's wind-down verdict from a brand-new pass.
@@ -643,11 +654,11 @@ impl TerminalObservation {
 /// the caller's FRESH work-status read resolved (never the background census's
 /// empty map). Absent, unset, unrecognised and ambiguous are all `Unknown`.
 pub fn work_status_for(process: &LiveClaudeProcess) -> WorkStatus {
-    match process
-        .session_status
-        .as_deref()
-        .map(SessionWorkStatus::parse)
-    {
+    work_status_of(process.session_status.as_deref())
+}
+
+fn work_status_of(coords_word: Option<&str>) -> WorkStatus {
+    match coords_word.map(SessionWorkStatus::parse) {
         Some(SessionWorkStatus::Finished) => WorkStatus::Finished,
         Some(SessionWorkStatus::Unrecognised(_)) | None => WorkStatus::Unknown,
         Some(_) => WorkStatus::NotFinished,

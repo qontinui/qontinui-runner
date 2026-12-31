@@ -27,6 +27,7 @@ use super::{audit, ci, finish_check, recently_closed, remind, trees, Here};
 use crate::session::closed_sessions::ClosedBy;
 use crate::session::session_lifecycle_store::{TerminalSessionRecord, CLOSE_REASON_EXPLICIT};
 use crate::session::shutdown_marker::{boot_classification, BootClassification};
+use crate::session::wind_down_observer::{finished_or_unknown, TerminalWorkStatusEvent};
 
 /// How many tabs are looked at side by side.
 const AT_ONCE: usize = 4;
@@ -45,6 +46,7 @@ pub(super) async fn over_all_tabs(here: &Here, clock_ok: bool) -> Vec<String> {
     // Sessions of other computers finish there.
     seen.tabs.retain(|tab| !tab.mirror);
     let rows = rows_of(&seen.tabs).await;
+    tell_the_window(here, &seen.tabs, &rows);
     settle(here, &seen.tabs, &rows).await;
     finish_check::take_refused_reports(here, &seen.tabs, &rows).await;
     say_what_ended(here, &seen).await;
@@ -87,6 +89,30 @@ pub(super) async fn rows_of(tabs: &[Tab]) -> HashMap<String, SessionRow> {
     let readable = rows.values().any(|row| matches!(row, Read::Known(_)));
     state::with(|s| s.coord_readable = Some(readable));
     rows
+}
+
+/// Tell the window which tabs host a finished session. It keeps fewer lines of
+/// the hidden ones.
+fn tell_the_window(here: &Here, tabs: &[Tab], rows: &HashMap<String, SessionRow>) {
+    let open = tabs.iter().filter(|tab| tab.is_open());
+    let said = open.map(|tab| (tab.id.as_str(), rows.get(tab.claude_session_id())));
+    finished_by_tab(said).send(&here.app);
+}
+
+/// Unknown where coord's word could not be read, and where coord has none.
+fn finished_by_tab<'a>(
+    tabs: impl Iterator<Item = (&'a str, Option<&'a SessionRow>)>,
+) -> TerminalWorkStatusEvent {
+    let finished = tabs.map(|(tab, row)| {
+        let word = match row {
+            Some(Read::Known(Some(row))) => row.session_status.as_deref(),
+            _ => None,
+        };
+        (tab.to_string(), finished_or_unknown(word))
+    });
+    TerminalWorkStatusEvent {
+        finished: finished.collect(),
+    }
 }
 
 /// Bring the memory, the runner's records and coord together about which finish
@@ -563,6 +589,7 @@ pub(super) async fn save() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::session_work_status::ObservedRow;
 
     #[test]
     fn a_tab_this_process_never_had_was_ended_by_the_restart() {
@@ -594,6 +621,41 @@ mod tests {
         // There the marker holds when the runner began that crashed.
         assert_eq!(stop_before(boot(true, Some(10))), 90);
         assert_eq!(stop_before(boot(true, None)), 90);
+    }
+
+    #[test]
+    fn the_window_hears_of_every_tab_what_coord_says_or_that_it_is_unknown() {
+        let row = |word: Option<&str>| {
+            Read::Known(Some(ObservedRow {
+                session_status: word.map(str::to_string),
+                ..ObservedRow::default()
+            }))
+        };
+        let (done, busy, silent) = (row(Some("finished")), row(Some("working")), row(None));
+        let event = finished_by_tab(
+            [
+                ("t-done", Some(&done)),
+                ("t-busy", Some(&busy)),
+                ("t-silent", Some(&silent)),
+                ("t-no-row", Some(&Read::Known(None))),
+                ("t-unread", Some(&Read::Unread)),
+                ("t-not-asked", None),
+            ]
+            .into_iter(),
+        );
+        let want = [
+            ("t-busy", Some(false)),
+            ("t-done", Some(true)),
+            ("t-no-row", None),
+            ("t-not-asked", None),
+            ("t-silent", None),
+            ("t-unread", None),
+        ];
+        assert_eq!(
+            event.finished.into_iter().collect::<Vec<_>>(),
+            want.map(|(tab, finished)| (tab.to_string(), finished))
+                .to_vec()
+        );
     }
 
     #[test]

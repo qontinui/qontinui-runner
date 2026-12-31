@@ -15,9 +15,9 @@
  * The full scrollback stays in the runner, so this changes the view, not the
  * record.
  *
- * Also the store behind it: the runner emits `terminal-work-status` with the
- * coord-resolved value `/restart-readiness` reports. The last value per
- * terminal is kept here so a pane mounted between two events starts right.
+ * Also the store behind it: the runner emits `terminal-work-status` with coord's
+ * word on each session. The last value per terminal is kept here so a pane
+ * mounted between two events starts right.
  *
  * Leaf module (no xterm import) so vitest can drive it in a node environment.
  */
