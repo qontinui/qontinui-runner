@@ -9,6 +9,7 @@
  * - About: Version info, credits, and links
  */
 
+import { showRunnerErrors } from "@/lib/show-runner-error";
 import { useState, useEffect, type ComponentType } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
 import { useUIElement, useUIComponent } from "@qontinui/ui-bridge";
@@ -594,7 +595,15 @@ function TroubleshootingPage() {
           <div>
             <h4 className={`font-medium ${getAccentColors("amber").text}`}>Still Having Issues?</h4>
             <p className="text-sm text-muted-foreground mt-1">
-              If your issue isn't listed here, check the Logs tab for detailed error messages or{" "}
+              If your issue isn't listed here, see what the runner logged about itself in{" "}
+              <button
+                type="button"
+                onClick={showRunnerErrors}
+                className="text-primary hover:underline"
+              >
+                Settings, Runner Errors
+              </button>
+              , or{" "}
               <a
                 href="https://github.com/qontinui/qontinui-runner/issues/new"
                 target="_blank"

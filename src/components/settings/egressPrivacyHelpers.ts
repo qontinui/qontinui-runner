@@ -115,6 +115,8 @@ export interface EgressRow {
   label: string;
   description: string;
   state: "on" | "off" | "unknown";
+  /** `false`: nobody has answered yet, and "off" only means refused until then. */
+  decided: boolean;
   sourceText: string;
   /** Shown beside the state when a flip needs a restart to take effect. */
   nextStartNote: string | null;
@@ -138,6 +140,7 @@ export function buildEgressRows(egress: unknown): EgressRow[] {
         label: flow.label,
         description: flow.description,
         state: "unknown",
+        decided: false,
         sourceText: "the runner did not report this flow",
         nextStartNote: null,
         refused: 0,
@@ -155,6 +158,7 @@ export function buildEgressRows(egress: unknown): EgressRow[] {
       label: flow.label,
       description: flow.description,
       state: report.allowed ? "on" : "off",
+      decided: report.source !== "unknown",
       sourceText: describeEgressSource(report.source, report.decided_by),
       nextStartNote,
       refused: report.refused,

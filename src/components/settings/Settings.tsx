@@ -33,6 +33,7 @@ import { OtelSettings } from "./OtelSettings";
 import { ContainerSettings } from "./ContainerSettings";
 import { LockYieldPolicySettings } from "./LockYieldPolicySettings";
 import { ResourceGuardSettings } from "./ResourceGuardSettings";
+import { RunnerErrorsSettings } from "./RunnerErrorsSettings";
 import { PathsSettings } from "./PathsSettings";
 import { SecuritySettings } from "./SecuritySettings";
 import { AccountSettings } from "./AccountSettings";
@@ -307,6 +308,8 @@ export function Settings({ defaultTab, onLog, onDebugModeChange }: SettingsProps
         return <LockYieldPolicySettings onLog={onLog} />;
       case "resource-guard":
         return <ResourceGuardSettings onLog={onLog} />;
+      case "runner-errors":
+        return <RunnerErrorsSettings onLog={onLog} />;
       case "advanced":
         return <AdvancedSettings onLog={onLog} onDebugModeChange={onDebugModeChange} />;
       case "updates":

@@ -67,6 +67,7 @@ describe("settings sub-nav disclosure gating", () => {
       // Terminal-first user's own sessions against commit exhaustion, which is
       // the most default-path failure this app has.
       "resource-guard",
+      "runner-errors",
       "security",
       "lock-yield",
       "advanced",

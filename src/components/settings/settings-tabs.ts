@@ -57,6 +57,7 @@ export type SettingsTab =
   | "app-freshness"
   | "lock-yield"
   | "resource-guard"
+  | "runner-errors"
   | "advanced"
   | "updates";
 
@@ -163,6 +164,8 @@ export const SETTINGS_TABS: readonly SettingsTabDef[] = [
   // user's own sessions from being killed by commit exhaustion, which is the
   // most default-path failure this app has.
   { id: "resource-guard", label: "Resource Guard" },
+  // Not behind a disclosure: whoever saw an error of the runner looks here.
+  { id: "runner-errors", label: "Runner Errors" },
   // Per-app build/start commands for the auto-fresh engine. Behind the
   // `advanced` disclosure: it configures the fleet-fresh routing machinery,
   // which a Terminal-first user has never seen.
@@ -307,6 +310,7 @@ export const SETTINGS_SUB_TAB_TO_MAIN_TAB = {
   security: "settings-security",
   "lock-yield": "settings-lock-yield",
   "resource-guard": "settings-resource-guard",
+  "runner-errors": "settings-runner-errors",
   advanced: "settings-debug",
   updates: "settings-updates",
 } as const satisfies Record<SettingsTab, MainTabId>;

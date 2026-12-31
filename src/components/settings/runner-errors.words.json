@@ -1,0 +1,68 @@
+{
+  "declined": [
+    "not_in_the_list",
+    {
+      "held": "telemetry_off"
+    },
+    "already_open",
+    "answered",
+    "nothing_to_send",
+    {
+      "limit_until": "1970-01-01T00:00:00Z"
+    },
+    {
+      "refused": "why"
+    },
+    {
+      "failed": "why"
+    }
+  ],
+  "hold": [
+    "not_yet_checked",
+    "not_primary",
+    "owner_unknown",
+    "not_ours",
+    "signed_out",
+    "telemetry_unread",
+    "telemetry_off",
+    "telemetry_off_there",
+    "status_unread",
+    "not_delivered",
+    "no_list"
+  ],
+  "outcome": ["fix_proposed", "dossier", "owned", "noted", "unknown"],
+  "reason": [
+    "owner_unknown",
+    "switched_off",
+    "switch_unreadable",
+    "playbook_missing",
+    "reports_unreadable",
+    "nothing_open",
+    "reports_still_arriving",
+    "session_waiting",
+    "session_running",
+    "gave_up",
+    "pause",
+    "no_computer",
+    "store_error",
+    "unknown"
+  ],
+  "session": ["waiting", "running", "unknown"],
+  "state": [
+    "counting",
+    "waiting",
+    "refused",
+    "reported",
+    "fixed_later",
+    "answered",
+    "own_check",
+    "relayed"
+  ],
+  "trouble": [
+    "other_process",
+    {
+      "failed": "why"
+    }
+  ],
+  "waits_for": ["computer", "turn", "focus", "refused", "unknown"]
+}

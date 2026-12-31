@@ -11,6 +11,7 @@ export { OtelSettings } from "./OtelSettings";
 export { ContainerSettings } from "./ContainerSettings";
 export { CiRunnerSettings } from "./CiRunnerSettings";
 export { ResourceGuardSettings } from "./ResourceGuardSettings";
+export { RunnerErrorsSettings } from "./RunnerErrorsSettings";
 export { RemoteAttachSettings } from "./RemoteAttachSettings";
 export { FinishedSessionCloseSettings } from "./FinishedSessionCloseSettings";
 export { PathsSettings } from "./PathsSettings";

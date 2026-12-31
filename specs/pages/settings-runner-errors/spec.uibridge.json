@@ -1,0 +1,238 @@
+{
+  "description": "Runner Errors tab within the runner Settings panel: what the runner logged about itself and what is being done about each error, read from GET /runner-errors. A runner whose organisation owns the runner's source shows who works on what; every other runner shows what to do now.",
+  "groups": [
+    {
+      "assertions": [
+        {
+          "assertionType": "exists",
+          "category": "element-presence",
+          "description": "Required element 0 for state Page Structure",
+          "enabled": true,
+          "id": "re-page-structure-elem-0",
+          "reviewed": false,
+          "severity": "critical",
+          "source": "ai-generated",
+          "target": {
+            "criteria": {
+              "role": "heading",
+              "textContent": "Runner Errors"
+            },
+            "label": "Required element for Page Structure",
+            "type": "search"
+          }
+        },
+        {
+          "assertionType": "exists",
+          "category": "element-presence",
+          "description": "Required element 1 for state Page Structure",
+          "enabled": true,
+          "id": "re-page-structure-elem-1",
+          "reviewed": false,
+          "severity": "critical",
+          "source": "ai-generated",
+          "target": {
+            "criteria": {
+              "textContent": "What the runner logged about itself, and what is being done about it."
+            },
+            "label": "Required element for Page Structure",
+            "type": "search"
+          }
+        },
+        {
+          "assertionType": "exists",
+          "category": "element-presence",
+          "description": "Required element 2 for state Page Structure",
+          "enabled": true,
+          "id": "re-page-structure-elem-2",
+          "reviewed": false,
+          "severity": "critical",
+          "source": "ai-generated",
+          "target": {
+            "criteria": {
+              "role": "button",
+              "textContent": "Refresh"
+            },
+            "label": "Required element for Page Structure",
+            "type": "search"
+          }
+        }
+      ],
+      "category": "element-presence",
+      "description": "A SectionHeader with a Bug icon, the title 'Runner Errors' and one line of description, and a Refresh button.",
+      "id": "re-page-structure",
+      "name": "Page Structure",
+      "source": "ai-generated"
+    },
+    {
+      "assertions": [
+        {
+          "assertionType": "exists",
+          "category": "element-presence",
+          "description": "Required element 0 for state Operator view",
+          "enabled": true,
+          "id": "re-operator-view-elem-0",
+          "reviewed": false,
+          "severity": "critical",
+          "source": "ai-generated",
+          "target": {
+            "criteria": {
+              "textContent": "Sessions like these are switched on and off on the Spawns page of the web console"
+            },
+            "label": "Required element for Operator view",
+            "type": "search"
+          }
+        },
+        {
+          "assertionType": "exists",
+          "category": "element-presence",
+          "description": "Required element 1 for state Operator view",
+          "enabled": true,
+          "id": "re-operator-view-elem-1",
+          "reviewed": false,
+          "severity": "critical",
+          "source": "ai-generated",
+          "target": {
+            "criteria": {
+              "role": "button",
+              "textContent": "Spawns page"
+            },
+            "label": "Required element for Operator view",
+            "type": "search"
+          }
+        },
+        {
+          "assertionType": "exists",
+          "category": "element-presence",
+          "description": "Required element 2 for state Operator view",
+          "enabled": true,
+          "id": "re-operator-view-elem-2",
+          "reviewed": false,
+          "severity": "critical",
+          "source": "ai-generated",
+          "target": {
+            "criteria": {
+              "role": "button",
+              "textContent": "Telemetry switch"
+            },
+            "label": "Required element for Operator view",
+            "type": "search"
+          }
+        }
+      ],
+      "category": "element-presence",
+      "description": "Shown when the runner's organisation owns the runner's source: whether anything needs the person, the counts, the results, and the groups of errors nobody and somebody works on.",
+      "id": "re-operator-view",
+      "name": "Operator view",
+      "source": "ai-generated"
+    },
+    {
+      "assertions": [
+        {
+          "assertionType": "exists",
+          "category": "element-presence",
+          "description": "Required element 0 for state External view",
+          "enabled": true,
+          "id": "re-external-view-elem-0",
+          "reviewed": false,
+          "severity": "critical",
+          "source": "ai-generated",
+          "target": {
+            "criteria": {
+              "textContent": "This runner does not report these errors by itself."
+            },
+            "label": "Required element for External view",
+            "type": "search"
+          }
+        },
+        {
+          "assertionType": "exists",
+          "category": "element-presence",
+          "description": "Required element 1 for state External view",
+          "enabled": true,
+          "id": "re-external-view-elem-1",
+          "reviewed": false,
+          "severity": "critical",
+          "source": "ai-generated",
+          "target": {
+            "criteria": {
+              "role": "button",
+              "textContent": "Open the Error Monitor"
+            },
+            "label": "Required element for External view",
+            "type": "search"
+          }
+        }
+      ],
+      "category": "element-presence",
+      "description": "Shown on every other runner: the errors of the running version, each with one next step.",
+      "id": "re-external-view",
+      "name": "External view",
+      "source": "ai-generated"
+    }
+  ],
+  "metadata": {
+    "component": "settings-runner-errors",
+    "tags": ["settings", "runner-errors", "errors"]
+  },
+  "stateMachine": {
+    "states": [
+      {
+        "description": "A SectionHeader with a Bug icon, the title 'Runner Errors' and one line of description, and a Refresh button.",
+        "elements": [
+          {
+            "role": "heading",
+            "textContent": "Runner Errors"
+          },
+          {
+            "textContent": "What the runner logged about itself, and what is being done about it."
+          },
+          {
+            "role": "button",
+            "textContent": "Refresh"
+          }
+        ],
+        "id": "re-page-structure",
+        "isInitial": false,
+        "name": "Page Structure",
+        "transitions": []
+      },
+      {
+        "description": "Shown when the runner's organisation owns the runner's source: whether anything needs the person, the counts, the results, and the groups of errors nobody and somebody works on.",
+        "elements": [
+          {
+            "textContent": "Sessions like these are switched on and off on the Spawns page of the web console"
+          },
+          {
+            "role": "button",
+            "textContent": "Spawns page"
+          },
+          {
+            "role": "button",
+            "textContent": "Telemetry switch"
+          }
+        ],
+        "id": "re-operator-view",
+        "isInitial": false,
+        "name": "Operator view",
+        "transitions": []
+      },
+      {
+        "description": "Shown on every other runner: the errors of the running version, each with one next step.",
+        "elements": [
+          {
+            "textContent": "This runner does not report these errors by itself."
+          },
+          {
+            "role": "button",
+            "textContent": "Open the Error Monitor"
+          }
+        ],
+        "id": "re-external-view",
+        "isInitial": false,
+        "name": "External view",
+        "transitions": []
+      }
+    ]
+  },
+  "version": "1.0.0"
+}

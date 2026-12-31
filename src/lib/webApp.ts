@@ -9,7 +9,7 @@ const PRODUCTION = "https://qontinui.io";
  * setting, then derived from the API base), so that a dev or staging runner
  * opens its own web app and not production's.
  */
-async function webAppOrigin(): Promise<string> {
+export async function webAppOrigin(): Promise<string> {
   try {
     const origin = await invoke<string>("get_web_frontend_origin");
     return origin.trim().replace(/\/+$/, "") || PRODUCTION;

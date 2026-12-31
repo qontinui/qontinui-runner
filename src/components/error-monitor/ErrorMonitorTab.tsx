@@ -2,7 +2,7 @@
  * ErrorMonitorTab.tsx
  *
  * Main tab component for the error monitoring system.
- * Shows a list of errors with filtering, status management, and fix workflow generation.
+ * Shows a list of errors with filtering and status management.
  */
 
 import { useState, useMemo, useEffect } from "react";
@@ -25,6 +25,8 @@ import {
   X,
 } from "lucide-react";
 import { cn } from "../../lib/utils";
+import { useLogSourceCount } from "@/hooks/useLogSourceCount";
+import { showRunnerErrors } from "@/lib/show-runner-error";
 import { ScrollArea } from "../ui/ScrollArea";
 import { getStatusColors } from "@/design-system";
 import {
@@ -47,7 +49,6 @@ import {
   disclosedCorpusTotal,
   filterBadgeCount,
 } from "./errorFilterOptions";
-import { FixErrorsButton } from "./FixErrorsButton";
 import { BrowserErrorsPanel } from "./BrowserErrorsPanel";
 import { ErrorContextPanel } from "./ErrorContextPanel";
 import { FileText } from "lucide-react";
@@ -415,23 +416,50 @@ function ErrorItem({
 
 function EmptyState({ isScoped }: { isScoped?: boolean }) {
   const successColors = getStatusColors("success");
+  const sources = useLogSourceCount();
+  // Without a source that can be read, an empty list proves nothing.
+  const watching = typeof sources === "number" && sources > 0;
+  if (sources === null) {
+    return (
+      <p className="p-8 text-center text-sm text-muted-foreground">Reading the log sources…</p>
+    );
+  }
+  const title = watching
+    ? isScoped
+      ? "No Errors in This Run"
+      : "No Errors Detected"
+    : sources === 0
+      ? "No Log Source Is Set Up"
+      : "Log Sources Could Not Be Read";
+  const text = !watching
+    ? sources === 0
+      ? "Configure log sources to start monitoring your application for errors."
+      : "So it is not known whether there were errors."
+    : isScoped
+      ? "This task run did not produce any errors matching the current filters."
+      : `Nothing in the ${sources === 1 ? "log source" : `${sources} log sources`} of your applications matches the current filters.`;
   return (
     <div className="flex-1 flex flex-col items-center justify-center text-center p-8">
       <div
         className={cn(
           "w-16 h-16 rounded-full flex items-center justify-center mb-4",
-          successColors.bg,
+          watching ? successColors.bg : "bg-muted/50",
         )}
       >
-        <CheckCircle className={cn("w-8 h-8", successColors.text)} />
+        {watching ? (
+          <CheckCircle className={cn("w-8 h-8", successColors.text)} />
+        ) : (
+          <FolderOpen className="w-8 h-8 text-muted-foreground" />
+        )}
       </div>
-      <h3 className="text-lg font-medium mb-2">
-        {isScoped ? "No Errors in This Run" : "No Errors Detected"}
-      </h3>
-      <p className="text-sm text-muted-foreground max-w-xs">
-        {isScoped
-          ? "This task run did not produce any errors matching the current filters."
-          : "Configure log sources to start monitoring your application for errors."}
+      <h3 className="text-lg font-medium mb-2">{title}</h3>
+      <p className="text-sm text-muted-foreground max-w-xs">{text}</p>
+      <p className="mt-3 text-xs text-muted-foreground max-w-xs">
+        This page covers the logs of your applications only.{" "}
+        <button type="button" onClick={showRunnerErrors} className="text-primary hover:underline">
+          Errors of the runner itself
+        </button>{" "}
+        are in Settings.
       </p>
     </div>
   );
@@ -580,7 +608,6 @@ export function ErrorMonitorTab({
             )}
           </div>
           <div className="flex items-center gap-2">
-            <FixErrorsButton taskRunId={taskRunId} />
             <span className="text-xs text-muted-foreground">
               Manage sources in Settings &gt; Log Sources
             </span>

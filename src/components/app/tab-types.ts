@@ -75,6 +75,7 @@ export type MainTabId =
   | "settings-app-freshness"
   | "settings-lock-yield"
   | "settings-resource-guard"
+  | "settings-runner-errors"
   | "settings-paths"
   | "accessibility-explorer"
   | "settings-updates"
@@ -181,6 +182,7 @@ const VALID_TAB_IDS: MainTabId[] = [
   "settings-app-freshness",
   "settings-lock-yield",
   "settings-resource-guard",
+  "settings-runner-errors",
   "settings-paths",
   "accessibility-explorer",
   "settings-updates",
@@ -331,6 +333,7 @@ export const TAB_LABELS: Record<MainTabId, string> = {
   "settings-app-freshness": "App Freshness Settings",
   "settings-lock-yield": "Lock-yield Policy Settings",
   "settings-resource-guard": "Resource Guard Settings",
+  "settings-runner-errors": "Runner Errors",
   "settings-paths": "Paths Settings",
   "accessibility-explorer": "Accessibility Explorer",
   "settings-updates": "Updates Settings",
