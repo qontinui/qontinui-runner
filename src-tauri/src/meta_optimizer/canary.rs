@@ -24,22 +24,41 @@ pub struct CanaryRollout {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CanaryMetrics {
     pub success_count: i64,
     pub failure_count: i64,
     pub total_cost_usd: f64,
+    /// Runs whose cost is in `total_cost_usd`. `None` in metrics stored before
+    /// this field existed, which added every run.
+    #[serde(default)]
+    pub cost_sample_count: Option<i64>,
     pub total_duration_ms: f64,
 }
 
-impl Default for CanaryMetrics {
-    fn default() -> Self {
-        Self {
-            success_count: 0,
-            failure_count: 0,
-            total_cost_usd: 0.0,
-            total_duration_ms: 0.0,
+impl CanaryMetrics {
+    /// Add one run. A run of unknown cost (`None`) does not move the average.
+    pub fn add_run(&mut self, success: bool, cost_usd: Option<f64>, duration_ms: f64) {
+        let samples = self.cost_samples();
+        if success {
+            self.success_count += 1;
+        } else {
+            self.failure_count += 1;
         }
+        self.total_cost_usd += cost_usd.unwrap_or(0.0);
+        self.cost_sample_count = Some(samples + i64::from(cost_usd.is_some()));
+        self.total_duration_ms += duration_ms;
+    }
+
+    fn cost_samples(&self) -> i64 {
+        self.cost_sample_count
+            .unwrap_or(self.success_count + self.failure_count)
+    }
+
+    /// Average over the runs whose cost is known; `None` when there is none.
+    pub fn avg_cost_usd(&self) -> Option<f64> {
+        let samples = self.cost_samples();
+        (samples > 0).then(|| self.total_cost_usd / samples as f64)
     }
 }
 
@@ -147,7 +166,7 @@ pub fn record_canary_run(
     canary_id: &str,
     is_canary: bool,
     success: bool,
-    cost: f64,
+    cost_usd: Option<f64>,
     duration_ms: f64,
 ) -> Result<(), String> {
     // PG-primary: load current metrics from PG, update, write back
@@ -163,13 +182,7 @@ pub fn record_canary_run(
             } else {
                 &mut baseline
             };
-            if success {
-                metrics.success_count += 1;
-            } else {
-                metrics.failure_count += 1;
-            }
-            metrics.total_cost_usd += cost;
-            metrics.total_duration_ms += duration_ms;
+            metrics.add_run(success, cost_usd, duration_ms);
             let new_baseline = serde_json::to_string(&baseline).unwrap_or_default();
             let new_canary = serde_json::to_string(&canary_m).unwrap_or_default();
             let run_type = if is_canary { "canary" } else { "baseline" };
@@ -766,5 +779,32 @@ pub fn record_canary_outcome(
         tokens,
     ) {
         warn!("Failed to record canary outcome for {}: {}", canary_id, e);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_of_unknown_cost_does_not_move_the_average() {
+        let mut metrics = CanaryMetrics::default();
+        assert_eq!(metrics.avg_cost_usd(), None);
+        metrics.add_run(true, Some(0.5), 1.0);
+        metrics.add_run(true, Some(0.25), 1.0);
+        metrics.add_run(false, None, 1.0);
+        assert_eq!(metrics.avg_cost_usd(), Some(0.375));
+        assert_eq!((metrics.success_count, metrics.failure_count), (2, 1));
+    }
+
+    #[test]
+    fn metrics_stored_before_the_sample_count_keep_their_average() {
+        let mut metrics: CanaryMetrics = serde_json::from_str(
+            r#"{"success_count":3,"failure_count":1,"total_cost_usd":2.0,"total_duration_ms":4.0}"#,
+        )
+        .expect("old metrics still load");
+        assert_eq!(metrics.avg_cost_usd(), Some(0.5));
+        metrics.add_run(true, Some(3.0), 1.0);
+        assert_eq!(metrics.avg_cost_usd(), Some(1.0));
     }
 }

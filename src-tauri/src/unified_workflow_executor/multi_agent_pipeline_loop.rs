@@ -549,29 +549,6 @@ fn build_dependency_dag(criteria: &[PipelineAcceptanceCriterion]) -> ExecutionDA
     }
 }
 
-/// Query token usage from the database for a specific execution_id and iteration.
-/// Uses PG when available, falls back to SQLite.
-///
-/// Returns (input_tokens, output_tokens). Falls back to (0, 0) on error.
-pub(super) fn query_iteration_tokens(
-    pg_db: &std::sync::Arc<crate::database::pg::PgDb>,
-    execution_id: &str,
-    iteration: u32,
-) -> (u64, u64) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let pg = pg_db.clone();
-        let id = execution_id.to_string();
-        let pg_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            handle.block_on(async move { pg.get_iteration_token_totals(&id, iteration).await })
-        }));
-        if let Ok(Ok(totals)) = pg_result {
-            return totals;
-        }
-    }
-
-    (0, 0)
-}
-
 impl LoopController {
     /// Multi-Agent Pipeline architecture: specialized agents in a DAG-structured pipeline.
     ///
@@ -1144,23 +1121,8 @@ Only output the JSON array, nothing else."#,
 
             let locator_duration = locator_start.elapsed().as_millis() as u64;
 
-            // Query token usage recorded during the locator's run_agentic call (iteration=0).
-            // Fall back to tokens carried on AgenticOutcome when DB has no records.
-            let (mut locator_tokens_in, mut locator_tokens_out) =
-                query_iteration_tokens(&self.app_state.pg_db, &config.execution_id, 0);
-            if locator_tokens_in == 0 && locator_tokens_out == 0 {
-                let (ot_in, ot_out) = locator_outcome.token_usage();
-                locator_tokens_in = ot_in.unwrap_or(0);
-                locator_tokens_out = ot_out.unwrap_or(0);
-            }
-            let locator_model = config
-                .resolve_model_for_phase("agentic")
-                .unwrap_or_else(|| "claude-cli".to_string());
-            let locator_cost = crate::ai_pricing::calculate_cost_usd(
-                locator_tokens_in,
-                locator_tokens_out,
-                &locator_model,
-            );
+            let (locator_tokens_in, locator_tokens_out, locator_cost) =
+                locator_outcome.spend().for_trace("locator");
             if locator_tokens_in > 0 || locator_tokens_out > 0 {
                 info!(
                     "MULTI-AGENT-PIPELINE: Locator tokens: in={}, out={}, cost=${:.4}",
@@ -2060,24 +2022,8 @@ impl PipelineShared {
 
                 let implementer_duration = implementer_start.elapsed().as_millis() as u64;
 
-                // Query token usage recorded during the implementer's run_agentic call.
-                // PipelineShared doesn't carry pg_db — use SQLite only here.
-                // PG data is always available via dual-write.
-                let (mut impl_tokens_in, mut impl_tokens_out) =
-                    query_iteration_tokens(&self.pg_db, &config.execution_id, local_iterations);
-                if impl_tokens_in == 0 && impl_tokens_out == 0 {
-                    let (ot_in, ot_out) = agentic_outcome.token_usage();
-                    impl_tokens_in = ot_in.unwrap_or(0);
-                    impl_tokens_out = ot_out.unwrap_or(0);
-                }
-                let impl_model = config
-                    .resolve_model_for_phase("agentic")
-                    .unwrap_or_else(|| "claude-cli".to_string());
-                let impl_cost = crate::ai_pricing::calculate_cost_usd(
-                    impl_tokens_in,
-                    impl_tokens_out,
-                    &impl_model,
-                );
+                let (impl_tokens_in, impl_tokens_out, impl_cost) =
+                    agentic_outcome.spend().for_trace("implementer");
                 if impl_tokens_in > 0 || impl_tokens_out > 0 {
                     info!(
                         "MULTI-AGENT-PIPELINE: Implementer tokens: in={}, out={}, cost=${:.4}",

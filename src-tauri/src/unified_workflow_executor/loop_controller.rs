@@ -1736,12 +1736,29 @@ impl LoopController {
                 // Record canary run outcome (all architectures)
                 if let Some((ref canary_id, _)) = config.active_canary {
                     let stage_duration_ms = start.elapsed().as_millis() as f64;
+                    // This stage's cost: the metrics add up over stages, so the
+                    // run's total would count earlier stages again.
+                    let stage_cost = match self
+                        .app_state
+                        .pg_db
+                        .get_stage_ledger_totals(
+                            &config.execution_id,
+                            stage_loop_config.stage_index,
+                        )
+                        .await
+                    {
+                        Ok(totals) => totals.cost_usd(),
+                        Err(e) => {
+                            warn!("Canary: cannot read the stage's cost: {}", e);
+                            None
+                        }
+                    };
                     let _ = crate::meta_optimizer::canary::record_canary_run(
                         &self.app_state.pg_db,
                         canary_id,
                         config.is_canary_run,
                         loop_result.verification_passed,
-                        loop_result.total_cost_usd.unwrap_or(0.0),
+                        stage_cost,
                         stage_duration_ms,
                     );
                 }

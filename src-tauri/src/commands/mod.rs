@@ -537,7 +537,7 @@ impl AppState {
     /// Read this execution's already-billed spend out of `phase_token_usage`
     /// and convert it into the DB-agnostic shape `cost_management` consumes.
     ///
-    /// Cents -> USD happens here, at the boundary, so `cost_management` keeps
+    /// Micro-USD -> USD happens here, at the boundary, so `cost_management` keeps
     /// no database dependency and stays unit-testable without Postgres.
     async fn prior_consumption(
         &self,
@@ -549,7 +549,7 @@ impl AppState {
                 (
                     r.phase,
                     r.input_tokens + r.output_tokens,
-                    r.cost_cents as f64 / 100.0,
+                    crate::commands::cost_dashboard::microusd_to_usd(r.cost_microusd as i64),
                 )
             })),
             Err(e) => {

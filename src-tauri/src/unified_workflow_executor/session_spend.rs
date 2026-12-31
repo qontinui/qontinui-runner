@@ -85,6 +85,20 @@ pub struct SessionSpend {
 }
 
 impl SessionSpend {
+    /// Input tokens, output tokens and cost for an agent trace, whose columns
+    /// cannot hold "unknown": an unknown value is written as 0, and an unknown
+    /// cost is logged.
+    pub fn for_trace(&self, agent: &str) -> (u64, u64, f64) {
+        let (input, output) = (
+            self.input_tokens.unwrap_or(0),
+            self.output_tokens.unwrap_or(0),
+        );
+        if self.cost_usd.is_none() && input + output > 0 {
+            warn!("Trace of {}: cost unknown, stored as 0", agent);
+        }
+        (input, output, self.cost_usd.unwrap_or(0.0))
+    }
+
     pub fn add(&mut self, other: SessionSpend) {
         fn plus<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
             match (a, b) {
@@ -682,6 +696,20 @@ mod tests {
             .await;
         assert!(!settled.attempt.result.success);
         assert_eq!(run.rows().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn agents_that_share_an_iteration_each_trace_their_own_cost() {
+        let run = TestRun::new(5.0).await;
+        let account = run.account();
+        let call = run.call(SpendKind::Session);
+        let (first_usage, second_usage) = (reported(0.5), reported(0.25));
+        let (first, second) = tokio::join!(
+            account.record(&call, &first_usage, 1),
+            account.record(&call, &second_usage, 1),
+        );
+        assert_eq!(first.spend.for_trace("a"), (10, 20, 0.5));
+        assert_eq!(second.spend.for_trace("b"), (10, 20, 0.25));
     }
 
     #[test]

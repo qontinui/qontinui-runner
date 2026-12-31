@@ -27,11 +27,6 @@ pub struct CreatePhaseTokenUsageParams<
     pub cost_microusd: Option<i64>,
     pub cost_source: Option<T7>,
 }
-#[derive(Debug)]
-pub struct GetIterationTokenTotalsParams<T1: crate::StringSql> {
-    pub task_run_id: T1,
-    pub iteration: i32,
-}
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PhaseTokenUsageRow {
     pub phase: String,
@@ -94,11 +89,6 @@ impl<'a> From<PhaseTokenUsageRowBorrowed<'a>> for PhaseTokenUsageRow {
         }
     }
 }
-#[derive(Debug, Clone, PartialEq, Copy, serde::Serialize, serde::Deserialize)]
-pub struct GetIterationTokenTotals {
-    pub total_input: i64,
-    pub total_output: i64,
-}
 use futures::{self, StreamExt, TryStreamExt};
 use crate::client::async_::GenericClient;
 pub struct PhaseTokenUsageRowQuery<'c, 'a, 's, C: GenericClient, T, const N: usize> {
@@ -120,102 +110,6 @@ where
         mapper: fn(PhaseTokenUsageRowBorrowed) -> R,
     ) -> PhaseTokenUsageRowQuery<'c, 'a, 's, C, R, N> {
         PhaseTokenUsageRowQuery {
-            client: self.client,
-            params: self.params,
-            query: self.query,
-            cached: self.cached,
-            extractor: self.extractor,
-            mapper,
-        }
-    }
-    pub async fn one(self) -> Result<T, tokio_postgres::Error> {
-        let row = crate::client::async_::one(
-                self.client,
-                self.query,
-                &self.params,
-                self.cached,
-            )
-            .await?;
-        Ok((self.mapper)((self.extractor)(&row)?))
-    }
-    pub async fn all(self) -> Result<Vec<T>, tokio_postgres::Error> {
-        self.iter().await?.try_collect().await
-    }
-    pub async fn opt(self) -> Result<Option<T>, tokio_postgres::Error> {
-        let opt_row = crate::client::async_::opt(
-                self.client,
-                self.query,
-                &self.params,
-                self.cached,
-            )
-            .await?;
-        Ok(
-            opt_row
-                .map(|row| {
-                    let extracted = (self.extractor)(&row)?;
-                    Ok((self.mapper)(extracted))
-                })
-                .transpose()?,
-        )
-    }
-    pub async fn iter(
-        self,
-    ) -> Result<
-        impl futures::Stream<Item = Result<T, tokio_postgres::Error>> + 'c,
-        tokio_postgres::Error,
-    > {
-        let stream = crate::client::async_::raw(
-                self.client,
-                self.query,
-                crate::slice_iter(&self.params),
-                self.cached,
-            )
-            .await?;
-        let mapped = stream
-            .map(move |res| {
-                res
-                    .and_then(|row| {
-                        let extracted = (self.extractor)(&row)?;
-                        Ok((self.mapper)(extracted))
-                    })
-            })
-            .into_stream();
-        Ok(mapped)
-    }
-}
-pub struct GetIterationTokenTotalsQuery<
-    'c,
-    'a,
-    's,
-    C: GenericClient,
-    T,
-    const N: usize,
-> {
-    client: &'c C,
-    params: [&'a (dyn postgres_types::ToSql + Sync); N],
-    query: &'static str,
-    cached: Option<&'s tokio_postgres::Statement>,
-    extractor: fn(
-        &tokio_postgres::Row,
-    ) -> Result<GetIterationTokenTotals, tokio_postgres::Error>,
-    mapper: fn(GetIterationTokenTotals) -> T,
-}
-impl<
-    'c,
-    'a,
-    's,
-    C,
-    T: 'c,
-    const N: usize,
-> GetIterationTokenTotalsQuery<'c, 'a, 's, C, T, N>
-where
-    C: GenericClient,
-{
-    pub fn map<R>(
-        self,
-        mapper: fn(GetIterationTokenTotals) -> R,
-    ) -> GetIterationTokenTotalsQuery<'c, 'a, 's, C, R, N> {
-        GetIterationTokenTotalsQuery {
             client: self.client,
             params: self.params,
             query: self.query,
@@ -447,66 +341,6 @@ impl GetPhaseTokenUsageStmt {
             },
             mapper: |it| PhaseTokenUsageRow::from(it),
         }
-    }
-}
-pub struct GetIterationTokenTotalsStmt(&'static str, Option<tokio_postgres::Statement>);
-pub fn get_iteration_token_totals() -> GetIterationTokenTotalsStmt {
-    GetIterationTokenTotalsStmt(
-        "SELECT COALESCE(SUM(input_tokens), 0)::bigint as total_input, COALESCE(SUM(output_tokens), 0)::bigint as total_output FROM phase_token_usage WHERE task_run_id = $1 AND iteration = $2",
-        None,
-    )
-}
-impl GetIterationTokenTotalsStmt {
-    pub async fn prepare<'a, C: GenericClient>(
-        mut self,
-        client: &'a C,
-    ) -> Result<Self, tokio_postgres::Error> {
-        self.1 = Some(client.prepare(self.0).await?);
-        Ok(self)
-    }
-    pub fn bind<'c, 'a, 's, C: GenericClient, T1: crate::StringSql>(
-        &'s self,
-        client: &'c C,
-        task_run_id: &'a T1,
-        iteration: &'a i32,
-    ) -> GetIterationTokenTotalsQuery<'c, 'a, 's, C, GetIterationTokenTotals, 2> {
-        GetIterationTokenTotalsQuery {
-            client,
-            params: [task_run_id, iteration],
-            query: self.0,
-            cached: self.1.as_ref(),
-            extractor: |
-                row: &tokio_postgres::Row,
-            | -> Result<GetIterationTokenTotals, tokio_postgres::Error> {
-                Ok(GetIterationTokenTotals {
-                    total_input: row.try_get(0)?,
-                    total_output: row.try_get(1)?,
-                })
-            },
-            mapper: |it| GetIterationTokenTotals::from(it),
-        }
-    }
-}
-impl<
-    'c,
-    'a,
-    's,
-    C: GenericClient,
-    T1: crate::StringSql,
-> crate::client::async_::Params<
-    'c,
-    'a,
-    's,
-    GetIterationTokenTotalsParams<T1>,
-    GetIterationTokenTotalsQuery<'c, 'a, 's, C, GetIterationTokenTotals, 2>,
-    C,
-> for GetIterationTokenTotalsStmt {
-    fn params(
-        &'s self,
-        client: &'c C,
-        params: &'a GetIterationTokenTotalsParams<T1>,
-    ) -> GetIterationTokenTotalsQuery<'c, 'a, 's, C, GetIterationTokenTotals, 2> {
-        self.bind(client, &params.task_run_id, &params.iteration)
     }
 }
 pub struct UpdateTaskRunTokenTotalsStmt(&'static str, Option<tokio_postgres::Statement>);

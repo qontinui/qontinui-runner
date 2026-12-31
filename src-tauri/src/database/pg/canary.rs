@@ -393,16 +393,11 @@ impl PgDb {
             2,
         );
 
-        let cost_delta_pct = if baseline_total > 0 && canary_total > 0 {
-            let baseline_avg_cost = baseline.total_cost_usd / baseline_total as f64;
-            let canary_avg_cost = canary.total_cost_usd / canary_total as f64;
-            if baseline_avg_cost > 0.0 {
-                Some((canary_avg_cost - baseline_avg_cost) / baseline_avg_cost * 100.0)
-            } else {
-                None
+        let cost_delta_pct = match (baseline.avg_cost_usd(), canary.avg_cost_usd()) {
+            (Some(baseline_avg), Some(canary_avg)) if baseline_avg > 0.0 => {
+                Some((canary_avg - baseline_avg) / baseline_avg * 100.0)
             }
-        } else {
-            None
+            _ => None,
         };
 
         let duration_delta_pct = if baseline_total > 0 && canary_total > 0 {

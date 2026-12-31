@@ -94,7 +94,7 @@ impl LoopController {
         // State machine dispatch loop
         let mut state = LoopState::CheckPreconditions;
 
-        let loop_result = loop {
+        let mut loop_result = loop {
             state = match state {
                 LoopState::CheckPreconditions => {
                     self.handle_check_preconditions(&mut ctx, config).await
@@ -207,6 +207,13 @@ impl LoopController {
         // =====================================================================
         // Post-loop cleanup (lines 4026-4118 from original)
         // =====================================================================
+
+        (loop_result.total_tokens, loop_result.total_cost_usd) =
+            super::agentic_verification_loop::run_ledger_totals(
+                &self.app_state.pg_db,
+                &config.execution_id,
+            )
+            .await;
 
         // Conductor-inspired compensation: execute rollback if the workflow failed
         // and a rollback policy is configured. Only runs for REFUTED exits
@@ -1883,22 +1890,8 @@ impl LoopController {
         }
 
         // Compute token usage for the agentic phase trace
-        let (mut trace_tokens_in, mut trace_tokens_out) =
-            super::multi_agent_pipeline_loop::query_iteration_tokens(
-                &self.app_state.pg_db,
-                &config.execution_id,
-                ctx.iteration,
-            );
-        if trace_tokens_in == 0 && trace_tokens_out == 0 {
-            let (ot_in, ot_out) = agentic_outcome.token_usage();
-            trace_tokens_in = ot_in.unwrap_or(0);
-            trace_tokens_out = ot_out.unwrap_or(0);
-        }
-        let trace_model = config
-            .resolve_model_for_phase("agentic")
-            .unwrap_or_else(|| "claude-cli".to_string());
-        let trace_cost =
-            crate::ai_pricing::calculate_cost_usd(trace_tokens_in, trace_tokens_out, &trace_model);
+        let (trace_tokens_in, trace_tokens_out, trace_cost) =
+            agentic_outcome.spend().for_trace("agentic_fixer");
 
         // Emit pipeline agent trace for the agentic phase (populates
         // pipeline_agent_traces for meta-optimizer analysis — works for

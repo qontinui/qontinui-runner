@@ -1,6 +1,7 @@
 //! PostgreSQL token usage operations via Clorinde-generated queries.
 
 use super::PgDb;
+use crate::commands::cost_dashboard::{microusd_to_usd, phase_cost_microusd};
 use crate::database::types::PhaseTokenUsageRow;
 
 /// One phase's already-billed spend for a single execution.
@@ -13,20 +14,32 @@ pub struct PhaseSpendTotals {
     pub phase: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
-    /// Integer cents, as stored. `phase_token_usage.cost_cents` is a bigint and
-    /// the writer ROUNDS to the nearest cent (`f64::round`, not truncation),
-    /// so a call under half a cent contributes 0 while one just over it
-    /// contributes 1. This total is therefore an approximation in both
-    /// directions, not a floor. The sub-cent figure lives in `cost_microusd`,
-    /// which this reload does not read.
-    ///
-    /// Per row the figure is either the CLI-REPORTED cost (`cost_source =
-    /// 'reported'`) or an ESTIMATE (`'estimated'`): `record_phase_token_usage_with_cache`
-    /// prices tokens through `ai_pricing::calculate_cost_usd_with_cache`, which
-    /// borrows a same-family price for a model the catalog cannot price and
-    /// logs that it did. It used to write `0` in that case, which made this
-    /// total silently unusable as prior spend.
-    pub cost_cents: u64,
+    /// Micro-USD, summed at the precision each row carries (see
+    /// [`phase_cost_microusd`]). A row of unknown cost adds nothing.
+    pub cost_microusd: u64,
+}
+
+/// What a run's ledger rows add up to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LedgerTotals {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// Sum over the rows whose cost is known. `None` when no row has one:
+    /// unknown, not free.
+    pub cost_microusd: Option<i64>,
+    /// Rows whose cost is not known, and so not in `cost_microusd`.
+    pub unpriced_rows: u64,
+}
+
+impl LedgerTotals {
+    pub fn cost_usd(&self) -> Option<f64> {
+        self.cost_microusd.map(microusd_to_usd)
+    }
+
+    /// `None` when no tokens were recorded.
+    pub fn total_tokens(&self) -> Option<u64> {
+        Some(self.input_tokens + self.output_tokens).filter(|t| *t > 0)
+    }
 }
 
 /// Where a recorded phase cost came from — `phase_token_usage.cost_source`.
@@ -251,25 +264,67 @@ impl PgDb {
             .collect())
     }
 
-    /// Get summed token usage for a specific iteration of a task run.
-    pub async fn get_iteration_token_totals(
+    /// Totals of everything recorded for a task run.
+    pub async fn get_run_ledger_totals(&self, task_run_id: &str) -> Result<LedgerTotals, String> {
+        self.ledger_totals("task_run_id = $1", &[&task_run_id])
+            .await
+    }
+
+    /// Totals of what one stage of a task run recorded. Stages share the run's
+    /// id and restart their iteration numbers.
+    pub async fn get_stage_ledger_totals(
         &self,
         task_run_id: &str,
-        iteration: u32,
-    ) -> Result<(u64, u64), String> {
+        stage_index: Option<u32>,
+    ) -> Result<LedgerTotals, String> {
+        self.ledger_totals(
+            "task_run_id = $1 AND stage_index IS NOT DISTINCT FROM $2",
+            &[&task_run_id, &stage_index.map(|v| v as i32)],
+        )
+        .await
+    }
+
+    /// Raw SQL for the reason [`Self::get_execution_phase_spend`] gives.
+    async fn ledger_totals(
+        &self,
+        filter: &'static str,
+        params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+    ) -> Result<LedgerTotals, String> {
         let conn = self
             .pool
             .get()
             .await
             .map_err(|e| format!("PG pool error: {}", e))?;
-        let iteration_i = iteration as i32;
-        let row = qontinui_db::queries::token_usage::get_iteration_token_totals()
-            .bind(&conn, &task_run_id, &iteration_i)
-            .one()
+        let err = |e| crate::database::pg::pg_err("PG query ledger totals", &e);
+        let row = conn
+            .query_one(
+                &format!(
+                    r#"SELECT COALESCE(SUM(input_tokens), 0)::bigint  AS input_tokens,
+                              COALESCE(SUM(output_tokens), 0)::bigint AS output_tokens,
+                              COALESCE(SUM(cost_microusd), 0)::bigint AS precise_microusd,
+                              COALESCE(SUM(cost_cents)
+                                  FILTER (WHERE cost_microusd IS NULL), 0)::bigint AS legacy_cents,
+                              COUNT(*) AS row_count,
+                              COUNT(*) FILTER (WHERE cost_microusd IS NULL
+                                  AND cost_source IS NULL
+                                  AND cost_cents <= 0) AS unpriced_rows
+                       FROM phase_token_usage
+                       WHERE {filter}"#
+                ),
+                params,
+            )
             .await
-            .map_err(|e| crate::database::pg::pg_err("PG query iteration totals", &e))?;
-
-        Ok((row.total_input as u64, row.total_output as u64))
+            .map_err(err)?;
+        let read = |column: &str| row.try_get::<_, i64>(column).map_err(err);
+        let unpriced = read("unpriced_rows")?;
+        let priced = read("row_count")? - unpriced;
+        let cost = phase_cost_microusd(read("precise_microusd")?, read("legacy_cents")?);
+        Ok(LedgerTotals {
+            input_tokens: read("input_tokens")?.max(0) as u64,
+            output_tokens: read("output_tokens")?.max(0) as u64,
+            cost_microusd: (priced > 0).then_some(cost),
+            unpriced_rows: unpriced as u64,
+        })
     }
 
     /// Per-phase spend already billed to one execution.
@@ -291,10 +346,6 @@ impl PgDb {
     /// so adding a `--!` block would not compile until that regeneration
     /// lands. Nothing here needs a generated type — it is one aggregate over
     /// one indexed key.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
     pub async fn get_execution_phase_spend(
         &self,
         task_run_id: &str,
@@ -309,7 +360,9 @@ impl PgDb {
                 r#"SELECT phase,
                           COALESCE(SUM(input_tokens), 0)::bigint  AS total_input_tokens,
                           COALESCE(SUM(output_tokens), 0)::bigint AS total_output_tokens,
-                          COALESCE(SUM(cost_cents), 0)::bigint    AS total_cost_cents
+                          COALESCE(SUM(cost_microusd), 0)::bigint AS precise_microusd,
+                          COALESCE(SUM(cost_cents)
+                              FILTER (WHERE cost_microusd IS NULL), 0)::bigint AS legacy_cents
                    FROM phase_token_usage
                    WHERE task_run_id = $1
                    GROUP BY phase"#,
@@ -318,15 +371,21 @@ impl PgDb {
             .await
             .map_err(|e| crate::database::pg::pg_err("PG query execution phase spend", &e))?;
 
-        Ok(rows
-            .into_iter()
-            .map(|r| PhaseSpendTotals {
-                phase: r.get::<_, String>("phase"),
-                input_tokens: r.get::<_, i64>("total_input_tokens").max(0) as u64,
-                output_tokens: r.get::<_, i64>("total_output_tokens").max(0) as u64,
-                cost_cents: r.get::<_, i64>("total_cost_cents").max(0) as u64,
+        let err = |e| crate::database::pg::pg_err("PG read execution phase spend", &e);
+        rows.iter()
+            .map(|r| {
+                let read = |column: &str| r.try_get::<_, i64>(column).map_err(err);
+                Ok(PhaseSpendTotals {
+                    phase: r.try_get("phase").map_err(err)?,
+                    input_tokens: read("total_input_tokens")?.max(0) as u64,
+                    output_tokens: read("total_output_tokens")?.max(0) as u64,
+                    cost_microusd: phase_cost_microusd(
+                        read("precise_microusd")?,
+                        read("legacy_cents")?,
+                    ) as u64,
+                })
             })
-            .collect())
+            .collect()
     }
 
     /// Update the aggregate token totals on a task run.
@@ -492,13 +551,13 @@ mod tests {
                     phase: "agentic".to_string(),
                     input_tokens: 3_000,
                     output_tokens: 1_250,
-                    cost_cents: 150,
+                    cost_microusd: 1_500_000,
                 },
                 PhaseSpendTotals {
                     phase: "setup".to_string(),
                     input_tokens: 300,
                     output_tokens: 100,
-                    cost_cents: 7,
+                    cost_microusd: 70_000,
                 },
             ]
         );
@@ -511,7 +570,7 @@ mod tests {
                 (
                     r.phase,
                     r.input_tokens + r.output_tokens,
-                    r.cost_cents as f64 / 100.0,
+                    microusd_to_usd(r.cost_microusd as i64),
                 )
             }),
         );
@@ -612,5 +671,121 @@ mod tests {
         );
 
         cleanup_task_run(&pg, &run_id).await;
+    }
+
+    async fn insert(
+        pg: &PgDb,
+        run: &str,
+        stage: Option<u32>,
+        model: Option<&str>,
+        input: u64,
+        cost: PhaseCost,
+    ) {
+        pg.create_phase_token_usage_with_cache(
+            run,
+            "agentic",
+            stage,
+            Some(1),
+            model,
+            None,
+            input,
+            0,
+            cost,
+            None,
+            0,
+            0,
+            None,
+            None,
+        )
+        .await
+        .expect("insert ledger row");
+    }
+
+    #[tokio::test]
+    async fn run_totals_sum_the_stored_costs_of_every_model() {
+        let pg = test_pg().await;
+        let run = unique_run_id("models");
+        create_task_run(&pg, &run).await;
+        // List price for a million input tokens is $3 (sonnet) and $15 (opus),
+        // so any re-pricing of the summed tokens gives $6, $18 or $30.
+        insert(
+            &pg,
+            &run,
+            None,
+            Some("claude-sonnet-4-20250514"),
+            1_000_000,
+            PhaseCost::reported(0.5),
+        )
+        .await;
+        insert(
+            &pg,
+            &run,
+            None,
+            Some("claude-opus-4-20250514"),
+            1_000_000,
+            PhaseCost::reported(0.25),
+        )
+        .await;
+        let totals = pg.get_run_ledger_totals(&run).await.expect("totals");
+        assert_eq!(totals.total_tokens(), Some(2_000_000));
+        assert_eq!(totals.cost_usd(), Some(0.75));
+        assert_eq!(totals.unpriced_rows, 0);
+        cleanup_task_run(&pg, &run).await;
+    }
+
+    #[tokio::test]
+    async fn run_totals_count_the_rows_with_no_known_cost() {
+        let pg = test_pg().await;
+        let run = unique_run_id("mixed");
+        create_task_run(&pg, &run).await;
+        let empty = pg.get_run_ledger_totals(&run).await.expect("totals");
+        assert_eq!(empty, LedgerTotals::default());
+
+        insert(&pg, &run, None, None, 10, PhaseCost::cents_only(0)).await;
+        let unknown = pg.get_run_ledger_totals(&run).await.expect("totals");
+        assert_eq!(unknown.cost_usd(), None, "unknown is not $0");
+        assert_eq!(unknown.unpriced_rows, 1);
+
+        insert(&pg, &run, None, None, 10, PhaseCost::reported(0.004)).await;
+        insert(&pg, &run, None, None, 10, PhaseCost::cents_only(7)).await;
+        let mixed = pg.get_run_ledger_totals(&run).await.expect("totals");
+        assert_eq!(mixed.cost_microusd, Some(74_000));
+        assert_eq!(mixed.unpriced_rows, 1);
+        cleanup_task_run(&pg, &run).await;
+    }
+
+    #[tokio::test]
+    async fn stage_totals_do_not_mix_stages_with_the_same_iteration() {
+        let pg = test_pg().await;
+        let run = unique_run_id("stages");
+        create_task_run(&pg, &run).await;
+        insert(&pg, &run, Some(0), None, 10, PhaseCost::reported(0.5)).await;
+        insert(&pg, &run, Some(1), None, 10, PhaseCost::reported(0.25)).await;
+        for (stage, cost) in [(0, 0.5), (1, 0.25)] {
+            let totals = pg
+                .get_stage_ledger_totals(&run, Some(stage))
+                .await
+                .expect("totals");
+            assert_eq!(totals.cost_usd(), Some(cost));
+        }
+        let no_stage = pg
+            .get_stage_ledger_totals(&run, None)
+            .await
+            .expect("totals");
+        assert_eq!(no_stage.cost_usd(), None);
+        cleanup_task_run(&pg, &run).await;
+    }
+
+    #[tokio::test]
+    async fn prior_spend_keeps_costs_under_half_a_cent() {
+        let pg = test_pg().await;
+        let run = unique_run_id("subcent");
+        create_task_run(&pg, &run).await;
+        for _ in 0..3 {
+            insert(&pg, &run, None, None, 10, PhaseCost::reported(0.004)).await;
+        }
+        let spend = pg.get_execution_phase_spend(&run).await.expect("spend");
+        assert_eq!(spend[0].cost_microusd, 12_000);
+        cleanup_task_run(&pg, &run).await;
     }
 }

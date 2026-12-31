@@ -19,47 +19,27 @@ use super::health_monitor::fetch_verifier_ui_context;
 use super::loop_controller::LoopController;
 use super::types::{AgenticOutcome, LoopConfig, LoopResult};
 
-/// Query total tokens consumed across all iterations for a given execution.
-fn query_total_tokens(
-    pg_db: &std::sync::Arc<crate::database::pg::PgDb>,
+/// Tokens and stored cost of everything `execution_id` recorded. An unreadable
+/// ledger is unknown, not free: `(None, None)`.
+pub(super) async fn run_ledger_totals(
+    pg_db: &crate::database::pg::PgDb,
     execution_id: &str,
 ) -> (Option<u64>, Option<f64>) {
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        let pg = pg_db.clone();
-        let id = execution_id.to_string();
-        let pg_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            handle.block_on(async move { pg.get_phase_token_usage(&id).await })
-        }));
-        if let Ok(Ok(rows)) = pg_result {
-            if !rows.is_empty() {
-                let total_in: u64 = rows.iter().map(|r| r.input_tokens).sum();
-                let total_out: u64 = rows.iter().map(|r| r.output_tokens).sum();
-                let total_tokens = total_in + total_out;
-                let total_cost = crate::ai_pricing::calculate_cost_usd(
-                    total_in,
-                    total_out,
-                    rows.first()
-                        .and_then(|r| r.model_used.as_deref())
-                        .unwrap_or("claude-sonnet-4-20250514"),
-                );
-                return (
-                    if total_tokens > 0 {
-                        Some(total_tokens)
-                    } else {
-                        None
-                    },
-                    if total_cost > 0.0 {
-                        Some(total_cost)
-                    } else {
-                        None
-                    },
+    match pg_db.get_run_ledger_totals(execution_id).await {
+        Ok(totals) => {
+            if totals.unpriced_rows > 0 {
+                warn!(
+                    "Run {}: {} AI call(s) have no known cost and are not in its total",
+                    execution_id, totals.unpriced_rows
                 );
             }
-            return (None, None);
+            (totals.total_tokens(), totals.cost_usd())
+        }
+        Err(e) => {
+            warn!("Run {}: cannot read its cost: {}", execution_id, e);
+            (None, None)
         }
     }
-
-    (None, None)
 }
 
 // =============================================================================
@@ -453,6 +433,8 @@ impl LoopController {
                     "AGENTIC-VERIFICATION: Stopped by user at iteration {}",
                     iteration
                 );
+                let (total_tokens, total_cost_usd) =
+                    run_ledger_totals(&self.app_state.pg_db, &config.execution_id).await;
                 let av_result = AgenticVerificationResult {
                     iterations_run: iteration,
                     goal_achieved: false,
@@ -461,9 +443,8 @@ impl LoopController {
                     max_iterations_reached: false,
                     iteration_results,
                     final_verdict: None,
-                    total_tokens: query_total_tokens(&self.app_state.pg_db, &config.execution_id).0,
-                    total_cost_usd: query_total_tokens(&self.app_state.pg_db, &config.execution_id)
-                        .1,
+                    total_tokens,
+                    total_cost_usd,
                 };
                 self.canvas_manager
                     .lock()
@@ -480,6 +461,8 @@ impl LoopController {
                     "AGENTIC-VERIFICATION: Max iterations ({}) reached",
                     max_iterations
                 );
+                let (total_tokens, total_cost_usd) =
+                    run_ledger_totals(&self.app_state.pg_db, &config.execution_id).await;
                 let av_result = AgenticVerificationResult {
                     iterations_run: iteration - 1,
                     goal_achieved: false,
@@ -488,9 +471,8 @@ impl LoopController {
                     max_iterations_reached: true,
                     iteration_results: iteration_results.clone(),
                     final_verdict: iteration_results.last().map(|r| r.verdict.clone()),
-                    total_tokens: query_total_tokens(&self.app_state.pg_db, &config.execution_id).0,
-                    total_cost_usd: query_total_tokens(&self.app_state.pg_db, &config.execution_id)
-                        .1,
+                    total_tokens,
+                    total_cost_usd,
                 };
                 self.canvas_manager
                     .lock()
@@ -896,6 +878,8 @@ impl LoopController {
                                 )
                                 .await;
                         }
+                        let (total_tokens, total_cost_usd) =
+                            run_ledger_totals(&self.app_state.pg_db, &config.execution_id).await;
                         let av_result = AgenticVerificationResult {
                             iterations_run: iteration,
                             goal_achieved: true,
@@ -904,16 +888,8 @@ impl LoopController {
                             max_iterations_reached: false,
                             iteration_results,
                             final_verdict: Some(v.clone()),
-                            total_tokens: {
-                                let (t, _) =
-                                    query_total_tokens(&self.app_state.pg_db, &config.execution_id);
-                                t
-                            },
-                            total_cost_usd: {
-                                let (_, c) =
-                                    query_total_tokens(&self.app_state.pg_db, &config.execution_id);
-                                c
-                            },
+                            total_tokens,
+                            total_cost_usd,
                         };
                         self.canvas_manager
                             .lock()
@@ -962,6 +938,8 @@ impl LoopController {
                         pre_screenshot_thumb_b64: None,
                         post_screenshot_thumb_b64: None,
                     });
+                    let (total_tokens, total_cost_usd) =
+                        run_ledger_totals(&self.app_state.pg_db, &config.execution_id).await;
                     let av_result = AgenticVerificationResult {
                         iterations_run: iteration,
                         goal_achieved: false,
@@ -970,16 +948,8 @@ impl LoopController {
                         max_iterations_reached: false,
                         iteration_results,
                         final_verdict: Some(v.clone()),
-                        total_tokens: {
-                            let (t, _) =
-                                query_total_tokens(&self.app_state.pg_db, &config.execution_id);
-                            t
-                        },
-                        total_cost_usd: {
-                            let (_, c) =
-                                query_total_tokens(&self.app_state.pg_db, &config.execution_id);
-                            c
-                        },
+                        total_tokens,
+                        total_cost_usd,
                     };
                     self.canvas_manager
                         .lock()
@@ -1716,5 +1686,27 @@ mod tests {
         let summary = extract_iteration_summary(1, Some(&long_output), &verdict, 0.0);
         assert!(summary.approach.chars().count() <= 100);
         assert!(summary.approach.ends_with("..."));
+    }
+
+    // The reader this replaced blocked on an async query from inside the
+    // runtime, which panics, so every run reported `(None, None)`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_reports_its_stored_cost_from_inside_the_runtime() {
+        use crate::unified_workflow_executor::session_spend::test_support::{reported, TestRun};
+        use crate::unified_workflow_executor::session_spend::SpendKind;
+        let run = TestRun::new(5.0).await;
+        assert_eq!(
+            super::run_ledger_totals(&run.pg, &run.id).await,
+            (None, None)
+        );
+        for cost in [0.5, 0.25] {
+            run.account()
+                .record(&run.call(SpendKind::Session), &reported(cost), 1)
+                .await;
+        }
+        assert_eq!(
+            super::run_ledger_totals(&run.pg, &run.id).await,
+            (Some(60), Some(0.75))
+        );
     }
 }
