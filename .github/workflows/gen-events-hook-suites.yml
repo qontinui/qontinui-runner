@@ -109,9 +109,14 @@ jobs:
       # under $RUNNER_TEMP, never from the host account's shared ~/.cargo or
       # ~/.rustup (plan
       # 2026-12-19-ci-jobs-request-an-os-and-a-size-never-a-repo-or-a-host-pool D4).
+      # The runner should have emptied $RUNNER_TEMP, but it stops at the first
+      # directory it may not read, so remove what an earlier job left here (as
+      # ci.yml's `security` job does).
       - name: Per-job CARGO_HOME
         shell: bash
-        run: echo "CARGO_HOME=$RUNNER_TEMP/cargo-home" >> "$GITHUB_ENV"
+        run: |
+          rm -rf "${RUNNER_TEMP:?}/cargo-home"
+          echo "CARGO_HOME=$RUNNER_TEMP/cargo-home" >> "$GITHUB_ENV"
 
       - name: Rust toolchain
         uses: qontinui/qontinui-schemas/.github/actions/rust-toolchain-store@81ae9dfb7924f6b3f4f67edc684898b237d478c4
