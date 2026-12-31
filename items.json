@@ -1,0 +1,254 @@
+{
+ "schema": "lane-resolution-packet/1",
+ "signed": [
+  "code-reviewer subagent of Claude session 1955cb17-ad6a-43ba-8155-07cf1ace88bd, round 1",
+  "code-reviewer"
+ ],
+ "repo": "qontinui/qontinui-runner",
+ "onto": "b8b0345924de0868c70164e2296222631dcc8bc0",
+ "head": "cd84bd61deddd0057820428c77b01613cad7ef9a",
+ "released_head": "e44dbfaae4b143baca2e1787c9f9fcd6b760cfeb",
+ "commits": [
+  {
+   "released": "646b658e740a53bf8dddfec3988c2da8965939f9",
+   "stem": "2026-10-23-session-duration-by-work-type-and-per-device-session-load",
+   "resolved": "9e8681bb2e3719d4389a62b0108e88b70b30a784"
+  },
+  {
+   "released": "5af8dfeefb85e0220834b1a28b695959a6701a0f",
+   "stem": "2026-10-12-digital-twin-runner-panels-end-to-end",
+   "resolved": "69527e734243011a2db49b0efe0d9a367ec89c5f"
+  },
+  {
+   "released": "a753390bb663c9a274c0d887687e7532e70c59cd",
+   "stem": "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread",
+   "resolved": "90c498f29155b476b25e0b41c9f22f4b82f3f801"
+  },
+  {
+   "released": "75d4881dbda1f672747afccf1766c0b8d4618193",
+   "stem": "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread",
+   "resolved": "1e0bd971873f03665bc8fd0eea3cc9c5a2b79a52"
+  },
+  {
+   "released": "c617e7f539d520962cb7e91f3f96bce68e809ff7",
+   "stem": "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread",
+   "resolved": "3da73d6df1ea34b3621e19b299ab3788ff2b691a"
+  },
+  {
+   "released": "59486b2e8a3c40333e4409daf821eb6e66261729",
+   "stem": "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread",
+   "resolved": "d088da5f0dee9ffecb3120a05a391ac37acf44f5"
+  },
+  {
+   "released": "d5cae28589c6a460ffa8ff30806dad080252dd43",
+   "stem": "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread",
+   "resolved": "b87c70657012994e3bcca92c4c0bcbbcf9194e48"
+  },
+  {
+   "released": "4959c1c82a79cb850fae25eb37218ead75e55a1e",
+   "stem": "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread",
+   "resolved": "798b02ae75b288da8c4921ed51bf3dfa70c101a7"
+  },
+  {
+   "released": "e44dbfaae4b143baca2e1787c9f9fcd6b760cfeb",
+   "stem": "none",
+   "resolved": "cd84bd61deddd0057820428c77b01613cad7ef9a"
+  }
+ ],
+ "tools_commit": "ec584aab96b5c13d54c9d7c5f617e378d1fd5935",
+ "markers": [],
+ "generated": {},
+ "read_beside": {},
+ "not_regenerated": [],
+ "items": [
+  {
+   "id": "36530ab8d80cde5f",
+   "kind": "outside",
+   "stem": "2026-10-23-session-duration-by-work-type-and-per-device-session-load",
+   "path": "src-tauri/src/session/coord_sync.rs",
+   "commit": "9e8681bb2e3719d4389a62b0108e88b70b30a784",
+   "state": "accepted",
+   "test": "src-tauri/src/session/coord_sync.rs::tests::every_session_outbox_kind_has_a_dispatch_arm, and before it the compiler: each side alone had 22 kinds, together they are 23, and no other length compiles"
+  },
+  {
+   "id": "c2b5216cdc094739",
+   "kind": "conflict",
+   "stem": "2026-10-23-session-duration-by-work-type-and-per-device-session-load",
+   "path": "src-tauri/src/session/coord_sync.rs",
+   "commit": "9e8681bb2e3719d4389a62b0108e88b70b30a784",
+   "state": "accepted",
+   "test": "none: it is module documentation, which no test reads; what it describes is held by src-tauri/src/session/coord_sync.rs::tests::session_run_429_is_kept_and_retried and src-tauri/src/session/coord_sync/tests/lifecycle_event_drain_tests.rs::an_event_waits_for_a_credential_and_for_coords_pace"
+  },
+  {
+   "id": "11b8524f1469d3e5",
+   "kind": "conflict",
+   "stem": "2026-10-23-session-duration-by-work-type-and-per-device-session-load",
+   "path": "src-tauri/src/session/coord_sync.rs",
+   "commit": "9e8681bb2e3719d4389a62b0108e88b70b30a784",
+   "state": "accepted",
+   "test": "src-tauri/src/session/coord_sync/tests/lifecycle_event_drain_tests.rs::an_event_coord_refuses_is_dropped_and_counted; src-tauri/src/session/coord_sync.rs::tests::session_run_on_a_coord_without_the_route_is_ack_dropped and src-tauri/src/session/coord_sync.rs::tests::session_run_401_unresolved_on_a_multi_bound_device_is_dropped_and_counted"
+  },
+  {
+   "id": "d5f8c5e995ab0405",
+   "kind": "conflict",
+   "stem": "2026-10-23-session-duration-by-work-type-and-per-device-session-load",
+   "path": "src-tauri/src/session/coord_sync.rs",
+   "commit": "9e8681bb2e3719d4389a62b0108e88b70b30a784",
+   "state": "accepted",
+   "test": "the compiler (`fail_status` is used 16 lines further down) and src-tauri/src/session/coord_sync.rs::continuation_outcome_drain_tests::a_session_run_401_is_a_credential_wait_and_nothing_else_is for the rule; no test counts such 401s up to the quarantine, and the landed part is a comment"
+  },
+  {
+   "id": "41f685b4cb59f253",
+   "kind": "conflict",
+   "stem": "2026-10-23-session-duration-by-work-type-and-per-device-session-load",
+   "path": "src-tauri/src/session/coord_sync.rs",
+   "commit": "9e8681bb2e3719d4389a62b0108e88b70b30a784",
+   "state": "accepted",
+   "test": "src-tauri/src/session/coord_sync/tests/lifecycle_event_drain_tests.rs::an_event_waits_for_a_credential_and_for_coords_pace and src-tauri/src/session/coord_sync/tests/lifecycle_event_drain_tests.rs::an_event_coord_refuses_is_dropped_and_counted; src-tauri/src/session/coord_sync.rs::tests::session_run_429_is_kept_and_retried"
+  },
+  {
+   "id": "93476b1bf69fc8ae",
+   "kind": "conflict",
+   "stem": "2026-10-23-session-duration-by-work-type-and-per-device-session-load",
+   "path": "src-tauri/src/session/coord_sync.rs",
+   "commit": "9e8681bb2e3719d4389a62b0108e88b70b30a784",
+   "state": "accepted",
+   "test": "the tests themselves: src-tauri/src/session/coord_sync/tests/lifecycle_event_drain_tests.rs::closing_events_arrive_in_order_and_without_the_credential_stamp (3 tests in that file) and src-tauri/src/session/coord_sync.rs::tests::session_run_posts_its_body_to_the_session_runs_route (10 tests, 9 of them named session_run_*)"
+  },
+  {
+   "id": "9a6df9ee96ec02d3",
+   "kind": "conflict",
+   "stem": "2026-10-23-session-duration-by-work-type-and-per-device-session-load",
+   "path": "src-tauri/src/session/mod.rs",
+   "commit": "9e8681bb2e3719d4389a62b0108e88b70b30a784",
+   "state": "accepted",
+   "test": "the compiler, and src-tauri/src/session/run_record_emitter.rs::tests::start_then_end_carries_the_store_timestamps_and_raw_close_reason for the module; the landed part is a comment, which no test reads"
+  },
+  {
+   "id": "7d9d72182ed7f81c",
+   "kind": "conflict",
+   "stem": "2026-10-23-session-duration-by-work-type-and-per-device-session-load",
+   "path": "src-tauri/src/session/wind_down_executor.rs",
+   "commit": "9e8681bb2e3719d4389a62b0108e88b70b30a784",
+   "state": "accepted",
+   "test": "src-tauri/src/session/wind_down_executor/tests.rs::the_wind_down_outcome_is_recorded_on_the_record_it_names (the record of the lane's two lines, see 83092ae3e21671ee), and before it the compiler"
+  },
+  {
+   "id": "83092ae3e21671ee",
+   "kind": "outside",
+   "stem": "2026-10-23-session-duration-by-work-type-and-per-device-session-load",
+   "path": "src-tauri/src/session/wind_down_executor/tests.rs",
+   "commit": "9e8681bb2e3719d4389a62b0108e88b70b30a784",
+   "state": "accepted",
+   "test": "src-tauri/src/session/wind_down_executor/tests.rs::the_wind_down_outcome_is_recorded_on_the_record_it_names, and before it the compiler (missing fields)"
+  },
+  {
+   "id": "1c6613fda68b88f2",
+   "kind": "outside",
+   "stem": "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread",
+   "path": "src-tauri/src/session/closing/recently_closed.rs",
+   "commit": "1e0bd971873f03665bc8fd0eea3cc9c5a2b79a52",
+   "state": "accepted",
+   "test": "the compiler, and src-tauri/src/session/closing/recently_closed_tests.rs::a_line_says_how_to_open_it_again_and_what_it_said_last"
+  },
+  {
+   "id": "62a588acb408d3fe",
+   "kind": "outside",
+   "stem": "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread",
+   "path": "src-tauri/src/session/closing/recently_closed.rs",
+   "commit": "1e0bd971873f03665bc8fd0eea3cc9c5a2b79a52",
+   "state": "accepted",
+   "test": "the compiler, and src-tauri/src/session/closing/recently_closed_tests.rs::a_line_says_how_to_open_it_again_and_what_it_said_last (its record holds a folder, so the search itself is covered by src-tauri/src/session/past_sessions.rs::tests::each_row_reads_the_transcript_the_single_lookup_finds)"
+  },
+  {
+   "id": "c9f43d01c43b8b3f",
+   "kind": "outside",
+   "stem": "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread",
+   "path": "src-tauri/src/session/closing/recently_closed.rs",
+   "commit": "1e0bd971873f03665bc8fd0eea3cc9c5a2b79a52",
+   "state": "accepted",
+   "test": "the compiler (missing argument), and src-tauri/src/session/closing/recently_closed_tests.rs::a_line_says_how_to_open_it_again_and_what_it_said_last"
+  },
+  {
+   "id": "072fed6941ca1649",
+   "kind": "conflict",
+   "stem": "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread",
+   "path": "src-tauri/src/session/past_sessions.rs",
+   "commit": "1e0bd971873f03665bc8fd0eea3cc9c5a2b79a52",
+   "state": "accepted",
+   "test": "src-tauri/src/session/past_sessions.rs::tests::each_row_reads_the_transcript_the_single_lookup_finds for the finder; for `pub(crate)` the compiler, through src-tauri/src/session/closing/recently_closed.rs"
+  },
+  {
+   "id": "4cf5ed01fdd03dca",
+   "kind": "outside",
+   "stem": "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread",
+   "path": "src/components/terminal/sharedPoll.test.tsx",
+   "commit": "3da73d6df1ea34b3621e19b299ab3788ff2b691a",
+   "state": "accepted",
+   "test": "the type check (pnpm typecheck: without the line it reports TS2345, tried in a copy) for src/components/terminal/sharedPoll.test.tsx, \"run once for all pages\""
+  },
+  {
+   "id": "d08808c6216fc8ae",
+   "kind": "outside",
+   "stem": "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread",
+   "path": "src/components/terminal/useSessionManager.status.test.tsx",
+   "commit": "3da73d6df1ea34b3621e19b299ab3788ff2b691a",
+   "state": "accepted",
+   "test": "none: it is a type annotation in a test helper; type check and eslint accept `void` as well (tried in a copy), and types do not exist at run time"
+  },
+  {
+   "id": "afcac44a2d52ddd2",
+   "kind": "outside",
+   "stem": "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread",
+   "path": "src/components/terminal/useSessionManager.status.test.tsx",
+   "commit": "3da73d6df1ea34b3621e19b299ab3788ff2b691a",
+   "state": "accepted",
+   "test": "the type check (pnpm typecheck: without the line, or without `as const`, it reports TS2345, tried in a copy) for src/components/terminal/useSessionManager.status.test.tsx"
+  },
+  {
+   "id": "b39d7ddc96af1567",
+   "kind": "outside",
+   "stem": "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread",
+   "path": "src/components/terminal/useSessionManager.status.test.tsx",
+   "commit": "3da73d6df1ea34b3621e19b299ab3788ff2b691a",
+   "state": "accepted",
+   "test": "the type check (pnpm typecheck: without the line, or without `as const`, it reports TS2345, tried in a copy) for src/components/terminal/useSessionManager.status.test.tsx"
+  },
+  {
+   "id": "9ad172986cc12282",
+   "kind": "conflict",
+   "stem": "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread",
+   "path": "src/components/terminal/useSessionManager.status.test.tsx",
+   "commit": "3da73d6df1ea34b3621e19b299ab3788ff2b691a",
+   "state": "accepted",
+   "test": "src/components/terminal/useSessionManager.status.test.tsx: \"a close by hand is recorded as a person's, with the last thing the session said\" and \"keep what the accounts have used when it cannot be read again\""
+  },
+  {
+   "id": "537619a2123fc169",
+   "kind": "conflict",
+   "stem": "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread",
+   "path": "src/components/terminal/useSessionManager.status.test.tsx",
+   "commit": "3da73d6df1ea34b3621e19b299ab3788ff2b691a",
+   "state": "accepted",
+   "test": "none: `PageOptions` has the same three fields as the landed literal type (its `=> unknown` is item d08808c6216fc8ae), so neither the type check nor a test can tell them apart"
+  },
+  {
+   "id": "aa7cf0d777ada476",
+   "kind": "conflict",
+   "stem": "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread",
+   "path": "src/components/terminal/useSessionManager.status.test.tsx",
+   "commit": "3da73d6df1ea34b3621e19b299ab3788ff2b691a",
+   "state": "accepted",
+   "test": "the type check (pnpm typecheck: a page without them reports TS2345, tried in a copy), and src/components/terminal/useSessionManager.status.test.tsx: \"a close by hand is recorded as a person's, with the last thing the session said\", which mounts such a page"
+  },
+  {
+   "id": "d31b16564cbb9655",
+   "kind": "conflict",
+   "stem": "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread",
+   "path": "src/components/terminal/useSessionManager.ts",
+   "commit": "3da73d6df1ea34b3621e19b299ab3788ff2b691a",
+   "state": "accepted",
+   "test": "src/components/terminal/useSessionManager.status.test.tsx: \"keep what the accounts have used when it cannot be read again\" for the poll; for `folderOf`, a required field of `useRecentlyClosed`, the type check (pnpm typecheck)"
+  }
+ ]
+}
