@@ -227,8 +227,9 @@ enum EarlyExit {
     Ended(EndedEarly),
 }
 
-/// The result of a pipeline that leaves early: everything the agents did and
-/// spent, and the criteria that passed before it.
+/// The result of a pipeline that leaves early: the sums of the recorded agent
+/// traces, and the criteria that passed before it. A session stopped for cost
+/// is traced with 0 tokens and 0 cost, because `BudgetExceeded` carries neither.
 fn early_exit_result(
     exit: EarlyExit,
     total_iterations: u32,
@@ -752,10 +753,6 @@ impl LoopController {
     ///
     /// Each agent produces a typed, serialized trace (PipelineAgentTrace) that
     /// enables per-agent benchmarking and replay.
-    #[expect(
-        clippy::string_slice,
-        reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
-    )]
     pub(super) async fn run_multi_agent_pipeline_loop(
         &self,
         config: &mut LoopConfig,
