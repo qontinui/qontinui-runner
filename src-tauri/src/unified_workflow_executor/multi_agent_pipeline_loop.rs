@@ -3026,7 +3026,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stopped_run_reads_as_stopped_in_the_multi_agent_pipeline() {
         let pg = crate::database::pg::PgDb::new_for_test().await;
-        let conn = pg.pool.get().await.expect("PG pool");
+        let conn = pg.pool().get().await.expect("PG pool");
         conn.batch_execute(
             "INSERT INTO task_runs (id, task_name, workflow_name, status) VALUES \
              ('stopped-run', 'fixture', 'w', 'stopped'), ('live-run', 'fixture', 'w', 'running')",
