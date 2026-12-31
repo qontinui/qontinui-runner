@@ -2740,6 +2740,24 @@ mod tests {
         assert!(!heal_armed(true, HEAL_SUPPORTED));
     }
 
+    /// Nobody measured what the renderer needs on Windows, so the defaults must
+    /// not colour the `/health` verdict there. They were not fitted anywhere else
+    /// either. The tests rarely run on Windows, so the source is checked too: no
+    /// default may depend on it.
+    #[test]
+    fn no_default_ceiling_is_calibrated_on_windows() {
+        assert!(!WatchdogConfig::default().calibrated);
+
+        let src = include_str!("renderer_watchdog.rs");
+        let (_, after) = src
+            .split_once("impl Default for WatchdogConfig {")
+            .expect("the defaults exist");
+        let (defaults, _) = after
+            .split_once("\nimpl WatchdogConfig {")
+            .expect("the block after the defaults exists");
+        assert!(!defaults.contains("windows"), "{defaults}");
+    }
+
     /// The shadow branch must end the tick before anything that can reload.
     #[test]
     fn shadow_mode_reaches_no_heal() {

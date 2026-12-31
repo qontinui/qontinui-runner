@@ -15,13 +15,12 @@ use super::{
 
 #[test]
 fn deferred_stamp_statuses_classify_by_what_coord_answered() {
-    for unreached in [None, Some(302), Some(500), Some(503)] {
-        assert_eq!(
-            classify_deferred_stamp_status(unreached),
-            DeferredStampPost::Unreached,
-            "{unreached:?}"
-        );
-    }
+    let unreached = [None, Some(302), Some(408), Some(429), Some(500), Some(503)];
+    let held: Vec<_> = unreached
+        .into_iter()
+        .filter(|&status| classify_deferred_stamp_status(status) != DeferredStampPost::Unreached)
+        .collect();
+    assert!(held.is_empty(), "these hold the hour: {held:?}");
     for posted in [200, 204] {
         assert_eq!(
             classify_deferred_stamp_status(Some(posted)),

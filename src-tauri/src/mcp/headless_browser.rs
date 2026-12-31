@@ -166,6 +166,13 @@ enum Opened {
     NotConnected,
 }
 
+impl Opened {
+    /// The status of a session whose launch ended its wait with this.
+    fn launch_status(&self) -> &'static str {
+        "launched"
+    }
+}
+
 /// A running `headless-launcher.js`, which keeps one browser open.
 struct Launcher {
     child: Child,
@@ -785,6 +792,45 @@ mod tests {
             let why = listed.error.unwrap();
             assert!(why.ends_with(reason), "{why}");
         }
+    }
+
+    #[test]
+    fn a_launch_says_launched_only_when_the_page_opened() {
+        assert_eq!(Opened::NoPage.launch_status(), "opening");
+        assert_eq!(Opened::Yes.launch_status(), "launched");
+        assert_eq!(Opened::NotConnected.launch_status(), "launched");
+    }
+
+    #[tokio::test]
+    async fn a_session_is_listed_as_opening_until_its_page_opens() {
+        // It prints nothing, and ends with its stdin.
+        let Some((_sandbox, silent)) = stand_in("process.stdin.resume()") else {
+            return;
+        };
+        let session = HeadlessSession {
+            session_id: "s".to_string(),
+            url: "about:blank".to_string(),
+            pid: 1,
+            launched_at: String::new(),
+            status: "opening".to_string(),
+            app_id: None,
+            error: None,
+        };
+        let mut entry = SessionEntry {
+            session,
+            launcher: silent,
+        };
+        assert_eq!(entry.current().status, "opening");
+        entry.launcher.close().await;
+
+        let Some((_sandbox, _dir, launcher)) = start_launcher("about:blank") else {
+            return;
+        };
+        entry.launcher = launcher;
+        wait_until_open(&mut entry.launcher).await;
+        assert_eq!(entry.current().status, "launched");
+        entry.launcher.close().await;
+        assert_eq!(entry.current().status, "exited");
     }
 
     #[tokio::test]

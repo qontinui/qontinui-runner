@@ -95,3 +95,49 @@ pub fn execute_test_suite(
 
     (results, summary)
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::spawn_off_worker::test_support::{calls_inside_and_outside, count_calls, fn_body};
+
+    /// The async callers of a verification test, which can run for minutes.
+    #[test]
+    fn async_callers_run_a_test_off_the_worker() {
+        let testing = include_str!("../commands/testing.rs");
+        let of = |name: &str| fn_body(testing, name).expect(name);
+        for (name, src, calls) in [
+            (
+                "legacy_steps.rs",
+                include_str!("../step_executor/legacy_steps.rs").to_string(),
+                1,
+            ),
+            (
+                "handlers/test.rs",
+                include_str!("../step_executor/handlers/test.rs").to_string(),
+                2,
+            ),
+            ("execute_test_by_id", of("execute_test_by_id"), 1),
+            ("execute_tests_by_ids", of("execute_tests_by_ids"), 1),
+        ] {
+            assert_eq!(count_calls(&src, "execute_test"), 0, "{name}");
+            let off = count_calls(&src, "execute_test_off_worker");
+            assert_eq!(off, calls, "{name}");
+        }
+    }
+
+    /// The two HTTP routes, which use the synchronous commands.
+    #[test]
+    fn async_callers_run_a_test_off_the_worker_over_http() {
+        let routes = include_str!("../mcp/verification_tests.rs");
+        for command in [
+            "execute_verification_test",
+            "execute_verification_test_suite",
+        ] {
+            let calls = calls_inside_and_outside(routes, "spawn_blocking_tracked", command);
+            assert_eq!(calls, (1, 0), "{command}");
+        }
+        // A client that disconnects must not drop the step that stores the result.
+        let route = fn_body(routes, "execute_test_by_id").expect("the route exists");
+        assert_eq!(count_calls(&route, "run_detached"), 1, "{route}");
+    }
+}
