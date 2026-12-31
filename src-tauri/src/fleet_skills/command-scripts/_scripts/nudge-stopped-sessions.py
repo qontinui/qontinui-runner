@@ -20,7 +20,10 @@ this script adds its own holds: a finish no later turn reopened (finished, a
 turn inside coord's 1 s stamp band, or a coord finish with no time whose final
 message does not say work remains; one that does is CONTRADICTED, nudged
 above), coord session_status waiting_human, and a last prompt that was a
-/next-move that changed nothing.
+/next-move that changed nothing. Before all of them comes the runner's own list
+of finished sessions (GET /sessions/closing): a session it is about to close, or
+has listed for the hourly job, is held whatever the screen reads. A runner
+without that list leaves the row to the rules above.
 
 A row whose last prompt is /next-move is held by what changed, not by a
 clock. A /next-move followed by a work-class tool call (an edit, a commit, a
@@ -74,10 +77,11 @@ _here = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("cfs", os.path.join(_here, "close-finished-sessions.py"))
 cfs = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cfs)
-from envelope import EnvelopeUnknown, unwrap_mcp_text  # noqa: E402  (cfs put lib/ on sys.path)
+import runner_closing  # noqa: E402  (cfs put lib/ on sys.path)
+from envelope import EnvelopeUnknown, unwrap_mcp_text  # noqa: E402
 try:
-    from git_scope import git_scope_env  # noqa: E402  (cfs put lib/ on sys.path)
-except ImportError:  # the command-scripts carrier ships lib/envelope.py only: strip the core three
+    from git_scope import git_scope_env  # noqa: E402
+except ImportError:  # the command-scripts carrier does not ship it: strip the core three
     def git_scope_env(base=None):
         src = os.environ if base is None else base
         return {k: v for k, v in src.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")}
@@ -765,10 +769,57 @@ def row_facts(row, ready):
             "sessionStatus": rp.get("sessionStatus"), "sessionStatusSince": rp.get("sessionStatusSince")}
 
 
+# ---------------------------------------------------------------- the runner's own list
+# The verdicts that lead to typing into a pane, here or in triage-sessions.py,
+# and STUCK, which asks the operator to look.
+RUNNER_FIRST = {"STOPPED", "COMPLETE", "LIMITED", "STUCK"}
+
+
+def runner_list():
+    """What the runner says about its finished sessions (GET /sessions/closing)."""
+    return runner_closing.closing(port=cfs.API.rsplit(":", 1)[1])
+
+
+def runner_hold(listed, tid):
+    """Why the runner's own list keeps a prompt out of tab `tid`, or None. A
+    prompt there would reopen a session that the runner is about to close, or
+    that the hourly job is to finish. A session its user keeps (Hands off), finished
+    or not, gets no prompt from the product either. A finish that was taken back less than two
+    hours ago is none of these yet: that session stopped early like any other."""
+    if listed.state != runner_closing.ANSWERED:
+        return None
+    kept = listed.value.keeps(terminal_id=tid)
+    if kept:
+        return cfs.coded("held.runner_decides", f"the runner leaves this tab alone: {kept}")
+    s = next((s for s in listed.value.sessions if s.terminal_id == tid), None)
+    if s is not None and s.kept:
+        return cfs.coded("held.runner_decides", f"the runner leaves this tab alone: {runner_closing.say(s.reason)}")
+    if s is None or s.decision not in ("close", "wait", "list"):
+        return None
+    if s.decision == "wait" and s.held_by() == {"finish_taken_back"}:
+        return None
+    what = {"close": "closes this tab next", "wait": "closes this tab once nothing holds it",
+            "list": "has listed this tab for the hourly job"}[s.decision]
+    return cfs.coded("held.runner_decides", f"the runner {what}" + (f": {runner_closing.say(s.reason)}" if s.reason else ""))
+
+
+def runner_refusal(tid):
+    """Why nothing may be typed into tab `tid` now, as the runner's own list says
+    right before it is typed, or None."""
+    listed = runner_list()
+    if listed.state == runner_closing.UNREAD:
+        return f"the runner's list of finished sessions could not be read ({listed.why})"
+    return runner_hold(listed, tid)
+
+
 # ---------------------------------------------------------------- screening
 def screen(idle_min, only, cooldown_h, include_complete, use_coord=True, use_gh=True):
     res, warnings, ready_err = cfs.screen_all(idle_min, only)
     rows = cfs.open_rows()
+    listed = runner_list()
+    if listed.state == runner_closing.UNREAD:
+        warnings = warnings + ["the runner's own list of finished sessions could not be read, so a row below may be one "
+                               f"that it is about to close ({listed.why})"]
     now = time.time() * 1000
     for r in res:
         row = rows.get(r["terminalId"])
@@ -785,6 +836,11 @@ def screen(idle_min, only, cooldown_h, include_complete, use_coord=True, use_gh=
         r["nudge_measured_at"] = nudge_measured_at(ptx, r["progress_since_nudge"])
         r["verdict"], r["reasons"] = judge(r["verdict"], r["reasons"], facts, tx, now, cooldown_h,
                                            include_complete, ext)
+        if listed.state == runner_closing.ANSWERED:
+            r["reason_code"] = None  # it names a rule of the older closer, which decides nothing here
+            hold = runner_hold(listed, r["terminalId"])
+            if hold and r["verdict"] in RUNNER_FIRST:
+                r["verdict"], r["reasons"] = "HELD", [hold] + r["reasons"]
     return res, warnings, ready_err
 
 
@@ -878,6 +934,9 @@ def nudge_one(tid, idle_min, cooldown_h, own, include_complete, use_coord=True, 
     prep, prep_text = cfs.prepare_status()
     if prep != "clear":
         return False, False, f"re-screen: {prep_text}"
+    refused = runner_refusal(tid)
+    if refused:
+        return False, False, f"re-screen: {refused}"
     # The route pastes onto whatever the input box holds and presses Enter, so
     # the last thing before the POST is one more look at the prompt itself:
     # a draft typed during the re-screen must not ride along.
@@ -1108,6 +1167,81 @@ def roster_selftest():
             or not any(w.startswith("finish_stranded.in_band: ") for w in got["reasons"]):
         bad.append(f"a finish_stranded row lost its code through screen(): {got}")
     return bad, 5
+
+
+def runner_list_selftest():
+    """The runner's own list goes before this screen's verdicts: which of its rows
+    hold a tab, what screen() makes of one, and that nudge_one() asks again before
+    it types. Every read is stubbed. Returns (failures, checks)."""
+    me = sys.modules[__name__]
+    bad = []
+    rc = runner_closing
+
+    def listed(**row):
+        data = {"sessions": [{"terminalId": "t1", "decision": "list", "reasons": [], **row}]}
+        return rc.Answer(rc.ANSWERED, value=rc.parse_closing(data))
+
+    def unfinished(tid, known):
+        data = {"sessions": [], "handsOff": [{"terminalId": tid, "claudeSessionId": "s", "known": known}]}
+        return rc.Answer(rc.ANSWERED, value=rc.parse_closing(data))
+    older, unread = rc.Answer(rc.OLDER, why="no such route"), rc.Answer(rc.UNREAD, why="HTTP 500")
+    taken_back = {"reason": "finish_taken_back", "reasons": ["finish_taken_back"]}
+    cases = [
+        ("close", listed(decision="close"), "closes this tab next"),
+        ("the quiet time", listed(decision="wait"), "closes this tab once nothing holds it"),
+        ("a wait", listed(decision="wait", reason="wake_up_pending", reasons=["wake_up_pending"]), "a wake-up"),
+        ("listed", listed(reason="own_unsaved_work", reasons=["own_unsaved_work"]), "listed this tab for the hourly job"),
+        ("taken back, on the list", listed(**taken_back), "it went on working after it reported finished"),
+        ("taken back, not yet on the list", listed(decision="wait", **taken_back), None),
+        ("another session runs there", listed(decision="elsewhere"), None),
+        ("its user keeps it", listed(decision="elsewhere", reason="overlord_exempt", reasons=["overlord_exempt"]),
+         "leaves this tab alone"),
+        ("its user keeps it, and it has not finished", unfinished("t1", True), "leaves this tab alone"),
+        ("not known whether its user keeps it", unfinished("t1", False), "cannot read whether"),
+        ("another tab is kept", unfinished("t2", True), None),
+        ("a decision nobody knows", listed(decision="ponder"), None),
+        ("another tab", listed(terminalId="t2"), None),
+        ("an older runner", older, None),
+        ("no answer", unread, None),
+    ]
+    for label, answer, want in cases:
+        got = runner_hold(answer, "t1")
+        if (got is None) != (want is None) or (want and want not in got):
+            bad.append(f"runner_hold on {label}: {got!r}, want {want!r}")
+
+    ago = time.time() * 1000 - 7200000
+    tx = {"final_text": "Next I will push.", "final_text_at": ago, "last_prompt": ago, "last_prompt_text": "x",
+          "last_asst": ago, "last_activity": ago, "pending_tool": False, "last_turn_open": ago,
+          "last_turn_open_text": "x", "task_prompts": 1}
+    row = {"terminalId": "t1", "verdict": "ACTIVE", "tab": "x", "account": "a", "name": "n", "reasons": ["why"],
+           "reason_code": "finish_stranded.in_band", "finishedAt": None, "sessionStatus": None, "sessionStatusSince": None}
+    stubs = {"screen_all": lambda idle, only: ([dict(row)], [], None), "open_rows": lambda: {"t1": {}},
+             "transcript_facts": lambda _row: dict(tx), "terminals": lambda: [{"id": "t1"}],
+             "readiness": lambda: ({}, None), "classify": lambda *a: ("ACTIVE", []), "proc_table": dict,
+             "output_moving": lambda tid: False, "prepare_status": lambda: ("clear", ""), "raw_tail": lambda tid: None}
+    saved, saved_list = {k: getattr(cfs, k) for k in stubs}, me.runner_list
+    try:
+        for k, v in stubs.items():
+            setattr(cfs, k, v)
+        code = row["reason_code"]
+        for label, answer, want, warned, skipped in (
+                ("a listed session", listed(reason="exit_stuck"), ("HELD", None), 0, "listed this tab for the hourly job"),
+                ("a list without it", listed(terminalId="t2"), ("STOPPED", None), 0, "screen unreadable"),
+                ("an older runner", older, ("STOPPED", code), 0, "screen unreadable"),
+                ("an unread list", unread, ("STOPPED", code), 1, "could not be read (HTTP 500)")):
+            me.runner_list = lambda answer=answer: answer
+            res, warnings, _ = screen(15, None, 48, False, use_coord=False, use_gh=False)
+            if (res[0]["verdict"], res[0]["reason_code"]) != want or len(warnings) != warned or "why" not in res[0]["reasons"]:
+                bad.append(f"screen() with {label}: {res[0]}, {warnings}")
+            # raw_tail answers nothing, so a nudge that gets past the list stops at the unreadable screen.
+            got = nudge_one("t1", 15, 48, "", False, False, False)
+            if got[:2] != (False, False) or skipped not in got[2]:
+                bad.append(f"nudge_one with {label}: {got}")
+    finally:
+        me.runner_list = saved_list
+        for k, v in saved.items():
+            setattr(cfs, k, v)
+    return bad, len(cases) + 8
 
 
 def cross_screen_selftest():
@@ -1422,7 +1556,7 @@ def menu_limit_selftest():
     return bad, checks
 NUDGE_REASON_CODES = {
     "complete.unmarked", "contradicted.nudged_to_reconcile", "held.awaiting_gate", "held.class_b", "held.class_e",
-    "held.coord_finished", "held.no_progress", "held.runner_finished", "held.waiting_human",
+    "held.coord_finished", "held.no_progress", "held.runner_decides", "held.runner_finished", "held.waiting_human",
     "limited.menu_open_left_to_triage", "limited.not_reset", "limited.reset_passed", "limited.reset_unreadable",
     "limited.transcript_unreadable", "no_task.builtin_only", "stopped.complete_include",
     "stopped.finish_in_reply_not_coord", "stopped.gate_closed", "stopped.hold_expired", "stopped.pr_changed",
@@ -1438,6 +1572,8 @@ HOLD_CODES = (("awaiting gate", "held.awaiting_gate"), ("class B", "held.class_b
 
 
 def selftest():
+    global runner_list
+    runner_list = lambda: runner_closing.Answer(runner_closing.OLDER, why="selftest")  # no case reads a real runner
     import tempfile
     bad = []
     berlin_1700 = dt.datetime(2026, 10, 18, 17, 0, tzinfo=dt.timezone(dt.timedelta(hours=2))).timestamp() * 1000
@@ -1698,7 +1834,8 @@ def selftest():
     # screen's. The roster is pinned for the reason cfs.CLOSE_REASON_CODES is.
     with open(__file__, encoding="utf-8") as f:
         own_source = f.read()
-    missing, codes, loose = cfs.verdict_site_audit(own_source, {"judge", "nudge_hold", "finished_hold", "status_hold"},
+    missing, codes, loose = cfs.verdict_site_audit(own_source, {"judge", "nudge_hold", "finished_hold", "status_hold",
+                                                                "runner_hold"},
                                                    carried=("STOPPED",))
     if missing or loose:
         bad.append(f"verdict site(s) with no reason code: {missing}; code(s) that are not literals: {loose}")
@@ -2468,6 +2605,8 @@ def selftest():
         for k, v in saved.items():
             setattr(cfs, k, v)
     bad += selftest_prepare()
+    list_bad, list_checks = runner_list_selftest()
+    bad += list_bad
     roster_bad, roster_checks = roster_selftest()
     bad += roster_bad
     trusted_bad, trusted_checks = trusted_finish_selftest()
@@ -2486,7 +2625,7 @@ def selftest():
           f"{len(hold_cases)} /next-move hold cases, {len(code_cases)} reason-code cases, {len(since_cases) + 2} finish-time cases, "
           f"{len(phase6_cases)} finish-rule cases, "
           f"{len(complete_cases)} completion cases, {len(transcript_cases) + 11} transcript cases, "
-          f"2 send cases, {roster_checks} verdict-roster checks, {trusted_checks} trusted-finish checks, "
+          f"2 send cases, {list_checks} runner-list checks, {roster_checks} verdict-roster checks, {trusted_checks} trusted-finish checks, "
           f"{cross_checks} cross-screen checks, {stop_hook_checks} stop-hook checks + {stop_hook_pins} judge-hold pins, "
           f"{menu_checks} open-menu checks, {fit_checks} report-fit checks, "
           f"{len(bad)} failure(s)")

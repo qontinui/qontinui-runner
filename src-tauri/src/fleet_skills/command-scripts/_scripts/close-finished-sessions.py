@@ -2456,6 +2456,18 @@ def selftest():
     claudes, shells, _ = proc_facts(table, 1, windows=True)
     if sorted(claudes) != [2, 3] or shells:
         bad.append(f"windows idle pane: claudes={claudes} shells={shells}")
+    for argv2, argv3, want in (([], [], [3]), (["-r", "u"], ["-r", "u"], [3]), (["-r", "u"], ["--ant-search-server"], []),
+                               (["-r", "u"], ["-p", "long job"], [3])):
+        t = {1: table[1], 2: (1, ["claude.exe"] + argv2), 3: (2, ["claude.exe"] + argv3)}
+        if nested_agents(t, proc_facts(t, 1, windows=True)[0]) != want:
+            bad.append(f"nested_agents {argv2} > {argv3}: {nested_agents(t, [2, 3])}, want {want}")
+    behind = {1: table[1], 2: (1, ["claude.exe"]), 3: (2, ["python.exe", "orch.py"]), 4: (3, ["claude.exe", "-p", "j"])}
+    if nested_agents(behind, [2, 4]) != [4] or nested_agents({2: (3, ["claude"]), 3: (2, ["x"])}, [2]) != []:
+        bad.append("nested_agents missed a worker behind another process, or looped on a parent cycle")
+    shim = {1: table[1], 2: (1, [r"C:\t\qontinui-identity-ee60\claude.exe", "-r"]),
+            3: (2, [r"C:\b\claude.exe", "-r", "--settings", "x"]), 4: (3, [r"C:\b\claude.exe", "-p", "job"])}
+    if nested_agents(shim, [2, 3, 4]) != [4]:
+        bad.append(f"nested_agents under the identity shim: {nested_agents(shim, [2, 3, 4])}, want [4]")
     table[7] = (3, win_argv(WIN_TOOL_BASH))
     if proc_facts(table, 1, windows=True)[1] != [7]:
         bad.append(f"windows tool bash not seen: {proc_facts(table, 1, windows=True)}")
@@ -2745,6 +2757,7 @@ def selftest():
     if two["t"]["claudeSessionId"] != "new":
         bad.append("a terminal with two open rows must resolve to the newest openedAt")
     finish_cases, condition_one_cases = finish_time_cases(bad)
+    session_rows_selftest(bad)
     reason_code_selftest(bad)
     roster_checks = roster_cases(bad)
     stranded_n = stranded_cases(bad)
@@ -2933,6 +2946,7 @@ def stranded_cases(bad):
 T0_CELLS = 1_790_000_000_000  # the t0 of finish_time_cases, stop_hook_transcript and opener_cases
 CLOSE_REASON_CODES = {
     "active.no_marker", "active.unanswered_prompt", "active.work_remains_phrase", "busy.idle_floor",
+    "busy.nested_claude",
     "busy.no_process_table", "busy.output_moving", "busy.output_unsampled", "busy.pending_tool",
     "busy.prompt_not_found", "busy.prompt_text", "busy.runner_veto", "busy.running_turn", "busy.screen_unreadable",
     "busy.tool_shell", "busy.wait_loop", "closeout.phrase_no_marker", "contradicted.coord_status",
@@ -3449,17 +3463,18 @@ def finish_time_cases(bad):
         got, why = classify(term, {"claudeSessionId": "s1"}, {10: (1, ["bash"])}, 15, "", {"s1": {}})
         if got != "ACTIVE" or got in CLOSABLE or codes_of(why) != ["active.no_marker"]:
             bad.append(f"classify(no marker, no closeout) = {got} {why}, want ACTIVE (active.no_marker)")
-        # Each screen-read BUSY cause is named for that cause, one at a time.
+        # Each of these BUSY causes is named for that cause, one at a time.
         idle = dict(base, pending_tool=False)
         g["transcript_facts"] = lambda r: dict(idle)
         for name, stub, want_code in [
+                ("nested_agents", lambda table, claudes: [12], "busy.nested_claude"),
                 ("raw_tail", lambda tid, chars=30000: None, "busy.screen_unreadable"),
                 ("running_evidence", lambda text: "spinner", "busy.running_turn"),
                 ("prompt_state", lambda raw, cols=None: ("text", "draft"), "busy.prompt_text"),
                 ("prompt_state", lambda raw, cols=None: ("unknown", ""), "busy.prompt_not_found")]:
-            g[name] = stub
+            was, g[name] = g[name], stub
             got, why = classify(term, {"claudeSessionId": "s1"}, {10: (1, ["bash"])}, 15, "", {"s1": {}})
-            g[name] = stubs[name]
+            g[name] = was
             if got != "BUSY" or codes_of(why) != [want_code]:
                 bad.append(f"classify({name}) = {got} {codes_of(why)}, want BUSY {want_code}")
         # The stray note and the finished qualifier carry none.
@@ -4425,6 +4440,21 @@ def _tool_argv(cmd, acct="sales", cwd_file="/tmp/claude-1a2b-cwd"):
             + f"' < /dev/null && pwd -P >| {cwd_file}"]
 
 
+def session_rows_selftest(bad):
+    """A nested helper's row never replaces its session's top-level row, in either order."""
+    top = {"sessionId": "s", "nestedUnderClaude": False, "sessionStatus": "finished",
+           "windDown": {"reason": "record_busy"}}
+    nested = {"sessionId": "s", "nestedUnderClaude": True, "sessionStatus": None}
+    old = {"sessionId": "s", "sessionStatus": "working"}  # a build that serves no nestedUnderClaude
+    for procs, want in (([top, nested], top), ([nested, top], top), ([top, nested, nested], top),
+                        ([nested], nested), ([old, nested], old), ([nested, old], old)):
+        got = session_rows(procs)
+        if got.get("s") is not want or len(got) != 1:
+            bad.append(f"session_rows({procs}) kept {got}, want {want}")
+    if session_rows([None, "x", {}, {"sessionId": None}]) != {}:
+        bad.append("session_rows kept a row with no session id")
+
+
 def zombie_live_selftest(bad):
     """ProcFacts.zombie() on real /proc (Linux only; skipped elsewhere): an unreaped child
     reads zombie; a child whose MAIN thread exited while a worker still runs reads state Z
@@ -5140,6 +5170,25 @@ def open_rows():
     return newest_open_rows(read("/sessions/history?limit=5000", "sessions"))
 
 
+def session_rows(procs):
+    """{claudeSessionId: process row}, a session's top-level row winning over a nested one.
+
+    Claude Code runs its search helper (`rg --ant-search-server`) as a child
+    `claude.exe`, which the runner lists under the parent's session id with
+    `nestedUnderClaude: true`, a null `sessionStatus` and no `windDown`. Keyed by
+    id alone, that later row hid the parent's coord status and wind-down veto, so
+    every finished session holding a helper read UNKNOWN (2026-12-23, on Windows).
+    A nested row is kept only when it is the session's only one."""
+    out = {}
+    for p in procs:
+        if not isinstance(p, dict) or not p.get("sessionId"):
+            continue
+        cur = out.get(p["sessionId"])
+        if cur is None or p.get("nestedUnderClaude") is not True or cur.get("nestedUnderClaude") is True:
+            out[p["sessionId"]] = p
+    return out
+
+
 def readiness():
     """({claudeSessionId: process row}, None), or ({}, why) when it cannot be read.
 
@@ -5152,7 +5201,7 @@ def readiness():
         return {}, str(e)
     if not isinstance(procs, list):
         return {}, f"terminal_sessions.processes is {type(procs).__name__}, not a list"
-    return {p["sessionId"]: p for p in procs if isinstance(p, dict) and p.get("sessionId")}, None
+    return session_rows(procs), None
 
 
 # The operator's restart prepare (plan
@@ -6017,6 +6066,27 @@ def proc_facts(table, pid, windows=WINDOWS):
     other = [p for p in pids if p not in claudes and p not in shells and not is_bare_shell(table[p][1], windows)
              and not (windows and table[p][1] and exe_base(table[p][1][0]) == "conhost")]
     return claudes, shells, other
+
+
+def nested_agents(table, claudes):
+    """The claudes running under another claude, at any depth, as its worker (an
+    `exec claude -p` from a tool call leaves no tool shell to see). Two are not
+    workers: the search helper (`--ant-search-server`), and the real binary directly
+    under the runner's identity shim (`qontinui-identity-<hex>/claude.exe`). Anything
+    else is work: a finished parent does not vouch for it."""
+    out = []
+    for p in claudes:
+        ppid, argv = table.get(p) or (None, [])
+        above, seen = ppid, {p}
+        while above in table and above not in claudes and above not in seen:
+            seen.add(above)
+            above = table[above][0]
+        if above not in claudes or above in seen or "--ant-search-server" in argv:
+            continue
+        parent = (table.get(ppid) or (None, []))[1]
+        if not (parent and re.search(r"[\\/]qontinui-identity-[0-9a-f]+[\\/][^\\/]+$", parent[0])):
+            out.append(p)
+    return out
 
 
 def pid_alive(pid):
@@ -8377,6 +8447,9 @@ def classify_row(term, row, table, idle_min, own_tid, ready, strays):
     if work:
         busy.append(coded("busy.tool_shell", f"{len(work)} tool shell(s) running under claude (Bash/Monitor/background task)"))
         busy += [coded("busy.wait_loop", w) for w in waits]
+    agents = nested_agents(table, claudes)
+    if agents:
+        busy.append(coded("busy.nested_claude", f"{len(agents)} nested claude process(es) running under claude"))
     if tx["pending_tool"]:
         busy.append(coded("busy.pending_tool", "last assistant turn has a tool call with no result"))
     idle_for = (time.time() * 1000 - (tx["last_activity"] or 0)) / 60000

@@ -200,6 +200,14 @@ the script means no checker exists on this box, a property of the deployment,
 and refusing on it would block every finish there. A `CCFG` that is no config
 checkout at all means the step did not run, and refuses.
 
+**A runner that judges finish reports judges the trees there, not here.** The
+block passes `--trees-by-report`, and the script asks the runner of this session
+for its finish check. When the runner answers, the trees are left to Part B: the
+runner looks at them when it takes the report, and refuses with what is open,
+twice at most, while a refusal here would have no such end. The verdict line then
+reads `worktrees=report`. When it does not answer (an older runner, a session it
+does not host, no runner), the trees are judged here as described above.
+
 Any other UNKNOWN closeability does not block the finish: blocking on it would
 keep idle sessions alive, which is the opposite of what finishing is for. Nor
 does a HELD one (exit 4, a close hold): holding a close is the product's job,
@@ -248,6 +256,8 @@ for t in "${TREES[@]}"; do CLOSEABLE_ARGS+=(--worktree "$t"); done
   # scripts/README.md is no proof, since other repos carry one too.
   CHECKER_ABSENT=''; NO_VERDICT=''; CHECKER="$CCFG/scripts/session-closeable.sh"
   if [ -f "$CHECKER" ]; then
+    # An older checker does not know the flag, and would end as a usage error.
+    if grep -q -- --trees-by-report "$CHECKER"; then CLOSEABLE_ARGS+=(--trees-by-report); fi
     CLOSEABLE_OUT="$(bash "$CHECKER" "$SID" "${CLOSEABLE_ARGS[@]}")"; CLOSEABLE_RC=$?
   elif [ -f "$CCFG/scripts/install-guard-hooks.sh" ]; then
     CLOSEABLE_OUT=''; CLOSEABLE_RC=127; CHECKER_ABSENT=1
@@ -1075,6 +1085,33 @@ path-addressed: it finishes exactly the id in its URL, whoever that id belongs
 to. That makes it immune to a peer-landing unscoped spelling. It does not make a
 wrong id safe, so a wrong id is still a wrong finish.
 
+### Two answers that end the cascade
+
+A runner that judges finish reports can answer one instead of recording it. The
+text starts with one of these words, and then has one line for each open thing:
+what it is, and what to do.
+
+- `refused:finish_work_open`: something of this session's own is still open, for
+  example files that exist only on this computer, a command that still runs, or
+  its own pull request with a failed check.
+- `recorded:waiting_human`: this session asked the operator something, and no
+  gate carries the answer. Coord now shows the session as waiting for the
+  operator, not as finished.
+
+Step 1 brings the text as `409`, in `error`. Steps 2 and 3 bring it as a tool
+result with `isError`. It is the runner's answer, not a dead door: **do not try
+the next step.** Do what each line says, then run the same step again. The runner
+refuses at most twice for the same thing.
+
+If you cannot do it now, end the turn, and say in your last message what is left:
+*"session NOT finished: the runner answered `<word>`"*, followed by its lines. A
+refused report is not lost: when the turn ends without another one, the runner
+takes it then, and keeps what is still open on record. One is not kept: a report
+made while an agent of this session is still at work. That answer ends with
+"Report finished again when that is done." A session recorded as
+waiting stays open until its question is answered. An older runner sends neither
+answer.
+
 ### Step 1 — Runner-local, path-addressed: `POST /sessions/<id>/finish` (probe: `/health` 200)
 
 This is the one rung whose target is the URL path. It names no work unit and
@@ -1115,7 +1152,8 @@ printf '%s' "$SID" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-
 [ -n "$(printenv QONTINUI_RUNNER_CONTEXT)" ] || echo "note: no runner context seen (UNKNOWN, not proof of unhosted)"
 [ "$(curl -s -m 15 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health")" = 200 ] \
   || { echo "runner not answering on $PORT: skip to Step 2"; exit 0; }
-curl -s -m 15 -w '\nHTTP %{http_code}\n' -X POST \
+# The runner may look for ten seconds at what is open before it answers.
+curl -s -m 30 -w '\nHTTP %{http_code}\n' -X POST \
   -H 'Content-Type: application/json' \
   -d "$BODY" \
   "http://127.0.0.1:$PORT/sessions/$SID/finish"
@@ -1148,6 +1186,7 @@ has ACKed it.
 | Answer | Meaning | Action |
 |---|---|---|
 | `404` | this runner holds no lifecycle record for that id. The session is not runner-hosted, is an SDK session spawned through `POST /sessions/spawn`, or belongs to a different runner instance. **On a build without the plan's Phase 1** a `404` also means "already in the requested state, and no reason was sent", and the body text says so | fall through to Step 2 |
+| `409`, `error` starts with `refused:finish_work_open` or `recorded:waiting_human` | the runner read the report and answered it | **stop the cascade** and do what the answer says: "Two answers that end the cascade", above |
 | `200`, `changed: "marker"`, `coord.queued: true` | resume set corrected AND the coord write is queued to `coord.coordSessionId`. On a restamping build this is also the answer to a reasoned re-finish: the mark was restamped and is re-sent | **queued** — not done until the read-back below and the coord read-back confirm. Report this rung and the `coordSessionId`, then (for a finish only — never after an `--undo`) do the read-back below |
 | `200`, `changed: "marker"`, `coord.queued: false` | the runner's resume set IS corrected, and coord is NOT told (`coord.reason`: `no_coord_session`, `outbox_write_failed` or `no_forwarder`) | say so in those words, quoting `coord.reason`, and **continue to Step 2** for the coord half. If Step 2 is then refused, Part A step 1b's runner-hosted arm applies — no create; terminal state `runner-hosted, own row unbound`, or `runner-hosted, own row not active` when the refusal is `session_not_active` (after Step 4's one re-read of a `stale` row) |
 | `200`, `changed: "none"` or `"reason_only"`, `finishSynced: true` | already finished, and the runner says coord has ACKed that mark — which may be an earlier one, and is not yet proof coord's row moved (see below the table). A `reason_only` (an older build's answer to a reasoned re-finish; it kept the old stamp) rewrote the reason **locally** only — the runner's finished row carries no reason text, so no reason from this rung ever reaches coord | As the answer to a finish's own POST (an older build's answer to a reasoned re-finish, or any build's answer to a blank reason): the runner sent coord nothing this time, so coord's finish time has not moved. **Continue to Step 2**, whose write restamps it on a coord build that restamps a finished-to-finished report (plan `2026-10-23-coord-records-a-session-finished-but-not-when-so-a-revival-cannot-be-told-from-a-re-finish` Phase 2); on an older coord the time stays at the first finish (the work-status read's `statuses[<id>].since` does not move). As a read-back: the runner says coord ACKed — confirm with the coord bullet of *Read back before you report* before reporting done; on `session_status` null or not `finished`, run Step 2's write (or Step 3's, over the proxy) and re-read. If Step 2 is then refused, Part A step 1b's runner-hosted arm applies — no create. As a read-back its terminal state is `runner-hosted, own row unbound`, or `runner-hosted, own row not active` when the refusal is `session_not_active` (after Step 4's one re-read of a `stale` row); as the answer to the finish's own POST, report as step 1b directs for this answer. Do not report a new reason as having reached coord |
@@ -1245,6 +1284,9 @@ placeholder. An invented work unit pollutes the peer-visible work ledger.
 
 - **Probe:** the tool exists. **unknown / method-not-found** = masked → fall to
   Step 3, do not stop.
+- **`isError` with `refused:finish_work_open` or `recorded:waiting_human`** is one
+  of the two answers above, not a refused call: do what it says, and do not go on
+  to Step 3.
 - **`--undo` runs here too, as a transition to `working`.** Coord's
   `SessionStatus` is `Working | Blocked | Stalled | WaitingHuman | Finished`
   (`qontinui-coord` `crates/coord/src/sessions.rs`) — there is **no "unset"
@@ -1288,6 +1330,7 @@ HTTP 200**. Resolve the workspace root with `git rev-parse --git-common-dir`,
 never `--show-toplevel` — the latter names the worktree inside a linked worktree.
 
 Then JSON-RPC `tools/call` `coord_report_status` with the same arguments as Step 2.
+The two answers above end the cascade here too: do not probe the next candidate.
 
 **Three rungs is the whole cascade.** Steps 2 and 3 carry the SAME tool to the
 SAME server over different transports, and share one ownership predicate. Step 1
@@ -1308,7 +1351,8 @@ Phase 1, and put it back here first. On an older build the table's
 
 ### Step 4 — Honest failure, and it has two shapes (never a silent no-op)
 
-Name **every** rung you probed and distinguish "not attempted" from
+The two answers above are not a failure and do not belong here. For anything
+else, name **every** rung you probed and distinguish "not attempted" from
 "unavailable". A Step 1 that answered `changed: "marker"` with `coord.queued: false` is
 neither: say
 *"resume set corrected locally; coord NOT told"* beside the coord-half failure
@@ -1501,6 +1545,8 @@ exit and never the note's text. Then its `topics re-tag:` line. A run that
 skipped that step (`--undo`, or `/unattended` invoked this command) carries
 neither line.
 
+When the runner answered `refused:finish_work_open` or `recorded:waiting_human`,
+the line is the one Part B gives for it, with what you did about each open thing.
 If no rung landed, say so and say which of Part B Step 4's shapes you hit — a
 transport floor, an authorization verdict, or the runner-hosted `own row unbound`
 or `own row not active` terminal state. Each is a complete, honest
