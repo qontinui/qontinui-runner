@@ -12,7 +12,16 @@ use super::github_segment_is_valid;
 /// Request body for `POST /vcs/pull-requests`. `repo` is `owner/name`; every
 /// other field is forwarded to coord's PR-creation route (the coord body is
 /// this struct MINUS `repo`, which travels in the coord URL path instead).
+///
+/// It mirrors coord's `CreatePrRequest` (`crates/coord/src/pr_create.rs`): the
+/// fields below are accepted, and any other key is a 400 naming it. A key
+/// ignored here would be dropped before coord could refuse it: a dropped
+/// `intake_exempt` reads as an undeclared exemption, a dropped `hold` opens an
+/// UNHELD pull request. So a field coord adds must be added here and in
+/// [`vcs_pr_upstream_body`]. Only shapes are checked; whether an exemption
+/// class or a reason is acceptable is coord's verdict.
 #[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct VcsPullRequestBody {
     repo: String,
     head: String,
@@ -23,6 +32,29 @@ struct VcsPullRequestBody {
     body: Option<String>,
     #[serde(default)]
     draft: Option<bool>,
+    #[serde(default)]
+    intake_exempt: Option<VcsIntakeExempt>,
+    #[serde(default)]
+    hold: Option<VcsHold>,
+    #[serde(default)]
+    allow_chain_reason: Option<String>,
+}
+
+/// `intake_exempt` on [`VcsPullRequestBody`]: coord's `CreateIntakeExempt`.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct VcsIntakeExempt {
+    class: String,
+    reason: String,
+}
+
+/// `hold` on [`VcsPullRequestBody`]: coord's `CreateHold`.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct VcsHold {
+    reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
 }
 
 /// Split + validate an `owner/name` repo slug. Each segment must start with an
@@ -65,6 +97,15 @@ fn vcs_pr_upstream_body(req: &VcsPullRequestBody) -> serde_json::Value {
     }
     if let Some(draft) = req.draft {
         obj.insert("draft".to_string(), serde_json::json!(draft));
+    }
+    if let Some(exempt) = &req.intake_exempt {
+        obj.insert("intake_exempt".to_string(), serde_json::json!(exempt));
+    }
+    if let Some(hold) = &req.hold {
+        obj.insert("hold".to_string(), serde_json::json!(hold));
+    }
+    if let Some(reason) = &req.allow_chain_reason {
+        obj.insert("allow_chain_reason".to_string(), serde_json::json!(reason));
     }
     body
 }
@@ -506,6 +547,9 @@ mod vcs_pr_proxy_tests {
             title: "feat: x".to_string(),
             body: None,
             draft: None,
+            intake_exempt: None,
+            hold: None,
+            allow_chain_reason: None,
         };
         let v = vcs_pr_upstream_body(&minimal);
         assert_eq!(v, serde_json::json!({"head": "feat/x", "title": "feat: x"}));
@@ -520,6 +564,9 @@ mod vcs_pr_proxy_tests {
             title: "feat: x".to_string(),
             body: Some("body text".to_string()),
             draft: Some(true),
+            intake_exempt: None,
+            hold: None,
+            allow_chain_reason: None,
         };
         assert_eq!(
             vcs_pr_upstream_body(&full),
@@ -531,6 +578,79 @@ mod vcs_pr_proxy_tests {
                 "draft": true,
             })
         );
+    }
+
+    /// The three create fields coord accepts beyond the basics reach it
+    /// unchanged. Parsed from JSON as a caller sends it, and compared whole, so
+    /// neither a dropped key nor an invented one can pass.
+    #[test]
+    fn upstream_body_carries_intake_exempt_hold_and_chain_reason() {
+        let upstream = |inbound: &str| {
+            vcs_pr_upstream_body(&serde_json::from_str::<VcsPullRequestBody>(inbound).unwrap())
+        };
+        assert_eq!(
+            upstream(
+                r#"{"repo":"o/r","head":"h","title":"t",
+                    "intake_exempt":{"class":"operator","reason":"decision_record/x covers o/r"},
+                    "hold":{"reason":"waits for the migration","kind":"migration_order"},
+                    "allow_chain_reason":"the head is unlandable"}"#
+            ),
+            serde_json::json!({
+                "head": "h",
+                "title": "t",
+                "intake_exempt": {"class": "operator", "reason": "decision_record/x covers o/r"},
+                "hold": {"reason": "waits for the migration", "kind": "migration_order"},
+                "allow_chain_reason": "the head is unlandable",
+            })
+        );
+        assert_eq!(
+            upstream(r#"{"repo":"o/r","head":"h","title":"t","hold":{"reason":"review first"}}"#),
+            serde_json::json!({"head": "h", "title": "t", "hold": {"reason": "review first"}})
+        );
+    }
+
+    /// An unknown key, at the top level or inside a nested object, is a 400
+    /// that names it. The agent nonce has no token slot, so a body that got as
+    /// far as the credential lookup would answer 401 `VCS_PR_PROXY_AGENT_GONE`.
+    #[tokio::test]
+    async fn unknown_field_is_400_before_the_credential_lookup() {
+        let _amb = crate::test_env::isolated_ambient();
+        let nonce = crate::coord_mcp::register_agent_proxy_nonce(
+            "/tmp/vcs-pr-proxy-unknown-field-test",
+            uuid::Uuid::new_v4(),
+        );
+        for (key, body) in [
+            (
+                "intake_exemptt",
+                r#"{"repo":"o/r","head":"h","title":"t","intake_exemptt":{"class":"c","reason":"r"}}"#,
+            ),
+            (
+                "ruling",
+                r#"{"repo":"o/r","head":"h","title":"t","intake_exempt":{"class":"c","reason":"r","ruling":"x"}}"#,
+            ),
+            (
+                "until",
+                r#"{"repo":"o/r","head":"h","title":"t","hold":{"reason":"r","until":"x"}}"#,
+            ),
+        ] {
+            let resp = vcs_router()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/vcs/pull-requests")
+                        .header("X-Coord-Mcp-Proxy-Key", &nonce)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 400, "{key}");
+            let v = body_json(resp).await;
+            assert_eq!(v["code"], "VCS_PR_PROXY_BAD_REQUEST", "{key}");
+            let error = v["error"].as_str().unwrap();
+            assert!(error.contains(&format!("unknown field `{key}`")), "{error}");
+        }
     }
 
     /// Absent `X-Coord-Mcp-Proxy-Key` → 401 with the route's own code, before
