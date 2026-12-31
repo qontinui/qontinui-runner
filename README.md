@@ -21,6 +21,6 @@ Checks from qontinui-claude-config `unknown`.
 
 | # | Id | Kind | Plan | Place | Answer |
 |---|---|---|---|---|---|
-| [1](items/001-dbd37ef1d051c79a.md) | `dbd37ef1d051c79a` | outside | `2026-12-26-followup-qontinui-runner-playwright-config-comment` | `playwright.config.ts`:6 | open: unfinished answer (landed_needs, lane_needs, test, landed_kept, lane_kept) |
-| [2](items/002-79cb9171beb02eaf.md) | `79cb9171beb02eaf` | conflict | `2026-12-26-followup-qontinui-runner-playwright-config-comment` | `playwright.config.ts`:10 | open: unfinished answer (landed_needs, lane_needs, test, landed_kept, lane_kept) |
-| [3](items/003-ea780e59712de992.md) | `ea780e59712de992` | conflict | `2026-12-26-followup-qontinui-runner-playwright-config-comment` | `playwright.config.ts`:16 | open: unfinished answer (landed_needs, lane_needs, test, landed_kept, lane_kept) |
+| [1](items/001-dbd37ef1d051c79a.md) | `dbd37ef1d051c79a` | outside | `2026-12-26-followup-qontinui-runner-playwright-config-comment` | `playwright.config.ts`:6 | accepted |
+| [2](items/002-79cb9171beb02eaf.md) | `79cb9171beb02eaf` | conflict | `2026-12-26-followup-qontinui-runner-playwright-config-comment` | `playwright.config.ts`:10 | accepted |
+| [3](items/003-ea780e59712de992.md) | `ea780e59712de992` | conflict | `2026-12-26-followup-qontinui-runner-playwright-config-comment` | `playwright.config.ts`:16 | accepted |

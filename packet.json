@@ -1,8 +1,8 @@
 {
  "schema": "lane-resolution-packet/1",
  "signed": [
-  "",
-  ""
+  "code-reviewer-subagent-of-5911dcfa",
+  "code-reviewer"
  ],
  "repo": "qontinui/qontinui-runner",
  "onto": "d77be3c9df170657353cb0141d03f51b4108369a",
