@@ -277,7 +277,7 @@ export function ClaudeCliSection({
         if (best) {
           onLog(
             "success",
-            `Checked ${result.data.length} accounts. Least used: ${best.label} (${Math.round(best.utilization * 100)}%)`,
+            `Checked ${result.data.length} accounts. Least used: ${best.label} (${best.weekly_unread ? "weekly usage unknown" : `${Math.round(best.utilization * 100)}%`})`,
           );
         }
       }
@@ -552,7 +552,7 @@ export function ClaudeCliSection({
                         <div className="text-[10px] text-muted-foreground truncate">{dir}</div>
                       </div>
 
-                      {usage && !usage.error && (
+                      {usage && !usage.error && !usage.weekly_unread && (
                         <div className="flex items-center gap-1.5 shrink-0">
                           <div className="relative w-16 h-1.5 bg-muted/50 rounded-full overflow-hidden">
                             <div
@@ -650,7 +650,7 @@ export function ClaudeCliSection({
                     {usage?.resets_at && !usage.error && (
                       <div className="text-[10px] text-muted-foreground mt-1 ml-6">
                         Weekly limit resets {new Date(usage.resets_at * 1000).toLocaleString()}
-                        {usage.expected_utilization != null && usage.usage_delta != null && (
+                        {!usage.weekly_unread && usage.expected_utilization != null && usage.usage_delta != null && (
                           <span className="ml-2">
                             &middot; Expected {Math.round(usage.expected_utilization * 100)}%{" "}
                             <span
