@@ -76,7 +76,12 @@ struct Arranged {
 }
 
 fn arrange() -> Arranged {
-    let guards = crate::mcp::fleet_policy_poller::isolated_ambient_with_fleet_pin();
+    // The annotation names `IsolatedAmbient`, which is how
+    // `env_write_lock_guard` sees that this body holds the env lock.
+    let guards: (
+        crate::mcp::fleet_policy_poller::AccountSelectionPin,
+        qontinui_runner_lib::ambient::test_support::IsolatedAmbient,
+    ) = crate::mcp::fleet_policy_poller::isolated_ambient_with_fleet_pin();
     std::env::set_var("QONTINUI_INSTANCE_ROOT", guards.1.dir().join("subject"));
     let dead_default = dir_with_dead_credentials();
     let live_default = dir_with_live_credentials();
