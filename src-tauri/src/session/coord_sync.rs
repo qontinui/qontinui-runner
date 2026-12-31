@@ -404,50 +404,22 @@ impl CoordSync {
         stale: Duration,
         binding_check: fn(&Uuid) -> bool,
     ) -> Self {
-        let open_touches = Arc::new(
-            crate::session::operator_touch_close::OpenTouchStore::open_beside(outbox.path()),
-        );
-        Self {
-            inner: Arc::new(CoordSyncInner {
-                outbox,
-                coord_url,
-                http: reqwest::Client::builder()
-                    .timeout(Duration::from_secs(5))
-                    .build()
-                    .unwrap(),
-                heartbeat,
-                stale,
-                has_been_online: AtomicBool::new(false),
-                app_handle: Mutex::new(None),
-                registry: Mutex::new(None),
-                finished_ack_observer: OnceLock::new(),
-                finished_unconfirmed_observer: OnceLock::new(),
-                // Inert by construction under test: the heartbeat harness
-                // drives this loop on a millisecond cadence against a fake
-                // coord that serves no `/mcp`, and an observer here would
-                // probe the REAL upstream from a unit test.
-                outside_observer: None,
-                held: Mutex::new(HashSet::new()),
-                rekeys: Arc::default(),
-                binding_check,
-                open_touches,
-                tick_budget: TICK_BUDGET,
-            }),
-        }
-    }
-
-    /// [`CoordSync::new_for_test`] with the drain's [`TICK_BUDGET`] replaced.
-    #[cfg(test)]
-    pub(crate) fn new_for_test_with_tick_budget(
-        outbox: Arc<OutboxWriter>,
-        coord_url: String,
-        tick_budget: Duration,
-    ) -> Self {
-        let idle = Duration::from_secs(3600);
-        let mut coord = Self::new_for_test(outbox, coord_url, idle, idle);
-        Arc::get_mut(&mut coord.inner)
-            .expect("a new CoordSync has one owner")
-            .tick_budget = tick_budget;
+        // Built by [`CoordSync::new`], so this names only the fields a test pins.
+        let mut coord = Self::new(outbox);
+        let inner = Arc::get_mut(&mut coord.inner).expect("a new CoordSync has one owner");
+        inner.coord_url = coord_url;
+        inner.http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        inner.heartbeat = heartbeat;
+        inner.stale = stale;
+        // Inert by construction under test: the heartbeat harness drives this
+        // loop on a millisecond cadence against a fake coord that serves no
+        // `/mcp`, and an observer here would probe the REAL upstream from a
+        // unit test.
+        inner.outside_observer = None;
+        inner.binding_check = binding_check;
         coord
     }
 
@@ -2184,18 +2156,6 @@ async fn push_chain_until(
 
     out.attempts = attempts;
     out
-}
-
-/// [`push_chain_until`] with no time budget.
-#[cfg(test)]
-async fn push_chain(
-    inner: Arc<CoordSyncInner>,
-    records: Vec<OutboxRecord>,
-    attempts: HashMap<(Uuid, i64), u32>,
-    abort: Arc<AtomicBool>,
-    trip_abort: bool,
-) -> ChainOutcome {
-    push_chain_until(inner, records, attempts, abort, trip_abort, None).await
 }
 
 /// Past this size the quarantine sidecar rotates to `.quarantine.1.jsonl`
@@ -5471,6 +5431,10 @@ mod tests {
     // `session/coord_sync/tests/finish_ack_drain_tests.rs`.
     mod finish_ack_drain_tests;
 
+    // The arming tests of the change below, which also build without it:
+    // `session/coord_sync/tests/drain_arming_tests.rs`.
+    mod drain_arming_tests;
+
     // Which chains a tick runs first, and for how long:
     // `session/coord_sync/tests/drain_order_tests.rs`.
     mod drain_order_tests;
@@ -8362,7 +8326,8 @@ mod tests {
 
         // Chain level: the 429 stops the chain at the lifecycle row.
         let abort = Arc::new(AtomicBool::new(false));
-        let outcome = push_chain(coord.inner.clone(), rows, HashMap::new(), abort, true).await;
+        let outcome =
+            push_chain_until(coord.inner.clone(), rows, HashMap::new(), abort, true, None).await;
         assert!(outcome.blocked_on.is_some(), "the 429 must block the chain");
         assert!(
             outcome.succeeded.is_empty(),
@@ -8968,12 +8933,13 @@ mod tests {
             .collect();
 
         let abort = Arc::new(AtomicBool::new(false));
-        let outcome = push_chain(
+        let outcome = push_chain_until(
             coord.inner.clone(),
             records,
             HashMap::new(),
             abort.clone(),
             true,
+            None,
         )
         .await;
 
@@ -9019,7 +8985,15 @@ mod tests {
             .collect();
 
         let abort = Arc::new(AtomicBool::new(true));
-        let outcome = push_chain(coord.inner.clone(), records, HashMap::new(), abort, false).await;
+        let outcome = push_chain_until(
+            coord.inner.clone(),
+            records,
+            HashMap::new(),
+            abort,
+            false,
+            None,
+        )
+        .await;
 
         assert!(outcome.succeeded.is_empty());
         assert!(!outcome.had_transport_error);
@@ -9098,12 +9072,13 @@ mod tests {
             )
             .unwrap()];
         let abort = Arc::new(AtomicBool::new(false));
-        let outcome = push_chain(
+        let outcome = push_chain_until(
             coord.inner.clone(),
             records,
             HashMap::new(),
             abort.clone(),
             false,
+            None,
         )
         .await;
         assert!(
@@ -9161,12 +9136,13 @@ mod tests {
             .collect();
 
         let abort = Arc::new(AtomicBool::new(false));
-        let outcome = push_chain(
+        let outcome = push_chain_until(
             coord.inner.clone(),
             records,
             HashMap::new(),
             abort.clone(),
             true,
+            None,
         )
         .await;
 
@@ -9220,12 +9196,13 @@ mod tests {
         let first = (records[0].session_id, records[0].seq);
 
         let abort = Arc::new(AtomicBool::new(false));
-        let outcome = push_chain(
+        let outcome = push_chain_until(
             coord.inner.clone(),
             records,
             HashMap::new(),
             abort.clone(),
             true,
+            None,
         )
         .await;
 
@@ -9257,12 +9234,13 @@ mod tests {
             })
             .collect();
         let abort = Arc::new(AtomicBool::new(false));
-        let outcome = push_chain(
+        let outcome = push_chain_until(
             coord.inner.clone(),
             records,
             HashMap::new(),
             abort.clone(),
             false,
+            None,
         )
         .await;
         assert_eq!(outcome.succeeded.len(), 2);
