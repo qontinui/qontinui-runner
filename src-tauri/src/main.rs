@@ -1794,6 +1794,53 @@ fn install_app_runtime() {
 static GLOBAL_ALLOCATOR: qontinui_runner_lib::alloc_breadcrumb::RunnerAlloc =
     qontinui_runner_lib::alloc_breadcrumb::RunnerAlloc::runner();
 
+/// `QONTINUI_TEST_PRE_BIND_DELAY_MS` — fault injection that delays the MCP API
+/// listener's bind by the given milliseconds.
+///
+/// Exists so the wedge detector's never-answered arm (plan
+/// `2026-11-04-runner-wedge-detector-reads-a-boot-as-a-wedge-and-never-bound-is-silent`,
+/// Phase 2) can be driven on a temp runner: a boot that never binds is
+/// otherwise unreproducible on demand. Compiled into builds with the
+/// `debug-hooks` feature only, like the runner's other deliberate-breakage
+/// hooks: the release-checked primary keeps `debug_assertions` on, so
+/// `debug_assertions` is not a safe gate. Honoured only on a secondary instance
+/// (`instance::is_secondary`) even there. Logged loudly when honoured, because
+/// a runner that is slow to bind ON PURPOSE must never be mistaken for one that
+/// is slow by accident.
+#[cfg(feature = "debug-hooks")]
+fn test_pre_bind_delay() -> Option<std::time::Duration> {
+    let raw = std::env::var("QONTINUI_TEST_PRE_BIND_DELAY_MS").ok()?;
+    if !instance::is_secondary() {
+        warn!(
+            "QONTINUI_TEST_PRE_BIND_DELAY_MS is set but this is the PRIMARY runner; ignored \
+             (honoured only on a named/secondary instance)"
+        );
+        return None;
+    }
+    let ms: u64 = match raw.trim().parse() {
+        Ok(ms) => ms,
+        Err(_) => {
+            warn!(
+                "QONTINUI_TEST_PRE_BIND_DELAY_MS={raw:?} is not a number of milliseconds; ignored"
+            );
+            return None;
+        }
+    };
+    warn!(
+        delay_ms = ms,
+        "QONTINUI_TEST_PRE_BIND_DELAY_MS is set (debug-hooks build): FAULT INJECTION — the MCP \
+         API listener will not bind for another {ms} ms. The wedge detector is expected to \
+         report never_bound if this exceeds its grace."
+    );
+    Some(std::time::Duration::from_millis(ms))
+}
+
+/// The inert twin: without the `debug-hooks` feature there is no switch.
+#[cfg(not(feature = "debug-hooks"))]
+fn test_pre_bind_delay() -> Option<std::time::Duration> {
+    None
+}
+
 fn main() {
     // Cap glibc's malloc arenas FIRST, while this is surely the only thread:
     // once more than 8 arenas exist glibc fixes its limit, and a later
@@ -1991,6 +2038,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
     // 2026-11-24-runner-upgrades-itself-daily-keeping-sessions-alive-with-no-outage-and-automatic-rollback, D1).
     match runner_upgrade::cli::wait_for_predecessor_if_successor() {
         Ok(true) => {
+            health_monitor::restart_never_answered_grace();
             info!("runner upgrade: the predecessor has exited; this successor continues its boot")
         }
         Ok(false) => {}
@@ -6510,7 +6558,19 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             let mcp_app_handle = app.handle().clone();
             let mcp_instance_manager = app.state::<Arc<instance_manager::InstanceManager>>().inner().clone();
             boot_stage::stamp(boot_stage::BootStage::ApiServerSpawn);
+            let pre_bind_delay = test_pre_bind_delay();
             tauri::async_runtime::spawn(async move {
+                // `debug-hooks` fault injection: delay the BIND, not the
+                // monitor and not the UI thread — so the sleep is inside the
+                // server task, on the async runtime, never on `.setup`.
+                if let Some(delay) = pre_bind_delay {
+                    tokio::time::sleep(delay).await;
+                    warn!(
+                        delay_ms = delay.as_millis() as u64,
+                        "QONTINUI_TEST_PRE_BIND_DELAY_MS: pre-bind delay elapsed; starting the \
+                         MCP API server now"
+                    );
+                }
                 info!("MCP API server task starting...");
                 match mcp_api::start_server(mcp_app_state, mcp_rag_state, mcp_app_handle, api_port, mcp_instance_manager).await {
                     Ok(_) => info!("MCP API server stopped normally"),
