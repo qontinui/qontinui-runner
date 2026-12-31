@@ -4,7 +4,7 @@
 
 Before the demo:
 
-1. Runner is running (`npm run tauri dev` or release build)
+1. Runner is running (`pnpm run tauri dev` or release build)
 2. Claude CLI is installed and authenticated (`claude --version` works)
 3. Python is installed (`python --version` works)
 4. Demo workflows exist (either seeded on first launch, or run `create_demo_workflows.ps1`)
