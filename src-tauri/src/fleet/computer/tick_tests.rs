@@ -368,3 +368,103 @@ async fn tick_queues_a_service_failure_until_coord_accepts_it() {
         "the accepted report drains the queue"
     );
 }
+
+/// Seed the observer state with `host` last seen two minutes before `current`
+/// under another boot, and answer that boot's start.
+#[cfg(target_os = "linux")]
+fn seed_previous_boot(
+    fx: &CoordFixture,
+    host: &str,
+    current: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    let previous = current - chrono::Duration::hours(9);
+    let seen = current - chrono::Duration::minutes(2);
+    let mut state = ObserverState::default();
+    state.computers.insert(
+        host.to_string(),
+        events::ComputerObs {
+            boot_id: Some("00000000-1111-4222-8333-444444444444".into()),
+            booted_at: Some(events::rfc3339(previous)),
+            last_seen_at: Some(events::rfc3339(seen)),
+            ..events::ComputerObs::default()
+        },
+    );
+    let path = fx
+        .ambient
+        .dir()
+        .join("runner")
+        .join("computer-observer.json");
+    events::save(&path, &state).expect("seed the observer state");
+    previous
+}
+
+/// (h) A reboot, entered through `tick`: the machine's records are read before
+/// the derive and the delivered `reboot` event says the last boot crashed. A
+/// read that hangs costs those keys and not the event.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn tick_reports_how_the_previous_boot_ended() {
+    use super::previous_shutdown::{Reader, Sources};
+    let host = host_id();
+    let booted_at = identity::collect_static().booted_at.expect("a boot time");
+    let current = events::parse_ts(&booted_at).expect("an RFC 3339 boot time");
+    for (records_hang, end, reason) in [
+        (false, "crash", serde_json::Value::Null),
+        (true, "unknown", serde_json::json!("timed_out")),
+    ] {
+        let fx = coord_fixture();
+        let previous = seed_previous_boot(&fx, &host, current);
+        let coord = coord_answering(&fx, vec![accepting(&host)]).await;
+        let script = fx.ambient.dir().join("last.sh");
+        let body = if records_hang {
+            "exec sleep 600\n".to_string()
+        } else {
+            format!(
+                "echo 'reboot system boot 6 {booted_at} - still running'\n\
+                 echo 'reboot system boot 6 {} - crash'\n",
+                events::rfc3339(previous)
+            )
+        };
+        // The tool is asked for by name first, and answers as `wtmpdb`.
+        let script_text = format!(
+            "[ \"$1\" = --version ] && {{ echo 'Usage: wtmpdb [command]' >&2; exit 1; }}\n{body}"
+        );
+        std::fs::write(&script, script_text).expect("write the fake last");
+        let summary = fx.ambient.dir().join("summary.json");
+        let boot_id =
+            std::fs::read_to_string("/proc/sys/kernel/random/boot_id").expect("this boot's id");
+        let written = serde_json::json!({
+            "schema": 1, "boot_id": boot_id.trim(), "hardware_errors": "none_reported",
+        });
+        std::fs::write(&summary, written.to_string()).expect("write the summary");
+        let mut reporter = Reporter::new();
+        reporter.scan_override = Some(both_running());
+        reporter.kind_override = Some("host");
+        reporter.reboot_sources = Sources {
+            reader: Reader::Last {
+                program: "sh".into(),
+                leading: vec![script.display().to_string()],
+            },
+            timeout: std::time::Duration::from_secs(if records_hang { 1 } else { 30 }),
+            hardware_summary: Some(summary),
+        };
+
+        reporter.tick().await;
+
+        let report = host_in(&coord, 0, &host);
+        let reboot = report["events"]
+            .as_array()
+            .and_then(|evs| evs.iter().find(|e| e["kind"] == "reboot"))
+            .expect("the reboot event is delivered either way");
+        let detail = &reboot["detail"];
+        assert_eq!(detail["previous_shutdown"], end);
+        assert_eq!(detail["previous_shutdown_reason"], reason);
+        assert_eq!(detail["hardware"]["hardware_errors"], "none_reported");
+        assert_eq!(
+            detail["last_seen_before"],
+            events::rfc3339(current - chrono::Duration::minutes(2))
+        );
+        let listed = detail["ended_boots"].as_array().expect("a list").len();
+        assert_eq!(listed, usize::from(!records_hang));
+    }
+}

@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 
 use super::services::WatchedUnit;
 use super::services_bound::OverBound;
-use super::slice_oom;
+use super::{previous_shutdown, slice_oom};
 
 /// Upper bound on unsent events per computer. Beyond it the OLDEST are
 /// dropped and a `telemetry_gap` marker says how many — a silent drop would
@@ -111,7 +111,7 @@ pub(crate) const BOOTED_AT_TOLERANCE_SECS: i64 = 120;
 /// WSL distro would otherwise keep its state and queue forever).
 pub(crate) const PRUNE_AFTER_SECS: i64 = 7 * 24 * 3600;
 
-fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
+pub(crate) fn parse_ts(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|t| t.with_timezone(&Utc))
@@ -162,6 +162,9 @@ pub(crate) struct ObsInput<'a> {
     pub(crate) journal: Option<&'a super::journal_oom::JournalRead>,
     /// Phase 3's kernel-log read (`journal_oom`), taken with the journal read.
     pub(crate) kernel: Option<&'a super::journal_oom::KernelRead>,
+    /// How the boots before this one ended, read before the derive on a tick
+    /// where [`reboot_detected`] holds. `None` on every other tick.
+    pub(crate) reboot: Option<&'a previous_shutdown::RebootFacts>,
 }
 
 pub(crate) fn rfc3339(t: DateTime<Utc>) -> String {
@@ -317,15 +320,21 @@ pub(crate) fn derive(
                 .unwrap_or_default();
             event_id("reboot", &["booted_at", &bucket])
         };
+        let mut detail = json!({
+            "previous_boot_id": prev.boot_id,
+            "boot_id": input.boot_id,
+            "booted_at": input.booted_at,
+        });
+        previous_shutdown::RebootFacts::add_to_detail(
+            input.reboot,
+            prev.last_seen_at.as_deref(),
+            &mut detail,
+        );
         events.push(ComputerEvent {
             client_event_id: id,
             kind: "reboot".into(),
             observed_at: input.booted_at.map(str::to_string).unwrap_or(now_s.clone()),
-            detail: json!({
-                "previous_boot_id": prev.boot_id,
-                "boot_id": input.boot_id,
-                "booted_at": input.booted_at,
-            }),
+            detail,
         });
     }
 
@@ -945,6 +954,7 @@ mod tests {
             slices: None,
             journal: None,
             kernel: None,
+            reboot: None,
         }
     }
 
@@ -1094,6 +1104,7 @@ ControlGroup=/system.slice/actions.runner.example-org-example-repo.fleetbox.serv
             slices: None,
             journal: None,
             kernel: None,
+            reboot: None,
         };
         let (ev, obs1) = derive(Some(&obs0), &inp, t("2026-09-30T03:01:00Z"));
         // The reboot, plus the one kill counted since that boot (baseline 0).
@@ -1124,6 +1135,7 @@ ControlGroup=/system.slice/actions.runner.example-org-example-repo.fleetbox.serv
             slices: None,
             journal: None,
             kernel: None,
+            reboot: None,
         };
         let (ev, _) = derive(Some(&obs0), &inp, t("2026-09-30T03:01:00Z"));
         let kinds: Vec<&str> = ev.iter().map(|e| e.kind.as_str()).collect();
@@ -1147,6 +1159,7 @@ ControlGroup=/system.slice/actions.runner.example-org-example-repo.fleetbox.serv
             slices: None,
             journal: None,
             kernel: None,
+            reboot: None,
         };
         let (_, o0) = derive(None, &mk("2026-09-29T08:00:00Z"), t("2026-09-30T01:00:00Z"));
         let (jitter, o1) = derive(
