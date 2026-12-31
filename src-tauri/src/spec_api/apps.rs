@@ -97,6 +97,19 @@ impl AppErrorExt for AppError {
 // GET /apps
 // ---------------------------------------------------------------------------
 
+/// Drop `app`'s build and start commands from the answer to a RELAYED request
+/// (`relay_path_policy`); a local answer keeps them.
+///
+/// They are free text that can hold inline secrets, and no relay consumer
+/// reads them. A withheld command reads the same as one never set: the field
+/// is absent.
+fn withhold_commands_if_relayed(headers: &HeaderMap, app: &mut App) {
+    if is_relayed_request(headers) {
+        app.build_command = None;
+        app.start_command = None;
+    }
+}
+
 /// Every registered app. A RELAYED request (`relay_path_policy`) gets the rows
 /// without their `build_command` and `start_command`; see
 /// [`list_apps_response`].
@@ -107,17 +120,12 @@ pub async fn handle_list_apps(State(state): State<Arc<ApiState>>, headers: Heade
 
 /// The answer to `GET /apps` for a request carrying `headers`.
 ///
-/// The build and start commands are free text that can hold inline secrets,
-/// and no relay consumer reads them, so they stay on the device. A withheld
-/// command reads the same as one never set: the field is absent.
+/// Every row goes through [`withhold_commands_if_relayed`].
 fn list_apps_response(headers: &HeaderMap, apps: Result<Vec<App>, String>) -> Response {
     match apps {
         Ok(mut apps) => {
-            if is_relayed_request(headers) {
-                for app in &mut apps {
-                    app.build_command = None;
-                    app.start_command = None;
-                }
+            for app in &mut apps {
+                withhold_commands_if_relayed(headers, app);
             }
             Json(AppListResponse { ok: true, apps }).into_response()
         }
@@ -152,14 +160,23 @@ pub async fn handle_register_app(
 // GET /apps/:app_id
 // ---------------------------------------------------------------------------
 
-#[instrument(skip(state), fields(app_id = %app_id))]
+/// One app's record. The relay's allowlist refuses this route, but the
+/// verdict is taken on a normalised path and the request is forwarded
+/// verbatim: `/apps/%20` is judged as `/apps` and arrives here. No app id is
+/// blank, so that finds nothing; the commands are withheld all the same, so
+/// they do not rest on that.
+#[instrument(skip(state, headers), fields(app_id = %app_id))]
 pub async fn handle_get_app(
     Path(app_id): Path<String>,
     State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
 ) -> Response {
     let pg = state.app_state.pg_db.clone();
     match pg.get_app(&app_id).await {
-        Ok(Some(app)) => Json(app).into_response(),
+        Ok(Some(mut app)) => {
+            withhold_commands_if_relayed(&headers, &mut app);
+            Json(app).into_response()
+        }
         Ok(None) => app_error_into_response(AppError::NotRegistered { app_id }),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -278,5 +295,33 @@ mod tests {
         let local = body_of(response).await;
         assert_eq!(local["apps"][0]["buildCommand"], "API_KEY=hunter2 make");
         assert_eq!(local["apps"][0]["startCommand"], "API_KEY=hunter2 ./run");
+    }
+
+    /// Both handlers hand the request's own headers to the withholding, so
+    /// the tests above are the handlers' behaviour. Source-scanned: a handler
+    /// cannot run without an `ApiState`.
+    #[test]
+    fn the_handlers_withhold_by_the_requests_own_headers() {
+        let source = include_str!("apps.rs");
+        let body_of = |signature: &str| {
+            let start = source.find(signature).expect(signature);
+            let rest = &source[start..];
+            &rest[..rest.find("\n}\n").expect("the end of the handler")]
+        };
+
+        let list = body_of("pub async fn handle_list_apps(");
+        assert!(
+            list.trim_end()
+                .ends_with("list_apps_response(&headers, state.app_state.pg_db.list_apps().await)"),
+            "the list answers only through `list_apps_response`: {list}"
+        );
+
+        let one = body_of("pub async fn handle_get_app(");
+        let withheld = one
+            .find("withhold_commands_if_relayed(&headers, &mut app);")
+            .expect("the single-app read withholds");
+        let answered = one.find("Json(app)").expect("the single-app read answers");
+        assert!(withheld < answered, "withheld before it answers: {one}");
+        assert_eq!(one.matches("Json(app)").count(), 1, "one answer: {one}");
     }
 }
