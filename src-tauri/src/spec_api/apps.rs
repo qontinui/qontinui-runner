@@ -24,15 +24,16 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
 use tracing::instrument;
 
-use qontinui_types::apps::{AppError, AppListResponse, RegisterAppRequest, UpdateAppRequest};
+use qontinui_types::apps::{App, AppError, AppListResponse, RegisterAppRequest, UpdateAppRequest};
 
 use super::responses::SpecError;
+use crate::mcp::relay_path_policy::is_relayed_request;
 use crate::mcp::types::ApiState;
 
 // ---------------------------------------------------------------------------
@@ -96,11 +97,30 @@ impl AppErrorExt for AppError {
 // GET /apps
 // ---------------------------------------------------------------------------
 
-#[instrument(skip(state))]
-pub async fn handle_list_apps(State(state): State<Arc<ApiState>>) -> Response {
-    let pg = state.app_state.pg_db.clone();
-    match pg.list_apps().await {
-        Ok(apps) => Json(AppListResponse { ok: true, apps }).into_response(),
+/// Every registered app. A RELAYED request (`relay_path_policy`) gets the rows
+/// without their `build_command` and `start_command`; see
+/// [`list_apps_response`].
+#[instrument(skip(state, headers))]
+pub async fn handle_list_apps(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Response {
+    list_apps_response(&headers, state.app_state.pg_db.list_apps().await)
+}
+
+/// The answer to `GET /apps` for a request carrying `headers`.
+///
+/// The build and start commands are free text that can hold inline secrets,
+/// and no relay consumer reads them, so they stay on the device. A withheld
+/// command reads the same as one never set: the field is absent.
+fn list_apps_response(headers: &HeaderMap, apps: Result<Vec<App>, String>) -> Response {
+    match apps {
+        Ok(mut apps) => {
+            if is_relayed_request(headers) {
+                for app in &mut apps {
+                    app.build_command = None;
+                    app.start_command = None;
+                }
+            }
+            Json(AppListResponse { ok: true, apps }).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(SpecError::with_detail(
@@ -190,5 +210,73 @@ pub async fn handle_delete_app(
             )),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::relay_path_policy::{RELAYED_REQUEST_HEADER, RELAYED_REQUEST_HEADER_VALUE};
+    use serde_json::Value;
+
+    fn registered_app() -> App {
+        serde_json::from_value(json!({
+            "appId": "shop",
+            "repoRoot": "/srv/shop",
+            "uiBridgeUrl": "http://127.0.0.1:3000",
+            "displayName": "Shop",
+            "createdAtMs": 1,
+            "lastSeenAtMs": 2,
+            "authRequired": true,
+            "redThreshold": 0.4,
+            "yellowThreshold": 0.9,
+            "updateStrategy": "pull_build",
+            "buildCommand": "API_KEY=hunter2 make",
+            "startCommand": "API_KEY=hunter2 ./run",
+        }))
+        .expect("an App")
+    }
+
+    async fn body_of(response: Response) -> Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("a body");
+        serde_json::from_slice(&bytes).expect("JSON")
+    }
+
+    /// A relayed list drops both commands from every row and keeps everything
+    /// else a local reader gets.
+    #[tokio::test]
+    async fn a_relayed_app_list_withholds_the_commands_and_nothing_else() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            RELAYED_REQUEST_HEADER,
+            RELAYED_REQUEST_HEADER_VALUE.parse().unwrap(),
+        );
+        let apps = vec![registered_app(), registered_app()];
+
+        let response = list_apps_response(&headers, Ok(apps));
+        assert_eq!(response.status(), StatusCode::OK);
+        let relayed = body_of(response).await;
+
+        assert!(!relayed.to_string().contains("hunter2"), "{relayed}");
+        let mut expected = serde_json::to_value(registered_app()).unwrap();
+        let fields = expected.as_object_mut().unwrap();
+        assert!(fields.remove("buildCommand").is_some());
+        assert!(fields.remove("startCommand").is_some());
+        assert_eq!(
+            relayed,
+            json!({ "ok": true, "apps": [expected.clone(), expected] })
+        );
+    }
+
+    /// A local list still carries the commands: the runner's own UI edits them.
+    #[tokio::test]
+    async fn a_local_app_list_keeps_the_commands() {
+        let response = list_apps_response(&HeaderMap::new(), Ok(vec![registered_app()]));
+        assert_eq!(response.status(), StatusCode::OK);
+        let local = body_of(response).await;
+        assert_eq!(local["apps"][0]["buildCommand"], "API_KEY=hunter2 make");
+        assert_eq!(local["apps"][0]["startCommand"], "API_KEY=hunter2 ./run");
     }
 }

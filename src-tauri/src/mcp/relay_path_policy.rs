@@ -67,11 +67,10 @@
 //!   ENTIRE runner API surface rides this arm: ~60 routes across its domain
 //!   clients. Each one below is a measured call site, not a guess.
 //! * **qontinui-web's own frontend.** `runnerProxyGet`
-//!   (`digital-twin/_lib/runner-relay.ts`) for `useUiBridge`'s four reads —
-//!   the spec list, the spec graph and the snapshot are listed below, while
-//!   the fourth, `useRunnerApps`'s `GET /apps`, is on no entry, so this arm
-//!   answers it 403 — and the co-pilot planner's `POST prompt-home/plan`
-//!   (`lib/co-pilot/planClient.ts`).
+//!   (`digital-twin/_lib/runner-relay.ts`) for `useUiBridge`'s four reads:
+//!   the app list (`useRunnerApps`), the spec list, the spec graph and the
+//!   snapshot, all listed below. And the co-pilot planner's
+//!   `POST prompt-home/plan` (`lib/co-pilot/planClient.ts`).
 //!   The console's UI Bridge dashboard (`/admin/coord/ui-bridge`, plan
 //!   `2026-10-23-console-presentation-spaces` Phase 6) reuses those hooks and
 //!   makes four relay calls of its own from
@@ -85,8 +84,7 @@
 //!   `fetchRunnerVisibility` (`POST /ui-bridge/control/visibility`, the
 //!   occlusion sweep, through `runnerProxyPost`), the three entries listed for
 //!   it. A runner build that predates an entry answers its call 403, which
-//!   the dashboard renders as a labelled UNKNOWN. The "One web call"
-//!   paragraph below says why `GET /apps` is refused.
+//!   the dashboard renders as a labelled UNKNOWN.
 //!
 //! Nothing else in the workspace sends an `http_request` frame: the proxy
 //! route with these callers, and the saved-session-lists capture with its one
@@ -101,25 +99,12 @@
 //! this module's own registration tripwire, and refusing a 404 with a 403
 //! changes nothing a client can observe. Add the entry WITH the route.
 //!
-//! One web call to a route the runner DOES register is refused as well:
-//!
-//! * `GET /apps` (`useRunnerApps`) answers with whole `App` records
-//!   (`qontinui_types::apps::App`): each registered app's `repo_root` and
-//!   `ui_bridge_url`, and its `build_command` and `start_command`. Phase 6
-//!   was briefed to add the first two dashboard entries above, and the plan's app
-//!   registry is the web's own `/api/v1/fleet/apps`, which needs no relay. So
-//!   opening `GET /apps` was not Phase 6's decision to make.
-//!   qontinui-runner#2178 (plan `2026-10-12-digital-twin-runner-panels-end-to-end`)
-//!   proposes the entry, together with its reasoning about that exposure.
-//!
-//! The occlusion sweep was refused here until its entry landed, after an
-//! end-to-end review of `screenshots::ui_bridge_visibility_handler` and an
-//! egress arm (coord finding `99796499`); its entry says what the review
-//! established.
-//!
-//! `the_web_calls_the_docs_name_as_refused_stay_refused` pins the refusal, so
-//! an entry that opens `GET /apps` fails that test until this paragraph and
-//! the bullet above are updated with it.
+//! `GET /apps` was refused here until plan
+//! `2026-10-12-digital-twin-runner-panels-end-to-end` Phase 5 decided its
+//! exposure (coord finding `33b4216e`); its entry says what crosses. The
+//! occlusion sweep was refused until its entry landed, after an end-to-end
+//! review of `screenshots::ui_bridge_visibility_handler` and an egress arm
+//! (coord finding `99796499`); its entry says what the review established.
 //!
 //! # What a relayed request looks like to the local API
 //!
@@ -129,11 +114,13 @@
 //! own: [`RELAYED_REQUEST_HEADER`]. It is inserted after the frame's headers are
 //! copied, so every relayed request carries it and no frame can strip or
 //! replace it. A handler that must answer a REMOTE caller more narrowly
-//! than a local one reads it through [`is_relayed_request`]. Two do today:
+//! than a local one reads it through [`is_relayed_request`]. Three do today:
 //! the component read (`ui_bridge::elements::ComponentSources`), which keeps
-//! a relayed read to the runner's own registry, and the occlusion sweep
+//! a relayed read to the runner's own registry; the occlusion sweep
 //! (`ui_bridge::screenshots::disclose_occlusion_text`), which drops every
-//! occlusion and clipped entry's ids, label and text from a relayed report.
+//! occlusion and clipped entry's ids, label and text from a relayed report;
+//! and the app list (`spec_api::apps::handle_list_apps`), which drops every
+//! app's build and start command from a relayed answer.
 //!
 //! # The drift tripwire
 //!
@@ -188,6 +175,16 @@ pub const RELAY_ALLOWED: &[(&str, &str)] = &[
     ("GET", "/health"),
     ("GET", "/status"),
     // -- qontinui-web: digital-twin UI Bridge panel (`useUiBridge`) -----
+    // `useRunnerApps`, the app picker. The rows are whole `App` records
+    // (`qontinui_types::apps::App`). A RELAYED answer drops `build_command`
+    // and `start_command` (`spec_api::apps::handle_list_apps`): they are free
+    // text that can hold inline secrets, and no web reader uses them. What
+    // crosses is each app's id, display name, `repo_root` (a local filesystem
+    // path), `ui_bridge_url`, timestamps, thresholds, `auth_required` and
+    // `update_strategy`. The single-app read `GET /apps/{app_id}` answers with
+    // the full record, and `POST /apps` and `PATCH /apps/{app_id}` set the
+    // commands the auto-fresh engine runs. All of them, and `DELETE`, stay off.
+    ("GET", "/apps"),
     ("GET", "/apps/{app_id}/spec/list"),
     ("GET", "/apps/{app_id}/spec/graph"),
     ("GET", "/ui-bridge/control/snapshot"),
@@ -747,6 +744,7 @@ pub(crate) mod tests {
         for (method, path) in [
             ("GET", "/health"),
             ("GET", "/status"),
+            ("GET", "/apps"),
             ("GET", "/apps/qontinui-web/spec/list"),
             ("GET", "/apps/qontinui-web/spec/graph"),
             ("GET", "/ui-bridge/control/snapshot"),
@@ -1055,23 +1053,42 @@ pub(crate) mod tests {
         }
     }
 
-    /// The module docs name one web call to a REGISTERED route that this arm
-    /// refuses, and say why: `useRunnerApps`'s `GET /apps`. This pins it, so
-    /// the prose cannot outlive the fact it states. An entry that opens it
-    /// turns this red, including an entry a rebase carries in
-    /// (qontinui-runner#2178 proposes one). Whoever adds such an entry updates
-    /// the docs' qontinui-web bullet and their "One web call" paragraph
-    /// together with this list.
+    /// The app list relays as a GET in every spelling that normalises to it,
+    /// and nothing beside it does. `POST /apps` and `PATCH /apps/{app_id}` set
+    /// the commands the runner's auto-fresh engine runs, so opening either
+    /// would hand a remote caller a shell; `GET /apps/{app_id}` answers with
+    /// the full record, commands included.
     #[test]
-    fn the_web_calls_the_docs_name_as_refused_stay_refused() {
-        for (method, path) in [("GET", "/apps")] {
+    fn the_app_list_relays_as_a_get_and_opens_nothing_beside_it() {
+        for path in ["/apps", "/apps/", "//apps", "/APPS", "/apps?x=1", "/%61pps"] {
             assert_eq!(
-                relay_path_verdict(method, path),
-                RelayPathVerdict::NotAllowed,
-                "{method} {path} is relayable now, so the module docs that call it \
-                 refused are wrong: update the qontinui-web bullet and the \"One web \
-                 call\" paragraph, then this list"
+                relay_path_verdict("GET", path),
+                RelayPathVerdict::Allow,
+                "GET {path} must relay"
             );
+            for method in ["POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] {
+                assert_eq!(
+                    relay_path_verdict(method, path),
+                    RelayPathVerdict::NotAllowed,
+                    "{method} {path} must not be relayable"
+                );
+            }
+        }
+        for path in [
+            "/apps/qontinui-web",
+            "/apps/qontinui-web/",
+            "/APPS/Qontinui-Web",
+            "/apps%2Fqontinui-web",
+            "/apps/qontinui-web/spec",
+            "/apps/qontinui-web/spec/author",
+        ] {
+            for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+                assert_eq!(
+                    relay_path_verdict(method, path),
+                    RelayPathVerdict::NotAllowed,
+                    "{method} {path} must not be relayable"
+                );
+            }
         }
     }
 
