@@ -1424,7 +1424,7 @@ fn prepare_coord_credential_publish(
         body["tenant_id"] = serde_json::json!(t);
     }
 
-    let client = match reqwest::Client::builder()
+    let client = match qontinui_runner_lib::outbound_net::client_builder()
         .timeout(Duration::from_secs(5))
         .build()
     {
@@ -2626,7 +2626,7 @@ pub(crate) async fn try_device_self_refresh_with(
         coord_base.trim_end_matches('/'),
         device_id
     );
-    let client = match reqwest::Client::builder()
+    let client = match qontinui_runner_lib::outbound_net::client_builder()
         .timeout(Duration::from_secs(10))
         .build()
     {
@@ -5261,7 +5261,7 @@ pub(crate) async fn seed_tenant_slot(
         coord_base.trim_end_matches('/'),
         device_id
     );
-    let client = match reqwest::Client::builder()
+    let client = match qontinui_runner_lib::outbound_net::client_builder()
         .timeout(Duration::from_secs(10))
         .build()
     {
@@ -7651,7 +7651,7 @@ pub(crate) async fn refresh_tenant_slots_with(
         coord_base.trim_end_matches('/'),
         device_id
     );
-    let client = match reqwest::Client::builder()
+    let client = match qontinui_runner_lib::outbound_net::client_builder()
         .timeout(Duration::from_secs(10))
         .build()
     {
@@ -8049,7 +8049,7 @@ async fn exchange_device_machine_key(
         web_base.trim_end_matches('/'),
         device_id
     );
-    let client = match reqwest::Client::builder()
+    let client = match qontinui_runner_lib::outbound_net::client_builder()
         .timeout(Duration::from_secs(10))
         .build()
     {
@@ -21255,7 +21255,7 @@ mod credentials_changed_during_a_pass_tests {
         // Bound and never accepted from: the connection opens, nothing answers.
         let silent = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let silent = format!("http://{}", silent.local_addr().expect("addr"));
-        let client = reqwest::Client::builder()
+        let client = qontinui_runner_lib::outbound_net::client_builder()
             .timeout(Duration::from_millis(300))
             .build()
             .expect("client");

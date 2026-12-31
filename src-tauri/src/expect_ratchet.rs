@@ -108,6 +108,16 @@ mod tests {
             gate_wiring: &[
                 ("clippy.toml", "disallowed-methods"),
                 ("clippy.toml", "tokio_postgres::Row::get"),
+                // The async reqwest constructors, which resolve DNS on tokio's
+                // shared blocking pool. Every site was migrated to
+                // `outbound_net::{client_builder, client}` when these entries
+                // landed; the one reqwest `#[expect]` is `client_builder`
+                // itself, counted here like any other. It took the place freed by
+                // `session_pr_ops.rs` `list_session_prs`, migrated to try_get.
+                ("clippy.toml", "\"reqwest::Client::new\""),
+                ("clippy.toml", "\"reqwest::Client::builder\""),
+                ("clippy.toml", "\"reqwest::ClientBuilder::new\""),
+                ("clippy.toml", "\"reqwest::get\""),
                 ("Cargo.toml", "disallowed_methods = { level = \"deny\""),
                 ("Cargo.toml", "unfulfilled_lint_expectations = \"deny\""),
             ],
