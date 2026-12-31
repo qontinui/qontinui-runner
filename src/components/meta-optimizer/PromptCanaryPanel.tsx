@@ -6,6 +6,7 @@ import { useState } from "react";
 import { usePromptCanaryList } from "../../hooks/usePromptCanary";
 import type { PromptCanaryStatus, PromptCanaryMetrics } from "../../hooks/usePromptCanary";
 import { CreatePromptCanaryForm } from "./CreatePromptCanaryForm";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 const MIN_RUNS_FOR_VERDICT = 20;
 
@@ -14,8 +15,13 @@ function successRate(m: PromptCanaryMetrics): number {
   return total > 0 ? (m.success_count / total) * 100 : 0;
 }
 
-function avgCost(m: PromptCanaryMetrics): number {
-  return m.run_count > 0 ? m.total_cost_usd / m.run_count : 0;
+/** `null` when there are no runs: an unmeasured cost is unknown, not $0. */
+function avgCost(m: PromptCanaryMetrics): number | null {
+  return m.run_count > 0 ? m.total_cost_usd / m.run_count : null;
+}
+
+function formatAvgCost(usd: number | null): string {
+  return usd == null ? "-" : `$${usd.toFixed(4)}`;
 }
 
 function avgLatency(m: PromptCanaryMetrics): number {
@@ -59,6 +65,8 @@ function CanaryCard({
   const deltaSR = cSR - bSR;
   const bCost = avgCost(canary.baseline_metrics);
   const cCost = avgCost(canary.candidate_metrics);
+  const costDelta =
+    bCost != null && bCost > 0 && cCost != null ? ((cCost - bCost) / bCost) * 100 : null;
   const bLatency = avgLatency(canary.baseline_metrics);
   const cLatency = avgLatency(canary.candidate_metrics);
   const totalRuns = canary.baseline_metrics.run_count + canary.candidate_metrics.run_count;
@@ -108,13 +116,13 @@ function CanaryCard({
         <div>
           <div className="text-zinc-500 mb-1">Baseline (v{canary.baseline_version})</div>
           <div className="text-zinc-200">{bSR.toFixed(1)}%</div>
-          <div className="text-zinc-200">${bCost.toFixed(4)}</div>
+          <div className="text-zinc-200">{formatAvgCost(bCost)}</div>
           <div className="text-zinc-200">{bLatency.toFixed(0)}ms</div>
         </div>
         <div>
           <div className="text-zinc-500 mb-1">Candidate (v{canary.candidate_version})</div>
           <div className="text-zinc-200">{cSR.toFixed(1)}%</div>
-          <div className="text-zinc-200">${cCost.toFixed(4)}</div>
+          <div className="text-zinc-200">{formatAvgCost(cCost)}</div>
           <div className="text-zinc-200">{cLatency.toFixed(0)}ms</div>
         </div>
         <div>
@@ -126,9 +134,15 @@ function CanaryCard({
             {deltaSR.toFixed(1)}pp
           </div>
           <div
-            className={`${cCost < bCost ? "text-green-400" : cCost > bCost ? "text-red-400" : "text-zinc-300"}`}
+            className={
+              costDelta == null || costDelta === 0
+                ? "text-zinc-300"
+                : costDelta < 0
+                  ? "text-green-400"
+                  : "text-red-400"
+            }
           >
-            {bCost > 0 ? `${(((cCost - bCost) / bCost) * 100).toFixed(1)}%` : "-"}
+            {costDelta == null ? "-" : `${costDelta.toFixed(1)}%`}
           </div>
           <div
             className={`${cLatency < bLatency ? "text-green-400" : cLatency > bLatency ? "text-red-400" : "text-zinc-300"}`}
@@ -137,6 +151,8 @@ function CanaryCard({
           </div>
         </div>
       </div>
+
+      <div className="text-[10px] text-zinc-500 mb-3">Costs: {LIST_PRICE_EQUIVALENT}</div>
 
       {/* Statistical evaluation */}
       <div className="flex flex-wrap gap-4 text-xs mb-3">

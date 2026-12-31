@@ -7,6 +7,7 @@
 import { useState, useMemo } from "react";
 import { ListChecks, ArrowUpDown } from "lucide-react";
 import type { TaskRunCostRow } from "./types";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 interface TaskRunCostTableProps {
   data: TaskRunCostRow[];
@@ -124,6 +125,8 @@ export function TaskRunCostTable({ data }: TaskRunCostTableProps) {
           ({data.length} run{data.length !== 1 ? "s" : ""})
         </span>
       </h3>
+
+      <p className="text-xs text-muted-foreground mb-2">Costs: {LIST_PRICE_EQUIVALENT}</p>
 
       <div className="overflow-x-auto">
         <table className="w-full text-sm">

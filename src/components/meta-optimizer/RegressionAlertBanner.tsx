@@ -4,6 +4,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 interface OutcomeRec {
   id: string;
@@ -142,7 +143,7 @@ export function RegressionAlertBanner() {
                   {rec.outcome_parsed.cost_delta_usd != null && (
                     <span>
                       Cost: {rec.outcome_parsed.cost_delta_usd > 0 ? "+" : ""}$
-                      {rec.outcome_parsed.cost_delta_usd.toFixed(4)}
+                      {rec.outcome_parsed.cost_delta_usd.toFixed(4)} ({LIST_PRICE_EQUIVALENT})
                     </span>
                   )}
                 </div>

@@ -8,6 +8,7 @@ import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from "recha
 import { DollarSign } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { getApiBase } from "../../lib/runner-api";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 interface CostPerInteractionRow {
   task_run_id: string;
@@ -54,20 +55,23 @@ export function CostPerInteractionChart({ days = 7 }: CostPerInteractionChartPro
       )}
 
       {chartData.length > 0 && (
-        <div className="h-48">
-          <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={chartData}>
-              <XAxis dataKey="run" tick={{ fontSize: 10 }} />
-              <YAxis tick={{ fontSize: 11 }} tickFormatter={(v) => `$${v.toFixed(2)}`} />
-              <Tooltip formatter={(v) => [`$${Number(v).toFixed(3)}`, "Cost/Action"]} />
-              <Bar
-                dataKey="costPerAction"
-                fill="hsl(var(--chart-1))"
-                radius={[4, 4, 0, 0]}
-                maxBarSize={30}
-              />
-            </BarChart>
-          </ResponsiveContainer>
+        <div>
+          <p className="text-xs text-muted-foreground mb-2">Costs: {LIST_PRICE_EQUIVALENT}</p>
+          <div className="h-48">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={chartData}>
+                <XAxis dataKey="run" tick={{ fontSize: 10 }} />
+                <YAxis tick={{ fontSize: 11 }} tickFormatter={(v) => `$${v.toFixed(2)}`} />
+                <Tooltip formatter={(v) => [`$${Number(v).toFixed(3)}`, "Cost/Action"]} />
+                <Bar
+                  dataKey="costPerAction"
+                  fill="hsl(var(--chart-1))"
+                  radius={[4, 4, 0, 0]}
+                  maxBarSize={30}
+                />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
         </div>
       )}
     </div>

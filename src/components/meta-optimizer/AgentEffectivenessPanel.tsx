@@ -8,6 +8,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 interface AgentAggregate {
   agent_type: string;
@@ -130,11 +131,13 @@ export function AgentEffectivenessPanel() {
           </span>
         </span>
         <span>
-          Total cost: <span className="text-zinc-200 font-medium">${totalCost.toFixed(2)}</span>
+          Total cost: <span className="text-zinc-200 font-medium">${totalCost.toFixed(2)}</span> (
+          {LIST_PRICE_EQUIVALENT})
         </span>
       </div>
 
       {/* Agent cards */}
+      <div className="text-[10px] text-zinc-500 mb-2">Avg costs: {LIST_PRICE_EQUIVALENT}</div>
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         {sorted.map((a) => {
           const rate = successRate(a);

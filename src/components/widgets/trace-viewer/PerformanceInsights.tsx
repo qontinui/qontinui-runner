@@ -1,6 +1,7 @@
 import React from "react";
 import type { TraceInsights, CriticalPathInfo } from "./types";
 import { formatDuration, computeTokenInsights } from "./trace-utils";
+import { LIST_PRICE_EQUIVALENT } from "../../cost-control/costProvenance";
 
 interface PerformanceInsightsProps {
   insights: TraceInsights;
@@ -93,7 +94,8 @@ export const PerformanceInsights: React.FC<PerformanceInsightsProps> = ({
               Cost:{" "}
               <span className="text-zinc-300">
                 ${(tokenInsights.totalCostCents / 100).toFixed(4)}
-              </span>
+              </span>{" "}
+              ({LIST_PRICE_EQUIVALENT})
             </span>
           )}
         </>

@@ -4,6 +4,7 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 interface CanaryRollout {
   id: string;
@@ -195,7 +196,7 @@ export function CanaryStatusPanel() {
                   )}
                   {canary.cost_delta_pct != null && (
                     <div>
-                      <div className="text-zinc-500">Cost Delta</div>
+                      <div className="text-zinc-500">Cost Delta ({LIST_PRICE_EQUIVALENT})</div>
                       <div
                         className={
                           canary.cost_delta_pct < 0

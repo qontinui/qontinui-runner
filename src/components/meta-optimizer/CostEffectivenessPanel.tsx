@@ -5,6 +5,7 @@
 
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { COST_SERIES_LABEL, LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 interface CostEffectivenessPoint {
   agent_type: string;
@@ -31,6 +32,8 @@ const AGENT_LABELS: Record<string, string> = {
 const SVG_W = 500;
 const SVG_H = 280;
 const PAD = { top: 20, right: 20, bottom: 40, left: 60 };
+
+const TOOLTIP_W = 180;
 
 export function CostEffectivenessPanel() {
   const [points, setPoints] = useState<CostEffectivenessPoint[]>([]);
@@ -186,7 +189,7 @@ export function CostEffectivenessPanel() {
             fill="#71717a"
             fontSize={10}
           >
-            Avg Cost (USD)
+            Avg {COST_SERIES_LABEL}
           </text>
           {/* Y axis label */}
           <text
@@ -217,6 +220,8 @@ export function CostEffectivenessPanel() {
             const color = AGENT_COLORS[p.agent_type] ?? "#a78bfa";
             const cx = scaleX(p.avg_cost_usd);
             const cy = scaleY(p.success_rate);
+            // Keep the tooltip, widened for the cost label, inside the chart.
+            const tipX = Math.min(cx + 8, SVG_W - TOOLTIP_W - 2);
 
             return (
               <g key={`${p.agent_type}-${p.period_label}-${i}`}>
@@ -233,22 +238,25 @@ export function CostEffectivenessPanel() {
                   className="cursor-pointer"
                 />
                 {hovered === i && (
-                  <g>
+                  <g pointerEvents="none">
                     <rect
-                      x={cx + 8}
+                      x={tipX}
                       y={cy - 30}
-                      width={150}
-                      height={40}
+                      width={TOOLTIP_W}
+                      height={52}
                       rx={4}
                       fill="#18181b"
                       stroke="#3f3f46"
                     />
-                    <text x={cx + 14} y={cy - 15} fill="#d4d4d8" fontSize={9}>
+                    <text x={tipX + 6} y={cy - 15} fill="#d4d4d8" fontSize={9}>
                       {AGENT_LABELS[p.agent_type] ?? p.agent_type} | {p.period_label}
                     </text>
-                    <text x={cx + 14} y={cy - 3} fill="#a1a1aa" fontSize={9}>
+                    <text x={tipX + 6} y={cy - 3} fill="#a1a1aa" fontSize={9}>
                       ${p.avg_cost_usd.toFixed(4)} | {p.success_rate.toFixed(1)}% | {p.run_count}{" "}
                       runs
+                    </text>
+                    <text x={tipX + 6} y={cy + 9} fill="#71717a" fontSize={8}>
+                      {LIST_PRICE_EQUIVALENT}
                     </text>
                   </g>
                 )}

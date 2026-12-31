@@ -15,6 +15,7 @@ import {
 } from "recharts";
 import { TrendingUp } from "lucide-react";
 import type { DailyCostRow } from "./types";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 interface CostOverTimeChartProps {
   data: DailyCostRow[];
@@ -82,6 +83,8 @@ export function CostOverTimeChart({ data }: CostOverTimeChartProps) {
         <TrendingUp className="w-4 h-4" />
         Cost Over Time
       </h3>
+
+      <p className="text-xs text-muted-foreground mb-2">Costs: {LIST_PRICE_EQUIVALENT}</p>
 
       <div className="h-64">
         <ResponsiveContainer width="100%" height="100%">

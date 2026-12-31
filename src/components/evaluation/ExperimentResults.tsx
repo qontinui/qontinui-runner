@@ -15,6 +15,7 @@ import type {
   ExperimentResultsSummary,
   ExperimentResultScore,
 } from "@/hooks/useEvaluationExperiments";
+import { LIST_PRICE_EQUIVALENT } from "@/components/cost-control/costProvenance";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -224,6 +225,7 @@ export function ExperimentResults({
                   Total Cost
                 </p>
                 <p className="text-lg font-semibold">{formatCost(summary.total_cost_cents)}</p>
+                <p className="text-[10px] text-muted-foreground">{LIST_PRICE_EQUIVALENT}</p>
               </CardContent>
             </Card>
             {/* Total tokens */}
@@ -292,6 +294,7 @@ export function ExperimentResults({
                   Cost
                   <SortIndicator field="cost" sort={sort} />
                 </button>
+                <span className="block text-[10px] font-normal">{LIST_PRICE_EQUIVALENT}</span>
               </th>
               <th className="px-4 py-2 font-medium text-right">
                 <button

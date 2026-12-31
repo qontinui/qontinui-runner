@@ -8,6 +8,7 @@
 import { useMemo } from "react";
 import { DollarSign, Loader2, XCircle } from "lucide-react";
 import { useRunCostSummary, type ModelCostBreakdown } from "../../hooks/useRunCostSummary";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 // ---------------------------------------------------------------------------
 // Props
@@ -53,6 +54,7 @@ function TotalsStrip({
         <DollarSign className="w-4 h-4 text-muted-foreground" />
         <span className="text-muted-foreground">Total Cost</span>
         <span className="font-semibold tabular-nums">{formatCost(totalCost)}</span>
+        <span className="text-xs text-muted-foreground">({LIST_PRICE_EQUIVALENT})</span>
       </div>
 
       <div className="h-4 w-px bg-border" />
@@ -172,6 +174,7 @@ export function RunCostBreakdown({ runId }: RunCostBreakdownProps) {
                 </th>
                 <th className="py-2 px-3 text-xs font-medium text-muted-foreground text-right">
                   Cost
+                  <span className="block text-[10px] font-normal">{LIST_PRICE_EQUIVALENT}</span>
                 </th>
                 <th className="py-2 px-3 text-xs font-medium text-muted-foreground text-right">
                   Actions

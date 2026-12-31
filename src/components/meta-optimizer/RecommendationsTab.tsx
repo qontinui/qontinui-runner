@@ -4,6 +4,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 interface RobustnessReport {
   passed: number;
@@ -429,7 +430,8 @@ export function RecommendationsTab() {
                                   <span className="text-zinc-300">
                                     {outcome.cost_delta_usd > 0 ? "+" : ""}$
                                     {outcome.cost_delta_usd.toFixed(4)}
-                                  </span>
+                                  </span>{" "}
+                                  <span className="text-zinc-500">({LIST_PRICE_EQUIVALENT})</span>
                                 </div>
                               )}
                               {outcome.p_value != null && (

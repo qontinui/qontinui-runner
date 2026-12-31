@@ -7,6 +7,7 @@
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from "recharts";
 import { Globe } from "lucide-react";
 import type { TargetAppCostRow } from "./types";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 interface CostByTargetAppChartProps {
   data: TargetAppCostRow[];
@@ -81,6 +82,8 @@ export function CostByTargetAppChart({ data }: CostByTargetAppChartProps) {
         <Globe className="w-4 h-4" />
         Cost by Target App
       </h3>
+
+      <p className="text-xs text-muted-foreground mb-2">Costs: {LIST_PRICE_EQUIVALENT}</p>
 
       <div className="h-64">
         <ResponsiveContainer width="100%" height="100%">

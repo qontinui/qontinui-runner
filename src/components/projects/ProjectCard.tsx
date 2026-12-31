@@ -22,6 +22,7 @@ import { FrontPageSetup } from "./FrontPageSetup";
 import { formatRelativeActivity } from "./relativeTime";
 import { isOpenBusy, openProse, type OpenPhase } from "./openProject";
 import { formatWeeklySpend } from "./cardExtras";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 /**
  * Traffic-light colours. `unknown` is intentionally grey and not amber: a
@@ -289,7 +290,11 @@ export function ProjectCard({
         <span>{worked ? `Worked on ${worked}` : "Not opened yet"}</span>
         {/* Spend is omitted when NOT MEASURED, but shown at $0.00 — "it cost
             nothing" is a real answer to "is this costing me money?". */}
-        {spend ? <span title="Agent spend over the last 7 days">{spend}</span> : null}
+        {spend ? (
+          <span title="Agent spend over the last 7 days">
+            {spend} ({LIST_PRICE_EQUIVALENT})
+          </span>
+        ) : null}
         {/* An EXPLICIT route to the detail view (§5.2).
             The project name is also a button, but it renders as a heading and
             only reveals itself on hover — which meant the detail view, and with

@@ -2,6 +2,7 @@ import React from "react";
 import type { TraceSpan, CriticalPathInfo } from "./types";
 import { PHASE_COLORS } from "./types";
 import { inferPhase, formatDuration } from "./trace-utils";
+import { LIST_PRICE_EQUIVALENT } from "../../cost-control/costProvenance";
 
 interface SpanDetailPanelProps {
   span: TraceSpan | null;
@@ -144,7 +145,8 @@ export const SpanDetailPanel: React.FC<SpanDetailPanelProps> = ({
                   Cost:{" "}
                   <span className="font-mono text-zinc-300">
                     ${(span.cost_cents / 100).toFixed(4)}
-                  </span>
+                  </span>{" "}
+                  ({LIST_PRICE_EQUIVALENT})
                 </div>
               )}
             </div>

@@ -18,6 +18,7 @@ import {
 import { TrendingUp, TrendingDown, Minus, RefreshCw } from "lucide-react";
 import { useCostTrends } from "../../hooks/useCostTrends";
 import type { CostTrendChartPoint } from "../../hooks/useCostTrends";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 // ---------------------------------------------------------------------------
 // Tooltip
@@ -138,6 +139,8 @@ export function CostTrendChart() {
           </span>
         </div>
       </div>
+
+      <p className="text-xs text-muted-foreground mb-2">Costs: {LIST_PRICE_EQUIVALENT}</p>
 
       <div className="h-64">
         <ResponsiveContainer width="100%" height="100%">

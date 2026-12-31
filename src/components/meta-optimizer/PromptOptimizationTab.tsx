@@ -8,6 +8,7 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import * as Diff from "diff";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 interface PromptGroupMetrics {
   phase: string;
@@ -197,7 +198,7 @@ export function PromptOptimizationTab() {
                     <div className="ml-4 mt-1 p-3 bg-zinc-900 rounded text-xs space-y-1">
                       <div className="text-zinc-400">
                         Mean iterations: {g.mean_iterations.toFixed(1)} | Mean cost: $
-                        {g.mean_cost.toFixed(4)}
+                        {g.mean_cost.toFixed(4)} ({LIST_PRICE_EQUIVALENT})
                       </div>
                       {g.latest_prompt_text && (
                         <div className="mt-2">

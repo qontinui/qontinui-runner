@@ -7,6 +7,7 @@
 import { FileText } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
 import { getApiBase } from "../../lib/runner-api";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 interface PageComplexityRow {
   target_page_url: string;
@@ -44,6 +45,9 @@ export function PageComplexityTable({ days = 7 }: PageComplexityTableProps) {
         <div className="text-center text-muted-foreground py-8">No page cost data</div>
       )}
 
+      {data.length > 0 && (
+        <p className="text-xs text-muted-foreground mb-2">Costs: {LIST_PRICE_EQUIVALENT}</p>
+      )}
       {data.length > 0 && (
         <div className="overflow-x-auto max-h-64 overflow-y-auto">
           <table className="w-full text-left text-sm">

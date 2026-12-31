@@ -9,6 +9,7 @@ import { DollarSign, Hash, Phone, TrendingUp } from "lucide-react";
 import { useUIElement } from "@qontinui/ui-bridge";
 import { MetricCard } from "../performance-dashboard/MetricCard";
 import type { TokenUsageSummary } from "./types";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 interface SummaryCardsProps {
   summary: TokenUsageSummary;
@@ -60,7 +61,7 @@ export function SummaryCards({ summary }: SummaryCardsProps) {
         <MetricCard
           title="Total Cost"
           value={formatCost(summary.total_cost_cents)}
-          subtitle={`${summary.unique_providers} provider${summary.unique_providers !== 1 ? "s" : ""}`}
+          subtitle={`${LIST_PRICE_EQUIVALENT} · ${summary.unique_providers} provider${summary.unique_providers !== 1 ? "s" : ""}`}
           icon={DollarSign}
         />
       </div>
@@ -86,8 +87,8 @@ export function SummaryCards({ summary }: SummaryCardsProps) {
           value={formatCost(summary.avg_cost_per_call_cents)}
           subtitle={
             summary.avg_duration_ms != null
-              ? `~${Math.round(summary.avg_duration_ms)}ms avg`
-              : undefined
+              ? `${LIST_PRICE_EQUIVALENT} · ~${Math.round(summary.avg_duration_ms)}ms avg`
+              : LIST_PRICE_EQUIVALENT
           }
           icon={TrendingUp}
         />

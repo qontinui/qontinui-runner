@@ -8,6 +8,7 @@ import { useMemo } from "react";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from "recharts";
 import { Layers } from "lucide-react";
 import type { PhaseCostRow } from "./types";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 interface CostByPhaseChartProps {
   data: PhaseCostRow[];
@@ -80,6 +81,8 @@ export function CostByPhaseChart({ data }: CostByPhaseChartProps) {
         <Layers className="w-4 h-4" />
         Cost by Phase
       </h3>
+
+      <p className="text-xs text-muted-foreground mb-2">Costs: {LIST_PRICE_EQUIVALENT}</p>
 
       <div className="h-64">
         <ResponsiveContainer width="100%" height="100%">

@@ -6,6 +6,7 @@
 import { useState } from "react";
 import { ArrowLeft, RotateCcw, Loader2, BarChart3 } from "lucide-react";
 import { usePromptVersion, useCreatePromptVersion } from "@/hooks/usePromptVersions";
+import { LIST_PRICE_EQUIVALENT } from "@/components/cost-control/costProvenance";
 
 interface PromptVersionDetailProps {
   templateId: string;
@@ -146,6 +147,7 @@ export function PromptVersionDetail({
                     ${metrics.avg_cost.toFixed(4)}
                   </div>
                   <div className="text-xs text-muted-foreground">Avg Cost</div>
+                  <div className="text-[10px] text-muted-foreground">{LIST_PRICE_EQUIVALENT}</div>
                 </div>
               )}
               {metrics.avg_latency != null && (

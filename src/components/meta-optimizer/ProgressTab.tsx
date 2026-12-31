@@ -12,6 +12,7 @@ import { CanaryStatusPanel } from "./CanaryStatusPanel";
 import { CostEffectivenessPanel } from "./CostEffectivenessPanel";
 import { AgentInteractionMatrix } from "./AgentInteractionMatrix";
 import { SpecComplianceSummaryTable } from "../specs/SpecCompliancePanel";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 interface SnapshotMetrics {
   success_rate: number;
@@ -78,12 +79,19 @@ function formatIterations(val: number): string {
   return val.toFixed(1);
 }
 
-function formatCost(cents: number): string {
-  return `$${(cents / 100).toFixed(2)}`;
+/** A snapshot over no runs stores 0 for its averages: that cost is unknown, not $0. */
+function formatAvgCost(metrics: SnapshotMetrics): string {
+  return metrics.total_runs > 0 ? `$${(metrics.avg_cost_cents / 100).toFixed(2)}` : "unknown";
 }
 
-function DeltaIndicator({ delta, higherIsBetter }: { delta: number; higherIsBetter: boolean }) {
-  if (Math.abs(delta) < 0.001) {
+function DeltaIndicator({
+  delta,
+  higherIsBetter,
+}: {
+  delta: number | null;
+  higherIsBetter: boolean;
+}) {
+  if (delta == null || Math.abs(delta) < 0.001) {
     return <span className="text-zinc-500 text-xs">--</span>;
   }
 
@@ -109,7 +117,8 @@ function MetricCard({
   label: string;
   baseline: string;
   current: string;
-  delta: number;
+  /** `null` when either side is unknown, so there is nothing to compare. */
+  delta: number | null;
   higherIsBetter: boolean;
 }) {
   return (
@@ -283,10 +292,14 @@ export function ProgressTab() {
             higherIsBetter={false}
           />
           <MetricCard
-            label="Avg Cost"
-            baseline={formatCost(summary.baseline!.avg_cost_cents)}
-            current={formatCost(summary.current!.avg_cost_cents)}
-            delta={summary.delta.cost_delta}
+            label={`Avg Cost (${LIST_PRICE_EQUIVALENT})`}
+            baseline={formatAvgCost(summary.baseline!)}
+            current={formatAvgCost(summary.current!)}
+            delta={
+              summary.baseline!.total_runs > 0 && summary.current!.total_runs > 0
+                ? summary.delta.cost_delta
+                : null
+            }
             higherIsBetter={false}
           />
         </div>
@@ -323,7 +336,8 @@ export function ProgressTab() {
             </div>
             <div>
               <span className="text-zinc-500">Avg Cost: </span>
-              <span className="text-zinc-200">{formatCost(summary!.current!.avg_cost_cents)}</span>
+              <span className="text-zinc-200">{formatAvgCost(summary!.current!)}</span>{" "}
+              <span className="text-xs text-zinc-500">({LIST_PRICE_EQUIVALENT})</span>
             </div>
           </div>
         </div>

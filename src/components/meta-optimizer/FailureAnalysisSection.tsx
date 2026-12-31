@@ -9,6 +9,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { formatRatePercent, ratePercentColor } from "@/lib/effectivenessRate";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 // ── Interfaces ──────────────────────────────────────────────────────────────
 
@@ -358,7 +359,10 @@ function PipelineAgentFailuresTable({ agents }: { agents: PipelineAgentFailureRe
             <th className="text-right py-2 px-3">Failures</th>
             <th className="text-right py-2 px-3">Failure Rate</th>
             <th className="text-right py-2 px-3">Avg Duration</th>
-            <th className="text-right py-2 px-3">Avg Cost</th>
+            <th className="text-right py-2 px-3">
+              Avg Cost
+              <span className="block text-[10px] font-normal">{LIST_PRICE_EQUIVALENT}</span>
+            </th>
           </tr>
         </thead>
         <tbody>
