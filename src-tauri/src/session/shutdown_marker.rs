@@ -252,7 +252,13 @@ pub fn boot_classification() -> Option<BootClassification> {
 /// boot not proven clean. On a crash boot the marker's `at` is still returned;
 /// the store decides what it may anchor.
 pub fn restore_admission_inputs() -> (Option<i64>, bool) {
-    let boot = boot_classification();
+    restore_admission_inputs_for(boot_classification())
+}
+
+/// [`restore_admission_inputs`] for a given classification: the pure half, for
+/// readers handed the boot instead of reading this process's own (the restore
+/// census and the session ledger).
+pub fn restore_admission_inputs_for(boot: Option<BootClassification>) -> (Option<i64>, bool) {
     let prior_marker_at = boot.and_then(|c| c.prior_marker_at);
     let boot_was_clean = boot.map(|c| !c.crash_recovery).unwrap_or(false);
     (prior_marker_at, boot_was_clean)

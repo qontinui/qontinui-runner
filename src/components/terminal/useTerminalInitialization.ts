@@ -331,12 +331,26 @@ export async function releaseAndRelaunch(
 }
 
 /**
+ * Tell the backend this process's restore gave the session's row up, so the row
+ * stops holding a place on its page for new sessions. The row itself is
+ * untouched: the next boot offers it again, and a later restore or resume here
+ * clears the mark (backend side). Best-effort.
+ */
+export async function noteRestoreDeclined(claudeSessionId: string): Promise<void> {
+  try {
+    await invoke("terminal_session_note_restore_declined", { claudeSessionId });
+  } catch (err) {
+    console.warn(`[TerminalPage] restore-declined note failed for ${claudeSessionId}:`, err);
+  }
+}
+
+/**
  * After a restore re-run that completed (not aborted, not deferred): every
  * session it was to relaunch (`asked`) that still has a remembered
  * dead pane and got NO replacement tab (`created`) was declined — skipped as
  * live, past its restorable window, refused by the resource guard. Banner its
- * dead pane instead of leaving it silently (review r2, N3), and forget it.
- * Pure + exported for tests.
+ * dead pane instead of leaving it silently (review r2, N3), note its row as
+ * declined, and forget it. Effects injected, exported for tests.
  */
 export function declineLeftoverDeadPanes(
   asked: ReadonlySet<string>,
@@ -344,12 +358,14 @@ export function declineLeftoverDeadPanes(
   deadPaneFor: Map<string, string>,
   pageId: string,
   markWithheld: (w: HolderRelaunchWithheld) => void,
+  noteDeclined: (claudeSessionId: string) => void = (id) => void noteRestoreDeclined(id),
 ): void {
   for (const sessionId of asked) {
     const terminalId = deadPaneFor.get(sessionId);
     if (terminalId === undefined || created.has(sessionId)) continue;
     deadPaneFor.delete(sessionId);
     markWithheld({ sessionId, terminalId, pageId, reason: "restore-declined" });
+    noteDeclined(sessionId);
   }
 }
 
@@ -951,6 +967,7 @@ export async function runVerifiedResume(params: {
         `session ${claudeSessionId} in ${tabId} is not resumed`,
     );
     updateTab(tabId, { isReconnecting: false, resumeFailed: true });
+    void noteRestoreDeclined(claudeSessionId);
     return "failed";
   }
   // THE choke point every typed resume goes through: the default home is never
@@ -973,6 +990,7 @@ export async function runVerifiedResume(params: {
     // restore-pending marker, exactly like an unverified resume.
     console.warn(`[TerminalPage] resume not rendered for ${claudeSessionId}:`, err);
     updateTab(tabId, { isReconnecting: false, resumeFailed: true });
+    void noteRestoreDeclined(claudeSessionId);
     return "failed";
   }
   // The provider's own resume markers, from its served profile.
@@ -1043,6 +1061,7 @@ export async function runVerifiedResume(params: {
       `[TerminalPage] resume verification failed for ${tabId} (session ${claudeSessionId})`,
     );
     updateTab(tabId, { isReconnecting: false, resumeFailed: true });
+    void noteRestoreDeclined(claudeSessionId);
   }
   return outcome;
 }
@@ -2673,7 +2692,10 @@ export function useTerminalInitialization({
             queued: openRecords.length - recIndex,
             startedByPerson: false,
           });
-          if (!tabId) continue;
+          if (!tabId) {
+            void noteRestoreDeclined(rec.claudeSessionId);
+            continue;
+          }
           // Only a tab that will type a resume replaces a dead pane (review
           // r3, R2); any other leaves it for the restore-declined banner.
           if (replacesDeadPane(restoreAction)) createdThisRun.add(rec.claudeSessionId);
