@@ -1,0 +1,539 @@
+{
+ "schema": "lane-resolution-packet/1",
+ "signed": [
+  "",
+  ""
+ ],
+ "repo": "qontinui/qontinui-runner",
+ "onto": "9a173ac76dce78c701f11c8943ed6c5ac41d14ab",
+ "head": "379771f2c31fc53da7f01f28f5fd65ae7ab9f331",
+ "released_head": "25631bdca20054d7ae455e11a3b38ed35fa9f3d2",
+ "commits": [
+  {
+   "released": "b1db9a80952cdd4e931e0e05ba2edae59a664f95",
+   "stem": "2026-12-22-runner-semantic-consolidation-pilot-rewrites-overlapping-prs-as-one",
+   "resolved": "ea03a0b5b9e68be71ed8d5a7dc0c4f96358de561"
+  },
+  {
+   "released": "d890a69a1c985454418ba476a3b5f6110dcabe45",
+   "stem": "2026-12-29-repair-runner-pr-2134",
+   "resolved": "38124a40654b84325d8873c7ff9424611eefe19e"
+  },
+  {
+   "released": "a6c39946f389b28bd62024d6c76eb7991937e582",
+   "stem": "2026-12-29-repair-runner-pr-1784",
+   "resolved": "bef53855ce322bf312f9707251110e12dd8e6ca7"
+  },
+  {
+   "released": "9f2d0bd489411719b40e898d15a9ca248bf8fc40",
+   "stem": "2026-12-30-followup-qontinui-runner-two-flaky-tests",
+   "resolved": "abdfc7cc02f99891f953f5133090288f60bf7f69"
+  },
+  {
+   "released": "42e95d7f8f5e4c89fad17118a4367826ba1bf699",
+   "stem": "2026-12-30-followup-qontinui-runner-two-flaky-tests",
+   "resolved": "03a0e903a7a35641b14f8b09c2369dca6de6416b"
+  },
+  {
+   "released": "25631bdca20054d7ae455e11a3b38ed35fa9f3d2",
+   "stem": "2026-12-30-runner-child-census-outlasts-its-deadline-and-two-load-sensitive-tests",
+   "resolved": "379771f2c31fc53da7f01f28f5fd65ae7ab9f331"
+  }
+ ],
+ "tools_commit": "549f8bcda9f310c30e99c491782f2ba6699bd5cd",
+ "markers": [],
+ "generated": {},
+ "read_beside": {},
+ "not_regenerated": [],
+ "items": [
+  {
+   "id": "c5c161becc0c7fa2",
+   "kind": "conflict",
+   "stem": "2026-12-29-repair-runner-pr-2134",
+   "path": "src-tauri/src/mcp/restart_readiness.rs",
+   "released_commit": "d890a69a1c985454418ba476a3b5f6110dcabe45",
+   "resolved_commit": "38124a40654b84325d8873c7ff9424611eefe19e",
+   "line": 1042,
+   "above": "{\n    let now_ms = chrono::Utc::now().timestamp_millis();\n    let pane_by_pid = pane_observations_by_pid(report, observed);\n",
+   "below": "            let readings = claude_activity::read_records(\n                &config_dirs,\n                &pids,\n",
+   "before": "    let pids = pids_needing_a_record(report, &pane_by_pid, now_ms);\n    let records = if pids.is_empty() {\n        HashMap::new()\n    } else if in_flight\n        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)\n        .is_err()\n    {\n        // An earlier read is still running \u2014 it timed out and was abandoned,\n        // but a blocking thread cannot be cancelled. Starting another would\n        // leak one more thread per poll on a hung filesystem.\n        tracing::warn!(\n            \"restart-readiness: a previous Claude Code session-record read is still in \\\n             flight \u2014 skipped; every undecided process reads activity `unknown`\"\n        );\n        HashMap::new()\n    } else {\n        let guard = InFlightRead(in_flight);\n        let read = tokio::task::spawn_blocking(move || {\n            // Released when the read ENDS (or unwinds), not when the caller\n            // stops waiting for it.\n            let _guard = guard;\n",
+   "landed": "    let pids: Vec<LivePid> = pids_needing_a_record(report, &pane_by_pid, now_ms)\n        .into_iter()\n        .filter(|p| !prior.contains_key(&p.pid))\n        .collect();\n    let mut records = prior;\n    if !pids.is_empty() {\n        let read = claude_activity::read_records_bounded(in_flight, read_timeout, move || {\n            let config_dirs = config_dirs();\n",
+   "lane": "    let pids = pids_needing_a_record(report, &pane_by_pid, now_ms);\n    let records = if pids.is_empty() {\n        HashMap::new()\n    } else if in_flight\n        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)\n        .is_err()\n    {\n        // An earlier read is still running \u2014 it timed out and was abandoned,\n        // but a blocking thread cannot be cancelled. Starting another would\n        // leak one more thread per poll on a hung filesystem.\n        tracing::warn!(\n            \"restart-readiness: a previous Claude Code session-record read is still in \\\n             flight \u2014 skipped; every undecided process reads activity `unknown`\"\n        );\n        HashMap::new()\n    } else {\n        let guard = InFlightRead(in_flight);\n        let read = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {\n            // Released when the read ENDS (or unwinds), not when the caller\n            // stops waiting for it.\n            let _guard = guard;\n",
+   "resolved": "    let pids: Vec<LivePid> = pids_needing_a_record(report, &pane_by_pid, now_ms)\n        .into_iter()\n        .filter(|p| !prior.contains_key(&p.pid))\n        .collect();\n    let mut records = prior;\n    if !pids.is_empty() {\n        let read = claude_activity::read_records_bounded(in_flight, read_timeout, move || {\n            let config_dirs = config_dirs();\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "e2c16f7c3ec28cc7",
+   "kind": "outside",
+   "stem": "2026-12-29-repair-runner-pr-2134",
+   "path": "src-tauri/src/session/claude_activity.rs",
+   "released_commit": "d890a69a1c985454418ba476a3b5f6110dcabe45",
+   "resolved_commit": "38124a40654b84325d8873c7ff9424611eefe19e",
+   "line": 731,
+   "above": "    let Some(guard) = InFlightRead::try_acquire(flag) else {\n        return Err(RecordReadMiss::InFlight);\n    };\n",
+   "below": "        // Released when the read ENDS (or unwinds), not when the caller stops\n        // waiting for it.\n        let _guard = guard;\n",
+   "before": "",
+   "landed": "",
+   "lane": "    let task = tokio::task::spawn_blocking(move || {\n",
+   "resolved": "    let task = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "57f1eab1634fc173",
+   "kind": "conflict",
+   "stem": "2026-12-29-repair-runner-pr-2134",
+   "path": "src-tauri/src/session/wind_down_executor.rs",
+   "released_commit": "d890a69a1c985454418ba476a3b5f6110dcabe45",
+   "resolved_commit": "38124a40654b84325d8873c7ff9424611eefe19e",
+   "line": 1000,
+   "above": "\n#[async_trait::async_trait]\nimpl CloseEffects for LiveCloseEffects<'_> {\n",
+   "below": "    }\n\n    async fn recheck(\n",
+   "before": "    fn arm_still_admitted(&self, arm: CloseArm) -> Admission {\n        match arm {\n            CloseArm::Drain => {\n                if decide_tick(&crate::coord_drain_state::current(), false, Utc::now())\n                    == TickAction::WindDown\n                {\n                    Admission::Close\n                } else {\n                    Admission::Withdrawn\n                }\n            }\n            // `peek`, not `check`: admission must not move the clock guard's\n            // reference or arm its quarantine \u2014 detection, and its warning,\n            // belong to `tick_once` alone.\n            CloseArm::FinishedClose => {\n                finished_close_admission(finished_close::current_mode(), peek_clock().trustworthy())\n            }\n        }\n    }\n\n    async fn recheck_custody(&self, session_id: &str, terminal_id: &str) -> CustodyJudged {\n        let reused = self\n            .pass_ownership\n            .filter(|(_, read_at)| ownership_reusable(*read_at, Instant::now()))\n            .map(|(read, _)| read);\n        // A re-fetch that fails is an `Err`, which the gate reads as Unknown.\n        let fetched;\n        let ownership = match reused {\n            Some(read) => read,\n            None => {\n                fetched = wind_down_observer::fetch_ownership(&[session_id.to_string()]).await;\n                &fetched\n            }\n        };\n        let context =\n            wind_down_observer::custody_context(self.app, self.pass, session_id, terminal_id);\n        judge_custody(\n            &self.probe,\n            &context,\n            ownership,\n            self.workspace_root.as_deref(),\n            session_id,\n        )\n        .await\n    }\n\n    async fn recheck_obligations(&self, session_id: &str) -> ObligationsRead {\n        wind_down_observer::fetch_obligations(session_id).await\n    }\n\n    async fn undelivered_messages(\n        &self,\n        session_id: &str,\n    ) -> Result<Vec<finished_close_guard::PendingMessage>, String> {\n        use tauri::Manager;\n        // `to_session` is in coord's agent_sessions id space, which in production\n        // IS the Claude session UUID (`claude_code_session_id`), so the Claude id\n        // itself is the `session` filter. A non-UUID id sends no filter.\n        let page = wind_down_observer::fetch_pending_messages(session_id).await?;\n        let session_filtered = page.session_filter_applied;\n        let rows = page.rows;\n        // Attribution needs both resolvers. Without one, a row that IS for\n        // this session could read as nobody's, so the read is refused instead.\n        let Some(store) = self.store.as_ref() else {\n            return Err(\n                \"the session lifecycle store is not available, so pending messages cannot be \\\n                 attributed\"\n                    .to_string(),\n            );\n        };\n        let Some(registrar) = self\n            .app\n            .try_state::<Arc<crate::claude_session::coord_register::AiCoordRegistrar>>()\n            .map(|r| r.inner().clone())\n        else {\n            return Err(\n                \"the coord session registrar is not available, so pending messages cannot be \\\n                 attributed\"\n                    .to_string(),\n            );\n        };\n        Ok(rows\n            .into_iter()\n            .map(|(message_id, to_session)| {\n                // The two resolutions by which the delivery poller reaches a\n                // terminal session: a lifecycle record keyed by the id, else\n                // coord's session UUID through the registrar's forward index.\n                // Its third, a direct SDK session keyed by its task-run id, is\n                // never a terminal pane, so a row only that arm would take\n                // reads as no session this arm could close (`owner` `None`).\n                let owner = store\n                    .get(&to_session)\n                    .map(|r| r.claude_session_id)\n                    .or_else(|| {\n                        let uuid = to_session.parse::<uuid::Uuid>().ok()?;\n                        registrar.task_run_id_for(&uuid)\n                    });\n                finished_close_guard::PendingMessage {\n                    message_id,\n                    to_session,\n                    owner,\n                    session_filtered,\n                }\n            })\n            .collect())\n    }\n\n    async fn transcript_facts(\n        &self,\n        session_id: &str,\n        finished_at_ms: Option<i64>,\n    ) -> Result<TranscriptFacts, String> {\n        let session_id = session_id.to_string();\n        tokio::task::spawn_blocking(move || {\n            crate::session::transcript_facts::facts_for_session(\n                &session_id,\n                finished_at_ms,\n                finished_close_guard::BAND_MS,\n            )\n        })\n        .await\n        .map_err(|e| format!(\"the transcript read did not complete: {e}\"))?\n    }\n\n    fn publish_close_guards(&self, views: &[(String, wind_down::CloseGuardView)]) {\n        if self.publish_guards {\n            finished_close::publish_close_guards(views);\n        }\n    }\n\n    fn would_close(&self, session_id: &str, terminal_id: &str, custody: Option<&CustodyVerdict>) {\n        let observation = self.observed.observation_for(terminal_id);\n        let custody = custody.map_or_else(|| \"-\".to_string(), finished_close::describe);\n        info!(\n            session_id = %session_id,\n            terminal_id = %terminal_id,\n            sideband = ?observation.sideband,\n            grid = ?observation.grid,\n            judged_at_ms = self.observed.now_ms,\n            grace_s = self.grace.as_secs(),\n            custody = %custody,\n            \"wind_down_executor: SHADOW \u2014 would close {session_id} (finished, idle past grace, re-checked custody {custody} and obligations; graceful_exit's process and screen checks not run); closing nothing\"\n        );\n",
+   "landed": "    fn still_drained(&self) -> bool {\n        decide_tick(&crate::coord_drain_state::current(), false, Utc::now()) == TickAction::WindDown\n",
+   "lane": "    fn arm_still_admitted(&self, arm: CloseArm) -> Admission {\n        match arm {\n            CloseArm::Drain => {\n                if decide_tick(&crate::coord_drain_state::current(), false, Utc::now())\n                    == TickAction::WindDown\n                {\n                    Admission::Close\n                } else {\n                    Admission::Withdrawn\n                }\n            }\n            // `peek`, not `check`: admission must not move the clock guard's\n            // reference or arm its quarantine \u2014 detection, and its warning,\n            // belong to `tick_once` alone.\n            CloseArm::FinishedClose => {\n                finished_close_admission(finished_close::current_mode(), peek_clock().trustworthy())\n            }\n        }\n    }\n\n    async fn recheck_custody(&self, session_id: &str, terminal_id: &str) -> CustodyJudged {\n        let reused = self\n            .pass_ownership\n            .filter(|(_, read_at)| ownership_reusable(*read_at, Instant::now()))\n            .map(|(read, _)| read);\n        // A re-fetch that fails is an `Err`, which the gate reads as Unknown.\n        let fetched;\n        let ownership = match reused {\n            Some(read) => read,\n            None => {\n                fetched = wind_down_observer::fetch_ownership(&[session_id.to_string()]).await;\n                &fetched\n            }\n        };\n        let context =\n            wind_down_observer::custody_context(self.app, self.pass, session_id, terminal_id);\n        judge_custody(\n            &self.probe,\n            &context,\n            ownership,\n            self.workspace_root.as_deref(),\n            session_id,\n        )\n        .await\n    }\n\n    async fn recheck_obligations(&self, session_id: &str) -> ObligationsRead {\n        wind_down_observer::fetch_obligations(session_id).await\n    }\n\n    async fn undelivered_messages(\n        &self,\n        session_id: &str,\n    ) -> Result<Vec<finished_close_guard::PendingMessage>, String> {\n        use tauri::Manager;\n        // `to_session` is in coord's agent_sessions id space, which in production\n        // IS the Claude session UUID (`claude_code_session_id`), so the Claude id\n        // itself is the `session` filter. A non-UUID id sends no filter.\n        let page = wind_down_observer::fetch_pending_messages(session_id).await?;\n        let session_filtered = page.session_filter_applied;\n        let rows = page.rows;\n        // Attribution needs both resolvers. Without one, a row that IS for\n        // this session could read as nobody's, so the read is refused instead.\n        let Some(store) = self.store.as_ref() else {\n            return Err(\n                \"the session lifecycle store is not available, so pending messages cannot be \\\n                 attributed\"\n                    .to_string(),\n            );\n        };\n        let Some(registrar) = self\n            .app\n            .try_state::<Arc<crate::claude_session::coord_register::AiCoordRegistrar>>()\n            .map(|r| r.inner().clone())\n        else {\n            return Err(\n                \"the coord session registrar is not available, so pending messages cannot be \\\n                 attributed\"\n                    .to_string(),\n            );\n        };\n        Ok(rows\n            .into_iter()\n            .map(|(message_id, to_session)| {\n                // The two resolutions by which the delivery poller reaches a\n                // terminal session: a lifecycle record keyed by the id, else\n                // coord's session UUID through the registrar's forward index.\n                // Its third, a direct SDK session keyed by its task-run id, is\n                // never a terminal pane, so a row only that arm would take\n                // reads as no session this arm could close (`owner` `None`).\n                let owner = store\n                    .get(&to_session)\n                    .map(|r| r.claude_session_id)\n                    .or_else(|| {\n                        let uuid = to_session.parse::<uuid::Uuid>().ok()?;\n                        registrar.task_run_id_for(&uuid)\n                    });\n                finished_close_guard::PendingMessage {\n                    message_id,\n                    to_session,\n                    owner,\n                    session_filtered,\n                }\n            })\n            .collect())\n    }\n\n    async fn transcript_facts(\n        &self,\n        session_id: &str,\n        finished_at_ms: Option<i64>,\n    ) -> Result<TranscriptFacts, String> {\n        let session_id = session_id.to_string();\n        qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {\n            crate::session::transcript_facts::facts_for_session(\n                &session_id,\n                finished_at_ms,\n                finished_close_guard::BAND_MS,\n            )\n        })\n        .await\n        .map_err(|e| format!(\"the transcript read did not complete: {e}\"))?\n    }\n\n    fn publish_close_guards(&self, views: &[(String, wind_down::CloseGuardView)]) {\n        if self.publish_guards {\n            finished_close::publish_close_guards(views);\n        }\n    }\n\n    fn would_close(&self, session_id: &str, terminal_id: &str, custody: Option<&CustodyVerdict>) {\n        let observation = self.observed.observation_for(terminal_id);\n        let custody = custody.map_or_else(|| \"-\".to_string(), finished_close::describe);\n        info!(\n            session_id = %session_id,\n            terminal_id = %terminal_id,\n            sideband = ?observation.sideband,\n            grid = ?observation.grid,\n            judged_at_ms = self.observed.now_ms,\n            grace_s = self.grace.as_secs(),\n            custody = %custody,\n            \"wind_down_executor: SHADOW \u2014 would close {session_id} (finished, idle past grace, re-checked custody {custody} and obligations; graceful_exit's process and screen checks not run); closing nothing\"\n        );\n",
+   "resolved": "    fn still_drained(&self) -> bool {\n        decide_tick(&crate::coord_drain_state::current(), false, Utc::now()) == TickAction::WindDown\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "7baa602938a34ba4",
+   "kind": "conflict",
+   "stem": "2026-12-30-followup-qontinui-runner-two-flaky-tests",
+   "path": "src-tauri/src/session/stray_wait.rs",
+   "released_commit": "42e95d7f8f5e4c89fad17118a4367826ba1bf699",
+   "resolved_commit": "03a0e903a7a35641b14f8b09c2369dca6de6416b",
+   "line": 2732,
+   "above": "                let table = live::read_table().unwrap();\n                stray_verdict(&table, pid, &live::LiveFacts::new(), 0)\n            };\n",
+   "below": "                }\n                std::thread::sleep(Duration::from_millis(50));\n                verdict = read();\n",
+   "before": "            (Reaped(child), recorded)\n        }\n\n        fn poll_file_loop(file: &std::path::Path) -> String {\n            format!(\"until grep -q DONE {}; do sleep 1; done\", file.display())\n        }\n\n        /// Reap it, so a zombie's still-present pid cannot read as alive.\n        fn reaped_shortly(child: &mut Reaped) -> bool {\n            for _ in 0..40 {\n                if child.0.try_wait().unwrap().is_some() {\n                    return true;\n",
+   "landed": "            let mut verdict = read();\n            for _ in 0..100 {\n                if wanted(&verdict) {\n                    break;\n",
+   "lane": "            (Reaped(child), recorded)\n        }\n\n        fn poll_file_loop(file: &std::path::Path) -> String {\n            format!(\"until grep -q DONE {}; do sleep 1; done\", file.display())\n        }\n\n        /// Ask `ask` again while it answers empty. A re-proof answers empty when it\n        /// runs past [`REPROVE_BUDGET`] or finds the last one still running, and on a\n        /// loaded box one read of the process table per entry takes that long. Only\n        /// the empty answer is asked again: a wrong non-empty one comes back at once.\n        /// So a re-proof that is empty only sometimes passes here.\n        async fn past_budget<T, F>(mut ask: impl FnMut() -> F) -> T\n        where\n            T: Default + PartialEq,\n            F: std::future::Future<Output = T>,\n        {\n            let deadline = std::time::Instant::now() + Duration::from_secs(120);\n            loop {\n                let answer = ask().await;\n                if answer != T::default() || std::time::Instant::now() >= deadline {\n                    return answer;\n                }\n                tokio::time::sleep(Duration::from_millis(500)).await;\n            }\n        }\n\n        /// Reap it, so a zombie's still-present pid cannot read as alive.\n        fn reaped_shortly(child: &mut Reaped) -> bool {\n            for _ in 0..40 {\n                if child.0.try_wait().unwrap().is_some() {\n                    return true;\n",
+   "resolved": "            let mut verdict = read();\n            for _ in 0..100 {\n                if wanted(&verdict) {\n                    break;\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "df471f5389bbad6d",
+   "kind": "conflict",
+   "stem": "2026-12-30-followup-qontinui-runner-two-flaky-tests",
+   "path": "src-tauri/src/session/stray_wait.rs",
+   "released_commit": "42e95d7f8f5e4c89fad17118a4367826ba1bf699",
+   "resolved_commit": "03a0e903a7a35641b14f8b09c2369dca6de6416b",
+   "line": 2740,
+   "above": "                std::thread::sleep(Duration::from_millis(50));\n                verdict = read();\n            }\n",
+   "below": "        }\n\n        /// The class the plan exists for, on a real process: `pgrep -f` sees the\n",
+   "before": "            false\n        }\n\n        /// The graceful-exit child gate's re-proof (plan\n        /// `2026-11-08-wind-down-exempts-proven-strays-from-graceful-exit-child-refusal`,\n        /// D2) on real processes: it keeps a recorded stray that is still the same\n        /// process and still a stray of its class, and drops one that is gone, one\n        /// whose start ticks differ (a reused pid), one whose argv differs (an\n        /// `exec`), and one whose loop condition has flipped; and the child gate's\n        /// `ChildExemptions::admitted` over the same real stray. One test, because\n        /// the re-proof is single-flight: two running at once could read each other\n        /// BUSY.\n        #[tokio::test]\n        async fn reprove_keeps_only_a_stray_whose_identity_and_verdict_still_hold() {\n            let dir = tempfile::tempdir().unwrap();\n\n            // Class (a): judged without the idle floor, so the production entry\n            // point at IDLE_MIN keeps it.\n            let token = format!(\"stray-wait-reprove-{}\", std::process::id());\n            let cmd = format!(\"until ! pgrep -f \\\"{token}\\\" >/dev/null; do sleep 1; done\");\n            let (_child, stray) = start_loop(dir.path(), &cmd, \"a\");\n            let wrong_start = RecordedStray {\n                start: stray.start + 1,\n                ..stray.clone()\n            };\n            let mut wrong_argv = stray.clone();\n            wrong_argv.argv.push(\"x\".to_string());\n            // Above Linux's pid_max ceiling (2^22): no process can hold it.\n            let gone = RecordedStray {\n                pid: 4_000_000_001,\n                ..stray.clone()\n            };\n            let mut wrong_class = stray.clone();\n            wrong_class.class = \"b-file\".to_string();\n            assert_eq!(\n                reprove_strays(vec![\n                    wrong_start,\n                    stray.clone(),\n                    wrong_argv,\n                    gone,\n                    wrong_class\n                ])\n                .await,\n                vec![stray.clone()],\n                \"only the unchanged stray of the same class is re-proven\"\n            );\n            assert!(reprove_strays(Vec::new()).await.is_empty());\n\n            // The graceful-exit child gate's `ProvenStray` arm, end to end over\n            // the same real stray: admitted only while it re-proves, only among\n            // the children it is asked about.\n            use crate::terminal::graceful_exit::ChildExemptions;\n            let other = stray.pid.wrapping_add(1);\n            assert_eq!(\n                ChildExemptions::from_strays(vec![stray.clone()])\n                    .admitted(None, &[stray.pid, other])\n                    .await,\n                std::collections::BTreeSet::from([stray.pid]),\n                \"a re-proven stray among the children is admitted\"\n            );\n            assert!(\n                ChildExemptions::from_strays(vec![stray.clone()])\n                    .admitted(None, &[other])\n                    .await\n                    .is_empty(),\n                \"a stray that WOULD re-prove is not admitted when it is not a child\"\n            );\n            let mut execed = stray.clone();\n            execed.argv.push(\"x\".to_string());\n            assert!(\n                ChildExemptions::from_strays(vec![execed])\n                    .admitted(None, &[stray.pid, other])\n                    .await\n                    .is_empty(),\n                \"a stray whose argv changed is not admitted\"\n            );\n\n            // Class (b-file): a loop whose condition flipped is the same process\n            // with the same argv and start ticks, now on its way to post-loop work.\n            let other = tempfile::tempdir().unwrap();\n            let file = other.path().join(\"x.log\");\n            std::fs::write(&file, \"Compiling\\n\").unwrap();\n            let flips = format!(\"{}; sleep 3600\", poll_file_loop(&file));\n            let (_flipping, polled) = start_loop(other.path(), &flips, \"b-file\");\n            assert_eq!(\n                reprove_strays_at(vec![polled.clone()], 0).await,\n                vec![polled.clone()],\n                \"frozen at a floor of 0: still a stray\"\n            );\n            std::fs::write(&file, \"DONE\\n\").unwrap();\n            assert!(\n                reprove_strays_at(vec![polled], 0).await.is_empty(),\n                \"a loop whose condition flipped is work, not a stray\"\n            );\n        }\n\n        #[test]\n        fn a_recorded_unchanged_stray_is_ended_and_nothing_else_is() {\n            let dir = tempfile::tempdir().unwrap();\n            let file = dir.path().join(\"x.log\");\n            std::fs::write(&file, \"Compiling\\n\").unwrap();\n            let (mut child, stray) = start_loop(dir.path(), &poll_file_loop(&file), \"b-file\");\n\n            // The classifier reads the real process as a stray ...\n            let table = live::read_table().unwrap();\n            let verdict = stray_verdict(&table, stray.pid, &live::LiveFacts::new(), 0);\n            assert!(verdict.stray, \"{verdict:?}\");\n            assert_eq!(verdict.class.as_deref(), Some(\"b-file\"));\n\n            // ... an entry whose start time or argv is wrong is not signalled ...\n            let wrong_start = RecordedStray {\n                start: stray.start + 1,\n                ..stray.clone()\n            };\n            let mut wrong_argv = stray.clone();\n            wrong_argv.argv.push(\"x\".to_string());\n            let lines = live::end(&[wrong_start, wrong_argv], 0, Duration::from_millis(500));\n            assert_eq!(lines, vec![\"2 stray wait loop(s) gone with the pane\"]);\n            assert!(\n                child.0.try_wait().unwrap().is_none(),\n                \"the loop was signalled\"\n            );\n\n            // ... and the recorded one is.\n            let lines = live::end(std::slice::from_ref(&stray), 0, Duration::from_secs(2));\n            assert_eq!(\n                lines,\n                vec![format!(\n                    \"stray pid {} outlived the pane close; ended\",\n                    stray.pid\n                )]\n            );\n            assert!(reaped_shortly(&mut child));\n",
+   "landed": "            verdict\n",
+   "lane": "            false\n        }\n\n        /// The graceful-exit child gate's re-proof (plan\n        /// `2026-11-08-wind-down-exempts-proven-strays-from-graceful-exit-child-refusal`,\n        /// D2) on real processes: it keeps a recorded stray that is still the same\n        /// process and still a stray of its class, and drops one that is gone, one\n        /// whose start ticks differ (a reused pid), one whose argv differs (an\n        /// `exec`), and one whose loop condition has flipped; and the child gate's\n        /// `ChildExemptions::admitted` over the same real stray. One test, because\n        /// the re-proof is single-flight: two running at once could read each other\n        /// BUSY.\n        #[tokio::test]\n        async fn reprove_keeps_only_a_stray_whose_identity_and_verdict_still_hold() {\n            let dir = tempfile::tempdir().unwrap();\n\n            // Class (a): judged without the idle floor, so the production entry\n            // point at IDLE_MIN keeps it.\n            let token = format!(\"stray-wait-reprove-{}\", std::process::id());\n            let cmd = format!(\"until ! pgrep -f \\\"{token}\\\" >/dev/null; do sleep 1; done\");\n            let (_child, stray) = start_loop(dir.path(), &cmd, \"a\");\n            let wrong_start = RecordedStray {\n                start: stray.start + 1,\n                ..stray.clone()\n            };\n            let mut wrong_argv = stray.clone();\n            wrong_argv.argv.push(\"x\".to_string());\n            // Above Linux's pid_max ceiling (2^22): no process can hold it.\n            let gone = RecordedStray {\n                pid: 4_000_000_001,\n                ..stray.clone()\n            };\n            let mut wrong_class = stray.clone();\n            wrong_class.class = \"b-file\".to_string();\n            assert_eq!(\n                past_budget(|| reprove_strays(vec![\n                    wrong_start.clone(),\n                    stray.clone(),\n                    wrong_argv.clone(),\n                    gone.clone(),\n                    wrong_class.clone()\n                ]))\n                .await,\n                vec![stray.clone()],\n                \"only the unchanged stray of the same class is re-proven\"\n            );\n            assert!(reprove_strays(Vec::new()).await.is_empty());\n\n            // The graceful-exit child gate's `ProvenStray` arm, end to end over\n            // the same real stray: admitted only while it re-proves, only among\n            // the children it is asked about.\n            use crate::terminal::graceful_exit::ChildExemptions;\n            let other = stray.pid.wrapping_add(1);\n            assert_eq!(\n                past_budget(|| async {\n                    ChildExemptions::from_strays(vec![stray.clone()])\n                        .admitted(None, &[stray.pid, other])\n                        .await\n                })\n                .await,\n                std::collections::BTreeSet::from([stray.pid]),\n                \"a re-proven stray among the children is admitted\"\n            );\n            assert!(\n                ChildExemptions::from_strays(vec![stray.clone()])\n                    .admitted(None, &[other])\n                    .await\n                    .is_empty(),\n                \"a stray that WOULD re-prove is not admitted when it is not a child\"\n            );\n            let mut execed = stray.clone();\n            execed.argv.push(\"x\".to_string());\n            assert!(\n                ChildExemptions::from_strays(vec![execed])\n                    .admitted(None, &[stray.pid, other])\n                    .await\n                    .is_empty(),\n                \"a stray whose argv changed is not admitted\"\n            );\n\n            // Class (b-file): a loop whose condition flipped is the same process\n            // with the same argv and start ticks, now on its way to post-loop work.\n            let other = tempfile::tempdir().unwrap();\n            let file = other.path().join(\"x.log\");\n            std::fs::write(&file, \"Compiling\\n\").unwrap();\n            let flips = format!(\"{}; sleep 3600\", poll_file_loop(&file));\n            let (_flipping, polled) = start_loop(other.path(), &flips, \"b-file\");\n            assert_eq!(\n                past_budget(|| reprove_strays_at(vec![polled.clone()], 0)).await,\n                vec![polled.clone()],\n                \"frozen at a floor of 0: still a stray\"\n            );\n            std::fs::write(&file, \"DONE\\n\").unwrap();\n            // Judged without the budget first: past it, the empty answer below\n            // would say nothing about the loop.\n            let why = live::still_stray(&polled, 0).unwrap_err();\n            assert!(why.starts_with(\"no longer a b-file stray\"), \"{why}\");\n            assert!(\n                reprove_strays_at(vec![polled], 0).await.is_empty(),\n                \"a loop whose condition flipped is work, not a stray\"\n            );\n        }\n\n        #[test]\n        fn a_recorded_unchanged_stray_is_ended_and_nothing_else_is() {\n            let dir = tempfile::tempdir().unwrap();\n            let file = dir.path().join(\"x.log\");\n            std::fs::write(&file, \"Compiling\\n\").unwrap();\n            let (mut child, stray) = start_loop(dir.path(), &poll_file_loop(&file), \"b-file\");\n\n            // The classifier reads the real process as a stray, once a sample lands\n            // outside [`BETWEEN_STEPS`] (bounded, as in the self-matching test below) ...\n            let read = || {\n                let table = live::read_table().unwrap();\n                stray_verdict(&table, stray.pid, &live::LiveFacts::new(), 0)\n            };\n            let mut verdict = read();\n            for _ in 0..100 {\n                if verdict.why != BETWEEN_STEPS {\n                    break;\n                }\n                std::thread::sleep(Duration::from_millis(50));\n                verdict = read();\n            }\n            assert!(verdict.stray, \"{verdict:?}\");\n            assert_eq!(verdict.class.as_deref(), Some(\"b-file\"));\n\n            // ... an entry whose start time or argv is wrong is not signalled ...\n            let wrong_start = RecordedStray {\n                start: stray.start + 1,\n                ..stray.clone()\n            };\n            let mut wrong_argv = stray.clone();\n            wrong_argv.argv.push(\"x\".to_string());\n            let lines = live::end(&[wrong_start, wrong_argv], 0, Duration::from_millis(500));\n            assert_eq!(lines, vec![\"2 stray wait loop(s) gone with the pane\"]);\n            assert!(\n                child.0.try_wait().unwrap().is_none(),\n                \"the loop was signalled\"\n            );\n\n            // ... and the recorded one is.\n            let lines = live::end(std::slice::from_ref(&stray), 0, Duration::from_secs(2));\n            assert_eq!(\n                lines,\n                vec![format!(\n                    \"stray pid {} outlived the pane close; ended\",\n                    stray.pid\n                )]\n            );\n            assert!(reaped_shortly(&mut child));\n",
+   "resolved": "            verdict\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  }
+ ],
+ "hints": {
+  "missing_lines": [
+   {
+    "file": "src-tauri/src/mcp/restart_readiness.rs",
+    "side": "original",
+    "line": "        let read = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                        .admitted(None, &[stray.pid, other])",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                        .await",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                    ChildExemptions::from_strays(vec![stray.clone()])",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "main",
+    "line": "                    break;",
+    "need": 5,
+    "have": 4
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                    gone.clone(),",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                    return answer;",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                    wrong_argv.clone(),",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                    wrong_class.clone()",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                    wrong_start.clone(),",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                .await,",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                ]))",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                if answer != T::default() || std::time::Instant::now() >= deadline {",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                if verdict.why != BETWEEN_STEPS {",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                let answer = ask().await;",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "main",
+    "line": "                let table = live::read_table().unwrap();",
+    "need": 2,
+    "have": 1
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                past_budget(|| async {",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                past_budget(|| reprove_strays(vec![",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                past_budget(|| reprove_strays_at(vec![polled.clone()], 0)).await,",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                std::thread::sleep(Duration::from_millis(50));",
+    "need": 4,
+    "have": 3
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                stray_verdict(&table, stray.pid, &live::LiveFacts::new(), 0)",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                tokio::time::sleep(Duration::from_millis(500)).await;",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "main",
+    "line": "                verdict = read();",
+    "need": 2,
+    "have": 1
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                }",
+    "need": 39,
+    "have": 37
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "                })",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "            // Judged without the budget first: past it, the empty answer below",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "            // The classifier reads the real process as a stray, once a sample lands",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "            // outside [`BETWEEN_STEPS`] (bounded, as in the self-matching test below) ...",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "            // would say nothing about the loop.",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "            F: std::future::Future<Output = T>,",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "            T: Default + PartialEq,",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "            assert!(why.starts_with(\"no longer a b-file stray\"), \"{why}\");",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "main",
+    "line": "            for _ in 0..100 {",
+    "need": 3,
+    "have": 2
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "            let deadline = std::time::Instant::now() + Duration::from_secs(120);",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "main",
+    "line": "            let mut verdict = read();",
+    "need": 2,
+    "have": 1
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "main",
+    "line": "            let read = || {",
+    "need": 2,
+    "have": 1
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "            let why = live::still_stray(&polled, 0).unwrap_err();",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "            loop {",
+    "need": 3,
+    "have": 2
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "            }",
+    "need": 71,
+    "have": 69
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "main",
+    "line": "            };",
+    "need": 10,
+    "have": 9
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "        /// Ask `ask` again while it answers empty. A re-proof answers empty when it",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "        /// So a re-proof that is empty only sometimes passes here.",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "        /// loaded box one read of the process table per entry takes that long. Only",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "        /// runs past [`REPROVE_BUDGET`] or finds the last one still running, and on a",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "        /// the empty answer is asked again: a wrong non-empty one comes back at once.",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "        async fn past_budget<T, F>(mut ask: impl FnMut() -> F) -> T",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "        where",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "        {",
+    "need": 3,
+    "have": 2
+   },
+   {
+    "file": "src-tauri/src/session/stray_wait.rs",
+    "side": "original",
+    "line": "        }",
+    "need": 125,
+    "have": 124
+   },
+   {
+    "file": "src-tauri/src/session/wind_down_executor.rs",
+    "side": "original",
+    "line": "        qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {",
+    "need": 1,
+    "have": 0
+   }
+  ],
+  "test_guard": {
+   "state": "unknown",
+   "why": "guard_test_weakening.py is not there",
+   "hits": []
+  }
+ }
+}
