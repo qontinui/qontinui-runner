@@ -197,6 +197,39 @@ pub(crate) fn git_root(start: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The text of one of git's link files: a worktree's `.git`, or the `commondir`
+/// and `gitdir` of its admin dir.
+///
+/// They are read before the directory is known to be anybody's, so only an
+/// ordinary file is opened, and no more of it is read than git writes. A named
+/// pipe would hold the spawn up for good, and a device file has no end.
+pub(crate) fn read_git_link(file: &Path) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Read};
+    /// One line with one path. No system's longest path comes near it.
+    const LONGEST: u64 = 256 * 1024;
+    let refused = || Error::new(ErrorKind::InvalidData, "not a file git writes");
+    // Asked first, because opening a device can act on it.
+    if !std::fs::metadata(file)?.is_file() {
+        return Err(refused());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // A pipe that has taken the file's place since does not make this wait.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let opened = options.open(file)?;
+    if !opened.metadata()?.is_file() {
+        return Err(refused());
+    }
+    // Counted while reading: a file the kernel makes up calls itself empty.
+    let mut text = Vec::new();
+    opened.take(LONGEST + 1).read_to_end(&mut text)?;
+    if text.len() as u64 > LONGEST {
+        return Err(refused());
+    }
+    String::from_utf8(text).map_err(|e| Error::new(ErrorKind::InvalidData, e.utf8_error()))
+}
+
 /// The `projects` key the CLI will look up for a session whose cwd is `dir`:
 /// the canonicalized enclosing git root, else the canonicalized directory.
 ///

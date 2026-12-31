@@ -964,12 +964,6 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: Strin
         "token exhaustion confirmed — migrating session to a fresh account"
     );
 
-    // The migration decides workspace trust for the destination through the
-    // trust gate's SYNC door (it is a blocking function); warm the dial here,
-    // on the async side, so that decision is the tenant's rather than a cold
-    // cache's.
-    crate::claude_session::trust_gate::warm_dial().await;
-
     let result = migrate_session_off_runtime(
         &app,
         &record,
@@ -2343,11 +2337,16 @@ pub(crate) fn migration_precondition(
 /// session under a different account than it ran on. It is never a
 /// `switch_claude_account` mutation, which would leak this one spawn's account
 /// choice into every later spawn on the box.
+///
+/// The last argument shows that the caller read the tenant's dial. This function
+/// is synchronous, so the trust gate behind it can only peek the dial, and an
+/// unread one can refuse the spawn: the first after a runner start.
 pub(crate) fn spawn_resumed_pane(
     app: &tauri::AppHandle,
     terminal_manager: &std::sync::Arc<crate::terminal::TerminalManager>,
     session_registry: &std::sync::Arc<crate::session::SessionRegistry>,
     spec: ResumeSpawn<'_>,
+    _: crate::claude_session::trust_gate::DialRead,
 ) -> Result<super::respawn_launch::SpawnedPane, String> {
     let model = spec.model;
     // Compose the respawn argv through the shared launch seam so the operator's
@@ -2618,6 +2617,11 @@ pub(crate) async fn migrate_session_off_runtime(
         .clone();
     let (app_owned, record_owned) = (app.clone(), record.clone());
     let (src, dst) = (src_config_dir.to_string(), dst_config_dir.to_string());
+    // The prefix decides workspace trust for the destination through the trust
+    // gate's SYNC door (it is a blocking function), and so does each spawn
+    // after it; warm the dial here, on the async side both callers pass, so
+    // those decisions are the tenant's rather than a cold cache's.
+    let dial_read = crate::claude_session::trust_gate::warm_dial().await;
     let result = async {
         let (in_flight, (prepared, old_writer)) = run_migration_guarded(
             || {
@@ -2636,7 +2640,7 @@ pub(crate) async fn migrate_session_off_runtime(
                 let old_writer =
                     settle_old_writer(&record_owned.claude_session_id, old_writer, now_writer)
                         .map_err(MigrateError::Refused)?;
-                prepare_migration(&app_owned, &record_owned, &src, &dst)
+                prepare_migration(&app_owned, &record_owned, &src, &dst, dial_read)
                     .map(|prepared| (prepared, old_writer))
             },
         )
@@ -3043,6 +3047,7 @@ struct PreparedMigration {
     /// caller first read the record (a finish stamp, an account wait) is not
     /// reverted to the caller's older copy.
     current_record: TerminalSessionRecord,
+    dial_read: crate::claude_session::trust_gate::DialRead,
 }
 
 /// The blocking prefix of the migration: transcript carry → trust for the
@@ -3059,6 +3064,7 @@ fn prepare_migration(
     record: &TerminalSessionRecord,
     src_config_dir: &str,
     dst_config_dir: &str,
+    dial_read: crate::claude_session::trust_gate::DialRead,
 ) -> Result<PreparedMigration, MigrateError> {
     use tauri::Manager;
 
@@ -3142,6 +3148,7 @@ fn prepare_migration(
         store,
         carried,
         current_record,
+        dial_read,
     })
 }
 
@@ -3193,6 +3200,7 @@ struct MigrationSpawnSpec<'a> {
     title: String,
     gate_identity: Option<crate::commands::terminal::GateIdentity>,
     origin: crate::coord_drain_state::SpawnOrigin,
+    dial_read: crate::claude_session::trust_gate::DialRead,
 }
 
 /// The migration's side of [`super::respawn_liveness::RespawnEffects`]: the
@@ -3325,6 +3333,7 @@ impl MigrationSpawnSpec<'_> {
                 origin: self.origin,
                 policy_tenant,
             },
+            self.dial_read,
         )?;
         // The moment the pane exists (plan
         // `2026-10-21-account-migration-strands-subagent-transcripts-and-forks-live-sessions`):
@@ -3470,6 +3479,7 @@ async fn confirm_migration(
         store,
         carried,
         current_record,
+        dial_read,
     } = prepared;
 
     // 2. Lift any gate-continuation registration off the old terminal
@@ -3551,6 +3561,7 @@ async fn confirm_migration(
             title,
             gate_identity,
             origin,
+            dial_read,
         },
         cli_hold: super::cli_availability::CliHold::for_migration(),
         resolver_probe: super::cli_availability::ResolverProbe::default(),

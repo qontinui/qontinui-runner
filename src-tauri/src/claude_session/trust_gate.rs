@@ -534,15 +534,25 @@ pub async fn resolve_dial() -> DialResolution {
 ///
 /// [`peek_dial`] cannot fetch, so the first sync-gated spawn after a runner
 /// start would otherwise read [`DialResolution::Unresolved`] and take the
-/// `Withhold` posture — which on an interactive PTY spawn means a not-yet-trusted
-/// worktree faces the dialog. Every async caller that is about to reach the PTY
-/// seam (`TerminalManager::create`) calls this first; it costs nothing when the
-/// snapshot is fresh and is bounded by [`DIAL_TIMEOUT`] when it is not. The
-/// resolution itself is discarded on purpose: the sync door re-reads the cache
-/// this call just filled, so there is one decision, made in one place.
-pub async fn warm_dial() {
+/// `Withhold` posture — which on an interactive PTY spawn can be a refusal for a
+/// worktree that is not trusted yet. Every async caller that pins the account of
+/// a PTY it is about to open (`TrustArm::Pinned`) calls this first, and the
+/// resume seam takes the [`DialRead`] it returns. It costs nothing when the
+/// snapshot is fresh and is bounded by [`DIAL_TIMEOUT`] when it is not, so it
+/// belongs BEFORE the unattended spawn gate, which releases a spawn that should
+/// then open at once. The resolution itself is discarded on purpose: the sync
+/// door re-reads the cache this call just filled, so there is one decision,
+/// made in one place.
+pub async fn warm_dial() -> DialRead {
     let _ = resolve_dial().await;
+    DialRead(())
 }
+
+/// Shows that [`warm_dial`] ran: nothing else makes one. `spawn_resumed_pane` and
+/// `prepare_migration` (`terminal/account_migration.rs`) are synchronous and ask
+/// their callers for it, so a new caller of theirs cannot forget the read.
+#[derive(Debug, Clone, Copy)]
+pub struct DialRead(());
 
 /// One dial read against coord's AGENT door (never the operator door, which
 /// 403s a device JWT).
@@ -876,7 +886,7 @@ pub fn local_worktree_shape(dir: &Path, roots: &[(String, PathBuf)]) -> LocalWor
     // "not a linked worktree" would fail conjunct 1 for every subdirectory spawn
     // — while `project_key` (which decides the trust KEY) walks to the same root.
     // The two must agree about which directory is under discussion.
-    let dir = &workspace_trust::git_root(dir).unwrap_or_else(|| dir.to_path_buf());
+    let dir = &judged_tree(dir);
     let git = dir.join(".git");
     let meta = match std::fs::metadata(&git) {
         Ok(m) => m,
@@ -893,7 +903,7 @@ pub fn local_worktree_shape(dir: &Path, roots: &[(String, PathBuf)]) -> LocalWor
         // A primary checkout. Definitive.
         return LocalWorktreeShape::NotALinkedWorktree;
     }
-    let raw = match std::fs::read_to_string(&git) {
+    let raw = match workspace_trust::read_git_link(&git) {
         Ok(r) => r,
         Err(e) => {
             return LocalWorktreeShape::Undetermined {
@@ -918,6 +928,83 @@ pub fn local_worktree_shape(dir: &Path, roots: &[(String, PathBuf)]) -> LocalWor
         }
     }
     LocalWorktreeShape::LinkedWorktreeElsewhere { parent }
+}
+
+/// The tree conjunct 1 speaks of: the git root of the directory `dir` RESOLVES
+/// to, or that directory itself outside any repository. The trust key names the
+/// same one ([`workspace_trust::project_key`]); a root found by walking up the
+/// path as written can be another tree's.
+///
+/// Spelled as `dir` spells it where that names the same tree, because coord's
+/// ledger may record that spelling. A `dir` that does not resolve has no key
+/// and is taken as written.
+fn judged_tree(dir: &Path) -> PathBuf {
+    let spelled = workspace_trust::git_root(dir).unwrap_or_else(|| dir.to_path_buf());
+    let Ok(resolved) = std::fs::canonicalize(dir) else {
+        return spelled;
+    };
+    let tree = workspace_trust::git_root(&resolved).unwrap_or(resolved);
+    if std::fs::canonicalize(&spelled).is_ok_and(|spelled| spelled == tree) {
+        spelled
+    } else {
+        tree
+    }
+}
+
+/// Does `dir` lie in a linked worktree beneath one of `roots`? `Err` says why
+/// not.
+///
+/// For the terminal seam's scope fence (`terminal::manager`), and stricter than
+/// [`local_worktree_shape`], which goes by the text of a `.git` file. At the
+/// `proceed` dial the gate grants even where its conjuncts fail, so on that seam
+/// the fence alone bounds what is trusted: the tree, and with it the primary
+/// checkout it is linked to ([`mints_primary_checkout_trust`]), wherever that
+/// lies. Hence:
+///
+/// - the tree's `.git` is a file of its own, not a link to another tree's;
+/// - git's link holds from both ends ([`verified_primary_checkout`]), so a
+///   directory that only carries a `.git` line is no worktree;
+/// - the tree does not hold a root: the plain directories in a root that is
+///   itself a worktree share its key.
+///
+/// The primary checkout may hold a root, or be the workspace folder itself. Its
+/// trust is then written as it is where the trees lie in the workspace, because
+/// without it the spawn stops at the CLI's dialog.
+///
+/// The roots come first: outside them this opens no git file.
+///
+/// `dir` is judged where it resolves, as the trust key is; one that is relative
+/// or does not resolve has no key.
+pub fn allocated_worktree(dir: &Path, roots: &[(String, PathBuf)]) -> Result<(), String> {
+    if !dir.is_absolute() {
+        return Err(format!("{} is not an absolute path", dir.display()));
+    }
+    let resolved = std::fs::canonicalize(dir)
+        .map_err(|e| format!("could not resolve {}: {e}", dir.display()))?;
+    let tree = workspace_trust::git_root(&resolved)
+        .ok_or_else(|| format!("{} is in no git repository", resolved.display()))?;
+    if !roots.iter().any(|(_, root)| path_is_within(&tree, root)) {
+        return Err(format!(
+            "{} lies beneath no agent-worktree root",
+            tree.display()
+        ));
+    }
+    if let Some((label, _)) = roots.iter().find(|(_, root)| {
+        std::fs::canonicalize(root).is_ok_and(|root| resolved_within(&root, &tree))
+    }) {
+        return Err(format!(
+            "{} holds the agent-worktree root {label}",
+            tree.display()
+        ));
+    }
+    let dot_git = tree.join(".git");
+    if !std::fs::symlink_metadata(&dot_git).is_ok_and(|m| m.is_file()) {
+        return Err(format!(
+            "{} is not a linked worktree's own .git file",
+            dot_git.display()
+        ));
+    }
+    verified_primary_checkout(&tree).map(|_| ())
 }
 
 /// Extract the PRIMARY checkout from a linked worktree's `.git` file.
@@ -951,7 +1038,7 @@ pub fn primary_checkout_from_gitdir(raw: &str) -> Option<PathBuf> {
     Some(PathBuf::from(primary))
 }
 
-/// Every agent-worktree root this machine may materialize into, labelled.
+/// The agent-worktree roots of this machine's workspace, labelled.
 ///
 /// TWO roots, both live on this fleet (measured 2026-09-06 on the operator box:
 /// `D:/qontinui-root/agent-worktrees` and `D:/qontinui-root/qontinui-worktrees`
@@ -960,6 +1047,14 @@ pub fn primary_checkout_from_gitdir(raw: &str) -> Option<PathBuf> {
 /// second and honours `QONTINUI_WORKTREE_ROOT` / `COORD_WORKTREE_ROOT`; the
 /// first is coord's allocation naming, and omitting it would report every tree
 /// under it as "not an allocated worktree".
+///
+/// The trees of a repository checked out outside the workspace lie beside that
+/// checkout, and no root named here holds them.
+///
+/// A file-system root (`/`, `D:/`) named by a variable is left out: everything
+/// on that machine or drive lies beneath it, so it tells no allocation from any
+/// other worktree. Another mount point is not recognised as one, because a
+/// volume may well be there for the worktrees alone.
 pub fn agent_worktree_roots() -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     let Some(workspace_root) = crate::workspace_paths::runner_workspace_root().into_root() else {
@@ -973,15 +1068,35 @@ pub fn agent_worktree_roots() -> Vec<(String, PathBuf)> {
     if coord_named != resolved {
         out.push(("coord-allocated".to_string(), coord_named));
     }
+    out.retain(|(label, root)| {
+        let whole = is_filesystem_root(root);
+        if whole {
+            warn!(
+                root = %root.display(),
+                label = %label,
+                "trust gate: the agent-worktree root is a whole file system and is ignored — \
+                 name a directory in it instead"
+            );
+        }
+        !whole
+    });
     out
+}
+
+/// Is `path`, or the place it leads to, the root of a file system?
+fn is_filesystem_root(path: &Path) -> bool {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .parent()
+        .is_none()
 }
 
 /// Is `child` the directory `root`, or beneath it?
 ///
-/// Neither caller resolves its paths: [`agent_worktree_roots`] joins its roots
-/// onto the workspace root, while a spawn's cwd or `--add-dir` sibling may
-/// arrive as written or canonicalized. So one directory reaches this test under
-/// several spellings, and where both sides resolve through
+/// The root and the tree need not be spelled alike: [`agent_worktree_roots`]
+/// joins its roots onto the workspace root, while a tree arrives as the spawn
+/// spelled it or resolved ([`judged_tree`]). So one directory reaches this test
+/// under several spellings, and where both sides resolve through
 /// `std::fs::canonicalize` (the identity the trust keys are built from,
 /// [`workspace_trust::project_key`]) the DIRECTORIES decide, through the two
 /// resolved paths ([`resolved_within`], [`same_resolved`]). Either of two
@@ -1629,7 +1744,7 @@ pub fn verified_primary_checkout(cwd: &Path) -> Result<(PathBuf, String), String
         std::fs::canonicalize(p).map_err(|e| format!("could not resolve {}: {e}", p.display()))
     };
     let read_line = |file: &Path, prefix: Option<&str>| -> Result<String, String> {
-        let raw = std::fs::read_to_string(file)
+        let raw = workspace_trust::read_git_link(file)
             .map_err(|e| format!("could not read {}: {e}", file.display()))?;
         raw.lines()
             .find_map(|l| match prefix {
@@ -1651,17 +1766,35 @@ pub fn verified_primary_checkout(cwd: &Path) -> Result<(PathBuf, String), String
         ));
     }
     let admin = canon(&worktree.join(read_line(&dot_git, Some("gitdir:"))?))?;
-    let common = canon(&admin.join(read_line(&admin.join("commondir"), None)?))?;
-    if common.file_name().and_then(|n| n.to_str()) != Some(".git")
-        || admin.parent() != Some(common.join("worktrees").as_path())
-    {
+    // The line may name any directory, so its place is settled before a file is
+    // read in it. Resolving it touches that place already, as git does in this
+    // tree.
+    let git_dir = admin
+        .parent()
+        .filter(|dir| dir.ends_with(".git/worktrees"))
+        .and_then(Path::parent)
+        .ok_or_else(|| {
+            format!(
+                "{} is not a worktree admin dir of a primary checkout's .git",
+                admin.display()
+            )
+        })?;
+    // Either file may be a link to any other, so a line that leads nowhere is
+    // not repeated.
+    let follow = |name: &str| {
+        let file = admin.join(name);
+        std::fs::canonicalize(admin.join(read_line(&file, None)?))
+            .map_err(|e| format!("could not resolve what {} names: {e}", file.display()))
+    };
+    let common = follow("commondir")?;
+    if common != git_dir {
         return Err(format!(
-            "{} is not a worktree admin dir of a primary checkout's .git ({})",
+            "{}/commondir names {}, not the .git it lies in",
             admin.display(),
             common.display()
         ));
     }
-    let back = canon(&admin.join(read_line(&admin.join("gitdir"), None)?))?;
+    let back = follow("gitdir")?;
     if back != canon(&dot_git)? {
         return Err(format!(
             "{}/gitdir points at {}, not at this worktree",
@@ -1726,27 +1859,42 @@ pub async fn coord_row_lookup(dir: &Path) -> CoordRowLookup {
             reason: "runner holds no device JWT".to_string(),
         };
     }
-    let index = match worktree_index().await {
-        Ok(idx) => idx,
-        Err(e) => return CoordRowLookup::Unavailable { reason: e },
-    };
+    match worktree_index().await {
+        Ok(index) => row_for_dir(&index, dir),
+        Err(e) => CoordRowLookup::Unavailable { reason: e },
+    }
+}
+
+/// Answer one spawn directory from an ownership index.
+fn row_for_dir(
+    index: &crate::agent_worktree::custody::coord::CoordOwnership,
+    dir: &Path,
+) -> CoordRowLookup {
     // The ledger records a worktree's ROOT, so look the root up — a spawn into
     // `<worktree>/src-tauri` would otherwise miss its own allocation row, and
     // `norm_path_matches` only tolerates the ledger path being a SUFFIX of the
     // census path, never the census path being deeper.
-    let dir = &workspace_trust::git_root(dir).unwrap_or_else(|| dir.to_path_buf());
-    let path = dir.to_string_lossy().replace('\\', "/");
-    let repo = crate::agent_worktree::canonical_paths::repo_slug_for_path(dir).unwrap_or_default();
-    lookup_in_index(&index, &path, &repo)
+    let tree = judged_tree(dir);
+    // A row gives a path relative to the workspace, and a tree anywhere may end
+    // in the same names. So a row speaks only of a tree beneath a root.
+    let roots = agent_worktree_roots();
+    if !roots.iter().any(|(_, root)| path_is_within(&tree, root)) {
+        return no_row(index);
+    }
+    let ask = |tree: &Path| {
+        let path = tree.to_string_lossy().replace('\\', "/");
+        let repo =
+            crate::agent_worktree::canonical_paths::repo_slug_for_path(tree).unwrap_or_default();
+        lookup_in_index(index, &path, &repo)
+    };
+    match ask(&tree) {
+        found @ CoordRowLookup::Matched { .. } => found,
+        // One directory, two spellings: the row may match the resolved one.
+        _ => ask(&std::fs::canonicalize(&tree).unwrap_or(tree)),
+    }
 }
 
 /// Answer one path from an ownership index. Pure.
-///
-/// **A miss in a PARTIAL index is `Unavailable`, never `NoRow`.** The index is
-/// built by walking `GET /coord/sessions/worktrees`'s cursor; when that walk
-/// stopped before coord's last page (`CoordOwnership::partial`), the row may
-/// simply sit on a page that was not read, so "no row" would be a confident
-/// wrong answer — the same reason rung 4 of [`decide_worktree_conjunct`] exists.
 fn lookup_in_index(
     index: &crate::agent_worktree::custody::coord::CoordOwnership,
     path: &str,
@@ -1757,12 +1905,23 @@ fn lookup_in_index(
         .and_then(|o| o.allocation_session_id)
     {
         Some(session_id) => CoordRowLookup::Matched { session_id },
-        None => match &index.partial {
-            Some(p) => CoordRowLookup::Unavailable {
-                reason: format!("no row in a PARTIAL allocation index: {p}"),
-            },
-            None => CoordRowLookup::NoRow,
+        None => no_row(index),
+    }
+}
+
+/// The answer where an ownership index holds no row. Pure.
+///
+/// **A miss in a PARTIAL index is `Unavailable`, never `NoRow`.** The index is
+/// built by walking `GET /coord/sessions/worktrees`'s cursor; when that walk
+/// stopped before coord's last page (`CoordOwnership::partial`), the row may
+/// simply sit on a page that was not read, so "no row" would be a confident
+/// wrong answer — the same reason rung 4 of [`decide_worktree_conjunct`] exists.
+fn no_row(index: &crate::agent_worktree::custody::coord::CoordOwnership) -> CoordRowLookup {
+    match &index.partial {
+        Some(p) => CoordRowLookup::Unavailable {
+            reason: format!("no row in a PARTIAL allocation index: {p}"),
         },
+        None => CoordRowLookup::NoRow,
     }
 }
 
@@ -2405,8 +2564,7 @@ fn finish_add_dir_sibling(
     // A linked worktree is one whose git root holds `.git` as a FILE — read
     // directly rather than off `parent`, which is `None` for an unparseable
     // `.git` line and would let a malformed link pass as a primary checkout.
-    let is_linked_worktree =
-        workspace_trust::git_root(sibling_path).is_some_and(|root| root.join(".git").is_file());
+    let is_linked_worktree = judged_tree(sibling_path).join(".git").is_file();
     let report = |consulted_key: Option<String>,
                   decision: TrustGateDecision,
                   write_outcome: Option<String>,
@@ -3433,6 +3591,224 @@ THE AUTONOMY DIAL. One of:
         }
     }
 
+    /// The shape and the trust key must speak of one directory, and the key is
+    /// made of the one a path RESOLVES to: a link inside an allocated tree is
+    /// classified by the tree it leads into, a link into an allocated tree as
+    /// that tree.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_through_a_link_is_classified_where_it_leads() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("agent-worktrees");
+        let tree = |dir: PathBuf, of: &str| {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            let line = format!("gitdir: D:/w/{of}/.git/worktrees/wt1\n");
+            std::fs::write(dir.join(".git"), line).unwrap();
+            dir
+        };
+        let allocated = tree(root.join("01a0-uuid").join("web"), "web");
+        let by_hand = tree(tmp.path().join("by-hand"), "other");
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        symlink(by_hand.join("src"), allocated.join("to-by-hand")).unwrap();
+        symlink(&plain, allocated.join("to-plain")).unwrap();
+        symlink(allocated.join("src"), tmp.path().join("into")).unwrap();
+        let roots = vec![("coord-allocated".to_string(), root)];
+        assert_eq!(
+            local_worktree_shape(&allocated.join("to-by-hand"), &roots),
+            LocalWorktreeShape::LinkedWorktreeElsewhere {
+                parent: PathBuf::from("D:/w/other")
+            }
+        );
+        assert_eq!(
+            local_worktree_shape(&allocated.join("to-plain"), &roots),
+            LocalWorktreeShape::NotALinkedWorktree
+        );
+        assert_eq!(
+            local_worktree_shape(&tmp.path().join("into"), &roots),
+            LocalWorktreeShape::UnderAgentWorktreeRoot {
+                parent: PathBuf::from("D:/w/web"),
+                root: "coord-allocated".to_string()
+            }
+        );
+    }
+
+    /// Where the path as written names the same tree, its spelling is kept:
+    /// coord's ledger may record that one.
+    #[test]
+    fn the_judged_tree_keeps_the_spelling_of_the_spawn() {
+        let (_tmp, _primary, wt) = linked_worktree_fixture(&[]);
+        let deep = wt.join("src").join("deep");
+        std::fs::create_dir_all(&deep).unwrap();
+        assert_eq!(judged_tree(&deep), wt);
+        assert_eq!(judged_tree(&wt.join("not-there")), wt);
+        #[cfg(unix)]
+        {
+            // Through a link a path resolves to another spelling than its own.
+            let parent = wt.parent().unwrap();
+            let alias = parent.join("alias");
+            std::os::unix::fs::symlink(parent, &alias).unwrap();
+            assert_eq!(judged_tree(&alias.join("wt/src/deep")), alias.join("wt"));
+            assert_eq!(judged_tree(&alias), alias, "outside any repository");
+        }
+    }
+
+    /// The fence's test over a worktree git itself made, on every OS.
+    #[test]
+    fn a_worktree_git_made_is_allocated_beneath_its_root_only() {
+        let (tmp, primary, wt) = linked_worktree_fixture(&[]);
+        let (_tmp2, _primary2, elsewhere) = linked_worktree_fixture(&[]);
+        let within = wt.join("kept").join("agent-worktrees");
+        std::fs::create_dir_all(&within).unwrap();
+        let judge = |dir: &Path, second: &Path| {
+            let root = |label: &str, dir: &Path| (label.to_string(), dir.to_path_buf());
+            allocated_worktree(dir, &[root("first", tmp.path()), root("second", second)])
+        };
+        assert_eq!(judge(&wt, &primary), Ok(()));
+        for (dir, second, why) in [
+            (
+                wt.as_path(),
+                wt.as_path(),
+                "holds the agent-worktree root second",
+            ),
+            (&wt, &within, "holds the agent-worktree root second"),
+            (&primary, &wt, "own .git file"),
+            (&elsewhere, &wt, "beneath no agent-worktree root"),
+            (Path::new("wt"), &primary, "not an absolute path"),
+        ] {
+            let refused = judge(dir, second).unwrap_err();
+            assert!(refused.contains(why), "{refused}");
+        }
+        // Outside the roots no git file is read, not even to say what it is.
+        std::fs::write(elsewhere.join(".git"), "no link\n").unwrap();
+        let refused = judge(&elsewhere, &primary).unwrap_err();
+        assert!(
+            refused.contains("beneath no agent-worktree root"),
+            "{refused}"
+        );
+    }
+
+    /// A `.git` line may name any place. It is followed only to an admin dir of
+    /// the repository that one lies in, and nothing but a file git writes is
+    /// opened there: a named pipe would hold the spawn up for good.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_line_is_followed_only_to_a_place_git_makes() {
+        let (tmp, primary, wt) = linked_worktree_fixture(&[]);
+        let pipe = |at: PathBuf| {
+            let name = std::ffi::CString::new(at.to_str().unwrap()).unwrap();
+            // SAFETY: a valid NUL-terminated path; mkfifo touches nothing else.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        };
+        let place = |name: &str| {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let (anywhere, admin) = (place("anywhere"), place("x/.git/worktrees/pipe"));
+        pipe(anywhere.join("commondir"));
+        pipe(admin.join("commondir"));
+        let long = place("x/.git/worktrees/long");
+        let text = format!("../..\n{}", " ".repeat(300 * 1024));
+        std::fs::write(long.join("commondir"), text).unwrap();
+        // More than any memory holds. It takes no room on the disk.
+        let huge = place("x/.git/worktrees/huge");
+        let file = std::fs::File::create(huge.join("commondir")).unwrap();
+        file.set_len(1 << 43).unwrap();
+        // It calls itself an empty file and holds megabytes, where it can be read.
+        let endless = place("x/.git/worktrees/endless");
+        let kernel_file = Path::new("/proc/kallsyms");
+        let readable = std::fs::File::open(kernel_file).is_ok_and(|file| {
+            let mut start = std::io::Read::take(file, 300 * 1024);
+            std::io::copy(&mut start, &mut std::io::sink()).is_ok_and(|n| n == 300 * 1024)
+        });
+        if readable {
+            std::os::unix::fs::symlink(kernel_file, endless.join("commondir")).unwrap();
+        }
+        // The text of some other file, which a refusal must not repeat.
+        let (other, other_back) = (place("x/.git/worktrees/o"), place("x/.git/worktrees/b"));
+        std::fs::write(other.join("commondir"), "private text\n").unwrap();
+        std::fs::write(other_back.join("commondir"), "../..\n").unwrap();
+        std::fs::write(other_back.join("gitdir"), "private text\n").unwrap();
+        let foreign = place("x/.git/worktrees/foreign");
+        let line = |to: PathBuf| format!("{}\n", to.display());
+        std::fs::write(foreign.join("commondir"), line(primary.join(".git"))).unwrap();
+        std::fs::write(foreign.join("gitdir"), line(wt.join(".git"))).unwrap();
+        let roots = [("root".to_string(), tmp.path().to_path_buf())];
+        // On a thread, so that a reader that waits fails the test.
+        let refused = |wt: &Path| {
+            let (wt, roots) = (wt.to_path_buf(), roots.clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(allocated_worktree(&wt, &roots)));
+            let answer = rx.recv_timeout(Duration::from_secs(20));
+            answer.expect("the reader waits").unwrap_err()
+        };
+        for (leads_to, why) in [
+            (&anywhere, "is not a worktree admin dir"),
+            (&admin, "commondir: not a file git writes"),
+            (&long, "commondir: not a file git writes"),
+            (&foreign, "not the .git it lies in"),
+            (&huge, "commondir: not a file git writes"),
+            (&endless, "commondir: not a file git writes"),
+            (&other, "could not resolve what"),
+            (&other_back, "could not resolve what"),
+        ] {
+            if leads_to == &endless && !readable {
+                continue;
+            }
+            let text = format!("gitdir: {}", line(leads_to.clone()));
+            std::fs::write(wt.join(".git"), text).unwrap();
+            let refusal = refused(&wt);
+            assert!(refusal.contains(why), "{refusal}");
+            assert!(!refusal.contains("private text"), "{refusal}");
+        }
+        // The other two readers take the tree's own `.git` the same way.
+        std::fs::remove_file(wt.join(".git")).unwrap();
+        pipe(wt.join(".git"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (tree, roots) = (wt.clone(), roots.clone());
+        std::thread::spawn(move || {
+            let shape = local_worktree_shape(&tree, &roots);
+            tx.send((
+                shape,
+                super::super::spawn_preconditions::explicit_trust_for(&tree, None),
+            ))
+        });
+        let (shape, explicit) = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the reader waits");
+        assert!(
+            matches!(shape, LocalWorktreeShape::Undetermined { .. }),
+            "{shape:?}"
+        );
+        assert_eq!(explicit, None);
+    }
+
+    /// Everything on a machine or drive lies beneath its file-system root, so a
+    /// variable that names one names no worktree root.
+    #[test]
+    fn a_filesystem_root_is_no_agent_worktree_root() {
+        let amb = crate::test_env::isolated_ambient();
+        std::env::remove_var("COORD_WORKTREE_ROOT");
+        let labels = || -> Vec<String> {
+            let roots = agent_worktree_roots();
+            roots.into_iter().map(|(label, _)| label).collect()
+        };
+        std::env::set_var("QONTINUI_WORKTREE_ROOT", amb.dir());
+        assert_eq!(labels(), ["runner-resolved", "coord-allocated"]);
+        let whole = amb.dir().ancestors().last().unwrap().to_path_buf();
+        std::env::set_var("QONTINUI_WORKTREE_ROOT", &whole);
+        assert_eq!(labels(), ["coord-allocated"]);
+        #[cfg(unix)]
+        {
+            let link = amb.dir().join("leads-to-the-whole");
+            std::os::unix::fs::symlink(&whole, &link).unwrap();
+            std::env::set_var("QONTINUI_WORKTREE_ROOT", link);
+            assert_eq!(labels(), ["coord-allocated"]);
+        }
+    }
+
     #[test]
     fn a_primary_checkout_is_not_a_linked_worktree() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4037,6 +4413,46 @@ THE AUTONOMY DIAL. One of:
         assert_eq!(std::fs::read(&cfg).unwrap(), before);
     }
 
+    /// A sibling reached through a link is judged where the link leads: into a
+    /// subdirectory of a forged worktree, which as spelled lies in no
+    /// repository, and out of a worktree into a plain directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_sibling_behind_a_link_is_judged_where_it_leads() {
+        use std::os::unix::fs::symlink;
+        let (tmp, _primary, wt, cfg, acct) = finish_fixture(serde_json::json!({}));
+        let sibling = |dir: &Path| {
+            let (tier, surface) = (AutonomyTier::Proceed, SpawnSurface::NonInteractive);
+            run_sibling(dir, &acct, tier, surface)
+        };
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        workspace_trust::ensure_trusted_in(&cfg, &workspace_trust::project_key(&plain).unwrap());
+        symlink(&plain, wt.join("to-plain")).unwrap();
+        let r = sibling(&wt.join("to-plain"));
+        assert!(
+            matches!(r.decision, TrustGateDecision::AlreadyTrusted),
+            "{:?}",
+            r.decision
+        );
+
+        std::fs::write(wt.join(".git"), "gitdir: /nowhere/.git/worktrees/x\n").unwrap();
+        std::fs::create_dir(wt.join("sub")).unwrap();
+        symlink(wt.join("sub"), tmp.path().join("to-forged")).unwrap();
+        let r = sibling(&tmp.path().join("to-forged"));
+        assert!(
+            matches!(
+                r.decision,
+                TrustGateDecision::Withhold {
+                    rule: RULE_SIBLING_PRIMARY_UNVERIFIED,
+                    ..
+                }
+            ),
+            "{:?}",
+            r.decision
+        );
+    }
+
     /// A human-trusted primary IS a derivation source: the worktree grant is
     /// derived, left unstamped, and no primary mint is needed.
     #[test]
@@ -4084,6 +4500,98 @@ THE AUTONOMY DIAL. One of:
             r.conjuncts
         );
         assert!(!matches!(r.decision, TrustGateDecision::Grant { .. }));
+    }
+
+    /// Both kinds of evidence for conjunct 1 speak of the tree the trust key
+    /// names, and no other tree's primary checkout is minted.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_out_of_an_allocated_tree_mints_no_primary_it_leads_to() {
+        use crate::agent_worktree::custody::coord::CoordOwnership;
+        use std::os::unix::fs::symlink;
+        let _amb = crate::test_env::isolated_ambient();
+        let (tmp, _primary, wt, cfg, acct) = finish_fixture(serde_json::json!({}));
+        // The allocation's folder lies elsewhere, and the root has a link to it.
+        let root = tmp.path().join("agent-worktrees");
+        std::fs::create_dir(&root).unwrap();
+        let id = tmp.path().file_name().unwrap().to_str().unwrap();
+        symlink(tmp.path(), root.join(id)).unwrap();
+        std::env::set_var("QONTINUI_WORKTREE_ROOT", &root);
+        let alias = tmp.path().join("alias");
+        symlink(&wt, &alias).unwrap();
+        let (_tmp2, other, by_hand) = linked_worktree_fixture(&[]);
+        std::fs::create_dir(by_hand.join("sub")).unwrap();
+        let link = wt.join("link");
+        symlink(by_hand.join("sub"), &link).unwrap();
+        // A link in the place of a second tree that coord allocated.
+        let gone = tmp.path().join("gone");
+        symlink(&by_hand, &gone).unwrap();
+        let other = workspace_trust::project_key(&other).unwrap();
+        let rows = |of: &[&str]| {
+            let row = |path| serde_json::json!({ "worktreePath": path, "repo": "repo" });
+            let worktrees: Vec<_> = of.iter().map(row).collect();
+            CoordOwnership::from_response(
+                serde_json::from_value(serde_json::json!({
+                    "sessions": [{
+                        "sessionId": "s1",
+                        "ownerSessionState": "active",
+                        "worktrees": worktrees
+                    }]
+                }))
+                .unwrap(),
+            )
+        };
+        let in_part = |mut ledger: CoordOwnership| {
+            ledger.partial = Some("test".to_string());
+            ledger
+        };
+        // A row finds the tree by the spelling of the start, and by the resolved one.
+        let (spelled, resolved) = (format!("agent-worktrees/{id}/wt"), format!("{id}/wt"));
+        for (ledger, cwd) in [
+            (rows(&[&spelled]), root.join(id).join("wt")),
+            (rows(&[&resolved]), alias.clone()),
+            (in_part(rows(&[&resolved])), alias),
+        ] {
+            let coord = row_for_dir(&ledger, &cwd);
+            assert!(matches!(coord, CoordRowLookup::Matched { .. }), "{cwd:?}");
+        }
+        // The tree made by hand ends in the same name as an allocated one.
+        let ledger = rows(&["wt", "gone"]);
+        let read_in_part = in_part(ledger.clone());
+        for (ledger, cwd) in [
+            (&ledger, &link),
+            (&read_in_part, &link),
+            (&ledger, &gone),
+            (&ledger, &gone.join("")),
+            (&read_in_part, &gone),
+        ] {
+            let coord = row_for_dir(ledger, cwd);
+            assert_eq!(
+                matches!(coord, CoordRowLookup::Unavailable { .. }),
+                ledger.partial.is_some(),
+                "{coord:?}"
+            );
+            let r = finish(
+                &cwd.to_string_lossy(),
+                &untrusted(),
+                Some(&acct),
+                Some(&acct),
+                coord,
+                DialResolution::Override {
+                    tier: AutonomyTier::Proceed,
+                },
+                SpawnSurface::NonInteractive,
+            );
+            assert!(
+                !r.conjuncts.coord_worktree_row.is_satisfied(),
+                "{:?}",
+                r.conjuncts
+            );
+            assert!(matches!(
+                crate::claude_session::spawn_preconditions::trust_verdict_in(&cfg, &other),
+                TrustVerdict::Untrusted { .. }
+            ));
+        }
     }
 
     /// The anti-laundering half: a runner-minted entry reads as trusted to the

@@ -721,6 +721,9 @@ async fn resume_one(
         Ok(bin) => bin,
         Err(e) => return ResumeRow::skipped(&cand.id, e),
     };
+    // The tenant's dial, for the seam's trust gate. Read BEFORE the gate below,
+    // so that this read does not follow its release.
+    let dial_read = crate::claude_session::trust_gate::warm_dial().await;
     // Unattended spawn gate (plan 2026-10-28-runner-spawn-bursts-overwhelm-the-box,
     // D1), for an id the drain allows. The HTTP request awaits this batch, which
     // resumes its ids one at a time, so the gate must not HOLD here — a held id
@@ -778,6 +781,7 @@ async fn resume_one(
     // failed, never resumed.
     let mut effects = DoorRespawn {
         first_bin: Some(first_bin),
+        dial_read,
         app: app.clone(),
         tm: tm.clone(),
         registry: registry.clone(),
@@ -911,6 +915,7 @@ fn proven_terminal(
 struct DoorRespawn {
     /// The binary resolved before the cap slot was spent, for the first spawn.
     first_bin: Option<String>,
+    dial_read: crate::claude_session::trust_gate::DialRead,
     app: tauri::AppHandle,
     tm: Arc<TerminalManager>,
     registry: Arc<SessionRegistry>,
@@ -998,6 +1003,7 @@ impl crate::terminal::respawn_liveness::RespawnEffects for DoorRespawn {
                 origin: crate::coord_drain_state::SpawnOrigin::BootResume,
                 policy_tenant,
             },
+            self.dial_read,
         )
         .map_err(crate::terminal::respawn_launch::SpawnNextError::Spawn)
     }

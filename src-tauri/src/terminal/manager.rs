@@ -295,11 +295,25 @@ type CoordBindObserver = Box<dyn Fn(&str, &str, uuid::Uuid) + Send + Sync>;
 /// the machine would permanently mark that directory trusted in every account,
 /// including the operator's own later interactive sessions.
 ///
-/// Two populations are in scope:
+/// Three populations are in scope:
 ///
-/// - the fleet's own checkouts: the workspace root and everything beneath it,
-///   which is where every managed repo and every allocated agent worktree
-///   lives;
+/// - the workspace root and everything beneath it. This is the folder found from
+///   the runner's own binary (`mcp::shared::current_project_path`), so it holds
+///   the managed repos where the runner runs out of its own checkout, and not
+///   where it is installed or was built in a worktree;
+/// - for a spawn whose account is known ([`TrustArm::Pinned`]), the allocated
+///   agent worktrees, by
+///   [`allocated_worktree`](crate::claude_session::trust_gate::allocated_worktree):
+///   the linked worktrees beneath one of
+///   [`agent_worktree_roots`](crate::claude_session::trust_gate::agent_worktree_roots).
+///   A root is named beneath the workspace root of the SETTINGS
+///   (`workspace_paths::runner_workspace_root`), or by `QONTINUI_WORKTREE_ROOT`
+///   or `COORD_WORKTREE_ROOT`, and may lead to another place, where its trees
+///   then resolve. The first rule alone read such trees as nobody's: on a box
+///   whose checkouts had moved, every terminal spawn into one skipped the trust
+///   arm, and an interactive `claude` under an account that did not trust the
+///   repository yet stopped at a dialog nobody answered (coord finding
+///   `72053d0a-d337-428d-8069-34f305ece8bb`);
 /// - the runner's OWN looping-agent home dirs
 ///   (`qontinui_runner_lib::looping_agent::home_root()`), which the runner
 ///   creates and provisions itself and which sit under the runner data dir,
@@ -310,22 +324,37 @@ type CoordBindObserver = Box<dyn Fn(&str, &str, uuid::Uuid) + Send + Sync>;
 ///
 /// Being in scope only means the trust ARM runs — on the pinned arm that is
 /// the trust gate, so the tenant's autonomy dial still decides whether trust
-/// is minted. Anything outside both keeps the dialog, which is the correct
-/// default for a directory nobody has vouched for.
-fn workspace_trust_scope(dir: &str) -> Option<&'static str> {
+/// is minted, and where it may not be the gate REFUSES the spawn; on the other
+/// it is the mint for every known account ([`TrustArm::AccountChosenLater`]).
+/// That mint asks no dial, so it does not extend to the worktrees that only the
+/// second rule names. Anything outside all three keeps the dialog, which is the
+/// correct default for a directory nobody has vouched for.
+fn workspace_trust_scope(dir: &str, trust: &TrustArm) -> Option<&'static str> {
     trust_scope_for(
         dir,
         crate::mcp::shared::current_project_path().as_deref(),
+        || worktree_roots_for(trust),
         &qontinui_runner_lib::looping_agent::home_root(),
     )
 }
 
+/// The agent-worktree roots both fences extend to on this arm: none where the
+/// mint asks no dial ([`workspace_trust_scope`]).
+fn worktree_roots_for(trust: &TrustArm) -> Vec<(String, std::path::PathBuf)> {
+    match trust {
+        TrustArm::Pinned(_) => crate::claude_session::trust_gate::agent_worktree_roots(),
+        TrustArm::AccountChosenLater => Vec::new(),
+    }
+}
+
 /// The pure rule behind [`workspace_trust_scope`], over injected roots.
 /// `workspace_root` is `None` when no workspace root resolved — then only the
-/// looping-agent root can bring a directory in scope.
+/// other roots can bring a directory in scope. The worktree roots are asked for
+/// last, because naming them loads the settings.
 fn trust_scope_for(
     dir: &str,
     workspace_root: Option<&str>,
+    agent_worktree_roots: impl FnOnce() -> Vec<(String, std::path::PathBuf)>,
     looping_agent_root: &std::path::Path,
 ) -> Option<&'static str> {
     if workspace_root.is_some_and(|root| is_within(dir, root)) {
@@ -338,7 +367,20 @@ fn trust_scope_for(
     if is_within(dir, &la_root) && !is_within(&la_root, dir) {
         return Some("looping-agent-home");
     }
-    None
+    // Only a worktree is allocated, so the root itself, an allocation's own
+    // directory and anything else kept there stay out.
+    let roots = agent_worktree_roots();
+    if roots.is_empty() {
+        // The caller extends this rule to no root, so there is nothing to log.
+        return None;
+    }
+    match crate::claude_session::trust_gate::allocated_worktree(std::path::Path::new(dir), &roots) {
+        Ok(()) => Some("agent-worktree"),
+        Err(reason) => {
+            info!(dir = %dir, reason = %reason, "terminal: not an allocated agent worktree");
+            None
+        }
+    }
 }
 
 /// How [`TerminalManager::create`] establishes Claude workspace trust for the
@@ -374,11 +416,12 @@ pub enum TrustArm {
 }
 
 /// The production fence for an `--add-dir` sibling: [`add_dir_scope_for`]
-/// over the same roots [`workspace_trust_scope`] reads.
-fn add_dir_trust_scope(dir: &str) -> Option<&'static str> {
+/// over the roots [`workspace_trust_scope`] reads.
+fn add_dir_trust_scope(dir: &str, trust: &TrustArm) -> Option<&'static str> {
     add_dir_scope_for(
         dir,
         crate::mcp::shared::current_project_path().as_deref(),
+        || worktree_roots_for(trust),
         &qontinui_runner_lib::looping_agent::home_root(),
     )
 }
@@ -386,18 +429,27 @@ fn add_dir_trust_scope(dir: &str) -> Option<&'static str> {
 /// The scope fence for an `--add-dir` target: [`trust_scope_for`], except that
 /// the workspace root itself (or an ancestor of it) is NOT in scope. The cwd of
 /// a spawn may legitimately be the root, but a sibling directory handed to the
-/// CLI must be a STRICT child — trust on the root would reach every repo beneath
-/// it through the CLI's parent-directory inheritance, the same reason the
-/// looping-agent root is excluded in [`trust_scope_for`].
+/// CLI must be a STRICT child — trust on the root would reach every plain
+/// directory beneath it through the CLI's parent-directory inheritance, the same
+/// reason the looping-agent root is excluded in [`trust_scope_for`]. A worktree
+/// whose primary checkout is the workspace root stays in scope all the same, and
+/// the gate may then trust that root too: without it the spawn stops at the CLI's
+/// dialog.
 fn add_dir_scope_for(
     dir: &str,
     workspace_root: Option<&str>,
+    agent_worktree_roots: impl FnOnce() -> Vec<(String, std::path::PathBuf)>,
     looping_agent_root: &std::path::Path,
 ) -> Option<&'static str> {
     if workspace_root.is_some_and(|root| is_within(root, dir)) {
         return None;
     }
-    trust_scope_for(dir, workspace_root, looping_agent_root)
+    trust_scope_for(
+        dir,
+        workspace_root,
+        agent_worktree_roots,
+        looping_agent_root,
+    )
 }
 
 /// Apply one [`TrustArm`] to `working_dir`, BEFORE the PTY exists.
@@ -563,18 +615,19 @@ fn add_dir_siblings(command: &[String]) -> Vec<String> {
 /// Each directory is first put through its scope fence — the cwd through
 /// `scope` ([`workspace_trust_scope`] in production), each sibling through the
 /// stricter `sibling_scope` ([`add_dir_trust_scope`], which also excludes the
-/// workspace root itself and its ancestors); both are injected by tests. In scope,
-/// its trust arm runs and a refusal refuses the spawn; out of scope, the skip is
-/// logged — at `info` on the pinned arm, where it is an unattended interactive
-/// `claude` that may raise a dialog nobody answers (coord finding `9089767f`),
-/// at `debug` for an operator shell.
+/// workspace root itself and its ancestors). Both are asked for `trust`, the arm
+/// that then runs, and both are injected by tests. In scope, the trust arm runs
+/// and a refusal refuses the spawn; out of scope, the skip is logged — at `info`
+/// on the pinned arm, where it is an unattended interactive `claude` that may
+/// raise a dialog nobody answers (coord finding `9089767f`), at `debug` for an
+/// operator shell.
 fn establish_spawn_trust(
     working_dir: &str,
     command: Option<&[String]>,
     trust: &TrustArm,
     child_pin: Option<&str>,
-    scope: impl Fn(&str) -> Option<&'static str>,
-    sibling_scope: impl Fn(&str) -> Option<&'static str>,
+    scope: impl Fn(&str, &TrustArm) -> Option<&'static str>,
+    sibling_scope: impl Fn(&str, &TrustArm) -> Option<&'static str>,
 ) -> Result<(), String> {
     let out_of_scope = |dir: &str, role: &'static str| match trust {
         TrustArm::Pinned(account) => info!(
@@ -583,7 +636,8 @@ fn establish_spawn_trust(
             account = account.as_deref().unwrap_or("<ambient default>"),
             "terminal: workspace trust NOT pre-accepted — the directory is outside the \
              trust scope (outside the workspace root and the runner's looping-agent homes, \
-             or, for an add-dir sibling, the workspace root itself or an ancestor of it), \
+             and not shown to be a worktree under an agent-worktree root, or, for an add-dir \
+             sibling, the workspace root itself or an ancestor of it), \
              so the trust gate did not run; an interactive `claude` here may raise the \
              workspace-trust dialog"
         ),
@@ -595,7 +649,7 @@ fn establish_spawn_trust(
         ),
     };
 
-    match scope(working_dir) {
+    match scope(working_dir, trust) {
         Some(scope) => {
             debug!(
                 working_dir = %working_dir,
@@ -612,7 +666,7 @@ fn establish_spawn_trust(
         if sibling == working_dir {
             continue;
         }
-        match sibling_scope(&sibling) {
+        match sibling_scope(&sibling, trust) {
             Some(scope) => {
                 debug!(
                     sibling = %sibling,
@@ -884,7 +938,7 @@ impl TerminalManager {
         // builder is not a complete chokepoint, but every one of them first
         // creates a terminal here. WHICH arm runs is the caller's statement
         // (`trust`, see [`TrustArm`]); the scope fence confines both arms to
-        // the workspace root and beneath it.
+        // the directories [`workspace_trust_scope`] names.
         //
         // Until the follow-up to `2026-08-20-worktree-spawn-autonomy-and-trust-
         // preconditions` this seam was the one minting site NOT routed through
@@ -2967,8 +3021,8 @@ mod tests {
             Some(&command),
             &TrustArm::Pinned(Some(fx.account.clone())),
             Some(&fx.account),
-            |_| Some("test-scope"),
-            |_| Some("test-scope"),
+            |_, _| Some("test-scope"),
+            |_, _| Some("test-scope"),
         )
     }
 
@@ -3097,8 +3151,8 @@ mod tests {
             Some(&command),
             &arm,
             child_pin,
-            |_| Some("test-scope"),
-            |_| Some("test-scope"),
+            |_, _| Some("test-scope"),
+            |_, _| Some("test-scope"),
         )
     }
 
@@ -3130,8 +3184,8 @@ mod tests {
                 Some(&command),
                 &TrustArm::Pinned(Some(fx.account.clone())),
                 Some(&fx.account),
-                |_| Some("test-scope"),
-                |_| None,
+                |_, _| Some("test-scope"),
+                |_, _| None,
             ),
             Ok(())
         );
@@ -3140,6 +3194,30 @@ mod tests {
             TrustVerdict::Trusted,
             "a sibling the sibling fence refuses must not be derived"
         );
+    }
+
+    /// The worktree roots count on one arm only, so a fence asked for another
+    /// arm than the one that runs would admit or skip the wrong directories.
+    #[test]
+    fn both_fences_are_asked_for_the_arm_that_runs() {
+        let sibling = abs_wt("b");
+        let command = argv(&["claude", &format!("--add-dir={sibling}")]);
+        for arm in [
+            TrustArm::Pinned(Some("/account".to_string())),
+            TrustArm::AccountChosenLater,
+        ] {
+            let asked = std::cell::RefCell::new(Vec::new());
+            let fence = |dir: &str, arm: &TrustArm| {
+                asked.borrow_mut().push((dir.to_string(), arm.clone()));
+                None
+            };
+            let done = establish_spawn_trust("/a", Some(&command), &arm, None, fence, fence);
+            assert_eq!(done, Ok(()));
+            assert_eq!(
+                asked.take(),
+                [("/a".to_string(), arm.clone()), (sibling.clone(), arm)]
+            );
+        }
     }
 
     /// A4: a pinned arm that states no account (`None`, the ambient default)
@@ -3192,8 +3270,8 @@ mod tests {
                 None,
                 &TrustArm::Pinned(None),
                 Some(&fx.account),
-                |_| Some("test-scope"),
-                |_| Some("test-scope"),
+                |_, _| Some("test-scope"),
+                |_, _| Some("test-scope"),
             ),
             Ok(())
         );
@@ -3431,7 +3509,7 @@ mod tests {
         let la_root = tmp.path().join("runner").join("looping-agents");
         let ws = ws_path.to_string_lossy().to_string();
         let scope = |d: &std::path::Path| {
-            super::add_dir_scope_for(&d.to_string_lossy(), Some(&ws), &la_root)
+            super::add_dir_scope_for(&d.to_string_lossy(), Some(&ws), Vec::new, &la_root)
         };
 
         assert_eq!(scope(&wt), Some("workspace-root"));
@@ -3514,8 +3592,9 @@ mod workspace_trust_scope_tests {
     use super::{is_within, trust_scope_for};
 
     /// The workspace root itself, and anything beneath it, is in scope — this
-    /// is the population the pre-trust exists for (managed repos and allocated
-    /// agent worktrees all live here).
+    /// is the population the pre-trust exists for (the managed repos beside the
+    /// runner's own checkout; an allocated worktree may lie elsewhere, see
+    /// `agent_worktree_scope_tests`).
     #[test]
     fn the_root_and_its_descendants_are_in_scope() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3574,6 +3653,245 @@ mod workspace_trust_scope_tests {
     }
 }
 
+/// Coord finding `72053d0a-d337-428d-8069-34f305ece8bb`: a worktree root is
+/// named beneath the workspace root, but on one box it was a symlink out of it,
+/// and the fence then read every allocated tree as outside.
+#[cfg(all(test, unix))]
+mod agent_worktree_scope_tests {
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+
+    use super::{add_dir_scope_for, trust_scope_for};
+
+    struct Moved {
+        _tmp: tempfile::TempDir,
+        base: PathBuf,
+        workspace: String,
+        roots: Vec<(String, PathBuf)>,
+        looping: PathBuf,
+    }
+
+    /// `base/checkouts` is the workspace. Its `qontinui-worktrees` leads to
+    /// `base/old/qontinui-worktrees`, and its `agent-worktrees` to
+    /// `base/old/agent-worktrees`, where each allocation is itself a link onto
+    /// `base/data`.
+    fn a_box_whose_checkouts_moved() -> Moved {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let workspace = base.join("checkouts");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut roots = Vec::new();
+        for name in ["qontinui-worktrees", "agent-worktrees"] {
+            std::fs::create_dir_all(base.join("old").join(name)).unwrap();
+            symlink(base.join("old").join(name), workspace.join(name)).unwrap();
+            roots.push((name.to_string(), workspace.join(name)));
+        }
+        Moved {
+            workspace: workspace.to_string_lossy().into_owned(),
+            looping: base.join("runner/looping-agents"),
+            _tmp: tmp,
+            base,
+            roots,
+        }
+    }
+
+    /// A linked worktree of `<workspace>/schemas` at `<allocation>/<repo>`,
+    /// linked from both ends as `git worktree add` links it.
+    fn linked_worktree(workspace: &Path, dir: PathBuf) -> PathBuf {
+        let allocation = dir.parent().unwrap().file_name().unwrap();
+        let admin = workspace.join("schemas/.git/worktrees").join(allocation);
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let line = |path: &Path| format!("{}\n", path.display());
+        std::fs::write(dir.join(".git"), format!("gitdir: {}", line(&admin))).unwrap();
+        std::fs::write(admin.join("gitdir"), line(&dir.join(".git"))).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        dir
+    }
+
+    impl Moved {
+        fn worktree(&self, dir: PathBuf) -> PathBuf {
+            linked_worktree(Path::new(&self.workspace), dir)
+        }
+
+        /// What the fence says of `dir` as a spawn's own directory, and as an
+        /// `--add-dir` sibling.
+        fn scope(&self, dir: &Path) -> [Option<&'static str>; 2] {
+            let (dir, ws) = (dir.to_string_lossy(), Some(self.workspace.as_str()));
+            let roots = || self.roots.clone();
+            [
+                trust_scope_for(&dir, ws, roots, &self.looping),
+                add_dir_scope_for(&dir, ws, roots, &self.looping),
+            ]
+        }
+    }
+
+    #[test]
+    fn a_worktree_whose_root_leads_out_of_the_workspace_is_in_scope() {
+        let b = a_box_whose_checkouts_moved();
+        let tree = b.worktree(b.base.join("old/qontinui-worktrees/a1/schemas"));
+        for spelled in [
+            tree.clone(),
+            tree.join("src"),
+            Path::new(&b.workspace).join("qontinui-worktrees/a1/schemas"),
+        ] {
+            assert_eq!(
+                b.scope(&spelled),
+                [Some("agent-worktree"); 2],
+                "{spelled:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_worktree_on_the_data_volume_is_in_scope_through_its_allocation_link() {
+        let b = a_box_whose_checkouts_moved();
+        let tree = b.worktree(b.base.join("data/agent-worktrees/a2/schemas"));
+        assert_eq!(b.scope(&tree), [None; 2], "no root leads to it yet");
+        symlink(
+            b.base.join("data/agent-worktrees/a2"),
+            b.base.join("old/agent-worktrees/a2"),
+        )
+        .unwrap();
+        for spelled in [
+            tree,
+            Path::new(&b.workspace).join("agent-worktrees/a2/schemas"),
+        ] {
+            assert_eq!(
+                b.scope(&spelled),
+                [Some("agent-worktree"); 2],
+                "{spelled:?}"
+            );
+        }
+    }
+
+    /// The fence widens to allocated worktrees and to nothing beside them.
+    #[test]
+    fn nothing_but_a_worktree_under_a_root_comes_into_scope() {
+        let b = a_box_whose_checkouts_moved();
+        let elsewhere = b.worktree(b.base.join("somewhere/schemas"));
+        let clone = b.base.join("old/agent-worktrees/a3/clone");
+        std::fs::create_dir_all(clone.join(".git")).unwrap();
+        let plain = b.base.join("old/agent-worktrees/a3/notes");
+        std::fs::create_dir_all(&plain).unwrap();
+        for dir in [
+            elsewhere,
+            clone,
+            plain,
+            b.base.join("old/agent-worktrees/a3"),
+            b.base.join("old/agent-worktrees"),
+            b.base.join("old"),
+            b.base.join("old/agent-worktrees/not-there"),
+        ] {
+            assert_eq!(b.scope(&dir), [None; 2], "{dir:?}");
+        }
+    }
+
+    /// A `.git` file makes no worktree: git's link has to hold from both ends,
+    /// and the file has to be the directory's own.
+    #[test]
+    fn a_directory_with_only_a_git_line_stays_out() {
+        let b = a_box_whose_checkouts_moved();
+        let tree = b.worktree(b.base.join("old/agent-worktrees/a6/schemas"));
+        assert_eq!(b.scope(&tree), [Some("agent-worktree"); 2]);
+        let beside = |name: &str| {
+            let dir = b.base.join("old/agent-worktrees/a6").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let invented = beside("invented");
+        std::fs::write(invented.join(".git"), "gitdir: /nowhere/.git/worktrees/x\n").unwrap();
+        let copied = beside("copied");
+        std::fs::copy(tree.join(".git"), copied.join(".git")).unwrap();
+        let borrowed = beside("borrowed");
+        symlink(tree.join(".git"), borrowed.join(".git")).unwrap();
+        let submodule = tree.join("sub");
+        std::fs::create_dir_all(&submodule).unwrap();
+        let module = Path::new(&b.workspace).join("schemas/.git/worktrees/a6/modules/sub");
+        std::fs::create_dir_all(&module).unwrap();
+        std::fs::write(
+            submodule.join(".git"),
+            format!("gitdir: {}\n", module.display()),
+        )
+        .unwrap();
+        for dir in [invented, copied, borrowed, submodule] {
+            assert_eq!(b.scope(&dir), [None; 2], "{dir:?}");
+        }
+    }
+
+    /// The plain directories in a root that is itself a worktree have that
+    /// root's key, so neither they nor the root come into scope. A tree
+    /// beneath it does.
+    #[test]
+    fn a_root_that_is_itself_a_worktree_stays_out() {
+        let mut b = a_box_whose_checkouts_moved();
+        let root = b.worktree(b.base.join("named/trees"));
+        b.roots.push(("named".to_string(), root.clone()));
+        let tree = b.worktree(root.join("a7/schemas"));
+        assert_eq!(b.scope(&tree), [Some("agent-worktree"); 2]);
+        for dir in [root.clone(), root.join("src"), root.join("a7")] {
+            assert_eq!(b.scope(&dir), [None; 2], "{dir:?}");
+        }
+    }
+
+    /// The trust key is made of the resolved directory, so the fence judges
+    /// that one too: what a tree only leads to stays out, and so does a
+    /// directory that is not there.
+    #[test]
+    fn a_way_out_of_a_worktree_is_judged_where_it_leads() {
+        let b = a_box_whose_checkouts_moved();
+        let tree = b.worktree(b.base.join("old/agent-worktrees/a4/schemas"));
+        assert_eq!(b.scope(&tree), [Some("agent-worktree"); 2]);
+        let outside = b.base.join("home/somebody");
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, tree.join("link")).unwrap();
+        for dir in [
+            tree.join("link"),
+            tree.join("../../../../home/somebody"),
+            tree.join("not-there"),
+        ] {
+            assert_eq!(b.scope(&dir), [None; 2], "{dir:?}");
+        }
+    }
+
+    /// The fences production calls read the worktree roots themselves, the one
+    /// a variable names included. They read the workspace root too, from where
+    /// this test binary lies or, if that is in no checkout, from the current
+    /// directory, and the fixture sets neither: with the temp dir beneath that
+    /// root, its rule answers first.
+    #[test]
+    fn the_production_fences_admit_an_allocated_worktree() {
+        let amb = crate::test_env::isolated_ambient();
+        std::env::remove_var("COORD_WORKTREE_ROOT");
+        std::env::set_var("QONTINUI_WORKTREE_ROOT", amb.dir().join("named"));
+        for allocation in [
+            amb.root().join("agent-worktrees/a5"),
+            amb.dir().join("named/a8"),
+        ] {
+            let tree = linked_worktree(&amb.root(), allocation.join("schemas"));
+            let beside = allocation.join("notes");
+            std::fs::create_dir_all(&beside).unwrap();
+            let (tree, beside) = (tree.to_string_lossy(), beside.to_string_lossy());
+            let inside = crate::mcp::shared::current_project_path()
+                .is_some_and(|workspace| super::is_within(&tree, &workspace));
+            let (of_tree, of_beside) = if inside {
+                (Some("workspace-root"), Some("workspace-root"))
+            } else {
+                (Some("agent-worktree"), None)
+            };
+            let pinned = super::TrustArm::Pinned(None);
+            assert_eq!(super::workspace_trust_scope(&tree, &pinned), of_tree);
+            assert_eq!(super::add_dir_trust_scope(&tree, &pinned), of_tree);
+            assert_eq!(super::workspace_trust_scope(&beside, &pinned), of_beside);
+            // The mint for every known account asks no dial, so it stays where
+            // it was.
+            let later = super::TrustArm::AccountChosenLater;
+            assert_eq!(super::workspace_trust_scope(&tree, &later), of_beside);
+            assert_eq!(super::add_dir_trust_scope(&tree, &later), of_beside);
+        }
+    }
+}
+
 /// Coord finding `9089767f`: the runner's own looping-agent home dirs live
 /// under the runner data dir, OUTSIDE the workspace root, and the scope fence
 /// used to skip the trust gate for them silently.
@@ -3592,17 +3910,17 @@ mod looping_agent_home_scope_tests {
         let ws = workspace.to_string_lossy().to_string();
 
         assert_eq!(
-            trust_scope_for(&home.to_string_lossy(), Some(&ws), &la_root),
+            trust_scope_for(&home.to_string_lossy(), Some(&ws), Vec::new, &la_root),
             Some("looping-agent-home")
         );
         // Even with no workspace root resolved at all.
         assert_eq!(
-            trust_scope_for(&home.to_string_lossy(), None, &la_root),
+            trust_scope_for(&home.to_string_lossy(), None, Vec::new, &la_root),
             Some("looping-agent-home")
         );
         // The workspace itself keeps its own rule.
         assert_eq!(
-            trust_scope_for(&ws, Some(&ws), &la_root),
+            trust_scope_for(&ws, Some(&ws), Vec::new, &la_root),
             Some("workspace-root")
         );
     }
@@ -3621,20 +3939,20 @@ mod looping_agent_home_scope_tests {
         let ws = workspace.to_string_lossy().to_string();
 
         assert_eq!(
-            trust_scope_for(&relay.to_string_lossy(), Some(&ws), &la_root),
+            trust_scope_for(&relay.to_string_lossy(), Some(&ws), Vec::new, &la_root),
             None
         );
         assert_eq!(
-            trust_scope_for(&evil.to_string_lossy(), Some(&ws), &la_root),
+            trust_scope_for(&evil.to_string_lossy(), Some(&ws), Vec::new, &la_root),
             None
         );
         assert_eq!(
-            trust_scope_for(&runner.to_string_lossy(), Some(&ws), &la_root),
+            trust_scope_for(&runner.to_string_lossy(), Some(&ws), Vec::new, &la_root),
             None
         );
         // The looping-agents root itself is not an agent home.
         assert_eq!(
-            trust_scope_for(&la_root.to_string_lossy(), Some(&ws), &la_root),
+            trust_scope_for(&la_root.to_string_lossy(), Some(&ws), Vec::new, &la_root),
             None
         );
     }

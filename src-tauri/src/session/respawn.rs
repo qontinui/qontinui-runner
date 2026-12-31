@@ -1046,6 +1046,10 @@ async fn materialize(
             .await
             .map_err(RespawnError::Spawn)?;
 
+    // 4c. The tenant's dial, for the seam's trust gate. Read BEFORE step 5's
+    //     gate, so that this read does not follow its release.
+    let dial_read = crate::claude_session::trust_gate::warm_dial().await;
+
     // 5. The per-session account-hop budget, shared with the automatic
     //    migration path — `MIGRATION_CAP` (3) per Claude session per 24h. A
     //    respawn is another account hop for the same session, so it draws on the
@@ -1129,6 +1133,7 @@ async fn materialize(
     .await;
     let mut effects = ReceiverRespawn {
         first_bin: Some(first_bin),
+        dial_read,
         app,
         terminal_manager,
         session_registry,
@@ -1326,6 +1331,7 @@ fn proven_terminal(
 struct ReceiverRespawn<'a> {
     /// The binary resolved before the cap slot was spent, for the first spawn.
     first_bin: Option<String>,
+    dial_read: crate::claude_session::trust_gate::DialRead,
     app: tauri::AppHandle,
     terminal_manager: Arc<crate::terminal::TerminalManager>,
     session_registry: Arc<SessionRegistry>,
@@ -1407,6 +1413,7 @@ impl crate::terminal::respawn_liveness::RespawnEffects for ReceiverRespawn<'_> {
                 origin: crate::coord_drain_state::SpawnOrigin::Respawn,
                 policy_tenant,
             },
+            self.dial_read,
         )
         .map_err(crate::terminal::respawn_launch::SpawnNextError::Spawn)
     }

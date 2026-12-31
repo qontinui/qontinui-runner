@@ -254,7 +254,7 @@ pub(crate) fn explicit_trust_for(
     config_file: Option<&Path>,
 ) -> Option<ExplicitTrustPrecondition> {
     let root = workspace_trust::git_root(&std::fs::canonicalize(cwd).ok()?)?;
-    let dot_git = std::fs::read_to_string(root.join(".git")).ok()?;
+    let dot_git = workspace_trust::read_git_link(&root.join(".git")).ok()?;
     let admin = dot_git
         .lines()
         .find_map(|l| l.trim().strip_prefix("gitdir:"))?

@@ -1461,7 +1461,7 @@ async fn resume_in_place(record: &TerminalSessionRecord) -> Result<String, Strin
 
     let dead_pane_listed = || terminal_manager.get(&record.terminal_id).is_some();
     let give_up_at = tokio::time::Instant::now() + RESUME_WAIT_DEADLINE;
-    let (_in_flight, released) = loop {
+    let (_in_flight, released, dial_read) = loop {
         if crate::drain::is_draining() {
             return Err("the runner is draining".to_string());
         }
@@ -1473,6 +1473,9 @@ async fn resume_in_place(record: &TerminalSessionRecord) -> Result<String, Strin
         if let Some(why) = resume_overtaken(&store, record, dead_pane_listed()) {
             return Err(why.to_string());
         }
+        // The tenant's dial, for the seam's trust gate. Read BEFORE the gate,
+        // so that this read does not follow its release.
+        let dial_read = crate::claude_session::trust_gate::warm_dial().await;
         // Asked before the gate, so a pass that could not claim takes no slot.
         let (waiting_for, wait) = if super::in_flight::is_in_flight(id) {
             (
@@ -1490,7 +1493,7 @@ async fn resume_in_place(record: &TerminalSessionRecord) -> Result<String, Strin
             {
                 Ok(released) => {
                     match super::in_flight::SessionInFlight::claim(id, CRASH_RESUME_HOLDER) {
-                        Ok(claim) => break (claim, released),
+                        Ok(claim) => break (claim, released, dial_read),
                         Err(holder) => {
                             released.refund();
                             (holder.to_string(), RESUME_WAIT_RECHECK)
@@ -1533,6 +1536,7 @@ async fn resume_in_place(record: &TerminalSessionRecord) -> Result<String, Strin
     let spawn_since = crate::session::run_record_emitter::spawn_clock_ms();
     let mut effects = CrashResume {
         first_bin: Some(first_bin),
+        dial_read,
         app,
         terminal_manager: terminal_manager.clone(),
         session_registry,
@@ -1620,6 +1624,7 @@ const CRASH_RESUME_ORIGIN: crate::coord_drain_state::SpawnOrigin =
 struct CrashResume<'a> {
     /// The binary resolved before the pace slot was taken, for the first spawn.
     first_bin: Option<String>,
+    dial_read: crate::claude_session::trust_gate::DialRead,
     app: tauri::AppHandle,
     terminal_manager: Arc<crate::terminal::TerminalManager>,
     session_registry: Arc<crate::session::SessionRegistry>,
@@ -1756,6 +1761,7 @@ impl crate::terminal::respawn_liveness::RespawnEffects for CrashResume<'_> {
                 origin: CRASH_RESUME_ORIGIN,
                 policy_tenant,
             },
+            self.dial_read,
         )
         .map_err(SpawnNextError::Spawn)?;
         self.current = Some(pane.terminal_id.clone());

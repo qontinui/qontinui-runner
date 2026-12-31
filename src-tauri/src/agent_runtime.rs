@@ -10936,8 +10936,8 @@ async fn run_continuation_terminal(
         // The PTY seam derives workspace trust for the pinned account through the
         // trust gate's SYNC door, which can only read the dial cache. Warm it here,
         // from the one async context on this path, so that decision is made on the
-        // tenant's dial rather than on a cold cache (which would withhold the mint
-        // and leave an unattended, interactive `claude` facing the trust dialog).
+        // tenant's dial rather than on a cold cache (which would withhold the mint,
+        // and on a terminal that can refuse the spawn).
         // BEFORE the gate below: a cold warm can take seconds, and nothing slow may
         // sit between the gate's release and the PTY. A snapshot that ages past its
         // TTL during a hold is still the tenant's answer (`Stale`), not a cold one.
