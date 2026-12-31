@@ -204,7 +204,7 @@ use qontinui_runner_lib::wind_down::{self, WindDownView};
 /// What the subtree cross-reference structurally cannot see. Emitted verbatim
 /// on every response so a reader is never invited to infer omniscience from a
 /// confident-looking count.
-pub const BOUNDARY: &str = "counts `claude` PROCESSES in this runner's inclusive process subtree and in every PTY holder pane's process tree (see `holder_sessions`) — each process, so a nested subagent counts alongside the agent that spawned it (`nestedUnderClaude` marks those, and `root_count` excludes them); a session doing non-`claude` work, or a child that escaped the subtree, is not represented; `cwd` is read from `/proc/<pid>/cwd` and is null on Windows and for any pid whose link could not be resolved; `hasLiveChildren` is a hint that a child process signalling WORK is attached right now (a shell, a nested agent CLI, an unreadable image, or any child spawned after the session's first 60 s — a stdio MCP server the session started at boot is infrastructure and does not count), never a verdict that a session is busy or idle, and is null when the snapshot never enumerated that pid — null means UNCOMPUTABLE, never \"no children\"; `sessionStatus` is the coord WORK axis (`coord.sessions.session_status`), read fresh per request from `GET /coord/sessions/work-status` — a session marked `finished` is DISCOUNTED from `blocking` but its `claude` PROCESS IS STILL RUNNING, still holds memory, and will still be killed by a restart, so `finished` means \"no work worth protecting\", NEVER \"not running\"; `sessionStatusSince` is when coord's row entered that `sessionStatus` (coord's `state_started_at`, served as `since`), in unix MILLISECONDS — for `finished` it is coord's finish time, which a later finish moves again ONLY on a coord build carrying plan `2026-10-23-coord-records-a-session-finished-but-not-when-so-a-revival-cannot-be-told-from-a-re-finish` Phase 2 (an older coord moves it only when the status actually changes, so after a re-finish of a row coord still reads `finished` it can lag the runner's `finishedAt`) — and it is null wherever `sessionStatus` is null and wherever coord served no `since`, null meaning UNKNOWN, never \"now\"; it is coord's time BESIDE the runner's own `finishedAt` marker, never a replacement for it; every other status, an unreadable coord, an absent row, an unset axis, an unrecognised value, an ambiguous process->session mapping and every non-terminal-hosted process all count as BLOCKING; a NESTED subagent `claude` is never discounted by its ancestor's declaration (nobody declared IT finished), and a live `claude` whose own lifecycle record has no live terminal at all is invisible to this join and is attributed to whichever live terminal's subtree contains it, or to none; `windDown` (on each top-level terminal-hosted process) and `windDownCandidates` are a wind-down eligibility report — whether a session is still working is decided by Claude Code's own `sessions/<pid>.json` status (only `idle` can close; `busy`, `waiting`, `shell` and an absent or unreadable record are `record_busy` / `record_waiting` / `record_shell` / `record_unknown`), the screen only VETOES a close on an unsent draft, an open dialog or no prompt (`prompt_not_ready`), and the grace runs from the transcript's last message (`transcript_age_unknown` when it cannot be read); `windDown.idleEvidence` names which clause of the screen's turn-complete heuristic made the grid read busy (`indicator:<constant>`, `glyph:<char>`, `no_prompt`, `cursor_above_prompt`, `generation_moved`) whenever it does, beside whatever `reason` decided, and is null for an idle or unobservable grid; it is a matched constant, never screen text, and never a `reason` — but any value except `generation_moved` also holds the drain arm's own attempt, which types `/exit` only past that same heuristic; THIS ENDPOINT closes nothing, but the drain arm of the wind-down executor acts on the same verdict WHILE COORD HOLDS THIS DEVICE DRAINED — it presents no close authority, so a live `claude` refuses it (`no_close_authority`); the tab of a finished session is closed by another rule, on facts of its own and with NO drain at all, and nothing in `windDown` says when: `GET /sessions/closing` lists every finished session that is still open and what holds it; `windDown` and `windDownCandidates` are computed whether or not the runner is drained, and the drain arm's own gates (the drain, a wall-clock-jump quarantine, a per-tick close budget, that refusal, and the screen heuristic `windDown.idleEvidence` reports) are NOT reflected in `eligibility`, so `eligible` is a candidacy and never a prediction; `windDown.custody` is on every session that reported finished and on no other: what the last pass over the finished sessions found in that session's OWN worktrees, never a probe made by this request — `clean`, `dirty` (files or commits exist only on this computer) or `unknown` (a worktree could not be read, or nobody has judged them since the session finished), the last two with reason `own_unsaved_work`, and `judgedAt` is when that pass ended, null when none has since the runner started — absent means \"not finished\", never \"clean\"; and an `eligible` session's `since` is the latest of its transcript's last message, its last sideband report, its `finished` declaration, the last time THIS PROCESS saw its screen change (or first observed it, so a full grace always passes after a runner start) and the last input written to its PTY; `live_claude.by_activity` classifies the same `total` processes as working / idle / stale / unknown from the pane observation where decisive, else Claude Code's internal `sessions/<pid>.json` record (a `busy`/`shell` status is `working` only with a transcript message in the last 30 min, else `stale`) — it is REPORT-ONLY, the verdict never reads it, an `idle` session still dies on a restart, and a missing, unparseable, ambiguous or unrecognised record is `unknown`, never `idle`; `holder_sessions` adds what the PTY-holder census sees — a pane's `claude` is counted even when its holder has left this runner's subtree, a holder that holds its lock but does not answer within the census deadline is `unknown` and one with no common protocol version is `incompatible`, and each such PANE blocks a restart whatever processes it shows (`live_claude.holder_unresolved_panes`); `safe_to_restart` (unchanged) does NOT treat a holder pane as surviving a restart — the ONE exception is a HANDOFF restart (a graceful close that DETACHES holder panes instead of killing them), reported separately as `safe_with_handoff`: each pane's `handoff` is `survivable` only for a live, answering holder whose `protection` was OBSERVED as `protected` (Linux: its own `qontinui-pty-holder-*.scope` or no systemd unit; Windows and macOS: by spawn-route construction), `killed` with `handoffReason` `unprotected_cgroup` for a holder inside a systemd unit cgroup and `holder_dead` for a dead holder's still-running child, `unknown` (`unresolved_holder` / `protection_unknown`) whenever nothing proves it, and an unknown is NEVER counted survivable; `safe_with_handoff` is `true` when `safe_to_restart` is, or when every holder pane is survivable (or has no process), `terminal_sessions.killed_by_handoff_blocking` (the in-process panes' `claude`s whose session is not `finished` — discounted exactly as `blocking` discounts; `terminal_sessions.killed_by_handoff` is the full count of in-process `claude`s, which no handoff can keep) is 0, and the headless, AI and unclassified planes are empty and no process is `live_claude.undecided` — `null` whenever the verdict is UNKNOWN; it describes a handoff restart ONLY: an ordinary restart, a crash, or a supervisor kill still takes every pane down, and a handed-off pane is kept only if the next build adopts it; a `claude` is a process whose image is `claude` OR one Claude Code's session registry (`sessions/<pid>.json`) names, whatever its image, so an npm-installed `claude` (`node … cli.js`) counts — and a process whose image could be one (`node`, `nodejs`, `bun`, or unreadable) that the registry could not settle is `live_claude.undecided`: counted in `total` and `blocking`, in no plane, and never read as absent; an npm-installed `claude` NESTED under a native `claude` is not looked up in the registry (that skip spares an environment read for every `npx` server under every native `claude`), so it is not counted as a process of its own — its native ancestor is, and still blocks a restart unless its session is `finished`; `unattendedGateHeld` counts unattended spawns waiting inside the unattended spawn gate right now, held for load or for their pace slot (nothing waits there for coord's drain: every site reads the drain before the gate, and work coord already dispatched runs through a drain that arms while it waits) — work waiting to spawn (a continuation already holds its coord claim and often a worktree) that is not a session yet and so appears in no plane above — and blocks a restart while it is above 0, making `safe_with_handoff` false too (a handoff restart drops it as well)";
+pub const BOUNDARY: &str = "counts `claude` PROCESSES in this runner's inclusive process subtree and in every PTY holder pane's process tree (see `holder_sessions`) — each process, so a nested subagent counts alongside the agent that spawned it (`nestedUnderClaude` marks those, and `root_count` excludes them); a session doing non-`claude` work, or a child that escaped the subtree, is not represented; `cwd` is read from `/proc/<pid>/cwd` and is null on Windows and for any pid whose link could not be resolved; `hasLiveChildren` is a hint that a child process signalling WORK is attached right now (a shell, a nested agent CLI, an unreadable image, or any child spawned after the session's first 60 s — a stdio MCP server the session started at boot is infrastructure and does not count), never a verdict that a session is busy or idle, and is null when the snapshot never enumerated that pid — null means UNCOMPUTABLE, never \"no children\"; `sessionStatus` is the coord WORK axis (`coord.sessions.session_status`), read fresh per request from `GET /coord/sessions/work-status` — a session marked `finished` is DISCOUNTED from `blocking` but its `claude` PROCESS IS STILL RUNNING, still holds memory, and will still be killed by a restart, so `finished` means \"no work worth protecting\", NEVER \"not running\"; `sessionStatusSince` is when coord's row entered that `sessionStatus` (coord's `state_started_at`, served as `since`), in unix MILLISECONDS — for `finished` it is coord's finish time, which a later finish moves again ONLY on a coord build carrying plan `2026-10-23-coord-records-a-session-finished-but-not-when-so-a-revival-cannot-be-told-from-a-re-finish` Phase 2 (an older coord moves it only when the status actually changes, so after a re-finish of a row coord still reads `finished` it can lag the runner's `finishedAt`) — and it is null wherever `sessionStatus` is null and wherever coord served no `since`, null meaning UNKNOWN, never \"now\"; it is coord's time BESIDE the runner's own `finishedAt` marker, never a replacement for it; every other status, an unreadable coord, an absent row, an unset axis, an unrecognised value, an ambiguous process->session mapping and every non-terminal-hosted process all count as BLOCKING; a NESTED subagent `claude` is never discounted by its ancestor's declaration (nobody declared IT finished), and a live `claude` whose own lifecycle record has no live terminal at all is invisible to this join and is attributed to whichever live terminal's subtree contains it, or to none; `windDown` (on each top-level terminal-hosted process) and `windDownCandidates` are a wind-down eligibility report — whether a session is still working is decided by Claude Code's own `sessions/<pid>.json` status (only `idle` can close; `busy`, `waiting`, `shell` and an absent or unreadable record, one of another session, or one whose process could not be verified, are `record_busy` / `record_waiting` / `record_shell` / `record_unknown`), the screen only VETOES a close on an unsent draft, an open dialog or no prompt (`prompt_not_ready`), and the grace runs from the transcript's last message (`transcript_age_unknown` when it cannot be read); `windDown.idleEvidence` names which clause of the screen's turn-complete heuristic made the grid read busy (`indicator:<constant>`, `glyph:<char>`, `no_prompt`, `cursor_above_prompt`, `generation_moved`) whenever it does, beside whatever `reason` decided, and is null for an idle or unobservable grid; it is a matched constant, never screen text, and never a `reason` — but any value except `generation_moved` also holds the drain arm's own attempt, which types `/exit` only past that same heuristic; THIS ENDPOINT closes nothing, but the drain arm of the wind-down executor acts on the same verdict WHILE COORD HOLDS THIS DEVICE DRAINED — it presents no close authority, so a live `claude` refuses it (`no_close_authority`); the tab of a finished session is closed by another rule, on facts of its own and with NO drain at all, and nothing in `windDown` says when: `GET /sessions/closing` lists every finished session that is still open and what holds it; `windDown` and `windDownCandidates` are computed whether or not the runner is drained, and the drain arm's own gates (the drain, a wall-clock-jump quarantine, a per-tick close budget, that refusal, and the screen heuristic `windDown.idleEvidence` reports) are NOT reflected in `eligibility`, so `eligible` is a candidacy and never a prediction; `windDown.custody` is on every session that reported finished and on no other: what the last pass over the finished sessions found in that session's OWN worktrees, never a probe made by this request — `clean`, `dirty` (files or commits exist only on this computer) or `unknown` (a worktree could not be read, or nobody has judged them since the session finished), the last two with reason `own_unsaved_work`, and `judgedAt` is when that pass ended, null when none has since the runner started — absent means \"not finished\", never \"clean\"; and an `eligible` session's `since` is the latest of its transcript's last message, its last sideband report, its `finished` declaration, the last time THIS PROCESS saw its screen change (or first observed it, so a full grace always passes after a runner start) and the last input written to its PTY; `live_claude.by_activity` classifies the same `total` processes as working / idle / stale / unknown from the pane observation where decisive, else Claude Code's internal `sessions/<pid>.json` record (a `busy`/`shell` status is `working` only with a transcript message in the last 30 min, else `stale`) — it is REPORT-ONLY, the verdict never reads it, an `idle` session still dies on a restart, and a missing, unparseable, ambiguous or unrecognised record is `unknown`, never `idle`; `holder_sessions` adds what the PTY-holder census sees — a pane's `claude` is counted even when its holder has left this runner's subtree, a holder that holds its lock but does not answer within the census deadline is `unknown` and one with no common protocol version is `incompatible`, and each such PANE blocks a restart whatever processes it shows (`live_claude.holder_unresolved_panes`); `safe_to_restart` (unchanged) does NOT treat a holder pane as surviving a restart — the ONE exception is a HANDOFF restart (a graceful close that DETACHES holder panes instead of killing them), reported separately as `safe_with_handoff`: each pane's `handoff` is `survivable` only for a live, answering holder whose `protection` was OBSERVED as `protected` (Linux: its own `qontinui-pty-holder-*.scope` or no systemd unit; Windows and macOS: by spawn-route construction), `killed` with `handoffReason` `unprotected_cgroup` for a holder inside a systemd unit cgroup and `holder_dead` for a dead holder's still-running child, `unknown` (`unresolved_holder` / `protection_unknown`) whenever nothing proves it, and an unknown is NEVER counted survivable; `safe_with_handoff` is `true` when `safe_to_restart` is, or when every holder pane is survivable (or has no process), `terminal_sessions.killed_by_handoff_blocking` (the in-process panes' `claude`s whose session is not `finished` — discounted exactly as `blocking` discounts; `terminal_sessions.killed_by_handoff` is the full count of in-process `claude`s, which no handoff can keep) is 0, and the headless, AI and unclassified planes are empty and no process is `live_claude.undecided` — `null` whenever the verdict is UNKNOWN; it describes a handoff restart ONLY: an ordinary restart, a crash, or a supervisor kill still takes every pane down, and a handed-off pane is kept only if the next build adopts it; a `claude` is a process whose image is `claude` OR one Claude Code's session registry (`sessions/<pid>.json`) names, whatever its image, so an npm-installed `claude` (`node … cli.js`) counts — and a process whose image could be one (`node`, `nodejs`, `bun`, or unreadable) that the registry could not settle is `live_claude.undecided`: counted in `total` and `blocking`, in no plane, and never read as absent; an npm-installed `claude` NESTED under a native `claude` is not looked up in the registry (that skip spares an environment read for every `npx` server under every native `claude`), so it is not counted as a process of its own — its native ancestor is, and still blocks a restart unless its session is `finished`; `unattendedGateHeld` counts unattended spawns waiting inside the unattended spawn gate right now, held for load or for their pace slot (nothing waits there for coord's drain: every site reads the drain before the gate, and work coord already dispatched runs through a drain that arms while it waits) — work waiting to spawn (a continuation already holds its coord claim and often a worktree) that is not a session yet and so appears in no plane above — and blocks a restart while it is above 0, making `safe_with_handoff` false too (a handoff restart drops it as well)";
 
 /// `drain.covers` — the constant, honest scope of `POST /drain`.
 ///
@@ -965,12 +965,6 @@ pub fn pane_observations_by_pid(
         .collect()
 }
 
-/// How long the Claude Code record read may take before every undecided
-/// process is reported `unknown`. `/restart-readiness` is polled on every Stop
-/// turn under a short client timeout; a slow disk must cost the activity
-/// split, never the verdict's availability.
-pub const RECORD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-
 /// Set while a Claude Code record read is running. See
 /// [`gather_activity_evidence`].
 pub static RECORD_READ_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -1018,7 +1012,10 @@ fn pids_needing_a_record(
 /// processes it does not cover are read again, from `config_dirs()` — called
 /// inside the blocking section — off the executor and bounded by
 /// `read_timeout`. A read that fails or times out costs those records — the
-/// processes read `unknown`, never `idle`.
+/// processes read `unknown`, never `idle`. So does a `read_timeout` of zero, for
+/// which no read is started: production passes what the pass's own read left of
+/// its budget (`FreshPass::record_read_left`), so the endpoint never waits for
+/// two full ones.
 /// `proc_start` is [`claude_activity::proc_start_ticks`] in production.
 ///
 /// `in_flight` admits ONE read at a time: while a read (even an abandoned,
@@ -1045,7 +1042,7 @@ where
         .collect();
     let mut records = prior;
     if !pids.is_empty() {
-        let read = claude_activity::read_records_bounded(in_flight, read_timeout, move || {
+        let read = move || {
             let config_dirs = config_dirs();
             let readings = claude_activity::read_records(
                 &config_dirs,
@@ -1061,8 +1058,12 @@ where
             // unknown.
             UNLISTABLE_SESSIONS_LOG.observe(&config_dirs, &readings.unlistable);
             readings.by_pid
-        })
-        .await;
+        };
+        let read = if read_timeout.is_zero() {
+            Err(claude_activity::RecordReadMiss::TimedOut)
+        } else {
+            claude_activity::read_records_bounded(in_flight, read_timeout, read).await
+        };
         match read {
             Ok(read) => records.extend(read),
             Err(miss) => tracing::warn!(
@@ -1695,6 +1696,7 @@ pub async fn compute_restart_readiness(state: &Arc<ApiState>) -> RestartReadines
         status_fetch,
         observed,
         records: wind_down_records,
+        record_read_left,
         unknowns: pass_unknowns,
     } = fresh;
     // `windDown.custody`: what the last pass over the finished sessions found.
@@ -1712,7 +1714,8 @@ pub async fn compute_restart_readiness(state: &Arc<ApiState>) -> RestartReadines
     // wind-down verdicts — no second look at any pane. The record half reuses
     // the records that pass read (with `busy`/`shell` tails too) and reads
     // Claude Code's `sessions/<pid>.json` only for the undecided processes it
-    // did not cover, off the executor and under `RECORD_READ_TIMEOUT`.
+    // did not cover, off the executor and within what that read left of its
+    // budget.
     let activity_evidence = match pass.as_ref() {
         Some(p) => {
             gather_activity_evidence(
@@ -1725,7 +1728,7 @@ pub async fn compute_restart_readiness(state: &Arc<ApiState>) -> RestartReadines
                     )
                 },
                 claude_activity::proc_start_ticks,
-                RECORD_READ_TIMEOUT,
+                record_read_left,
                 &RECORD_READ_IN_FLIGHT,
             )
             .await
@@ -4368,6 +4371,7 @@ mod tests {
             status_updated_at_ms: None,
             last_message_ms: msg_age_min.map(|m| ACT_NOW - m * 60_000),
             session_id: None,
+            identity_checked: true,
         })
     }
 
@@ -4614,6 +4618,9 @@ mod tests {
         .unwrap();
     }
 
+    /// A read budget no test comes near.
+    const RECORD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
     fn kernel_agrees(_: u32) -> Option<String> {
         Some("77".to_string())
     }
@@ -4801,17 +4808,12 @@ mod tests {
 
     /// L2: a record read that overruns its budget costs the records — every
     /// undecided process reads `unknown`, never `idle` — and the sum holds.
-    /// The kernel read sleeps ONCE, so the abandoned thread ends promptly.
+    /// The read ends only when `release` is dropped, so it cannot win the race
+    /// against the deadline on a loaded machine.
     #[tokio::test]
     async fn a_record_read_that_times_out_leaves_every_undecided_process_unknown() {
         static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-        static SLEPT: AtomicBool = AtomicBool::new(false);
-        fn slow_once(_: u32) -> Option<String> {
-            if !SLEPT.swap(true, Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
-            Some("77".to_string())
-        }
+        let (release, held) = std::sync::mpsc::channel::<()>();
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join(".claude-x");
         for pid in 1..=9 {
@@ -4822,12 +4824,16 @@ mod tests {
             &report,
             &ObservedInputs::default(),
             HashMap::new(),
-            move || vec![dir],
-            slow_once,
+            move || {
+                let _ = held.recv();
+                vec![dir]
+            },
+            kernel_agrees,
             std::time::Duration::from_millis(20),
             &IN_FLIGHT,
         )
         .await;
+        drop(release);
         assert!(evidence.records.is_empty());
         let totals = live_claude_totals_observed(&report, &evidence);
         assert_eq!(
@@ -4839,6 +4845,37 @@ mod tests {
         );
     }
 
+    /// The pass's own read left nothing of the budget: no second read is
+    /// started, and the undecided processes read `unknown`.
+    #[tokio::test]
+    async fn no_record_read_is_started_on_a_spent_budget() {
+        static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+        static CONSULTED: AtomicBool = AtomicBool::new(false);
+        let report = activity_report();
+        let evidence = gather_activity_evidence(
+            &report,
+            &ObservedInputs::default(),
+            HashMap::new(),
+            || -> Vec<PathBuf> {
+                CONSULTED.store(true, Ordering::SeqCst);
+                Vec::new()
+            },
+            kernel_agrees,
+            std::time::Duration::ZERO,
+            &IN_FLIGHT,
+        )
+        .await;
+        assert!(!CONSULTED.load(Ordering::SeqCst));
+        assert!(!IN_FLIGHT.load(Ordering::SeqCst));
+        assert!(evidence.records.is_empty());
+        assert_eq!(
+            live_claude_totals_observed(&report, &evidence)
+                .by_activity
+                .unknown,
+            9
+        );
+    }
+
     /// N2: while an abandoned read is still running, a new call does NOT
     /// start another (that would leak a blocking thread per poll on a hung
     /// filesystem) — it reports `unknown` — and once the read ends, reads
@@ -4846,13 +4883,6 @@ mod tests {
     #[tokio::test]
     async fn only_one_record_read_is_in_flight_at_a_time() {
         static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-        static SLEPT: AtomicBool = AtomicBool::new(false);
-        fn slow_once(_: u32) -> Option<String> {
-            if !SLEPT.swap(true, Ordering::SeqCst) {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-            }
-            Some("77".to_string())
-        }
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join(".claude-x");
         for pid in 1..=9 {
@@ -4864,7 +4894,7 @@ mod tests {
             report: &TrackingHealthReport,
             observed: &ObservedInputs,
             dir: &std::path::Path,
-            kernel: fn(u32) -> Option<String>,
+            held: Option<std::sync::mpsc::Receiver<()>>,
             timeout_ms: u64,
         ) -> ActivityEvidence {
             gather_activity_evidence(
@@ -4873,17 +4903,23 @@ mod tests {
                 HashMap::new(),
                 {
                     let dir = dir.to_path_buf();
-                    move || vec![dir]
+                    move || {
+                        if let Some(held) = held {
+                            let _ = held.recv();
+                        }
+                        vec![dir]
+                    }
                 },
-                kernel,
+                kernel_agrees,
                 std::time::Duration::from_millis(timeout_ms),
                 &IN_FLIGHT,
             )
             .await
         }
 
-        // 1. Times out; its blocking read is still running.
-        assert!(gather(&report, &observed, &dir, slow_once, 20)
+        // 1. Times out; its blocking read runs until `release` is dropped.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert!(gather(&report, &observed, &dir, Some(held), 20)
             .await
             .records
             .is_empty());
@@ -4892,8 +4928,8 @@ mod tests {
             "the abandoned read holds the slot"
         );
 
-        // 2. Skipped outright, even with a fast kernel and a generous budget.
-        let skipped = gather(&report, &observed, &dir, kernel_agrees, 3_000).await;
+        // 2. Skipped outright, even with a generous budget.
+        let skipped = gather(&report, &observed, &dir, None, 3_000).await;
         assert!(skipped.records.is_empty());
         assert_eq!(
             live_claude_totals_observed(&report, &skipped)
@@ -4903,12 +4939,13 @@ mod tests {
         );
 
         // 3. Once the abandoned read finishes, the slot is free again.
+        drop(release);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while IN_FLIGHT.load(Ordering::SeqCst) {
             assert!(std::time::Instant::now() < deadline, "the read never ended");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
-        let resumed = gather(&report, &observed, &dir, kernel_agrees, 3_000).await;
+        let resumed = gather(&report, &observed, &dir, None, 3_000).await;
         assert_eq!(resumed.records.len(), 9);
         assert_eq!(
             live_claude_totals_observed(&report, &resumed)
