@@ -848,12 +848,9 @@ impl PgDb {
 
         // pgvector is OPTIONAL, but NOT because the schema is free of it.
         //
-        // `schema.pg.sql.generated` declares SEVEN `public.vector(...)` columns
-        // across FOUR tables — `coord.memory_records.embedding`,
-        // `project.domain_knowledge.content_embedding`, three on
-        // `project.execution_issues`, and two on `project.project_embeddings` —
-        // and FOUR indexes over them: one `hnsw` on `coord.memory_records` plus
-        // three `ivfflat` on the `project.*` tables.
+        // `schema.pg.sql.generated` declares `public.vector(...)` columns, on
+        // `coord.memory_records` and `project.project_embeddings` among others,
+        // and pgvector indexes over some of them.
         //
         // What makes the extension optional is that the EMBEDDED arm rewrites
         // all of it: `embedded_pg::apply_canonical_schema` maps those column
