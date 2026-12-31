@@ -163,7 +163,7 @@ pub(super) struct Since {
     pub row: Option<Row>,
     pub question_open: Read<bool>,
     pub in_a_turn: Read<bool>,
-    pub last_turn_opened: Option<Ms>,
+    pub last_turn_opened: Read<Option<Ms>>,
 }
 
 /// What becomes of a refused report.
@@ -199,8 +199,10 @@ impl Refused {
             Read::Unread if patient => return Next::Wait,
             Read::Known(false) | Read::Unread => {}
         }
-        if since.last_turn_opened.is_some_and(after) {
-            return Next::TakenBack;
+        match since.last_turn_opened {
+            Read::Known(Some(opened)) if after(opened) => return Next::TakenBack,
+            Read::Unread if patient => return Next::Wait,
+            Read::Known(_) | Read::Unread => {}
         }
         match since.question_open {
             Read::Known(true) => Next::WaitsForTheOperator,

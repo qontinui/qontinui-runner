@@ -157,7 +157,7 @@ fn ended() -> Since {
         }),
         question_open: Read::Known(false),
         in_a_turn: Read::Known(false),
-        last_turn_opened: Some(AT - 2 * MINUTE),
+        last_turn_opened: Read::Known(Some(AT - 2 * MINUTE)),
     }
 }
 
@@ -202,7 +202,7 @@ fn it_is_over_once_the_session_has_reported_again() {
 
 #[test]
 fn a_later_turn_takes_it_back_and_a_question_keeps_it_open() {
-    let opened = |s: &mut Since| s.last_turn_opened = Some(AT + 30 * SECOND);
+    let opened = |s: &mut Since| s.last_turn_opened = Read::Known(Some(AT + 30 * SECOND));
     assert_eq!(next(opened), Next::TakenBack);
     let asked = |s: &mut Since| s.question_open = Read::Known(true);
     assert_eq!(next(asked), Next::WaitsForTheOperator);
@@ -210,8 +210,9 @@ fn a_later_turn_takes_it_back_and_a_question_keeps_it_open() {
 
 #[test]
 fn what_stays_unreadable_is_taken_after_two_hours() {
-    let unread: [fn(&mut Since); 2] = [
+    let unread: [fn(&mut Since); 3] = [
         |s| s.in_a_turn = Read::Unread,
+        |s| s.last_turn_opened = Read::Unread,
         |s| s.question_open = Read::Unread,
     ];
     for unread in unread {
