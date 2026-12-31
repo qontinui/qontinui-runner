@@ -324,6 +324,10 @@ pub struct AgenticVerificationResult {
     pub total_tokens: Option<u64>,
     /// Total cost in USD across all iterations (if available).
     pub total_cost_usd: Option<f64>,
+    /// Why the loop stopped for cost, or `None`. The final state was not
+    /// checked, so a set reason is never a pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_stop_reason: Option<String>,
 }
 
 impl AgenticVerificationResult {
@@ -331,7 +335,7 @@ impl AgenticVerificationResult {
     pub fn to_loop_result(&self) -> crate::unified_workflow_executor::LoopResult {
         crate::unified_workflow_executor::LoopResult {
             iterations_run: self.iterations_run,
-            verification_passed: self.goal_achieved,
+            verification_passed: self.goal_achieved && self.cost_stop_reason.is_none(),
             max_iterations_reached: self.max_iterations_reached,
             critical_failure: self.unreachable,
             was_stopped: self.was_stopped,
@@ -358,8 +362,11 @@ impl AgenticVerificationResult {
                     agentic_phase_success: if ir.worker_ran {
                         // Refused is a semantic failure of the worker action too —
                         // the action didn't interact with the intended target.
+                        // A worker that stopped for cost did not succeed either,
+                        // as in the standard loop.
                         Some(
-                            ir.verdict.status != VerificationStatus::Fail
+                            !self.worker_stopped_for_cost(ir.iteration)
+                                && ir.verdict.status != VerificationStatus::Fail
                                 && ir.verdict.status != VerificationStatus::Refused,
                         )
                     } else {
@@ -372,7 +379,7 @@ impl AgenticVerificationResult {
                 .collect(),
             fix_attempts_exhausted: false,
             no_verification_steps: false,
-            cost_stop_reason: None,
+            cost_stop_reason: self.cost_stop_reason.clone(),
             total_tokens: self.total_tokens,
             total_cost_usd: self.total_cost_usd,
             files_modified: Vec::new(),
@@ -382,10 +389,22 @@ impl AgenticVerificationResult {
         }
     }
 
+    /// Whether `iteration` is the one whose worker stopped for cost. A
+    /// verifier's stop records no result for its iteration, so a recorded
+    /// result of the last iteration run is the worker's.
+    fn worker_stopped_for_cost(&self, iteration: u32) -> bool {
+        self.cost_stop_reason.is_some() && iteration == self.iterations_run
+    }
+
     /// Get a human-readable summary.
     pub fn summary(&self) -> String {
         if self.was_stopped {
             format!("STOPPED by user after {} iteration(s)", self.iterations_run)
+        } else if let Some(reason) = &self.cost_stop_reason {
+            format!(
+                "STOPPED FOR COST after {} iteration(s) - {}",
+                self.iterations_run, reason
+            )
         } else if self.goal_achieved {
             format!("Goal ACHIEVED after {} iteration(s)", self.iterations_run)
         } else if self.unreachable {
@@ -1132,6 +1151,10 @@ pub struct MultiAgentPipelineResult {
     pub total_tokens: u64,
     /// Total cost in USD.
     pub total_cost_usd: f64,
+    /// Why the pipeline stopped for cost, or `None`. The final state was not
+    /// checked, so a set reason is never a pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_stop_reason: Option<String>,
 }
 
 /// Checkpoint for resuming a multi-agent pipeline from the last completed phase.
@@ -1167,7 +1190,9 @@ impl MultiAgentPipelineResult {
         let nothing_to_verify = self.total_criteria == 0;
         crate::unified_workflow_executor::LoopResult {
             iterations_run: self.total_iterations,
-            verification_passed: self.goal_achieved && !nothing_to_verify,
+            verification_passed: self.goal_achieved
+                && !nothing_to_verify
+                && self.cost_stop_reason.is_none(),
             max_iterations_reached: self.max_iterations_reached,
             critical_failure: false,
             was_stopped: self.was_stopped,
@@ -1233,7 +1258,7 @@ impl MultiAgentPipelineResult {
                 .collect(),
             fix_attempts_exhausted: false,
             no_verification_steps: nothing_to_verify,
-            cost_stop_reason: None,
+            cost_stop_reason: self.cost_stop_reason.clone(),
             fix_attempts: 0,
             ci_auto_resumes: 0,
             node_rollups: Vec::new(),
@@ -1246,6 +1271,11 @@ impl MultiAgentPipelineResult {
             format!(
                 "STOPPED after {} iteration(s) ({}/{} criteria passed)",
                 self.total_iterations, self.passed_criteria, self.total_criteria
+            )
+        } else if let Some(reason) = &self.cost_stop_reason {
+            format!(
+                "STOPPED FOR COST after {} iteration(s) - {}",
+                self.total_iterations, reason
             )
         } else if self.total_criteria == 0 {
             "No acceptance criteria derived — nothing to verify, which is not a pass".to_string()
@@ -1264,7 +1294,7 @@ impl MultiAgentPipelineResult {
         } else {
             format!(
                 "Pipeline ended: {}/{} criteria passed after {} iteration(s)",
-                self.passed_criteria, self.total_iterations, self.total_criteria
+                self.passed_criteria, self.total_criteria, self.total_iterations
             )
         }
     }
@@ -1471,7 +1501,126 @@ mod tests {
             passed_criteria: if goal_achieved { total_criteria } else { 0 },
             total_tokens: 0,
             total_cost_usd: 0.0,
+            cost_stop_reason: None,
         }
+    }
+
+    // ── Cost stops ──────────────────────────────────────────────────────
+
+    fn iteration_result(
+        iteration: u32,
+        status: VerificationStatus,
+    ) -> AgenticVerificationIterationResult {
+        AgenticVerificationIterationResult {
+            iteration,
+            verdict: VerificationVerdict {
+                status,
+                confidence: 0.5,
+                observations: "halfway".to_string(),
+                next_priority: None,
+                issues: vec![],
+                unreachable: false,
+                unreachable_reason: None,
+            },
+            worker_ran: true,
+            worker_summary: None,
+            verifier_duration_ms: 0,
+            worker_duration_ms: 0,
+            pre_screenshot_thumb_b64: None,
+            post_screenshot_thumb_b64: None,
+        }
+    }
+
+    fn agentic_result(cost_stop_reason: Option<&str>) -> AgenticVerificationResult {
+        AgenticVerificationResult {
+            iterations_run: 2,
+            goal_achieved: false,
+            unreachable: false,
+            was_stopped: false,
+            max_iterations_reached: false,
+            iteration_results: vec![iteration_result(1, VerificationStatus::Partial)],
+            final_verdict: None,
+            total_tokens: None,
+            total_cost_usd: None,
+            cost_stop_reason: cost_stop_reason.map(str::to_string),
+        }
+    }
+
+    fn assert_only_a_cost_stop(result: &crate::unified_workflow_executor::LoopResult) {
+        assert_eq!(result.cost_stop_reason.as_deref(), Some("over budget"));
+        assert!(!result.verification_passed);
+        assert!(!result.max_iterations_reached);
+        assert!(!result.critical_failure);
+        assert!(!result.unfixable_errors);
+        assert!(!result.was_stopped);
+        assert!(!result.should_run_completion());
+    }
+
+    #[test]
+    fn an_agentic_cost_stop_reaches_the_loop_result() {
+        assert_only_a_cost_stop(&agentic_result(Some("over budget")).to_loop_result());
+
+        let mut claims_success = agentic_result(Some("over budget"));
+        claims_success.goal_achieved = true;
+        assert_only_a_cost_stop(&claims_success.to_loop_result());
+    }
+
+    #[test]
+    fn a_pipeline_cost_stop_reaches_the_loop_result() {
+        for goal_achieved in [false, true] {
+            let mut result = pipeline_result(3, goal_achieved);
+            result.cost_stop_reason = Some("over budget".to_string());
+            assert_only_a_cost_stop(&result.to_loop_result());
+        }
+    }
+
+    /// The worker that stopped for cost did not succeed; the one before it,
+    /// followed by a verifier's stop, keeps its own outcome.
+    #[test]
+    fn only_the_stopped_worker_reads_unsuccessful() {
+        let verifier_stop = agentic_result(Some("over budget")).to_loop_result();
+        assert_eq!(
+            verifier_stop.iteration_results[0].agentic_phase_success,
+            Some(true)
+        );
+
+        let mut worker_stop = agentic_result(Some("over budget"));
+        worker_stop
+            .iteration_results
+            .push(iteration_result(2, VerificationStatus::Partial));
+        let phases: Vec<Option<bool>> = worker_stop
+            .to_loop_result()
+            .iteration_results
+            .iter()
+            .map(|r| r.agentic_phase_success)
+            .collect();
+        assert_eq!(phases, vec![Some(true), Some(false)]);
+    }
+
+    #[test]
+    fn cost_stop_summaries_name_the_cost() {
+        assert_eq!(
+            agentic_result(Some("over budget")).summary(),
+            "STOPPED FOR COST after 2 iteration(s) - over budget"
+        );
+        let mut pipeline = pipeline_result(3, false);
+        pipeline.total_iterations = 4;
+        pipeline.cost_stop_reason = Some("over budget".to_string());
+        assert_eq!(
+            pipeline.summary(),
+            "STOPPED FOR COST after 4 iteration(s) - over budget"
+        );
+    }
+
+    #[test]
+    fn a_pipeline_that_just_ended_prints_criteria_and_iterations_in_place() {
+        let mut result = pipeline_result(3, false);
+        result.passed_criteria = 1;
+        result.total_iterations = 7;
+        assert_eq!(
+            result.summary(),
+            "Pipeline ended: 1/3 criteria passed after 7 iteration(s)"
+        );
     }
 
     /// Every pipeline exit converts through `to_loop_result`. A run that
