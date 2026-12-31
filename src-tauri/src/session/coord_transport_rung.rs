@@ -392,6 +392,8 @@ const READ_TOOLS: &[&str] = &[
     // No `coord_fleet_` prefix covers it, so without this it reads as a write.
     "coord_fleet_dispatch_roles",
     "coord_fleet_drain_status",
+    // The compiled-in product glossary; no read prefix covers it.
+    "coord_glossary",
     "coord_inbox",
     "coord_layering_triage",
     "coord_memory_get",
