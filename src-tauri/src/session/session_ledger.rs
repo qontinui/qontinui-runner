@@ -399,8 +399,8 @@ pub fn capture(
 ) -> SessionLedger {
     // Exactly the two arguments `terminal_session_list_open` passes to
     // `restorable_records`, so the roster's unfinished part IS the restore set.
-    let prior_marker_at = boot.and_then(|b| b.prior_marker_at);
-    let boot_was_clean = boot.map(|b| !b.crash_recovery).unwrap_or(false);
+    let (prior_marker_at, boot_was_clean) =
+        super::shutdown_marker::restore_admission_inputs_for(boot);
     let mut sessions = store
         .roster_records(prior_marker_at, boot_was_clean)
         .into_iter()

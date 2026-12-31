@@ -75,18 +75,20 @@ type ScopeValue = {
   labels: ReturnType<typeof useZoneLabelsAndTags>;
   setInitialized: (v: boolean) => void;
   tabs: Tab[];
-  createTerminal: (...args: unknown[]) => Promise<string>;
+  createTerminal: (...args: unknown[]) => Promise<string | null>;
 };
 type Api = {
   zone: ScopeValue["zone"];
   tabs: Tab[];
   setTabs: (update: (tabs: Tab[]) => Tab[]) => void;
-  createTerminal: (...args: unknown[]) => Promise<string>;
+  createTerminal: (...args: unknown[]) => Promise<string | null>;
 };
 
 /** What each terminal was asked for with. */
 let spawnSources: unknown[] = [];
 
+/** Creates that make no tab, as when the resource guard refuses one. */
+let refuseCreates = 0;
 let reconnectRuns = 0;
 let reconnectIndeterminate = false;
 const reconnect = async () => {
@@ -138,6 +140,10 @@ const Scope = memo(function Scope({
   const createTerminal = useMemo(
     () =>
       async (...args: unknown[]) => {
+        if (refuseCreates > 0) {
+          refuseCreates--;
+          return null;
+        }
         spawnSources.push(args[3]);
         const id = `tab${nextTab++}`;
         setTabs((p) => [...p, { id, isAlive: true }]);
@@ -234,6 +240,7 @@ function mount(): Api {
 }
 
 beforeEach(() => {
+  refuseCreates = 0;
   reconnectRuns = 0;
   reconnectIndeterminate = false;
   spawnSources = [];
@@ -270,6 +277,25 @@ describe("a restored tab", () => {
     mount();
     await until("the restored tab", () => spawnSources.length > 0);
     expect(spawnSources).toEqual([{ label: "session restore", queued: 1, startedByPerson: false }]);
+  });
+});
+
+describe("a restore that makes no tab", () => {
+  it("notes only that row as declined, so its page stops counting it", async () => {
+    refuseCreates = 1;
+    const noted: unknown[] = [];
+    fake.invoke = async (cmd, args) => {
+      if (cmd === "terminal_session_note_restore_declined") noted.push(args);
+      if (cmd === "terminal_session_list_open") {
+        return { success: true, data: { sessions: [record(1, 0), record(2, 1)] } };
+      }
+      return { success: true, data: {} };
+    };
+    saveLayout("operator");
+    mount();
+    await until("the second row's tab", () => (api.current?.tabs.length ?? 0) === 1);
+    await settle(50);
+    expect(noted).toEqual([{ claudeSessionId: record(1, 0).claudeSessionId }]);
   });
 });
 

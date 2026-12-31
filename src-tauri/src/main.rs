@@ -3888,6 +3888,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_resize,
             commands::terminal::terminal_save_scrollback,
             commands::terminal::terminal_session_clear_restore_pending,
+            commands::terminal::terminal_session_note_restore_declined,
             commands::terminal::terminal_claude_session_list_live,
             commands::terminal::terminal_session_list_history,
             commands::terminal::session_ledger_report,
@@ -4990,10 +4991,11 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // otherwise find its needs-account rows already closed
                 // `no-terminal`. Same boot inputs as the restore read itself.
                 {
-                    let boot = session::shutdown_marker::boot_classification();
+                    let (prior_marker_at, boot_was_clean) =
+                        session::shutdown_marker::restore_admission_inputs();
                     let held = lifecycle_store.hold_unresolved_account_candidates(
-                        boot.and_then(|c| c.prior_marker_at),
-                        boot.map(|c| !c.crash_recovery).unwrap_or(false),
+                        prior_marker_at,
+                        boot_was_clean,
                         transcript_index.as_ref(),
                     );
                     if !held.is_empty() {
