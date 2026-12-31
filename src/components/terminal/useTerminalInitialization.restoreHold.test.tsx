@@ -19,6 +19,7 @@ const { fake } = vi.hoisted(() => ({
       cmd: string,
       args?: { purpose?: string },
     ) => Promise<unknown>,
+    listeners: new Map<string, (event: { payload: unknown }) => void>(),
   },
 }));
 
@@ -30,7 +31,10 @@ vi.mock("@tauri-apps/api/core", () => ({
   Channel: class {},
 }));
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: async () => () => {},
+  listen: async (name: string, on: (event: { payload: unknown }) => void) => {
+    fake.listeners.set(name, on);
+    return () => {};
+  },
   once: async () => () => {},
   emit: async () => {},
   emitTo: async () => {},
@@ -50,6 +54,10 @@ import { resetCliProfiles } from "./providerAdapter";
 import { useZoneLayout, zoneLayoutStorageKey } from "./useZoneLayout";
 import { useZoneLabelsAndTags } from "./useZoneLabelsAndTags";
 import { useTerminalInitialization } from "./useTerminalInitialization";
+import served from "../../../src-tauri/tests/fixtures/cli_screens/served_profiles.json";
+import { setCliProfiles, type ServedCliProfile } from "./providerAdapter";
+
+setCliProfiles(served as ServedCliProfile[]);
 
 const PAGE = "hold-test";
 const NOOP = () => {};
@@ -250,6 +258,7 @@ function mount(): Api {
 
 beforeEach(() => {
   refuseCreates = 0;
+  fake.listeners.clear();
   reconnectRuns = 0;
   reconnectIndeterminate = false;
   spawnSources = [];
@@ -305,6 +314,47 @@ describe("a restore that makes no tab", () => {
     await until("the second row's tab", () => (api.current?.tabs.length ?? 0) === 1);
     await settle(50);
     expect(noted).toEqual([{ claudeSessionId: record(1, 0).claudeSessionId }]);
+  });
+
+  it("does not note a released session its re-run found alive", async () => {
+    // A record the restore would resume by itself.
+    const resumable = {
+      ...record(1, 0),
+      provider: "claude",
+      origin: "authoritative",
+      confirmedAt: 1,
+      configDir: "/home/u/.claude-b",
+    };
+    const sid = resumable.claudeSessionId;
+    const noted: unknown[] = [];
+    let released = false;
+    let liveReads = 0;
+    let reruns = 0;
+    fake.invoke = async (cmd, args) => {
+      if (cmd === "terminal_session_note_restore_declined") noted.push(args);
+      if (cmd === "terminal_session_list_open") {
+        if (released) reruns++;
+        return { success: true, data: { sessions: released ? [resumable] : [] } };
+      }
+      // Free when its holder is released, hosted again by the time it re-runs.
+      if (cmd === "terminal_claude_session_list_live" && released) {
+        const sessions = liveReads++ === 0 ? [] : [{ sessionId: sid, name: "" }];
+        return { success: true, data: { sessions } };
+      }
+      return { success: true, data: {} };
+    };
+    saveLayout("operator");
+    mount();
+    await until("the release listener", () => fake.listeners.has("pty-holder-session-released"));
+    await settle(100);
+    released = true;
+    fake.listeners.get("pty-holder-session-released")?.({
+      payload: { sessionId: sid, terminalId: "old-0", pageId: PAGE },
+    });
+    await until("the re-run", () => reruns > 0 && liveReads > 1);
+    await settle(100);
+    expect(api.current?.tabs).toEqual([]);
+    expect(noted).toEqual([]);
   });
 });
 
