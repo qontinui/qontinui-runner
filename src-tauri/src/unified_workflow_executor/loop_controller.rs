@@ -32,6 +32,7 @@ use crate::AppState;
 use super::canvas_panels::CanvasPanelManager;
 use super::phases::agentic::FocusedSession;
 use super::phases::{AgenticExecutor, CompletionExecutor, SetupExecutor, VerificationExecutor};
+use super::post_run::{post_run_ai_launches, FinishedRun, PostRunLaunch};
 use super::resume::{ResumeManager, ResumePoint};
 use super::session_spend::Accounted;
 use super::states::UnifiedWorkflowState;
@@ -1878,6 +1879,17 @@ impl LoopController {
                             .on_workflow_complete(&loop_result, start.elapsed(), sessions)
                             .await;
                     }
+                    if loop_result.cost_stop_reason.is_some() {
+                        super::post_run::summarize_run(
+                            &self.app_state.pg_db,
+                            &config.execution_id,
+                            Some(&stage_cause),
+                            None,
+                            None,
+                            None,
+                        )
+                        .await;
+                    }
                     Self::restore_canary_config(&canary_config_originals);
                     flow_enforcer.record_end(&config.workflow_id, None).await;
                     return WorkflowResult {
@@ -2077,29 +2089,15 @@ impl LoopController {
                     .await;
             }
 
-            // Generate task summary (fire-and-forget)
-            {
-                let exec_id = config.execution_id.clone();
-                let dh = self.doctor_handle.clone();
-                let model = config.model_override.clone();
-                let provider = config.provider_override.clone();
-                tokio::spawn(async move {
-                    match crate::summary_generator::generate_task_summary_async(
-                        exec_id.clone(),
-                        dh,
-                        model,
-                        provider,
-                    )
-                    .await
-                    {
-                        Ok(result) => info!(
-                            "Summary generated for {}: goal_achieved={}",
-                            exec_id, result.goal_achieved
-                        ),
-                        Err(e) => warn!("Summary generation failed for {}: {}", exec_id, e),
-                    }
-                });
-            }
+            super::post_run::summarize_run(
+                &self.app_state.pg_db,
+                &config.execution_id,
+                cost_stop.as_deref(),
+                self.doctor_handle.clone(),
+                config.model_override.clone(),
+                config.provider_override.clone(),
+            )
+            .await;
 
             info!("=== WORKFLOW COMPLETED SUCCESSFULLY ===");
         } else {
@@ -2212,31 +2210,31 @@ impl LoopController {
                     .await;
             }
 
-            // Generate task summary for failed workflow (fire-and-forget)
-            {
-                let exec_id = config.execution_id.clone();
-                let dh = self.doctor_handle.clone();
-                let model = config.model_override.clone();
-                let provider = config.provider_override.clone();
-                tokio::spawn(async move {
-                    match crate::summary_generator::generate_task_summary_async(
-                        exec_id.clone(),
-                        dh,
-                        model,
-                        provider,
-                    )
-                    .await
-                    {
-                        Ok(result) => info!(
-                            "Summary generated for failed workflow {}: goal_achieved={}",
-                            exec_id, result.goal_achieved
-                        ),
-                        Err(e) => warn!("Summary generation failed for {}: {}", exec_id, e),
-                    }
-                });
-            }
+            super::post_run::summarize_run(
+                &self.app_state.pg_db,
+                &config.execution_id,
+                cost_stop.as_deref(),
+                self.doctor_handle.clone(),
+                config.model_override.clone(),
+                config.provider_override.clone(),
+            )
+            .await;
 
             info!("=== WORKFLOW FAILED ===");
+        }
+
+        let launches = post_run_ai_launches(FinishedRun {
+            cost_stopped: cost_stop.is_some(),
+            is_generation: config.workflow_name.starts_with("AI Generate:"),
+            is_dev_mode: config.is_dev_mode,
+            overall_passed,
+            auto_run_generated: config.auto_run_generated,
+        });
+        if !launches.withheld.is_empty() {
+            info!(
+                "Run {} stopped for cost; not starting: {:?}",
+                config.execution_id, launches.withheld
+            );
         }
 
         // Record learning outcome for all workflows (fire-and-forget)
@@ -2417,7 +2415,7 @@ impl LoopController {
 
             // LLM-as-judge and RAG judge (fire-and-forget via PG). Both call an
             // LLM, so a run stopped for cost skips them.
-            if cost_stop.is_none() {
+            if launches.starts(PostRunLaunch::LlmJudges) {
                 crate::orchestrator::learning_recorder::spawn_llm_judge_if_eligible(
                     self.app_state.pg_db.clone(),
                     judge_task_run_id.clone(),
@@ -2722,202 +2720,8 @@ impl LoopController {
             }
         }
 
-        // Trigger reflection workflows
-        {
-            let session_manager: Option<Arc<crate::claude_session::SessionManager>> = self
-                .app_handle
-                .try_state::<Arc<crate::claude_session::SessionManager>>()
-                .map(|s| s.inner().clone());
-
-            let is_generation = config.workflow_name.starts_with("AI Generate:");
-
-            // Project reflection (both dev and production, non-generation only)
-            if !is_generation {
-                let project_deps = crate::reflection::trigger::ReflectionDeps {
-                    app_state: self.app_state.clone(),
-                    config_storage: self.config_storage.clone(),
-                    app_handle: self.app_handle.clone(),
-                    pid_tracker: self.pid_tracker.clone(),
-                    session_manager: session_manager.clone(),
-                };
-                let project_source_id = config.execution_id.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                    match crate::reflection::trigger::launch_project_reflection(
-                        project_deps,
-                        project_source_id.clone(),
-                    ) {
-                        Ok(id) if id == "skipped" => {
-                            debug!("Project reflection skipped for {}", project_source_id);
-                        }
-                        Ok(id) => {
-                            info!(
-                                "Launched project reflection {} for completed run {}",
-                                id, project_source_id
-                            );
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Failed to launch project reflection for {}: {}",
-                                project_source_id, e
-                            );
-                        }
-                    }
-                });
-            }
-
-            // Workflow/generation reflection (dev mode only)
-            if config.is_dev_mode {
-                let deps = crate::reflection::trigger::ReflectionDeps {
-                    app_state: self.app_state.clone(),
-                    config_storage: self.config_storage.clone(),
-                    app_handle: self.app_handle.clone(),
-                    pid_tracker: self.pid_tracker.clone(),
-                    session_manager: session_manager.clone(),
-                };
-                let source_task_run_id = config.execution_id.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-                    match crate::reflection::trigger::launch_reflection(
-                        deps,
-                        source_task_run_id.clone(),
-                    ) {
-                        Ok(id) if id == "skipped" => {
-                            debug!("Reflection skipped for {}", source_task_run_id);
-                        }
-                        Ok(id) => {
-                            info!(
-                                "Launched reflection {} for completed run {}",
-                                id, source_task_run_id
-                            );
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Failed to launch reflection for {}: {}",
-                                source_task_run_id, e
-                            );
-                        }
-                    }
-                });
-            }
-
-            // UI Bridge reflection (non-dev-mode workflows only)
-            if !config.is_dev_mode {
-                let ub_deps = crate::reflection::trigger::ReflectionDeps {
-                    app_state: self.app_state.clone(),
-                    config_storage: self.config_storage.clone(),
-                    app_handle: self.app_handle.clone(),
-                    pid_tracker: self.pid_tracker.clone(),
-                    session_manager: session_manager.clone(),
-                };
-                let ub_source_id = config.execution_id.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-                    match crate::reflection::trigger::launch_ui_bridge_reflection(
-                        ub_deps,
-                        ub_source_id.clone(),
-                    ) {
-                        Ok(id) if id == "skipped" => {
-                            debug!("UI Bridge reflection skipped for {}", ub_source_id);
-                        }
-                        Ok(id) => {
-                            info!(
-                                "Launched UI Bridge reflection {} for completed run {}",
-                                id, ub_source_id
-                            );
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Failed to launch UI Bridge reflection for {}: {}",
-                                ub_source_id, e
-                            );
-                        }
-                    }
-                });
-            }
-
-            // Trigger follow-up workflow (20s delay, after reflections)
-            if config.is_dev_mode {
-                let follow_up_deps = crate::follow_up::trigger::FollowUpDeps {
-                    app_state: self.app_state.clone(),
-                    config_storage: self.config_storage.clone(),
-                    app_handle: self.app_handle.clone(),
-                    pid_tracker: self.pid_tracker.clone(),
-                    session_manager: session_manager.clone(),
-                };
-                let follow_up_source_id = config.execution_id.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-                    match crate::follow_up::trigger::launch_follow_up(
-                        follow_up_deps,
-                        follow_up_source_id.clone(),
-                    ) {
-                        Ok(id) if id == "skipped" => {
-                            debug!("Follow-up skipped for {}", follow_up_source_id);
-                        }
-                        Ok(id) => {
-                            info!(
-                                "Launched follow-up {} for completed run {}",
-                                id, follow_up_source_id
-                            );
-                        }
-                        Err(e) => {
-                            warn!(
-                                "Failed to launch follow-up for {}: {}",
-                                follow_up_source_id, e
-                            );
-                        }
-                    }
-                });
-            }
-
-            // Trigger fixer workflow (dev mode, failed runs only)
-            if config.is_dev_mode && !overall_passed {
-                let fixer_deps = crate::fixer::trigger::FixerDeps {
-                    app_state: self.app_state.clone(),
-                    config_storage: self.config_storage.clone(),
-                    app_handle: self.app_handle.clone(),
-                    pid_tracker: self.pid_tracker.clone(),
-                    session_manager: session_manager.clone(),
-                };
-                let fixer_source_id = config.execution_id.clone();
-                match crate::fixer::trigger::launch_fixer(fixer_deps, fixer_source_id.clone()) {
-                    Ok(id) if id == "skipped" => {
-                        debug!("Fixer skipped for {}", fixer_source_id);
-                    }
-                    Ok(id) => {
-                        info!(
-                            "Launched fixer {} for completed run {}",
-                            id, fixer_source_id
-                        );
-                    }
-                    Err(e) => {
-                        warn!("Failed to launch fixer for {}: {}", fixer_source_id, e);
-                    }
-                }
-
-                // Trigger meta-optimizer
-                let meta_deps = crate::meta_optimizer::types::MetaOptimizerDeps {
-                    app_state: self.app_state.clone(),
-                    config_storage: self.config_storage.clone(),
-                    app_handle: self.app_handle.clone(),
-                    pid_tracker: self.pid_tracker.clone(),
-                    session_manager: session_manager.clone(),
-                };
-                match crate::meta_optimizer::trigger::check_and_launch_optimizers(
-                    meta_deps,
-                    config.execution_id.clone(),
-                ) {
-                    Ok(ids) => {
-                        for id in &ids {
-                            info!("Launched meta-optimizer {}", id);
-                        }
-                    }
-                    Err(e) => {
-                        warn!("Meta-optimizer trigger failed: {}", e);
-                    }
-                }
-            }
+        for launch in &launches.start {
+            self.start_post_run_launch(*launch, &config);
         }
 
         // Cross-run analysis after reflection completes
@@ -3034,77 +2838,6 @@ impl LoopController {
                     }
                     Err(e) => {
                         warn!("Cross-run analysis DB error: {}", e);
-                    }
-                }
-            });
-        }
-
-        // Memory consolidation trigger
-        {
-            let consolidation_pg = self.app_state.pg_db.clone();
-            tokio::spawn(async move {
-                let settings = crate::settings::load_settings();
-                let config: crate::memory::consolidation::ConsolidationConfig =
-                    (&settings.memory_consolidation).into();
-                if !crate::memory::consolidation::can_run_consolidation(
-                    &consolidation_pg,
-                    config.cooldown_hours,
-                )
-                .await
-                {
-                    return;
-                }
-                let count = consolidation_pg
-                    .get_observations_for_consolidation(1)
-                    .await
-                    .map(|obs| obs.len())
-                    .unwrap_or(0);
-                if count == 0 {
-                    return;
-                }
-                tracing::info!("Triggering background memory consolidation");
-                match crate::memory::consolidation::run_consolidation(&consolidation_pg, &config)
-                    .await
-                {
-                    Ok(stats) => {
-                        tracing::info!(
-                            "Memory consolidation complete: {} models created, {} archived",
-                            stats.models_created,
-                            stats.observations_archived
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!("Memory consolidation failed: {}", e);
-                    }
-                }
-            });
-        }
-
-        // Auto-run generated workflow (for "Generate & Run" flow)
-        if config.auto_run_generated {
-            let deps = super::auto_run::AutoRunDeps {
-                app_state: self.app_state.clone(),
-                config_storage: self.config_storage.clone(),
-                app_handle: self.app_handle.clone(),
-                pid_tracker: self.pid_tracker.clone(),
-            };
-            let meta_task_run_id = config.execution_id.clone();
-
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-
-                match super::auto_run::launch_generated_workflow(deps, &meta_task_run_id) {
-                    Ok(task_run_id) => {
-                        info!(
-                            "Auto-run launched generated workflow {} for {}",
-                            task_run_id, meta_task_run_id
-                        );
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to auto-run generated workflow for {}: {}",
-                            meta_task_run_id, e
-                        );
                     }
                 }
             });

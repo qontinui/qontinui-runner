@@ -2768,30 +2768,22 @@ pub async fn run_composed_workflow(
                     .await;
             }
 
-            // Generate task summary (fire-and-forget)
-            {
-                let exec_id = execution_id_clone.clone();
-                tokio::spawn(async move {
-                    match crate::summary_generator::generate_task_summary_async(
-                        exec_id.clone(),
-                        None,
-                        None,
-                        None,
-                    )
-                    .await
-                    {
-                        Ok(result) => tracing::info!(
-                            "Summary generated for composed workflow {}: goal_achieved={}",
-                            exec_id,
-                            result.goal_achieved
-                        ),
-                        Err(e) => tracing::warn!(
-                            "Summary generation failed for composed workflow {}: {}",
-                            exec_id,
-                            e
-                        ),
-                    }
-                });
+            // A run stopped for cost already has its fixed summary, from
+            // `controller.run`.
+            let stopped_for_cost = result
+                .loop_result
+                .as_ref()
+                .is_some_and(|r| r.cost_stop_reason.is_some());
+            if !stopped_for_cost {
+                crate::unified_workflow_executor::post_run::summarize_run(
+                    &state_clone.app_state.pg_db,
+                    &execution_id_clone,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await;
             }
         },
     );
