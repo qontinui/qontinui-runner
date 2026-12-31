@@ -1799,6 +1799,7 @@ pub(crate) fn record_session_open(
     let provider = record_open_provider(provider, store.get(&claude_session_id));
     let record = TerminalSessionRecord {
         resume_flags: None,
+        migrated_at: None,
         claude_session_id,
         config_dir,
         working_dir,
@@ -4215,6 +4216,7 @@ async fn poll_and_record_session<F>(
         if let Some(claude_session_id) = resolve() {
             let record = TerminalSessionRecord {
                 resume_flags: None,
+                migrated_at: None,
                 claude_session_id: claude_session_id.clone(),
                 config_dir: config_dir.clone(),
                 working_dir: Some(working_dir.clone()),
@@ -4328,6 +4330,7 @@ pub(crate) fn pinned_session_record(
         .map(|d| crate::session::past_sessions::account_from_config_dir(Some(d)));
     TerminalSessionRecord {
         resume_flags: None,
+        migrated_at: None,
         claude_session_id: claude_session_id.clone(),
         config_dir,
         working_dir: Some(working_dir),
@@ -5605,6 +5608,7 @@ mod tests {
     fn restore_candidate_record(id: &str) -> TerminalSessionRecord {
         TerminalSessionRecord {
             resume_flags: None,
+            migrated_at: None,
             claude_session_id: id.to_string(),
             config_dir: None,
             working_dir: Some("C:/repo".to_string()),

@@ -11,7 +11,9 @@
 //! a fake env. That is how the wiring is pinned: the single-account continue,
 //! the split kill switch, the finished-session skip and the park report.
 
+use std::collections::HashSet;
 use std::future::Future;
+use std::sync::{Mutex, PoisonError};
 
 use crate::commands::ai_settings::AccountUsageInfo;
 
@@ -39,7 +41,7 @@ pub(crate) trait HintEnv {
     fn known_exhausted(&self) -> bool;
     /// Whether one probe row reads exhausted.
     fn row_exhausted(&self, row: &AccountUsageInfo) -> bool;
-    /// When the session last moved to another account, in this process.
+    /// When the session last moved to another account.
     fn migrated_at(&self) -> Option<i64>;
     /// Count one more probe-unknown park of this stop; returns the count.
     fn note_unknown_park(&self, entry_uuid: &str) -> u32;
@@ -48,8 +50,8 @@ pub(crate) trait HintEnv {
     fn now_ms(&self) -> i64;
     /// Nothing to do: log why.
     fn skip(&self, why: SkipReason, read: &LimitStopRead);
-    /// Park the session and report the park.
-    fn park(&self, due_at_ms: i64, reason: ParkReason);
+    /// Park the session for its stop `entry_uuid` and report the park.
+    fn park(&self, entry_uuid: &str, due_at_ms: i64, reason: ParkReason);
     /// The session no longer stops at a limit: drop its pane's pending park
     /// and reported reason, so a later stop's park is news again.
     fn forget_park(&self);
@@ -78,10 +80,12 @@ pub(crate) enum HintFlow {
     /// Skipped, parked or continued: nothing left for the handler.
     Done(HintEnd),
     /// The handler's existing migration runs. `usage` is the roster probe it
-    /// read (for the cooldown); `park_fallback` parks a stop the cap or the
-    /// target pick refuses.
+    /// read (for the cooldown); `park_fallback` parks the stop `stop_uuid`
+    /// (empty when the read was not a stop, which has no fallback) when the
+    /// migration is refused or fails.
     Migrate {
         park_fallback: Option<i64>,
+        stop_uuid: String,
         usage: Vec<AccountUsageInfo>,
     },
 }
@@ -134,7 +138,13 @@ pub(crate) async fn run_hint(env: &impl HintEnv, config_dir: &str) -> HintFlow {
         Vec::new()
     };
     let roster_row = row_for(&usage, config_dir);
-    let probe = match probe_source(roster_row.is_some(), &read, auto_continue) {
+    let probe = match probe_source(
+        roster_row.is_some(),
+        &read,
+        auto_continue,
+        auto_migrate,
+        config_dir_count,
+    ) {
         ProbeSource::Roster => ProbeVerdict::from_row(roster_row, env.known_exhausted()),
         ProbeSource::OwnAccount => {
             let row = env.own_probe().await;
@@ -157,6 +167,11 @@ pub(crate) async fn run_hint(env: &impl HintEnv, config_dir: &str) -> HintFlow {
         migrated_at_ms: env.migrated_at(),
         continue_after_migration,
     });
+    // Only a stop is ever parked, so a park always has its stop's uuid.
+    let stop_uuid = match &read {
+        LimitStopRead::Stopped(stop) => stop.entry_uuid.clone(),
+        LimitStopRead::NotStopped | LimitStopRead::Unreadable(_) => String::new(),
+    };
     match action {
         LimitAction::Skip(why) => {
             env.skip(why, &read);
@@ -181,18 +196,57 @@ pub(crate) async fn run_hint(env: &impl HintEnv, config_dir: &str) -> HintFlow {
                 }
                 _ => due_at_ms,
             };
-            env.park(due_at_ms, ParkReason::ProbeUnknown);
+            env.park(&stop_uuid, due_at_ms, ParkReason::ProbeUnknown);
             HintFlow::Done(HintEnd::Parked)
         }
         LimitAction::Park { due_at_ms, reason } => {
-            env.park(due_at_ms, reason);
+            env.park(&stop_uuid, due_at_ms, reason);
             HintFlow::Done(HintEnd::Parked)
         }
         LimitAction::Continue(stop) => HintFlow::Done(env.continue_stop(stop).await),
         LimitAction::Migrate { park_fallback } => HintFlow::Migrate {
             park_fallback,
+            stop_uuid,
             usage,
         },
+    }
+}
+
+// ── One hint per session at a time ───────────────────────────────────────────
+
+/// The sessions whose usage-limit hint is being handled right now.
+static RUNNING_HINTS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+/// Held by [`super::account_migration::handle_usage_limit_hint`] for the whole
+/// of one hint. A screen hint and a due park (or a first-sight stop at boot)
+/// can reach one session together, and until one of them claims it as a mover
+/// both would decide: an unknown probe would be counted twice, and the slower
+/// one's refused migration would be told to the operator as "no account could
+/// take the session over" while the first is moving it.
+///
+/// Its own registry, not the movers' ([`crate::session::in_flight`]): a hint
+/// that only reads must not stop a respawn from starting.
+#[derive(Debug)]
+#[must_use = "dropping the guard lets the next hint run at once"]
+pub(crate) struct RunningHint(String);
+
+impl RunningHint {
+    /// `None` when a hint of this session is already running.
+    pub(crate) fn begin(claude_session_id: &str) -> Option<Self> {
+        let mut running = RUNNING_HINTS.lock().unwrap_or_else(PoisonError::into_inner);
+        running
+            .get_or_insert_with(HashSet::new)
+            .insert(claude_session_id.to_string())
+            .then(|| Self(claude_session_id.to_string()))
+    }
+}
+
+impl Drop for RunningHint {
+    fn drop(&mut self) {
+        let mut running = RUNNING_HINTS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(running) = running.as_mut() {
+            running.remove(&self.0);
+        }
     }
 }
 

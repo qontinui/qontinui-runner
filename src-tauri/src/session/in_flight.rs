@@ -6,7 +6,8 @@
 //! excluded a second resume-door call but nothing else: a resume-door call
 //! naming a session that was mid-account-migration passed straight through.
 //! Three movers claim here — the account migration, the resume door and the
-//! cross-machine respawn receiver — and each refuses an id another holds. A
+//! cross-machine respawn receiver, which keeps its claim until it has typed the
+//! respawned session's first prompt — and each refuses an id another holds. A
 //! usage-limit reset-continue (`limit-reset-continue`, in
 //! `terminal::account_migration`) claims here too, for as long as it may type
 //! into the session's pane, so no mover starts under it.

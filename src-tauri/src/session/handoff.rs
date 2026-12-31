@@ -1868,6 +1868,7 @@ fn registry_record_from_restore_payload(
 
     TerminalSessionRecord {
         resume_flags: None,
+        migrated_at: None,
         claude_session_id,
         config_dir: None,
         working_dir: cwd,

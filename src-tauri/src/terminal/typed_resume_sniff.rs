@@ -141,6 +141,7 @@ pub(crate) fn apply_typed_resume_effects(
         Some(store) => {
             store.record_open(TerminalSessionRecord {
                 resume_flags: None,
+                migrated_at: None,
                 claude_session_id: parsed.session_id.clone(),
                 // config_dir None → restore scans every known config dir.
                 // Zone unknown backend-side → 0 (wrong zone beats a lost

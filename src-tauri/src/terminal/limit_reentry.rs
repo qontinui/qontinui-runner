@@ -309,47 +309,76 @@ pub(crate) fn after_screen_pass(live: &[String]) {
     start_first_sight(live, &live_set);
 }
 
-/// Clears [`FIRST_SIGHT_RUNNING`] when a sweep ends, panicked or not.
-struct RunningGuard;
+/// Clears the running flag ([`FIRST_SIGHT_RUNNING`]) when a sweep ends,
+/// panicked or not.
+struct RunningGuard(&'static AtomicBool);
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        FIRST_SIGHT_RUNNING.store(false, Ordering::SeqCst);
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
 fn start_first_sight(live: &[String], live_set: &HashSet<&str>) {
+    first_sight_sweep(
+        &FIRST_SIGHT,
+        &FIRST_SIGHT_RUNNING,
+        live,
+        live_set,
+        (Instant::now(), chrono::Utc::now().timestamp_millis()),
+        // Settings are read from disk, so only when a sweep is owed (at most
+        // once per interval), and with the lock released.
+        || {
+            let cli = crate::settings::get_ai_settings().claude_cli;
+            super::limit_reset::hint_wanted(
+                cli.auto_migrate_on_token_exhaustion,
+                cli.auto_continue_after_limit_reset,
+            )
+        },
+        |candidates, running| {
+            qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+                let _running = running;
+                run_first_sight(&candidates);
+            });
+        },
+    );
+}
+
+/// The pure half of [`start_first_sight`]: hand `sweep` the terminals to read,
+/// or nothing when no sweep is owed at `now` (the clock twice: monotonic for
+/// the interval, epoch ms for the no-record rechecks). `sweep` must hold the
+/// guard until the reads are done; it lets the next sweep start.
+fn first_sight_sweep(
+    state: &Mutex<Option<(FirstSight, Option<Instant>)>>,
+    running: &'static AtomicBool,
+    live: &[String],
+    live_set: &HashSet<&str>,
+    (now, now_ms): (Instant, i64),
+    wanted: impl FnOnce() -> bool,
+    sweep: impl FnOnce(Vec<String>, RunningGuard),
+) {
     let candidates = {
-        let mut guard = FIRST_SIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         let (seen, last_started) = guard.get_or_insert_with(Default::default);
         seen.retain_live(live_set);
-        if last_started.is_some_and(|t| t.elapsed() < FIRST_SIGHT_INTERVAL) {
+        if last_started.is_some_and(|t| now.duration_since(t) < FIRST_SIGHT_INTERVAL) {
             return;
         }
-        let candidates = seen.unread(live, chrono::Utc::now().timestamp_millis());
-        if candidates.is_empty() || FIRST_SIGHT_RUNNING.swap(true, Ordering::SeqCst) {
+        let candidates = seen.unread(live, now_ms);
+        if candidates.is_empty() || running.swap(true, Ordering::SeqCst) {
             return;
         }
-        *last_started = Some(Instant::now());
+        *last_started = Some(now);
         candidates
     };
     // Cleared on every exit from here on, the sweep's own included.
-    let running = RunningGuard;
-    // Settings are read from disk, so only when a sweep is owed (at most once
-    // per interval), and with the lock released.
-    let cli = crate::settings::get_ai_settings().claude_cli;
-    if !super::limit_reset::hint_wanted(
-        cli.auto_migrate_on_token_exhaustion,
-        cli.auto_continue_after_limit_reset,
-    ) {
+    let running = RunningGuard(running);
+    if !wanted() {
         // Nothing would act on a stop; read nothing, and mark nothing read,
         // so a later switch-on still gets its first sight.
         return;
     }
-    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
-        let _running = running;
-        run_first_sight(&candidates);
-    });
+    sweep(candidates, running);
 }
 
 /// One sweep, on a blocking thread: read each candidate's transcript and enrol

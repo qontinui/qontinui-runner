@@ -569,6 +569,7 @@ pub(crate) fn inherit_session_fields(
     // only the occupant saw; the fresh pin's `None` would let the next
     // non-startup report close the slot for good (review A1 on #3707).
     prefer(&mut rec.resume_flags, &occupant.resume_flags);
+    prefer(&mut rec.migrated_at, &occupant.migrated_at);
     // The dispatch episode travels WITH the gate (it is the episode THAT
     // gate was claimed under): carried exactly when the gate is, `None`
     // included, so an evicted continuation never loses its episode and never
@@ -1316,6 +1317,15 @@ pub struct TerminalSessionRecord {
     /// the relaunch then uses the default resume command, exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_flags: Option<crate::session::resume_argv::ResumeFlags>,
+    /// When this session last moved to another account (unix millis), stamped
+    /// by the account migration once the replacement pane is up
+    /// ([`SessionLifecycleStore::note_migrated`]). The session's transcript
+    /// still ends at the stop that moved it, so the usage-limit hint reads this
+    /// to tell that carried stop from a fresh one, across a runner restart too.
+    /// Kept by a re-record, which never carries one. `None` = never moved, or
+    /// moved before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migrated_at: Option<i64>,
 }
 
 /// Close reasons after which a record is FINAL — never resumed by a boot
@@ -1517,6 +1527,7 @@ impl TerminalSessionRecord {
             gate_dispatched_at: None,
             pane_native_terminal: None,
             resume_flags: None,
+            migrated_at: None,
         }
     }
 }
@@ -4806,6 +4817,30 @@ impl SessionLifecycleStore {
                 }],
             );
         }
+    }
+
+    /// Stamp when `claude_session_id` moved to another account
+    /// ([`TerminalSessionRecord::migrated_at`]). A session with no record is
+    /// left without one.
+    pub fn note_migrated(&self, claude_session_id: &str, at_ms: i64) {
+        let mut m = match self.map.lock() {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(error = %e, "session_lifecycle_store: lock poisoned on note_migrated");
+                return;
+            }
+        };
+        let Some(rec) = m.get_mut(claude_session_id) else {
+            return;
+        };
+        rec.migrated_at = Some(at_ms);
+        let changed = rec.clone();
+        self.persist(
+            m,
+            &[LifecycleDelta::Upsert {
+                rec: Box::new(changed),
+            }],
+        );
     }
 
     /// Persist the relaunch flags derived for `claude_session_id` from its
@@ -8651,6 +8686,7 @@ pub fn close_reason_for_dead_shell(restore_tier: Option<&str>) -> &'static str {
 pub(crate) fn test_open_record(id: &str) -> TerminalSessionRecord {
     TerminalSessionRecord {
         resume_flags: None,
+        migrated_at: None,
         claude_session_id: id.to_string(),
         config_dir: None,
         working_dir: None,
@@ -8889,6 +8925,7 @@ mod tests {
     fn rec(id: &str) -> TerminalSessionRecord {
         TerminalSessionRecord {
             resume_flags: None,
+            migrated_at: None,
             claude_session_id: id.to_string(),
             config_dir: Some("C:/cfg".to_string()),
             working_dir: Some("C:/repo".to_string()),
@@ -9567,6 +9604,30 @@ mod tests {
             Some(sdd(Some("tenant-a"))),
             "the value of the SPAWN must survive a restart"
         );
+    }
+
+    /// The migration stamp outlives the runner and a re-record, and never
+    /// creates a row (plan 2026-11-22-runner-terminal-pages-follow-ups, Phase 1
+    /// item 7).
+    #[test]
+    fn a_migration_stamp_is_read_back_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        store.record_open(rec("sess-m"));
+        assert_eq!(store.get("sess-m").unwrap().migrated_at, None);
+        store.note_migrated("sess-m", 1_800_000_000_000);
+        store.note_migrated("sess-m", 1_800_000_060_000);
+        // The resume's own re-record carries no stamp and keeps this one.
+        store.record_open(rec("sess-m"));
+        store.note_migrated("sess-unknown", 1);
+        drop(store);
+        let reopened = SessionLifecycleStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.get("sess-m").unwrap().migrated_at,
+            Some(1_800_000_060_000)
+        );
+        assert!(reopened.get("sess-unknown").is_none());
     }
 
     /// Plan `2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions`
@@ -14335,6 +14396,7 @@ mod tests {
     ) -> TerminalSessionRecord {
         TerminalSessionRecord {
             resume_flags: None,
+            migrated_at: None,
             claude_session_id: id.to_string(),
             config_dir: None,
             working_dir: Some("C:/repo".to_string()),

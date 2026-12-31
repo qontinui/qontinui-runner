@@ -173,22 +173,28 @@ pub(crate) enum ProbeSource {
     /// The roster probe's row for the account.
     Roster,
     /// Probe the session's own account: the roster returned no row for it
-    /// (below two accounts it returns none at all), and a stop whose continue
-    /// is on needs the verdict.
+    /// (below two accounts it returns none at all), and a stop that could be
+    /// continued or migrated needs the verdict.
     OwnAccount,
     /// No row, and nothing would read one: decide on the cached verdict.
     NoRow,
 }
 
-/// Pure: where the handler's probe verdict comes from.
+/// Pure: where the handler's probe verdict comes from. With the continue off a
+/// migration still turns on the verdict: without one, an exhausted account's
+/// stop would be parked instead of migrated, and a stop on an account that has
+/// reset would be migrated for nothing.
 pub(crate) fn probe_source(
     roster_has_row: bool,
     read: &LimitStopRead,
     auto_continue: bool,
+    auto_migrate: bool,
+    config_dir_count: usize,
 ) -> ProbeSource {
+    let could_act = auto_continue || (auto_migrate && config_dir_count >= 2);
     if roster_has_row {
         ProbeSource::Roster
-    } else if auto_continue && matches!(read, LimitStopRead::Stopped(_)) {
+    } else if could_act && matches!(read, LimitStopRead::Stopped(_)) {
         ProbeSource::OwnAccount
     } else {
         ProbeSource::NoRow
@@ -229,10 +235,11 @@ pub(crate) struct HintInputs {
     pub continue_after_migration: bool,
     /// How many Claude config dirs (accounts) are configured.
     pub config_dir_count: usize,
-    /// When this session's last migration in this process left it on another
-    /// account (`account_migration::note_migrated`, stamped after the
-    /// respawn), if one did. A migration carries the transcript, so the copy
-    /// still ends at the stop that caused it, with the OLD account's reset.
+    /// When this session's last migration left it on another account
+    /// (`TerminalSessionRecord::migrated_at`, stamped after the respawn, so a
+    /// runner restart keeps it), if one did. A migration carries the
+    /// transcript, so the copy still ends at the stop that caused it, with the
+    /// OLD account's reset.
     pub migrated_at_ms: Option<i64>,
 }
 
@@ -257,6 +264,12 @@ pub(crate) enum ParkReason {
     /// A stop carried by a migration whose own continue nudge may still be
     /// running: looked at again once that nudge cannot be.
     MigrationNudgeWait,
+    /// Still exhausted, and which session the pane runs could not be proven,
+    /// so nothing was migrated.
+    IdentityRefused,
+    /// Still exhausted, and the migration that was started did not reach
+    /// another account.
+    MigrationFailed,
 }
 
 impl ParkReason {
@@ -270,6 +283,8 @@ impl ParkReason {
             Self::NoUsableTarget => "no-usable-target",
             Self::ContinueRetry => "continue-retry",
             Self::MigrationNudgeWait => "migration-nudge-wait",
+            Self::IdentityRefused => "identity-refused",
+            Self::MigrationFailed => "migration-failed",
         }
     }
 }
@@ -418,8 +433,15 @@ pub(crate) fn decide(i: &HintInputs) -> LimitAction {
                 // says the account is limited, as an errored probe row does.
                 return migrate_or_park(i, Some(exhausted_park_due_at(stop, &i.probe, i.now_ms)));
             }
-            if !reset_passed {
-                // The probe and the stop disagree: wait for the stop's reset.
+            if stop
+                .resets_at_ms
+                .is_some_and(|r| i.now_ms < r.saturating_add(LIMIT_RESET_MARGIN_MS))
+            {
+                // The probe and the stop disagree, or the reset passed less
+                // than one margin ago: the CLI's own countdown counts as armed
+                // until then, and a prompt typed beside its own continue would
+                // be a second one. A park already waits the margin; this is
+                // for a hint that comes in directly.
                 return continue_or_skip(
                     i,
                     LimitAction::Park {
@@ -499,8 +521,10 @@ pub(crate) enum RefusalReport {
 }
 
 /// The report for a migration refused by the cap
-/// ([`ParkReason::MigrationCapReached`]) or by the target pick
-/// ([`ParkReason::NoUsableTarget`]), given the action's `park_fallback`. The
+/// ([`ParkReason::MigrationCapReached`]), by the target pick
+/// ([`ParkReason::NoUsableTarget`]) or by the identity check
+/// ([`ParkReason::IdentityRefused`]), or one that failed
+/// ([`ParkReason::MigrationFailed`]), given the action's `park_fallback`. The
 /// park is due no later than [`PARK_WITHOUT_RESET_MS`] from now: another
 /// account can free up, or a cap slot age out, well before the source
 /// account's own reset, and the re-entry then migrates.
@@ -537,20 +561,31 @@ pub(crate) fn parked_event(
 }
 
 /// Park a stopped session and report it: `park` records it on the park list
-/// and answers whether it is worth reporting (a re-park for the same reason is
-/// not), and `emit` sends [`parked_event`]. Both are parameters so a test sees
-/// what a park reports, and that it is never
-/// `session-account-migration-skipped`.
+/// and answers whether it is worth reporting (a re-park of the same stop,
+/// `entry_uuid`, for the same reason is not), and `emit` sends
+/// [`parked_event`]. Both are parameters so a test sees what a park reports,
+/// and that it is never `session-account-migration-skipped`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pane, the stop and the two injected effects; a struct would only rename them"
+)]
 pub(crate) fn report_park(
     terminal_id: &str,
     claude_session_id: &str,
     config_dir: &str,
+    entry_uuid: &str,
     due_at_ms: i64,
     reason: ParkReason,
-    park: impl FnOnce(&str, &str, i64, &'static str) -> bool,
+    park: impl FnOnce(&str, &str, &str, i64, &'static str) -> bool,
     emit: impl FnOnce(&'static str, Value),
 ) {
-    if park(terminal_id, claude_session_id, due_at_ms, reason.as_str()) {
+    if park(
+        terminal_id,
+        claude_session_id,
+        entry_uuid,
+        due_at_ms,
+        reason.as_str(),
+    ) {
         let (event, payload) = parked_event(claude_session_id, config_dir, due_at_ms, reason);
         emit(event, payload);
     }
@@ -802,6 +837,13 @@ const MENU_BOTTOM_ROWS: usize = 12;
 /// Read on the bottom rows only (a quoted menu higher up is history), and
 /// never while a turn is running (`esc to interrupt` anywhere on screen).
 ///
+/// Both forms of the menu are read: the full first option, and the bare
+/// `1. Stop` a usage-billed account or a `credits_required` rejection draws
+/// ([`super::usage_limit::limit_menu_stop`]). Without the bare form a due
+/// continue never clears that menu, and the session stays stuck after its
+/// reset. No capture of a bare-form screen exists yet: its fixture is
+/// SYNTHETIC, and a real one should replace it when one appears.
+///
 /// runner#2417's `screen_shows_limit_wait` is a different screen: the CLI's
 /// "continuing automatically at … · esc to cancel" banner over an idle box,
 /// and it refuses any numbered option, so it does not admit this menu.
@@ -817,7 +859,9 @@ pub(crate) fn shows_rate_limit_menu(screen: &crate::terminal::graceful_exit::Scr
         .collect();
     let start = bottom.len().saturating_sub(MENU_BOTTOM_ROWS);
     let text = super::output_scan::normalize(&bottom[start..].join("\n"));
-    text.contains("stop and wait for limit to reset") && text.contains("esc to cancel")
+    text.contains("esc to cancel")
+        && (text.contains("stop and wait for limit to reset")
+            || super::usage_limit::limit_menu_stop(&text).is_some())
 }
 
 #[cfg(test)]
