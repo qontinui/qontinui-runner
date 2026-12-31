@@ -1224,7 +1224,8 @@ impl TerminalManager {
     ///   is gone);
     /// - the ids being built ([`Self::in_flight_ids`]): a pane between its
     ///   identity seam's record write and its insert;
-    /// - the open panes ([`Self::list`]).
+    /// - the registered terminals, exited ones included — `None` when the
+    ///   registry cannot be read, never "no terminals".
     ///
     /// Read in that order: an id moves holder-pending → in flight → listed,
     /// and each later read sees where an earlier one missed it.
@@ -1238,7 +1239,7 @@ impl TerminalManager {
                 .into_iter()
                 .collect();
         ids.extend(self.in_flight_ids());
-        ids.extend(self.list().into_iter().map(|t| t.id));
+        ids.extend(self.holder_states().ok()?.into_keys());
         Some(ids)
     }
 

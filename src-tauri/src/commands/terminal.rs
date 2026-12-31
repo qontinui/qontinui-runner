@@ -2017,6 +2017,20 @@ pub(crate) fn rebind_and_sync_page(
     terminal_id: &str,
     zone_index: i32,
 ) -> Result<CommandResponse, String> {
+    // The session is running, or about to, in another pane: a respawn is
+    // moving it, or its record already sits on a live terminal. Taking the
+    // record away would strand that pane, so it stays where it is.
+    let hosted_elsewhere = crate::session::in_flight::is_in_flight(claude_session_id)
+        || store.get(claude_session_id).is_some_and(|r| {
+            r.terminal_id != terminal_id && terminal_manager.live_page_of(&r.terminal_id).is_some()
+        });
+    if hosted_elsewhere {
+        return Ok(CommandResponse {
+            success: true,
+            message: Some("not rebound: the session is hosted by another pane".to_string()),
+            data: None,
+        });
+    }
     // Deliberately NOT marked the pane's donor (review r12 A1), unlike every
     // runner spawn that RUNS a session in a pane created for it: a
     // terminal-only restore resumes no conversation, so no process of this
@@ -2931,8 +2945,10 @@ pub fn terminal_report_bridge_registration_failure(
 /// `2026-10-13-session-manager-chrome-style-tab-organization-and-operator-search`,
 /// Phase 1). It is computed from the SAME process-table snapshot the liveness
 /// re-check already takes, so it adds no third snapshot per poll.
-/// `data` is `{ sessions, unlistable, unreadableRecords }`. The two trailing
-/// lists name what the read could NOT see: `sessions/` dirs that exist and
+/// `data` is `{ sessions, unlistable, unreadableRecords, respawning }`.
+/// `respawning` is the session ids the runner itself is resuming right now
+/// (`session::in_flight`): such a session may have no process yet, and typing
+/// `--resume` for it would start a second one. The two middle lists name what the read could NOT see: `sessions/` dirs that exist and
 /// cannot be listed, and unreadable or unparseable records named for live pids
 /// whose image could host Claude Code. While either is non-empty, a session
 /// MISSING from `sessions` may still be live. The read still succeeds then,
@@ -2984,6 +3000,9 @@ pub async fn terminal_claude_session_list_live(
     } else {
         None
     };
+    // Before the registry read: a respawn's claim ends once its `claude` is up,
+    // so an id released in between is seen by the read below.
+    let respawning = crate::session::in_flight::ids();
     // Re-check liveness: a crashed process cannot remove its own registry file,
     // so PID presence is the guard against reporting a dead session as open.
     //
@@ -3040,6 +3059,7 @@ pub async fn terminal_claude_session_list_live(
             &unlistable,
             &unreadable_records,
             &managed,
+            &respawning,
         )),
     })
 }
@@ -3052,6 +3072,7 @@ fn live_sessions_payload(
     unlistable: &[crate::session::claude_activity::UnlistableSessionsDir],
     unreadable_records: &[crate::session::claude_session_registry::UnreadableRecord],
     managed: &std::collections::HashSet<u32>,
+    respawning: &[String],
 ) -> serde_json::Value {
     let rows: Vec<LiveClaudeSessionRow> = sessions
         .into_iter()
@@ -3067,6 +3088,7 @@ fn live_sessions_payload(
         "sessions": rows,
         "unlistable": unlistable,
         "unreadableRecords": unreadable_records,
+        "respawning": respawning,
     })
 }
 
@@ -5105,10 +5127,21 @@ mod tests {
         use crate::session::claude_session_registry::LiveClaudeSession;
         use crate::session::past_sessions::PastSessionAccount;
 
-        let complete = live_sessions_payload(Vec::new(), &[], &[], &Default::default());
+        let complete = live_sessions_payload(
+            Vec::new(),
+            &[],
+            &[],
+            &Default::default(),
+            &["moving".to_string()],
+        );
         assert_eq!(
             complete,
-            serde_json::json!({ "sessions": [], "unlistable": [], "unreadableRecords": [] })
+            serde_json::json!({
+                "sessions": [],
+                "unlistable": [],
+                "unreadableRecords": [],
+                "respawning": ["moving"],
+            })
         );
 
         let row = LiveClaudeSession {
@@ -5143,6 +5176,7 @@ mod tests {
                 error: "does not parse".to_string(),
             }],
             &Default::default(),
+            &[],
         );
         assert_eq!(partial["sessions"][0]["sessionId"], "9b40e22d");
         assert_eq!(partial["sessions"][0]["runnerManaged"], false);
@@ -6658,6 +6692,32 @@ mod tests {
             Some(wire["pageId"].as_str().unwrap().to_string()),
             pane.tm.live_page_of("term-hist")
         );
+    }
+
+    /// A restore that skipped its resume must not take the record from the pane
+    /// that hosts the session: one a respawn is opening, or one already live.
+    #[test]
+    fn a_rebind_never_takes_a_record_from_the_pane_hosting_its_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        let sid = "sess-rebind-hosted";
+        store.record_open(restore_candidate_record(sid));
+        let was = store.get(sid).unwrap();
+        let pane = live_pane_on(&was.terminal_id, "page-P");
+        let rebind = |tm: &TerminalManager| {
+            rebind_and_sync_page(&store, tm, sid, "term-shell", 4).unwrap();
+            store.get(sid).unwrap()
+        };
+
+        let none = TerminalManager::new();
+        let claim = crate::session::in_flight::SessionInFlight::claim(sid, "resume-door").unwrap();
+        assert_eq!(rebind(&none).terminal_id, was.terminal_id, "in flight");
+        drop(claim);
+        let kept = rebind(&pane.tm);
+        assert_eq!(kept.terminal_id, was.terminal_id, "a live pane");
+        assert_eq!(kept.restore_tier, was.restore_tier, "nothing stamped");
+        pane.session.set_alive_for_test(false);
+        assert_eq!(rebind(&pane.tm).terminal_id, "term-shell", "a dead pane");
     }
 
     /// A rebind onto a pane the manager does not hold (or a dead one) keeps

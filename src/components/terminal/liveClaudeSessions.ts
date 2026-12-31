@@ -121,19 +121,28 @@ function normalizeHolderFields(row: LiveClaudeSession): LiveClaudeSession {
  * While `partial` is true, a session MISSING from `rows` may still be live; a
  * session PRESENT in it is live either way.
  *
- * A runner binary predating the two keys sends neither and reads as complete,
+ * `respawning` is the sessions the runner itself is resuming right now (Rust
+ * `session::in_flight`): no row may name them yet.
+ *
+ * A runner binary predating these keys sends none and reads as complete,
  * as it always did. A key that is present but not an array is a shape we do
  * not understand, so it reads as incomplete.
  */
 function parseLivePayload(
   data: unknown,
-): { rows: LiveClaudeSession[]; partial: boolean; gaps: string[] } | null {
+): { rows: LiveClaudeSession[]; partial: boolean; gaps: string[]; respawning: string[] } | null {
   let rows: unknown[] | null = null;
   let partial = false;
   const gaps: string[] = [];
+  let respawning: string[] = [];
   if (Array.isArray(data)) rows = data;
   else if (data && typeof data === "object") {
-    const obj = data as { sessions?: unknown; unlistable?: unknown; unreadableRecords?: unknown };
+    const obj = data as {
+      sessions?: unknown;
+      unlistable?: unknown;
+      unreadableRecords?: unknown;
+      respawning?: unknown;
+    };
     if (Array.isArray(obj.sessions)) rows = obj.sessions;
     for (const gap of [obj.unlistable, obj.unreadableRecords]) {
       if (gap === undefined) continue;
@@ -144,9 +153,16 @@ function parseLivePayload(
       if (gap.length > 0) partial = true;
       for (const g of gap) gaps.push(String(g));
     }
+    if (Array.isArray(obj.respawning)) respawning = obj.respawning.map(String);
+    else if (obj.respawning !== undefined) partial = true;
   }
   if (rows === null) return null;
-  return { rows: (rows as LiveClaudeSession[]).map(normalizeHolderFields), partial, gaps };
+  return {
+    rows: (rows as LiveClaudeSession[]).map(normalizeHolderFields),
+    partial,
+    gaps,
+    respawning,
+  };
 }
 
 /**
@@ -361,6 +377,21 @@ export function liveSessionIdSet(sessions: readonly unknown[]): Set<string> {
   return ids;
 }
 
+/**
+ * The ids a resume must not start for. `respawning` is the part of it no live
+ * row names yet: the runner is resuming those itself. Its attempt can still
+ * fail, so that is no proof the conversation is live (`decideColdResume`).
+ */
+export type LiveSessionIds = ReadonlySet<string> & { respawning?: ReadonlySet<string> };
+
+function liveSessionIds(rows: readonly unknown[], respawning: readonly string[]): LiveSessionIds {
+  const ids = liveSessionIdSet(rows);
+  const moving = new Set(respawning.filter((id) => !ids.has(id)));
+  if (moving.size === 0) return ids;
+  for (const id of moving) ids.add(id);
+  return Object.assign(ids, { respawning: moving });
+}
+
 /** How {@link fetchLiveClaudeSessionRead} reads the registry. */
 export interface LiveSessionReadOptions {
   /**
@@ -377,14 +408,15 @@ export interface LiveSessionReadOptions {
  * What one read of the live registry saw.
  *
  * `sessions` is every live row the runner could read (each with its holding
- * pane when `withHolders` asked for it); `ids` their session ids. `partial`
+ * pane when `withHolders` asked for it); `ids` their session ids, plus those
+ * the runner is resuming itself ({@link LiveSessionIds}). `partial`
  * is true when the read could not see everything (see `parseLivePayload`).
  * While it is, an id MISSING from `ids` may still be live; an id PRESENT in it
  * is live either way.
  */
 export interface LiveSessionRead {
   sessions: LiveClaudeSession[];
-  ids: ReadonlySet<string>;
+  ids: LiveSessionIds;
   partial: boolean;
   /** What the read could not see; empty when it saw everything. */
   gaps: string[];
@@ -431,7 +463,7 @@ export async function fetchLiveClaudeSessionRead(
   }
   return {
     sessions: parsed.rows,
-    ids: liveSessionIdSet(parsed.rows),
+    ids: liveSessionIds(parsed.rows, parsed.respawning),
     partial: parsed.partial,
     gaps: parsed.gaps,
   };
@@ -452,6 +484,11 @@ export async function fetchLiveClaudeSessionRead(
 export async function fetchLiveClaudeSessions(
   opts: LiveSessionReadOptions,
 ): Promise<LiveClaudeSession[] | null> {
+  return (await readInFull(opts))?.sessions ?? null;
+}
+
+/** {@link fetchLiveClaudeSessionRead}, or `null` when it could not see everything. */
+async function readInFull(opts: LiveSessionReadOptions): Promise<LiveSessionRead | null> {
   const read = await fetchLiveClaudeSessionRead(opts);
   if (!read) return null;
   if (read.partial) {
@@ -461,7 +498,7 @@ export async function fetchLiveClaudeSessions(
     );
     return null;
   }
-  return read.sessions;
+  return read;
 }
 
 /**
@@ -474,7 +511,7 @@ export function fetchLiveClaudeHolders(): Promise<LiveClaudeSession[] | null> {
 
 /**
  * The STRICT liveness oracle: the set of session ids some live Claude Code
- * process is already hosting, or `null` when that cannot be known in full.
+ * process is already hosting, or the runner is resuming itself, or `null` when that cannot be known in full.
  *
  * The unattended restore paths (the cold-restore drain, the sweep recheck, the
  * profile resume) consult this BEFORE typing `claude --resume <id>`: an id in
@@ -488,9 +525,8 @@ export function fetchLiveClaudeHolders(): Promise<LiveClaudeSession[] | null> {
  * not-respawning — never as "nothing alive". A missing tab is recoverable; a
  * duplicate live session corrupts the transcript.
  */
-export async function fetchLiveClaudeSessionIds(): Promise<ReadonlySet<string> | null> {
-  const sessions = await fetchLiveClaudeSessions({ withHolders: false });
-  return sessions === null ? null : liveSessionIdSet(sessions);
+export async function fetchLiveClaudeSessionIds(): Promise<LiveSessionIds | null> {
+  return (await readInFull({ withHolders: false }))?.ids ?? null;
 }
 
 /**
