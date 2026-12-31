@@ -11,12 +11,12 @@ use std::cell::{Cell, RefCell};
 
 use super::HarnessRequest;
 use super::{
-    claim_gate_dispatch, claim_if_spawn_ready, classify_claim_send_error, claude_cli_readiness,
-    cli_readiness_for_harness, defer_continuation_unclaimed, failed_spawn_detail,
-    failed_spawn_disposition, headless_spawn_error, presentation_claude_bin, pty_spawn_error,
-    send_continuation_claim, settle_failed_gate_spawn, spawn_refusal_of, ClaimSent, CliReadiness,
-    ConsumeTarget, FailedSpawnDisposition, PreClaim, Presentation, SpawnDecision, SpawnReadiness,
-    SpawnRefusal,
+    claim_dispatch_dispatch, claim_gate_dispatch, claim_if_spawn_ready, classify_claim_send_error,
+    claude_cli_readiness, cli_readiness_for_harness, defer_continuation_unclaimed,
+    failed_spawn_detail, failed_spawn_disposition, headless_spawn_error, presentation_claude_bin,
+    pty_spawn_error, send_continuation_claim, settle_failed_gate_spawn, spawn_refusal_of,
+    ClaimSent, CliReadiness, ConsumeTarget, FailedSpawnDisposition, PreClaim, Presentation,
+    SpawnDecision, SpawnReadiness, SpawnRefusal,
 };
 use crate::resource_guard::{GateObservation, LaneMetric, SpawnGate};
 use crate::terminal::pane_io::{probe_launchable, ExecFault};
@@ -329,6 +329,85 @@ async fn a_ready_gate_claims_exactly_once_and_the_legacy_path_is_never_checked()
     .await;
     assert_eq!((claims, stamps.len()), (0, 0));
     assert_eq!(result, PreClaim::Ready { decision: None });
+}
+
+/// A work-unit dispatch has no consume claim, but it is still checked: an
+/// unready CLI defers it, stamps nothing (the stamp is a gate row's) and
+/// releases the in-process claim so the re-listed dispatch runs.
+#[tokio::test]
+async fn an_unlaunchable_cli_defers_a_unit_dispatch_and_releases_its_claim() {
+    let dispatch_id = uuid::Uuid::now_v7();
+    assert!(
+        claim_dispatch_dispatch(dispatch_id),
+        "the dispatcher's claim"
+    );
+    let (result, claims, stamps) = run_pre_claim(
+        ConsumeTarget::Dispatch(dispatch_id),
+        "/x/claude",
+        SpawnReadiness {
+            resource: SpawnGate::Proceed,
+            cli: CliReadiness::Unlaunchable(ExecFault::NotFound),
+        },
+    )
+    .await;
+    assert!(matches!(result, PreClaim::Deferred { .. }));
+    assert_eq!(claims, 0);
+    // The requested deferral; nothing is posted for a dispatch.
+    assert!(
+        stamps.len() == 1 && stamps[0].starts_with("claude_cli_unavailable:"),
+        "the CLI must be the cause: {stamps:?}"
+    );
+    assert!(
+        claim_dispatch_dispatch(dispatch_id),
+        "the deferral must release the in-process claim"
+    );
+}
+
+/// `spawn_claude_child` execs the string it is handed (the one probed before
+/// the claim) instead of resolving again. The override here is an executable
+/// file (so `launchable_or_bare` keeps it) whose `#!` interpreter is a symlink
+/// loop: the exec fails at once with a non-transient error that names the
+/// program, and no process runs.
+#[cfg(unix)]
+#[tokio::test]
+async fn spawn_claude_child_execs_the_override() {
+    use std::os::unix::fs::PermissionsExt;
+    let _amb = crate::test_env::isolated_ambient();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let account = tmp.path().join("account");
+    std::fs::create_dir(&account).unwrap();
+    // Without credentials the spawn is refused before it reaches the exec.
+    std::fs::write(account.join(".credentials.json"), "{}").unwrap();
+    let workdir = tmp.path().join("work");
+    std::fs::create_dir(&workdir).unwrap();
+    let a = tmp.path().join("interpreter-loop-a");
+    let b = tmp.path().join("interpreter-loop-b");
+    std::os::unix::fs::symlink(&b, &a).unwrap();
+    std::os::unix::fs::symlink(&a, &b).unwrap();
+    let script = tmp.path().join("override-claude");
+    std::fs::write(&script, format!("#!{}\n", a.display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // No fallback may reach a real CLI. The ambient fixture restores this.
+    std::env::set_var("QONTINUI_CLAUDE_BIN", tmp.path().join("missing-claude"));
+    let bin = script.to_string_lossy().into_owned();
+    let choice = crate::ai_provider::AccountChoice::Picked(account.to_string_lossy().into_owned());
+    let outcome = super::spawn_claude_child(
+        &workdir.to_string_lossy(),
+        "hi",
+        Some(&choice),
+        crate::coord_mcp::CoordMcpDelivery::Provisioned,
+        &[],
+        false,
+        Some(&bin),
+    )
+    .await;
+    let err = outcome
+        .map(drop)
+        .expect_err("an interpreter loop cannot spawn");
+    assert!(
+        err.to_string().starts_with(&format!("spawn `{bin}` in ")),
+        "the failure must name the override as the exec'd program: {err:#}"
+    );
 }
 
 // ---------------------------------------------------------------------------
