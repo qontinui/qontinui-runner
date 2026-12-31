@@ -1,9 +1,11 @@
 //! What a loop does when a paid AI session reports that the run is over its
 //! cost cap (`AgenticOutcome::BudgetExceeded`): it ends, and says why.
 //!
-//! The agentic verification loop and the multi-agent pipeline both ask
-//! [`after_paid_session`] after every session. The standard loop has its own
-//! state for this (`CompletionReason::CostLimitReached`).
+//! The worker, the locator and the implementer go through
+//! [`after_paid_session`]. The agentic verifier's outcome also has to become a
+//! verdict, so `verifier_verdict` returns its reason and the loop leaves with
+//! [`EndedEarly::at_cost_stop`]. The standard loop has its own state for this
+//! (`CompletionReason::CostLimitReached`).
 
 use std::ops::ControlFlow;
 
