@@ -47,7 +47,7 @@ When enabled, the Iteration Bundle includes an **Input Validation** section with
 
 ### Raw Events File
 
-The raw input events are saved to `.dev-logs/input_events/{session_id}_events.jsonl` and include:
+The raw input events are saved to `input_events/{session_id}_events.jsonl` in the runner's own dev-logs directory (the bundle's raw events file line names that `input_events` directory) and include:
 
 - All mouse clicks with exact timestamps and positions
 - Mouse movements (sampled)

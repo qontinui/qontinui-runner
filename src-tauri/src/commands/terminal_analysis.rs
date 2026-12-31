@@ -534,7 +534,7 @@ pub async fn analyze_page_architecture() -> Result<CommandResponse, String> {
 #[tauri::command]
 pub fn get_latest_plan_content() -> Result<CommandResponse, String> {
     let workspace_root = crate::mcp::shared::get_workspace_paths_internal()
-        .map(|(root, _, _)| root)
+        .map(|(root, _)| root)
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
     let mut search_dirs: Vec<PathBuf> = vec![workspace_root.clone()];

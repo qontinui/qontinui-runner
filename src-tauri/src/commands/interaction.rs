@@ -30,7 +30,7 @@ pub struct InteractionRecordingConfig {
     pub session_id: Option<String>,
     /// Frames per second for video recording (default: 30)
     pub fps: Option<u32>,
-    /// Optional output directory (defaults to .dev-logs/interactions)
+    /// Optional output directory (defaults to `interactions` in the runner's dev-logs dir)
     pub output_dir: Option<String>,
 }
 

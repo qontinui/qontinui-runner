@@ -156,6 +156,10 @@ impl ProcessManager {
             );
         }
 
+        // Captures with no explicit output dir go to this runner's dev-logs
+        // dir (`dev_logs_dir()` in `executor_commands/_shared.py`).
+        cmd.env("QONTINUI_DEV_LOGS_DIR", crate::paths::get_dev_logs_dir());
+
         // Set headless mode environment variables if enabled
         if self.headless {
             info!("Spawning Python process in headless mode");
@@ -210,6 +214,10 @@ impl ProcessManager {
                 models_dir.to_string_lossy().to_string(),
             );
         }
+
+        // Captures with no explicit output dir go to this runner's dev-logs
+        // dir (`dev_logs_dir()` in `executor_commands/_shared.py`).
+        cmd.env("QONTINUI_DEV_LOGS_DIR", crate::paths::get_dev_logs_dir());
 
         // Set headless mode environment variables if enabled
         if self.headless {

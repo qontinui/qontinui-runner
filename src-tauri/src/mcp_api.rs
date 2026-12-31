@@ -75,7 +75,6 @@ use crate::mcp::awas::{
     awas_check_support, awas_discover, awas_execute, awas_extract_elements, awas_list_actions,
 };
 
-use crate::mcp::shared::get_workspace_paths_internal;
 use crate::mcp::types::ApiState;
 use crate::str_utils::truncate_str;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
@@ -12540,14 +12539,6 @@ pub fn create_router(
     crate::util::egress_context::spawn_baseline_logger(
         crate::util::egress_context::BASELINE_INTERVAL,
     );
-
-    // Get dev_logs path for session manager
-    let dev_logs_path = get_workspace_paths_internal()
-        .map(|(_, dev_logs, _)| dev_logs)
-        .unwrap_or_else(|_| std::path::PathBuf::from(".dev-logs"));
-
-    // Ensure dev_logs directory exists
-    let _ = std::fs::create_dir_all(&dev_logs_path);
 
     // Initialize config storage (graceful degradation if directory creation fails)
     let config_storage = match ConfigStorage::new() {

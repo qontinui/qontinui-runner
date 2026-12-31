@@ -293,7 +293,7 @@ export function MobileSettings({ onLog }: MobileSettingsProps) {
               type="text"
               value={settings.output_dir || ""}
               onChange={(e) => updateSetting("output_dir", e.target.value || null)}
-              placeholder="Default: .dev-logs/mobile/"
+              placeholder="Default: mobile/ in the runner's dev-logs directory"
               className="flex-1 px-2.5 py-1.5 text-sm bg-muted/50 rounded-md placeholder:text-muted-foreground outline-hidden focus:ring-1 focus:ring-primary/50"
             />
             <button

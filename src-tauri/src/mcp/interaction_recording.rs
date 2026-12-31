@@ -20,7 +20,7 @@ pub struct StartRecordingRequest {
     /// Frames per second for video recording (default: 30)
     #[serde(default = "default_fps")]
     pub fps: u32,
-    /// Optional output directory (defaults to .dev-logs/interactions)
+    /// Optional output directory (defaults to `interactions` in the runner's dev-logs dir)
     pub output_dir: Option<String>,
 }
 

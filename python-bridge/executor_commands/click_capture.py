@@ -12,7 +12,7 @@ import time
 from typing import Any, ClassVar
 
 from ._host import ExecutorHost
-from ._shared import QONTINUI_AVAILABLE, RUNNER_PARENT_DIR, InputMonitorService
+from ._shared import QONTINUI_AVAILABLE, InputMonitorService, dev_logs_dir
 
 
 class ClickCaptureCommands(ExecutorHost):
@@ -66,11 +66,7 @@ class ClickCaptureCommands(ExecutorHost):
             application_hint = params.get("application_hint")
 
             # Set up output directory
-            if output_dir:
-                capture_dir = Path(output_dir)
-            else:
-                dev_logs_dir = RUNNER_PARENT_DIR / ".dev-logs"
-                capture_dir = dev_logs_dir / "click-captures"
+            capture_dir = Path(output_dir) if output_dir else dev_logs_dir() / "click-captures"
 
             capture_dir.mkdir(parents=True, exist_ok=True)
 

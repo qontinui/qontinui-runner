@@ -19,7 +19,7 @@ use tracing::{debug, info, warn};
 /// Collect workspace project paths for scanning (root + immediate child directories).
 fn collect_workspace_project_paths() -> Vec<String> {
     let workspace_root = crate::mcp::shared::get_workspace_paths_internal()
-        .map(|(root, _, _)| root.to_string_lossy().to_string())
+        .map(|(root, _)| root.to_string_lossy().to_string())
         .unwrap_or_default();
 
     let mut paths = vec![workspace_root.clone()];
@@ -730,7 +730,7 @@ pub async fn transcript_list_sessions(
     } else {
         let project = project_path.unwrap_or_else(|| {
             crate::mcp::shared::get_workspace_paths_internal()
-                .map(|(root, _, _)| root.to_string_lossy().to_string())
+                .map(|(root, _)| root.to_string_lossy().to_string())
                 .unwrap_or_default()
         });
         if project.is_empty() {
@@ -798,7 +798,7 @@ pub async fn transcript_read_session(
 ) -> Result<CommandResponse, String> {
     let project = project_path.unwrap_or_else(|| {
         crate::mcp::shared::get_workspace_paths_internal()
-            .map(|(root, _, _)| root.to_string_lossy().to_string())
+            .map(|(root, _)| root.to_string_lossy().to_string())
             .unwrap_or_default()
     });
 
@@ -850,7 +850,7 @@ pub async fn transcript_read_user_prompts(
 ) -> Result<CommandResponse, String> {
     let project = project_path.unwrap_or_else(|| {
         crate::mcp::shared::get_workspace_paths_internal()
-            .map(|(root, _, _)| root.to_string_lossy().to_string())
+            .map(|(root, _)| root.to_string_lossy().to_string())
             .unwrap_or_default()
     });
 
@@ -916,7 +916,7 @@ pub async fn transcript_get_latest(
 ) -> Result<CommandResponse, String> {
     let project = project_path.unwrap_or_else(|| {
         crate::mcp::shared::get_workspace_paths_internal()
-            .map(|(root, _, _)| root.to_string_lossy().to_string())
+            .map(|(root, _)| root.to_string_lossy().to_string())
             .unwrap_or_default()
     });
 

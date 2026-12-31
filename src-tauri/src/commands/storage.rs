@@ -316,21 +316,9 @@ fn read_image_as_base64_impl(path: String) -> Result<String, AppError> {
     Ok(format!("data:{};base64,{}", mime_type, base64_data))
 }
 
-/// Get the findings data file path.
+/// Get the findings data file path, in the runner's own dev-logs dir.
 pub fn get_findings_data_path() -> std::path::PathBuf {
-    // Store in .dev-logs directory (parent of runner)
-    let dev_logs_dir = std::env::current_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .parent()
-        .map(|p| p.join(".dev-logs"))
-        .unwrap_or_else(|| std::path::PathBuf::from(".dev-logs"));
-
-    // Create directory if it doesn't exist
-    if !dev_logs_dir.exists() {
-        let _ = fs::create_dir_all(&dev_logs_dir);
-    }
-
-    dev_logs_dir.join("findings-history.json")
+    crate::paths::get_dev_logs_dir().join("findings-history.json")
 }
 
 /// Save findings data to disk.

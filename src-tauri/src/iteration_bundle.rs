@@ -508,17 +508,23 @@ struct CapturedInputEvent {
     button: Option<String>,
 }
 
-/// Read captured input events from the .dev-logs/input_events/ directory
+/// Where the Python bridge records input events: `InputMonitorService` under the
+/// `QONTINUI_DEV_LOGS_DIR` that `executor/process.rs` gives it.
+fn input_events_dir() -> std::path::PathBuf {
+    crate::paths::get_dev_logs_dir().join("input_events")
+}
+
+/// Read captured input events from [`input_events_dir`].
 fn read_captured_input_events() -> Vec<CapturedInputEvent> {
-    let dev_logs_dir = std::path::Path::new(".dev-logs/input_events");
-    if !dev_logs_dir.exists() {
+    let events_dir = input_events_dir();
+    if !events_dir.exists() {
         return Vec::new();
     }
 
     let mut all_events = Vec::new();
 
     // Find the most recent events file
-    if let Ok(entries) = std::fs::read_dir(dev_logs_dir) {
+    if let Ok(entries) = std::fs::read_dir(events_dir) {
         let mut files: Vec<_> = entries
             .filter_map(|e| e.ok())
             .filter(|e| e.path().extension().is_some_and(|ext| ext == "jsonl"))
@@ -599,7 +605,7 @@ pub fn collect_input_validation_from_actions(
     // Read captured input events from the most recent file
     let captured_events = read_captured_input_events();
     let events_file = if !captured_events.is_empty() {
-        Some(".dev-logs/input_events/".to_string())
+        Some(input_events_dir().to_string_lossy().to_string())
     } else {
         None
     };

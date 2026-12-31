@@ -102,7 +102,7 @@ const VALID_CATEGORIES: &[&str] = &[
 /// then looks for image-quality-tests.
 fn get_base_path() -> Result<std::path::PathBuf, String> {
     let workspace_root = crate::mcp::shared::get_workspace_paths_internal()
-        .map(|(root, _, _)| root)
+        .map(|(root, _)| root)
         .map_err(|e| format!("Failed to get workspace root: {}", e))?;
 
     let base = workspace_root.join("image-quality-tests");

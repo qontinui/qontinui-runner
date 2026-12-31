@@ -271,7 +271,7 @@ pub fn resolve_working_directory(wd: &str) -> PathBuf {
 
     // Get workspace paths: workspace_root is parent of runner_dir
     let workspace_paths = crate::mcp::shared::get_workspace_paths_internal().ok();
-    let workspace_root = workspace_paths.as_ref().map(|(root, _, _)| root.clone());
+    let workspace_root = workspace_paths.as_ref().map(|(root, _)| root.clone());
     // runner_dir = workspace_root/qontinui-runner (the runner project directory)
     let runner_dir = workspace_root
         .as_ref()
@@ -408,7 +408,7 @@ pub fn resolve_working_directory_scoped(
 
         PathScopePolicy::WorkspaceScoped => {
             let workspace_root = crate::mcp::shared::get_workspace_paths_internal()
-                .map(|(root, _, _)| root)
+                .map(|(root, _)| root)
                 .map_err(|e| format!("Cannot determine workspace root for scope check: {}", e))?;
 
             check_path_containment(&resolved, &workspace_root, wd)

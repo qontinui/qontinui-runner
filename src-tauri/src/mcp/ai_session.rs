@@ -3063,7 +3063,7 @@ pub async fn run_prompt(
     // Replace {{WORKSPACE}} placeholder with actual workspace path
     let service_restart = context::get_service_restart_commands();
     let workspace_path = get_workspace_paths_internal()
-        .map(|(root, _, _)| root.to_string_lossy().to_string())
+        .map(|(root, _)| root.to_string_lossy().to_string())
         .unwrap_or_else(|_| "{{WORKSPACE}}".to_string());
     let service_restart_content = service_restart
         .content
@@ -3269,15 +3269,16 @@ If your task requires running visual automation, use the Runner API to execute w
         let resp_config_dir_for_spawn = resp_config_dir.clone();
         let resp_cooldown_warning_for_spawn = resp_cooldown_warning.clone();
         let result = spawn_blocking_tracked(move || {
-            let (workspace_root, dev_logs_path, scripts_path) = get_workspace_paths_internal()?;
+            let (workspace_root, scripts_path) = get_workspace_paths_internal()?;
+            let dev_logs_dir = crate::paths::get_dev_logs_dir();
             let spawn_script = scripts_path.join("spawn-independent-claude.py");
-            let state_file = dev_logs_path.join(format!("ai-developer-{}.json", session_id));
-            let prompt_file = dev_logs_path.join(format!("ai-developer-{}-prompt.txt", session_id));
-            let log_file = dev_logs_path.join(format!("claude-session-{}.log", session_id));
-
-            // Ensure .dev-logs directory exists
-            std::fs::create_dir_all(&dev_logs_path)
-                .map_err(|e| format!("Failed to create dev-logs directory: {}", e))?;
+            let state_file = dev_logs_dir.join(format!("ai-developer-{}.json", session_id));
+            let prompt_file = dev_logs_dir.join(format!("ai-developer-{}-prompt.txt", session_id));
+            // Named here, created by `spawn-independent-claude.py`: the script
+            // makes this directory and writes this file itself.
+            let log_file = workspace_root
+                .join(".dev-logs")
+                .join(format!("claude-session-{}.log", session_id));
 
             // Create initial state file
             let initial_state = serde_json::json!({
@@ -3363,21 +3364,17 @@ If your task requires running visual automation, use the Runner API to execute w
                         child.id(),
                         prompt_name_for_state
                     );
-                    Ok((
-                        RunPromptResponse {
-                            task_run_id: session_id.clone(),
-                            action_id: session_id.clone(), // Backward compatibility
-                            session_id,
-                            state_file: state_file.to_string_lossy().to_string(),
-                            log_file: log_file.to_string_lossy().to_string(),
-                            pid: Some(child.id()),
-                            account: resp_account_for_spawn,
-                            config_dir: resp_config_dir_for_spawn,
-                            cooldown_warning: resp_cooldown_warning_for_spawn,
-                        },
-                        log_file,
-                        dev_logs_path,
-                    ))
+                    Ok(RunPromptResponse {
+                        task_run_id: session_id.clone(),
+                        action_id: session_id.clone(), // Backward compatibility
+                        session_id,
+                        state_file: state_file.to_string_lossy().to_string(),
+                        log_file: log_file.to_string_lossy().to_string(),
+                        pid: Some(child.id()),
+                        account: resp_account_for_spawn,
+                        config_dir: resp_config_dir_for_spawn,
+                        cooldown_warning: resp_cooldown_warning_for_spawn,
+                    })
                 }
                 Err(e) => {
                     error!("MCP API: Failed to spawn AI Developer: {}", e);
@@ -3395,7 +3392,7 @@ If your task requires running visual automation, use the Runner API to execute w
         })?;
 
         match result {
-            Ok((response, _log_file, _dev_logs_path)) => {
+            Ok(response) => {
                 // NOTE: TaskMonitor was removed - task completion is now tracked by LoopController
                 Ok(Json(ApiResponse::success(response)))
             }
