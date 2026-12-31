@@ -100,6 +100,12 @@ describe("decideClickResume — every arm", () => {
     expect(decideClickResume([row({ sessionId: "other" })], ID)).toEqual({ kind: "free" });
   });
 
+  it("a session the runner is resuming itself is in flight, never free", () => {
+    const rows = Object.assign([row({ sessionId: "other" })], { respawning: new Set([ID]) });
+    expect(decideClickResume(rows, ID)).toEqual({ kind: "in-flight" });
+    expect(decideClickResume(rows, "third")).toEqual({ kind: "free" });
+  });
+
   it("one holder is live with that holder", () => {
     const h = row({ terminalId: "pane-a", pageId: "page-1" });
     expect(decideClickResume([h, row({ sessionId: "other" })], ID)).toEqual({
@@ -481,6 +487,31 @@ describe("refusals at the pre-type re-read (review W1)", () => {
 describe("resumes in flight (review M3)", () => {
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("a click and a Retry start nothing and ask nothing while the runner is resuming the id", async () => {
+    const readLive = async () => Object.assign([], { respawning: new Set([ID]) });
+    const start = vi.fn();
+    const ask = vi.fn();
+    const onInFlight = vi.fn();
+    const target = {
+      claudeSessionId: ID,
+      displayName: "maxim",
+    } as Parameters<typeof runClickResume>[1];
+    for (const interactive of [true, false]) {
+      await expect(
+        runClickResume({ readLive, start, ask, onInFlight }, target, { interactive }),
+      ).resolves.toBe("skipped-live");
+    }
+    await expect(
+      runGatedRetry(
+        { readLive, ask, retry: start, onInFlight },
+        { tabId: "tab-retry", claudeSessionId: ID },
+      ),
+    ).resolves.toBe("skipped-live");
+    expect(onInFlight).toHaveBeenCalledTimes(3);
+    expect(start).not.toHaveBeenCalled();
+    expect(ask).not.toHaveBeenCalled();
   });
 
   it("a claim is exclusive until released, and a grace keeps it for that long", () => {

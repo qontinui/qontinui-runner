@@ -344,6 +344,18 @@ describe("fetchLiveClaudeSessionIds (P1 restore-idempotence liveness source)", (
     expect(await fetchLiveClaudeSessionIds()).toBeNull();
   });
 
+  it("tells the click gate which session the runner is resuming, and leaves it to the door", async () => {
+    const data = { sessions: [mk({ sessionId: "live" })], respawning: ["moving"] };
+    mockInvoke.mockResolvedValue({ success: true, message: null, data });
+    const rows = await fetchLiveClaudeHolders();
+    expect(rows!.map((r) => r.sessionId)).toEqual(["live"]);
+    expect([...rows!.respawning!]).toEqual(["moving"]);
+
+    const door = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ results: [] }) });
+    await resumeUnfinished(["live", "moving"], door as unknown as typeof fetch, 1);
+    expect(JSON.parse(door.mock.calls[0][1].body)).toEqual({ ids: ["moving"] });
+  });
+
   it("counts a row with no holding pane as LIVE, exactly like one inside a pane", async () => {
     // A claude outside every runner pane (or one whose pane is unknown) has no
     // terminalId — it is still a live holder of its id.

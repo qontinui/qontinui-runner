@@ -467,6 +467,16 @@ fn reap_restore_marker_on_close(rec: &mut TerminalSessionRecord) {
     }
 }
 
+/// A boot restore stamped `failed` landed after all. True when it changed.
+fn promote_failed_restore(rec: &mut TerminalSessionRecord) -> bool {
+    let failed = rec.restored_from_boot_at.is_some()
+        && rec.restore_tier.as_deref() == Some(RESTORE_TIER_FAILED);
+    if failed {
+        rec.restore_tier = Some(RESTORE_TIER_RESUMED.to_string());
+    }
+    failed
+}
+
 /// Whether `occupant` — an open record keyed by the id a re-key or a
 /// successor re-bind is about to write — may be EVICTED instead of refusing
 /// the write as occupied. The one rule for both evicting paths
@@ -5036,32 +5046,64 @@ impl SessionLifecycleStore {
     /// session that was never boot-restored must not acquire a restore tier
     /// just because some other path cleared a marker on it.
     pub fn clear_restore_pending(&self, claude_session_id: &str) {
+        self.end_restore_pending(claude_session_id, true);
+    }
+
+    /// Clear the marker of a restore that was SKIPPED: its resume never ran, so
+    /// the tier stays what it was ([`RESTORE_TIER_FAILED`]), never `resumed`.
+    pub fn abandon_restore_pending(&self, claude_session_id: &str) {
+        self.end_restore_pending(claude_session_id, false);
+    }
+
+    /// The runner's own resume of a session proved alive. A boot restore that
+    /// was skipped in its favour ([`Self::abandon_restore_pending`]) left the
+    /// tier at `failed` with no marker, so the promotion is made here.
+    pub fn restore_landed(&self, claude_session_id: &str) {
+        self.update_restore(claude_session_id, |rec| {
+            promote_failed_restore(rec).then_some(true)
+        });
+    }
+
+    fn end_restore_pending(&self, claude_session_id: &str, landed: bool) {
+        self.update_restore(claude_session_id, |rec| {
+            let pending = rec.restore_pending_at.take().is_some();
+            if pending && landed {
+                promote_failed_restore(rec);
+            }
+            pending.then_some(landed)
+        });
+    }
+
+    /// Persist what `change` did to a present record. It returns `None` when it
+    /// changed nothing, else whether a resume is now proved to have LANDED,
+    /// which also starts the record's next run.
+    fn update_restore(
+        &self,
+        claude_session_id: &str,
+        change: impl FnOnce(&mut TerminalSessionRecord) -> Option<bool>,
+    ) {
         let mut m = match self.map.lock() {
             Ok(m) => m,
             Err(e) => {
-                warn!(error = %e, "session_lifecycle_store: lock poisoned on clear_restore_pending");
+                warn!(error = %e, "session_lifecycle_store: lock poisoned on a restore update");
                 return;
             }
         };
-        let changed = match m.get_mut(claude_session_id) {
-            Some(rec) if rec.restore_pending_at.is_some() => {
-                rec.restore_pending_at = None;
-                if rec.restored_from_boot_at.is_some()
-                    && rec.restore_tier.as_deref() == Some(RESTORE_TIER_FAILED)
-                {
-                    rec.restore_tier = Some(RESTORE_TIER_RESUMED.to_string());
-                }
-                // Run ledger: the resume handshake is VERIFIED — the resumed
-                // conversation is the record's next run (origin
-                // `boot_resume`). No-op when its confirming hook already
-                // started it.
-                begin_next_interval(rec, Utc::now().timestamp_millis(), process_boot_ms());
-                let start = claim_start(rec, false);
-                (rec.clone(), start)
-            }
-            _ => return, // absent or already clear — nothing to flush
+        let Some(rec) = m.get_mut(claude_session_id) else {
+            return; // absent
         };
-        let (changed, start) = changed;
+        let Some(landed) = change(rec) else {
+            return; // unchanged, nothing to flush
+        };
+        // Run ledger: the resume handshake is VERIFIED — the resumed
+        // conversation is the record's next run (origin `boot_resume`). No-op
+        // when its confirming hook already started it. A skipped restore ran
+        // no conversation, so it starts none.
+        let start = landed && {
+            begin_next_interval(rec, Utc::now().timestamp_millis(), process_boot_ms());
+            claim_start(rec, false)
+        };
+        let changed = rec.clone();
         self.persist(
             m,
             &[LifecycleDelta::Upsert {
