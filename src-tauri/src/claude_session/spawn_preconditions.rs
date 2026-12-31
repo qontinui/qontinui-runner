@@ -1394,7 +1394,7 @@ mod tests {
         // Reuse the SHIPPED writer, so the test also pins that the verdict reads
         // exactly what the pre-accept writes.
         assert_eq!(
-            workspace_trust::ensure_trusted_in(&acct.join(CONFIG_FILE), &key),
+            workspace_trust::ensure_trusted_in(&acct.join(CONFIG_FILE), Some(&dir), &key),
             workspace_trust::TrustOutcome::Trusted
         );
         assert_eq!(
