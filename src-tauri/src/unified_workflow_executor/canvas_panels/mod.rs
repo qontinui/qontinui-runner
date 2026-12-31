@@ -777,36 +777,7 @@ impl CanvasPanelManager {
         &mut self,
         result: &crate::agentic_verification::AgenticVerificationResult,
     ) {
-        let reason = if result.goal_achieved {
-            "Goal achieved"
-        } else if result.unreachable {
-            "Goal unreachable"
-        } else if result.was_stopped {
-            "Stopped by user"
-        } else if result.max_iterations_reached {
-            "Max iterations reached"
-        } else {
-            "Unknown"
-        };
-
-        let severity = if result.goal_achieved {
-            "success"
-        } else if result.unreachable || result.was_stopped {
-            "warning"
-        } else {
-            "error"
-        };
-
-        let confidence_note = result
-            .final_verdict
-            .as_ref()
-            .map(|v| format!(" (confidence: {:.0}%)", v.confidence * 100.0))
-            .unwrap_or_default();
-
-        let data = serde_json::json!({
-            "severity": severity,
-            "message": format!("{}{} — {} iterations", reason, confidence_note, result.iterations_run),
-        });
+        let data = builders::build_agentic_verification_exit_alert(result);
 
         self.emit_panel(
             "av-exit",

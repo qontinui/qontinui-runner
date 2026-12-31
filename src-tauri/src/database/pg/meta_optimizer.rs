@@ -7,6 +7,16 @@ use crate::meta_optimizer::snapshots::MetaOptimizerSnapshot;
 use crate::meta_optimizer::types::MetaOptimizerRun;
 use tracing::info;
 
+/// One column of a `get_failure_analysis` row. A column that does not decode
+/// is an error naming its index, never a panic and never a default.
+fn failure_analysis_column<'a, T: tokio_postgres::types::FromSql<'a>>(
+    row: &'a tokio_postgres::Row,
+    index: usize,
+) -> Result<T, String> {
+    row.try_get(index)
+        .map_err(|e| format!("get_failure_analysis: column {index}: {e}"))
+}
+
 /// The meta-optimizer bridge's read of `project.comparison_runs`.
 ///
 /// Kept as a named constant so a test can look at it. Two rules make that test
@@ -3520,10 +3530,6 @@ impl PgDb {
     // ========================================================================
 
     /// Get comprehensive failure analysis over a time period (PG version).
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
     pub async fn get_failure_analysis(
         &self,
         since: &str,
@@ -3541,19 +3547,19 @@ impl PgDb {
         let total_runs: i64 = conn
             .query_one(
                 &format!(
-                    "SELECT COUNT(*) FROM task_runs WHERE created_at > $1{}",
+                    "SELECT COUNT(*) FROM task_runs WHERE created_at > $1::TEXT::timestamptz{}",
                     task_runs_filter.replace("task_runs.", "")
                 ),
                 &[&since],
             )
             .await
-            .map(|r| r.get(0))
-            .unwrap_or(0);
+            .map_err(|e| crate::database::pg::pg_err("get_failure_analysis: total runs query", &e))
+            .and_then(|r| failure_analysis_column(&r, 0))?;
 
         let failed_runs: i64 = conn.query_one(
-            &format!("SELECT COUNT(*) FROM task_runs WHERE status IN ('failed', 'stopped') AND created_at > $1{}", task_runs_filter.replace("task_runs.", "")),
+            &format!("SELECT COUNT(*) FROM task_runs WHERE status IN ('failed', 'stopped') AND created_at > $1::TEXT::timestamptz{}", task_runs_filter.replace("task_runs.", "")),
             &[&since],
-        ).await.map(|r| r.get(0)).unwrap_or(0);
+        ).await.map_err(|e| crate::database::pg::pg_err("get_failure_analysis: failed runs query", &e)).and_then(|r| failure_analysis_column(&r, 0))?;
 
         let failure_rate = if total_runs > 0 {
             100.0 * failed_runs as f64 / total_runs as f64
@@ -3561,10 +3567,12 @@ impl PgDb {
             0.0
         };
 
-        // Abort reasons from learning_outcomes
+        // Abort reasons from learning_outcomes. A failed or stopped run is
+        // left to the task_runs query below, which holds its reason text, so
+        // no run is counted twice.
         let mut abort_reasons: Vec<crate::meta_optimizer::failure_analysis::AbortReason> =
             Vec::new();
-        if let Ok(rows) = conn
+        let rows = conn
             .query(
                 &format!(
                     r#"SELECT
@@ -3576,7 +3584,8 @@ impl PgDb {
                      COUNT(*) as count
                  FROM learning_outcomes lo
                  JOIN task_runs tr ON lo.task_id = tr.id
-                 WHERE lo.status != 'success' AND lo.created_at > $1{}
+                 WHERE lo.status != 'success' AND tr.status NOT IN ('failed', 'stopped')
+                   AND lo.created_at > $1::TEXT::timestamptz{}
                  GROUP BY reason
                  ORDER BY count DESC"#,
                     filter
@@ -3584,21 +3593,26 @@ impl PgDb {
                 &[&since],
             )
             .await
-        {
-            for r in &rows {
-                abort_reasons.push(crate::meta_optimizer::failure_analysis::AbortReason {
-                    reason: r.get(0),
-                    count: r.get(1),
-                    percentage: 0.0,
-                });
-            }
+            .map_err(|e| {
+                crate::database::pg::pg_err(
+                    "get_failure_analysis: abort reasons from learning_outcomes query",
+                    &e,
+                )
+            })?;
+        for r in &rows {
+            abort_reasons.push(crate::meta_optimizer::failure_analysis::AbortReason {
+                reason: failure_analysis_column(r, 0)?,
+                count: failure_analysis_column(r, 1)?,
+                percentage: 0.0,
+            });
         }
 
         // Abort reasons from task_runs
-        if let Ok(rows) = conn.query(
+        let rows = conn.query(
             &format!(
                 r#"SELECT
                      CASE
+                         WHEN error_message ILIKE '%stopped for cost%' THEN 'cost_limit_reached'
                          WHEN error_message LIKE '%max iterations%' OR error_message LIKE '%max_iterations%' OR error_message LIKE '%iteration budget%' OR error_message LIKE '%iterations exhausted%' THEN 'max_iterations_reached'
                          WHEN error_message LIKE '%Max sessions%' OR error_message LIKE '%sessions exhausted%' THEN 'max_sessions_reached'
                          WHEN error_message LIKE '%setup failed%' THEN 'setup_failure'
@@ -3608,28 +3622,29 @@ impl PgDb {
                          WHEN error_message LIKE '%no iterations ran%' THEN 'zero_iterations'
                          WHEN error_message LIKE '%interrupted%' OR error_message LIKE '%restart%' THEN 'interrupted'
                          WHEN error_message IS NOT NULL THEN 'runtime_error'
-                         WHEN goal_achieved = 0 THEN 'goal_not_achieved'
+                         WHEN goal_achieved IS FALSE THEN 'goal_not_achieved'
                          ELSE 'unknown'
                      END as reason,
                      COUNT(*) as count
                  FROM task_runs
-                 WHERE status IN ('failed', 'stopped') AND created_at > $1{}
+                 WHERE status IN ('failed', 'stopped') AND created_at > $1::TEXT::timestamptz{}
                  GROUP BY reason
                  ORDER BY count DESC"#,
                 task_runs_filter
             ),
             &[&since],
-        ).await {
-            for r in &rows {
-                let reason: String = r.get(0);
-                let count: i64 = r.get(1);
-                if let Some(existing) = abort_reasons.iter_mut().find(|a| a.reason == reason) {
-                    existing.count += count;
-                } else {
-                    abort_reasons.push(crate::meta_optimizer::failure_analysis::AbortReason {
-                        reason, count, percentage: 0.0,
-                    });
-                }
+        ).await.map_err(|e| crate::database::pg::pg_err("get_failure_analysis: abort reasons from task_runs query", &e))?;
+        for r in &rows {
+            let reason: String = failure_analysis_column(r, 0)?;
+            let count: i64 = failure_analysis_column(r, 1)?;
+            if let Some(existing) = abort_reasons.iter_mut().find(|a| a.reason == reason) {
+                existing.count += count;
+            } else {
+                abort_reasons.push(crate::meta_optimizer::failure_analysis::AbortReason {
+                    reason,
+                    count,
+                    percentage: 0.0,
+                });
             }
         }
         let total_abort: i64 = abort_reasons.iter().map(|r| r.count).sum();
@@ -3642,7 +3657,7 @@ impl PgDb {
 
         // Verification failures
         let mut verification_failures = Vec::new();
-        if let Ok(rows) = conn.query(
+        let rows = conn.query(
             &format!(
                 // `iteration` is `integer` and is read as `i64`, which accepts
                 // only int8. `ROUND(numeric, 1)` is numeric — `100.0` is a
@@ -3658,56 +3673,58 @@ impl PgDb {
                      SUM(CASE WHEN vpr.critical_failure THEN 1 ELSE 0 END) as critical_failure_count
                  FROM workflow_verification_phase_results vpr
                  JOIN task_runs tr ON vpr.task_run_id = tr.id
-                 WHERE vpr.created_at > $1{}
+                 WHERE vpr.created_at > $1::TEXT::timestamptz{}
                  GROUP BY vpr.iteration ORDER BY vpr.iteration"#,
                 filter
             ),
             &[&since],
-        ).await {
-            for r in &rows {
-                verification_failures.push(crate::meta_optimizer::failure_analysis::VerificationFailurePattern {
-                    iteration: r.get::<_, i64>(0),
-                    total_checks: r.get::<_, i64>(1),
-                    failed_checks: r.get::<_, i64>(2),
-                    failure_rate: r.get::<_, Option<f64>>(3).unwrap_or(0.0),
-                    critical_failure_count: r.get::<_, i64>(4),
-                });
-            }
+        ).await.map_err(|e| crate::database::pg::pg_err("get_failure_analysis: verification failures query", &e))?;
+        for r in &rows {
+            verification_failures.push(
+                crate::meta_optimizer::failure_analysis::VerificationFailurePattern {
+                    iteration: failure_analysis_column::<i64>(r, 0)?,
+                    total_checks: failure_analysis_column::<i64>(r, 1)?,
+                    failed_checks: failure_analysis_column::<i64>(r, 2)?,
+                    failure_rate: failure_analysis_column::<Option<f64>>(r, 3)?.unwrap_or(0.0),
+                    critical_failure_count: failure_analysis_column::<i64>(r, 4)?,
+                },
+            );
         }
 
         // Finding distribution
         let mut finding_distribution = Vec::new();
-        if let Ok(rows) = conn
+        let rows = conn
             .query(
                 &format!(
                     r#"SELECT trf.category, COUNT(*) as count
                  FROM task_run_findings trf
                  JOIN task_runs tr ON trf.task_run_id = tr.id
-                 WHERE trf.detected_at > $1{}
+                 WHERE trf.detected_at > $1::TEXT::timestamptz{}
                  GROUP BY trf.category ORDER BY count DESC"#,
                     filter
                 ),
                 &[&since],
             )
             .await
-        {
-            for r in &rows {
-                finding_distribution.push(crate::meta_optimizer::failure_analysis::CategoryCount {
-                    category: r.get(0),
-                    count: r.get(1),
-                });
-            }
+            .map_err(|e| {
+                crate::database::pg::pg_err("get_failure_analysis: finding distribution query", &e)
+            })?;
+        for r in &rows {
+            finding_distribution.push(crate::meta_optimizer::failure_analysis::CategoryCount {
+                category: failure_analysis_column(r, 0)?,
+                count: failure_analysis_column(r, 1)?,
+            });
         }
 
         // Severity distribution
         let mut severity_distribution = Vec::new();
-        if let Ok(rows) = conn
+        let rows = conn
             .query(
                 &format!(
                     r#"SELECT trf.severity, COUNT(*) as count
                  FROM task_run_findings trf
                  JOIN task_runs tr ON trf.task_run_id = tr.id
-                 WHERE trf.detected_at > $1{}
+                 WHERE trf.detected_at > $1::TEXT::timestamptz{}
                  GROUP BY trf.severity
                  ORDER BY CASE trf.severity
                      WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3
@@ -3717,15 +3734,14 @@ impl PgDb {
                 &[&since],
             )
             .await
-        {
-            for r in &rows {
-                severity_distribution.push(
-                    crate::meta_optimizer::failure_analysis::CategoryCount {
-                        category: r.get(0),
-                        count: r.get(1),
-                    },
-                );
-            }
+            .map_err(|e| {
+                crate::database::pg::pg_err("get_failure_analysis: severity distribution query", &e)
+            })?;
+        for r in &rows {
+            severity_distribution.push(crate::meta_optimizer::failure_analysis::CategoryCount {
+                category: failure_analysis_column(r, 0)?,
+                count: failure_analysis_column(r, 1)?,
+            });
         }
 
         // Fix effectiveness: counted by verdict in SQL and folded through
@@ -3778,60 +3794,61 @@ impl PgDb {
                 most_edited_fields: Vec::new(),
                 delete_reasons: Vec::new(),
             };
-        if let Ok(r) = conn
+        let row = conn
             .query_one(
-                // COALESCE on both SUMs — unguarded query_one panics on r.get::<_, i64>
-                // at lines 3498–3499 when the date filter matches zero rows.
+                // COALESCE on both SUMs: over zero rows SUM is NULL, which does not
+                // decode as a count.
                 r#"SELECT COUNT(*),
                           COALESCE(SUM(CASE WHEN feedback_type = 'edit' THEN 1 ELSE 0 END), 0)::BIGINT,
                           COALESCE(SUM(CASE WHEN feedback_type = 'delete' THEN 1 ELSE 0 END), 0)::BIGINT,
                           AVG(CASE WHEN feedback_type = 'rating' THEN rating END)::double precision
-             FROM workflow_generation_feedback WHERE created_at > $1"#,
+             FROM workflow_generation_feedback WHERE created_at > $1::TEXT::timestamptz"#,
                 &[&since],
             )
             .await
-        {
-            generation_quality.total_feedback = r.get(0);
-            generation_quality.edits = r.get(1);
-            generation_quality.deletes = r.get(2);
-            // AVG over integer rating returns numeric in PG; cast ::double precision in SQL,
-            // but still use try_get to avoid panic on unexpected type.
-            generation_quality.avg_rating = r.try_get(3).unwrap_or_else(|e| {
-                tracing::warn!("collect_generation_quality: col 3 (avg_rating) decode error: {}", e);
-                None
-            });
-        }
-        if let Ok(rows) = conn
+            .map_err(|e| crate::database::pg::pg_err("get_failure_analysis: generation feedback totals query", &e))?;
+        let r = &row;
+        generation_quality.total_feedback = failure_analysis_column(r, 0)?;
+        generation_quality.edits = failure_analysis_column(r, 1)?;
+        generation_quality.deletes = failure_analysis_column(r, 2)?;
+        generation_quality.avg_rating = failure_analysis_column(r, 3)?;
+        let rows = conn
             .query(
                 r#"SELECT edited_field, COUNT(*) FROM workflow_generation_feedback
-             WHERE feedback_type = 'edit' AND edited_field IS NOT NULL AND created_at > $1
+             WHERE feedback_type = 'edit' AND edited_field IS NOT NULL AND created_at > $1::TEXT::timestamptz
              GROUP BY edited_field ORDER BY COUNT(*) DESC LIMIT 10"#,
                 &[&since],
             )
             .await
-        {
-            generation_quality.most_edited_fields = rows
-                .iter()
-                .map(|r| crate::meta_optimizer::failure_analysis::CategoryCount {
-                    category: r.get(0),
-                    count: r.get(1),
+            .map_err(|e| crate::database::pg::pg_err("get_failure_analysis: most edited fields query", &e))?;
+        generation_quality.most_edited_fields = rows
+            .iter()
+            .map(|r| {
+                Ok(crate::meta_optimizer::failure_analysis::CategoryCount {
+                    category: failure_analysis_column(r, 0)?,
+                    count: failure_analysis_column(r, 1)?,
                 })
-                .collect();
-        }
-        if let Ok(rows) = conn.query(
+            })
+            .collect::<Result<_, String>>()?;
+        let rows = conn.query(
             r#"SELECT COALESCE(delete_reason, 'unspecified'), COUNT(*) FROM workflow_generation_feedback
-             WHERE feedback_type = 'delete' AND created_at > $1
+             WHERE feedback_type = 'delete' AND created_at > $1::TEXT::timestamptz
              GROUP BY COALESCE(delete_reason, 'unspecified') ORDER BY COUNT(*) DESC"#,
             &[&since],
-        ).await {
-            generation_quality.delete_reasons = rows.iter().map(|r| crate::meta_optimizer::failure_analysis::CategoryCount {
-                category: r.get(0), count: r.get(1),
-            }).collect();
-        }
+        ).await.map_err(|e| crate::database::pg::pg_err("get_failure_analysis: delete reasons query", &e))?;
+        generation_quality.delete_reasons = rows
+            .iter()
+            .map(|r| {
+                Ok(crate::meta_optimizer::failure_analysis::CategoryCount {
+                    category: failure_analysis_column(r, 0)?,
+                    count: failure_analysis_column(r, 1)?,
+                })
+            })
+            .collect::<Result<_, String>>()?;
 
         // Pipeline agent failures
         let mut pipeline_agent_failures = Vec::new();
-        if let Ok(rows) = conn
+        let rows = conn
             .query(
                 &format!(
                     r#"SELECT pat.agent_type,
@@ -3843,37 +3860,36 @@ impl PgDb {
                      AVG(pat.cost_usd) as avg_cost_usd
                  FROM pipeline_agent_traces pat
                  JOIN task_runs tr ON pat.task_run_id = tr.id
-                 WHERE pat.created_at > $1 AND pat.downstream_success IS NOT NULL{}
+                 WHERE pat.created_at > $1::TEXT::timestamptz AND pat.downstream_success IS NOT NULL{}
                  GROUP BY pat.agent_type ORDER BY pat.agent_type"#,
                     filter
                 ),
                 &[&since],
             )
             .await
-        {
-            for r in &rows {
-                let total_runs: i64 = r.get(1);
-                let failures: i64 = r.get(2);
-                pipeline_agent_failures.push(
-                    crate::meta_optimizer::failure_analysis::PipelineAgentFailureRecord {
-                        agent_type: r.get(0),
-                        total_runs,
-                        failures,
-                        failure_rate: if total_runs > 0 {
-                            100.0 * failures as f64 / total_runs as f64
-                        } else {
-                            0.0
-                        },
-                        avg_duration_ms: r.get::<_, Option<f64>>(3).unwrap_or(0.0),
-                        avg_cost_usd: r.get::<_, Option<f64>>(4).unwrap_or(0.0),
+            .map_err(|e| crate::database::pg::pg_err("get_failure_analysis: pipeline agent failures query", &e))?;
+        for r in &rows {
+            let total_runs: i64 = failure_analysis_column(r, 1)?;
+            let failures: i64 = failure_analysis_column(r, 2)?;
+            pipeline_agent_failures.push(
+                crate::meta_optimizer::failure_analysis::PipelineAgentFailureRecord {
+                    agent_type: failure_analysis_column(r, 0)?,
+                    total_runs,
+                    failures,
+                    failure_rate: if total_runs > 0 {
+                        100.0 * failures as f64 / total_runs as f64
+                    } else {
+                        0.0
                     },
-                );
-            }
+                    avg_duration_ms: failure_analysis_column::<Option<f64>>(r, 3)?.unwrap_or(0.0),
+                    avg_cost_usd: failure_analysis_column::<Option<f64>>(r, 4)?.unwrap_or(0.0),
+                },
+            );
         }
 
         // Recurring issues
         let mut recurring_issues = Vec::new();
-        if let Ok(rows) = conn
+        let rows = conn
             .query(
                 &format!(
                     r#"SELECT trf.signature_hash, trf.title, trf.category, trf.severity,
@@ -3882,7 +3898,7 @@ impl PgDb {
                      COUNT(*) as occurrence_count, MAX(trf.detected_at)::TEXT as last_seen
                  FROM task_run_findings trf
                  JOIN task_runs tr ON trf.task_run_id = tr.id
-                 WHERE trf.detected_at > $1 AND trf.signature_hash IS NOT NULL{}
+                 WHERE trf.detected_at > $1::TEXT::timestamptz AND trf.signature_hash IS NOT NULL{}
                  GROUP BY trf.signature_hash, trf.title, trf.category, trf.severity
                  HAVING COUNT(*) >= 2 ORDER BY occurrence_count DESC LIMIT 20"#,
                     filter
@@ -3890,17 +3906,18 @@ impl PgDb {
                 &[&since],
             )
             .await
-        {
-            for r in &rows {
-                recurring_issues.push(crate::meta_optimizer::failure_analysis::RecurringIssue {
-                    signature_hash: r.get(0),
-                    title: r.get(1),
-                    category: r.get(2),
-                    severity: r.get(3),
-                    occurrence_count: r.get(4),
-                    last_seen: r.get(5),
-                });
-            }
+            .map_err(|e| {
+                crate::database::pg::pg_err("get_failure_analysis: recurring issues query", &e)
+            })?;
+        for r in &rows {
+            recurring_issues.push(crate::meta_optimizer::failure_analysis::RecurringIssue {
+                signature_hash: failure_analysis_column(r, 0)?,
+                title: failure_analysis_column(r, 1)?,
+                category: failure_analysis_column(r, 2)?,
+                severity: failure_analysis_column(r, 3)?,
+                occurrence_count: failure_analysis_column(r, 4)?,
+                last_seen: failure_analysis_column(r, 5)?,
+            });
         }
 
         Ok(crate::meta_optimizer::failure_analysis::FailureAnalysis {

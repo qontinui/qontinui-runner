@@ -229,3 +229,140 @@ async fn pg_failure_analysis_never_counts_a_null_as_effective() {
     assert_eq!(mixed.effectiveness_rate, Some(25.0));
     cleanup(&pg, &wf).await;
 }
+
+/// The `(reason, count)` pairs of a failure analysis over everything planted.
+async fn abort_reasons(pg: &PgDb) -> Vec<(String, i64)> {
+    let mut reasons: Vec<(String, i64)> = pg
+        .get_failure_analysis(
+            "2020-01-01T00:00:00Z",
+            &crate::meta_optimizer::types::WorkflowCategory::Main,
+        )
+        .await
+        .expect("get_failure_analysis")
+        .abort_reasons
+        .into_iter()
+        .map(|r| (r.reason, r.count))
+        .collect();
+    reasons.sort();
+    reasons
+}
+
+/// A run stopped for cost is counted as that, in both forms its reason is
+/// stored, and a run that only missed its goal as that.
+#[tokio::test]
+async fn pg_failure_analysis_names_a_cost_stop() {
+    let pg = disposable_pg().await;
+    let conn = pg.pool.get().await.expect("PG pool");
+    conn.batch_execute(
+        "INSERT INTO task_runs (id, task_name, workflow_name, status, goal_achieved, error_message) VALUES \
+         ('cs-1', 'fixture', 'cs', 'failed', false, 'Stopped for cost. Stage 1: over budget'), \
+         ('cs-2', 'fixture', 'cs', 'failed', false, 'Stage 1: STOPPED FOR COST after 2 iteration(s) - over budget'), \
+         ('cs-3', 'fixture', 'cs', 'failed', false, NULL)",
+    )
+    .await
+    .expect("insert task_runs fixtures");
+    assert_eq!(
+        abort_reasons(&pg).await,
+        vec![
+            ("cost_limit_reached".to_string(), 2),
+            ("goal_not_achieved".to_string(), 1),
+        ]
+    );
+}
+
+/// A failed run that also left a failed learning outcome is one failure, not
+/// two. An outcome whose run did not fail is still counted from its own row.
+#[tokio::test]
+async fn pg_failure_analysis_counts_each_run_once() {
+    let pg = disposable_pg().await;
+    let conn = pg.pool.get().await.expect("PG pool");
+    conn.batch_execute(
+        "INSERT INTO task_runs (id, task_name, workflow_name, status, goal_achieved, error_message) VALUES \
+         ('co-1', 'fixture', 'co', 'failed', false, 'Stopped for cost. Stage 1: over budget'), \
+         ('co-2', 'fixture', 'co', 'complete', true, NULL); \
+         INSERT INTO learning_outcomes (id, task_id, status, error_type) VALUES \
+         ('co-o1', 'co-1', 'failure', 'runtime_error'), \
+         ('co-o2', 'co-2', 'failure', 'flaky_check')",
+    )
+    .await
+    .expect("insert fixtures");
+    assert_eq!(
+        abort_reasons(&pg).await,
+        vec![
+            ("cost_limit_reached".to_string(), 1),
+            ("flaky_check".to_string(), 1),
+        ]
+    );
+}
+
+/// Every section of the analysis reads its rows: a query or a column that
+/// does not decode is an error now, so each one is planted once.
+#[tokio::test]
+async fn pg_failure_analysis_reads_every_section() {
+    let pg = disposable_pg().await;
+    let conn = pg.pool.get().await.expect("PG pool");
+    conn.batch_execute(
+        "INSERT INTO task_runs (id, task_name, workflow_name, status) VALUES \
+         ('rs-1', 'fixture', 'rs', 'failed'), ('rs-2', 'fixture', 'rs', 'complete'); \
+         INSERT INTO workflow_verification_phase_results \
+             (id, task_run_id, iteration, all_passed, total_steps, passed_steps, failed_steps, \
+              skipped_steps, total_duration_ms, critical_failure, result_json) \
+         VALUES (gen_random_uuid(), 'rs-1', 1, false, 4, 3, 1, 0, 10, true, '{}'); \
+         INSERT INTO task_run_findings \
+             (id, task_run_id, category, severity, signature_hash, title, description, detected_in_session) \
+         VALUES ('rs-f1', 'rs-1', 'test_failure', 'high', 'sig', 'same title', 'd', 1), \
+                ('rs-f2', 'rs-1', 'test_failure', 'high', 'sig', 'same title', 'd', 1); \
+         INSERT INTO unified_workflows (id, name) \
+         VALUES ('00000000-0000-0000-0000-000000000001', 'rs'); \
+         INSERT INTO workflow_generation_feedback \
+             (id, workflow_id, feedback_type, edited_field, delete_reason, rating) \
+         VALUES (gen_random_uuid(), '00000000-0000-0000-0000-000000000001', 'edit', 'goal', NULL, NULL), \
+                (gen_random_uuid(), '00000000-0000-0000-0000-000000000001', 'delete', NULL, 'unused', NULL), \
+                (gen_random_uuid(), '00000000-0000-0000-0000-000000000001', 'rating', NULL, NULL, 4); \
+         INSERT INTO pipeline_agent_traces \
+             (id, task_run_id, agent_type, agent_id, run_id, duration_ms, cost_usd, downstream_success) \
+         VALUES ('rs-t1', 'rs-1', 'locator', 'locator_0', 'rs-1', 30, 0.5, false)",
+    )
+    .await
+    .expect("insert fixtures");
+
+    let analysis = pg
+        .get_failure_analysis(
+            "2020-01-01T00:00:00Z",
+            &crate::meta_optimizer::types::WorkflowCategory::Main,
+        )
+        .await
+        .expect("get_failure_analysis");
+    assert_eq!((analysis.total_runs, analysis.failed_runs), (2, 1));
+    assert_eq!(analysis.failure_rate, 50.0);
+
+    let checks = &analysis.verification_failures[0];
+    assert_eq!((checks.iteration, checks.total_checks), (1, 4));
+    assert_eq!(
+        (checks.failed_checks, checks.critical_failure_count),
+        (1, 1)
+    );
+    assert_eq!(checks.failure_rate, 25.0);
+
+    let category = &analysis.finding_distribution[0];
+    assert_eq!(
+        (category.category.as_str(), category.count),
+        ("test_failure", 2)
+    );
+    let severity = &analysis.severity_distribution[0];
+    assert_eq!((severity.category.as_str(), severity.count), ("high", 2));
+    assert_eq!(analysis.recurring_issues[0].occurrence_count, 2);
+
+    let feedback = &analysis.generation_quality;
+    assert_eq!(
+        (feedback.total_feedback, feedback.edits, feedback.deletes),
+        (3, 1, 1)
+    );
+    assert_eq!(feedback.avg_rating, Some(4.0));
+    assert_eq!(feedback.most_edited_fields[0].category, "goal");
+    assert_eq!(feedback.delete_reasons[0].category, "unused");
+
+    let locator = &analysis.pipeline_agent_failures[0];
+    assert_eq!((locator.total_runs, locator.failures), (1, 1));
+    assert_eq!((locator.avg_duration_ms, locator.avg_cost_usd), (30.0, 0.5));
+}

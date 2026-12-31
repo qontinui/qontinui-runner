@@ -104,7 +104,9 @@ mod tests {
             // 2026-11-06-what-the-fleet-records-and-advertises-matches-what-actually-ran);
             // 523 measured on main before it, 522 after, and the other 6
             // were slack, pinned at the measured count.
-            baseline: 522,
+            // 522 -> 521: meta_optimizer.rs `get_failure_analysis` migrated to
+            // try_get (plan 2026-12-31-agentic-loops-end-on-a-cost-stop, Phase 1).
+            baseline: 521,
             gate_wiring: &[
                 ("clippy.toml", "disallowed-methods"),
                 ("clippy.toml", "tokio_postgres::Row::get"),

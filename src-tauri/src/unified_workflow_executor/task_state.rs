@@ -12,6 +12,21 @@ use super::loop_controller::LoopController;
 use super::states::UnifiedWorkflowState;
 use crate::step_executor::get_parent_task_id;
 
+/// Read a task run from sync code that runs inside an async task.
+///
+/// `block_in_place` tells tokio to move other tasks off this thread before it
+/// blocks; `block_on` alone panics there. Any failure is an `Err`.
+pub(super) fn read_task_run_blocking(
+    pg_db: &std::sync::Arc<crate::database::pg::PgDb>,
+    task_id: &str,
+) -> Result<Option<crate::database::TaskRun>, String> {
+    let handle = tokio::runtime::Handle::try_current().map_err(|_| "no tokio runtime")?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tokio::task::block_in_place(|| handle.block_on(pg_db.get_task_run(task_id)))
+    }))
+    .unwrap_or_else(|_| Err("block_in_place panicked".to_string()))
+}
+
 impl LoopController {
     /// Check if the task has been stopped externally (via stop_ai_analysis endpoint).
     ///
@@ -21,20 +36,7 @@ impl LoopController {
         // check the parent task instead since children don't have their own task_run records
         let task_id_to_check = get_parent_task_id(execution_id);
 
-        // PG-primary: use block_in_place + block_on to call async PG from sync context
-        // block_in_place tells tokio to move other tasks off this thread before blocking
-        let task_result = if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let pg = self.app_state.pg_db.clone();
-            let id = task_id_to_check.clone();
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tokio::task::block_in_place(|| {
-                    handle.block_on(async move { pg.get_task_run(&id).await })
-                })
-            }))
-            .unwrap_or_else(|_| Err("block_in_place panicked".to_string()))
-        } else {
-            Err("no tokio runtime".to_string())
-        };
+        let task_result = read_task_run_blocking(&self.app_state.pg_db, &task_id_to_check);
 
         match task_result {
             Ok(Some(task)) => {
@@ -80,21 +82,7 @@ impl LoopController {
     pub(crate) fn is_task_paused(&self, execution_id: &str) -> bool {
         let task_id_to_check = get_parent_task_id(execution_id);
 
-        // PG-primary: use block_in_place + block_on to call async PG from sync context
-        let task_result = if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let pg = self.app_state.pg_db.clone();
-            let id = task_id_to_check.clone();
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                tokio::task::block_in_place(|| {
-                    handle.block_on(async move { pg.get_task_run(&id).await })
-                })
-            }))
-            .unwrap_or_else(|_| Err("block_in_place panicked".to_string()))
-        } else {
-            Err("no tokio runtime".to_string())
-        };
-
-        match task_result {
+        match read_task_run_blocking(&self.app_state.pg_db, &task_id_to_check) {
             Ok(Some(task)) => task.status == "paused",
             _ => false,
         }
