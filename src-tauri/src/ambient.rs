@@ -2606,6 +2606,78 @@ mod tests {
         );
     }
 
+    /// The production files that may build a `.dev-logs` path, and why. None of
+    /// them creates the directory.
+    const WORKSPACE_DEV_LOGS_ALLOWLIST: &[(&str, &str)] = &[
+        (
+            "logging.rs",
+            "looks for an existing dir to hold crash dumps",
+        ),
+        ("commands/setup_discovery.rs", "scans a workspace's logs"),
+        (
+            "commands/global_log_sources.rs",
+            "resolves a log source to read",
+        ),
+        ("commands/config.rs", "names the workspace dir for the UI"),
+        ("mcp/task_runs.rs", "names the dir shared across repos"),
+        (
+            "mcp/ai_session.rs",
+            "names the log `spawn-independent-claude.py` creates and writes",
+        ),
+    ];
+
+    /// The `.dev-logs` path literal passed to `join(…)`, `from(…)` or `new(…)`
+    /// at `leaves[i]`.
+    fn builds_workspace_dev_logs(leaves: &[Leaf], i: usize) -> bool {
+        let [call, open, lit] = leaves.get(i..i + 3).unwrap_or_default() else {
+            return false;
+        };
+        ["join", "from", "new"].iter().any(|n| call.is_ident(n))
+            && open.is_open(Delimiter::Parenthesis)
+            // The token is source text, so a string literal keeps its quotes.
+            && lit.lit().is_some_and(|l| {
+                l.trim_matches('"')
+                    .split(['/', '\\'])
+                    .any(|part| part == ".dev-logs")
+            })
+    }
+
+    /// Plan `2026-11-26-lifecycle-harness-temp-runners-still-write-dev-logs-outside-their-instance-dir`:
+    /// the runner's own logs and state go to `paths::get_dev_logs_dir`. A
+    /// `.dev-logs` built from the workspace root or the working directory lands
+    /// beside the checkout, which for a worktree build is the allocation dir.
+    #[test]
+    fn no_workspace_dev_logs_dir_is_built_outside_the_allowlist() {
+        let mut found: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+        for (rel, leaves) in production_sources() {
+            for i in 0..leaves.len() {
+                if builds_workspace_dev_logs(&leaves, i) {
+                    found.entry(rel.clone()).or_default().push(leaves[i].line);
+                }
+            }
+        }
+        let allowed = |rel: &str| WORKSPACE_DEV_LOGS_ALLOWLIST.iter().any(|(f, _)| *f == rel);
+        let violations: Vec<String> = found
+            .iter()
+            .filter(|(rel, _)| !allowed(rel))
+            .map(|(rel, lines)| format!("{rel}: line(s) {lines:?}"))
+            .collect();
+        assert!(
+            violations.is_empty(),
+            "`.dev-logs` built beside the checkout; write to paths::get_dev_logs_dir() instead:\n  {}",
+            violations.join("\n  ")
+        );
+        let stale: Vec<&str> = WORKSPACE_DEV_LOGS_ALLOWLIST
+            .iter()
+            .map(|(f, _)| *f)
+            .filter(|f| !found.contains_key(*f))
+            .collect();
+        assert!(
+            stale.is_empty(),
+            "stale WORKSPACE_DEV_LOGS_ALLOWLIST entries: {stale:?}"
+        );
+    }
+
     /// The call matcher behind guard (d) sees each shape it claims to, and not
     /// a lookalike.
     #[test]

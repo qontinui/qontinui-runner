@@ -109,6 +109,7 @@ from executor_commands._shared import (  # noqa: E402
     ScreenshotService,
     UITarsExtractionService,
     UnifiedDataCollector,
+    dev_logs_dir,
     get_settings,
     navigation_api,
 )
@@ -632,11 +633,11 @@ class QontinuiExecutor(
 
         try:
             if self.input_monitor_service is None:
-                dev_logs_dir = Path(__file__).parent.parent.parent / ".dev-logs"
-                dev_logs_dir.mkdir(parents=True, exist_ok=True)
-                self.input_monitor_service = InputMonitorService(storage_dir=dev_logs_dir)
+                storage_dir = dev_logs_dir()
+                storage_dir.mkdir(parents=True, exist_ok=True)
+                self.input_monitor_service = InputMonitorService(storage_dir=storage_dir)
                 self.event_manager.emit_log(
-                    "info", f"InputMonitorService initialized: {dev_logs_dir}"
+                    "info", f"InputMonitorService initialized: {storage_dir}"
                 )
 
             self.input_monitor_service.start_monitoring(session_id=session_id, fps=30)

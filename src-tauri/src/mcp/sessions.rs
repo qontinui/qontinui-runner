@@ -667,7 +667,7 @@ async fn get_transcript(
     // `commands::transcript::transcript_read_session` uses; we re-run it
     // for HTTP callers.
     let project = crate::mcp::shared::get_workspace_paths_internal()
-        .map(|(root, _, _)| root.to_string_lossy().to_string())
+        .map(|(root, _)| root.to_string_lossy().to_string())
         .unwrap_or_default();
 
     let config_dirs =

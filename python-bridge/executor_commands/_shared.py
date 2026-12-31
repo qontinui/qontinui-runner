@@ -15,15 +15,26 @@ unchanged; it still prints the "library not available" event itself, from
 """
 
 import logging
+import os
 import traceback
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-# What ``Path(__file__).parent.parent.parent`` resolved to inside qontinui_executor.py
-# (the directory above the runner checkout, where ``.dev-logs`` lives). This file sits
-# one directory deeper, in the same bundle layout both from source and when frozen.
-RUNNER_PARENT_DIR = Path(__file__).parent.parent.parent.parent
+
+def dev_logs_dir() -> Path:
+    """The runner's own dev-logs directory, for captures with no explicit output dir.
+
+    The runner passes it as ``QONTINUI_DEV_LOGS_DIR`` (``executor/process.rs``). Do not
+    derive it from ``__file__``: for a runner built in a worktree allocation that lands
+    beside the checkout and outlives the runner. Only a bridge started by hand, with no
+    runner to ask, falls back to ``.dev-logs`` in the directory above the checkout.
+    """
+    configured = os.environ.get("QONTINUI_DEV_LOGS_DIR")
+    if configured:
+        return Path(configured)
+    return Path(__file__).resolve().parent.parent.parent.parent / ".dev-logs"
+
 
 # Services that may require heavy ML dependencies (torch, easyocr, etc.)
 # Import them gracefully so the executor can start without the full ML stack.
@@ -100,7 +111,6 @@ except ImportError as e:
 __all__ = [
     "QONTINUI_AVAILABLE",
     "QONTINUI_IMPORT_ERROR",
-    "RUNNER_PARENT_DIR",
     "AccessibilityCaptureService",
     "AiBuilderGeneratorService",
     "AiShellCommandGeneratorService",
@@ -116,6 +126,7 @@ __all__ = [
     "VisionExtractionService",
     "WebExtractionService",
     "get_model_manager",
+    "dev_logs_dir",
     "get_pattern_matching_service",
     "get_settings",
     "get_uitars_extraction_service",

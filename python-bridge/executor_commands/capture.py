@@ -14,7 +14,7 @@ from typing import Any, ClassVar
 from event_manager import EventType
 
 from ._host import ExecutorHost
-from ._shared import QONTINUI_AVAILABLE, RUNNER_PARENT_DIR, get_pattern_matching_service
+from ._shared import QONTINUI_AVAILABLE, dev_logs_dir, get_pattern_matching_service
 
 logger = logging.getLogger(__name__)
 
@@ -449,8 +449,7 @@ class CaptureCommands(ExecutorHost):
             # Set screenshot directory if capture is requested
             capture_screenshot = params.get("capture_screenshot", False)
             if capture_screenshot:
-                dev_logs_dir = RUNNER_PARENT_DIR / ".dev-logs" / "verification"
-                verification_service.set_screenshot_directory(dev_logs_dir)
+                verification_service.set_screenshot_directory(dev_logs_dir() / "verification")
 
             # Detect states (async method called from sync context)
             import asyncio
@@ -656,8 +655,9 @@ class CaptureCommands(ExecutorHost):
             if output_directory:
                 verification_service.set_screenshot_directory(output_directory)
             else:
-                dev_logs_dir = RUNNER_PARENT_DIR / ".dev-logs" / "verification" / "screenshots"
-                verification_service.set_screenshot_directory(dev_logs_dir)
+                verification_service.set_screenshot_directory(
+                    dev_logs_dir() / "verification" / "screenshots"
+                )
 
             # Capture screenshot
             context = params.get("context", "verification")

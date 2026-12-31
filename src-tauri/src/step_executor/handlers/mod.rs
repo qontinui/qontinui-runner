@@ -656,7 +656,7 @@ impl PromptStepHandler {
 
         // Get workspace root for Claude CLI working directory
         let workspace_root = crate::mcp::shared::get_workspace_paths_internal()
-            .map(|(root, _, _)| root.to_string_lossy().to_string())
+            .map(|(root, _)| root.to_string_lossy().to_string())
             .unwrap_or_else(|_| ".".to_string());
 
         // Build session ID and context

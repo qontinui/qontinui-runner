@@ -268,6 +268,16 @@ fn drive_every_store(mode: &str) -> Vec<PathBuf> {
     std::fs::write(&log, format!("a {mode} dev-log line\n")).expect("write a dev log");
     out.push(log);
 
+    // The findings store once resolved to `<cwd>/../.dev-logs`; `run_driver`
+    // gives the child a checkout-shaped cwd and refuses that directory.
+    let findings = format!("{{\"written_by\":\"{mode}\"}}");
+    crate::commands::storage::save_findings_data(findings.clone()).expect("save findings");
+    assert_eq!(
+        crate::commands::storage::load_findings_data().expect("load findings"),
+        findings
+    );
+    out.push(crate::commands::storage::get_findings_data_path());
+
     if let Some(key) = qontinui_runner_lib::profile_cli::runner_loopback_key_path_for(9881) {
         std::fs::create_dir_all(key.parent().expect("a key dir")).expect("mkdir the key dir");
         std::fs::write(&key, format!("loopback-key-of-the-{mode}"))
@@ -322,11 +332,19 @@ fn children_see_the_root(root: &Path) -> Vec<PathBuf> {
 // ---------------------------------------------------------------------------
 
 /// Run [`driver`] as a child process and return the paths it reported.
+///
+/// The child's working directory is shaped like a worktree allocation's runner
+/// checkout, `<fixture>/alloc/qontinui-runner`, and the run fails if it leaves
+/// a `.dev-logs` beside that checkout.
 fn run_driver(fixture: &Path, mode: &str, extra: &[(&str, &str)]) -> Vec<PathBuf> {
     let report = fixture.join(format!("{mode}-report.txt"));
     let exe = std::env::current_exe().expect("this test binary");
+    let alloc = fixture.join("alloc");
+    let checkout = alloc.join("qontinui-runner");
+    std::fs::create_dir_all(&checkout).expect("mkdir the fixture checkout");
     // console-ok: a test-only child, never in a release build
     let mut cmd = Command::new(exe);
+    cmd.current_dir(&checkout);
     cmd.args([
         "subject_isolation_harness::driver",
         "--exact",
@@ -358,6 +376,10 @@ fn run_driver(fixture: &Path, mode: &str, extra: &[(&str, &str)]) -> Vec<PathBuf
         out.status,
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !alloc.join(".dev-logs").exists(),
+        "the {mode} runner left a .dev-logs beside its checkout, in {alloc:?}"
     );
     let text = std::fs::read_to_string(&report).expect("the driver wrote its report");
     text.lines()

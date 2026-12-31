@@ -330,10 +330,9 @@ async fn capture_mobile_screenshot_impl(
         Some(dir) => PathBuf::from(dir),
         None => match mobile_settings.output_dir {
             Some(ref dir) => PathBuf::from(dir).join("screenshots"),
-            None => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                cwd.join(".dev-logs").join("mobile").join("screenshots")
-            }
+            None => crate::paths::get_dev_logs_dir()
+                .join("mobile")
+                .join("screenshots"),
         },
     };
 
@@ -475,10 +474,9 @@ async fn capture_mobile_logcat_impl(
         Some(dir) => PathBuf::from(dir),
         None => match mobile_settings.output_dir {
             Some(ref dir) => PathBuf::from(dir).join("logcat"),
-            None => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                cwd.join(".dev-logs").join("mobile").join("logcat")
-            }
+            None => crate::paths::get_dev_logs_dir()
+                .join("mobile")
+                .join("logcat"),
         },
     };
 

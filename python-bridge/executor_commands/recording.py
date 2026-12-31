@@ -12,7 +12,7 @@ import time
 from typing import Any, ClassVar
 
 from ._host import ExecutorHost
-from ._shared import RUNNER_PARENT_DIR, InputMonitorService
+from ._shared import InputMonitorService, dev_logs_dir
 
 
 class RecordingCommands(ExecutorHost):
@@ -35,7 +35,7 @@ class RecordingCommands(ExecutorHost):
             params: Command parameters:
                 - session_id: Optional session ID (auto-generated if not provided)
                 - fps: Frames per second for video (default: 30)
-                - output_dir: Optional output directory (defaults to .dev-logs/interactions)
+                - output_dir: Optional output directory (defaults to <dev-logs>/interactions)
 
         Returns:
             Dictionary with:
@@ -61,11 +61,7 @@ class RecordingCommands(ExecutorHost):
             output_dir = params.get("output_dir")
 
             # Set up output directory
-            if output_dir:
-                interactions_dir = Path(output_dir)
-            else:
-                dev_logs_dir = RUNNER_PARENT_DIR / ".dev-logs"
-                interactions_dir = dev_logs_dir / "interactions"
+            interactions_dir = Path(output_dir) if output_dir else dev_logs_dir() / "interactions"
 
             interactions_dir.mkdir(parents=True, exist_ok=True)
 

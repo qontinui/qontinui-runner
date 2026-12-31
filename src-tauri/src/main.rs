@@ -6773,7 +6773,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // Resolve the runner-tracked workspace root (best-effort).
                 let workspace_paths: Vec<String> =
                     match crate::mcp::shared::get_workspace_paths_internal() {
-                        Ok((root, _, _)) => vec![root.to_string_lossy().to_string()],
+                        Ok((root, _)) => vec![root.to_string_lossy().to_string()],
                         Err(e) => {
                             tracing::warn!(
                                 "transcript_watcher: get_workspace_paths_internal failed: {}",

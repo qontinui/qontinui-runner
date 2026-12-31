@@ -576,7 +576,7 @@ fn strip_completion_marker_instructions(prompt: &str) -> String {
 /// (`terminal::transcript::session_transcript_path`).
 pub(crate) fn workspace_root_for_claude() -> String {
     crate::mcp::shared::get_workspace_paths_internal()
-        .map(|(root, _, _)| root.to_string_lossy().to_string())
+        .map(|(root, _)| root.to_string_lossy().to_string())
         .unwrap_or_else(|_| ".".to_string())
 }
 
