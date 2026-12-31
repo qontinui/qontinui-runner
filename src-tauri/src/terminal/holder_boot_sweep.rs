@@ -1176,13 +1176,47 @@ fn sweep_and_adopt(
     }
 }
 
+/// The tests that drive the process-global sweep state run one at a time.
+#[cfg(test)]
+static GLOBAL_STATE_TESTS: Mutex<()> = Mutex::new(());
+
+/// Test seam: the process-global sweep state, held for one test of a reader
+/// outside this module and back to never-started when dropped.
+#[cfg(test)]
+pub(crate) struct SweepStateForTest(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl SweepStateForTest {
+    pub(crate) fn never_started() -> Self {
+        let guard = GLOBAL_STATE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        set_phase(Phase::NotStarted);
+        Self(guard)
+    }
+
+    pub(crate) fn run(&self) {
+        set_phase(Phase::Running);
+    }
+
+    pub(crate) fn settle(&self) {
+        set_phase(Phase::Settled);
+    }
+
+    pub(crate) fn adoption_pending(&self, terminal_id: &str, pending: bool) {
+        set_adoption_pending(terminal_id, pending);
+    }
+}
+
+#[cfg(test)]
+impl Drop for SweepStateForTest {
+    fn drop(&mut self) {
+        set_phase(Phase::NotStarted);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use qontinui_pty_holder::protocol::HelloAck;
-
-    /// The tests that drive the process-global sweep state run one at a time.
-    static GLOBAL_STATE_TESTS: Mutex<()> = Mutex::new(());
 
     fn live(id: &str) -> SweepEntry {
         SweepEntry {
