@@ -3214,9 +3214,16 @@ fn the_cargo_audit_gate_gates_the_rust_half_of_security() {
         3,
         "`{STEP}` must run exactly the install, the gate's tests and the gate: {cmds:?}"
     );
-    assert_eq!(
-        cmds[0],
-        "cargo install cargo-audit --version 0.22.2 --locked"
+    const INSTALL: &str = "cargo install cargo-audit --version 0.22.2 --locked";
+    assert_eq!(cmds[0], INSTALL);
+    // The nightly ignore review reads the same report format, so it installs the
+    // same version.
+    let nightly =
+        std::fs::read_to_string(repo_root().join(".github/workflows/audit-ignore-review.yml"))
+            .expect("audit-ignore-review.yml is readable");
+    assert!(
+        nightly.lines().any(|l| l.trim() == INSTALL),
+        "audit-ignore-review.yml must install cargo-audit with `{INSTALL}`, as `{STEP}` does"
     );
     assert_eq!(
         cmds[1],

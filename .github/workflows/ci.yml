@@ -3811,9 +3811,11 @@ jobs:
 
       # A per-job CARGO_HOME, set before the store step, which puts
       # ${CARGO_HOME}/bin on PATH. The runner should have emptied $RUNNER_TEMP,
-      # but it stops at the first directory it may not read, and `cargo audit`
-      # then refuses the advisory-db an earlier job left here (run 52107176171,
-      # nilan-org-10). So empty it here.
+      # but it stops at the first directory it may not read, and an earlier job's
+      # files then stay here (run 52107176171, nilan-org-10: `cargo audit`
+      # refused the advisory-db left behind). The cargo audit gate fetches its
+      # advisory DB elsewhere, but a leftover audit.toml here would still fail
+      # it. So empty it here.
       - name: Per-job CARGO_HOME
         shell: bash
         run: |
