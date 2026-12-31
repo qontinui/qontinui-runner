@@ -1509,8 +1509,8 @@ pub const RULE_GRANT_DID_NOT_LAND_ON_INTERACTIVE_PTY: &str =
 /// Refuse an interactive spawn whose trust GRANT did not land.
 ///
 /// Pure. `landing` is the grant's write result: `None` when no grant was
-/// attempted, `Some(Ok(()))` when the flag now reads trusted (`Trusted` or
-/// `AlreadyTrusted`), `Some(Err(why))` when it does not (`Skipped`, `Failed`,
+/// attempted, `Some(Ok(()))` when the flag now reads trusted (`Trusted`,
+/// `OnboardingCompleted` or `AlreadyTrusted`), `Some(Err(why))` when it does not (`Skipped`, `Failed`,
 /// or no account config file / project key to write). Exactly one arm changes:
 /// a [`TrustGateDecision::Grant`] whose write did not land, reaching an
 /// [`SpawnSurface::InteractivePty`], becomes [`TrustGateDecision::SpawnBlocked`]
@@ -2124,9 +2124,9 @@ fn finish(
             // A derived grant projects a human's trust; an underived one is the
             // runner's own and is stamped so it can never be derived FROM.
             let outcome = if conjuncts.all_satisfied() {
-                workspace_trust::ensure_trusted_in(file, key)
+                workspace_trust::ensure_trusted_in(file, config_dir, key)
             } else {
-                workspace_trust::ensure_runner_minted_trust_in(file, key)
+                workspace_trust::ensure_runner_minted_trust_in(file, config_dir, key)
             };
             // The one line that answers "why is this directory trusted?".
             // `info!`, not `debug!`: this is the record that a live,
@@ -2152,7 +2152,9 @@ fn finish(
                 ),
             }
             grant_landing = Some(match &outcome {
-                TrustOutcome::Trusted | TrustOutcome::AlreadyTrusted => Ok(()),
+                TrustOutcome::Trusted
+                | TrustOutcome::OnboardingCompleted
+                | TrustOutcome::AlreadyTrusted => Ok(()),
                 other => Err(format!("{other:?}")),
             });
             write_outcome = Some(format!("{outcome:?}"));
@@ -2169,7 +2171,8 @@ fn finish(
         };
         match verified {
             Ok((file, key)) => {
-                let outcome = workspace_trust::ensure_runner_minted_trust_in(file, &key);
+                let outcome =
+                    workspace_trust::ensure_runner_minted_trust_in(file, config_dir, &key);
                 match &outcome {
                     TrustOutcome::Trusted => info!(
                         primary_key = %key,
@@ -2211,6 +2214,12 @@ fn finish(
                 primary_checkout_write_outcome = Some(format!("Unverified({reason})"));
             }
         }
+    }
+
+    // An already-trusted target reaches no worktree-key write, so the account's
+    // onboarding is completed here. This mints no trust.
+    if let (TrustGateDecision::AlreadyTrusted, Some(file)) = (&decision, &write_target) {
+        workspace_trust::complete_onboarding_in(file, config_dir);
     }
 
     match &decision {
@@ -2515,10 +2524,13 @@ fn finish_add_dir_sibling(
         // Every write here is underived — the consulted key IS conjunct 2's
         // subject, and it read untrusted — so it is stamped as the runner's own
         // and can never be derived FROM.
-        let outcome = workspace_trust::ensure_runner_minted_trust_in(file, &consulted_key);
+        let outcome =
+            workspace_trust::ensure_runner_minted_trust_in(file, config_dir, &consulted_key);
         write_outcome = Some(format!("{outcome:?}"));
         match &outcome {
-            TrustOutcome::Trusted | TrustOutcome::AlreadyTrusted => {
+            TrustOutcome::Trusted
+            | TrustOutcome::OnboardingCompleted
+            | TrustOutcome::AlreadyTrusted => {
                 info!(
                     sibling = %sibling,
                     consulted_key = %consulted_key,
@@ -3834,13 +3846,68 @@ THE AUTONOMY DIAL. One of:
         assert_eq!(after.verdict, TrustVerdict::Trusted);
     }
 
+    /// Give a fixture account dir a login the credential check accepts.
+    fn log_in(acct: &str) {
+        std::fs::write(
+            Path::new(acct).join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"test"}}"#,
+        )
+        .unwrap();
+    }
+
+    /// A logged-in account whose first launch never finished: a target that
+    /// already reads trusted reaches no trust write, and onboarding is
+    /// completed all the same, with nothing minted.
+    #[test]
+    fn finish_completes_onboarding_for_an_already_trusted_target() {
+        let (_tmp, _primary, wt, cfg, acct) = finish_fixture(serde_json::json!({}));
+        let wk = workspace_trust::project_key(&wt).unwrap();
+        workspace_trust::ensure_trusted_in(&cfg, Some(&acct), &wk);
+        let before = std::fs::read(&cfg).unwrap();
+        let r = run_finish(&wt, &acct, AutonomyTier::DraftRequired);
+        assert_eq!(r.decision, TrustGateDecision::AlreadyTrusted);
+        assert_eq!(std::fs::read(&cfg).unwrap(), before, "no login, no write");
+
+        log_in(&acct);
+        let r = run_finish(&wt, &acct, AutonomyTier::DraftRequired);
+        assert_eq!(r.decision, TrustGateDecision::AlreadyTrusted);
+        assert!(r.write_outcome.is_none());
+        let mut expected: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        expected["hasCompletedOnboarding"] = true.into();
+        let after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&cfg).unwrap()).unwrap();
+        assert_eq!(after, expected);
+    }
+
+    /// Creating a logged-in account's config widens nothing: both keys written
+    /// into it are stamped, so a stricter dial still finds no human grant to
+    /// derive from.
+    #[test]
+    fn a_config_the_gate_created_is_never_a_derivation_source() {
+        let (_tmp, primary, wt, cfg, acct) = finish_fixture(serde_json::json!({}));
+        std::fs::remove_file(&cfg).unwrap();
+        log_in(&acct);
+        let r = run_finish(&wt, &acct, AutonomyTier::DraftRequired);
+        assert!(matches!(r.decision, TrustGateDecision::Withhold { .. }));
+        assert!(!cfg.exists(), "a withheld grant creates nothing");
+
+        let r = run_finish(&wt, &acct, AutonomyTier::Proceed);
+        assert_eq!(r.write_outcome.as_deref(), Some("Trusted"));
+        for repo in [&primary, &wt] {
+            let key = workspace_trust::project_key(repo).unwrap();
+            assert!(workspace_trust::is_runner_minted(&cfg, &key), "{key}");
+        }
+        let r = run_finish(&wt, &acct, AutonomyTier::DraftRequired);
+        assert!(!r.conjuncts.parent_repo_trusted.is_satisfied());
+    }
+
     /// The laundering sequence: a stamped primary does not satisfy conjunct 2
     /// under a stricter dial, so nothing is written.
     #[test]
     fn finish_does_not_derive_from_a_stamped_primary_under_withhold() {
         let (_tmp, primary, wt, cfg, acct) = finish_fixture(serde_json::json!({}));
         let pk = workspace_trust::project_key(&primary).unwrap();
-        workspace_trust::ensure_runner_minted_trust_in(&cfg, &pk);
+        workspace_trust::ensure_runner_minted_trust_in(&cfg, Some(&acct), &pk);
         let before = std::fs::read(&cfg).unwrap();
         let r = run_finish(&wt, &acct, AutonomyTier::DraftRequired);
         assert!(!r.conjuncts.parent_repo_trusted.is_satisfied());
@@ -4040,7 +4107,7 @@ THE AUTONOMY DIAL. One of:
     fn finish_derives_from_a_human_trusted_primary_without_stamping() {
         let (_tmp, primary, wt, cfg, acct) = finish_fixture(serde_json::json!({}));
         let pk = workspace_trust::project_key(&primary).unwrap();
-        workspace_trust::ensure_trusted_in(&cfg, &pk);
+        workspace_trust::ensure_trusted_in(&cfg, Some(&acct), &pk);
         let r = run_finish(&wt, &acct, AutonomyTier::DraftRequired);
         assert_eq!(r.decision.rule(), "derived-from-parent-repo-trust");
         assert!(r.primary_checkout_write_outcome.is_none());
@@ -4055,7 +4122,7 @@ THE AUTONOMY DIAL. One of:
         let (_tmp, _primary, wt, cfg, acct) = finish_fixture(serde_json::json!({}));
         let (_tmp2, victim, _vwt) = linked_worktree_fixture(&[]);
         let vk = workspace_trust::project_key(&victim).unwrap();
-        workspace_trust::ensure_trusted_in(&cfg, &vk);
+        workspace_trust::ensure_trusted_in(&cfg, Some(&acct), &vk);
         // Keep the admin link intact but make the `.git` line NAME the victim.
         let raw = std::fs::read_to_string(wt.join(".git")).unwrap();
         let admin = raw
@@ -4090,17 +4157,18 @@ THE AUTONOMY DIAL. One of:
     fn runner_minted_trust_is_stamped_and_human_trust_is_not() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tmp.path().join(workspace_trust::CONFIG_FILE);
+        let acct = tmp.path().to_string_lossy().into_owned();
         std::fs::write(
             &cfg,
             r#"{"projects":{"/human":{"hasTrustDialogAccepted":true}}}"#,
         )
         .unwrap();
         assert_eq!(
-            workspace_trust::ensure_runner_minted_trust_in(&cfg, "/minted"),
+            workspace_trust::ensure_runner_minted_trust_in(&cfg, Some(&acct), "/minted"),
             TrustOutcome::Trusted
         );
         assert_eq!(
-            workspace_trust::ensure_runner_minted_trust_in(&cfg, "/human"),
+            workspace_trust::ensure_runner_minted_trust_in(&cfg, Some(&acct), "/human"),
             TrustOutcome::AlreadyTrusted
         );
         assert!(workspace_trust::is_runner_minted(&cfg, "/minted"));

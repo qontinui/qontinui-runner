@@ -58,8 +58,10 @@
 //! account, MCP servers, per-project history) that every running CLI session
 //! rewrites. The CLI itself takes no lock on it. This module therefore:
 //!
-//! - **never writes when the flag is already set** — the common case after the
-//!   first spawn into a repo, which keeps writes rare rather than per-spawn;
+//! - **never writes when nothing needs writing** — the trust flag is set and
+//!   onboarding is complete (or the account has no login, see below). That is
+//!   the common case after the first spawn into a repo, which keeps writes rare
+//!   rather than per-spawn;
 //! - **never writes a file it could not parse** — an unreadable or non-object
 //!   config is left strictly alone rather than replaced with a "repaired" one;
 //! - **writes to a UNIQUE temp file** in the same directory and renames it over
@@ -67,8 +69,26 @@
 //!   and two concurrent writers cannot interleave through one path;
 //! - **fsyncs before the rename**, so a crash cannot leave a short file
 //!   installed over live account state;
-//! - **skips accounts with no `.claude.json`** — absence means the account has
-//!   never been set up, and inventing one would only half-create it.
+//! - **creates a missing `.claude.json` only for an account with a usable
+//!   login**, and never over an existing file: the create fails if one appeared
+//!   meanwhile, and that file is then read and edited like any other. An
+//!   account with neither a file nor a login is skipped.
+//!
+//! ## Onboarding
+//!
+//! An account that has a login but was never opened by a person stops an
+//! interactive session on Claude Code's first-run screens (the theme picker),
+//! ahead of any trust dialog. The CLI shows them until the top-level
+//! `hasCompletedOnboarding` in the same file is `true`; a first launch that
+//! never finished leaves a file without it. So for an account with a usable
+//! login, the write that grants trust also sets that flag, and
+//! [`complete_onboarding_in`] sets it for a target that already reads trusted.
+//! Without a login the flag is left alone: those screens are where a person
+//! logs in.
+//!
+//! The login test takes the account's config DIR, never the config file's
+//! parent: the ambient default account keeps its config at `~/.claude.json` and
+//! its login under `~/.claude`.
 //!
 //! ### What this does NOT guarantee
 //!
@@ -87,7 +107,7 @@
 //!
 //! The exposure is bounded by writing only the account a spawn actually
 //! resolved wherever that is known ([`TrustTargets::Account`]), and by the
-//! skip-when-already-set rule. [`TrustTargets::EveryKnownAccount`] is for the
+//! write-only-when-needed rule. [`TrustTargets::EveryKnownAccount`] is for the
 //! one surface that cannot know the account yet, and multiplies the write count
 //! by the roster size — use it deliberately.
 //!
@@ -97,7 +117,8 @@
 //! the ~10-key object the CLI writes for a project it has opened. That minimal
 //! shape is producer-sanctioned, not invented: the CLI's own cloud provisioning
 //! path seeds pre-trusted repos with exactly this one-key object, and the CLI
-//! fills the remaining keys from its defaults on first use.
+//! fills the remaining keys from its defaults on first use. A config file we
+//! create carries only the onboarding flag and that entry, for the same reason.
 //!
 //! Every failure here is best-effort and non-fatal: a spawn that cannot be
 //! pre-trusted is still a spawn, it just may face the dialog.
@@ -113,6 +134,9 @@ pub(crate) const CONFIG_FILE: &str = ".claude.json";
 /// The `projects` map key, and the trust flag within one project's entry.
 pub(crate) const PROJECTS_KEY: &str = "projects";
 pub(crate) const TRUST_FLAG: &str = "hasTrustDialogAccepted";
+
+/// Top-level flag the CLI sets once its first-run screens are done.
+const ONBOARDING_FLAG: &str = "hasCompletedOnboarding";
 
 /// Marker the runner leaves beside a trust flag it CREATED rather than derived:
 /// the trust gate's underived mints (worktree key and primary-checkout key) and
@@ -146,13 +170,18 @@ pub enum TrustTargets<'a> {
 
 /// What happened for one (config file, project key) pair. Returned for logging
 /// and for the unit tests, and read by `trust_gate::finish`: on an interactive
-/// PTY spawn a grant whose outcome is not `Trusted`/`AlreadyTrusted` refuses the
-/// spawn (`trust_gate::promote_unlanded_grant`).
+/// PTY spawn a grant whose outcome leaves the flag untrusted (`Skipped`,
+/// `Failed`) refuses the spawn (`trust_gate::promote_unlanded_grant`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustOutcome {
-    /// The flag was already `true` — no write was attempted.
+    /// The flag was already `true` and nothing else needed writing — no write
+    /// was attempted.
     AlreadyTrusted,
-    /// The flag was absent or false and has been set to `true`.
+    /// The flag was already `true`; the file was rewritten only to mark the
+    /// account's onboarding complete. No trust was created.
+    OnboardingCompleted,
+    /// The flag was absent or false and has been set to `true` (in a file this
+    /// call created, when the account had a login but no config yet).
     Trusted,
     /// Deliberately left alone; the reason is a fixed, greppable label.
     Skipped(&'static str),
@@ -214,17 +243,71 @@ pub fn project_key(dir: &Path) -> Option<String> {
 }
 
 /// Set `projects[key].hasTrustDialogAccepted = true` in one account's config
-/// file, atomically and idempotently. See the module docs for the rules this
-/// enforces; each is a distinct [`TrustOutcome`] variant.
-pub fn ensure_trusted_in(config_file: &Path, key: &str) -> TrustOutcome {
-    ensure_trusted(config_file, key, false)
+/// file, atomically and idempotently, completing the account's onboarding in
+/// the same write when it has a usable login. See the module docs for the rules
+/// this enforces; each is a distinct [`TrustOutcome`] variant.
+///
+/// `config_dir` is the `CLAUDE_CONFIG_DIR` that `config_file` belongs to
+/// (`None` = the ambient default); it is only used to find the login.
+pub fn ensure_trusted_in(config_file: &Path, config_dir: Option<&str>, key: &str) -> TrustOutcome {
+    ensure_trusted(config_file, key, false, &|| has_login(config_dir))
 }
 
 /// [`ensure_trusted_in`], additionally stamping [`RUNNER_MINTED_FLAG`] on an
 /// entry this call creates trust for. An entry that already reads trusted is
-/// left alone and NOT stamped: that trust predates the runner's write.
-pub fn ensure_runner_minted_trust_in(config_file: &Path, key: &str) -> TrustOutcome {
-    ensure_trusted(config_file, key, true)
+/// NOT stamped: that trust predates the runner's write.
+pub fn ensure_runner_minted_trust_in(
+    config_file: &Path,
+    config_dir: Option<&str>,
+    key: &str,
+) -> TrustOutcome {
+    ensure_trusted(config_file, key, true, &|| has_login(config_dir))
+}
+
+/// Does the account whose `CLAUDE_CONFIG_DIR` is `config_dir` (`None` = the
+/// ambient default) have a usable login?
+fn has_login(config_dir: Option<&str>) -> bool {
+    use crate::ai_provider::oauth_refresh;
+    match config_dir {
+        Some(dir) => oauth_refresh::has_valid_credentials(dir),
+        None => oauth_refresh::default_location_has_valid_credentials(),
+    }
+}
+
+/// Mark onboarding complete in an account's EXISTING config file, for a spawn
+/// whose target already reads trusted and so reaches no trust write. Touches no
+/// trust entry, creates no file, and does nothing for an account without a
+/// usable login. Best-effort: a failure is logged and the spawn goes ahead.
+pub fn complete_onboarding_in(config_file: &Path, config_dir: Option<&str>) {
+    complete_onboarding(config_file, &|| has_login(config_dir));
+}
+
+fn complete_onboarding(config_file: &Path, has_login: &dyn Fn() -> bool) {
+    let Ok(Some(raw)) = read_config(config_file) else {
+        return;
+    };
+    let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let Some(root) = doc.as_object_mut() else {
+        return;
+    };
+    if !set_onboarding_flag(root, has_login) {
+        return;
+    }
+    match write_atomically(config_file, &doc, raw.len()) {
+        Ok(bytes) => info!(
+            config = %config_file.display(),
+            bytes,
+            "workspace trust: marked onboarding complete (rewrote account config)"
+        ),
+        Err(e) => warn!(
+            config = %config_file.display(),
+            error = %e,
+            "workspace trust: could not mark onboarding complete; the session may stop on the \
+             first-run screens"
+        ),
+    }
 }
 
 /// True when `projects[key]` carries [`RUNNER_MINTED_FLAG`]` = true`. Any read
@@ -243,16 +326,98 @@ pub fn is_runner_minted(config_file: &Path, key: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn ensure_trusted(config_file: &Path, key: &str, mark_runner_minted: bool) -> TrustOutcome {
-    let raw = match std::fs::read_to_string(config_file) {
-        Ok(raw) => raw,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            // The account has never run; the CLI creates this file itself at
-            // first launch. Half-creating it here would be worse than the
-            // dialog we are trying to avoid.
+/// Read an account config. `Ok(None)` is a file that does not exist; any other
+/// read failure is logged here, because it says nothing about the account and
+/// must not pass for "no config".
+fn read_config(config_file: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(config_file) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => {
+            warn!(
+                config = %config_file.display(),
+                error = %e,
+                "workspace trust: account config could not be read; left alone"
+            );
+            Err(format!("read: {e}"))
+        }
+    }
+}
+
+/// Set the onboarding flag unless it is already `true` or the account has no
+/// usable login. Returns whether it changed anything. The login is only looked
+/// up when the flag is missing.
+fn set_onboarding_flag(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    has_login: &dyn Fn() -> bool,
+) -> bool {
+    if root.get(ONBOARDING_FLAG).and_then(|v| v.as_bool()) == Some(true) || !has_login() {
+        return false;
+    }
+    root.insert(ONBOARDING_FLAG.to_string(), serde_json::Value::Bool(true));
+    true
+}
+
+/// Set the trust flag (and the runner's marker) on `projects[key]`. Returns
+/// whether it changed anything; `Err` is the [`TrustOutcome::Skipped`] label
+/// for a document whose shape we do not understand.
+fn set_trust_flag(
+    root: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    mark_runner_minted: bool,
+) -> Result<bool, &'static str> {
+    let projects = root
+        .entry(PROJECTS_KEY)
+        .or_insert_with(|| serde_json::Value::Object(Default::default()))
+        .as_object_mut()
+        .ok_or("projects is not a JSON object")?;
+    let entry = projects
+        .entry(key)
+        .or_insert_with(|| serde_json::Value::Object(Default::default()))
+        .as_object_mut()
+        .ok_or("project entry is not a JSON object")?;
+
+    if entry.get(TRUST_FLAG).and_then(|v| v.as_bool()) == Some(true) {
+        return Ok(false);
+    }
+    entry.insert(TRUST_FLAG.to_string(), serde_json::Value::Bool(true));
+    if mark_runner_minted {
+        entry.insert(
+            RUNNER_MINTED_FLAG.to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    Ok(true)
+}
+
+/// The core of both `ensure_*_in` doors. `has_login` is injected so that tests
+/// never read a real credential; it runs between the read and the write.
+fn ensure_trusted(
+    config_file: &Path,
+    key: &str,
+    mark_runner_minted: bool,
+    has_login: &dyn Fn() -> bool,
+) -> TrustOutcome {
+    let mut read = read_config(config_file);
+    if matches!(read, Ok(None)) {
+        // The CLI creates this file itself at first launch, but it also stops
+        // that launch on its first-run screens. With a login there is nothing
+        // left for a person to do there; without one there is.
+        if !has_login() {
             return TrustOutcome::Skipped("no config file");
         }
-        Err(e) => return TrustOutcome::Failed(format!("read: {e}")),
+        match create_config(config_file, key, mark_runner_minted) {
+            Ok(true) => return TrustOutcome::Trusted,
+            // A file appeared since the read. It is someone else's state, so
+            // edit it like any existing config.
+            Ok(false) => read = read_config(config_file),
+            Err(e) => return TrustOutcome::Failed(e),
+        }
+    }
+    let raw = match read {
+        Ok(Some(raw)) => raw,
+        Ok(None) => return TrustOutcome::Failed("config appeared, then vanished".to_string()),
+        Err(e) => return TrustOutcome::Failed(e),
     };
 
     // Never overwrite a config we could not parse — that is someone else's
@@ -265,29 +430,13 @@ fn ensure_trusted(config_file: &Path, key: &str, mark_runner_minted: bool) -> Tr
         return TrustOutcome::Skipped("config is not a JSON object");
     };
 
-    let projects = root
-        .entry(PROJECTS_KEY)
-        .or_insert_with(|| serde_json::Value::Object(Default::default()));
-    let Some(projects) = projects.as_object_mut() else {
-        return TrustOutcome::Skipped("projects is not a JSON object");
+    let trust_added = match set_trust_flag(root, key, mark_runner_minted) {
+        Ok(added) => added,
+        Err(why) => return TrustOutcome::Skipped(why),
     };
-
-    let entry = projects
-        .entry(key)
-        .or_insert_with(|| serde_json::Value::Object(Default::default()));
-    let Some(entry) = entry.as_object_mut() else {
-        return TrustOutcome::Skipped("project entry is not a JSON object");
-    };
-
-    if entry.get(TRUST_FLAG).and_then(|v| v.as_bool()) == Some(true) {
+    let onboarding_completed = set_onboarding_flag(root, has_login);
+    if !trust_added && !onboarding_completed {
         return TrustOutcome::AlreadyTrusted;
-    }
-    entry.insert(TRUST_FLAG.to_string(), serde_json::Value::Bool(true));
-    if mark_runner_minted {
-        entry.insert(
-            RUNNER_MINTED_FLAG.to_string(),
-            serde_json::Value::Bool(true),
-        );
     }
 
     match write_atomically(config_file, &doc, raw.len()) {
@@ -296,11 +445,41 @@ fn ensure_trusted(config_file: &Path, key: &str, mark_runner_minted: bool) -> Tr
                 config = %config_file.display(),
                 project = %key,
                 bytes,
+                trust_added,
+                onboarding_completed,
                 "workspace trust: pre-accepted (rewrote account config)"
             );
-            TrustOutcome::Trusted
+            if trust_added {
+                TrustOutcome::Trusted
+            } else {
+                TrustOutcome::OnboardingCompleted
+            }
         }
         Err(e) => TrustOutcome::Failed(e),
+    }
+}
+
+/// Create the config of an account that has a login but was never opened:
+/// onboarding complete, plus the trust entry for `key`. `Ok(false)` means a file
+/// is there now and was NOT touched.
+fn create_config(config_file: &Path, key: &str, mark_runner_minted: bool) -> Result<bool, String> {
+    let mut root = serde_json::Map::new();
+    root.insert(ONBOARDING_FLAG.to_string(), serde_json::Value::Bool(true));
+    set_trust_flag(&mut root, key, mark_runner_minted)?;
+    let body = serde_json::to_vec_pretty(&root).map_err(|e| format!("serialize: {e}"))?;
+
+    match staged_temp(config_file, &body)?.persist_noclobber(config_file) {
+        Ok(_) => {
+            info!(
+                config = %config_file.display(),
+                project = %key,
+                bytes = body.len(),
+                "workspace trust: pre-accepted (created config for a logged-in account that had none)"
+            );
+            Ok(true)
+        }
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(format!("create: {}", e.error)),
     }
 }
 
@@ -311,13 +490,42 @@ fn leak_parse_reason(_e: serde_json::Error) -> &'static str {
     "config did not parse"
 }
 
-/// Serialize `doc` to a UNIQUE sibling temp file, fsync it, then rename it over
-/// `target`. Returns the byte count written.
+/// Write `body` to a UNIQUE temp file beside `target`, fsynced and 0600, ready
+/// to be renamed into place.
 ///
 /// The temp file must be unique per *call*, not per process: several threads in
 /// one runner (the terminal pool, the axum handlers, each spawn path) can reach
 /// the same account directory at once, and a shared temp path lets one thread's
 /// rename publish another thread's half-written document.
+fn staged_temp(target: &Path, body: &[u8]) -> Result<tempfile::NamedTempFile, String> {
+    let dir = target
+        .parent()
+        .ok_or_else(|| "config path has no parent".to_string())?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| format!("temp create: {e}"))?;
+    tmp.write_all(body)
+        .map_err(|e| format!("temp write: {e}"))?;
+    // Atomic for readers is not the same as durable. Without this, a crash
+    // just after the rename can leave a zero-length file where live account
+    // state used to be.
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("temp fsync: {e}"))?;
+
+    // The CLI stores this 0600. A rename carries the TEMP file's mode, so
+    // set it before the rename — a window at 0644 would expose OAuth
+    // account state to other local users.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("temp chmod: {e}"))?;
+    }
+    Ok(tmp)
+}
+
+/// Serialize `doc` to a [`staged_temp`] file, then rename it over `target`.
+/// Returns the byte count written.
 ///
 /// `expected_len` is the length the file had when we read it. If it differs
 /// immediately before the rename, another writer got there first and our
@@ -328,33 +536,10 @@ fn write_atomically(
     doc: &serde_json::Value,
     expected_len: usize,
 ) -> Result<usize, String> {
-    let dir = target
-        .parent()
-        .ok_or_else(|| "config path has no parent".to_string())?;
     let body = serde_json::to_vec_pretty(doc).map_err(|e| format!("serialize: {e}"))?;
 
     for attempt in 0..2 {
-        let mut tmp =
-            tempfile::NamedTempFile::new_in(dir).map_err(|e| format!("temp create: {e}"))?;
-        tmp.write_all(&body)
-            .map_err(|e| format!("temp write: {e}"))?;
-        // Atomic for readers is not the same as durable. Without this, a crash
-        // just after the rename can leave a zero-length file where live account
-        // state used to be.
-        tmp.as_file()
-            .sync_all()
-            .map_err(|e| format!("temp fsync: {e}"))?;
-
-        // The CLI stores this 0600. A rename carries the TEMP file's mode, so
-        // set it before the rename — a window at 0644 would expose OAuth
-        // account state to other local users.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            tmp.as_file()
-                .set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("temp chmod: {e}"))?;
-        }
+        let tmp = staged_temp(target, &body)?;
 
         if let Ok(meta) = std::fs::metadata(target) {
             if meta.len() as usize != expected_len {
@@ -399,12 +584,14 @@ pub fn ensure_workspace_trusted(working_dir: &str, targets: TrustTargets<'_>) {
     };
 
     match targets {
-        TrustTargets::Account(Some(dir)) => report(&Path::new(dir).join(CONFIG_FILE), &key),
+        TrustTargets::Account(Some(dir)) => {
+            report(&Path::new(dir).join(CONFIG_FILE), Some(dir), &key)
+        }
         TrustTargets::Account(None) => {
             // No account resolved: the child inherits the ambient default, so
             // that is the config it will actually read.
             if let Some(home) = dirs::home_dir() {
-                report(&home.join(CONFIG_FILE), &key);
+                report(&home.join(CONFIG_FILE), None, &key);
             }
         }
         TrustTargets::EveryKnownAccount => {
@@ -417,23 +604,25 @@ pub fn ensure_workspace_trusted(working_dir: &str, targets: TrustTargets<'_>) {
                 .map(|r| r.claude_config_dirs)
                 .unwrap_or_default();
             for dir in &dirs_list {
-                report(&Path::new(dir).join(CONFIG_FILE), &key);
+                report(&Path::new(dir).join(CONFIG_FILE), Some(dir), &key);
             }
             if let Some(home) = dirs::home_dir() {
-                report(&home.join(CONFIG_FILE), &key);
+                report(&home.join(CONFIG_FILE), None, &key);
             }
         }
     }
 }
 
-/// Run one pre-trust and log the non-steady-state outcomes. `Trusted` is logged
-/// inside [`ensure_trusted_in`] at `info!`, because it is the only record that
-/// we rewrote a live, credential-bearing account file.
-fn report(config_file: &Path, key: &str) {
+/// Run one pre-trust and log the non-steady-state outcomes. Every write is
+/// logged inside [`ensure_trusted`] at `info!`, because that is the only record
+/// that we rewrote a live, credential-bearing account file.
+fn report(config_file: &Path, config_dir: Option<&str>, key: &str) {
     // This path mints with no derivation and no dial check, so every write it
     // makes is stamped runner-minted.
-    match ensure_runner_minted_trust_in(config_file, key) {
-        TrustOutcome::AlreadyTrusted | TrustOutcome::Trusted => {}
+    match ensure_runner_minted_trust_in(config_file, config_dir, key) {
+        TrustOutcome::AlreadyTrusted
+        | TrustOutcome::OnboardingCompleted
+        | TrustOutcome::Trusted => {}
         TrustOutcome::Skipped(reason) => {
             debug!(
                 config = %config_file.display(),
@@ -467,6 +656,18 @@ mod tests {
         doc.get(PROJECTS_KEY)?.get(key)?.get(TRUST_FLAG)?.as_bool()
     }
 
+    const KEY: &str = "D:/w/repo";
+
+    /// Grant [`KEY`] with the login answer given, so no test here reads a real
+    /// credential.
+    fn trust(cfg: &Path, login: bool) -> TrustOutcome {
+        ensure_trusted(cfg, KEY, false, &|| login)
+    }
+
+    fn read_doc(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
     /// The core promise: an untrusted project becomes trusted.
     #[test]
     fn sets_the_flag_for_a_new_project() {
@@ -474,7 +675,7 @@ mod tests {
         let cfg = tmp.path().join(CONFIG_FILE);
         write(&cfg, r#"{"projects":{}}"#);
 
-        assert_eq!(ensure_trusted_in(&cfg, "D:/w/repo"), TrustOutcome::Trusted);
+        assert_eq!(trust(&cfg, false), TrustOutcome::Trusted);
         assert_eq!(trust_flag(&cfg, "D:/w/repo"), Some(true));
     }
 
@@ -490,7 +691,7 @@ mod tests {
             r#"{"projects":{"D:/w/repo":{"hasTrustDialogAccepted":false,"allowedTools":[]}}}"#,
         );
 
-        assert_eq!(ensure_trusted_in(&cfg, "D:/w/repo"), TrustOutcome::Trusted);
+        assert_eq!(trust(&cfg, false), TrustOutcome::Trusted);
         assert_eq!(trust_flag(&cfg, "D:/w/repo"), Some(true));
     }
 
@@ -506,10 +707,7 @@ mod tests {
         );
         let before = std::fs::read_to_string(&cfg).unwrap();
 
-        assert_eq!(
-            ensure_trusted_in(&cfg, "D:/w/repo"),
-            TrustOutcome::AlreadyTrusted
-        );
+        assert_eq!(trust(&cfg, false), TrustOutcome::AlreadyTrusted);
         assert_eq!(
             std::fs::read_to_string(&cfg).unwrap(),
             before,
@@ -530,7 +728,7 @@ mod tests {
                 "projects":{"D:/w/other":{"hasTrustDialogAccepted":true,"history":[1,2]}}}"#,
         );
 
-        assert_eq!(ensure_trusted_in(&cfg, "D:/w/repo"), TrustOutcome::Trusted);
+        assert_eq!(trust(&cfg, false), TrustOutcome::Trusted);
 
         let doc: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
@@ -544,35 +742,199 @@ mod tests {
 
     /// A config we cannot parse is left strictly alone — we would otherwise
     /// replace a concurrently-half-written file with a "repaired" one that has
-    /// lost the account's state.
+    /// lost the account's state. A login does not change that.
     #[test]
     fn refuses_to_rewrite_an_unparseable_config() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tmp.path().join(CONFIG_FILE);
         write(&cfg, "{ this is not json");
 
-        assert_eq!(
-            ensure_trusted_in(&cfg, "D:/w/repo"),
-            TrustOutcome::Skipped("config did not parse")
-        );
-        assert_eq!(
-            std::fs::read_to_string(&cfg).unwrap(),
-            "{ this is not json",
-            "the original bytes must survive"
-        );
+        for login in [false, true] {
+            assert_eq!(
+                trust(&cfg, login),
+                TrustOutcome::Skipped("config did not parse")
+            );
+            complete_onboarding(&cfg, &|| login);
+            assert_eq!(
+                std::fs::read_to_string(&cfg).unwrap(),
+                "{ this is not json",
+                "the original bytes must survive"
+            );
+        }
     }
 
-    /// An account that has never run gets no invented config file.
+    /// An account with neither a config nor a login gets no invented file: its
+    /// first-run screens are where a person logs in.
     #[test]
-    fn missing_config_is_skipped_not_created() {
+    fn missing_config_without_a_login_is_skipped_not_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join(CONFIG_FILE);
+
+        assert_eq!(trust(&cfg, false), TrustOutcome::Skipped("no config file"));
+        assert!(!cfg.exists(), "must not create the file");
+    }
+
+    /// A logged-in account that was never opened gets a config that is past
+    /// onboarding and trusts the target, readable by its owner only. The entry
+    /// is stamped, so it cannot later pass for a human's grant.
+    #[test]
+    fn missing_config_with_a_login_is_created_onboarded_and_trusted() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tmp.path().join(CONFIG_FILE);
 
         assert_eq!(
-            ensure_trusted_in(&cfg, "D:/w/repo"),
+            ensure_trusted(&cfg, KEY, true, &|| true),
+            TrustOutcome::Trusted
+        );
+        assert_eq!(
+            read_doc(&cfg),
+            serde_json::json!({
+                "hasCompletedOnboarding": true,
+                "projects": { KEY: { TRUST_FLAG: true, RUNNER_MINTED_FLAG: true } }
+            })
+        );
+        assert!(is_runner_minted(&cfg, KEY));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cfg).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Everything is in place now, so the next call writes nothing.
+        assert_eq!(trust(&cfg, true), TrustOutcome::AlreadyTrusted);
+    }
+
+    /// The public door reads the login of the dir it is given, not of the
+    /// machine's default account.
+    #[test]
+    fn the_login_is_looked_up_in_the_given_config_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join(CONFIG_FILE);
+        let dir = tmp.path().to_string_lossy().into_owned();
+
+        assert_eq!(
+            ensure_trusted_in(&cfg, Some(&dir), KEY),
             TrustOutcome::Skipped("no config file")
         );
+        write(
+            &tmp.path().join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"test"}}"#,
+        );
+        assert_eq!(
+            ensure_trusted_in(&cfg, Some(&dir), KEY),
+            TrustOutcome::Trusted
+        );
+    }
+
+    /// A first launch that never finished leaves a file without the onboarding
+    /// flag. With a login it is completed even though trust is already there;
+    /// the entry is not re-stamped and nothing else changes.
+    #[test]
+    fn completes_onboarding_when_trust_is_already_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join(CONFIG_FILE);
+        for flag in ["", r#""hasCompletedOnboarding":false,"#] {
+            write(
+                &cfg,
+                &format!(
+                    r#"{{{flag}"numStartups":3,"projects":{{"D:/w/repo":
+                        {{"hasTrustDialogAccepted":true,"history":[1]}}}}}}"#
+                ),
+            );
+            assert_eq!(
+                ensure_trusted(&cfg, KEY, true, &|| true),
+                TrustOutcome::OnboardingCompleted
+            );
+            assert_eq!(
+                read_doc(&cfg),
+                serde_json::json!({
+                    "hasCompletedOnboarding": true,
+                    "numStartups": 3,
+                    "projects": { KEY: { TRUST_FLAG: true, "history": [1] } }
+                })
+            );
+        }
+    }
+
+    /// Trust and onboarding land together when both are missing; without a
+    /// login only trust does.
+    #[test]
+    fn onboarding_is_completed_with_the_grant_only_for_a_logged_in_account() {
+        for login in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = tmp.path().join(CONFIG_FILE);
+            write(&cfg, r#"{"projects":{}}"#);
+
+            assert_eq!(trust(&cfg, login), TrustOutcome::Trusted);
+            assert_eq!(trust_flag(&cfg, KEY), Some(true));
+            assert_eq!(read_doc(&cfg).get(ONBOARDING_FLAG).is_some(), login);
+        }
+    }
+
+    /// A file that appears between the read and the create is never
+    /// overwritten: its content stays, and trust and the flag are added to it.
+    /// The login lookup runs in that window, so the test writes the file there.
+    #[test]
+    fn a_config_that_appears_before_the_create_is_kept_and_completed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join(CONFIG_FILE);
+        let cli_writes_first = || {
+            if !cfg.exists() {
+                write(&cfg, r#"{"userID":"from-the-cli"}"#);
+            }
+            true
+        };
+
+        assert_eq!(
+            ensure_trusted(&cfg, KEY, true, &cli_writes_first),
+            TrustOutcome::Trusted
+        );
+        assert_eq!(
+            read_doc(&cfg),
+            serde_json::json!({
+                "userID": "from-the-cli",
+                "hasCompletedOnboarding": true,
+                "projects": { KEY: { TRUST_FLAG: true, RUNNER_MINTED_FLAG: true } }
+            })
+        );
+    }
+
+    /// A config that cannot be read is a failure, not a missing file: nothing
+    /// is created or replaced. (A directory stands in for an unreadable file.)
+    #[test]
+    fn an_unreadable_config_is_a_failure_and_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join(CONFIG_FILE);
+        std::fs::create_dir(&cfg).unwrap();
+
+        let outcome = trust(&cfg, true);
+        assert!(
+            matches!(&outcome, TrustOutcome::Failed(e) if e.starts_with("read:")),
+            "{outcome:?}"
+        );
+        assert!(cfg.is_dir());
+    }
+
+    /// The step for an already-trusted target sets only the flag, only with a
+    /// login, and never creates a file or a trust entry.
+    #[test]
+    fn complete_onboarding_sets_only_the_flag() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join(CONFIG_FILE);
+        complete_onboarding(&cfg, &|| true);
         assert!(!cfg.exists(), "must not create the file");
+
+        write(&cfg, r#"{"numStartups":1}"#);
+        complete_onboarding(&cfg, &|| false);
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            r#"{"numStartups":1}"#
+        );
+        complete_onboarding(&cfg, &|| true);
+        assert_eq!(
+            read_doc(&cfg),
+            serde_json::json!({ "numStartups": 1, "hasCompletedOnboarding": true })
+        );
     }
 
     /// A config with no `projects` map at all still gets one.
@@ -582,7 +944,7 @@ mod tests {
         let cfg = tmp.path().join(CONFIG_FILE);
         write(&cfg, r#"{"numStartups":1}"#);
 
-        assert_eq!(ensure_trusted_in(&cfg, "D:/w/repo"), TrustOutcome::Trusted);
+        assert_eq!(trust(&cfg, false), TrustOutcome::Trusted);
         assert_eq!(trust_flag(&cfg, "D:/w/repo"), Some(true));
     }
 

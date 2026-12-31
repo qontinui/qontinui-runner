@@ -3258,15 +3258,19 @@ mod tests {
         assert_eq!(std::fs::read(&fx.config_file).unwrap(), before);
     }
 
-    /// `TrustOutcome::Skipped`: the account has no config file yet (the CLI
-    /// creates it at first launch, and the trust module will not half-create
-    /// it), so a permitted mint does not land. Through the seam the cwd's own
+    /// `TrustOutcome::Skipped`: the account has neither a config file nor a
+    /// login, and the trust module creates a config only for a logged-in
+    /// account, so a permitted mint does not land. Through the seam the cwd's own
     /// grant is refused first (main's `grant-did-not-land-on-interactive-pty`);
     /// the sibling rule is then checked on the sibling arm directly.
     #[test]
     fn a_sibling_mint_the_trust_module_skips_blocks_the_spawn() {
         let fx = multi_worktree("proceed", |_| serde_json::json!({}));
         std::fs::remove_file(&fx.config_file).unwrap();
+        assert!(
+            !crate::ai_provider::oauth_refresh::has_valid_credentials(&fx.account),
+            "the fixture account must have no login"
+        );
         // Through the seam, the cwd's own grant fails to land first and
         // refuses the spawn under the cwd rule — so the sibling arm is
         // exercised directly below.
@@ -3301,6 +3305,33 @@ mod tests {
             err.contains("add-dir-sibling-trust-write-did-not-land") && err.contains("skipped"),
             "{err}"
         );
+    }
+
+    /// The same launch on an account that is logged in but was never opened
+    /// goes ahead: its config is created with onboarding complete and both
+    /// primary-checkout keys trusted, before exec.
+    #[test]
+    fn a_logged_in_account_with_no_config_is_seeded_and_the_spawn_proceeds() {
+        let fx = multi_worktree("proceed", |_| serde_json::json!({}));
+        std::fs::remove_file(&fx.config_file).unwrap();
+        std::fs::write(
+            std::path::Path::new(&fx.account).join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"test"}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(launch(&fx), Ok(()));
+
+        let raw = std::fs::read_to_string(&fx.config_file).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(doc["hasCompletedOnboarding"], true, "{raw}");
+        for primary in [&fx.cwd_primary, &fx.sibling_primary] {
+            assert_eq!(
+                doc["projects"][key(primary)]["hasTrustDialogAccepted"],
+                true,
+                "{raw}"
+            );
+        }
     }
 
     /// `TrustOutcome::Failed`: the account dir and file are read-only, so the
