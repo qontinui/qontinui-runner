@@ -1119,8 +1119,9 @@ pub(crate) fn extract_response_data(response: &serde_json::Value) -> serde_json:
 /// Deliberately a lookup on the code and not a general status ladder: making
 /// every unclassified inner failure a 500 would move a large, well-tested
 /// population of 400s and would silently disarm
-/// `elements.rs::as_action_failure`, which reads only a 400 or a 409. Only a code that did not exist before this change
-/// moves, so no existing response can shift underneath a caller.
+/// `elements.rs::as_action_failure`, which reads only a 400 or a 409. Mapping a
+/// code here does move existing responses: a click refused with
+/// `UB-ELEM-BLOCKED` was 400 `ACTION_FAILED` and is now 409 `ACTION_REJECTED`.
 pub(crate) fn status_for_inner_failure(code: &UiBridgeErrorCode) -> StatusCode {
     match code {
         UiBridgeErrorCode::UpstreamFetchFailed => StatusCode::BAD_GATEWAY,
@@ -2169,9 +2170,9 @@ mod inner_failure_status_tests {
 
     #[test]
     fn every_other_inner_failure_still_answers_400() {
-        // The status ladder is a LOOKUP on one new code, not a general
-        // re-classification: no existing response may shift under a caller,
-        // and `elements.rs::as_action_failure` reads only a 400 or a 409.
+        // The status ladder is a LOOKUP on a few named codes, not a general
+        // re-classification: every other failure stays a 400, and
+        // `elements.rs::as_action_failure` reads only a 400 or a 409.
         for msg in [
             "some unclassifiable failure",
             "No element found matching #foo",
