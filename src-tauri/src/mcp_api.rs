@@ -5948,7 +5948,8 @@ const COORD_MCP_ALLOWED_METHODS: &[&str] = &[
 /// `coord_push_to_branch`, `coord_push_credential` — sessions open PRs via the
 /// dedicated `/vcs/pull-requests` loopback route, not this proxy), reservations
 /// (`coord_migration_reserve`, `coord_reserve_resource`), policy/state
-/// mutation (`coord_request_policy`, `coord_flag_state`, `coord_flag_states`).
+/// mutation (`coord_request_policy`, `coord_flag_state`, `coord_flag_states`;
+/// `coord_fleet_policy_set` is the exception, reasoned below).
 ///
 /// The fleet-drain writes (`coord_fleet_drain`, `coord_fleet_undrain`,
 /// `coord_fleet_drain_host`, `coord_fleet_undrain_host`) are IN, beside their
@@ -6532,6 +6533,50 @@ const COORD_MCP_ALLOWED_METHODS: &[&str] = &[
 /// snapshot, restorable from the document's history. A box rebuilt from a sha
 /// containing these entries forwards both the moment coord deploys.
 ///
+/// **The launch ledger and the drift found beside it** (plan
+/// `2026-12-25-the-runner-coord-mcp-proxy-forwards-coord-launch-ledger-record`;
+/// classification and evidence in coord findings
+/// `5fde8cc9-c6c2-41c2-a078-cb2d9a2c874e` and, for `coord_audit_recent`,
+/// `76573d2e-0211-4558-b0bc-fc8b0562e7ca`). `coord_launch_ledger_record` is on
+/// coord's device floor and its HTTP twins (`POST /coord/launch-ledger/launch`,
+/// `/finish`) admit a device JWT, so withholding it here only pushed launchers
+/// onto the other transport. Coord takes the tenant from the verified JWT and
+/// denies the tool to its anonymous bootstrap credential. The worst a leaked
+/// nonce does through it is book or close launch-ledger rows in its own tenant:
+/// a false open row holds back launches on that account until it is closed or
+/// goes stale (8 hours; a booked `pending` row holds until one and a half run
+/// lengths after its start instead), and a false close lets launchers overspend
+/// it.
+/// Seventeen more device-floor names are forwarded with it: the drift that no open
+/// PR carried when this was written. Each is held to coord's own checks on that
+/// same JWT, and these writes reach further than the ledger does:
+/// - `coord_fleet_focus_set` / `_clear` can postpone the tenant's other
+///   autonomous spawns and gate continuations, with no end time (merges too,
+///   once coord's merge-train hold ships). That is a scheduling lever, and
+///   unlike `coord_request_front_of_queue` it is forwarded, because coord opened
+///   it to agents on the fleet-drain model
+///   (`decision_record/fleet-drain-agent-authority`) and its HTTP twin is
+///   operator-only, so withholding it would leave agents only coord's own
+///   `/mcp`. Each change is
+///   audited and raises or resolves an alert, agent changes are rate-limited per
+///   tenant, and an agent cannot replace or clear a focus an operator set.
+/// - `coord_fleet_policy_set` is the one exception to the policy/state-mutation
+///   exclusion above. It writes tenant-wide fleet policy, but coord's compiled
+///   `AGENT_WRITABLE_DOMAINS` admits only account selection, and widening that
+///   is a reviewed coord change. Each write is versioned, audited and announced.
+/// - `coord_work_unit_resolve_citation_candidate` can record a PR citation, which
+///   feeds a unit's `shipped` status.
+/// - `coord_work_unit_rehome` moves a unit out of another tenant, only for a
+///   paired device bound to both.
+/// - `coord_session_respawn` asks a device of the tenant to resume a session, for
+///   a paired device only.
+///
+/// `coord_audit_recent` reads the tenant's own audit rows with the operator's
+/// identity withheld and person-identifying metadata redacted by coord.
+/// `coord_escalate_evidence_needs` is the read half of
+/// `coord_submit_escalate_evidence`, but it writes hydration rows, so it is not
+/// in the transport rung's `READ_TOOLS`.
+///
 /// **Landed is not delivered** (plan `2026-09-03-coord-mcp-403-names-its-own-cause`
 /// Phase 3). This list is compiled into the binary, so a PR that edits it is
 /// NOT in effect on any box until that box rebuilds from a sha containing the
@@ -6578,6 +6623,7 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     // verifies every precondition and its grant is the authority; this list
     // only forwards. Risk and limits: the doc comment above.
     "coord_attest_intent_carried",
+    "coord_audit_recent",
     // Plan 2026-11-02-publishing-state-is-unreadable-to-agents-and-to-anchors
     // Phase 1: the auto-publish status read (twin `GET
     // /coord/agent-prompt-documents/auto-publish/status`), served by
@@ -6592,6 +6638,8 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_bind_self_session",
     "coord_blockers",
     "coord_build_info",
+    "coord_build_record",
+    "coord_build_record_product_list",
     "coord_can",
     "coord_cancel_continuation",
     "coord_change_conflict",
@@ -6600,6 +6648,7 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_check_publish_safety",
     "coord_check_repo_name",
     "coord_child_slot",
+    "coord_ci_agents",
     // Plan 2026-11-05-agent-github-reads-go-through-coord-not-the-shared-user-token
     // Phases 2b/2c (qontinui-coord#3824, #3825): a run's jobs and a failed
     // job's bounded log tail, read through coord's GitHub App installation
@@ -6611,6 +6660,7 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     // list only forwards. No `coord_query_` prefix covers them, so without
     // these entries a runner-proxied session is refused them.
     "coord_ci_job_log_tail",
+    "coord_ci_pool_specs",
     "coord_ci_run_jobs",
     "coord_citations_reenrich",
     "coord_claim_acquire",
@@ -6644,6 +6694,7 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_edit_predict",
     "coord_edit_predict_and_check",
     "coord_edit_verify",
+    "coord_escalate_evidence_needs",
     "coord_expectation_checkin",
     "coord_expectation_close",
     "coord_expectation_register",
@@ -6664,6 +6715,10 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_fleet_drain",
     "coord_fleet_drain_host",
     "coord_fleet_drain_status",
+    "coord_fleet_focus",
+    "coord_fleet_focus_clear",
+    "coord_fleet_focus_set",
+    "coord_fleet_policy_set",
     "coord_fleet_undrain",
     "coord_fleet_undrain_host",
     "coord_force_clear_gate",
@@ -6677,7 +6732,11 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_is_commit_live",
     "coord_is_merge_safe",
     "coord_land_provenance_backfill",
+    // Plan 2026-12-25-the-runner-coord-mcp-proxy-forwards-coord-launch-ledger-record:
+    // the shared launch ledger; see this constant's note.
+    "coord_launch_ledger_record",
     "coord_layering_triage",
+    "coord_lifecycle_verdict",
     // Plan 2026-10-09-coord-knows-which-box-holds-which-credential Phase 3:
     // the credential-probe catalogue read (twin `GET
     // /coord/devices/credential-probes`), granted to device agents by
@@ -6813,6 +6872,7 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     // DEVICE_DEFAULT_TOOLS; this list only forwards).
     "coord_session_census",
     "coord_session_obligations",
+    "coord_session_respawn",
     "coord_session_worktrees",
     "coord_sessions_unfinished",
     "coord_set_gate_audience",
@@ -6825,6 +6885,7 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_slo_metrics",
     "coord_snooze_gate",
     "coord_spawn_continuation",
+    "coord_spawn_launch_settings",
     "coord_submit_escalate_evidence",
     // Plan 2026-11-08-subprojects-group-sessions-gates-and-plans-and-say-why-one-stalled
     // Phase 4b: the subproject read and its two member-session writes (title /
@@ -6836,6 +6897,7 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_subproject_attach",
     "coord_subproject_get",
     "coord_subproject_update",
+    "coord_success_metric_checkpoint_results",
     "coord_symbol_lookup",
     // Plan 2026-10-17-per-repo-tenant-binding-… Phase 6: the read twin of
     // GET /coord/repos/tenants (which tenant governs a repo), previously absent.
@@ -6880,12 +6942,15 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     // has a real landed PR, disclosed as a `PHASE ATTESTED WITHOUT A PR` gap.
     "coord_work_unit_attest_phase",
     "coord_work_unit_list",
+    "coord_work_unit_list_citation_candidates",
     "coord_work_unit_list_citations",
     // Read-only; the project-state door's `row_count` is checked against it
     // (same plan, Phase 1 acceptance (d)).
     "coord_work_unit_overview",
     "coord_work_unit_refresh_citations",
+    "coord_work_unit_rehome",
     "coord_work_unit_remove_citation",
+    "coord_work_unit_resolve_citation_candidate",
     // Same plan/phase: the undo of `coord_work_unit_attest_phase`. It writes the
     // attestation table, not citations, so it cannot erase a citation.
     "coord_work_unit_retract_phase_attestation",
@@ -19980,6 +20045,61 @@ mod coord_mcp_body_gate_tests {
         assert!(coord_mcp_withholding_is_deliberate(
             "coord_attest_escalate_override"
         ));
+    }
+
+    /// The launch-ledger write and the seventeen device-floor names that had
+    /// drifted beside it are forwarded (coord findings
+    /// `5fde8cc9-c6c2-41c2-a078-cb2d9a2c874e` and
+    /// `76573d2e-0211-4558-b0bc-fc8b0562e7ca`). A literal enumeration, so
+    /// dropping any one name, or moving it onto the exclusions, reds this test
+    /// by name.
+    #[test]
+    fn launch_ledger_and_its_device_floor_drift_are_forwarded() {
+        let parsed = crate::build_drift::parse_tool_policy_consts(include_str!("mcp_api.rs"))
+            .expect("mcp_api.rs parses");
+        assert_eq!(parsed.allowed.len(), COORD_MCP_ALLOWED_TOOLS.len());
+        for tool in [
+            "coord_audit_recent",
+            "coord_build_record",
+            "coord_build_record_product_list",
+            "coord_ci_agents",
+            "coord_ci_pool_specs",
+            "coord_escalate_evidence_needs",
+            "coord_fleet_focus",
+            "coord_fleet_focus_clear",
+            "coord_fleet_focus_set",
+            "coord_fleet_policy_set",
+            "coord_launch_ledger_record",
+            "coord_lifecycle_verdict",
+            "coord_session_respawn",
+            "coord_spawn_launch_settings",
+            "coord_success_metric_checkpoint_results",
+            "coord_work_unit_list_citation_candidates",
+            "coord_work_unit_rehome",
+            "coord_work_unit_resolve_citation_candidate",
+        ] {
+            assert!(
+                coord_mcp_tool_is_allowed(tool),
+                "{tool} is granted on coord's device floor and must not be withheld here"
+            );
+            assert!(
+                !coord_mcp_withholding_is_deliberate(tool),
+                "{tool} must not be both allowed and listed as a deliberate exclusion"
+            );
+            assert_eq!(
+                parsed.allowed.iter().filter(|t| t.as_str() == tool).count(),
+                1,
+                "the parser must read {tool} exactly once"
+            );
+            assert!(
+                gate(serde_json::json!({
+                    "jsonrpc":"2.0","id":1,"method":"tools/call",
+                    "params":{"name":tool,"arguments":{}}
+                }))
+                .is_ok(),
+                "{tool} must be callable through the proxy"
+            );
+        }
     }
 
     /// The dispatch-role read (qontinui-coord#3015) is forwarded like its
