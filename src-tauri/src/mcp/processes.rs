@@ -37,7 +37,7 @@ fn manager_error_to_envelope(
             if !code.is_empty() {
                 let status = match code {
                     "INVALID_STATE" | "ACTION_NOT_SUPPORTED" => StatusCode::BAD_REQUEST,
-                    "EXTERNAL_PORT_OWNED" => StatusCode::CONFLICT,
+                    "EXTERNAL_PORT_OWNED" | "PORT_BUSY" => StatusCode::CONFLICT,
                     _ => default_status,
                 };
                 return (

@@ -633,9 +633,13 @@ pub fn identify_service_pid(
     health_port: Option<u16>,
     spawned_pid: u32,
 ) -> Option<u32> {
-    identify_service_pid_with_lookup(descendants, parent_map, health_port, spawned_pid, |port| {
-        port_owner_pid(port)
-    })
+    identify_service_pid_with_lookup(
+        descendants,
+        parent_map,
+        health_port,
+        spawned_pid,
+        super::port_listeners::read_port,
+    )
 }
 
 /// Pure version with an injectable port-owner lookup; used by unit tests.
@@ -647,14 +651,15 @@ pub fn identify_service_pid_with_lookup<F>(
     port_owner_lookup: F,
 ) -> Option<u32>
 where
-    F: Fn(u16) -> Option<u32>,
+    F: Fn(u16) -> PortRead,
 {
-    // Rule 1: port owner wins, but only if that owner is in our tracked tree
-    // (otherwise some unrelated process happens to bind the port and we'd
-    // incorrectly link it as ours).
+    // Rule 1: a listener wins, but only one in our tracked tree (otherwise some
+    // unrelated process happens to bind the port and we'd incorrectly link it
+    // as ours). A port that could not be read says nothing: the leaf decides.
     if let Some(port) = health_port {
-        if let Some(owner) = port_owner_lookup(port) {
-            if descendants.iter().any(|d| d.pid == owner) || owner == spawned_pid {
+        if let PortRead::Held(holders) = port_owner_lookup(port) {
+            let ours = |pid: &u32| descendants.iter().any(|d| d.pid == *pid) || *pid == spawned_pid;
+            if let Some(owner) = holders.into_iter().find(ours) {
                 return Some(owner);
             }
         }
@@ -801,22 +806,24 @@ pub(super) const WMI_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration
 #[cfg(windows)]
 const WMI_CMDLINE_TIMEOUT: std::time::Duration = WMI_SNAPSHOT_TIMEOUT;
 
-/// Budget for a single port-owner lookup (`Get-NetTCPConnection` on Windows,
-/// `lsof -ti` on Unix). Deliberately tighter than the WMI table snapshot: this
-/// runs per managed process from the health loop, it reads one connection
-/// table rather than the whole process table, and a slow answer is worth less
-/// than a fast `None` (the caller already treats `None` as "unknown owner").
+/// Budget for a single `Get-NetTCPConnection` port-owner lookup. Deliberately
+/// tighter than the WMI table snapshot: this runs per managed process from the
+/// health loop, it reads one connection table rather than the whole process
+/// table, and a slow answer is worth less than a fast "could not read".
+#[cfg(windows)]
 const PORT_OWNER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 // This module's local alias for the shared bounded-probe seam
 // (`crate::process_helpers::run_probe`).
 //
 // **The bound is load-bearing — do not inline a bare `Command::output()` back
-// into any caller below.** Every WMI / `Get-NetTCPConnection` / `lsof` call in
+// into any caller below.** Every WMI / `Get-NetTCPConnection` call in
 // this file is `#[cfg]`-gated, so routing them all through one un-gated helper
 // is what makes the bounded-execution behaviour testable on every platform CI
 // runs on (see `bounded_probe_tests`) rather than only on Windows. See
 // `powershell_snapshot` for the incident this closes.
+use super::port_listeners::PortRead;
+#[cfg(any(windows, test))]
 use crate::process_helpers::{run_probe as bounded_probe, ProbeOutcome};
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
@@ -1204,17 +1211,9 @@ fn parse_command_lines_json(json: &str) -> Option<HashMap<u32, String>> {
     Some(out)
 }
 
-/// The pid owning the listening socket on local TCP `port`, read in-process
-/// from the listener table ([`super::process_table::port_owner`]); the
-/// `Get-NetTCPConnection` query below is its circuit-protected fallback.
-#[cfg(windows)]
-pub fn port_owner_pid(port: u16) -> Option<u32> {
-    super::process_table::port_owner(port)
-}
-
-/// The PowerShell fallback for [`port_owner_pid`]. The outer `None` means
-/// the query degraded (spawn failure, non-zero exit, timeout); `Some(None)`
-/// that it answered with no owner.
+/// The PowerShell fallback for [`super::process_table::port_owner`]. The outer
+/// `None` means the query degraded (spawn failure, non-zero exit, timeout);
+/// `Some(None)` that it answered with no owner.
 #[cfg(windows)]
 pub(super) fn port_owner_pid_powershell(port: u16) -> Option<Option<u32>> {
     let script = format!(
@@ -1465,27 +1464,6 @@ pub(super) fn split_proc_cmdline(bytes: &[u8]) -> Option<Vec<String>> {
     body.split(|b| *b == 0)
         .map(|part| String::from_utf8(part.to_vec()).ok())
         .collect()
-}
-
-#[cfg(unix)]
-pub fn port_owner_pid(port: u16) -> Option<u32> {
-    // Reuse the lsof shape already used by health.rs::kill_port_process Unix
-    // branch. `-ti :<port>` prints PIDs (one per line) of any process owning
-    // a socket bound to that port.
-    // Bounded for the same reason as the Windows branch: `lsof` can block
-    // indefinitely on a hung mount or an unresponsive NFS handle, and this call
-    // sits on a blocking-pool thread driven by the health loop.
-    let mut cmd = crate::process_helpers::no_window("lsof");
-    cmd.args(["-ti", &format!(":{port}")]);
-    let ProbeOutcome::Captured(stdout) =
-        bounded_probe(cmd, PORT_OWNER_TIMEOUT, "process_tree: port-owner query")
-    else {
-        return None;
-    };
-    String::from_utf8_lossy(&stdout)
-        .lines()
-        .next()
-        .and_then(|l| l.trim().parse().ok())
 }
 
 // ============================================================================
@@ -2391,7 +2369,7 @@ mod tests {
         let descendants = pids(&[(2, 0), (3, 0), (4, 0)]);
         let got =
             identify_service_pid_with_lookup(&descendants, &parent_map, Some(8000), 1, |_port| {
-                Some(3)
+                PortRead::Held(vec![9999, 3])
             });
         assert_eq!(got, Some(3));
     }
@@ -2409,7 +2387,7 @@ mod tests {
             &parent_map,
             Some(8000),
             1,
-            |_port| Some(9999), // unrelated PID
+            |_port| PortRead::Held(vec![9999]), // unrelated PID
         );
         // Leaf is 3 (no tracked children).
         assert_eq!(got, Some(3));
@@ -2423,7 +2401,9 @@ mod tests {
         parent_map.insert(2, vec![3]);
         parent_map.insert(3, vec![4]);
         let descendants = pids(&[(2, 0), (3, 0), (4, 0)]);
-        let got = identify_service_pid_with_lookup(&descendants, &parent_map, None, 1, |_| None);
+        let got = identify_service_pid_with_lookup(&descendants, &parent_map, None, 1, |_| {
+            PortRead::Free
+        });
         assert_eq!(got, Some(4));
     }
 
@@ -2432,7 +2412,9 @@ mod tests {
         let parent_map: HashMap<u32, Vec<u32>> = HashMap::new();
         let descendants: Vec<PidWithSpawnedAt> = Vec::new();
         let got =
-            identify_service_pid_with_lookup(&descendants, &parent_map, Some(8000), 42, |_| None);
+            identify_service_pid_with_lookup(&descendants, &parent_map, Some(8000), 42, |_| {
+                PortRead::Unknown("unread".to_string())
+            });
         assert_eq!(got, Some(42));
     }
 

@@ -13,6 +13,7 @@ use crate::error_monitor::ErrorMonitorHandle;
 const MAX_SESSION_OUTPUT_LINES: u32 = 50_000;
 
 use super::health;
+use super::port_listeners::PortRead;
 use super::process::{EarlyExitInfo, ManagedProcess, ProcessMessage};
 use super::process_tree::PidWithSpawnedAt;
 use super::types::*;
@@ -133,7 +134,9 @@ impl ProcessCaptureManager {
         //    → Return a structured error so the caller knows what is happening.
         //
         //  adoption_enabled_for_start = false (production, or operator opted out):
-        //    → Kill the port owner and spawn our own copy (existing behaviour).
+        //    → End the port's holder if it is an earlier process of this same
+        //      configuration, and spawn. Anything else is left running and the
+        //      start fails, naming the holder.
         if let Some(port) = health_port {
             let port_is_used = health::is_port_in_use(port);
             if should_adopt_instead_of_kill(port_is_used, adoption_enabled_for_start) {
@@ -148,18 +151,38 @@ impl ProcessCaptureManager {
                     port, id
                 ));
             } else if port_is_used {
-                // Adoption disabled (production or operator opt-out): kill the
-                // port owner and proceed with spawning.
                 warn!(
-                    "Port {} is bound by another process before starting '{}'; killing port owner \
-                     (adoption disabled)",
-                    port, id
+                    "Port {} is in use before starting '{}'; ending its holder only if it is \
+                     an earlier process of '{}'",
+                    port, id, id
                 );
-                health::kill_port_process(port).await;
-                if !health::wait_for_port_free(port, Duration::from_secs(5)).await {
-                    return Err(format!(
-                        "Port {} still in use after attempting to free it; cannot start process '{}'",
-                        port, id
+                let recorded = super::orphan_state::load();
+                let freeing = health::end_leftover_of(id, port, &recorded).await;
+                let somebody_elses = freeing.killed.is_empty() && !freeing.left.is_empty();
+                if somebody_elses || !health::wait_for_port_free(port, Duration::from_secs(5)).await
+                {
+                    let holder =
+                        spawn_blocking_tracked(move || super::port_listeners::read_port(port))
+                            .await
+                            .unwrap_or_else(|e| PortRead::Unknown(e.to_string()));
+                    // The holder to name is one that was not ended here.
+                    let unended = match &holder {
+                        PortRead::Held(pids) => {
+                            pids.iter().find(|p| !freeing.killed.contains(p)).copied()
+                        }
+                        _ => None,
+                    };
+                    let holder_name = match unended {
+                        Some(pid) => self.describe_holder(pid).await,
+                        None => None,
+                    };
+                    return Err(port_held_error(
+                        port,
+                        id,
+                        &holder,
+                        holder_name.as_deref(),
+                        &freeing,
+                        crate::dev_services::is_dev_mode(),
                     ));
                 }
             }
@@ -231,6 +254,11 @@ impl ProcessCaptureManager {
         }
 
         let msg_rx = process.start()?;
+        // Until the first discovery pass this is all that says whose the child
+        // is, and on macOS, whose process table is not read, it stays so.
+        if let Some(root) = process.root_record() {
+            super::orphan_state::record_tree(id, &[root]);
+        }
         let process_id = id.to_string();
         let process_name = process.config.name.clone();
         let config_id = process.config.id.clone();
@@ -489,11 +517,29 @@ impl ProcessCaptureManager {
         Ok(())
     }
 
+    /// What holds a port, for the person who has to decide about it: the name of
+    /// the managed process it is part of, else the program's name.
+    async fn describe_holder(&self, pid: u32) -> Option<String> {
+        let btime = health::proc_boot_time();
+        {
+            let processes = self.processes.read().await;
+            if let Some(other) = processes.values().find(|p| {
+                p.runtime.pid == Some(pid) || tracks_living(&p.runtime.descendant_pids, pid, btime)
+            }) {
+                return Some(managed_holder(&other.config.name, other.runtime.state));
+            }
+        }
+        spawn_blocking_tracked(move || super::port_listeners::process_name(pid))
+            .await
+            .ok()
+            .flatten()
+    }
+
     /// The one `ACTION_NOT_SUPPORTED` refusal for an action that would end the
     /// process behind an `ExternallyOwned` entry. `ManagedProcess::stop` kills
     /// the entry's recorded pid (a tree kill on Windows), which for an adopted
     /// entry is the foreign port owner, and for an entry with a health port it
-    /// also kills whatever process owns that port. So `stop_process` and
+    /// also ends that process's tree where it holds the port. So `stop_process` and
     /// `restart_process` both refuse with this same error before anything is
     /// stopped.
     fn refuse_externally_owned(id: &str, state: ProcessState) -> Result<(), String> {
@@ -895,7 +941,7 @@ impl ProcessCaptureManager {
                             }
                         }
 
-                        Some(ProcessMessage::Exited { code }) => {
+                        Some(ProcessMessage::Exited { code, pid }) => {
                             info!(
                                 "Process '{}' exited with code {:?}",
                                 process_name, code
@@ -906,7 +952,10 @@ impl ProcessCaptureManager {
                             // Update process state
                             {
                                 let mut procs = processes.write().await;
-                                if let Some(p) = procs.get_mut(&process_id) {
+                                if let Some(p) = procs
+                                    .get_mut(&process_id)
+                                    .filter(|p| p.is_current_run(pid))
+                                {
                                     p.runtime.state = ProcessState::Stopped;
                                     p.runtime.pid = None;
                                     p.runtime.port_healthy = None;
@@ -1381,11 +1430,16 @@ impl ProcessCaptureManager {
                     match next_state {
                         ProcessState::ExternallyOwned => {
                             // Discover the port owner so the UI can display a PID.
-                            let owner_pid =
-                                spawn_blocking_tracked(move || health::port_owner_pid(port))
-                                    .await
-                                    .ok()
-                                    .flatten();
+                            let read = spawn_blocking_tracked(move || {
+                                super::port_listeners::read_port(port)
+                            })
+                            .await
+                            .unwrap_or_else(|e| PortRead::Unknown(e.to_string()));
+                            if let PortRead::Unknown(why) = &read {
+                                // Adopted without a number: the page shows none.
+                                tracing::info!("Who holds port {port} could not be read: {why}");
+                            }
+                            let owner_pid = read.first_holder();
                             p.runtime.pid = owner_pid;
                             p.runtime.session_id = None;
                             p.runtime.started_at = Some(std::time::Instant::now());
@@ -1642,8 +1696,16 @@ impl ProcessCaptureManager {
                 ),
             }
         };
-        let service_pid =
-            process_tree::identify_service_pid(&descendants, &parent_map, health_port, spawned_pid);
+        // The port read waits for other programs, so not on this thread.
+        let tree = descendants.clone();
+        let service_pid = spawn_blocking_tracked(move || {
+            process_tree::identify_service_pid(&tree, &parent_map, health_port, spawned_pid)
+        })
+        .await
+        .unwrap_or_else(|e| {
+            warn!("The service process of '{process_name}' could not be looked up: {e}");
+            None
+        });
 
         let emit_status = {
             let mut procs = processes.write().await;
@@ -2353,14 +2415,122 @@ pub(crate) fn same_tracked_set(a: &[PidWithSpawnedAt], b: &[PidWithSpawnedAt]) -
 /// - AND the runner is in dev-mode and `external_adoption_in_dev` is enabled
 ///   (`adoption_enabled = true`).
 ///
-/// Returns `false` in all other cases — the caller should kill the port owner
-/// and proceed with spawning (or the port is simply free, so neither branch
-/// matters).
+/// Returns `false` in all other cases — the caller ends the holder if it is an
+/// earlier process of the same configuration, and otherwise refuses to start
+/// (or the port is simply free, so neither branch matters).
 ///
 /// This is extracted so the decision logic is unit-testable without any I/O,
 /// matching the pattern established by `reconcile_next_state` in B1.
 pub(crate) fn should_adopt_instead_of_kill(port_in_use: bool, adoption_enabled: bool) -> bool {
     port_in_use && adoption_enabled
+}
+
+/// Whether `pid` is one of `tracked` and still that process: its number may
+/// name another one by now.
+fn tracks_living(
+    tracked: &[super::process_tree::PidWithSpawnedAt],
+    pid: u32,
+    btime: Option<i64>,
+) -> bool {
+    tracked
+        .iter()
+        .any(|d| d.pid == pid && health::is_tracked_alive(*d, btime))
+}
+
+/// How to call a holder that is recorded under the managed process `name`. An
+/// adopted one was not started by the runner.
+fn managed_holder(name: &str, state: ProcessState) -> String {
+    if state == ProcessState::ExternallyOwned {
+        format!("adopted as '{name}'")
+    } else {
+        format!("part of '{name}'")
+    }
+}
+
+/// Why a process cannot start: its port is still held. `freeing` is what the
+/// attempt to free it ended and what it left alone.
+fn port_held_error(
+    port: u16,
+    id: &str,
+    holder: &PortRead,
+    holder_name: Option<&str>,
+    freeing: &health::PortFreeing,
+    dev_mode: bool,
+) -> String {
+    let ended = &freeing.killed;
+    // Windows goes on naming a listener that has exited while a process it
+    // started holds the socket.
+    let name = holder_name
+        .unwrap_or("name unknown; it may have exited and left the port to a process it started");
+    let choices = if dev_mode {
+        format!(
+            "Stop the holder, or choose another port for '{id}', or set \
+             `external_adoption_in_dev` to use the holder as it is."
+        )
+    } else {
+        format!("Stop the holder, or choose another port for '{id}'.")
+    };
+    // The workers of a forked server share its socket: ending one of them alone
+    // frees nothing.
+    let unended: Vec<u32> = match holder {
+        PortRead::Held(pids) => pids
+            .iter()
+            .filter(|p| !ended.contains(p))
+            .copied()
+            .collect(),
+        _ => Vec::new(),
+    };
+    let choices = match unended.get(1..) {
+        Some(others) if !others.is_empty() => {
+            format!("It shares the port with {others:?}. {choices}")
+        }
+        _ => choices,
+    };
+    let what = match holder {
+        PortRead::Held(pids) => match unended.first() {
+            // Not judged when the port was freed: it came later, it could not
+            // be seen then, or it did not get the signal.
+            Some(pid) if !freeing.left.contains(pid) => format!(
+                "Port {port} is held by process {pid} ({name}), which this start did not end. \
+                 {choices}"
+            ),
+            Some(pid) => format!(
+                "Port {port} is held by process {pid} ({name}). This runner has no matching \
+                 record of having started it for '{id}', so it was left running. {choices}"
+            ),
+            None => format!(
+                "Port {port} is still held by an earlier process of '{id}' ({pids:?}), which was \
+                 ended and has not let go of it yet. Start '{id}' again in a moment."
+            ),
+        },
+        PortRead::Unknown(why) => {
+            let stopped = if ended.is_empty() {
+                "Nothing was stopped.".to_string()
+            } else {
+                format!("An earlier process of '{id}' ({ended:?}) was stopped.")
+            };
+            format!(
+                "Port {port} is in use, and who holds it could not be read: {why}. {stopped} \
+                 {choices}"
+            )
+        }
+        PortRead::Free => format!(
+            "Port {port} was in use when '{id}' was to start, and has become free since. Start \
+             '{id}' again."
+        ),
+    };
+    // Only a holder that is left alone is somebody else's.
+    let external = match holder {
+        PortRead::Held(_) => !unended.is_empty(),
+        PortRead::Unknown(_) => true,
+        PortRead::Free => false,
+    };
+    let code = if external {
+        "EXTERNAL_PORT_OWNED"
+    } else {
+        "PORT_BUSY"
+    };
+    format!("[{code}] {what}")
 }
 
 /// Start one auto-start group's services in order, and return the health ports
@@ -2391,10 +2561,10 @@ where
 /// Whether a boot leaves the owner of a service's port running and skips its
 /// own copy.
 ///
-/// Only for the embedding port. `start_process` frees a busy port by killing
-/// its owner outside dev mode. An embedding server someone else started serves
-/// this runner just as well, and its replacement may fail to start, which would
-/// leave the machine with none.
+/// Only for the embedding port. An embedding server someone else started serves
+/// this runner just as well, so a boot takes no port conflict for a failure;
+/// and an earlier one of this runner's own serves too, while its replacement
+/// may fail to start, which would leave the machine with none.
 async fn leaves_port_owner_alone<B>(health_port: Option<u16>, stays_busy: impl Fn(u16) -> B) -> bool
 where
     B: std::future::Future<Output = bool>,
@@ -3286,14 +3456,13 @@ mod reconcile_integration_tests {
         );
     }
 
-    /// Live port test: bind a real TCP listener, verify `port_owner_pid`
-    /// returns our PID (or at least Some), then verify `is_port_in_use`
-    /// returns true.
+    /// Live port test: bind a real TCP listener, verify `read_port` names this
+    /// process and `is_port_in_use` returns true.
     ///
     /// Marked `#[ignore]` as it uses a real socket (fast but I/O-bound).
     #[test]
     #[ignore]
-    fn live_port_owner_pid_returns_some() {
+    fn live_port_read_names_this_process() {
         use std::net::TcpListener;
         let port = free_port();
         // Bind but keep alive so the port stays LISTENING.
@@ -3302,14 +3471,9 @@ mod reconcile_integration_tests {
             health::is_port_in_use(port),
             "is_port_in_use must be true while listener is held"
         );
-        // port_owner_pid may or may not return our PID (OS-dependent) but must
-        // return Some(pid > 0) when a process is listening.
-        let pid = health::port_owner_pid(port);
-        assert!(
-            pid.map(|p| p > 0).unwrap_or(false),
-            "port_owner_pid must return Some(>0) while a process is listening on port {}; got {:?}",
-            port,
-            pid
+        assert_eq!(
+            crate::process_capture::port_listeners::read_port(port),
+            crate::process_capture::port_listeners::PortRead::Held(vec![std::process::id()])
         );
     }
 }
@@ -3329,8 +3493,12 @@ mod adoption_settings_tests {
     //! guards. This mirrors the B1 pattern: extract the decision, test it
     //! exhaustively, then thin-layer-test the command guards.
 
-    use super::{port_stays_busy, should_adopt_instead_of_kill, start_group};
+    use super::{
+        managed_holder, port_held_error, port_stays_busy, should_adopt_instead_of_kill, start_group,
+    };
+    use crate::process_capture::health::PortFreeing;
     use crate::process_capture::manager::ProcessCaptureManager;
+    use crate::process_capture::port_listeners::PortRead;
     use crate::process_capture::types::ProcessState;
 
     /// Which of two embedding entries and a backend a boot starts, when `busy`
@@ -3389,6 +3557,107 @@ mod adoption_settings_tests {
     }
 
     // ── should_adopt_instead_of_kill exhaustive table ────────────────────────
+
+    /// The refusal names the port, the number and the holder, and says what to
+    /// do. Adoption is offered only where the setting exists.
+    #[test]
+    fn port_held_error_names_the_holder_and_the_choices() {
+        let freeing = |killed: &[u32], left: &[u32]| PortFreeing {
+            killed: killed.to_vec(),
+            left: left.to_vec(),
+            unknown: None,
+        };
+        let held = PortRead::Held(vec![7, 8]);
+        let done = freeing(&[7], &[8]);
+        let text = port_held_error(8001, "svc", &held, Some("python3"), &done, false);
+        assert!(text.starts_with("[EXTERNAL_PORT_OWNED] "), "{text}");
+        for part in [
+            "8001",
+            "process 8 (python3)",
+            "left running",
+            "another port",
+        ] {
+            assert!(text.contains(part), "no {part:?} in: {text}");
+        }
+        assert!(!text.contains("adoption"), "{text}");
+        let done = freeing(&[], &[7, 8]);
+        let dev = port_held_error(8001, "svc", &held, Some("python3"), &done, true);
+        assert!(dev.contains("external_adoption_in_dev"), "{dev}");
+        assert!(dev.contains("shares the port with [8]"), "{dev}");
+
+        let hidden = PortRead::Unknown("hidden from this user".to_string());
+        let text = port_held_error(8001, "svc", &hidden, None, &freeing(&[], &[]), false);
+        assert!(text.contains("hidden from this user"), "{text}");
+        assert!(text.contains("Nothing was stopped"), "{text}");
+
+        // Its own earlier process is no stranger: there is nothing to stop.
+        let done = freeing(&[7, 8], &[]);
+        let text = port_held_error(8001, "svc", &held, None, &done, true);
+        assert!(text.contains("earlier process of 'svc'"), "{text}");
+        assert!(!text.contains("Stop the holder"), "{text}");
+    }
+
+    /// A client that acts on the code must not take a short wait for a
+    /// stranger on the port.
+    #[test]
+    fn port_held_error_calls_only_an_unended_holder_external() {
+        let done = PortFreeing {
+            killed: vec![7],
+            ..PortFreeing::default()
+        };
+        let text = |holder| port_held_error(8001, "svc", &holder, None, &done, false);
+        for own in [PortRead::Held(vec![7]), PortRead::Free] {
+            let text = text(own);
+            assert!(text.starts_with("[PORT_BUSY] "), "{text}");
+        }
+        let other = text(PortRead::Held(vec![7, 8]));
+        assert!(other.starts_with("[EXTERNAL_PORT_OWNED] "), "{other}");
+        assert!(other.contains("may have exited"), "{other}");
+    }
+
+    /// A tracked number that names another process now is not that process.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn port_held_error_a_reused_number_is_not_the_tracked_process() {
+        use crate::process_capture::process_tree::PidWithSpawnedAt;
+        let me = std::process::id();
+        let stranger = PidWithSpawnedAt {
+            pid: me,
+            spawned_at_unix: 1,
+            spawned_at_ft: Some(1),
+        };
+        let btime = super::health::proc_boot_time();
+        assert!(!super::tracks_living(&[stranger], me, btime));
+    }
+
+    #[test]
+    fn port_held_error_does_not_call_an_adopted_holder_part_of_a_process() {
+        assert_eq!(
+            managed_holder("web", ProcessState::Healthy),
+            "part of 'web'"
+        );
+        let adopted = managed_holder("web", ProcessState::ExternallyOwned);
+        assert_eq!(adopted, "adopted as 'web'");
+    }
+
+    /// What was ended is never denied, and a holder nobody judged is not
+    /// called a stranger: it can be a new worker of the same process.
+    #[test]
+    fn port_held_error_claims_only_what_the_freeing_found() {
+        let done = PortFreeing {
+            killed: vec![7],
+            ..PortFreeing::default()
+        };
+        let hidden = PortRead::Unknown("hidden from this user".to_string());
+        let text = port_held_error(8001, "svc", &hidden, None, &done, false);
+        assert!(!text.contains("Nothing was stopped"), "{text}");
+        assert!(text.contains("([7]) was stopped"), "{text}");
+
+        let later = PortRead::Held(vec![9]);
+        let text = port_held_error(8001, "svc", &later, Some("python3"), &done, false);
+        assert!(text.contains("process 9 (python3)"), "{text}");
+        assert!(!text.contains("matching"), "{text}");
+    }
 
     #[test]
     fn adopt_requires_both_port_in_use_and_adoption_enabled() {

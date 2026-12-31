@@ -46,10 +46,11 @@ impl OrphanState {
 
 /// Resolve the on-disk path: `<data_local_dir>/com.qontinui.runner/`
 /// (`instance_env::runner_data_local_base`) — beside `auth_tokens.enc` on a
-/// runner without `QONTINUI_SECURE_STORAGE_DIR`.
+/// runner without `QONTINUI_SECURE_STORAGE_DIR`. A secondary has a file of its
+/// own: what the primary recorded there is alive and not the secondary's to end.
 pub fn state_path() -> Option<PathBuf> {
     let dir = qontinui_runner_lib::instance_env::runner_data_local_base()?;
-    Some(dir.join("process_tree_state.json"))
+    Some(crate::instance::scope_path(&dir).join("process_tree_state.json"))
 }
 
 /// Load persisted state. Returns `Default` (empty) if the file is absent,
@@ -119,9 +120,16 @@ pub(crate) fn save_to(path: &Path, state: &OrphanState) -> std::io::Result<()> {
 
 /// Upsert a single process's descendant list and persist.
 ///
-/// Best-effort: failures are logged but don't propagate, since orphan
-/// reclaim is a safety net, not load-bearing for correctness.
+/// Best-effort: failures are logged but don't propagate. What is missing here
+/// is not ended: the startup reclaim passes it by, and a start whose port it
+/// holds is refused (`health::end_leftover_of`).
+///
+/// One write at a time: each reads the whole file and replaces it.
 pub fn record_tree(process_id: &str, descendants: &[PidWithSpawnedAt]) {
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = WRITING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut state = load();
     if descendants.is_empty() {
         state.trees.remove(process_id);
@@ -287,6 +295,17 @@ pub(crate) fn reclaim_targets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two runners of one user can have the same configuration.
+    #[test]
+    fn orphan_state_of_a_named_secondary_is_not_the_primarys() {
+        let _amb = crate::test_env::isolated_ambient();
+        std::env::set_var("QONTINUI_INSTANCE_NAME", "second");
+        let own = state_path().expect("a data directory");
+        let base = qontinui_runner_lib::instance_env::runner_data_local_base().unwrap();
+        assert_ne!(own, base.join("process_tree_state.json"));
+        assert!(own.starts_with(base.join("instance-second")), "{own:?}");
+    }
 
     fn one_orphan(pid: u32, spawned_at_unix: i64) -> OrphanState {
         let mut s = OrphanState::new();

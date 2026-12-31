@@ -7,27 +7,28 @@ use std::time::Duration;
 
 use qontinui_runner_win32::process_tree::{walk, ProcessTable, TreeKillError};
 
+#[cfg(not(windows))]
+use super::port_listeners::PortRead;
 use super::process_table::ListenerOwner;
 use super::process_tree::{PidWithSpawnedAt, ProcessSnapshot};
-use crate::process_helpers::{run_probe_quiet, ProbeOutcome};
 
 // ── What creates a process here, and the budgets for what still does ────────
 //
 // On Windows no helper here creates a process itself (plan
 // `2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-continuation-cap`).
-// `pid_alive` and `is_port_in_use` never did. `port_owner_pid` reads the shared
-// in-process listener table (`super::process_table::port_owner`); the one spawn
-// reachable from here is that read's `Get-NetTCPConnection` fallback inside
-// `process_table`, behind its circuit, taken only when the in-process table is
+// `pid_alive` and `is_port_in_use` never did. Who listens on a port is
+// `super::port_listeners::read_port`: the shared in-process listener table
+// (`super::process_table::port_owner`), with a `Get-NetTCPConnection` fallback
+// inside `process_table`, behind its circuit, taken only when that table is
 // unreadable. `kill_descendant_tree` and `kill_port_process` end process trees
 // in-process ([`kill_tree_if_same`], [`kill_port_owner`], over #2386's Toolhelp
 // walk), and the port kill reads its owner without that fallback
 // (`process_table::port_listener_in_process`), as does the reconcile loop's
 // per-tick owner-change probe (`listener_pid_in_process`).
 //
-// What still shells out is the Unix side: `port_owner_pid` (`ss`, `lsof`) and
-// `kill_port_process` (`lsof`, `kill`). Those run from the per-managed-process
-// health loop, i.e. repeatedly and on a timer. Before the 2026-08-30 fix they
+// What still shells out is the Unix side: the listener read (`ss`, `lsof`),
+// also behind `kill_port_process`. It runs from the per-managed-process health
+// loop, i.e. repeatedly and on a timer. Before the 2026-08-30 fix they
 // were bare `Command::output()` calls: an `lsof` (or, then, a `powershell`)
 // that never returned parked the calling thread forever, and since the loop
 // re-fires per process per tick the parked threads accumulated until tokio's
@@ -35,15 +36,10 @@ use crate::process_helpers::{run_probe_quiet, ProbeOutcome};
 // here is therefore bounded, and every degrade path is the one the caller
 // already had (`None` / `false` / `0`).
 
-/// Budget for reading a connection table through an external tool (Unix:
-/// `ss`, `lsof`). These are pure reads of kernel state: a healthy one is
-/// milliseconds, and the pathologies (`lsof` blocking on an unresponsive mount)
-/// do not resolve with more waiting.
-const TABLE_READ_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Budget for a kill (the in-process tree kill on Windows, `kill` on Unix).
-/// Killing is fast when it works at all; a kill that has not returned in 10s is
-/// not going to, and the caller's fallback path is better than a parked thread.
+/// Budget for the in-process tree kill. Killing is fast when it works at all; a
+/// kill that has not returned in 10s is not going to, and the caller's fallback
+/// path is better than a parked thread.
+#[cfg(windows)]
 const KILL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Pids a port kill never signals, whatever the listener table names: 0 is the
@@ -267,6 +263,9 @@ pub(crate) enum KillRefusal {
     /// it is not the process that created it (the owner exited and the pid
     /// was reused, before or after the read).
     CreatedAfterBind { pid: u32 },
+    /// Port kill: the owner is not one this runner recorded for the
+    /// configuration, nor a descendant of one.
+    NotOurs { pid: u32 },
     /// Port kill loop: an owner already killed in this call still holds the
     /// listener.
     OwnerStillListening { pid: u32 },
@@ -316,6 +315,11 @@ impl std::fmt::Display for KillRefusal {
                 f,
                 "pid {pid} names a process created after the socket was (the owner exited \
                  and the pid was reused)"
+            ),
+            KillRefusal::NotOurs { pid } => write!(
+                f,
+                "pid {pid} is not one this runner recorded as started here, so it was \
+                 left alone"
             ),
             KillRefusal::OwnerStillListening { pid } => write!(
                 f,
@@ -469,16 +473,22 @@ pub(crate) fn kill_tree_if_same<T: ProcessTable>(
 /// the owner is [`KillRefusal::NotOpenable`] and the child is not linked by
 /// parent pid alone; `ManagedProcess::stop` reaps its tracked descendants
 /// for that case ([`free_port_after_stop`]).
-pub(crate) fn kill_port_owner<T, R>(
+///
+/// `owns` is asked last, with the owner's pid and creation time read from the
+/// open handle: whether this runner started that process for the configuration
+/// whose port this is. A `false` is [`KillRefusal::NotOurs`].
+pub(crate) fn kill_port_owner<T, R, O>(
     table: &T,
     port: u16,
     read_listener: R,
+    owns: O,
     self_pid: u32,
     budget: Duration,
 ) -> Result<Reaped, KillRefusal>
 where
     T: ProcessTable,
     R: FnOnce(u16) -> Result<Option<ListenerOwner>, String>,
+    O: FnOnce(u32, u64) -> bool,
 {
     let listener = read_listener(port)
         .map_err(KillRefusal::ListenerUnknown)?
@@ -497,6 +507,9 @@ where
         .ok_or(KillRefusal::LiveCreationUnknown)?;
     if created > listener.bind_ft {
         return Err(KillRefusal::CreatedAfterBind { pid: owner });
+    }
+    if !owns(owner, created) {
+        return Err(KillRefusal::NotOurs { pid: owner });
     }
     kill_tree_from(table, &handle, owner, self_pid, budget, true)
 }
@@ -535,16 +548,18 @@ pub(crate) const SAME_OWNER_REREAD_GAP: Duration = Duration::from_millis(50);
 /// an owner already killed in this call is still named after
 /// [`SAME_OWNER_REREADS`] re-reads, at most [`PORT_KILL_ROUNDS`] rounds. Each
 /// round reads the listener afresh.
-pub(crate) fn kill_port_owners<T, R>(
+pub(crate) fn kill_port_owners<T, R, O>(
     table: &T,
     port: u16,
     mut read_listener: R,
+    owns: O,
     self_pid: u32,
     budget: Duration,
 ) -> PortKill
 where
     T: ProcessTable,
     R: FnMut(u16) -> Result<Option<ListenerOwner>, String>,
+    O: Fn(u32, u64) -> bool,
 {
     let mut out = PortKill {
         killed: Vec::new(),
@@ -582,7 +597,7 @@ where
             break;
         }
         out.owners.push(listener.pid);
-        match kill_port_owner(table, port, |_| Ok(Some(listener)), self_pid, budget) {
+        match kill_port_owner(table, port, |_| Ok(Some(listener)), &owns, self_pid, budget) {
             Ok(reaped) => {
                 out.killed.extend(reaped.killed);
                 out.owner_survived |= reaped.root_survived;
@@ -641,8 +656,8 @@ fn kill_tree_from<T: ProcessTable>(
 /// tracked descendant concurrently (each identity-checked by
 /// `kill_descendant_tree`, on Unix as on Windows; the root's tree kill cannot
 /// reach a worker whose parent already exited, and a tracked worker is
-/// exactly that orphan), then kill whatever still listens
-/// (`kill_port_process`), then wait again. Returns whether the port is free
+/// exactly that orphan), then kill what still listens and is this process's
+/// own (`kill_port_process`), then wait again. Returns whether the port is free
 /// at the end; a port still held is logged at ERROR, because the next start
 /// will refuse it.
 ///
@@ -784,10 +799,9 @@ pub async fn kill_descendant_tree(root: PidWithSpawnedAt) -> usize {
 /// unreadable (`0`) is not linked, and neither is this process. An UNKNOWN
 /// table (`stale`, or empty: macOS has no `/proc`) is refused.
 ///
-/// Unix has no handle that pins a pid, so a pid can still be reused between
-/// this read and the signal; that window is the time from the read to
-/// `kill(2)`, not the days a tracked record can age. Platform-independent so
-/// it is tested on every OS.
+/// A pid can be reused between this read and the signal, so
+/// [`kill_descendant_tree`] binds each signal to the start this read listed.
+/// Platform-independent so it is tested on every OS.
 pub(crate) fn unix_kill_targets(
     root: PidWithSpawnedAt,
     snapshot: &ProcessSnapshot,
@@ -851,7 +865,7 @@ pub(crate) fn unix_kill_targets(
 /// in-process `/proc` walk, no child process). An UNKNOWN table refuses, and
 /// is logged: on macOS, which has no `/proc`, every call refuses.
 ///
-/// Returns the number of `kill -9` calls made; `0` when nothing was signalled.
+/// Returns the number of processes signalled; `0` when there was none.
 #[cfg(not(windows))]
 pub async fn kill_descendant_tree(root: PidWithSpawnedAt) -> usize {
     let snapshot = super::process_table::snapshot_fresh().await;
@@ -874,12 +888,18 @@ pub async fn kill_descendant_tree(root: PidWithSpawnedAt) -> usize {
             return 0;
         }
     };
-    for pid in &targets {
-        // SAFETY: kill(2) takes no pointers; a pid that exited since the read
-        // fails with ESRCH, which is the outcome wanted.
-        let _ = unsafe { libc::kill(*pid as i32, libc::SIGKILL) };
-    }
-    targets.len()
+    // Each signal is bound to the start the table read listed, so a number that
+    // was reused since is spared. Only Linux gets here with a table; a row
+    // without a start is not signalled.
+    targets
+        .into_iter()
+        .filter(|pid| {
+            snapshot
+                .start_ticks
+                .get(pid)
+                .is_some_and(|start| super::port_listeners::end_if_same(*pid, *start))
+        })
+        .count()
 }
 
 /// Check if a port is currently in use (accepting connections).
@@ -933,102 +953,20 @@ pub async fn wait_for_port_ready(port: u16, timeout: Duration) -> bool {
     }
 }
 
-/// Return the PID of the process that holds a LISTENING socket on `port`, or
-/// `None` if no process is listening there.
-///
-/// # Platform behaviour
-/// - **Windows**: the shared in-process read
-///   ([`super::process_tree::port_owner_pid`], i.e.
-///   [`super::process_table::port_owner`]): the listener-class
-///   `GetExtendedTcpTable` table, IPv4 then IPv6. No process is created; the
-///   `Get-NetTCPConnection` query is that read's circuit-protected fallback
-///   when the table itself cannot be read.
-/// - **Unix (Linux/macOS)**: tries `ss -ltnp` first (part of `iproute2`);
-///   falls back to `lsof -t -i :<port>` if `ss` is unavailable or returns
-///   nothing. Both tools are invoked without a shell so they are not affected
-///   by PATH quirks.
-///
-/// Returns `None` on any error, unknown port, or permission denial.
-#[cfg(windows)]
-pub fn port_owner_pid(port: u16) -> Option<u32> {
-    super::process_tree::port_owner_pid(port)
+/// What freeing a port did, and what it left alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PortFreeing {
+    /// The processes that were ended.
+    pub(crate) killed: Vec<u32>,
+    /// Listeners left alone, because they are not this configuration's own.
+    pub(crate) left: Vec<u32>,
+    /// The listeners could not be read, so nothing was ended: the reason.
+    pub(crate) unknown: Option<String>,
 }
 
-#[cfg(not(windows))]
-#[expect(
-    clippy::string_slice,
-    reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
-)]
-pub fn port_owner_pid(port: u16) -> Option<u32> {
-    // Try `ss -ltnp` first. Output example:
-    //   State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process
-    //   LISTEN 0      128    0.0.0.0:8000        0.0.0.0:*          users:(("python",pid=4321,fd=3))
-    // We look for the `pid=<n>` token.
-    let mut ss_cmd = crate::process_helpers::no_window("ss");
-    ss_cmd.args(["-ltnp"]);
-    // `run_probe_quiet`: `ss` is simply ABSENT on macOS and on minimal Linux
-    // images, and exits non-zero when it has nothing to report. Both are
-    // expected here — the `lsof` fallback below is the whole reason this arm is
-    // allowed to fail — and this runs on the per-process capture timer, so
-    // WARNing on it is pure volume that buries the timeout WARN.
-    if let ProbeOutcome::Captured(raw) = run_probe_quiet(
-        ss_cmd,
-        TABLE_READ_TIMEOUT,
-        "process_capture::health: ss port owner",
-    ) {
-        let text = String::from_utf8_lossy(&raw);
-        let port_suffix = format!(":{}", port);
-        for line in text.lines() {
-            // Match lines with our port in the local address column.
-            // ss prints "0.0.0.0:<port>" or "[::]:<port>".
-            let has_port = line.contains(&format!(":{} ", port))
-                || line.contains(&format!(":{}\t", port))
-                || line.ends_with(&port_suffix);
-            if !has_port {
-                continue;
-            }
-            // Extract pid= from the process column.
-            if let Some(pid_start) = line.find("pid=") {
-                let after = &line[pid_start + 4..];
-                let end = after
-                    .find(|c: char| !c.is_ascii_digit())
-                    .unwrap_or(after.len());
-                if let Ok(pid) = after[..end].parse::<u32>() {
-                    if pid > 0 {
-                        return Some(pid);
-                    }
-                }
-            }
-        }
-    }
-
-    // Fallback: lsof -t -i :<port>
-    // `-t` emits only PIDs, one per line.
-    let mut lsof_cmd = crate::process_helpers::no_window("lsof");
-    lsof_cmd.args(["-t", &format!("-i:{}", port)]);
-    // `run_probe_quiet`: `lsof -t -i:<port>` exits 1 whenever NOTHING owns the
-    // port — the common case for a health check — and "nobody is listening" is
-    // the answer, not a fault.
-    let ProbeOutcome::Captured(raw) = run_probe_quiet(
-        lsof_cmd,
-        TABLE_READ_TIMEOUT,
-        "process_capture::health: lsof port owner",
-    ) else {
-        return None;
-    };
-    let text = String::from_utf8_lossy(&raw);
-    for line in text.lines() {
-        if let Ok(pid) = line.trim().parse::<u32>() {
-            if pid > 0 {
-                return Some(pid);
-            }
-        }
-    }
-    None
-}
-
-/// Free `port` by killing the process that owns its LISTENING socket, and
-/// that process's tree, until nothing listens ([`kill_port_owners`]: at most
+/// Free `port` from what this runner itself started: kill the process that
+/// owns its LISTENING socket, and that process's tree, while that owner is one
+/// of `own` or descends from one, until nothing listens ([`kill_port_owners`]: at most
 /// [`PORT_KILL_ROUNDS`] owners, an IPv4 and an IPv6 owner included).
 ///
 /// In-process: no process is created ([`kill_port_owner`] over #2386's
@@ -1042,19 +980,25 @@ pub fn port_owner_pid(port: u16) -> Option<u32> {
 /// refused, System Idle (0), System (4) and this runner are never signalled,
 /// and a descendant joins only by #2386's creation-time rule.
 ///
-/// Returns `true` when at least one process was terminated. Callers:
-/// `manager::start_process` ignores it and waits for the port;
-/// `ManagedProcess::stop` reaches it through [`free_port_after_stop`], which
-/// ignores it too and waits for the port afterwards.
+/// `own` is what was recorded for ONE configuration. A listener of somebody
+/// else, or of another managed process, is left alone and named in the answer
+/// ([`super::port_listeners::belongs_to`]).
 #[cfg(windows)]
-pub async fn kill_port_process(port: u16) -> bool {
+pub(crate) async fn kill_port_process(port: u16, own: &[PidWithSpawnedAt]) -> PortFreeing {
     use qontinui_runner_win32::process_tree::Win32Table;
+    let own = own.to_vec();
     let outcome = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        let self_pid = std::process::id();
         kill_port_owners(
             &Win32Table,
             port,
             super::process_table::port_listener_in_process,
-            std::process::id(),
+            |pid, created| {
+                // An unreadable table leaves the exact record to decide.
+                let table = super::process_table::walk_in_process().unwrap_or_default();
+                super::port_listeners::belongs_by_snapshot(&own, pid, created, self_pid, &table)
+            },
+            self_pid,
             KILL_TIMEOUT,
         )
     })
@@ -1065,7 +1009,10 @@ pub async fn kill_port_process(port: u16) -> bool {
             tracing::warn!(
                 "process_capture::health: kill_port_process port {port}: the tree-kill task failed: {e}"
             );
-            return false;
+            return PortFreeing {
+                unknown: Some(format!("the task that ends processes failed: {e}")),
+                ..PortFreeing::default()
+            };
         }
     };
     if kill.owner_survived {
@@ -1096,169 +1043,428 @@ pub async fn kill_port_process(port: u16) -> bool {
             kill.killed
         ),
     }
-    !kill.killed.is_empty()
+    let (left, unknown) = match kill.stopped_by {
+        Some(KillRefusal::NotOurs { pid } | KillRefusal::Protected(pid)) => (vec![pid], None),
+        Some(KillRefusal::ListenerUnknown(why)) => (Vec::new(), Some(why)),
+        _ => (Vec::new(), None),
+    };
+    PortFreeing {
+        killed: kill.killed,
+        left,
+        unknown,
+    }
 }
 
+/// Free `port` from what this runner itself started: SIGKILL every process
+/// that listens on it and is one of `own`, or descends from one through living
+/// parents ([`super::port_listeners::belongs_to`]).
+///
+/// `own` is what was recorded for ONE configuration. A client of the port, a
+/// listener of somebody else, one of another managed process, and one whose
+/// start time cannot be read are left alone; listeners are named in the answer.
 #[cfg(not(windows))]
-pub async fn kill_port_process(port: u16) -> bool {
-    kill_port_listener(port, TABLE_READ_TIMEOUT)
+pub(crate) async fn kill_port_process(port: u16, own: &[PidWithSpawnedAt]) -> PortFreeing {
+    let own = own.to_vec();
+    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        end_own_listeners(port, &own, super::port_listeners::read_port(port))
+    })
+    .await
+    .unwrap_or_else(|e| PortFreeing {
+        unknown: Some(format!("the task that ends processes failed: {e}")),
+        ..PortFreeing::default()
+    })
 }
 
-/// Kills the first other process listening on `port`; `lookup` bounds the
-/// search for it.
+/// [`kill_port_process`] once the port has been read.
 #[cfg(not(windows))]
-fn kill_port_listener(port: u16, lookup: Duration) -> bool {
-    for pid in port_listeners(port, lookup) {
-        if pid > 0 && pid != std::process::id() {
-            let mut kill_cmd = crate::process_helpers::no_window("kill");
-            kill_cmd.args(["-9", &pid.to_string()]);
-            // `run_probe_quiet`: `kill -9` exits 1 for a pid that exited
-            // between the `lsof` read and here — the same benign race.
-            let _ = run_probe_quiet(kill_cmd, KILL_TIMEOUT, "process_capture::health: kill -9");
-            return true;
+fn end_own_listeners(port: u16, own: &[PidWithSpawnedAt], read: PortRead) -> PortFreeing {
+    use super::port_listeners::{belongs_to, end_if_same, process_facts};
+    let mut done = PortFreeing::default();
+    let holders = match read {
+        PortRead::Free => return done,
+        PortRead::Held(pids) => pids,
+        PortRead::Unknown(why) => {
+            tracing::warn!("process_capture::health: port {port}: nothing ended: {why}");
+            done.unknown = Some(why);
+            return done;
+        }
+    };
+    let self_pid = std::process::id();
+    // Decided for every holder before the first signal: ending a parent takes
+    // away the chain its child is recognised by.
+    let mut to_end = Vec::new();
+    for pid in holders {
+        // The start that ownership is judged by is the one the signal is bound
+        // to: a process that takes over the number in between is spared.
+        let stamp = process_facts(pid).map_or(0, |f| f.stamp);
+        let same_start = |p: u32| process_facts(p).filter(|f| p != pid || f.stamp == stamp);
+        if belongs_to(own, pid, self_pid, same_start) {
+            to_end.push((pid, stamp));
+        } else {
+            tracing::warn!(
+                "process_capture::health: port {port}: pid {pid} was left alone: this runner \
+                 has no record of having started it here"
+            );
+            done.left.push(pid);
         }
     }
-
-    false
+    for (pid, stamp) in to_end {
+        if end_if_same(pid, stamp) {
+            done.killed.push(pid);
+        } else {
+            tracing::debug!(
+                "process_capture::health: port {port}: pid {pid} was gone before the signal"
+            );
+        }
+    }
+    done
 }
 
-/// The processes listening on `port`. A bare `lsof -i :<port>` also lists the
-/// port's clients, and this runner is a client of the services it manages.
-#[cfg(not(windows))]
-fn port_listeners(port: u16, lookup: Duration) -> Vec<u32> {
-    let mut lsof_cmd = crate::process_helpers::no_window("lsof");
-    lsof_cmd.args(["-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"]);
-    // `run_probe_quiet`: same as the probe above — `lsof` exits 1 when nothing
-    // listens on the port, i.e. when there is nothing to kill.
-    let ProbeOutcome::Captured(raw) = run_probe_quiet(
-        lsof_cmd,
-        lookup,
-        "process_capture::health: kill_port_process lsof",
-    ) else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&raw)
-        .lines()
-        .filter_map(|line| line.trim().parse().ok())
-        .collect()
+/// Free `port` of what is left from an earlier run of the configuration `id`:
+/// [`kill_port_process`] with what `recorded` holds for that id alone. The
+/// record outlives the process; `runtime.descendant_pids` is cleared at its
+/// exit, and a leftover is met only after that.
+pub(crate) async fn end_leftover_of(
+    id: &str,
+    port: u16,
+    recorded: &super::orphan_state::OrphanState,
+) -> PortFreeing {
+    let own = recorded.trees.get(id).map_or(&[][..], Vec::as_slice);
+    kill_port_process(port, own).await
 }
 
+/// Freeing a port, on real sockets and real processes.
 #[cfg(test)]
 mod port_owner_tests {
-    use super::*;
+    use crate::process_capture::port_listeners::{read_port, PortRead};
 
-    /// `port_owner_pid` must return `None` for a port that nothing is
-    /// listening on.  We pick a high-numbered port that is almost certainly
-    /// free; if by chance it is bound the test passes vacuously (we get
-    /// `Some(_)` instead of `None`, which is also valid behaviour).
-    ///
-    /// A positive "live port" test would require spawning a real server and
-    /// is left to the integration test in `manager.rs` where the full
-    /// reconcile loop is exercised end-to-end.
-    #[test]
-    fn free_port_returns_none_or_valid_pid() {
-        // Port 49999 is in the ephemeral range and almost never bound.
-        // We accept either None (expected) or Some(pid > 0) (port happened
-        // to be in use on this machine at test time).
-        let result = port_owner_pid(49999);
-        if let Some(pid) = result {
-            assert!(pid > 0, "pid must be positive if returned");
+    /// A loaded machine can use up the budget of one read.
+    fn answered(port: u16) -> PortRead {
+        // Two equal reads, for the reason `port_kill_tests::holders` gives.
+        let mut last = read_port(port);
+        for _ in 0..30 {
+            let next = read_port(port);
+            if next == last && !matches!(next, PortRead::Unknown(_)) {
+                return next;
+            }
+            last = next;
         }
-        // Either outcome is acceptable — the function must not panic.
+        panic!("port {port} could not be read: {last:?}");
     }
 
-    /// `lsof` reads every process on the machine, which on a loaded one takes
-    /// longer than the runner waits for it. These tests are about whom it names.
-    #[cfg(unix)]
+    #[test]
+    fn a_port_nobody_listens_on_reads_free_and_an_own_listener_reads_held() {
+        // Another test or process may take the number once it is let go, so one
+        // of a few numbers has to read free.
+        let freed = (0..10).any(|_| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a listener");
+            let port = listener.local_addr().expect("listener address").port();
+            assert_eq!(answered(port), PortRead::Held(vec![std::process::id()]));
+            drop(listener);
+            answered(port) == PortRead::Free
+        });
+        assert!(freed, "no released port read free");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod port_kill_tests {
+    use super::*;
+    use crate::process_capture::orphan_state;
+    use crate::process_capture::port_listeners::{
+        end_if_same, holders_under, process_facts, read_port_within, LiveRecord,
+    };
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::process::{Child, Command, Stdio};
+
+    /// Reading who holds a port looks at every process, which on a loaded
+    /// machine takes longer than the runner waits. These tests are about whom
+    /// the read names.
     const LOOKUP: Duration = Duration::from_secs(300);
 
-    /// Without `lsof` nothing is ever killed, so there is nothing to prove.
-    #[cfg(unix)]
-    fn has_lsof() -> bool {
-        let mut version = crate::process_helpers::no_window("lsof");
-        version.arg("-v");
-        let found = matches!(
-            run_probe_quiet(version, LOOKUP, "test: lsof -v"),
-            ProbeOutcome::Captured(_)
+    /// A child that is ended with the test, however the test ends.
+    struct Held(Child);
+
+    impl Held {
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+        fn record(&self) -> PidWithSpawnedAt {
+            record_of(self.pid())
+        }
+        fn alive(&mut self) -> bool {
+            self.0.try_wait().unwrap().is_none()
+        }
+        /// The signal that ended it.
+        fn ended_by(&mut self) -> Option<i32> {
+            std::os::unix::process::ExitStatusExt::signal(&self.0.wait().unwrap())
+        }
+    }
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn record_of(pid: u32) -> PidWithSpawnedAt {
+        LiveRecord::of(pid)
+            .expect("a live process has a start time")
+            .record
+    }
+
+    /// A process a child of this one started, ended with the test too.
+    struct Grandchild(LiveRecord);
+
+    impl Grandchild {
+        /// Its number is the first line `parent` prints.
+        fn of(parent: &mut Held) -> Self {
+            let mut line = String::new();
+            BufReader::new(parent.0.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            Self(LiveRecord::of(line.trim().parse().unwrap()).expect("it lives"))
+        }
+        fn pid(&self) -> u32 {
+            self.0.record.pid
+        }
+    }
+
+    impl Drop for Grandchild {
+        fn drop(&mut self) {
+            end_if_same(self.pid(), self.0.stamp);
+        }
+    }
+
+    fn command(program: &str, args: &[&str]) -> Command {
+        let mut command = crate::process_helpers::no_window(program);
+        command.args(args);
+        command
+    }
+
+    fn listener() -> (TcpListener, u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        (listener, port)
+    }
+
+    /// Start `command` with `listener` as its stdin; this process keeps no copy.
+    fn holding(listener: TcpListener, mut command: Command) -> Held {
+        let stdin = Stdio::from(std::os::fd::OwnedFd::from(listener));
+        Held(command.stdin(stdin).spawn().unwrap())
+    }
+
+    /// Who holds `port`, once two reads agree: a child another test is just
+    /// starting has this process's sockets until it runs its own program.
+    fn holders(port: u16) -> PortRead {
+        let mut last = read_port_within(port, LOOKUP);
+        for _ in 0..100 {
+            let next = read_port_within(port, LOOKUP);
+            if next == last {
+                return next;
+            }
+            last = next;
+        }
+        panic!("the holders of port {port} keep changing: {last:?}");
+    }
+
+    fn free(port: u16, own: &[PidWithSpawnedAt]) -> PortFreeing {
+        end_own_listeners(port, own, holders(port))
+    }
+
+    /// The client is started first, so it has the lower number, which is the
+    /// one a bare `lsof -i :<port>` prints first.
+    #[test]
+    fn port_kill_ends_the_server_and_spares_a_client_with_a_lower_number() {
+        let (socket, port) = listener();
+        let script =
+            format!("read -r _; exec 3<>/dev/tcp/127.0.0.1/{port}; echo up; read -t 900 -u 3");
+        let mut client = Held(
+            command("bash", &["-c", &script])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
         );
-        if !found {
-            eprintln!("skipped: no lsof on this machine");
-        }
-        found
+        let mut server = holding(socket, command("sleep", &["900"]));
+        client.0.stdin.as_mut().unwrap().write_all(b"\n").unwrap();
+        let mut line = String::new();
+        BufReader::new(client.0.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line, "up\n", "the client is connected");
+
+        // Both are recorded, so only listening tells them apart.
+        let own = [client.record(), server.record()];
+        let done = free(port, &own);
+        assert_eq!(done.killed, [server.pid()]);
+        assert_eq!(server.ended_by(), Some(libc::SIGKILL));
+        assert!(client.alive(), "a client of the port was ended");
     }
 
-    /// The child holds the listening socket as its stdin, and is its only owner.
-    #[cfg(unix)]
     #[test]
-    fn killing_a_ports_owner_ends_the_process_that_listens() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let mut owner = crate::process_helpers::no_window("sleep")
-            .arg("900")
-            .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(
-                listener,
-            )))
-            .spawn()
-            .unwrap();
-        if has_lsof() {
-            assert!(kill_port_listener(port, LOOKUP));
-            let status = owner.wait().unwrap();
-            assert_eq!(
-                std::os::unix::process::ExitStatusExt::signal(&status),
-                Some(9),
-                "{status}"
-            );
-        } else {
-            owner.kill().unwrap();
-            owner.wait().unwrap();
+    fn port_kill_spares_a_listener_this_runner_did_not_start() {
+        let (socket, port) = listener();
+        let mut stranger = holding(socket, command("sleep", &["900"]));
+        let ours = Held(command("sleep", &["900"]).spawn().unwrap());
+
+        for own in [vec![], vec![ours.record()]] {
+            let done = free(port, &own);
+            assert_eq!(done.killed, [0u32; 0]);
+            assert_eq!(done.left, [stranger.pid()], "and it is named");
         }
+        // Its number is recorded, for a process that started at another time.
+        let mut reused = stranger.record();
+        reused.spawned_at_unix -= 60;
+        assert_eq!(free(port, &[reused]).left, [stranger.pid()]);
+        assert!(stranger.alive());
     }
 
-    /// Killing a port's owner spares this process and the port's clients. The
-    /// client is a child, so a kill that picked it would end the child.
-    #[cfg(unix)]
     #[test]
-    fn killing_a_ports_owner_spares_this_process_and_the_ports_clients() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let mut client = crate::process_helpers::no_window("bash")
-            .args([
-                "-c",
-                &format!("exec 3<>/dev/tcp/127.0.0.1/{port}; read -t 900 -u 3"),
-            ])
-            .spawn()
-            .unwrap();
-        let _connected = listener.accept().unwrap();
+    fn port_kill_spares_this_process() {
+        let (_socket, port) = listener();
+        let me = record_of(std::process::id());
+        assert_eq!(free(port, &[me]).left, [std::process::id()]);
+    }
 
-        if !has_lsof() {
-            client.kill().unwrap();
-            client.wait().unwrap();
+    /// Two managed processes: a wrapper and the listener it started, and
+    /// another one. The port is freed from the first one's record only.
+    #[test]
+    fn port_kill_spares_a_listener_of_another_managed_process() {
+        let (socket, port) = listener();
+        // The child is ended first. The wrapper then stops itself, so that it
+        // cannot exit before its own signal.
+        let script = "sleep 900 <&0 & echo $!; wait; kill -STOP $$";
+        let mut wrapper = holding(socket, {
+            let mut c = command("bash", &["-c", script]);
+            c.stdout(Stdio::piped());
+            c
+        });
+        let child = Grandchild::of(&mut wrapper);
+        let service = child.pid();
+        let other = Held(command("sleep", &["900"]).spawn().unwrap());
+
+        let spared = free(port, &[other.record()]);
+        assert_eq!(spared.killed, [0u32; 0]);
+        assert_eq!(sorted(spared.left), sorted(vec![wrapper.pid(), service]));
+        assert!(wrapper.alive() && process_facts(service).is_some());
+
+        // While the wrapper lives, the listener under it can be recorded; for
+        // another process there is nothing to record.
+        let under = holders_under(wrapper.record(), holders(port));
+        assert!(under.contains(&child.0.record), "{under:?}");
+        assert_eq!(holders_under(other.record(), holders(port)), []);
+
+        // The wrapper alone is recorded; its child is known by the living chain.
+        let done = free(port, &[wrapper.record()]);
+        assert_eq!(sorted(done.killed), sorted(vec![wrapper.pid(), service]));
+        assert_eq!(wrapper.ended_by(), Some(libc::SIGKILL));
+        wait_gone(service);
+    }
+
+    /// The wrapper has exited, so nothing but the persisted record says whose
+    /// the listener is. Starting another configuration on the port spares it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn port_kill_ends_a_leftover_of_the_same_configuration_only() {
+        let (socket, port) = listener();
+        let mut wrapper = holding(socket, {
+            let mut c = command("bash", &["-c", "sleep 900 <&0 >&2 & echo $!"]);
+            c.stdout(Stdio::piped());
+            c
+        });
+        let leftover = Grandchild::of(&mut wrapper);
+        assert!(wrapper.0.wait().unwrap().success());
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("process_tree_state.json");
+        let mut state = orphan_state::OrphanState::new();
+        state
+            .trees
+            .insert("svc".to_string(), vec![leftover.0.record]);
+        orphan_state::save_to(&file, &state).unwrap();
+        let state = orphan_state::load_from(&file);
+
+        let spared = end_leftover("other", port, &state).await;
+        assert_eq!(spared.killed, [0u32; 0]);
+        assert_eq!(spared.left, [leftover.pid()]);
+        let done = end_leftover("svc", port, &state).await;
+        assert_eq!(done.killed, [leftover.pid()]);
+        wait_gone(leftover.pid());
+    }
+
+    /// [`end_leftover_of`], again while the port could not be read: a loaded
+    /// machine can use up the budget of one read.
+    async fn end_leftover(id: &str, port: u16, state: &orphan_state::OrphanState) -> PortFreeing {
+        for _ in 0..30 {
+            let done = end_leftover_of(id, port, state).await;
+            if done.unknown.is_none() {
+                return done;
+            }
+        }
+        panic!("port {port} could not be read");
+    }
+
+    /// The number is looked up, its process is replaced, and only then comes
+    /// the signal: another start under the same number is spared.
+    #[test]
+    fn port_kill_spares_a_holder_that_took_over_the_number() {
+        let (socket, port) = listener();
+        let mut holder = holding(socket, command("sleep", &["900"]));
+        let stamp = process_facts(holder.pid()).unwrap().stamp;
+        assert!(!end_if_same(holder.pid(), stamp - 1), "an earlier process");
+        assert!(!end_if_same(holder.pid(), 0), "a start nobody could read");
+        assert!(holder.alive());
+        assert_eq!(holders(port), PortRead::Held(vec![holder.pid()]));
+        assert!(end_if_same(holder.pid(), stamp));
+        assert_eq!(holder.ended_by(), Some(libc::SIGKILL));
+    }
+
+    /// A program without read permission runs, but its descriptors are hidden
+    /// from its own user, as another user's are.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn port_kill_ends_nothing_when_the_holder_is_hidden() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipped: nothing is hidden from root");
             return;
         }
-        assert_eq!(
-            port_listeners(port, LOOKUP),
-            [std::process::id()],
-            "the listener, and not its client"
-        );
-        assert!(!kill_port_listener(port, LOOKUP));
-        assert!(
-            client.try_wait().unwrap().is_none(),
-            "the client was killed"
-        );
-        client.kill().unwrap();
-        client.wait().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("sleep");
+        // Copied by another process: a file this one has open for writing
+        // could be inherited by a child of another test, and then not run.
+        let copied = command("cp", &["/bin/sleep", program.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o111)).unwrap();
+        let (socket, port) = listener();
+        let mut hidden = holding(socket, command(program.to_str().unwrap(), &["900"]));
+
+        let read = holders(port);
+        assert!(matches!(read, PortRead::Unknown(_)), "{read:?}");
+        let done = end_own_listeners(port, &[hidden.record()], read);
+        assert_eq!(done.killed, [0u32; 0]);
+        assert!(done.unknown.is_some());
+        assert!(hidden.alive());
     }
 
-    /// The Windows arm answers from the in-process listener table: a socket
-    /// this test process listens on is owned by this process. A real socket
-    /// and no child process; the `manager.rs` twin is `#[ignore]`d and accepts
-    /// any pid.
-    #[cfg(windows)]
-    #[test]
-    fn health_windows_port_owner_names_this_process_for_its_own_listener() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a listener");
-        let port = listener.local_addr().expect("listener address").port();
-        assert_eq!(port_owner_pid(port), Some(std::process::id()));
+    fn sorted(mut pids: Vec<u32>) -> Vec<u32> {
+        pids.sort_unstable();
+        pids
+    }
+
+    fn wait_gone(pid: u32) {
+        for _ in 0..600 {
+            if process_facts(pid).is_none() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("process {pid} is still there");
     }
 }
 
@@ -1276,6 +1482,7 @@ mod port_owner_tests {
 mod windows_arms_create_no_process {
     const HEALTH: &str = include_str!("health.rs");
     const PROCESS_TABLE: &str = include_str!("process_table.rs");
+    const PORT_LISTENERS: &str = include_str!("port_listeners.rs");
 
     /// The item whose signature line starts with `signature` (at column 0),
     /// from that line to its closing `}` at column 0, searched in the
@@ -1308,10 +1515,10 @@ mod windows_arms_create_no_process {
         const UNIX: Option<&str> = Some("#[cfg(not(windows))]");
         let items: [(&str, &str, Option<&str>, &[&str]); 8] = [
             (
-                HEALTH,
-                "pub fn port_owner_pid(",
+                PORT_LISTENERS,
+                "pub fn read_port(",
                 WIN,
-                &["super::process_tree::port_owner_pid(port)"],
+                &["super::process_table::port_owner(port)"],
             ),
             (
                 HEALTH,
@@ -1334,7 +1541,7 @@ mod windows_arms_create_no_process {
             ),
             (
                 HEALTH,
-                "pub async fn kill_port_process(",
+                "pub(crate) async fn kill_port_process(",
                 WIN,
                 // The owner read with NO external fallback: the kill path
                 // creates no process.
@@ -1342,13 +1549,14 @@ mod windows_arms_create_no_process {
                     "kill_port_owners(",
                     "Win32Table",
                     "process_table::port_listener_in_process",
+                    "port_listeners::belongs_by_snapshot(",
                 ],
             ),
             (
                 HEALTH,
                 "pub(crate) fn kill_port_owner<",
                 None,
-                &["kill_tree_from(", "bind_ft"],
+                &["kill_tree_from(", "bind_ft", "owns(owner, created)"],
             ),
             (HEALTH, "fn kill_tree_from<", None, &["walk(&gated"]),
             (
@@ -1415,6 +1623,37 @@ mod kill_tree_tests {
 
     fn ft(unix: i64) -> u64 {
         unix_secs_to_filetime(u64::try_from(unix).expect("a positive Unix second"))
+    }
+
+    /// The port kill where every owner is the runner's own: these tests are
+    /// about the other proofs. `kill_port_owner_leaves_what_is_not_ours` is
+    /// about that one.
+    fn kill_port_owner<T, R>(
+        table: &T,
+        port: u16,
+        read: R,
+        self_pid: u32,
+        budget: Duration,
+    ) -> Result<Reaped, KillRefusal>
+    where
+        T: ProcessTable,
+        R: FnOnce(u16) -> Result<Option<ListenerOwner>, String>,
+    {
+        super::kill_port_owner(table, port, read, |_, _| true, self_pid, budget)
+    }
+
+    fn kill_port_owners<T, R>(
+        table: &T,
+        port: u16,
+        read: R,
+        self_pid: u32,
+        budget: Duration,
+    ) -> PortKill
+    where
+        T: ProcessTable,
+        R: FnMut(u16) -> Result<Option<ListenerOwner>, String>,
+    {
+        super::kill_port_owners(table, port, read, |_, _| true, self_pid, budget)
     }
 
     /// The root (10), its child (11) and grandchild (12), and a stranger (13)
@@ -1880,6 +2119,29 @@ mod kill_tree_tests {
             table.listed(13),
             "a process older than the owner is not its child"
         );
+    }
+
+    /// The owner is proven against its socket, and is asked about by its own
+    /// creation time; it is not one of ours, so nothing is signalled.
+    #[test]
+    fn kill_port_owner_leaves_what_is_not_ours() {
+        let table = Scripted::new(Snap::Readable, &tree());
+        let asked = RefCell::new(Vec::new());
+        let kill = super::kill_port_owners(
+            &table,
+            PORT,
+            |_| Ok(Some(listener(10))),
+            |pid, created| {
+                asked.borrow_mut().push((pid, created));
+                false
+            },
+            SELF,
+            BUDGET,
+        );
+        assert_eq!(kill.stopped_by, Some(KillRefusal::NotOurs { pid: 10 }));
+        assert!(kill.killed.is_empty());
+        assert!(table.terminated().is_empty(), "{:?}", table.terminated());
+        assert_eq!(asked.into_inner(), vec![(10, ft(T))]);
     }
 
     #[test]

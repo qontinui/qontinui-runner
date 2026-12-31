@@ -172,7 +172,7 @@ pub fn reap_orphans_of_dead_holder(record: &LockRecord) -> ReapReport {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::own_holder_scope_cgroup;
+pub use linux::{kill_verified, own_holder_scope_cgroup};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -193,9 +193,9 @@ mod linux {
 
     enum Opened {
         Fd(PidFd),
-        /// `pidfd_open` does not exist on this kernel.
+        /// `pidfd_open` gave no handle, for a reason that is not the process.
         NoPidFd,
-        /// The process is gone (or not ours to open).
+        /// The process is gone.
         Gone,
     }
 
@@ -206,19 +206,23 @@ mod linux {
         if fd >= 0 {
             return Opened::Fd(PidFd(fd as libc::c_int));
         }
-        if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSYS) {
-            Opened::NoPidFd
-        } else {
-            Opened::Gone
+        match std::io::Error::last_os_error().raw_os_error() {
+            // No such process, or a number that names only a thread.
+            Some(libc::ESRCH | libc::EINVAL) => Opened::Gone,
+            // No such call, one a sandbox forbids, or no descriptor left: none
+            // of them says that the process has gone.
+            _ => Opened::NoPidFd,
         }
     }
 
     /// SIGKILL `pid` only if `still_ours(pid)` holds AFTER a handle on it was
-    /// taken. `Some(detail)` names the route when a kill was delivered.
-    pub(super) fn kill_verified(
-        pid: i32,
-        still_ours: impl Fn(i32) -> bool,
-    ) -> Option<&'static str> {
+    /// taken. `Some(detail)` names the route when a kill was delivered. `None`
+    /// below 2: a kernel without pidfds gets `kill(2)`, to which 0 and negative
+    /// numbers mean a group.
+    pub fn kill_verified(pid: i32, still_ours: impl Fn(i32) -> bool) -> Option<&'static str> {
+        if pid < 2 {
+            return None;
+        }
         match pidfd_open(pid) {
             Opened::Gone => None,
             Opened::Fd(fd) => {
