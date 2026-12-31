@@ -128,6 +128,15 @@ OPTIONS (create):
   --body <text>         PR body
   --body-file <path>    Read the PR body from a file
   --draft               Open as a draft PR
+  --intake-exempt '<class> — <reason>'
+                        Declare why this new PR may open in a repo whose intake
+                        holds. The separator is a spaced em dash, en dash or
+                        hyphen; '<class>: <reason>' works too. Default:
+                        $QONTINUI_INTAKE_EXEMPT when set and not blank, e.g.
+                        'operator: decision_record/<name> covers <owner/name>'
+  --allow-chain-reason <text>
+                        Why this PR may supersede one that already has too many
+                        unlanded predecessors (409 supersession_chain_too_long)
 
 OPTIONS (plan-library-backfill):
   --dry-run             Scan and report only — no backend is contacted
@@ -234,7 +243,13 @@ struct PrCreateArgs {
     body: Option<String>,
     body_file: Option<String>,
     draft: bool,
+    intake_exempt: Option<String>,
+    allow_chain_reason: Option<String>,
 }
+
+/// The variable that declares an intake exemption when `--intake-exempt` is
+/// not given.
+const INTAKE_EXEMPT_ENV: &str = "QONTINUI_INTAKE_EXEMPT";
 
 fn parse_pr_create_args(args: &[String]) -> Result<PrCreateArgs, String> {
     let mut out = PrCreateArgs::default();
@@ -279,6 +294,8 @@ fn parse_pr_create_args(args: &[String]) -> Result<PrCreateArgs, String> {
             "--title" => take_value(&mut out.title)?,
             "--body" => take_value(&mut out.body)?,
             "--body-file" => take_value(&mut out.body_file)?,
+            "--intake-exempt" => take_value(&mut out.intake_exempt)?,
+            "--allow-chain-reason" => take_value(&mut out.allow_chain_reason)?,
             "--draft" => {
                 if inline.is_some() {
                     return Err("--draft does not take a value".to_string());
@@ -289,7 +306,105 @@ fn parse_pr_create_args(args: &[String]) -> Result<PrCreateArgs, String> {
         }
         i += consumed;
     }
+    if matches!(&out.allow_chain_reason, Some(r) if r.trim().is_empty()) {
+        return Err("--allow-chain-reason requires a non-blank reason".to_string());
+    }
     Ok(out)
+}
+
+/// Split an intake exemption into `(class, reason)`. Two spellings:
+/// `<class> — <reason>` (a spaced em dash, en dash or hyphen, the grammar of
+/// `allocate-worktree.sh --intake-exempt`) and `<class>: <reason>`. A colon in
+/// the FIRST word decides, so a reason may contain either separator. Whether
+/// the class is a real one is coord's verdict.
+fn parse_intake_exempt(value: &str) -> Result<(String, String), String> {
+    if value.contains(['\n', '\r']) {
+        return Err("it contains a line break".to_string());
+    }
+    let value = value.trim();
+    let (first, rest) = value.split_once(char::is_whitespace).unwrap_or((value, ""));
+    let (class, reason) = if first.contains(':') {
+        value.split_once(':').expect("the first word has a colon")
+    } else {
+        let rest = rest.trim_start();
+        let (dash, reason) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        if !matches!(dash, "—" | "–" | "-") {
+            return Err("no separator after the class".to_string());
+        }
+        (first, reason)
+    };
+    let reason = reason.trim();
+    if class.is_empty() {
+        return Err("the class is empty".to_string());
+    }
+    if reason.is_empty() {
+        return Err("the reason is empty".to_string());
+    }
+    Ok((class.to_string(), reason.to_string()))
+}
+
+/// The exemption to declare: the flag when given (the variable is then not
+/// looked at), else a non-blank variable, else none. An unusable value is an
+/// error naming its source, never a create without the exemption.
+fn resolve_intake_exempt(
+    flag: Option<&str>,
+    env: Option<&std::ffi::OsStr>,
+) -> Result<Option<(String, String)>, String> {
+    let (source, value) = match (flag, env) {
+        (Some(v), _) => ("--intake-exempt".to_string(), v),
+        (None, Some(v)) => {
+            let source = format!("${INTAKE_EXEMPT_ENV}");
+            match v.to_str() {
+                Some(v) if v.trim().is_empty() => return Ok(None),
+                Some(v) => (source, v),
+                None => return Err(format!("{source} is not valid Unicode")),
+            }
+        }
+        (None, None) => return Ok(None),
+    };
+    parse_intake_exempt(value).map(Some).map_err(|e| {
+        format!("{source}: {e} — expected '<class> — <reason>' or '<class>: <reason>'")
+    })
+}
+
+/// The JSON body for the runner's `POST /vcs/pull-requests`. Options that were
+/// not given are omitted.
+fn pr_create_payload(
+    parsed: &PrCreateArgs,
+    repo: &str,
+    head: &str,
+    title: &str,
+    body: Option<&str>,
+    intake_exempt: Option<&(String, String)>,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "repo": repo,
+        "head": head,
+        "base": parsed.base.as_deref().unwrap_or("main"),
+        "title": title,
+    });
+    if let Some(b) = body {
+        payload["body"] = serde_json::json!(b);
+    }
+    if parsed.draft {
+        payload["draft"] = serde_json::json!(true);
+    }
+    if let Some((class, reason)) = intake_exempt {
+        payload["intake_exempt"] = serde_json::json!({"class": class, "reason": reason});
+    }
+    if let Some(reason) = &parsed.allow_chain_reason {
+        payload["allow_chain_reason"] = serde_json::json!(reason);
+    }
+    payload
+}
+
+/// The line to print after a refused create, for the one refusal a flag of
+/// this command answers.
+fn create_refusal_hint(status: u16, body: &str) -> Option<&'static str> {
+    let error = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    (status == 409 && error["error"] == "supersession_chain_too_long").then_some(
+        "qontinui-pr: to open it anyway, pass --allow-chain-reason '<why>' (coord records the reason)",
+    )
 }
 
 fn pr_create(args: &[String]) -> ExitCode {
@@ -300,6 +415,16 @@ fn pr_create(args: &[String]) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    let env_exempt = std::env::var_os(INTAKE_EXEMPT_ENV);
+    let intake_exempt =
+        match resolve_intake_exempt(parsed.intake_exempt.as_deref(), env_exempt.as_deref()) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("qontinui-pr: {e}");
+                return ExitCode::from(2);
+            }
+        };
 
     // --title (required; `-` reads the first line of stdin).
     let title = match parsed.title.as_deref() {
@@ -358,8 +483,6 @@ fn pr_create(args: &[String]) -> ExitCode {
         }
     };
 
-    let base = parsed.base.clone().unwrap_or_else(|| "main".to_string());
-
     // Session-credential discovery (see the module comment): the session's OWN
     // `--mcp-config` file (`$QONTINUI_MCP_CONFIG`) first, the `.mcp.json`
     // walk-up only when that variable is unset or empty. The nonce AND the port
@@ -387,18 +510,14 @@ fn pr_create(args: &[String]) -> ExitCode {
         }
     };
 
-    let mut payload = serde_json::json!({
-        "repo": repo,
-        "head": head,
-        "base": base,
-        "title": title,
-    });
-    if let Some(b) = body {
-        payload["body"] = serde_json::json!(b);
-    }
-    if parsed.draft {
-        payload["draft"] = serde_json::json!(true);
-    }
+    let payload = pr_create_payload(
+        &parsed,
+        &repo,
+        &head,
+        &title,
+        body.as_deref(),
+        intake_exempt.as_ref(),
+    );
 
     let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -441,6 +560,9 @@ fn pr_create(args: &[String]) -> ExitCode {
     } else {
         // Coord's (or the runner proxy's) error body, verbatim, to stderr.
         eprintln!("qontinui-pr: create failed ({status}): {}", text.trim());
+        if let Some(hint) = create_refusal_hint(status.as_u16(), &text) {
+            eprintln!("{hint}");
+        }
         ExitCode::from(1)
     }
 }
@@ -1981,6 +2103,189 @@ mod tests {
         assert_eq!(parsed.title.as_deref(), Some("feat: x"));
         assert_eq!(parsed.body.as_deref(), Some("body text"));
         assert!(parsed.draft);
+    }
+
+    fn exempt(class: &str, reason: &str) -> (String, String) {
+        (class.to_string(), reason.to_string())
+    }
+
+    #[test]
+    fn intake_exempt_accepts_both_spellings() {
+        for (value, class, reason) in [
+            (
+                "operator — decision_record/x",
+                "operator",
+                "decision_record/x",
+            ),
+            (
+                "operator – decision_record/x",
+                "operator",
+                "decision_record/x",
+            ),
+            (
+                "operator - decision_record/x",
+                "operator",
+                "decision_record/x",
+            ),
+            (
+                "operator: decision_record/x",
+                "operator",
+                "decision_record/x",
+            ),
+            (
+                "operator:decision_record/x",
+                "operator",
+                "decision_record/x",
+            ),
+            ("red-main — main is red", "red-main", "main is red"),
+            ("red-main: a - b: c", "red-main", "a - b: c"),
+            (
+                "operator — ruling: covers o/r — all",
+                "operator",
+                "ruling: covers o/r — all",
+            ),
+            ("  operator  —  spaced  ", "operator", "spaced"),
+        ] {
+            assert_eq!(
+                parse_intake_exempt(value),
+                Ok(exempt(class, reason)),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn intake_exempt_refuses_unusable_values() {
+        for (value, why) in [
+            ("", "no separator"),
+            ("operator", "no separator"),
+            ("operator decision_record/x", "no separator"),
+            ("operator —decision_record/x", "no separator"),
+            ("operator —", "reason is empty"),
+            ("operator:", "reason is empty"),
+            (": decision_record/x", "class is empty"),
+            ("operator — a\nb", "line break"),
+            ("operator: a\r", "line break"),
+        ] {
+            let err = parse_intake_exempt(value).unwrap_err();
+            assert!(err.contains(why), "{value:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn intake_exempt_flag_wins_over_the_variable() {
+        use std::ffi::OsStr;
+        let flag = Some("red-main — main is red");
+        let from_flag = Ok(Some(exempt("red-main", "main is red")));
+        assert_eq!(resolve_intake_exempt(flag, None), from_flag);
+        assert_eq!(
+            resolve_intake_exempt(flag, Some(OsStr::new("operator: x"))),
+            from_flag
+        );
+        assert_eq!(
+            resolve_intake_exempt(flag, Some(OsStr::new("malformed"))),
+            from_flag
+        );
+        assert_eq!(
+            resolve_intake_exempt(None, Some(OsStr::new("operator: x"))),
+            Ok(Some(exempt("operator", "x")))
+        );
+        assert_eq!(
+            resolve_intake_exempt(None, Some(OsStr::new("  "))),
+            Ok(None)
+        );
+        assert_eq!(resolve_intake_exempt(None, None), Ok(None));
+
+        // An empty flag is a refusal, not "none", and does not fall back.
+        let err = resolve_intake_exempt(Some(""), Some(OsStr::new("operator: x"))).unwrap_err();
+        assert!(err.starts_with("--intake-exempt: "), "{err}");
+        let err = resolve_intake_exempt(None, Some(OsStr::new("malformed"))).unwrap_err();
+        assert!(err.starts_with("$QONTINUI_INTAKE_EXEMPT: "), "{err}");
+        assert!(
+            err.contains("'<class> — <reason>' or '<class>: <reason>'"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn intake_exempt_variable_that_is_not_unicode_is_an_error() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = std::ffi::OsStr::from_bytes(b"operator \x97 x");
+        let err = resolve_intake_exempt(None, Some(raw)).unwrap_err();
+        assert!(err.contains("$QONTINUI_INTAKE_EXEMPT"), "{err}");
+    }
+
+    #[test]
+    fn payload_carries_the_exemption_and_the_chain_reason_only_when_given() {
+        let mut args = PrCreateArgs::default();
+        assert_eq!(
+            pr_create_payload(&args, "o/r", "h", "t", None, None),
+            serde_json::json!({"repo": "o/r", "head": "h", "base": "main", "title": "t"})
+        );
+        args.base = Some("develop".to_string());
+        args.draft = true;
+        args.allow_chain_reason = Some("the head is unlandable".to_string());
+        assert_eq!(
+            pr_create_payload(
+                &args,
+                "o/r",
+                "h",
+                "t",
+                Some("text"),
+                Some(&exempt("operator", "decision_record/x")),
+            ),
+            serde_json::json!({
+                "repo": "o/r",
+                "head": "h",
+                "base": "develop",
+                "title": "t",
+                "body": "text",
+                "draft": true,
+                "intake_exempt": {"class": "operator", "reason": "decision_record/x"},
+                "allow_chain_reason": "the head is unlandable",
+            })
+        );
+    }
+
+    #[test]
+    fn parse_args_reads_the_exemption_and_chain_reason_flags() {
+        let parse = |args: &[&str]| {
+            parse_pr_create_args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        for args in [
+            &[
+                "--intake-exempt",
+                "operator — x",
+                "--allow-chain-reason",
+                "why",
+            ][..],
+            &["--intake-exempt=operator — x", "--allow-chain-reason=why"][..],
+        ] {
+            let parsed = parse(args).unwrap();
+            assert_eq!(parsed.intake_exempt.as_deref(), Some("operator — x"));
+            assert_eq!(parsed.allow_chain_reason.as_deref(), Some("why"));
+        }
+        for args in [
+            &["--intake-exempt"][..],
+            &["--allow-chain-reason"][..],
+            &["--allow-chain-reason", "--draft"][..],
+            &["--allow-chain-reason="][..],
+            &["--allow-chain-reason", "  "][..],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn chain_refusal_names_the_flag_and_other_refusals_do_not() {
+        let hint = create_refusal_hint(409, r#"{"error":"supersession_chain_too_long"}"#);
+        assert!(hint.unwrap().contains("--allow-chain-reason"));
+        assert_eq!(
+            create_refusal_hint(409, r#"{"error":"repo_intake_new_pr_held"}"#),
+            None
+        );
+        assert_eq!(create_refusal_hint(409, "not json"), None);
     }
 
     #[test]
