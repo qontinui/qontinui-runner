@@ -1097,7 +1097,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn an_inherited_config_dir_is_the_account_written_and_asked_for_a_login() {
-        let amb = crate::ambient::test_support::isolated_ambient();
+        let amb = crate::test_env::isolated_ambient();
         let home = dirs::home_dir().unwrap();
         assert_eq!(home, amb.dir(), "about to write a login under this home");
         let login = r#"{"claudeAiOauth":{"accessToken":"x","expiresAt":9999999999999}}"#;
@@ -1126,7 +1126,7 @@ mod tests {
     /// The part of the test above that touches no home, for every platform.
     #[test]
     fn a_child_with_no_account_reads_the_inherited_dir() {
-        let _amb = crate::ambient::test_support::isolated_ambient();
+        let _amb = crate::test_env::isolated_ambient();
         let inherited = tempfile::tempdir().unwrap();
         std::env::set_var("CLAUDE_CONFIG_DIR", inherited.path());
         let file = inherited.path().join(CONFIG_FILE);
