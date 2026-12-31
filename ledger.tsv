@@ -18,3 +18,4 @@
 2026-12-31T09:23:22Z	open	2						be9254512daa936561b96dac67d272f9493d8b33	base=main
 2026-12-31T09:34:00Z	acquire	2	2026-12-31-runner-prepush-oom-misread-and-peer-built-test-bins					be9254512daa936561b96dac67d272f9493d8b33	session=e45418e0-cd31-4e21-8a0a-70d3cd7ffd58 device=1e89637e worktree=/home/jspinak/Projects/qontinui-root/agent-worktrees/01a2cb53-3cb0-72e1-9414-0723cbbd117a/qontinui-runner
 2026-12-31T11:58:41Z	release	2	2026-12-31-runner-prepush-oom-misread-and-peer-built-test-bins	be9254512daa936561b96dac67d272f9493d8b33	7bfbdecdf60ef15a0c756194bf6537366bc0274f	review-arm:e45418e0-cd31-4e21-8a0a-70d3cd7ffd58@7bfbdecdf60ef15a0c756194bf6537366bc0274f	tests_ran=337	7bfbdecdf60ef15a0c756194bf6537366bc0274f	commits=1
+2026-12-31T12:07:39Z	gates	2							close_gate=b303faf2-bbe7-4cb1-87c2-33b924c9641d backstop_gate=24afb435-3fa0-4ff1-a411-28cee63797b5 pr_gate=none
