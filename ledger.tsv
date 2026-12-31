@@ -41,3 +41,4 @@
 2026-12-29T15:47:23Z	gates	1							close_gate=6d12748f-7971-45f5-815f-d363be7d56e7 backstop_gate=c245bb34-9494-402d-bf3e-22fdf3cf77e7 pr_gate=0174253e-cf65-4207-ad7d-4b196ab562b7
 2026-12-31T12:13:31Z	open	2						b8b0345924de0868c70164e2296222631dcc8bc0	base=main
 2026-12-31T12:13:38Z	acquire	2	2026-12-30-repair-qontinui-runner-pr-3329					b8b0345924de0868c70164e2296222631dcc8bc0	session=198b29d7-2dc2-469e-80d5-d8bb173a7641 device=bcf4751a worktree=/data/qontinui/agent-worktrees/01a2cc01-8ec2-7a23-92ed-90ba61da3e23/qontinui-runner
+2026-12-31T13:01:03Z	release	2	2026-12-30-repair-qontinui-runner-pr-3329	b8b0345924de0868c70164e2296222631dcc8bc0	d82d869a7fe8d51865b1c4dc1ed4c35ee8c97bdb	review-arm:b806cd1d-23c3-4304-9f5a-0808c1a66c48@0270002d3c60564d7e367668e4cffa7bdb50dcbf	test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s	d82d869a7fe8d51865b1c4dc1ed4c35ee8c97bdb	commits=1 supersedes=3329
