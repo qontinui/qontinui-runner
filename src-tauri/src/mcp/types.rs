@@ -71,8 +71,9 @@ pub fn get_mcp_api_port() -> u16 {
 
 /// Process-global bound runner API port. `0` = not yet bound.
 ///
-/// Set once by `mcp_api::start_server` immediately after the listener binds,
-/// at the same place `app_state.api_port` lands. It exists for readers that
+/// Set by `mcp_api::start_server` immediately after the listener binds, at the
+/// same place `app_state.api_port` lands; an inherited listener's port is set
+/// earlier too, when it is adopted at boot. It exists for readers that
 /// have no `app_state`: the install-interception shim's terminal env-seam
 /// (`TerminalManager::create` → `TerminalSession::spawn` does not carry it),
 /// and the health monitor's `/livez` self-probe, which runs on its own OS
@@ -84,15 +85,16 @@ pub fn get_mcp_api_port() -> u16 {
 /// the wrong one to dial.
 static BOUND_PORT: AtomicU16 = AtomicU16::new(0);
 
-/// Record the actually-bound runner API port. Called from `mcp_api.rs` right
-/// after `app_state.api_port.store(...)`.
+/// Record the actually-bound runner API port. Called from `mcp_api/serve.rs`
+/// right after `app_state.api_port.store(...)`, and earlier, at adoption, when
+/// the listener was inherited.
 ///
 /// This is the plain atomic store its name says, and nothing else. The
 /// OUT-of-process breadcrumb (plan
 /// `2026-07-17-universal-coord-device-identity-for-any-session` §4) is
-/// published one line later by the only production caller, the bind-success
-/// arm of `mcp_api::start_server`, together with the per-port loopback
-/// handshake key path the record must name. With no side effect here, the bin
+/// published by `mcp_api::serve::record_api_listener` a few lines after its
+/// call to this, together with the per-port loopback handshake key path the
+/// record must name. With no side effect here, the bin
 /// crate's unit tests can call this with synthetic ports safely. See
 /// `qontinui_runner_lib::runner_breadcrumb`.
 pub fn set_bound_port(port: u16) {
