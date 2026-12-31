@@ -194,6 +194,11 @@ pub struct RecordEvidence {
     /// The record's `sessionId`: which Claude Code session this process is
     /// running now (a `/clear` or `/resume` moves it). `None` when absent.
     pub session_id: Option<String>,
+    /// Was the record shown to belong to the live process, by `procStart` or
+    /// by `startedAt`? `false` when neither could be compared, so the record is
+    /// accepted on its pid alone. That is good enough for a report, but not for
+    /// [`wind_down_record`].
+    pub identity_checked: bool,
 }
 
 /// A live `claude` pid whose record should be read, with the start time the
@@ -343,10 +348,33 @@ pub fn classify_from_record(reading: &RecordReading, now_ms: i64) -> Activity {
 /// question is waiting on a human (its `waitingFor` field says which), and a
 /// session blocked on a human is not finished. Anything that is not a parsed
 /// record is [`RecordStatus::Unknown`].
-pub fn wind_down_record(reading: &RecordReading, now_ms: i64) -> SessionRecord {
+///
+/// So is a record that is not provably about the session being judged, WHATEVER
+/// its status:
+///
+/// - `bound_session` is the session the runner has bound to the process, and
+///   the one whose `finished` the verdict reads. A record that names another
+///   one (the operator ran `/clear` or `/resume`, and the binding has not
+///   followed) says nothing about it, and `/exit` would reach the other session.
+///   A record that names none is let through here. Its transcript cannot be
+///   located, so it has no message age and is never eligible.
+/// - A record accepted on its pid alone
+///   ([`RecordEvidence::identity_checked`]) may be an earlier process's.
+pub fn wind_down_record(
+    reading: &RecordReading,
+    bound_session: Option<&str>,
+    now_ms: i64,
+) -> SessionRecord {
     let RecordReading::Parsed(ev) = reading else {
         return SessionRecord::UNKNOWN;
     };
+    let other_session = matches!(
+        (ev.session_id.as_deref(), bound_session),
+        (Some(recorded), Some(bound)) if !recorded.eq_ignore_ascii_case(bound)
+    );
+    if other_session || !ev.identity_checked {
+        return SessionRecord::UNKNOWN;
+    }
     let status = match ev.status.as_str() {
         "idle" if classify_from_record(reading, now_ms) == Activity::Idle => RecordStatus::Idle,
         "waiting" => RecordStatus::Waiting,
@@ -385,6 +413,8 @@ fn parse_record(bytes: &str, pid: u32) -> Result<(RawRecord, RecordEvidence), ()
         status_updated_at_ms: raw.status_updated_at,
         last_message_ms: None,
         session_id: raw.session_id.clone(),
+        // `read_one` decides it, once it has compared the start times.
+        identity_checked: false,
     };
     Ok((raw, evidence))
 }
@@ -830,12 +860,16 @@ fn read_one(
         };
         // A body that does not parse is only decisive when nothing else names
         // this pid — see the `let Some(..) else` below.
-        let Ok((raw, ev)) = parse_record(&body, live.pid) else {
+        let Ok((raw, mut ev)) = parse_record(&body, live.pid) else {
             unreadable = true;
             continue;
         };
         match identity_of(&raw, live, proc_start) {
-            Identity::Same | Identity::Unchecked => parsed.push((dir.as_path(), raw, ev)),
+            Identity::Same => {
+                ev.identity_checked = true;
+                parsed.push((dir.as_path(), raw, ev));
+            }
+            Identity::Unchecked => parsed.push((dir.as_path(), raw, ev)),
             Identity::Earlier => reused = true,
             Identity::Later => late = true,
         }
@@ -1166,6 +1200,7 @@ mod tests {
             status_updated_at_ms: status_age_min.map(|m| NOW - m * MIN),
             last_message_ms: msg_age_min.map(|m| NOW - m * MIN),
             session_id: None,
+            identity_checked: true,
         })
     }
 
@@ -1648,7 +1683,8 @@ mod tests {
         };
         let with = |pid: u32, status: &str, extra: &str| {
             format!(
-                r#"{{"pid":{pid},"sessionId":"s{pid}","cwd":"{cwd}","status":"{status}","statusUpdatedAt":{}{extra}}}"#,
+                r#"{{"pid":{pid},"sessionId":"s{pid}","cwd":"{cwd}","status":"{status}","startedAt":{},"statusUpdatedAt":{}{extra}}}"#,
+                NOW - 700 * MIN,
                 NOW - 600 * MIN
             )
         };
@@ -1674,9 +1710,15 @@ mod tests {
         )
         .unwrap();
 
-        let pids: Vec<LivePid> = (30..=38).map(live).collect();
-        let readings = read_records(&[dir], &pids, &no_proc, RecordDepth::WindDown).by_pid;
-        let record = |pid: u32| wind_down_record(&readings[&pid], NOW);
+        let pids: Vec<LivePid> = (30..=38)
+            .map(|pid| LivePid {
+                pid,
+                process_started_ms: Some(NOW - 700 * MIN),
+            })
+            .collect();
+        let readings = read_records(&[dir.clone()], &pids, &no_proc, RecordDepth::WindDown).by_pid;
+        let record =
+            |pid: u32| wind_down_record(&readings[&pid], Some(format!("s{pid}").as_str()), NOW);
         assert_eq!(
             record(30),
             SessionRecord {
@@ -1699,6 +1741,15 @@ mod tests {
                 last_message_ms: None,
             }
         );
+        // The same idle record, when the process's start is not known: it is
+        // accepted on its pid alone, so the wind-down verdict does not use it,
+        // while the activity report still does.
+        let unchecked = read_records(&[dir], &[live(30)], &no_proc, RecordDepth::WindDown).by_pid;
+        assert_eq!(
+            wind_down_record(&unchecked[&30], Some("s30"), NOW),
+            SessionRecord::UNKNOWN
+        );
+        assert_eq!(classify_from_record(&unchecked[&30], NOW), Activity::Idle);
         // The activity report still never pays an idle record's tail read.
         let activity = read_records(
             &[root.path().join(".claude")],
@@ -1724,9 +1775,44 @@ mod tests {
             RecordReading::Unparseable,
         ] {
             assert_eq!(
-                wind_down_record(&reading, NOW),
+                wind_down_record(&reading, Some("s"), NOW),
                 SessionRecord::UNKNOWN,
                 "{reading:?}"
+            );
+        }
+    }
+
+    /// A record of another session than the one bound to the process is
+    /// unknown whatever its status: `shell` too, because a reader may let that
+    /// word give way.
+    #[test]
+    fn wind_down_record_of_another_session_is_unknown() {
+        let of = |status: &str, recorded: Option<&str>| {
+            let RecordReading::Parsed(mut ev) = parsed(status, Some(60), Some(60)) else {
+                unreachable!()
+            };
+            ev.session_id = recorded.map(str::to_string);
+            RecordReading::Parsed(ev)
+        };
+        for status in ["idle", "waiting", "busy", "shell"] {
+            assert_eq!(
+                wind_down_record(&of(status, Some("s2")), Some("s1"), NOW),
+                SessionRecord::UNKNOWN,
+                "{status}"
+            );
+        }
+        // The controls: the same session (ids are compared without case), and
+        // a pair with one side not stated, which cannot disagree.
+        for (recorded, bound) in [
+            (Some("ab-1"), Some("ab-1")),
+            (Some("AB-1"), Some("ab-1")),
+            (None, Some("ab-1")),
+            (Some("ab-1"), None),
+        ] {
+            assert_eq!(
+                wind_down_record(&of("idle", recorded), bound, NOW).status,
+                RecordStatus::Idle,
+                "{recorded:?} / {bound:?}"
             );
         }
     }
@@ -1760,15 +1846,19 @@ mod tests {
             "released on unwind"
         );
 
+        // The read ends only when `release` is dropped, so it cannot win the
+        // race against the deadline on a loaded machine.
         static SLOW: AtomicBool = AtomicBool::new(false);
-        let got = read_records_bounded(&SLOW, std::time::Duration::from_millis(20), || {
-            std::thread::sleep(std::time::Duration::from_millis(300));
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let got = read_records_bounded(&SLOW, std::time::Duration::from_millis(20), move || {
+            let _ = held.recv();
             HashMap::new()
         })
         .await;
         assert_eq!(got, Err(RecordReadMiss::TimedOut));
         // The abandoned read still holds the flag until it ends.
         assert!(SLOW.load(std::sync::atomic::Ordering::SeqCst));
+        drop(release);
     }
 
     #[test]
