@@ -1,0 +1,254 @@
+{
+ "schema": "lane-resolution-packet/1",
+ "signed": [
+  "code-reviewer subagent started by session c0cac16d-7d31-4635-8021-d712096d85c2",
+  "code-reviewer"
+ ],
+ "repo": "qontinui/qontinui-runner",
+ "onto": "b8b0345924de0868c70164e2296222631dcc8bc0",
+ "head": "eb7f62eecf06071bde2191d166d00a8cfb4be53a",
+ "released_head": "3610ce74260e6c02a4658ee7ecb1a9a90205adb2",
+ "commits": [
+  {
+   "released": "ada2154c7052b01c99ef39db508faa5d12335f2a",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "resolved": "5288cca915170c52c5eda97f6c4dd3576033ef7e"
+  },
+  {
+   "released": "1763db9fa45b2fb0de0df6db971eefe89546748d",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "resolved": "b26e7c081474ec5817205ae67598f032ebf57b5d"
+  },
+  {
+   "released": "0f9032169cebeb2944146689297c62c3d99e9ba1",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "resolved": "f33f33c904c90b9ba754b1917ab757857b6f26a4"
+  },
+  {
+   "released": "c9728ae62b9f1e802ac559222f9463ff8560e5a6",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "resolved": "855bc848991284dc84f160c3cc61a408be589828"
+  },
+  {
+   "released": "5459b2786094df01f56463a81f122c11fbc24e78",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "resolved": "c858359d276b97931dc452a69a326cd8a468c718"
+  },
+  {
+   "released": "a52f783df92feeb972909e5f0369c8f718e59d27",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "resolved": "fe93a0bc4c389c5cc08aa66c460d3dc411abb8b1"
+  },
+  {
+   "released": "ec17acd0afd51f6576d2cb608cdc51c9d75c7ecf",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "resolved": "e20a0c3beda3599e3b7aef33c21f2ae2a4322c01"
+  },
+  {
+   "released": "09d61e0d47abb9ab3e640ace1cdbfb1f980ddb4d",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "resolved": "ea40c2489f7490263d9da2f20234bcee24baa4d3"
+  },
+  {
+   "released": "3610ce74260e6c02a4658ee7ecb1a9a90205adb2",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "resolved": "eb7f62eecf06071bde2191d166d00a8cfb4be53a"
+  }
+ ],
+ "tools_commit": "726253b863ba45cf4bd92da70cf05a1947e5d2a8",
+ "markers": [],
+ "generated": {},
+ "read_beside": {},
+ "not_regenerated": [],
+ "items": [
+  {
+   "id": "f10fc6c9ce91d158",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "5288cca915170c52c5eda97f6c4dd3576033ef7e",
+   "state": "accepted",
+   "test": "src-tauri/src/session/structured_exit.rs::the_waiter_asks_whether_the_session_had_finished (pins that the waiter passes this `lifecycle`, so the crate does not compile without the line; it does not notice when the line itself finds no store)"
+  },
+  {
+   "id": "49846ec4983d21e4",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "5288cca915170c52c5eda97f6c4dd3576033ef7e",
+   "state": "accepted",
+   "test": "src-tauri/src/session/structured_exit.rs::the_waiter_asks_whether_the_session_had_finished (fails when the question is gone, when it is asked with another store or id, and when the answer is changed on its way into the field)"
+  },
+  {
+   "id": "322a6e68479712f2",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/session/failure_recovery.rs",
+   "commit": "5288cca915170c52c5eda97f6c4dd3576033ef7e",
+   "state": "accepted",
+   "test": "none: a doc comment; the behaviour it states is covered by src-tauri/src/session/structured_exit.rs::a_crash_does_not_bring_back_a_finished_session"
+  },
+  {
+   "id": "b2071279f502df04",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/session/failure_recovery.rs",
+   "commit": "5288cca915170c52c5eda97f6c4dd3576033ef7e",
+   "state": "accepted",
+   "test": "src-tauri/src/session/failure_recovery/tests.rs::a_typed_failure_names_the_exit_that_follows_it (does not compile without the line, E0063; up to commit 4 the test stands in failure_recovery.rs)"
+  },
+  {
+   "id": "425d416ed761cb6f",
+   "kind": "conflict",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/session/mod.rs",
+   "commit": "5288cca915170c52c5eda97f6c4dd3576033ef7e",
+   "state": "accepted",
+   "test": "src-tauri/src/commands/doctor.rs::a_doctor_stop_marks_the_exit_as_requested (imports session::structured_exit, so it does not compile without the declaration; the landed side changed only a comment, which no test covers)"
+  },
+  {
+   "id": "02f5da9a3bbb60e1",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/session/structured_exit.rs",
+   "commit": "5288cca915170c52c5eda97f6c4dd3576033ef7e",
+   "state": "accepted",
+   "test": "src-tauri/src/session/structured_exit.rs::an_unreadable_finished_mark_withholds_the_restart (the module does not compile when either name is missing)"
+  },
+  {
+   "id": "80ff4e99231797f0",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/session/structured_exit.rs",
+   "commit": "5288cca915170c52c5eda97f6c4dd3576033ef7e",
+   "state": "accepted",
+   "test": "src-tauri/src/session/structured_exit.rs::a_crash_does_not_bring_back_a_finished_session and src-tauri/src/session/structured_exit.rs::an_unreadable_finished_mark_withholds_the_restart (the second fails when a poisoned or a missing store reads as not finished, and when a degraded load reads as unknown)"
+  },
+  {
+   "id": "3a6a68d0fdd048dd",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/session/structured_exit.rs",
+   "commit": "5288cca915170c52c5eda97f6c4dd3576033ef7e",
+   "state": "accepted",
+   "test": "src-tauri/src/session/structured_exit.rs::a_crash_does_not_bring_back_a_finished_session and src-tauri/src/session/failure_recovery/tests.rs::a_typed_failure_names_the_exit_that_follows_it (neither compiles without the field)"
+  },
+  {
+   "id": "c5cf28dfd25ac7f6",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/session/structured_exit.rs",
+   "commit": "5288cca915170c52c5eda97f6c4dd3576033ef7e",
+   "state": "accepted",
+   "test": "src-tauri/src/session/structured_exit.rs::a_crash_does_not_bring_back_a_finished_session and src-tauri/src/session/structured_exit.rs::an_unreadable_finished_mark_withholds_the_restart (both fail with the `None` of a plain rebase); src-tauri/src/session/structured_exit.rs::an_unrecognised_crash_is_resumed_once fails when `Some(false)` refuses"
+  },
+  {
+   "id": "94e9f73e8cf98391",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/session/structured_exit.rs",
+   "commit": "5288cca915170c52c5eda97f6c4dd3576033ef7e",
+   "state": "accepted",
+   "test": "src-tauri/src/session/structured_exit.rs::a_crash_does_not_bring_back_a_finished_session (does not compile without the import)"
+  },
+  {
+   "id": "3649a6315f2c4fd8",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/session/structured_exit.rs",
+   "commit": "5288cca915170c52c5eda97f6c4dd3576033ef7e",
+   "state": "accepted",
+   "test": "src-tauri/src/session/structured_exit.rs::an_unrecognised_crash_is_resumed_once (fails when the fixture says `Some(true)` or `None`)"
+  },
+  {
+   "id": "0d6c59459e41dbc7",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/session/structured_exit.rs",
+   "commit": "5288cca915170c52c5eda97f6c4dd3576033ef7e",
+   "state": "accepted",
+   "test": "src-tauri/src/session/structured_exit.rs::a_crash_does_not_bring_back_a_finished_session, src-tauri/src/session/structured_exit.rs::an_unreadable_finished_mark_withholds_the_restart and src-tauri/src/session/structured_exit.rs::the_waiter_asks_whether_the_session_had_finished (each fails on copies in which the behaviour it names is altered)"
+  },
+  {
+   "id": "a4939770e0cd4332",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/session/failure_recovery.rs",
+   "commit": "c858359d276b97931dc452a69a326cd8a468c718",
+   "state": "accepted",
+   "test": "src-tauri/src/session/failure_recovery/tests.rs::a_crash_resume_stands_down_for_another_owner_of_the_session"
+  },
+  {
+   "id": "4b295ac599d5edf5",
+   "kind": "conflict",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/session/failure_recovery.rs",
+   "commit": "c858359d276b97931dc452a69a326cd8a468c718",
+   "state": "accepted",
+   "test": "src-tauri/src/session/failure_recovery/tests.rs::a_waiting_crash_resume_yields_to_the_operator"
+  },
+  {
+   "id": "7c86f2b95a5edbfd",
+   "kind": "conflict",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/session/failure_recovery.rs",
+   "commit": "c858359d276b97931dc452a69a326cd8a468c718",
+   "state": "accepted",
+   "test": "src-tauri/src/session/failure_recovery/tests.rs::a_crash_resume_stands_down_for_another_owner_of_the_session and src-tauri/src/session/failure_recovery/tests.rs::a_waiting_crash_resume_yields_to_the_operator"
+  },
+  {
+   "id": "d475cf6192399d33",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/session/failure_recovery/resume_in_place.rs",
+   "commit": "c858359d276b97931dc452a69a326cd8a468c718",
+   "state": "accepted",
+   "test": "src-tauri/src/session/failure_recovery/tests.rs::a_waiting_crash_resume_yields_to_the_operator (asserts the text) and src-tauri/src/session/failure_recovery/tests.rs::a_crash_resume_stands_down_for_another_owner_of_the_session (compares the constant)"
+  },
+  {
+   "id": "d802d517eab5f87d",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/session/failure_recovery/resume_in_place.rs",
+   "commit": "c858359d276b97931dc452a69a326cd8a468c718",
+   "state": "accepted",
+   "test": "none: a doc comment; the check it describes is covered by src-tauri/src/session/failure_recovery/tests.rs::a_waiting_crash_resume_yields_to_the_operator"
+  },
+  {
+   "id": "c223c69d652fb84d",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/session/failure_recovery/resume_in_place.rs",
+   "commit": "c858359d276b97931dc452a69a326cd8a468c718",
+   "state": "accepted",
+   "test": "src-tauri/src/session/failure_recovery/tests.rs::a_waiting_crash_resume_yields_to_the_operator"
+  },
+  {
+   "id": "f349b1e2b686ebbe",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/session/failure_recovery/tests.rs",
+   "commit": "c858359d276b97931dc452a69a326cd8a468c718",
+   "state": "accepted",
+   "test": "src-tauri/src/session/failure_recovery/tests.rs::a_typed_failure_names_the_exit_that_follows_it (does not compile without the line, E0063, as at the earlier head dabf25d7a4e1)"
+  },
+  {
+   "id": "fa216430c1a31074",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/session/failure_recovery/tests.rs",
+   "commit": "c858359d276b97931dc452a69a326cd8a468c718",
+   "state": "accepted",
+   "test": "src-tauri/src/session/failure_recovery/tests.rs::a_crash_resume_stands_down_for_another_owner_of_the_session"
+  },
+  {
+   "id": "2cd326b00a918a8c",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/session/failure_recovery/tests.rs",
+   "commit": "c858359d276b97931dc452a69a326cd8a468c718",
+   "state": "accepted",
+   "test": "src-tauri/src/session/failure_recovery/tests.rs::a_waiting_crash_resume_yields_to_the_operator"
+  }
+ ]
+}
