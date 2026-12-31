@@ -133,7 +133,7 @@ pub fn context_in_batch(batch: &str) -> Option<Option<ContextReading>> {
         end += line.len();
         if is_boundary(line) {
             compacted = true;
-            since_compaction = &batch[end..];
+            since_compaction = batch.get(end..).unwrap_or_default();
         }
     }
     let turn = since_compaction
