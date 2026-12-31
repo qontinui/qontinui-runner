@@ -152,7 +152,7 @@ fn delivered(path: &[&str]) -> u64 {
 /// coord names the observation lost, and a retry cannot store it before the
 /// migration lands — but counted `not_recorded` under coord's own outcome,
 /// never as delivered. (A `db_unavailable` answer is retried first; see
-/// `a_database_outage_answer_keeps_the_best_effort_budget`.)
+/// the database-outage test below.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_2xx_that_stored_nothing_is_acked_and_counted_by_coords_outcome() {
     let (_d, outbox, coord, rec) = input_rig(Some((
@@ -272,12 +272,13 @@ async fn a_database_outage_answer_keeps_the_best_effort_budget() {
     let abort = Arc::new(AtomicBool::new(false));
     let mut attempts = HashMap::new();
     for attempt in 1..BEST_EFFORT_MAX_ATTEMPTS {
-        let out = push_chain(
+        let out = push_chain_until(
             coord.inner.clone(),
             vec![row.clone()],
             attempts,
             abort.clone(),
             true,
+            None,
         )
         .await;
         assert!(out.succeeded.is_empty(), "kept after attempt {attempt}");
@@ -286,12 +287,13 @@ async fn a_database_outage_answer_keeps_the_best_effort_budget() {
         assert_eq!(out.attempts.get(&key), Some(&attempt));
         attempts = out.attempts;
     }
-    let out = push_chain(
+    let out = push_chain_until(
         coord.inner.clone(),
         vec![row.clone()],
         attempts,
         abort.clone(),
         true,
+        None,
     )
     .await;
     assert_eq!(out.succeeded, vec![key], "ACKed once the budget is spent");
@@ -306,12 +308,13 @@ async fn a_database_outage_answer_keeps_the_best_effort_budget() {
         200,
         r#"{"ok":true,"recorded":true,"outcome":"inserted","session_resolved":true}"#.to_string(),
     ));
-    let out = push_chain(
+    let out = push_chain_until(
         coord.inner.clone(),
         vec![row],
         HashMap::from([(key, 1)]),
         abort,
         true,
+        None,
     )
     .await;
     assert_eq!(out.succeeded, vec![key]);

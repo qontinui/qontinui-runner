@@ -3,209 +3,24 @@
 // `2026-12-29-a-queued-continuation-outcome-is-starved-by-heartbeat-timeouts-and-loses-to-the-stranded-reroute`,
 // Phases 1 and 2). A child of `coord_sync::tests`, so it drives the real drain
 // without growing `coord_sync.rs`. The pure ordering rules have their own tests
-// in `session::drain_order`.
+// in `session::drain_order`; the fake coord and the rig are in
+// `drain_arming_tests`.
+//
+// Name what that change added only INSIDE a test fn, never in a `use` or helper
+// at file level: the arming proof builds this file without the change, minus
+// its test fns.
 
 #![cfg(test)]
 
+use super::drain_arming_tests::{
+    assert_not_starved, count, heartbeats, low_sessions, make_due, queue_outcome, rig,
+    spawn_ruled_coord, state_change, Answer,
+};
 use super::*;
 use crate::session::closeout_spool::CloseoutSpool;
-use crate::session::continuation_outcome_outbox::fake_coord::read_request;
 use crate::session::continuation_outcome_outbox::{self as coo, ContinuationOutcomeRecord};
-use crate::session::drain_order::{ChainKey, FRONT_SHARE};
 use crate::session::launch_consumed_spool::{launch_consumed_lane, spool_launch_consumed};
 use crate::session::spawn_report_spool::{spawn_report_lane, spool_spawn_failed};
-use tokio::io::AsyncWriteExt;
-
-/// How the fake answers one request, chosen from its path.
-#[derive(Clone, Copy)]
-enum Answer {
-    /// Close the connection with no response (no HTTP status).
-    Drop,
-    /// [`Self::Drop`], and open the barrier [`Self::OkAfterDrop`] waits on.
-    DropAndRelease,
-    Ok,
-    OkAfterDrop,
-    OkAfter(Duration),
-    /// A 500.
-    ServerError,
-}
-
-/// Every request path the fake has read, in arrival order.
-type Paths = Arc<Mutex<Vec<String>>>;
-
-/// A raw-TCP coord that records each request's path, then answers as `rule`
-/// says. Raw TCP, because a connection closed with no response is one answer.
-async fn spawn_ruled_coord(
-    rule: impl Fn(&str) -> Answer + Send + Sync + 'static,
-) -> (String, Paths) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let paths: Paths = Arc::default();
-    let seen = paths.clone();
-    let rule = Arc::new(rule);
-    let (release, released) = tokio::sync::watch::channel(false);
-    let release = Arc::new(release);
-    tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let (rule, seen) = (rule.clone(), seen.clone());
-            let (release, mut released) = (release.clone(), released.clone());
-            tokio::spawn(async move {
-                let Some((path, _)) = read_request(&mut sock).await else {
-                    return;
-                };
-                seen.lock().unwrap().push(path.clone());
-                let answer = rule(&path);
-                match answer {
-                    Answer::Drop => return,
-                    Answer::DropAndRelease => {
-                        drop(sock);
-                        let _ = release.send(true);
-                        return;
-                    }
-                    Answer::Ok | Answer::ServerError => {}
-                    Answer::OkAfterDrop => {
-                        let _ = released.wait_for(|open| *open).await;
-                    }
-                    Answer::OkAfter(delay) => tokio::time::sleep(delay).await,
-                }
-                let body = r#"{"consumed":true,"outcome_recorded":"spawned"}"#;
-                let status = match answer {
-                    Answer::ServerError => "500 Internal Server Error",
-                    _ => "200 OK",
-                };
-                let reply = format!(
-                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
-                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = sock.write_all(reply.as_bytes()).await;
-                let _ = sock.shutdown().await;
-            });
-        }
-    });
-    (base, paths)
-}
-
-struct Rig {
-    _dir: tempfile::TempDir,
-    outbox: Arc<OutboxWriter>,
-    coord: CoordSync,
-}
-
-fn rig(base: String) -> Rig {
-    let dir = tempfile::tempdir().unwrap();
-    let outbox = build_outbox(dir.path());
-    let coord = CoordSync::new_for_test(
-        outbox.clone(),
-        base,
-        Duration::from_secs(3600),
-        Duration::from_secs(3600),
-    );
-    Rig {
-        _dir: dir,
-        outbox,
-        coord,
-    }
-}
-
-/// `n` session ids in ascending order, all below any real uuid v5 lane.
-fn low_sessions(n: usize) -> Vec<Uuid> {
-    (1..=n as u128).map(Uuid::from_u128).collect()
-}
-
-/// Queue one heartbeat for each session. One machine id for every call, as in
-/// production: `seq` counts per (machine, session), and the drain keys rows by
-/// (session, seq).
-fn heartbeats(outbox: &OutboxWriter, sessions: &[Uuid]) {
-    let m = Uuid::from_u128(0x0dec_1a55);
-    let events = sessions
-        .iter()
-        .map(|sid| {
-            crate::session::local_store::OutboxEvent::new(
-                m,
-                *sid,
-                SessionEventKind::Heartbeat,
-                json!({}),
-            )
-        })
-        .collect();
-    outbox.record_batch(events).unwrap();
-}
-
-/// Queue one `spawned` outcome on its gate's real lane, as production does.
-fn queue_outcome(outbox: &Arc<OutboxWriter>, gate: Uuid) -> Uuid {
-    coo::ContinuationOutcomeOutbox::new(outbox.clone(), Uuid::new_v4())
-        .enqueue(&ContinuationOutcomeRecord {
-            gate_id: gate,
-            device_id: Uuid::new_v4(),
-            outcome: "spawned".into(),
-            detail: None,
-            claude_code_session_id: None,
-            dispatched_at: None,
-        })
-        .unwrap();
-    coo::lane(gate)
-}
-
-fn count(paths: &Paths, needle: &str) -> usize {
-    paths
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|p| p.contains(needle))
-        .count()
-}
-
-/// The incident's shape: 120 sessions sort before the lane, the first one's
-/// heartbeat gets no HTTP answer, and the rest are held until that happened.
-/// `queue` puts one dispatch report on its real lane and returns the lane and
-/// the request path coord must see exactly once in the tick.
-async fn assert_not_starved(queue: impl FnOnce(&Arc<OutboxWriter>) -> (Uuid, String)) {
-    let _amb = crate::test_env::isolated_ambient();
-    let sessions = low_sessions(120);
-    let first = format!("/sessions/{}", sessions[0]);
-    let (base, paths) = spawn_ruled_coord(move |path| {
-        if path == first {
-            Answer::DropAndRelease
-        } else if path.starts_with("/sessions/") {
-            Answer::OkAfterDrop
-        } else {
-            Answer::Ok
-        }
-    })
-    .await;
-    let r = rig(base);
-    heartbeats(&r.outbox, &sessions);
-    let (lane, route) = queue(&r.outbox);
-    assert!(
-        lane > *sessions.last().unwrap(),
-        "precondition: the lane sorts after every session"
-    );
-
-    let mut state = DrainState::default();
-    drain_tick(&r.coord.inner, &mut state).await;
-
-    assert_eq!(
-        count(&paths, &format!("/sessions/{}", sessions[0])),
-        1,
-        "precondition: the failing heartbeat was attempted"
-    );
-    assert_eq!(
-        count(&paths, &route),
-        1,
-        "one heartbeat that got no HTTP answer kept {route} from being attempted"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn one_heartbeat_timeout_does_not_starve_an_outcome_lane() {
-    assert_not_starved(|outbox| {
-        let gate = Uuid::new_v4();
-        let lane = queue_outcome(outbox, gate);
-        (lane, format!("/coord/gates/{gate}/continuation-consumed"))
-    })
-    .await;
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_heartbeat_timeout_does_not_starve_a_launch_consumed_ack() {
@@ -235,21 +50,6 @@ async fn one_heartbeat_timeout_does_not_starve_a_spawn_failed_report() {
     .await;
 }
 
-/// Every backed-off lane is due now, so a test drives ticks without waiting out
-/// the real backoff.
-fn make_due(state: &mut DrainState) {
-    for r in state.retry.values_mut() {
-        r.next_attempt_at = Instant::now();
-    }
-}
-
-fn session_key(id: Uuid) -> Option<ChainKey> {
-    Some(ChainKey {
-        keepalive: false,
-        session_id: id,
-    })
-}
-
 /// The outage bound holds with report lanes at the front: an unreachable coord
 /// with 20 outcome lanes and 100 heartbeats costs one pool of connections, half
 /// of it left to the sessions.
@@ -270,7 +70,10 @@ async fn an_unreachable_coord_is_bounded_with_outcome_lanes_queued() {
         issued <= MAX_CONCURRENT_PUSH_CHAINS,
         "an unreachable coord must not fan out: {issued} connections"
     );
-    assert_eq!(count(&paths, "/continuation-consumed"), FRONT_SHARE);
+    assert_eq!(
+        count(&paths, "/continuation-consumed"),
+        crate::session::drain_order::FRONT_SHARE
+    );
     assert!(
         count(&paths, "/sessions/") >= 1,
         "the sessions kept a share"
@@ -297,7 +100,13 @@ async fn a_chain_polled_after_the_abort_does_not_move_the_cursor() {
     drain_tick(&r.coord.inner, &mut state).await;
     let issued = paths.lock().unwrap().len();
     assert!((1..=MAX_CONCURRENT_PUSH_CHAINS).contains(&issued));
-    assert_eq!(state.cursor, session_key(sessions[issued - 1]));
+    assert_eq!(
+        state.cursor,
+        Some(crate::session::drain_order::ChainKey {
+            keepalive: false,
+            session_id: sessions[issued - 1]
+        })
+    );
 }
 
 /// A lane that was tried and failed is not starved: its row is pending and
@@ -439,7 +248,10 @@ async fn a_cursor_whose_session_has_gone_does_not_reset_the_rotation() {
     heartbeats(&r.outbox, &sessions[..10]);
     heartbeats(&r.outbox, &sessions[20..]);
     let mut state = DrainState {
-        cursor: session_key(sessions[19]),
+        cursor: Some(crate::session::drain_order::ChainKey {
+            keepalive: false,
+            session_id: sessions[19],
+        }),
         ..DrainState::default()
     };
     drain_tick(&r.coord.inner, &mut state).await;
@@ -451,16 +263,9 @@ async fn a_cursor_whose_session_has_gone_does_not_reset_the_rotation() {
     assert_eq!(count(&paths, &sessions[20].to_string()), 1);
 }
 
-/// How long the slow fake takes over each push, and the budget its ticks get.
+/// How long the slow fake takes over each push, and the budget a test sets.
 const SLOW_PUSH: Duration = Duration::from_millis(400);
 const SMALL_BUDGET: Duration = Duration::from_millis(500);
-
-/// A [`rig`] whose ticks get [`SMALL_BUDGET`].
-fn budget_rig(base: String) -> Rig {
-    let mut r = rig(base.clone());
-    r.coord = CoordSync::new_for_test_with_tick_budget(r.outbox.clone(), base, SMALL_BUDGET);
-    r
-}
 
 fn retry_due_now(failures: u32, serving_failures: u32) -> SessionRetry {
     SessionRetry {
@@ -478,7 +283,8 @@ fn retry_due_now(failures: u32, serving_failures: u32) -> SessionRetry {
 async fn a_slow_tick_ends_on_its_budget_and_the_next_one_serves_a_new_outcome() {
     let _amb = crate::test_env::isolated_ambient();
     let (base, paths) = spawn_ruled_coord(|_| Answer::OkAfter(SLOW_PUSH)).await;
-    let r = budget_rig(base);
+    let mut r = rig(base);
+    Arc::get_mut(&mut r.coord.inner).unwrap().tick_budget = SMALL_BUDGET;
     heartbeats(&r.outbox, &low_sessions(60));
 
     let mut state = DrainState::default();
@@ -519,7 +325,8 @@ async fn a_slow_tick_ends_on_its_budget_and_the_next_one_serves_a_new_outcome() 
 async fn a_budget_stop_is_no_failure_and_the_rotation_resumes() {
     let _amb = crate::test_env::isolated_ambient();
     let (base, paths) = spawn_ruled_coord(|_| Answer::OkAfter(SLOW_PUSH)).await;
-    let r = budget_rig(base);
+    let mut r = rig(base);
+    Arc::get_mut(&mut r.coord.inner).unwrap().tick_budget = SMALL_BUDGET;
     let sessions = low_sessions(60);
     let (midway, unstarted) = (sessions[0], sessions[59]);
     let m = Uuid::new_v4();
@@ -563,7 +370,13 @@ async fn a_budget_stop_is_no_failure_and_the_rotation_resumes() {
         .iter()
         .take_while(|s| count(&paths, &s.to_string()) > 0)
         .count();
-    assert_eq!(state.cursor, session_key(sessions[reached - 1]));
+    assert_eq!(
+        state.cursor,
+        Some(crate::session::drain_order::ChainKey {
+            keepalive: false,
+            session_id: sessions[reached - 1]
+        })
+    );
     let before = paths.lock().unwrap().len();
     drain_tick(&r.coord.inner, &mut state).await;
     let next: HashSet<String> = paths.lock().unwrap()[before..]
@@ -595,55 +408,6 @@ async fn a_tick_inside_its_budget_is_unchanged() {
     assert!(!tick.outage);
     assert!(state.retry.is_empty());
     assert!(r.outbox.pending().unwrap().is_empty());
-}
-
-fn state_change(outbox: &OutboxWriter, session: Uuid) {
-    outbox
-        .record(
-            Uuid::from_u128(0x0dec_1a55),
-            session,
-            SessionEventKind::StateChange,
-            json!({ "state": "active" }),
-        )
-        .unwrap();
-}
-
-/// Unrelated blips do not add up: every row fails once and is delivered on the
-/// next try, so the session makes progress between any two failures and is never
-/// quarantined, however many there are.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn failures_with_progress_between_them_never_quarantine() {
-    let _amb = crate::test_env::isolated_ambient();
-    let hits = std::sync::atomic::AtomicUsize::new(0);
-    // Fail, succeed, fail, ...: each tick delivers the last tick's failed row,
-    // then fails on the new one.
-    let (base, paths) = spawn_ruled_coord(move |_| {
-        if hits.fetch_add(1, Ordering::Relaxed).is_multiple_of(2) {
-            Answer::ServerError
-        } else {
-            Answer::Ok
-        }
-    })
-    .await;
-    let r = rig(base);
-    let session = Uuid::from_u128(1);
-    let mut state = DrainState::default();
-    let ticks = QUARANTINE_AFTER_SERVING_FAILURES as usize + 4;
-    for tick in 0..ticks {
-        state_change(&r.outbox, session);
-        make_due(&mut state);
-        drain_tick(&r.coord.inner, &mut state).await;
-        assert!(
-            state.quarantined.is_empty(),
-            "quarantined at tick {tick} though every row was delivered on its second try"
-        );
-    }
-    assert_eq!(
-        state.retry[&session].serving_failures, 1,
-        "each failure starts a fresh count"
-    );
-    assert_eq!(paths.lock().unwrap().len(), 2 * ticks - 1);
-    assert_eq!(pending_of(&r.outbox, session).len(), 1);
 }
 
 /// Delivering a row that could never block is no progress: the head row still

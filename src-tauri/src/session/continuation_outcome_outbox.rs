@@ -2128,7 +2128,7 @@ mod tests {
         json!({
             "consumed": false,
             "outcome_recorded": null,
-            "refused": MISROUTED_SESSION_ABANDONED,
+            "refused": "misrouted_session_abandoned",
         })
         .to_string()
     }
