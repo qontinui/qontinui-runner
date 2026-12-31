@@ -2713,6 +2713,123 @@ ALTER SEQUENCE coord.alerts_id_seq OWNED BY coord.alerts.id;
 
 
 --
+-- Name: arming_proof_results; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.arming_proof_results (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    client_proof_id uuid NOT NULL,
+    "position" integer NOT NULL,
+    seam_class text NOT NULL,
+    arming_test text,
+    enters_via text,
+    verdict text NOT NULL,
+    settled_by text NOT NULL,
+    head_outcome text,
+    head_runs integer NOT NULL,
+    revert_outcome text,
+    revert_runs integer NOT NULL,
+    revert_tier text,
+    outcome_copied boolean NOT NULL,
+    CONSTRAINT arming_proof_results_arming_test_bytes_check CHECK (((octet_length(arming_test) >= 1) AND (octet_length(arming_test) <= 300))),
+    CONSTRAINT arming_proof_results_arming_test_shape_check CHECK (((arming_test !~ '^[/~]'::text) AND (arming_test !~ '^[A-Za-z]:([^:]|$)'::text) AND (arming_test !~ '@/'::text) AND (arming_test !~ '[\n\v\f\r\u0085\u2028\u2029]'::text))),
+    CONSTRAINT arming_proof_results_enters_via_bytes_check CHECK (((octet_length(enters_via) >= 1) AND (octet_length(enters_via) <= 300))),
+    CONSTRAINT arming_proof_results_enters_via_shape_check CHECK (((enters_via !~ '^[/~]'::text) AND (enters_via !~ '^[A-Za-z]:([^:]|$)'::text) AND (enters_via !~ '@/'::text) AND (enters_via !~ '[\n\v\f\r\u0085\u2028\u2029]'::text))),
+    CONSTRAINT arming_proof_results_head_outcome_check CHECK ((head_outcome = ANY (ARRAY['GREEN'::text, 'RED'::text, 'RED_BY_COMPILE'::text, 'NOT_ONE'::text, 'UNAVAILABLE'::text]))),
+    CONSTRAINT arming_proof_results_head_outcome_iff_runs_check CHECK (((head_outcome IS NULL) = (head_runs = 0))),
+    CONSTRAINT arming_proof_results_head_runs_check CHECK (((head_runs >= 0) AND (head_runs <= 2))),
+    CONSTRAINT arming_proof_results_position_check CHECK (("position" >= 0)),
+    CONSTRAINT arming_proof_results_revert_outcome_check CHECK ((revert_outcome = ANY (ARRAY['GREEN'::text, 'RED'::text, 'RED_BY_COMPILE'::text, 'NOT_ONE'::text, 'UNAVAILABLE'::text]))),
+    CONSTRAINT arming_proof_results_revert_outcome_iff_runs_check CHECK (((revert_outcome IS NULL) = (revert_runs = 0))),
+    CONSTRAINT arming_proof_results_revert_runs_check CHECK (((revert_runs >= 0) AND (revert_runs <= 6))),
+    CONSTRAINT arming_proof_results_revert_tier_check CHECK ((revert_tier = ANY (ARRAY['plain'::text, 'd'::text, 'e'::text]))),
+    CONSTRAINT arming_proof_results_revert_tier_iff_runs_check CHECK (((revert_tier IS NULL) = (revert_runs = 0))),
+    CONSTRAINT arming_proof_results_seam_class_check CHECK ((seam_class = ANY (ARRAY['gate'::text, 'sentinel'::text, 'sweep_narrowing'::text, 'convention'::text, 'detect_deliver'::text, 'counter'::text, 'library'::text]))),
+    CONSTRAINT arming_proof_results_settled_by_check CHECK ((settled_by = ANY (ARRAY['counter'::text, 'probe'::text, 'library'::text, 'setup'::text, 'reach'::text, 'static'::text, 'head'::text, 'control'::text, 'no_production_hunk'::text, 'revert'::text, 'rerun'::text, 'error'::text]))),
+    CONSTRAINT arming_proof_results_verdict_check CHECK ((verdict = ANY (ARRAY['ARMED'::text, 'INERT_OR_VACUOUS'::text, 'UNKNOWN'::text])))
+);
+
+
+--
+-- Name: TABLE arming_proof_results; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.arming_proof_results IS 'One row per symbol an arming proof proved. Deleted with its proof.';
+
+
+--
+-- Name: COLUMN arming_proof_results.settled_by; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.arming_proof_results.settled_by IS 'The step of the proof that settled this symbol. Read it before the verdict: INERT_OR_VACUOUS shows an inert test only where revert_outcome is GREEN. Count every other such row apart by this column, never as an inert test.';
+
+
+--
+-- Name: COLUMN arming_proof_results.head_outcome; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.arming_proof_results.head_outcome IS 'What the first run at the unchanged head did. A row settled by rerun holds GREEN: the second head run was the one that differed. head_runs counts neither reach runs nor control runs.';
+
+
+--
+-- Name: COLUMN arming_proof_results.revert_outcome; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.arming_proof_results.revert_outcome IS 'What the last reverted run did; revert_tier names the tree it ran on. NULL exactly when revert_runs = 0. RED_BY_COMPILE reads as unknown: the test did not run without the change.';
+
+
+--
+-- Name: COLUMN arming_proof_results.outcome_copied; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.arming_proof_results.outcome_copied IS 'True when this symbol shared another symbol''s proof and did not run itself. Count executed outcomes over the rows where it is false.';
+
+
+--
+-- Name: arming_proofs; Type: TABLE; Schema: coord; Owner: -
+--
+
+CREATE TABLE coord.arming_proofs (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    tenant_id uuid NOT NULL,
+    client_proof_id uuid NOT NULL,
+    repo text NOT NULL,
+    head_sha text NOT NULL,
+    base_sha text,
+    session_id uuid,
+    device_id uuid,
+    agent_id uuid,
+    measured_at timestamp with time zone NOT NULL,
+    proof_verdict text NOT NULL,
+    symbols integer NOT NULL,
+    discharged integer NOT NULL,
+    results integer NOT NULL,
+    recorded_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT arming_proofs_base_sha_shape_check CHECK ((base_sha ~ '^[0-9a-f]{40}$'::text)),
+    CONSTRAINT arming_proofs_head_sha_shape_check CHECK ((head_sha ~ '^[0-9a-f]{40}$'::text)),
+    CONSTRAINT arming_proofs_nonnegative_check CHECK (((discharged >= 0) AND (results >= 0))),
+    CONSTRAINT arming_proofs_proof_verdict_check CHECK ((proof_verdict = ANY (ARRAY['ARMED'::text, 'INERT_OR_VACUOUS'::text, 'UNKNOWN'::text]))),
+    CONSTRAINT arming_proofs_repo_length_check CHECK (((char_length(repo) >= 1) AND (char_length(repo) <= 200))),
+    CONSTRAINT arming_proofs_symbols_sum_check CHECK ((symbols = (discharged + results)))
+);
+
+
+--
+-- Name: TABLE arming_proofs; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON TABLE coord.arming_proofs IS 'One row per arming proof (arming-record.sh prove), including a proof with nothing to prove. Evidence for its own head_sha and no other. Owned by coord: rows are never updated, and are pruned by recorded_at.';
+
+
+--
+-- Name: COLUMN arming_proofs.results; Type: COMMENT; Schema: coord; Owner: -
+--
+
+COMMENT ON COLUMN coord.arming_proofs.results IS 'Symbols the prover proved (symbols minus discharged). 0 = nothing to prove; more than the result rows held = the proof arrived in part.';
+
+
+--
 -- Name: attach_grants; Type: TABLE; Schema: coord; Owner: -
 --
 
@@ -9658,7 +9775,7 @@ CREATE TABLE coord.machine_dispatch_roles (
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
     machine_key text GENERATED ALWAYS AS (((COALESCE((machine_device_id)::text, ''::text) || '/'::text) || COALESCE(lower(ci_host_name), ''::text))) STORED,
     CONSTRAINT ck_machine_dispatch_roles_ci_host_name_canonical CHECK (((ci_host_name IS NULL) OR (ci_host_name ~ '^[\x21-\x7e]+$'::text))),
-    CONSTRAINT ck_machine_dispatch_roles_dispatch_role CHECK ((dispatch_role = ANY (ARRAY['workhorse'::text, 'bench'::text, 'ci_node'::text]))),
+    CONSTRAINT ck_machine_dispatch_roles_dispatch_role CHECK ((dispatch_role = ANY (ARRAY['workhorse'::text, 'testbed'::text, 'ci_node'::text, 'bench'::text]))),
     CONSTRAINT ck_machine_dispatch_roles_one_machine_key CHECK ((num_nonnulls(machine_device_id, ci_host_name) = 1))
 );
 
@@ -9667,7 +9784,7 @@ CREATE TABLE coord.machine_dispatch_roles (
 -- Name: TABLE machine_dispatch_roles; Type: COMMENT; Schema: coord; Owner: -
 --
 
-COMMENT ON TABLE coord.machine_dispatch_roles IS 'Operator-chosen dispatch role per machine: which lanes coord may dispatch on (workhorse = ci+agent, bench = none, ci_node = ci only). No row means unassigned, which behaves as workhorse. Keyed on the machine (workstation device or un-linked CI host), never on one coord.devices row. ci_host_name is unique case-insensitively via the derived machine_key: upsert with ON CONFLICT ON CONSTRAINT uq_machine_dispatch_roles_machine, and read with key-shaped predicates (machine_key = ''/'' || lower(host), or device::text || ''/''). ci_host_name is printable ASCII only. Not coord.devices.role, which is what a process IS and is self-declared. Every write must INSERT the matching coord.machine_dispatch_roles_versions row in the SAME transaction, including the first one.';
+COMMENT ON TABLE coord.machine_dispatch_roles IS 'Operator-chosen dispatch role per machine: which lanes coord may dispatch on (workhorse = ci+agent, testbed = none, kept for hand-driven UI testing, ci_node = ci only). bench is the old name of testbed: same lanes, kept until coord stops writing it. No row means unassigned, which behaves as workhorse. Keyed on the machine (workstation device or un-linked CI host), never on one coord.devices row. ci_host_name is unique case-insensitively via the derived machine_key: upsert with ON CONFLICT ON CONSTRAINT uq_machine_dispatch_roles_machine, and read with key-shaped predicates (machine_key = ''/'' || lower(host), or device::text || ''/''). ci_host_name is printable ASCII only. Not coord.devices.role, which is what a process IS and is self-declared. Every write must INSERT the matching coord.machine_dispatch_roles_versions row in the SAME transaction, including the first one.';
 
 
 --
@@ -27370,6 +27487,22 @@ ALTER TABLE ONLY coord.alerts
 
 
 --
+-- Name: arming_proof_results arming_proof_results_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.arming_proof_results
+    ADD CONSTRAINT arming_proof_results_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: arming_proofs arming_proofs_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.arming_proofs
+    ADD CONSTRAINT arming_proofs_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: attach_grants attach_grants_pkey; Type: CONSTRAINT; Schema: coord; Owner: -
 --
 
@@ -34106,6 +34239,13 @@ CREATE INDEX idx_org_user ON auth.team_members USING btree (organization_id, use
 
 
 --
+-- Name: idx_pair_codes_bound_device_newest; Type: INDEX; Schema: auth; Owner: -
+--
+
+CREATE INDEX idx_pair_codes_bound_device_newest ON auth.pair_codes USING btree (bound_device_id, created_at DESC) WHERE (bound_device_id IS NOT NULL);
+
+
+--
 -- Name: idx_pair_codes_bound_device_pending; Type: INDEX; Schema: auth; Owner: -
 --
 
@@ -35027,6 +35167,27 @@ CREATE INDEX idx_alerts_resolved_at ON coord.alerts USING btree (resolved_at) WH
 --
 
 CREATE INDEX idx_alerts_tenant_id ON coord.alerts USING btree (tenant_id) WHERE (tenant_id IS NOT NULL);
+
+
+--
+-- Name: idx_arming_proofs_recorded_at; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_arming_proofs_recorded_at ON coord.arming_proofs USING btree (recorded_at);
+
+
+--
+-- Name: idx_arming_proofs_tenant_measured_at; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_arming_proofs_tenant_measured_at ON coord.arming_proofs USING btree (tenant_id, measured_at DESC);
+
+
+--
+-- Name: idx_arming_proofs_tenant_repo_head; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE INDEX idx_arming_proofs_tenant_repo_head ON coord.arming_proofs USING btree (tenant_id, repo, head_sha);
 
 
 --
@@ -39645,6 +39806,20 @@ CREATE UNIQUE INDEX uq_agent_worktrees_device_client_alloc_repo ON coord.agent_w
 --
 
 CREATE UNIQUE INDEX uq_alerts_active_key ON coord.alerts USING btree (alert_key) WHERE (resolved_at IS NULL);
+
+
+--
+-- Name: uq_arming_proof_results_tenant_proof_position; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_arming_proof_results_tenant_proof_position ON coord.arming_proof_results USING btree (tenant_id, client_proof_id, "position");
+
+
+--
+-- Name: uq_arming_proofs_tenant_client_proof; Type: INDEX; Schema: coord; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_arming_proofs_tenant_client_proof ON coord.arming_proofs USING btree (tenant_id, client_proof_id);
 
 
 --
@@ -46277,6 +46452,14 @@ ALTER TABLE ONLY coord.agent_worktrees
 
 ALTER TABLE ONLY coord.alerts
     ADD CONSTRAINT alerts_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES coord.tenants(tenant_id) ON DELETE SET NULL;
+
+
+--
+-- Name: arming_proof_results arming_proof_results_proof_fkey; Type: FK CONSTRAINT; Schema: coord; Owner: -
+--
+
+ALTER TABLE ONLY coord.arming_proof_results
+    ADD CONSTRAINT arming_proof_results_proof_fkey FOREIGN KEY (tenant_id, client_proof_id) REFERENCES coord.arming_proofs(tenant_id, client_proof_id) ON DELETE CASCADE;
 
 
 --
