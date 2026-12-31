@@ -59,8 +59,8 @@
 //!
 //! This runs inside the existing `cargo test` job, so it needs no workflow
 //! edit. That is convenience rather than necessity, and the original rationale
-//! here overstated it: `ci-integrity.yml` reds any main-based PR that touches a
-//! workflow, but clearing that red is the AUTHOR'S to do — a declaration label,
+//! here overstated it: `ci-integrity.yml` reds a main-based PR with an undeclared
+//! workflow edit, but clearing that red is the AUTHOR'S to do — a declaration label,
 //! and a `Gate-Change:` body line when an existing job surface moves. No
 //! operator override exists or is needed, so an enforcement mechanism living in
 //! `.github/workflows/` could land perfectly well; it would simply carry a
@@ -74,10 +74,9 @@ use std::path::{Path, PathBuf};
 /// Triggers that accept a `paths:` filter and that we hold to the invariant.
 ///
 /// `push` and `pull_request` are the two the rationale above is written for.
-/// `pull_request_target` is included because it is a `pull_request` that runs
-/// the BASE branch's copy of the file — the self-verification argument applies
-/// unchanged, and `ci-integrity.yml` (the repo's gate-integrity guard) is
-/// exactly such a workflow.
+/// `pull_request_target` is included so that a `paths:` filter on it is held to
+/// the same rule, although GitHub does not run the PR's copy of the file there,
+/// so a PR's own edit is not exercised by it. No workflow here uses it today.
 const FILTERED_TRIGGERS: [&str; 3] = ["push", "pull_request", "pull_request_target"];
 
 /// The checkout root (holds `.github/`, `Cargo.lock`, `package.json`),
