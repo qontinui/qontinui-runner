@@ -6,3 +6,4 @@
 2026-12-30T08:22:27Z	gates	1							close_gate=9791b2c5-8b76-46be-8b7a-45b6c8a51c0d backstop_gate=e9820428-39da-46cc-bbca-39bc38876117 pr_gate=none
 2026-12-31T05:09:45Z	acquire	1	2026-12-26-runner-load-sensitive-tests-and-proc-pid-reuse					9b12557597df272192e94538c260012555b4c131	session=a5408c98-9295-4d65-8196-d673854e4734 device=1e89637e worktree=/home/jspinak/Projects/qontinui-root/agent-worktrees/01a2ca7e-96f5-7eb2-a810-b7e562bf9e2c/qontinui-runner
 2026-12-31T05:14:21Z	evict	1	2026-12-26-runner-load-sensitive-tests-and-proc-pid-reuse	9b12557597df272192e94538c260012555b4c131				9b12557597df272192e94538c260012555b4c131	ref= evicted_session=a5408c98-9295-4d65-8196-d673854e4734 left_on=none device=1e89637e worktree=/home/jspinak/Projects/qontinui-root/agent-worktrees/01a2ca7e-96f5-7eb2-a810-b7e562bf9e2c/qontinui-runner
+2026-12-31T05:28:15Z	gates	1							close_gate=149c5db3-76a4-43d1-bfdc-2fdb749ced9d backstop_gate=78f55151-7803-4f2a-b576-6aa194e26a62 pr_gate=none
