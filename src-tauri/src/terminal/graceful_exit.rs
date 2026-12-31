@@ -715,8 +715,8 @@ pub fn alive_in(snapshot: &ProcessSnapshot, id: ProcIdentity) -> bool {
 /// How long one registry read may take before the witness reads UNKNOWN. The
 /// read lists each account's `sessions/` dir and opens only the records of the
 /// pids asked about. Its duration has not been measured; the budget matches
-/// restart-readiness's record read (`RECORD_READ_TIMEOUT`, 3 s), which does
-/// the same work.
+/// restart-readiness's record read (`wind_down_observer::RECORD_READ_TIMEOUT`,
+/// 3 s), which does the same work.
 pub const REGISTRY_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// At most this many registry reads run at once. A read that overran
@@ -5619,6 +5619,7 @@ mod tests {
             status_updated_at_ms: None,
             last_message_ms: None,
             session_id: Some("s".to_string()),
+            identity_checked: true,
         });
         assert_eq!(
             status_from_reading(1, Some(&parsed)),

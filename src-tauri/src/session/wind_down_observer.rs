@@ -44,7 +44,9 @@
 //!   veto on an unsent draft or an open dialog;
 //! - **record** — Claude Code's own `sessions/<pid>.json` status through
 //!   `claude_activity::classify_from_record`, plus the transcript's last
-//!   message time, read off the executor under [`RECORD_READ_TIMEOUT`];
+//!   message time, read off the executor under [`RECORD_READ_TIMEOUT`]. It
+//!   counts only when it is about the session bound to the process
+//!   (`claude_activity::wind_down_record`);
 //! - **children** — `has_live_children` from the pass's own snapshot, passed
 //!   through as the `Option` it already is: `None` (the snapshot never
 //!   enumerated that pid) must reach `eligibility` as `ChildrenUnknown` rather
@@ -232,6 +234,10 @@ pub struct FreshPass {
     /// /restart-readiness`'s activity report does not read them a second
     /// time. Empty when the read missed.
     pub records: HashMap<u32, claude_activity::RecordReading>,
+    /// What the record read left of [`RECORD_READ_TIMEOUT`]. A caller that
+    /// reads more records for the same answer spends this, not a second full
+    /// budget.
+    pub record_read_left: Duration,
     /// Human-readable reasons the pass is incomplete, in the order they were
     /// discovered. `/restart-readiness` renders these verbatim.
     pub unknowns: Vec<String>,
@@ -338,16 +344,20 @@ pub async fn fresh_pass(
     };
 
     let mut records = HashMap::new();
+    let mut record_read_left = RECORD_READ_TIMEOUT;
     let observed = match pass.as_mut() {
         Some(p) => {
+            let read_began = std::time::Instant::now();
             records =
                 read_wind_down_records(wind_down_pids(&p.report, only_session), depth, lane).await;
+            record_read_left = RECORD_READ_TIMEOUT.saturating_sub(read_began.elapsed());
             let now_ms = chrono::Utc::now().timestamp_millis();
+            let record_inputs = wind_down_records(&records, &p.report.terminal_hosted, now_ms);
             observe_and_apply(
                 app,
                 p,
                 &status_fetch.finished_at_by_session_id,
-                &wind_down_records(&records, now_ms),
+                &record_inputs,
                 grace,
             )
         }
@@ -361,6 +371,7 @@ pub async fn fresh_pass(
         status_fetch,
         observed,
         records,
+        record_read_left,
         unknowns,
     }
 }
@@ -541,6 +552,14 @@ static EXECUTOR_RECORD_READ_IN_FLIGHT: std::sync::atomic::AtomicBool =
 static REPORT_RECORD_READ_IN_FLIGHT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// The unlistable-`sessions/`-dir condition as the wind-down reads last logged
+/// it, both lanes together.
+static UNLISTABLE_SESSIONS_LOG: claude_activity::UnlistableLog =
+    claude_activity::UnlistableLog::new(
+        "wind-down",
+        "every session without a record elsewhere reads record_unknown and is never eligible",
+    );
+
 /// The top-level terminal-hosted processes of `report` — the ones a verdict
 /// is computed for — with the census's process start for the record's
 /// identity check. With `only_session`, just that session's process.
@@ -571,20 +590,33 @@ async fn read_wind_down_records(
     lane: RecordReadLane,
 ) -> HashMap<u32, claude_activity::RecordReading> {
     read_wind_down_records_with(lane.flag(), RECORD_READ_TIMEOUT, pids, move |pids| {
-        // An unlistable `sessions/` dir turns every would-be `Missing` into
-        // `Unlisted`, which `wind_down_record` reads as `record_unknown` —
-        // never closable — so `unlistable` needs no handling of its own here.
-        claude_activity::read_records(
+        read_and_log_unlistable(
             &crate::terminal::transcript::find_transcript_config_dirs(
                 &qontinui_runner_lib::cli_profile::claude::PROFILE,
             ),
             &pids,
-            &claude_activity::proc_start_ticks,
             depth,
+            &UNLISTABLE_SESSIONS_LOG,
         )
-        .by_pid
     })
     .await
+}
+
+/// One read of `config_dirs`. An unlistable `sessions/` dir turns every
+/// would-be `Missing` into `Unlisted`, which `wind_down_record` reads as
+/// `record_unknown`, never closable. So the verdicts need no handling of it,
+/// but nothing else says WHY those sessions read unknown: `log` names the dir,
+/// once per transition.
+fn read_and_log_unlistable(
+    config_dirs: &[std::path::PathBuf],
+    pids: &[claude_activity::LivePid],
+    depth: claude_activity::RecordDepth,
+    log: &claude_activity::UnlistableLog,
+) -> HashMap<u32, claude_activity::RecordReading> {
+    let readings =
+        claude_activity::read_records(config_dirs, pids, &claude_activity::proc_start_ticks, depth);
+    log.observe(config_dirs, &readings.unlistable);
+    readings.by_pid
 }
 
 /// [`read_wind_down_records`] with its flag, deadline and reader injected —
@@ -612,14 +644,24 @@ where
     }
 }
 
-/// The wind-down record input for each reading.
+/// The wind-down record input for each reading, judged against the session that
+/// `processes` binds to its pid: the one whose `finished` the verdict reads.
 pub fn wind_down_records(
     readings: &HashMap<u32, claude_activity::RecordReading>,
+    processes: &[LiveClaudeProcess],
     now_ms: i64,
 ) -> HashMap<u32, SessionRecord> {
+    let bound: HashMap<u32, &str> = processes
+        .iter()
+        .filter_map(|p| Some((p.pid, p.session_id.as_deref()?)))
+        .collect();
     readings
         .iter()
-        .map(|(pid, reading)| (*pid, claude_activity::wind_down_record(reading, now_ms)))
+        .map(|(pid, reading)| {
+            let record =
+                claude_activity::wind_down_record(reading, bound.get(pid).copied(), now_ms);
+            (*pid, record)
+        })
         .collect()
 }
 
@@ -1089,6 +1131,7 @@ mod tests {
                     status_updated_at_ms: Some(1),
                     last_message_ms: Some(1),
                     session_id: None,
+                    identity_checked: true,
                 }),
             )]
             .into()
@@ -1109,16 +1152,20 @@ mod tests {
             |_| -> HashMap<u32, claude_activity::RecordReading> { panic!("unwinds") },
         )
         .await;
+        // The read ends only when `release` is dropped, so it cannot win the
+        // race against the deadline on a loaded machine.
+        let (release, held) = std::sync::mpsc::channel::<()>();
         let timed_out = read_wind_down_records_with(
             &SLOW,
             Duration::from_millis(20),
             pids.clone(),
             move |_| {
-                std::thread::sleep(Duration::from_millis(300));
+                let _ = held.recv();
                 idle_reading()
             },
         )
         .await;
+        drop(release);
         let ok =
             read_wind_down_records_with(&OK, Duration::from_secs(5), pids, move |_| idle_reading())
                 .await;
@@ -1137,12 +1184,13 @@ mod tests {
                 },
             )]
             .into();
+            let proc = process(Some("s"), Some("finished"));
             wind_down_for_process(
-                &process(Some("s"), Some("finished")),
+                &proc,
                 &terminal_by_session,
                 &observations,
                 &HashMap::new(),
-                &wind_down_records(readings, 10),
+                &wind_down_records(readings, std::slice::from_ref(&proc), 10),
                 &HashSet::new(),
                 &HashSet::new(),
                 Duration::from_secs(600),
@@ -1160,6 +1208,116 @@ mod tests {
             assert_eq!(reason(readings), Some("record_unknown"), "{what}");
         }
         assert_eq!(reason(&ok), None, "the control: an idle record is eligible");
+    }
+
+    /// The view of a finished session `s` in pane `t`, long past its grace
+    /// period unless `observation` or `record` says otherwise.
+    fn finished_view(
+        observation: TerminalObservation,
+        record: claude_activity::RecordEvidence,
+        now_ms: i64,
+    ) -> WindDownView {
+        let proc = process(Some("s"), Some("finished"));
+        wind_down_for_process(
+            &proc,
+            &[("s".to_string(), "t".to_string())].into(),
+            &[("t".to_string(), observation)].into(),
+            &HashMap::new(),
+            &wind_down_records(
+                &[(proc.pid, claude_activity::RecordReading::Parsed(record))].into(),
+                std::slice::from_ref(&proc),
+                now_ms,
+            ),
+            &HashSet::new(),
+            &HashSet::new(),
+            Duration::from_secs(600),
+            now_ms,
+        )
+        .unwrap()
+    }
+
+    fn idle_record_of(session_id: &str) -> claude_activity::RecordEvidence {
+        claude_activity::RecordEvidence {
+            status: "idle".to_string(),
+            status_updated_at_ms: Some(1_000),
+            last_message_ms: Some(1_000),
+            session_id: Some(session_id.to_string()),
+            identity_checked: true,
+        }
+    }
+
+    const QUIET_PANE: TerminalObservation = TerminalObservation {
+        sideband: Sideband::NeverReported,
+        grid: GridIdle::Idle { since_ms: 1_000 },
+        prompt: PromptScreen::Ready,
+        screen_quiet_since_ms: Some(1_000),
+        last_input_at_ms: None,
+    };
+
+    /// The operator ran `/clear` in a finished session's pane: the binding
+    /// still names the finished `s`, while the process runs `s2`, idle past the
+    /// grace period and never declared finished.
+    #[test]
+    fn an_idle_record_of_another_session_never_makes_a_finished_one_eligible() {
+        let drifted = finished_view(QUIET_PANE, idle_record_of("s2"), 10_000_000);
+        assert_eq!(
+            (drifted.eligibility, drifted.reason),
+            ("ineligible", Some("record_unknown"))
+        );
+        let own = finished_view(QUIET_PANE, idle_record_of("s"), 10_000_000);
+        assert_eq!(own.eligibility, "eligible", "the control: its own record");
+    }
+
+    /// The pane's quiet time and its last input each reach the grace clock.
+    #[test]
+    fn the_screen_quiet_and_input_floors_restart_the_grace_period() {
+        let now_ms = 10_000_000;
+        let recent = now_ms - 1_000;
+        for (what, observation) in [
+            (
+                "screen quiet",
+                TerminalObservation {
+                    screen_quiet_since_ms: Some(recent),
+                    ..QUIET_PANE
+                },
+            ),
+            (
+                "last input",
+                TerminalObservation {
+                    last_input_at_ms: Some(recent),
+                    ..QUIET_PANE
+                },
+            ),
+        ] {
+            let view = finished_view(observation, idle_record_of("s"), now_ms);
+            assert_eq!(
+                (view.eligibility, view.since),
+                ("not_yet", Some(recent)),
+                "{what}"
+            );
+        }
+    }
+
+    /// A `sessions` that cannot be listed is logged by the wind-down's own
+    /// reader, and its pids read unknown.
+    #[test]
+    fn an_unlistable_sessions_dir_is_logged() {
+        static LOG: claude_activity::UnlistableLog =
+            claude_activity::UnlistableLog::new("test", "test");
+        let root = tempfile::tempdir().unwrap();
+        let sessions = root.path().join("sessions");
+        std::fs::write(&sessions, "not a directory").unwrap();
+        let readings = read_and_log_unlistable(
+            &[root.path().to_path_buf()],
+            &[claude_activity::LivePid {
+                pid: 1,
+                process_started_ms: None,
+            }],
+            claude_activity::RecordDepth::WindDown,
+            &LOG,
+        );
+        assert_eq!(readings[&1], claude_activity::RecordReading::Unlisted);
+        assert_eq!(LOG.reported(), vec![sessions]);
     }
 
     #[test]

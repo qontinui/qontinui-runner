@@ -35,7 +35,9 @@
 //! 3. **Claude Code's own record is not `idle` → `Ineligible`** —
 //!    `record_busy`, `record_waiting` (blocked on a human: a permission prompt
 //!    or a question), `record_shell` (a background command), or
-//!    `record_unknown` (absent, unreadable, unrecognised). This is the "is it
+//!    `record_unknown` (absent, unreadable, unrecognised, about another
+//!    session than the one bound to the process, or accepted on its pid alone
+//!    because the process's start could not be verified). This is the "is it
 //!    working?" answer (plan
 //!    `2026-10-23-wind-down-idle-check-mistakes-the-completed-turn-line-for-a-spinner`,
 //!    D3): the typed signal outranks the screen. The rendered grid's
@@ -244,8 +246,9 @@ impl GridBusyEvidence {
 /// Claude Code's own per-process status (`<config-dir>/sessions/<pid>.json`
 /// `status`), reduced to the distinctions a close needs. The runner reads it
 /// in `session::claude_activity`; anything unreadable, absent, unparseable,
-/// ambiguous, from a reused pid or with an unrecognised status word is
-/// [`RecordStatus::Unknown`].
+/// ambiguous, from a reused pid, about another session than the one bound to the
+/// process, from a process whose start could not be verified, or with an
+/// unrecognised status word is [`RecordStatus::Unknown`].
 ///
 /// Measured on Claude Code 2.1.309 (plan
 /// `2026-10-23-wind-down-idle-check-mistakes-the-completed-turn-line-for-a-spinner`,
