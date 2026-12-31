@@ -387,6 +387,9 @@ export function liveSessionIdSet(sessions: readonly unknown[]): Set<string> {
  */
 export type LiveSessionIds = ReadonlySet<string> & { respawning?: ReadonlySet<string> };
 
+/** The live rows, with the sessions the runner is resuming itself, as in {@link LiveSessionIds}. */
+export type LiveSessionRows = LiveClaudeSession[] & { respawning?: ReadonlySet<string> };
+
 function liveSessionIds(rows: readonly unknown[], respawning: readonly string[]): LiveSessionIds {
   const ids = liveSessionIdSet(rows);
   const moving = new Set(respawning.filter((id) => !ids.has(id)));
@@ -508,8 +511,11 @@ async function readInFull(opts: LiveSessionReadOptions): Promise<LiveSessionRead
  * The click gate's read: every live row WITH the pane that holds it — the
  * {@link fetchLiveClaudeSessions} oracle with `withHolders: true`.
  */
-export function fetchLiveClaudeHolders(): Promise<LiveClaudeSession[] | null> {
-  return fetchLiveClaudeSessions({ withHolders: true });
+export async function fetchLiveClaudeHolders(): Promise<LiveSessionRows | null> {
+  const read = await readInFull({ withHolders: true });
+  if (read === null) return null;
+  const { respawning } = read.ids;
+  return respawning ? Object.assign(read.sessions, { respawning }) : read.sessions;
 }
 
 /**
@@ -541,7 +547,7 @@ export async function fetchLiveClaudeSessionIds(): Promise<LiveSessionIds | null
  * partial read must still refuse every session it shows live rather than
  * collapse to `null`, which such a path reads as "go ahead".
  */
-export async function fetchVisibleLiveClaudeSessionIds(): Promise<ReadonlySet<string> | null> {
+export async function fetchVisibleLiveClaudeSessionIds(): Promise<LiveSessionIds | null> {
   const read = await fetchLiveClaudeSessionRead();
   return read?.ids ?? null;
 }

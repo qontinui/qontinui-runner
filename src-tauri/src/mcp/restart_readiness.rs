@@ -830,7 +830,8 @@ pub fn terminal_plane_from(
 /// every terminal id something still carries, read AFTER the pass; `None` (it
 /// could not be read) leaves the field absent, because a row reported with no
 /// terminal is one a reader may resume. A holder pane the pass saw alive, or
-/// running a `claude`, carries its id too, adopted or not.
+/// running a `claude`, carries its id too, adopted or not; a holder census that
+/// failed leaves the field absent as well.
 pub fn attach_dead_open(
     plane: &mut TerminalPlane,
     report: &TrackingHealthReport,
@@ -845,6 +846,7 @@ pub fn attach_dead_open(
         })
         .map(|p| p.pane_id.as_str())
         .collect();
+    let live_ids = live_ids.filter(|_| report.holder_census_error.is_none());
     plane.dead_open = live_ids.map(|live| {
         report
             .tracked_dead
@@ -3037,6 +3039,49 @@ mod tests {
                 .contains("terminal_sessions.unclassified_processes"),
             "{}",
             v.reason
+        );
+    }
+
+    /// A holder outlives its terminal: a pane whose holder is not proven dead,
+    /// or that still runs a `claude`, carries its row's terminal although no
+    /// terminal is registered. A dead, empty pane does not.
+    #[test]
+    fn dead_open_counts_an_unadopted_holder_pane_as_a_live_terminal() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let dead_open = |state: HolderPaneState, claude_pids: Vec<u32>, error: Option<&str>| {
+            let records = [record("s", "t-gone", now_ms)];
+            let mut report = evaluate(
+                &crate::terminal::graceful_exit::PaneLook::image_only(&snap_with(&[], &[], &[])),
+                1,
+                &records,
+                &HashMap::new(),
+                &HashSet::new(),
+                &HashSet::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                now_ms,
+                now_ms,
+                &crate::session::tracking_health::HolderCensus::default(),
+            );
+            let mut pane = holder_census_pane("t-gone", state, None);
+            pane.claude_pids = claude_pids;
+            report.holder_panes = vec![pane];
+            report.holder_census_error = error.map(str::to_string);
+            let mut plane = terminal_plane_from(&report, &records, &HashMap::new(), now_ms);
+            attach_dead_open(&mut plane, &report, Some(&HashSet::new()));
+            plane.dead_open
+        };
+        let live_with =
+            |state, claude_pids| dead_open(state, claude_pids, None).unwrap()[0].terminal_live;
+        assert!(live_with(HolderPaneState::Live, vec![]));
+        assert!(live_with(HolderPaneState::Unknown, vec![]));
+        assert!(live_with(HolderPaneState::Incompatible, vec![]));
+        assert!(live_with(HolderPaneState::Dead, vec![10]));
+        assert!(!live_with(HolderPaneState::Dead, vec![]));
+        assert_eq!(
+            dead_open(HolderPaneState::Dead, vec![], Some("unreadable pane dir")),
+            None,
+            "the holders could not be listed"
         );
     }
 
