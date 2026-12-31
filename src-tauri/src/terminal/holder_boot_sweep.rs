@@ -1205,14 +1205,20 @@ static GLOBAL_STATE_TESTS: Mutex<()> = Mutex::new(());
 /// Test seam: the process-global sweep state, held for one test of a reader
 /// outside this module and back to never-started when dropped.
 #[cfg(test)]
-pub(crate) struct SweepStateForTest(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+pub(crate) struct SweepStateForTest {
+    _serial: std::sync::MutexGuard<'static, ()>,
+    marked: std::cell::RefCell<Vec<String>>,
+}
 
 #[cfg(test)]
 impl SweepStateForTest {
     pub(crate) fn never_started() -> Self {
         let guard = GLOBAL_STATE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
         set_phase(Phase::NotStarted);
-        Self(guard)
+        Self {
+            _serial: guard,
+            marked: Default::default(),
+        }
     }
 
     pub(crate) fn run(&self) {
@@ -1224,6 +1230,7 @@ impl SweepStateForTest {
     }
 
     pub(crate) fn adoption_pending(&self, terminal_id: &str, pending: bool) {
+        self.marked.borrow_mut().push(terminal_id.to_string());
         set_adoption_pending(terminal_id, pending);
     }
 }
@@ -1233,10 +1240,9 @@ impl Drop for SweepStateForTest {
     fn drop(&mut self) {
         set_phase(Phase::NotStarted);
         // A failed assertion must not leave its pane pending for later tests.
-        ADOPTION_PENDING
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        for id in self.marked.borrow().iter() {
+            set_adoption_pending(id, false);
+        }
     }
 }
 

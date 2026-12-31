@@ -44,9 +44,11 @@
 //!    already holds it ([`claim_for_door`], [`live_holder`]);
 //! 1. the id is well-formed, has a lifecycle row, the row is `closed` — or
 //!    `open` with its terminal proven gone: no terminal carries its
-//!    `terminal_id` (`skipped(live_terminal)`), the PTY-holder boot sweep has
-//!    settled (`skipped(holder_sweep_pending)`), and no page restore of it is in
-//!    flight (`skipped(restore_pending)`) — not marked finished, owned by the
+//!    `terminal_id` (`skipped(live_terminal)`, or
+//!    `skipped(terminal_registry_unreadable)`), the PTY-holder boot sweep has
+//!    settled (`skipped(holder_sweep_pending)`), no holder of it may still be
+//!    alive (`skipped(live_holder)`), and no page restore of it is in flight
+//!    (`skipped(restore_pending)`) — not marked finished, owned by the
 //!    claude provider, with a known config dir and a cwd that still exists. The
 //!    row is read again after the claim of step 0, and once more right before
 //!    the spawn ([`classify_now`]): a page opened meanwhile may have restored it;
@@ -250,7 +252,7 @@ struct OpenRowFacts {
     terminal_live: Option<bool>,
     /// A PTY holder outlives the runner, and the sweep leaves one it could not
     /// adopt running with no terminal. True while this terminal's holder may be
-    /// alive.
+    /// alive; read only when the two facts above leave the row admissible.
     holder_alive: bool,
     now_ms: i64,
 }
@@ -263,12 +265,17 @@ impl OpenRowFacts {
         // so this never blocks the async worker.
         let holder_pending = !holder_boot_sweep::wait_settled(Duration::ZERO)
             || holder_boot_sweep::adoption_pending(terminal_id);
+        let terminal_live = tm
+            .rebind_live_terminal_ids()
+            .map(|ids| ids.contains(terminal_id));
         Self {
             holder_pending,
-            terminal_live: tm
-                .rebind_live_terminal_ids()
-                .map(|ids| ids.contains(terminal_id)),
-            holder_alive: holder_boot_sweep::holder_may_be_alive(terminal_id),
+            terminal_live,
+            // Probing takes the pane's lock for a moment, so only when nothing
+            // else has decided the row.
+            holder_alive: !holder_pending
+                && terminal_live == Some(false)
+                && holder_boot_sweep::holder_may_be_alive(terminal_id),
             now_ms: chrono::Utc::now().timestamp_millis(),
         }
     }
@@ -942,7 +949,10 @@ async fn resume_one(
         spawn_since,
     );
     match verify(tm, &cand, &terminal_id).await {
-        Ok(ev) => ResumeRow::resumed(&cand.id, ev),
+        Ok(ev) => {
+            store.restore_landed(&cand.id);
+            ResumeRow::resumed(&cand.id, ev)
+        }
         Err(reason) => ResumeRow::failed(
             &cand.id,
             reason,
@@ -1591,6 +1601,8 @@ mod tests {
         assert!(looks[0] < at(one, "live_holder(&cand.id).await"));
         assert!(at(one, "admit_or_defer(") < looks[1]);
         assert!(looks[1] < at(one, "admit(gate, ||"));
+        // Only a proven resume settles a boot restore that gave way to it.
+        assert!(at(one, "match verify(") < at(one, "store.restore_landed(&cand.id)"));
 
         let spawn = body("\n    async fn spawn_next(", "\n    }\n");
         let look = at(spawn, "classify_now(self.store, &self.tm, &cand.id)");
