@@ -102,6 +102,10 @@ fn look_beneath(git: &Git, look: &mut Look) {
         Ok(index) => index,
         Err(why) => return look.take_unread(tree, [why]),
     };
+    if let [first, more @ ..] = &index.unnamed[..] {
+        let what = format!("the name of {first}{} is not UTF-8", and(more));
+        look.take_unread(tree, [what]);
+    }
     match index.changed_unseen(git).as_deref() {
         Ok([]) => {}
         Ok([first, more @ ..]) => {
@@ -111,10 +115,22 @@ fn look_beneath(git: &Git, look: &mut Look) {
         Err(why) => look.take_unread(tree, [why.clone()]),
     }
     for module in &index.modules {
-        let module = match at(&tree.path.join(module)) {
+        let folder = tree.path.join(module);
+        let module = match at(&folder) {
             Ok(Some(module)) => module,
-            // Not checked out.
-            Ok(None) => continue,
+            // Not checked out, and no status names what was put there all the same.
+            Ok(None) => {
+                match is_empty(&folder) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let what =
+                            format!("{module} is not checked out, and there are files in it");
+                        look.take_unread(tree, [what]);
+                    }
+                    Err(e) => look.take_unread(tree, [format!("{module}: {e}")]),
+                }
+                continue;
+            }
             Err(why) => {
                 look.unread.push(why);
                 continue;
@@ -132,6 +148,15 @@ fn look_beneath(git: &Git, look: &mut Look) {
             Err(why) => look.take_unread(&module, [why]),
         }
         look_beneath(&git, look);
+    }
+}
+
+/// Is nothing in `folder`? Also when it is not there, or no folder.
+fn is_empty(folder: &Path) -> Result<bool, Error> {
+    match std::fs::read_dir(folder) {
+        Ok(mut entries) => Ok(entries.next().is_none()),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(true),
+        Err(e) => Err(e),
     }
 }
 

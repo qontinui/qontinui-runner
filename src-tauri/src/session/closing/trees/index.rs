@@ -1,5 +1,7 @@
 //! What git knows of a checkout and `git status` does not say.
 
+use std::io::ErrorKind;
+
 use super::git::Git;
 
 /// Windows takes no more than 32,000 characters for one command.
@@ -16,6 +18,8 @@ pub(super) struct Index {
     /// Files that git was told to take for unchanged (`--assume-unchanged`,
     /// `--skip-worktree`), with the number of what it has of them.
     overlooked: Vec<(String, String)>,
+    /// Those of both whose name is not UTF-8. The name kept here leads to nothing.
+    pub unnamed: Vec<String>,
 }
 
 pub(super) fn of(git: &Git) -> Result<Index, String> {
@@ -36,9 +40,15 @@ pub(super) fn of(git: &Git) -> Result<Index, String> {
         });
         let (tag, mode, id, path) =
             parts.ok_or_else(|| format!("git ls-files printed an unknown record: {record}"))?;
-        if mode == "160000" {
+        let module = mode == "160000";
+        if !module && tag != "S" && !tag.chars().all(char::is_lowercase) {
+            continue;
+        }
+        if path.contains(char::REPLACEMENT_CHARACTER) {
+            index.unnamed.push(path);
+        } else if module {
             index.modules.push(path);
-        } else if tag == "S" || tag.chars().all(char::is_lowercase) {
+        } else {
             index.overlooked.push((path, id.to_string()));
         }
     }
@@ -49,9 +59,15 @@ impl Index {
     /// The overlooked files that differ from what git has. One that is not there
     /// belongs to a part of the repository that was never checked out.
     pub fn changed_unseen(&self, git: &Git) -> Result<Vec<String>, String> {
-        let there = self.overlooked.iter();
-        let there = there.filter(|(path, _)| git.tree.path.join(path).is_file());
-        let there: Vec<_> = there.collect();
+        let mut there = Vec::new();
+        for some in &self.overlooked {
+            match std::fs::metadata(git.tree.path.join(&some.0)) {
+                Ok(meta) if meta.is_file() => there.push(some),
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+                Err(e) => return Err(format!("{}: {e}", some.0)),
+            }
+        }
         let mut changed = Vec::new();
         for some in there.chunks(AT_ONCE) {
             let mut args = vec!["hash-object", "--"];
@@ -69,6 +85,7 @@ impl Index {
 
 #[cfg(test)]
 mod tests {
+    use super::super::only_here;
     use super::super::testing::{git, soon, World};
     use super::*;
     use crate::process_helpers::{no_window, run_with_timeout_input, MAX_CAPTURED_BYTES};
@@ -97,5 +114,40 @@ mod tests {
         let list = git.ask(&["ls-files", "--stage", "-v", "-z"]).unwrap();
         assert!(list.cut && list.out.len() == MAX_CAPTURED_BYTES);
         assert_eq!(of(&git).unwrap().modules, ["z-the-last-one"]);
+    }
+
+    /// Only some systems have such names. What is in the file does not matter:
+    /// by the name git printed it is not to be found.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_overlooked_file_whose_name_is_not_utf_8_is_told_apart() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let world = World::new();
+        let tree = world.worktree("a");
+        std::fs::write(tree.path.join(OsStr::from_bytes(b"caf\xe9")), "one").unwrap();
+        git(&tree.path, &["add", "-A"]);
+        let list = || {
+            let until = soon();
+            of(&Git { tree: &tree, until }).unwrap()
+        };
+        assert_eq!(list(), Index::default());
+        let mut overlook = no_window("git");
+        overlook.current_dir(&tree.path);
+        overlook.args(["update-index", "--skip-worktree", "-z", "--stdin"]);
+        let limit = std::time::Duration::from_secs(60);
+        run_with_timeout_input(overlook, limit, b"caf\xe9\0read.me\0".to_vec()).unwrap();
+        let list = list();
+        assert_eq!(list.unnamed, ["caf\u{fffd}"]);
+        // The others are looked at all the same.
+        let overlooked = list.overlooked.iter().map(|(path, _)| path.as_str());
+        assert_eq!(overlooked.collect::<Vec<_>>(), ["read.me"]);
+
+        let look = only_here::look(&tree, None, soon());
+        let expected = "the name of caf\u{fffd} is not UTF-8";
+        assert!(
+            look.unread.iter().any(|why| why.ends_with(expected)),
+            "{look:?}"
+        );
     }
 }
