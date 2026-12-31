@@ -346,14 +346,21 @@ export function pageIdsFromSessions(sessions: Array<{ pageId?: string }>): strin
  * first boot), we show it anyway. A single empty default tab is strictly better
  * than a blank tab strip with no active/visible tab.
  *
+ * `activeUntilKnown` is the active page while no COMPLETE occupancy read has
+ * answered yet, else `null`. Nothing says then that an active "default" is
+ * empty, so it keeps its tab: hiding it would move the operator to another page
+ * at every boot, and persist the move.
+ *
  * Pure + exported so the derivation is unit-testable without React/Tauri (same
  * precedent as `reconcilePages`).
  */
 export function computeVisiblePages(
   pages: TerminalPageConfig[],
   occupiedPageIds: ReadonlySet<string>,
+  activeUntilKnown: string | null = null,
 ): TerminalPageConfig[] {
-  const visible = pages.filter((p) => p.id !== "default" || occupiedPageIds.has("default"));
+  const showDefault = occupiedPageIds.has("default") || activeUntilKnown === "default";
+  const visible = pages.filter((p) => p.id !== "default" || showDefault);
   return visible.length > 0 ? visible : pages;
 }
 
@@ -848,6 +855,9 @@ export function useTerminalPages() {
   const [occupiedPageIds, setOccupiedPageIds] = useState<ReadonlySet<string>>(
     () => new Set<string>(),
   );
+  // Whether a COMPLETE read has answered yet. Until one has, a page missing from
+  // `occupiedPageIds` is unknown, not empty, and an active "default" keeps its tab.
+  const [occupancyKnown, setOccupancyKnown] = useState(false);
 
   // The active page as the auto-prune must see it at decision time (the prune
   // runs inside an async reconcile, after the render that captured state).
@@ -1071,8 +1081,8 @@ export function useTerminalPages() {
   // the tab strip AND the active-page fallback below, so the active page is
   // always one with a visible tab. See `computeVisiblePages`.
   const visiblePages = useMemo<TerminalPageConfig[]>(
-    () => computeVisiblePages(pages, occupiedPageIds),
-    [pages, occupiedPageIds],
+    () => computeVisiblePages(pages, occupiedPageIds, occupancyKnown ? null : activePageId),
+    [pages, occupiedPageIds, occupancyKnown, activePageId],
   );
   // The keep-one-page rule in `closeEmptyPages` must run against what the strip
   // actually shows, not `pages` (which includes the hidden empty "default").
@@ -1558,6 +1568,7 @@ export function useTerminalPages() {
     // reads to decide whether the "default" tab is earned. A fresh Set so the
     // memo sees a new reference and recomputes.
     setOccupiedPageIds(new Set(ids));
+    if (complete) setOccupancyKnown(true);
 
     // Drop pages the operator closed from the TAB reconcile only (occupancy
     // above stays unfiltered). A closed id the backend no longer lists has
@@ -1631,7 +1642,7 @@ export function useTerminalPages() {
   }, [reconcile, isPinned]);
 
   // Keep the active page valid for the MAIN window: when the active page gets
-  // detached into a pop-out (or is the empty "default" page we now hide), fall
+  // detached into a pop-out (or is the "default" page, known to be empty), fall
   // back to the first visible page so the operator is never stranded on a page
   // with no tab. If EVERY page is detached, mint a fresh docked page so the main
   // window always has something to show. Derived from `visiblePages` (not
