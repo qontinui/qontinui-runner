@@ -1,0 +1,2043 @@
+{
+ "schema": "lane-resolution-packet/1",
+ "signed": [
+  "code-reviewer-3842-round1",
+  "code-reviewer"
+ ],
+ "repo": "qontinui/qontinui-runner",
+ "onto": "b8b0345924de0868c70164e2296222631dcc8bc0",
+ "head": "bfd1818e15b5b39a5397f6e0be040de8a75647cc",
+ "released_head": "20aa637e368aaf4ad3a300d2f2163ef786e82ca4",
+ "commits": [
+  {
+   "released": "55ec36eac317104a1a113d86eedf264dd81f8e6a",
+   "stem": "2026-12-28-followup-qontinui-runner-pr-ci-poll-floods-coord",
+   "resolved": "8d7f30e6114de8df854a446d0208256fe9205f33"
+  },
+  {
+   "released": "b51de73fa00f540b76323716c64d951563582932",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "resolved": "94b19e65b5e134174cf8563b06d23ee50839e329"
+  },
+  {
+   "released": "20aa637e368aaf4ad3a300d2f2163ef786e82ca4",
+   "stem": "2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated",
+   "resolved": "bfd1818e15b5b39a5397f6e0be040de8a75647cc"
+  }
+ ],
+ "tools_commit": "unknown",
+ "markers": [],
+ "generated": {},
+ "read_beside": {},
+ "not_regenerated": [],
+ "items": [
+  {
+   "id": "e502b6621019e46a",
+   "kind": "outside",
+   "stem": "2026-12-28-followup-qontinui-runner-pr-ci-poll-floods-coord",
+   "path": "src-tauri/src/commands/pr_ci_state.rs",
+   "released_commit": "55ec36eac317104a1a113d86eedf264dd81f8e6a",
+   "resolved_commit": "8d7f30e6114de8df854a446d0208256fe9205f33",
+   "line": 363,
+   "above": "    }\n}\n\n",
+   "below": "struct PrCiReader {\n    /// Reads by PR, with when each arrived.\n    reads: Mutex<HashMap<PrRef, (Instant, PrCiRead)>>,\n",
+   "before": "",
+   "landed": "",
+   "lane": "/// Every coord PR-CI read of this process goes through one of these.\n",
+   "resolved": "/// Every PR-CI read for the hover card goes through one of these, whichever\n/// window asks. [`crate::session::closing`] reads the pull requests it waits\n/// for by itself.\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "f927d4151b53325b",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/contexts/TransitionEffectsContext.tsx",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 85,
+   "above": "    setZoneLabel: labelsAndTags.setZoneLabel,\n    createTerminal,\n    closeTerminal,\n",
+   "below": "      resumePaneSession(\n        {\n          readPastSession,\n",
+   "before": "",
+   "landed": "",
+   "lane": "    resumeSession: (claudeSessionId) =>\n",
+   "resolved": "    resumeSession: (claudeSessionId, startedByPerson) =>\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "fa908e82d1b6c372",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/contexts/TransitionEffectsContext.tsx",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 93,
+   "above": "          notify: (message) => workflowGen.setNotification({ message, type: \"error\" }),\n        },\n        claudeSessionId,\n",
+   "below": "      ),\n  };\n  const restartDepsRef = useRef(restartDeps);\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "        startedByPerson,\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "b7383301e62d81b6",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/contexts/TransitionEffectsContext.tsx",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 101,
+   "above": "    restartDepsRef.current = restartDeps;\n  });\n  const handleRestartInZone = useCallback(\n",
+   "below": "  );\n\n  useEffect(() => {\n",
+   "before": "    (zoneIdx: number): Promise<RestartOutcome> =>\n      restartInZone(\n        {\n          zoneLayout: { assignments, replaceTab, setFocusedZone, cosmeticZoneFor },\n          tabs,\n          sessionStates: stateTracking.sessionStates,\n          zoneLabels: labelsAndTags.zoneLabels,\n          setZoneLabel: labelsAndTags.setZoneLabel,\n          createTerminal,\n          closeTerminal,\n        },\n        zoneIdx,\n      ),\n    [\n      assignments,\n      replaceTab,\n      setFocusedZone,\n      cosmeticZoneFor,\n      tabs,\n      stateTracking.sessionStates,\n      labelsAndTags.zoneLabels,\n      labelsAndTags.setZoneLabel,\n      createTerminal,\n      closeTerminal,\n    ],\n",
+   "landed": "    (zoneIdx: number, startedByPerson?: boolean): Promise<RestartOutcome> =>\n      restartInZone(\n        {\n          zoneLayout: { assignments, replaceTab, setFocusedZone, cosmeticZoneFor },\n          tabs,\n          sessionStates: stateTracking.sessionStates,\n          zoneLabels: labelsAndTags.zoneLabels,\n          setZoneLabel: labelsAndTags.setZoneLabel,\n          createTerminal,\n          closeTerminal,\n        },\n        zoneIdx,\n        startedByPerson,\n      ),\n    [\n      assignments,\n      replaceTab,\n      setFocusedZone,\n      cosmeticZoneFor,\n      tabs,\n      stateTracking.sessionStates,\n      labelsAndTags.zoneLabels,\n      labelsAndTags.setZoneLabel,\n      createTerminal,\n      closeTerminal,\n    ],\n",
+   "lane": "    (zoneIdx: number): Promise<RestartOutcome> =>\n      restartInZone(() => restartDepsRef.current, zoneIdx),\n    [],\n",
+   "resolved": "    (zoneIdx: number, startedByPerson?: boolean): Promise<RestartOutcome> =>\n      restartInZone(() => restartDepsRef.current, zoneIdx, startedByPerson),\n    [],\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "b7be6429b21051ee",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 44,
+   "above": "  const closed: string[] = [];\n  const closeOptions: unknown[] = [];\n  const spawnSources: unknown[] = [];\n",
+   "below": "  let spawns = 0;\n  const setZoneLabel = vi.fn((zone: number, label: string) => {\n    labels[zone] = label;\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "  /** Who each session's resume was asked by, as `restartInZone` passed it on. */\n  const askedBy: unknown[] = [];\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "349b5f4159244abf",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 290,
+   "above": "    [\"failed\", \"n\", \"resume-failed\"],\n    [\"failed\", null, \"resume-failed\"],\n    [\"skipped-live\", null, \"resume-declined\"],\n",
+   "below": "    [\"skipped-unknown\", null, \"resume-declined\"],\n    [\"cancelled\", null, \"resume-declined\"],\n    [\"refused\", null, \"resume-declined\"],\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "    [\"went-to-pane\", null, \"resume-declined\"],\n    [\"in-flight\", null, \"resume-declined\"],\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "359d7b7123a4a514",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 394,
+   "above": "    expect(after.focusedZone).toBe(1);\n  });\n\n",
+   "below": "    const page = mountPage(grid(\"quad\", { 0: \"a\", 1: \"b\" }, 1), [\"a\", \"b\"]);\n\n    const { outcome, after } = await page.restartSession(1, \"b\", {\n",
+   "before": "",
+   "landed": "",
+   "lane": "  it(\"keeps a pane whose session may still run: a fork, or Resume anyway\", async () => {\n",
+   "resolved": "  it.each([\n    [\"a fork\", \"forked\"],\n    [\"Resume anyway\", \"resumed\"],\n  ] as const)(\"keeps a pane whose session may still run: %s\", async (_name, result) => {\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "57a43f69f25b2925",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 400,
+   "above": "  ] as const)(\"keeps a pane whose session may still run: %s\", async (_name, result) => {\n    const page = mountPage(grid(\"quad\", { 0: \"a\", 1: \"b\" }, 1), [\"a\", \"b\"]);\n\n",
+   "below": "\n    expect(outcome).toStrictEqual({ restarted: true, tabId: \"n\", retiredTabId: null });\n    expect(page.closed).toStrictEqual([]);\n",
+   "before": "",
+   "landed": "",
+   "lane": "    const { outcome, after } = await page.restartSession(1, \"b\", { ...resumed, tookOver: false });\n",
+   "resolved": "    const { outcome, after } = await page.restartSession(1, \"b\", {\n      outcome: result,\n      tabId: \"n\",\n      tookOver: false,\n    });\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "82fabe91167d56dd",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 411,
+   "above": "    expect(after.assignments[1]).toBe(\"b\");\n  });\n\n",
+   "below": "  it(\"never retires a pane that came back to life while the session resumed\", async () => {\n    const page = mountPage(grid(\"quad\", { 0: \"a\", 1: \"b\" }, 1), [\"a\", \"b\"]);\n\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "  it(\"passes on who asked for the restart\", async () => {\n    const page = mountPage(grid(\"quad\", { 0: \"a\", 1: \"b\" }, 0), [\"a\", \"b\"]);\n    const declined: ResumeInTabResult = { outcome: \"cancelled\", tabId: null, tookOver: false };\n    await page.restartSession(0, \"a\", declined, undefined, false);\n    await page.restartSession(1, \"b\", declined);\n    expect(page.askedBy).toEqual([false, undefined]);\n  });\n\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "2e96e300659961df",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 453,
+   "above": "      ...overrides,\n    }) as PastSession;\n\n",
+   "below": "    const resume = vi.fn(async () => ({\n      outcome: \"resumed\" as const,\n      tabId: \"n\",\n",
+   "before": "",
+   "landed": "",
+   "lane": "  async function run(readPastSession: () => Promise<PastSession | null>) {\n",
+   "resolved": "  async function run(\n    readPastSession: () => Promise<PastSession | null>,\n    startedByPerson?: boolean,\n  ) {\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "c6052c108b66afa3",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 463,
+   "above": "      tookOver: true,\n    }));\n    const notify = vi.fn();\n",
+   "below": "    return { result, resume, notify };\n  }\n\n",
+   "before": "",
+   "landed": "",
+   "lane": "    const result = await resumePaneSession({ readPastSession, resume, notify }, ID);\n",
+   "resolved": "    const result = await resumePaneSession(\n      { readPastSession, resume, notify },\n      ID,\n      startedByPerson,\n    );\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "fa2bfd1284968c47",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 483,
+   "above": "        configDir: \"/home/u/.claude-x\",\n        provider: \"claude\",\n      },\n",
+   "below": "    );\n    expect(notify).not.toHaveBeenCalled();\n  });\n",
+   "before": "",
+   "landed": "",
+   "lane": "      { conversationName: \"fix the bug\" },\n",
+   "resolved": "      { conversationName: \"fix the bug\", startedByPerson: null },\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "2adf2518820bfda8",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 488,
+   "above": "    expect(notify).not.toHaveBeenCalled();\n  });\n\n",
+   "below": "  it.each([\n    [\"no record\", async () => null],\n    [\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "  it(\"is the person who clicked, though reading the record outlasts the click\", async () => {\n    const userActivation = { isActive: true };\n    vi.stubGlobal(\"navigator\", { userActivation });\n    try {\n      const { resume } = await run(async () => {\n        userActivation.isActive = false;\n        return record();\n      });\n      expect(resume).toHaveBeenLastCalledWith(\n        expect.anything(),\n        expect.objectContaining({ startedByPerson: true }),\n      );\n      userActivation.isActive = true;\n      const own = await run(async () => record(), false);\n      expect(own.resume).toHaveBeenLastCalledWith(\n        expect.anything(),\n        expect.objectContaining({ startedByPerson: false }),\n      );\n    } finally {\n      vi.unstubAllGlobals();\n    }\n  });\n\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "ca1bdbe55ef9e8bb",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 50,
+   "above": "  const setZoneLabel = vi.fn((zone: number, label: string) => {\n    labels[zone] = label;\n  });\n",
+   "below": "      tabs: tabIds.map((id) => ({\n        id,\n        title: id,\n",
+   "before": "  /** Restart `zoneIdx`, with `spawned` as the id the replacement gets (or a failed spawn). */\n  async function restart(zoneIdx: number, spawned: string | null) {\n    const layout = render();\n    const deps: RestartInZoneDeps = {\n      zoneLayout: layout,\n",
+   "landed": "  /** Restart `zoneIdx`, with `spawned` as the id the replacement gets (or a failed spawn). */\n  async function restart(zoneIdx: number, spawned: string | null, startedByPerson?: boolean) {\n    const layout = render();\n    const deps: RestartInZoneDeps = {\n      zoneLayout: layout,\n",
+   "lane": "  /** The page as it is now, over `states` (every pane finished unless named). */\n  const readDeps =\n    (\n      createTerminal: RestartInZoneDeps[\"createTerminal\"],\n      resumeSession: RestartInZoneDeps[\"resumeSession\"],\n      sessionIds: Record<string, string> = {},\n      states: Record<string, string> = {},\n    ) =>\n    (): RestartInZoneDeps => ({\n      zoneLayout: render(),\n",
+   "resolved": "  /** The page as it is now, over `states` (every pane finished unless named). */\n  const readDeps =\n    (\n      createTerminal: RestartInZoneDeps[\"createTerminal\"],\n      resumeSession: RestartInZoneDeps[\"resumeSession\"],\n      sessionIds: Record<string, string> = {},\n      states: Record<string, string> = {},\n    ) =>\n    (): RestartInZoneDeps => ({\n      zoneLayout: render(),\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "45f155c29afc16fa",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 70,
+   "above": "      sessionStates: Object.fromEntries(tabIds.map((id) => [id, states[id] ?? \"completed\"])),\n      zoneLabels: { ...labels },\n      setZoneLabel,\n",
+   "below": "      closeTerminal: (tabId, options) => {\n        closed.push(tabId);\n        closeOptions.push(options);\n",
+   "before": "      createTerminal: async () => {\n        spawns += 1;\n        if (spawned !== null) tabIds = [...tabIds, spawned];\n        return spawned;\n      },\n",
+   "landed": "      createTerminal: async (_title, _dir, _tenant, source) => {\n        spawnSources.push(source);\n        spawns += 1;\n        if (spawned !== null) tabIds = [...tabIds, spawned];\n        return spawned;\n      },\n",
+   "lane": "      createTerminal,\n",
+   "resolved": "      createTerminal,\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "465ecdf2e887d861",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 76,
+   "above": "        closeOptions.push(options);\n        tabIds = tabIds.filter((id) => id !== tabId);\n      },\n",
+   "below": "    return { outcome, after: render() };\n  }\n  /**\n",
+   "before": "    };\n    const outcome = await restartInZone(deps, zoneIdx);\n",
+   "landed": "    };\n    const outcome = await restartInZone(deps, zoneIdx, startedByPerson);\n",
+   "lane": "      resumeSession,\n    });\n  /** Restart `zoneIdx`, with `spawned` as the id the replacement gets (or a failed spawn). */\n  async function restart(zoneIdx: number, spawned: string | null) {\n    const deps = readDeps(\n      async () => {\n        spawns += 1;\n        if (spawned !== null) tabIds = [...tabIds, spawned];\n        return spawned;\n      },\n      async () => {\n        throw new Error(\"a pane with no session must not be resumed\");\n      },\n    );\n    const outcome = await restartInZone(deps, zoneIdx);\n",
+   "resolved": "      resumeSession,\n    });\n  /** Restart `zoneIdx`, with `spawned` as the id the replacement gets (or a failed spawn). */\n  async function restart(zoneIdx: number, spawned: string | null, startedByPerson?: boolean) {\n    const deps = readDeps(\n      async (_title, _dir, _tenant, source) => {\n        spawnSources.push(source);\n        spawns += 1;\n        if (spawned !== null) tabIds = [...tabIds, spawned];\n        return spawned;\n      },\n      async () => {\n        throw new Error(\"a pane with no session must not be resumed\");\n      },\n    );\n    const outcome = await restartInZone(deps, zoneIdx, startedByPerson);\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "320a8501b362bd95",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 94,
+   "above": "    const outcome = await restartInZone(deps, zoneIdx, startedByPerson);\n    return { outcome, after: render() };\n  }\n",
+   "below": "}\n\nconst grid = (layoutId: string, assignments: Record<number, string>, focusedZone = 0) => ({\n",
+   "before": "  return { render, labels, closed, closeOptions, setZoneLabel, restart, spawns: () => spawns };\n",
+   "landed": "  return {\n    render,\n    labels,\n    closed,\n    closeOptions,\n    spawnSources,\n    setZoneLabel,\n    restart,\n    spawns: () => spawns,\n  };\n",
+   "lane": "  /**\n   * Restart `zoneIdx`, whose pane `tab` ran session `s-<tab>`. The resume opens\n   * `result.tabId` (shown at once, as `useShellIntegration` does), then\n   * `meanwhile` runs, then it answers `result`.\n   */\n  async function restartSession(\n    zoneIdx: number,\n    tab: string,\n    result: ResumeInTabResult,\n    meanwhile: (page: {\n      states: Record<string, string>;\n      close: (id: string) => void;\n    }) => void = () => {},\n  ) {\n    const states: Record<string, string> = {};\n    const resumed: string[] = [];\n    const deps = readDeps(\n      async () => {\n        spawns += 1;\n        return \"blank\";\n      },\n      async (claudeSessionId) => {\n        resumed.push(claudeSessionId);\n        if (result.tabId) {\n          tabIds = [...tabIds, result.tabId];\n          render().showSpawnedTab(result.tabId);\n          render();\n        }\n        meanwhile({\n          states,\n          close: (id) => {\n            tabIds = tabIds.filter((t) => t !== id);\n          },\n        });\n        return result;\n      },\n      { [tab]: `s-${tab}` },\n      states,\n    );\n    const outcome = await restartInZone(deps, zoneIdx);\n    expect(resumed).toStrictEqual([`s-${tab}`]);\n    // Never a blank shell in a session's place, whatever the resume came to.\n    expect(spawns).toBe(0);\n    return { outcome, after: render() };\n  }\n  return {\n    render,\n    labels,\n    closed,\n    closeOptions,\n    setZoneLabel,\n    restart,\n    restartSession,\n    spawns: () => spawns,\n  };\n",
+   "resolved": "  /**\n   * Restart `zoneIdx`, whose pane `tab` ran session `s-<tab>`. The resume opens\n   * `result.tabId` (shown at once, as `useShellIntegration` does), then\n   * `meanwhile` runs, then it answers `result`.\n   */\n  async function restartSession(\n    zoneIdx: number,\n    tab: string,\n    result: ResumeInTabResult,\n    meanwhile: (page: {\n      states: Record<string, string>;\n      close: (id: string) => void;\n    }) => void = () => {},\n    startedByPerson?: boolean,\n  ) {\n    const states: Record<string, string> = {};\n    const resumed: string[] = [];\n    const deps = readDeps(\n      async () => {\n        spawns += 1;\n        return \"blank\";\n      },\n      async (claudeSessionId, asked) => {\n        resumed.push(claudeSessionId);\n        askedBy.push(asked);\n        if (result.tabId) {\n          tabIds = [...tabIds, result.tabId];\n          render().showSpawnedTab(result.tabId);\n          render();\n        }\n        meanwhile({\n          states,\n          close: (id) => {\n            tabIds = tabIds.filter((t) => t !== id);\n          },\n        });\n        return result;\n      },\n      { [tab]: `s-${tab}` },\n      states,\n    );\n    const outcome = await restartInZone(deps, zoneIdx, startedByPerson);\n    expect(resumed).toStrictEqual([`s-${tab}`]);\n    // Never a blank shell in a session's place, whatever the resume came to.\n    expect(spawns).toBe(0);\n    return { outcome, after: render() };\n  }\n  return {\n    render,\n    labels,\n    closed,\n    closeOptions,\n    spawnSources,\n    askedBy,\n    setZoneLabel,\n    restart,\n    restartSession,\n    spawns: () => spawns,\n  };\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "8c37556c8c5b2708",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 94,
+   "above": "  ) => Promise<string | null>;\n  closeTerminal: (tabId: string, options?: CloseTerminalOptions) => void;\n  /** Resume a session in a new tab, through the click gate ({@link resumePaneSession}). */\n",
+   "below": "}\n\n/** A pane that has ended: the only kind a restart may replace. */\n",
+   "before": "",
+   "landed": "",
+   "lane": "  resumeSession: (claudeSessionId: string) => Promise<ResumeInTabResult>;\n",
+   "resolved": "  resumeSession: (claudeSessionId: string, startedByPerson?: boolean) => Promise<ResumeInTabResult>;\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "32de1ceca4f43275",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 107,
+   "above": "  return entry ? Number(entry[0]) : null;\n}\n\n",
+   "below": "  switch (outcome) {\n    case \"skipped-live\":\n    case \"went-to-pane\":\n",
+   "before": "",
+   "landed": "",
+   "lane": "/** Operator-facing sentence for a resume that did not come back `resumed`. */\nfunction describeResumeOutcome(outcome: Exclude<ResumeOutcome, \"resumed\">): string {\n",
+   "resolved": "/** Operator-facing sentence for a resume that brought no session up. */\nfunction describeResumeOutcome(outcome: Exclude<ResumeOutcome, \"resumed\" | \"forked\">): string {\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "ebe2383a3fe7ea0f",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 111,
+   "above": "function describeResumeOutcome(outcome: Exclude<ResumeOutcome, \"resumed\" | \"forked\">): string {\n  switch (outcome) {\n    case \"skipped-live\":\n",
+   "below": "      return \"the session is already running or being resumed\";\n    case \"skipped-unknown\":\n      return \"could not check whether the session is already running\";\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "    case \"went-to-pane\":\n    case \"in-flight\":\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "dd202a86707a97f1",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 145,
+   "above": "export async function resumePaneSession(\n  deps: ResumePaneSessionDeps,\n  claudeSessionId: string,\n",
+   "below": "): Promise<ResumeInTabResult> {\n  // Before the record is read: the webview forgets a click after a few seconds.\n  const asked = personBehind({ startedByPerson });\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "  startedByPerson?: boolean,\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "f77e53e82d0b8cf9",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 147,
+   "above": "  claudeSessionId: string,\n  startedByPerson?: boolean,\n): Promise<ResumeInTabResult> {\n",
+   "below": "  const refuse = (detail: string): ResumeInTabResult => {\n    deps.notify(detail);\n    return { outcome: \"refused\", tabId: null, tookOver: false, detail };\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "  // Before the record is read: the webview forgets a click after a few seconds.\n  const asked = personBehind({ startedByPerson });\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "1698101a3e8e7fb6",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 165,
+   "above": "  if (!record) return refuse(`Could not resume \"${name}\": it has no session record`);\n  const resolved = pastSessionResumeTarget(record);\n  if (resolved.kind === \"refused\") return refuse(resolved.notice);\n",
+   "below": "}\n\n/**\n",
+   "before": "",
+   "landed": "",
+   "lane": "  return deps.resume(resolved.target, { conversationName: resolved.conversationName });\n",
+   "resolved": "  return deps.resume(resolved.target, {\n    conversationName: resolved.conversationName,\n    startedByPerson: asked,\n  });\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "f87858c1bc621e4e",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 219,
+   "above": "    return { restarted: false, reason: \"not-restartable\", state };\n  }\n  if (oldTab?.claudeSessionId) {\n",
+   "below": "  }\n  return restartShell(deps, zoneIdx, oldTabId, startedByPerson);\n}\n",
+   "before": "",
+   "landed": "",
+   "lane": "    return restartSession(readDeps, zoneIdx, oldTabId, oldTab.claudeSessionId);\n",
+   "resolved": "    return restartSession(readDeps, zoneIdx, oldTabId, oldTab.claudeSessionId, startedByPerson);\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "d5f9925e730e0364",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 221,
+   "above": "  if (oldTab?.claudeSessionId) {\n    return restartSession(readDeps, zoneIdx, oldTabId, oldTab.claudeSessionId, startedByPerson);\n  }\n",
+   "below": "}\n\n/**\n",
+   "before": "",
+   "landed": "",
+   "lane": "  return restartShell(deps, zoneIdx, oldTabId);\n",
+   "resolved": "  return restartShell(deps, zoneIdx, oldTabId, startedByPerson);\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "5518d85ff8597f69",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 234,
+   "above": "  deps: RestartInZoneDeps,\n  zoneIdx: number,\n  oldTabId: string,\n",
+   "below": "): Promise<RestartOutcome> {\n  const { zoneLayout } = deps;\n  const oldTab = deps.tabs.find((t) => t.id === oldTabId);\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "  startedByPerson?: boolean,\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "cb787a4ab1557a86",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 267,
+   "above": "  zoneIdx: number,\n  oldTabId: string,\n  claudeSessionId: string,\n",
+   "below": "): Promise<RestartOutcome> {\n  const before = readDeps();\n  // Focus the pane at the click, not after the wait: by then the operator may\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "  startedByPerson?: boolean,\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "aef1f9ffa59a3385",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 273,
+   "above": "  // Focus the pane at the click, not after the wait: by then the operator may\n  // be typing in another one.\n  before.zoneLayout.setFocusedZone(zoneIdx);\n",
+   "below": "      ? { restarted: false, reason: \"resume-failed\", tabId, detail: why }\n      : { restarted: false, reason: \"resume-declined\", detail: why };\n  }\n",
+   "before": "",
+   "landed": "",
+   "lane": "  const { outcome, tabId, tookOver, detail } = await before.resumeSession(claudeSessionId);\n  if (outcome !== \"resumed\" || !tabId) {\n    const why = detail ?? describeResumeOutcome(outcome === \"resumed\" ? \"failed\" : outcome);\n    return outcome === \"failed\" || outcome === \"resumed\"\n",
+   "resolved": "  const { outcome, tabId, tookOver, detail } = await before.resumeSession(\n    claudeSessionId,\n    startedByPerson,\n  );\n  const cameUp = outcome === \"resumed\" || outcome === \"forked\";\n  if (!cameUp || !tabId) {\n    const why = detail ?? describeResumeOutcome(cameUp ? \"failed\" : outcome);\n    return outcome === \"failed\" || cameUp\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "b9471b2720025de0",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 10,
+   "above": " * in a test, in both work modes.\n */\n\n",
+   "below": "import type { CloseTerminalOptions } from \"./useTerminalManager\";\n\n/**\n",
+   "before": "import type { ResourceGuardSource } from \"@/lib/resourceGuard\";\n",
+   "landed": "import type { SpawnSource } from \"./spawnSource\";\n",
+   "lane": "import type { ResourceGuardSource } from \"@/lib/resourceGuard\";\nimport { describeThrown } from \"@/lib/utils\";\nimport type { ClickResumeOptions, ResumeOutcome } from \"./resumeGate\";\nimport type { ResumeInTabResult } from \"./useShellIntegration\";\nimport { pastSessionResumeTarget, type ResumeTarget } from \"./resumeInNewTab\";\nimport type { PastSession } from \"./usePastSessions\";\n",
+   "resolved": "import { describeThrown } from \"@/lib/utils\";\nimport type { ClickResumeOptions, ResumeOutcome } from \"./resumeGate\";\nimport type { ResumeInTabResult } from \"./useShellIntegration\";\nimport { pastSessionResumeTarget, type ResumeTarget } from \"./resumeInNewTab\";\nimport { personBehind, type SpawnSource } from \"./spawnSource\";\nimport type { PastSession } from \"./usePastSessions\";\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "d5304b406ce060e6",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 191,
+   "above": " * the PTY and re-syncs the tab list. Leaving it orphaned kept a \"closed\n * record, live PTY\" pair and a status strip stuck at \"1 error\".\n *\n",
+   "below": " */\nexport async function restartInZone(\n  readDeps: () => RestartInZoneDeps,\n",
+   "before": " * Ordering: the replacement is created FIRST and the old pane retired only\n * once it exists and holds the place. The spawn can legitimately fail, and\n * destroying the operator's scrollback for a replacement that never arrived\n * would lose the only evidence of what went wrong.\n",
+   "landed": " * Ordering: the replacement is created FIRST and the old pane retired only\n * once it exists and holds the place. The spawn can legitimately fail, and\n * destroying the operator's scrollback for a replacement that never arrived\n * would lose the only evidence of what went wrong.\n *\n * `startedByPerson` is `false` for the window's own restart.\n",
+   "lane": " * Ordering: the replacement comes FIRST and the old pane is retired only once\n * it exists and holds the place \u2014 for a session, only once the resume\n * VERIFIED. Either can legitimately fail, and destroying the operator's\n * scrollback for a replacement that never arrived would lose the only evidence\n * of what went wrong. A pane whose session may still be running (the operator\n * forked it, or chose \"Resume anyway\") is not retired either.\n *\n * `readDeps` returns the page as it is NOW. A resume can take half a minute\n * (a dialog, a slow handshake), so the page is read again after it.\n",
+   "resolved": " * Ordering: the replacement comes FIRST and the old pane is retired only once\n * it exists and holds the place \u2014 for a session, only once the resume\n * VERIFIED. Either can legitimately fail, and destroying the operator's\n * scrollback for a replacement that never arrived would lose the only evidence\n * of what went wrong. A pane whose session may still be running (the operator\n * forked it, or chose \"Resume anyway\") is not retired either.\n *\n * `readDeps` returns the page as it is NOW. A resume can take half a minute\n * (a dialog, a slow handshake), so the page is read again after it.\n *\n * `startedByPerson` is `false` for the window's own restart.\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "bbce31a9b6d78601",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useShellIntegration.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 651,
+   "above": "    });\n  });\n\n",
+   "below": "\n    const result = hook.resumeClickInTab(target);\n    await flush();\n",
+   "before": "",
+   "landed": "",
+   "lane": "  it.each([\"fork\", \"resume-anyway\"] as const)(\n    \"does not take over from a live original on '%s'\",\n    async (choice) => {\n      registry([holder()]);\n      fork.attempt = { kind: \"verified\", tabId: \"tab-new\" };\n      const { hook } = useShellIntegrationWith(vi.fn(async () => \"tab-new\"));\n",
+   "resolved": "  it.each([\n    [\"fork\", \"forked\"],\n    [\"resume-anyway\", \"resumed\"],\n  ] as const)(\"does not take over from a live original on '%s'\", async (choice, outcome) => {\n    registry([holder()]);\n    fork.attempt = { kind: \"verified\", tabId: \"tab-new\" };\n    const { hook } = useShellIntegrationWith(vi.fn(async () => \"tab-new\"));\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "276bcc0af4327cd4",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useShellIntegration.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 659,
+   "above": "    fork.attempt = { kind: \"verified\", tabId: \"tab-new\" };\n    const { hook } = useShellIntegrationWith(vi.fn(async () => \"tab-new\"));\n\n",
+   "below": "\n    expect(await result).toStrictEqual({\n      outcome,\n",
+   "before": "",
+   "landed": "",
+   "lane": "      const result = hook.resumeClickInTab(target);\n      await flush();\n      hook.answerResumeGate(choice);\n",
+   "resolved": "    const result = hook.resumeClickInTab(target);\n    await flush();\n    hook.answerResumeGate(choice);\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "610304338b612d81",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useShellIntegration.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 663,
+   "above": "    await flush();\n    hook.answerResumeGate(choice);\n\n",
+   "below": "\n  it(\"names no tab when nothing was opened\", async () => {\n    registry([holder()]);\n",
+   "before": "",
+   "landed": "",
+   "lane": "      expect(await result).toStrictEqual({\n        outcome: \"resumed\",\n        tabId: \"tab-new\",\n        tookOver: false,\n      });\n    },\n  );\n",
+   "resolved": "    expect(await result).toStrictEqual({\n      outcome,\n      tabId: \"tab-new\",\n      tookOver: false,\n    });\n  });\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "f61a15be147e19f7",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useShellIntegration.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 457,
+   "above": "          readLive: readLiveSessions ?? fetchLiveClaudeHolders,\n          start: async (t, mode) => {\n            beforeStart?.();\n",
+   "below": "          },\n          ask: askResumeGate,\n          onFailed: (attempt, t) => {\n",
+   "before": "            return startResume(t, mode);\n",
+   "landed": "            // Or somebody has just answered the dialog in between.\n            return startResume(t, mode, { startedByPerson: asked || personActsNow() });\n",
+   "lane": "            const started = await startResume(t, mode);\n            onAttempt?.(started, mode);\n            return started;\n",
+   "resolved": "            // Or somebody has just answered the dialog in between.\n            const started = await startResume(t, mode, {\n              startedByPerson: asked || personActsNow(),\n            });\n            onAttempt?.(started, mode);\n            return started;\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "9402d1f942e08100",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useStateTransitionEffects.autoRestart.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 14,
+   "above": "\n(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;\n\n",
+   "below": "const refs = {\n  prev: { current: { t1: \"working\" } as Record<string, SessionState> },\n  entered: { current: {} as Record<string, number> },\n",
+   "before": "",
+   "landed": "",
+   "lane": "const restarted = vi.fn();\n",
+   "resolved": "const restarted = vi.fn(async (_zoneIdx: number, _startedByPerson?: boolean | null) => ({\n  restarted: true,\n}));\nconst history = vi.fn();\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "89d8a1c3870fde87",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useStateTransitionEffects.autoRestart.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 39,
+   "above": "    stateTimeAccumRef: refs.spent,\n    setFocusedZone: () => {},\n    handleRestartInZone: restarted,\n",
+   "below": "  });\n  return null;\n}\n",
+   "before": "",
+   "landed": "",
+   "lane": "    addHistoryEvent: () => {},\n",
+   "resolved": "    addHistoryEvent: history,\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "d5ec195bf35d9b04",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useStateTransitionEffects.autoRestart.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 56,
+   "above": "  vi.useRealTimers();\n});\n\n",
+   "below": "  act(() => root.render(createElement(Probe, { state: \"completed\" })));\n  await act(() => vi.advanceTimersByTimeAsync(2_000));\n  expect(restarted.mock.calls).toEqual([[2, false]]);\n",
+   "before": "",
+   "landed": "",
+   "lane": "it(\"asks for the new terminal in the window's own name\", () => {\n",
+   "resolved": "it(\"asks for the new terminal in the window's own name\", async () => {\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "8e2953531f232ce4",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useStateTransitionEffects.autoRestart.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 58,
+   "above": "\nit(\"asks for the new terminal in the window's own name\", async () => {\n  act(() => root.render(createElement(Probe, { state: \"completed\" })));\n",
+   "below": "  expect(restarted.mock.calls).toEqual([[2, false]]);\n  expect(history.mock.calls.map(([event]) => event)).toContain(\"Auto-restarted\");\n});\n",
+   "before": "",
+   "landed": "",
+   "lane": "  act(() => vi.advanceTimersByTime(2_000));\n",
+   "resolved": "  await act(() => vi.advanceTimersByTimeAsync(2_000));\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "b917ded13e7eb940",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useStateTransitionEffects.autoRestart.test.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 60,
+   "above": "  act(() => root.render(createElement(Probe, { state: \"completed\" })));\n  await act(() => vi.advanceTimersByTimeAsync(2_000));\n  expect(restarted.mock.calls).toEqual([[2, false]]);\n",
+   "below": "});\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "  expect(history.mock.calls.map(([event]) => event)).toContain(\"Auto-restarted\");\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "1e93d6e4acc7dc18",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useStateTransitionEffects.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 29,
+   "above": "  stateEntryTimeRef: React.MutableRefObject<Record<string, number>>;\n  stateTimeAccumRef: React.MutableRefObject<Record<SessionState, number>>;\n  setFocusedZone: (z: number) => void;\n",
+   "below": "  addHistoryEvent: (type: string, session: string, zone?: number, color?: string) => void;\n  /**\n   * Tabs whose session the operator muted (`sessionMute.ts`). Their\n",
+   "before": "  handleRestartInZone: (zoneIdx: number) => void;\n",
+   "landed": "  handleRestartInZone: (zoneIdx: number, startedByPerson?: boolean) => void;\n",
+   "lane": "  handleRestartInZone: (zoneIdx: number) => Promise<Pick<RestartOutcome, \"restarted\">>;\n",
+   "resolved": "  handleRestartInZone: (\n    zoneIdx: number,\n    startedByPerson?: boolean,\n  ) => Promise<Pick<RestartOutcome, \"restarted\">>;\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "f2e75eb40f3a13e7",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useStateTransitionEffects.ts",
+   "released_commit": "b51de73fa00f540b76323716c64d951563582932",
+   "resolved_commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "line": 252,
+   "above": "      setPendingRestarts((prev) => ({ ...prev, [zoneIdx]: restartAt }));\n\n      const timer = setTimeout(() => {\n",
+   "below": "        setPendingRestarts((prev) => {\n          const next = { ...prev };\n          delete next[zoneIdx];\n",
+   "before": "        handleRestartInZoneRef.current(zoneIdx);\n        setAutoRestartCount((c) => c + 1);\n        addHistoryEvent(\"Auto-restarted\", title, zoneIdx, \"#7dcfff\");\n",
+   "landed": "        handleRestartInZoneRef.current(zoneIdx, false);\n        setAutoRestartCount((c) => c + 1);\n        addHistoryEvent(\"Auto-restarted\", title, zoneIdx, \"#7dcfff\");\n",
+   "lane": "        void autoRestartZone(zoneIdx, handleRestartInZoneRef.current, () => {\n          setAutoRestartCount((c) => c + 1);\n          addHistoryEvent(\"Auto-restarted\", title, zoneIdx, \"#7dcfff\");\n        });\n",
+   "resolved": "        void autoRestartZone(\n          zoneIdx,\n          (zone) => handleRestartInZoneRef.current(zone, false),\n          () => {\n            setAutoRestartCount((c) => c + 1);\n            addHistoryEvent(\"Auto-restarted\", title, zoneIdx, \"#7dcfff\");\n          },\n        );\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "9362609edc834345",
+   "kind": "conflict",
+   "stem": "2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated",
+   "path": "docs/workspace-assumptions.dispositions.toml",
+   "released_commit": "20aa637e368aaf4ad3a300d2f2163ef786e82ca4",
+   "resolved_commit": "bfd1818e15b5b39a5397f6e0be040de8a75647cc",
+   "line": 1181,
+   "above": "reviewed = [\n    \"if [\\\".cmd\\\", \\\".bat\\\", \\\".ps1\\\"].iter().any(|x| lower.ends_with(x)) {\",\n]\n",
+   "below": "",
+   "before": "",
+   "landed": "\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/fleet/top_consumers.rs\"\nsymbol = \"read_process\"\ndisposition = \"fallback_correct\"\nnote = \"Windows per-process reader for the top_consumers sample. Its Linux sibling is read_proc_dir under cfg(target_os = \\\"linux\\\"), and on every other OS collect_top returns None, so the field is omitted (UNKNOWN), never fabricated.\"\nreviewed = [\n    \"cfg(windows)-only fn `read_process` has no cfg(not(windows)) sibling in this file\",\n]\n\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/fleet/top_consumers.rs\"\nsymbol = \"windows_image_name\"\ndisposition = \"fallback_correct\"\nnote = \"Leaf of the Windows read_process (QueryFullProcessImageNameW on the opened handle). Its only caller is cfg(windows); off Windows the Linux /proc reader names processes from the /proc/<pid>/exe leaf (comm only as a fallback), and other OSes omit the field.\"\nreviewed = [\n    \"cfg(windows)-only fn `windows_image_name` has no cfg(not(windows)) sibling in this file\",\n]\n\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/fleet/top_consumers.rs\"\nsymbol = \"windows_creation_time\"\ndisposition = \"fallback_correct\"\nnote = \"Leaf of the Windows read_process (GetProcessTimes). Off Windows, started_at comes from /proc stat starttime + btime on Linux, and other OSes omit the field.\"\nreviewed = [\n    \"cfg(windows)-only fn `windows_creation_time` has no cfg(not(windows)) sibling in this file\",\n]\n\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/health_monitor.rs\"\nsymbol = \"process_memory_counters\"\ndisposition = \"fallback_correct\"\nnote = \"Windows PROCESS_MEMORY_COUNTERS_EX reader shared by the working-set probe and top_consumers. Its callers are themselves cfg(windows), and each has a non-Windows arm (the /proc reader, or an UNKNOWN reading), so no non-Windows box calls it.\"\nreviewed = [\n    \"cfg(windows)-only fn `process_memory_counters` has no cfg(not(windows)) sibling in this file\",\n]\n\n# Plan 2026-12-23-finished-sessions-close-themselves Phase 3: what a session\n# started and edited is read from its transcript.\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/session/closing/ledger.rs\"\nsymbol = \"static WORDS\"\ndisposition = \"fallback_correct\"\nnote = \"The names Claude Code gives its own tools, looked for in the lines of a transcript on every OS, never launched or required. In a session without a PowerShell tool that name does not occur, and the others are found as before.\"\nreviewed = [\n    'r#\"\"name\":\"(?:Bash|PowerShell|Monitor|Agent|Task|CronDelete|Edit|Write|MultiEdit|NotebookEdit)\"\"#,',\n]\n\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/session/closing/ledger.rs\"\nsymbol = \"Ledger::calls_in\"\ndisposition = \"fallback_correct\"\nnote = \"The name of the tool in a transcript's tool_use record, compared on every OS, never launched or required: a command given to any of the three shell tools is remembered until its result comes.\"\nreviewed = [\n    '\"Bash\" | \"PowerShell\" | \"Monitor\" => {',\n]\n",
+   "lane": "\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/fleet/machine_capability.rs\"\nsymbol = \"booted_at\"\ndisposition = \"fallback_correct\"\nnote = \"Windows-only registry and pagefile probe behind /health machineCapability (plan 2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated, Phase 1). The non-Windows arm is platform_inputs (cfg(not(windows))), which reports every pagefile field null with a capabilityUnknown reason, never a zero.\"\nreviewed = [\n    \"cfg(windows)-only fn `booted_at` has no cfg(not(windows)) sibling in this file\",\n]\n\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/fleet/machine_capability.rs\"\nsymbol = \"config_written_at\"\ndisposition = \"fallback_correct\"\nnote = \"Windows-only registry and pagefile probe behind /health machineCapability (plan 2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated, Phase 1). The non-Windows arm is platform_inputs (cfg(not(windows))), which reports every pagefile field null with a capabilityUnknown reason, never a zero.\"\nreviewed = [\n    \"cfg(windows)-only fn `config_written_at` has no cfg(not(windows)) sibling in this file\",\n]\n\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/fleet/machine_capability.rs\"\nsymbol = \"live\"\ndisposition = \"fallback_correct\"\nnote = \"Windows-only registry and pagefile probe behind /health machineCapability (plan 2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated, Phase 1). The non-Windows arm is platform_inputs (cfg(not(windows))), which reports every pagefile field null with a capabilityUnknown reason, never a zero.\"\nreviewed = [\n    \"cfg(windows)-only fn `live` has no cfg(not(windows)) sibling in this file\",\n]\n\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/fleet/machine_capability.rs\"\nsymbol = \"memory_management\"\ndisposition = \"fallback_correct\"\nnote = \"Windows-only registry and pagefile probe behind /health machineCapability (plan 2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated, Phase 1). The non-Windows arm is platform_inputs (cfg(not(windows))), which reports every pagefile field null with a capabilityUnknown reason, never a zero.\"\nreviewed = [\n    \"cfg(windows)-only fn `memory_management` has no cfg(not(windows)) sibling in this file\",\n]\n\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/fleet/machine_capability.rs\"\nsymbol = \"reading\"\ndisposition = \"fallback_correct\"\nnote = \"Windows-only registry and pagefile probe behind /health machineCapability (plan 2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated, Phase 1). The non-Windows arm is platform_inputs (cfg(not(windows))), which reports every pagefile field null with a capabilityUnknown reason, never a zero.\"\nreviewed = [\n    \"cfg(windows)-only fn `reading` has no cfg(not(windows)) sibling in this file\",\n]\n",
+   "resolved": "\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/fleet/top_consumers.rs\"\nsymbol = \"read_process\"\ndisposition = \"fallback_correct\"\nnote = \"Windows per-process reader for the top_consumers sample. Its Linux sibling is read_proc_dir under cfg(target_os = \\\"linux\\\"), and on every other OS collect_top returns None, so the field is omitted (UNKNOWN), never fabricated.\"\nreviewed = [\n    \"cfg(windows)-only fn `read_process` has no cfg(not(windows)) sibling in this file\",\n]\n\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/fleet/top_consumers.rs\"\nsymbol = \"windows_image_name\"\ndisposition = \"fallback_correct\"\nnote = \"Leaf of the Windows read_process (QueryFullProcessImageNameW on the opened handle). Its only caller is cfg(windows); off Windows the Linux /proc reader names processes from the /proc/<pid>/exe leaf (comm only as a fallback), and other OSes omit the field.\"\nreviewed = [\n    \"cfg(windows)-only fn `windows_image_name` has no cfg(not(windows)) sibling in this file\",\n]\n\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/fleet/top_consumers.rs\"\nsymbol = \"windows_creation_time\"\ndisposition = \"fallback_correct\"\nnote = \"Leaf of the Windows read_process (GetProcessTimes). Off Windows, started_at comes from /proc stat starttime + btime on Linux, and other OSes omit the field.\"\nreviewed = [\n    \"cfg(windows)-only fn `windows_creation_time` has no cfg(not(windows)) sibling in this file\",\n]\n\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/health_monitor.rs\"\nsymbol = \"process_memory_counters\"\ndisposition = \"fallback_correct\"\nnote = \"Windows PROCESS_MEMORY_COUNTERS_EX reader shared by the working-set probe and top_consumers. Its callers are themselves cfg(windows), and each has a non-Windows arm (the /proc reader, or an UNKNOWN reading), so no non-Windows box calls it.\"\nreviewed = [\n    \"cfg(windows)-only fn `process_memory_counters` has no cfg(not(windows)) sibling in this file\",\n]\n\n# Plan 2026-12-23-finished-sessions-close-themselves Phase 3: what a session\n# started and edited is read from its transcript.\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/session/closing/ledger.rs\"\nsymbol = \"static WORDS\"\ndisposition = \"fallback_correct\"\nnote = \"The names Claude Code gives its own tools, looked for in the lines of a transcript on every OS, never launched or required. In a session without a PowerShell tool that name does not occur, and the others are found as before.\"\nreviewed = [\n    'r#\"\"name\":\"(?:Bash|PowerShell|Monitor|Agent|Task|CronDelete|Edit|Write|MultiEdit|NotebookEdit)\"\"#,',\n]\n\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/session/closing/ledger.rs\"\nsymbol = \"Ledger::calls_in\"\ndisposition = \"fallback_correct\"\nnote = \"The name of the tool in a transcript's tool_use record, compared on every OS, never launched or required: a command given to any of the three shell tools is remembered until its result comes.\"\nreviewed = [\n    '\"Bash\" | \"PowerShell\" | \"Monitor\" => {',\n]\n\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/fleet/machine_capability.rs\"\nsymbol = \"booted_at\"\ndisposition = \"fallback_correct\"\nnote = \"Windows-only registry and pagefile probe behind /health machineCapability (plan 2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated, Phase 1). The non-Windows arm is platform_inputs (cfg(not(windows))), which reports every pagefile field null with a capabilityUnknown reason, never a zero.\"\nreviewed = [\n    \"cfg(windows)-only fn `booted_at` has no cfg(not(windows)) sibling in this file\",\n]\n\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/fleet/machine_capability.rs\"\nsymbol = \"config_written_at\"\ndisposition = \"fallback_correct\"\nnote = \"Windows-only registry and pagefile probe behind /health machineCapability (plan 2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated, Phase 1). The non-Windows arm is platform_inputs (cfg(not(windows))), which reports every pagefile field null with a capabilityUnknown reason, never a zero.\"\nreviewed = [\n    \"cfg(windows)-only fn `config_written_at` has no cfg(not(windows)) sibling in this file\",\n]\n\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/fleet/machine_capability.rs\"\nsymbol = \"live\"\ndisposition = \"fallback_correct\"\nnote = \"Windows-only registry and pagefile probe behind /health machineCapability (plan 2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated, Phase 1). The non-Windows arm is platform_inputs (cfg(not(windows))), which reports every pagefile field null with a capabilityUnknown reason, never a zero.\"\nreviewed = [\n    \"cfg(windows)-only fn `live` has no cfg(not(windows)) sibling in this file\",\n]\n\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/fleet/machine_capability.rs\"\nsymbol = \"memory_management\"\ndisposition = \"fallback_correct\"\nnote = \"Windows-only registry and pagefile probe behind /health machineCapability (plan 2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated, Phase 1). The non-Windows arm is platform_inputs (cfg(not(windows))), which reports every pagefile field null with a capabilityUnknown reason, never a zero.\"\nreviewed = [\n    \"cfg(windows)-only fn `memory_management` has no cfg(not(windows)) sibling in this file\",\n]\n\n[[disposition]]\nclass = \"os_bound_tooling\"\nfile = \"src/fleet/machine_capability.rs\"\nsymbol = \"reading\"\ndisposition = \"fallback_correct\"\nnote = \"Windows-only registry and pagefile probe behind /health machineCapability (plan 2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated, Phase 1). The non-Windows arm is platform_inputs (cfg(not(windows))), which reports every pagefile field null with a capabilityUnknown reason, never a zero.\"\nreviewed = [\n    \"cfg(windows)-only fn `reading` has no cfg(not(windows)) sibling in this file\",\n]\n",
+   "other_side": [
+    {
+     "commit": "c94fb19294fb993d435822094775016333c18c27",
+     "subject": "feat: publish top commit consumers on the host resource sample",
+     "pull_request": null,
+     "plans": [
+      "2026-12-26-repair-qontinui-runner-pr-3791"
+     ],
+     "side": "landed"
+    },
+    {
+     "commit": "961c748bc1295d8bf1ae660cd1913ba5653ef4c7",
+     "subject": "fix: publish only the first word of a fallback comm; regenerate the roster",
+     "pull_request": null,
+     "plans": [
+      "2026-12-26-repair-qontinui-runner-pr-3791"
+     ],
+     "side": "landed"
+    },
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "a3cbba55a51d8546",
+   "kind": "conflict",
+   "stem": "2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated",
+   "path": "docs/workspace-assumptions.md",
+   "released_commit": "20aa637e368aaf4ad3a300d2f2163ef786e82ca4",
+   "resolved_commit": "bfd1818e15b5b39a5397f6e0be040de8a75647cc",
+   "line": 19,
+   "above": "| `fleet_host_name` | 0 | 0 | 0 | 0 | 0 | 0 |\n| `fleet_device_uuid` | 0 | 0 | 0 | 0 | 0 | 0 |\n| `plans_dir` | 34 | 35 | 34 | 0 | 0 | 0 |\n",
+   "below": "\n## `repo_layout` (76 rows)\n\n",
+   "before": "| `os_bound_tooling` | 129 | 130 | 95 | 33 | 1 | 0 |\n",
+   "landed": "| `os_bound_tooling` | 135 | 136 | 95 | 39 | 1 | 0 |\n",
+   "lane": "| `os_bound_tooling` | 134 | 135 | 95 | 38 | 1 | 0 |\n",
+   "resolved": "| `os_bound_tooling` | 140 | 141 | 95 | 44 | 1 | 0 |\n",
+   "other_side": [
+    {
+     "commit": "0ca9fdf598d2411b60729c8846afa4d588611a6f",
+     "subject": "docs: regenerate the workspace-assumptions roster on current main",
+     "pull_request": null,
+     "plans": [
+      "2026-11-05-devops-a-host-commit-climb-to-99-7-percent-names-no-consumer-and-reads-ok-two-minutes-out",
+      "2026-12-26-repair-qontinui-runner-pr-3791"
+     ],
+     "side": "landed"
+    },
+    {
+     "commit": "84ba9b1f1ce299eebd69aed4ed9b17bf4270fcd8",
+     "subject": "docs: regenerate the workspace-assumptions roster",
+     "pull_request": null,
+     "plans": [],
+     "side": "landed"
+    }
+   ]
+  },
+  {
+   "id": "259ffb6573a04fbf",
+   "kind": "conflict",
+   "stem": "2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated",
+   "path": "docs/workspace-assumptions.md",
+   "released_commit": "20aa637e368aaf4ad3a300d2f2163ef786e82ca4",
+   "resolved_commit": "bfd1818e15b5b39a5397f6e0be040de8a75647cc",
+   "line": 258,
+   "above": "| `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `let existing = get_setting::<PathSettings>().plans_dir;` | 1 | unreviewed |\n| `src/plans_dir_migration.rs` | `persist_env_plans_dir` | `update_setting::<PathSettings, _>(\\|paths\\| paths.plans_dir = Some(value.clone()))?;` | 1 | unreviewed |\n\n",
+   "below": "\n| file | symbol | excerpt | n | disposition |\n|---|---|---|---:|---|\n",
+   "before": "## `os_bound_tooling` (129 rows)\n",
+   "landed": "## `os_bound_tooling` (135 rows)\n",
+   "lane": "## `os_bound_tooling` (134 rows)\n",
+   "resolved": "## `os_bound_tooling` (140 rows)\n",
+   "other_side": [
+    {
+     "commit": "0ca9fdf598d2411b60729c8846afa4d588611a6f",
+     "subject": "docs: regenerate the workspace-assumptions roster on current main",
+     "pull_request": null,
+     "plans": [
+      "2026-11-05-devops-a-host-commit-climb-to-99-7-percent-names-no-consumer-and-reads-ok-two-minutes-out",
+      "2026-12-26-repair-qontinui-runner-pr-3791"
+     ],
+     "side": "landed"
+    },
+    {
+     "commit": "84ba9b1f1ce299eebd69aed4ed9b17bf4270fcd8",
+     "subject": "docs: regenerate the workspace-assumptions roster",
+     "pull_request": null,
+     "plans": [],
+     "side": "landed"
+    }
+   ]
+  }
+ ],
+ "hints": {
+  "missing_lines": [
+   {
+    "file": "docs/workspace-assumptions.md",
+    "side": "original",
+    "line": "## `os_bound_tooling` (134 rows)",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "docs/workspace-assumptions.md",
+    "side": "main",
+    "line": "## `os_bound_tooling` (135 rows)",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "docs/workspace-assumptions.md",
+    "side": "original",
+    "line": "| `os_bound_tooling` | 134 | 135 | 95 | 38 | 1 | 0 |",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "docs/workspace-assumptions.md",
+    "side": "main",
+    "line": "| `os_bound_tooling` | 135 | 136 | 95 | 39 | 1 | 0 |",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/contexts/TransitionEffectsContext.tsx",
+    "side": "original",
+    "line": "      restartInZone(() => restartDepsRef.current, zoneIdx),",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/contexts/TransitionEffectsContext.tsx",
+    "side": "original",
+    "line": "    resumeSession: (claudeSessionId) =>",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "original",
+    "line": "      async () => {",
+    "need": 4,
+    "have": 3
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "original",
+    "line": "      async (claudeSessionId) => {",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "main",
+    "line": "      createTerminal: async (_title, _dir, _tenant, source) => {",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "original",
+    "line": "      { conversationName: \"fix the bug\" },",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "original",
+    "line": "    const outcome = await restartInZone(deps, zoneIdx);",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "original",
+    "line": "    const result = await resumePaneSession({ readPastSession, resume, notify }, ID);",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "original",
+    "line": "    const { outcome, after } = await page.restartSession(1, \"b\", { ...resumed, tookOver: false });",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "original",
+    "line": "  async function run(readPastSession: () => Promise<PastSession | null>) {",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "original",
+    "line": "  it(\"keeps a pane whose session may still run: a fork, or Resume anyway\", async () => {",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "original",
+    "line": "    const why = detail ?? describeResumeOutcome(outcome === \"resumed\" ? \"failed\" : outcome);",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "original",
+    "line": "    return outcome === \"failed\" || outcome === \"resumed\"",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "original",
+    "line": "    return restartSession(readDeps, zoneIdx, oldTabId, oldTab.claudeSessionId);",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "original",
+    "line": "  const { outcome, tabId, tookOver, detail } = await before.resumeSession(claudeSessionId);",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "original",
+    "line": "  if (outcome !== \"resumed\" || !tabId) {",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "original",
+    "line": "  resumeSession: (claudeSessionId: string) => Promise<ResumeInTabResult>;",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "original",
+    "line": "  return deps.resume(resolved.target, { conversationName: resolved.conversationName });",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "original",
+    "line": "  return restartShell(deps, zoneIdx, oldTabId);",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "original",
+    "line": "/** Operator-facing sentence for a resume that did not come back `resumed`. */",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "original",
+    "line": "function describeResumeOutcome(outcome: Exclude<ResumeOutcome, \"resumed\">): string {",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "main",
+    "line": "import type { SpawnSource } from \"./spawnSource\";",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/useShellIntegration.ts",
+    "side": "original",
+    "line": "            const started = await startResume(t, mode);",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/useShellIntegration.ts",
+    "side": "main",
+    "line": "            return startResume(t, mode, { startedByPerson: asked || personActsNow() });",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "original",
+    "line": "          addHistoryEvent(\"Auto-restarted\", title, zoneIdx, \"#7dcfff\");",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "original",
+    "line": "          setAutoRestartCount((c) => c + 1);",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "main",
+    "line": "        handleRestartInZoneRef.current(zoneIdx, false);",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "original",
+    "line": "        void autoRestartZone(zoneIdx, handleRestartInZoneRef.current, () => {",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "original",
+    "line": "        });",
+    "need": 4,
+    "have": 3
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "original",
+    "line": "  handleRestartInZone: (zoneIdx: number) => Promise<Pick<RestartOutcome, \"restarted\">>;",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "main",
+    "line": "  handleRestartInZone: (zoneIdx: number, startedByPerson?: boolean) => void;",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "docs/workspace-assumptions.md",
+    "side": "successor",
+    "line": "## `os_bound_tooling` (140 rows)",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "docs/workspace-assumptions.md",
+    "side": "successor",
+    "line": "| `os_bound_tooling` | 140 | 141 | 95 | 44 | 1 | 0 |",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/contexts/TransitionEffectsContext.tsx",
+    "side": "successor",
+    "line": "      restartInZone(() => restartDepsRef.current, zoneIdx, startedByPerson),",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/contexts/TransitionEffectsContext.tsx",
+    "side": "successor",
+    "line": "    resumeSession: (claudeSessionId, startedByPerson) =>",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "        askedBy.push(asked);",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "        expect.anything(),",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "        expect.objectContaining({ startedByPerson: false }),",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "        expect.objectContaining({ startedByPerson: true }),",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "        return record();",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "        userActivation.isActive = false;",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "      );",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "      ID,",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "      async (_title, _dir, _tenant, source) => {",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "      async (claudeSessionId, asked) => {",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "      const own = await run(async () => record(), false);",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "      const { resume } = await run(async () => {",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "      expect(own.resume).toHaveBeenLastCalledWith(",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "      expect(resume).toHaveBeenLastCalledWith(",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "      outcome: result,",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "      startedByPerson,",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "      tabId: \"n\",",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "      tookOver: false,",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "      userActivation.isActive = true;",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "      vi.unstubAllGlobals();",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "      { conversationName: \"fix the bug\", startedByPerson: null },",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "      { readPastSession, resume, notify },",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "      });",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    );",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    [\"Resume anyway\", \"resumed\"],",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    [\"a fork\", \"forked\"],",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    [\"in-flight\", null, \"resume-declined\"],",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    [\"went-to-pane\", null, \"resume-declined\"],",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    askedBy,",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    await page.restartSession(0, \"a\", declined, undefined, false);",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    await page.restartSession(1, \"b\", declined);",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    const declined: ResumeInTabResult = { outcome: \"cancelled\", tabId: null, tookOver: false };",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    const outcome = await restartInZone(deps, zoneIdx, startedByPerson);",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    const page = mountPage(grid(\"quad\", { 0: \"a\", 1: \"b\" }, 0), [\"a\", \"b\"]);",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    const result = await resumePaneSession(",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    const userActivation = { isActive: true };",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    const { outcome, after } = await page.restartSession(1, \"b\", {",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    expect(page.askedBy).toEqual([false, undefined]);",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    readPastSession: () => Promise<PastSession | null>,",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    startedByPerson?: boolean,",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    try {",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    vi.stubGlobal(\"navigator\", { userActivation });",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    }",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    } finally {",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "    });",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "  ) {",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "  /** Who each session's resume was asked by, as `restartInZone` passed it on. */",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "  ] as const)(\"keeps a pane whose session may still run: %s\", async (_name, result) => {",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "  async function run(",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "  const askedBy: unknown[] = [];",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "  it(\"is the person who clicked, though reading the record outlasts the click\", async () => {",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "  it(\"passes on who asked for the restart\", async () => {",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "  it.each([",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.test.ts",
+    "side": "successor",
+    "line": "  });",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "    case \"in-flight\":",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "    case \"went-to-pane\":",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "    claudeSessionId,",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "    const why = detail ?? describeResumeOutcome(cameUp ? \"failed\" : outcome);",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "    conversationName: resolved.conversationName,",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "    return outcome === \"failed\" || cameUp",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "    return restartSession(readDeps, zoneIdx, oldTabId, oldTab.claudeSessionId, startedByPerson);",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "    startedByPerson,",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "    startedByPerson: asked,",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "  );",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "  // Before the record is read: the webview forgets a click after a few seconds.",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "  const asked = personBehind({ startedByPerson });",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "  const cameUp = outcome === \"resumed\" || outcome === \"forked\";",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "  const { outcome, tabId, tookOver, detail } = await before.resumeSession(",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "  if (!cameUp || !tabId) {",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "  resumeSession: (claudeSessionId: string, startedByPerson?: boolean) => Promise<ResumeInTabResult>;",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "  return deps.resume(resolved.target, {",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "  return restartShell(deps, zoneIdx, oldTabId, startedByPerson);",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "  startedByPerson?: boolean,",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "  });",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "/** Operator-facing sentence for a resume that brought no session up. */",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "function describeResumeOutcome(outcome: Exclude<ResumeOutcome, \"resumed\" | \"forked\">): string {",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/restartInZone.ts",
+    "side": "successor",
+    "line": "import { personBehind, type SpawnSource } from \"./spawnSource\";",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/useShellIntegration.ts",
+    "side": "successor",
+    "line": "              startedByPerson: asked || personActsNow(),",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/useShellIntegration.ts",
+    "side": "successor",
+    "line": "            const started = await startResume(t, mode, {",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/useShellIntegration.ts",
+    "side": "successor",
+    "line": "            });",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "successor",
+    "line": "            addHistoryEvent(\"Auto-restarted\", title, zoneIdx, \"#7dcfff\");",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "successor",
+    "line": "            setAutoRestartCount((c) => c + 1);",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "successor",
+    "line": "          () => {",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "successor",
+    "line": "          (zone) => handleRestartInZoneRef.current(zone, false),",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "successor",
+    "line": "          zoneIdx,",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "successor",
+    "line": "          },",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "successor",
+    "line": "        );",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "successor",
+    "line": "        void autoRestartZone(",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "successor",
+    "line": "    startedByPerson?: boolean,",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "successor",
+    "line": "    zoneIdx: number,",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "successor",
+    "line": "  ) => Promise<Pick<RestartOutcome, \"restarted\">>;",
+    "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src/components/terminal/useStateTransitionEffects.ts",
+    "side": "successor",
+    "line": "  handleRestartInZone: (",
+    "why": "glue: a line neither side wrote"
+   }
+  ],
+  "test_guard": {
+   "state": "unknown",
+   "why": "guard_test_weakening.py is not there",
+   "hits": []
+  }
+ }
+}
