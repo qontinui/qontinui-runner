@@ -145,9 +145,9 @@ export CTC_TMP="$TMP" CTC_CURL="$CURL" CTC_COORD_URL="$COORD_URL" CTC_TIMEOUT="$
 declare -A OWNER_STATE=() OWNER_TENANT=() OWNER_NOTE=()
 # owner_of <checkout> -> sets O_SLUG O_STATE O_TENANT O_NOTE (cached per slug)
 owner_of() {
-  O_SLUG="$(ctc_origin_slug "$1")"; O_TENANT=""
-  if [ -z "$O_SLUG" ]; then
-    O_STATE=unknown; O_NOTE="its origin is not a github.com owner/name, so no tenant can be proven to own it"; return 0
+  ctc_origin_read "$1"; O_SLUG="$CTC_ORIGIN_SLUG"; O_TENANT=""
+  if [ "$CTC_ORIGIN_STATE" != github ]; then
+    O_STATE=unknown; O_NOTE="$CTC_ORIGIN_NOTE, so no tenant can be proven to own it"; return 0
   fi
   if [ -z "${OWNER_STATE[$O_SLUG]+s}" ]; then
     ctc_owner_tenant "$O_SLUG"

@@ -16,13 +16,29 @@ Arguments:
 
 Use the qontinui-http.py script to communicate directly with the qontinui-runner via HTTP.
 
-**Script location:** `$PWD/qontinui-claude-config/scripts/qontinui-http.py`
+**Script location:** `qontinui-http.py` is carried by the `command-scripts` skill. It
+needs Python 3 and the `qontinui-mcp` package (it imports `qontinui_mcp.client`, which
+brings `httpx`). `qontinui-mcp` is not on PyPI: install it from source with
+`pip install -e <your qontinui-mcp checkout>`, as the helper's own error says.
 
 ### Step 1: Check Runner Status
 
-First, verify the runner is running:
+First, find the helper and verify the runner is running. The block prints the
+helper's path as `QH=<path>`; every later step runs that exact path:
 ```bash
-python $PWD/qontinui-claude-config/scripts/qontinui-http.py status
+command_script() {  # print the path of helper $CS_REL, carried by the command-scripts skill
+  local d="$PWD" c
+  while :; do
+    c="$d/.claude/skills/command-scripts/_scripts/$CS_REL"
+    [ -f "$c" ] && { printf '%s\n' "$c"; return 0; }
+    [ "$d" = / ] && break; d=$(dirname "$d")
+  done
+  c="$HOME/.claude/skills/command-scripts/_scripts/$CS_REL"
+  [ -f "$c" ] && { printf '%s\n' "$c"; return 0; }
+  echo "command-scripts: _scripts/$CS_REL not found in .claude/skills/command-scripts/ under $PWD, any parent of it, or $HOME -- the command-scripts skill is not provisioned here" >&2
+  return 1
+}
+QH=$(CS_REL=qontinui-http.py command_script) && echo "QH=$QH" && python3 "$QH" status
 ```
 
 If the runner is not available, inform the user:
@@ -35,7 +51,7 @@ deployment's runner launcher), then re-run /run-automation.
 
 Load the workflow configuration file:
 ```bash
-python $PWD/qontinui-claude-config/scripts/qontinui-http.py load-config "<config_path>"
+python3 "<the QH path Step 1 printed>" load-config "<config_path>"
 ```
 
 The script automatically converts WSL paths to Windows paths.
@@ -44,12 +60,12 @@ The script automatically converts WSL paths to Windows paths.
 
 Run the specified workflow (or first workflow if none specified):
 ```bash
-python $PWD/qontinui-claude-config/scripts/qontinui-http.py run-workflow "<workflow_name>"
+python3 "<the QH path Step 1 printed>" run-workflow "<workflow_name>"
 ```
 
 Optional: specify a monitor:
 ```bash
-python $PWD/qontinui-claude-config/scripts/qontinui-http.py run-workflow "<workflow_name>" --monitor left
+python3 "<the QH path Step 1 printed>" run-workflow "<workflow_name>" --monitor left
 ```
 
 Monitor options: `left`, `right`, `primary`, or an index (0, 1, 2).

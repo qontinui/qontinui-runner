@@ -261,8 +261,13 @@ def completion(verdict, tx):
         return None  # the report predates the last instruction (a later turn wrote no text)
     text = cfs.normalize(tx["final_text"])
     # The screen reads its "work remains" phrases near the end only; a
-    # completion needs them absent from the whole message.
-    if any(r.search(text) for _, r in cfs.NEG_RE) or cfs.phrase_hits(text)[1] or OPERATOR_ITEM_RE.search(text):
+    # completion needs them absent from the whole message. Read through
+    # cfs.neg_hits, so its masks (a recorded next step, a watched unmerged PR)
+    # are the screen's: a raw NEG_RE search would veto what phrase_hits reads clean.
+    # The unfinished-work arms read the code-free message, as phrase_hits gives them.
+    codefree = cfs.normalize(cfs.strip_code(tx["final_text"]))
+    if cfs.neg_hits(text, fact_text=codefree) or cfs.phrase_hits(tx["final_text"])[1] \
+            or OPERATOR_ITEM_RE.search(text):
         return None
     headline = SENTENCE_END.split(text.strip(), 1)[0]
     if HEADLINE_HEDGE.search(headline):
@@ -1124,7 +1129,7 @@ def cross_screen_selftest():
     ready = {"s1": {"sessionStatus": "finished"}}
     stubs = {"proc_facts": lambda table, pid, windows=None: ([11], [], []),
              "live_session_ids": lambda claudes: {"s1"}, "raw_tail": lambda tid, chars=30000: "screen",
-             "running_turn": lambda text: False, "prompt_state": lambda raw, *, cols: ("empty", ""),
+             "running_evidence": lambda text: None, "prompt_state": lambda raw, *, cols: ("empty", ""),
              "wrap_cols": lambda term, windows=None: None, "transcript_facts": lambda row: dict(tx),
              "git_rev_parse_dirs": cfs.fake_git_dirs}
     saved = {k: getattr(cfs, k) for k in stubs}
@@ -1235,7 +1240,7 @@ def stop_hook_selftest():
             tx = cfs.transcript_facts({"configDir": d, "claudeSessionId": "s"})
             stubs = {"proc_facts": lambda table, pid, windows=None: ([11], [], []),
                      "live_session_ids": lambda claudes: {"s1"}, "raw_tail": lambda tid, chars=30000: "screen",
-                     "running_turn": lambda text: False, "prompt_state": lambda raw, *, cols: ("empty", ""),
+                     "running_evidence": lambda text: None, "prompt_state": lambda raw, *, cols: ("empty", ""),
                      "wrap_cols": lambda term, windows=None: None, "transcript_facts": lambda row, tx=tx: dict(tx),
                      "git_rev_parse_dirs": cfs.fake_git_dirs}
             saved = {k: getattr(cfs, k) for k in stubs}
@@ -2077,6 +2082,16 @@ def selftest():
         ("No follow-up PR is needed for the docs. The runner change is unimplemented; I ran out of context.", False),
         ("No follow-up PR is needed for #1550. CI on #1551 is red.", False),
         ("No follow-up PR is needed for #1550. Phase 2 is deferred to a later session.", False),
+        # plan 2026-11-21-triage-sessions-watch-misses-a-spinner-drawn-without-esc-to-interrupt-and-closeout-
+        # grammar-admits-unfinished-work, review round 2: a watched open PR is not owed work, as phrase_hits reads it
+        ("No follow-up is needed. PR #3 is not merged yet; a gate watches the merge.", True),
+        ("No follow-up is needed. PR #3 is not merged yet.", False),
+        # review round 10: a checked zero, and a fact quoted in code, are not owed work
+        ("No follow-up PR is needed. I confirmed that no PR is unmerged.", True),
+        ("No follow-up PR is needed; the selftest pins `PR #14 is unmerged.` as a veto row.", True),
+        # review round 9: only the fact arms are bounded to the last 16000 characters; every other veto still
+        # reads the whole message, so one early in a long message still blocks a completion
+        ("No follow-up is needed. CI is still running on #14.\n" + "- evidence line.\n" * 1100, False),
     ]
     for text, want in complete_cases:
         t = dict(tx, final_text=text, last_prompt_text="PR x just merged. Carry out the follow-up")

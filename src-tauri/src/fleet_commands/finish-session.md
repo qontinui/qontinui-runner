@@ -307,6 +307,20 @@ all means the step did not run.
 | `proceed` | `CCFG` is a config checkout (it has the file the block probes, which only the config repo carries and which predates the checker; a `scripts/README.md` alone is another repo and refuses) that carries no checker script, and the block printed `WARNING: ... no checker on this box` | proceed, and report `closeable: UNKNOWN (no checker on this box) — finished`. A deployment property, not a failed judge: refusing here would block every finish on a box whose checkout predates the script |
 | none | no `DECISION` line: the shell printed `SID: no session id: step 0.6 did NOT run` or `CCFG: fill CCFG ...: step 0.6 did NOT run` | **the step did not run.** Never proceed past it: fill `CCFG` (or resolve the session id) and re-run this step |
 
+**Before you act on `proceed`, sort the gates the check passed with a NOTE**, once
+per gate: each `NOTE owed_state_overrides_verdict "gates" ... state=watched` line.
+A gate there with no continuation, or only a `notify_only` or cancelled one, has
+nothing to act when it clears. Sort it by `_gate-registration.md` "At session
+close the default flips" (discharged, still owed, not this session's, only a land
+watch). To arm one that is still owed, register the same predicate and anchor with
+a `run_skill` continuation that does the work, and require `has_continuation` and
+`will_dispatch` both true on read-back. After changing any gate, re-run this step
+once and act on a refusal. If the work is still owed and no gate reads back armed
+for it, do not finish: report the gate and what was tried. Otherwise go on; the
+NOTE may stay. When the id did not come
+from `$CLAUDE_CODE_SESSION_ID`, do this only after step 1a confirms it is yours,
+because the gates may be a peer's.
+
 Report the closeable axis in exactly those words and nothing else: no
 paraphrase, and no sentence of your own about whether the session can be
 closed. `/close-finished-sessions` reads any negated, conditional, hedged or
@@ -510,7 +524,7 @@ it works from any harness with no MCP client. Read the verdict from both exit co
 
 | Signal | Meaning | Action |
 |---|---|---|
-| door exit 0, read exit 0, `coord_session_id` non-null, **no** `reason`, echoing the id you sent | the id is yours | **proceed**, then apply any verdict step 0.6 held: a held `NOT_CLOSEABLE` is now yours, so do not finish |
+| door exit 0, read exit 0, `coord_session_id` non-null, **no** `reason`, echoing the id you sent | the id is yours | **proceed**, then apply any verdict step 0.6 held: a held `NOT_CLOSEABLE` is now yours, so do not finish; and do the gate sort step 0.6 postponed |
 | door exit 0, read exit 0, **any** `reason` (`session_not_owned_by_caller`, `caller_owns_no_active_session`, …) | coord answered and refused | **REFUSE** |
 | door exit 0, read exit 0, but the id echoed is not the one you sent | you are reading somebody else's answer | **REFUSE** |
 | door exit 0, read exit non-zero — `3` (no `your_session` block, an `isError` result, a body that is not JSON) or `127` (no usable JSON reader on this box: no `jq`, and the python arm finds no `envelope.py` beside `envelope.sh`) | the answer could not be read as a `your_session` block | **UNKNOWN — REFUSE** |
@@ -1142,6 +1156,27 @@ has ACKed it.
 | any other status (`500` = the runner's lifecycle store lock is poisoned, so whether it knows the id is itself unknown; `503` = lifecycle store unavailable), `HTTP 000`, or an empty or non-JSON body | the runner died or could not act between the probe and the call. Nothing is established | **UNKNOWN** — say so, and continue to Step 2 |
 | `200` with **no `coord` key at all** | the running runner build predates Phase 1. Its mark may or may not ever reach coord | treat `queued` as **UNKNOWN** and continue to Step 2. To confirm: `gitSha` from `GET /health`, then `git -C qontinui-runner merge-base --is-ancestor <the plan's Phase 1 commit> <gitSha>` after a fetch. Exit 128 means the sha is absent from your clone, which is UNKNOWN too |
 
+**Read `nets` as well.** A runner build carrying plan
+`2026-11-23-an-operator-finish-from-the-runner-ui-still-fires-the-finished-sessions-implement-ship-net`
+retires this session's implement→ship nets before it writes a finish mark, and
+reports that in the body's `nets` object. It changes no row above and never
+withholds the finish. Read it from the answer to the finish's own POST, because
+the read-back below answers `nets.skipped`.
+
+- Whatever the verdict, quote any `nets.inert` entry whose `why` is not
+  `verdict=withdrawn: already retired`: it is a net this door did not retire.
+- `verdict` `RETIRED` or `NONE`: nothing else to add.
+- `verdict` `NET_UNRETIRED` or `UNKNOWN`: put the verdict, every
+  `nets.unretired` entry and `nets.note` in the report. A net may still be
+  armed, and coord would then dispatch a duplicate `/implement-plan`.
+- `verdict` null with `nets.skipped`: the door did not try on this call (the
+  mark was already set and the reason blank). Report `skipped (<nets.skipped>)`.
+- A `200` with no `nets` object: the build predates the plan, so the door
+  retired nothing. On any other answer, or none, what it retired is UNKNOWN.
+- After `--undo` the object carries `nets.rearm` instead. A net that an earlier
+  finish retired is not restored, so say so in the report; `/implement-plan`
+  Step 0.5 arms it again if the session goes back to implementing that plan.
+
 **An absent `finishSynced` is not `true`.** A build carrying Phase 1 always
 returns the key in this response; only an older build (or an on-disk record)
 omits it, and a record with no `finishSynced` key reads as not synced.
@@ -1454,7 +1489,8 @@ State: the session id you actually wrote to, the step that carried it (Step 1
 runner-local, Step 2 native tool, or Step 3 loopback proxy), and the reason
 recorded. For Step 1, also give `coord.queued`, `coordSessionId` and the
 read-back `finishSynced`, and the coord read-back's `session_status` and
-`coord_session_id` (or `coord.observed.sessionStatus`). When Step 1 corrected the resume set but coord's half
+`coord_session_id` (or `coord.observed.sessionStatus`), and the `nets` outcome
+as *Read `nets` as well* asks. When Step 1 corrected the resume set but coord's half
 came from Step 2 or 3, name both. **Coord is the store other sessions read**,
 and its read-back is what verifies the coord half.
 

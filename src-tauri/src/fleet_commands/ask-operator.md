@@ -141,9 +141,26 @@ coord_ask_question(
   plan_phase: "<optional context label>",
   scores:     { "<label>": { "<priority>": 0.0-1.0 } },
   recommendation: "<the option you recommend, and why>",
-  if_overturned:  "<what changes if the operator chooses differently>"
+  if_overturned:  "<what changes if the operator chooses differently>",
+  policy_void: {
+    why_policy_cannot_answer: "<why no served clause DECIDES this: step 0's reserving clause, quoted>",
+    clauses_consulted: [{doc: "<policy doc>", clause: "<clause id>", version: <current_version>}, ...],
+    suggestions: [{label, doc, clause_name, clause_text, rationale}]   // optional, 0..5
+  }
 )
 ```
+
+`policy_void` is **required**: coord refuses an ask without it and records
+nothing. Build it from step 0's record. `clauses_consulted` lists every clause
+you read fresh this run, the reserving clause first, up to 20 (coord refuses
+more), and
+`why_policy_cannot_answer` says why none of them decides the question (≤ 4000
+characters). Add a `suggestion` when a new clause would let a later session
+decide the same question without asking. The operator can then accept it as a
+pending policy proposal from the question page. A non-empty `policy_gap.tier_applied`
+is the only exemption. That ask is a pre-answered gap report, and it reaches the
+operator only if coord fails to record its pre-answer. The reply's `policy_void_recorded: false` means the question was
+recorded without the void, and `policy_void_note` says why. Report it.
 
 The response carries `question_id`, `status`, and — when escalated — a `shadow`
 verdict (`{status: resolved|undecided, option?, margin?}`): **what the policy

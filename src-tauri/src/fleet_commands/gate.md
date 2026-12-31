@@ -391,14 +391,23 @@ and resolves who may attest/reject: `operator_only` | `agent_non_author` |
 `agent_any` (waives self-approval protection for that class). ⚠️ **The old
 "do not ask for `agent_non_author` on this fleet — nobody may attest" warning is
 SUPERSEDED** (canonical text and the re-verification: `_gate-registration` →
-"`gate_class`"). `non_author_allows_identities` is a six-tier ladder over
-`{device, agent, session}` in which **tier 3 (a different device)** and **tier 5
-(same device, both sides carrying a differing VERIFIED session)** resolve to
-NON-author — and this is not a one-device fleet in any case — so
-`agent_non_author` IS satisfiable here. It fails closed only in **tier 6**: same
-device with no proven session on one or both sides. Reach for `operator_only`
-when you want separation of duties **and** the clearer will be same-device and
-session-unproven — not reflexively. **NULL — or an
+"`gate_class`"). The ladder over `{device, agent, session}` —
+`non_author_verdict` since qontinui-coord#4928 (the landed successor of #2627),
+formerly `non_author_allows_identities` — refuses first at **tier 0** when the
+caller's credential is not `sod_actor_admitted`, and also refuses at tiers 1
+(internal producer), 2 (a device absent on either side), 4 (equal agent pair)
+and 5 (equal proven session pair). It admits **a different device** by identity
+(tier 3), and this is not a one-device fleet in any case, so `agent_non_author`
+IS satisfiable here. On the **same device** a differing session pair no longer
+admits on its own (#4928; a session id is caller-mintable, plan
+`2026-09-26-gate-ladder-session-rung-is-caller-mintable-so-tier-5-proves-a-session-not-an-actor`):
+an equal agent or proven-session pair refuses, and anything else admits only on
+a well-formed `independence` declaration (`{verified, against, context}`)
+passed on the attest / reject / force-clear / set-audience call and stored in
+`coord.gates.clear_independence`. Reach for `operator_only` when you want
+separation of duties **and** no clearer will be either a different device or a
+same-device context that can honestly declare its independence — not
+reflexively. **NULL — or an
 unmatched class — falls in the default bucket, never more permissive than today;
 unclassified is never a loophole. This tenant has zero configured
 `gate_clearance` rules as of 2026-08-03, so behavior is byte-identical to today
@@ -1076,8 +1085,8 @@ if ($absentNames -eq 2) {
   # The old path read $null off a HEALTHY runner and then threw 'signed out?' -
   # telling the operator to sign in a runner that was already holding a valid
   # token. Fallback kept so this resolves against either envelope.
-  # Every reader with a bash or python arm goes through scripts/lib/envelope.py
-  # / envelope.sh (its docstring is where the key table lives); PowerShell has
+  # Every reader with a bash or python arm goes through .claude/skills/command-scripts/_scripts/lib/envelope.py
+  # (carried; its docstring is where the key table lives) or its shell twin envelope.sh (not carried); PowerShell has
   # no arm, so these two reads carry the marker and lint-jwt-cascade-parity
   # A3 pins their order.
   $jwt = [string]$r.data.value  # envelope-ok: PowerShell has no envelope arm; live-first order pinned by lint-jwt-cascade-parity A3
@@ -1786,7 +1795,7 @@ a gate here — a seven-line probe report is still a sample, not a search:
 >    matches: `state=REMEDY_WORKS`, `REMEDY_PRECONDITION_UNMET` with
 >    `detail=` `session_not_owned_by_caller`, `caller_owns_no_active_session`,
 >    `harness_session_id_required_measured`, `header_not_honored` or
->    `stale_build`, and `REMEDY_FAILED detail=build_current`. Publish the
+>    `stale_build`, and `REMEDY_FAILED detail=build_current` or `detail=deliberate_exclusion`. Publish the
 >    precondition and its remedy instead of the negative. Every other line
 >    shows nothing either way: `UNKNOWN`, `NO_REMEDY_PROBE` (no probe ran),
 >    `REMEDY_FAILED detail=orient_refused` (the probe's own call was

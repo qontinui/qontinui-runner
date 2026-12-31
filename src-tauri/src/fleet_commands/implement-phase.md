@@ -553,12 +553,26 @@ trigger is NOT a gate; skip those and just report the blocker.
   ⚠️ **The old "`agent_non_author` means nobody may attest — this is a ONE-DEVICE
   fleet" warning is SUPERSEDED (re-verified 2026-08-30).** Both premises changed:
   a tenant's fleet can have **several** device ids (this device's is in
-  `~/.qontinui/machine.json`), and `non_author_allows_identities` is now a
-  six-tier ladder in which **tier 3 (different device)** and **tier 5 (same
-  device, differing VERIFIED sessions)** both resolve to NON-author. It refuses
-  only in tier 6 — same device, no proven session on one or both sides. So
-  `agent_non_author` IS usable when the clearer is a different device or carries
-  proven session identity. ⚠️ **The sentence that used to follow — "the work-unit
+  `~/.qontinui/machine.json`), and the ladder — `gates_authority.rs::non_author_verdict`, formerly
+  `non_author_allows_identities` — runs tiers 0–7, and its doc comment is the
+  authority. **Tier 0** refuses first, before any identity comparison, when the
+  caller's credential is not `sod_actor_admitted`
+  (`Claims::admits_as_sod_actor`: an anonymously minted credential is refused;
+  admission is NOT proof that the caller holds the device — only an
+  `AllocatedAuthenticated` mint proves that, so read the field's doc). Tiers 1 (an internal-producer caller), 2 (a device absent on either
+  side), 4 (same device, EQUAL agent pair) and 5 (same device, EQUAL proven
+  session pair) refuse too; 4 and 5 refuse even with a declaration, and a
+  DIFFERING pair at either decides nothing, because both ids are caller-mintable.
+  Only **tier 3 (a different device)** admits by identity. Since
+  qontinui-coord#4928 (the successor of #2627, rebase-landed as `ba0fc8dbec`; plan
+  `2026-09-26-gate-ladder-session-rung-is-caller-mintable-so-tier-5-proves-a-session-not-an-actor`)
+  differing VERIFIED sessions no longer admit at tier 5: on the same device the
+  only admission is **tier 6**, a well-formed `independence` declaration
+  (`{verified, against, context}` on `coord_attest_gate` / `coord_reject_gate` /
+  `coord_force_clear_gate` / `coord_set_gate_audience`), stored in
+  `coord.gates.clear_independence`, and tier 7 refuses everything else. So
+  `agent_non_author` IS usable when the clearer is a different device, or a
+  same-device context that declares its independence. ⚠️ **The sentence that used to follow — "the work-unit
   attestation check now routes through this SAME ladder" — is FALSE and was
   removed 2026-09-03.** Re-verified on qontinui-coord `origin/main` 2026-10-03 at
   `f32fb04ad`: `work_unit_registry::authorize_target_transition` takes the two
@@ -567,7 +581,7 @@ trigger is NOT a gate; skip those and just report the blocker.
   compare **only when no declaration is sent** — a well-formed one authorizes an
   Attested transition without that compare, while still refusing
   `attester_unresolved` when the caller's token derives no actor key;
-  `non_author_allows_identities` is called only from `gates.rs`. The ladder is
+  `non_author_verdict` is called only from `gates.rs`. The ladder is
   real for GATES and fictional for work-unit attestation — do not carry it
   across. ⚠️ **Whether the coord instance serving YOU advertises that field is a
   READ — and NOT the one your own tool list answers.** Measured 2026-09-23: the
@@ -580,7 +594,7 @@ trigger is NOT a gate; skip those and just report the blocker.
   with `coord-revive.sh call coord_work_unit_transition '<json>'` rather than
   the tool your session advertises, and verify by read — a zero exit is not
   evidence the write landed. ⚠️ **Never re-allocate to get past
-  `self_attestation_forbidden`**: a re-allocate no longer changes the verdict by itself (qontinui-coord#2561 — the refusal now says in its own words that the compare reads the device, not the agent id). A different hole — in GATE clearance, not this refusal: the `agent_non_author` ladder's caller-mintable session rung — is tracked by plan `2026-09-26-gate-ladder-session-rung-is-caller-mintable-so-tier-5-proves-a-session-not-an-actor`. The re-allocate prohibition is that refusal's
+  `self_attestation_forbidden`**: a re-allocate no longer changes the verdict by itself (qontinui-coord#2561 — the refusal now says in its own words that the compare reads the device, not the agent id). A different hole — in GATE clearance, not this refusal: the `agent_non_author` ladder's caller-mintable session rung — was closed by qontinui-coord#4928 (plan `2026-09-26-gate-ladder-session-rung-is-caller-mintable-so-tier-5-proves-a-session-not-an-actor`): a differing session pair no longer admits, so minting one gets you nothing. The re-allocate prohibition is that refusal's
   alone — `attester_unresolved` wants a caller coord admits as an SoD actor,
   which is a credential remedy rather than a route around a control. For the work-unit rule read policy live rather than restating it:
   `/policy get policy plan-discipline` and `verification-and-evidence`

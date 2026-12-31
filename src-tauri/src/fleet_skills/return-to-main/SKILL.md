@@ -1262,8 +1262,17 @@ envelope. Quote the id in full.
 
 - **"Command failed with no output"** is a LOST write, never a slow success.
   Run `/coord-revive`, re-issue over the door it reports live, then verify by
-  read: `coord_recent_findings(topic="checkout-staleness",
-  resource_keys=["2026-09-13-nightly-return-to-main-sweep"], limit=5)`.
+  read: `coord_recent_findings(resource_keys=["2026-09-13-nightly-return-to-main-sweep"],
+  limit=5)`, passing each page's `next_cursor` back as `cursor` while `truncated`
+  is true, and stop at the first row whose `topic` is `checkout-staleness` and
+  whose body carries this run's `RUN_DIR` path (a second run on the same host
+  and date posts a report of its own, so the title alone can match the wrong
+  run). That row is the recorded report. A walk that ends with no such row
+  means the write did not land: take the next bullet's arm. A page with
+  `available: false`, or a walk you could not finish, is UNKNOWN: post nothing
+  again, because the write may have landed, and say in the final output that
+  the record is UNKNOWN. Send no `topic`: with both filters the answer is
+  their UNION.
 - **`coord_post_finding` is not a visible tool, or no door carries it:** print
   the full report as this session's final output, ending with the line
   `COORD FINDING NOT RECORDED: <the failure you saw>`. Never say it was

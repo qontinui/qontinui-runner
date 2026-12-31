@@ -1825,9 +1825,10 @@ python3 -I <workspace-root>/qontinui-claude-config/scripts/sweep-token-budget.py
 ```
 
 and branch on its second line, `REPO_INTAKE repo=<r> verdict=<v> … reason=<why>
-[client_unanswerable=1] reads=<n> intake_basis=<b> direct_advances=<n|unknown>`,
-ignoring the account line above it and the exit code (both are the budget gate's
-business, not this step's). The script re-reads a transient read failure itself and reports `reads=<n>`; this step
+[client_unanswerable=1] reads=<n> intake_basis=<b> direct_advances=<n|unknown>
+lands_age_secs=<n|measured|unknown>`, ignoring the account line above it and the
+exit code (both are the budget gate's business, not this step's). The script
+re-reads a transient read failure itself and reports `reads=<n>`; this step
 carries no reason list of its own, so the two cannot drift.
 
 **When the script cannot answer, ask coord's MCP door instead.** That is: the line
@@ -1846,6 +1847,13 @@ ONCE more after at least 10 s (matching the script's own first wait), and apply 
 | `verdict: LAUNCH` everywhere | Proceed, and carry `repo_intake: LAUNCH (<basis>)` per repo into the final report — the line's `intake_basis=` (the MCP answer's `basis`, absent read as `unserved`): `lands_without_prs` is the landing-mode arm for a repo whose work lands by direct push, `pr_backlog` the PR-backlog arm, `unserved` a coord that predates the field, `off_contract` a value outside the known arms (or an intake object coord served off contract). It names the arm; never branch on it. |
 | `verdict: UNKNOWN` with any reason other than `repo_not_authority` — after the script's re-reads, or after the MCP fallback above also answered UNKNOWN — no `repo_intake` in the answer (a coord that predates it), an argument refusal, or neither the script nor the tool could answer | Stop before Step 0.48 — reserve nothing, stamp nothing. Register the hold gate below, then report `SKIPPED: repo_intake_unknown <repo> <reason> (gated <gate_id>)`. An answer that could not be had withholds the launch; it is never read as LAUNCH [policy: verification-and-evidence/unknown-must-not-render-as-a-default]. |
 | `verdict: UNKNOWN`, `reason: repo_not_authority` | Proceed, and carry `repo_intake: UNKNOWN (repo_not_authority)` into the final report — an answer about the request (the repo is outside the tenant's authority, so coord has no backlog figure and the cap does not apply), not a failed read. |
+
+**A carried land count is reported as carried.** When a repo's line reads
+`lands_age_secs=<n>` with a number (on the MCP fallback, a non-null
+`lands_age_secs`), coord's land read failed and its verdict rests on the count it
+measured that many seconds earlier: add `lands carried <n>s` beside that repo's
+`repo_intake:` record or `SKIPPED:` report. `measured` and `unknown` add
+nothing. Display only; never branch on it.
 
 A plan the exemption arm exempts replaces both Stop rows with Proceed, recording
 the exemption as above: the arm printed an `INTAKE_EXEMPT class=…` line, or, where
@@ -2768,7 +2776,7 @@ Rules:
 - If the existing block is `Status: DRAFT` or absent, add the IN PROGRESS block but warn the user in your first text turn that the plan was not vetted — give them a chance to abort and run `/vet-plan` first. One exception, to the warning only: a `Status: DRAFT <date> — partial: …` / `— not started …` stamp whose status block records a prior vet — a `History:` or `Previously:` line naming a `VETTED` stamp, or a `> Vetted-by:` line — gets no "not vetted" warning; say instead "previously vetted (<the cited line, verbatim, including any `(self)` qualifier, and its date>); re-vet optional". It never changes the stamp: `Started from` carries the `DRAFT` lead word as written (`Started from DRAFT 2026-05-02 — partial …`), and neither the stamp nor your message may say or imply the plan is VETTED — served `plan-discipline` forbids upgrading `DRAFT` to `VETTED` because its history mentions a vet. (The `<LW>` rule, `/verify-plan-status` §5, is how a vetted plan whose stamp led with a legacy `PARTIAL` came to read `DRAFT`.) A `— brainstorm` stamp keeps the warning.
 - A partial / not-started verdict `/verify-plan-status` writes is appended to a lifecycle word, and the lifecycle word picks the arm: `Status: VETTED <date> — partial: …` / `— not started …` takes the VETTED arm above (including carrying its `> Vetted-by:` … `> Independence:` lines), and `Status: DRAFT <date> — partial: …` / `— not started …` / `— brainstorm …` takes the DRAFT arm above (its previously-vetted exception included). In both cases also capture the verdict in the body's `History:` line (`Verified partial 2026-05-02: Phase 3 open.`).
 - If the existing block is a legacy `Status: PARTIAL` or `Status: NOT STARTED` (no writer emits these lead words now; older plans and other tenants' plan directories may still carry them), replace it with the IN PROGRESS block and capture the prior state in the body's `History:` line, including a lifted live-peer hold's trail as in the VETTED arm. Don't run `/vet-plan` first unless the user asks — `/verify-plan-status` doesn't supplant a vet pass, but a recent not-started verdict is also not a reason to re-vet.
-- If the existing block is already `IN PROGRESS`, do NOT simply refresh the date and append your session marker. Apply the disposition in `/vet-plan`'s "`IN PROGRESS` is CONDITIONALLY overwritable" section (keep the two in sync) — including its **unidentified default**: a stamp carrying no session marker, or one you cannot positively attribute to your own current session, is a STOP, not an overwrite. A run that positively identifies the marker as its OWN current session id (a resume, or a Step 0.5 re-run) refreshes rather than takes over. Consult `coord_work_unit_list_citations(<plan-stem>).delivery` FIRST, applying that section's **full arm table in its stated order (4, 3, 2, 1, 5, then 6)**. The capture step here is Step 0.45 check 1, and unlike `/vet-plan` the stamp is still intact at this point — so read it and run the arms inline. In particular: arm 1 — `shipped: true` ∧ `evidence_complete: true` ∧ the three phase-corroboration conjuncts `/vet-plan` §0.25 arm 1 states (`phases_remaining` the LITERAL `[]`, never `null`; that `[]` corroborated by a non-empty `phases_declared_indices` and, beside it, either `phases_complete_scope` the literal `true` (never an absent field) or every declared index covered by `phases_delivered` or by a `phases_attested` entry for which `phase_attestations` carries an entry with that `phase_index` whose `resolution` is `"resolved"`, with at least one declared index in `phases_delivered` (`/vet-plan` §0.25 arm 1); no `NO PHASE ATTRIBUTION` gap) — means the work has landed, so **STOP and route to closeout** rather than re-running phase agents against `main`. **Do not stop on `shipped` ∧ `evidence_complete` alone**: that pair is reachable on a unit with phases outstanding (plan `2026-09-18-coord-fabricates-a-phase-declaration-and-silences-its-own-gap`), and a response short of the phase conjuncts falls to arm 6 — fall through to the stamp arms; **the two UNKNOWN arms that a degraded read makes look clean are 2 and 3, and neither is an error shape** — `evidence_complete: false` is **arm 2 regardless of `shipped`** (the two derive independently — `shipped` from the landed citations and the phase-coverage gate, `evidence_complete = evidence_gaps.is_empty()` computed before the phase gaps are appended — so `shipped: true` ∧ `evidence_complete: false` is reachable, and keying arm 2 on `shipped: false` lets it fall through to the permissive arm), and a top-level `merged_degraded_reason` sitting BESIDE `delivery` is **arm 3**, evaluated ahead of every arm but 4 and **UNKNOWN whatever `delivery` says** — while it is set, every citation's `merged: false` is UNKNOWN rather than an observation. Both answer `200` with a parseable `delivery` and no `citations_error`, so neither is caught by arm 6; and **arm 6 is the DEFAULT** — any error other than `no work-unit with that slug` read under a `recon-tenant.sh` `MATCH`, or under a `MULTI` whose per-tenant answers folded `CLEAR` — every listed tenant answered a not-found body or a clean arm-5 body (Step 0.45 check 1, `/vet-plan` §0.25's per-tenant fold — otherwise that not-found is arm 6 too), any unparseable or non-2xx body, a `citations_error` / `delivery_error` key, an absent `delivery`, or the tool masked / absent / on a dead transport is **UNKNOWN, never "not delivered"**. On UNKNOWN do not treat the delivery read as evidence in either direction: run **`/coord-revive`** if the transport is dead, re-issue over the live door, and otherwise fall through to the stamp arms saying the read was inconclusive. Otherwise, an `IN PROGRESS` stamp carrying a session marker ≠ yours is a **live peer** unless you can positively verify the stamping session is dead (transcript tail shows death, and, for a death read on this device, no live successor carries its id — `/vet-plan`'s successor void rule: `claude-successor.sh <sid>` answers 1, and a 0 or 2 is a STOP) AND it falls in one of `/vet-plan`'s two death rows: **case 2, dead with zero work products** (worktrees clean and 0 ahead of `origin/main` — one that is not is a STOP naming it and `/adopt-wip`; no PRs and no branches for the plan), or **case 2c, dead and left pushed work products** (PRs or pushed branches exist, and all four of `/vet-plan`'s case 2c conjuncts hold: every OPEN PR's and bare pushed branch's owner is that session or another session whose death reads by the same test — a phase subagent is no exemption (a closed PR is prior art, whoever wrote it), and a `coord_send_message` to `resource:<a file the branch touches>` answers PARKED (a probe whose `delivered_to` names only your own session id counts as PARKED: the live holder it reached is you); no open gate with an armed continuation holds the plan, other than conjunct 3's three exceptions (the net that dispatched this run, any gate this same session registered, and any gate whose id is on the History line's `gates:` list); no `WIP` / `UNPUSHED` checkout or `refs/wip/*` leaf of that session — any hit is a STOP that names the item and `/adopt-wip`, and `scan-worktree-wip.sh` exit 3 is UNKNOWN, so a STOP; no successor owned by a LIVE or UNKNOWN session (a dead owner's successor becomes the product; your own is your own work), read from each predecessor's `coord_pr_status` `superseded_by` and a `--state all` search for a `supersedes <owner/repo>#N` title; a successor authored by your own current session id is your own work and never STOPs this conjunct). When that session's transcript is not on this box the death probe is UNKNOWN, and one of `/vet-plan`'s three positive signals ("Case 2 across machines") must stand in for the transcript-tail check — IN ADDITION to the case's other checks (for case 2: worktrees clean and 0 ahead, no PRs, no branches; for case 2c: its four conjuncts), never instead of them; without one the row is a STOP. The signals: an `ack_response` of "abandoned" read with `coord_message_status {message_id}` over the same door and tenant the message was sent over, `coord_send_message` to it answering `queued: false` + `refused_not_promptable` under the plan's tenant (ONLY when the next signal corroborates it: `waiting_human` is alive, and the refusal does not say which state it saw — its `reason` is one fixed string naming all three, so the words in it are never evidence), or coord's session row reading `finished` / `closed` (every row matching its `claudeCodeSessionId`, in every tenant; one open row means LIVE). Silence on the bus is never adoptable, and an empty `coord_orient` `session_activity` is UNKNOWN. **Case 2b, gate-delegated adoption**, is the other earned branch, and it waives the no-PRs/no-branches checks: `printenv QONTINUI_GATE_ID` (by name) names gate G, the block's LAST `Held behind gate` line is literally `Held behind gate <full gate_id> (<predicate>; anchor <work_unit_id>)` with G's full id (Step 6.5 writes it only at the owner's closeout), and a fresh `coord_gate_inspect {gate_id: G}` reads `verdict: cleared`, `continuation.consumed_by` equal to `$QONTINUI_GATE_DEVICE_ID` and to this device, and an `anchor.work_unit_id` equal to this plan's unit or the line's `anchor <work_unit_id>` (the last token before the closing `)`, parsed from the right) — any conjunct UNKNOWN is not 2b; the env var alone is a claim any shell can set. 2b → adopt, REPLACING that `Held behind gate` line (never keeping it) with `History: adopted from <prior session id> via consumed hold <G full id>`, a spelling that never satisfies 2b again. Verified-dead under case 2 → adopt and append your marker, keeping the trail. Verified-dead under **case 2c** → adopt, append `History: adopted from <prior sid> (case 2c, <death evidence>); work products: <owner/repo>#N[, …]; route-around owed[; prior art: <owner/repo>#N (closed) | <repo>:<branch>@<sha>[, …]]` (the adopting session is the stamp's own marker; with no open PR, only the `prior art:` part and no `route-around owed`) keeping the trail. When the block already carries a route-around `History:` line (whole-list, partial, finished or inherited), write no second line: insert the newly found open PRs into THAT line as `; owed for <owner/repo>#N[, …]` at their slot in the one segment order (Step 4.5b item 5; a PR the line already names in any segment is not added again), and record `adopted from <prior sid> (case 2c, <death evidence>)` in the takeover trail line (single-stamp item 4) only. Either way it keeps the trail, and the route-around check at the top of this list carries the products into **"Case 2c route-around duties"**. Neither verified → **STOP**; refreshing the date over a live peer is how PR #479 was built against work PR #468 had already merged.
+- If the existing block is already `IN PROGRESS`, do NOT simply refresh the date and append your session marker. Apply the disposition in `/vet-plan`'s "`IN PROGRESS` is CONDITIONALLY overwritable" section (keep the two in sync) — including its **unidentified default**: a stamp carrying no session marker, or one you cannot positively attribute to your own current session, is a STOP, not an overwrite. A run that positively identifies the marker as its OWN current session id (a resume, or a Step 0.5 re-run) refreshes rather than takes over. Consult `coord_work_unit_list_citations(<plan-stem>).delivery` FIRST, applying that section's **full arm table in its stated order (4, 3, 2, 1, 5, then 6)**. The capture step here is Step 0.45 check 1, and unlike `/vet-plan` the stamp is still intact at this point — so read it and run the arms inline. In particular: arm 1 — `shipped: true` ∧ `evidence_complete: true` ∧ the three phase-corroboration conjuncts `/vet-plan` §0.25 arm 1 states (`phases_remaining` the LITERAL `[]`, never `null`; that `[]` corroborated by a non-empty `phases_declared_indices` and, beside it, either `phases_complete_scope` the literal `true` (never an absent field) or every declared index covered by `phases_delivered` or by a `phases_attested` entry for which `phase_attestations` carries an entry with that `phase_index` whose `resolution` is `"resolved"`, with at least one declared index in `phases_delivered` (`/vet-plan` §0.25 arm 1); no `NO PHASE ATTRIBUTION` gap) — means the work has landed, so **STOP and route to closeout** rather than re-running phase agents against `main`. **Do not stop on `shipped` ∧ `evidence_complete` alone**: that pair is reachable on a unit with phases outstanding (plan `2026-09-18-coord-fabricates-a-phase-declaration-and-silences-its-own-gap`), and a response short of the phase conjuncts falls to arm 6 — fall through to the stamp arms; **the two UNKNOWN arms that a degraded read makes look clean are 2 and 3, and neither is an error shape** — `evidence_complete: false` is **arm 2 regardless of `shipped`** (the two derive independently — `shipped` from the landed citations and the phase-coverage gate, `evidence_complete = evidence_gaps.is_empty()` computed before the phase gaps are appended — so `shipped: true` ∧ `evidence_complete: false` is reachable, and keying arm 2 on `shipped: false` lets it fall through to the permissive arm; a `DELIVERY CANDIDATE UNCONFIRMED` or `BODY CLAIMS DELIVERY UNCITED` gap names its own repair — apply `/vet-plan` §0.25 arm 2's action for it, then re-read `delivery` and apply the arm table again from the top), and a top-level `merged_degraded_reason` sitting BESIDE `delivery` is **arm 3**, evaluated ahead of every arm but 4 and **UNKNOWN whatever `delivery` says** — while it is set, every citation's `merged: false` is UNKNOWN rather than an observation. Both answer `200` with a parseable `delivery` and no `citations_error`, so neither is caught by arm 6; and **arm 6 is the DEFAULT** — any error other than `no work-unit with that slug` read under a `recon-tenant.sh` `MATCH`, or under a `MULTI` whose per-tenant answers folded `CLEAR` — every listed tenant answered a not-found body or a clean arm-5 body (Step 0.45 check 1, `/vet-plan` §0.25's per-tenant fold — otherwise that not-found is arm 6 too), any unparseable or non-2xx body, a `citations_error` / `delivery_error` key, an absent `delivery`, or the tool masked / absent / on a dead transport is **UNKNOWN, never "not delivered"**. On UNKNOWN do not treat the delivery read as evidence in either direction: run **`/coord-revive`** if the transport is dead, re-issue over the live door, and otherwise fall through to the stamp arms saying the read was inconclusive. Otherwise, an `IN PROGRESS` stamp carrying a session marker ≠ yours is a **live peer** unless you can positively verify the stamping session is dead (transcript tail shows death, and, for a death read on this device, no live successor carries its id — `/vet-plan`'s successor void rule: `claude-successor.sh <sid>` answers 1, and a 0 or 2 is a STOP) AND it falls in one of `/vet-plan`'s two death rows: **case 2, dead with zero work products** (worktrees clean and 0 ahead of `origin/main` — one that is not is a STOP naming it and `/adopt-wip`; no PRs and no branches for the plan), or **case 2c, dead and left pushed work products** (PRs or pushed branches exist, and all four of `/vet-plan`'s case 2c conjuncts hold: every OPEN PR's and bare pushed branch's owner is that session or another session whose death reads by the same test — a phase subagent is no exemption (a closed PR is prior art, whoever wrote it), and a `coord_send_message` to `resource:<a file the branch touches>` answers PARKED (a probe whose `delivered_to` names only your own session id counts as PARKED: the live holder it reached is you); no open gate with an armed continuation holds the plan, other than conjunct 3's three exceptions (the net that dispatched this run, any gate this same session registered, and any gate whose id is on the History line's `gates:` list); no `WIP` / `UNPUSHED` checkout or `refs/wip/*` leaf of that session — any hit is a STOP that names the item and `/adopt-wip`, and `scan-worktree-wip.sh` exit 3 is UNKNOWN, so a STOP; no successor owned by a LIVE or UNKNOWN session (a dead owner's successor becomes the product; your own is your own work), read from each predecessor's `coord_pr_status` `superseded_by` and a `--state all` search for a `supersedes <owner/repo>#N` title; a successor authored by your own current session id is your own work and never STOPs this conjunct). When that session's transcript is not on this box the death probe is UNKNOWN, and one of `/vet-plan`'s three positive signals ("Case 2 across machines") must stand in for the transcript-tail check — IN ADDITION to the case's other checks (for case 2: worktrees clean and 0 ahead, no PRs, no branches; for case 2c: its four conjuncts), never instead of them; without one the row is a STOP. The signals: an `ack_response` of "abandoned" read with `coord_message_status {message_id}` over the same door and tenant the message was sent over, `coord_send_message` to it answering `queued: false` + `refused_not_promptable` under the plan's tenant (ONLY when the next signal corroborates it: `waiting_human` is alive, and the refusal does not say which state it saw — its `reason` is one fixed string naming all three, so the words in it are never evidence), or coord's session row reading `finished` / `closed` (every row matching its `claudeCodeSessionId`, in every tenant; one open row means LIVE). Silence on the bus is never adoptable, and an empty `coord_orient` `session_activity` is UNKNOWN. **Case 2b, gate-delegated adoption**, is the other earned branch, and it waives the no-PRs/no-branches checks: `printenv QONTINUI_GATE_ID` (by name) names gate G, the block's LAST `Held behind gate` line is literally `Held behind gate <full gate_id> (<predicate>; anchor <work_unit_id>)` with G's full id (Step 6.5 writes it only at the owner's closeout), and a fresh `coord_gate_inspect {gate_id: G}` reads `verdict: cleared`, `continuation.consumed_by` equal to `$QONTINUI_GATE_DEVICE_ID` and to this device, and an `anchor.work_unit_id` equal to this plan's unit or the line's `anchor <work_unit_id>` (the last token before the closing `)`, parsed from the right) — any conjunct UNKNOWN is not 2b; the env var alone is a claim any shell can set. 2b → adopt, REPLACING that `Held behind gate` line (never keeping it) with `History: adopted from <prior session id> via consumed hold <G full id>`, a spelling that never satisfies 2b again. Verified-dead under case 2 → adopt and append your marker, keeping the trail. Verified-dead under **case 2c** → adopt, append `History: adopted from <prior sid> (case 2c, <death evidence>); work products: <owner/repo>#N[, …]; route-around owed[; prior art: <owner/repo>#N (closed) | <repo>:<branch>@<sha>[, …]]` (the adopting session is the stamp's own marker; with no open PR, only the `prior art:` part and no `route-around owed`) keeping the trail. When the block already carries a route-around `History:` line (whole-list, partial, finished or inherited), write no second line: insert the newly found open PRs into THAT line as `; owed for <owner/repo>#N[, …]` at their slot in the one segment order (Step 4.5b item 5; a PR the line already names in any segment is not added again), and record `adopted from <prior sid> (case 2c, <death evidence>)` in the takeover trail line (single-stamp item 4) only. Either way it keeps the trail, and the route-around check at the top of this list carries the products into **"Case 2c route-around duties"**. Neither verified → **STOP**; refreshing the date over a live peer is how PR #479 was built against work PR #468 had already merged.
 - If the existing block is `SHIPPED` / `SUPERSEDED` / `OBSOLETE`, STOP — implementing a shipped plan is almost certainly a mistake. Confirm with the user before proceeding.
 
 **Land the IN PROGRESS stamp with the helper — never by pushing "the branch".**
@@ -3025,9 +3033,10 @@ optimisation, not a step: the withdraw alone is a complete retirement, and
 still follows.**
 
 **Fallback — the withdraw answers `NotRegistrant`.** Withdraw authorizes by
-registrant identity (`caller_is_registrant`, `gates.rs:9029`); it is refused on a
-different device, on the same device when both sides carry differing agent ids,
-or on a NULL registrant. You see the MCP error *"only the gate's registrant may
+registrant identity (`gates.rs::caller_is_registrant`); it is refused on a
+different device, on the same device when both sides carry differing proven
+sessions (qontinui-coord#4927; agent ids are no longer read), or on a NULL
+registrant. You see the MCP error *"only the gate's registrant may
 withdraw it; …"* or HTTP **403** — never the word `NotRegistrant` (full list:
 `_gate-registration` → "Continuation cancel + refresh", point 2). Then, and only then, fall back to one call on the same
 gate: the cancel above, and **never the mute** (served `coordination`
@@ -3856,7 +3865,7 @@ once per run, not per phase):
    pre-dispatch); it never replaces the withdraw.
 4. **On `NotRegistrant`, fall back — and say so in the closeout.** Withdraw is
    registrant-only (`caller_is_registrant`), so a net armed from another device
-   or agent, or with no recorded registrant, refuses it (MCP error or HTTP 403;
+   or another proven session, or with no recorded registrant, refuses it (MCP error or HTTP 403;
    causes: `_gate-registration` → "Continuation cancel + refresh", point 2). Then fire that cancel alone and
    **never mute** the net: a muted gate is skipped by `run_gate_sweep` and stays
    open forever (`coordination` `gate-lifecycle-end`), while a net whose
@@ -6765,10 +6774,20 @@ For every PR this run opened (numbers from Step 4.5b's read-back):
    with the display defect `/babysit-prs` describes: re-evaluate once
    (`coord_reevaluate`) and treat the hits as owed only if the fresh code is
    `escalate-path-matched`.
-2. **Submit evidence for every `agent:` path, one call per head.** Follow
-   `/babysit-prs`'s `escalate-path-matched` recipe (the note headed "`escalate-path-matched`
-   is a hold with a named pending gate" and its `agent` bullet, items 1-6) — cite
-   it, do not copy it: its quote-grounding rules change with coord builds. Call
+2. **Submit evidence for every `agent:` path, one submission per head.** First
+   read which arm Step 4.4 took: under `inline_degrade` or `warn_proceed_skipped`
+   (below) submit nothing by either route, because `/submit-evidence` spawns a
+   reviewer that nothing licenses there. Otherwise run
+   `/submit-evidence <owner/repo> <pr>`, which reviews, submits and reads back:
+   once it has submitted, go to item 3 and do NOT also make the call below, which
+   would be a second submission. If it stops with `OPERATOR_ONLY_HITS`, submit
+   nothing for this head by either route: the operator has to act on it anyway,
+   and their override covers every hit on the head, the `agent:` ones included,
+   so the whole head goes to item 5. **Only where that command is not installed, or it
+   stops with `cause=needs_read_absent`**, submit by hand (recipe:
+   `knowledge-base/qontinui-specific/coord-merge-train.md`, "Submitting
+   escalate evidence by hand" — cite
+   it, do not copy it: its quote-grounding rules change with coord builds). Call
    `coord_submit_escalate_evidence` (HTTP twin
    `POST /pr-merge/repos/:repo/pulls/:number/agent/escalate-evidence`) with
    `head_sha` = the PR's current head (the full 40-hex sha), one `hits[]` entry
@@ -6782,7 +6801,7 @@ For every PR this run opened (numbers from Step 4.5b's read-back):
    Confirm the card's `labels` carry `coord:reviewed-head=<head>` first, and
    re-read once after a short wait if the webhook has not harvested it yet. The
    credential must be holder-issued and carry the `introspect` scope —
-   `/babysit-prs`'s credential paragraph after its numbered items names the two
+   `knowledge-base/qontinui-specific/coord-merge-train.md` "Submitting escalate evidence by hand"'s credential paragraph after its numbered items names the two
    mints that are refused; read the claims before submitting. `independence` names Step 4.4's reviewer **when Step 4.4 took the
    `spawned_code_reviewer` arm** (a fresh context given the diff and not the
    author's reasoning: the property `independence-is-context-not-credential`
@@ -6801,8 +6820,8 @@ For every PR this run opened (numbers from Step 4.5b's read-back):
    `pre-pr-review`, which makes the user's recorded disposition govern review,
    and the recommendation is that the operator enable the reviewer or clear the
    hold. Retry a refusal only when coord marks it retryable (the HTTP body's
-   `retryable: true`, or the word in the MCP message) — `/babysit-prs`'s refusals paragraph (after
-   its numbered items) decides retryability by cause, and `no_quotable_lines` opens with the same
+   `retryable: true`, or the word in the MCP message) — `knowledge-base/qontinui-specific/coord-merge-train.md` "Submitting escalate evidence by hand" (its
+   refusal-cause bullets) decides retryability by cause, and `no_quotable_lines` opens with the same
    "could not be obtained" wording as a transient fetch failure: on a bounded
    schedule (3 attempts, 2 minutes apart) for a retryable one. The rest are
    never resubmitted UNCHANGED: apply the fix item 4 names and resubmit; only a
@@ -6843,9 +6862,9 @@ PATCH
    fix and resubmit: an ungrounded disclosure, a review that is not for this
    head, a `not_agent_clearable` caused by naming an `operator:` path in
    `hits[]` (drop it and resubmit; the path is item 5's), a `head_absent` or
-   other re-groundable cause (`/babysit-prs`'s refusals paragraph and its `mirror` bullets name which causes
+   other re-groundable cause (that KB section's refusal-cause and `mirror` bullets name which causes
    are which, and say never to ask the operator for `head_absent`). A refusal that
-   survives is classified by `/babysit-prs`'s own causes in that refusals paragraph, not by a
+   survives is classified by that KB section's own causes, not by a
    list copied here: a shared environmental condition (a retryable fetch failure that outlived
    the schedule; `reversal_gate_not_green` only when a pristine-`main` control
    fails the same way or the gate's runner pool is refused — otherwise it is
@@ -6866,7 +6885,8 @@ PATCH
    spawn the independent reviewer in item 2, is owed and DROPPED if unfixed at
    close; it is never IMPEDED.
 5. **`operator:` hits are not agent work.** Do not submit evidence for them.
-   A PR whose uncleared hits are all `operator:` is `IMPEDED (operator_reserved)`
+   A PR whose uncleared hits are all `operator:`, or whose head holds both kinds
+   (item 2's `OPERATOR_ONLY_HITS`), is `IMPEDED (operator_reserved)`
    under closed-list item 2, with a recommendation and the evidence item 4 lists
    — not WATCHED, since a gate
    whose clearance is an operator doing the step does not count — and gets no
@@ -7517,12 +7537,26 @@ time window, operator approval). (canonical spec: `_gate-registration` →
   ⚠️ **The old "`agent_non_author` means nobody may attest — this is a ONE-DEVICE
   fleet" warning is SUPERSEDED (re-verified 2026-08-30).** Both premises changed:
   a tenant's fleet can have **several** device ids (this device's is in
-  `~/.qontinui/machine.json`), and `non_author_allows_identities` is now a
-  six-tier ladder in which **tier 3 (different device)** and **tier 5 (same
-  device, differing VERIFIED sessions)** both resolve to NON-author. It refuses
-  only in tier 6 — same device, no proven session on one or both sides. So
-  `agent_non_author` IS usable when the clearer is a different device or carries
-  proven session identity. ⚠️ **The sentence that used to follow — "the work-unit
+  `~/.qontinui/machine.json`), and the ladder — `gates_authority.rs::non_author_verdict`, formerly
+  `non_author_allows_identities` — runs tiers 0–7, and its doc comment is the
+  authority. **Tier 0** refuses first, before any identity comparison, when the
+  caller's credential is not `sod_actor_admitted`
+  (`Claims::admits_as_sod_actor`: an anonymously minted credential is refused;
+  admission is NOT proof that the caller holds the device — only an
+  `AllocatedAuthenticated` mint proves that, so read the field's doc). Tiers 1 (an internal-producer caller), 2 (a device absent on either
+  side), 4 (same device, EQUAL agent pair) and 5 (same device, EQUAL proven
+  session pair) refuse too; 4 and 5 refuse even with a declaration, and a
+  DIFFERING pair at either decides nothing, because both ids are caller-mintable.
+  Only **tier 3 (a different device)** admits by identity. Since
+  qontinui-coord#4928 (the successor of #2627, rebase-landed as `ba0fc8dbec`; plan
+  `2026-09-26-gate-ladder-session-rung-is-caller-mintable-so-tier-5-proves-a-session-not-an-actor`)
+  differing VERIFIED sessions no longer admit at tier 5: on the same device the
+  only admission is **tier 6**, a well-formed `independence` declaration
+  (`{verified, against, context}` on `coord_attest_gate` / `coord_reject_gate` /
+  `coord_force_clear_gate` / `coord_set_gate_audience`), stored in
+  `coord.gates.clear_independence`, and tier 7 refuses everything else. So
+  `agent_non_author` IS usable when the clearer is a different device, or a
+  same-device context that declares its independence. ⚠️ **The sentence that used to follow — "the work-unit
   attestation check now routes through this SAME ladder" — is FALSE and was
   removed 2026-09-03.** Re-verified on qontinui-coord `origin/main` 2026-10-03 at
   `f32fb04ad`: `work_unit_registry::authorize_target_transition` takes the two
@@ -7531,7 +7565,7 @@ time window, operator approval). (canonical spec: `_gate-registration` →
   compare **only when no declaration is sent** — a well-formed one authorizes an
   Attested transition without that compare, while still refusing
   `attester_unresolved` when the caller's token derives no actor key;
-  `non_author_allows_identities` is called only from `gates.rs`. The ladder is
+  `non_author_verdict` is called only from `gates.rs`. The ladder is
   real for GATES and fictional for work-unit attestation — do not carry it
   across. ⚠️ **Whether the coord instance serving YOU advertises that field is a
   READ — and NOT the one your own tool list answers.** Measured 2026-09-23: the
@@ -7544,7 +7578,7 @@ time window, operator approval). (canonical spec: `_gate-registration` →
   with `coord-revive.sh call coord_work_unit_transition '<json>'` rather than
   the tool your session advertises, and verify by read — a zero exit is not
   evidence the write landed. ⚠️ **Never re-allocate to get past
-  `self_attestation_forbidden`**: a re-allocate no longer changes the verdict by itself (qontinui-coord#2561 — the refusal now says in its own words that the compare reads the device, not the agent id). A different hole — in GATE clearance, not this refusal: the `agent_non_author` ladder's caller-mintable session rung — is tracked by plan `2026-09-26-gate-ladder-session-rung-is-caller-mintable-so-tier-5-proves-a-session-not-an-actor`. The re-allocate prohibition is that refusal's
+  `self_attestation_forbidden`**: a re-allocate no longer changes the verdict by itself (qontinui-coord#2561 — the refusal now says in its own words that the compare reads the device, not the agent id). A different hole — in GATE clearance, not this refusal: the `agent_non_author` ladder's caller-mintable session rung — was closed by qontinui-coord#4928 (plan `2026-09-26-gate-ladder-session-rung-is-caller-mintable-so-tier-5-proves-a-session-not-an-actor`): a differing session pair no longer admits, so minting one gets you nothing. The re-allocate prohibition is that refusal's
   alone — `attester_unresolved` wants a caller coord admits as an SoD actor,
   which is a credential remedy rather than a route around a control. For the work-unit rule read policy live rather than restating it:
   `/policy get policy plan-discipline` and `verification-and-evidence`

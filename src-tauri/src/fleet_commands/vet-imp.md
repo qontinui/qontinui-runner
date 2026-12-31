@@ -1197,6 +1197,9 @@ states that legitimately stop the lifecycle must stop it here too:
   directory). Even a `CLEAR` across
   every listed tenant cannot see a peer writing under a tenant this device is NOT
   bound to, so it is never adoption evidence.
+  A `DELIVERY CANDIDATE UNCONFIRMED` or `BODY CLAIMS DELIVERY UNCITED` gap
+  names its own repair — apply `/vet-plan` §0.25 arm 2's action for it, then
+  re-read `delivery` and classify again from the top.
   **Everything else is UNKNOWN too — that is the DEFAULT, not a gap.** Any other
   error (coord's `citation surface unavailable for work-unit …`, whose own text
   says it is NOT "this unit has no citations"; its generic

@@ -2436,7 +2436,7 @@ def selftest_close_step():
     txs = {f"s-{tid}": tx for tid, _, _, _, tx, _ in table}
     stubs = {"proc_facts": lambda tbl, pid, windows=None: ([11], [], []),
              "live_session_ids": lambda claudes: set(txs), "raw_tail": lambda tid, chars=30000: "screen",
-             "running_turn": lambda text: False, "prompt_state": lambda raw, *, cols: ("empty", ""),
+             "running_evidence": lambda text: None, "prompt_state": lambda raw, *, cols: ("empty", ""),
              "transcript_facts": lambda row: dict(txs[row["claudeSessionId"]]),
              "git_rev_parse_dirs": cfs.fake_git_dirs}  # the custody probe: no git runs
     saved_cfs = {k: getattr(cfs, k) for k in list(stubs) + ["terminals", "open_rows", "prepare_status", "API"]}
@@ -2872,6 +2872,18 @@ def watch_selftest():
                 bad.append(f"never resolves, {step}: watch rows {rows}, exit {rc}, redirected {redirects}: {lines}")
             if step == "limit" and outcomes != {quiet: "sent_unconfirmed", asked: "sent_unconfirmed"}:
                 bad.append(f"never resolves, limit: outcomes {outcomes}, want both sent_unconfirmed")
+        # Plan 2026-11-21-triage-sessions-watch-misses-a-spinner-drawn-without-esc-to-interrupt-and-closeout-grammar-admits-unfinished-work,
+        # Phase 1: a nudged pane whose running spinner carries no `esc to interrupt` hint reads WORKING, not
+        # PENDING, and the pass exits 0. SYNTHESIZED screen: repaint fragments, the counter, then the chrome.
+        cells += 1
+        bare = "h0000001-nohint"
+        hintless = ("\u273bWorking\u2026\u2736\n\u273dWorking\u2026 (1m 14s \u00b7 \u21932.0k tokens)\n"
+                    "\u276f \n  \u23f5\u23f5 bypass permissions on (shift+tab to cycle)\n")
+        rc, text, reads, looked, typed, keyed, _ = act(
+            "nudge", screen_rows("STOPPED", [(bare, "s-bare")]), listed=[bare], registry={bare: "s-bare"},
+            screens={bare: hintless}, sends=[(bare, "NUDGED")])
+        if watch_rows(text) != {bare[:8]: ["WORKING"]} or rc:
+            bad.append(f"a hint-less running spinner: watch rows {watch_rows(text)}, exit {rc}; want WORKING, exit 0")
         # A look whose read raises (a torn body, which raw_tail does not catch)
         # keeps the pane for the next sweep and never ends the others' watch;
         # a pane whose every look fails reads PENDING, naming the failure.
@@ -3331,8 +3343,14 @@ def reply_selftest():
     cells += 1
     if UNKNOWN_NEXT_MOVE in wide[-600:]:
         bad.append("the wide fixture must put the reply outside the last 600 characters")
+    # Plan 2026-11-21-triage-sessions-watch-misses-a-spinner-drawn-without-esc-to-interrupt-and-closeout-grammar-admits-unfinished-work,
+    # Phase 1: a running spinner drawn WITHOUT the `esc to interrupt` hint in the read window (measured: that
+    # plan's Finding 1). SYNTHESIZED: before the reply it is stale; after it, the turn is running.
+    nohint = "✽Working… (1m 14s · ↓2.0k tokens)\n"
+    stale_nohint = "✻ Worked for 2m 3s\n" + nohint + "\n❯ /next-move\n  ⎿  " + UNKNOWN_NEXT_MOVE + "\n" + chrome
     for text, want in ((stale, False), (stale + "✢ Thinking… (esc to interrupt)\n", True),
-                       ("✢ Thinking… (esc to interrupt)\n", True)):
+                       ("✢ Thinking… (esc to interrupt)\n", True), (stale_nohint, False),
+                       (stale_nohint + nohint, True), (nohint, True)):
         cells += 1
         if running_now(text) != want:
             bad.append(f"running_now({text[-50:]!r}) = {running_now(text)}, want {want}")

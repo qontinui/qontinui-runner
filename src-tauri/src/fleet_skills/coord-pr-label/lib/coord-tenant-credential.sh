@@ -109,8 +109,17 @@
 #       multi-bound device; that answer carries a COUNT and no ids, so the list
 #       stays UNKNOWN while the multiplicity is proven). Call directly, never in
 #       $(...).
-#       The slugs come from that identity read; when the tenant-less mint is
-#       refused (422) there is no read, so every slug is UNKNOWN until
+#       The slugs come from that identity read. When the tenant-less mint is
+#       refused (422) ctc_bindings re-reads the list itself under a
+#       TENANT-SCOPED mint ($QONTINUI_TENANT_ID, then machine.json
+#       active_tenant_id; the credential is held in a private header file, never
+#       $CTC_TMP/bearer.hdr, and removed), so the list and its slugs are served
+#       when a candidate can be minted for. The 422's multiplicity stays proven
+#       (CTC_BINDINGS_MULTI is never un-proven), CTC_BINDINGS_COUNT is the larger
+#       of the 422's candidate_count and the re-read's, and a re-read SHORTER
+#       than the 422 proved sets CTC_BINDINGS_INCOMPLETE=1 (the list is then
+#       offered but could be hiding bindings; ctc_owner_tenant counts it as
+#       untried). With no candidate to mint for, every slug stays UNKNOWN until
 #       ctc_bindings_over is given a credential the caller already holds.
 #       Under CTC_NO_MINT=1 or CTC_NO_ANON_MINT=1 the list is not read at all
 #       (the tenant-less read IS the anonymous mint): it stays UNKNOWN, with
@@ -164,7 +173,13 @@
 #       CTC_TENANT (proven only), CTC_NOTE, CTC_BEARER_SRC, CTC_TRANSPORT (1
 #       when a not-proven answer met an unreachable coord); on `proven` the
 #       tenant's bearer is left at $CTC_TMP/bearer.hdr. Every repo named must be
-#       owned by the SAME tenant. Call directly, never in $(...).
+#       owned by the SAME tenant. EVERY candidate is asked: two that both prove
+#       are refused as unknown (`several_owners`), except that a proving
+#       $QONTINUI_TENANT_ID, the first candidate, is decisive and ends the walk.
+#       A named tenant that is not a uuid, or has no usable credential, ends the
+#       walk unknown even when another proves; any OTHER candidate that could not be asked does not void
+#       a proof, and CTC_NOTE names it.
+#       Call directly, never in $(...).
 #   ctc_prove_tenant <tenant> <owner/repo> -> the SAME proof for ONE named
 #       tenant (no candidate walk): CTC_STATE proven|refuted|unknown, CTC_NOTE,
 #       CTC_BEARER_SRC, CTC_DOOR_CODE (the ownership door's answer, or empty
@@ -173,6 +188,10 @@
 #       Call directly, never in $(...).
 #   ctc_origin_slug <checkout-dir> -> prints owner/name from the RAW
 #       remote.origin.url (GitHub https/ssh), or nothing. Never guesses.
+#   ctc_origin_read <checkout-dir> -> the same read, but says WHY when there
+#       is no slug: CTC_ORIGIN_STATE github|not_github|unreadable (git could not
+#       read the config -- never reported as a fact about the origin),
+#       CTC_ORIGIN_SLUG, CTC_ORIGIN_NOTE. Call directly, never in $(...).
 #   ctc_is_uuid <s>
 #
 # refuted and unknown are BOTH "not proven": a caller renders UNKNOWN and acts
@@ -809,6 +828,44 @@ ctc_stage_for_tenant() {
 
 CTC_BINDINGS=""; CTC_BINDINGS_NOTE=""; CTC_BINDINGS_DROPPED=0; _CTC_BINDINGS_READ=0
 CTC_BINDING_SLUGS=""; CTC_BINDINGS_COUNT=""; CTC_BINDINGS_MULTI=0
+# CTC_BINDINGS_INCOMPLETE=1: a re-read shorter than the 422 proved. _CTC_422 /
+# _CTC_422_COUNT: coord answered the tenant-less mint 422 tenant_ambiguous, and
+# the candidate_count it carried (an integer >= 2, or empty).
+CTC_BINDINGS_INCOMPLETE=0; _CTC_422=0; _CTC_422_COUNT=""
+# _ctc_reread_after_422 -- after a 422 tenant_ambiguous the list is re-read
+# under a tenant-scoped mint. The credential lives in a PRIVATE header file:
+# $CTC_TMP/bearer.hdr is the proven owner's bearer by contract (a caller spends
+# it after ctc_owner_tenant, and ctc_stage_for_tenant would delete it), so this
+# never stages through ctc_stage_for_tenant and never touches that file.
+_ctc_reread_after_422() {
+  local cand tok code active="" home_dir="${HOME:-${USERPROFILE:-}}" hdr="$CTC_TMP/ctc.reread.hdr" body="$CTC_TMP/ctc.reread.body"
+  if [ -n "$home_dir" ] && [ -r "$home_dir/.qontinui/machine.json" ]; then
+    active="$(_ctc_machine_json_field "$home_dir/.qontinui/machine.json" active_tenant_id)"
+  fi
+  local tried="" lost=0
+  for cand in "${QONTINUI_TENANT_ID:-}" "$active"; do
+    ctc_is_uuid "$cand" || continue
+    [ "${cand,,}" = "$tried" ] && continue
+    tried="${cand,,}"
+    code="$(_ctc_mint "$cand" "$body")"
+    tok=""
+    [ "$code" = 200 ] && tok="$(_ctc_token_of "$body")"
+    rm -f "$body"
+    [ "${code:-000}" != 000 ] || lost=1
+    _ctc_usable_for "$tok" "$cand" || continue
+    ( umask 077; printf 'Authorization: Bearer %s\n' "$tok" > "$hdr" )
+    ctc_bindings_over "$hdr"
+    rm -f "$hdr"
+    [ "${_CTC_OVER_TRANSPORT:-0}" != 1 ] || lost=1
+    # Only a read that served a list ends the loop (the 422 left it empty): a
+    # usable mint whose identity read failed leaves the next candidate to try.
+    [ -n "$CTC_BINDINGS" ] && break
+  done
+  # The cached empty list remembers that coord was unreachable, so a later walk
+  # in this process still reports CTC_TRANSPORT=1.
+  if [ -z "$CTC_BINDINGS" ] && [ "$lost" = 1 ]; then _CTC_BINDINGS_TRANSPORT=1; fi
+  return 0
+}
 ctc_bindings() {
   local code tok out
   if [ "$_CTC_BINDINGS_READ" = 1 ]; then
@@ -821,12 +878,14 @@ ctc_bindings() {
     # A FRESH read is refused: UNKNOWN, and NOT cached, so a later call with a
     # usable CTC_TMP reads afresh.
     CTC_BINDINGS=""; CTC_BINDINGS_DROPPED=0; CTC_BINDING_SLUGS=""; CTC_BINDINGS_COUNT=""; CTC_BINDINGS_MULTI=0
+    CTC_BINDINGS_INCOMPLETE=0; _CTC_422=0; _CTC_422_COUNT=""
     CTC_BINDINGS_NOTE="$_CTC_TMP_WHY"
     return 0
   fi
   _CTC_BINDINGS_READ=1
   CTC_BINDINGS=""; CTC_BINDINGS_NOTE=""; CTC_BINDINGS_DROPPED=0
   CTC_BINDING_SLUGS=""; CTC_BINDINGS_COUNT=""; CTC_BINDINGS_MULTI=0
+  CTC_BINDINGS_INCOMPLETE=0; _CTC_422=0; _CTC_422_COUNT=""
   if ! _ctc_url_ok; then CTC_BINDINGS_NOTE="coord url $(_ctc_url) is neither https nor loopback"; return 0; fi
   if [ "${CTC_NO_MINT:-0}" = 1 ]; then CTC_BINDINGS_NOTE="minting is disabled, so the binding list was not read"; return 0; fi
   if [ "${CTC_NO_ANON_MINT:-0}" = 1 ]; then CTC_BINDINGS_NOTE="the anonymous mint is disabled (CTC_NO_ANON_MINT=1), so the binding list was not read"; return 0; fi
@@ -844,12 +903,18 @@ ctc_bindings() {
       _b="$(cat "$CTC_TMP/ctc.anon.body" 2>/dev/null)"; rm -f "$CTC_TMP/ctc.anon.body"
       if [[ "$_b" =~ $re_err ]]; then
         CTC_BINDINGS_MULTI=1
-        [[ "$_b" =~ $re_n ]] && CTC_BINDINGS_COUNT="${BASH_REMATCH[1]}"
+        _CTC_422=1
+        # Only an integer of 2 or more: the 422 itself proves that many, so
+        # anything else is no count (the PowerShell reader's rule).
+        if [[ "$_b" =~ $re_n ]] && [ "${#BASH_REMATCH[1]}" -le 9 ] && [ "$((10#${BASH_REMATCH[1]}))" -ge 2 ]; then
+          _CTC_422_COUNT="$((10#${BASH_REMATCH[1]}))"; CTC_BINDINGS_COUNT="$_CTC_422_COUNT"
+        fi
       fi
       # The note keeps the spelling every other non-200 arm uses (callers'
       # suites match on it); the multiplicity rides CTC_BINDINGS_MULTI /
       # CTC_BINDINGS_COUNT, and _ctc_tenant_required_line says what it means.
       CTC_BINDINGS_NOTE="the tenant-less POST /agents/credential answered HTTP 422"
+      [ "$_CTC_422" = 1 ] && _ctc_reread_after_422
       return 0 ;;
     *) [ "${code:-000}" = 000 ] && _CTC_BINDINGS_TRANSPORT=1
        CTC_BINDINGS_NOTE="the tenant-less POST /agents/credential answered HTTP ${code:-000}"; rm -f "$CTC_TMP/ctc.anon.body"; return 0 ;;
@@ -949,25 +1014,43 @@ PY
 # over a credential the caller ALREADY holds (a tenant-scoped one). On a device
 # whose coord runs `live` resolution the tenant-less mint ctc_bindings needs is
 # refused (422 tenant_ambiguous), so its list -- and every slug -- stays
-# UNKNOWN; a tenant-scoped bearer reads the same list. Fills the CTC_BINDINGS*
+# UNKNOWN unless ctc_bindings could re-read it under a tenant of its own; a
+# tenant-scoped bearer reads the same list. Fills the CTC_BINDINGS*
 # fields ONLY on a readable answer; on any failure they are left exactly as
 # they were (UNKNOWN stays UNKNOWN). Call directly, never in $(...).
 ctc_bindings_over() {
   local sv_b="$CTC_BINDINGS" sv_n="$CTC_BINDINGS_NOTE" sv_d="$CTC_BINDINGS_DROPPED" sv_s="$CTC_BINDING_SLUGS" \
-        sv_c="$CTC_BINDINGS_COUNT" sv_m="$CTC_BINDINGS_MULTI" sv_t="${_CTC_BINDINGS_TRANSPORT:-0}"
+        sv_c="$CTC_BINDINGS_COUNT" sv_m="$CTC_BINDINGS_MULTI" sv_t="${_CTC_BINDINGS_TRANSPORT:-0}" sv_i="${CTC_BINDINGS_INCOMPLETE:-0}"
+  _CTC_OVER_TRANSPORT=0
   [ -s "${1:-}" ] || return 0
   _ctc_tmp_ok || return 0
   _ctc_url_ok || return 0
   CTC_BINDINGS=""; CTC_BINDINGS_NOTE=""; CTC_BINDINGS_DROPPED=0; CTC_BINDING_SLUGS=""; CTC_BINDINGS_COUNT=""; CTC_BINDINGS_MULTI=0
+  CTC_BINDINGS_INCOMPLETE=0
+  _CTC_BINDINGS_TRANSPORT=0
   _ctc_identity_read "$1"
+  _CTC_OVER_TRANSPORT="$_CTC_BINDINGS_TRANSPORT"  # this read's own; the cached list keeps its mark
   _CTC_BINDINGS_TRANSPORT="$sv_t"
   if [ -n "$CTC_BINDINGS_COUNT" ] && [ -n "$CTC_BINDINGS" ]; then
     _CTC_BINDINGS_READ=1
     # A proven multiplicity is never un-proven by a later read.
     [ "$sv_m" = 1 ] && CTC_BINDINGS_MULTI=1
+    # After a 422 tenant_ambiguous the device is PROVEN bound to at least
+    # candidate_count tenants (two when it carried none). A re-read serving
+    # fewer is an inconsistent read or a concurrent unbind: its list is still
+    # offered, but it is INCOMPLETE (never taken for the whole device), and the
+    # count stays the larger of the two.
+    if [ "$_CTC_422" = 1 ]; then
+      local _proved="${_CTC_422_COUNT:-2}"
+      if [ "$CTC_BINDINGS_COUNT" -lt "$_proved" ]; then
+        CTC_BINDINGS_INCOMPLETE=1
+        CTC_BINDINGS_NOTE="${CTC_BINDINGS_NOTE:+$CTC_BINDINGS_NOTE; }coord's tenant_ambiguous answer proved ${_CTC_422_COUNT:-two or more} bindings, but the re-read served $CTC_BINDINGS_COUNT, so the binding list is incomplete"
+        CTC_BINDINGS_COUNT="$_proved"
+      fi
+    fi
   else
     CTC_BINDINGS="$sv_b"; CTC_BINDINGS_NOTE="$sv_n"; CTC_BINDINGS_DROPPED="$sv_d"
-    CTC_BINDING_SLUGS="$sv_s"; CTC_BINDINGS_COUNT="$sv_c"; CTC_BINDINGS_MULTI="$sv_m"
+    CTC_BINDING_SLUGS="$sv_s"; CTC_BINDINGS_COUNT="$sv_c"; CTC_BINDINGS_MULTI="$sv_m"; CTC_BINDINGS_INCOMPLETE="$sv_i"
   fi
   return 0
 }
@@ -1061,9 +1144,10 @@ ctc_owner_tenant() {
 }
 _ctc_owner_walk() {
   local -a cands=() srcs=() repos=("$@")
-  local seen=" " t s i=0 src code r note="" refuted=0 untried=0 active home_dir="${HOME:-${USERPROFILE:-}}" bindings_done=0
+  local seen=" " t s i=0 src code r note="" refuted=0 untried=0 named_untried=0 active home_dir="${HOME:-${USERPROFILE:-}}" bindings_done=0
+  local owner_t="" owner_src="" owner_note="" owner_from="" owner_hdr="$CTC_TMP/ctc.owner.hdr"
   CTC_STATE=unknown; CTC_TENANT=""; CTC_NOTE=""; CTC_BEARER_SRC=""
-  rm -f "$CTC_TMP/bearer.hdr"
+  rm -f "$CTC_TMP/bearer.hdr" "$owner_hdr"
   if [ "${#repos[@]}" -eq 0 ]; then CTC_NOTE="no repo named"; return 0; fi
   for r in "${repos[@]}"; do
     case "$r" in ?*/?*) ;; *) CTC_NOTE="'$r' is not an owner/name slug, so no tenant can be proven to own it"; return 0 ;; esac
@@ -1075,7 +1159,12 @@ _ctc_owner_walk() {
   }
   if [ -n "${QONTINUI_TENANT_ID:-}" ]; then
     if ctc_is_uuid "$QONTINUI_TENANT_ID"; then _ctc_add "$QONTINUI_TENANT_ID" "\$QONTINUI_TENANT_ID"
-    else note="${note}\$QONTINUI_TENANT_ID is not a uuid (ignored); "; fi
+    else
+      # An error, never a fall-through (ctc_expected_tenant's `invalid`): the
+      # caller named a tenant, and no other one stands in for it.
+      CTC_NOTE="\$QONTINUI_TENANT_ID is set but is not a uuid, so the tenant it names cannot be asked and which tenant owns ${repos[*]} is UNKNOWN"
+      return 0
+    fi
   fi
   if [ -n "$home_dir" ] && [ -r "$home_dir/.qontinui/machine.json" ]; then
     active="$(_ctc_machine_json_field "$home_dir/.qontinui/machine.json" active_tenant_id)"
@@ -1093,7 +1182,7 @@ _ctc_owner_walk() {
         local _bs
         read -r -a _bs <<<"$CTC_BINDINGS"
         for t in "${_bs[@]}"; do _ctc_add "$t" "device_tenant_bindings"; done
-        if [ "${CTC_BINDINGS_DROPPED:-0}" != 0 ]; then
+        if [ "${CTC_BINDINGS_DROPPED:-0}" != 0 ] || [ "${CTC_BINDINGS_INCOMPLETE:-0}" = 1 ]; then
           note="${note}${CTC_BINDINGS_NOTE}; "
           untried=$((untried + 1))
         fi
@@ -1106,7 +1195,9 @@ _ctc_owner_walk() {
     t="${cands[$i]}"; s="${srcs[$i]}"; i=$((i + 1))
     src="$(ctc_stage_for_tenant "$t")"
     case "$src" in
-      rejected*) note="${note}$t (from $s): no credential for it, ${src#rejected}; "; untried=$((untried + 1)); continue ;;
+      rejected*) note="${note}$t (from $s): no credential for it, ${src#rejected}; "; untried=$((untried + 1))
+        [ "$s" != "\$QONTINUI_TENANT_ID" ] || named_untried=1
+        continue ;;
     esac
     code=200
     for r in "${repos[@]}"; do
@@ -1120,7 +1211,9 @@ _ctc_owner_walk() {
       note="${note}$t (from $s): coord answered 401 to the runner's token, re-staged; "
       src="$(ctc_stage_for_tenant "$t")"
       case "$src" in
-        rejected*) note="${note}$t (from $s): no credential for it, ${src#rejected}; "; untried=$((untried + 1)); continue ;;
+        rejected*) note="${note}$t (from $s): no credential for it, ${src#rejected}; "; untried=$((untried + 1))
+        [ "$s" != "\$QONTINUI_TENANT_ID" ] || named_untried=1
+        continue ;;
       esac
       src="runner(401)→$src"
       code=200
@@ -1131,18 +1224,63 @@ _ctc_owner_walk() {
     fi
     case "$code" in
       200)
-        CTC_STATE=proven; CTC_TENANT="$t"; CTC_BEARER_SRC="$src"
-        CTC_NOTE="${note}proven: tenant $t owns ${repos[*]} (author-session door answered 200 under a token claiming it; candidate from $s, bearer=$src)"
-        return 0 ;;
+        if [ -n "$owner_t" ]; then
+          # A second tenant owns it too (a repo EVERY binding owns included):
+          # which of them a write belongs to is not decidable here, and the
+          # walk must not depend on candidate order. Stricter than coord's
+          # allocator on purpose (served `coordination`
+          # `repo-writes-go-to-the-owning-tenant` forbids the legacy-pointer
+          # fallback it settles an `Undiscriminated` repo with).
+          rm -f "$CTC_TMP/bearer.hdr" "$owner_hdr"
+          CTC_NOTE="${note}several_owners: tenants $owner_t and $t both own ${repos[*]}, so which of them it belongs to is UNKNOWN -- name one with QONTINUI_TENANT_ID"
+          return 0
+        fi
+        owner_t="$t"; owner_src="$src"; owner_from="$s"
+        owner_note="proven: tenant $t owns ${repos[*]} (author-session door answered 200 under a token claiming it; candidate from $s, bearer=$src)"
+        # A proving $QONTINUI_TENANT_ID is decisive: the caller NAMED it, and it
+        # is the first candidate, so nothing else is asked.
+        if [ "$s" = "\$QONTINUI_TENANT_ID" ]; then
+          CTC_STATE=proven; CTC_TENANT="$t"; CTC_BEARER_SRC="$src"; CTC_NOTE="${note}${owner_note}"
+          return 0
+        fi
+        # The next candidate's staging deletes bearer.hdr: keep the owner's.
+        ( umask 077; cp "$CTC_TMP/bearer.hdr" "$owner_hdr" ) 2>/dev/null || {
+          rm -f "$CTC_TMP/bearer.hdr" "$owner_hdr"
+          CTC_NOTE="${note}$t (from $s): proven, but its bearer could not be kept while the walk went on -- UNKNOWN"
+          return 0
+        }
+        rm -f "$CTC_TMP/bearer.hdr" ;;
       404)
         refuted=$((refuted + 1)); rm -f "$CTC_TMP/bearer.hdr"
         note="${note}$t (from $s): 404 for $r, not this tenant's; " ;;
       *)
-        rm -f "$CTC_TMP/bearer.hdr"
+        rm -f "$CTC_TMP/bearer.hdr" "$owner_hdr"
         CTC_NOTE="${note}$t (from $s): the ownership door answered ${code} for $r -- the door failed, so which tenant owns ${repos[*]} is UNKNOWN"
+        # A proof already in hand is not enough (this one might own it too), so
+        # say what settles it.
+        [ -z "$owner_t" ] || CTC_NOTE="$CTC_NOTE -- $owner_t did prove it; name the owner with QONTINUI_TENANT_ID"
         return 0 ;;
     esac
   done
+  if [ -n "$owner_t" ] && [ "$named_untried" = 1 ]; then
+    # The caller NAMED a tenant that could not be asked: another tenant's proof
+    # never stands in for it (a co-owned repo would be written under a tenant
+    # the caller did not choose).
+    rm -f "$CTC_TMP/bearer.hdr" "$owner_hdr"
+    CTC_NOTE="${note}$owner_t (from $owner_from) proved ${repos[*]}, but the tenant \$QONTINUI_TENANT_ID names could not be asked, so which of them it belongs to is UNKNOWN -- name $owner_t with QONTINUI_TENANT_ID if it is the one meant"
+    return 0
+  fi
+  if [ -n "$owner_t" ]; then
+    # Exactly one tenant proved it; a later candidate with no credential was
+    # untried and does not void that (the incomplete-list rule).
+    if mv -f "$owner_hdr" "$CTC_TMP/bearer.hdr" 2>/dev/null; then
+      CTC_STATE=proven; CTC_TENANT="$owner_t"; CTC_BEARER_SRC="$owner_src"; CTC_NOTE="${note}${owner_note}"
+    else
+      rm -f "$owner_hdr"
+      CTC_NOTE="${note}$owner_t (from $owner_from): proven, but its bearer could not be restored -- UNKNOWN"
+    fi
+    return 0
+  fi
   rm -f "$CTC_TMP/bearer.hdr"
   if [ "$refuted" -gt 0 ] && [ "$untried" -eq 0 ]; then
     CTC_STATE=refuted
@@ -1202,18 +1340,33 @@ ctc_tenant_label() { # <tenant> -> `<slug> (<uuid>)` or `slug UNKNOWN (<uuid>)` 
 # The typed refusal for a device PROVEN multi-bound with no tenant named. One
 # spelling, here, so every caller prints the same line.
 _ctc_tenant_required_line() {
-  local names="" t g
-  if [ -n "$CTC_BINDINGS" ]; then
-    for t in $CTC_BINDINGS; do
-      g="$(ctc_slug_of "$t")"
-      names="${names:+$names, }${g:-slug UNKNOWN} $t"
-    done
-    [ "${CTC_BINDINGS_DROPPED:-0}" = 0 ] || names="$names, and $CTC_BINDINGS_DROPPED served binding(s) that are not uuids"
-  else
-    names="slugs UNKNOWN: coord's tenant_ambiguous answer carries a count, not the tenants"
+  local names="" t g n=0 dropped="${CTC_BINDINGS_DROPPED:-0}" listed total how why count
+  # `<slug> <uuid>` per readable binding: every remedy takes a UUID only.
+  for t in $CTC_BINDINGS; do
+    g="$(ctc_slug_of "$t")"
+    names="${names:+$names, }${g:-slug UNKNOWN} $t"; n=$((n + 1))
+  done
+  if [ "$dropped" != 0 ]; then
+    # An `if`, not `[ n -gt 0 ] && printf` inside the substitution: that form
+    # leaves status 1 when n is 0, which aborts a direct call under `set -e`.
+    local lead=""; [ "$n" -gt 0 ] && lead="and "
+    names="${names:+$names, }${lead}$dropped served binding(s) that are not uuids"
   fi
-  printf 'TENANT_REQUIRED: this device is bound to %s tenants (%s); set QONTINUI_TENANT_ID or pass --tenant' \
-    "${CTC_BINDINGS_COUNT:-several}" "$names"
+  listed=$((n + dropped)); total=$listed
+  [ -n "$_CTC_422_COUNT" ] && [ "$_CTC_422_COUNT" -gt "$total" ] && total="$_CTC_422_COUNT"
+  if [ "$total" -ge 2 ]; then how="$total tenants"; else how="two or more tenants"; fi
+  # The tenant_ambiguous wording only when a 422 actually occurred.
+  if [ -n "$_CTC_422_COUNT" ]; then why="coord's tenant_ambiguous answer names a count, not the tenants"
+  elif [ "$_CTC_422" = 1 ]; then why="coord's tenant_ambiguous answer names neither the tenants nor a usable count"
+  else why="the binding list could not be read in full"; fi
+  if [ "$listed" -eq 0 ]; then
+    count="$how (slugs UNKNOWN: $why)"
+  elif [ "$total" -gt "$listed" ] || [ "$total" -lt 2 ]; then
+    count="$how ($names; the rest UNKNOWN: $why)"
+  else
+    count="$how ($names)"
+  fi
+  printf 'TENANT_REQUIRED: this device is bound to %s; set QONTINUI_TENANT_ID or pass --tenant' "$count"
 }
 
 CTC_EXPECTED_STATE=""; CTC_EXPECTED_TENANT=""; CTC_EXPECTED_SOURCE=""; CTC_EXPECTED_SLUG=""; CTC_EXPECTED_NOTE=""
@@ -1283,6 +1436,64 @@ ctc_expected_tenant() { # [--tenant <uuid>] [--owner-of <owner/repo>] [--no-slug
 ctc_origin_slug() { # <checkout-dir>
   local url
   url="$(git --no-optional-locks -C "$(_ctc_np "$1")" config --get remote.origin.url 2>/dev/null | tr -d '\r')"
+  _ctc_slug_of_url "$url"
+}
+
+# ctc_origin_slug's empty answer covers two different facts: "the origin is not
+# GitHub" and "git could not read the config at all". This keeps them apart, so
+# a failed read is never reported as a fact about the origin. `git config --get`
+# exits 1 for an absent key and >1 on an error; a failed first read is re-read
+# once with git's stderr kept, and a re-read that works is used. Exit 1 also
+# covers a directory git will not open as a repository (dubious ownership, no
+# repository there), so an empty answer is confirmed with rev-parse first.
+ctc_origin_read() { # <checkout-dir> -> CTC_ORIGIN_STATE github|not_github|unreadable, CTC_ORIGIN_SLUG, CTC_ORIGIN_NOTE
+  local dir url rc err
+  dir="$(_ctc_np "$1")"
+  CTC_ORIGIN_SLUG=""; CTC_ORIGIN_STATE=""; CTC_ORIGIN_NOTE=""
+  url="$(git --no-optional-locks -C "$dir" config --get remote.origin.url 2>/dev/null)"; rc=$?
+  if [ "$rc" -gt 1 ]; then
+    err="$(git --no-optional-locks -C "$dir" config --get remote.origin.url 2>&1 >/dev/null)"
+    url="$(git --no-optional-locks -C "$dir" config --get remote.origin.url 2>/dev/null)"; rc=$?
+    if [ "$rc" -gt 1 ]; then
+      err="$(printf '%s' "$err" | head -c 300 | tr '\r\n' '  ')"
+      CTC_ORIGIN_STATE=unreadable
+      CTC_ORIGIN_NOTE="could not read remote.origin.url of $1 (git exit $rc: $err)"
+      return 0
+    fi
+  fi
+  if [ -z "$url" ]; then
+    err="$(git --no-optional-locks -C "$dir" rev-parse --git-dir 2>&1 >/dev/null)"; rc=$?
+    if [ "$rc" -ne 0 ]; then
+      err="$(printf '%s' "$err" | head -c 300 | tr '\r\n' '  ')"
+      CTC_ORIGIN_STATE=unreadable
+      CTC_ORIGIN_NOTE="could not read remote.origin.url of $1 (git exit $rc: $err)"
+      return 0
+    fi
+  fi
+  url="${url//$'\r'/}"
+  CTC_ORIGIN_SLUG="$(_ctc_slug_of_url "$url")"
+  if [ -n "$CTC_ORIGIN_SLUG" ]; then
+    CTC_ORIGIN_STATE=github; CTC_ORIGIN_NOTE="$1 has origin $CTC_ORIGIN_SLUG"
+  else
+    CTC_ORIGIN_STATE=not_github
+    CTC_ORIGIN_NOTE="$1 has no github.com owner/name origin (remote.origin.url is '$(_ctc_url_shown "$url")')"
+  fi
+}
+
+# A remote url can embed a credential (https://x-access-token:<token>@host/...,
+# or ?private_token=...), and callers print the note. Everything between the
+# scheme and the last '@' is dropped, with or without a scheme, so an unencoded
+# '/' or '@' in a password cannot leave part of it behind; then any query or
+# fragment.
+_ctc_url_shown() { # <url> -> the url with userinfo as *** and no query/fragment
+  local scheme="" rest="$1"
+  if [[ "$rest" =~ ^[A-Za-z][A-Za-z0-9+.-]*:// ]]; then scheme="${BASH_REMATCH[0]}"; rest="${rest#"$scheme"}"; fi
+  case "$rest" in *@*) rest="***@${rest##*@}" ;; esac
+  printf '%s%s' "$scheme" "${rest%%[?#]*}"
+}
+
+_ctc_slug_of_url() { # <url> -> owner/name for a GitHub https/ssh url, or nothing
+  local url="$1"
   case "$url" in
     https://github.com/*|http://github.com/*|ssh://git@github.com/*|git@github.com:*) ;;
     *) return 0 ;;
