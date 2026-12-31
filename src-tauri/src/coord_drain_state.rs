@@ -53,8 +53,9 @@
 //!
 //! Coord serves the device's operator-chosen dispatch role BESIDE the drain on
 //! both reads, as `dispatch_role` (`workhorse` | `bench` | `ci_node`; plan
-//! `2026-10-02-fleet-machine-roles-workhorse-bench-ci-node`). A `bench` or
-//! `ci_node` role closes the AGENT lane: coord sends that machine no sessions.
+//! `2026-10-02-fleet-machine-roles-workhorse-bench-ci-node`). `testbed`, the
+//! name coord is moving `bench` to, reads as `bench`. A `bench` or `ci_node`
+//! role closes the AGENT lane: coord sends that machine no sessions.
 //! Coord enforces that on its own dispatch paths, but the runner's LOCAL
 //! autonomous paths (boot tab restore, AI-session boot resume, steward
 //! restart-after-drain, workflow auto-resume, looping agents, the scheduler)
@@ -243,13 +244,17 @@ impl DispatchRole {
     pub fn parse(s: &str) -> Option<DispatchRole> {
         match s {
             "workhorse" => Some(DispatchRole::Workhorse),
-            "bench" => Some(DispatchRole::Bench),
+            // coord is renaming `bench` to `testbed`. Read both spellings: an
+            // unknown one closes nothing, so a testbed machine would start
+            // autonomous sessions.
+            "bench" | "testbed" => Some(DispatchRole::Bench),
             "ci_node" => Some(DispatchRole::CiNode),
             _ => None,
         }
     }
 
-    /// Coord's wire spelling.
+    /// Coord's wire spelling. `Bench` is still written `bench`, whichever of
+    /// its two spellings was read.
     pub fn as_wire(self) -> &'static str {
         match self {
             DispatchRole::Workhorse => "workhorse",
@@ -3139,12 +3144,13 @@ mod tests {
     // -- Dispatch role ------------------------------------------------------
 
     #[test]
-    fn dispatch_role_parses_coords_three_spellings_and_nothing_else() {
+    fn dispatch_role_parses_coords_spellings_and_nothing_else() {
         assert_eq!(
             DispatchRole::parse("workhorse"),
             Some(DispatchRole::Workhorse)
         );
         assert_eq!(DispatchRole::parse("bench"), Some(DispatchRole::Bench));
+        assert_eq!(DispatchRole::parse("testbed"), Some(DispatchRole::Bench));
         assert_eq!(DispatchRole::parse("ci_node"), Some(DispatchRole::CiNode));
         assert_eq!(DispatchRole::parse("CI_NODE"), None);
         assert_eq!(DispatchRole::parse("mystery"), None);
@@ -3171,6 +3177,13 @@ mod tests {
             parse_register_role(r#"{"drain":{"state":"clear","dispatch_role":"bench"}}"#),
             ServedRole::Served(Some(DispatchRole::Bench))
         );
+        // `testbed` is coord's new name for `bench`, on both wires.
+        for served in [
+            parse_me_drain_role(r#"{"state":"clear","dispatch_role":"testbed"}"#),
+            parse_register_role(r#"{"drain":{"state":"clear","dispatch_role":"testbed"}}"#),
+        ] {
+            assert_eq!(served, ServedRole::Served(Some(DispatchRole::Bench)));
+        }
         // A missing key is a role that was NOT read, never "no role".
         assert_eq!(
             parse_me_drain_role(r#"{"state":"clear"}"#),
@@ -3721,6 +3734,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_persisted_testbed_role_seeds_the_closed_lane() {
+        let mut persisted = PersistedRole::new(Some(DispatchRole::Bench), None, None, t0());
+        assert_eq!(persisted.dispatch_role.as_deref(), Some("bench"));
+        persisted.dispatch_role = Some("testbed".to_string());
+        let reading = seed_reading(&persisted, None, None);
+        assert_eq!(reading, Some(RoleReading::Known(Some(DispatchRole::Bench))));
+        assert!(reading.is_some_and(RoleReading::closes_agent_lane));
     }
 
     #[test]
