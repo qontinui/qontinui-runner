@@ -204,7 +204,7 @@ use qontinui_runner_lib::wind_down::{self, WindDownView};
 /// What the subtree cross-reference structurally cannot see. Emitted verbatim
 /// on every response so a reader is never invited to infer omniscience from a
 /// confident-looking count.
-pub const BOUNDARY: &str = "counts `claude` PROCESSES in this runner's inclusive process subtree and in every PTY holder pane's process tree (see `holder_sessions`) — each process, so a nested subagent counts alongside the agent that spawned it (`nestedUnderClaude` marks those, and `root_count` excludes them); a session doing non-`claude` work, or a child that escaped the subtree, is not represented; `cwd` is read from `/proc/<pid>/cwd` and is null on Windows and for any pid whose link could not be resolved; `hasLiveChildren` is a hint that a child process signalling WORK is attached right now (a shell, a nested `claude`, an unreadable image, or any child spawned after the session's first 60 s — a stdio MCP server the session started at boot is infrastructure and does not count), never a verdict that a session is busy or idle, and is null when the snapshot never enumerated that pid — null means UNCOMPUTABLE, never \"no children\"; `sessionStatus` is the coord WORK axis (`coord.sessions.session_status`), read fresh per request from `GET /coord/sessions/work-status` — a session marked `finished` is DISCOUNTED from `blocking` but its `claude` PROCESS IS STILL RUNNING, still holds memory, and will still be killed by a restart, so `finished` means \"no work worth protecting\", NEVER \"not running\"; `sessionStatusSince` is when coord's row entered that `sessionStatus` (coord's `state_started_at`, served as `since`), in unix MILLISECONDS — for `finished` it is coord's finish time, which a later finish moves again ONLY on a coord build carrying plan `2026-10-23-coord-records-a-session-finished-but-not-when-so-a-revival-cannot-be-told-from-a-re-finish` Phase 2 (an older coord moves it only when the status actually changes, so after a re-finish of a row coord still reads `finished` it can lag the runner's `finishedAt`) — and it is null wherever `sessionStatus` is null and wherever coord served no `since`, null meaning UNKNOWN, never \"now\"; it is coord's time BESIDE the runner's own `finishedAt` marker, never a replacement for it; every other status, an unreadable coord, an absent row, an unset axis, an unrecognised value, an ambiguous process->session mapping and every non-terminal-hosted process all count as BLOCKING; a NESTED subagent `claude` is never discounted by its ancestor's declaration (nobody declared IT finished), and a live `claude` whose own lifecycle record has no live terminal at all is invisible to this join and is attributed to whichever live terminal's subtree contains it, or to none; `windDown` (on each top-level terminal-hosted process) and `windDownCandidates` are a wind-down eligibility report — whether a session is still working is decided by Claude Code's own `sessions/<pid>.json` status (only `idle` can close; `busy`, `waiting`, `shell` and an absent or unreadable record are `record_busy` / `record_waiting` / `record_shell` / `record_unknown`), the screen only VETOES a close on an unsent draft, an open dialog or no prompt (`prompt_not_ready`), and the grace runs from the transcript's last message (`transcript_age_unknown` when it cannot be read); `windDown.idleEvidence` names which clause of the screen's turn-complete heuristic made the grid read busy (`indicator:<constant>`, `glyph:<char>`, `no_prompt`, `cursor_above_prompt`, `generation_moved`) whenever it does, beside whatever `reason` decided, and is null for an idle or unobservable grid; it is a matched constant, never screen text, and never a `reason` — but any value except `generation_moved` also holds the drain arm's own attempt, which types `/exit` only past that same heuristic; THIS ENDPOINT closes nothing, but the drain arm of the wind-down executor acts on the same verdict WHILE COORD HOLDS THIS DEVICE DRAINED — it presents no close authority, so a live `claude` refuses it (`no_close_authority`); the tab of a finished session is closed by another rule, on facts of its own and with NO drain at all, and nothing in `windDown` says when: `GET /sessions/closing` lists every finished session that is still open and what holds it; `windDown` and `windDownCandidates` are computed whether or not the runner is drained, and the drain arm's own gates (the drain, a wall-clock-jump quarantine, a per-tick close budget, that refusal, and the screen heuristic `windDown.idleEvidence` reports) are NOT reflected in `eligibility`, so `eligible` is a candidacy and never a prediction; `windDown.custody` is on every session that reported finished and on no other: what the last pass over the finished sessions found in that session's OWN worktrees, never a probe made by this request — `clean`, `dirty` (files or commits exist only on this computer) or `unknown` (a worktree could not be read, or nobody has judged them since the session finished), the last two with reason `own_unsaved_work`, and `judgedAt` is when that pass ended, null when none has since the runner started — absent means \"not finished\", never \"clean\"; and an `eligible` session's `since` is the latest of its transcript's last message, its last sideband report, its `finished` declaration, the last time THIS PROCESS saw its screen change (or first observed it, so a full grace always passes after a runner start) and the last input written to its PTY; `live_claude.by_activity` classifies the same `total` processes as working / idle / stale / unknown from the pane observation where decisive, else Claude Code's internal `sessions/<pid>.json` record (a `busy`/`shell` status is `working` only with a transcript message in the last 30 min, else `stale`) — it is REPORT-ONLY, the verdict never reads it, an `idle` session still dies on a restart, and a missing, unparseable, ambiguous or unrecognised record is `unknown`, never `idle`; `holder_sessions` adds what the PTY-holder census sees — a pane's `claude` is counted even when its holder has left this runner's subtree, a holder that holds its lock but does not answer within the census deadline is `unknown` and one with no common protocol version is `incompatible`, and each such PANE blocks a restart whatever processes it shows (`live_claude.holder_unresolved_panes`); `safe_to_restart` (unchanged) does NOT treat a holder pane as surviving a restart — the ONE exception is a HANDOFF restart (a graceful close that DETACHES holder panes instead of killing them), reported separately as `safe_with_handoff`: each pane's `handoff` is `survivable` only for a live, answering holder whose `protection` was OBSERVED as `protected` (Linux: its own `qontinui-pty-holder-*.scope` or no systemd unit; Windows and macOS: by spawn-route construction), `killed` with `handoffReason` `unprotected_cgroup` for a holder inside a systemd unit cgroup and `holder_dead` for a dead holder's still-running child, `unknown` (`unresolved_holder` / `protection_unknown`) whenever nothing proves it, and an unknown is NEVER counted survivable; `safe_with_handoff` is `true` when `safe_to_restart` is, or when every holder pane is survivable (or has no process), `terminal_sessions.killed_by_handoff_blocking` (the in-process panes' `claude`s whose session is not `finished` — discounted exactly as `blocking` discounts; `terminal_sessions.killed_by_handoff` is the full count of in-process `claude`s, which no handoff can keep) is 0, and the headless, AI and unclassified planes are empty and no process is `live_claude.undecided` — `null` whenever the verdict is UNKNOWN; it describes a handoff restart ONLY: an ordinary restart, a crash, or a supervisor kill still takes every pane down, and a handed-off pane is kept only if the next build adopts it; a `claude` is a process whose image is `claude` OR one Claude Code's session registry (`sessions/<pid>.json`) names, whatever its image, so an npm-installed `claude` (`node … cli.js`) counts — and a process whose image could be one (`node`, `nodejs`, `bun`, or unreadable) that the registry could not settle is `live_claude.undecided`: counted in `total` and `blocking`, in no plane, and never read as absent; an npm-installed `claude` NESTED under a native `claude` is not looked up in the registry (that skip spares an environment read for every `npx` server under every native `claude`), so it is not counted as a process of its own — its native ancestor is, and still blocks a restart unless its session is `finished`; `unattendedGateHeld` counts unattended spawns waiting inside the unattended spawn gate right now, held for load or for their pace slot (nothing waits there for coord's drain: every site reads the drain before the gate, and work coord already dispatched runs through a drain that arms while it waits) — work waiting to spawn (a continuation already holds its coord claim and often a worktree) that is not a session yet and so appears in no plane above — and blocks a restart while it is above 0, making `safe_with_handoff` false too (a handoff restart drops it as well)";
+pub const BOUNDARY: &str = "counts `claude` PROCESSES in this runner's inclusive process subtree and in every PTY holder pane's process tree (see `holder_sessions`) — each process, so a nested subagent counts alongside the agent that spawned it (`nestedUnderClaude` marks those, and `root_count` excludes them); a session doing non-`claude` work, or a child that escaped the subtree, is not represented; `cwd` is read from `/proc/<pid>/cwd` and is null on Windows and for any pid whose link could not be resolved; `hasLiveChildren` is a hint that a child process signalling WORK is attached right now (a shell, a nested `claude`, an unreadable image, or any child spawned after the session's first 60 s — a stdio MCP server the session started at boot is infrastructure and does not count), never a verdict that a session is busy or idle, and is null when the snapshot never enumerated that pid — null means UNCOMPUTABLE, never \"no children\"; `sessionStatus` is the coord WORK axis (`coord.sessions.session_status`), read fresh per request from `GET /coord/sessions/work-status` — a session marked `finished` is DISCOUNTED from `blocking` but its `claude` PROCESS IS STILL RUNNING, still holds memory, and will still be killed by a restart, so `finished` means \"no work worth protecting\", NEVER \"not running\"; `sessionStatusSince` is when coord's row entered that `sessionStatus` (coord's `state_started_at`, served as `since`), in unix MILLISECONDS — for `finished` it is coord's finish time, which a later finish moves again ONLY on a coord build carrying plan `2026-10-23-coord-records-a-session-finished-but-not-when-so-a-revival-cannot-be-told-from-a-re-finish` Phase 2 (an older coord moves it only when the status actually changes, so after a re-finish of a row coord still reads `finished` it can lag the runner's `finishedAt`) — and it is null wherever `sessionStatus` is null and wherever coord served no `since`, null meaning UNKNOWN, never \"now\"; it is coord's time BESIDE the runner's own `finishedAt` marker, never a replacement for it; every other status, an unreadable coord, an absent row, an unset axis, an unrecognised value, an ambiguous process->session mapping and every non-terminal-hosted process all count as BLOCKING; a NESTED subagent `claude` is never discounted by its ancestor's declaration (nobody declared IT finished), and a live `claude` whose own lifecycle record has no live terminal at all is invisible to this join and is attributed to whichever live terminal's subtree contains it, or to none; `terminal_sessions.dead_open` names every open lifecycle row with no live `claude` (`terminal_live` says whether something still carries its terminal) — a runner restart leaves such rows open, and an absent `dead_open` means it could not be determined, never that there are none; `windDown` (on each top-level terminal-hosted process) and `windDownCandidates` are a wind-down eligibility report — whether a session is still working is decided by Claude Code's own `sessions/<pid>.json` status (only `idle` can close; `busy`, `waiting`, `shell` and an absent or unreadable record are `record_busy` / `record_waiting` / `record_shell` / `record_unknown`), the screen only VETOES a close on an unsent draft, an open dialog or no prompt (`prompt_not_ready`), and the grace runs from the transcript's last message (`transcript_age_unknown` when it cannot be read); `windDown.idleEvidence` names which clause of the screen's turn-complete heuristic made the grid read busy (`indicator:<constant>`, `glyph:<char>`, `no_prompt`, `cursor_above_prompt`, `generation_moved`) whenever it does, beside whatever `reason` decided, and is null for an idle or unobservable grid; it is a matched constant, never screen text, and never a `reason` — but any value except `generation_moved` also holds the drain arm's own attempt, which types `/exit` only past that same heuristic; THIS ENDPOINT closes nothing, but the drain arm of the wind-down executor acts on the same verdict WHILE COORD HOLDS THIS DEVICE DRAINED — it presents no close authority, so a live `claude` refuses it (`no_close_authority`); the tab of a finished session is closed by another rule, on facts of its own and with NO drain at all, and nothing in `windDown` says when: `GET /sessions/closing` lists every finished session that is still open and what holds it; `windDown` and `windDownCandidates` are computed whether or not the runner is drained, and the drain arm's own gates (the drain, a wall-clock-jump quarantine, a per-tick close budget, that refusal, and the screen heuristic `windDown.idleEvidence` reports) are NOT reflected in `eligibility`, so `eligible` is a candidacy and never a prediction; `windDown.custody` is on every session that reported finished and on no other: what the last pass over the finished sessions found in that session's OWN worktrees, never a probe made by this request — `clean`, `dirty` (files or commits exist only on this computer) or `unknown` (a worktree could not be read, or nobody has judged them since the session finished), the last two with reason `own_unsaved_work`, and `judgedAt` is when that pass ended, null when none has since the runner started — absent means \"not finished\", never \"clean\"; and an `eligible` session's `since` is the latest of its transcript's last message, its last sideband report, its `finished` declaration, the last time THIS PROCESS saw its screen change (or first observed it, so a full grace always passes after a runner start) and the last input written to its PTY; `live_claude.by_activity` classifies the same `total` processes as working / idle / stale / unknown from the pane observation where decisive, else Claude Code's internal `sessions/<pid>.json` record (a `busy`/`shell` status is `working` only with a transcript message in the last 30 min, else `stale`) — it is REPORT-ONLY, the verdict never reads it, an `idle` session still dies on a restart, and a missing, unparseable, ambiguous or unrecognised record is `unknown`, never `idle`; `holder_sessions` adds what the PTY-holder census sees — a pane's `claude` is counted even when its holder has left this runner's subtree, a holder that holds its lock but does not answer within the census deadline is `unknown` and one with no common protocol version is `incompatible`, and each such PANE blocks a restart whatever processes it shows (`live_claude.holder_unresolved_panes`); `safe_to_restart` (unchanged) does NOT treat a holder pane as surviving a restart — the ONE exception is a HANDOFF restart (a graceful close that DETACHES holder panes instead of killing them), reported separately as `safe_with_handoff`: each pane's `handoff` is `survivable` only for a live, answering holder whose `protection` was OBSERVED as `protected` (Linux: its own `qontinui-pty-holder-*.scope` or no systemd unit; Windows and macOS: by spawn-route construction), `killed` with `handoffReason` `unprotected_cgroup` for a holder inside a systemd unit cgroup and `holder_dead` for a dead holder's still-running child, `unknown` (`unresolved_holder` / `protection_unknown`) whenever nothing proves it, and an unknown is NEVER counted survivable; `safe_with_handoff` is `true` when `safe_to_restart` is, or when every holder pane is survivable (or has no process), `terminal_sessions.killed_by_handoff_blocking` (the in-process panes' `claude`s whose session is not `finished` — discounted exactly as `blocking` discounts; `terminal_sessions.killed_by_handoff` is the full count of in-process `claude`s, which no handoff can keep) is 0, and the headless, AI and unclassified planes are empty and no process is `live_claude.undecided` — `null` whenever the verdict is UNKNOWN; it describes a handoff restart ONLY: an ordinary restart, a crash, or a supervisor kill still takes every pane down, and a handed-off pane is kept only if the next build adopts it; a `claude` is a process whose image is `claude` OR one Claude Code's session registry (`sessions/<pid>.json`) names, whatever its image, so an npm-installed `claude` (`node … cli.js`) counts — and a process whose image could be one (`node`, `nodejs`, `bun`, or unreadable) that the registry could not settle is `live_claude.undecided`: counted in `total` and `blocking`, in no plane, and never read as absent; an npm-installed `claude` NESTED under a native `claude` is not looked up in the registry (that skip spares an environment read for every `npx` server under every native `claude`), so it is not counted as a process of its own — its native ancestor is, and still blocks a restart unless its session is `finished`; `unattendedGateHeld` counts unattended spawns waiting inside the unattended spawn gate right now, held for load or for their pace slot (nothing waits there for coord's drain: every site reads the drain before the gate, and work coord already dispatched runs through a drain that arms while it waits) — work waiting to spawn (a continuation already holds its coord claim and often a worktree) that is not a session yet and so appears in no plane above — and blocks a restart while it is above 0, making `safe_with_handoff` false too (a handoff restart drops it as well)";
 
 /// `drain.covers` — the constant, honest scope of `POST /drain`.
 ///
@@ -259,6 +259,18 @@ pub struct SessionEntry {
     pub holder: Option<crate::terminal::daemon_pane_io::HolderState>,
 }
 
+/// An open lifecycle row with no live `claude`: one
+/// [`TrackingHealthReport::tracked_dead`] record.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DeadOpenRow {
+    /// The Claude session id.
+    pub id: String,
+    /// A live terminal (a bare shell whose `claude` exited), a pane being built
+    /// or adopted, or a SessionManager session still carries the row's
+    /// `terminal_id`. `false` is the shape a runner restart leaves behind.
+    pub terminal_live: bool,
+}
+
 /// The terminal-hosted agent-session plane — the population in the incident.
 ///
 /// ⚠ **`count` changed meaning on 2026-09-07.** It was `live_claude_total`, the
@@ -300,6 +312,15 @@ pub struct TerminalPlane {
     /// Open records whose terminal is gone / whose subtree has no live
     /// `claude`. Reported for observability; does NOT affect the verdict.
     pub tracked_dead_count: usize,
+    /// The records `tracked_dead_count` counts, each with whether something
+    /// still carries its terminal (plan
+    /// `2026-12-31-sweep-unfinished-skips-sessions-a-runner-restart-killed-because-their-row-still-reads-open`).
+    /// A runner restart leaves such a row `open` until its page is opened, so
+    /// `open` alone never proves a session is running. ABSENT when it could not
+    /// be determined, never `[]`: read an absent field as "every open row may be
+    /// live". Observability only; the verdict never reads it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dead_open: Option<Vec<DeadOpenRow>>,
     /// Max over the non-`null` `age_s` in `sessions`, or `null`.
     pub oldest_session_age_s: Option<i64>,
     /// The live tracked sessions (open records minus the tracked-dead ones).
@@ -794,6 +815,8 @@ pub fn terminal_plane_from(
         tracked_open_total: report.tracked_open_total,
         live_untracked_count: report.live_untracked.len(),
         tracked_dead_count: report.tracked_dead.len(),
+        // `attach_dead_open` fills it: this pass has no terminal registry.
+        dead_open: None,
         oldest_session_age_s: oldest(&sessions),
         sessions,
         processes: report.terminal_hosted.clone(),
@@ -801,6 +824,27 @@ pub fn terminal_plane_from(
         killed_by_handoff: in_process_count(report, false),
         killed_by_handoff_blocking: in_process_count(report, true),
     }
+}
+
+/// Name the pass's tracked-dead records in `plane.dead_open`. `live_ids` is
+/// every terminal id something still carries, read AFTER the pass; `None` (it
+/// could not be read) leaves the field absent, because a row reported with no
+/// terminal is one a reader may resume.
+pub fn attach_dead_open(
+    plane: &mut TerminalPlane,
+    report: &TrackingHealthReport,
+    live_ids: Option<&std::collections::HashSet<String>>,
+) {
+    plane.dead_open = live_ids.map(|live| {
+        report
+            .tracked_dead
+            .iter()
+            .map(|d| DeadOpenRow {
+                id: d.claude_session_id.clone(),
+                terminal_live: live.contains(&d.terminal_id),
+            })
+            .collect()
+    });
 }
 
 /// Terminal-hosted `claude` processes found in NO holder pane's tree: their
@@ -1742,9 +1786,23 @@ pub async fn compute_restart_readiness(state: &Arc<ApiState>) -> RestartReadines
         .try_state::<Arc<crate::terminal::TerminalManager>>()
         .map(|tm| tm.activity_titles())
         .unwrap_or_default();
-    let terminal = pass
-        .as_ref()
-        .map(|p| terminal_plane_from(&p.report, &p.open_records, &activity_by_terminal, now_ms));
+    let terminal = pass.as_ref().map(|p| {
+        let mut plane =
+            terminal_plane_from(&p.report, &p.open_records, &activity_by_terminal, now_ms);
+        // Read after the pass, so a terminal opened during it still counts. A
+        // structured or worker row's `terminal_id` is its SessionManager key;
+        // either manager missing leaves the whole field absent.
+        let live_ids = app
+            .try_state::<Arc<crate::terminal::TerminalManager>>()
+            .and_then(|tm| crate::session::resume_door::terminal_ids_in_use(&tm))
+            .zip(app.try_state::<Arc<crate::claude_session::SessionManager>>())
+            .map(|(mut ids, sm)| {
+                ids.extend(sm.list_all_with_state().into_iter().map(|(id, _, _)| id));
+                ids
+            });
+        attach_dead_open(&mut plane, &p.report, live_ids.as_ref());
+        plane
+    });
     let headless = pass.as_ref().map(|p| headless_plane_from(&p.report));
     let holder = pass.as_ref().map(|p| holder_plane_from(&p.report));
     let totals = pass
@@ -2969,6 +3027,82 @@ mod tests {
             "{}",
             v.reason
         );
+    }
+
+    /// `dead_open` lists exactly the pass's tracked-dead rows: a session with a
+    /// live `claude` is not in it, a bare shell reads `terminal_live: true`, a
+    /// row whose terminal is gone reads `false`, and re-recorded on a live
+    /// terminal (a verified resume) the row is gone from it. Unreadable
+    /// terminals, or no census, leave the field ABSENT.
+    #[test]
+    fn dead_open_lists_exactly_the_tracked_dead_rows() {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_s = now_ms / 1000;
+        // Runner 1: terminal t-5 runs `claude` 10; t-6 is a bare shell.
+        let snap = snap_with(
+            &[(1, &[5, 6]), (5, &[10])],
+            &[(5, now_s), (6, now_s), (10, now_s)],
+            &[(5, "bash"), (6, "bash"), (10, "claude")],
+        );
+        let pids: HashMap<String, u32> = [("t-5".to_string(), 5u32), ("t-6".to_string(), 6u32)]
+            .into_iter()
+            .collect();
+        let live_ids: HashSet<String> = pids.keys().cloned().collect();
+        let plane = |records: &[TerminalSessionRecord], live: Option<&HashSet<String>>| {
+            let report = evaluate(
+                &crate::terminal::graceful_exit::PaneLook::image_only(&snap),
+                1,
+                records,
+                &pids,
+                &HashSet::new(),
+                &HashSet::new(),
+                &HashMap::new(),
+                &HashMap::new(),
+                now_ms,
+                now_ms,
+                &crate::session::tracking_health::HolderCensus::default(),
+            );
+            let mut plane = terminal_plane_from(&report, records, &HashMap::new(), now_ms);
+            attach_dead_open(&mut plane, &report, live);
+            serde_json::to_value(plane).unwrap()
+        };
+
+        let killed = [
+            record("live", "t-5", now_ms),
+            record("shell", "t-6", now_ms),
+            record("killed", "t-gone", now_ms),
+        ];
+        let v = plane(&killed, Some(&live_ids));
+        assert_eq!(
+            v["dead_open"],
+            serde_json::json!([
+                {"id": "shell", "terminal_live": true},
+                {"id": "killed", "terminal_live": false},
+            ])
+        );
+        assert_eq!(v["tracked_dead_count"], 2, "the count stays");
+
+        let resumed = [record("killed", "t-5", now_ms)];
+        assert_eq!(
+            plane(&resumed, Some(&live_ids))["dead_open"],
+            serde_json::json!([]),
+            "determined, and none"
+        );
+        assert!(plane(&killed, None).get("dead_open").is_none());
+        // No census: the whole plane is null, so the field is absent with it.
+        let no_census = build_verdict(
+            None,
+            None,
+            None,
+            None,
+            None,
+            vec!["no census".to_string()],
+            idle_drain(),
+            fresh_census(now_ms),
+            clean_status_source(),
+        );
+        let v = serde_json::to_value(no_census).unwrap();
+        assert!(v["terminal_sessions"].is_null(), "{v}");
     }
 
     /// A record stamped in the future (clock skew) yields `age_s: null`, never

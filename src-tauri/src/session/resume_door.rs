@@ -1,5 +1,8 @@
 //! `POST /control/sessions/resume {ids | all: true, generation?}` — the runner's own door
-//! for re-launching CLOSED sessions on THIS device.
+//! for re-launching sessions on THIS device that no process runs any more: the
+//! CLOSED ones, and an `open` row a runner restart left behind when the caller
+//! names it ([`open_row_refusal`]; plan
+//! `2026-12-31-sweep-unfinished-skips-sessions-a-runner-restart-killed-because-their-row-still-reads-open`).
 //!
 //! Plan `2026-10-06-closed-sessions-whose-work-is-unfinished-are-found-fleet-wide-and-resumed`
 //! Phase 4. It is the respawn receiver's materialise flow
@@ -39,9 +42,14 @@
 //!
 //! 0. no other call is already resuming the id, and no live `claude` process
 //!    already holds it ([`claim_for_door`], [`live_holder`]);
-//! 1. the id is well-formed, has a lifecycle row, the row is `closed`, not
-//!    marked finished, owned by the claude provider, with a known config dir and
-//!    a cwd that still exists;
+//! 1. the id is well-formed, has a lifecycle row, the row is `closed` — or
+//!    `open` with its terminal proven gone: no terminal carries its
+//!    `terminal_id` (`skipped(live_terminal)`), the PTY-holder boot sweep has
+//!    settled (`skipped(holder_sweep_pending)`), and no page restore of it is in
+//!    flight (`skipped(restore_pending)`) — not marked finished, owned by the
+//!    claude provider, with a known config dir and a cwd that still exists. The
+//!    row is read again after the claim of step 0, and once more right before
+//!    the spawn ([`classify_now`]): a page opened meanwhile may have restored it;
 //! 2. the transcript exists locally — `--resume` against nothing would start an
 //!    EMPTY conversation wearing the old id, the fabricated half this plan
 //!    forbids;
@@ -71,6 +79,7 @@
 //! The admission-lease path (plan 2026-09-13 spawn-admission) is not landed
 //! here; once it is, a mid-batch refusal marks the rest `skipped(admission)`.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -82,7 +91,9 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use super::session_lifecycle_store::{SessionLifecycleStore, TerminalSessionRecord};
+use super::session_lifecycle_store::{
+    SessionLane, SessionLifecycleStore, TerminalSessionRecord, RESTORE_PENDING_TTL_MS,
+};
 use super::SessionRegistry;
 use crate::coord_drain_state::{DrainGate, SpawnOrigin};
 use crate::mcp::types::{api_error, ApiResponse, ApiState};
@@ -112,11 +123,13 @@ pub fn routes() -> Router<Arc<ApiState>> {
 #[serde(deny_unknown_fields)]
 pub struct ResumeRequest {
     /// Claude session ids to resume. Must be non-empty when present; exclusive
-    /// with `all`.
+    /// with `all`. The only way to name an `open` row a runner restart left
+    /// without a process.
     #[serde(default)]
     pub ids: Option<Vec<String>>,
     /// Explicitly resume every closed, unfinished claude session this
-    /// device's lifecycle store holds. Without it (or `ids`) the request is
+    /// device's lifecycle store holds — never an `open` row. Without it (or
+    /// `ids`) the request is
     /// refused: an empty body must never mean "all".
     #[serde(default)]
     pub all: Option<bool>,
@@ -227,8 +240,92 @@ struct Candidate {
     zone_index: i32,
 }
 
+/// What decides whether an `open` row's terminal is gone, read now.
+#[derive(Debug, Clone, Copy)]
+struct OpenRowFacts {
+    /// The PTY-holder boot sweep has not settled, or this terminal's holder is
+    /// alive with its adoption pending: the pane may be about to come back.
+    holder_pending: bool,
+    /// Whether a terminal carries the row's `terminal_id`. `None` when the
+    /// terminal registry could not be read — never "gone".
+    terminal_live: Option<bool>,
+    now_ms: i64,
+}
+
+impl OpenRowFacts {
+    fn read(tm: &TerminalManager, terminal_id: &str) -> Self {
+        use crate::terminal::holder_boot_sweep;
+        // The sweep first, then the registry: an adopted pane leaves the pending
+        // set only once the registry lists it. A zero timeout is a plain read,
+        // so this never blocks the async worker.
+        let holder_pending = !holder_boot_sweep::wait_settled(Duration::ZERO)
+            || holder_boot_sweep::adoption_pending(terminal_id);
+        Self {
+            holder_pending,
+            terminal_live: terminal_ids_in_use(tm).map(|ids| ids.contains(terminal_id)),
+            now_ms: chrono::Utc::now().timestamp_millis(),
+        }
+    }
+}
+
+/// Every terminal id a pane of this process carries or is about to: holder
+/// panes still being adopted, panes being built, and every registered terminal,
+/// a bare shell and an exited one included. `None` when that cannot be told:
+/// the holder census is not in, or the terminal registry is unreadable.
+///
+/// Read in that order — an id moves pending → being built → registered, so each
+/// later read sees where an earlier one missed it.
+pub(crate) fn terminal_ids_in_use(tm: &TerminalManager) -> Option<HashSet<String>> {
+    let mut ids: HashSet<String> = crate::terminal::holder_boot_sweep::live_holder_terminal_ids()?
+        .into_iter()
+        .collect();
+    ids.extend(tm.in_flight_ids());
+    ids.extend(tm.holder_states().ok()?.into_keys());
+    Some(ids)
+}
+
+/// Why an `open` row may not be resumed, or `None` when its terminal is proven
+/// gone. An `open` row is normally a running session; a runner restart also
+/// leaves one behind for each session of a page nobody has opened since. Any
+/// doubt refuses: a wrong admission is a second process on one transcript.
+fn open_row_refusal(rec: &TerminalSessionRecord, facts: OpenRowFacts) -> Option<&'static str> {
+    // The SessionManager hosts these, not a terminal, and one between turns has
+    // neither a terminal nor a process to see.
+    if rec.lane == SessionLane::Structured || rec.task_run_id.is_some() {
+        return Some("structured_session");
+    }
+    if facts.holder_pending {
+        return Some("holder_sweep_pending");
+    }
+    match facts.terminal_live {
+        None => return Some("terminal_registry_unreadable"),
+        Some(true) => return Some("live_terminal"),
+        Some(false) => {}
+    }
+    // A marker in the future (clock skew) has a negative age: still pending.
+    rec.restore_pending_at
+        .is_some_and(|at| facts.now_ms.saturating_sub(at) <= RESTORE_PENDING_TTL_MS)
+        .then_some("restore_pending")
+}
+
+/// [`classify`] over the row and the terminals as they are now.
+fn classify_now(
+    store: &SessionLifecycleStore,
+    tm: &TerminalManager,
+    id: &str,
+) -> Result<Candidate, String> {
+    classify(id, store.get(id).as_ref(), |rec| {
+        OpenRowFacts::read(tm, &rec.terminal_id)
+    })
+}
+
 /// Why a lifecycle row cannot be resumed, or the candidate it yields.
-fn classify(id: &str, rec: Option<&TerminalSessionRecord>) -> Result<Candidate, String> {
+/// `open_facts` is read only for an `open` row.
+fn classify(
+    id: &str,
+    rec: Option<&TerminalSessionRecord>,
+    open_facts: impl FnOnce(&TerminalSessionRecord) -> OpenRowFacts,
+) -> Result<Candidate, String> {
     if !super::session_id::is_valid_session_id(id) {
         return Err("invalid_id".to_string());
     }
@@ -238,8 +335,14 @@ fn classify(id: &str, rec: Option<&TerminalSessionRecord>) -> Result<Candidate, 
     if rec.provider != super::session_lifecycle_store::DEFAULT_PROVIDER {
         return Err(format!("provider_{}", rec.provider));
     }
-    if rec.state != "closed" {
-        return Err("not_closed".to_string());
+    match rec.state.as_str() {
+        "closed" => {}
+        "open" => {
+            if let Some(why) = open_row_refusal(rec, open_facts(rec)) {
+                return Err(why.to_string());
+            }
+        }
+        _ => return Err("not_closed".to_string()),
     }
     if rec.finished_at.is_some() {
         return Err("finished".to_string());
@@ -295,7 +398,8 @@ impl ResumeRequest {
 }
 
 /// The ids this call acts on: the caller's, de-duplicated in order, or every
-/// closed unfinished claude row for [`Scope::All`].
+/// closed unfinished claude row for [`Scope::All`]. An `open` row is never
+/// selected by `all`: only a caller that names it can ask for it.
 fn select_ids(scope: &Scope, all: &[TerminalSessionRecord]) -> Vec<String> {
     match scope {
         Scope::Ids(ids) => {
@@ -684,6 +788,13 @@ async fn resume_one(
     // `claude_cli_spawn::CLI_UPDATE_WAIT` stale by spawn time. Returns at once
     // when no install is running.
     crate::claude_cli_spawn::await_cli_update_quiescent().await;
+    // The batch classified this row before the claim and the wait above (and,
+    // for a later id, before the ids ahead of it): a page restore, a finish or
+    // another mover may have changed it since. Read it again under the claim.
+    let cand = match classify_now(store, tm, &cand.id) {
+        Ok(cand) => cand,
+        Err(why) => return ResumeRow::skipped(&cand.id, why),
+    };
     // Under a model gateway the resumed pane runs with the gateway's
     // CLAUDE_CONFIG_DIR (finalize_child_env pins it), where this session's
     // transcript does not exist, so `--resume` would find nothing. Refuse the
@@ -745,6 +856,15 @@ async fn resume_one(
     } else {
         None
     };
+    // The CLI resolution and the gate above can wait, and a page opened
+    // meanwhile restores an open row itself. Last look, before the hop budget
+    // and with nothing but synchronous checks after it.
+    if let Err(why) = classify_now(store, tm, &cand.id) {
+        if let Some(released) = released {
+            released.refund();
+        }
+        return ResumeRow::skipped(&cand.id, why);
+    }
     let now_ms = chrono::Utc::now().timestamp_millis();
     if let Err(why) = admit(gate, || {
         crate::terminal::account_migration::migration_cap_permits(&cand.id, now_ms)
@@ -1049,7 +1169,7 @@ async fn run_batch(
 ) -> Vec<ResumeRow> {
     let mut results = Vec::new();
     for id in &ids {
-        let row = match classify(id, store.get(id).as_ref()) {
+        let row = match classify_now(&store, &tm, id) {
             Err(why) => ResumeRow::skipped(id, why),
             Ok(cand) => resume_one(&app, &tm, &registry, &store, cand).await,
         };
@@ -1182,7 +1302,7 @@ async fn post_sessions_resume(
     info!(
         requested = ids.len(),
         generation = ?req.generation,
-        "resume_door: resuming closed sessions"
+        "resume_door: resuming sessions"
     );
 
     let requested = ids.len();
@@ -1271,6 +1391,213 @@ mod tests {
         }
     }
 
+    /// Facts of an open row whose terminal is proven gone.
+    const GONE: OpenRowFacts = OpenRowFacts {
+        holder_pending: false,
+        terminal_live: Some(false),
+        now_ms: 1_000_000_000,
+    };
+
+    /// [`classify`] of `rec` with `facts`, as the bare skip reason (`Ok(())` =
+    /// admitted).
+    fn judge_open(rec: &TerminalSessionRecord, facts: OpenRowFacts) -> Result<(), String> {
+        classify(ID, Some(rec), |_| facts).map(|_| ())
+    }
+
+    fn refused(why: &str) -> Result<(), String> {
+        Err(why.to_string())
+    }
+
+    fn classify_closed(id: &str, rec: Option<&TerminalSessionRecord>) -> Result<Candidate, String> {
+        classify(id, rec, |_| {
+            panic!("only an open row reads the terminal facts")
+        })
+    }
+
+    #[test]
+    fn a_dead_bound_open_row_is_admitted() {
+        assert_eq!(judge_open(&rec("open"), GONE), Ok(()));
+        // Only the two known states are judged at all.
+        assert_eq!(judge_open(&rec("migrating"), GONE), refused("not_closed"));
+    }
+
+    #[test]
+    fn an_open_row_on_a_live_terminal_is_refused() {
+        let live = OpenRowFacts {
+            terminal_live: Some(true),
+            ..GONE
+        };
+        assert_eq!(judge_open(&rec("open"), live), refused("live_terminal"));
+    }
+
+    #[test]
+    fn an_open_row_with_an_unreadable_terminal_registry_is_refused() {
+        let unknown = OpenRowFacts {
+            terminal_live: None,
+            ..GONE
+        };
+        assert_eq!(
+            judge_open(&rec("open"), unknown),
+            refused("terminal_registry_unreadable")
+        );
+    }
+
+    #[test]
+    fn an_open_row_waits_for_the_holder_sweep() {
+        let pending = OpenRowFacts {
+            holder_pending: true,
+            ..GONE
+        };
+        assert_eq!(
+            judge_open(&rec("open"), pending),
+            refused("holder_sweep_pending")
+        );
+    }
+
+    /// Pending up to and including the TTL (and for a marker in the future);
+    /// older than it, the restore is over.
+    #[test]
+    fn a_restore_pending_open_row_is_refused_until_the_marker_expires() {
+        let at = |ms: i64| {
+            let mut r = rec("open");
+            r.restore_pending_at = Some(ms);
+            judge_open(&r, GONE)
+        };
+        for fresh in [
+            GONE.now_ms,
+            GONE.now_ms - RESTORE_PENDING_TTL_MS,
+            GONE.now_ms + 60_000,
+        ] {
+            assert_eq!(at(fresh), refused("restore_pending"), "{fresh}");
+        }
+        assert_eq!(at(GONE.now_ms - RESTORE_PENDING_TTL_MS - 1), Ok(()));
+    }
+
+    #[test]
+    fn a_finished_open_row_is_refused() {
+        let mut r = rec("open");
+        r.finished_at = Some(9);
+        assert_eq!(judge_open(&r, GONE), refused("finished"));
+    }
+
+    /// A SessionManager-hosted row names no terminal, so "no terminal" says
+    /// nothing about it. Closed, it is judged as before.
+    #[test]
+    fn an_open_structured_or_worker_row_is_refused() {
+        let mut lane = rec("open");
+        lane.lane = SessionLane::Structured;
+        assert_eq!(judge_open(&lane, GONE), refused("structured_session"));
+        let mut worker = rec("open");
+        worker.task_run_id = Some("run".to_string());
+        assert_eq!(judge_open(&worker, GONE), refused("structured_session"));
+        worker.state = "closed".to_string();
+        assert!(classify_closed(ID, Some(&worker)).is_ok());
+    }
+
+    fn store_of(row: TerminalSessionRecord) -> (SessionLifecycleStore, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        store.record_open(row);
+        (store, dir)
+    }
+
+    fn now(store: &SessionLifecycleStore, tm: &TerminalManager) -> Result<(), String> {
+        classify_now(store, tm, ID).map(|_| ())
+    }
+
+    /// The live read behind the re-check: an open row is admitted while no
+    /// terminal carries its id, and each thing that can bring the pane back —
+    /// a registered terminal, one being built, the running holder sweep, a
+    /// pending adoption, a fresh restore marker, a finish — refuses the SAME
+    /// row the next time it is read.
+    #[test]
+    fn classify_now_reads_the_row_and_the_terminals_afresh() {
+        use crate::terminal::holder_boot_sweep::SweepStateForTest;
+        let sweep = SweepStateForTest::never_started();
+        let (store, _dir) = store_of(rec("open"));
+        let tm = TerminalManager::new();
+        assert_eq!(now(&store, &tm), Ok(()));
+
+        let shell = TerminalManager::new();
+        shell.insert_for_test(
+            "t",
+            Arc::new(crate::terminal::session::tests::make_test_session(
+                Arc::new(std::sync::Mutex::new(Vec::new())),
+            )),
+        );
+        assert_eq!(now(&store, &shell), refused("live_terminal"));
+        let building = TerminalManager::new();
+        building.mark_in_flight_for_test("t");
+        assert_eq!(now(&store, &building), refused("live_terminal"));
+
+        sweep.run();
+        assert_eq!(now(&store, &tm), refused("holder_sweep_pending"));
+        sweep.settle();
+        assert_eq!(now(&store, &tm), Ok(()));
+        sweep.adoption_pending("t", true);
+        assert_eq!(now(&store, &tm), refused("holder_sweep_pending"));
+        sweep.adoption_pending("t", false);
+
+        store.mark_restore_pending(ID, false);
+        assert_eq!(now(&store, &tm), refused("restore_pending"));
+        store.clear_restore_pending(ID);
+        assert_eq!(now(&store, &tm), Ok(()));
+    }
+
+    /// Wiring no unit test reaches (`resume_one` needs an app): the row is read
+    /// again after the in-flight claim and before the process-table guard, and
+    /// once more after the spawn gate's wait and before the hop budget.
+    #[test]
+    fn resume_one_reads_the_row_again_under_the_claim_and_before_the_spawn() {
+        const SRC: &str = include_str!("resume_door.rs");
+        let from = SRC.find("\nasync fn resume_one(").expect("resume_one");
+        let body = &SRC[from..];
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        let at = |what: &str| body.find(what).unwrap_or_else(|| panic!("{what}"));
+        let looks: Vec<usize> = body
+            .match_indices("classify_now(store, tm, &cand.id)")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(looks.len(), 2, "two looks");
+        assert!(at("claim_for_door(&cand.id)") < looks[0]);
+        assert!(at("await_cli_update_quiescent().await") < looks[0]);
+        assert!(looks[0] < at("live_holder(&cand.id).await"));
+        assert!(at("admit_or_defer(") < looks[1]);
+        assert!(looks[1] < at("admit(gate, ||"));
+        assert!(
+            !body[looks[1]..at("confirm_respawn(")].contains(".await"),
+            "nothing waits between the last look and the respawn"
+        );
+    }
+
+    /// A verified resume re-records the id on its new pane: the row stays
+    /// `open`, on the new terminal, and the door then refuses it as live.
+    #[test]
+    fn a_resumed_open_row_stays_open_on_the_new_terminal() {
+        let _sweep = crate::terminal::holder_boot_sweep::SweepStateForTest::never_started();
+        let (store, _dir) = store_of(rec("open"));
+        crate::commands::terminal::record_pinned_session_open(
+            &store,
+            ID.to_string(),
+            "t-new".to_string(),
+            Some("/cfg".to_string()),
+            "/work".to_string(),
+            "Resumed".to_string(),
+            "default".to_string(),
+            2,
+            super::super::session_lifecycle_store::DEFAULT_PROVIDER.to_string(),
+            None,
+        );
+        let row = store.get(ID).unwrap();
+        assert_eq!(
+            (row.state.as_str(), row.terminal_id.as_str()),
+            ("open", "t-new")
+        );
+        let tm = TerminalManager::new();
+        tm.mark_in_flight_for_test("t-new");
+        assert_eq!(now(&store, &tm), refused("live_terminal"));
+    }
+
     fn reason(r: Result<Candidate, String>) -> String {
         r.expect_err("must be skipped")
     }
@@ -1305,24 +1632,23 @@ mod tests {
     #[test]
     fn classify_names_every_skip_reason() {
         assert_eq!(
-            reason(classify("bad id!", Some(&rec("closed")))),
+            reason(classify_closed("bad id!", Some(&rec("closed")))),
             "invalid_id"
         );
-        assert_eq!(reason(classify(ID, None)), "not_found");
-        assert_eq!(reason(classify(ID, Some(&rec("open")))), "not_closed");
+        assert_eq!(reason(classify_closed(ID, None)), "not_found");
         let mut finished = rec("closed");
         finished.finished_at = Some(9);
-        assert_eq!(reason(classify(ID, Some(&finished))), "finished");
+        assert_eq!(reason(classify_closed(ID, Some(&finished))), "finished");
         let mut other = rec("closed");
         other.provider = "gemini".to_string();
-        assert_eq!(reason(classify(ID, Some(&other))), "provider_gemini");
+        assert_eq!(reason(classify_closed(ID, Some(&other))), "provider_gemini");
         let mut nocfg = rec("closed");
         nocfg.config_dir = Some("  ".to_string());
-        assert_eq!(reason(classify(ID, Some(&nocfg))), "no_config_dir");
+        assert_eq!(reason(classify_closed(ID, Some(&nocfg))), "no_config_dir");
         let mut nowd = rec("closed");
         nowd.working_dir = None;
-        assert_eq!(reason(classify(ID, Some(&nowd))), "no_working_dir");
-        let ok = classify(ID, Some(&rec("closed"))).unwrap();
+        assert_eq!(reason(classify_closed(ID, Some(&nowd))), "no_working_dir");
+        let ok = classify_closed(ID, Some(&rec("closed"))).unwrap();
         assert_eq!((ok.config_dir.as_str(), ok.zone_index), ("/cfg", 2));
     }
 
@@ -1600,7 +1926,7 @@ mod tests {
     }
 
     fn cand() -> Candidate {
-        classify(ID, Some(&rec("closed"))).unwrap()
+        classify_closed(ID, Some(&rec("closed"))).unwrap()
     }
 
     fn proc(cmd: &str, cwd: Option<&str>, cfg: Option<&str>) -> ClaudeProc {
