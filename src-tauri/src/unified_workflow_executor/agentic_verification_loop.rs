@@ -3,6 +3,7 @@
 //! Runs a Verification Agent → Worker Agent loop where verification is performed
 //! by an AI agent rather than deterministic steps.
 
+use std::ops::ControlFlow;
 use std::time::Duration;
 
 use tracing::{debug, info, warn};
@@ -15,9 +16,90 @@ use crate::verification::{
     parse_mode, RefusalRetryTracker, RetryDecision, WorldStateVerifier, WsvMode,
 };
 
+use super::cost_stop::{after_paid_session, EndedEarly};
 use super::health_monitor::fetch_verifier_ui_context;
 use super::loop_controller::LoopController;
 use super::types::{AgenticOutcome, LoopConfig, LoopResult};
+
+/// How the agentic verification loop ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoopExit {
+    GoalAchieved,
+    Unreachable,
+    MaxIterations,
+    Early(EndedEarly),
+}
+
+/// The loop's result for `exit`. The final verdict is the last one recorded;
+/// after a user stop there is none.
+fn exit_result(
+    exit: LoopExit,
+    iterations_run: u32,
+    iteration_results: Vec<AgenticVerificationIterationResult>,
+    (total_tokens, total_cost_usd): (Option<u64>, Option<f64>),
+) -> AgenticVerificationResult {
+    let was_stopped = exit == LoopExit::Early(EndedEarly::UserStop);
+    let final_verdict = if was_stopped {
+        None
+    } else {
+        iteration_results.last().map(|r| r.verdict.clone())
+    };
+    AgenticVerificationResult {
+        iterations_run,
+        goal_achieved: exit == LoopExit::GoalAchieved,
+        unreachable: exit == LoopExit::Unreachable,
+        was_stopped,
+        max_iterations_reached: exit == LoopExit::MaxIterations,
+        iteration_results,
+        final_verdict,
+        total_tokens,
+        total_cost_usd,
+        cost_stop_reason: match exit {
+            LoopExit::Early(EndedEarly::CostStop(reason)) => Some(reason),
+            _ => None,
+        },
+    }
+}
+
+/// The verdict a finished verifier session gives, or the reason it stopped for
+/// cost. A cost stop is not a verdict: nothing was checked.
+fn verifier_verdict(outcome: &AgenticOutcome) -> Result<VerificationVerdict, String> {
+    let failed = |observations: String, next_priority: &str, issues| VerificationVerdict {
+        status: VerificationStatus::Fail,
+        confidence: 0.0,
+        observations,
+        next_priority: Some(next_priority.to_string()),
+        issues,
+        unreachable: false,
+        unreachable_reason: None,
+    };
+    match outcome {
+        AgenticOutcome::Success { output, .. } | AgenticOutcome::Failed { output, .. } => {
+            Ok(parse_verification_verdict(output).unwrap_or_else(|| {
+                info!("AGENTIC-VERIFICATION: Failed to parse structured verdict, using heuristic");
+                heuristic_verdict(output)
+            }))
+        }
+        AgenticOutcome::Error { error } => {
+            warn!("AGENTIC-VERIFICATION: Verifier error: {}", error);
+            Ok(failed(
+                format!("Verification agent error: {}", error),
+                "Retry verification",
+                vec![VerificationIssue {
+                    description: error.clone(),
+                    severity: "critical".to_string(),
+                    suggestion: None,
+                }],
+            ))
+        }
+        AgenticOutcome::BudgetExceeded { reason, .. } => Err(reason.clone()),
+        AgenticOutcome::Skipped => Ok(failed(
+            "Verification agent was skipped".to_string(),
+            "Configure verification agent",
+            vec![],
+        )),
+    }
+}
 
 /// Query total tokens consumed across all iterations for a given execution.
 fn query_total_tokens(
@@ -453,25 +535,15 @@ impl LoopController {
                     "AGENTIC-VERIFICATION: Stopped by user at iteration {}",
                     iteration
                 );
-                let av_result = AgenticVerificationResult {
-                    iterations_run: iteration,
-                    goal_achieved: false,
-                    unreachable: false,
-                    was_stopped: true,
-                    max_iterations_reached: false,
-                    iteration_results,
-                    final_verdict: None,
-                    total_tokens: query_total_tokens(&self.app_state.pg_db, &config.execution_id).0,
-                    total_cost_usd: query_total_tokens(&self.app_state.pg_db, &config.execution_id)
-                        .1,
-                };
-                self.canvas_manager
-                    .lock()
-                    .await
-                    .on_agentic_verification_exit(&av_result)
+                return self
+                    .finish_agentic_verification(
+                        config,
+                        &iteration_history,
+                        LoopExit::Early(EndedEarly::UserStop),
+                        iteration,
+                        iteration_results,
+                    )
                     .await;
-                self.persist_iteration_history(&config.execution_id, &iteration_history);
-                return av_result.to_loop_result();
             }
 
             // Check max iterations
@@ -480,25 +552,15 @@ impl LoopController {
                     "AGENTIC-VERIFICATION: Max iterations ({}) reached",
                     max_iterations
                 );
-                let av_result = AgenticVerificationResult {
-                    iterations_run: iteration - 1,
-                    goal_achieved: false,
-                    unreachable: false,
-                    was_stopped: false,
-                    max_iterations_reached: true,
-                    iteration_results: iteration_results.clone(),
-                    final_verdict: iteration_results.last().map(|r| r.verdict.clone()),
-                    total_tokens: query_total_tokens(&self.app_state.pg_db, &config.execution_id).0,
-                    total_cost_usd: query_total_tokens(&self.app_state.pg_db, &config.execution_id)
-                        .1,
-                };
-                self.canvas_manager
-                    .lock()
-                    .await
-                    .on_agentic_verification_exit(&av_result)
+                return self
+                    .finish_agentic_verification(
+                        config,
+                        &iteration_history,
+                        LoopExit::MaxIterations,
+                        iteration - 1,
+                        iteration_results,
+                    )
                     .await;
-                self.persist_iteration_history(&config.execution_id, &iteration_history);
-                return av_result.to_loop_result();
             }
 
             // Update routing context
@@ -682,57 +744,42 @@ impl LoopController {
                 let verifier_duration = verifier_start.elapsed().as_millis() as u64;
 
                 // Parse the verdict from the AI output
-                let verdict = match &outcome {
-                    AgenticOutcome::Success { output, .. }
-                    | AgenticOutcome::Failed { output, .. } => {
-                        parse_verification_verdict(output)
-                            .unwrap_or_else(|| {
-                                info!("AGENTIC-VERIFICATION: Failed to parse structured verdict, using heuristic");
-                                heuristic_verdict(output)
-                            })
-                    }
-                    AgenticOutcome::Error { error } => {
-                        warn!("AGENTIC-VERIFICATION: Verifier error: {}", error);
-                        VerificationVerdict {
-                            status: VerificationStatus::Fail,
-                            confidence: 0.0,
-                            observations: format!("Verification agent error: {}", error),
-                            next_priority: Some("Retry verification".to_string()),
-                            issues: vec![VerificationIssue {
-                                description: error.clone(),
-                                severity: "critical".to_string(),
-                                suggestion: None,
-                            }],
-                            unreachable: false,
-                            unreachable_reason: None,
+                let verdict = match verifier_verdict(&outcome) {
+                    Ok(verdict) => verdict,
+                    Err(reason) => {
+                        // Nothing was verified this iteration, so it adds no result.
+                        warn!(
+                            "AGENTIC-VERIFICATION: Verifier stopped for cost: {}",
+                            reason
+                        );
+                        if let Err(e) = self
+                            .app_state
+                            .pg_db
+                            .append_task_output_ex(
+                                &config.execution_id,
+                                &format!(
+                                    "\n--- Verification Agent (iteration {}) ---\nStopped for cost: {}\n",
+                                    iteration, reason
+                                ),
+                                false,
+                                false,
+                            )
+                            .await
+                        {
+                            warn!("PG append_task_output_ex failed: {}", e);
                         }
-                    }
-                    AgenticOutcome::BudgetExceeded { reason } => {
-                        warn!("AGENTIC-VERIFICATION: Budget exceeded: {}", reason);
-                        VerificationVerdict {
-                            status: VerificationStatus::Fail,
-                            confidence: 0.0,
-                            observations: format!("BUDGET EXCEEDED: {}", reason),
-                            next_priority: None,
-                            issues: vec![VerificationIssue {
-                                description: format!("Budget exceeded: {}", reason),
-                                severity: "critical".to_string(),
-                                suggestion: None,
-                            }],
-                            unreachable: false,
-                            unreachable_reason: None,
-                        }
-                    }
-                    AgenticOutcome::Skipped => {
-                        VerificationVerdict {
-                            status: VerificationStatus::Fail,
-                            confidence: 0.0,
-                            observations: "Verification agent was skipped".to_string(),
-                            next_priority: Some("Configure verification agent".to_string()),
-                            issues: vec![],
-                            unreachable: false,
-                            unreachable_reason: None,
-                        }
+                        let ended = EndedEarly::at_cost_stop(reason, || {
+                            self.is_task_stopped(&config.execution_id)
+                        });
+                        return self
+                            .finish_agentic_verification(
+                                config,
+                                &iteration_history,
+                                LoopExit::Early(ended),
+                                iteration,
+                                iteration_results,
+                            )
+                            .await;
                     }
                 };
 
@@ -896,32 +943,15 @@ impl LoopController {
                                 )
                                 .await;
                         }
-                        let av_result = AgenticVerificationResult {
-                            iterations_run: iteration,
-                            goal_achieved: true,
-                            unreachable: false,
-                            was_stopped: false,
-                            max_iterations_reached: false,
-                            iteration_results,
-                            final_verdict: Some(v.clone()),
-                            total_tokens: {
-                                let (t, _) =
-                                    query_total_tokens(&self.app_state.pg_db, &config.execution_id);
-                                t
-                            },
-                            total_cost_usd: {
-                                let (_, c) =
-                                    query_total_tokens(&self.app_state.pg_db, &config.execution_id);
-                                c
-                            },
-                        };
-                        self.canvas_manager
-                            .lock()
-                            .await
-                            .on_agentic_verification_exit(&av_result)
+                        return self
+                            .finish_agentic_verification(
+                                config,
+                                &iteration_history,
+                                LoopExit::GoalAchieved,
+                                iteration,
+                                iteration_results,
+                            )
                             .await;
-                        self.persist_iteration_history(&config.execution_id, &iteration_history);
-                        return av_result.to_loop_result();
                     }
                 } else {
                     consecutive_passes = 0;
@@ -962,32 +992,15 @@ impl LoopController {
                         pre_screenshot_thumb_b64: None,
                         post_screenshot_thumb_b64: None,
                     });
-                    let av_result = AgenticVerificationResult {
-                        iterations_run: iteration,
-                        goal_achieved: false,
-                        unreachable: true,
-                        was_stopped: false,
-                        max_iterations_reached: false,
-                        iteration_results,
-                        final_verdict: Some(v.clone()),
-                        total_tokens: {
-                            let (t, _) =
-                                query_total_tokens(&self.app_state.pg_db, &config.execution_id);
-                            t
-                        },
-                        total_cost_usd: {
-                            let (_, c) =
-                                query_total_tokens(&self.app_state.pg_db, &config.execution_id);
-                            c
-                        },
-                    };
-                    self.canvas_manager
-                        .lock()
-                        .await
-                        .on_agentic_verification_exit(&av_result)
+                    return self
+                        .finish_agentic_verification(
+                            config,
+                            &iteration_history,
+                            LoopExit::Unreachable,
+                            iteration,
+                            iteration_results,
+                        )
                         .await;
-                    self.persist_iteration_history(&config.execution_id, &iteration_history);
-                    return av_result.to_loop_result();
                 }
             }
 
@@ -1214,7 +1227,7 @@ impl LoopController {
                     Some(format!("Failed: {} (output: {}...)", error, output_preview))
                 }
                 AgenticOutcome::Error { error } => Some(format!("Error: {}", error)),
-                AgenticOutcome::BudgetExceeded { reason } => {
+                AgenticOutcome::BudgetExceeded { reason, .. } => {
                     Some(format!("Budget exceeded: {}", reason))
                 }
                 AgenticOutcome::Skipped => None,
@@ -1333,7 +1346,45 @@ impl LoopController {
             {
                 warn!("PG append_task_output_ex (session increment) failed: {}", e);
             }
+
+            // A worker over the cost cap ends the loop: its iteration is
+            // recorded above, and no further session starts.
+            if let ControlFlow::Break(ended) = after_paid_session(&worker_outcome, || {
+                self.is_task_stopped(&config.execution_id)
+            }) {
+                warn!("AGENTIC-VERIFICATION: Worker ended the loop: {:?}", ended);
+                return self
+                    .finish_agentic_verification(
+                        config,
+                        &iteration_history,
+                        LoopExit::Early(ended),
+                        iteration,
+                        iteration_results,
+                    )
+                    .await;
+            }
         }
+    }
+
+    /// Leave the loop: build its result, announce it, save the iteration
+    /// history and convert. Every exit comes through here.
+    async fn finish_agentic_verification(
+        &self,
+        config: &LoopConfig,
+        iteration_history: &IterationHistory,
+        exit: LoopExit,
+        iterations_run: u32,
+        iteration_results: Vec<AgenticVerificationIterationResult>,
+    ) -> LoopResult {
+        let totals = query_total_tokens(&self.app_state.pg_db, &config.execution_id);
+        let result = exit_result(exit, iterations_run, iteration_results, totals);
+        self.canvas_manager
+            .lock()
+            .await
+            .on_agentic_verification_exit(&result)
+            .await;
+        self.persist_iteration_history(&config.execution_id, iteration_history);
+        result.to_loop_result()
     }
 
     /// Try to capture a raw (un-annotated) screenshot from UI Bridge.
@@ -1486,7 +1537,124 @@ impl LoopController {
 
 #[cfg(test)]
 mod tests {
+    use super::super::cost_stop::fixtures::{over_budget, succeeded};
     use super::*;
+
+    // ── Cost stops ──────────────────────────────────────────────────
+
+    fn recorded(iteration: u32) -> AgenticVerificationIterationResult {
+        AgenticVerificationIterationResult {
+            iteration,
+            verdict: verifier_verdict(&AgenticOutcome::Skipped).expect("a verdict"),
+            worker_ran: true,
+            worker_summary: Some(format!("worker {iteration}")),
+            verifier_duration_ms: 0,
+            worker_duration_ms: 0,
+            pre_screenshot_thumb_b64: None,
+            post_screenshot_thumb_b64: None,
+        }
+    }
+
+    #[test]
+    fn a_verifier_over_budget_gives_a_reason_and_no_verdict() {
+        assert_eq!(verifier_verdict(&over_budget()).unwrap_err(), "over budget");
+    }
+
+    #[test]
+    fn the_other_verifier_outcomes_still_give_verdicts() {
+        let error = verifier_verdict(&AgenticOutcome::Error {
+            error: "no CLI".to_string(),
+        })
+        .expect("a verdict");
+        assert_eq!(error.status, VerificationStatus::Fail);
+        assert_eq!(error.observations, "Verification agent error: no CLI");
+        assert_eq!(error.next_priority.as_deref(), Some("Retry verification"));
+        assert_eq!(error.issues[0].description, "no CLI");
+
+        let skipped = verifier_verdict(&AgenticOutcome::Skipped).expect("a verdict");
+        assert_eq!(skipped.status, VerificationStatus::Fail);
+        assert_eq!(skipped.observations, "Verification agent was skipped");
+
+        let passed = verifier_verdict(&succeeded(
+            r#"{"status": "pass", "confidence": 0.9, "observations": "ok", "issues": []}"#,
+        ))
+        .expect("a verdict");
+        assert_eq!(passed.status, VerificationStatus::Pass);
+    }
+
+    /// A verifier that stops for cost at iteration 2 of 10 leaves iteration 1
+    /// as the last recorded one.
+    #[test]
+    fn a_cost_stop_keeps_the_recorded_iterations() {
+        let reason = verifier_verdict(&over_budget()).unwrap_err();
+        let ended = EndedEarly::at_cost_stop(reason, || false);
+        let result = exit_result(
+            LoopExit::Early(ended),
+            2,
+            vec![recorded(1)],
+            (Some(7), Some(0.5)),
+        );
+        assert_eq!(result.iterations_run, 2);
+        assert_eq!(result.cost_stop_reason.as_deref(), Some("over budget"));
+        assert_eq!(result.iteration_results.len(), 1);
+        assert!(result.final_verdict.is_some());
+        assert!(!result.max_iterations_reached);
+        assert!(!result.goal_achieved && !result.unreachable && !result.was_stopped);
+        assert_eq!(
+            (result.total_tokens, result.total_cost_usd),
+            (Some(7), Some(0.5))
+        );
+    }
+
+    /// A worker that stops for cost ends the loop with its own iteration kept.
+    #[test]
+    fn a_worker_over_budget_leaves_with_its_iteration_recorded() {
+        let ControlFlow::Break(ended) = after_paid_session(&over_budget(), || false) else {
+            panic!("the loop went on");
+        };
+        let result = exit_result(
+            LoopExit::Early(ended),
+            2,
+            vec![recorded(1), recorded(2)],
+            (None, None),
+        );
+        assert_eq!(result.cost_stop_reason.as_deref(), Some("over budget"));
+        assert_eq!(
+            result.iteration_results[1].worker_summary.as_deref(),
+            Some("worker 2")
+        );
+    }
+
+    #[test]
+    fn a_user_stop_beside_a_cost_stop_names_no_cost() {
+        let ended = EndedEarly::at_cost_stop("over budget".to_string(), || true);
+        let result = exit_result(LoopExit::Early(ended), 2, vec![recorded(1)], (None, None));
+        assert!(result.was_stopped);
+        assert_eq!(result.cost_stop_reason, None);
+        assert!(result.final_verdict.is_none());
+    }
+
+    #[test]
+    fn the_other_exits_set_only_their_own_flag() {
+        for (exit, flags) in [
+            (LoopExit::GoalAchieved, (true, false, false)),
+            (LoopExit::Unreachable, (false, true, false)),
+            (LoopExit::MaxIterations, (false, false, true)),
+        ] {
+            let result = exit_result(exit, 1, vec![recorded(1)], (None, None));
+            assert_eq!(
+                (
+                    result.goal_achieved,
+                    result.unreachable,
+                    result.max_iterations_reached
+                ),
+                flags
+            );
+            assert!(!result.was_stopped);
+            assert_eq!(result.cost_stop_reason, None);
+            assert!(result.final_verdict.is_some());
+        }
+    }
 
     // ── truncate_with_ellipsis ──────────────────────────────────────
 
