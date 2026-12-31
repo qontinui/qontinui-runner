@@ -1012,18 +1012,13 @@ run_prepush_with_stdin "$(pushed_line ts-branch "$TS_SHA")
 $(pushed_line rust-branch "$RUST_SHA")"
 check "multi-ref push, one ref carries Rust -> gate ATTEMPTED" "yes" "$(cargo_ran)"
 
-# A deletion carries no commits, so it must be DISCARDED — leaving no pushed
-# ref information at all, which sends the hook to the HEAD fallback.
-#
-# HEAD here is deliberately TS-only, which is what makes this case tell the two
-# behaviours apart. Keeping the all-zero line instead would put an unresolvable
-# sha into the range list, the whole resolution would report incomplete, and
-# the hook would fail OPEN and run the gate. Both readings are safe, so an
-# arm whose HEAD carried Rust would pass either way and assert nothing.
+# A push that only deletes carries no commits, so there is nothing to gate, whatever
+# HEAD holds. HEAD here carries Rust that is not pushed: a hook that fell back to HEAD,
+# or that put the all-zero sha into the range list and failed open, would run cargo.
 fixture
-commit_change "src/app.ts" "// ui only"
+commit_change "src-tauri/src/lib.rs" "// rust on HEAD"
 run_prepush_with_stdin "$(printf 'refs/heads/gone %s refs/heads/gone %s\n' "$ZERO_SHA" "$ZERO_SHA")"
-check "a deletion-only push is discarded and falls back to HEAD -> gate SKIPPED" \
+check "a push that only deletes, HEAD carries Rust -> gate SKIPPED" \
     "no" "$(cargo_ran)"
 
 # ...and a deletion riding ALONGSIDE a real ref must not suppress that ref.

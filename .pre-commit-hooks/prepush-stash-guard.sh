@@ -53,6 +53,12 @@
 #     read the patch is treated as live, for the same reason;
 #   * `git apply --check` accepts it against this tree right now — a patch whose
 #     edits are present (already restored) does not apply.
+# A push that brings no new code (a plan lane's records, a lane's branch at a commit
+# that main or a lane has) passes with the stash in place. The later hooks ask the same question
+# (`push_sends_nothing_to_judge` in lib/push-range.sh) and end at once, so the edits are
+# back within seconds, as fast as after a refusal. Refusing it kept `lane.sh` from
+# writing a ledger row for a run that left unsaved edits.
+#
 # No such patch, or a store that cannot be read, passes: that is today's
 # behaviour, never worse. Run outside the framework (the shim, a hand run) it
 # does nothing at all, because nothing stashed.
@@ -78,6 +84,17 @@
 set -uo pipefail
 
 [[ "${PRE_COMMIT:-}" == "1" ]] || exit 0
+
+# Without the library the guard judges every push, as it did before.
+PUSH_RANGE_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/push-range.sh"
+if [[ -f "$PUSH_RANGE_LIB" ]]; then
+  # shellcheck source=lib/push-range.sh
+  . "$PUSH_RANGE_LIB"
+  if push_sends_nothing_to_judge; then
+    echo "[pre-push] $PUSH_PASS_NOTE. The rest of this stage ends at once, so a stash is not refused."
+    exit 0
+  fi
+fi
 
 if [[ -n "${QONTINUI_PREPUSH_STASH_STORE:-}" ]]; then
   stores=("$QONTINUI_PREPUSH_STASH_STORE")

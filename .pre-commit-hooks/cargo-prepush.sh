@@ -85,10 +85,12 @@ if [[ -f "$PUSH_RANGE_LIB" && -f "$CRATE_INPUTS_LIB" ]]; then
   # shellcheck source=lib/crate-inputs.sh
   . "$CRATE_INPUTS_LIB"
 
-  # Asked before any range: a plan lane's ledger is no code, and its first row
-  # shares no history with main, which `push_ranges` can only call unknown.
-  if push_updates_only_lane_records; then
-    echo "[pre-push] $PUSH_LANE_NOTE. Skipping cargo fmt + clippy."
+  # Asked before any range. A plan lane's ledger is no code, and its first row
+  # shares no history with main, which `push_ranges` can only call unknown. A branch
+  # that is set back has a range, whose Rust the remote already has. A push that only
+  # deletes has none, and would be measured against HEAD.
+  if push_sends_nothing_to_judge; then
+    echo "[pre-push] $PUSH_PASS_NOTE. Skipping cargo fmt + clippy."
     exit 0
   fi
 

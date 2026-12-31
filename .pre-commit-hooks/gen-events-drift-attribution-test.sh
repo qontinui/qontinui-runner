@@ -31,12 +31,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/lib/gen-events-attribution.sh"
 
 # This suite is also a hook, and it has no `stages:`, so it runs at pre-push too.
-# A push of a plan lane's records lands no edit to the scripts it tests, while the
+# A push that brings no new code lands no edit to the scripts it tests, while the
 # suite takes about 100 s on a busy Linux box and was stopped after 90 minutes,
 # unfinished, on a loaded Windows one. Asked here because the next lines drop the
 # stage environment and stdin, and in a subshell because push-range.sh keeps what
 # it read, while cases below feed it a stdin of their own.
-if LANE_NOTE="$(push_updates_only_lane_records && printf '%s' "$PUSH_LANE_NOTE")"; then
+if LANE_NOTE="$(push_sends_nothing_to_judge && printf '%s' "$PUSH_PASS_NOTE")"; then
     printf '%s. Nothing tested.\n' "$LANE_NOTE"
     exit 0
 fi

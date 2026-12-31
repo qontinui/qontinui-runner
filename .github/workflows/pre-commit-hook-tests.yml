@@ -63,6 +63,8 @@ on:
     branches: [main]
     paths:
       - ".pre-commit-hooks/**"
+      # push-nothing-to-judge-test pushes through this repo's real config.
+      - ".pre-commit-config.yaml"
       - "src-tauri/scripts/generate_types.sh"
       - "src-tauri/build.rs"
       # crate-inputs-test's real-repo arm reads what this tree embeds and
@@ -79,6 +81,8 @@ on:
     branches: [main]
     paths:
       - ".pre-commit-hooks/**"
+      # push-nothing-to-judge-test pushes through this repo's real config.
+      - ".pre-commit-config.yaml"
       - "src-tauri/scripts/generate_types.sh"
       - "src-tauri/build.rs"
       # crate-inputs-test's real-repo arm reads what this tree embeds and

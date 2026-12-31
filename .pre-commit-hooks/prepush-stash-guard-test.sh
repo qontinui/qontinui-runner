@@ -167,14 +167,11 @@ check "unreadable/absent store -> exit 0 (never worse than before)" 0 "$?" "$GUA
 echo
 echo "prepush-stash-guard: under the real pre-commit framework"
 
-PY=""
-for cand in python3 python; do
-    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import pre_commit' >/dev/null 2>&1; then
-        PY="$cand"; break
-    fi
-done
+# shellcheck source=lib/pre-commit-python.sh
+. "$SCRIPT_DIR/lib/pre-commit-python.sh"
+PY="$(pre_commit_python)" || PY=""
 if [ -z "$PY" ]; then
-    skip "real pre-commit pre-push run" "pre_commit is not importable on this machine"
+    skip "real pre-commit pre-push run" "no Python on this machine can import pre_commit"
 else
     new_repo
     mkdir -p "$WORK/.pre-commit-hooks"
@@ -282,7 +279,7 @@ echo
 echo "cargo-prepush.sh: a push of a plan lane's ledger, through an installed pre-commit hook"
 
 if [ -z "$PY" ]; then
-    skip "real pre-commit push of a lane ledger" "pre_commit is not importable on this machine"
+    skip "real pre-commit push of a lane ledger" "no Python on this machine can import pre_commit"
 else
     new_repo
     REMOTE="$(dirname "$WORK")/remote.git"

@@ -38,12 +38,20 @@ repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v4.6.0
     hooks:
+      # `stages: [pre-commit]` on each: without it they run at every push too, over
+      # files of the checkout. A half-written JSON file then stopped the push that
+      # saves a dead run's unfinished work (`lane.sh evict`).
       - id: check-yaml
+        stages: [pre-commit]
       - id: check-json
+        stages: [pre-commit]
       - id: check-toml
+        stages: [pre-commit]
       - id: check-added-large-files
         args: ['--maxkb=1000']
+        stages: [pre-commit]
       - id: check-merge-conflict
+        stages: [pre-commit]
 
   # ESLint and cargo clippy are intentionally omitted here — they run too
   # slowly to gate every commit in the shared multi-agent tree. CI and
@@ -256,7 +264,18 @@ repos:
         language: system
         stages: [pre-commit]
         verbose: true
-        files: '^\.pre-commit-hooks/(lib/push-range\.sh|prepush-stash-guard(-test)?\.sh|cargo-prepush\.sh)$'
+        files: '^\.pre-commit-hooks/(lib/(push-range|pre-commit-python)\.sh|prepush-stash-guard(-test)?\.sh|cargo-prepush\.sh)$'
+        pass_filenames: false
+
+      # Which pushes pass the whole push stage unjudged: real pushes under the
+      # framework and under a shim, with this file as the config. About 25 s.
+      - id: push-nothing-to-judge-test
+        name: pushes that bring no new code pass the push stage — tests
+        entry: bash .pre-commit-hooks/push-nothing-to-judge-test.sh
+        language: system
+        stages: [pre-commit]
+        verbose: true
+        files: '^(\.pre-commit-config\.yaml|\.pre-commit-hooks/(lib/(push-range|pre-commit-python)|push-nothing-to-judge-test|prepush-stash-guard|cargo-prepush|gen-events-drift|gen-events-drift-attribution-test|untimed-subprocess)\.sh)$'
         pass_filenames: false
 
       # `lib/crate-inputs.sh` derives "which files outside src-tauri/ does the

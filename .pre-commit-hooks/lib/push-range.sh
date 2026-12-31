@@ -91,6 +91,20 @@
 # One kind of record brings code along: the second parent of `resolved/<n>` is the
 # head of a lane after its rebase. What lands of it goes to the lane's branch in a
 # push of its own, and that push is gated.
+#
+# Two more kinds of push bring no code that a hook could judge, and the lane tool
+# makes the first of them as well:
+#
+#   * a lane's branch that is opened at, or set back to, a commit which main or a
+#     lane on the remote already holds. `lane.sh evict` sets a lane's branch back after it has
+#     saved a dead run's work. A gate then compared the two ends of the push, found
+#     the Rust files that went away, and checked the checkout, where the unfinished
+#     work still lay: the save was done and the lane stayed blocked.
+#   * a push that only deletes. pre-commit starts no hook for one; the direct shim
+#     starts them all, and they measured HEAD instead.
+#
+# `push_sends_nothing_to_judge` is the one question for all three, and the one that
+# the hooks ask.
 
 # Resolve the ref this push is measured against, for the repo at $1.
 # $2 — the commit the base must be an ancestry-relation of; defaults to HEAD.
@@ -173,11 +187,15 @@ declare -F _push_read_stdin >/dev/null || _PUSH_STDIN_STATE=""
 # reads and later calls reuse what it kept (a `$(…)` subshell inherits it):
 #
 #   _PUSH_STDIN_STATE  complete   — every line was read and understood
-#                      none       — no ref information, or only deletions
+#                      deletes    — every line was read, and each one deletes a ref
+#                      none       — no ref information. `git push --mirror` can send an
+#                                   empty list although it deletes, so an empty list
+#                                   is never read as "only deletions"
 #                      incomplete — a stalled read, a malformed line, or a last line
 #                                   that was cut off
 #   _PUSH_STDIN_PAIRS  "<local sha> <remote sha>", one line per pushed ref
 #   _PUSH_STDIN_NAMES  the remote ref of each, one per line, in the same order
+#   _PUSH_STDIN_GONE   the remote refs that the push deletes, one per line
 #
 # ⚠️ CONSUMES STDIN. That is safe here only because every caller is handed its
 # OWN copy: the managed pre-push shim `cat`s git's stdin to a temp file and
@@ -192,6 +210,7 @@ _push_read_stdin() {
     _PUSH_STDIN_STATE=none
     _PUSH_STDIN_PAIRS=""
     _PUSH_STDIN_NAMES=""
+    _PUSH_STDIN_GONE=""
     [ ! -t 0 ] || return 0
 
     # ⚠️ `read` drives the loop from INSIDE the body, not from the `while`
@@ -214,7 +233,7 @@ _push_read_stdin() {
         [ -z "${rest:-}" ] || { malformed=1; continue; }
         case "$local_sha$remote_sha" in *[!0-9a-fA-F]*) malformed=1; continue ;; esac
         # A deletion pushes no commits; there is nothing to scope.
-        push_range_is_zero_sha "$local_sha" && continue
+        push_range_is_zero_sha "$local_sha" && { _PUSH_STDIN_GONE+="$remote_ref"$'\n'; continue; }
         _PUSH_STDIN_PAIRS+="$local_sha $remote_sha"$'\n'
         _PUSH_STDIN_NAMES+="$remote_ref"$'\n'
     done
@@ -238,6 +257,8 @@ _push_read_stdin() {
         _PUSH_STDIN_STATE=incomplete
     elif [ -n "$_PUSH_STDIN_PAIRS" ]; then
         _PUSH_STDIN_STATE=complete
+    elif [ -n "$_PUSH_STDIN_GONE" ]; then
+        _PUSH_STDIN_STATE=deletes
     fi
     return 0
 }
@@ -249,7 +270,7 @@ _push_read_stdin() {
 #
 # False in every other case, "cannot tell" included: any other ref in the push, a
 # ref list that is half read or unreadable, a run that is no push at all, and a
-# push that only deletes (it keeps the fallback it had).
+# push that only deletes (`push_sends_nothing_to_judge` answers for that one).
 #
 # Under pre-commit the name comes from PRE_COMMIT_REMOTE_BRANCH. pre-commit sets
 # it in its all-files case too, where PRE_COMMIT_TO_REF is absent. It names ONE
@@ -280,6 +301,98 @@ push_updates_only_lane_records() {
     fi
 }
 
+# True when main or a lane on the remote $1 already holds the commit $2 and all below it,
+# as far as this clone knows. These count:
+#   * main and the lanes' branches, from refs/remotes/$1/;
+#   * refs/remotes/$1/lanes/<name>/cut, where `lane.sh` notes a commit of a lane so that
+#     a hook knows it;
+#   * $3, the commit at which the remote has the pushed branch now (`-` or zeros when
+#     nobody says). A clone that fetched by commit id has an old refs/remotes/$1/ and
+#     knows that commit only from the push.
+# Nothing else does. What is saved on other branches (wip/, rescue/, lane-evict/) and
+# under refs/lanes/<name>/ (resolved/, evict/) may be judged by no gate, so the lane's
+# branch that is pushed from there next must be.
+#
+# False when it cannot tell: no name of a remote (a push to a URL gives none), nothing
+# of the above in this clone (rev-list then lists $2 itself), or a git call that fails.
+#
+# git adds `/*` to a --glob without a wildcard, hence `mai[n]`. A `*` there crosses
+# slashes, hence the --exclude, which holds for the next --glob only.
+_push_remote_has() {
+    local new now=""
+    case "$1" in ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) return 1 ;; esac
+    case "${3:--}" in
+        *[!0-9a-f]*) ;;
+        *[!0]*) git cat-file -e "$3^{commit}" 2>/dev/null && now="$3" ;;
+    esac
+    new="$(git rev-list --max-count=1 "$2" --not ${now:+"$now"} \
+        --glob="refs/remotes/$1/mai[n]" --glob="refs/remotes/$1/lane/*" \
+        --exclude="refs/remotes/$1/lanes/*/*/cut" --glob="refs/remotes/$1/lanes/*/cut" \
+        2>/dev/null)" || return 1
+    [ -z "$new" ]
+}
+
+# True when this push brings nothing that a gate could judge. This is what a hook asks
+# before it starts. PUSH_PASS_NOTE then says why, as the start of the caller's message;
+# otherwise it is empty.
+#
+# Each ref of the push has to be one of these:
+#   * a plan lane's record (`push_updates_only_lane_records`);
+#   * a branch lane/… or lane-evict/… at a commit that main or a lane on the remote
+#     already holds (`_push_remote_has`). No other ref: a tag can start a release,
+#     coord lands what is sent to refs/agent/, and a commit that reached a topic branch
+#     unjudged must not pass on its way to main;
+#   * a deletion, in a list that was read to its end.
+#
+# False in every other case, "cannot tell" included. Asks about the repository of the
+# current directory; both kinds of hook start in the one that is being pushed.
+#
+# Under pre-commit it sees ONE ref of the push (the known limitation in
+# `push_pushed_refs`), and `git push origin main topic` or `--all` can hide a branch with
+# new code behind one that brings nothing. So a branch passes there only when it was
+# pushed by its commit id, as `lane.sh` does it, and not by a name. A first ref that is
+# pushed by id still hides whatever is sent behind it, and the note says so.
+push_sends_nothing_to_judge() {
+    local pairs names remote tip now ref records="" held="" one=""
+    PUSH_PASS_NOTE=""
+    if push_updates_only_lane_records; then
+        PUSH_PASS_NOTE="$PUSH_LANE_NOTE"
+        return 0
+    fi
+    case "$_PUSH_STDIN_STATE" in
+        deletes)
+            PUSH_PASS_NOTE="this push only deletes, so it brings no commit: ${_PUSH_STDIN_GONE//$'\n'/ }"
+            PUSH_PASS_NOTE="${PUSH_PASS_NOTE% }"
+            return 0 ;;
+        complete)
+            pairs="$_PUSH_STDIN_PAIRS"
+            names="$_PUSH_STDIN_NAMES"
+            remote="${QONTINUI_HOOK_REMOTE_NAME:-}" ;;
+        none)
+            # Without PRE_COMMIT_TO_REF pre-commit found a commit without a parent that
+            # the remote lacks, or this is no push.
+            [ -n "${PRE_COMMIT_TO_REF:-}" ] || return 1
+            [ "${PRE_COMMIT_LOCAL_BRANCH:-}" = "$PRE_COMMIT_TO_REF" ] || return 1
+            pairs="$PRE_COMMIT_TO_REF ${PRE_COMMIT_FROM_REF:--}"
+            names="${PRE_COMMIT_REMOTE_BRANCH:-}"
+            remote="${PRE_COMMIT_REMOTE_NAME:-}"
+            one=" (pre-commit names one ref of a push; a branch sent behind it goes unchecked)" ;;
+        *)  return 1 ;;
+    esac
+    while IFS=' ' read -r tip now <&3 && IFS= read -r ref <&4; do
+        [ -n "$tip" ] || continue
+        case "$ref" in
+            refs/lanes/?*) records+=" $ref" ;;
+            refs/heads/lane/?*|refs/heads/lane-evict/?*)
+                _push_remote_has "$remote" "$tip" "$now" || return 1
+                held+=" $ref" ;;
+            *) return 1 ;;
+        esac
+    done 3<<< "$pairs" 4<<< "$names"
+    [ -n "$held" ] || return 1
+    PUSH_PASS_NOTE="this push brings no commit that main and the lanes of $remote lack:$held${records:+, beside plan-lane records:$records}$one"
+}
+
 # The (local sha, remote sha) pairs this push carries, one per line.
 #
 # Sources, in order:
@@ -289,7 +402,8 @@ push_updates_only_lane_records() {
 #      consuming that same stdin.
 # THREE outcomes, and the caller must tell them apart:
 #   0 — a COMPLETE ref list
-#   1 — NO ref information at all (run by hand, or by a test) -> fall back to HEAD
+#   1 — no commit is named: NO ref information at all (run by hand, or by a test), or
+#       only deletions -> fall back to HEAD
 #   2 — ref information that is INCOMPLETE (a stalled read, a malformed line, or
 #       a last line that was cut off)
 #

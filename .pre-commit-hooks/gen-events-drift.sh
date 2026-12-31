@@ -198,12 +198,12 @@ gen_events_detect_stage_from_stdin
 STAGE="$(gen_events_stage)"
 if [ "$STAGE" = "push" ]; then BYPASS_CMD="git push"; else BYPASS_CMD="git commit"; fi
 
-# A push of a plan lane's records lands no codegen input, so there is nothing to
-# compare: stop before the lookups and the release build below. This is an
-# answer, not a "cannot evaluate", so STRICT does not turn it into a failure. See
+# A push that brings no new code (a plan lane's records, a lane's branch at a commit
+# that main or a lane has, a deletion) lands no codegen input, so there is nothing to
+# compare: stop before the lookups and the release build below. This is an answer, not a "cannot evaluate", so STRICT does not turn it into a failure. See
 # the third problem in lib/push-range.sh.
-if push_updates_only_lane_records; then
-    log "$PUSH_LANE_NOTE. Nothing to check."
+if push_sends_nothing_to_judge; then
+    log "$PUSH_PASS_NOTE. Nothing to check."
     exit 0
 fi
 
