@@ -1,73 +1,131 @@
 {
  "schema": "lane-resolution-packet/1",
  "signed": [
-  "",
-  ""
+  "code-reviewer subagent started by session c0cac16d-7d31-4635-8021-d712096d85c2",
+  "code-reviewer"
  ],
  "repo": "qontinui/qontinui-runner",
  "onto": "b8b0345924de0868c70164e2296222631dcc8bc0",
- "head": "b823a735a535244534e647b07eebf7aec0eaa892",
+ "head": "dabf25d7a4e10791d1c1ac667c0dbe3f6adf0352",
  "released_head": "3610ce74260e6c02a4658ee7ecb1a9a90205adb2",
  "commits": [
   {
    "released": "ada2154c7052b01c99ef39db508faa5d12335f2a",
    "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
-   "resolved": "d2dd1fb1854638aef06a5193a8079be95aff9a68"
+   "resolved": "a61ac29ef6cf35c1a671fd41a5e7cb2d05a74ad5"
   },
   {
    "released": "1763db9fa45b2fb0de0df6db971eefe89546748d",
    "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
-   "resolved": "5787b7af497650132d70bcde43f0ff434884db1f"
+   "resolved": "98df509618815a3658bd3cf647419a6f3c4490b9"
   },
   {
    "released": "0f9032169cebeb2944146689297c62c3d99e9ba1",
    "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
-   "resolved": "27c1cc2527ab2a23591b1a5c2881bfe4b50900a3"
+   "resolved": "4dcdd2d4209e3eb5bae4eb8319801dd96ad67830"
   },
   {
    "released": "c9728ae62b9f1e802ac559222f9463ff8560e5a6",
    "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
-   "resolved": "b71a942b84c6de50f3c2d6861bac23ee717d496c"
+   "resolved": "6f627a849307ab7869f0af540bc42b88fe666266"
   },
   {
    "released": "5459b2786094df01f56463a81f122c11fbc24e78",
    "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
-   "resolved": "1983cfe86afa87ce518e3bf4bc3500f506e81aa5"
+   "resolved": "273fc9f5f98a72ec0ac11c3da4d2a1572faeed57"
   },
   {
    "released": "a52f783df92feeb972909e5f0369c8f718e59d27",
    "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
-   "resolved": "1649e396d1872b903b75742809f8732c663b5ad7"
+   "resolved": "0694a39851f343ba3e21f53c00dc603b11507f4d"
   },
   {
    "released": "ec17acd0afd51f6576d2cb608cdc51c9d75c7ecf",
    "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
-   "resolved": "bb412be6b8c9b8986ec5c9ce3c903702af83614e"
+   "resolved": "15c414f6224f7af31e2341fccd2cab48c288a07f"
   },
   {
    "released": "09d61e0d47abb9ab3e640ace1cdbfb1f980ddb4d",
    "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
-   "resolved": "7a972c82881d5bf918c24ee80718e144f6d06a1e"
+   "resolved": "c2bf2f99eba839795160af365597b240562b2e3c"
   },
   {
    "released": "3610ce74260e6c02a4658ee7ecb1a9a90205adb2",
    "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
-   "resolved": "b823a735a535244534e647b07eebf7aec0eaa892"
+   "resolved": "dabf25d7a4e10791d1c1ac667c0dbe3f6adf0352"
   }
  ],
- "tools_commit": "unknown",
+ "tools_commit": "726253b863ba45cf4bd92da70cf05a1947e5d2a8",
  "markers": [],
  "generated": {},
  "read_beside": {},
  "not_regenerated": [],
  "items": [
   {
+   "id": "f10fc6c9ce91d158",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "released_commit": "ada2154c7052b01c99ef39db508faa5d12335f2a",
+   "resolved_commit": "a61ac29ef6cf35c1a671fd41a5e7cb2d05a74ad5",
+   "line": 1512,
+   "above": "            let provider = qontinui_runner_lib::cli_profile::claude::ID;\n            let recovery_owned_by_caller = recovery_owned_for_waiter.load(Ordering::SeqCst);\n            let last_stderr = last_stderr_line(&stderr_output);\n",
+   "below": "            let decision = decide(&ExitObservation {\n                child: child_exit,\n                state_at_exit,\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "            let lifecycle = tauri::Manager::try_state::<\n                Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>,\n            >(&app_handle_for_waiter);\n",
+   "other_side": []
+  },
+  {
+   "id": "49846ec4983d21e4",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "released_commit": "ada2154c7052b01c99ef39db508faa5d12335f2a",
+   "resolved_commit": "a61ac29ef6cf35c1a671fd41a5e7cb2d05a74ad5",
+   "line": 1520,
+   "above": "                state_at_exit,\n                state_before_close,\n                stdin_open,\n",
+   "below": "                pid_tracking,\n                recovery_owned_by_caller,\n                failure_is_named: crate::session::failure_recovery::structured_exit_is_named(\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "                had_finished: crate::session::structured_exit::had_finished(\n                    lifecycle.as_deref().map(|store| &**store),\n                    &session_id_for_waiter,\n                ),\n",
+   "other_side": []
+  },
+  {
+   "id": "322a6e68479712f2",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/session/failure_recovery.rs",
+   "released_commit": "ada2154c7052b01c99ef39db508faa5d12335f2a",
+   "resolved_commit": "a61ac29ef6cf35c1a671fd41a5e7cb2d05a74ad5",
+   "line": 30,
+   "above": "//! | `migrate_account` | `terminal::account_migration::handle_usage_limit_hint` \u2014 its usage probe confirms (Hint \u2192 Confirmed) or refutes (clears) the failure before anything moves; a stop that cannot move now is parked (`wait_until_reset`) and re-entered at its reset | the in-place restart on a rotated account ([`StructuredRestart`]) |\n//! | `backoff_then_retry` | none: the CLI's TUI owns its own retry, and the runner holds the account (no rotation) | in-place restart on the SAME account after [`backoff_delay`] |\n//! | `handoff_new_session` | `terminal::context_watcher`'s trigger (its flag, threshold and once-per-session debounce apply) | none: the lane has no handoff machinery, so the failure is stated as manual |\n",
+   "below": "//! | `never` (and the two unproduced policies) | none | none |\n//!\n//! Every automatic restart is bounded per session over a rolling window:\n",
+   "before": "",
+   "landed": "",
+   "lane": "//! | `resume_same_id` | respawn `--resume <id>` on the same account, claimed, paced and proven like every other mover ([`resume_in_place`]; Claude only, never a gate continuation) | in-place restart on the same account, resuming the CLI's own conversation where this machine holds it. [`super::structured_exit`] decides which exits are crashes; one after an interrupt, or of a session whose caller recovers it, is recorded but stated as manual |\n",
+   "resolved": "//! | `resume_same_id` | respawn `--resume <id>` on the same account, claimed, paced and proven like every other mover ([`resume_in_place`]; Claude only, never a gate continuation) | in-place restart on the same account, resuming the CLI's own conversation where this machine holds it. [`super::structured_exit`] decides which exits are crashes; one after an interrupt, of a session that had finished, or of one whose caller recovers it, is recorded but stated as manual |\n",
+   "other_side": [
+    {
+     "commit": "7260fa39bb545f1ea36516898c02742a89ee1630",
+     "subject": "feat: a finished session closes its own tab",
+     "pull_request": null,
+     "plans": [
+      "2026-12-23-finished-sessions-close-themselves"
+     ],
+     "side": "landed"
+    }
+   ]
+  },
+  {
    "id": "425d416ed761cb6f",
    "kind": "conflict",
    "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
    "path": "src-tauri/src/session/mod.rs",
    "released_commit": "ada2154c7052b01c99ef39db508faa5d12335f2a",
-   "resolved_commit": "d2dd1fb1854638aef06a5193a8079be95aff9a68",
+   "resolved_commit": "a61ac29ef6cf35c1a671fd41a5e7cb2d05a74ad5",
    "line": 126,
    "above": "pub mod launch_consumed_spool; // Undelivered launch-ledger `consumed` acks spooled to the session outbox and replayed by the CoordSync drain (plan 2026-11-30-an-escalate-review-dispatch-that-never-starts-leaves-an-author-finished-pr-unlanded, Phase 1.3)\npub mod spawn_report_spool; // Undelivered `spawn-failed` reports spooled to the session outbox and replayed by the CoordSync drain (plan 2026-11-14-coord-spawn-admission-uses-the-runners-own-launch-ceiling, Phase 6)\npub mod stop_reason; // \"Why did my session stop?\" \u2014 the typed answer behind GET /sessions/{id}/stop-reason (plan 2026-09-20-the-published-product-works-without-knowing-a-development-environment-exists, C5)\n",
    "below": "pub mod terminal_door_key; // Door-scoped keys derived from a terminal's per-spawn secret (beside permission_accept's grant registry): how a loopback request proves WHICH terminal it comes from (plan 2026-11-05-transcript-bind-refuses-a-hosted-session-whose-only-key-is-the-workdir-nonce, Phase 2)\npub mod tracking_health;\npub mod transcript_autobind; // The watcher binds EVERY transcript it sees to a coord session (plan 2026-10-06-closed-sessions-whose-work-is-unfinished-are-found-fleet-wide-and-resumed, Phase 1)\n",
@@ -88,12 +146,124 @@
    ]
   },
   {
+   "id": "6ce592d06dca18bf",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/session/structured_exit.rs",
+   "released_commit": "ada2154c7052b01c99ef39db508faa5d12335f2a",
+   "resolved_commit": "a61ac29ef6cf35c1a671fd41a5e7cb2d05a74ad5",
+   "line": 18,
+   "above": "use std::sync::Mutex;\n\nuse super::failure::{last_nonempty_line, FailureSignal};\n",
+   "below": "use crate::claude_session::SessionState;\n\n/// How waiting for the child ended.\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "use super::session_lifecycle_store::SessionLifecycleStore;\n",
+   "other_side": []
+  },
+  {
+   "id": "54814ff1e8d95d7a",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/session/structured_exit.rs",
+   "released_commit": "ada2154c7052b01c99ef39db508faa5d12335f2a",
+   "resolved_commit": "a61ac29ef6cf35c1a671fd41a5e7cb2d05a74ad5",
+   "line": 82,
+   "above": "    }\n}\n\n",
+   "below": "/// Everything the waiter saw about one exit.\n#[derive(Debug, Clone)]\npub struct ExitObservation {\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "/// Whether the session with this id had declared its work finished. One without\n/// a lifecycle row, such as a chat, was never marked.\npub fn had_finished(store: Option<&SessionLifecycleStore>, session_id: &str) -> bool {\n    store\n        .and_then(|store| store.get(session_id))\n        .is_some_and(|row| row.finished_at.is_some())\n}\n\n",
+   "other_side": []
+  },
+  {
+   "id": "9290bde22ff2120d",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/session/structured_exit.rs",
+   "released_commit": "ada2154c7052b01c99ef39db508faa5d12335f2a",
+   "resolved_commit": "a61ac29ef6cf35c1a671fd41a5e7cb2d05a74ad5",
+   "line": 102,
+   "above": "    /// Whether the runner still held the child's stdin open, read before the\n    /// waiter closes it itself.\n    pub stdin_open: bool,\n",
+   "below": "    pub pid_tracking: PidTracking,\n    /// The caller that started the session recovers it itself\n    /// (`ClaudeSession::mark_recovery_owned_by_caller`).\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "    /// The session had declared its work finished ([`had_finished`]).\n    pub had_finished: bool,\n",
+   "other_side": []
+  },
+  {
+   "id": "a2493b846e949022",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/session/structured_exit.rs",
+   "released_commit": "ada2154c7052b01c99ef39db508faa5d12335f2a",
+   "resolved_commit": "a61ac29ef6cf35c1a671fd41a5e7cb2d05a74ad5",
+   "line": 194,
+   "above": "        Some(\"whether it was stopped on purpose could not be read\")\n    } else if seen.recovery_owned_by_caller {\n        Some(\"the work that started this session handles its failures itself\")\n",
+   "below": "    } else {\n        None\n    };\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "    } else if seen.had_finished {\n        // Nobody waits for it. A terminal session is left alone too\n        // (`failure_recovery::plan_for`).\n        Some(\"the session had finished\")\n",
+   "other_side": []
+  },
+  {
+   "id": "94e9f73e8cf98391",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/session/structured_exit.rs",
+   "released_commit": "ada2154c7052b01c99ef39db508faa5d12335f2a",
+   "resolved_commit": "a61ac29ef6cf35c1a671fd41a5e7cb2d05a74ad5",
+   "line": 223,
+   "above": "    use crate::session::failure_recovery::{\n        active, report_then, structured_exit_is_named, RecoveryTarget, StructuredRestart,\n    };\n",
+   "below": "    use qontinui_types::cli_session::{FailureKind, RecoveryPolicy, SessionFailure};\n    use std::sync::Arc;\n\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "    use crate::session::session_lifecycle_store::test_open_record;\n",
+   "other_side": []
+  },
+  {
+   "id": "36ac9349eeaaed82",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/session/structured_exit.rs",
+   "released_commit": "ada2154c7052b01c99ef39db508faa5d12335f2a",
+   "resolved_commit": "a61ac29ef6cf35c1a671fd41a5e7cb2d05a74ad5",
+   "line": 243,
+   "above": "            state_at_exit: SessionState::Processing,\n            state_before_close: SessionState::Processing,\n            stdin_open: true,\n",
+   "below": "            pid_tracking: PidTracking::Untracked,\n            recovery_owned_by_caller: false,\n            failure_is_named: false,\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "            had_finished: false,\n",
+   "other_side": []
+  },
+  {
+   "id": "0a759f49518600ba",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/session/structured_exit.rs",
+   "released_commit": "ada2154c7052b01c99ef39db508faa5d12335f2a",
+   "resolved_commit": "a61ac29ef6cf35c1a671fd41a5e7cb2d05a74ad5",
+   "line": 417,
+   "above": "        }\n    }\n\n",
+   "below": "    #[test]\n    fn an_unreadable_pid_tracker_withholds_the_restart() {\n        let seen = ExitObservation {\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "    /// A session that had finished is not brought back, whichever lane it ran in.\n    #[test]\n    fn a_crash_does_not_bring_back_a_finished_session() {\n        let key = \"se-finished\";\n        let dir = tempfile::tempdir().unwrap();\n        let store = SessionLifecycleStore::open(dir.path().join(\"sessions.json\")).unwrap();\n        let crash = || ExitObservation {\n            had_finished: had_finished(Some(&store), key),\n            ..mid_turn_crash()\n        };\n        assert!(!crash().had_finished, \"a chat has no row\");\n        store.record_open(test_open_record(key));\n        assert!(!crash().had_finished, \"still at work\");\n\n        store.set_finished(key, true, None).unwrap();\n        assert_recorded_only(key, crash(), \"the session had finished\");\n\n        store.set_finished(key, false, None).unwrap();\n        assert!(!crash().had_finished, \"the mark was taken back\");\n        assert!(!had_finished(None, key));\n    }\n\n    /// The waiter needs a running app, so that it asks for the mark is read from\n    /// its source.\n    #[test]\n    fn the_waiter_asks_whether_the_session_had_finished() {\n        let src = include_str!(\"../claude_session/session.rs\");\n        let seen = src.split_once(\"decide(&ExitObservation {\").unwrap().1;\n        let seen = seen.split_once(\"});\").unwrap().0;\n        assert!(seen.contains(\"structured_exit::had_finished(\"), \"{seen}\");\n    }\n\n",
+   "other_side": []
+  },
+  {
    "id": "a4939770e0cd4332",
    "kind": "outside",
    "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
    "path": "src-tauri/src/session/failure_recovery.rs",
    "released_commit": "5459b2786094df01f56463a81f122c11fbc24e78",
-   "resolved_commit": "1983cfe86afa87ce518e3bf4bc3500f506e81aa5",
+   "resolved_commit": "273fc9f5f98a72ec0ac11c3da4d2a1572faeed57",
    "line": 69,
    "above": "\nuse resume_in_place::{\n    resume_in_place, resume_in_place_supported, take_resume_slot, RESUME_CAP, RESUME_WINDOW,\n",
    "below": "};\n\n/// The Tauri event (and WS channel) every failure notice travels on.\n",
@@ -103,7 +273,7 @@
    "resolved": "    SESSION_HAD_FINISHED,\n",
    "other_side": [
     {
-     "commit": "27c1cc2527ab2a23591b1a5c2881bfe4b50900a3",
+     "commit": "4dcdd2d4209e3eb5bae4eb8319801dd96ad67830",
      "subject": "fix(claude-session): a restart loses no message and revives no stopped turn",
      "pull_request": null,
      "plans": [
@@ -112,7 +282,7 @@
      "side": "earlier commit of this batch"
     },
     {
-     "commit": "d2dd1fb1854638aef06a5193a8079be95aff9a68",
+     "commit": "a61ac29ef6cf35c1a671fd41a5e7cb2d05a74ad5",
      "subject": "fix: record and resume a structured session whose process crashed",
      "pull_request": null,
      "plans": [
@@ -137,7 +307,7 @@
    "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
    "path": "src-tauri/src/session/failure_recovery.rs",
    "released_commit": "5459b2786094df01f56463a81f122c11fbc24e78",
-   "resolved_commit": "1983cfe86afa87ce518e3bf4bc3500f506e81aa5",
+   "resolved_commit": "273fc9f5f98a72ec0ac11c3da4d2a1572faeed57",
    "line": 1368,
    "above": "    Some(before)\n}\n\n",
    "below": "#[cfg(test)]\nmod tests;\n",
@@ -163,7 +333,7 @@
    "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
    "path": "src-tauri/src/session/failure_recovery.rs",
    "released_commit": "5459b2786094df01f56463a81f122c11fbc24e78",
-   "resolved_commit": "1983cfe86afa87ce518e3bf4bc3500f506e81aa5",
+   "resolved_commit": "273fc9f5f98a72ec0ac11c3da4d2a1572faeed57",
    "line": 1369,
    "above": "}\n\n#[cfg(test)]\n",
    "below": "",
@@ -173,7 +343,7 @@
    "resolved": "mod tests;\n",
    "other_side": [
     {
-     "commit": "d2dd1fb1854638aef06a5193a8079be95aff9a68",
+     "commit": "a61ac29ef6cf35c1a671fd41a5e7cb2d05a74ad5",
      "subject": "fix: record and resume a structured session whose process crashed",
      "pull_request": null,
      "plans": [
@@ -182,7 +352,7 @@
      "side": "earlier commit of this batch"
     },
     {
-     "commit": "27c1cc2527ab2a23591b1a5c2881bfe4b50900a3",
+     "commit": "4dcdd2d4209e3eb5bae4eb8319801dd96ad67830",
      "subject": "fix(claude-session): a restart loses no message and revives no stopped turn",
      "pull_request": null,
      "plans": [
@@ -207,7 +377,7 @@
    "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
    "path": "src-tauri/src/session/failure_recovery/resume_in_place.rs",
    "released_commit": "5459b2786094df01f56463a81f122c11fbc24e78",
-   "resolved_commit": "1983cfe86afa87ce518e3bf4bc3500f506e81aa5",
+   "resolved_commit": "273fc9f5f98a72ec0ac11c3da4d2a1572faeed57",
    "line": 62,
    "above": "    Ok(())\n}\n\n",
    "below": "/// Why a crash resume that waited must not spawn after all: the operator\n/// closed the session, it had finished its work, or it already runs in another\n/// pane. `None` when its row\n",
@@ -223,7 +393,7 @@
    "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
    "path": "src-tauri/src/session/failure_recovery/resume_in_place.rs",
    "released_commit": "5459b2786094df01f56463a81f122c11fbc24e78",
-   "resolved_commit": "1983cfe86afa87ce518e3bf4bc3500f506e81aa5",
+   "resolved_commit": "273fc9f5f98a72ec0ac11c3da4d2a1572faeed57",
    "line": 66,
    "above": "pub(super) const SESSION_HAD_FINISHED: &str = \"the session had finished\";\n\n/// Why a crash resume that waited must not spawn after all: the operator\n",
    "below": "/// still describes the pane that died (open on it, or closed by its death).\n///\n/// `dead_pane_listed`: the dead pane is still in the terminal manager. An\n",
@@ -239,7 +409,7 @@
    "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
    "path": "src-tauri/src/session/failure_recovery/resume_in_place.rs",
    "released_commit": "5459b2786094df01f56463a81f122c11fbc24e78",
-   "resolved_commit": "1983cfe86afa87ce518e3bf4bc3500f506e81aa5",
+   "resolved_commit": "273fc9f5f98a72ec0ac11c3da4d2a1572faeed57",
    "line": 85,
    "above": "    let Some(row) = store.get(&record.claude_session_id) else {\n        return Some(\"the session's record is gone\");\n    };\n",
    "below": "    if row.state == \"open\" {\n        return (row.terminal_id != record.terminal_id)\n            .then_some(\"the session already runs in another pane\");\n",
@@ -255,7 +425,7 @@
    "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
    "path": "src-tauri/src/session/failure_recovery/tests.rs",
    "released_commit": "5459b2786094df01f56463a81f122c11fbc24e78",
-   "resolved_commit": "1983cfe86afa87ce518e3bf4bc3500f506e81aa5",
+   "resolved_commit": "273fc9f5f98a72ec0ac11c3da4d2a1572faeed57",
    "line": 1246,
    "above": "    ));\n    crate::agent_runtime::deregister_continuation_for_test(&term);\n    assert!(matches!(plan_for(&target, &f, now), Plan::PtyResume(_)));\n",
    "below": "}\n\nfn open_claude_row(\n",
@@ -271,7 +441,7 @@
    "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
    "path": "src-tauri/src/session/failure_recovery/tests.rs",
    "released_commit": "5459b2786094df01f56463a81f122c11fbc24e78",
-   "resolved_commit": "1983cfe86afa87ce518e3bf4bc3500f506e81aa5",
+   "resolved_commit": "273fc9f5f98a72ec0ac11c3da4d2a1572faeed57",
    "line": 1437,
    "above": "        None,\n        \"the pane's own death does not cancel its resume\"\n    );\n",
    "below": "    // The operator closes the dead tab: the row's reason stays `pty-exit`.\n    store.record_close_checked(\"sess\", Some(\"dead\"), CLOSE_REASON_EXPLICIT);\n    assert_eq!(\n",
@@ -391,6 +561,13 @@
    },
    {
     "file": "src-tauri/src/session/failure_recovery.rs",
+    "side": "original",
+    "line": "//! | `resume_same_id` | respawn `--resume <id>` on the same account, claimed, paced and proven like every other mover ([`resume_in_place`]; Claude only, never a gate continuation) | in-place restart ",
+    "need": 1,
+    "have": 0
+   },
+   {
+    "file": "src-tauri/src/session/failure_recovery.rs",
     "side": "main",
     "line": "/// Why a finished session is not brought back after a crash.",
     "need": 1,
@@ -486,12 +663,127 @@
     "side": "successor",
     "line": "    SESSION_HAD_FINISHED,",
     "why": "glue: a line neither side wrote"
+   },
+   {
+    "file": "src-tauri/src/session/failure_recovery.rs",
+    "side": "successor",
+    "line": "//! | `resume_same_id` | respawn `--resume <id>` on the same account, claimed, paced and proven like every other mover ([`resume_in_place`]; Claude only, never a gate continuation) | in-place restart ",
+    "why": "glue: a line neither side wrote"
    }
   ],
   "test_guard": {
-   "state": "unknown",
-   "why": "guard_test_weakening.py is not there",
-   "hits": []
+   "state": "read",
+   "why": "",
+   "hits": [
+    {
+     "shape": 1,
+     "path": "src-tauri/src/session/failure_recovery.rs",
+     "key": "stale-deletion:a_crash_resume_stands_down_for_another_owner_of_the_session",
+     "detail": "REVIEW: #1 deletes test a_crash_resume_stands_down_for_another_owner_of_the_session, but main changed a_crash_resume_stands_down_for_another_owner_of_the_session after #1's merge base; the deletion drops main's newer version, which #1 never saw"
+    },
+    {
+     "shape": 1,
+     "path": "src-tauri/src/session/failure_recovery.rs",
+     "key": "stale-deletion:a_waiting_crash_resume_yields_to_the_operator",
+     "detail": "REVIEW: #1 deletes test a_waiting_crash_resume_yields_to_the_operator, but main changed a_waiting_crash_resume_yields_to_the_operator after #1's merge base; the deletion drops main's newer version, which #1 never saw"
+    },
+    {
+     "shape": 2,
+     "path": "src-tauri/src/session/failure_recovery/tests.rs",
+     "key": "added:a_crash_resume_stands_down_for_another_owner_of_the_session:Plan::Declined(why) if why == SESSION_HAD_FINISHED",
+     "detail": "line no source wrote, and not an assertion, in a_crash_resume_stands_down_for_another_owner_of_the_session: Plan::Declined(why) if why == SESSION_HAD_FINISHED"
+    },
+    {
+     "shape": 2,
+     "path": "src-tauri/src/session/failure_recovery/tests.rs",
+     "key": "added:a_crash_resume_stands_down_for_another_owner_of_the_session:let finished = RecoveryTarget::Pty {",
+     "detail": "line no source wrote, and not an assertion, in a_crash_resume_stands_down_for_another_owner_of_the_session: let finished = RecoveryTarget::Pty {"
+    },
+    {
+     "shape": 2,
+     "path": "src-tauri/src/session/failure_recovery/tests.rs",
+     "key": "added:a_crash_resume_stands_down_for_another_owner_of_the_session:plan_for(&finished, &f, now),",
+     "detail": "line no source wrote, and not an assertion, in a_crash_resume_stands_down_for_another_owner_of_the_session: plan_for(&finished, &f, now),"
+    },
+    {
+     "shape": 2,
+     "path": "src-tauri/src/session/failure_recovery/tests.rs",
+     "key": "added:a_crash_resume_stands_down_for_another_owner_of_the_session:record: store.get(&sid).map(Box::new),",
+     "detail": "line no source wrote, and not an assertion, in a_crash_resume_stands_down_for_another_owner_of_the_session: record: store.get(&sid).map(Box::new),"
+    },
+    {
+     "shape": 2,
+     "path": "src-tauri/src/session/failure_recovery/tests.rs",
+     "key": "added:a_crash_resume_stands_down_for_another_owner_of_the_session:store.set_finished(&sid, true, None).unwrap();",
+     "detail": "line no source wrote, and not an assertion, in a_crash_resume_stands_down_for_another_owner_of_the_session: store.set_finished(&sid, true, None).unwrap();"
+    },
+    {
+     "shape": 2,
+     "path": "src-tauri/src/session/failure_recovery/tests.rs",
+     "key": "added:a_crash_resume_stands_down_for_another_owner_of_the_session:terminal_id: term,",
+     "detail": "line no source wrote, and not an assertion, in a_crash_resume_stands_down_for_another_owner_of_the_session: terminal_id: term,"
+    },
+    {
+     "shape": 2,
+     "path": "src-tauri/src/session/failure_recovery/tests.rs",
+     "key": "added:a_waiting_crash_resume_yields_to_the_operator:None",
+     "detail": "line no source wrote, and not an assertion, in a_waiting_crash_resume_yields_to_the_operator: None"
+    },
+    {
+     "shape": 2,
+     "path": "src-tauri/src/session/failure_recovery/tests.rs",
+     "key": "added:a_waiting_crash_resume_yields_to_the_operator:Some(\"the session had finished\")",
+     "detail": "line no source wrote, and not an assertion, in a_waiting_crash_resume_yields_to_the_operator: Some(\"the session had finished\")"
+    },
+    {
+     "shape": 2,
+     "path": "src-tauri/src/session/failure_recovery/tests.rs",
+     "key": "added:a_waiting_crash_resume_yields_to_the_operator:resume_in_place::resume_overtaken(&store, &record, true),",
+     "detail": "line no source wrote, and not an assertion, in a_waiting_crash_resume_yields_to_the_operator: resume_in_place::resume_overtaken(&store, &record, true),"
+    },
+    {
+     "shape": 2,
+     "path": "src-tauri/src/session/failure_recovery/tests.rs",
+     "key": "added:a_waiting_crash_resume_yields_to_the_operator:store.set_finished(\"sess\", false, None).unwrap();",
+     "detail": "line no source wrote, and not an assertion, in a_waiting_crash_resume_yields_to_the_operator: store.set_finished(\"sess\", false, None).unwrap();"
+    },
+    {
+     "shape": 2,
+     "path": "src-tauri/src/session/failure_recovery/tests.rs",
+     "key": "added:a_waiting_crash_resume_yields_to_the_operator:store.set_finished(\"sess\", true, None).unwrap();",
+     "detail": "line no source wrote, and not an assertion, in a_waiting_crash_resume_yields_to_the_operator: store.set_finished(\"sess\", true, None).unwrap();"
+    },
+    {
+     "shape": 2,
+     "path": "src-tauri/src/session/structured_exit.rs",
+     "key": "added:<top-level>:#[test]",
+     "detail": "line no source wrote, and not an assertion, in <top-level>: #[test]"
+    },
+    {
+     "shape": 2,
+     "path": "src-tauri/src/session/structured_exit.rs",
+     "key": "added:<top-level>:fn a_crash_does_not_bring_back_a_finished_session() {}",
+     "detail": "line no source wrote, and not an assertion, in <top-level>: fn a_crash_does_not_bring_back_a_finished_session() {}"
+    },
+    {
+     "shape": 2,
+     "path": "src-tauri/src/session/structured_exit.rs",
+     "key": "added:<top-level>:fn the_waiter_asks_whether_the_session_had_finished() {}",
+     "detail": "line no source wrote, and not an assertion, in <top-level>: fn the_waiter_asks_whether_the_session_had_finished() {}"
+    },
+    {
+     "shape": 2,
+     "path": "src-tauri/src/session/structured_exit.rs",
+     "key": "added:<top-level>:use crate::session::session_lifecycle_store::test_open_record;",
+     "detail": "line no source wrote, and not an assertion, in <top-level>: use crate::session::session_lifecycle_store::test_open_record;"
+    },
+    {
+     "shape": 2,
+     "path": "src-tauri/src/session/structured_exit.rs",
+     "key": "added:mid_turn_crash:had_finished: false,",
+     "detail": "line no source wrote, and not an assertion, in mid_turn_crash: had_finished: false,"
+    }
+   ]
   }
  }
 }
