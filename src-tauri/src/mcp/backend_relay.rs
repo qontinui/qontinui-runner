@@ -3674,6 +3674,7 @@ fn http_relay_error(request_id: &Value, status: u16, message: &str) -> Value {
 /// | every route | telemetry, cut a panic's message out of the texts that give a reason ([`without_error_texts`]) |
 /// | `GET /health` | device status; telemetry, redact the text of a UI error, a crash and a worker's panic ([`without_error_texts`]) |
 /// | `GET /status` | device status |
+/// | `GET /apps` | none — app records, not session content. Relayed, `spec_api::apps::handle_list_apps` drops every app's `build_command` and `start_command`; ids, names, `repo_root` paths, UI Bridge URLs and thresholds pass |
 /// | `GET /apps/{app_id}/spec/list`, `/spec/graph` | none — app specs, not session content |
 /// | `GET /ui-bridge/control/snapshot` | terminal stream, strictest, refuse — the runner UI shows session panes |
 /// | `GET /ui-bridge/control/components` | none — relayed, it carries the runner's own registry only: `ui_bridge::elements::ComponentSources` withholds every WebSocket-registered app's reply from a request bearing `relay_path_policy::RELAYED_REQUEST_HEADER`. What remains is `serializeComponent` metadata (ids, names, descriptions, actions with declared effects) and no component state; some names embed a saved project's name, or a registered app's self-declared name while the runner's UI Bridge integration page lists that app |
@@ -8352,6 +8353,7 @@ mod tests {
         let cases = [
             // qontinui-web: the documented proxy example, and `useUiBridge`.
             ("GET", "/health"),
+            ("GET", "/apps"),
             ("GET", "/apps/qontinui-web/spec/list"),
             ("GET", "/ui-bridge/control/snapshot"),
             // qontinui-web: the co-pilot planner.
