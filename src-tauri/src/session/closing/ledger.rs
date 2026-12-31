@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::Instant;
 
 use regex::bytes::Regex;
 use serde_json::Value;
@@ -71,6 +72,8 @@ pub struct Ledger {
     seen: Vec<Seen>,
     /// The files its own edit tools wrote, with the time of the last edit.
     edits: BTreeMap<String, Ms>,
+    /// It is a subagent's: there, every record is one of a side chain.
+    of_a_subagent: bool,
     calls: VecDeque<Call>,
     /// The time of the last record that was read.
     last: Option<Ms>,
@@ -132,7 +135,7 @@ impl Ledger {
             self.damaged.push(time_in(line).or(self.last));
             return;
         };
-        if record["isSidechain"] == true {
+        if record["isSidechain"] == true && !self.of_a_subagent {
             return;
         }
         let at = time_of(&record);
@@ -319,6 +322,19 @@ pub fn read(path: &Path) -> Result<Arc<Ledger>, String> {
     }
     kept.insert(path.into(), (read_to, Arc::clone(&ledger)));
     Ok(ledger)
+}
+
+/// The ledger of a subagent's transcript, which is not kept, as far as there is
+/// time until `until`. Reads a file: not on the async executor.
+pub fn of_subagent(path: &Path, until: Instant) -> Result<Ledger, String> {
+    let empty = Ledger {
+        of_a_subagent: true,
+        ..Ledger::default()
+    };
+    let is_late = |_: &[u8]| Instant::now() >= until;
+    let read = read_lines(path, Some((0, Arc::new(empty))), is_late);
+    read.map(|(_, ledger)| ledger)
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The ledger of `path` as it was at `at`, and how many bytes the file had then:

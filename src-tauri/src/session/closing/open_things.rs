@@ -254,8 +254,8 @@ fn still_armed(activity: &Activity, now: Ms, things: &mut Vec<Thing>) {
 
 fn still_modified(checkout: &Elsewhere) -> Thing {
     let files = match checkout.files.len() {
-        1 => "a file you edited is still modified in".to_string(),
-        n => format!("{n} files you edited are still modified in"),
+        1 => "a file you or an agent of yours edited is still modified in".to_string(),
+        n => format!("{n} files you or an agent of yours edited are still modified in"),
     };
     Thing {
         tree: Some(checkout.root.clone()),

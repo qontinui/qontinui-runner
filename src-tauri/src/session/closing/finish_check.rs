@@ -234,12 +234,13 @@ async fn look(here: &Here, tab: &Tab, until: Instant) -> Option<Seen> {
     };
     let pull_requests = ci::READINGS.ask_now(id, now, left, ci::read(id, tab.home.scope));
     let gates = gates::read(id, tab.home.scope, left);
-    let (row, at_work, pull_requests, gates, own) = tokio::join!(
+    let (row, at_work, pull_requests, gates, own, mut edits) = tokio::join!(
         row,
         timeout_at(until, at_work),
         pull_requests,
         timeout_at(until, gates),
         trees::own_work_now(tab, now, OWN_TREES.min(left)),
+        trees::edited_by_subagents(tab, OWN_TREES.min(left)),
     );
 
     let row: SessionRow = row.unwrap_or(Read::Unread);
@@ -254,7 +255,15 @@ async fn look(here: &Here, tab: &Tab, until: Instant) -> Option<Seen> {
     let pull_requests =
         pull_requests.unwrap_or_else(|| Err("coord did not answer in time".to_string()));
     let gates = gates.unwrap_or_else(|_| Err("coord did not answer in time".to_string()));
-    let elsewhere = edited_elsewhere(activity, &own, until).await;
+    match activity {
+        Ok(activity) => {
+            let by_itself = activity.ledger.edits().keys();
+            edits.files.extend(by_itself.map(PathBuf::from));
+        }
+        Err(_) => edits.unread.push("its transcript was not read".into()),
+    }
+    let left = until.saturating_duration_since(Instant::now());
+    let elsewhere = trees::edited_elsewhere(edits, &own, left).await;
     let things = open_things::of(&Readings {
         now,
         activity: activity.as_ref().map_err(String::as_str),
@@ -276,27 +285,6 @@ async fn look(here: &Here, tab: &Tab, until: Instant) -> Option<Seen> {
         an_agent_runs: activity.as_ref().is_ok_and(Activity::has_an_agent),
         things,
     })
-}
-
-/// What the session edited outside its own trees and is still modified there.
-async fn edited_elsewhere(
-    activity: &Result<Activity, String>,
-    own: &trees::Own,
-    until: Instant,
-) -> trees::Edited {
-    let Ok(activity) = activity else {
-        return trees::Edited::unread("its transcript was not read".into());
-    };
-    let edited = activity.ledger.edits().keys();
-    let edited: Vec<PathBuf> = edited.map(PathBuf::from).collect();
-    if edited.is_empty() {
-        return trees::Edited::default();
-    }
-    if !own.all_known {
-        return trees::Edited::unread("which worktrees are its own was not all read".into());
-    }
-    let left = until.saturating_duration_since(Instant::now());
-    trees::edited_elsewhere(edited, own.trees.clone(), left).await
 }
 
 /// Take the refused reports of sessions whose turn has ended without another
