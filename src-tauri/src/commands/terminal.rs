@@ -1971,6 +1971,10 @@ fn record_open_confirmation_report(
 /// restore pass fails to recognise the tab it already made and cold-creates a
 /// duplicate — an unbounded PTY leak proportional to (stale records × restarts).
 ///
+/// Refused, with nothing re-pointed, while another pane hosts the session: a
+/// respawn is moving it, or its record already sits on a live terminal. The
+/// answer is still a success, because the record is already right.
+///
 /// Deliberately NOT `terminal_session_record_open`: that refreshes
 /// `last_seen_at` and would make ghost rows immortal. See
 /// [`SessionLifecycleStore::rebind_terminal`].
@@ -2019,12 +2023,15 @@ pub(crate) fn rebind_and_sync_page(
 ) -> Result<CommandResponse, String> {
     // The session is running, or about to, in another pane: a respawn is
     // moving it, or its record already sits on a live terminal. Taking the
-    // record away would strand that pane, so it stays where it is.
+    // record away would strand that pane, so it stays where it is. The restore
+    // that asked was skipped: end its marker here, or the caller's
+    // `clear_restore_pending` would promote it to `resumed`.
     let hosted_elsewhere = crate::session::in_flight::is_in_flight(claude_session_id)
         || store.get(claude_session_id).is_some_and(|r| {
             r.terminal_id != terminal_id && terminal_manager.live_page_of(&r.terminal_id).is_some()
         });
     if hosted_elsewhere {
+        store.abandon_restore_pending(claude_session_id);
         return Ok(CommandResponse {
             success: true,
             message: Some("not rebound: the session is hosted by another pane".to_string()),
@@ -6711,11 +6718,26 @@ mod tests {
 
         let none = TerminalManager::new();
         let claim = crate::session::in_flight::SessionInFlight::claim(sid, "resume-door").unwrap();
+        store.mark_restore_pending(sid, true);
         assert_eq!(rebind(&none).terminal_id, was.terminal_id, "in flight");
+        // What the drain sends next: a skipped restore never reads `resumed`.
+        store.clear_restore_pending(sid);
+        let skipped = store.get(sid).unwrap();
+        assert_eq!(skipped.restore_pending_at, None);
+        assert_eq!(
+            skipped.restore_tier.as_deref(),
+            Some(crate::session::session_lifecycle_store::RESTORE_TIER_FAILED)
+        );
         drop(claim);
         let kept = rebind(&pane.tm);
         assert_eq!(kept.terminal_id, was.terminal_id, "a live pane");
-        assert_eq!(kept.restore_tier, was.restore_tier, "nothing stamped");
+        assert_eq!(kept.restore_tier, skipped.restore_tier, "nothing stamped");
+        // The resume it gave way to proved alive.
+        store.restore_landed(sid);
+        assert_eq!(
+            store.get(sid).unwrap().restore_tier.as_deref(),
+            Some(crate::session::session_lifecycle_store::RESTORE_TIER_RESUMED)
+        );
         pane.session.set_alive_for_test(false);
         assert_eq!(rebind(&pane.tm).terminal_id, "term-shell", "a dead pane");
     }

@@ -2559,7 +2559,7 @@ export function useTerminalInitialization({
                 `[TerminalPage] skipping cold respawn for session ${rec.claudeSessionId}: ` +
                   (resumeDecision === "skip-alive"
                     ? "a live Claude process already hosts this id (respawning would fork it)"
-                    : "live-session registry unreadable — failing closed toward not-respawning"),
+                    : "its liveness is unknown (the registry is unreadable, or the runner is resuming it itself) — not respawning"),
               );
               continue;
             }

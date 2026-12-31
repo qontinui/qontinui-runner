@@ -468,6 +468,16 @@ fn reap_restore_marker_on_close(rec: &mut TerminalSessionRecord) {
     }
 }
 
+/// A boot restore stamped `failed` landed after all. True when it changed.
+fn promote_failed_restore(rec: &mut TerminalSessionRecord) -> bool {
+    let failed = rec.restored_from_boot_at.is_some()
+        && rec.restore_tier.as_deref() == Some(RESTORE_TIER_FAILED);
+    if failed {
+        rec.restore_tier = Some(RESTORE_TIER_RESUMED.to_string());
+    }
+    failed
+}
+
 /// Whether `occupant` — an open record keyed by the id a re-key or a
 /// successor re-bind is about to write — may be EVICTED instead of refusing
 /// the write as occupied. The one rule for both evicting paths
@@ -4750,25 +4760,52 @@ impl SessionLifecycleStore {
     /// session that was never boot-restored must not acquire a restore tier
     /// just because some other path cleared a marker on it.
     pub fn clear_restore_pending(&self, claude_session_id: &str) {
+        self.end_restore_pending(claude_session_id, true);
+    }
+
+    /// Clear the marker of a restore that was SKIPPED: its resume never ran, so
+    /// the tier stays what it was ([`RESTORE_TIER_FAILED`]), never `resumed`.
+    pub fn abandon_restore_pending(&self, claude_session_id: &str) {
+        self.end_restore_pending(claude_session_id, false);
+    }
+
+    /// The runner's own resume of a session proved alive. A boot restore that
+    /// was skipped in its favour ([`Self::abandon_restore_pending`]) left the
+    /// tier at `failed` with no marker, so the promotion is made here.
+    pub fn restore_landed(&self, claude_session_id: &str) {
+        self.update_restore(claude_session_id, promote_failed_restore);
+    }
+
+    fn end_restore_pending(&self, claude_session_id: &str, landed: bool) {
+        self.update_restore(claude_session_id, |rec| {
+            let pending = rec.restore_pending_at.take().is_some();
+            if pending && landed {
+                promote_failed_restore(rec);
+            }
+            pending
+        });
+    }
+
+    /// Persist what `change` did to a present record, if it did anything.
+    fn update_restore(
+        &self,
+        claude_session_id: &str,
+        change: impl FnOnce(&mut TerminalSessionRecord) -> bool,
+    ) {
         let mut m = match self.map.lock() {
             Ok(m) => m,
             Err(e) => {
-                warn!(error = %e, "session_lifecycle_store: lock poisoned on clear_restore_pending");
+                warn!(error = %e, "session_lifecycle_store: lock poisoned on a restore update");
                 return;
             }
         };
-        let changed = match m.get_mut(claude_session_id) {
-            Some(rec) if rec.restore_pending_at.is_some() => {
-                rec.restore_pending_at = None;
-                if rec.restored_from_boot_at.is_some()
-                    && rec.restore_tier.as_deref() == Some(RESTORE_TIER_FAILED)
-                {
-                    rec.restore_tier = Some(RESTORE_TIER_RESUMED.to_string());
-                }
-                rec.clone()
-            }
-            _ => return, // absent or already clear — nothing to flush
+        let Some(rec) = m.get_mut(claude_session_id) else {
+            return; // absent
         };
+        if !change(rec) {
+            return; // unchanged, nothing to flush
+        }
+        let changed = rec.clone();
         self.persist(
             m,
             &[LifecycleDelta::Upsert {

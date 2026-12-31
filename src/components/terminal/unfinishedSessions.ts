@@ -10,7 +10,7 @@
 
 import { resolvePort } from "@/lib/runner-api";
 import { describeThrown } from "@/lib/utils";
-import { fetchVisibleLiveClaudeSessionIds } from "./liveClaudeSessions";
+import { fetchVisibleLiveClaudeSessionIds, type LiveSessionIds } from "./liveClaudeSessions";
 import type { PastSession } from "./usePastSessions";
 
 /**
@@ -134,7 +134,7 @@ export async function resumeUnfinished(
   ids: readonly string[],
   fetchImpl: typeof fetch = fetch,
   port: number = resolvePort(),
-  liveSessionIds: () => Promise<ReadonlySet<string> | null> = fetchVisibleLiveClaudeSessionIds,
+  liveSessionIds: () => Promise<LiveSessionIds | null> = fetchVisibleLiveClaudeSessionIds,
 ): Promise<ResumeVerdict[]> {
   // The door's own check only sees an id on a process command line, and an id
   // changed in-process (`/clear`, the `/resume` picker) is not there. Claude's
@@ -142,7 +142,8 @@ export async function resumeUnfinished(
   // does. Every session it can SEE live is refused, even when another dir
   // could not be listed; an unreadable registry leaves the decision to the door.
   const live = await liveSessionIds();
-  const running = ids.filter((id) => live?.has(id));
+  // One the runner is resuming itself is the door's to answer (`in_flight`).
+  const running = ids.filter((id) => live?.has(id) && !live.respawning?.has(id));
   const toResume = ids.filter((id) => !running.includes(id));
   const skipped: ResumeVerdict[] = running.map((id) => ({
     id,

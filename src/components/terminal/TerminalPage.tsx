@@ -1200,7 +1200,7 @@ function TerminalPageInner({
           ask: askResumeGate,
           onInFlight: () =>
             setNotification({
-              message: `"${tab.title}" is already being resumed in this window — wait for it`,
+              message: `"${tab.title}" is already being resumed — wait for it`,
               type: "error",
             }),
           retry: () => {

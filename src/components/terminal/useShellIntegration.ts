@@ -441,7 +441,7 @@ export function useShellIntegration({
           onChecked: (t) => withdrawNotice?.(resumeCheckingNotice(t.displayName)),
           onInFlight: (t) =>
             say?.(
-              `"${t.displayName}" is already being resumed in this window — wait for it, or finish its dialog`,
+              `"${t.displayName}" is already being resumed — wait for it, or finish its dialog`,
               "error",
             ),
         },

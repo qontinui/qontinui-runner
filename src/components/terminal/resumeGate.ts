@@ -7,7 +7,7 @@
  * held in another pane typed `claude --resume <id>` into a new pane. Two
  * processes then wrote one transcript and edited one worktree. Every operator
  * resume now reads the liveness oracle (`fetchLiveClaudeHolders`) FIRST and
- * acts on one of three answers:
+ * acts on one of four answers:
  *
  * - `free` — no live process holds the id: resume as before.
  * - `live` — some process holds it. An interactive click opens the
@@ -18,6 +18,8 @@
  *   (D2): the dialog opens in its UNKNOWN form with Cancel as the default, and
  *   a non-interactive caller reports `skipped-unknown`. It never falls through
  *   to a resume that may fork.
+ * - `in-flight` — the runner is resuming the id itself. Nothing starts and no
+ *   dialog opens: the caller hears it as any resume already in flight.
  *
  * The decision is the click-side twin of `decideColdResume`
  * (`useTerminalInitialization.ts`), over the same oracle: for the same input,
@@ -26,7 +28,12 @@
  */
 
 import { conversationLabel, id8 } from "./paneLabel";
-import { hasLiveSessionId, isOperatorNamed, type LiveClaudeSession } from "./liveClaudeSessions";
+import {
+  hasLiveSessionId,
+  isOperatorNamed,
+  type LiveClaudeSession,
+  type LiveSessionRows,
+} from "./liveClaudeSessions";
 import type { ResumeAttempt, ResumeTarget } from "./resumeInNewTab";
 import { revealTabInLayout, type RevealableZoneLayout } from "./tabReveal";
 
@@ -37,23 +44,34 @@ import { revealTabInLayout, type RevealableZoneLayout } from "./tabReveal";
 export type ClickResumeDecision =
   | { kind: "free" }
   | { kind: "live"; holders: LiveClaudeSession[] }
-  | { kind: "unknown" };
+  | { kind: "unknown" }
+  | { kind: "in-flight" };
 
 /**
  * Decide a click-resume of `claudeSessionId` from the live registry rows.
  *
  * `rows === null` is an UNREADABLE registry, which is `unknown` — never
- * `free`. A row counts as a holder by the same predicate the id projection
- * uses (`hasLiveSessionId`), so this and `decideColdResume` cannot disagree.
+ * `free`. An id the runner is resuming itself (`respawning`) is `in-flight`:
+ * its process may not be up yet, and the attempt may still fail. A row counts
+ * as a holder by the same predicate the id projection uses
+ * (`hasLiveSessionId`), so this and `decideColdResume` cannot disagree. A row
+ * held in `ownTabId`, the tab a Retry types into, is not another writer.
  * Holders inside a runner pane come first, so the dialog's "go to the existing
  * pane" target is `holders[0]` whenever any holder has a pane.
  */
 export function decideClickResume(
-  rows: readonly LiveClaudeSession[] | null,
+  rows: LiveSessionRows | null,
   claudeSessionId: string,
+  ownTabId?: string,
 ): ClickResumeDecision {
   if (rows === null) return { kind: "unknown" };
-  const holders = rows.filter((r) => hasLiveSessionId(r) && r.sessionId === claudeSessionId);
+  if (rows.respawning?.has(claudeSessionId)) return { kind: "in-flight" };
+  const holders = rows.filter(
+    (r) =>
+      hasLiveSessionId(r) &&
+      r.sessionId === claudeSessionId &&
+      (ownTabId === undefined || r.terminalId !== ownTabId),
+  );
   if (holders.length === 0) return { kind: "free" };
   const inPane = holders.filter((h) => !!h.terminalId);
   const outside = holders.filter((h) => !h.terminalId);
@@ -390,9 +408,9 @@ export const GATE_LIVENESS_READ_TIMEOUT_MS = 15_000;
  * a resume.
  */
 export async function readLiveWithin(
-  read: () => Promise<LiveClaudeSession[] | null>,
+  read: () => Promise<LiveSessionRows | null>,
   timeoutMs: number = GATE_LIVENESS_READ_TIMEOUT_MS,
-): Promise<LiveClaudeSession[] | null> {
+): Promise<LiveSessionRows | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timedOut = new Promise<null>((resolve) => {
     timer = setTimeout(() => {
@@ -417,7 +435,7 @@ export async function readLiveWithin(
 
 export interface ClickResumeDeps {
   /** The liveness oracle (`fetchLiveClaudeHolders`): rows, or `null` when unreadable. */
-  readLive: () => Promise<LiveClaudeSession[] | null>;
+  readLive: () => Promise<LiveSessionRows | null>;
   /** Open the tab and type the resume (`startResume` in `useShellIntegration`). */
   start: (target: ResumeTarget, mode: StartResumeMode) => Promise<ResumeAttempt>;
   /** Open the resume-live dialog and resolve with the operator's choice. */
@@ -530,6 +548,10 @@ export async function runClickResume(
     if (interactive) deps.onChecked?.(target);
     const decision = decideClickResume(rows, target.claudeSessionId);
     if (decision.kind === "free") return await run({ fork: false, allowLive: false });
+    if (decision.kind === "in-flight") {
+      deps.onInFlight?.(target);
+      return "skipped-live";
+    }
     if (!interactive) return decision.kind === "live" ? "skipped-live" : "skipped-unknown";
 
     const holders = decision.kind === "live" ? decision.holders : [];
@@ -571,7 +593,7 @@ export async function runClickResume(
 
 export interface RetryGateDeps {
   /** The gate's read WITH holding panes (`fetchLiveClaudeHolders`). */
-  readLive: () => Promise<LiveClaudeSession[] | null>;
+  readLive: () => Promise<LiveSessionRows | null>;
   ask: (prompt: ResumeGatePrompt) => Promise<ResumeGateChoice>;
   /** Re-run the verified type-and-check into the tab (`runVerifiedResume`). */
   retry: () => Promise<"verified" | "failed">;
@@ -607,9 +629,12 @@ export async function runGatedRetry(
   };
   try {
     const rows = await readLiveWithin(deps.readLive);
-    const others = rows === null ? null : rows.filter((r) => r?.terminalId !== args.tabId);
-    const decision = decideClickResume(others, args.claudeSessionId);
+    const decision = decideClickResume(rows, args.claudeSessionId, args.tabId);
     if (decision.kind === "free") return await run();
+    if (decision.kind === "in-flight") {
+      deps.onInFlight?.();
+      return "skipped-live";
+    }
     const holders = decision.kind === "live" ? decision.holders : [];
     const choice = await deps.ask({
       kind: decision.kind,
