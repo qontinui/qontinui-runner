@@ -597,6 +597,7 @@ mod tests {
         let mut pinned = rec("rk-pin", "term-live", Some(DIR_A));
         pinned.confirmed_at = None;
         pinned.title = Some("pane title".to_string());
+        pinned.migrated_at = Some(5);
         store.record_open(pinned);
         let mut stale = rec("rk-sess", "term-dead", Some(DIR_A));
         stale.session_name = Some("the session".to_string());
@@ -639,6 +640,10 @@ mod tests {
         assert_eq!(
             moved.gate_id.as_deref(),
             Some("0f6b6b2e-8a52-4a4f-9a51-6a3c4c0d7a11")
+        );
+        assert_eq!(
+            moved.migrated_at, None,
+            "the pin's move is not the session's"
         );
         assert_eq!(moved.confirmed_at, Some(7));
         assert_eq!(

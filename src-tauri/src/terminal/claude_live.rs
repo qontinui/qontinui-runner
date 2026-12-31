@@ -1,6 +1,6 @@
 //! Is a `claude` live in a pane AND reading its terminal right now?
 //!
-//! Asked by every door that types into a pane it did not spawn a moment ago:
+//! Asked by two doors that type into a pane:
 //! the session message poller's paste gate
 //! (`crate::mcp::session_message_poller`) and the idle watcher's submit
 //! ([`super::account_migration::prompt_when_idle`]; plan

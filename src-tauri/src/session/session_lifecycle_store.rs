@@ -5229,8 +5229,8 @@ impl SessionLifecycleStore {
     /// ([`RekeyOutcome::Occupied`]) unless `evict_occupant` accepts it. An
     /// evicted occupant is replaced by the re-keyed record in the same write,
     /// which takes the occupant's SESSION-scoped fields exactly — tenant,
-    /// spawn-time default, handle, gate binding, name and adoption provenance,
-    /// None included, over the re-keyed pin's — then the rest of the one
+    /// spawn-time default, handle, gate binding, name, adoption provenance and
+    /// last migration, None included, over the re-keyed pin's — then the rest of the one
     /// eviction carry ([`inherit_session_fields`]), and is no pane's donor
     /// (`pane_native_terminal` cleared). A non-evicting re-key keeps the
     /// record's donor mark: it is the pane's pin renamed.
@@ -5286,6 +5286,7 @@ impl SessionLifecycleStore {
                 rec.session_name = occupant.session_name.clone();
                 rec.name_source = occupant.name_source.clone();
                 rec.adopted_from = occupant.adopted_from.clone();
+                rec.migrated_at = occupant.migrated_at;
                 inherit_session_fields(&mut rec, occupant, self.boot_ms.load(Ordering::Relaxed));
                 // Its facts are the session's, not this pane's: no donor.
                 rec.pane_native_terminal = None;
