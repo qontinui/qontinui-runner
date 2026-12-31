@@ -9745,6 +9745,13 @@ mod tests {
         assert_eq!(store.get("sess-m").unwrap().migrated_at, None);
         store.note_migrated("sess-m", 1_800_000_000_000);
         store.note_migrated("sess-m", 1_800_000_060_000);
+        // Read back before anything else writes the record.
+        drop(store);
+        let store = SessionLifecycleStore::open(&path).unwrap();
+        assert_eq!(
+            store.get("sess-m").unwrap().migrated_at,
+            Some(1_800_000_060_000)
+        );
         // The resume's own re-record carries no stamp and keeps this one.
         store.record_open(rec("sess-m"));
         store.note_migrated("sess-unknown", 1);
