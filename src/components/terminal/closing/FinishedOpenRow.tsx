@@ -5,6 +5,7 @@ import { Loader2 } from "lucide-react";
 import { sessionOrgControlAttrs } from "../sessionOrgControls";
 import type { CloseState } from "./closeOnRequest";
 import {
+  leftAtFinish,
   moreAbout,
   nothingHolds,
   whatEndsWithTab,
@@ -77,6 +78,7 @@ export function FinishedOpenRow({
   const action = useRef<HTMLButtonElement>(null);
   const reasons = whatHolds(row, closing);
   const more = moreAbout(row);
+  const left = leftAtFinish(row);
   const free = nothingHolds(row);
   const quietEnough = row.closesAt === null || row.closesAt <= now;
   const over = isOver(state);
@@ -121,6 +123,9 @@ export function FinishedOpenRow({
           )}
           {!over && more !== null && (
             <p className="text-[#a9b1d6] [overflow-wrap:anywhere]">{more}</p>
+          )}
+          {!over && left !== null && (
+            <p className="text-[#565f89] [overflow-wrap:anywhere]">{left}</p>
           )}
           {state !== undefined && state.kind !== "closing" && (
             <p className={`font-medium ${OUTCOME_COLOR[state.kind]}`}>{state.text}</p>

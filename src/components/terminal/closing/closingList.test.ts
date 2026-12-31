@@ -6,6 +6,7 @@ import { aHeldRow, aList, aRow, asSent, HOUR, MINUTE, NOW } from "./closing.test
 import {
   isKept,
   isLeftAlone,
+  leftAtFinish,
   moreAbout,
   nothingHolds,
   parseClosingList,
@@ -82,6 +83,7 @@ describe("the answer of the runner", () => {
           closesAt: null,
           detail:
             "2 changed files and 1 commit exist only in D:/trees/a; still running: npm run dev",
+          openAtFinish: ["a wake-up"],
         },
       ],
     });
@@ -94,6 +96,13 @@ describe("the answer of the runner", () => {
     ["no count", without((data) => (data.counts = { finishedOpen: null, overADay: 0 }))],
     ["no count of the old ones", without((data) => (data.counts = { finishedOpen: 7 }))],
     ["no sessions", without((data) => (data.sessions = null))],
+    [
+      "a session without what was open at its finish",
+      without((data) => {
+        const [session] = data.sessions as Record<string, unknown>[];
+        delete session.openAtFinish;
+      }),
+    ],
     ["no word on closing", without((data) => delete data.closing)],
     ["a session without a decision", without((data) => (data.sessions = [{ terminalId: "t" }]))],
   ])("with %s it is a failed read, never an empty list", (_, answer) => {
@@ -221,5 +230,19 @@ describe("what the runner adds", () => {
   it("keeps a command that has a semicolon in it whole", () => {
     const detail = "still running: cd web; npm run dev";
     expect(moreAbout(aHeldRow({ detail }))).toBe("Still running: cd web; npm run dev");
+  });
+});
+
+describe("what was open when it reported finished", () => {
+  it("is said, without what could not be read then", () => {
+    const openAtFinish = ["you have a repeating job", "not read: its gates: no answer", "a, b"];
+    expect(leftAtFinish(aHeldRow({ openAtFinish }))).toBe(
+      "Open when it finished (“you” is the session): you have a repeating job; a, b",
+    );
+  });
+
+  it("is nothing when nothing was seen open", () => {
+    expect(leftAtFinish(aHeldRow())).toBeNull();
+    expect(leftAtFinish(aHeldRow({ openAtFinish: ["not read: its gates: no answer"] }))).toBeNull();
   });
 });

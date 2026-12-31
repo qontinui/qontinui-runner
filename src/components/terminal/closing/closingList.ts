@@ -24,6 +24,11 @@ export interface ClosingRow {
   /** When it closes if nothing changes. Null when not known, or due now. */
   closesAt: number | null;
   detail: string | null;
+  /**
+   * What was open, or could not be read, when it finished, in words
+   * meant for the session: “you” in them is the session.
+   */
+  openAtFinish: string[];
 }
 
 /** Whether this computer closes finished tabs by itself. */
@@ -99,6 +104,9 @@ function readRow(value: unknown): ClosingRow {
     // Of a session that closes now it is the time of the look, not of a close.
     closesAt: decision === "close" ? null : numberOrNull(row.closesAt, "closesAt"),
     detail: textOrNull(row.detail, "detail"),
+    openAtFinish: list(row.openAtFinish, "openAtFinish").map((what) =>
+      text(what, "a thing that was open"),
+    ),
   };
 }
 
@@ -206,4 +214,18 @@ export function moreAbout(row: ClosingRow): string | null {
     .filter((part) => part !== "" && !part.startsWith("could not be read: "));
   const said = parts.join("; ");
   return said === "" ? null : `${said.charAt(0).toUpperCase()}${said.slice(1)}`;
+}
+
+/** Before what could not be read at the finish, where the rest is what was open. */
+const NOT_READ = "not read: ";
+
+/**
+ * What was open when it finished, null when nothing was seen open. It may be done
+ * by now: what holds the tab today is in the reasons.
+ */
+export function leftAtFinish(row: ClosingRow): string | null {
+  const open = row.openAtFinish.filter((what) => !what.startsWith(NOT_READ));
+  return open.length === 0
+    ? null
+    : `Open when it finished (“you” is the session): ${open.join("; ")}`;
 }

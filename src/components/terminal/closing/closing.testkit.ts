@@ -23,6 +23,7 @@ export function aRow(over: Partial<ClosingRow> = {}): ClosingRow {
     since: null,
     closesAt: NOW + 5 * MINUTE,
     detail: null,
+    openAtFinish: [],
     ...over,
   };
 }
@@ -103,7 +104,6 @@ export function asSent(list: ClosingList, now: number = NOW) {
         row: 7,
         reason: row.reasons[0] ?? null,
         closesAt: row.decision === "close" ? now : row.closesAt,
-        openAtFinish: [],
       })),
     },
   };

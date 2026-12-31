@@ -118,6 +118,13 @@ describe("a line, for each decision of the runner", () => {
     expect(page.control("finishedOpenClose", "t1")).toBeNull();
   });
 
+  it("what was open when it finished is on the line, after what holds it now", async () => {
+    await openRows(aHeldRow({ openAtFinish: ["you have a repeating job"] }));
+    expect(words()).toMatch(
+      /Open when it finished \(“you” is the session\): you have a repeating job$/,
+    );
+  });
+
   it("elsewhere: not on a line, and said below", async () => {
     await openRows(aHeldRow(), aRowLeftAlone({ terminalId: "t2" }));
     expect(line("t2")).toBeNull();
