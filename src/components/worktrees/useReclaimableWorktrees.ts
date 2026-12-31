@@ -229,6 +229,7 @@ export function useReclaimableWorktrees(enabled: boolean): UseReclaimableWorktre
       if (!res.success || !res.data) throw new Error(res.error ?? "survey failed");
       setSurvey(res.data);
     } catch (e) {
+      console.error("Worktree survey failed:", e);
       setError(describeThrown(e, "Worktree survey failed"));
     } finally {
       setLoading(false);
@@ -247,6 +248,7 @@ export function useReclaimableWorktrees(enabled: boolean): UseReclaimableWorktre
         if (!res.success || !res.data) throw new Error(res.error ?? "reclaim failed");
         setLastOutcome(res.data);
       } catch (e) {
+        console.error("Worktree reclaim failed:", e);
         setError(describeThrown(e, "Worktree reclaim failed"));
       } finally {
         setReclaiming(false);

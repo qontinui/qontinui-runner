@@ -52,6 +52,7 @@ export function AiClientsTab() {
       setLoadError(null);
     } catch (err) {
       if (!mountedRef.current) return;
+      console.error("Failed to load AI clients:", err);
       setLoadError(describeThrown(err, "Failed to load AI clients"));
     } finally {
       if (mountedRef.current) setLoading(false);
@@ -93,6 +94,7 @@ export function AiClientsTab() {
         await load();
       } catch (err) {
         if (!mountedRef.current) return;
+        console.error("Failed to connect AI client:", err);
         setActionError((prev) => ({
           ...prev,
           [info.id]: describeThrown(err, "Failed to connect AI client"),
@@ -115,6 +117,7 @@ export function AiClientsTab() {
         await load();
       } catch (err) {
         if (!mountedRef.current) return;
+        console.error("Failed to disconnect AI client:", err);
         setActionError((prev) => ({
           ...prev,
           [info.id]: describeThrown(err, "Failed to disconnect AI client"),

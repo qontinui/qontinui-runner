@@ -38,6 +38,7 @@ export function SuggestionChip({ zoneIdx }: Props) {
       dismiss();
     } catch (err) {
       const msg = describeThrown(err, "Suggestion action failed");
+      console.error("Suggestion action failed:", err);
       setError(msg);
       // Auto-clear the error after 3s so the chip returns to its
       // normal copy.

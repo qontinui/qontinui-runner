@@ -122,6 +122,7 @@ function ImageCard({
         }
       } catch (err) {
         if (!cancelled) {
+          console.error("loadImage failed:", err);
           setError(describeThrown(err, "Failed to load"));
         }
       } finally {
@@ -442,6 +443,7 @@ function UploadPanel({ onUploadComplete }: { onUploadComplete: () => void }) {
         setElementType("");
         onUploadComplete();
       } catch (err) {
+        console.error("Upload failed:", err);
         setUploadError(describeThrown(err, "Upload failed"));
       } finally {
         setUploading(false);
@@ -670,6 +672,7 @@ export function ImageQualityTestsPage() {
         throw new Error(data.error || "Unknown error");
       }
     } catch (err) {
+      console.error("Failed to load manifest:", err);
       setError(describeThrown(err, "Failed to load manifest"));
     } finally {
       setLoading(false);

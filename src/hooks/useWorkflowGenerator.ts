@@ -252,6 +252,7 @@ export function useWorkflowGenerator(): UseWorkflowGeneratorReturn {
         return { success: true, workflow };
       } catch (err) {
         const errorMsg = describeThrown(err, "Failed to generate workflow");
+        console.error("Failed to generate workflow:", err);
         setError(errorMsg);
         return { success: false, error: errorMsg };
       } finally {

@@ -195,6 +195,7 @@ export function HistoryTab({ onNavigateToRun, onNavigateToAi, mode = "history" }
       try {
         await Promise.all([fetchGuiRuns(), fetchAiRuns()]);
       } catch (err) {
+        console.error("fetchAll failed:", err);
         setError(String(err));
       } finally {
         setLoading(false);
@@ -324,6 +325,7 @@ export function HistoryTab({ onNavigateToRun, onNavigateToAi, mode = "history" }
     try {
       await Promise.all([fetchGuiRuns(), fetchAiRuns()]);
     } catch (err) {
+      console.error("Failed to load run history:", err);
       setError(describeThrown(err, "Failed to load run history"));
     } finally {
       setLoading(false);

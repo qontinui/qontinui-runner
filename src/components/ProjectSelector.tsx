@@ -54,6 +54,7 @@ export function ProjectSelector({ onProjectLoad, onLog }: ProjectSelectorProps) 
       }
     } catch (err) {
       const message = describeThrown(err, "Failed to fetch projects");
+      console.error("Failed to fetch projects:", err);
       setError(message);
       onLog?.("error", message);
     } finally {
@@ -100,6 +101,7 @@ export function ProjectSelector({ onProjectLoad, onLog }: ProjectSelectorProps) 
         }
       } catch (err) {
         const message = describeThrown(err, "Failed to load project");
+        console.error("Failed to load project:", err);
         setError(message);
         onLog?.("error", message);
       } finally {

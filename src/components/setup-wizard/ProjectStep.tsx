@@ -136,6 +136,7 @@ export function ProjectStep({
         setError(null);
       }
     } catch (err) {
+      console.error("pickFolder failed:", err);
       setError(`Failed to open folder picker: ${err}`);
     }
   }, [onWorkspacePathChange]);
@@ -154,6 +155,7 @@ export function ProjectStep({
       onProjectsChange(result);
       setScanned(true);
     } catch (err) {
+      console.error("scanWorkspace failed:", err);
       setError(`Scan failed: ${err}`);
     } finally {
       setScanning(false);

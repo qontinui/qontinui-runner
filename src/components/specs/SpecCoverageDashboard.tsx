@@ -60,7 +60,10 @@ export function SpecCoverageDashboard() {
   useEffect(() => {
     invoke<SpecInventoryEntry[]>("get_spec_inventory", { specsDir: "src/specs" })
       .then(setInventory)
-      .catch((e) => setError(String(e)))
+      .catch((e) => {
+        console.error("Failed to load the specs:", e);
+        setError(String(e));
+      })
       .finally(() => setLoading(false));
   }, []);
 

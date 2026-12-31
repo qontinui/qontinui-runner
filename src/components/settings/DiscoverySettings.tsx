@@ -73,6 +73,7 @@ export function DiscoverySettings({ onLog }: DiscoverySettingsProps) {
       setInitialPorts(list);
     } catch (e) {
       const msg = describeThrown(e, "unknown error");
+      console.error("loadPorts failed:", e);
       setError(msg);
       onLog("error", `Failed to load discovery ports: ${msg}`);
     } finally {
@@ -134,6 +135,7 @@ export function DiscoverySettings({ onLog }: DiscoverySettingsProps) {
       onLog("success", `Saved ${normalized.length} custom discovery port(s)`);
     } catch (e) {
       const msg = describeThrown(e, "unknown error");
+      console.error("handleSave failed:", e);
       setError(msg);
       onLog("error", `Failed to save discovery ports: ${msg}`);
     } finally {

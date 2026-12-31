@@ -159,6 +159,7 @@ export function useBridgeExecution(): UseBridgeExecutionResult {
         }
       } catch (err) {
         const errorMsg = describeThrown(err, "Failed to run workflow on bridge");
+        console.error("Failed to run workflow on bridge:", err);
         setError(errorMsg);
         return { success: false, error: errorMsg };
       } finally {
@@ -194,6 +195,7 @@ export function useBridgeExecution(): UseBridgeExecutionResult {
         }
       } catch (err) {
         const errorMsg = describeThrown(err, "Failed to transfer GUI lock");
+        console.error("Failed to transfer GUI lock:", err);
         setError(errorMsg);
         return { success: false, error: errorMsg };
       } finally {
@@ -220,6 +222,7 @@ export function useBridgeExecution(): UseBridgeExecutionResult {
       return [];
     } catch (err) {
       const errorMsg = describeThrown(err, "Failed to list bridges");
+      console.error("Failed to list bridges:", err);
       setError(errorMsg);
       return [];
     } finally {
@@ -245,6 +248,7 @@ export function useBridgeExecution(): UseBridgeExecutionResult {
       return null;
     } catch (err) {
       const errorMsg = describeThrown(err, "Failed to get bridge info");
+      console.error("Failed to get bridge info:", err);
       setError(errorMsg);
       return null;
     } finally {

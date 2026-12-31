@@ -120,6 +120,7 @@ export function useStepProgressMarkers(
       setLatest(data.latest);
       setError(null);
     } catch (e) {
+      console.error("fetchProgress failed:", e);
       setError(describeThrown(e, "Unknown error"));
     } finally {
       setIsLoading(false);

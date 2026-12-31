@@ -174,6 +174,7 @@ export function StewardControl() {
       } else {
         setRosterError(json.error ?? "runner returned no roster");
       }
+      // eslint-disable-next-line no-restricted-syntax -- without the runner's API nothing would take the line
     } catch {
       // Network error — leave the existing roster in place so the control
       // doesn't flicker when the runner is briefly busy, but stop claiming
@@ -232,6 +233,7 @@ export function StewardControl() {
         }
       }
     } catch (e) {
+      console.error("act failed:", e);
       setErrors((prev) => ({
         ...prev,
         [kind]: describeThrown(e, "request failed"),

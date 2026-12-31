@@ -276,6 +276,7 @@ export function AccountSettings({ onLog, onOpenBackendConnection }: AccountSetti
       if (isSignInCancelled(err)) {
         onLog("info", "Qontinui sign-in cancelled");
       } else {
+        console.error("handleCognitoSignIn failed:", err);
         setFlowError(msg);
         onLog("error", `Qontinui sign-in failed: ${msg}`);
       }
@@ -321,6 +322,7 @@ export function AccountSettings({ onLog, onOpenBackendConnection }: AccountSetti
       onLog("info", "Signed out — sign in again on the login screen");
     } catch (err) {
       const msg = typeof err === "string" ? err : String(err);
+      console.error("handleSignOut failed:", err);
       setFlowError(msg);
       onLog("error", `Sign-out failed: ${msg}`);
     } finally {
@@ -362,6 +364,7 @@ export function AccountSettings({ onLog, onOpenBackendConnection }: AccountSetti
       await refreshTier();
     } catch (err) {
       const msg = typeof err === "string" ? err : String(err);
+      console.error("handleLogout failed:", err);
       setFlowError(msg);
       onLog("error", `Logout failed: ${msg}`);
     } finally {

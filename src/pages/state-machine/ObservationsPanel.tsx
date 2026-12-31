@@ -21,6 +21,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Loader2, RefreshCw } from "lucide-react";
 import { getApiBase } from "@/lib/runner-api";
 import type { ShowToastFn } from "@/hooks/useToast";
+import { showFailure } from "@/lib/runner-errors";
 import { describeThrown } from "@/lib/utils";
 
 // ---------------------------------------------------------------------------
@@ -211,7 +212,12 @@ export function ObservationsPanel({ specId, showToast }: ObservationsPanelProps)
       // anyway in case one just landed.
       await loadDrift();
     } catch (err) {
-      showToast(`Re-derive failed: ${describeThrown(err, "unknown error")}`, "error");
+      void showFailure(
+        showToast,
+        `Re-derive failed: ${describeThrown(err, "unknown error")}`,
+        "handleReDerive failed:",
+        err,
+      );
     } finally {
       setDeriving(false);
     }
@@ -248,7 +254,12 @@ export function ObservationsPanel({ specId, showToast }: ObservationsPanelProps)
       );
       await loadInvalidations();
     } catch (err) {
-      showToast(`Invalidation failed: ${describeThrown(err, "unknown error")}`, "error");
+      void showFailure(
+        showToast,
+        `Invalidation failed: ${describeThrown(err, "unknown error")}`,
+        "handleInvalidateAll failed:",
+        err,
+      );
     } finally {
       setInvalidatingAll(false);
     }
@@ -268,7 +279,12 @@ export function ObservationsPanel({ specId, showToast }: ObservationsPanelProps)
         showToast(`Restored ${result.count} observation(s)`, "success");
         await loadInvalidations();
       } catch (err) {
-        showToast(`Undo failed: ${describeThrown(err, "unknown error")}`, "error");
+        void showFailure(
+          showToast,
+          `Undo failed: ${describeThrown(err, "unknown error")}`,
+          "handleUndo failed:",
+          err,
+        );
       }
     },
     [showToast, loadInvalidations],

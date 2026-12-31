@@ -114,6 +114,7 @@ export function AiExplorationAdvisor({
         setError(response.data?.error || response.message || "Failed to generate suggestion");
       }
     } catch (err) {
+      console.error("handleGenerate failed:", err);
       setError(String(err));
     } finally {
       setIsGenerating(false);

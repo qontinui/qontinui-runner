@@ -335,6 +335,7 @@ export function OrchestrationLoopPanel() {
       setStatus(s);
       setError(null);
     } catch (e) {
+      console.error("fetchStatus failed:", e);
       setError(String(e));
     } finally {
       setLoading(false);
@@ -434,6 +435,7 @@ export function OrchestrationLoopPanel() {
       setShowSaveInput(false);
       loadSavedConfigs();
     } catch (e) {
+      console.error("handleSave failed:", e);
       setError(String(e));
     }
   };
@@ -448,6 +450,7 @@ export function OrchestrationLoopPanel() {
       await invoke("ol_toggle_favorite", { id, isFavorite: !current });
       loadSavedConfigs();
     } catch (e) {
+      console.error("handleToggleFavorite failed:", e);
       setError(String(e));
     }
   };
@@ -457,6 +460,7 @@ export function OrchestrationLoopPanel() {
       await invoke("ol_delete_config", { id });
       loadSavedConfigs();
     } catch (e) {
+      console.error("handleDeleteConfig failed:", e);
       setError(String(e));
     }
   };
@@ -469,6 +473,7 @@ export function OrchestrationLoopPanel() {
       });
       loadSavedConfigs();
     } catch (e) {
+      console.error("handleOverwrite failed:", e);
       setError(String(e));
     }
   };
@@ -500,6 +505,7 @@ export function OrchestrationLoopPanel() {
             setError("Diagnostic assertions must be a JSON array");
             return;
           }
+          // eslint-disable-next-line no-restricted-syntax -- it only checks what the person gave us
         } catch {
           setError("Diagnostic assertions contain invalid JSON");
           return;
@@ -561,6 +567,7 @@ export function OrchestrationLoopPanel() {
     try {
       await invoke("start_orchestration_loop", { config });
     } catch (e) {
+      console.error("handleStart failed:", e);
       setError(String(e));
     }
   };
@@ -569,6 +576,7 @@ export function OrchestrationLoopPanel() {
     try {
       await invoke("stop_orchestration_loop");
     } catch (e) {
+      console.error("handleStop failed:", e);
       setError(String(e));
     }
   };
@@ -577,6 +585,7 @@ export function OrchestrationLoopPanel() {
     try {
       await invoke("signal_orchestration_restart");
     } catch (e) {
+      console.error("handleSignal failed:", e);
       setError(String(e));
     }
   };

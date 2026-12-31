@@ -5,6 +5,7 @@
  * Provides a consistent header with RunSelector dropdown and page title.
  */
 
+import { relayedError } from "@/lib/runner-errors";
 import { ReactNode, useState, useCallback } from "react";
 import { LucideIcon, Activity, ExternalLink, RotateCw } from "lucide-react";
 import { RunSelector } from "../run-selection/RunSelector";
@@ -81,7 +82,7 @@ export function RunPageLayout({
       // Navigate to Active page after starting
       setTimeout(() => onNavigateToActive?.(), 100);
     } catch (error) {
-      console.error("[Rerun] Failed to rerun workflow:", error);
+      relayedError("[Rerun] Failed to rerun workflow:", error);
     } finally {
       setIsRerunning(false);
     }

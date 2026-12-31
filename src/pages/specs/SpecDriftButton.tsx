@@ -65,6 +65,7 @@ export function SpecDriftButton() {
       setReport(result);
       setOpen(true);
     } catch (e) {
+      console.error("Failed to scan spec drift:", e);
       setError(describeThrown(e, "Failed to scan spec drift"));
       setOpen(true);
     } finally {

@@ -83,14 +83,7 @@ interface ApiEnvelope<T> {
  * support a `severity` query param.
  */
 export function useApiFindings(options: UseApiFindingsOptions = {}): UseApiFindingsResult {
-  const {
-    status,
-    category,
-    limit = 50,
-    page = 1,
-    poll = false,
-    enabled = true,
-  } = options;
+  const { status, category, limit = 50, page = 1, poll = false, enabled = true } = options;
 
   const [findings, setFindings] = useState<Finding[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -158,6 +151,7 @@ export function useApiFindings(options: UseApiFindingsOptions = {}): UseApiFindi
         if (cancelled) return;
         if (err instanceof Error && err.name === "AbortError") return;
         logger.warn("useApiFindings fetch failed", err);
+        console.error("Failed to load findings:", err);
         setError(describeThrown(err, "Failed to load findings"));
         setFindings([]);
       } finally {
@@ -250,6 +244,7 @@ export function useApiFinding(findingId: string | null): {
       } catch (err) {
         if (cancelled) return;
         if (err instanceof Error && err.name === "AbortError") return;
+        console.error("Failed to load finding:", err);
         setError(describeThrown(err, "Failed to load finding"));
         setFinding(null);
       } finally {

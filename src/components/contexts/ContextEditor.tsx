@@ -206,6 +206,7 @@ export function ContextEditor({
         setErrorPatterns([...errorPatterns, trimmed]);
         setErrorPatternInput("");
         setErrors((prev) => ({ ...prev, errorPatterns: "" }));
+        // eslint-disable-next-line no-restricted-syntax -- it only checks what the person gave us
       } catch {
         setErrors((prev) => ({ ...prev, errorPatterns: "Invalid regex pattern" }));
       }

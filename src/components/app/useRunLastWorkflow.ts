@@ -1,3 +1,4 @@
+import { relayedError } from "@/lib/runner-errors";
 import { useCallback, useRef, useState } from "react";
 import { getApiBase, tracedFetch } from "@/lib/runner-api";
 import { describeThrown } from "@/lib/utils";
@@ -63,7 +64,7 @@ export function useRunLastWorkflow(
           id: workflow.id,
           request: {},
         }).catch((error) => {
-          console.error("[APP] Failed to run workflow:", error);
+          relayedError("[APP] Failed to run workflow:", error);
         });
 
         setActiveTab("active");
@@ -91,7 +92,7 @@ export function useRunLastWorkflow(
           invokeOperatorDoor("operator_execute_inline_workflow", {
             request: inlinePayload,
           }).catch((error) => {
-            console.error("[APP] Failed to re-execute inline workflow:", error);
+            relayedError("[APP] Failed to re-execute inline workflow:", error);
           });
 
           setActiveTab("active");

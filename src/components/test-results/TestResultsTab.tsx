@@ -156,6 +156,7 @@ export function TestResultsTab() {
         setError(response.message || "Failed to fetch test results");
       }
     } catch (err) {
+      console.error("Failed to fetch test results:", err);
       setError(describeThrown(err, "Failed to fetch test results"));
     } finally {
       setIsLoading(false);

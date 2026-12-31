@@ -298,6 +298,7 @@ export function usePromptExecution(): UsePromptExecutionReturn {
       } catch (err) {
         if (abortRef.current) return;
         const msg = describeThrown(err, "An error occurred");
+        console.error("submit failed:", err);
         setError(msg);
         setErrorKind(err instanceof AuthRequiredError ? "auth-required" : "generic");
         setPhase("error");

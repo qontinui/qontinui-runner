@@ -1,5 +1,6 @@
 import { Component, ErrorInfo, ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { reportCrashOfPage } from "./lib/runner-errors";
 
 interface Props {
   children: ReactNode;
@@ -23,13 +24,7 @@ class ErrorBoundary extends Component<Props, State> {
   }
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
-    // Log full error details to console
-    console.error("=== ErrorBoundary caught error ===");
-    console.error("Error name:", error.name);
-    console.error("Error message:", error.message);
-    console.error("Error stack:", error.stack);
-    console.error("Component stack:", errorInfo.componentStack);
-    console.error("=================================");
+    reportCrashOfPage(error, errorInfo.componentStack);
     this.setState({
       error,
       errorInfo,

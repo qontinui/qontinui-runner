@@ -110,6 +110,7 @@ export function AiApiRequestGenerator({
         setError(response.data?.error || response.message || "Failed to generate API request");
       }
     } catch (err) {
+      console.error("handleGenerate failed:", err);
       setError(String(err));
     } finally {
       setIsGenerating(false);

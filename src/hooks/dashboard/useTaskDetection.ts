@@ -390,6 +390,7 @@ export function useTaskDetection(options?: UseTaskDetectionOptions): UseTaskDete
       }
       // Only set error for unexpected failures, not connection issues
       if (e instanceof Error && !e.message.includes("fetch")) {
+        console.error("refresh failed:", e);
         setError(e.message);
       }
     } finally {

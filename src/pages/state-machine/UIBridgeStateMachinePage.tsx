@@ -55,6 +55,7 @@ import type { StateProvenance, StateProvenanceMeta } from "@/lib/compile-state-m
 import { ToastContainer } from "@/components/ToastContainer";
 import { StateExplorationResultsViewer } from "@/components/state-explorer/StateExplorationResultsViewer";
 import { createRunnerDataAdapter } from "@/lib/workflow-builder/runner-data-adapter";
+import { showFailure } from "@/lib/runner-errors";
 import { describeThrown } from "@/lib/utils";
 
 // Singleton adapter reused across introspection fetches.
@@ -341,7 +342,12 @@ export function UIBridgeStateMachinePage() {
         "success",
       );
     } catch (err) {
-      showToast(`Invalidation failed: ${describeThrown(err, "unknown error")}`, "error");
+      void showFailure(
+        showToast,
+        `Invalidation failed: ${describeThrown(err, "unknown error")}`,
+        "handleInvalidateState failed:",
+        err,
+      );
     }
   }, [activeSpecId, selectedState, showToast]);
 
@@ -499,7 +505,7 @@ export function UIBridgeStateMachinePage() {
         );
         setActiveTab("graph");
       } catch (err) {
-        showToast(describeThrown(err, "Import failed"), "error");
+        void showFailure(showToast, describeThrown(err, "Import failed"), "Import failed:", err);
       }
     };
     window.addEventListener("sm-import-static", handleStaticImport);

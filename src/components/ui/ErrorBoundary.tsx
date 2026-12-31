@@ -32,6 +32,7 @@
  * </ErrorBoundary>
  */
 
+import { reportCrashOfPage } from "@/lib/runner-errors";
 import { Component, type ReactNode, type ErrorInfo } from "react";
 
 export interface ErrorBoundaryProps {
@@ -111,12 +112,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       this.props.onError(error, errorInfo);
     }
 
-    // Log error in development mode
-    if (import.meta.env.DEV) {
-      const componentName = this.props.componentName || "Unknown";
-      console.error(`[ErrorBoundary] Error in ${componentName}:`, error);
-      console.error("[ErrorBoundary] Component stack:", errorInfo.componentStack);
-    }
+    reportCrashOfPage(error, errorInfo.componentStack);
 
     // Start auto-retry if enabled and we haven't exceeded max retries
     if (this.props.enableRetry && this.state.retryCount < (this.props.maxRetries ?? 3)) {

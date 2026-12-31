@@ -66,6 +66,7 @@ export function AllowedOriginsSettings({ onLog }: AllowedOriginsSettingsProps) {
       if (body.data?.envVar) setEnvVar(body.data.envVar);
     } catch (e) {
       const msg = describeThrown(e, "unknown error");
+      console.error("load failed:", e);
       setError(msg);
       onLog("error", `Failed to load allowed origins: ${msg}`);
     } finally {
@@ -111,6 +112,7 @@ export function AllowedOriginsSettings({ onLog }: AllowedOriginsSettingsProps) {
       onLog("success", `Saved ${saved.length} allowed browser origin(s)`);
     } catch (e) {
       const msg = describeThrown(e, "unknown error");
+      console.error("save failed:", e);
       setError(msg);
       onLog("error", `Failed to save allowed origins: ${msg}`);
     } finally {

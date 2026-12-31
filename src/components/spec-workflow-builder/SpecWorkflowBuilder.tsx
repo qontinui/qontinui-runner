@@ -197,6 +197,7 @@ export function SpecWorkflowBuilder({ onApplyWorkflow }: SpecWorkflowBuilderProp
         setAiError(response.message ?? "Generation failed");
       }
     } catch (err) {
+      console.error("Generation failed:", err);
       setAiError(describeThrown(err, "Generation failed"));
     } finally {
       setIsGeneratingAi(false);

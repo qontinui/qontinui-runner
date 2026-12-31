@@ -90,6 +90,7 @@ export default function AccessibilityExplorer() {
         setSnapshot(snap);
       }
     } catch (err) {
+      console.error("Failed to connect to accessibility tree:", err);
       setConnectionError(describeThrown(err, "Failed to connect to accessibility tree"));
     } finally {
       setConnecting(false);
@@ -121,6 +122,7 @@ export default function AccessibilityExplorer() {
       setSnapshot(snap);
       setSelectedNode(null);
     } catch (err) {
+      console.error("Failed to refresh accessibility snapshot:", err);
       setConnectionError(describeThrown(err, "Failed to refresh accessibility snapshot"));
     } finally {
       setLoading(false);
@@ -173,6 +175,7 @@ export default function AccessibilityExplorer() {
       });
       setQueryResults(result.elements);
     } catch (err) {
+      console.error("Accessibility query failed:", err);
       setConnectionError(describeThrown(err, "Accessibility query failed"));
     } finally {
       setQueryLoading(false);

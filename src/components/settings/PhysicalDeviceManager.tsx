@@ -208,6 +208,7 @@ export function PhysicalDeviceManager() {
     } catch (err) {
       // Silently ignore on background polls; show error only on initial load
       if (loading) {
+        console.error("fetchDevices failed:", err);
         setError(`Could not reach device API: ${err}`);
       }
     } finally {
@@ -255,6 +256,7 @@ export function PhysicalDeviceManager() {
       }
       await fetchDevices();
     } catch (err) {
+      console.error("connectDevice failed:", err);
       setError(`Failed to connect device: ${err}`);
     } finally {
       setConnectingDeviceId(null);
@@ -276,6 +278,7 @@ export function PhysicalDeviceManager() {
       }
       await fetchDevices();
     } catch (err) {
+      console.error("disconnectDevice failed:", err);
       setError(`Failed to disconnect device: ${err}`);
     } finally {
       setConnectingDeviceId(null);
@@ -381,6 +384,7 @@ export function PhysicalDeviceManager() {
         setLanError(json.error ?? "Registration failed");
       }
     } catch (err) {
+      console.error("registerLanDevice failed:", err);
       setLanError(`Registration request failed: ${err}`);
     } finally {
       setLanLoading(false);

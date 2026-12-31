@@ -263,6 +263,7 @@ function CiRunnerPanel({
       if (err instanceof DOMException && err.name === "AbortError") {
         setChecking(true);
       } else {
+        console.error("fetchStatus failed:", err);
         setError(`Failed to reach supervisor: ${describeThrown(err, "unknown error")}`);
         setChecking(false);
       }
@@ -308,6 +309,7 @@ function CiRunnerPanel({
       setTimeout(() => setActionSuccess(null), 3000);
     } catch (err) {
       if (err instanceof UnpairedError) {
+        console.error("handleEnable failed:", err);
         setError(err.message);
         onLog("error", `Cannot enable CI runner: ${err.message}`);
         return;
@@ -340,6 +342,7 @@ function CiRunnerPanel({
       setTimeout(() => setActionSuccess(null), 3000);
     } catch (err) {
       if (err instanceof UnpairedError) {
+        console.error("handleDisable failed:", err);
         setError(err.message);
         onLog("error", `Cannot disable CI runner: ${err.message}`);
         return;
@@ -370,6 +373,7 @@ function CiRunnerPanel({
       setTimeout(() => setActionSuccess(null), 3000);
     } catch (err) {
       const msg = describeThrown(err, "unknown error");
+      console.error("handleStart failed:", err);
       setError(`Failed to start CI runner: ${msg}`);
       onLog("error", `Failed to start CI runner: ${msg}`);
     } finally {
@@ -395,6 +399,7 @@ function CiRunnerPanel({
       setTimeout(() => setActionSuccess(null), 3000);
     } catch (err) {
       const msg = describeThrown(err, "unknown error");
+      console.error("handleStop failed:", err);
       setError(`Failed to stop CI runner: ${msg}`);
       onLog("error", `Failed to stop CI runner: ${msg}`);
     } finally {

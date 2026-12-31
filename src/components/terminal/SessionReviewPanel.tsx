@@ -89,6 +89,7 @@ function NoteDraftEditor({
     try {
       await onSave(body.trim(), attach);
     } catch (err) {
+      console.error("save failed:", err);
       setError(errorText(err));
       setBusy(false);
     }
@@ -177,9 +178,10 @@ export function useHunkReviewBinding(handle: SessionReviewHandle): {
       setInFlight((prev) => new Set(prev).add(hunkKey));
       setError(null);
       markRead([{ filePath, hunkKey }], read)
-        .catch((err: unknown) =>
-          setError(`mark ${read ? "read" : "unread"} failed: ${errorText(err)}`),
-        )
+        .catch((err: unknown) => {
+          console.error("Failed to mark a change as read or unread:", err);
+          setError(`mark ${read ? "read" : "unread"} failed: ${errorText(err)}`);
+        })
         .finally(() =>
           setInFlight((prev) => {
             const next = new Set(prev);
@@ -226,9 +228,10 @@ export function useHunkReviewBinding(handle: SessionReviewHandle): {
       });
       setDraft(null);
       if (attach) {
-        await patchNote(note.id, { type: "attach" }).catch((err: unknown) =>
-          setError(`the note was saved but not attached: ${errorText(err)}`),
-        );
+        await patchNote(note.id, { type: "attach" }).catch((err: unknown) => {
+          console.error("The note was saved but not attached:", err);
+          setError(`the note was saved but not attached: ${errorText(err)}`);
+        });
       }
     },
     [draft, addNote, patchNote],
@@ -319,9 +322,10 @@ export function ReviewNotesList({ handle }: { handle: SessionReviewHandle }) {
   const { patchNote } = handle;
   const act = (noteId: string, type: "attach" | "discard") => {
     setError(null);
-    patchNote(noteId, { type }).catch((err: unknown) =>
-      setError(`${type} failed: ${errorText(err)}`),
-    );
+    patchNote(noteId, { type }).catch((err: unknown) => {
+      console.error("Failed to attach or discard a note:", err);
+      setError(`${type} failed: ${errorText(err)}`);
+    });
   };
   if (!review) {
     return handle.review.status === "error" ? (
@@ -448,9 +452,10 @@ export function ReviewSendBar({
 
   const detach = (noteId: string) => {
     setChipError(null);
-    patchNote(noteId, { type: "detach" }).catch((err: unknown) =>
-      setChipError(`detach failed: ${errorText(err)}`),
-    );
+    patchNote(noteId, { type: "detach" }).catch((err: unknown) => {
+      console.error("Failed to detach a note:", err);
+      setChipError(`detach failed: ${errorText(err)}`);
+    });
   };
 
   const reviewUnknown = !review;

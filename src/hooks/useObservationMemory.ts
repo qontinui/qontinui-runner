@@ -129,6 +129,7 @@ export function useObservationMemory(
         setError(result.error || "Failed to fetch observations");
       }
     } catch (err) {
+      console.error("Failed to fetch memory context:", err);
       setError(describeThrown(err, "Failed to fetch memory context"));
     } finally {
       setLoading(false);

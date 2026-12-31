@@ -46,6 +46,7 @@ export function ExportPanel({ config, showToast }: ExportPanelProps) {
       }
     } catch (err) {
       const errMsg = `Export failed: ${describeThrown(err, "Unknown error")}`;
+      console.error("handleExportToFile failed:", err);
       showToast?.(errMsg, "error");
       console.warn(errMsg);
     } finally {
@@ -73,6 +74,7 @@ export function ExportPanel({ config, showToast }: ExportPanelProps) {
       log.debug("State machine loaded into runtime");
     } catch (err) {
       const loadErrMsg = `Load failed: ${describeThrown(err, "Unknown error")}`;
+      console.error("handleLoadIntoRuntime failed:", err);
       showToast?.(loadErrMsg, "error");
       console.warn(loadErrMsg);
     } finally {

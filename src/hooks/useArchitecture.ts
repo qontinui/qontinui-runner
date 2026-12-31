@@ -42,6 +42,7 @@ export function useArchitectureGraph(workflowName: string) {
         setError(json.error ?? "Failed to load architecture graph");
       }
     } catch (e) {
+      console.error("refresh failed:", e);
       setError(describeThrown(e, "Network error"));
     } finally {
       setLoading(false);
@@ -67,6 +68,7 @@ export function useArchitectureGraph(workflowName: string) {
         return null;
       }
     } catch (e) {
+      console.error("rebuild failed:", e);
       setError(describeThrown(e, "Network error"));
       return null;
     } finally {
@@ -437,6 +439,7 @@ export function useSdkArchitecture() {
         setError(json.error ?? "Failed to load SDK specs");
       }
     } catch (e) {
+      console.error("refresh failed:", e);
       setError(describeThrown(e, "Network error"));
     } finally {
       setLoading(false);

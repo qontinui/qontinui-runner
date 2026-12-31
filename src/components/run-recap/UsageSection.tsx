@@ -1,3 +1,4 @@
+import { describeThrown } from "@/lib/utils";
 import React, { useEffect, useState } from "react";
 import { getApiBase, tracedFetch } from "@/lib/runner-api";
 
@@ -34,7 +35,10 @@ export function UsageSection({ taskRunId }: { taskRunId: string }) {
         return res.json();
       })
       .then(setData)
-      .catch((e) => setError(e.message));
+      .catch((e) => {
+        console.error("Failed to load usage:", e);
+        setError(describeThrown(e, "Failed to load usage"));
+      });
   }, [taskRunId]);
 
   if (error) return null; // Silently hide if no usage data

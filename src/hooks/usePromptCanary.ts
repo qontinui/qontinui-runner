@@ -66,6 +66,7 @@ export function usePromptCanaryList(): UsePromptCanaryListReturn {
       const data = await invoke<PromptCanaryStatus[]>("get_prompt_canary_status");
       setCanaries(data);
     } catch (e) {
+      console.error("Failed to load prompt canaries:", e);
       setError(describeThrown(e, "Failed to load prompt canaries"));
     } finally {
       setLoading(false);
@@ -90,6 +91,7 @@ export function usePromptCanaryList(): UsePromptCanaryListReturn {
         await invoke("promote_prompt_canary", { canaryId });
         await refresh();
       } catch (e) {
+        console.error("Failed to promote prompt canary:", e);
         setError(describeThrown(e, "Failed to promote prompt canary"));
       }
     },
@@ -102,6 +104,7 @@ export function usePromptCanaryList(): UsePromptCanaryListReturn {
         await invoke("rollback_prompt_canary", { canaryId });
         await refresh();
       } catch (e) {
+        console.error("Failed to roll back prompt canary:", e);
         setError(describeThrown(e, "Failed to roll back prompt canary"));
       }
     },
@@ -140,6 +143,7 @@ export function useCreatePromptCanary(): UseCreatePromptCanaryReturn {
         });
         setSuccess(true);
       } catch (e) {
+        console.error("Failed to create prompt canary:", e);
         setError(describeThrown(e, "Failed to create prompt canary"));
       } finally {
         setCreating(false);

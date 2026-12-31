@@ -142,6 +142,7 @@ export function ExecutionSummaryTab() {
         setSummaryError(result.error || "Failed to generate summary");
       }
     } catch (error) {
+      console.error("Failed to generate summary:", error);
       setSummaryError(describeThrown(error, "Failed to generate summary"));
     } finally {
       setIsGeneratingSummary(false);

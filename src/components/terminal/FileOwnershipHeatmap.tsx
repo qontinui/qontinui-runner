@@ -190,6 +190,7 @@ export function FileOwnershipHeatmap({
       } catch (e) {
         const msg = describeThrown(e, "Failed to load recent file ownership");
         logger.warn("recent_session_touched_files failed:", msg);
+        console.error("Failed to load recent file ownership:", e);
         setError(msg);
       } finally {
         setLoading(false);

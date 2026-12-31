@@ -189,10 +189,17 @@ export function StepEvaluationTab() {
       setError("Paste a workflow JSON to evaluate");
       return;
     }
-    setLoading(true);
     setError(null);
+    let workflow: unknown;
     try {
-      const workflow = JSON.parse(workflowJson);
+      workflow = JSON.parse(workflowJson);
+      // eslint-disable-next-line no-restricted-syntax -- it only checks what the person gave us
+    } catch (e) {
+      setError(describeThrown(e, "This is no valid JSON"));
+      return;
+    }
+    setLoading(true);
+    try {
       const result = await fetchApi<WorkflowEvaluation>("/evaluation/workflow", {
         method: "POST",
         body: JSON.stringify({
@@ -202,6 +209,7 @@ export function StepEvaluationTab() {
       });
       setEvaluation(result);
     } catch (e) {
+      console.error("Evaluation failed:", e);
       setError(describeThrown(e, "Evaluation failed"));
     } finally {
       setLoading(false);

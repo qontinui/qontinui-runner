@@ -351,6 +351,7 @@ export function VerificationStep({
       setReplaceArmed(false);
       setRunId((n) => n + 1);
     } catch (e) {
+      console.error("Pairing failed:", e);
       setPairError(describeThrown(e, "Pairing failed"));
     } finally {
       setPairBusy(false);

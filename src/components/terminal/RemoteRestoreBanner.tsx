@@ -70,6 +70,7 @@ export function RemoteRestoreBanner() {
         setActiveId(info.id);
         // The live tab now carries this identity, so `pending` drops it.
       } catch (err) {
+        console.error("reattach failed:", err);
         setErrors((e) => ({ ...e, [k]: attachErrorMessage(err) }));
       } finally {
         setBusy(null);

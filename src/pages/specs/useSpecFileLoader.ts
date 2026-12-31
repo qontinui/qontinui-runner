@@ -122,6 +122,7 @@ export function useSpecFileLoader(): UseSpecFileLoaderReturn {
       return spec;
     } catch (err) {
       const msg = describeThrown(err, "Failed to load spec file");
+      console.error("Failed to load spec file:", err);
       setError(msg);
       setIsLoading(false);
       return null;
@@ -152,6 +153,7 @@ export function useSpecFileLoader(): UseSpecFileLoaderReturn {
       return true;
     } catch (err) {
       const msg = describeThrown(err, "Failed to save spec file");
+      console.error("Failed to save spec file:", err);
       setError(msg);
       return false;
     }

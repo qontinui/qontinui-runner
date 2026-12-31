@@ -73,6 +73,7 @@ export function SkillApprovalPanel() {
       const autoSkills = all.filter((s) => s.source === "auto");
       setSkills(autoSkills);
     } catch (e) {
+      console.error("Failed to fetch skills:", e);
       setError(describeThrown(e, "Failed to fetch skills"));
     } finally {
       setLoading(false);

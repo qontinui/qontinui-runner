@@ -8,6 +8,7 @@ use std::sync::Arc;
 use futures_util::FutureExt;
 use tracing::{info, warn};
 
+use super::phase_helpers::fetch_console_errors_from_ui_bridge;
 use crate::mcp::types::MCP_API_PORT;
 use crate::str_utils::truncate_str;
 use crate::vision::annotator::{AnnotatedElement, AnnotationResult};
@@ -108,38 +109,9 @@ pub async fn fetch_verifier_ui_context(
         if !include_console_errors {
             return Vec::new();
         }
-        let client = match reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-        {
-            Ok(c) => c,
-            Err(_) => return Vec::new(),
-        };
-        let control_url = format!(
-            "http://127.0.0.1:{}/ui-bridge/control/console-errors?limit=50",
-            port
-        );
-        let sdk_url = format!(
-            "http://127.0.0.1:{}/ui-bridge/sdk/console-errors?limit=50",
-            port
-        );
-        let (control_result, sdk_result) =
-            tokio::join!(client.get(&control_url).send(), client.get(&sdk_url).send(),);
-        let mut all_errors: Vec<serde_json::Value> = Vec::new();
-        for response in [control_result, sdk_result].into_iter().flatten() {
-            if response.status().is_success() {
-                if let Ok(body) = response.json::<serde_json::Value>().await {
-                    if let Some(errors) = body.get("errors").and_then(|v| v.as_array()) {
-                        all_errors.extend(errors.iter().cloned());
-                    } else if let Some(data) = body.get("data") {
-                        if let Some(errors) = data.get("errors").and_then(|v| v.as_array()) {
-                            all_errors.extend(errors.iter().cloned());
-                        }
-                    }
-                }
-            }
-        }
-        all_errors
+        fetch_console_errors_from_ui_bridge()
+            .await
+            .unwrap_or_default()
     };
 
     let health_fut = async {

@@ -266,6 +266,7 @@ export function useLiveDirtyHeatmap(
         setIsStale(v.degraded === true || elapsed > SLOW_FETCH_THRESHOLD_MS);
       } catch (e) {
         if (cancelled || ac.signal.aborted) return;
+        console.error("Failed to load file activity:", e);
         setError(describeThrown(e, "Failed to load file activity"));
         setIsStale(true); // keep prior `data` — Phase 3 contract
       }

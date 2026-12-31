@@ -185,6 +185,7 @@ export function CaptureTab({ onLog }: CaptureTabProps) {
       }
     } catch (err) {
       const errorMsg = `Failed to start recording: ${err}`;
+      console.error("handleStartRecording failed:", err);
       setError(errorMsg);
       onLog("error", errorMsg);
     } finally {
@@ -228,6 +229,7 @@ export function CaptureTab({ onLog }: CaptureTabProps) {
       }
     } catch (err) {
       const errorMsg = `Failed to stop recording: ${err}`;
+      console.error("handleStopRecording failed:", err);
       setError(errorMsg);
       onLog("error", errorMsg);
     } finally {

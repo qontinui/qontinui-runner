@@ -65,6 +65,7 @@ export function SpecFileLoader({ onLoad, currentFile }: SpecFileLoaderProps) {
         setError(
           "Unrecognized file format. Expected a .spec.uibridge.json or legacy test spec JSON.",
         );
+        // eslint-disable-next-line no-restricted-syntax -- it only checks what the person gave us
       } catch {
         setError(`Failed to parse ${fileName}: invalid JSON`);
       }

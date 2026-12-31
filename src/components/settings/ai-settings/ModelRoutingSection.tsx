@@ -217,6 +217,7 @@ export function ModelRoutingSection({ onLog }: { onLog: LogFunction }) {
       await load();
     } catch (err) {
       const msg = String(err);
+      console.error("saveGateway failed:", err);
       setGatewayError(msg);
       onLog("error", `Model gateway not saved: ${msg}`);
     } finally {
@@ -236,6 +237,7 @@ export function ModelRoutingSection({ onLog }: { onLog: LogFunction }) {
       await load();
     } catch (err) {
       const msg = String(err);
+      console.error("savePermission failed:", err);
       setPermissionError(msg);
       onLog("error", `Session permission posture not saved: ${msg}`);
     } finally {

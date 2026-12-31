@@ -54,6 +54,7 @@ export function WrapperActionStepConfig({ step, onUpdate }: Props) {
       })
       .catch((err: unknown) => {
         if (cancelled) return;
+        console.error("Failed to load wrappers:", err);
         setLoadError(describeThrown(err, "Failed to load wrappers"));
         setWrappers([]);
       })

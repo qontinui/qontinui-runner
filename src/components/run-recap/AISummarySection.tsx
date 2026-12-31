@@ -215,6 +215,7 @@ export function AISummarySection({
         setError(result.error || "Failed to generate summary");
       }
     } catch (err) {
+      console.error("Failed to generate summary:", err);
       setError(describeThrown(err, "Failed to generate summary"));
     } finally {
       setIsGenerating(false);

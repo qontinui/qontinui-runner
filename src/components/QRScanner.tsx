@@ -98,6 +98,7 @@ export function QRScanner({ onScan, onError, onClose }: QRScannerProps) {
                 }, 800);
               });
             }
+            // eslint-disable-next-line no-restricted-syntax -- it only checks what the person gave us
           } catch {
             const errorMsg = "Invalid QR code. Please scan a valid connection QR code.";
             setError(errorMsg);

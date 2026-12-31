@@ -122,6 +122,27 @@ const CATCH_SITE_CAST_SELECTORS = [
   'CatchClause MemberExpression[property.name="message"][object.type="TSAsExpression"][object.typeAnnotation.typeName.name=/Error$/]',
 ].map((selector) => ({ selector, message: CATCH_SITE_CAST_MESSAGE }));
 
+/**
+ * A caught failure the window shows is also logged: `console.error` is how the
+ * runner's list of its own errors hears of it (`src/lib/runner-errors.ts`), and
+ * a message on the screen leaves nothing behind. Production files only. A place
+ * that only checks what the person typed says so in a disable comment. Known
+ * residual: a failure shown through any name but `set…Error`, `showToast`.
+ */
+const CATCH_SITE_SILENT_MESSAGE =
+  "This catch shows a failure and does not log it, so nobody can find it later. Add " +
+  '`console.error("<what failed>:", err)` (`relayedError` from `@/lib/runner-errors` when it is ' +
+  "a process or workflow of the user that failed). Plan " +
+  "2026-12-30-runner-errors-start-their-own-investigation, Phase 13.";
+const SHOWS = "CallExpression[callee.name=/^(set\\w*Errors?|setErrorMessage|showToast)$/]";
+const LOGS =
+  "CallExpression:matches([callee.object.name=/^(console|log|logger)$/][callee.property.name='error'], " +
+  "[callee.name=/^(logFailure|relayedError)$/])";
+const CATCH_SITE_SILENT_SELECTORS = [
+  `CatchClause:has(${SHOWS}):not(:has(${LOGS}))`,
+  `CallExpression[callee.property.name="catch"] > :function.arguments:has(${SHOWS}):not(:has(${LOGS}))`,
+].map((selector) => ({ selector, message: CATCH_SITE_SILENT_MESSAGE }));
+
 const TEST_FILES = ["**/*.test.{ts,tsx}", "**/__tests__/**", "**/__test-helpers__/**"];
 
 /**
@@ -295,6 +316,7 @@ export default [
         "error",
         ...CATCH_SITE_DISCARD_SELECTORS,
         ...CATCH_SITE_CAST_SELECTORS,
+        ...CATCH_SITE_SILENT_SELECTORS,
       ],
     },
   },
@@ -319,6 +341,7 @@ export default [
         ...TERMINAL_POPULATION_NAME_SELECTORS,
         ...CATCH_SITE_DISCARD_SELECTORS,
         ...CATCH_SITE_CAST_SELECTORS,
+        ...CATCH_SITE_SILENT_SELECTORS,
       ],
     },
   },
@@ -359,6 +382,7 @@ export default [
         ...FINDINGS_BOUNDARY_DYNAMIC_IMPORT_SELECTORS,
         ...CATCH_SITE_DISCARD_SELECTORS,
         ...CATCH_SITE_CAST_SELECTORS,
+        ...CATCH_SITE_SILENT_SELECTORS,
       ],
     },
   },
@@ -375,6 +399,7 @@ export default [
         ...TERMINAL_POPULATION_NAME_SELECTORS,
         ...CATCH_SITE_DISCARD_SELECTORS,
         ...CATCH_SITE_CAST_SELECTORS,
+        ...CATCH_SITE_SILENT_SELECTORS,
       ],
     },
   },

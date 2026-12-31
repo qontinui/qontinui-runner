@@ -145,7 +145,10 @@ function ConfigTab(): React.JSX.Element {
         }
       })
       .catch((e) => {
-        if (!cancelled) setError(String(e));
+        if (!cancelled) {
+          console.error("Failed to load helper tasks:", e);
+          setError(String(e));
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -166,6 +169,7 @@ function ConfigTab(): React.JSX.Element {
       setSavedFlash(true);
       setTimeout(() => setSavedFlash(false), 1500);
     } catch (e) {
+      console.error("save failed:", e);
       setError(String(e));
     } finally {
       setSaving(false);

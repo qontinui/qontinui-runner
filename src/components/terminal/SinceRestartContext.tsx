@@ -168,9 +168,10 @@ export function SinceRestartProvider({
           setReport(r);
           setError(null);
         })
-        .catch((err: unknown) =>
-          setError(`Could not read the session roster: ${describeThrown(err, "unknown error")}`),
-        )
+        .catch((err: unknown) => {
+          console.error("Could not read the session roster:", err);
+          setError(`Could not read the session roster: ${describeThrown(err, "unknown error")}`);
+        })
         .finally(() => setLoading(false)),
     [],
   );
@@ -422,7 +423,10 @@ export function SinceRestartProvider({
     setCaptureError(null);
     captureSessionLedger()
       .then(setLastCapture)
-      .catch((err: unknown) => setCaptureError(describeThrown(err, "capture failed")))
+      .catch((err: unknown) => {
+        console.error("Failed to capture the session roster:", err);
+        setCaptureError(describeThrown(err, "capture failed"));
+      })
       .finally(() => {
         setCapturing(false);
         refresh();

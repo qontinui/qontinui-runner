@@ -220,6 +220,7 @@ export function UIBridgeDiscoveryPanel({
 
         setIsAnalyzing(false);
       } catch (err) {
+        console.error("Failed to import:", err);
         setAnalyzeError(describeThrown(err, "Failed to import"));
         setIsAnalyzing(false);
       }
@@ -290,6 +291,7 @@ export function UIBridgeDiscoveryPanel({
         }),
       );
     } catch (err) {
+      console.error("Generation failed:", err);
       setAnalyzeError(describeThrown(err, "Generation failed"));
     } finally {
       setIsAnalyzing(false);

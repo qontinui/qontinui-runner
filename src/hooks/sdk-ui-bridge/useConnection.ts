@@ -103,6 +103,7 @@ export function useConnection(
 
         return true;
       } catch (e) {
+        console.error("Connection failed:", e);
         setError(describeThrown(e, "Connection failed"));
         setConnectionStatus("error");
         return false;
@@ -211,6 +212,7 @@ export function useConnection(
 
         return true;
       } catch (e) {
+        console.error("Switch failed:", e);
         setError(describeThrown(e, "Switch failed"));
         return false;
       }

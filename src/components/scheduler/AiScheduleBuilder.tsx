@@ -298,6 +298,7 @@ Only output the JSON array, nothing else.`;
 
       setGeneratedTasks(tasks);
     } catch (err) {
+      console.error("Failed to generate schedule:", err);
       setAiError(describeThrown(err, "Failed to generate schedule"));
     } finally {
       setIsGenerating(false);

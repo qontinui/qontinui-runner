@@ -59,6 +59,7 @@ export function EgressPrivacyPanel({ webAppUrl }: { webAppUrl: string | null }) 
       setEgress(body.data?.egress);
     } catch (e) {
       // Unreachable is UNKNOWN for every row — never a default.
+      console.error("Failed to read the runner's egress state:", e);
       setError(describeThrown(e, "Failed to read the runner's egress state"));
       setEgress(undefined);
     } finally {

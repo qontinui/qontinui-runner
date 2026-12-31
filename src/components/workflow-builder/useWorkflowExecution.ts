@@ -1,3 +1,4 @@
+import { relayedError } from "@/lib/runner-errors";
 import { useReducer, useCallback } from "react";
 import type { UnifiedWorkflow } from "../../types";
 import { getApiBase, tracedFetch } from "@/lib/runner-api";
@@ -111,7 +112,7 @@ export function useWorkflowExecution({
                 log.debug(`${arch} run response:`, reply.status);
               })
               .catch((error) => {
-                console.error(`[WorkflowBuilder] ${arch} run error:`, error);
+                relayedError(`[WorkflowBuilder] ${arch} run error:`, error);
               });
             await new Promise((resolve) => setTimeout(resolve, 1000));
           }
@@ -144,7 +145,7 @@ export function useWorkflowExecution({
               log.debug("Workflow run response:", reply.status);
             })
             .catch((error) => {
-              console.error("[WorkflowBuilder] Workflow run error:", error);
+              relayedError("[WorkflowBuilder] Workflow run error:", error);
             });
 
           setTimeout(() => {

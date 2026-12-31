@@ -57,6 +57,7 @@ export function useSpecAuthor(appId: string) {
         // Success — cache will auto-invalidate via SSE event
       } catch (err) {
         const msg = describeThrown(err, "Unknown error saving spec");
+        console.error("Unknown error saving spec:", err);
         setError(msg);
         throw err;
       } finally {

@@ -92,6 +92,7 @@ export function useStateMachineConfig(): UseStateMachineConfigReturn {
       const result = await invoke<StateMachineConfig[]>("sm_list_configs");
       setConfigs(result);
     } catch (err) {
+      console.error("Failed to load state machine configs:", err);
       setError(describeThrown(err, "Failed to load state machine configs"));
     } finally {
       setIsLoading(false);
@@ -113,6 +114,7 @@ export function useStateMachineConfig(): UseStateMachineConfigReturn {
         }
         setActiveConfig(result);
       } catch (err) {
+        console.error("Failed to load state machine config:", err);
         setError(describeThrown(err, "Failed to load state machine config"));
       } finally {
         setIsLoading(false);
@@ -133,6 +135,7 @@ export function useStateMachineConfig(): UseStateMachineConfigReturn {
         return result;
       } catch (err) {
         const msg = describeThrown(err, "Failed to create config");
+        console.error("Failed to create config:", err);
         setError(msg);
         throw new Error(msg, { cause: err });
       }
@@ -148,6 +151,7 @@ export function useStateMachineConfig(): UseStateMachineConfigReturn {
       return result;
     } catch (err) {
       const msg = describeThrown(err, "Failed to update config");
+      console.error("Failed to update config:", err);
       setError(msg);
       throw new Error(msg, { cause: err });
     }
@@ -170,6 +174,7 @@ export function useStateMachineConfig(): UseStateMachineConfigReturn {
       });
     } catch (err) {
       const msg = describeThrown(err, "Failed to delete config");
+      console.error("Failed to delete config:", err);
       setError(msg);
       throw new Error(msg, { cause: err });
     }
@@ -189,6 +194,7 @@ export function useStateMachineConfig(): UseStateMachineConfigReturn {
         return result;
       } catch (err) {
         const msg = describeThrown(err, "Failed to create state");
+        console.error("Failed to create state:", err);
         setError(msg);
         throw new Error(msg, { cause: err });
       }
@@ -205,6 +211,7 @@ export function useStateMachineConfig(): UseStateMachineConfigReturn {
       return result;
     } catch (err) {
       const msg = describeThrown(err, "Failed to update state");
+      console.error("Failed to update state:", err);
       setError(msg);
       throw new Error(msg, { cause: err });
     }
@@ -218,6 +225,7 @@ export function useStateMachineConfig(): UseStateMachineConfigReturn {
       );
     } catch (err) {
       const msg = describeThrown(err, "Failed to delete state");
+      console.error("Failed to delete state:", err);
       setError(msg);
       throw new Error(msg, { cause: err });
     }
@@ -239,6 +247,7 @@ export function useStateMachineConfig(): UseStateMachineConfigReturn {
         return result;
       } catch (err) {
         const msg = describeThrown(err, "Failed to create transition");
+        console.error("Failed to create transition:", err);
         setError(msg);
         throw new Error(msg, { cause: err });
       }
@@ -263,6 +272,7 @@ export function useStateMachineConfig(): UseStateMachineConfigReturn {
       return result;
     } catch (err) {
       const msg = describeThrown(err, "Failed to update transition");
+      console.error("Failed to update transition:", err);
       setError(msg);
       throw new Error(msg, { cause: err });
     }
@@ -276,6 +286,7 @@ export function useStateMachineConfig(): UseStateMachineConfigReturn {
       );
     } catch (err) {
       const msg = describeThrown(err, "Failed to delete transition");
+      console.error("Failed to delete transition:", err);
       setError(msg);
       throw new Error(msg, { cause: err });
     }
@@ -293,6 +304,7 @@ export function useStateMachineConfig(): UseStateMachineConfigReturn {
         await loadConfigs();
         await loadConfig(result.id);
         return result;
+        // eslint-disable-next-line no-restricted-syntax -- the caller logs it
       } catch (err) {
         const msg = describeThrown(err, "Failed to import config");
         setError(msg);

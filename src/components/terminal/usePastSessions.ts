@@ -196,6 +196,7 @@ export function usePastSessions(opts?: PastSessionsQuery): UsePastSessionsResult
         setError(result.message || "Failed to load previous sessions");
       }
     } catch (err) {
+      console.error("fetchSessions failed:", err);
       setError(`Failed to load previous sessions: ${err}`);
     } finally {
       setLoading(false);

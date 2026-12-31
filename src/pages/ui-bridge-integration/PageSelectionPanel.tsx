@@ -81,6 +81,7 @@ export function PageSelectionPanel({
         setError(data.error || "Discovery failed");
       }
     } catch (err) {
+      console.error("Discovery failed:", err);
       setError(describeThrown(err, "Discovery failed"));
     } finally {
       setLoading(false);

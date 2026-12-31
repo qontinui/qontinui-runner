@@ -619,6 +619,7 @@ export function HookGenerationPanel({
         setPhase("preview");
       }
     } catch (err) {
+      console.error("Failed to write files:", err);
       setError(describeThrown(err, "Failed to write files"));
       setPhase("preview");
     }

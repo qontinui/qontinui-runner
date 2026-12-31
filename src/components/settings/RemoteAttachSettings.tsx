@@ -66,7 +66,10 @@ export function RemoteAttachSettings({ onLog }: { onLog: LogFunction }) {
         else setLoadError(r.message ?? "the runner returned no preference");
       })
       .catch((err) => {
-        if (!cancelled) setLoadError(String(err));
+        if (!cancelled) {
+          console.error("Failed to load the setting for remote access:", err);
+          setLoadError(String(err));
+        }
       });
     return () => {
       cancelled = true;

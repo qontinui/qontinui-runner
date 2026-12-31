@@ -201,6 +201,7 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
     } catch (err) {
       // Do NOT rely on the stale signedIn/connected values to pick a branch —
       // the explicit loadError branch owns rendering on a thrown failure.
+      console.error("loadRepos failed:", err);
       setLoadError(`${err}`);
       return null;
     } finally {
@@ -314,6 +315,7 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
         setError(null);
       }
     } catch (err) {
+      console.error("pickDestination failed:", err);
       setError(`Failed to open folder picker: ${err}`);
     }
   }, []);
@@ -345,6 +347,7 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
       const url = await invoke<string>("github_connect_url");
       await openUrl(url);
     } catch (err) {
+      console.error("openConnect failed:", err);
       setError(`Couldn't open the GitHub connect page: ${err}`);
     } finally {
       connectingRef.current = false;
@@ -369,7 +372,10 @@ export function GithubRepoPicker({ onProjectsCloned }: GithubRepoPickerProps) {
         await loadRepos();
       } catch (err) {
         // The user's own Cancel (from the pending-sign-in notice) is not a failure.
-        if (!isSignInCancelled(err)) setSignInError(`${err}`);
+        if (!isSignInCancelled(err)) {
+          console.error("Sign-in failed:", err);
+          setSignInError(`${err}`);
+        }
       } finally {
         setSigningIn(false);
       }

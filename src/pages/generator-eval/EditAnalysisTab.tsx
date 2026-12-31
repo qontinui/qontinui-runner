@@ -33,6 +33,7 @@ export function EditAnalysisTab() {
       const result = await fetchApi<EditAnalysis>("/generator-eval/edit-analysis");
       setData(result);
     } catch (e) {
+      console.error("loadData failed:", e);
       setError(describeThrown(e, "Failed to load"));
     } finally {
       setLoading(false);

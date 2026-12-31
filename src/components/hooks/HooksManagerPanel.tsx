@@ -58,6 +58,7 @@ export function HooksManagerPanel() {
         setError(response.message || "Failed to load hooks");
       }
     } catch (err) {
+      console.error("loadHooks failed:", err);
       setError(String(err));
     } finally {
       setLoading(false);
@@ -103,6 +104,7 @@ export function HooksManagerPanel() {
         throw new Error(response.message || "Failed to save hook");
       }
     } catch (err) {
+      console.error("handleSave failed:", err);
       setError(String(err));
     } finally {
       setSaving(false);
@@ -123,6 +125,7 @@ export function HooksManagerPanel() {
         throw new Error(response.message || "Failed to delete hook");
       }
     } catch (err) {
+      console.error("handleDelete failed:", err);
       setError(String(err));
     }
   };
@@ -141,6 +144,7 @@ export function HooksManagerPanel() {
         throw new Error(response.message || "Failed to toggle hook");
       }
     } catch (err) {
+      console.error("handleToggleEnabled failed:", err);
       setError(String(err));
     }
   };

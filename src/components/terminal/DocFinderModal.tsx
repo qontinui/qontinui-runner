@@ -221,6 +221,7 @@ export function DocFinderModal({ onSelect, onClose, defaultRoot }: DocFinderModa
       }
     } catch (err) {
       setScannedFiles([]);
+      console.error("runScan failed:", err);
       setScanError(`Scan failed: ${describeThrown(err, "unknown error")}`);
     } finally {
       setIsScanning(false);

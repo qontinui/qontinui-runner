@@ -149,6 +149,7 @@ export function useOrchestratorState(
       setState(data);
       setError(null);
     } catch (e) {
+      console.error("fetchState failed:", e);
       setError(describeThrown(e, "Unknown error"));
     }
   }, [taskId]);

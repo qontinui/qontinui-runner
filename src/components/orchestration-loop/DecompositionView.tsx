@@ -198,6 +198,7 @@ export function DecompositionView({ running }: DecompositionViewProps) {
     } catch (e) {
       // Command may not exist yet — only set error if we had a plan before
       if (plan) {
+        console.error("fetchPlan failed:", e);
         setError(String(e));
       }
     } finally {

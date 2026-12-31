@@ -131,6 +131,7 @@ export function WsvCalibrationSection({ mode, onLog }: WsvCalibrationSectionProp
       setLastLoadedAt(Date.now());
     } catch (err) {
       const message = `${err}`;
+      console.error("loadRows failed:", err);
       setError(message);
       if (isInitial) {
         onLogRef.current("warning", `Failed to load WSV disagreements: ${message}`);

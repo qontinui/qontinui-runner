@@ -28,6 +28,7 @@ export function PlanViewer({ filePath, visible }: PlanViewerProps) {
       setError(null);
       setLoading(false);
     } catch (err) {
+      console.error("loadFile failed:", err);
       setError(String(err));
       setLoading(false);
     }
@@ -48,6 +49,7 @@ export function PlanViewer({ filePath, visible }: PlanViewerProps) {
         }
       } catch (err) {
         if (mounted) {
+          console.error("loadFileGuarded failed:", err);
           setError(String(err));
           setLoading(false);
         }

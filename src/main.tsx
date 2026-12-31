@@ -1,3 +1,5 @@
+// First: it runs before the modules below, so that it hears their errors too.
+import "./lib/install-window-errors";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -81,7 +83,8 @@ if (!rootElement) {
   // individually hardened (singleton subscription + request_id dedupe), but
   // we also keep StrictMode's intentional double-mount out of production so
   // shipped builds don't pay for — or get surprised by — dev-only behavior.
-  ReactDOM.createRoot(rootElement).render(
-    import.meta.env.DEV ? <React.StrictMode>{tree}</React.StrictMode> : tree,
-  );
+  ReactDOM.createRoot(rootElement, {
+    // Each boundary reports what it caught; React's own line would be a second.
+    onCaughtError: () => {},
+  }).render(import.meta.env.DEV ? <React.StrictMode>{tree}</React.StrictMode> : tree);
 }

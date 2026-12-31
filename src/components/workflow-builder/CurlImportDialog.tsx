@@ -71,6 +71,7 @@ export function CurlImportDialog({ isOpen, onClose, onImport, phase }: CurlImpor
       } else {
         setError(data.error || "Failed to parse cURL command");
       }
+      // eslint-disable-next-line no-restricted-syntax -- it only checks what the person gave us
     } catch (err) {
       setError(describeThrown(err, "Failed to parse cURL command"));
     } finally {

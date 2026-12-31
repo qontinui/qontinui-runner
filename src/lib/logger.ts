@@ -17,6 +17,8 @@
  * unconditionally now too, so noisy callers must guard themselves.
  */
 
+import { logErrorFor } from "./runner-errors";
+
 type LogLevel = "debug" | "info" | "warn" | "error";
 
 function formatMessage(_level: LogLevel, context: string, message: string): string {
@@ -34,8 +36,9 @@ function createLogger(context: string) {
     warn(...args: unknown[]) {
       console.warn(formatMessage("warn", context, String(args[0])), ...args.slice(1));
     },
-    error(...args: unknown[]) {
-      console.error(formatMessage("error", context, String(args[0])), ...args.slice(1));
+    error: function error(...args: unknown[]) {
+      const line = [formatMessage("error", context, String(args[0])), ...args.slice(1)];
+      logErrorFor(error, line);
     },
   };
 }

@@ -95,6 +95,7 @@ export function SpecEditorModal({
       const parsed = JSON.parse(jsonText);
       setJsonParseError(null);
       return { valid: true, parsed };
+      // eslint-disable-next-line no-restricted-syntax -- it only checks what the person gave us
     } catch (err) {
       const msg = describeThrown(err, "Invalid JSON");
       setJsonParseError(`JSON parse error: ${msg}`);

@@ -66,6 +66,7 @@ export function AgenticMetricsPanel({ selectedTaskRunId, days = 30 }: AgenticMet
       setAggregates(agg);
       setTrend(trendData);
     } catch (e) {
+      console.error("loadData failed:", e);
       setError(String(e));
     } finally {
       setLoading(false);

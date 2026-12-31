@@ -83,7 +83,10 @@ export function FinishedSessionCloseSettings({ onLog }: { onLog: LogFunction }) 
         if (r.data && "settings_unreadable" in r.data) setSettingsUnreadable(true);
       })
       .catch((err) => {
-        if (!cancelled) setLoadError(String(err));
+        if (!cancelled) {
+          console.error("Failed to load the setting for finished sessions:", err);
+          setLoadError(String(err));
+        }
       });
     return () => {
       cancelled = true;

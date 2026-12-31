@@ -3535,6 +3535,12 @@ async fn handle_component(
 // `mcp/ui_bridge/elements.rs`) emit byte-identical error bodies.
 use crate::mcp::ui_bridge::component_errors::build_component_not_found_message;
 
+/// With `app_only=true` the runner's own window never answers for a missing app.
+fn only_an_app_may_answer(query: &serde_json::Value) -> Option<serde_json::Value> {
+    (query["app_only"] == "true")
+        .then(|| serde_json::json!({ "success": false, "error": "no SDK app is connected" }))
+}
+
 /// GET /ui-bridge/sdk/console-errors — Get console errors from SDK app
 async fn handle_console_errors(
     State(state): State<Arc<ApiState>>,
@@ -3566,7 +3572,9 @@ async fn handle_console_errors(
         Err(sdk_err) => {
             // An app WAS the target and failed, a phone refusing an unpaired runner
             // among them: say so. The runner's own UI is not that app's.
-            if let Some(refusal) = ipc_fallback_refusal(&sdk_err, "console-errors") {
+            if let Some(refusal) = ipc_fallback_refusal(&sdk_err, "console-errors")
+                .or_else(|| only_an_app_may_answer(&query))
+            {
                 return Json(refusal);
             }
             // Fall back to IPC
@@ -13679,5 +13687,22 @@ mod sdk_element_fallback_source_guard {
                 "fallback reintroduced `{forbidden}`"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod app_only_tests {
+    use super::only_an_app_may_answer;
+    use axum::extract::Query;
+
+    #[test]
+    fn the_runners_window_does_not_answer_a_caller_that_wants_the_app() {
+        let asked = |uri: &str| {
+            let Query(query) = Query::try_from_uri(&uri.parse().unwrap()).unwrap();
+            only_an_app_may_answer(&query)
+        };
+        let refusal = asked("/console-errors?app_only=true&limit=50").unwrap();
+        assert_eq!(refusal["success"], false);
+        assert!(asked("/console-errors?limit=50").is_none());
     }
 }

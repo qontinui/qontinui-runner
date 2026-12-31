@@ -33,6 +33,7 @@ export function SessionRecapPage() {
         setError(json.error ?? "Analysis failed");
       }
     } catch (e) {
+      console.error("analyze failed:", e);
       setError(describeThrown(e, "Network error"));
     } finally {
       setLoading(false);

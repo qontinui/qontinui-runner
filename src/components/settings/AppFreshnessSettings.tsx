@@ -97,6 +97,7 @@ export function AppFreshnessSettings({ onLog }: AppFreshnessSettingsProps) {
       setForms(Object.fromEntries(list.map((a) => [a.appId, formOf(a)])));
       setError(null);
     } catch (err) {
+      console.error("Failed to load apps:", err);
       setError(describeThrown(err, "Failed to load apps"));
     } finally {
       setLoading(false);
@@ -164,6 +165,7 @@ export function AppFreshnessSettings({ onLog }: AppFreshnessSettingsProps) {
         setError(null);
       } catch (err) {
         const message = describeThrown(err, "Failed to update auto-fresh config");
+        console.error("Failed to update auto-fresh config:", err);
         setError(message);
         onLog("error", `Failed to update app "${app.appId}": ${message}`);
       } finally {

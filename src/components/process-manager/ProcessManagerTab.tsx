@@ -1,3 +1,4 @@
+import { relayedError } from "@/lib/runner-errors";
 import { useState, useEffect, useCallback, useRef } from "react";
 import { useUIComponent, useUIElement } from "@qontinui/ui-bridge";
 import { invoke } from "@tauri-apps/api/core";
@@ -298,7 +299,7 @@ export function ProcessManagerTab() {
         await invoke("start_managed_process", { id });
         await loadProcesses();
       } catch (err) {
-        console.error("Failed to start:", err);
+        relayedError("Failed to start:", err);
         alert(`Failed to start process: ${err}`);
       }
     },
@@ -325,7 +326,7 @@ export function ProcessManagerTab() {
         await invoke("restart_managed_process", { id });
         await loadProcesses();
       } catch (err) {
-        console.error("Failed to restart:", err);
+        relayedError("Failed to restart:", err);
       }
     },
     [loadProcesses],
@@ -353,7 +354,7 @@ export function ProcessManagerTab() {
         await invoke("rebuild_and_restart_process", { id });
         await loadProcesses();
       } catch (err) {
-        console.error("Failed to rebuild:", err);
+        relayedError("Failed to rebuild:", err);
       }
     },
     [loadProcesses],
@@ -432,6 +433,7 @@ export function ProcessManagerTab() {
 
       setScanResults(newConfigs);
     } catch (err) {
+      console.error("handleScanForProjects failed:", err);
       setScanError(String(err));
     } finally {
       setScanning(false);

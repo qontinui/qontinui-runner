@@ -45,6 +45,7 @@ export function BrowseTab({ installedIds, onInstalled }: BrowseTabProps) {
       setEntries(list);
       setError(null);
     } catch (err) {
+      console.error("Failed to load wrapper registry:", err);
       setError(describeThrown(err, "Failed to load wrapper registry"));
     } finally {
       setLoading(false);
@@ -84,6 +85,7 @@ export function BrowseTab({ installedIds, onInstalled }: BrowseTabProps) {
       const wrapper = await installWrapper(entry.package);
       onInstalled(wrapper);
     } catch (err) {
+      console.error("Failed to install wrapper:", err);
       setInstallError((p) => ({
         ...p,
         [entry.id]: describeThrown(err, "Failed to install wrapper"),

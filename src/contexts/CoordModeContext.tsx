@@ -272,6 +272,7 @@ export function CoordModeProvider({ children }: { children: ReactNode }) {
       const msg = describeThrown(err, "get_coord_mode failed");
       if (mine !== generation.current) return;
       setData(null);
+      console.error("get_coord_mode failed:", err);
       setError(msg);
       logger.debug("get_coord_mode unavailable; coord surfaces stay enabled", { msg });
     } finally {

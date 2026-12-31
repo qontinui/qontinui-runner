@@ -149,6 +149,7 @@ export function RegressionRunPage(): React.JSX.Element {
       });
       setResult(out);
     } catch (e) {
+      console.error("Regression run failed:", e);
       setError(describeThrown(e, "Regression run failed"));
     } finally {
       setRunning(false);

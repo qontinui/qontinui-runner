@@ -152,6 +152,7 @@ function DevLoopPanel({
       }
     } catch (err) {
       setWorktrees([]);
+      console.error("discoverWorktrees failed:", err);
       setDiscoveryError(String(err));
     } finally {
       setDiscovering(false);
@@ -324,6 +325,7 @@ function DevLoopPanel({
         );
       } else {
         const msg = String(err).slice(0, 400);
+        console.error("handleBuild failed:", err);
         setBuildError(msg);
         onLog("error", `spawn-test request failed: ${msg}`);
       }

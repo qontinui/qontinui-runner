@@ -135,7 +135,10 @@ export function EmitterProviderControl() {
           setDirty(s);
         }
       } catch (err) {
-        if (!cancelled) setLoadError(String(err));
+        if (!cancelled) {
+          console.error("Failed to load the provider:", err);
+          setLoadError(String(err));
+        }
       }
     })();
     return () => {
@@ -185,6 +188,7 @@ export function EmitterProviderControl() {
       setTimeout(() => setSaveState("idle"), 1500);
     } catch (err) {
       setSaveState("error");
+      console.error("onSave failed:", err);
       setSaveError(String(err));
     }
   }, [dirty]);

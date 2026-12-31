@@ -69,6 +69,7 @@ export function useLiveEvaluation() {
       return res;
     } catch (err) {
       const msg = describeThrown(err, "Live evaluation failed");
+      console.error("Live evaluation failed:", err);
       setError(msg);
       return null;
     } finally {

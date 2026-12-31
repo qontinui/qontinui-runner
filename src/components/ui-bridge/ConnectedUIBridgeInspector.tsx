@@ -104,6 +104,7 @@ export function ConnectedUIBridgeInspector() {
         durationMs: 0,
       });
     } catch (err) {
+      console.error("Failed to refresh elements:", err);
       setError(describeThrown(err, "Failed to refresh elements"));
       addEvent("error", {
         success: false,

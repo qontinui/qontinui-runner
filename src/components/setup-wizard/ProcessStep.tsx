@@ -68,6 +68,7 @@ export function ProcessStep({
         }
       } catch (err) {
         if (cancelled) return;
+        console.error("loadSuggestions failed:", err);
         setError(String(err));
       } finally {
         if (!cancelled) setLoading(false);

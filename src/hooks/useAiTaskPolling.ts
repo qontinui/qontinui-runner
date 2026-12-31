@@ -287,6 +287,7 @@ export function useAiTaskPolling(options: UseAiTaskPollingOptions = {}): UseAiTa
         return syntheticTask;
       } catch (err) {
         const errorMsg = describeThrown(err, "AI task failed");
+        console.error("AI task failed:", err);
         setError(errorMsg);
         setIsRunning(false);
         onErrorRef.current?.(errorMsg);

@@ -45,6 +45,7 @@ export function UpdateSettings({ onLog }: UpdateSettingsProps) {
       setStatus("idle");
     } catch (err) {
       const errorMessage = describeThrown(err, "Failed to check for updates");
+      console.error("Failed to check for updates:", err);
       setError(errorMessage);
       setStatus("error");
       onLog("error", `Failed to check for updates: ${errorMessage}`);
@@ -91,6 +92,7 @@ export function UpdateSettings({ onLog }: UpdateSettingsProps) {
       }
     } catch (err) {
       const errorMessage = describeThrown(err, "Failed to install update");
+      console.error("Failed to install update:", err);
       setError(errorMessage);
       setStatus("error");
       onLog("error", `Failed to install update: ${errorMessage}`);

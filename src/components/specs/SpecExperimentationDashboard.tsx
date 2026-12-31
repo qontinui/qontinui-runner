@@ -322,6 +322,7 @@ function CrossPageConsistencyView({ records }: { records: SpecAccuracyRecord[] }
       // Reload to pick up new results
       window.location.reload();
     } catch (e) {
+      console.error("runAnalysis failed:", e);
       setError(String(e));
     } finally {
       setLoading(false);
@@ -452,6 +453,7 @@ function FreshnessView() {
       });
       setResults(result);
     } catch (e) {
+      console.error("runAnalysis failed:", e);
       setError(String(e));
     } finally {
       setLoading(false);

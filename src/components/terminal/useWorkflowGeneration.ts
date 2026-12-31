@@ -244,6 +244,7 @@ export function useWorkflowGeneration({
       }
     } catch (err) {
       const errMsg = describeThrown(err, "Failed to generate workflow");
+      console.error("Failed to generate workflow:", err);
       setWorkflowError(errMsg);
       setNotification({ message: errMsg, type: "error" });
     } finally {
@@ -332,6 +333,7 @@ export function useWorkflowGeneration({
         }
       } catch (err) {
         const errMsg = describeThrown(err, "Failed to generate workflow");
+        console.error("Failed to generate workflow:", err);
         setWorkflowError(errMsg);
         setNotification({ message: errMsg, type: "error" });
       } finally {
@@ -407,6 +409,7 @@ export function useWorkflowGeneration({
         type: "success",
       });
     } catch (err) {
+      console.error("Failed to build a workflow from the plan:", err);
       const errMsg = describeThrown(err, "Failed to parse plan");
       setWorkflowError(errMsg);
       setNotification({ message: errMsg, type: "error" });
@@ -432,6 +435,7 @@ export function useWorkflowGeneration({
         type: "success",
       });
     } catch (err) {
+      console.error("Failed to build a workflow from the plan:", err);
       const errMsg = describeThrown(err, "Failed to parse plan");
       setWorkflowError(errMsg);
       setNotification({ message: errMsg, type: "error" });

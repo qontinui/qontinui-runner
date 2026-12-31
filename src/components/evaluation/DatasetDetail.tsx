@@ -142,13 +142,13 @@ export function DatasetDetail({
     if (!file) return;
     setParseError(null);
 
+    let parsed: Array<{
+      input: string;
+      expected_output: string;
+      metadata?: Record<string, unknown>;
+    }>;
     try {
       const text = await file.text();
-      let parsed: Array<{
-        input: string;
-        expected_output: string;
-        metadata?: Record<string, unknown>;
-      }>;
 
       if (file.name.endsWith(".csv")) {
         parsed = parseCsv(text);
@@ -167,7 +167,16 @@ export function DatasetDetail({
           return;
         }
       }
+      // eslint-disable-next-line no-restricted-syntax -- it only checks what the person gave us
+    } catch (err) {
+      setParseError(describeThrown(err, "Failed to parse file"));
+      return;
+    } finally {
+      // Reset file input so the same file can be re-imported
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
 
+    try {
       await onAddItems({
         items: parsed.map((item) => ({
           input: item.input,
@@ -177,10 +186,8 @@ export function DatasetDetail({
       });
       setShowAddForm(false);
     } catch (err) {
-      setParseError(describeThrown(err, "Failed to parse file"));
-    } finally {
-      // Reset file input so the same file can be re-imported
-      if (fileInputRef.current) fileInputRef.current.value = "";
+      console.error("Failed to add the items of a file:", err);
+      setParseError(describeThrown(err, "Failed to add the items"));
     }
   };
 
@@ -215,8 +222,10 @@ export function DatasetDetail({
         setJsonInput("");
         setShowAddForm(false);
       } catch (err) {
+        console.error("Failed to add items:", err);
         setParseError(describeThrown(err, "Failed to add items"));
       }
+      // eslint-disable-next-line no-restricted-syntax -- it only checks what the person gave us
     } catch {
       setParseError("Invalid JSON");
     }

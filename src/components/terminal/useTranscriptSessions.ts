@@ -86,6 +86,7 @@ export function useTranscriptSessions(): UseTranscriptSessionsResult {
         setError(result.message || "Failed to load sessions");
       }
     } catch (err) {
+      console.error("fetchSessions failed:", err);
       setError(`Failed to load sessions: ${err}`);
     } finally {
       setLoading(false);

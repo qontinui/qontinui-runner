@@ -187,6 +187,7 @@ Return this exact JSON format:
       setProposal(plan);
       setState("previewing");
     } catch (err) {
+      console.error("analyze failed:", err);
       setError(String(err));
       setState("error");
     }
@@ -202,6 +203,7 @@ Return this exact JSON format:
       setResult(await onApply({ ...proposal, pages: normalizeReorganizeGroups(proposal.pages) }));
       setState("done");
     } catch (err) {
+      console.error("apply failed:", err);
       setError(String(err));
       setState("error");
     }

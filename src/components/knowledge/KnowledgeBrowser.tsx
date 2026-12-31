@@ -93,6 +93,7 @@ export function KnowledgeBrowser({ mode = "modal", open = true, onClose }: Knowl
       setHits(results);
     } catch (e) {
       const msg = describeThrown(e, "Knowledge search failed");
+      console.error("Knowledge search failed:", e);
       setError(msg);
       setHits([]);
     } finally {

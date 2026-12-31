@@ -70,6 +70,7 @@ export function ConstraintOverridesEditor() {
       })
       .catch((err) => {
         if (!cancelled) {
+          console.error("Failed to load constraints:", err);
           setError(describeThrown(err, "Failed to load constraints"));
           setLoading(false);
         }

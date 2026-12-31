@@ -150,6 +150,7 @@ export function useDashboardState(): DashboardState {
     try {
       await Promise.all([fetchRunningTasks(), fetchActionLog(), fetchScreenshots()]);
     } catch (e) {
+      console.error("Failed to fetch dashboard data:", e);
       setError(describeThrown(e, "Failed to fetch dashboard data"));
     } finally {
       setLoading(false);

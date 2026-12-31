@@ -90,6 +90,7 @@ export function ApiSurfacePage() {
         setError(`${json.error ?? "Scan failed"}${hint}`);
       }
     } catch (err) {
+      console.error("handleScan failed:", err);
       setError(String(err));
     } finally {
       setScanning(false);
@@ -306,9 +307,7 @@ export function ApiSurfacePage() {
                 snapshot highlight surface changes between scans so you can spot accidental
                 breakages early.
               </p>
-              <p>
-                The scan is read-only; it parses source files and never mutates state.
-              </p>
+              <p>The scan is read-only; it parses source files and never mutates state.</p>
             </div>
           </div>
         </div>

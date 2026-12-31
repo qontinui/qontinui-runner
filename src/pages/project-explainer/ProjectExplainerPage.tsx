@@ -52,6 +52,7 @@ function MermaidDiagram({ chart }: { chart: string }) {
       })
       .catch((e) => {
         if (cancelled) return;
+        console.error("Failed to render diagram:", e);
         setError(describeThrown(e, "Failed to render diagram"));
       });
     return () => {
@@ -128,6 +129,7 @@ export function ProjectExplainerPage() {
         setCurrentFile(relPath);
         setMarkdown(stripped);
       } catch (e) {
+        console.error("Failed to load file:", e);
         setLoadError(describeThrown(e, "Failed to load file"));
       } finally {
         setLoading(false);

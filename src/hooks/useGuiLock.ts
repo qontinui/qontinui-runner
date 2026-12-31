@@ -85,6 +85,7 @@ export function useGuiLock(enabled = true): UseGuiLockResult {
       // API may not be available
       setState({ holderId: null, acquiredAt: null, isLocked: false });
       if (e instanceof Error) {
+        console.error("refresh failed:", e);
         setError(e.message);
       }
     } finally {

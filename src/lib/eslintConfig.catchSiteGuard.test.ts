@@ -23,6 +23,7 @@ export function f(setError: (m: string) => void) {
   try {
     doThing();
   } catch (err) {
+    console.error("Failed to load X:", err);
     setError(err instanceof Error ? err.message : "Failed to load X");
   }
 }
@@ -72,6 +73,7 @@ export function f(setError: (m: string) => void) {
   try {
     doThing();
   } catch (err) {
+    console.error("Failed to load X:", err);
     setError((err as Error).message);
   }
 }
@@ -90,6 +92,23 @@ async function restrictedSyntaxMessages(code: string, filePath: string): Promise
   expect(result.messages.filter((m) => m.fatal)).toEqual([]);
   return result.messages.filter((m) => m.ruleId === "no-restricted-syntax").map((m) => m.message);
 }
+
+/** A caught failure the window shows, `log` being all else the catch does. */
+const shown = (log: string) => `
+declare function relayedError(...args: unknown[]): void;
+export async function f(p: Promise<void>, setLoadError: (m: string) => void) {
+  try {
+    await p;
+  } catch (err) {
+    ${log}
+    setLoadError(String(err));
+  }
+  p.catch((err) => {
+    ${log}
+    setLoadError(String(err));
+  });
+}
+`;
 
 describe("catch-site discard guard (eslint.config.js)", () => {
   it("fires on the message-discarding ternary in an ordinary src file", async () => {
@@ -161,5 +180,26 @@ describe("catch-site discard guard (eslint.config.js)", () => {
     expect(await restrictedSyntaxMessages(CAST_OUTSIDE_CATCH, "src/hooks/__fixture__.ts")).toEqual(
       [],
     );
+  }, 60_000);
+
+  it("fires on a caught failure that is shown and not logged, in every block", async () => {
+    for (const path of [
+      "src/hooks/__fixture__.ts",
+      "src/components/terminal/__fixture__.tsx",
+      "src/components/terminal/useTerminalFindings.ts",
+      "src/services/FindingsTracker.ts",
+    ]) {
+      const msgs = await restrictedSyntaxMessages(shown("console.warn(err);"), path);
+      expect(msgs, path).toHaveLength(2);
+      expect(msgs[0]).toContain("does not log it");
+    }
+  }, 60_000);
+
+  it("accepts every way to log it, and a test file that does not", async () => {
+    for (const log of ['console.error("a", err);', 'relayedError("a", err);']) {
+      expect(await restrictedSyntaxMessages(shown(log), "src/hooks/__fixture__.ts")).toEqual([]);
+    }
+    const path = "src/hooks/__fixture__.test.ts";
+    expect(await restrictedSyntaxMessages(shown(""), path)).toEqual([]);
   }, 60_000);
 });

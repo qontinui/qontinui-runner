@@ -114,6 +114,7 @@ export function ConflictModal() {
       // Auto-dismiss once we hand off to the dashboard.
       setConflict(null);
     } catch (e) {
+      console.error("Failed to open dashboard:", e);
       setOpenError(describeThrown(e, "Failed to open dashboard"));
     } finally {
       setOpening(false);

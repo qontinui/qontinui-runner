@@ -7,7 +7,7 @@
  * Features:
  * - Minimal visual footprint on error (shows "--" or empty state)
  * - Auto-retry with configurable delay
- * - Development mode error logging
+ * - The error is logged and listed among the runner's own errors
  * - Compact variant for inline progress indicators
  *
  * @example
@@ -29,9 +29,7 @@
 
 import { Component, type ReactNode, type ErrorInfo } from "react";
 import { cn } from "../../lib/utils";
-import { createLogger } from "@/lib/logger";
-
-const logger = createLogger("ProgressErrorBoundary");
+import { reportCrashOfPage } from "@/lib/runner-errors";
 
 export interface ProgressErrorBoundaryProps {
   /** Child components to render */
@@ -104,14 +102,7 @@ export class ProgressErrorBoundary extends Component<
       this.props.onError(error, errorInfo);
     }
 
-    // Log error in development mode
-    if (import.meta.env.DEV) {
-      const componentName = this.props.componentName || "Progress";
-      console.warn(`[ProgressErrorBoundary] Error in ${componentName}:`, error.message);
-      if (errorInfo.componentStack) {
-        logger.debug("Component stack:", errorInfo.componentStack);
-      }
-    }
+    reportCrashOfPage(error, errorInfo.componentStack);
 
     // Start auto-retry if enabled and we haven't exceeded max retries
     if (this.props.enableRetry && this.state.retryCount < (this.props.maxRetries ?? 2)) {

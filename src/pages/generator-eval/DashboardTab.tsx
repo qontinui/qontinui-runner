@@ -53,6 +53,7 @@ export function DashboardTab() {
       setMetrics(m);
       setTrends(t);
     } catch (e) {
+      console.error("loadData failed:", e);
       setError(describeThrown(e, "Failed to load"));
     } finally {
       if (!silent) {

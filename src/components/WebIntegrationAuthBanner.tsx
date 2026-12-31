@@ -430,6 +430,7 @@ export function WebIntegrationAuthBanner() {
       const click = makeRePairClickHandler((cmd, args) => invoke<void>(cmd, args));
       await click();
     } catch (err) {
+      console.error("handleRePair failed:", err);
       setReKickError(String(err));
     } finally {
       setReKicking(false);
@@ -478,7 +479,10 @@ export function WebIntegrationAuthBanner() {
       window.dispatchEvent(new CustomEvent("runner-tier-changed"));
     } catch (err) {
       // The user's own Cancel (from the pending-sign-in notice) is not a failure.
-      if (!isSignInCancelled(err)) setAuthorizeError(String(err));
+      if (!isSignInCancelled(err)) {
+        console.error("Failed to authorize:", err);
+        setAuthorizeError(String(err));
+      }
     } finally {
       setAuthorizing(false);
     }
@@ -507,6 +511,7 @@ export function WebIntegrationAuthBanner() {
       } catch (err) {
         // After a successful re-pin only the refresher kick can have failed:
         // say the switch landed, so the error never reads as a failed switch.
+        console.error("handleSwitchTenant failed:", err);
         setSwitchTenantError(
           pinned
             ? `Switched to tenant ${tenantId}; the credential refresh kick failed (${String(err)}). The banner updates at the next refresh.`

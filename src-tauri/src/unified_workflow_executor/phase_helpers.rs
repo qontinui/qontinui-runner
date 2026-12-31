@@ -293,13 +293,6 @@ pub(super) async fn clear_console_errors() {
         Err(_) => return,
     };
 
-    // Clear runner's own frontend console errors
-    let control_url = format!(
-        "http://127.0.0.1:{}/ui-bridge/control/console-errors/clear",
-        MCP_API_PORT
-    );
-    let _ = client.post(&control_url).send().await;
-
     // Clear SDK app console errors (if connected)
     let sdk_url = format!(
         "http://127.0.0.1:{}/ui-bridge/sdk/console-errors/clear",
@@ -326,7 +319,14 @@ pub(super) fn extract_console_errors_from_response(
         .unwrap_or_default()
 }
 
-/// Fetch accumulated console errors from both the runner frontend and SDK app.
+/// Where the console errors of the app under verification are read. The
+/// runner's own window does not answer: what it met goes to the runner's own
+/// list of errors, and not into the prompt of somebody's project.
+fn console_errors_url() -> String {
+    format!("http://127.0.0.1:{MCP_API_PORT}/ui-bridge/sdk/console-errors?limit=50&app_only=true")
+}
+
+/// Fetch accumulated console errors from the SDK app.
 ///
 /// This is best-effort — if endpoints aren't available (e.g., headless execution,
 /// no SDK app connected), they silently return empty results.
@@ -337,40 +337,14 @@ pub(super) async fn fetch_console_errors_from_ui_bridge() -> Result<Vec<serde_js
         .build()
         .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
 
-    let control_url = format!(
-        "http://127.0.0.1:{}/ui-bridge/control/console-errors?limit=50",
-        MCP_API_PORT
-    );
-    let sdk_url = format!(
-        "http://127.0.0.1:{}/ui-bridge/sdk/console-errors?limit=50",
-        MCP_API_PORT
-    );
-
-    // Fetch from both endpoints concurrently
-    let (control_result, sdk_result) =
-        tokio::join!(client.get(&control_url).send(), client.get(&sdk_url).send(),);
-
-    let mut all_errors = Vec::new();
-
-    // Extract control endpoint errors
-    if let Ok(response) = control_result {
+    if let Ok(response) = client.get(console_errors_url()).send().await {
         if response.status().is_success() {
             if let Ok(body) = response.json::<serde_json::Value>().await {
-                all_errors.extend(extract_console_errors_from_response(&body));
+                return Ok(extract_console_errors_from_response(&body));
             }
         }
     }
-
-    // Extract SDK endpoint errors
-    if let Ok(response) = sdk_result {
-        if response.status().is_success() {
-            if let Ok(body) = response.json::<serde_json::Value>().await {
-                all_errors.extend(extract_console_errors_from_response(&body));
-            }
-        }
-    }
-
-    Ok(all_errors)
+    Ok(Vec::new())
 }
 
 /// Fetch the health status from the SDK app's UI Bridge.
@@ -1421,5 +1395,15 @@ mod phase_cost_tests {
                 source: None,
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod console_error_tests {
+    #[test]
+    fn a_workflow_never_reads_the_runners_own_window() {
+        let url = super::console_errors_url();
+        assert!(url.contains("/ui-bridge/sdk/console-errors?"));
+        assert!(url.contains("app_only=true"));
     }
 }

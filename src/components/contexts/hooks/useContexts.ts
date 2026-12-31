@@ -152,6 +152,7 @@ export function useContexts(autoRefresh = false, refreshInterval = 30000): UseCo
       const result = await apiRequest<ContextWithMetadata[]>("GET", "/contexts");
       setContexts(result || []);
     } catch (err) {
+      console.error("Failed to load contexts:", err);
       setError(describeThrown(err, "Failed to load contexts"));
     }
   }, []);
@@ -200,6 +201,7 @@ export function useContexts(autoRefresh = false, refreshInterval = 30000): UseCo
         }
         return result;
       } catch (err) {
+        console.error("Failed to create context:", err);
         setError(describeThrown(err, "Failed to create context"));
         return null;
       } finally {
@@ -234,6 +236,7 @@ export function useContexts(autoRefresh = false, refreshInterval = 30000): UseCo
         }
         return result;
       } catch (err) {
+        console.error("Failed to update context:", err);
         setError(describeThrown(err, "Failed to update context"));
         return null;
       } finally {
@@ -259,6 +262,7 @@ export function useContexts(autoRefresh = false, refreshInterval = 30000): UseCo
       setContexts((prev) => prev.filter((c) => c.id !== id));
       return true;
     } catch (err) {
+      console.error("Failed to delete context:", err);
       setError(describeThrown(err, "Failed to delete context"));
       return false;
     } finally {
@@ -288,6 +292,7 @@ export function useContexts(autoRefresh = false, refreshInterval = 30000): UseCo
         }
         return result;
       } catch (err) {
+        console.error("Failed to duplicate context:", err);
         setError(describeThrown(err, "Failed to duplicate context"));
         return null;
       } finally {
@@ -308,6 +313,7 @@ export function useContexts(autoRefresh = false, refreshInterval = 30000): UseCo
       setContexts((prev) => prev.map((c) => (c.id === id ? { ...c, enabled: true } : c)));
       return true;
     } catch (err) {
+      console.error("Failed to enable context:", err);
       setError(describeThrown(err, "Failed to enable context"));
       return false;
     } finally {
@@ -326,6 +332,7 @@ export function useContexts(autoRefresh = false, refreshInterval = 30000): UseCo
       setContexts((prev) => prev.map((c) => (c.id === id ? { ...c, enabled: false } : c)));
       return true;
     } catch (err) {
+      console.error("Failed to disable context:", err);
       setError(describeThrown(err, "Failed to disable context"));
       return false;
     } finally {
@@ -347,6 +354,7 @@ export function useContexts(autoRefresh = false, refreshInterval = 30000): UseCo
       );
       return true;
     } catch (err) {
+      console.error("Failed to sync context to web:", err);
       setError(describeThrown(err, "Failed to sync context to web"));
       return false;
     } finally {
@@ -368,6 +376,7 @@ export function useContexts(autoRefresh = false, refreshInterval = 30000): UseCo
       );
       return true;
     } catch (err) {
+      console.error("Failed to dismiss context sync:", err);
       setError(describeThrown(err, "Failed to dismiss context sync"));
       return false;
     } finally {
@@ -384,6 +393,7 @@ export function useContexts(autoRefresh = false, refreshInterval = 30000): UseCo
     try {
       await Promise.all([loadContexts(), loadCategories(), loadTags()]);
     } catch (err) {
+      console.error("refresh failed:", err);
       setError(describeThrown(err, "Failed to refresh"));
     } finally {
       setLoading(false);

@@ -42,6 +42,7 @@ export function CanvasRecapTab({ taskRunId }: CanvasRecapTabProps) {
         }
       } catch (e) {
         if (!cancelled) {
+          console.error("Failed to load panels:", e);
           setError(describeThrown(e, "Failed to load panels"));
         }
       } finally {

@@ -62,6 +62,7 @@ export function SourceIntegrationPanel({ initialProjectPath }: SourceIntegration
         setError(data.error || "Analysis failed");
       }
     } catch (err) {
+      console.error("Analysis failed:", err);
       setError(describeThrown(err, "Analysis failed"));
     } finally {
       setAnalyzing(false);
@@ -136,6 +137,7 @@ export function SourceIntegrationPanel({ initialProjectPath }: SourceIntegration
         setError(data.error || "Integration failed");
       }
     } catch (err) {
+      console.error("Integration failed:", err);
       setError(describeThrown(err, "Integration failed"));
     } finally {
       setIntegrating(false);
@@ -163,6 +165,7 @@ export function SourceIntegrationPanel({ initialProjectPath }: SourceIntegration
         setError(data.error || "Update failed");
       }
     } catch (err) {
+      console.error("Update failed:", err);
       setError(describeThrown(err, "Update failed"));
     } finally {
       setUpdating(false);
@@ -227,6 +230,7 @@ export function SourceIntegrationPanel({ initialProjectPath }: SourceIntegration
         new CustomEvent("ui-bridge-generate-pages", { detail: { pages: allPages, options } }),
       );
     } catch (err) {
+      console.error("Prepare All failed:", err);
       setError(describeThrown(err, "Prepare All failed"));
     } finally {
       setPreparingAll(false);

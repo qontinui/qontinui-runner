@@ -179,6 +179,7 @@ export function MultiLoopPanel() {
       setMultiStatus(s);
       setError(null);
     } catch (e) {
+      console.error("fetchMultiStatus failed:", e);
       setError(String(e));
     } finally {
       setLoading(false);
@@ -294,6 +295,7 @@ export function MultiLoopPanel() {
     try {
       await invoke("start_multi_orchestration_loop", { config });
     } catch (e) {
+      console.error("handleStartMulti failed:", e);
       setError(String(e));
     }
   };
@@ -302,6 +304,7 @@ export function MultiLoopPanel() {
     try {
       await invoke("stop_all_orchestration_loops");
     } catch (e) {
+      console.error("handleStopAll failed:", e);
       setError(String(e));
     }
   };
@@ -310,6 +313,7 @@ export function MultiLoopPanel() {
     try {
       await invoke("stop_orchestration_loop_by_id", { loopId });
     } catch (e) {
+      console.error("handleStopOne failed:", e);
       setError(String(e));
     }
   };
@@ -318,6 +322,7 @@ export function MultiLoopPanel() {
     try {
       await invoke("signal_orchestration_restart_by_id", { loopId });
     } catch (e) {
+      console.error("handleSignalOne failed:", e);
       setError(String(e));
     }
   };

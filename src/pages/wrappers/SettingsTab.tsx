@@ -47,6 +47,7 @@ export function SettingsTab({ wrapperId, manifest }: SettingsTabProps) {
       setCredentials(list);
       setError(null);
     } catch (err) {
+      console.error("Failed to load credentials:", err);
       setError(describeThrown(err, "Failed to load credentials"));
     } finally {
       setLoading(false);
@@ -91,6 +92,7 @@ export function SettingsTab({ wrapperId, manifest }: SettingsTabProps) {
       await clearCredential(wrapperId, name);
       await refresh();
     } catch (err) {
+      console.error("Failed to clear credential:", err);
       setError(describeThrown(err, "Failed to clear credential"));
     }
   };
@@ -101,6 +103,7 @@ export function SettingsTab({ wrapperId, manifest }: SettingsTabProps) {
       setEditing(null);
       await refresh();
     } catch (err) {
+      console.error("Failed to save credential:", err);
       setError(describeThrown(err, "Failed to save credential"));
     }
   };

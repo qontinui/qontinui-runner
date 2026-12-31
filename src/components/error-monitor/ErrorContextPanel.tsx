@@ -57,6 +57,7 @@ export function ErrorContextPanel({
       })
       .catch((e) => {
         if (cancelled) return;
+        console.error("ErrorContextPanel failed:", e);
         setError(typeof e === "string" ? e : JSON.stringify(e));
         setLines(null);
         setResultKey(`${processName}:${timestamp}:${before}:${after}`);

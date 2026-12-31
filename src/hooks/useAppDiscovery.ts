@@ -177,6 +177,7 @@ export function useAppDiscovery(): UseAppDiscoveryReturn {
       setLastScanAt(result.scannedAt);
     } catch (err) {
       if (!(err instanceof Error && err.name === "AbortError")) {
+        console.error("App scan failed:", err);
         setError(describeThrown(err, "App scan failed"));
       }
     } finally {
@@ -194,6 +195,7 @@ export function useAppDiscovery(): UseAppDiscoveryReturn {
       setWebApps(apps);
       setLastScanAt(Date.now());
     } catch (err) {
+      console.error("Web app scan failed:", err);
       setError(describeThrown(err, "Web app scan failed"));
     } finally {
       scanningWebRef.current = false;
@@ -211,6 +213,7 @@ export function useAppDiscovery(): UseAppDiscoveryReturn {
       setDesktopApps(apps);
       setLastScanAt(Date.now());
     } catch (err) {
+      console.error("Desktop app scan failed:", err);
       setError(describeThrown(err, "Desktop app scan failed"));
     } finally {
       scanningDesktopRef.current = false;
@@ -228,6 +231,7 @@ export function useAppDiscovery(): UseAppDiscoveryReturn {
       setMobileDevices(devices);
       setLastScanAt(Date.now());
     } catch (err) {
+      console.error("Mobile device scan failed:", err);
       setError(describeThrown(err, "Mobile device scan failed"));
     } finally {
       scanningMobileRef.current = false;
@@ -252,6 +256,7 @@ export function useAppDiscovery(): UseAppDiscoveryReturn {
         }
         return json.data as ForwardDeviceResult;
       } catch (err) {
+        console.error("Device forward failed:", err);
         setError(describeThrown(err, "Device forward failed"));
         return null;
       }
@@ -284,6 +289,7 @@ export function useAppDiscovery(): UseAppDiscoveryReturn {
     } catch (err) {
       // Don't blow away the previous list on a transient poll failure — just
       // surface the error for the UI. A later successful poll will replace it.
+      console.error("Failed to refresh registered apps:", err);
       setError(describeThrown(err, "Failed to refresh registered apps"));
     } finally {
       registeredInflightRef.current = false;
@@ -310,6 +316,7 @@ export function useAppDiscovery(): UseAppDiscoveryReturn {
         await refreshRegistered();
         return json.data as DiscoveredApp;
       } catch (err) {
+        console.error("App registration failed:", err);
         setError(describeThrown(err, "App registration failed"));
         return null;
       }
@@ -337,6 +344,7 @@ export function useAppDiscovery(): UseAppDiscoveryReturn {
         await refreshRegistered();
         return Boolean(json.data);
       } catch (err) {
+        console.error("App deregistration failed:", err);
         setError(describeThrown(err, "App deregistration failed"));
         return false;
       }

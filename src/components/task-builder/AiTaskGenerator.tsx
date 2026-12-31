@@ -105,6 +105,7 @@ export function AiTaskGenerator({
         setError(response.data?.error || response.message || "Failed to generate task");
       }
     } catch (err) {
+      console.error("handleGenerate failed:", err);
       setError(String(err));
     } finally {
       setIsGenerating(false);

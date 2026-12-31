@@ -143,7 +143,8 @@ function ScreenshotView({ screenshots }: { screenshots?: ScreenshotInfo[] }) {
         // eslint-disable-next-line react-hooks/set-state-in-effect -- sync derived from prop change
         setImageSrc(src);
         setImageError(false);
-      } catch {
+      } catch (err) {
+        console.error("Failed to show the screenshot:", err);
         setImageError(true);
       }
     } else {

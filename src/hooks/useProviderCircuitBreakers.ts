@@ -31,6 +31,7 @@ export function useProviderCircuitBreakers(): UseProviderCircuitBreakersResult {
       setStates(result);
       setError(null);
     } catch (e) {
+      console.error("Failed to load provider circuit states:", e);
       setError(describeThrown(e, "Failed to load provider circuit states"));
     } finally {
       setLoading(false);

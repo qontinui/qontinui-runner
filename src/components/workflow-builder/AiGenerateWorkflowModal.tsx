@@ -187,6 +187,7 @@ export function AiGenerateWorkflowModal({
         setError(data.error || "Failed to generate workflow. Please try again.");
       }
     } catch (err) {
+      console.error("Failed to generate workflow:", err);
       setError(describeThrown(err, "Failed to generate workflow"));
     } finally {
       setIsGenerating(false);

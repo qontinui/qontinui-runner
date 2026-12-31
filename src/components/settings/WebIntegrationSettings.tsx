@@ -1126,6 +1126,7 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
       if (isSignInCancelled(err)) {
         onLog("info", "Sign-in cancelled");
       } else {
+        console.error("handleCognitoConnect failed:", err);
         setConnectError(msg);
         onLog("error", `Connect failed: ${msg}`);
       }

@@ -248,6 +248,7 @@ export function usePlaywrightDataWithStatus(): {
       setData(parsed);
       setError(null);
     } catch (e) {
+      console.error("Failed to fetch Playwright data:", e);
       setError(describeThrown(e, "Failed to fetch Playwright data"));
       setData(DEFAULT_PLAYWRIGHT_DATA);
     } finally {

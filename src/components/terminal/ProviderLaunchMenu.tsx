@@ -53,6 +53,7 @@ export function ProviderLaunchMenu({
       setProfiles(roster);
       setRosterError(null);
     } catch (e) {
+      console.error("Could not read the CLI profiles:", e);
       setRosterError(describeThrown(e, "Could not read the CLI profiles"));
       return;
     }
@@ -68,6 +69,7 @@ export function ProviderLaunchMenu({
       } catch (e) {
         verdict = null;
         setAvailability((prev) => ({ ...prev, [profile.id]: null }));
+        console.error("Availability probe failed:", e);
         setProbeErrors((prev) => ({
           ...prev,
           [profile.id]: describeThrown(e, "Availability probe failed"),

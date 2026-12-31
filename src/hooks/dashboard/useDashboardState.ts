@@ -253,6 +253,7 @@ export function useDashboardState(): UseDashboardStateResult {
     try {
       await refreshTask();
     } catch (e) {
+      console.error("refresh failed:", e);
       setError(describeThrown(e, "Failed to refresh"));
     }
   }, [refreshTask]);

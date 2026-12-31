@@ -190,6 +190,7 @@ export function SessionBriefingPanel() {
     } catch (e) {
       // An unreachable local API is UNKNOWN, never "there is no briefing" —
       // say which it is rather than rendering an empty panel.
+      console.error("Failed to load session briefing:", e);
       setError(describeThrown(e, "Failed to load session briefing"));
       setData(null);
     } finally {

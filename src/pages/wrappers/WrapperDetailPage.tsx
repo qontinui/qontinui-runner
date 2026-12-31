@@ -68,6 +68,7 @@ export function WrapperDetailPage({
       setWrapper(w);
       setError(null);
     } catch (err) {
+      console.error("Failed to load wrapper:", err);
       setError(describeThrown(err, "Failed to load wrapper"));
     } finally {
       setLoading(false);
@@ -110,6 +111,7 @@ export function WrapperDetailPage({
       }
       await refreshStatus();
     } catch (err) {
+      console.error("Failed to start or stop wrapper:", err);
       setError(describeThrown(err, "Failed to start or stop wrapper"));
     } finally {
       setBusy(false);

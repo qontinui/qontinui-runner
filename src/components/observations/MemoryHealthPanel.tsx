@@ -83,6 +83,7 @@ export function MemoryHealthPanel() {
         if (logJson.success) setLog(logJson.data || []);
       }
     } catch (e) {
+      console.error("Failed to fetch memory health:", e);
       setError(describeThrown(e, "Failed to fetch memory health"));
     } finally {
       setIsLoading(false);
@@ -119,6 +120,7 @@ export function MemoryHealthPanel() {
         setError(json.error || "Consolidation failed");
       }
     } catch (e) {
+      console.error("Failed to trigger consolidation:", e);
       setError(describeThrown(e, "Failed to trigger consolidation"));
     } finally {
       setIsConsolidating(false);

@@ -179,6 +179,7 @@ export function useUIBridgeDiscovery(
       return result;
     } catch (err) {
       const message = describeThrown(err, "State discovery failed");
+      console.error("State discovery failed:", err);
       showToast?.(message, "error");
       console.warn("[useUIBridgeDiscovery]", message);
       return null;
@@ -226,6 +227,7 @@ export function useUIBridgeDiscovery(
         );
       } catch (err) {
         const message = describeThrown(err, "Failed to save config");
+        console.error("Failed to save config:", err);
         showToast?.(message, "error");
         console.warn("[useUIBridgeDiscovery] Config creation failed:", message);
         setIsSaving(false);

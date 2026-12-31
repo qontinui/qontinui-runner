@@ -776,6 +776,7 @@ function useSessionPermissions(sessionId: string) {
       .catch((e: unknown) => {
         if (disposed) return;
         setReadStatus("failed");
+        console.error("Pending permission read failed:", e);
         setReadError(describeThrown(e, "Pending permission read failed"));
       });
     return () => {
@@ -800,6 +801,7 @@ function useSessionPermissions(sessionId: string) {
         resolvedIdsRef.current.add(requestId);
         setRequests((list) => removePermissionRequest(list, requestId));
       } catch (e) {
+        console.error("Permission answer failed:", e);
         setAnswerError({ id: requestId, error: describeThrown(e, "Permission answer failed") });
       } finally {
         setBusyIds((ids) => {

@@ -493,6 +493,7 @@ export function GlobalIssuesPanel() {
       setLoadedFilters(requested);
     } catch (err) {
       if (seq !== loadSeqRef.current) return;
+      console.error("Failed to load known issues:", err);
       setError(describeThrown(err, "Failed to load known issues"));
     } finally {
       if (seq === loadSeqRef.current) setIsLoading(false);
@@ -560,6 +561,7 @@ export function GlobalIssuesPanel() {
         setShowForm(false);
         await loadIssues();
       } catch (err) {
+        console.error("Failed to create known issue:", err);
         setError(describeThrown(err, "Failed to create known issue"));
       }
     },
@@ -572,6 +574,7 @@ export function GlobalIssuesPanel() {
         await invoke("resolve_known_issue", { id, resolution: "Resolved from Specs page" });
         await loadIssues();
       } catch (err) {
+        console.error("Failed to resolve known issue:", err);
         setError(describeThrown(err, "Failed to resolve known issue"));
       }
     },
@@ -589,6 +592,7 @@ export function GlobalIssuesPanel() {
         });
         await loadIssues();
       } catch (err) {
+        console.error("Failed to delete known issue:", err);
         setError(describeThrown(err, "Failed to delete known issue"));
       }
     },
@@ -650,6 +654,7 @@ export function GlobalIssuesPanel() {
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
     } catch (err) {
+      console.error("Failed to export known issues:", err);
       setError(describeThrown(err, "Failed to export known issues"));
     }
   }, [statusFilter, categoryFilter]);
@@ -670,6 +675,7 @@ export function GlobalIssuesPanel() {
         setTimeout(() => setSuccessMessage(null), 5000);
         await loadIssues();
       } catch (err) {
+        console.error("Failed to import known issues:", err);
         setError(describeThrown(err, "Failed to import known issues"));
       } finally {
         if (fileInputRef.current) {

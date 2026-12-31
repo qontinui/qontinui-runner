@@ -33,6 +33,7 @@ export function useKnownIssues() {
       return result;
     } catch (err) {
       const msg = describeThrown(err, "Failed to list known issues");
+      console.error("Failed to list known issues:", err);
       setError(msg);
       return [];
     } finally {
@@ -52,6 +53,7 @@ export function useKnownIssues() {
       return result;
     } catch (err) {
       const msg = describeThrown(err, "Failed to find issues for spec");
+      console.error("Failed to find issues for spec:", err);
       setError(msg);
       return [];
     } finally {
@@ -68,6 +70,7 @@ export function useKnownIssues() {
       return result;
     } catch (err) {
       const msg = describeThrown(err, "Failed to create known issue");
+      console.error("Failed to create known issue:", err);
       setError(msg);
       throw new Error(msg, { cause: err });
     }
@@ -83,6 +86,7 @@ export function useKnownIssues() {
       return result;
     } catch (err) {
       const msg = describeThrown(err, "Failed to update known issue");
+      console.error("Failed to update known issue:", err);
       setError(msg);
       throw new Error(msg, { cause: err });
     }
@@ -94,6 +98,7 @@ export function useKnownIssues() {
       setIssues((prev) => prev.filter((i) => i.id !== id));
     } catch (err) {
       const msg = describeThrown(err, "Failed to delete known issue");
+      console.error("Failed to delete known issue:", err);
       setError(msg);
       throw new Error(msg, { cause: err });
     }
@@ -110,6 +115,7 @@ export function useKnownIssues() {
       );
     } catch (err) {
       const msg = describeThrown(err, "Failed to resolve known issue");
+      console.error("Failed to resolve known issue:", err);
       setError(msg);
       throw new Error(msg, { cause: err });
     }
@@ -122,6 +128,7 @@ export function useKnownIssues() {
       return result;
     } catch (err) {
       const msg = describeThrown(err, "Failed to load pattern templates");
+      console.error("Failed to load pattern templates:", err);
       setError(msg);
       return [];
     }

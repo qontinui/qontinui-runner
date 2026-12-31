@@ -82,6 +82,7 @@ export function useWrapperTools(enabled: boolean = true): UseWrapperToolsResult 
       // item 10) — including transports whose every dispatch fails.
       setWrappers((await listWrappers()).filter(isWrapperToolEligible));
     } catch (e) {
+      console.error("Failed to list wrappers:", e);
       setError(describeThrown(e, "Failed to list wrappers"));
       setWrappers([]);
     } finally {

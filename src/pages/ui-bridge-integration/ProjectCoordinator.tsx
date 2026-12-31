@@ -453,6 +453,7 @@ export function ProjectCoordinator({
         // CustomEvents we subscribed to in the useEffect above.
       } catch (err) {
         if (runIdRef.current !== myRun) return;
+        console.error("Integration failed:", err);
         setErrorMessage(describeThrown(err, "Integration failed"));
         setPhase("failed");
       }

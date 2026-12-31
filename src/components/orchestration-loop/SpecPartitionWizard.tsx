@@ -148,6 +148,7 @@ export function SpecPartitionWizard({ onClose, onLaunched }: SpecPartitionWizard
       await invoke("start_multi_orchestration_loop", { config: result.multiLoopConfig });
       onLaunched();
     } catch (e) {
+      console.error("handleLaunch failed:", e);
       setError(String(e));
       setStep("preview");
     }

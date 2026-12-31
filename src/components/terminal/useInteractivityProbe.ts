@@ -74,6 +74,7 @@ export function useInteractivityProbe(
           // view): already measured, not a failure — clear any stale error
           // exactly as a success does, and re-read what was filed.
           if (String(err).startsWith("remote_interactivity_probe:throttled:")) {
+            console.error("useInteractivityProbe failed:", err);
             setErrors((prev) => withoutDevice(prev, device));
             onSweptRef.current();
             continue;

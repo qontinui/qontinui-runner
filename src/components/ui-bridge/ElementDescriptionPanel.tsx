@@ -645,6 +645,7 @@ export function ElementDescriptionPanel({
         });
       }
     } catch (err) {
+      console.error("Failed to generate AI description:", err);
       setAiError(describeThrown(err, "Failed to generate AI description"));
     } finally {
       setIsGeneratingAi(false);
@@ -816,9 +817,17 @@ export function ElementDescriptionPanel({
       const file = (e.target as HTMLInputElement).files?.[0];
       if (!file) return;
 
+      let store: ReturnType<typeof ElementDescriptionService.parseExport>;
       try {
-        const text = await file.text();
-        ElementDescriptionService.importFromJson(text, true);
+        store = ElementDescriptionService.parseExport(await file.text());
+        // eslint-disable-next-line no-restricted-syntax -- it only checks what the person gave us
+      } catch (err) {
+        setAiError(describeThrown(err, "This file holds no descriptions"));
+        return;
+      }
+
+      try {
+        ElementDescriptionService.importStore(store, true);
 
         // Reload descriptions for current page
         if (pageContext?.url) {
@@ -839,6 +848,7 @@ export function ElementDescriptionPanel({
           aiDescriptions: stats.aiDescriptions,
         });
       } catch (err) {
+        console.error("Failed to import descriptions:", err);
         setAiError(describeThrown(err, "Failed to import descriptions"));
       }
     };

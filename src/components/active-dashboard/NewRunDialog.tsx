@@ -114,6 +114,7 @@ export function NewRunDialog({ open, onClose, onSuccess }: NewRunDialogProps) {
 
       onClose();
     } catch (err) {
+      console.error("Failed to create bridge:", err);
       setError(describeThrown(err, "Failed to create bridge"));
     } finally {
       setIsLoading(false);

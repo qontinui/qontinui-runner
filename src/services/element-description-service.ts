@@ -277,45 +277,41 @@ export const ElementDescriptionService = {
   /**
    * Import descriptions from JSON
    */
-  importFromJson(json: string, merge: boolean = true): number {
-    try {
-      const imported = JSON.parse(json) as DescriptionStore;
-
-      if (!imported.version || !imported.pages) {
-        throw new Error("Invalid description store format");
-      }
-
-      if (merge) {
-        const current = loadStore();
-        // Merge imported pages into current
-        for (const [pageKey, pageData] of Object.entries(imported.pages)) {
-          if (!current.pages[pageKey]) {
-            current.pages[pageKey] = pageData;
-          } else {
-            // Merge descriptions, newer wins
-            for (const [elemId, desc] of Object.entries(pageData.descriptions)) {
-              const existing = current.pages[pageKey].descriptions[elemId];
-              if (!existing || desc.generatedAt > existing.generatedAt) {
-                current.pages[pageKey].descriptions[elemId] = desc;
-              }
+  importStore(imported: DescriptionStore, merge: boolean = true): number {
+    if (merge) {
+      const current = loadStore();
+      // Merge imported pages into current
+      for (const [pageKey, pageData] of Object.entries(imported.pages)) {
+        if (!current.pages[pageKey]) {
+          current.pages[pageKey] = pageData;
+        } else {
+          // Merge descriptions, newer wins
+          for (const [elemId, desc] of Object.entries(pageData.descriptions)) {
+            const existing = current.pages[pageKey].descriptions[elemId];
+            if (!existing || desc.generatedAt > existing.generatedAt) {
+              current.pages[pageKey].descriptions[elemId] = desc;
             }
-            current.pages[pageKey].lastUpdated = Math.max(
-              current.pages[pageKey].lastUpdated,
-              pageData.lastUpdated,
-            );
           }
+          current.pages[pageKey].lastUpdated = Math.max(
+            current.pages[pageKey].lastUpdated,
+            pageData.lastUpdated,
+          );
         }
-        saveStore(current);
-        return Object.keys(imported.pages).length;
-      } else {
-        // Replace entire store
-        saveStore(imported);
-        return Object.keys(imported.pages).length;
       }
-    } catch (e) {
-      console.error("[ElementDescriptionService] Failed to import:", e);
-      throw e;
+      saveStore(current);
+      return Object.keys(imported.pages).length;
+    } else {
+      // Replace entire store
+      saveStore(imported);
+      return Object.keys(imported.pages).length;
     }
+  },
+
+  /** Read an exported file. Throws when it is none. */
+  parseExport(json: string): DescriptionStore {
+    const store = JSON.parse(json) as DescriptionStore;
+    if (!store?.version || !store.pages) throw new Error("Invalid description store format");
+    return store;
   },
 
   /**

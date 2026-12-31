@@ -74,6 +74,7 @@ export function useRunnerCrud<T extends { id: string }>(
       const result = await apiRequest<T[]>("GET", resourcePath);
       setItems(result || []);
     } catch (err) {
+      console.error("Failed to load items:", err);
       setError(describeThrown(err, "Failed to load items"));
     } finally {
       setLoading(false);
@@ -91,6 +92,7 @@ export function useRunnerCrud<T extends { id: string }>(
         }
         return result;
       } catch (err) {
+        console.error("Failed to create item:", err);
         setError(describeThrown(err, "Failed to create item"));
         return null;
       } finally {
@@ -111,6 +113,7 @@ export function useRunnerCrud<T extends { id: string }>(
         }
         return result;
       } catch (err) {
+        console.error("Failed to update item:", err);
         setError(describeThrown(err, "Failed to update item"));
         return null;
       } finally {
@@ -129,6 +132,7 @@ export function useRunnerCrud<T extends { id: string }>(
         setItems((prev) => prev.filter((item) => item.id !== id));
         return true;
       } catch (err) {
+        console.error("Failed to delete item:", err);
         setError(describeThrown(err, "Failed to delete item"));
         return false;
       } finally {
@@ -146,6 +150,7 @@ export function useRunnerCrud<T extends { id: string }>(
         const result = await apiRequest<unknown>("POST", `${resourcePath}/${id}/${action}`);
         return result;
       } catch (err) {
+        console.error(`Failed to run ${action}:`, err);
         setError(describeThrown(err, `Failed to run ${action}`));
         return null;
       } finally {

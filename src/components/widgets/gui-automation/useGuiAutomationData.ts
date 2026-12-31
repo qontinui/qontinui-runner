@@ -96,6 +96,7 @@ export function useGuiAutomationData(): GuiAutomationData {
     try {
       await Promise.all([fetchActionLog(), fetchScreenshots()]);
     } catch (e) {
+      console.error("Failed to fetch GUI automation data:", e);
       setError(describeThrown(e, "Failed to fetch GUI automation data"));
     } finally {
       setIsLoading(false);

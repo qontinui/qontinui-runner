@@ -137,6 +137,7 @@ export function useAnalysis({
         return { ok: false, message };
       } catch (err) {
         const message = describeThrown(err, "Analysis failed");
+        console.error("Analysis failed:", err);
         setAnalysisError(message);
         return { ok: false, message };
       } finally {

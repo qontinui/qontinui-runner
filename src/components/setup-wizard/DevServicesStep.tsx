@@ -114,6 +114,7 @@ export function DevServicesStep({ alreadySelectedConfigs, onNext, onBack }: DevS
       });
       onNext();
     } catch (err) {
+      console.error("handleContinue failed:", err);
       setError(String(err));
       setSaving(false);
     }

@@ -59,6 +59,7 @@ export function InstalledTab({
       setError(null);
     } catch (err) {
       if (!mountedRef.current) return;
+      console.error("Failed to load wrappers:", err);
       setError(describeThrown(err, "Failed to load wrappers"));
     } finally {
       if (mountedRef.current) setLoading(false);
@@ -108,6 +109,7 @@ export function InstalledTab({
     try {
       await startWrapper(id);
     } catch (err) {
+      console.error("Failed to start wrapper:", err);
       setError(describeThrown(err, "Failed to start wrapper"));
     } finally {
       setBusyFor(id, false);
@@ -121,6 +123,7 @@ export function InstalledTab({
     try {
       await stopWrapper(id);
     } catch (err) {
+      console.error("Failed to stop wrapper:", err);
       setError(describeThrown(err, "Failed to stop wrapper"));
     } finally {
       setBusyFor(id, false);
@@ -136,6 +139,7 @@ export function InstalledTab({
         await updateWrapper(id);
         await loadWrappers();
       } catch (err) {
+        console.error("Failed to update wrapper:", err);
         setError(describeThrown(err, "Failed to update wrapper"));
       } finally {
         setBusyFor(id, false);
@@ -160,6 +164,7 @@ export function InstalledTab({
         await uninstallWrapper(id);
         await loadWrappers();
       } catch (err) {
+        console.error("Failed to uninstall wrapper:", err);
         setError(describeThrown(err, "Failed to uninstall wrapper"));
       } finally {
         setBusyFor(id, false);

@@ -217,6 +217,7 @@ function PlacementEditor({ draft, onChange, monitors, onLog }: PlacementEditorPr
           setPreviewError(null);
         } catch (err) {
           setPreview(null);
+          console.error("PlacementEditor failed:", err);
           setPreviewError(String(err));
         }
       })();
