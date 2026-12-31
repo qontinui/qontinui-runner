@@ -230,7 +230,7 @@ async fn look(here: &Here, tab: &Tab, until: Instant) -> Option<Seen> {
     };
     let at_work = async {
         let round = Round::take(here, from_ref(tab), HashMap::new(), false, None).await?;
-        Some(round.at_work(tab).await)
+        Some(round.at_work(tab, None).await)
     };
     let pull_requests = ci::READINGS.ask_now(id, now, left, ci::read(id, tab.home.scope));
     let gates = gates::read(id, tab.home.scope, left);
@@ -265,11 +265,13 @@ async fn look(here: &Here, tab: &Tab, until: Instant) -> Option<Seen> {
         question: coord::question(&row),
         messages: coord::messages(&row),
     });
+    let read = activity.as_ref().ok();
+    let opened = read.and_then(|activity| activity.transcript.last_turn_opened);
     Some(Seen {
         now,
         turn: Turn {
             running: at_work.in_a_turn,
-            opened: turn_opened(activity.as_ref().ok()),
+            opened,
         },
         an_agent_runs: activity.as_ref().is_ok_and(Activity::has_an_agent),
         things,
@@ -347,16 +349,21 @@ async fn what_next(round: &Round, tab: &Tab, report: &Refused, row: &SessionRow)
     let AtWork {
         in_a_turn,
         activity,
-    } = round.at_work(tab).await;
+    } = round.at_work(tab, Some(report.at)).await;
+    let last_turn_opened = match activity {
+        Ok(activity) => Read::Known(activity.transcript.last_turn_opened),
+        Err(_) => Read::Unread,
+    };
     let id = tab.claude_session_id();
-    report.next(&since(id, row, in_a_turn, activity.ok().as_ref()))
+    report.next(&since(id, row, in_a_turn, last_turn_opened))
 }
 
-fn turn_opened(activity: Option<&Activity>) -> Option<Ms> {
-    activity.and_then(|activity| activity.transcript.last_turn_opened)
-}
-
-fn since(id: &str, row: &SessionRow, in_a_turn: Read<bool>, activity: Option<&Activity>) -> Since {
+fn since(
+    id: &str,
+    row: &SessionRow,
+    in_a_turn: Read<bool>,
+    last_turn_opened: Read<Option<Ms>>,
+) -> Since {
     let (finish, taken_back) = state::with(|s| {
         let kept = s.memory.sessions.get(id);
         kept.map_or((None, None), |kept| (kept.finish, kept.taken_back))
@@ -374,7 +381,7 @@ fn since(id: &str, row: &SessionRow, in_a_turn: Read<bool>, activity: Option<&Ac
             Read::Unread => Read::Unread,
         },
         in_a_turn,
-        last_turn_opened: turn_opened(activity),
+        last_turn_opened,
     }
 }
 

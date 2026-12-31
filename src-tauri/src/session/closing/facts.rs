@@ -213,10 +213,11 @@ impl Round {
         }
     }
 
-    /// What the session is doing now, whether or not it has finished.
-    pub async fn at_work(&self, tab: &Tab) -> AtWork {
+    /// What the session is doing now, whether or not it has finished. `since`: the
+    /// reading has to show whether another turn was opened after that time.
+    pub async fn at_work(&self, tab: &Tab, since: Option<Ms>) -> AtWork {
         let pane = tab.root().and_then(|root| self.panes.get(&root));
-        let activity = self.activity(tab, None, process_started(pane)).await;
+        let activity = self.activity(tab, since, process_started(pane)).await;
         let turn_ended = activity.as_ref().ok().map(|a| a.transcript.turn_ended);
         let exited = tab.session.has_really_exited();
         AtWork {
