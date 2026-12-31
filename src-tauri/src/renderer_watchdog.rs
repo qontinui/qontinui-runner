@@ -1384,8 +1384,78 @@ impl ShadowReporter {
     }
 }
 
+/// When the last hourly reading was logged. Every other record of a sample is a
+/// DEBUG line, a breach, or a latest value that the next sample overwrites, so
+/// this line is the only series the ceilings can be calibrated from.
+#[derive(Debug, Default)]
+struct HourlyReadings {
+    last: Option<Instant>,
+    last_partial: Option<Instant>,
+}
+
+const READING_EVERY: Duration = Duration::from_secs(60 * 60);
+
+impl HourlyReadings {
+    /// Whether to log this sample; call it for every sample in the ring. One
+    /// with an unreadable process understates the total, so it is no reading;
+    /// it does not use up the hour either, and the next complete sample is
+    /// logged instead.
+    fn observe(&mut self, snapshot: &Snapshot, now: Instant) -> bool {
+        if snapshot.unreadable_processes > 0 {
+            self.last_partial = Some(now);
+            return false;
+        }
+        let due = self
+            .last
+            .is_none_or(|at| now.duration_since(at) >= READING_EVERY);
+        if snapshot.processes.is_empty() || !due {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+
+    /// [`slope_mb_per_min`], or `None` when a partial sample lies inside
+    /// `window`: its low total bends the slope, and the line would not show it.
+    fn slope(&self, ring: &VecDeque<Sample>, window: Duration, now: Instant) -> Option<f64> {
+        if self
+            .last_partial
+            .is_some_and(|at| now.duration_since(at) <= window)
+        {
+            return None;
+        }
+        slope_mb_per_min(ring, window)
+    }
+}
+
+/// Age in seconds of process `pid`. Windows samples carry no start time, so
+/// there it counts from when the watchdog first saw the process. `None` when
+/// neither is known.
+fn process_age_secs(
+    snapshot: &Snapshot,
+    details: &[ProcessDetail],
+    pid: u32,
+    now_unix_ms: u64,
+) -> Option<u64> {
+    let started = details
+        .iter()
+        .find(|d| d.pid == pid)
+        .map(|d| d.started_unix_ms);
+    let first_seen = || {
+        // On Linux an unknown start is recorded as "first seen now".
+        cfg!(windows)
+            .then(|| snapshot.processes.iter().find(|p| p.pid == pid))
+            .flatten()
+            .map(|p| p.first_seen_unix_ms)
+    };
+    started
+        .or_else(first_seen)
+        .map(|at| now_unix_ms.saturating_sub(at) / 1000)
+}
+
 async fn run(app: AppHandle, cfg: WatchdogConfig, armed: bool) {
     let mut shadow = ShadowReporter::default();
+    let mut readings = HourlyReadings::default();
     let mut ring: VecDeque<Sample> = VecDeque::with_capacity(cfg.ring_capacity());
     let mut governor = HealGovernor::default();
     // Set once the ladder tells us this runner has no webview to heal
@@ -1437,6 +1507,24 @@ async fn run(app: AppHandle, cfg: WatchdogConfig, armed: bool) {
             breach = breach.map(|b| b.as_str()).unwrap_or("none"),
             "renderer_watchdog: sample"
         );
+
+        if readings.observe(&snapshot, now) {
+            let worst = snapshot.worst_renderer();
+            let worst_age =
+                worst.and_then(|(pid, _)| process_age_secs(&snapshot, &details, pid, unix_ms()));
+            // A field that is `None` is left out of the line.
+            info!(
+                armed,
+                total_ws_bytes = snapshot.total_bytes,
+                worst_renderer_pid = worst.map(|(pid, _)| pid),
+                worst_renderer_bytes = worst.map(|(_, bytes)| bytes),
+                worst_renderer_age_secs = worst_age,
+                fast_slope_mb_per_min = readings.slope(&ring, cfg.window, now),
+                slow_slope_mb_per_min = readings.slope(&ring, cfg.slow_window, now),
+                breach = breach.map(|b| b.as_str()).unwrap_or("none"),
+                "renderer_watchdog: hourly reading"
+            );
+        }
 
         if !armed {
             if shadow.observe(breach.is_some(), now) {
@@ -2753,6 +2841,99 @@ mod tests {
         assert!(armed.contains("governor.decide("));
         assert!(branch.trim_end().ends_with("continue;\n        }"));
         assert!(!branch.contains("heal(") && !branch.contains("trigger_ui_recovery"));
+    }
+
+    /// A sample of one renderer, with `unreadable` further processes missed.
+    fn one_renderer(unreadable: u32) -> Snapshot {
+        Snapshot {
+            total_bytes: 1024,
+            processes: vec![ProcessSample {
+                pid: 7,
+                kind: WebViewProcessKind::Renderer,
+                working_set_bytes: 1024,
+                first_seen_unix_ms: 0,
+            }],
+            own_process_bytes: 0,
+            unreadable_processes: unreadable,
+        }
+    }
+
+    #[test]
+    fn a_reading_is_logged_at_most_once_an_hour() {
+        let t0 = Instant::now();
+        let sample = one_renderer(0);
+        let mut r = HourlyReadings::default();
+        assert!(r.observe(&sample, t0), "the first sample is a reading");
+        assert!(!r.observe(&sample, t0 + Duration::from_secs(30)));
+        assert!(!r.observe(&sample, t0 + READING_EVERY - Duration::from_secs(1)));
+        assert!(r.observe(&sample, t0 + READING_EVERY));
+        assert!(
+            !r.observe(&sample, t0 + READING_EVERY + Duration::from_secs(30)),
+            "the hour runs from the last line, not the first"
+        );
+        assert!(r.observe(&sample, t0 + READING_EVERY * 2));
+    }
+
+    #[test]
+    fn an_unreadable_sample_is_no_reading_and_does_not_use_up_the_hour() {
+        let t0 = Instant::now();
+        let mut r = HourlyReadings::default();
+        assert!(!r.observe(&Snapshot::default(), t0), "nothing was read");
+        assert!(!r.observe(&one_renderer(1), t0), "the total is too low");
+        assert!(r.observe(&one_renderer(0), t0 + Duration::from_secs(30)));
+    }
+
+    /// Calibration needs the series from runners that never heal, so the line
+    /// comes before the loop asks whether it is armed.
+    #[test]
+    fn a_reading_is_logged_armed_or_not() {
+        let src = include_str!("renderer_watchdog.rs");
+        let body = src.split("async fn run(").nth(1).expect("run exists");
+        let (before, _) = body.split_once("if !armed {").expect("shadow branch");
+        assert!(!before.contains("if armed"));
+        let (_, block) = before
+            .split_once("if readings.observe(&snapshot, now) {")
+            .expect("the reading is taken before the shadow branch");
+        let (_, call) = block.split_once("info!(").expect("at INFO");
+        let message = "\"renderer_watchdog: hourly reading\"";
+        let (fields, _) = call.split_once(message).expect("the message");
+        assert!(!fields.contains(");"), "message of that same info! call");
+    }
+
+    #[test]
+    fn a_slope_over_a_partial_sample_is_not_logged() {
+        let cfg = WatchdogConfig::default();
+        let t0 = Instant::now();
+        let mut r = HourlyReadings::default();
+        let mut ring = VecDeque::new();
+        for i in 0..=20 {
+            push_sample(&mut ring, &cfg, t0 + cfg.window / 20 * i, 1024);
+        }
+        let now = t0 + cfg.window;
+        assert!(r.slope(&ring, cfg.window, now).is_some());
+        assert!(!r.observe(&one_renderer(1), t0 + cfg.window / 2));
+        assert!(r.slope(&ring, cfg.window, now).is_none());
+        let past = t0 + cfg.window * 2;
+        for i in 1..=20 {
+            push_sample(&mut ring, &cfg, now + cfg.window / 20 * i, 1024);
+        }
+        assert!(r.slope(&ring, cfg.window, past).is_some(), "it has left");
+    }
+
+    #[test]
+    fn the_age_comes_from_the_start_time_and_on_windows_else_from_first_seen() {
+        let details = [ProcessDetail {
+            pid: 7,
+            started_unix_ms: 1_000,
+            cpu_pct: None,
+        }];
+        let sample = one_renderer(0);
+        assert_eq!(process_age_secs(&sample, &details, 7, 61_000), Some(60));
+        assert_eq!(
+            process_age_secs(&sample, &[], 7, 61_000),
+            cfg!(windows).then_some(61)
+        );
+        assert_eq!(process_age_secs(&sample, &details, 8, 61_000), None);
     }
 
     #[test]
