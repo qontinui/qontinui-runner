@@ -37,8 +37,10 @@ static WORDS: LazyLock<Regex> = LazyLock::new(|| {
 const CALLS: usize = 64;
 /// How long a description may get.
 const WHAT: usize = 100;
-/// How many transcripts are remembered.
-const KEPT: usize = 256;
+/// How many transcripts are remembered. Each pass reads that of every finished
+/// tab, and there can be some hundreds. With one more than this it would read all
+/// of them from their beginning, every time.
+const KEPT: usize = 1024;
 
 /// A command or a monitor in the background.
 #[derive(Debug, Clone, PartialEq, Eq)]
