@@ -181,9 +181,12 @@ pub const RELAY_ALLOWED: &[(&str, &str)] = &[
     // text that can hold inline secrets, and no web reader uses them. What
     // crosses is each app's id, display name, `repo_root` (a local filesystem
     // path), `ui_bridge_url`, timestamps, thresholds, `auth_required` and
-    // `update_strategy`. The single-app read `GET /apps/{app_id}` answers with
-    // the full record, and `POST /apps` and `PATCH /apps/{app_id}` set the
-    // commands the auto-fresh engine runs. All of them, and `DELETE`, stay off.
+    // `update_strategy`; when the read fails, the database's error text. The
+    // name and URL are whatever the app registered. A runner on a shared
+    // database lists every app registered there. No client relays the
+    // single-app read `GET /apps/{app_id}`, and `POST /apps` and
+    // `PATCH /apps/{app_id}` set the commands the auto-fresh engine runs. All
+    // of them, and `DELETE`, stay off.
     ("GET", "/apps"),
     ("GET", "/apps/{app_id}/spec/list"),
     ("GET", "/apps/{app_id}/spec/graph"),
@@ -1056,11 +1059,21 @@ pub(crate) mod tests {
     /// The app list relays as a GET in every spelling that normalises to it,
     /// and nothing beside it does. `POST /apps` and `PATCH /apps/{app_id}` set
     /// the commands the runner's auto-fresh engine runs, so opening either
-    /// would hand a remote caller a shell; `GET /apps/{app_id}` answers with
-    /// the full record, commands included.
+    /// would hand a remote caller a shell. A segment that decodes to blanks or
+    /// separators is dropped (`/apps/%20`), so it is judged as the list;
+    /// `spec_api::apps::handle_get_app`, where it arrives, withholds the
+    /// commands too.
     #[test]
     fn the_app_list_relays_as_a_get_and_opens_nothing_beside_it() {
-        for path in ["/apps", "/apps/", "//apps", "/APPS", "/apps?x=1", "/%61pps"] {
+        for path in [
+            "/apps",
+            "/apps/",
+            "//apps",
+            "/APPS",
+            "/apps?x=1",
+            "/%61pps",
+            "/apps/%20",
+        ] {
             assert_eq!(
                 relay_path_verdict("GET", path),
                 RelayPathVerdict::Allow,
