@@ -56,7 +56,7 @@
         }
       ],
       "category": "element-presence",
-      "description": "Header with overall scheduler status (Running/Paused) and running-task count. Three sub-tabs (Scheduled / History / Settings) and an Auto-Fix shortcut. The Scheduled sub-tab shows the task inventory with per-task next-run, enable toggle, run-now, edit, and delete actions.",
+      "description": "Header with overall scheduler status (Running/Paused) and running-task count. Three sub-tabs (Scheduled / History / Settings). The Scheduled sub-tab shows the task inventory with per-task next-run, enable toggle, run-now, edit, and delete actions.",
       "id": "scheduler-overview",
       "name": "Scheduler Status and Task Inventory",
       "source": "migrated"
@@ -113,27 +113,10 @@
             "label": "Required element for Task Creation and Lifecycle",
             "type": "search"
           }
-        },
-        {
-          "assertionType": "exists",
-          "category": "element-presence",
-          "description": "Required element 3 for state Task Creation and Lifecycle",
-          "enabled": true,
-          "id": "scheduler-task-management-elem-3",
-          "reviewed": false,
-          "severity": "critical",
-          "source": "ai-generated",
-          "target": {
-            "criteria": {
-              "textContent": "Auto-Fix"
-            },
-            "label": "Required element for Task Creation and Lifecycle",
-            "type": "search"
-          }
         }
       ],
       "category": "element-presence",
-      "description": "Users can create new tasks via the New Task button, edit existing tasks, run them on-demand via Run Now, toggle their enabled state, or delete them. Each row in the task list shows: task name, task-type label (e.g. 'Workflow', 'Prompt', 'Remote agent'), schedule expression, next-run delta, and per-task action buttons. The Auto-Fix Now button at the top triggers the auto-fix run outside any schedule.",
+      "description": "Users can create new tasks via the New Task button, edit existing tasks, run them on-demand via Run Now, toggle their enabled state, or delete them. Each row in the task list shows: task name, task-type label (e.g. 'Workflow', 'Prompt', 'Remote agent'), schedule expression, next-run delta, and per-task action buttons.",
       "id": "scheduler-task-management",
       "name": "Task Creation and Lifecycle",
       "source": "migrated"
@@ -602,7 +585,7 @@
   "stateMachine": {
     "states": [
       {
-        "description": "Header with overall scheduler status (Running/Paused) and running-task count. Three sub-tabs (Scheduled / History / Settings) and an Auto-Fix shortcut. The Scheduled sub-tab shows the task inventory with per-task next-run, enable toggle, run-now, edit, and delete actions.",
+        "description": "Header with overall scheduler status (Running/Paused) and running-task count. Three sub-tabs (Scheduled / History / Settings). The Scheduled sub-tab shows the task inventory with per-task next-run, enable toggle, run-now, edit, and delete actions.",
         "elements": [
           {
             "textContent": "Scheduled Tasks"
@@ -620,13 +603,10 @@
         "transitions": []
       },
       {
-        "description": "Users can create new tasks via the New Task button, edit existing tasks, run them on-demand via Run Now, toggle their enabled state, or delete them. Each row in the task list shows: task name, task-type label (e.g. 'Workflow', 'Prompt', 'Remote agent'), schedule expression, next-run delta, and per-task action buttons. The Auto-Fix Now button at the top triggers the auto-fix run outside any schedule.",
+        "description": "Users can create new tasks via the New Task button, edit existing tasks, run them on-demand via Run Now, toggle their enabled state, or delete them. Each row in the task list shows: task name, task-type label (e.g. 'Workflow', 'Prompt', 'Remote agent'), schedule expression, next-run delta, and per-task action buttons.",
         "elements": [
           {
             "textContent": "New Task"
-          },
-          {
-            "textContent": "Auto-Fix"
           }
         ],
         "id": "scheduler-task-management",

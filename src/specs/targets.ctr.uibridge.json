@@ -2713,24 +2713,6 @@
       "version": 1
     },
     {
-      "logicalName": "fix-errors-button",
-      "selectors": [
-        {
-          "strategy": "search",
-          "value": {
-            "textContent": "Fix"
-          },
-          "priority": 0,
-          "confidence": 0.8
-        }
-      ],
-      "metadata": {
-        "component": "ErrorMonitorTab",
-        "description": "Users can generate automated fix workflows from detected errors, leveraging the AI system to propose and execute remediation steps for recurring or complex error patterns"
-      },
-      "version": 1
-    },
-    {
       "logicalName": "error-item-with-log-source-metadata",
       "selectors": [
         {
@@ -4995,24 +4977,6 @@
       "version": 1
     },
     {
-      "logicalName": "auto-fix-toggle",
-      "selectors": [
-        {
-          "strategy": "search",
-          "value": {
-            "textContent": "Auto-Fix"
-          },
-          "priority": 0,
-          "confidence": 0.8
-        }
-      ],
-      "metadata": {
-        "component": "ExecutionReport",
-        "description": "The user can toggle an auto-fix setting that enables or disables AI-driven automatic fixing of eligible findings, giving them control over whether the system proactively resolves issues"
-      },
-      "version": 1
-    },
-    {
       "logicalName": "fix-all-button",
       "selectors": [
         {
@@ -6329,24 +6293,6 @@
       "metadata": {
         "component": "SchedulerTab",
         "description": "Users can enable or disable individual scheduled tasks without deleting them, temporarily pausing specific recurring executions while keeping their configuration for future reactivation"
-      },
-      "version": 1
-    },
-    {
-      "logicalName": "auto-fix-trigger-button",
-      "selectors": [
-        {
-          "strategy": "search",
-          "value": {
-            "textContent": "Auto-Fix"
-          },
-          "priority": 0,
-          "confidence": 0.8
-        }
-      ],
-      "metadata": {
-        "component": "SchedulerTab",
-        "description": "Users can trigger the Auto-Fix mechanism immediately to run automated remediation outside the normal schedule, useful when errors are detected and immediate action is needed"
       },
       "version": 1
     },

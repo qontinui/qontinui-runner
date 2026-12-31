@@ -31,8 +31,6 @@ use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 pub struct GeneralSettingsPayload {
     pub auto_load_last_config: bool,
     pub include_summary_step_by_default: bool,
-    pub preflight_check_enabled: bool,
-    pub session_auto_fix_on_failure: bool,
     /// `Settings.report_pressure_stops` (plan
     /// `2026-11-24-pressure-stops-record-box-stats-in-coord`). Optional on PUT:
     /// absent leaves the stored value alone, so a client that predates the
@@ -89,8 +87,6 @@ async fn get_general_settings(
         GeneralSettingsPayload {
             auto_load_last_config: s.auto_load_last_config,
             include_summary_step_by_default: s.include_summary_step_by_default,
-            preflight_check_enabled: s.preflight_check_enabled,
-            session_auto_fix_on_failure: s.session_auto_fix_on_failure,
             // `null` when the settings file could not be read authoritatively
             // (UNKNOWN), never the placeholder default.
             report_pressure_stops: settings::get_report_pressure_stops(),
@@ -116,8 +112,6 @@ async fn save_general_settings(
         settings::update_settings(|s| {
             s.auto_load_last_config = payload.auto_load_last_config;
             s.include_summary_step_by_default = payload.include_summary_step_by_default;
-            s.preflight_check_enabled = payload.preflight_check_enabled;
-            s.session_auto_fix_on_failure = payload.session_auto_fix_on_failure;
             if let Some(report) = payload.report_pressure_stops {
                 s.report_pressure_stops = report;
             }
@@ -1663,5 +1657,18 @@ mod tests {
             merge_json_patch_keep_absent(json!({"a": {"b": 1}}), json!({"a": 7})),
             json!({"a": 7})
         );
+    }
+
+    /// Released clients still send the two switches nothing ever read.
+    #[test]
+    fn a_general_save_with_the_two_removed_switches_is_accepted() {
+        let body = json!({
+            "auto_load_last_config": true,
+            "include_summary_step_by_default": false,
+            "preflight_check_enabled": false,
+            "session_auto_fix_on_failure": false
+        });
+        let saved: GeneralSettingsPayload = serde_json::from_value(body).unwrap();
+        assert!(saved.auto_load_last_config && !saved.include_summary_step_by_default);
     }
 }

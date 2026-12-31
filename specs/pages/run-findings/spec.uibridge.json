@@ -143,24 +143,7 @@
         {
           "assertionType": "exists",
           "category": "element-presence",
-          "description": "Required element 0 for state Actions and Auto-Fix",
-          "enabled": true,
-          "id": "findings-actions-and-autofix-elem-0",
-          "reviewed": false,
-          "severity": "critical",
-          "source": "ai-generated",
-          "target": {
-            "criteria": {
-              "textContent": "Auto-Fix"
-            },
-            "label": "Required element for Actions and Auto-Fix",
-            "type": "search"
-          }
-        },
-        {
-          "assertionType": "exists",
-          "category": "element-presence",
-          "description": "Required element 1 for state Actions and Auto-Fix",
+          "description": "Required element 1 for state Actions and Fix All",
           "enabled": true,
           "id": "findings-actions-and-autofix-elem-1",
           "reviewed": false,
@@ -171,14 +154,14 @@
               "role": "button",
               "textContent": "Fix All"
             },
-            "label": "Required element for Actions and Auto-Fix",
+            "label": "Required element for Actions and Fix All",
             "type": "search"
           }
         },
         {
           "assertionType": "exists",
           "category": "element-presence",
-          "description": "Required element 2 for state Actions and Auto-Fix",
+          "description": "Required element 2 for state Actions and Fix All",
           "enabled": true,
           "id": "findings-actions-and-autofix-elem-2",
           "reviewed": false,
@@ -188,15 +171,15 @@
             "criteria": {
               "textContent": "Clear"
             },
-            "label": "Required element for Actions and Auto-Fix",
+            "label": "Required element for Actions and Fix All",
             "type": "search"
           }
         }
       ],
       "category": "element-presence",
-      "description": "Findings are not just informational — they are actionable. Users can analyze individual findings, dismiss irrelevant ones, provide input when requested, and resolve issues. The auto-fix feature is a key differentiator: users can toggle automatic fixing of eligible issues (code bugs, security, tests, documentation) and trigger a bulk fix operation that sends all auto-fixable findings to AI for resolution. This transforms the findings page from a passive report into an active issue resolution workflow.",
+      "description": "Findings are not just informational — they are actionable. Users can analyze individual findings, dismiss irrelevant ones, provide input when requested, and resolve issues. Users can trigger a bulk fix operation that sends all auto-fixable findings (code bugs, security, tests, documentation) to AI for resolution. This transforms the findings page from a passive report into an active issue resolution workflow.",
       "id": "findings-actions-and-autofix",
-      "name": "Actions and Auto-Fix",
+      "name": "Actions and Fix All",
       "source": "migrated"
     },
     {
@@ -309,11 +292,8 @@
         "transitions": []
       },
       {
-        "description": "Findings are not just informational — they are actionable. Users can analyze individual findings, dismiss irrelevant ones, provide input when requested, and resolve issues. The auto-fix feature is a key differentiator: users can toggle automatic fixing of eligible issues (code bugs, security, tests, documentation) and trigger a bulk fix operation that sends all auto-fixable findings to AI for resolution. This transforms the findings page from a passive report into an active issue resolution workflow.",
+        "description": "Findings are not just informational — they are actionable. Users can analyze individual findings, dismiss irrelevant ones, provide input when requested, and resolve issues. Users can trigger a bulk fix operation that sends all auto-fixable findings (code bugs, security, tests, documentation) to AI for resolution. This transforms the findings page from a passive report into an active issue resolution workflow.",
         "elements": [
-          {
-            "textContent": "Auto-Fix"
-          },
           {
             "role": "button",
             "textContent": "Fix All"
@@ -324,7 +304,7 @@
         ],
         "id": "findings-actions-and-autofix",
         "isInitial": false,
-        "name": "Actions and Auto-Fix",
+        "name": "Actions and Fix All",
         "transitions": []
       },
       {

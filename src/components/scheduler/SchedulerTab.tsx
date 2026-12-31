@@ -11,7 +11,7 @@
 import { useState } from "react";
 import * as Tabs from "@radix-ui/react-tabs";
 import { useUIElement, useUIComponent } from "@qontinui/ui-bridge";
-import { Calendar, History, Settings, Plus, RefreshCw, Wrench, Sparkles } from "lucide-react";
+import { Calendar, History, Settings, Plus, RefreshCw, Sparkles } from "lucide-react";
 import { getAccentColors, getStatusColors } from "@/design-system";
 import { useScheduler } from "../../hooks/useScheduler";
 import { SchedulerTaskList } from "./SchedulerTaskList";
@@ -85,7 +85,6 @@ export function SchedulerTab({ className = "" }: SchedulerTabProps) {
     runTaskNow,
     selectTask,
     updateSettings,
-    triggerAutoFix,
     refresh,
   } = useScheduler();
 
@@ -155,15 +154,6 @@ export function SchedulerTab({ className = "" }: SchedulerTabProps) {
           )}
         </div>
         <div className="flex items-center gap-2">
-          <button
-            onClick={() => triggerAutoFix()}
-            disabled={loading}
-            className={`flex items-center gap-2 px-3 py-1.5 text-sm ${getAccentColors("orange").bg} ${getAccentColors("orange").text} rounded-lg hover:bg-orange-500/20 transition-colors`}
-            title="Trigger Auto-Fix Now"
-          >
-            <Wrench className="w-4 h-4" />
-            Auto-Fix
-          </button>
           <button
             onClick={refresh}
             disabled={loading}

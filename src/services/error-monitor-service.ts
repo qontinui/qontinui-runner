@@ -15,9 +15,6 @@ import type {
   ErrorQuery,
   ErrorSummary,
   DebugContext,
-  ErrorFixWorkflowConfig,
-  GeneratedWorkflow,
-  FixableErrorsSummary,
   ErrorStatus,
   LogSourceConfig,
   RecurrenceEntry,
@@ -179,38 +176,11 @@ export const errorMonitorService = {
     return invoke("get_debug_context_for_ai", { taskRunId });
   },
 
-  // ===========================================================================
-  // Workflow Generation Commands
-  // ===========================================================================
-
-  /**
-   * Generate an error fix workflow.
-   */
-  async generateErrorFixWorkflow(
-    config?: Partial<ErrorFixWorkflowConfig>,
-  ): Promise<GeneratedWorkflow> {
-    return invoke("generate_error_fix_workflow", { config });
-  },
-
-  /**
-   * Generate a workflow to fix a single error.
-   */
-  async generateSingleErrorFixWorkflow(errorId: number): Promise<GeneratedWorkflow> {
-    return invoke("generate_single_error_fix_workflow", { errorId });
-  },
-
   /**
    * Open an error's source file in the user's editor.
    */
   async openInEditor(filePath: string, lineNumber?: number, columnNumber?: number): Promise<void> {
     return invoke("open_error_in_editor", { filePath, lineNumber, columnNumber });
-  },
-
-  /**
-   * Check if there are fixable errors and get summary.
-   */
-  async checkFixableErrors(taskRunId?: string): Promise<FixableErrorsSummary> {
-    return invoke("check_fixable_errors", { taskRunId });
   },
 };
 

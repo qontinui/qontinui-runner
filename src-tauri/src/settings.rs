@@ -3895,9 +3895,6 @@ pub struct Settings {
     /// Auto-continue AI Developer workflows after runner restart (default: true)
     #[serde(default = "default_auto_continue_ai_workflow")]
     pub auto_continue_ai_workflow: bool,
-    /// Auto-fix issues on session failure (triggers auto-fix when workflow/prompt fails)
-    #[serde(default)]
-    pub session_auto_fix_on_failure: bool,
     /// Include AI Summary step in new workflows by default (default: true)
     #[serde(default = "default_include_summary_step")]
     pub include_summary_step_by_default: bool,
@@ -3925,10 +3922,6 @@ pub struct Settings {
     pub process_management: ProcessManagementSettings,
     #[serde(default)]
     pub execution_variables: ExecutionVariablesSettings,
-    /// Global default: Run pre-flight environment check at start of Setup phase (default: true)
-    /// Can be overridden per-workflow. Checks disk space, Node.js, Python, Rust, Git availability.
-    #[serde(default = "default_preflight_check_enabled")]
-    pub preflight_check_enabled: bool,
     /// App mode: "simple" or "advanced" — synced across runner and web apps
     #[serde(default = "default_app_mode")]
     pub app_mode: String,
@@ -4766,10 +4759,6 @@ pub struct RunnerInstanceConfig {
 }
 
 fn default_auto_load_last_config() -> bool {
-    true
-}
-
-fn default_preflight_check_enabled() -> bool {
     true
 }
 
@@ -7172,18 +7161,6 @@ pub fn get_playwright_settings() -> PlaywrightSettings {
 /// Save Playwright settings
 pub fn save_playwright_settings(playwright_settings: PlaywrightSettings) -> Result<(), String> {
     crate::config_facade::save_setting(playwright_settings)
-}
-
-/// Get the session auto-fix on failure setting
-#[allow(dead_code)]
-pub fn get_session_auto_fix_on_failure() -> bool {
-    crate::config_facade::get_session_auto_fix_on_failure()
-}
-
-/// Save the session auto-fix on failure setting
-#[allow(dead_code)]
-pub fn save_session_auto_fix_on_failure(enabled: bool) -> Result<(), String> {
-    crate::config_facade::save_session_auto_fix_on_failure(enabled)
 }
 
 /// Get the include summary step by default setting

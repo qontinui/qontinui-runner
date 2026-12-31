@@ -34,7 +34,6 @@ import {
   Calendar,
   CheckSquare,
   X,
-  Wrench,
   Bot,
 } from "lucide-react";
 import { AiOutputTab } from "./AiOutputTab";
@@ -123,10 +122,6 @@ export function AiTab({
     loading: autoContinueLoading,
     toggle: toggleAutoContinue,
   } = useAutoContinue();
-
-  // Auto-fix on failure state
-  const [autoFixEnabled, setAutoFixEnabled] = useState(false);
-  const [autoFixLoading, setAutoFixLoading] = useState(false);
 
   // Active task info
   const [activeTask, setActiveTask] = useState<ActiveTaskInfo | null>(null);
@@ -318,55 +313,6 @@ export function AiTab({
 
     return runFilteredAiOutputLines.filter((line) => filteredEntryIds.has(line.id));
   }, [runFilteredAiOutputLines, currentLoop]);
-
-  // Load auto-fix setting on mount
-  useEffect(() => {
-    const controller = new AbortController();
-    let cancelled = false;
-
-    const loadAutoFixSetting = async () => {
-      try {
-        const response = await tracedFetch(`${getApiBase()}/session/auto-fix`, {
-          signal: controller.signal,
-        });
-        const result = await response.json();
-        if (!cancelled && result.success) {
-          setAutoFixEnabled(result.data?.enabled ?? false);
-        }
-      } catch (error) {
-        if (!cancelled) {
-          console.error("Failed to load auto-fix setting:", error);
-        }
-      }
-    };
-    loadAutoFixSetting();
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, []);
-
-  // Toggle auto-fix setting
-  const toggleAutoFix = useCallback(async () => {
-    if (autoFixLoading) return;
-
-    setAutoFixLoading(true);
-    try {
-      const response = await tracedFetch(`${getApiBase()}/session/auto-fix`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled: !autoFixEnabled }),
-      });
-      const result = await response.json();
-      if (result.success) {
-        setAutoFixEnabled(result.data?.enabled ?? !autoFixEnabled);
-      }
-    } catch (error) {
-      console.error("Failed to toggle auto-fix setting:", error);
-    } finally {
-      setAutoFixLoading(false);
-    }
-  }, [autoFixEnabled, autoFixLoading]);
 
   // Load per-run auto-continue setting when a specific run is selected.
   // No reset-on-invalid-deps setState — the derived `runAutoContinue` below
@@ -867,27 +813,6 @@ export function AiTab({
               {autoContinueLoading ? (
                 <Loader2 className="w-3 h-3 animate-spin" />
               ) : autoContinueEnabled ? (
-                <ToggleRight className="w-4 h-4" />
-              ) : (
-                <ToggleLeft className="w-4 h-4" />
-              )}
-            </button>
-
-            {/* Auto-Fix Toggle */}
-            <button
-              onClick={toggleAutoFix}
-              disabled={autoFixLoading}
-              className={`flex items-center gap-1.5 px-2 py-1 rounded text-xs transition-colors ${
-                autoFixEnabled
-                  ? `${getAccentColors("blue").bg} ${getAccentColors("blue").text} hover:opacity-80`
-                  : "bg-muted text-muted-foreground hover:bg-muted/80"
-              } ${autoFixLoading ? "opacity-50" : ""}`}
-              title={autoFixEnabled ? "Auto-fix enabled" : "Auto-fix disabled"}
-            >
-              <Wrench className="w-3 h-3" />
-              {autoFixLoading ? (
-                <Loader2 className="w-3 h-3 animate-spin" />
-              ) : autoFixEnabled ? (
                 <ToggleRight className="w-4 h-4" />
               ) : (
                 <ToggleLeft className="w-4 h-4" />

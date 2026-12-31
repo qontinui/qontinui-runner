@@ -18,9 +18,6 @@ import {
   Bot,
   Trash2,
   Activity,
-  ToggleLeft,
-  ToggleRight,
-  Wrench,
   X,
   Search,
   ExternalLink,
@@ -106,8 +103,6 @@ export function ExecutionReport({
   const [processingFindingId, setProcessingFindingId] = useState<string | null>(null);
   const [liveFindings, setLiveFindings] = useState<Finding[]>([]);
   const [isAnalyzingAll, setIsAnalyzingAll] = useState(false);
-  const [autoFixEnabled, setAutoFixEnabled] = useState(false);
-  const [autoFixLoading, setAutoFixLoading] = useState(false);
 
   // Full-text search state
   const [searchQuery, setSearchQuery] = useState("");
@@ -145,55 +140,6 @@ export function ExecutionReport({
     };
   }, []);
 
-  // Load auto-fix setting on mount
-  useEffect(() => {
-    const controller = new AbortController();
-    let cancelled = false;
-
-    const loadAutoFixSetting = async () => {
-      try {
-        const response = await tracedFetch(`${getApiBase()}/session/auto-fix`, {
-          signal: controller.signal,
-        });
-        const result = await response.json();
-        if (!cancelled && result.success) {
-          setAutoFixEnabled(result.data?.enabled ?? false);
-        }
-      } catch (error) {
-        if (!cancelled) {
-          console.error("Failed to load auto-fix setting:", error);
-        }
-      }
-    };
-    loadAutoFixSetting();
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, []);
-
-  // Toggle auto-fix setting
-  const toggleAutoFix = useCallback(async () => {
-    if (autoFixLoading) return;
-
-    setAutoFixLoading(true);
-    try {
-      const response = await tracedFetch(`${getApiBase()}/session/auto-fix`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ enabled: !autoFixEnabled }),
-      });
-      const result = await response.json();
-      if (result.success) {
-        setAutoFixEnabled(result.data?.enabled ?? !autoFixEnabled);
-      }
-    } catch (error) {
-      console.error("Failed to toggle auto-fix setting:", error);
-    } finally {
-      setAutoFixLoading(false);
-    }
-  }, [autoFixEnabled, autoFixLoading]);
-
   // PR #255 cross-run findings — pulled in as a fallback so the Findings tab
   // is no longer a permanent "No Findings Yet" stub once data exists in the
   // `task_run_findings` table. Skipped when an explicit run is selected
@@ -209,9 +155,7 @@ export function ExecutionReport({
 
   // Use report findings if available, then live (in-memory) findings, then
   // API-backed cross-run findings as a final fallback.
-  const findings =
-    report?.findings ??
-    (liveFindings.length > 0 ? liveFindings : apiFindings);
+  const findings = report?.findings ?? (liveFindings.length > 0 ? liveFindings : apiFindings);
 
   // ---------------------------------------------------------------------------
   // Full-text search (Tauri `search_events` command)
@@ -837,32 +781,6 @@ Work through ALL findings systematically. Fix each one and report your resolutio
 
           {/* Action Buttons */}
           <div className="flex items-center gap-2">
-            {/* Auto-Fix Toggle */}
-            <button
-              onClick={toggleAutoFix}
-              disabled={autoFixLoading}
-              className={`flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-lg transition-colors ${
-                autoFixEnabled
-                  ? `${getAccentColors("blue").bg} ${getAccentColors("blue").text} hover:bg-blue-500/30`
-                  : "bg-muted/50 text-muted-foreground hover:bg-muted"
-              } ${autoFixLoading ? "opacity-50" : ""}`}
-              title={
-                autoFixEnabled
-                  ? "Auto-fix enabled: AI will automatically fix issues"
-                  : "Auto-fix disabled"
-              }
-            >
-              <Wrench className="w-4 h-4" />
-              {autoFixLoading ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : autoFixEnabled ? (
-                <ToggleRight className="w-4 h-4" />
-              ) : (
-                <ToggleLeft className="w-4 h-4" />
-              )}
-              <span>Auto-Fix</span>
-            </button>
-
             {/* Analyze & Fix All Button */}
             {summary.autoFixable > 0 && (
               <button

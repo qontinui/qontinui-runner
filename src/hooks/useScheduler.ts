@@ -47,7 +47,6 @@ interface UseSchedulerReturn {
   loadTaskHistory: (id: string) => Promise<void>;
   selectTask: (task: ScheduledTask | null) => void;
   updateSettings: (settings: SchedulerSettings) => Promise<boolean>;
-  triggerAutoFix: () => Promise<boolean>;
   refresh: () => Promise<void>;
 }
 
@@ -116,6 +115,7 @@ export function useScheduler(autoRefresh = true, refreshInterval = 30000): UseSc
     } catch (err) {
       const message = describeThrown(err, "Failed to load tasks");
       tasksReadErrorRef.current = message;
+      console.error("Failed to load tasks:", err);
       setError(message);
     }
   }, []);
@@ -128,6 +128,7 @@ export function useScheduler(autoRefresh = true, refreshInterval = 30000): UseSc
       const result = await apiRequest<SchedulerSettings>("GET", "/scheduler/settings");
       setSettings(result);
     } catch (err) {
+      console.error("Failed to load settings:", err);
       setError(describeThrown(err, "Failed to load settings"));
     }
   }, []);
@@ -159,6 +160,7 @@ export function useScheduler(autoRefresh = true, refreshInterval = 30000): UseSc
         }
         return result;
       } catch (err) {
+        console.error("Failed to create task:", err);
         setError(describeThrown(err, "Failed to create task"));
         return null;
       } finally {
@@ -217,6 +219,7 @@ export function useScheduler(autoRefresh = true, refreshInterval = 30000): UseSc
         }
         return result;
       } catch (err) {
+        console.error("Failed to update task:", err);
         setError(describeThrown(err, "Failed to update task"));
         return null;
       } finally {
@@ -242,6 +245,7 @@ export function useScheduler(autoRefresh = true, refreshInterval = 30000): UseSc
         }
         return true;
       } catch (err) {
+        console.error("Failed to delete task:", err);
         setError(describeThrown(err, "Failed to delete task"));
         return false;
       } finally {
@@ -266,6 +270,7 @@ export function useScheduler(autoRefresh = true, refreshInterval = 30000): UseSc
         await loadTasks();
         return true;
       } catch (err) {
+        console.error("Failed to run task:", err);
         setError(describeThrown(err, "Failed to run task"));
         return false;
       } finally {
@@ -289,6 +294,7 @@ export function useScheduler(autoRefresh = true, refreshInterval = 30000): UseSc
       // A failed read is not "no executions": say so, not only in the console.
       console.warn("[SCHEDULER] Failed to load task history:", err);
       setTaskHistory([]);
+      console.error("Failed to load task history:", err);
       setError(describeThrown(err, "Failed to load task history"));
     }
   }, []);
@@ -319,24 +325,8 @@ export function useScheduler(autoRefresh = true, refreshInterval = 30000): UseSc
       setSettings(newSettings);
       return true;
     } catch (err) {
+      console.error("Failed to update settings:", err);
       setError(describeThrown(err, "Failed to update settings"));
-      return false;
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  /**
-   * Trigger auto-fix manually
-   */
-  const triggerAutoFix = useCallback(async (): Promise<boolean> => {
-    setLoading(true);
-    setError(null);
-    try {
-      await apiRequest("POST", "/scheduler/trigger-auto-fix");
-      return true;
-    } catch (err) {
-      setError(describeThrown(err, "Failed to trigger auto-fix"));
       return false;
     } finally {
       setLoading(false);
@@ -352,6 +342,7 @@ export function useScheduler(autoRefresh = true, refreshInterval = 30000): UseSc
     try {
       await Promise.all([loadTasks(), loadSettings(), loadStatus()]);
     } catch (err) {
+      console.error("refresh failed:", err);
       setError(describeThrown(err, "Failed to refresh"));
     } finally {
       setLoading(false);
@@ -407,7 +398,6 @@ export function useScheduler(autoRefresh = true, refreshInterval = 30000): UseSc
     loadTaskHistory,
     selectTask,
     updateSettings,
-    triggerAutoFix,
     refresh,
   };
 }

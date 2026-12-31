@@ -623,19 +623,6 @@ pub fn save_auto_continue_ai_workflow(enabled: bool) -> Result<(), String> {
     update_settings(|settings| settings.auto_continue_ai_workflow = enabled)
 }
 
-/// Get the session auto-fix on failure setting.
-#[allow(dead_code)]
-pub fn get_session_auto_fix_on_failure() -> bool {
-    load_settings().session_auto_fix_on_failure
-}
-
-/// Save the session auto-fix on failure setting.
-#[allow(dead_code)]
-pub fn save_session_auto_fix_on_failure(enabled: bool) -> Result<(), String> {
-    info!("Saving session auto-fix on failure setting: {}", enabled);
-    update_settings(|settings| settings.session_auto_fix_on_failure = enabled)
-}
-
 /// Get the include summary step by default setting.
 pub fn get_include_summary_step_by_default() -> bool {
     load_settings().include_summary_step_by_default

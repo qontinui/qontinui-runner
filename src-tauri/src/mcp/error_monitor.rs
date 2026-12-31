@@ -1,8 +1,7 @@
 //! Error monitor handlers for MCP API
 //!
 //! Provides HTTP handlers for application log error detection:
-//! get errors, summary, debug context, resolve/acknowledge errors,
-//! and generate fix workflows.
+//! get errors, summary, debug context, resolve/acknowledge errors.
 
 use axum::{
     extract::{Path, State},
@@ -23,13 +22,6 @@ use crate::mcp::types::{api_error, ApiResponse, ApiState};
 pub struct ResolveErrorRequest {
     resolution_notes: Option<String>,
     resolved_by_task_run_id: Option<String>,
-}
-
-/// Request body for generating fix workflow
-#[derive(Debug, Deserialize)]
-pub struct GenerateFixWorkflowRequest {
-    task_run_id: Option<String>,
-    max_iterations: Option<u32>,
 }
 
 /// Request body for updating error status
@@ -214,35 +206,6 @@ pub async fn acknowledge_error_monitor_error(
     }
 }
 
-/// Generate a workflow to fix detected errors
-pub async fn generate_fix_workflow(
-    State(state): State<Arc<ApiState>>,
-    Json(request): Json<GenerateFixWorkflowRequest>,
-) -> Result<
-    Json<ApiResponse<crate::error_monitor::GeneratedWorkflow>>,
-    (StatusCode, Json<ApiResponse<()>>),
-> {
-    let task_run_id = request.task_run_id.unwrap_or_default();
-    let max_iterations = request.max_iterations.unwrap_or(10);
-
-    let result = state
-        .app_state
-        .pg_db
-        .generate_error_fix_workflow(&task_run_id, max_iterations)
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(api_error(e))))?;
-
-    // Convert to the expected type via serde
-    let workflow: crate::error_monitor::GeneratedWorkflow = serde_json::from_value(result)
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(api_error(format!("Deserialization: {}", e))),
-            )
-        })?;
-    Ok(Json(ApiResponse::success(workflow)))
-}
-
 /// Get recurrence history for a given error signature hash
 pub async fn get_recurrence_history(
     State(state): State<Arc<ApiState>>,
@@ -316,7 +279,6 @@ pub fn routes() -> axum::Router<std::sync::Arc<crate::mcp::types::ApiState>> {
             "/error-monitor/errors/{id}/acknowledge",
             post(acknowledge_error_monitor_error),
         )
-        .route("/error-monitor/fix-workflow", post(generate_fix_workflow))
         .route(
             "/error-monitor/recurrence-history/{signature_hash}",
             get(get_recurrence_history),

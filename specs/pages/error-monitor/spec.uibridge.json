@@ -1,5 +1,5 @@
 {
-  "description": "Error Monitor page — centralized error tracking and management across automation runs, providing filtering, status management, and fix workflow generation capabilities.",
+  "description": "Error Monitor page — centralized error tracking and management across automation runs, providing filtering and status management.",
   "groups": [
     {
       "assertions": [
@@ -227,7 +227,7 @@
         }
       ],
       "category": "element-presence",
-      "description": "Once users have identified relevant errors, they need to triage them by changing their status. The workflow involves expanding an error to see its full message and stack trace, then marking it as acknowledged (someone is aware), resolved (the issue is fixed), or ignored (not actionable). This triage workflow is essential for teams managing automation reliability, as it prevents the same errors from being re-investigated and provides a clear record of which issues have been addressed. Users should also be able to generate fix workflows from errors to automatically address recurring problems.",
+      "description": "Once users have identified relevant errors, they need to triage them by changing their status. The workflow involves expanding an error to see its full message and stack trace, then marking it as acknowledged (someone is aware), resolved (the issue is fixed), or ignored (not actionable). This triage workflow is essential for teams managing automation reliability, as it prevents the same errors from being re-investigated and provides a clear record of which issues have been addressed.",
       "id": "error-monitor-triage",
       "name": "Error Triage and Status Management",
       "source": "migrated"
@@ -631,67 +631,6 @@
         {
           "assertionType": "exists",
           "category": "element-presence",
-          "description": "Required element 0 for state Fix Errors Workflow Generation",
-          "enabled": true,
-          "id": "error-monitor-fix-workflow-elem-0",
-          "reviewed": false,
-          "severity": "critical",
-          "source": "ai-generated",
-          "target": {
-            "criteria": {
-              "role": "button",
-              "textContent": "Fix Errors"
-            },
-            "label": "Required element for Fix Errors Workflow Generation",
-            "type": "search"
-          }
-        },
-        {
-          "assertionType": "exists",
-          "category": "element-presence",
-          "description": "Required element 1 for state Fix Errors Workflow Generation",
-          "enabled": true,
-          "id": "error-monitor-fix-workflow-elem-1",
-          "reviewed": false,
-          "severity": "critical",
-          "source": "ai-generated",
-          "target": {
-            "criteria": {
-              "textContent": "Generating"
-            },
-            "label": "Required element for Fix Errors Workflow Generation",
-            "type": "search"
-          }
-        },
-        {
-          "assertionType": "exists",
-          "category": "element-presence",
-          "description": "Required element 2 for state Fix Errors Workflow Generation",
-          "enabled": true,
-          "id": "error-monitor-fix-workflow-elem-2",
-          "reviewed": false,
-          "severity": "critical",
-          "source": "ai-generated",
-          "target": {
-            "criteria": {
-              "textContent": "selected"
-            },
-            "label": "Required element for Fix Errors Workflow Generation",
-            "type": "search"
-          }
-        }
-      ],
-      "category": "element-presence",
-      "description": "The Error Monitor includes a dedicated Fix Errors button (FixErrorsButton component) that allows users to generate automated fix workflows for selected or visible errors. When activated, this triggers the AI system to analyze the error patterns and propose remediation steps as a workflow that can be executed. This bridges the gap between error detection and resolution, enabling users to take action directly from the monitoring interface.",
-      "id": "error-monitor-fix-workflow",
-      "name": "Fix Errors Workflow Generation",
-      "source": "migrated"
-    },
-    {
-      "assertions": [
-        {
-          "assertionType": "exists",
-          "category": "element-presence",
           "description": "Required element 0 for state Per-Run Scope Indicator",
           "enabled": true,
           "id": "error-monitor-run-scope-elem-0",
@@ -778,7 +717,6 @@
       "observability",
       "browser-errors",
       "patterns",
-      "fix-workflow",
       "run-scope"
     ]
   },
@@ -827,7 +765,7 @@
         "transitions": []
       },
       {
-        "description": "Once users have identified relevant errors, they need to triage them by changing their status. The workflow involves expanding an error to see its full message and stack trace, then marking it as acknowledged (someone is aware), resolved (the issue is fixed), or ignored (not actionable). This triage workflow is essential for teams managing automation reliability, as it prevents the same errors from being re-investigated and provides a clear record of which issues have been addressed. Users should also be able to generate fix workflows from errors to automatically address recurring problems.",
+        "description": "Once users have identified relevant errors, they need to triage them by changing their status. The workflow involves expanding an error to see its full message and stack trace, then marking it as acknowledged (someone is aware), resolved (the issue is fixed), or ignored (not actionable). This triage workflow is essential for teams managing automation reliability, as it prevents the same errors from being re-investigated and provides a clear record of which issues have been addressed.",
         "elements": [
           {
             "textContent": "Full Message"
@@ -959,25 +897,6 @@
         "id": "error-monitor-states",
         "isInitial": false,
         "name": "Loading, Empty, and Error States",
-        "transitions": []
-      },
-      {
-        "description": "The Error Monitor includes a dedicated Fix Errors button (FixErrorsButton component) that allows users to generate automated fix workflows for selected or visible errors. When activated, this triggers the AI system to analyze the error patterns and propose remediation steps as a workflow that can be executed. This bridges the gap between error detection and resolution, enabling users to take action directly from the monitoring interface.",
-        "elements": [
-          {
-            "role": "button",
-            "textContent": "Fix Errors"
-          },
-          {
-            "textContent": "Generating"
-          },
-          {
-            "textContent": "selected"
-          }
-        ],
-        "id": "error-monitor-fix-workflow",
-        "isInitial": false,
-        "name": "Fix Errors Workflow Generation",
         "transitions": []
       },
       {

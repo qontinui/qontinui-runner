@@ -18,7 +18,6 @@ import type {
   ErrorQuery,
   ErrorSummary,
   DebugContext,
-  FixableErrorsSummary,
   ErrorSeverity,
   ErrorStatus,
 } from "../types/errorMonitor";
@@ -332,87 +331,6 @@ export function useDebugContext(options: UseDebugContextOptions = {}): UseDebugC
   }, []);
 
   return { context, loading, error, refresh: fetchContext, getAiContext };
-}
-
-// =============================================================================
-// Fix Workflow Hook
-// =============================================================================
-
-interface UseFixWorkflowReturn {
-  /** Fixable errors summary */
-  summary: FixableErrorsSummary | null;
-  /** Whether data is loading */
-  loading: boolean;
-  /** Error message if any */
-  error: string | null;
-  /** Check for fixable errors */
-  check: (taskRunId?: string) => Promise<FixableErrorsSummary>;
-  /** Generate fix workflow */
-  generateWorkflow: (taskRunId?: string) => Promise<Record<string, unknown>>;
-  /** Generate workflow for single error */
-  generateSingleErrorWorkflow: (errorId: number) => Promise<Record<string, unknown>>;
-}
-
-export function useFixWorkflow(): UseFixWorkflowReturn {
-  const [summary, setSummary] = useState<FixableErrorsSummary | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const check = useCallback(async (taskRunId?: string) => {
-    try {
-      setLoading(true);
-      setError(null);
-      const result = await errorMonitorService.checkFixableErrors(taskRunId);
-      setSummary(result);
-      return result;
-    } catch (err) {
-      const msg = describeThrown(err, "Failed to check fixable errors");
-      setError(msg);
-      throw new Error(msg, { cause: err });
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  const generateWorkflow = useCallback(async (taskRunId?: string) => {
-    try {
-      setLoading(true);
-      setError(null);
-      const config = taskRunId ? { taskRunId } : undefined;
-      const result = await errorMonitorService.generateErrorFixWorkflow(config);
-      return result.workflowJson;
-    } catch (err) {
-      const msg = describeThrown(err, "Failed to generate workflow");
-      setError(msg);
-      throw new Error(msg, { cause: err });
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  const generateSingleErrorWorkflow = useCallback(async (errorId: number) => {
-    try {
-      setLoading(true);
-      setError(null);
-      const result = await errorMonitorService.generateSingleErrorFixWorkflow(errorId);
-      return result.workflowJson;
-    } catch (err) {
-      const msg = describeThrown(err, "Failed to generate workflow");
-      setError(msg);
-      throw new Error(msg, { cause: err });
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  return {
-    summary,
-    loading,
-    error,
-    check,
-    generateWorkflow,
-    generateSingleErrorWorkflow,
-  };
 }
 
 // =============================================================================

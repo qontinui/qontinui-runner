@@ -1040,7 +1040,7 @@
         "id": "error-monitor",
         "name": "Error Monitor",
         "role": "monitor",
-        "description": "Detects errors from build logs, runtime logs, and test output. Classifies error severity and type. Can trigger auto-fix workflows targeting specific error IDs.",
+        "description": "Detects errors from build logs, runtime logs, and test output. Classifies error severity and type.",
         "capabilities": ["error-detection", "severity-classification", "auto-fix-trigger"],
         "triggers": ["log-event", "build-failure", "runtime-error"],
         "decisionAuthority": ["error-severity", "auto-fix-eligibility"]

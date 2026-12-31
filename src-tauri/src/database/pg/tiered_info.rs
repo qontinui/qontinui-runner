@@ -1922,59 +1922,6 @@ impl PgDb {
     }
 
     // ========================================================================
-    // Error Monitor (PG equivalent)
-    // ========================================================================
-
-    /// Generate fix workflow for errors (returns workflow JSON).
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
-    pub async fn generate_error_fix_workflow(
-        &self,
-        task_run_id: &str,
-        max_iterations: u32,
-    ) -> Result<serde_json::Value, String> {
-        let conn = self
-            .pool()
-            .get()
-            .await
-            .map_err(|e| format!("PG pool: {}", e))?;
-        // Get errors for this task run
-        let errors = conn
-            .query(
-                r#"SELECT id, title, description, category, severity
-               FROM task_run_findings
-               WHERE task_run_id = $1 AND category = 'error'
-               ORDER BY created_at DESC LIMIT 10"#,
-                &[&task_run_id],
-            )
-            .await
-            .map_err(|e| crate::database::pg::pg_err("PG get errors", &e))?;
-
-        let error_list: Vec<serde_json::Value> = errors
-            .iter()
-            .map(|r| {
-                json!({
-                    "id": r.get::<_, String>(0),
-                    "title": r.get::<_, String>(1),
-                    "description": r.get::<_, Option<String>>(2),
-                    "category": r.get::<_, String>(3),
-                    "severity": r.get::<_, Option<String>>(4),
-                })
-            })
-            .collect();
-
-        Ok(json!({
-            "task_run_id": task_run_id,
-            "max_iterations": max_iterations,
-            "errors_found": error_list.len(),
-            "errors": error_list,
-            "workflow": null,
-        }))
-    }
-
-    // ========================================================================
     // Agentic Metrics (PG equivalent)
     // ========================================================================
 

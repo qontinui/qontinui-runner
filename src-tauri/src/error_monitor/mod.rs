@@ -60,9 +60,7 @@ pub mod parsers;
 pub mod pipeline;
 pub mod service;
 pub mod types;
-pub mod workflow;
 
 pub use curator::*;
 pub use service::*;
 pub use types::*;
-pub use workflow::*;
