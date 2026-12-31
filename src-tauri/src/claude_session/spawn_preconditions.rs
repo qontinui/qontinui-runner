@@ -112,7 +112,7 @@
 //! from "a JWT carrying no `exp` claim", because a token that never expires and a
 //! token we cannot parse are different facts.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -120,7 +120,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
-use super::workspace_trust::{self, CONFIG_FILE, PROJECTS_KEY, TRUST_FLAG};
+use super::workspace_trust::{self, PROJECTS_KEY, TRUST_FLAG};
 
 // =============================================================================
 // Tunables
@@ -347,19 +347,6 @@ pub fn trust_verdict_in(config_file: &Path, key: &str) -> TrustVerdict {
     }
 }
 
-/// Resolve the account config FILE a spawn's verdict must be read from.
-///
-/// `config_dir` is the dir the spawn pinned into `CLAUDE_CONFIG_DIR`; `None`
-/// means the child inherits the ambient default, which is `~/.claude.json`.
-fn config_file_for(config_dir: Option<&str>) -> Result<PathBuf, String> {
-    match config_dir {
-        Some(dir) => Ok(Path::new(dir).join(CONFIG_FILE)),
-        None => dirs::home_dir()
-            .map(|h| h.join(CONFIG_FILE))
-            .ok_or_else(|| "no config dir resolved and no home directory".to_string()),
-    }
-}
-
 /// The pre-spawn trust check, for an EXPLICIT `(cwd, config dir)` pair.
 ///
 /// The config dir must be the one the spawn actually resolved. A verdict computed
@@ -386,16 +373,15 @@ pub fn trust_precondition(cwd: &str, config_dir: Option<&str>) -> TrustPrecondit
             },
         };
     };
-    let file = match config_file_for(config_dir) {
-        Ok(f) => f,
-        Err(reason) => {
-            return TrustPrecondition {
-                cwd: cwd.to_string(),
-                project_key: Some(key),
-                config_file: None,
-                verdict: TrustVerdict::Unknown { reason },
-            };
-        }
+    let Some(file) = workspace_trust::config_file_for(config_dir) else {
+        return TrustPrecondition {
+            cwd: cwd.to_string(),
+            project_key: Some(key),
+            config_file: None,
+            verdict: TrustVerdict::Unknown {
+                reason: "no config dir resolved and no home directory".to_string(),
+            },
+        };
     };
     let verdict = trust_verdict_in(&file, &key);
     TrustPrecondition {
@@ -1247,6 +1233,8 @@ impl SpawnStalledBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::claude_session::workspace_trust::CONFIG_FILE;
+    use std::path::PathBuf;
 
     // ---------------------------------------------------------------- trust
 
@@ -1394,7 +1382,7 @@ mod tests {
         // Reuse the SHIPPED writer, so the test also pins that the verdict reads
         // exactly what the pre-accept writes.
         assert_eq!(
-            workspace_trust::ensure_trusted_in(&acct.join(CONFIG_FILE), &key),
+            workspace_trust::ensure_trusted_in(&acct.join(CONFIG_FILE), Some(&dir), &key),
             workspace_trust::TrustOutcome::Trusted
         );
         assert_eq!(
