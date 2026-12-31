@@ -1,0 +1,431 @@
+{
+ "schema": "lane-resolution-packet/1",
+ "signed": [
+  "code-reviewer-3842-round2",
+  "code-reviewer"
+ ],
+ "repo": "qontinui/qontinui-runner",
+ "onto": "b8b0345924de0868c70164e2296222631dcc8bc0",
+ "head": "bfd1818e15b5b39a5397f6e0be040de8a75647cc",
+ "released_head": "20aa637e368aaf4ad3a300d2f2163ef786e82ca4",
+ "commits": [
+  {
+   "released": "55ec36eac317104a1a113d86eedf264dd81f8e6a",
+   "stem": "2026-12-28-followup-qontinui-runner-pr-ci-poll-floods-coord",
+   "resolved": "8d7f30e6114de8df854a446d0208256fe9205f33"
+  },
+  {
+   "released": "b51de73fa00f540b76323716c64d951563582932",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "resolved": "94b19e65b5e134174cf8563b06d23ee50839e329"
+  },
+  {
+   "released": "20aa637e368aaf4ad3a300d2f2163ef786e82ca4",
+   "stem": "2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated",
+   "resolved": "bfd1818e15b5b39a5397f6e0be040de8a75647cc"
+  }
+ ],
+ "tools_commit": "unknown",
+ "markers": [],
+ "generated": {},
+ "read_beside": {},
+ "not_regenerated": [],
+ "items": [
+  {
+   "id": "e502b6621019e46a",
+   "kind": "outside",
+   "stem": "2026-12-28-followup-qontinui-runner-pr-ci-poll-floods-coord",
+   "path": "src-tauri/src/commands/pr_ci_state.rs",
+   "commit": "8d7f30e6114de8df854a446d0208256fe9205f33",
+   "state": "accepted",
+   "test": "none: a doc comment, no test reads its claim; the reader's own bounds are held by the tests in src-tauri/src/commands/pr_ci_state.rs"
+  },
+  {
+   "id": "f927d4151b53325b",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/contexts/TransitionEffectsContext.tsx",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "none: no test mounts TransitionEffectsProvider, and the parameter is optional, so tsc accepts its absence too"
+  },
+  {
+   "id": "fa908e82d1b6c372",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/contexts/TransitionEffectsContext.tsx",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "none: no test mounts TransitionEffectsProvider, and the argument is optional, so tsc accepts its absence too"
+  },
+  {
+   "id": "b7383301e62d81b6",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/contexts/TransitionEffectsContext.tsx",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "none: no test mounts TransitionEffectsProvider; restartInZone.test.ts covers only the function it calls"
+  },
+  {
+   "id": "b7be6429b21051ee",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::restart of a pane that ran a Claude session > passes on who asked for the restart"
+  },
+  {
+   "id": "349b5f4159244abf",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::restart of a pane that ran a Claude session > it.each rows went-to-pane and in-flight (answered resume-declined)"
+  },
+  {
+   "id": "359d7b7123a4a514",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::restart of a pane that ran a Claude session > keeps a pane whose session may still run: a fork"
+  },
+  {
+   "id": "57a43f69f25b2925",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::restart of a pane that ran a Claude session > keeps a pane whose session may still run: a fork"
+  },
+  {
+   "id": "82fabe91167d56dd",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::restart of a pane that ran a Claude session > passes on who asked for the restart"
+  },
+  {
+   "id": "2e96e300659961df",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::resumePaneSession > is the person who clicked, though reading the record outlasts the click"
+  },
+  {
+   "id": "c6052c108b66afa3",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::resumePaneSession > is the person who clicked, though reading the record outlasts the click"
+  },
+  {
+   "id": "fa2bfd1284968c47",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::resumePaneSession > resumes from the record's directory and account"
+  },
+  {
+   "id": "2adf2518820bfda8",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::resumePaneSession > is the person who clicked, though reading the record outlasts the click"
+  },
+  {
+   "id": "ca1bdbe55ef9e8bb",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::restart in zone > says when nobody asked for the new terminal"
+  },
+  {
+   "id": "45f155c29afc16fa",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::restart in zone > says when nobody asked for the new terminal"
+  },
+  {
+   "id": "465ecdf2e887d861",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::restart in zone > says when nobody asked for the new terminal"
+  },
+  {
+   "id": "320a8501b362bd95",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::restart of a pane that ran a Claude session > passes on who asked for the restart"
+  },
+  {
+   "id": "8c37556c8c5b2708",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::restart of a pane that ran a Claude session > passes on who asked for the restart"
+  },
+  {
+   "id": "32de1ceca4f43275",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "pnpm exec tsc --noEmit (the exhaustive switch over ResumeOutcome); behaviour: src/components/terminal/restartInZone.test.ts::restart of a pane that ran a Claude session > keeps a pane whose session may still run: a fork"
+  },
+  {
+   "id": "ebe2383a3fe7ea0f",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "pnpm exec tsc --noEmit (switch must return a string for each value); behaviour: src/components/terminal/restartInZone.test.ts::restart of a pane that ran a Claude session > it.each rows went-to-pane and in-flight (answered resume-declined)"
+  },
+  {
+   "id": "dd202a86707a97f1",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::resumePaneSession > is the person who clicked, though reading the record outlasts the click"
+  },
+  {
+   "id": "f77e53e82d0b8cf9",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::resumePaneSession > is the person who clicked, though reading the record outlasts the click"
+  },
+  {
+   "id": "1698101a3e8e7fb6",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::resumePaneSession > is the person who clicked, though reading the record outlasts the click"
+  },
+  {
+   "id": "f87858c1bc621e4e",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::restart of a pane that ran a Claude session > passes on who asked for the restart"
+  },
+  {
+   "id": "d5f9925e730e0364",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::restart in zone > says when nobody asked for the new terminal"
+  },
+  {
+   "id": "5518d85ff8597f69",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::restart in zone > says when nobody asked for the new terminal"
+  },
+  {
+   "id": "cb787a4ab1557a86",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::restart of a pane that ran a Claude session > passes on who asked for the restart"
+  },
+  {
+   "id": "aef1f9ffa59a3385",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/restartInZone.test.ts::restart of a pane that ran a Claude session > keeps a pane whose session may still run: a fork and restart of a pane that ran a Claude session > passes on who asked for the restart"
+  },
+  {
+   "id": "b9471b2720025de0",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "pnpm exec tsc --noEmit (ResourceGuardSource is used nowhere in the file any more)"
+  },
+  {
+   "id": "d5304b406ce060e6",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/restartInZone.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "none: a comment"
+  },
+  {
+   "id": "bbce31a9b6d78601",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useShellIntegration.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/useShellIntegration.test.ts::resumeClickInTab (restart-in-zone) > does not take over from a live original on 'fork'"
+  },
+  {
+   "id": "276bcc0af4327cd4",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useShellIntegration.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/useShellIntegration.test.ts::resumeClickInTab (restart-in-zone) > does not take over from a live original on 'fork'"
+  },
+  {
+   "id": "610304338b612d81",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useShellIntegration.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/useShellIntegration.test.ts::resumeClickInTab (restart-in-zone) > does not take over from a live original on 'fork'"
+  },
+  {
+   "id": "f61a15be147e19f7",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useShellIntegration.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/useShellIntegration.test.ts::useShellIntegration \u2014 who started the resumed tab > is the person who answers the dialog, though a script opened it; and src/components/terminal/useShellIntegration.test.ts::resumeClickInTab (restart-in-zone) > names the tab a verified resume opened"
+  },
+  {
+   "id": "9402d1f942e08100",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useStateTransitionEffects.autoRestart.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/useStateTransitionEffects.autoRestart.test.ts::asks for the new terminal in the window's own name"
+  },
+  {
+   "id": "89d8a1c3870fde87",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useStateTransitionEffects.autoRestart.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/useStateTransitionEffects.autoRestart.test.ts::asks for the new terminal in the window's own name"
+  },
+  {
+   "id": "d5ec195bf35d9b04",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useStateTransitionEffects.autoRestart.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/useStateTransitionEffects.autoRestart.test.ts::asks for the new terminal in the window's own name"
+  },
+  {
+   "id": "8e2953531f232ce4",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useStateTransitionEffects.autoRestart.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/useStateTransitionEffects.autoRestart.test.ts::asks for the new terminal in the window's own name"
+  },
+  {
+   "id": "b917ded13e7eb940",
+   "kind": "outside",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useStateTransitionEffects.autoRestart.test.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/useStateTransitionEffects.autoRestart.test.ts::asks for the new terminal in the window's own name"
+  },
+  {
+   "id": "1e93d6e4acc7dc18",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useStateTransitionEffects.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "pnpm exec tsc --noEmit (autoRestartZone needs the promise, the timer passes two arguments)"
+  },
+  {
+   "id": "f2e75eb40f3a13e7",
+   "kind": "conflict",
+   "stem": "2026-10-01-terminal-restart-chip-spawns-blank-shell-instead-of-resuming",
+   "path": "src/components/terminal/useStateTransitionEffects.ts",
+   "commit": "94b19e65b5e134174cf8563b06d23ee50839e329",
+   "state": "accepted",
+   "test": "src/components/terminal/useStateTransitionEffects.autoRestart.test.ts::asks for the new terminal in the window's own name; and src/components/terminal/transitionAutomation.test.ts::autoRestartZone > reports a restart only when the pane was replaced"
+  },
+  {
+   "id": "9362609edc834345",
+   "kind": "conflict",
+   "stem": "2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated",
+   "path": "docs/workspace-assumptions.dispositions.toml",
+   "commit": "bfd1818e15b5b39a5397f6e0be040de8a75647cc",
+   "state": "accepted",
+   "test": "crates/runner-repo-tests/tests/repo_lints/workspace_assumptions_are_enumerated.rs::workspace_assumption_roster_is_fresh"
+  },
+  {
+   "id": "a3cbba55a51d8546",
+   "kind": "conflict",
+   "stem": "2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated",
+   "path": "docs/workspace-assumptions.md",
+   "commit": "bfd1818e15b5b39a5397f6e0be040de8a75647cc",
+   "state": "accepted",
+   "test": "crates/runner-repo-tests/tests/repo_lints/workspace_assumptions_are_enumerated.rs::workspace_assumption_roster_is_fresh"
+  },
+  {
+   "id": "259ffb6573a04fbf",
+   "kind": "conflict",
+   "stem": "2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated",
+   "path": "docs/workspace-assumptions.md",
+   "commit": "bfd1818e15b5b39a5397f6e0be040de8a75647cc",
+   "state": "accepted",
+   "test": "crates/runner-repo-tests/tests/repo_lints/workspace_assumptions_are_enumerated.rs::workspace_assumption_roster_is_fresh"
+  }
+ ]
+}
