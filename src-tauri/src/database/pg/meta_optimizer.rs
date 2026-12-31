@@ -3567,9 +3567,11 @@ impl PgDb {
             0.0
         };
 
-        // Abort reasons from learning_outcomes. A failed or stopped run is
-        // left to the task_runs query below, which holds its reason text, so
-        // no run is counted twice.
+        // Abort reasons from learning_outcomes. Failed and stopped runs are
+        // excluded: the task_runs query below classifies them by their reason
+        // text, so no run is counted twice. That query goes by when the run
+        // was created, as `total_runs` does, so a run created before the
+        // window is not counted even when its outcome falls inside it.
         let mut abort_reasons: Vec<crate::meta_optimizer::failure_analysis::AbortReason> =
             Vec::new();
         let rows = conn
