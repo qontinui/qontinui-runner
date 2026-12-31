@@ -319,6 +319,111 @@ cannot_evaluate() {
   exit 0
 }
 
+# ── What a failed cargo run says about its own cause ─────────────────────────
+#
+# Both classifiers below (`cargo metadata`, `cargo clippy`) read the captured
+# log through these. Each matches only a line the TOOL wrote, by its position
+# and its case. rustc and cargo quote source lines in every diagnostic, so a
+# word search over the whole log reads the pushed code's own text: a comment
+# containing "killed" can turn a denied lint into "the build ran out of
+# memory. Nothing is wrong with your code." A quoted line starts with its line
+# number, or with a `|` gutter, and no pattern here matches after either. The
+# TEXT of a message is different: a `compile_error!` or `must_use` reason that
+# spells out one of these lines does match, and only adds a second cause.
+#
+# $1 is a log that `plain_log` has been through. A form that is missing here is
+# meant to reach the "identifies no specific cause" arm; add it with a case in
+# push-range-test.sh.
+log_has() { LC_ALL=C grep -aqE "$1" "$2"; }
+
+# Rewrite $1 without colour codes and trailing CRs, so neither can hide a line
+# start or a line end.
+plain_log() {
+  local esc=$'\033' cr=$'\r' text
+  text="$(LC_ALL=C sed -e "s/${esc}\[[0-9;]*[A-Za-z]//g" -e "s/${cr}\$//" "$1" 2>/dev/null)" || return 0
+  printf '%s\n' "$text" > "$1"
+}
+
+log_says_oom() {
+  log_has '^[[:space:]]*memory allocation of [0-9]+ bytes failed' "$1" \
+    || log_has "^([[:space:]]*(= note: )?|error: couldn't create a temp dir: )Cannot allocate memory \(os error 12\)( at path |\$)" "$1" \
+    || log_has "^(error:|[[:space:]])[[:space:]]*process didn't exit successfully: .*\((signal: 9, SIGKILL[^()]*|exit code: 0xc0000409[^()]*)\)\$" "$1" \
+    || log_has '^[[:space:]]*(= note: )?(rustc-)?LLVM ERROR: out of memory' "$1" \
+    || log_has '^error: linking with .* failed: signal: 9 \(SIGKILL\)' "$1" \
+    || log_has '^[[:space:]]*(= note: )?LINK : fatal error LNK1102: out of memory' "$1" \
+    || log_has '^[[:space:]]*(= note: )?(warning: [^ |]+: )?[^ |]+: out of memory allocating [0-9]+ bytes' "$1" \
+    || log_has '^[[:space:]]*(= note: )?(warning: [^ |]+: )?[^ |]+: error: unable to execute command: Killed' "$1" \
+    || log_has '^[[:space:]]*(= note: )?collect2: fatal error: .*terminated with signal 9 \[Killed\]' "$1" \
+    || log_has '^[[:space:]]*error occurred in cc-rs: .*signal: 9 \(SIGKILL\)' "$1" \
+    || log_has '^[[:space:]]*g?make(\[[0-9]+\])?: \*\*\* \[.*\] Killed' "$1" \
+    || log_has '^[[:space:]]*[^ |]+: line [0-9]+:[[:space:]]+[0-9]+ Killed' "$1" \
+    || log_has '^[[:space:]]*(warning: [^ |]+: )?[^ |]+: fatal error: Killed signal terminated program ' "$1"
+}
+
+log_says_corrupt_cache() {
+  log_has '^error\[E0786\]' "$1" || log_has '^[[:space:]]*= note: .*failed to mmap' "$1"
+}
+
+# The shell's own line counts only in a log with no error about the code: a
+# build script may try a tool, not find it, and carry on.
+log_says_tool_missing() {
+  log_has '^error: (no such command|linker .* not found)' "$1" \
+    || log_has '^(error:|[[:space:]])[[:space:]]*could not execute process ' "$1" \
+    || log_has "^error: 'cargo[^']*' is not installed" "$1" \
+    || { log_has '^[[:space:]]*[^ |]+: (line [0-9]+: )?[^ |]+: command not found$' "$1" && ! log_has_code_errors "$1"; }
+}
+
+# cargo prints "due to N previous error(s)" when rustc REPORTED errors, and a
+# `Caused by:` block instead when rustc was killed.
+log_has_diagnostics() {
+  log_has '^error: could not compile .* due to [0-9]+ previous error' "$1"
+}
+
+# An error about the code itself, known by what it carries: an error CODE, a
+# place in the source (`--> file:line`) under its first line, a manifest that
+# does not parse, or a build script's own panic. Any other `error:` line may
+# still be about the code (a build script that prints why and exits), but most
+# are cargo or rustc saying that something failed (a tool, a write, a link), and
+# there are too many of those to list; so "no" here never means the code is
+# fine. Two of rustc's have a code or a place and are still about the target
+# directory: a corrupt .rmeta (E0786) and a dependency artifact that is gone.
+# A build script may run cargo itself, so its indented lines count the same way;
+# one that probes the compiler prints errors that are not the code's, which is
+# why the messages say "other errors" and not "your errors".
+# One process on purpose: a `grep | grep -q` pair answers "no" under pipefail
+# once the log is long enough for the second grep to leave before the first has
+# finished writing.
+log_has_code_errors() {
+  LC_ALL=C awk '
+    /^[ \t]*error\[E0786\]/ || /^error: extern location for / { open = 0; next }
+    /^[ \t]*error\[/                              { found = 1; exit }
+    /^[ \t]*(error: )?failed to parse manifest at / { found = 1; exit }
+    /^[ \t]*error: /                              { open = 1; next }
+    /^[ \t]*(error|warning)/                      { open = 0; next }
+    open && /^[ \t]*--> /                         { found = 1; exit }
+    /^[ \t]+thread .* panicked at / && !/^[ \t]+thread .rustc/ { found = 1; exit }
+    END { exit !found }
+  ' "$1"
+}
+
+# cargo's own pair for a manifest that is not there: "failed to read
+# `…Cargo.toml`", then a cause that ends in ENOENT (2) or, on Windows, a
+# missing directory (3). A manifest that is present and WRONG is the pushed
+# code's defect and must not match: that arm lets the push through. A sibling
+# checkout that is present but incomplete does not match either: cargo's words
+# for it are the same as for a broken manifest in the pushed code.
+log_says_manifest_missing() {
+  LC_ALL=C awk '
+    /^[ \t]*failed to read `.*Cargo\.toml`$/ { state = 1; next }
+    state == 1 && /^[ \t]*$/                { next }
+    state == 1 && /^Caused by:$/            { state = 2; next }
+    state == 1                              { state = 0 }
+    state == 2 && /\(os error [23]\)$/      { found = 1; exit }
+    state == 2 && /^[ \t]*$/                { state = 0 }
+    END { exit !found }
+  ' "$1"
+}
+
 METADATA_LOG="$(mktemp)"
 cleanup_metadata_log() { rm -f "$METADATA_LOG"; }
 trap cleanup_metadata_log EXIT
@@ -333,22 +438,26 @@ if [[ "$metadata_rc" -ne 0 ]]; then
   # the same grep-the-log-then-branch shape the clippy classifier below uses.
   # One hook, one reporting idiom.
   cat "$METADATA_LOG" >&2
-  if grep -qiE 'failed to (read|load manifest)' "$METADATA_LOG" \
-     && grep -qiE 'Cargo\.toml|No such file or directory' "$METADATA_LOG"; then
+  plain_log "$METADATA_LOG"
+  if log_says_manifest_missing "$METADATA_LOG"; then
     cannot_evaluate "cargo cannot load this workspace: a path dependency's manifest is missing (exit $metadata_rc)"
-  elif grep -qiE 'memory allocation of|handle_alloc_error|out of memory|STATUS_STACK_BUFFER_OVERRUN|0xc0000409|SIGKILL|\bKilled\b' "$METADATA_LOG"; then
+  elif [[ "$metadata_rc" -eq 137 ]] || log_says_oom "$METADATA_LOG"; then
     echo "[pre-push] FAIL — the workspace probe ran out of memory. This is NOT a lint failure."
-    echo "          Nothing is wrong with your code. Free memory (close peer builds;"
-    echo "          check vmmemWSL) and retry, or QONTINUI_PREPUSH_SKIP_ALL=1 git push"
-    echo "          to let CI gate."
+    if log_has_code_errors "$METADATA_LOG"; then
+      echo "          The log ALSO holds other errors: read the error: lines above."
+    else
+      echo "          Your code was not fully checked."
+    fi
+    echo "          Free memory (close peer builds; check vmmemWSL) and retry, or"
+    echo "          QONTINUI_PREPUSH_SKIP_ALL=1 git push to let CI gate."
     exit 1
-  elif grep -qE 'E0786|invalid metadata files|failed to mmap' "$METADATA_LOG"; then
+  elif log_says_corrupt_cache "$METADATA_LOG"; then
     echo "[pre-push] FAIL — corrupt build cache. This is NOT a lint failure."
     echo "          A .rmeta is truncated, usually from a previously killed build."
     echo "          Delete the named artifact AND its debug/.fingerprint/<crate>-*"
     echo "          dir, then retry."
     exit 1
-  elif [[ "$metadata_rc" -eq 127 ]] || grep -qiE 'command not found|could not execute' "$METADATA_LOG"; then
+  elif [[ "$metadata_rc" -eq 127 ]] || log_says_tool_missing "$METADATA_LOG"; then
     echo "[pre-push] FAIL — cargo could not run at all (exit $metadata_rc). This is NOT a lint failure."
     # The usual cause on an agent box is that Rust is installed but missing from
     # a non-login shell's PATH. The helper names that case instead of telling the
@@ -636,27 +745,47 @@ fi
 if [[ "$clippy_rc" -ne 0 ]]; then
   rc="$clippy_rc"
   echo
-  # Classify by what the log actually contains. Order matters: resource and
-  # toolchain failures can also emit an `error:` line, so they are tested first.
-  if grep -qiE 'memory allocation of|handle_alloc_error|out of memory|STATUS_STACK_BUFFER_OVERRUN|0xc0000409|SIGKILL|\bKilled\b' "$CLIPPY_LOG"; then
-    echo "[pre-push] FAIL — the build ran out of memory. This is NOT a lint failure."
-    echo "          rustc aborted on an allocation. Nothing is wrong with your code."
+  # Classify by what the log actually contains (the log_* functions above). Order
+  # matters: resource and toolchain failures can also emit an `error:` line, so
+  # they are tested first.
+  plain_log "$CLIPPY_LOG"
+  if [[ "$rc" -eq 137 ]] || log_says_oom "$CLIPPY_LOG"; then
+    if log_has_code_errors "$CLIPPY_LOG"; then
+      echo "[pre-push] FAIL — the build ran out of memory, and the log ALSO holds other"
+      echo "          errors: read the error: lines above."
+    else
+      # Never "your code is fine": a build that stopped early cannot show that,
+      # and a build script may have rejected the code in words no pattern knows.
+      echo "[pre-push] FAIL — the build ran out of memory. This is NOT a lint failure."
+      echo "          A build process was killed or could not allocate, so your code"
+      echo "          was not fully checked."
+    fi
     echo "          Free memory (close peer builds; check vmmemWSL) and retry, or"
     echo "          QONTINUI_PREPUSH_SKIP=1 git push to let CI gate."
-  elif grep -qE 'E0786|invalid metadata files|failed to mmap' "$CLIPPY_LOG"; then
-    echo "[pre-push] FAIL — corrupt build cache. This is NOT a lint failure."
+  elif log_says_corrupt_cache "$CLIPPY_LOG"; then
+    if log_has_code_errors "$CLIPPY_LOG"; then
+      echo "[pre-push] FAIL — corrupt build cache, and the log ALSO holds other errors:"
+      echo "          read the error: lines above."
+    else
+      echo "[pre-push] FAIL — corrupt build cache. This is NOT a lint failure."
+    fi
     echo "          A .rmeta is truncated, usually from a previously killed build."
     echo "          Delete the named artifact AND its debug/.fingerprint/<crate>-*"
     echo "          dir, then retry. (A bare 'cargo clean' is blocked on shared"
     echo "          target dirs, so remove just the one crate's files.)"
-  elif [[ "$rc" -eq 127 ]] || grep -qiE 'command not found|could not execute|no such file or directory' "$CLIPPY_LOG"; then
-    echo "[pre-push] FAIL — clippy could not run at all (exit $rc). This is NOT a lint failure."
+  elif [[ "$rc" -eq 127 ]] || log_says_tool_missing "$CLIPPY_LOG"; then
+    if log_has_code_errors "$CLIPPY_LOG"; then
+      echo "[pre-push] FAIL — a build tool is missing or could not be started, and the log"
+      echo "          ALSO holds other errors: read the error: lines above."
+    else
+      echo "[pre-push] FAIL — clippy could not run at all (exit $rc). This is NOT a lint failure."
+    fi
     echo "          Check the toolchain: rustup component add clippy."
-  elif grep -qE '^error\[E[0-9]{4}\]' "$CLIPPY_LOG"; then
+  elif log_has "^error(\[E[0-9]{4}\]|: couldn't read )" "$CLIPPY_LOG"; then
     # A rustc error CODE is a compile error, not a clippy lint (lints carry
-    # none). Calling it "a lint fired" sent the 2026-10-29 push hunting a lint
-    # that did not exist.
-    echo "[pre-push] FAIL — a compile error (or deny-tier lint) — see the error[E…] lines above."
+    # none), and so is an include_str! file that cannot be read. Calling it "a
+    # lint fired" sent the 2026-10-29 push hunting a lint that did not exist.
+    echo "[pre-push] FAIL — a compile error (or deny-tier lint) — see the error lines above."
     # Said on EVERY coded error, guarded or not: the tree lock only knows builds
     # that take it, and cargo-guard.sh (until qontinui-claude-config#1823),
     # rust-analyzer or a raw cargo can still leave a peer's units in the target
@@ -671,9 +800,12 @@ if [[ "$clippy_rc" -ne 0 ]]; then
     echo "          If the error names code that EXISTS in this tree, re-run with a"
     echo "          private CARGO_TARGET_DIR before changing any code."
     echo "          Fix it, or QONTINUI_PREPUSH_SKIP=1 git push to let CI gate."
-  elif grep -qE '^error(\[|:)' "$CLIPPY_LOG"; then
-    echo "[pre-push] FAIL — a deny-tier (correctness/suspicious) clippy lint fired."
-    echo "          Fix the lint, or QONTINUI_PREPUSH_SKIP=1 git push to let CI gate."
+  elif log_has_diagnostics "$CLIPPY_LOG" && log_has_code_errors "$CLIPPY_LOG"; then
+    # Both, so that neither an unrecognised kill nor a failed link is a "lint".
+    # rustc gives a syntax error no code, so nothing here tells it from a lint.
+    echo "[pre-push] FAIL — a deny-tier (correctness/suspicious) clippy lint fired, or"
+    echo "          the code does not parse — see the error lines above."
+    echo "          Fix it, or QONTINUI_PREPUSH_SKIP=1 git push to let CI gate."
   else
     # Honest terminal: non-zero, but nothing in the log identifies why. Say that
     # rather than guessing — a wrong specific cause is worse than an admitted

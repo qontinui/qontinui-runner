@@ -210,6 +210,7 @@ TOML
 printf '%s | CARGO_TARGET_DIR=%s\n' "$*" "${CARGO_TARGET_DIR:-}" >> "$CARGO_SHIM_LOG"
 if [ "${1:-}" = metadata ]; then
     [ "${STUB_META_EMPTY:-0}" = 1 ] && exit 0
+    if [ "${STUB_META_RC:-0}" != 0 ]; then printf '%s\n' "${STUB_META_ERR:-}" >&2; exit "$STUB_META_RC"; fi
     printf '{"packages":[],"target_directory":"%s","version":1}\n' "${CARGO_TARGET_DIR:-$PWD/target}"
     exit 0
 fi
@@ -217,6 +218,8 @@ if [ -n "${STUB_LIB_LOG:-}" ]; then
     printf 'cargo %s held=%s\n' "${1:-}" "$([ -f "$STUB_HELD" ] && echo yes || echo no)" >> "$STUB_LIB_LOG"
 fi
 if [ "${1:-}" = clippy ]; then
+    i=0
+    while [ "$i" -lt "${STUB_CLIPPY_LINTS:-0}" ]; do printf 'error: indexing may panic\n --> src/lib.rs:%s:1\n' "$i"; i=$((i + 1)); done
     if [ -n "${STUB_CLIPPY_OUT:-}" ]; then printf '%s\n' "$STUB_CLIPPY_OUT"; fi
     exit "${STUB_CLIPPY_RC:-0}"
 fi
@@ -712,7 +715,9 @@ check "(f) QONTINUI_PREPUSH_SKIP=1 -> no lock is taken" "cargo fmt held=no" "$(l
 # (g) the lock is released even when clippy fails.
 worktree_fixture; stub_lib_fixture
 run_guarded_in_wt CARGO_TARGET_DIR=/caller/chose/this STUB_CLIPPY_RC=101 \
-    STUB_CLIPPY_OUT="error: this lint is denied"
+    STUB_CLIPPY_OUT="error: this lint is denied
+ --> src/lib.rs:4:6
+error: could not compile \`app\` (lib) due to 1 previous error"
 check "(g) clippy fails -> the push is refused" "1" "$HOOK_RC"
 check "(g) clippy fails -> the lock is still released" \
     "cargo fmt held=no;acquire /caller/chose/this 300;refresh /caller/chose/this;cargo clippy held=yes;release" \
@@ -832,7 +837,9 @@ check "(l) and the lock is still released" "no" "$([ -f "$STUB_HELD" ] && echo y
 # (m) an ordinary clippy failure through abs_run is still classified as before.
 worktree_fixture; stub_lib_fixture; stub_abs_fixture
 run_guarded_in_wt CARGO_TARGET_DIR=/caller/chose/this STUB_CLIPPY_RC=101 \
-    STUB_CLIPPY_OUT="error: this lint is denied"
+    STUB_CLIPPY_OUT="error: this lint is denied
+ --> src/lib.rs:4:6
+error: could not compile \`app\` (lib) due to 1 previous error"
 check "(m) a real clippy failure through abs_run -> still refused" "1" "$HOOK_RC"
 case "$HOOK_OUT" in
     *"clippy lint fired"*) pass_note "(m) and still reported as a lint" ;;
@@ -1328,6 +1335,450 @@ case "$HOOK_OUT" in
     *"could not tell which files outside src-tauri/"*) pass_note "and it names the UNKNOWN as the reason" ;;
     *) fail_note "expected the UNKNOWN-input-set note, got: $HOOK_OUT" ;;
 esac
+
+echo "  -- a failed run is classified by the tool's own lines, not by quoted source --"
+
+# coord finding 4258536f: a denied `string_slice` lint was reported as "the
+# build ran out of memory. Nothing is wrong with your code". That log was not
+# kept. What these cases pin is the mechanism that reproduces it: the classifier
+# searched the whole log for words, and rustc quotes the pushed code into it.
+# The outputs below are written to the shapes cargo 1.95, rustc and the linkers
+# print; they are samples, not captures. One fixture serves every arm: the hook
+# changes nothing in it.
+worktree_fixture; stub_lib_fixture
+
+OOM_TEXT="ran out of memory"
+CLEAR_TEXT="was not fully checked"
+BOTH_TEXT="ALSO holds other errors"
+LINT_TEXT="clippy lint fired"
+TOOL_TEXT="could not run at all"
+UNKNOWN_TEXT="no specific cause"
+MISSING_TEXT="CANNOT RUN THE CARGO GATE"
+
+LINT_LINE='error: indexing into a string may panic if the index is within a UTF-8 character
+  --> src/lib.rs:4:6'
+FAILED_LINE='error: could not compile `app` (lib) due to 1 previous error'
+KILLED_RUSTC='error: could not compile `app` (lib)
+
+Caused by:
+  process didn'"'"'t exit successfully: `rustc --crate-name app src/lib.rs` (signal: 9, SIGKILL: kill)'
+
+# expect <label> <text>... : HOOK_OUT holds every text; a text prefixed with
+# `!` must be absent. The messages wrap, so newlines and indents are folded.
+expect() {
+    local label="$1" want flat; shift
+    flat="$(printf '%s' "$HOOK_OUT" | tr -s ' \n' '  ')"
+    for want in "$@"; do
+        case "$want" in
+            !*) case "$flat" in *"${want#!}"*) fail_note "$label: must not say '${want#!}'"; return ;; esac ;;
+            *)  case "$flat" in *"$want"*) ;; *) fail_note "$label: expected '$want'"; return ;; esac ;;
+        esac
+    done
+    pass_note "$label"
+}
+clippy_says() {
+    run_guarded_in_wt CARGO_TARGET_DIR=/caller/chose/this STUB_CLIPPY_RC="$1" STUB_CLIPPY_OUT="$2"
+}
+metadata_says() {
+    run_guarded_in_wt CARGO_TARGET_DIR=/caller/chose/this STUB_META_RC="$1" STUB_META_ERR="$2"
+}
+
+QUOTED_LINT="$LINT_LINE
+   |
+3  |     // the child was Killed: out of memory, SIGKILL, 0xc0000409
+4  |     &s[1..]  // no such file or directory, command not found, E0786
+   |      ^^^^^^
+   |
+$FAILED_LINE"
+clippy_says 101 "$QUOTED_LINT"
+expect "a denied lint beside quoted failure words -> a lint" "$LINT_TEXT" "!$OOM_TEXT" "!$TOOL_TEXT" "!corrupt build cache"
+check "a denied lint beside quoted failure words -> refused" "1" "$HOOK_RC"
+
+# A suggestion prints its old and new text with a line number and no `|`.
+clippy_says 101 "$LINT_LINE
+help: change this to
+   |
+4 -     format!(\"command not found: {}\", id) // line 12: 999 Killed
+104 +     format!(\"command not found: {id}\") // line 12: 999 Killed
+5 ~     run(\"command not found\"); // line 12: 999 Killed
+   |
+$FAILED_LINE"
+expect "failure words in a suggestion's old and new text -> a lint" "$LINT_TEXT" "!$OOM_TEXT" "!$TOOL_TEXT"
+
+# Far longer than a pipe holds, so an answer that depends on two processes
+# finishing in order comes out wrong here.
+STUB_CLIPPY_LINTS=20000 clippy_says 101 "$FAILED_LINE"
+expect "20000 denied lints -> a lint" "$LINT_TEXT" "!$UNKNOWN_TEXT"
+STUB_CLIPPY_LINTS=20000 clippy_says 101 "$KILLED_RUSTC"
+expect "20000 denied lints beside a kill -> both named" "$OOM_TEXT" "$BOTH_TEXT" "!$CLEAR_TEXT"
+
+clippy_says 101 "error: expected \`;\`, found \`}\`
+ --> src/lib.rs:4:6
+$FAILED_LINE"
+expect "a syntax error -> the arm that allows for one" "$LINT_TEXT, or the code does not parse"
+
+esc=$'\033'
+clippy_says 101 "${esc}[0m${esc}[1m${esc}[38;5;9merror${esc}[0m${esc}[1m: indexing into a string may panic${esc}[0m
+  ${esc}[1m${esc}[94m--> ${esc}[0msrc/lib.rs:3:6
+${esc}[1m3${esc}[0m ${esc}[1m|${esc}[0m // Killed: out of memory
+${esc}[1m${esc}[91merror${esc}[0m: could not compile \`app\` (lib) due to 1 previous error"
+expect "the same in colour -> a lint" "$LINT_TEXT" "!$OOM_TEXT"
+
+clippy_says 101 "error: couldn't read \`src/gone.md\`: No such file or directory (os error 2)
+ --> src/lib.rs:1:23
+$FAILED_LINE"
+expect "a missing include_str! file -> a compile error, not a toolchain problem" \
+    "a compile error" "!$TOOL_TEXT" "!$OOM_TEXT"
+
+# Each of these is a killed or starved build, and nothing else.
+oom_arm() {
+    clippy_says "$2" "$3"
+    expect "$1 -> out of memory, and nothing else" "$OOM_TEXT" "$CLEAR_TEXT" "!$BOTH_TEXT" "!$LINT_TEXT"
+}
+oom_arm "an allocation failure" 101 'memory allocation of 1048576 bytes failed
+error: could not compile `app` (lib)'
+oom_arm "a SIGKILLed rustc" 101 "$KILLED_RUSTC"
+oom_arm "a SIGKILLed rustc, in colour" 101 "${esc}[1m${esc}[91merror${esc}[0m: could not compile \`app\` (lib)
+
+Caused by:
+  process didn't exit successfully: \`rustc\` (signal: 9, SIGKILL: kill)${esc}[0m"
+oom_arm "a SIGKILLed rustc probe" 101 "error: process didn't exit successfully: \`rustc -vV\` (signal: 9, SIGKILL: kill)"
+oom_arm "a Windows 0xc0000409, with CRs" 101 $'error: could not compile `app` (lib)\r\n\r\nCaused by:\r\n  process didn\'t exit successfully: `rustc` (exit code: 0xc0000409, STATUS_STACK_BUFFER_OVERRUN)\r'
+oom_arm "LLVM out of memory" 101 'rustc-LLVM ERROR: out of memory
+error: could not compile `app` (lib)'
+oom_arm "a killed linker" 101 'error: linking with `cc` failed: exit status: 1
+  |
+  = note:  "cc" "-m64" "main.o"
+  = note: collect2: fatal error: ld terminated with signal 9 [Killed]
+          compilation terminated.
+
+error: could not compile `app` (build script) due to 1 previous error'
+oom_arm "gcc killed in a build script" 101 'error: failed to run custom build command for `native v0.1.0`
+
+Caused by:
+  process didn'"'"'t exit successfully: `build-script-build` (exit status: 1)
+  --- stderr
+  gcc: fatal error: Killed signal terminated program cc1
+  compilation terminated.'
+oom_arm "an allocation failure in a build script" 101 'error: failed to run custom build command for `native v0.1.0`
+
+Caused by:
+  process didn'"'"'t exit successfully: `build-script-build` (signal: 6, SIGABRT: process abort signal)
+  --- stderr
+  memory allocation of 1048576 bytes failed'
+oom_arm "a killed linker driver" 101 'error: linking with `cc` failed: signal: 9 (SIGKILL)
+  |
+  = note:  "cc" "-m64" "main.o"
+
+error: could not compile `app` (build script) due to 1 previous error'
+oom_arm "no memory to start the linker" 101 'error: could not exec the linker `cc`
+  |
+  = note: Cannot allocate memory (os error 12)
+
+error: could not compile `app` (build script) due to 1 previous error'
+oom_arm "no memory to start rustc" 101 'error: could not compile `app` (lib)
+
+Caused by:
+  could not execute process `rustc --crate-name app` (never executed)
+
+Caused by:
+  Cannot allocate memory (os error 12)'
+link_oom() {
+    oom_arm "$1" 101 "error: linking with \`cc\` failed: exit code: 1
+  |
+  = note: $2
+
+error: could not compile \`app\` (build script) due to 1 previous error"
+}
+link_oom "link.exe out of memory" 'LINK : fatal error LNK1102: out of memory'
+link_oom "ld out of memory" '/usr/bin/ld: out of memory allocating 4096 bytes after a total of 8192 bytes'
+link_oom "clang's linker killed" 'clang: error: unable to execute command: Killed'
+oom_arm "a shell reporting a killed child" 101 'cargo-wrapper.sh: line 12: 48213 Killed                  cargo clippy'
+oom_arm "a numbered script reporting one" 101 '  01-gen.sh: line 3: 48213 Killed                  protoc x.proto'
+oom_arm "exit 137 with no text" 137 ''
+oom_arm "LLVM out of memory in a linker note" 101 'error: linking with `cc` failed: exit status: 1
+  |
+  = note: LLVM ERROR: out of memory
+
+error: could not compile `app` (build script) due to 1 previous error'
+oom_arm "cc-rs reporting a killed compiler" 101 'error: failed to run custom build command for `native v0.1.0`
+
+Caused by:
+  process didn'"'"'t exit successfully: `build-script-build` (exit status: 1)
+  --- stderr
+  error occurred in cc-rs: command did not execute successfully (status code signal: 9 (SIGKILL)): "cc" "-c" "x.c"'
+oom_arm "make reporting a killed compiler" 101 'error: failed to run custom build command for `native v0.1.0`
+
+Caused by:
+  process didn'"'"'t exit successfully: `build-script-build` (exit status: 1)
+  --- stderr
+  make[1]: *** [Makefile:12: x.o] Killed'
+oom_arm "no memory to ask rustc its version" 101 'error: could not execute process `rustc -vV` (never executed)
+
+Caused by:
+  Cannot allocate memory (os error 12)'
+oom_arm "a SIGKILLed target probe" 101 'error: failed to run `rustc` to learn about target-specific information
+
+Caused by:
+  process didn'"'"'t exit successfully: `rustc - --crate-name ___` (signal: 9, SIGKILL: kill)'
+oom_arm "no memory for a temp dir" 101 'error: couldn'"'"'t create a temp dir: Cannot allocate memory (os error 12) at path "/t/debug/deps/rmetaAbC"
+'"$FAILED_LINE"
+oom_arm "a kill beside a corrupt cache" 101 'error[E0786]: found invalid metadata files for crate `serde`
+'"$KILLED_RUSTC"
+oom_arm "a kill beside summary lines only" 101 "error: aborting due to 1 previous error
+error: build failed
+$KILLED_RUSTC"
+
+clippy_says 101 "$LINT_LINE
+$FAILED_LINE
+$KILLED_RUSTC"
+expect "out of memory beside a real error -> both named" "$OOM_TEXT" "$BOTH_TEXT" "!$CLEAR_TEXT"
+clippy_says 101 "error[E0601]: \`main\` function not found in crate \`app\`
+$FAILED_LINE
+$KILLED_RUSTC"
+expect "out of memory beside an error code with no place -> both named" "$OOM_TEXT" "$BOTH_TEXT" "!$CLEAR_TEXT"
+
+# build.rs checks the pushed code by panicking.
+BUILD_PANIC='error: failed to run custom build command for `app v1.0.0 (/w/src-tauri)`
+
+Caused by:
+  process didn'"'"'t exit successfully: `/t/build-script-build` (exit status: 101)
+  --- stderr
+  bash: line 1: git: command not found
+  thread '"'"'main'"'"' (123) panicked at src-tauri/build.rs:263:13:
+  duplicate tab id "runs"'
+clippy_says 101 "$BUILD_PANIC
+$KILLED_RUSTC"
+expect "out of memory beside a build script's panic -> both named" "$OOM_TEXT" "$BOTH_TEXT" "!$CLEAR_TEXT"
+clippy_says 101 "$BUILD_PANIC"
+expect "a build script's panic after a missing tool -> not a toolchain problem" "$UNKNOWN_TEXT" "!$TOOL_TEXT" "!$LINT_TEXT"
+clippy_says 101 "error: the compiler unexpectedly panicked
+  thread 'rustc' panicked at compiler/x.rs:1:1:
+$KILLED_RUSTC"
+expect "rustc's own panic beside a kill -> only the kill is named" "$OOM_TEXT" "$CLEAR_TEXT"
+clippy_says 101 'error: failed to run custom build command for `app v1.0.0 (/w/src-tauri)`
+
+Caused by:
+  process didn'"'"'t exit successfully: `/t/build-script-build` (exit status: 1)
+  --- stdout
+  unknown field `foo`, expected one of `app`, `build`
+'"$KILLED_RUSTC"
+expect "a kill beside a build script that rejected the code in its own words -> never cleared" \
+    "$OOM_TEXT" "$CLEAR_TEXT" "!Nothing is wrong"
+NESTED='error: failed to run custom build command for `nc v0.1.0`
+
+Caused by:
+  process didn'"'"'t exit successfully: `/t/build-script-build` (exit status: 1)
+  --- stderr'
+clippy_says 101 "$NESTED
+  warning: unused variable: \`x\`
+   --> src/lib.rs:1:17
+  memory allocation of 4096 bytes failed"
+expect "a warning from cargo inside a build script -> not an error" "$OOM_TEXT" "$CLEAR_TEXT" "!$BOTH_TEXT"
+clippy_says 101 "$NESTED
+  warning: unused variable: \`x\`
+   --> src/lib.rs:1:17
+  error: this is denied
+   --> src/lib.rs:2:1
+  memory allocation of 4096 bytes failed"
+expect "an error from cargo inside a build script -> both named" "$OOM_TEXT" "$BOTH_TEXT"
+clippy_says 101 "$NESTED
+  error[E0601]: \`main\` function not found in crate \`x\`
+  memory allocation of 4096 bytes failed"
+expect "an error code with no place from cargo inside a build script -> both named" "$OOM_TEXT" "$BOTH_TEXT"
+clippy_says 101 "$NESTED
+  error[E0786]: found invalid metadata files for crate \`x\`
+   --> src/lib.rs:1:5
+  memory allocation of 4096 bytes failed"
+expect "a corrupt cache inside a build script -> not an error about the code" "$OOM_TEXT" "$CLEAR_TEXT" "!$BOTH_TEXT"
+clippy_says 101 "$LINT_LINE
+$FAILED_LINE
+error: linker \`cc\` not found"
+expect "a missing linker beside a denied lint -> both named" "a build tool is missing or could not be started" "$BOTH_TEXT" "!$TOOL_TEXT" "!NOT a lint failure"
+clippy_says 101 "error: linking with \`cc\` failed: exit status: 1
+warning: unused variable
+ --> src/lib.rs:1:5
+$KILLED_RUSTC"
+expect "a warning's place after another error -> not that error's" "$OOM_TEXT" "$CLEAR_TEXT"
+
+clippy_says 101 'error[E0786]: found invalid metadata files for crate `serde`
+ --> src/lib.rs:1:5
+  |
+  = note: invalid metadata version found: /t/libserde.rmeta
+
+error: could not compile `app` (lib) due to 1 previous error'
+expect "a truncated .rmeta -> a corrupt cache" "corrupt build cache" "!$LINT_TEXT"
+clippy_says 101 "$LINT_LINE
+$FAILED_LINE
+error[E0786]: found invalid metadata files for crate \`serde\`
+error: could not compile \`b\` (lib) due to 1 previous error"
+expect "a corrupt cache beside a denied lint -> both named" "corrupt build cache" "$BOTH_TEXT" "!NOT a lint failure"
+clippy_says 101 "error: cannot load a crate
+  = note: failed to mmap file 'libserde.rmeta'
+$FAILED_LINE"
+expect "an .rmeta that will not map -> a corrupt cache" "corrupt build cache" "!$LINT_TEXT"
+
+for lost in "couldn't create a temp dir: No such file or directory (os error 2) at path \"/t/rmetaAbC\"" \
+            'failed to write `/t/x.d`: No space left on device (os error 28)' \
+            'could not write output to /t/x.o: No such file or directory' \
+            'error writing dependencies to `/t/a.d`: No such file or directory (os error 2)' \
+            'failed to build archive at `/t/libapp.rlib`: No space left on device (os error 28)' \
+            'failed to find or create the directory specified by `--out-dir`: Permission denied (os error 13)' \
+            'a message no list has heard of'; do
+    clippy_says 101 "error: $lost
+$FAILED_LINE"
+    expect "a target that cannot be written (${lost%%:*}) -> the honest unknown, not a lint" "$UNKNOWN_TEXT" "!$LINT_TEXT"
+done
+clippy_says 101 'error: the lock file /w/Cargo.lock needs to be updated but --locked was passed'
+expect "an error of cargo's own -> the honest unknown, not a lint" "$UNKNOWN_TEXT" "!$LINT_TEXT"
+
+clippy_says 101 'error: linker `cc` not found
+  |
+  = note: No such file or directory (os error 2)
+
+error: could not compile `app` (build script) due to 1 previous error'
+expect "a missing linker -> a toolchain problem" "$TOOL_TEXT" "!$LINT_TEXT"
+clippy_says 101 'error: could not compile `app` (lib)
+
+Caused by:
+  could not execute process `rustc --crate-name app` (never executed)
+
+Caused by:
+  No such file or directory (os error 2)'
+expect "a rustc that is not there -> a toolchain problem" "$TOOL_TEXT" "!$LINT_TEXT" "!$OOM_TEXT"
+clippy_says 127 ''
+expect "exit 127 -> a toolchain problem" "$TOOL_TEXT"
+clippy_says 101 "error: 'cargo-clippy' is not installed for the toolchain 'stable'."
+expect "clippy not installed -> a toolchain problem" "$TOOL_TEXT"
+clippy_says 101 'error: no such command: `clippy`'
+expect "cargo without clippy -> a toolchain problem" "$TOOL_TEXT"
+clippy_says 101 '  01-gen.sh: line 3: protoc: command not found'
+expect "a shell that cannot find a tool -> a toolchain problem" "$TOOL_TEXT"
+clippy_says 101 "warning: native@0.1.0: git: command not found, using the vendored revision
+  build.sh: line 3: git: command not found
+$LINT_LINE
+$FAILED_LINE"
+expect "a tool a build script did without, beside a denied lint -> a lint" "$LINT_TEXT" "!$TOOL_TEXT"
+clippy_says 101 "error: command not found: line 4: 999 Killed
+ --> src/lib.rs:4:1
+$FAILED_LINE"
+expect "failure words in a compile_error! message -> not a kill, not a toolchain problem" "$LINT_TEXT" "!$TOOL_TEXT" "!$OOM_TEXT"
+
+clippy_says 101 'error: could not compile `app` (lib)
+
+Caused by:
+  process didn'"'"'t exit successfully: `rustc` (signal: 11, SIGSEGV: invalid memory reference)'
+expect "a rustc that died of another signal -> the honest unknown" "$UNKNOWN_TEXT" "!$LINT_TEXT" "!$OOM_TEXT"
+clippy_says 101 'error: linking with `cc` failed: exit status: 1
+  |
+  = note: undefined reference to `foo`
+
+error: could not compile `app` (build script) due to 1 previous error'
+expect "a failed link -> the honest unknown, not a lint" "$UNKNOWN_TEXT" "!$LINT_TEXT"
+
+clippy_says 101 "error: extern location for serde does not exist: /t/libserde.rmeta
+ --> src/lib.rs:1:5
+$FAILED_LINE"
+expect "a missing dependency artifact -> the honest unknown, not a lint" "$UNKNOWN_TEXT" "!$LINT_TEXT"
+
+# The same words through `cargo metadata`, whose first arm lets the push
+# THROUGH: a manifest that is present and wrong must never reach it.
+metadata_says 101 'memory allocation of 4096 bytes failed'
+expect "cargo metadata starved -> out of memory" "$OOM_TEXT" "$CLEAR_TEXT"
+check "cargo metadata starved -> refused" "1" "$HOOK_RC"
+metadata_says 137 ''
+expect "cargo metadata killed with no text -> out of memory" "$OOM_TEXT" "$CLEAR_TEXT"
+metadata_says 101 'error: invalid basic string, expected `"`
+ --> Cargo.toml:5:8
+memory allocation of 4096 bytes failed'
+expect "cargo metadata starved beside a real error -> both named" "$OOM_TEXT" "$BOTH_TEXT" "!$CLEAR_TEXT"
+
+metadata_says 101 'error: failed to parse manifest at `/w/a/Cargo.toml`
+memory allocation of 4096 bytes failed'
+expect "cargo metadata starved beside a manifest that does not parse -> both named" "$OOM_TEXT" "$BOTH_TEXT"
+metadata_says 101 'error: failed to load manifest for workspace member `/w/a`
+
+Caused by:
+  failed to read `/w/a/Cargo.toml`
+  stream did not contain valid UTF-8
+
+Caused by:
+  No such file or directory (os error 2)'
+expect "a manifest read that failed otherwise, then an unrelated ENOENT -> not called missing" "$UNKNOWN_TEXT" "!$MISSING_TEXT"
+metadata_says 101 'error: failed to load manifest for workspace member `/w/a`
+
+Caused by:
+  failed to read `/w/a/Cargo.toml`
+
+Caused by:
+  stream did not contain valid UTF-8
+
+  No such file or directory (os error 2)'
+expect "an ENOENT outside the manifest's own cause -> not called missing" "$UNKNOWN_TEXT" "!$MISSING_TEXT"
+metadata_says 127 ''
+expect "cargo metadata that is not there -> a toolchain problem" "$TOOL_TEXT" "!$MISSING_TEXT"
+check "cargo metadata that is not there -> refused" "1" "$HOOK_RC"
+
+metadata_says 101 'error: failed to load manifest for workspace member `/w/a`
+referenced by workspace at `/w/Cargo.toml`
+
+Caused by:
+  failed to load manifest for dependency `thing`
+
+Caused by:
+  failed to read `/w/nope/Cargo.toml`
+
+Caused by:
+  No such file or directory (os error 2)'
+expect "a missing sibling manifest -> declined as before" "$MISSING_TEXT"
+check "a missing sibling manifest -> the push goes through" "0" "$HOOK_RC"
+metadata_says 101 $'error: failed to load manifest for workspace member `C:\\w\\a`\r\n\r\nCaused by:\r\n  failed to read `C:\\w\\nope\\Cargo.toml`\r\n\r\nCaused by:\r\n  The system cannot find the path specified. (os error 3)\r'
+expect "a missing sibling manifest on Windows -> declined as before" "$MISSING_TEXT"
+
+metadata_says 101 'error: failed to load manifest for workspace member `/w/a`
+
+Caused by:
+  failed to read `/w/a/Cargo.toml`
+
+Caused by:
+  Permission denied (os error 13)'
+expect "an unreadable manifest -> not called missing" "$UNKNOWN_TEXT" "!$MISSING_TEXT"
+
+# A sibling checkout that is there but incomplete used to be let through. cargo
+# says the same of a broken manifest in the pushed code, so it is refused.
+metadata_says 101 'error: failed to load manifest for workspace member `/w/a`
+
+Caused by:
+  failed to load manifest for dependency `thing`
+
+Caused by:
+  failed to parse manifest at `/w/thing/Cargo.toml`
+
+Caused by:
+  no targets specified in the manifest
+  either src/lib.rs, src/main.rs, a [lib] section, or [[bin]] section must be present'
+expect "an incomplete sibling checkout -> not called missing" "$UNKNOWN_TEXT" "!$MISSING_TEXT"
+check "an incomplete sibling checkout -> refused" "1" "$HOOK_RC"
+
+metadata_says 101 'error: invalid basic string, expected `"`
+ --> a/Cargo.toml:4:37
+  |
+4 | description = "Killed: out of memory
+  |                                     ^
+error: failed to load manifest for workspace member `/w/a`
+referenced by workspace at `/w/Cargo.toml`'
+expect "a syntax error in a member manifest -> neither missing nor out of memory" \
+    "$UNKNOWN_TEXT" "!$MISSING_TEXT" "!$OOM_TEXT"
+check "a syntax error in a member manifest -> refused" "1" "$HOOK_RC"
+
+metadata_says 101 'error: invalid basic string, expected `"`
+ --> Cargo.toml:3:27
+  |
+3 | x = "Killed: out of memory
+  |                           ^'
+expect "a syntax error in the root manifest -> neither missing nor out of memory" \
+    "$UNKNOWN_TEXT" "!$MISSING_TEXT" "!$OOM_TEXT"
+check "a syntax error in the root manifest -> refused" "1" "$HOOK_RC"
 
 echo
 if [ "$SKIP" -gt 0 ]; then
