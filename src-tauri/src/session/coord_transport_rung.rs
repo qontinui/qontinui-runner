@@ -360,17 +360,30 @@ const READ_TOOLS: &[&str] = &[
     "coord_agent_registry_effective",
     "coord_alert_queue",
     "coord_am_i_clear",
+    // The tenant's redacted audit feed (coord finding `76573d2e`); no read
+    // prefix covers it.
+    "coord_audit_recent",
     // The auto-publisher's status (direction, settles_at, held, the kill
     // switch; qontinui-coord#4238). No read prefix covers it.
     "coord_auto_publish_status",
     "coord_blockers",
     "coord_build_info",
+    // This and the other device-floor reads of coord finding `5fde8cc9`
+    // (coord_build_record_product_list, coord_ci_agents, coord_ci_pool_specs,
+    // coord_fleet_focus, coord_lifecycle_verdict, coord_spawn_launch_settings,
+    // coord_success_metric_checkpoint_results) match no read prefix. The
+    // build record's handler writes no database row, but a call may spend
+    // GitHub App reads.
+    "coord_build_record",
+    "coord_build_record_product_list",
     "coord_can",
     "coord_change_conflict",
+    "coord_ci_agents",
     // A run's jobs and a job's bounded log tail (coord's GitHub App reads;
     // a retry is idempotent but each call may spend one accounted App read);
     // no prefix below covers the `coord_ci_` pair.
     "coord_ci_job_log_tail",
+    "coord_ci_pool_specs",
     "coord_ci_run_jobs",
     // This and coord_repo_tenant_bindings, coord_resolve_pr_author_session,
     // coord_resolve_session, coord_secret_presence, coord_slo_metrics,
@@ -392,8 +405,10 @@ const READ_TOOLS: &[&str] = &[
     // No `coord_fleet_` prefix covers it, so without this it reads as a write.
     "coord_fleet_dispatch_roles",
     "coord_fleet_drain_status",
+    "coord_fleet_focus",
     "coord_inbox",
     "coord_layering_triage",
+    "coord_lifecycle_verdict",
     "coord_memory_get",
     "coord_memory_overview",
     "coord_memory_search",
@@ -417,7 +432,9 @@ const READ_TOOLS: &[&str] = &[
     "coord_session_worktrees",
     "coord_sessions_unfinished",
     "coord_slo_metrics",
+    "coord_spawn_launch_settings",
     "coord_subproject_get",
+    "coord_success_metric_checkpoint_results",
     "coord_symbol_lookup",
     "coord_tenants_for_repo",
     "coord_twin_catalog",
@@ -1017,6 +1034,44 @@ mod tests {
         // `READ_TOOLS` entries keep them from defaulting to writes.
         for tool in ["coord_ci_run_jobs", "coord_ci_job_log_tail"] {
             assert_eq!(operation_for_call("tools/call", Some(tool)), OPERATION_READ);
+        }
+        // The device-floor names forwarded with the launch ledger: the reads
+        // are labelled reads (the citation-candidate list by its prefix), the
+        // writes writes. The evidence-needs read writes hydration rows on
+        // coord, so it stays a write too.
+        for tool in [
+            "coord_audit_recent",
+            "coord_build_record",
+            "coord_build_record_product_list",
+            "coord_ci_agents",
+            "coord_ci_pool_specs",
+            "coord_fleet_focus",
+            "coord_lifecycle_verdict",
+            "coord_spawn_launch_settings",
+            "coord_success_metric_checkpoint_results",
+            "coord_work_unit_list_citation_candidates",
+        ] {
+            assert_eq!(
+                operation_for_call("tools/call", Some(tool)),
+                OPERATION_READ,
+                "{tool} is a read"
+            );
+        }
+        for tool in [
+            "coord_escalate_evidence_needs",
+            "coord_fleet_focus_clear",
+            "coord_fleet_focus_set",
+            "coord_fleet_policy_set",
+            "coord_launch_ledger_record",
+            "coord_session_respawn",
+            "coord_work_unit_rehome",
+            "coord_work_unit_resolve_citation_candidate",
+        ] {
+            assert_eq!(
+                operation_for_call("tools/call", Some(tool)),
+                OPERATION_WRITE,
+                "{tool} is not a pure read"
+            );
         }
         // The overlord's proof reads and ledger reads are reads; the ledger
         // appends (`coord_overlord_record`, and the triage-pass ledger's
