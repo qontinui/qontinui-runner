@@ -72,15 +72,15 @@ fn the_margin_attempts_and_fallback_are_the_planned_literals() {
 
 #[test]
 fn a_finished_session_is_never_continued() {
-    let mut i = inputs(stopped(Some(NOW - 1_000)), FINE);
+    let mut i = inputs(stopped(Some(NOW - 130_000)), FINE);
     i.finished = true;
     assert_eq!(decide(&i), LimitAction::Skip(SkipReason::Finished));
 }
 
 #[test]
 fn a_stop_whose_reset_passed_on_an_account_that_reset_is_continued() {
-    let i = inputs(stopped(Some(NOW - 1_000)), FINE);
-    assert_eq!(decide(&i), LimitAction::Continue(stop(Some(NOW - 1_000))));
+    let i = inputs(stopped(Some(NOW - 130_000)), FINE);
+    assert_eq!(decide(&i), LimitAction::Continue(stop(Some(NOW - 130_000))));
 }
 
 #[test]
@@ -106,7 +106,7 @@ fn a_stop_whose_reset_is_still_ahead_is_parked_until_reset_plus_margin() {
 fn an_unknown_probe_parks_a_stop_and_never_migrates_it() {
     // An errored probe row: the cached snapshot reads it as exhausted, so
     // `known_exhausted` is true here too, and still nothing migrates.
-    let i = inputs(stopped(Some(NOW - 1_000)), probe(true, true));
+    let i = inputs(stopped(Some(NOW - 130_000)), probe(true, true));
     assert_eq!(
         decide(&i),
         LimitAction::Park {
@@ -148,14 +148,14 @@ fn with_the_continue_off_a_stop_waiting_only_for_a_continue_is_not_parked() {
     // Unknown probe after the reset: still parked while a re-probe could
     // migrate it (an errored probe is often the limit itself) ...
     assert_eq!(
-        decide(&off(stopped(Some(NOW - 1_000)), probe(true, true))),
+        decide(&off(stopped(Some(NOW - 130_000)), probe(true, true))),
         LimitAction::Park {
             due_at_ms: NOW + 120_000,
             reason: ParkReason::ProbeUnknown,
         }
     );
     // ... and skipped once nothing could follow.
-    let mut nothing = off(stopped(Some(NOW - 1_000)), probe(true, true));
+    let mut nothing = off(stopped(Some(NOW - 130_000)), probe(true, true));
     nothing.auto_migrate = false;
     assert_eq!(
         decide(&nothing),
@@ -250,24 +250,57 @@ fn the_exhausted_window_reset_is_the_session_window_only_when_only_it_is_full() 
 #[test]
 fn the_handler_probes_its_own_account_only_for_a_stop_it_could_continue() {
     let stop_read = stopped(None);
-    assert_eq!(probe_source(true, &stop_read, true), ProbeSource::Roster);
+    let unreadable = LimitStopRead::Unreadable("x".to_string());
     assert_eq!(
-        probe_source(true, &LimitStopRead::NotStopped, false),
+        probe_source(true, &stop_read, true, true, 2),
         ProbeSource::Roster
     );
     assert_eq!(
-        probe_source(false, &stop_read, true),
-        ProbeSource::OwnAccount
+        probe_source(true, &LimitStopRead::NotStopped, false, true, 2),
+        ProbeSource::Roster
     );
-    assert_eq!(probe_source(false, &stop_read, false), ProbeSource::NoRow);
-    assert_eq!(
-        probe_source(false, &LimitStopRead::NotStopped, true),
-        ProbeSource::NoRow
-    );
-    assert_eq!(
-        probe_source(false, &LimitStopRead::Unreadable("x".to_string()), true),
-        ProbeSource::NoRow
-    );
+    // No roster row: a stop that could be continued, or migrated.
+    for (auto_continue, auto_migrate, dirs) in [(true, false, 1), (false, true, 2)] {
+        assert_eq!(
+            probe_source(false, &stop_read, auto_continue, auto_migrate, dirs),
+            ProbeSource::OwnAccount
+        );
+        for read in [&LimitStopRead::NotStopped, &unreadable] {
+            assert_eq!(
+                probe_source(false, read, auto_continue, auto_migrate, dirs),
+                ProbeSource::NoRow
+            );
+        }
+    }
+    // Neither can run: nothing would read a verdict.
+    for (auto_migrate, dirs) in [(false, 2), (true, 1)] {
+        assert_eq!(
+            probe_source(false, &stop_read, false, auto_migrate, dirs),
+            ProbeSource::NoRow
+        );
+    }
+}
+
+/// What the own-account verdict changes with the continue off: an exhausted
+/// account migrates and one that has room is left alone, before the reset and
+/// after it.
+#[test]
+fn with_the_continue_off_the_verdict_decides_the_migration() {
+    for resets in [NOW - 130_000, NOW + 7_200_000] {
+        let mut dry = inputs(stopped(Some(resets)), DRY);
+        dry.auto_continue = false;
+        assert!(
+            matches!(decide(&dry), LimitAction::Migrate { .. }),
+            "exhausted, reset at {resets}"
+        );
+        let mut fine = inputs(stopped(Some(resets)), FINE);
+        fine.auto_continue = false;
+        assert_eq!(
+            decide(&fine),
+            LimitAction::Skip(SkipReason::ContinueDisabled),
+            "not exhausted, reset at {resets}"
+        );
+    }
 }
 
 #[test]
@@ -344,11 +377,11 @@ fn a_stop_from_before_the_latest_migration_is_left_to_that_migration() {
         LimitAction::Skip(SkipReason::MigratedSinceStop)
     );
     // A NEW stop, hit on the target account after the migration, is decided.
-    let mut later = inputs(stopped(Some(NOW - 1_000)), FINE);
+    let mut later = inputs(stopped(Some(NOW - 130_000)), FINE);
     later.migrated_at_ms = Some(STOPPED_AT - 5_000);
     assert_eq!(
         decide(&later),
-        LimitAction::Continue(stop(Some(NOW - 1_000)))
+        LimitAction::Continue(stop(Some(NOW - 130_000)))
     );
 }
 
@@ -503,13 +536,13 @@ fn an_unreadable_transcript_is_never_continued() {
 
 #[test]
 fn the_continue_is_gated_by_its_own_setting_not_by_auto_migration() {
-    let mut migrate_off = inputs(stopped(Some(NOW - 1_000)), FINE);
+    let mut migrate_off = inputs(stopped(Some(NOW - 130_000)), FINE);
     migrate_off.auto_migrate = false;
     assert_eq!(
         decide(&migrate_off),
-        LimitAction::Continue(stop(Some(NOW - 1_000)))
+        LimitAction::Continue(stop(Some(NOW - 130_000)))
     );
-    let mut continue_off = inputs(stopped(Some(NOW - 1_000)), FINE);
+    let mut continue_off = inputs(stopped(Some(NOW - 130_000)), FINE);
     continue_off.auto_continue = false;
     assert_eq!(
         decide(&continue_off),
@@ -519,9 +552,32 @@ fn the_continue_is_gated_by_its_own_setting_not_by_auto_migration() {
 
 #[test]
 fn a_single_account_runner_still_continues_a_reset_stop() {
-    let mut i = inputs(stopped(Some(NOW - 1_000)), FINE);
+    let mut i = inputs(stopped(Some(NOW - 130_000)), FINE);
     i.config_dir_count = 1;
-    assert_eq!(decide(&i), LimitAction::Continue(stop(Some(NOW - 1_000))));
+    assert_eq!(decide(&i), LimitAction::Continue(stop(Some(NOW - 130_000))));
+}
+
+/// Until one margin past the reset the CLI's own countdown counts as armed, so
+/// a hint that comes in directly waits it out as a park does (plan
+/// 2026-11-22-runner-terminal-pages-follow-ups, Phase 8 item 2).
+#[test]
+fn a_stop_inside_one_margin_of_its_reset_is_parked_not_continued() {
+    for since_reset in [0, 1_000, LIMIT_RESET_MARGIN_MS - 1] {
+        let reset = NOW - since_reset;
+        assert_eq!(
+            decide(&inputs(stopped(Some(reset)), FINE)),
+            LimitAction::Park {
+                due_at_ms: NOW + LIMIT_RESET_MARGIN_MS,
+                reason: ParkReason::NotYetReset,
+            },
+            "{since_reset} ms after the reset"
+        );
+    }
+    let reset = NOW - LIMIT_RESET_MARGIN_MS;
+    assert_eq!(
+        decide(&inputs(stopped(Some(reset)), FINE)),
+        LimitAction::Continue(stop(Some(reset)))
+    );
 }
 
 #[test]
@@ -573,10 +629,11 @@ fn report_park_parks_the_terminal_and_emits_session_limit_parked() {
         "term-1",
         "sid-1",
         "/home/u/.claude-jan",
+        "stop-1",
         NOW + 120_000,
         ParkReason::NoUsableTarget,
-        |t, s, due, why| {
-            parked = Some((t.to_string(), s.to_string(), due, why));
+        |t, s, stop, due, why| {
+            parked = Some((t.to_string(), s.to_string(), stop.to_string(), due, why));
             true
         },
         |name, payload| emitted.push((name, payload)),
@@ -586,6 +643,7 @@ fn report_park_parks_the_terminal_and_emits_session_limit_parked() {
         Some((
             "term-1".to_string(),
             "sid-1".to_string(),
+            "stop-1".to_string(),
             NOW + 120_000,
             "no-usable-target"
         ))
@@ -599,9 +657,10 @@ fn report_park_parks_the_terminal_and_emits_session_limit_parked() {
         "term-1",
         "sid-1",
         "/home/u/.claude-jan",
+        "stop-1",
         NOW + 240_000,
         ParkReason::NoUsableTarget,
-        |_, _, _, _| false,
+        |_, _, _, _, _| false,
         |name, payload| quiet.push((name, payload)),
     );
     assert!(quiet.is_empty());
@@ -852,6 +911,28 @@ fn screen(text: &str) -> ScreenText {
 #[test]
 fn the_rate_limit_options_menu_is_recognized() {
     assert!(shows_rate_limit_menu(&screen(RATE_LIMIT_OPTIONS_MENU)));
+}
+
+/// The bare-"Stop" form (a usage-billed account, a `credits_required`
+/// rejection). SYNTHETIC: a copy of `usage_limit`'s `STOP_MENU`, whose layout
+/// is unmeasured and whose options 2 and 3 are invented. No capture of the
+/// real screen exists.
+#[test]
+fn the_bare_stop_menu_is_recognized() {
+    let menu = "\
+ What do you want to do?
+
+ ❯ 1. Stop
+   2. Add funds to continue with extra usage
+   3. Wait for limit to reset
+
+ Enter to confirm · Esc to cancel";
+    assert!(shows_rate_limit_menu(&screen(menu)));
+    // Without the key line that says `Esc` closes it, no `Esc` is sent.
+    let no_escape = menu.replace("Enter to confirm · Esc to cancel", "Enter to confirm");
+    assert!(!shows_rate_limit_menu(&screen(&no_escape)));
+    let busy = format!("{menu}\n  ⏵⏵ bypass permissions on · esc to interrupt");
+    assert!(!shows_rate_limit_menu(&screen(&busy)));
 }
 
 #[test]

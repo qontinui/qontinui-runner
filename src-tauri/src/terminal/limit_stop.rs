@@ -554,14 +554,24 @@ fn classify(entry: &Value) -> LimitStopRead {
         // A stop with no identity cannot be continued exactly once.
         return LimitStopRead::Unreadable("usage-limit stop entry carries no uuid".to_string());
     };
-    let quota = entry.get("quotaLimits");
-    let resets_at_ms = quota
-        .and_then(|q| q.get("resetsAt"))
-        .and_then(|r| r.as_i64().or_else(|| r.as_f64().map(|f| f as i64)))
-        .and_then(|secs| secs.checked_mul(1000));
-    let rate_limit_type = quota
-        .and_then(|q| q.get("rateLimitType"))
-        .and_then(Value::as_str)
+    // The CLI writes the same limit twice. `quotaLimits` is read first, and
+    // each field missing there is taken from the error's own parameters.
+    let copies = [
+        entry.get("quotaLimits"),
+        entry
+            .get("apiErrorParams")
+            .and_then(|p| p.get("rate_limit_info")),
+    ];
+    let resets_at_ms = copies.into_iter().flatten().find_map(|limit| {
+        let at = limit.get("resetsAt")?;
+        at.as_i64()
+            .or_else(|| at.as_f64().map(|f| f as i64))?
+            .checked_mul(1000)
+    });
+    let rate_limit_type = copies
+        .into_iter()
+        .flatten()
+        .find_map(|limit| limit.get("rateLimitType").and_then(Value::as_str))
         .map(str::to_string);
     let stopped_at_ms = entry_timestamp_ms(entry);
     LimitStopRead::Stopped(LimitStop {
@@ -579,10 +589,9 @@ fn classify(entry: &Value) -> LimitStopRead {
 // `account_migration::handle_usage_limit_hint` once that time has passed
 // (Phase 3 drains it). In memory only, on purpose: it is not durable state. A
 // restart loses it, and the next process re-derives a park from each
-// transcript that still ends at its stop. What a restart does lose is the
-// in-memory migration stamp the handler reads (`LAST_MIGRATED`), so a migrated
-// session whose continue nudge never landed is decided from its carried stop
-// again: parked until the OLD account's reset rather than continued at once.
+// transcript that still ends at its stop. The migration stamp the handler reads
+// is on the session's lifecycle record, so a migrated session whose continue
+// nudge never landed is still told from a fresh stop after a restart.
 
 /// One parked session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -598,10 +607,11 @@ pub(crate) struct Park {
 #[derive(Debug, Default)]
 pub(crate) struct ParkList {
     by_terminal: HashMap<String, Park>,
-    /// The reason last REPORTED for each terminal's park. Kept when a due park
-    /// is taken, so a pane re-parked for the same reason on every re-entry
-    /// (a probe that keeps failing) reports once, not each time.
-    reported: HashMap<String, &'static str>,
+    /// The stop (its entry uuid) and reason last REPORTED for each terminal's
+    /// park. Kept when a due park is taken, so a pane re-parked for the same
+    /// stop and reason on every re-entry (a probe that keeps failing) reports
+    /// once, not each time. Another stop on the same pane is news.
+    reported: HashMap<String, (String, &'static str)>,
 }
 
 impl ParkList {
@@ -609,11 +619,12 @@ impl ParkList {
     /// terminal replaces the first: the newest decision about a pane is the
     /// one that holds.
     /// Returns whether the park is worth reporting: the terminal was last
-    /// reported under another reason, or never.
+    /// reported for another stop (`entry_uuid`) or reason, or never.
     pub(crate) fn park(
         &mut self,
         terminal_id: &str,
         claude_session_id: &str,
+        entry_uuid: &str,
         due_at_ms: i64,
         reason: &'static str,
     ) -> bool {
@@ -625,7 +636,10 @@ impl ParkList {
                 due_at_ms,
             },
         );
-        self.reported.insert(terminal_id.to_string(), reason) != Some(reason)
+        let reporting = (entry_uuid.to_string(), reason);
+        self.reported
+            .insert(terminal_id.to_string(), reporting.clone())
+            != Some(reporting)
     }
 
     /// Remove and return at most `max` of the parks due at `now_ms`, oldest
@@ -691,6 +705,23 @@ impl ParkList {
         self.reported.remove(terminal_id);
     }
 
+    /// [`Self::forget`], unless `in_flight` says a mover holds the session
+    /// parked there: that park is kept, and `true` returned.
+    pub(crate) fn forget_unless(
+        &mut self,
+        terminal_id: &str,
+        in_flight: impl Fn(&str) -> bool,
+    ) -> bool {
+        let held = self
+            .by_terminal
+            .get(terminal_id)
+            .is_some_and(|park| in_flight(&park.claude_session_id));
+        if !held {
+            self.forget(terminal_id);
+        }
+        held
+    }
+
     /// The park on `terminal_id`, if any.
     #[cfg_attr(not(test), expect(dead_code, reason = "read by tests"))]
     pub(crate) fn get(&self, terminal_id: &str) -> Option<&Park> {
@@ -712,10 +743,19 @@ pub(crate) fn with_parks<T>(f: impl FnOnce(&mut ParkList) -> T) -> T {
 pub(crate) fn park(
     terminal_id: &str,
     claude_session_id: &str,
+    entry_uuid: &str,
     due_at_ms: i64,
     reason: &'static str,
 ) -> bool {
-    with_parks(|parks| parks.park(terminal_id, claude_session_id, due_at_ms, reason))
+    with_parks(|parks| {
+        parks.park(
+            terminal_id,
+            claude_session_id,
+            entry_uuid,
+            due_at_ms,
+            reason,
+        )
+    })
 }
 
 #[cfg(test)]
@@ -735,6 +775,10 @@ mod tests {
     const SEVEN_DAY_STOP: &str = include_str!("fixtures/limit_stop/seven_day_stop.jsonl");
     /// The same shape on the five-hour window.
     const FIVE_HOUR_STOP: &str = include_str!("fixtures/limit_stop/five_hour_stop.jsonl");
+
+    /// A monthly spend-limit stop: the error entry's fields as recorded on
+    /// 2026-11-12 (CLI 2.1.322), with the seven-day fixture's ids and times.
+    const SPEND_LIMIT_STOP: &str = include_str!("fixtures/limit_stop/spend_limit_stop.jsonl");
 
     const SEVEN_DAY_UUID: &str = "7c1d2e3f-4a5b-4c6d-8e7f-90a1b2c3d4e5";
     /// 2026-11-03T20:00:00Z, jan's reset as the plan records it.
@@ -792,6 +836,76 @@ mod tests {
                 // 2026-11-02T18:37:12Z
                 stopped_at_ms: Some(1_793_644_632_000),
             })
+        );
+    }
+
+    /// The seven-day fixture's error entry with `edit` applied, alone.
+    fn edited_stop(edit: impl FnOnce(&mut Value)) -> LimitStop {
+        let line = SEVEN_DAY_STOP
+            .lines()
+            .find(|l| l.contains("usage_limit_reached"))
+            .unwrap();
+        let mut entry: Value = serde_json::from_str(line).unwrap();
+        edit(&mut entry);
+        match read(&format!("{entry}\n")) {
+            LimitStopRead::Stopped(stop) => stop,
+            other => panic!("expected a stop, got {other:?}"),
+        }
+    }
+
+    /// A limit recorded only in the error's own parameters is still read, field
+    /// by field, and `quotaLimits` wins where both carry one.
+    #[test]
+    fn a_stop_missing_from_quota_limits_is_read_from_the_error_params() {
+        let only_params = edited_stop(|e| {
+            e.as_object_mut().unwrap().remove("quotaLimits");
+        });
+        assert_eq!(only_params.resets_at_ms, Some(SEVEN_DAY_RESETS_AT_MS));
+        assert_eq!(only_params.rate_limit_type.as_deref(), Some("seven_day"));
+        let one_field = edited_stop(|e| {
+            e["quotaLimits"] = serde_json::json!({"rateLimitType": "five_hour"});
+        });
+        assert_eq!(one_field.resets_at_ms, Some(SEVEN_DAY_RESETS_AT_MS));
+        assert_eq!(one_field.rate_limit_type.as_deref(), Some("five_hour"));
+        let neither = edited_stop(|e| {
+            e["quotaLimits"] = Value::Null;
+            e["apiErrorParams"] = serde_json::json!({});
+        });
+        assert_eq!(
+            (neither.resets_at_ms, neither.rate_limit_type),
+            (None, None)
+        );
+    }
+
+    /// The spend-limit stop as this fleet has recorded it (72 of 72 in 45
+    /// days): `seven_day` with a reset ahead. So it is parked until then, not
+    /// continued into a limit that still holds.
+    #[test]
+    fn a_spend_limit_stop_carries_its_reset_and_waits_for_it() {
+        use crate::terminal::limit_reset as lr;
+        let LimitStopRead::Stopped(stop) = read(SPEND_LIMIT_STOP) else {
+            panic!("the spend stop reads as a stop");
+        };
+        assert_eq!(stop.resets_at_ms, Some(SEVEN_DAY_RESETS_AT_MS));
+        assert_eq!(stop.rate_limit_type.as_deref(), Some("seven_day"));
+        let action = lr::decide(&lr::HintInputs {
+            finished: false,
+            read: LimitStopRead::Stopped(stop),
+            probe: lr::ProbeVerdict {
+                unknown: false,
+                known_exhausted: false,
+                resets_at_ms: None,
+            },
+            now_ms: BEFORE_RESET_MS,
+            auto_migrate: true,
+            auto_continue: true,
+            config_dir_count: 2,
+            migrated_at_ms: None,
+            continue_after_migration: true,
+        });
+        assert!(
+            matches!(action, lr::LimitAction::Park { due_at_ms, .. } if due_at_ms > SEVEN_DAY_RESETS_AT_MS),
+            "{action:?}"
         );
     }
 
@@ -1351,7 +1465,7 @@ mod tests {
     #[test]
     fn a_park_is_due_at_its_time_and_not_before() {
         let mut parks = ParkList::default();
-        parks.park("t1", "s1", 1_000, "not-yet-reset");
+        parks.park("t1", "s1", "stop-1", 1_000, "not-yet-reset");
         assert!(parks.take_due(999, usize::MAX).is_empty());
         assert_eq!(
             parks.take_due(1_000, usize::MAX),
@@ -1367,10 +1481,10 @@ mod tests {
     #[test]
     fn due_parks_come_out_oldest_first_and_a_repark_replaces() {
         let mut parks = ParkList::default();
-        parks.park("t2", "s2", 2_000, "not-yet-reset");
-        parks.park("t1", "s1", 3_000, "not-yet-reset");
-        parks.park("t1", "s1", 1_000, "not-yet-reset");
-        parks.park("t3", "s3", 9_000, "not-yet-reset");
+        parks.park("t2", "s2", "stop-1", 2_000, "not-yet-reset");
+        parks.park("t1", "s1", "stop-1", 3_000, "not-yet-reset");
+        parks.park("t1", "s1", "stop-1", 1_000, "not-yet-reset");
+        parks.park("t3", "s3", "stop-1", 9_000, "not-yet-reset");
         let due: Vec<(String, i64)> = parks
             .take_due(5_000, usize::MAX)
             .into_iter()
@@ -1386,18 +1500,42 @@ mod tests {
     #[test]
     fn a_park_reports_once_per_reason_even_across_a_drain() {
         let mut parks = ParkList::default();
-        assert!(parks.park("t1", "s1", 1_000, "probe-unknown"));
-        assert!(!parks.park("t1", "s1", 2_000, "probe-unknown"));
+        assert!(parks.park("t1", "s1", "stop-1", 1_000, "probe-unknown"));
+        assert!(!parks.park("t1", "s1", "stop-1", 2_000, "probe-unknown"));
         // Taken by the re-entry and parked again for the same reason: quiet.
         assert_eq!(parks.take_due(5_000, usize::MAX).len(), 1);
-        assert!(!parks.park("t1", "s1", 6_000, "probe-unknown"));
+        assert!(!parks.park("t1", "s1", "stop-1", 6_000, "probe-unknown"));
         // A new reason is reported.
-        assert!(parks.park("t1", "s1", 7_000, "not-yet-reset"));
-        assert!(parks.park("t2", "s2", 7_000, "not-yet-reset"));
+        assert!(parks.park("t1", "s1", "stop-1", 7_000, "not-yet-reset"));
+        assert!(parks.park("t2", "s2", "stop-1", 7_000, "not-yet-reset"));
         // Once its stop is answered, the pane's park and reason are gone.
         parks.forget("t1");
         assert!(parks.get("t1").is_none());
-        assert!(parks.park("t1", "s1", 9_000, "not-yet-reset"));
+        assert!(parks.park("t1", "s1", "stop-1", 9_000, "not-yet-reset"));
+    }
+
+    #[test]
+    fn a_second_stop_on_one_terminal_is_reported() {
+        let mut parks = ParkList::default();
+        assert!(parks.park("t1", "s1", "stop-1", 1_000, "not-yet-reset"));
+        assert!(!parks.park("t1", "s1", "stop-1", 2_000, "not-yet-reset"));
+        // The next limit on the same pane, parked for the same reason.
+        assert!(parks.park("t1", "s1", "stop-2", 3_000, "not-yet-reset"));
+        assert!(!parks.park("t1", "s1", "stop-2", 4_000, "not-yet-reset"));
+    }
+
+    /// The missing-record arm's keep: a mover holding the parked session (a
+    /// migration proving the resumed pane) leaves the old pane's park alone.
+    #[test]
+    fn a_park_whose_session_is_being_moved_survives_the_missing_record() {
+        let mut parks = ParkList::default();
+        parks.park("t1", "s1", "stop-1", 1_000, "not-yet-reset");
+        assert!(parks.forget_unless("t1", |sid| sid == "s1"));
+        assert_eq!(parks.get("t1").map(|p| p.due_at_ms), Some(1_000));
+        assert!(!parks.forget_unless("t1", |_| false));
+        assert!(parks.get("t1").is_none());
+        // No park, nothing to ask about.
+        assert!(!parks.forget_unless("t9", |_| panic!("no park on t9")));
     }
 
     // ---- the armed countdown (lifecycle plan Phase 81) ---------------------

@@ -1870,6 +1870,7 @@ fn registry_record_from_restore_payload(
     let provider = provider.unwrap_or(UNKNOWN_PROVIDER).to_string();
     TerminalSessionRecord {
         resume_flags: None,
+        migrated_at: None,
         claude_session_id,
         config_dir: None,
         working_dir: cwd,

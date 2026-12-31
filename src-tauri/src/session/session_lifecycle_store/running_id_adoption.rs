@@ -212,6 +212,7 @@ mod tests {
             gate_bound_boot_ms: None,
             gate_dispatched_at: None,
             resume_flags: None,
+            migrated_at: None,
             pane_native_terminal: None,
         }
     }

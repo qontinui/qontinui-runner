@@ -5745,6 +5745,7 @@ mod tests {
         store.record_open(
             crate::session::session_lifecycle_store::TerminalSessionRecord {
                 resume_flags: None,
+                migrated_at: None,
                 claude_session_id: csid.to_string(),
                 config_dir: None,
                 working_dir: Some("C:/repo".to_string()),
@@ -5858,6 +5859,7 @@ mod tests {
         store.record_open(
             crate::session::session_lifecycle_store::TerminalSessionRecord {
                 resume_flags: None,
+                migrated_at: None,
                 claude_session_id: csid.clone(),
                 config_dir: None,
                 working_dir: Some("C:/repo".to_string()),

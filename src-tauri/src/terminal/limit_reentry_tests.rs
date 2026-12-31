@@ -22,7 +22,7 @@ fn live<'a>(ids: &'a [&'a str]) -> HashSet<&'a str> {
 fn a_park_fires_at_its_due_time_and_not_before() {
     let mut parks = ParkList::default();
     let mut pacer = Pacer::default();
-    parks.park("t1", "s1", 10_000, "not-yet-reset");
+    parks.park("t1", "s1", "stop-1", 10_000, "not-yet-reset");
     assert!(take_reentries(&mut parks, &mut pacer, &live(&["t1"]), 9_999).is_empty());
     let due = take_reentries(&mut parks, &mut pacer, &live(&["t1"]), 10_000);
     assert_eq!(
@@ -46,7 +46,7 @@ fn a_park_fires_at_its_due_time_and_not_before() {
 fn a_handler_that_answers_nothing_does_not_drop_the_stop() {
     let mut parks = ParkList::default();
     let mut pacer = Pacer::default();
-    parks.park("t1", "s1", 1_000, "not-yet-reset");
+    parks.park("t1", "s1", "stop-1", 1_000, "not-yet-reset");
     assert_eq!(
         take_reentries(&mut parks, &mut pacer, &live(&["t1"]), 1_000).len(),
         1
@@ -61,7 +61,7 @@ fn a_handler_that_answers_nothing_does_not_drop_the_stop() {
         vec!["t1"]
     );
     // A handler that parks replaces the retry; one that answers removes it.
-    parks.park("t1", "s1", 5_000_000, "not-yet-reset");
+    parks.park("t1", "s1", "stop-1", 5_000_000, "not-yet-reset");
     assert_eq!(parks.get("t1").map(|p| p.due_at_ms), Some(5_000_000));
     parks.forget("t1");
     assert!(parks.get("t1").is_none());
@@ -76,7 +76,7 @@ fn ninety_seven_parks_dispatch_at_six_per_minute_oldest_first() {
     let mut pacer = Pacer::default();
     // Parked in reverse id order, due in id order: FIFO is by due time.
     for (i, id) in ids.iter().enumerate().rev() {
-        parks.park(id, "s", i as i64, "not-yet-reset");
+        parks.park(id, "s", "stop-1", i as i64, "not-yet-reset");
     }
     // The scan loop's 1.5 s tick, for 17 minutes from t = 1 s.
     let mut batches: Vec<(i64, usize)> = Vec::new();
@@ -102,8 +102,8 @@ fn ninety_seven_parks_dispatch_at_six_per_minute_oldest_first() {
 fn a_closed_terminal_leaves_the_list() {
     let mut parks = ParkList::default();
     let mut pacer = Pacer::default();
-    parks.park("t1", "s1", 1_000, "not-yet-reset");
-    parks.park("t2", "s2", 1_000, "not-yet-reset");
+    parks.park("t1", "s1", "stop-1", 1_000, "not-yet-reset");
+    parks.park("t2", "s2", "stop-1", 1_000, "not-yet-reset");
     let due = take_reentries(&mut parks, &mut pacer, &live(&["t2"]), 5_000);
     assert_eq!(
         due.iter()
@@ -274,7 +274,7 @@ fn an_existing_park_keeps_its_due_time() {
     )]));
     let mut seen = FirstSight::default();
     let mut parks = ParkList::default();
-    parks.park("t1", "s1", 900_000, "not-yet-reset");
+    parks.park("t1", "s1", "stop-1", 900_000, "not-yet-reset");
     let pass = store.pass(&["t1".to_string()]);
     assert_eq!(apply_first_sight(&mut seen, &mut parks, &pass, 1_000), 0);
     assert_eq!(parks.get("t1").map(|p| p.due_at_ms), Some(900_000));
@@ -291,7 +291,7 @@ fn a_fresh_registry_re_derives_the_park() {
 
     // The first process parks the stop...
     let mut parks = ParkList::default();
-    parks.park("t1", "s1", 900_000, "not-yet-reset");
+    parks.park("t1", "s1", "stop-1", 900_000, "not-yet-reset");
     let mut seen = FirstSight::default();
     apply_first_sight(&mut seen, &mut parks, &store.pass(&candidates), 1_000);
 
@@ -352,4 +352,64 @@ fn three_hundred_first_sight_reads_finish_within_a_bound() {
         elapsed < std::time::Duration::from_secs(10),
         "300 first-sight reads took {elapsed:?}"
     );
+}
+
+/// When a first-sight sweep starts: at most one per interval and one at a
+/// time, only for terminals not yet read, and not with both switches off —
+/// which marks nothing read, so a later switch-on still gets its first sight.
+#[test]
+fn a_first_sight_sweep_starts_when_one_is_owed() {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    let state = Mutex::new(None);
+    let live = ["t1".to_string(), "t2".to_string()];
+    let live_set: HashSet<&str> = live.iter().map(String::as_str).collect();
+    let t0 = Instant::now();
+    // One call `secs` in: whether the switches were read, and what it swept.
+    let call = |secs: u64, on: bool| {
+        let mut asked = false;
+        let mut swept = None;
+        first_sight_sweep(
+            &state,
+            &RUNNING,
+            &live,
+            &live_set,
+            (t0 + Duration::from_secs(secs), secs as i64 * 1_000),
+            || {
+                asked = true;
+                on
+            },
+            |candidates, guard| swept = Some((candidates, guard)),
+        );
+        (asked, swept)
+    };
+
+    let (asked, swept) = call(0, false);
+    assert!(asked && swept.is_none(), "switched off: read nothing");
+    assert!(!RUNNING.load(Ordering::SeqCst), "and leave nothing running");
+
+    let (asked, swept) = call(14, true);
+    assert!(!asked && swept.is_none(), "within the interval");
+
+    let (_, swept) = call(15, true);
+    let (candidates, guard) = swept.expect("owed, and nothing was marked read");
+    assert_eq!(candidates, live);
+    let (asked, swept) = call(60, true);
+    assert!(!asked && swept.is_none(), "one sweep at a time");
+    drop(guard);
+
+    let (_, swept) = call(61, true);
+    assert_eq!(swept.expect("the last one ended").0, live);
+
+    // Read terminals are not swept again.
+    let pass = FirstSightPass {
+        read: live.to_vec(),
+        ..FirstSightPass::default()
+    };
+    {
+        let mut guard = state.lock().unwrap();
+        let (seen, _) = guard.as_mut().unwrap();
+        apply_first_sight(seen, &mut ParkList::default(), &pass, 61_000);
+    }
+    let (asked, swept) = call(120, true);
+    assert!(!asked && swept.is_none(), "nothing left to read");
 }

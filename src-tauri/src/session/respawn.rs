@@ -979,8 +979,9 @@ async fn materialize(
         .to_string();
 
     // 1b. One mover per Claude session (the shared in-flight registry), held
-    //     through spawn, proof and claim re-acquire.
-    let _in_flight =
+    //     through spawn, proof and claim re-acquire — and, when there is an
+    //     initial prompt, handed to the watcher that types it (step 8).
+    let in_flight =
         super::in_flight::SessionInFlight::claim(&claude_session_id, "respawn-receiver")
             .map_err(RespawnError::InFlight)?;
 
@@ -1215,7 +1216,9 @@ async fn materialize(
 
     // 8. The optional prompt, delivered through the SAME bounded idle-watcher
     //    the migration nudge uses (stands down when the session is already
-    //    busy, one submission max, ~3 min ceiling).
+    //    busy, one submission max, ~3 min ceiling). The watcher takes the
+    //    session's in-flight claim with it, so nothing else types into, or
+    //    moves, the pane until the prompt is in or given up.
     if let Some(prompt) = respawn
         .initial_prompt
         .as_deref()
@@ -1226,6 +1229,7 @@ async fn materialize(
             terminal_id.clone(),
             prompt.to_string(),
             "respawn-initial-prompt",
+            in_flight,
         );
     }
 
@@ -1450,6 +1454,7 @@ mod tests {
     ) -> super::super::session_lifecycle_store::TerminalSessionRecord {
         super::super::session_lifecycle_store::TerminalSessionRecord {
             resume_flags: None,
+            migrated_at: None,
             claude_session_id: claude_session_id.to_string(),
             config_dir: None,
             working_dir: Some(working_dir.to_string()),

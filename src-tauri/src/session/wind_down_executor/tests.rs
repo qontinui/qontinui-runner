@@ -1534,6 +1534,7 @@ fn the_wind_down_outcome_is_recorded_on_the_record_it_names() {
     store.record_open(
         crate::session::session_lifecycle_store::TerminalSessionRecord {
             resume_flags: None,
+            migrated_at: None,
             claude_session_id: "s1".to_string(),
             config_dir: None,
             working_dir: None,

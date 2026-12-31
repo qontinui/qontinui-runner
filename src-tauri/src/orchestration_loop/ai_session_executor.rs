@@ -775,6 +775,7 @@ pub async fn dispatch_subtask(
         store.record_open(
             crate::session::session_lifecycle_store::TerminalSessionRecord {
                 resume_flags: None,
+                migrated_at: None,
                 claude_session_id: trid_str.clone(),
                 config_dir: None,
                 working_dir: Some(working_dir.clone()),

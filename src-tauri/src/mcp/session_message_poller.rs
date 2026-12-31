@@ -923,86 +923,16 @@ fn typed_prompt_ready(screen: &crate::terminal::graceful_exit::ScreenText) -> Re
 }
 
 /// Typed-terminal arm: is a `claude` process live in this pane AND reading its
-/// terminal right now?
-///
-/// A typed terminal's PTY is the operator's SHELL. After `/exit` its lifecycle
-/// record stays `open` until the liveness poll notices, and a `❯` shell prompt
-/// (starship, oh-my-posh) is an empty `❯` line with the cursor on it, which
-/// passes every screen check. Without this check, a message pasted there is
-/// run line by line as shell commands. So we require process evidence: a
-/// `claude` image in the pane's inclusive subtree that `is_foreground` says
-/// owns the terminal. A claude that exists but does not read the terminal (one
-/// suspended with Ctrl-Z, or started with `&`) leaves the shell prompt showing,
-/// so existence alone is not enough. An unreadable process table says nothing
-/// either way, so it is treated as not live and the message stays pending.
-/// Deferring is recoverable; typing into a shell is not.
-fn claude_live(
+/// terminal right now ([`crate::terminal::claude_live`])? Not live, or a table
+/// that could not be read, keeps the message pending.
+fn claude_admits(
     probe: &crate::terminal::graceful_exit::ClaudeProbe,
     is_foreground: impl Fn(u32) -> bool,
 ) -> Result<(), GateMiss> {
-    match probe {
-        crate::terminal::graceful_exit::ClaudeProbe::Readable(p)
-            if p.subtree_claude.iter().any(|id| is_foreground(id.pid)) =>
-        {
-            Ok(())
-        }
-        _ => Err(GateMiss::ClaudeNotLive),
-    }
-}
-
-/// Does `pid` belong to the foreground process group of its controlling
-/// terminal, and is it not stopped? Read from `/proc/<pid>/stat`; an
-/// unreadable file is `false` (fail closed).
-#[cfg(target_os = "linux")]
-fn pid_reads_its_terminal(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .map(|stat| stat_says_foreground(&stat))
-        .unwrap_or(false)
-}
-
-/// Windows has no job control: a process in the pane cannot be suspended or
-/// backgrounded away from the console the way a Unix shell does it, so
-/// existence in the subtree is the whole answer there.
-#[cfg(windows)]
-fn pid_reads_its_terminal(_pid: u32) -> bool {
-    true
-}
-
-/// Other Unixes (macOS) have job control but no `/proc/<pid>/stat` to read the
-/// foreground group from, so foreground cannot be established: fail closed.
-/// (Today the process probe itself is `Unreadable` there, so the typed arm
-/// never delivers on macOS either way; this keeps that true if the probe is
-/// ever made to work.)
-#[cfg(all(unix, not(target_os = "linux")))]
-fn pid_reads_its_terminal(_pid: u32) -> bool {
-    false
-}
-
-/// Parse a `/proc/<pid>/stat` line: `true` when the state is not stopped
-/// (`T`/`t`) and the process group (field 5) is the terminal's foreground
-/// process group (field 8, `tpgid`). The fields are read after the LAST `)`,
-/// because the command name in field 2 may itself contain spaces or `)`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[expect(
-    clippy::string_slice,
-    reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
-)]
-fn stat_says_foreground(stat: &str) -> bool {
-    let Some(close) = stat.rfind(')') else {
-        return false;
-    };
-    let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
-    // After `)`: [0]=state [1]=ppid [2]=pgrp [3]=session [4]=tty_nr [5]=tpgid
-    let (Some(state), Some(pgrp), Some(tpgid)) = (fields.first(), fields.get(2), fields.get(5))
-    else {
-        return false;
-    };
-    if matches!(*state, "T" | "t") {
-        return false;
-    }
-    match (pgrp.parse::<i64>(), tpgid.parse::<i64>()) {
-        (Ok(pgrp), Ok(tpgid)) => tpgid > 0 && pgrp == tpgid,
-        _ => false,
+    if crate::terminal::claude_live::claude_live(probe, is_foreground) {
+        Ok(())
+    } else {
+        Err(GateMiss::ClaudeNotLive)
     }
 }
 
@@ -1208,7 +1138,7 @@ struct GateInputs {
     platform_measured: bool,
     /// The input funnel's draft state.
     draft: DraftRead,
-    /// [`claude_live`] over the pane's process probe.
+    /// [`claude_admits`] over the pane's process probe.
     claude_live: bool,
     /// The session the message is addressed to.
     target_session: String,
@@ -1447,7 +1377,7 @@ async fn read_transcript_conjuncts(
 /// The paste gate as one step (plan `2026-10-28-one-session-lifecycle-authority`
 /// Phase 81, architecture §L-c): find the terminal, then read every conjunct
 /// in [`admit`]'s order — platform and funnel (in memory), the process probe
-/// and [`claude_live`], the outermost `claude`'s raw registry status, the
+/// and [`claude_admits`], the outermost `claude`'s raw registry status, the
 /// transcript's countdown and queued notice, its work children over the
 /// probe's own snapshot, and [`typed_prompt_ready`] on a fresh screen read
 /// late, then the registry re-read, so the final checks before the paste see
@@ -1476,7 +1406,7 @@ async fn paste_gate(
     };
     let look = crate::terminal::graceful_exit::PaneLook::take_fresh(&[root]).await;
     let probe = look.probe(root, &[]);
-    claude_live(&probe, pid_reads_its_terminal)?;
+    claude_admits(&probe, crate::terminal::claude_live::pid_reads_its_terminal)?;
     let crate::terminal::graceful_exit::ClaudeProbe::Readable(pane) = &probe else {
         return Err(GateMiss::ClaudeNotLive);
     };
@@ -3798,6 +3728,7 @@ mod tests {
     fn open_record(claude_session_id: &str, terminal_id: &str) -> TerminalSessionRecord {
         TerminalSessionRecord {
             resume_flags: None,
+            migrated_at: None,
             claude_session_id: claude_session_id.to_string(),
             config_dir: None,
             working_dir: Some("/repo".to_string()),
@@ -4438,12 +4369,12 @@ mod tests {
             session: None,
         });
         assert_eq!(
-            claude_live(&no_claude, |_| true),
+            claude_admits(&no_claude, |_| true),
             Err(GateMiss::ClaudeNotLive)
         );
         // An unreadable process table proves nothing, so it defers too.
         assert_eq!(
-            claude_live(&ClaudeProbe::Unreadable("x".into()), |_| true),
+            claude_admits(&ClaudeProbe::Unreadable("x".into()), |_| true),
             Err(GateMiss::ClaudeNotLive)
         );
         let live = ClaudeProbe::Readable(PaneProcesses {
@@ -4457,33 +4388,13 @@ mod tests {
             root: crate::terminal::graceful_exit::PaneRoot::default(),
             session: None,
         });
-        assert_eq!(claude_live(&live, |_| true), Ok(()));
+        assert_eq!(claude_admits(&live, |_| true), Ok(()));
         // A claude that exists but does not own the terminal (Ctrl-Z, `&`)
         // leaves the shell prompt showing: refused.
-        assert_eq!(claude_live(&live, |_| false), Err(GateMiss::ClaudeNotLive));
-    }
-
-    #[test]
-    fn stat_foreground_parse() {
-        // pid (comm) state ppid pgrp session tty_nr tpgid ...
-        assert!(stat_says_foreground(
-            "4242 (claude) S 100 4242 100 34816 4242 4194304 0"
-        ));
-        // Background job: pgrp is not the terminal's foreground group.
-        assert!(!stat_says_foreground(
-            "4242 (claude) S 100 4242 100 34816 100 4194304 0"
-        ));
-        // Stopped by Ctrl-Z.
-        assert!(!stat_says_foreground(
-            "4242 (claude) T 100 4242 100 34816 4242 4194304 0"
-        ));
-        // No controlling terminal.
-        assert!(!stat_says_foreground(
-            "4242 (claude) S 100 4242 100 0 -1 4194304 0"
-        ));
-        // A command name with spaces and `)` is skipped by the last `)`.
-        assert!(stat_says_foreground("7 (we ird) name) R 1 7 1 34816 7 0"));
-        assert!(!stat_says_foreground("garbage"));
+        assert_eq!(
+            claude_admits(&live, |_| false),
+            Err(GateMiss::ClaudeNotLive)
+        );
     }
 
     #[test]

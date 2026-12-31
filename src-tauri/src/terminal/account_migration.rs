@@ -153,27 +153,6 @@ pub(crate) fn migration_cap_permits(claude_session_id: &str, now_ms: i64) -> boo
     true
 }
 
-/// When each session last moved to another account in this process (unix
-/// millis), recorded once its replacement pane is up. Read by the usage-limit
-/// hint ([`super::limit_reset::HintInputs::migrated_at_ms`]).
-static LAST_MIGRATED: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
-
-fn note_migrated(claude_session_id: &str, at_ms: i64) {
-    let mut last = LAST_MIGRATED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    last.get_or_insert_with(HashMap::new)
-        .insert(claude_session_id.to_string(), at_ms);
-}
-
-/// When `claude_session_id` last moved to another account in this process.
-fn last_migrated_at(claude_session_id: &str) -> Option<i64> {
-    let last = LAST_MIGRATED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    last.as_ref()?.get(claude_session_id).copied()
-}
-
 /// How many more migrations the cap admits for `claude_session_id` at
 /// `now_ms`, without taking one.
 pub(crate) fn migration_cap_left(claude_session_id: &str, now_ms: i64) -> usize {
@@ -346,10 +325,13 @@ pub(crate) enum MigrateError {
     Refused(MigrationRefusal),
     /// The migration ran and did not move the session: a step before the
     /// respawn failed — the old pane is untouched, still at its usage-limit
-    /// prompt (a failed FIRST spawn is [`Self::SpawnFailed`]). Also a user close of the resumed pane while it
-    /// was being proven (`closed_by_user`): the session is back on the old pane
-    /// when that still runs, else the close ended it.
+    /// prompt (a failed FIRST spawn is [`Self::SpawnFailed`]).
     Failed(String),
+    /// The user closed the resumed pane while it was being proven: nothing was
+    /// retried, and the session is back on the old pane when that still runs,
+    /// else the close ended it. Its stop is not parked: a re-entry would open
+    /// the pane the user just closed again.
+    ClosedByUser,
     /// The FIRST spawn failed with the CLI judged launchable (on the look
     /// before the spawn, and on the look after it unless the spawn cap was
     /// reached): nothing was
@@ -385,6 +367,9 @@ pub(crate) enum MigrateError {
         rolled_back: bool,
     },
 }
+
+/// What [`MigrateError::ClosedByUser`] says.
+const CLOSED_BY_USER_DETAIL: &str = "closed_by_user: the user closed the resumed pane mid-migration — nothing retried; the session is back on the old pane if that pane still runs, otherwise the close ended it";
 
 impl MigrateError {
     /// Whether the session ended up on the destination account in spite of the
@@ -445,6 +430,7 @@ impl MigrateError {
         match self {
             Self::Refused(refusal) => refusal.to_string(),
             Self::Failed(e) | Self::SpawnFailed(e) => format!("migration-failed: {e}"),
+            Self::ClosedByUser => format!("migration-failed: {CLOSED_BY_USER_DETAIL}"),
             Self::CliUnavailable { waited, kind } => {
                 format!(
                     "migration-failed: {}",
@@ -483,6 +469,7 @@ impl std::fmt::Display for MigrateError {
         match self {
             Self::Refused(refusal) => refusal.fmt(f),
             Self::Failed(e) | Self::SpawnFailed(e) => f.write_str(e),
+            Self::ClosedByUser => f.write_str(CLOSED_BY_USER_DETAIL),
             Self::CliUnavailable { waited, kind } => {
                 f.write_str(&Self::cli_unavailable_detail(*waited, *kind))
             }
@@ -724,7 +711,9 @@ pub enum HintOutcome {
     /// The account has reset and the session was prompted to go on in place
     /// (or was found already working).
     Continued,
-    /// Another continue of this same session is running and settles the stop.
+    /// Something else has this session's stop in hand: another continue or
+    /// another hint of the session, a mover that holds it, or the park kept for
+    /// a session being moved.
     HandledElsewhere,
 }
 
@@ -789,8 +778,22 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: Strin
     // shell pane (or an unregistered session) has no transcript binding.
     let Some(record) = store.find_open_by_terminal(&terminal_id) else {
         // No session to continue or migrate here: a pending park (a
-        // re-entry's retry) has nothing to come back for.
-        super::limit_stop::with_parks(|p| p.forget(&terminal_id));
+        // re-entry's retry) has nothing to come back for. Except while a
+        // mover holds the parked session: a migration re-keys the row onto
+        // the pane it is proving, so the old pane owns none for that long, and
+        // a respawn that dies puts the row back on it. The park then carries
+        // the stop on.
+        let being_moved = super::limit_stop::with_parks(|p| {
+            p.forget_unless(&terminal_id, crate::session::in_flight::is_in_flight)
+        });
+        if being_moved {
+            info!(
+                terminal_id,
+                matched_pattern,
+                "usage-limit hint on the old pane of a session being moved — its park is kept"
+            );
+            return HintOutcome::HandledElsewhere;
+        }
         info!(
             terminal_id,
             matched_pattern,
@@ -819,6 +822,19 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: Strin
         );
         return HintOutcome::HandledElsewhere;
     }
+
+    // One hint of a session at a time ([`super::limit_hint::RunningHint`]).
+    // The one already running decides this stop; a pending park stays.
+    let Some(_running_hint) = super::limit_hint::RunningHint::begin(&record.claude_session_id)
+    else {
+        info!(
+            terminal_id,
+            session = %record.claude_session_id,
+            matched_pattern,
+            "usage-limit hint on a session whose earlier hint is still being handled — ignoring"
+        );
+        return HintOutcome::HandledElsewhere;
+    };
 
     // IDENTITY, before the exhaustion probe: which session does this pane
     // PROVABLY run, and under which account? The lifecycle record is the
@@ -865,16 +881,18 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: Strin
     // migration-respawned pane's replayed banner once its suppression lifts).
     let env = ProdHintEnv {
         app: &app,
+        store: &store,
         record: &hint_record,
         src: &src,
         matched_pattern,
     };
-    let (park_fallback, usage) = match super::limit_hint::run_hint(&env, &src).await {
+    let (park_fallback, stop_uuid, usage) = match super::limit_hint::run_hint(&env, &src).await {
         super::limit_hint::HintFlow::Done(end) => return hint_end_outcome(end),
         super::limit_hint::HintFlow::Migrate {
             park_fallback,
+            stop_uuid,
             usage,
-        } => (park_fallback, usage),
+        } => (park_fallback, stop_uuid, usage),
     };
 
     // A migration closes this pane and resumes the session elsewhere, so it
@@ -884,6 +902,28 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: Strin
     let subject = match subject {
         Ok(subject) => subject,
         Err(reason) => {
+            // A stop is parked like a cap or no-target refusal: the pane's
+            // identity can resolve on a later look, and dropping the stop here
+            // would leave the session waiting for a hint that may never come.
+            if let super::limit_reset::RefusalReport::Park {
+                due_at_ms,
+                reason: park_reason,
+            } = super::limit_reset::migration_refused(
+                park_fallback,
+                super::limit_reset::ParkReason::IdentityRefused,
+                chrono::Utc::now().timestamp_millis(),
+            ) {
+                info!(
+                    terminal_id,
+                    session = %record.claude_session_id,
+                    account = %src,
+                    matched_pattern,
+                    reason = %reason,
+                    "usage-limit migration not started — the session's identity was refused; its stop is parked"
+                );
+                park_stop(&app, &record, &src, &stop_uuid, due_at_ms, park_reason);
+                return HintOutcome::Parked;
+            }
             let exhausted = crate::ai_provider::account_known_exhausted(&src);
             return match identity_refusal_report(&reason, exhausted) {
                 Some(reason) => {
@@ -933,6 +973,7 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: Strin
                 &app,
                 &record,
                 &src,
+                &stop_uuid,
                 park_fallback,
                 super::limit_reset::ParkReason::MigrationCapReached,
             );
@@ -950,6 +991,7 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: Strin
                 &app,
                 &record,
                 &src,
+                &stop_uuid,
                 park_fallback,
                 super::limit_reset::ParkReason::NoUsableTarget,
             );
@@ -986,7 +1028,35 @@ pub async fn handle_usage_limit_hint(terminal_id: String, matched_pattern: Strin
         result,
         || crate::ai_provider::unrecord_handoff(&dst),
         |reason| emit_skipped(&app, &record, &src, reason),
+        || {
+            if !still_on_its_pane(&store, &record) {
+                return false;
+            }
+            match super::limit_reset::migration_refused(
+                park_fallback,
+                super::limit_reset::ParkReason::MigrationFailed,
+                chrono::Utc::now().timestamp_millis(),
+            ) {
+                super::limit_reset::RefusalReport::Park { due_at_ms, reason } => {
+                    park_stop(&app, &record, &src, &stop_uuid, due_at_ms, reason);
+                    true
+                }
+                super::limit_reset::RefusalReport::Skipped(_) => false,
+            }
+        },
     )
+}
+
+/// Whether `record`'s session is still, or again, the open one on the pane the
+/// hint came from. A failed respawn whose old pane had gone ended the session
+/// with it, and a park there would promise a continue that nothing can run.
+fn still_on_its_pane(
+    store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
+    record: &TerminalSessionRecord,
+) -> bool {
+    store
+        .find_open_by_terminal(&record.terminal_id)
+        .is_some_and(|r| r.claude_session_id == record.claude_session_id)
 }
 
 /// How long the account a session migrates OFF is cooled: until its 5-hour
@@ -1012,6 +1082,7 @@ fn source_cooldown(
 /// transcript, park list and idle watcher, for one session.
 struct ProdHintEnv<'a> {
     app: &'a tauri::AppHandle,
+    store: &'a crate::session::session_lifecycle_store::SessionLifecycleStore,
     record: &'a TerminalSessionRecord,
     src: &'a str,
     matched_pattern: &'a str,
@@ -1056,7 +1127,11 @@ impl super::limit_hint::HintEnv for ProdHintEnv<'_> {
     }
 
     fn migrated_at(&self) -> Option<i64> {
-        last_migrated_at(&self.record.claude_session_id)
+        // Read now, by id: `record` may be a rebind correction, which carries
+        // no stamp, or older than a migration that has just ended.
+        self.store
+            .get(&self.record.claude_session_id)
+            .and_then(|r| r.migrated_at)
     }
 
     fn note_unknown_park(&self, entry_uuid: &str) -> u32 {
@@ -1088,8 +1163,15 @@ impl super::limit_hint::HintEnv for ProdHintEnv<'_> {
         );
     }
 
-    fn park(&self, due_at_ms: i64, reason: super::limit_reset::ParkReason) {
-        park_stop(self.app, self.record, self.src, due_at_ms, reason);
+    fn park(&self, entry_uuid: &str, due_at_ms: i64, reason: super::limit_reset::ParkReason) {
+        park_stop(
+            self.app,
+            self.record,
+            self.src,
+            entry_uuid,
+            due_at_ms,
+            reason,
+        );
     }
 
     fn forget_park(&self) {
@@ -1175,13 +1257,15 @@ fn skip_message(why: super::limit_reset::SkipReason) -> &'static str {
     }
 }
 
-/// Park a stopped session until `due_at_ms` and report it as a park — never
-/// as `session-account-migration-skipped`, whose toast reads "out of tokens …
-/// NOT migrated" (false for an account that has already reset).
+/// Park a stopped session (its stop is `entry_uuid`) until `due_at_ms` and
+/// report it as a park — never as `session-account-migration-skipped`, whose
+/// toast reads "out of tokens … NOT migrated" (false for an account that has
+/// already reset).
 fn park_stop(
     app: &tauri::AppHandle,
     record: &TerminalSessionRecord,
     src: &str,
+    entry_uuid: &str,
     due_at_ms: i64,
     reason: super::limit_reset::ParkReason,
 ) {
@@ -1197,6 +1281,7 @@ fn park_stop(
         &record.terminal_id,
         &record.claude_session_id,
         src,
+        entry_uuid,
         due_at_ms,
         reason,
         super::limit_stop::park,
@@ -1214,6 +1299,7 @@ fn report_migration_refused(
     app: &tauri::AppHandle,
     record: &TerminalSessionRecord,
     src: &str,
+    stop_uuid: &str,
     park_fallback: Option<i64>,
     reason: super::limit_reset::ParkReason,
 ) -> HintOutcome {
@@ -1223,7 +1309,7 @@ fn report_migration_refused(
         chrono::Utc::now().timestamp_millis(),
     ) {
         super::limit_reset::RefusalReport::Park { due_at_ms, reason } => {
-            park_stop(app, record, src, due_at_ms, reason);
+            park_stop(app, record, src, stop_uuid, due_at_ms, reason);
             HintOutcome::Parked
         }
         super::limit_reset::RefusalReport::Skipped(why) => {
@@ -1271,7 +1357,14 @@ async fn continue_after_reset(
             );
             let due_at_ms =
                 chrono::Utc::now().timestamp_millis() + super::limit_reset::LIMIT_RESET_MARGIN_MS;
-            park_stop(app, record, src, due_at_ms, ParkReason::ContinueRetry);
+            park_stop(
+                app,
+                record,
+                src,
+                &stop.entry_uuid,
+                due_at_ms,
+                ParkReason::ContinueRetry,
+            );
             return HintEnd::Parked;
         }
     };
@@ -1361,7 +1454,14 @@ async fn continue_after_reset(
             if retry {
                 let due_at_ms = chrono::Utc::now().timestamp_millis()
                     + super::limit_reset::LIMIT_RESET_MARGIN_MS;
-                park_stop(app, record, src, due_at_ms, ParkReason::ContinueRetry);
+                park_stop(
+                    app,
+                    record,
+                    src,
+                    &stop.entry_uuid,
+                    due_at_ms,
+                    ParkReason::ContinueRetry,
+                );
                 HintEnd::Parked
             } else {
                 // Out of attempts: told, and not tried again.
@@ -1492,9 +1592,22 @@ fn admit_hint(
 /// never reached the target this hint picked, so it must not count as a
 /// handoff to it.
 ///
-/// The exhaustion was confirmed before this runs, so every arm answers
-/// [`HintOutcome::Confirmed`]; only a migration that reached its destination
-/// names its new pane.
+/// A migration that FAILED without reaching its destination also runs
+/// `park_stop`, which parks the stop it was for and says so (`false`, and
+/// nothing, when the read was not a stop, or when the session ended with its
+/// old pane): the session is back on, or never left, its exhausted account, and
+/// a screen hint fires only once for a frozen screen, so without a park nothing
+/// would come back to it. A user close of the resumed pane parks nothing
+/// ([`MigrateError::ClosedByUser`]), and neither does a refusal: the session is
+/// with another mover, has moved or is closed, or a different `claude` now runs
+/// in the pane, whose own screen is scanned.
+///
+/// The exhaustion was confirmed before this runs. A parked failure answers
+/// [`HintOutcome::Parked`]. A refusal by a mover still running answers
+/// [`HintOutcome::HandledElsewhere`], so the operator is not told that no
+/// account could take a session that is being moved. Every other arm answers
+/// [`HintOutcome::Confirmed`], and only a migration that reached its
+/// destination names its new pane.
 fn settle_hint_migration(
     claude_session_id: &str,
     cap_stamp: i64,
@@ -1502,6 +1615,7 @@ fn settle_hint_migration(
     result: Result<MigrationOutcome, MigrateError>,
     unrecord_handoff: impl FnOnce(),
     emit_skipped: impl FnOnce(&str),
+    park_stop: impl FnOnce() -> bool,
 ) -> HintOutcome {
     let outcome = match result {
         Ok(outcome) => {
@@ -1524,7 +1638,15 @@ fn settle_hint_migration(
             );
             unrecord_handoff();
             refund_migration_cap(claude_session_id, cap_stamp, CapRefund::NeverStarted);
-            HintOutcome::Confirmed { migrated_to: None }
+            match refusal {
+                MigrationRefusal::InFlight { .. } => HintOutcome::HandledElsewhere,
+                MigrationRefusal::AlreadyMoved { .. }
+                | MigrationRefusal::Unknown { .. }
+                | MigrationRefusal::Closed { .. }
+                | MigrationRefusal::WriterChanged { .. } => {
+                    HintOutcome::Confirmed { migrated_to: None }
+                }
+            }
         }
         Err(e) => {
             warn!(
@@ -1538,8 +1660,10 @@ fn settle_hint_migration(
                 } if e.reached_destination() => Some(new_terminal_id.clone()),
                 _ => None,
             };
+            let mut parked = false;
             if !e.reached_destination() {
                 unrecord_handoff();
+                parked = !matches!(e, MigrateError::ClosedByUser) && park_stop();
             }
             let refunded = e.returns_cap_slot()
                 && refund_migration_cap(claude_session_id, cap_stamp, CapRefund::NeverLaunched);
@@ -1556,7 +1680,11 @@ fn settle_hint_migration(
                     emit_skipped(&reason);
                 }
             }
-            HintOutcome::Confirmed { migrated_to }
+            if parked {
+                HintOutcome::Parked
+            } else {
+                HintOutcome::Confirmed { migrated_to }
+            }
         }
     };
     let cap_left = migration_cap_left(claude_session_id, now_ms);
@@ -1900,8 +2028,9 @@ pub(crate) enum IdlePromptOutcome {
     /// The session was already mid-turn ([`IdleWait::stand_down_on_busy`]):
     /// it picked itself up, nothing was typed.
     AlreadyBusy,
-    /// The terminal (or the app) went away, or its child exited before it
-    /// painted a prompt: nothing will ever be typed there.
+    /// The terminal (or the app) went away, its child exited before it
+    /// painted a prompt, or no `claude` reads it any more (it exited to the
+    /// pane's shell): nothing will ever be typed there.
     TerminalGone,
     /// The PTY write failed.
     SubmitFailed(String),
@@ -1947,15 +2076,17 @@ impl IdleWait {
 /// reads it.
 ///
 /// The menu is read in BOTH of the forms the usage-limit scanner fires on:
-/// the full "Stop and wait for limit to reset" option
-/// ([`super::limit_reset::shows_rate_limit_menu`]), and the bare `1. Stop`
-/// option a usage-billed account or a `credits_required` rejection draws
-/// ([`super::usage_limit::limit_menu_stop`], over the normalized
-/// [`super::usage_limit::bottom_rows_text`]). Missing the bare form would
+/// the full "Stop and wait for limit to reset" option, and the bare `1. Stop`
+/// option a usage-billed account or a `credits_required` rejection draws.
+/// [`super::limit_reset::shows_rate_limit_menu`] reads both, and also decides
+/// when the reset-continue sends its one `Esc`. Missing the bare form would
 /// leave the catch-up waiting out its deadline against a menu whose hint the
-/// scanner already fired and the claim refused (round-21 review R1). The
-/// bare form is read HERE only: `shows_rate_limit_menu` also decides when an
-/// `Esc` is sent, which this does not widen.
+/// scanner already fired and the claim refused (round-21 review R1). The bare
+/// form is read once more here ([`super::usage_limit::limit_menu_stop`], over
+/// the normalized [`super::usage_limit::bottom_rows_text`]) because
+/// `shows_rate_limit_menu` refuses a screen that shows a busy marker anywhere,
+/// and a marker quoted higher up the conversation must not hide the menu from
+/// this wait.
 pub(crate) fn screen_shows_limit_stop(screen: &crate::terminal::graceful_exit::ScreenText) -> bool {
     super::limit_reset::shows_rate_limit_menu(screen)
         || followup::screen_shows_limit_wait(screen)
@@ -2037,6 +2168,10 @@ enum IdleWatchEnd {
     /// The pane shows a usage-limit stop and the wait stands down on one
     /// ([`IdleWait::stand_down_on_limit`]).
     LimitShown,
+    /// An idle prompt is up, but no `claude` reads the pane's terminal: the
+    /// CLI exited and the prompt is its shell's
+    /// ([`super::claude_live::PaneClaude::NotLive`]).
+    ClaudeGone,
     /// The idle prompt is up and settled: submit now.
     Ready,
     /// Nothing submittable by the deadline; the last refusal.
@@ -2081,9 +2216,91 @@ where
     }
 }
 
+/// [`watch_for_idle_prompt`], and once the prompt is settled, proof that a
+/// `claude` reads it. A shell prompt drawn as `❯` (starship) with the cursor on
+/// it passes every screen check, so a pane whose `claude` has just exited would
+/// be typed into as a shell (plan
+/// `2026-11-22-runner-terminal-pages-follow-ups`, Phase 8 item 4).
+///
+/// `live` is [`super::claude_live::pane_claude`] in production. It takes time,
+/// so the pane is read once more after it, and only a prompt that is still
+/// idle ends the watch [`IdleWatchEnd::Ready`]. A process table that could not
+/// be read is no answer: the watch goes on until its deadline and then gives
+/// up. Where the platform can never answer (macOS), the screen decides alone,
+/// as it did before this check.
+async fn watch_for_live_idle_prompt<R, L, LF>(
+    mut read: R,
+    mut live: L,
+    poll: std::time::Duration,
+    wait: IdleWait,
+) -> IdleWatchEnd
+where
+    R: FnMut() -> Option<super::respawn_liveness::PaneReading>,
+    L: FnMut() -> LF,
+    LF: std::future::Future<Output = super::claude_live::PaneClaude>,
+{
+    use super::claude_live::PaneClaude;
+    let until = tokio::time::Instant::now() + wait.deadline;
+    loop {
+        let left = IdleWait {
+            deadline: until.saturating_duration_since(tokio::time::Instant::now()),
+            ..wait
+        };
+        match watch_for_idle_prompt(&mut read, poll, left).await {
+            IdleWatchEnd::Ready => {}
+            end => return end,
+        }
+        let unread = match live().await {
+            PaneClaude::Live | PaneClaude::NoAnswerHere => None,
+            PaneClaude::NotLive => return IdleWatchEnd::ClaudeGone,
+            PaneClaude::Unreadable(why) => Some(why),
+        };
+        let refusal = match unread {
+            Some(why) => format!("could not tell whether a claude reads the pane: {why}"),
+            None => {
+                let Some(reading) = read() else {
+                    return IdleWatchEnd::Gone;
+                };
+                if let Some(code) = reading.exited {
+                    return IdleWatchEnd::ChildExited(code);
+                }
+                match probe_idle_prompt(&reading.screen) {
+                    IdlePromptProbe::Ready => return IdleWatchEnd::Ready,
+                    IdlePromptProbe::Busy if wait.stand_down_on_busy => return IdleWatchEnd::Busy,
+                    IdlePromptProbe::Busy => "the session is mid-turn".to_string(),
+                    IdlePromptProbe::NotYet(why) => why,
+                }
+            }
+        };
+        if tokio::time::Instant::now() >= until {
+            return IdleWatchEnd::GaveUp(refusal);
+        }
+    }
+}
+
+/// Pure: what a watch that ended without a prompt to type into reports.
+/// `None` for [`IdleWatchEnd::Ready`]: the caller submits, and reports how
+/// that went.
+fn unsubmitted_outcome(end: &IdleWatchEnd) -> Option<IdlePromptOutcome> {
+    match end {
+        IdleWatchEnd::Ready => None,
+        IdleWatchEnd::Gone | IdleWatchEnd::ChildExited(_) | IdleWatchEnd::ClaudeGone => {
+            Some(IdlePromptOutcome::TerminalGone)
+        }
+        IdleWatchEnd::Busy => Some(IdlePromptOutcome::AlreadyBusy),
+        IdleWatchEnd::LimitShown => Some(IdlePromptOutcome::GaveUp {
+            last_refusal: LIMIT_SHOWN_REFUSAL.to_string(),
+        }),
+        IdleWatchEnd::GaveUp(last_refusal) => Some(IdlePromptOutcome::GaveUp {
+            last_refusal: last_refusal.clone(),
+        }),
+    }
+}
+
 /// The generalized idle-watcher: wait for the CLI to paint its idle prompt
-/// ([`watch_for_idle_prompt`]), then submit `prompt` once, and say how it
-/// ended — so a caller can tell submitted from gave-up.
+/// and prove that the CLI is what reads it ([`watch_for_live_idle_prompt`]),
+/// then submit `prompt` once, and say how it ended — so a caller can tell
+/// submitted from gave-up.
 ///
 /// One watcher for every caller — the migration's continue nudge and
 /// transcript-tail catch-up ([`followup`]), the usage-limit reset-continue
@@ -2102,7 +2319,7 @@ pub(crate) async fn prompt_when_idle(
         let tm = app.try_state::<std::sync::Arc<crate::terminal::TerminalManager>>()?;
         tm.get(terminal_id)
     };
-    let end = watch_for_idle_prompt(
+    let end = watch_for_live_idle_prompt(
         || {
             let session = session_now()?;
             Some(super::respawn_liveness::PaneReading {
@@ -2110,83 +2327,75 @@ pub(crate) async fn prompt_when_idle(
                 screen: session.grid_screen(),
             })
         },
+        || super::claude_live::pane_claude(session_now().and_then(|s| s.child_pid())),
         IDLE_WATCH_POLL,
         wait,
     )
     .await;
-    match end {
-        IdleWatchEnd::Gone => {
+    let Some(outcome) = unsubmitted_outcome(&end) else {
+        // Ready: type it.
+        let Some(session) = session_now() else {
             info!(
                 terminal_id,
                 label, "prompt-when-idle: terminal gone — standing down"
             );
-            IdlePromptOutcome::TerminalGone
-        }
-        IdleWatchEnd::ChildExited(exit_code) => {
-            warn!(
-                terminal_id,
-                label,
-                ?exit_code,
-                "prompt-when-idle: the pane's child exited before painting its idle prompt — standing down"
-            );
-            IdlePromptOutcome::TerminalGone
-        }
-        IdleWatchEnd::Busy => {
-            info!(
-                terminal_id,
-                label, "prompt-when-idle: session already working — no prompt needed"
-            );
-            IdlePromptOutcome::AlreadyBusy
-        }
-        IdleWatchEnd::LimitShown => {
-            warn!(
-                terminal_id,
-                label,
-                "prompt-when-idle: the pane shows the CLI's usage-limit menu or limit-wait — not waiting on it"
-            );
-            IdlePromptOutcome::GaveUp {
-                last_refusal: LIMIT_SHOWN_REFUSAL.to_string(),
+            return IdlePromptOutcome::TerminalGone;
+        };
+        // `submit_prompt` reports the neutralized body (fee48d4c).
+        return match session.submit_prompt(
+            prompt,
+            crate::terminal::session::PtyWriteCaller::AccountMigration,
+        ) {
+            Ok(_) => {
+                info!(terminal_id, label, "prompt-when-idle submitted");
+                // Anything the pane renders after a RUNNER submission is
+                // the session working, not the transcript replaying: lift
+                // a migration's replay guard from the next scan on (no-op
+                // for a pane without one).
+                crate::terminal::migration_handoff::note_runner_submission(terminal_id);
+                IdlePromptOutcome::Submitted
             }
-        }
-        IdleWatchEnd::Ready => {
-            let Some(session) = session_now() else {
-                info!(
-                    terminal_id,
-                    label, "prompt-when-idle: terminal gone — standing down"
-                );
-                return IdlePromptOutcome::TerminalGone;
-            };
-            // `submit_prompt` reports the neutralized body (fee48d4c).
-            match session.submit_prompt(
-                prompt,
-                crate::terminal::session::PtyWriteCaller::AccountMigration,
-            ) {
-                Ok(_) => {
-                    info!(terminal_id, label, "prompt-when-idle submitted");
-                    // Anything the pane renders after a RUNNER submission is
-                    // the session working, not the transcript replaying: lift
-                    // a migration's replay guard from the next scan on (no-op
-                    // for a pane without one).
-                    crate::terminal::migration_handoff::note_runner_submission(terminal_id);
-                    IdlePromptOutcome::Submitted
-                }
-                Err(e) => {
-                    warn!(terminal_id, label, error = %e, "prompt-when-idle submit failed");
-                    IdlePromptOutcome::SubmitFailed(e)
-                }
+            Err(e) => {
+                warn!(terminal_id, label, error = %e, "prompt-when-idle submit failed");
+                IdlePromptOutcome::SubmitFailed(e)
             }
-        }
-        IdleWatchEnd::GaveUp(last_refusal) => {
-            warn!(
-                terminal_id,
-                label,
-                wait_s = wait.deadline.as_secs(),
-                %last_refusal,
-                "prompt-when-idle: resumed CLI never painted its idle prompt within the wait — giving up"
-            );
-            IdlePromptOutcome::GaveUp { last_refusal }
-        }
+        };
+    };
+    match end {
+        IdleWatchEnd::Gone => info!(
+            terminal_id,
+            label, "prompt-when-idle: terminal gone — standing down"
+        ),
+        IdleWatchEnd::ChildExited(exit_code) => warn!(
+            terminal_id,
+            label,
+            ?exit_code,
+            "prompt-when-idle: the pane's child exited before painting its idle prompt — standing down"
+        ),
+        IdleWatchEnd::ClaudeGone => warn!(
+            terminal_id,
+            label,
+            "prompt-when-idle: a prompt is up but no claude reads the pane (it exited to its shell) — nothing typed"
+        ),
+        IdleWatchEnd::Busy => info!(
+            terminal_id,
+            label, "prompt-when-idle: session already working — no prompt needed"
+        ),
+        IdleWatchEnd::LimitShown => warn!(
+            terminal_id,
+            label,
+            "prompt-when-idle: the pane shows the CLI's usage-limit menu or limit-wait — not waiting on it"
+        ),
+        IdleWatchEnd::GaveUp(last_refusal) => warn!(
+            terminal_id,
+            label,
+            wait_s = wait.deadline.as_secs(),
+            %last_refusal,
+            "prompt-when-idle: no idle prompt with a live claude behind it within the wait — giving up"
+        ),
+        IdleWatchEnd::Ready => {}
     }
+    outcome
 }
 
 /// [`prompt_when_idle`] under the [`IdleWait::NUDGE`] policy (~3 min, standing
@@ -2203,10 +2412,45 @@ pub(crate) async fn prompt_when_idle_outcome(
 /// [`prompt_when_idle`] detached, with the [`IdleWait::NUDGE`] policy — the
 /// respawn receiver ([`crate::session::respawn`]) delivers coord's optional
 /// `initial_prompt` through it.
-pub(crate) fn spawn_prompt_when_idle(terminal_id: String, prompt: String, label: &'static str) {
-    tauri::async_runtime::spawn(async move {
-        prompt_when_idle(&terminal_id, &prompt, label, IdleWait::NUDGE).await;
-    });
+///
+/// `claim` is the receiver's own in-flight claim on the session, handed over
+/// with no gap and held until the watch has ended: released earlier, the
+/// first-sight check could start a reset-continue on this pane while the
+/// prompt still waits to be typed, and both would submit. Once it is released
+/// the pane is made due for a rescan ([`hold_claim_through`]).
+pub(crate) fn spawn_prompt_when_idle(
+    terminal_id: String,
+    prompt: String,
+    label: &'static str,
+    claim: crate::session::in_flight::SessionInFlight,
+) {
+    let watched = terminal_id.clone();
+    tauri::async_runtime::spawn(hold_claim_through(
+        terminal_id,
+        claim,
+        async move {
+            prompt_when_idle(&watched, &prompt, label, IdleWait::NUDGE).await;
+        },
+        crate::terminal::usage_limit::mark_due,
+    ));
+}
+
+/// Hold `claim` through `work`, release it, then run `on_release` with the
+/// pane's terminal id — production passes
+/// [`crate::terminal::usage_limit::mark_due`]. A usage-limit hint that fired
+/// while the claim was held was refused and is not re-sent for a frozen
+/// screen, so the pane is rescanned; released FIRST, so that rescan's hint is
+/// not refused by this claim. The migration's follow-up does the same around
+/// its delta-sync gate ([`followup`]).
+async fn hold_claim_through(
+    terminal_id: String,
+    claim: crate::session::in_flight::SessionInFlight,
+    work: impl std::future::Future<Output = ()>,
+    on_release: impl FnOnce(&str),
+) {
+    work.await;
+    drop(claim);
+    on_release(&terminal_id);
 }
 
 /// One resumed-Claude PTY spawn, described.
@@ -3644,7 +3888,7 @@ async fn confirm_migration(
                 // sent here, so the hint path waits out the migration-nudge window
                 // (`limit_reset::MIGRATION_NUDGE_WINDOW_MS`) before it continues
                 // the carried stop itself: a delay, accepted.
-                note_migrated(
+                store.note_migrated(
                     &record.claude_session_id,
                     chrono::Utc::now().timestamp_millis(),
                 );
@@ -3661,7 +3905,7 @@ async fn confirm_migration(
     // The session now runs on `dst_config_dir`, and its carried transcript
     // still ends at the stop that moved it: say when, so the usage-limit hint
     // leaves that old stop to this migration's own continue nudge.
-    note_migrated(
+    store.note_migrated(
         &record.claude_session_id,
         chrono::Utc::now().timestamp_millis(),
     );
@@ -3818,10 +4062,7 @@ fn outcome_result(
         // The user closed the new pane while it was being proven: no retry;
         // the session is back on the old pane if that still runs, else the
         // user's close ended it.
-        O::ClosedByUser { .. } => Err(MigrateError::Failed(
-            "closed_by_user: the user closed the resumed pane mid-migration — nothing retried; the session is back on the old pane if that pane still runs, otherwise the close ended it"
-                .to_string(),
-        )),
+        O::ClosedByUser { .. } => Err(MigrateError::ClosedByUser),
         // The old pane closed or went (before the first spawn — including a
         // first-spawn hold that was aborted, which `confirm_respawn` reports
         // here — or closed by the user during the proof): the same fact
@@ -4094,6 +4335,144 @@ mod tests {
         screen: crate::terminal::graceful_exit::ScreenText,
     ) -> crate::terminal::respawn_liveness::PaneReading {
         crate::terminal::respawn_liveness::PaneReading { exited, screen }
+    }
+
+    /// Every end but `Ready`, which submits.
+    #[test]
+    fn each_end_of_the_idle_watch_reports_its_outcome() {
+        use IdlePromptOutcome as O;
+        let gave_up = |why: &str| O::GaveUp {
+            last_refusal: why.to_string(),
+        };
+        for (end, want) in [
+            (IdleWatchEnd::Gone, O::TerminalGone),
+            (IdleWatchEnd::ChildExited(Some(127)), O::TerminalGone),
+            (IdleWatchEnd::ChildExited(None), O::TerminalGone),
+            (IdleWatchEnd::ClaudeGone, O::TerminalGone),
+            (IdleWatchEnd::Busy, O::AlreadyBusy),
+            (IdleWatchEnd::LimitShown, gave_up(LIMIT_SHOWN_REFUSAL)),
+            (IdleWatchEnd::GaveUp("no box".into()), gave_up("no box")),
+        ] {
+            assert_eq!(unsubmitted_outcome(&end), Some(want), "{end:?}");
+        }
+        assert_eq!(unsubmitted_outcome(&IdleWatchEnd::Ready), None);
+    }
+
+    /// [`watch_for_live_idle_prompt`] over a pane that shows `screens` one read
+    /// at a time (the last one repeats), with the process look answering
+    /// `claude`.
+    async fn live_watch(
+        screens: &[crate::terminal::graceful_exit::ScreenText],
+        claude: super::super::claude_live::PaneClaude,
+    ) -> IdleWatchEnd {
+        let read = std::cell::Cell::new(0usize);
+        watch_for_live_idle_prompt(
+            || {
+                let i = read.replace(read.get() + 1).min(screens.len() - 1);
+                Some(reading(None, screens[i].clone()))
+            },
+            || std::future::ready(claude.clone()),
+            IDLE_WATCH_POLL,
+            IdleWait::NUDGE,
+        )
+        .await
+    }
+
+    /// After `/exit` a starship prompt `❯ ` with the cursor on it is, on
+    /// screen, an empty Claude input line. Only the process table can tell,
+    /// and nothing may be typed there: a shell would run it (plan
+    /// 2026-11-22-runner-terminal-pages-follow-ups, Phase 8 item 4).
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_prompt_no_claude_reads_is_never_ready() {
+        use super::super::claude_live::PaneClaude;
+        let shell = [v2_screen(&["~/repo on main", "❯ "], 1, 2)];
+        assert_eq!(
+            live_watch(&shell, PaneClaude::Live).await,
+            IdleWatchEnd::Ready,
+            "the screen alone cannot refuse a shell prompt"
+        );
+        assert_eq!(
+            live_watch(&shell, PaneClaude::NotLive).await,
+            IdleWatchEnd::ClaudeGone
+        );
+        // Where no answer is possible (macOS) the screen decides, as before.
+        assert_eq!(
+            live_watch(&shell, PaneClaude::NoAnswerHere).await,
+            IdleWatchEnd::Ready
+        );
+    }
+
+    /// A process table that cannot be read is no answer: the watch waits, and
+    /// gives up at its deadline without a `Ready`.
+    #[tokio::test(start_paused = true)]
+    async fn an_unreadable_process_table_waits_and_then_gives_up() {
+        use super::super::claude_live::PaneClaude;
+        let started = tokio::time::Instant::now();
+        let end = live_watch(
+            &[idle_bypass_screen()],
+            PaneClaude::Unreadable("ps failed".into()),
+        )
+        .await;
+        let IdleWatchEnd::GaveUp(why) = end else {
+            panic!("expected GaveUp, got {end:?}");
+        };
+        assert!(why.contains("ps failed"), "{why}");
+        assert!(started.elapsed() >= IDLE_WATCH_DEADLINE);
+    }
+
+    /// The process look takes time, so the screen is read again after it: a
+    /// turn that began meanwhile stands the watch down.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_that_begins_during_the_process_look_is_not_typed_over() {
+        use super::super::claude_live::PaneClaude;
+        let rule = "─".repeat(75);
+        let busy = v2_screen(&["✻ Compiling… (esc to interrupt)", &rule, "❯\u{a0}"], 2, 2);
+        let end = live_watch(
+            &[idle_bypass_screen(), idle_bypass_screen(), busy],
+            PaneClaude::Live,
+        )
+        .await;
+        assert_eq!(end, IdleWatchEnd::Busy);
+    }
+
+    /// The respawn receiver's claim is held until its prompt watch has ended,
+    /// and released before the pane is made due for a rescan: a rescan's hint
+    /// is refused while the session is still held.
+    #[tokio::test]
+    async fn the_initial_prompt_watch_holds_the_session_and_rescans_once_released() {
+        use crate::session::in_flight::{is_in_flight, SessionInFlight};
+        let sid = "test/account_migration/initial-prompt";
+        let claim = SessionInFlight::claim(sid, "respawn-receiver").expect("free");
+        let mut held_during = false;
+        let mut rescanned = None;
+        hold_claim_through(
+            "t-9".to_string(),
+            claim,
+            async { held_during = is_in_flight(sid) },
+            |t| rescanned = Some((t.to_string(), is_in_flight(sid))),
+        )
+        .await;
+        assert!(held_during, "held while the prompt waits to be typed");
+        assert_eq!(rescanned, Some(("t-9".to_string(), false)));
+    }
+
+    /// The production wiring the test above cannot see: the receiver hands its
+    /// own claim over, and the pane is made due through `mark_due`.
+    #[test]
+    fn the_respawn_receiver_hands_its_claim_to_the_prompt_watch() {
+        const RESPAWN: &str = include_str!("../session/respawn.rs");
+        let call = RESPAWN
+            .split_once("spawn_prompt_when_idle(")
+            .expect("the receiver types the initial prompt")
+            .1;
+        let args = call.get(..call.find(");").expect("its end")).unwrap();
+        assert!(args.trim_end().ends_with("in_flight,"), "{args}");
+        let spawn = source_between(
+            "\npub(crate) fn spawn_prompt_when_idle(",
+            "\n/// Hold `claim` through `work`",
+        );
+        assert!(spawn.contains("hold_claim_through("));
+        assert!(spawn.contains("crate::terminal::usage_limit::mark_due,"));
     }
 
     /// The 11:51Z shape (plan
@@ -4509,16 +4888,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_recorded_migration_is_read_back() {
-        let sid = "4d1c0000-0000-4000-8000-00000000abcd";
-        assert_eq!(last_migrated_at(sid), None);
-        note_migrated(sid, 1_800_000_000_000);
-        assert_eq!(last_migrated_at(sid), Some(1_800_000_000_000));
-        note_migrated(sid, 1_800_000_060_000);
-        assert_eq!(last_migrated_at(sid), Some(1_800_000_060_000));
-    }
-
     /// The slice of this file's source from `start` to the next `end`.
     fn source_between(start: &str, end: &str) -> &'static str {
         const SRC: &str = include_str!("account_migration.rs");
@@ -4658,7 +5027,9 @@ mod tests {
     }
 
     /// The continue path holds that claim for the whole function, taken
-    /// before it touches the pane, and a refused claim re-parks and returns.
+    /// before it touches the pane. A claim refused by a mover re-parks the stop
+    /// and returns; one refused by another continue of the same session
+    /// returns without a park, because that run settles the stop.
     #[test]
     fn the_continue_claims_the_session_before_it_touches_the_pane() {
         let body = source_between(
@@ -4730,6 +5101,35 @@ mod tests {
         let env = source_between("for ProdHintEnv<'_> {", "\n}\n");
         assert!(env.contains("self.record.finished_at.is_some()"));
         assert!(env.contains("hint_switches(&crate::settings::get_ai_settings().claude_cli)"));
+        // The rest of the one-liners: each reads or writes the runner's own
+        // state for THIS session, account and pane.
+        let env: String = env.split_whitespace().collect();
+        for one_liner in [
+            "crate::settings::get_claude_config_dirs().len()",
+            "read_limit_stop(self.record,self.src).await",
+            "ai_settings::refresh_account_usage_snapshot().await",
+            "ai_settings::probe_account_usage(self.src.to_string(),crate::commands::ai_settings::USAGE_PROBE_CONFIRM_MAX_AGE,)",
+            "ai_provider::account_known_exhausted(self.src)",
+            "ai_settings::probe_result_exhausted(row)",
+            "self.store.get(&self.record.claude_session_id).and_then(|r|r.migrated_at)",
+            "l.note_unknown_park(&self.record.claude_session_id,entry_uuid)",
+            "l.clear_unknown_parks(&self.record.claude_session_id,entry_uuid)",
+            "chrono::Utc::now().timestamp_millis()",
+            "park_stop(self.app,self.record,self.src,entry_uuid,due_at_ms,reason,);",
+            "with_parks(|p|p.forget(&self.record.terminal_id))",
+            "continue_after_reset(self.app,self.record,self.src,stop).await",
+        ] {
+            assert!(env.contains(one_liner), "ProdHintEnv lost {one_liner}");
+        }
+        // One hint per session at a time: bound for the whole handler, before
+        // the identity read and the decision.
+        let guard = before
+            .find("let Some(_running_hint) = super::limit_hint::RunningHint::begin(")
+            .expect("the handler holds the running-hint guard");
+        let identity = before
+            .find("resolve_migration_subject(")
+            .expect("the identity read");
+        assert!(guard < identity);
     }
 
     #[test]
@@ -5180,6 +5580,7 @@ mod tests {
             result,
             || unrecorded = true,
             |reason| skipped = Some(reason.to_string()),
+            || false,
         );
         (unrecorded, skipped)
     }
@@ -5520,6 +5921,7 @@ mod tests {
             result,
             || {},
             |reason| skipped = Some(reason.to_string()),
+            || false,
         );
         (migration_cap_left(sid, stamp + 10), skipped)
     }
@@ -5538,6 +5940,133 @@ mod tests {
             waited: std::time::Duration::from_secs(900),
             kind: super::super::cli_availability::LastSeen::Absent,
         }
+    }
+
+    /// A failed migration parks only while its pane still has the session: one
+    /// that ended with its old pane, or a pane another session took over, has
+    /// nothing a park could come back to.
+    #[test]
+    fn a_session_that_ended_with_its_pane_is_not_still_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::session_lifecycle_store::SessionLifecycleStore::open(
+            dir.path().join("terminal-sessions.json"),
+        )
+        .unwrap();
+        let on = |sid: &str| session_record(sid, "t-1", Some("C:/a"));
+        let session = on("a");
+        assert!(!still_on_its_pane(&store, &session), "no row at all");
+        store.record_open(session.clone());
+        assert!(still_on_its_pane(&store, &session));
+        assert!(
+            !still_on_its_pane(&store, &on("b")),
+            "another session's pane"
+        );
+        store.record_close("a", "exited");
+        assert!(!still_on_its_pane(&store, &session), "the session ended");
+    }
+
+    /// A migration that failed without reaching its destination leaves the
+    /// session stopped on its exhausted account: its stop is parked. A
+    /// refusal, a move, and a session that did reach the target park nothing
+    /// (plan 2026-11-22-runner-terminal-pages-follow-ups, Phase 8 item 5).
+    #[test]
+    fn a_failed_migration_parks_its_stop_and_a_refusal_does_not() {
+        let unconfirmed = |rolled_back| MigrateError::Unconfirmed {
+            new_terminal_id: "new-1".into(),
+            rolled_back,
+        };
+        let refused = |refusal| Err(MigrateError::Refused(refusal));
+        let confirmed = |to: Option<&str>| HintOutcome::Confirmed {
+            migrated_to: to.map(str::to_string),
+        };
+        let rows: Vec<(&str, Result<MigrationOutcome, MigrateError>, HintOutcome)> = vec![
+            ("died", Err(died(false)), HintOutcome::Parked),
+            (
+                "failed",
+                Err(MigrateError::Failed("x".into())),
+                HintOutcome::Parked,
+            ),
+            (
+                "spawn-failed",
+                Err(MigrateError::SpawnFailed("x".into())),
+                HintOutcome::Parked,
+            ),
+            (
+                "cli-unavailable",
+                Err(cli_unavailable()),
+                HintOutcome::Parked,
+            ),
+            (
+                "the user closed the new pane",
+                Err(MigrateError::ClosedByUser),
+                confirmed(None),
+            ),
+            ("rolled back", Err(unconfirmed(true)), HintOutcome::Parked),
+            (
+                "kept the new pane",
+                Err(unconfirmed(false)),
+                confirmed(Some("new-1")),
+            ),
+            (
+                "refused: closed",
+                refused(MigrationRefusal::Closed {
+                    session: "s".into(),
+                }),
+                confirmed(None),
+            ),
+            (
+                "refused: another mover",
+                refused(MigrationRefusal::InFlight {
+                    session: "s".into(),
+                    holder: "resume-door",
+                }),
+                HintOutcome::HandledElsewhere,
+            ),
+            (
+                "moved",
+                Ok(MigrationOutcome {
+                    new_terminal_id: "new-1".into(),
+                    from_config_dir: "C:/a".into(),
+                    to_config_dir: "C:/b".into(),
+                }),
+                confirmed(Some("new-1")),
+            ),
+        ];
+        for (i, (arm, result, want)) in rows.into_iter().enumerate() {
+            let sid = format!("test/account_migration/settle-parks-{i}");
+            let mut parked = false;
+            let outcome = settle_hint_migration(
+                &sid,
+                1,
+                2,
+                result,
+                || {},
+                |_| {},
+                || {
+                    parked = true;
+                    true
+                },
+            );
+            assert_eq!(parked, want == HintOutcome::Parked, "{arm}");
+            assert_eq!(outcome, want, "{arm}");
+        }
+        // The production closure parks only while the pane still has the session.
+        let handler = source_between(
+            "pub async fn handle_usage_limit_hint(",
+            "\nfn still_on_its_pane(",
+        );
+        assert!(handler.contains("if !still_on_its_pane(&store, &record) {"));
+        // Not a stop: there is nothing to park, and the failure is told.
+        let not_a_stop = settle_hint_migration(
+            "test/account_migration/settle-parks-none",
+            1,
+            2,
+            Err(died(false)),
+            || {},
+            |_| {},
+            || false,
+        );
+        assert_eq!(not_a_stop, confirmed(None));
     }
 
     /// Phase 5's table: each arm of the automatic path and the slots it
@@ -5995,7 +6524,7 @@ mod tests {
         ));
         assert!(matches!(
             outcome_result(O::ClosedByUser { attempts: 1 }, "sid"),
-            Err(MigrateError::Failed(m)) if m.starts_with("closed_by_user:")
+            Err(e @ MigrateError::ClosedByUser) if e.to_string().starts_with("closed_by_user:")
         ));
         assert!(matches!(
             outcome_result(O::OldPaneClosed { attempts: 0 }, "sid"),
@@ -6104,6 +6633,7 @@ mod tests {
                                     Err(e),
                                     || {},
                                     |_| emitted = true,
+                                    || false,
                                 );
                                 emitted
                             }

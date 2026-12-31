@@ -122,7 +122,8 @@ impl HintEnv for Fake {
     fn skip(&self, why: SkipReason, _read: &LimitStopRead) {
         self.calls().skips.push(why);
     }
-    fn park(&self, due_at_ms: i64, reason: ParkReason) {
+    fn park(&self, entry_uuid: &str, due_at_ms: i64, reason: ParkReason) {
+        assert_eq!(entry_uuid, stop(None).entry_uuid, "parked for its own stop");
         self.calls().parks.push((due_at_ms, reason));
     }
     fn forget_park(&self) {
@@ -135,7 +136,7 @@ impl HintEnv for Fake {
 }
 
 fn reset_stop() -> LimitStopRead {
-    LimitStopRead::Stopped(stop(Some(NOW - 1_000)))
+    LimitStopRead::Stopped(stop(Some(NOW - 130_000)))
 }
 
 #[tokio::test]
@@ -147,7 +148,7 @@ async fn a_single_account_runner_probes_its_own_account_and_continues() {
     assert!(matches!(flow, HintFlow::Done(HintEnd::Continued)));
     let calls = env.calls();
     assert_eq!(calls.own_probes, 1);
-    assert_eq!(calls.continued, vec![stop(Some(NOW - 1_000))]);
+    assert_eq!(calls.continued, vec![stop(Some(NOW - 130_000))]);
     assert!(calls.skips.is_empty() && calls.parks.is_empty());
 }
 
@@ -242,8 +243,10 @@ async fn an_exhausted_stop_is_handed_back_for_the_migration() {
     match flow {
         HintFlow::Migrate {
             park_fallback,
+            stop_uuid,
             usage,
         } => {
+            assert_eq!(stop_uuid, stop(None).entry_uuid);
             assert_eq!(park_fallback, Some(NOW + 600_000 + 120_000));
             assert_eq!(usage.len(), 1);
         }
@@ -348,4 +351,29 @@ async fn a_session_no_longer_stopped_drops_its_pending_park() {
     let stopped_env = Fake::new(reset_stop());
     run_hint(&stopped_env, SRC).await;
     assert_eq!(stopped_env.calls().forgets, 0);
+}
+
+/// With the continue off, a stop whose account has no roster row still gets
+/// its own probe when a migration could follow, so a stop on an exhausted
+/// account is not parked beside a free one.
+#[tokio::test]
+async fn a_stop_without_a_roster_row_is_probed_when_only_migration_is_on() {
+    let mut env = Fake::new(reset_stop());
+    env.auto_continue = false;
+    env.roster = Vec::new();
+    env.own.utilization = 1.0;
+    let flow = run_hint(&env, SRC).await;
+    assert!(matches!(flow, HintFlow::Migrate { .. }), "{flow:?}");
+    assert_eq!(env.calls().own_probes, 1);
+}
+
+#[test]
+fn a_second_hint_of_a_session_is_refused_while_the_first_runs() {
+    let sid = "test/limit_hint/running";
+    let first = RunningHint::begin(sid).expect("free");
+    assert!(RunningHint::begin(sid).is_none());
+    let other = RunningHint::begin("test/limit_hint/running-2");
+    assert!(other.is_some(), "another session's hint is not held up");
+    drop(first);
+    assert!(RunningHint::begin(sid).is_some());
 }

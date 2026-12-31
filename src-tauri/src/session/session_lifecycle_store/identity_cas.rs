@@ -407,6 +407,7 @@ mod tests {
     fn rec(sid: &str, terminal_id: &str, config_dir: Option<&str>) -> TerminalSessionRecord {
         TerminalSessionRecord {
             resume_flags: None,
+            migrated_at: None,
             claude_session_id: sid.to_string(),
             config_dir: config_dir.map(str::to_string),
             working_dir: Some("/repo".to_string()),
