@@ -167,10 +167,6 @@ impl PgDb {
 
     /// Every PR attributed to `claude_session_id`, unmerged-first then newest
     /// PR number first — the order the Terminal dropdown renders verbatim.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
     pub async fn list_session_prs(
         &self,
         claude_session_id: Uuid,
@@ -193,22 +189,24 @@ impl PgDb {
             .await
             .map_err(|e| crate::database::pg::pg_err("PG list_session_prs", &e))?;
 
-        Ok(rows
-            .iter()
-            .map(|r| SessionPrRow {
-                claude_session_id: r.get(0),
-                repo: r.get(1),
-                pr_number: r.get(2),
-                head_branch: r.get(3),
-                pr_state: r.get(4),
-                merged: r.get(5),
-                merged_at: r.get(6),
-                land_signal: r.get(7),
-                land_reason: r.get(8),
-                landed_at: r.get(9),
-                created_at: r.get(10),
+        rows.iter()
+            .map(|r| {
+                Ok(SessionPrRow {
+                    claude_session_id: r.try_get(0)?,
+                    repo: r.try_get(1)?,
+                    pr_number: r.try_get(2)?,
+                    head_branch: r.try_get(3)?,
+                    pr_state: r.try_get(4)?,
+                    merged: r.try_get(5)?,
+                    merged_at: r.try_get(6)?,
+                    land_signal: r.try_get(7)?,
+                    land_reason: r.try_get(8)?,
+                    landed_at: r.try_get(9)?,
+                    created_at: r.try_get(10)?,
+                })
             })
-            .collect())
+            .collect::<Result<Vec<_>, tokio_postgres::Error>>()
+            .map_err(|e| crate::database::pg::pg_err("PG list_session_prs row", &e))
     }
 
     /// Refresh only the lifecycle + land columns of an already-attributed PR —

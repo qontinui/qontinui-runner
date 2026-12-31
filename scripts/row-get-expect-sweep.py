@@ -54,6 +54,11 @@ via `unfulfilled_lint_expectations`), fn granularity, never file- or
 crate-level. `src-tauri/src/expect_ratchet.rs` pins the attribute count as a
 ceiling that only falls.
 
+`clippy.toml` also disallows the async reqwest constructors under the same lint.
+None of those is grandfathered: build the client with
+`outbound_net::client_builder()` or `client()` instead of sweeping an attribute
+onto it, because the default reason above names the `Row::get` remedy.
+
 What this script does, per pass:
 
   1. Runs `<cargo> clippy [--target T] --message-format=json` from `--cargo-cwd`

@@ -148,7 +148,10 @@ pub(crate) async fn fetch_and_apply(_device_id: uuid::Uuid) -> FetchOutcome {
 /// Fetch from `base` with `bearer` and apply. The seam the tests drive.
 pub(crate) async fn fetch_and_apply_from(base: &str, bearer: &str) -> FetchOutcome {
     let url = format!("{}{DIRECTIVE_ROUTE}", base.trim_end_matches('/'));
-    let client = match reqwest::Client::builder().timeout(FETCH_TIMEOUT).build() {
+    let client = match qontinui_runner_lib::outbound_net::client_builder()
+        .timeout(FETCH_TIMEOUT)
+        .build()
+    {
         Ok(c) => c,
         Err(e) => return FetchOutcome::Transport(format!("client build: {e}")),
     };
