@@ -1,0 +1,96 @@
+{
+ "schema": "lane-resolution-packet/1",
+ "signed": [
+  "",
+  ""
+ ],
+ "repo": "qontinui/qontinui-runner",
+ "onto": "b8b0345924de0868c70164e2296222631dcc8bc0",
+ "head": "c69fae4601c90594fe6d4acc535cd2f50a61c980",
+ "released_head": "3e596fcdf016c8facdc4b2e093419f1abc7292cb",
+ "commits": [
+  {
+   "released": "1224f2aab03518a017e120129fc3c09e3f6b584d",
+   "stem": "2026-12-26-mouse-actions-resolve-state-and-text-targets",
+   "resolved": "7d9fdfbdd49b613ffa9ea25e230d9b9649359a9d"
+  },
+  {
+   "released": "cbee2abb8c76afc86a8e9d30ec2a26b3ac7233a3",
+   "stem": "2026-12-26-mouse-actions-resolve-state-and-text-targets",
+   "resolved": "3d1781f4c536ba561065e2e17e7e345dd9dafb30"
+  },
+  {
+   "released": "82bf3892398a1920b2a3e8328f5f7f51c96548ce",
+   "stem": "2026-10-24-runner-idle-gate-reads-status-outside-its-envelope",
+   "resolved": "adb62e2a10c7e3fa990aca1b320cef3cfaa7ef68"
+  },
+  {
+   "released": "3e596fcdf016c8facdc4b2e093419f1abc7292cb",
+   "stem": "2026-09-30-held-sync-frame-cannot-flush-during-a-blocked-pty-read",
+   "resolved": "c69fae4601c90594fe6d4acc535cd2f50a61c980"
+  }
+ ],
+ "tools_commit": "9d6178806d9a6704febe6346657bee4b631a3b71",
+ "markers": [],
+ "generated": {},
+ "read_beside": {},
+ "not_regenerated": [],
+ "items": [
+  {
+   "id": "335df532c7564131",
+   "kind": "outside",
+   "stem": "2026-12-26-mouse-actions-resolve-state-and-text-targets",
+   "path": "python-bridge/tests/test_state_region_registration.py",
+   "released_commit": "1224f2aab03518a017e120129fc3c09e3f6b584d",
+   "resolved_commit": "7d9fdfbdd49b613ffa9ea25e230d9b9649359a9d",
+   "line": 59,
+   "above": "    return {\"id\": \"l1\", \"name\": \"Click point\", \"x\": 300, \"y\": 400, **fields}\n\n\n",
+   "below": "def _errors(logs) -> list[str]:\n    return [message for level, message in logs if level == \"error\"]\n\n",
+   "before": "",
+   "landed": "",
+   "lane": "",
+   "resolved": "def _fields_of(entry: dict[str, Any], expected: dict[str, Any]) -> dict[str, Any]:\n    \"\"\"Only the fields the bridge sets: newer libraries store more in every entry.\"\"\"\n    return {field: entry[field] for field in expected}\n\n\n",
+   "other_side": []
+  },
+  {
+   "id": "ce65c6f2e3897fa9",
+   "kind": "outside",
+   "stem": "2026-12-26-mouse-actions-resolve-state-and-text-targets",
+   "path": "python-bridge/tests/test_state_region_registration.py",
+   "released_commit": "1224f2aab03518a017e120129fc3c09e3f6b584d",
+   "resolved_commit": "7d9fdfbdd49b613ffa9ea25e230d9b9649359a9d",
+   "line": 81,
+   "above": "def test_region_is_registered_with_the_rectangle_that_was_drawn(core, logs, fields):\n    _load(core, regions=[_region(**fields)])\n\n",
+   "below": "    assert _errors(logs) == []\n\n\n",
+   "before": "",
+   "landed": "",
+   "lane": "    assert registry.get_region(\"r1\") == {**DRAWN, \"monitors\": None, \"name\": \"Submit area\"}\n",
+   "resolved": "    expected = {**DRAWN, \"monitors\": None, \"name\": \"Submit area\"}\n    assert _fields_of(registry.get_region(\"r1\"), expected) == expected\n",
+   "other_side": []
+  },
+  {
+   "id": "ff9da5ba892ef345",
+   "kind": "outside",
+   "stem": "2026-12-26-mouse-actions-resolve-state-and-text-targets",
+   "path": "python-bridge/tests/test_state_region_registration.py",
+   "released_commit": "1224f2aab03518a017e120129fc3c09e3f6b584d",
+   "resolved_commit": "7d9fdfbdd49b613ffa9ea25e230d9b9649359a9d",
+   "line": 153,
+   "above": "def test_location_is_registered_where_it_was_placed(core, logs):\n    _load(core, locations=[_location()])\n\n",
+   "below": "    assert _errors(logs) == []\n\n\n",
+   "before": "",
+   "landed": "",
+   "lane": "    assert registry.get_location(\"l1\") == {\n        \"x\": 300,\n        \"y\": 400,\n        \"monitors\": None,\n        \"name\": \"Click point\",\n    }\n",
+   "resolved": "    expected = {\"x\": 300, \"y\": 400, \"monitors\": None, \"name\": \"Click point\"}\n    assert _fields_of(registry.get_location(\"l1\"), expected) == expected\n",
+   "other_side": []
+  }
+ ],
+ "hints": {
+  "missing_lines": [],
+  "test_guard": {
+   "state": "unknown",
+   "why": "guard_test_weakening.py is not there",
+   "hits": []
+  }
+ }
+}
