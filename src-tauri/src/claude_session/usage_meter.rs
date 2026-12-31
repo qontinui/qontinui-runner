@@ -147,8 +147,12 @@ impl SessionUsageMeter {
         // A zero after a nonzero total is a crashed turn's blank report, not a
         // restart: the last nonzero total stands.
         let cost_fell = matches!((self.current.cost, cost), (Some(before), Some(now)) if now > 0.0 && now < before);
-        let tokens_fell =
-            model_tokens > 0 && model_tokens < sum_models(&self.current.models).tokens();
+        // A cost that rose is the better witness: the total did not restart.
+        let cost_rose =
+            matches!((self.current.cost, cost), (Some(before), Some(now)) if now > before);
+        let tokens_fell = !cost_rose
+            && model_tokens > 0
+            && model_tokens < sum_models(&self.current.models).tokens();
         if session_changed || cost_fell || tokens_fell {
             if !session_changed {
                 warn!(
@@ -319,6 +323,12 @@ mod tests {
         let t = totals(&[&turn("a", "0.75", 150, 15), &turn("a", "0.10", 20, 2)]);
         assert_cost(&t, 0.85);
         assert_eq!((t.usage.input, t.usage.output), (170, 17));
+    }
+
+    #[test]
+    fn fewer_tokens_with_a_higher_cost_is_not_a_restart() {
+        let t = totals(&[&turn("a", "1.00", 150, 15), &turn("a", "1.20", 20, 2)]);
+        assert_cost(&t, 1.20);
     }
 
     #[test]

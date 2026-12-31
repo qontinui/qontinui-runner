@@ -198,8 +198,8 @@ pub struct LoopResult {
 
 impl LoopResult {
     /// The result of a stage whose agentic-first phase stopped for cost, before
-    /// its verification loop ran. Nothing was verified, and the stop carries no
-    /// spend, so tokens and cost are unknown (`None`), not zero.
+    /// its verification loop ran. Nothing was verified. Tokens and cost start
+    /// unknown (`None`); the caller fills them from the ledger.
     pub fn stopped_for_cost(iterations_run: u32, reason: String) -> Self {
         Self {
             iterations_run,

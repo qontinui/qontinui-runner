@@ -351,6 +351,24 @@ fn result_frame(line: &str) -> Option<crate::claude_protocol::types::ResultMessa
     }
 }
 
+/// The lines of a session's stdout. Each `result` frame is counted as it
+/// passes, and the totals so far are published to `shared`, so they survive a
+/// reader that never finishes.
+fn metered_lines<'a>(
+    stdout: impl std::io::BufRead + 'a,
+    meter: &'a mut SessionUsageMeter,
+    shared: &'a std::sync::Mutex<Option<SessionUsageTotals>>,
+) -> impl Iterator<Item = String> + 'a {
+    stdout.lines().map_while(Result::ok).inspect(move |line| {
+        if let Some(result) = result_frame(line) {
+            meter.observe(&result);
+            if let Ok(mut shared) = shared.lock() {
+                *shared = meter.totals();
+            }
+        }
+    })
+}
+
 /// Extract text from Claude CLI stream-json output line
 fn extract_text_from_stream_json(json_line: &str) -> Option<String> {
     // Parse the JSON line
@@ -1139,15 +1157,7 @@ fn run_claude_session_inline(
 
         if let Some(stdout) = stdout {
             let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Some(result) = result_frame(&line) {
-                    usage_meter.observe(&result);
-                    // Sync to shared buffer so usage survives thread join timeout
-                    if let Ok(mut shared) = shared_usage_for_thread.lock() {
-                        *shared = usage_meter.totals();
-                    }
-                }
-
+            for line in metered_lines(reader, &mut usage_meter, &shared_usage_for_thread) {
                 // Update activity time
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -2187,7 +2197,12 @@ fn run_claude_session_inline(
                 let _ = std::fs::remove_file(p);
             }
             remove_pid(&pid_tracker);
-            return Err(format!("Failed to wait for Claude: {}", e));
+            let error = format!("Failed to wait for Claude: {}", e);
+            // What the session already reported was billed.
+            return match shared_usage.lock().ok().and_then(|u| u.clone()) {
+                Some(usage) => Ok(CliSessionOutput::with_usage(false, error, Some(usage))),
+                None => Err(error),
+            };
         }
     };
 
@@ -2599,8 +2614,7 @@ pub fn run_claude_session_with_retry(
 
         match result {
             Ok(cli_output) => {
-                // Session succeeded (or at least completed without error)
-                if retry_state.attempt > 0 {
+                if cli_output.success && retry_state.attempt > 0 {
                     info!(
                         "Session {} succeeded after {} retries",
                         session_id, retry_state.attempt
@@ -2924,7 +2938,7 @@ pub fn run_claude_session_interactive_with_retry(
 
         match result {
             Ok(cli_output) => {
-                if retry_state.attempt > 0 {
+                if cli_output.success && retry_state.attempt > 0 {
                     info!(
                         "Interactive session {} succeeded after {} retries",
                         session_id, retry_state.attempt
@@ -3017,12 +3031,17 @@ mod usage_extraction_tests {
     const TWO_TURNS: &str =
         include_str!("../../tests/fixtures/cli_protocol/claude/2.1.358/two_turns.ndjson");
 
-    /// What the stdout loop in `run_claude_session_inline` does with the lines.
+    /// Reads a transcript the way `run_claude_session_inline` reads stdout.
     fn session_output(transcript: &str) -> CliSessionOutput {
         let mut meter = SessionUsageMeter::new();
-        for result in transcript.lines().filter_map(result_frame) {
-            meter.observe(&result);
-        }
+        let shared = std::sync::Mutex::new(None);
+        let lines = metered_lines(transcript.as_bytes(), &mut meter, &shared).count();
+        assert_eq!(
+            lines,
+            transcript.lines().count(),
+            "every line passes through"
+        );
+        assert_eq!(*shared.lock().expect("lock"), meter.totals());
         CliSessionOutput::with_usage(true, "out".to_string(), meter.totals())
     }
 

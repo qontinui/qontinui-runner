@@ -1689,7 +1689,10 @@ Only output the JSON array, nothing else."#,
         // This evaluates live I/O from each agent against any configured judge
         // assertions (hallucination, relevance, factuality, content safety).
         if !config.is_dev_mode {
-            self.run_llm_judge_evaluations(config, &result);
+            match self.cost_limit_reached(&config.execution_id, None).await {
+                Some(reason) => info!("Not running the LLM judges: {}", reason),
+                None => self.run_llm_judge_evaluations(config, &result),
+            }
         }
 
         // Record canary outcomes for any agent types that were A/B split.

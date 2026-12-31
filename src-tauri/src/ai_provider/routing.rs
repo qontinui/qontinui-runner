@@ -455,7 +455,7 @@ fn run_prompt_with_overrides_inner(
         if let Some(refused) = gateway_refusal(&effective_provider) {
             return refused;
         }
-        return match effective_provider {
+        let response = match effective_provider {
             AiProvider::ClaudeCli => {
                 if temperature_override.is_some() || max_tokens_override.is_some() {
                     debug!(
@@ -517,6 +517,7 @@ fn run_prompt_with_overrides_inner(
                     .to_string(),
             ),
         };
+        return response.ran_model(Some(model));
     }
 
     // No explicit override — delegate to routing logic
@@ -600,6 +601,7 @@ pub fn run_structured_prompt(
                 temperature_override,
                 max_tokens_override,
             )
+            .ran_model(effective_model.as_deref())
         };
 
         if fallback_model.is_some() || fallback_provider.is_some() {

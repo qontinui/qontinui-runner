@@ -12,7 +12,9 @@ use crate::workflow_state::{CheckpointManager, StepCheckpoint};
 use crate::AppState;
 
 use super::super::phase_configs::{CompletionConfig, CompletionResult};
-use super::super::phase_helpers::{build_llm_metrics, execute_prompt_response_mode};
+use super::super::phase_helpers::{
+    build_llm_metrics, cost_limited_step, execute_prompt_response_mode,
+};
 use super::super::session_spend::{CallUsage, PaidCall, SessionSpend, SpendAccount, SpendKind};
 use super::{decode_journalled_ai_output, decode_journalled_step_result, journalled_step};
 
@@ -421,8 +423,8 @@ impl CompletionExecutor {
         checkpoint_mgr: &CheckpointManager,
         step_index_offset: usize,
     ) -> (bool, Vec<StepExecutionResult>) {
-        // This phase does not stop the run for cost itself; what it charges
-        // stops the agentic phase at that phase's next call.
+        // This phase does not end the run for cost; at the run's limit it only
+        // starts no more prompts.
         let cost_trackers = self.app_state.get_cost_trackers(execution_id).await;
         let account = SpendAccount {
             pg: &self.app_state.pg_db,
@@ -536,6 +538,23 @@ impl CompletionExecutor {
                         continue;
                     }
 
+                    if let Some(reason) = account.limit_reason() {
+                        warn!(
+                            "COMPLETION-PHASE: Not starting step '{}': {}",
+                            step_name, reason
+                        );
+                        response_step_count += 1;
+                        all_results.push(cost_limited_step(
+                            all_results.len(),
+                            step_name,
+                            step.id.clone(),
+                            None,
+                            &reason,
+                        ));
+                        overall_success = false;
+                        continue;
+                    }
+
                     // Checkpoint the response-mode prompt step as "running"
                     let mut resp_checkpoint = StepCheckpoint::new(
                         execution_id,
@@ -598,7 +617,7 @@ impl CompletionExecutor {
                                     phase: "completion",
                                     stage_index,
                                     iteration: None,
-                                    kind: SpendKind::SingleCall,
+                                    kind: SpendKind::of_response(usage),
                                     step_model: step_model.as_deref(),
                                     phase_model: None,
                                     provider: step_provider.as_deref(),
@@ -803,6 +822,16 @@ impl CompletionExecutor {
                         step_name,
                         output.len()
                     );
+                } else if let Some(reason) = account.limit_reason() {
+                    warn!("COMPLETION-PHASE: Not starting '{}': {}", step_name, reason);
+                    all_results.push(cost_limited_step(
+                        all_results.len(),
+                        &step_name,
+                        None,
+                        None,
+                        &reason,
+                    ));
+                    overall_success = false;
                 } else {
                     // Use Some(0) instead of None for iteration to ensure SQLite's
                     // UNIQUE constraint works correctly (NULL != NULL in SQLite)

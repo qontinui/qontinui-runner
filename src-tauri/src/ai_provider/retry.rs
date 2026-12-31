@@ -187,6 +187,8 @@ where
 
     let mut attempt: u32 = 0;
     let mut account_waits: u32 = 0;
+    // The attempt before this one, with every earlier attempt added to it.
+    let mut earlier: Option<AiResponse> = None;
 
     loop {
         // The account THIS attempt runs under. The providers resolve their
@@ -197,7 +199,11 @@ where
         // call is issued — not after it returns, by when a sibling's pick may
         // have rewritten it. Rotation cools THIS dir.
         let call_dir = super::config::get_resolved_config_dir();
-        let response = operation();
+        let mut response = operation();
+        if let Some(earlier) = &earlier {
+            response.add_attempt(earlier);
+        }
+        earlier = Some(response.clone());
 
         if response.success {
             if let Some(key) = provider_key {
@@ -408,7 +414,8 @@ where
                 "{}: primary failed with retryable error, trying fallback model",
                 operation_name
             );
-            let fb_response = fb();
+            let mut fb_response = fb();
+            fb_response.add_attempt(&response);
             if let Some(key) = fallback_provider_key {
                 if fb_response.success {
                     circuit_breaker::record_provider_success(key);
@@ -429,6 +436,35 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed attempt is billed too, so neither wrapper may drop its cost.
+    #[test]
+    fn the_answer_carries_the_cost_of_the_failed_attempts() {
+        let priced = |mut response: AiResponse, cost_usd: f64| {
+            response.reported_cost_usd = Some(cost_usd);
+            response
+        };
+        let calls = std::cell::Cell::new(0);
+        let retried = retry_with_backoff("test", || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                priced(AiResponse::error("overloaded".to_string()), 0.25)
+            } else {
+                priced(AiResponse::success("ok".to_string()), 0.5)
+            }
+        });
+        assert!(retried.success);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(retried.reported_cost_usd, Some(0.75));
+
+        let fell_back = retry_with_fallback(
+            "test",
+            || priced(AiResponse::error("overloaded".to_string()), 0.25),
+            Some(|| priced(AiResponse::success("ok".to_string()), 0.125)),
+        );
+        assert!(fell_back.success);
+        assert_eq!(fell_back.reported_cost_usd, Some(0.375));
+    }
 
     #[test]
     fn test_retryable_rate_limit() {

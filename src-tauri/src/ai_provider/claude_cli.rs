@@ -961,45 +961,106 @@ struct CliEnvelope {
     usage: Option<crate::claude_session::usage_meter::SessionUsageTotals>,
 }
 
-/// Read the `result` envelope of a one-shot. With `verbose` set in the user's
-/// own settings the CLI prints the whole message list, so the last `result`
-/// of an array is read too. `None` when stdout is no such envelope: a CLI that
+/// Read the `result` envelope of a one-shot, also behind other lines on stdout
+/// (a shell notice, a CLI warning). A message list is accepted too: its last
+/// `result` is read. `None` when stdout holds no such envelope: a CLI that
 /// ignored the flag printed plain text.
 fn cli_envelope(stdout: &str) -> Option<CliEnvelope> {
-    use crate::claude_protocol::types::{ResultField, ResultMessage};
-    let is_result =
-        |v: &serde_json::Value| v.get("type").and_then(|t| t.as_str()) == Some("result");
-    let value = match serde_json::from_str(stdout.trim()).ok()? {
-        serde_json::Value::Array(messages) => messages.into_iter().rev().find(is_result)?,
-        value => value,
+    let value = result_value(stdout)
+        .or_else(|| stdout.lines().rev().find_map(envelope_value))
+        // One spread over several lines, behind a notice.
+        .or_else(|| {
+            let starts = stdout.match_indices("\n{").map(|(at, _)| at + 1);
+            starts
+                .filter_map(|at| stdout.get(at..))
+                .find_map(envelope_value)
+        })?;
+    let cost = value.get("total_cost_usd").and_then(|cost| cost.as_f64());
+    let result: crate::claude_protocol::types::ResultMessage = match serde_json::from_value(value) {
+        Ok(result) => result,
+        // A result this build cannot read is not the model's answer.
+        Err(e) => {
+            // It was billed all the same.
+            let usage = cost.map(|cost| {
+                let mut totals = crate::claude_session::usage_meter::SessionUsageTotals::default();
+                totals.usage.total_cost_usd = Some(cost);
+                totals
+            });
+            return Some(CliEnvelope {
+                text: format!("unreadable result envelope: {e}"),
+                is_error: true,
+                usage,
+            });
+        }
     };
-    if !is_result(&value) {
-        return None;
-    }
-    let result: ResultMessage = serde_json::from_value(value).ok()?;
     let mut meter = crate::claude_session::usage_meter::SessionUsageMeter::new();
     meter.observe(&result);
-    let text = match result.result {
-        Some(ResultField::Text(text)) => text,
-        // `error_*` results carry no text; name the subtype instead.
-        _ => result.subtype.clone().unwrap_or_default(),
-    };
+    let answer = result.result_text().filter(|_| result.is_success());
     Some(CliEnvelope {
-        text,
-        is_error: result.is_error == Some(true) || result.subtype.as_deref() != Some("success"),
+        is_error: answer.is_none(),
+        text: answer.unwrap_or_else(|| {
+            result.error_text().unwrap_or_else(|| {
+                let subtype = result.subtype.as_deref().unwrap_or("no subtype");
+                format!("a result with no text ({subtype})")
+            })
+        }),
         usage: meter.totals(),
+    })
+}
+
+/// The `result` message that `text` is, or the last one of the list it is.
+fn result_value(text: &str) -> Option<serde_json::Value> {
+    let is_result =
+        |v: &serde_json::Value| v.get("type").and_then(|t| t.as_str()) == Some("result");
+    match serde_json::from_str(text.trim()).ok()? {
+        serde_json::Value::Array(messages) => messages.into_iter().rev().find(is_result),
+        value => Some(value).filter(is_result),
+    }
+}
+
+/// The envelope `text` is, by the keys the CLI always writes: an answer in plain
+/// text may quote some other `result` object.
+fn envelope_value(text: &str) -> Option<serde_json::Value> {
+    result_value(text)
+        .filter(|v| v.get("session_id").is_some() && v.get("total_cost_usd").is_some())
+}
+
+/// Whether stdout, which holds no whole envelope, holds part of one: a line of
+/// JSON with a key the CLI writes and an answer rarely does, in any order.
+fn looks_like_an_envelope(stdout: &str) -> bool {
+    stdout.lines().map(str::trim_start).any(|line| {
+        // The start of a list of messages.
+        line.starts_with("[{\"type\":\"system\"")
+            || (line.starts_with(['{', '['])
+                && ["\"total_cost_usd\"", "\"duration_api_ms\""]
+                    .iter()
+                    .any(|key| line.contains(key)))
     })
 }
 
 /// Process CLI output into AiResponse, with the usage and cost the CLI
 /// reported. A failed call keeps them: it was billed too.
 fn process_cli_output(output: std::process::Output) -> AiResponse {
-    let exited_ok = output.status.success();
-    let Some(envelope) = cli_envelope(&String::from_utf8_lossy(&output.stdout)) else {
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let Some(envelope) = cli_envelope(&stdout) else {
+        // Part of an envelope is not the model's answer.
+        if output.status.success() && looks_like_an_envelope(&stdout) {
+            return AiResponse::error(format!(
+                "Claude CLI printed a result envelope that is not valid JSON: {}",
+                truncate_str(stdout.trim(), 500)
+            ));
+        }
         return process_cli_text(output);
     };
-    let mut response = if envelope.is_error && exited_ok {
-        let message = format!("Claude CLI reported an error: {}", envelope.text);
+    let mut response = if envelope.is_error {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let mut message = format!("Claude CLI reported an error: {}", envelope.text);
+        if !output.status.success() {
+            message.push_str(&format!(" ({})", output.status));
+        }
+        if !stderr.trim().is_empty() {
+            message.push_str(&format!("; stderr: {}", truncate_str(stderr.trim(), 500)));
+        }
         error!("{}", message);
         AiResponse::error_with_output(envelope.text, message)
     } else {
@@ -1015,6 +1076,7 @@ fn process_cli_output(output: std::process::Output) -> AiResponse {
         response.cache_read_tokens = Some(totals.usage.cache_read);
         response.reported_cost_usd = totals.usage.total_cost_usd;
         response.main_model = totals.main_model;
+        response.several_calls = true;
     }
     response
 }
@@ -1280,8 +1342,81 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_success_without_text_is_an_error_that_keeps_its_cost() {
+        for result in ["null", r#"{"content":[]}"#] {
+            let empty = ENVELOPE.replace(r#""result":"hello""#, &format!(r#""result":{result}"#));
+            let response = super::process_cli_output(exited(0, &empty));
+            // An empty block list is an empty answer, as an empty string is.
+            assert_eq!(response.success, result != "null", "{result}");
+            assert_ne!(response.output, "success");
+            assert_eq!(response.reported_cost_usd, Some(0.0042));
+        }
+        let blocks = ENVELOPE.replace(
+            r#""result":"hello""#,
+            r#""result":{"content":[{"type":"text","text":"hel"},{"type":"text","text":"lo"}]}"#,
+        );
+        let response = super::process_cli_output(exited(0, &blocks));
+        assert!(response.success);
+        assert_eq!(response.output, "hello");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_one_shot_names_the_cause_the_cli_listed() {
+        let failed = r#"{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["API Error: 529 overloaded"]}"#;
+        for code in [0, 1] {
+            let error = super::process_cli_output(exited(code, failed))
+                .error
+                .expect("an error");
+            assert!(error.contains("529 overloaded"), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_envelope_behind_other_output_is_still_read() {
+        let value: serde_json::Value = serde_json::from_str(ENVELOPE).expect("json");
+        let pretty = serde_json::to_string_pretty(&value).expect("json");
+        for envelope in [ENVELOPE, pretty.as_str()] {
+            let noisy = format!("a shell notice\n{envelope}\n");
+            let response = super::process_cli_output(exited(0, &noisy));
+            assert_eq!(response.output, "hello");
+            assert_eq!(response.reported_cost_usd, Some(0.0042));
+            assert!(response.several_calls);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn part_of_an_envelope_is_an_error_not_the_answer() {
+        let recorded =
+            include_str!("../../tests/fixtures/cli_protocol/claude/2.1.358/two_turns.ndjson")
+                .lines()
+                .find(|line| super::result_value(line).is_some())
+                .expect("a recorded result");
+        for whole in [ENVELOPE, recorded] {
+            let cut: String = whole.chars().take(whole.chars().count() - 40).collect();
+            let response = super::process_cli_output(exited(0, &cut));
+            assert!(!response.success);
+            assert!(response.error.expect("an error").contains("not valid JSON"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_result_that_cannot_be_read_is_an_error_not_the_answer() {
+        let odd = ENVELOPE.replace("\"session_id\":\"s\"", "\"session_id\":5");
+        let response = super::process_cli_output(exited(0, &odd));
+        assert!(!response.success);
+        assert_eq!(response.reported_cost_usd, Some(0.0042));
+        assert!(response.error.expect("an error").contains("unreadable"));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn plain_text_from_a_cli_that_ignored_the_flag_is_the_answer() {
-        for text in ["just text", r#"{"groups":[]}"#] {
+        let quotes = "The log says:\n{\"type\":\"result\",\"result\":\"no\"}\n{\"type\":\"system\"}\nSo it failed.";
+        for text in ["just text", r#"{"groups":[]}"#, quotes] {
             let response = super::process_cli_output(exited(0, text));
             assert!(response.success);
             assert_eq!(response.output, text);

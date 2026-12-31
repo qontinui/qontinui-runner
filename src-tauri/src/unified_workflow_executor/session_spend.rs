@@ -2,8 +2,10 @@
 //!
 //! [`SpendAccount::record`] writes the durable `phase_token_usage` row, charges
 //! the run's budget, consults the cost circuit breaker and answers what the
-//! call cost and whether the run must stop. Every paid call goes through it,
-//! failed ones included: a session that ended badly was still billed.
+//! call cost and whether the run must stop. The setup, agentic and completion
+//! phases account for every AI call here, failed ones included: a session that
+//! ended badly was still billed. Brain calls and the step handlers' AI
+//! evaluations do not come through here and are not recorded.
 
 use tracing::{error, info, warn};
 
@@ -30,6 +32,9 @@ pub(crate) struct CallUsage {
     pub reported_cost_usd: Option<f64>,
     /// The model the provider says ran.
     pub main_model: Option<String>,
+    /// The usage may cover several model calls: a CLI process, or a call that
+    /// was retried.
+    pub several_calls: bool,
 }
 
 impl CallUsage {
@@ -58,6 +63,7 @@ impl From<&crate::ai_provider::AiResponse> for CallUsage {
             cache_read_tokens: response.cache_read_tokens,
             reported_cost_usd: response.reported_cost_usd,
             main_model: response.main_model.clone(),
+            several_calls: response.several_calls,
         }
     }
 }
@@ -71,6 +77,7 @@ impl From<&AiSessionResult> for CallUsage {
             cache_read_tokens: result.cache_read_tokens,
             reported_cost_usd: result.reported_cost_usd,
             main_model: result.main_model.clone(),
+            several_calls: false,
         }
     }
 }
@@ -120,6 +127,17 @@ pub(super) enum SpendKind {
     /// A whole multi-turn session: only the budget bounds its cost. A breaker
     /// tripped elsewhere still stops the run.
     Session,
+}
+
+impl SpendKind {
+    /// The kind of a response-mode call.
+    pub(super) fn of_response(usage: &CallUsage) -> Self {
+        if usage.several_calls {
+            Self::Session
+        } else {
+            Self::SingleCall
+        }
+    }
 }
 
 /// One paid call and where it belongs.
@@ -179,9 +197,13 @@ impl SpendAccount<'_> {
         usage: &CallUsage,
         duration_ms: u64,
     ) -> Accounted {
-        let model = call
-            .step_model
-            .or(usage.main_model.as_deref())
+        // What ran wins over what was asked for, where the provider call says
+        // what ran: a request can name an alias, and a fallback runs another
+        // model.
+        let model = usage
+            .main_model
+            .as_deref()
+            .or(call.step_model)
             .or(call.phase_model);
         let cache_creation = usage.cache_creation_tokens.unwrap_or(0);
         let cache_read = usage.cache_read_tokens.unwrap_or(0);
@@ -294,6 +316,12 @@ impl SpendAccount<'_> {
         SettledSession { attempt, accounted }
     }
 
+    /// Why the run may start no more AI work; see
+    /// [`RunCostTrackers::limit_reason`].
+    pub fn limit_reason(&self) -> Option<String> {
+        self.trackers.and_then(RunCostTrackers::limit_reason)
+    }
+
     /// Emit the realtime cost event, charge the budget and run the breaker and
     /// anomaly checks. An UNKNOWN cost (`None`) is never charged as $0.
     fn charge(
@@ -306,6 +334,19 @@ impl SpendAccount<'_> {
         let output = usage.output_tokens.unwrap_or(0);
         let cache_creation = usage.cache_creation_tokens.unwrap_or(0);
         let cache_read = usage.cache_read_tokens.unwrap_or(0);
+        if charge.is_none() {
+            warn!(
+                "{} call (iteration {:?}): no reported cost and no token counts, so its cost is \
+                 UNKNOWN and not charged to the budget",
+                call.phase, call.iteration
+            );
+        }
+
+        let budget = self
+            .trackers
+            .zip(charge)
+            .map(|(t, c)| t.budget.record(call.phase, input + output, c));
+        // After the charge, so the total it shows includes this call.
         if let Some(broadcaster) = self.broadcaster {
             broadcaster.cost_update(
                 call.execution_id,
@@ -322,16 +363,7 @@ impl SpendAccount<'_> {
                     .unwrap_or(0.0),
             );
         }
-        if charge.is_none() {
-            warn!(
-                "{} call (iteration {:?}): no reported cost and no token counts, so its cost is \
-                 UNKNOWN and not charged to the budget",
-                call.phase, call.iteration
-            );
-        }
-
         let trackers = self.trackers?;
-        let budget = charge.map(|c| trackers.budget.record(call.phase, input + output, c));
         if let Some(BudgetResult::Warning {
             remaining_fraction,
             ref message,
@@ -354,14 +386,30 @@ impl SpendAccount<'_> {
             }
         }
 
+        // Only the total and the agentic share are limits of the run; see
+        // `RunCostTrackers::limit_reason`.
+        let ends_the_run = |result: &&BudgetResult| match result {
+            BudgetResult::Exceeded { phase, .. }
+                if phase != "total" && phase != "agentic" && !trackers.budget.is_exhausted() =>
+            {
+                warn!("The {} phase is over its share of the budget", phase);
+                false
+            }
+            _ => true,
+        };
         let breaker = &trackers.circuit_breaker;
-        let stop = budget_stop_decision(budget.as_ref(), || match call.kind {
+        let stop = budget_stop_decision(budget.as_ref().filter(ends_the_run), || match call.kind {
             SpendKind::Session => breaker.check_tripped(),
             // With an unknown cost, 0.0 only consults the tripped flag.
             SpendKind::SingleCall => match breaker.check_single_call(charge.unwrap_or(0.0)) {
                 tripped @ CircuitBreakerResult::Tripped(_) => tripped,
                 _ => breaker.record_cache_metrics(cache_creation, cache_read),
             },
+        });
+        // A call of unknown cost charges nothing, but the run may be at its limit.
+        let stop = stop.or_else(|| match charge {
+            None => trackers.limit_reason(),
+            Some(_) => None,
         });
         if let Some(reason) = &stop {
             error!("{} call reached a cost limit: {}", call.phase, reason);
@@ -497,6 +545,7 @@ pub(super) mod test_support {
 mod tests {
     use super::test_support::{reported, TestRun};
     use super::*;
+    use crate::cost_management::budget::{PriorConsumption, TokenBudget};
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
@@ -628,7 +677,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn setup_and_completion_rows_carry_their_own_phase() {
+    async fn a_row_carries_the_phase_of_its_call() {
         let run = TestRun::new(5.0).await;
         for phase in ["setup", "completion"] {
             let mut call = run.call(SpendKind::Session);
@@ -638,6 +687,60 @@ mod tests {
         let mut phases: Vec<String> = run.rows().await.into_iter().map(|r| r.phase).collect();
         phases.sort();
         assert_eq!(phases, ["completion", "setup"]);
+    }
+
+    #[test]
+    fn a_reply_that_may_cover_several_calls_is_a_session() {
+        let api = CallUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(20),
+            ..CallUsage::default()
+        };
+        assert_eq!(SpendKind::of_response(&api), SpendKind::SingleCall);
+        let cli = CallUsage {
+            several_calls: true,
+            ..api
+        };
+        assert_eq!(SpendKind::of_response(&cli), SpendKind::Session);
+    }
+
+    #[tokio::test]
+    async fn the_model_that_ran_wins_over_the_one_asked_for() {
+        let run = TestRun::new(5.0).await;
+        let mut call = run.call(SpendKind::Session);
+        call.step_model = Some("haiku");
+        let usage = CallUsage {
+            main_model: Some("claude-sonnet-4-20250514".to_string()),
+            ..reported(0.01)
+        };
+        run.account().record(&call, &usage, 5).await;
+        assert_eq!(
+            run.rows().await[0].model_used.as_deref(),
+            Some("claude-sonnet-4-20250514")
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_agentic_share_and_the_total_stop_a_run() {
+        let mut run = TestRun::new(1.0).await;
+        let budget = TokenBudget {
+            max_cost_per_run_usd: 1.0,
+            max_tokens_per_run: u64::MAX,
+            phase_budgets: [("setup".to_string(), 0.05), ("agentic".to_string(), 0.5)].into(),
+        };
+        run.trackers = RunCostTrackers::seeded(budget, PriorConsumption::default());
+        for (phase, cost, stops) in [
+            ("setup", 0.1, false),
+            ("agentic", 0.4, false),
+            ("agentic", 0.2, true),
+            // Over its share again, and now over the total too.
+            ("setup", 0.5, true),
+        ] {
+            let mut call = run.call(SpendKind::Session);
+            call.phase = phase;
+            let stop = run.account().record(&call, &reported(cost), 5).await.stop;
+            assert_eq!(stop.is_some(), stops, "{phase} {cost}");
+        }
     }
 
     #[tokio::test]

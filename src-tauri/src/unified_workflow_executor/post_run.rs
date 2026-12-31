@@ -1,5 +1,5 @@
 //! The AI work a finished run starts on its own, and the rule that a run
-//! stopped at its cost limit starts none of it.
+//! that reached a cost limit, in any phase or loop, starts none of it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,7 +8,8 @@ use tauri::Manager;
 use tracing::{debug, info, warn};
 
 use super::loop_controller::LoopController;
-use super::types::LoopConfig;
+use super::types::{LoopConfig, LoopResult};
+use crate::cost_management::RunCostTrackers;
 use crate::database::pg::PgDb;
 use crate::doctor::DoctorHandle;
 
@@ -83,7 +84,7 @@ pub(crate) fn post_run_ai_launches(run: FinishedRun) -> PostRunAiLaunches {
     }
 }
 
-/// Give a finished run its summary. A run stopped for cost gets a fixed text
+/// Give a finished run its summary. A run at its cost limit gets a fixed text
 /// that says so; any other run gets an AI summary, written in the background.
 pub(crate) async fn summarize_run(
     pg: &PgDb,
@@ -95,7 +96,7 @@ pub(crate) async fn summarize_run(
 ) {
     if let Some(reason) = cost_stop {
         let text = format!(
-            "The run stopped at its cost limit. {reason}. \
+            "The run reached its cost limit. {reason}. \
              No AI summary was made, because that would cost more."
         );
         // `goal_achieved` stays unset: a cost stop does not decide it.
@@ -128,6 +129,20 @@ pub(crate) async fn summarize_run(
             Err(e) => warn!("Summary generation failed for {}: {}", id, e),
         }
     });
+}
+
+/// The reason a run at its limit gives in its summary. It names the workflow
+/// the user asked to have started, because that is not started either.
+pub(super) fn summary_reason(limit: Option<&String>, auto_run_generated: bool) -> Option<String> {
+    limit.map(|reason| match auto_run_generated {
+        true => format!("{reason}. The generated workflow was not started"),
+        false => reason.clone(),
+    })
+}
+
+fn cost_limit(stop: Option<&String>, trackers: Option<&RunCostTrackers>) -> Option<String> {
+    stop.cloned()
+        .or_else(|| trackers.and_then(RunCostTrackers::limit_reason))
 }
 
 impl LoopController {
@@ -214,6 +229,35 @@ impl LoopController {
         }
     }
 
+    /// Why the run is at a cost limit: `stop`, the reason its stage loop gave,
+    /// or else a limit that a phase or loop reached without reporting it.
+    pub(super) async fn cost_limit_reached(
+        &self,
+        execution_id: &str,
+        stop: Option<&String>,
+    ) -> Option<String> {
+        let trackers = self.app_state.get_cost_trackers(execution_id).await;
+        cost_limit(stop, trackers.as_deref())
+    }
+
+    /// The result of a run that ends for cost before a stage's own loop gives
+    /// one, with the totals its ledger holds.
+    pub(super) async fn stopped_result(
+        &self,
+        execution_id: &str,
+        iterations_run: u32,
+        reason: String,
+    ) -> LoopResult {
+        let mut stopped = LoopResult::stopped_for_cost(iterations_run, reason);
+        (stopped.total_tokens, stopped.total_cost_usd) =
+            super::agentic_verification_loop::run_ledger_totals(
+                &self.app_state.pg_db,
+                execution_id,
+            )
+            .await;
+        stopped
+    }
+
     fn session_manager(&self) -> Option<Arc<crate::claude_session::SessionManager>> {
         self.app_handle
             .try_state::<Arc<crate::claude_session::SessionManager>>()
@@ -293,6 +337,20 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_limit_that_no_loop_reported_still_counts() {
+        let run = TestRun::new(1.0).await;
+        assert_eq!(cost_limit(None, Some(&run.trackers)), None);
+        run.trackers.budget.record("completion", 1, 2.0);
+        assert!(cost_limit(None, Some(&run.trackers)).is_some());
+        let reported = "Stage 1: over".to_string();
+        assert_eq!(
+            cost_limit(Some(&reported), Some(&run.trackers)),
+            Some(reported.clone())
+        );
+        assert_eq!(cost_limit(None, None), None);
+    }
+
     #[test]
     fn each_kind_of_run_starts_its_own_follow_on_work() {
         let production = vec![
@@ -364,7 +422,7 @@ mod tests {
         }
     }
 
-    /// The launchers are reachable only through the list above.
+    /// The run loop reaches these launchers only through the list above.
     #[test]
     fn the_run_loop_starts_no_post_run_ai_work_directly() {
         let source = include_str!("loop_controller.rs");
@@ -381,6 +439,17 @@ mod tests {
         ] {
             assert!(!source.contains(call), "loop_controller.rs calls {call}");
         }
+    }
+
+    #[test]
+    fn a_withheld_auto_run_is_named_in_the_summary() {
+        let limit = "over budget".to_string();
+        assert_eq!(
+            summary_reason(Some(&limit), true).as_deref(),
+            Some("over budget. The generated workflow was not started")
+        );
+        assert_eq!(summary_reason(Some(&limit), false), Some(limit));
+        assert_eq!(summary_reason(None, true), None);
     }
 
     #[tokio::test]

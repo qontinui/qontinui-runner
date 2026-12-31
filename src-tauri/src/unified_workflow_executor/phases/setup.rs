@@ -19,7 +19,9 @@ use crate::workflow_state::{CheckpointManager, StepCheckpoint};
 use crate::AppState;
 
 use super::super::phase_configs::{SetupConfig, SetupResult};
-use super::super::phase_helpers::{build_llm_metrics, execute_prompt_response_mode};
+use super::super::phase_helpers::{
+    build_llm_metrics, cost_limited_step, execute_prompt_response_mode,
+};
 use super::super::session_spend::{CallUsage, PaidCall, SessionSpend, SpendAccount, SpendKind};
 use super::{decode_journalled_ai_output, decode_journalled_step_result, journalled_step};
 
@@ -120,8 +122,8 @@ impl SetupExecutor {
         model_override: Option<String>,
         provider_override: Option<String>,
     ) -> (bool, Vec<StepExecutionResult>) {
-        // This phase does not stop the run for cost itself; what it charges
-        // stops the agentic phase at that phase's next call.
+        // This phase does not end the run for cost; at the run's limit it only
+        // starts no more prompts.
         let cost_trackers = self.app_state.get_cost_trackers(execution_id).await;
         let account = SpendAccount {
             pg: &self.app_state.pg_db,
@@ -388,6 +390,22 @@ impl SetupExecutor {
                         continue;
                     }
 
+                    if let Some(reason) = account.limit_reason() {
+                        warn!("SETUP-PHASE: Not starting step '{}': {}", step_name, reason);
+                        response_step_count += 1;
+                        all_results.push(cost_limited_step(
+                            all_results.len(),
+                            step_name,
+                            step.id.clone(),
+                            step.required,
+                            &reason,
+                        ));
+                        if step.required.unwrap_or(true) {
+                            return (false, all_results);
+                        }
+                        continue;
+                    }
+
                     // Checkpoint the response-mode prompt step as "running"
                     let mut resp_checkpoint = StepCheckpoint::new(
                         execution_id,
@@ -452,7 +470,7 @@ impl SetupExecutor {
                                         phase: "setup",
                                         stage_index,
                                         iteration: Some(0),
-                                        kind: SpendKind::SingleCall,
+                                        kind: SpendKind::of_response(usage),
                                         step_model: step_model.as_deref(),
                                         phase_model: None,
                                         provider: step_provider.as_deref(),
@@ -467,7 +485,10 @@ impl SetupExecutor {
                         match resp.output {
                             Ok(output) => break Ok((output, spend, duration_ms)),
                             Err(e) => {
-                                if duration_ms < 5000 && retry_count < max_retries {
+                                if duration_ms < 5000
+                                    && retry_count < max_retries
+                                    && account.limit_reason().is_none()
+                                {
                                     retry_count += 1;
                                     let delay_secs = retry_delay_ms as f64 / 1000.0;
                                     warn!(
@@ -703,6 +724,19 @@ impl SetupExecutor {
                         step_name,
                         output.len()
                     );
+                } else if let Some(reason) = account.limit_reason() {
+                    warn!("SETUP-PHASE: Not starting '{}': {}", step_name, reason);
+                    let required = session_prompt_steps
+                        .iter()
+                        .any(|s| s.required.unwrap_or(true));
+                    all_results.push(cost_limited_step(
+                        all_results.len(),
+                        &step_name,
+                        None,
+                        Some(required),
+                        &reason,
+                    ));
+                    overall_success = overall_success && !required;
                 } else {
                     // Use Some(0) instead of None for iteration to ensure SQLite's
                     // UNIQUE constraint works correctly (NULL != NULL in SQLite)

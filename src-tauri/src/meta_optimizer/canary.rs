@@ -30,7 +30,8 @@ pub struct CanaryMetrics {
     pub failure_count: i64,
     pub total_cost_usd: f64,
     /// Runs whose cost is in `total_cost_usd`. `None` in metrics stored before
-    /// this field existed, which added every run.
+    /// this field existed: they added every unknown cost as 0, so their total
+    /// is not usable and counts for nothing.
     #[serde(default)]
     pub cost_sample_count: Option<i64>,
     pub total_duration_ms: f64,
@@ -39,6 +40,9 @@ pub struct CanaryMetrics {
 impl CanaryMetrics {
     /// Add one run. A run of unknown cost (`None`) does not move the average.
     pub fn add_run(&mut self, success: bool, cost_usd: Option<f64>, duration_ms: f64) {
+        if self.cost_sample_count.is_none() {
+            self.total_cost_usd = 0.0;
+        }
         let samples = self.cost_samples();
         if success {
             self.success_count += 1;
@@ -51,8 +55,7 @@ impl CanaryMetrics {
     }
 
     fn cost_samples(&self) -> i64 {
-        self.cost_sample_count
-            .unwrap_or(self.success_count + self.failure_count)
+        self.cost_sample_count.unwrap_or(0)
     }
 
     /// Average over the runs whose cost is known; `None` when there is none.
@@ -798,13 +801,14 @@ mod tests {
     }
 
     #[test]
-    fn metrics_stored_before_the_sample_count_keep_their_average() {
+    fn costs_stored_before_the_sample_count_are_not_averaged() {
         let mut metrics: CanaryMetrics = serde_json::from_str(
             r#"{"success_count":3,"failure_count":1,"total_cost_usd":2.0,"total_duration_ms":4.0}"#,
         )
         .expect("old metrics still load");
-        assert_eq!(metrics.avg_cost_usd(), Some(0.5));
+        assert_eq!(metrics.avg_cost_usd(), None);
         metrics.add_run(true, Some(3.0), 1.0);
-        assert_eq!(metrics.avg_cost_usd(), Some(1.0));
+        assert_eq!(metrics.avg_cost_usd(), Some(3.0));
+        assert_eq!((metrics.success_count, metrics.failure_count), (4, 1));
     }
 }

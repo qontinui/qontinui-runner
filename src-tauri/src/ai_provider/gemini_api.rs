@@ -108,6 +108,7 @@ pub(super) fn run_gemini_api(
                                 input + output
                             );
                             AiResponse::success_with_tokens(content, input, output)
+                                .ran_model(Some(model))
                         } else {
                             debug!(
                                 "Gemini API response missing token counts: usageMetadata={:?}",
@@ -205,6 +206,7 @@ pub(super) fn run_gemini_api_with_overrides(
 
                         if let (Some(input), Some(output)) = (input_tokens, output_tokens) {
                             AiResponse::success_with_tokens(content, input, output)
+                                .ran_model(Some(model))
                         } else {
                             AiResponse::success(content)
                         }
@@ -323,6 +325,7 @@ pub(super) fn run_gemini_api_multimodal(
                                 input + output
                             );
                             AiResponse::success_with_tokens(content, input, output)
+                                .ran_model(Some(model))
                         } else {
                             AiResponse::success(content)
                         }
@@ -438,6 +441,7 @@ pub(super) fn run_gemini_api_with_structured_output(
                                 input, output
                             );
                             AiResponse::success_with_tokens(content, input, output)
+                                .ran_model(Some(model))
                         } else {
                             AiResponse::success(content)
                         }

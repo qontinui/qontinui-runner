@@ -147,6 +147,20 @@ impl AgenticExecutor {
             .clone()
     }
 
+    /// The outcome of agentic work that may not start because the run is at a
+    /// cost limit.
+    fn refused_at_limit(&self, iteration: u32) -> Option<AgenticOutcome> {
+        let reason = self.cost_trackers()?.limit_reason()?;
+        warn!(
+            "AGENTIC-PHASE: Not starting (iteration {}): {}",
+            iteration, reason
+        );
+        Some(AgenticOutcome::BudgetExceeded {
+            reason,
+            spend: SessionSpend::default(),
+        })
+    }
+
     fn spend_account<'a>(
         &'a self,
         trackers: Option<&'a crate::cost_management::RunCostTrackers>,
@@ -262,11 +276,18 @@ impl AgenticExecutor {
             return (AgenticOutcome::Skipped, Vec::new());
         }
 
-        // Check if any agentic step uses response mode (only relevant when steps exist)
-        let has_response_mode = !agentic_steps.is_empty()
-            && agentic_steps
-                .iter()
-                .any(|s| s.prompt_mode.as_deref() == Some("response"));
+        // Every loop starts its sessions here, except the multi-agent fixer,
+        // which asks for itself. So a run at its limit pays for no more of them,
+        // whether or not its loop ends on the stop.
+        // Response mode asks below, after its free replay.
+        let has_response_mode = agentic_steps
+            .iter()
+            .any(|s| s.prompt_mode.as_deref() == Some("response"));
+        if !has_response_mode {
+            if let Some(refused) = self.refused_at_limit(iteration) {
+                return (refused, Vec::new());
+            }
+        }
 
         // If response mode, handle with simple prompt->response instead of full session
         if has_response_mode {
@@ -368,6 +389,10 @@ impl AgenticExecutor {
                     );
                 }
 
+                if let Some(refused) = self.refused_at_limit(iteration) {
+                    return (refused, Vec::new());
+                }
+
                 // Checkpoint the response-mode agentic step as "running"
                 let mut resp_checkpoint = StepCheckpoint::new(
                     &config.execution_id,
@@ -434,7 +459,7 @@ impl AgenticExecutor {
                                 phase: "agentic",
                                 stage_index: config.stage_index,
                                 iteration: Some(iteration),
-                                kind: SpendKind::SingleCall,
+                                kind: SpendKind::of_response(usage),
                                 step_model: step_model.as_deref(),
                                 phase_model: None,
                                 provider: step_provider.as_deref(),
@@ -1286,6 +1311,13 @@ impl AgenticExecutor {
             logger,
         ))
         .await;
+        if is_resume && !result.success {
+            warn!(
+                "AGENTIC-PHASE: the resumed CLI session failed: {:?} ({} chars of output)",
+                result.error,
+                result.output.len()
+            );
+        }
         let first = SessionAttempt {
             result,
             duration_ms,
@@ -1659,7 +1691,7 @@ impl AgenticExecutor {
                         phase: "agentic",
                         stage_index: config.stage_index,
                         iteration: Some(iteration),
-                        kind: SpendKind::SingleCall,
+                        kind: SpendKind::of_response(usage),
                         step_model: model.as_deref(),
                         phase_model: None,
                         provider: None,
@@ -2167,7 +2199,10 @@ mod tests {
             output: "x".repeat(37),
             error: "e".to_string(),
             parsed: None,
-            spend: SessionSpend::default(),
+            spend: SessionSpend {
+                cost_usd: Some(0.5),
+                ..SessionSpend::default()
+            },
             tools_used: Vec::new(),
             tools_rejected: Vec::new(),
         };
@@ -2178,6 +2213,7 @@ mod tests {
         // give 4, the length of its reason string.
         assert_eq!(output_len, 37);
         assert_eq!(outcome_output_len(&stop), 4);
+        assert_eq!(stop.spend().cost_usd, Some(0.5));
     }
 
     /// A FAILED terminal write leaves the guard armed, so its drop still

@@ -36,6 +36,12 @@ impl LedgerTotals {
         self.cost_microusd.map(microusd_to_usd)
     }
 
+    /// [`cost_usd`](Self::cost_usd), but `None` when any row has no known cost,
+    /// so a partial sum is never taken for the whole.
+    pub fn complete_cost_usd(&self) -> Option<f64> {
+        self.cost_usd().filter(|_| self.unpriced_rows == 0)
+    }
+
     /// `None` when no tokens were recorded.
     pub fn total_tokens(&self) -> Option<u64> {
         Some(self.input_tokens + self.output_tokens).filter(|t| *t > 0)
@@ -606,7 +612,7 @@ mod tests {
         assert_eq!(spend.len(), 1);
         assert_eq!(spend[0].input_tokens, 10);
         assert_eq!(spend[0].output_tokens, 5);
-        assert_eq!(spend[0].cost_cents, 1);
+        assert_eq!(spend[0].cost_microusd, 10_000);
 
         cleanup_task_run(&pg, &mine).await;
         cleanup_task_run(&pg, &theirs).await;
@@ -729,6 +735,7 @@ mod tests {
         let totals = pg.get_run_ledger_totals(&run).await.expect("totals");
         assert_eq!(totals.total_tokens(), Some(2_000_000));
         assert_eq!(totals.cost_usd(), Some(0.75));
+        assert_eq!(totals.complete_cost_usd(), Some(0.75));
         assert_eq!(totals.unpriced_rows, 0);
         cleanup_task_run(&pg, &run).await;
     }
@@ -751,6 +758,7 @@ mod tests {
         let mixed = pg.get_run_ledger_totals(&run).await.expect("totals");
         assert_eq!(mixed.cost_microusd, Some(74_000));
         assert_eq!(mixed.unpriced_rows, 1);
+        assert_eq!(mixed.complete_cost_usd(), None);
         cleanup_task_run(&pg, &run).await;
     }
 

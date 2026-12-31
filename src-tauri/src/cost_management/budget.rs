@@ -165,8 +165,8 @@ impl PriorConsumption {
     /// Build from per-phase `(phase, tokens, cost_usd)` triples, deriving the
     /// run totals by summation so the two can never disagree.
     ///
-    /// Deliberately DB-agnostic: the caller converts ledger rows (which store
-    /// integer cents) into USD, keeping `cost_management` free of any database
+    /// Deliberately DB-agnostic: the caller converts ledger rows (micro-USD)
+    /// into USD, keeping `cost_management` free of any database
     /// dependency and unit-testable without Postgres.
     pub fn from_phases(phases: impl IntoIterator<Item = (String, u64, f64)>) -> Self {
         let mut out = Self::default();
@@ -332,6 +332,20 @@ impl BudgetTracker {
         let token_remaining =
             1.0 - (state.total_tokens as f64 / self.budget.max_tokens_per_run as f64).min(1.0);
         cost_remaining.min(token_remaining).max(0.0)
+    }
+
+    /// Whether `phase` spent more than its share of the run's budget. A phase
+    /// without a share never does.
+    pub fn phase_share_used_up(&self, phase: &str) -> bool {
+        let Some(&share) = self.budget.phase_budgets.get(phase) else {
+            return false;
+        };
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let spent = state.per_phase.get(phase).map_or(0.0, |(_, cost)| *cost);
+        spent > self.budget.max_cost_per_run_usd * share
     }
 
     /// Get remaining budget for a specific phase.

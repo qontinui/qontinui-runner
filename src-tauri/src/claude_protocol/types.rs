@@ -474,6 +474,23 @@ impl ResultMessage {
         self.subtype.as_deref() == Some("success") && self.is_error != Some(true)
     }
 
+    /// The turn's final text: the plain result, or its text blocks joined.
+    /// `None` when the result holds no text at all.
+    pub fn result_text(&self) -> Option<String> {
+        match self.result.as_ref()? {
+            ResultField::Text(text) => Some(text.clone()),
+            ResultField::Structured(content) => content.content.as_ref().map(|blocks| {
+                blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect()
+            }),
+        }
+    }
+
     /// The human-readable reason an errored turn failed, in the reference
     /// SDK's preference order (idea from claude-agent-sdk-python
     /// `_internal/query.py`, MIT): the `errors` list joined, else the result
@@ -494,23 +511,11 @@ impl ResultMessage {
         if !listed.is_empty() {
             return Some(listed.join("; "));
         }
-        let result_text = match &self.result {
-            Some(ResultField::Text(t)) => Some(t.trim().to_string()),
-            Some(ResultField::Structured(c)) => c.content.as_ref().map(|blocks| {
-                blocks
-                    .iter()
-                    .filter_map(|b| match b {
-                        ContentBlock::Text { text } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<String>()
-                    .trim()
-                    .to_string()
-            }),
-            None => None,
-        };
-        if let Some(t) = result_text.filter(|t| !t.is_empty()) {
-            return Some(t);
+        if let Some(t) = self.result_text() {
+            let t = t.trim();
+            if !t.is_empty() {
+                return Some(t.to_string());
+            }
         }
         if let Some(e) = self
             .error

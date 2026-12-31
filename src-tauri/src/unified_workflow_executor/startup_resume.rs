@@ -34,6 +34,11 @@ pub struct WorkflowResult {
     pub duration_ms: u64,
     /// Loop result (if the loop ran, or a stage stopped for cost before it)
     pub loop_result: Option<LoopResult>,
+    /// Whether the run already has its summary, stored or being written.
+    pub summarized: bool,
+    /// Why the run may start no more AI work, when it is at a cost limit.
+    /// `run` sets it.
+    pub cost_limit: Option<String>,
     /// Worktree info (if workflow ran in a worktree)
     pub worktree_path: Option<String>,
     /// Worktree branch name (if workflow ran in a worktree)

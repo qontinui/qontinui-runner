@@ -2768,17 +2768,12 @@ pub async fn run_composed_workflow(
                     .await;
             }
 
-            // A run stopped for cost already has its fixed summary, from
-            // `controller.run`.
-            let stopped_for_cost = result
-                .loop_result
-                .as_ref()
-                .is_some_and(|r| r.cost_stop_reason.is_some());
-            if !stopped_for_cost {
+            // Only a run that ended early has no summary yet.
+            if !result.summarized {
                 crate::unified_workflow_executor::post_run::summarize_run(
                     &state_clone.app_state.pg_db,
                     &execution_id_clone,
-                    None,
+                    result.cost_limit.as_deref(),
                     None,
                     None,
                     None,

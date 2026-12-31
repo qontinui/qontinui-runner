@@ -22,13 +22,44 @@ use crate::doctor::DoctorHandle;
 use crate::commands::execution_reporting::LLMMetrics;
 use crate::findings::{FindingCategoryExt, FindingParser, FindingSeverityExt, ParsedFinding};
 use crate::mcp::types::MCP_API_PORT;
-use crate::step_executor::ExecutionStepConfig;
+use crate::step_executor::{ExecutionStepConfig, StepExecutionResult};
 use crate::str_utils::truncate_str;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 // =============================================================================
 // Token Usage Tracking
 // =============================================================================
+
+/// The result of a prompt step that was not started because the run is at its
+/// cost limit.
+pub(super) fn cost_limited_step(
+    step_index: usize,
+    step_name: &str,
+    step_id: Option<String>,
+    required: Option<bool>,
+    reason: &str,
+) -> StepExecutionResult {
+    StepExecutionResult {
+        step_index,
+        step_type: "prompt".to_string(),
+        step_name: step_name.to_string(),
+        step_id,
+        success: false,
+        error: Some(format!("Not started: {reason}")),
+        screenshot_path: None,
+        started_at: None,
+        ended_at: None,
+        duration_ms: 0,
+        config: crate::step_executor::StepExecutionConfig::default(),
+        verification_details: None,
+        output_data: None,
+        required,
+        resolved_inputs: None,
+        extracted_values: None,
+        failure_category: None,
+        interrupted: None,
+    }
+}
 
 /// Extract the active SDK app name from AppState without blocking.
 /// Returns None if the connection manager lock is contended or no app is connected.

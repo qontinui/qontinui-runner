@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
-use tracing::{debug, error, info, instrument, warn};
+use tracing::{error, info, instrument, warn};
 
 use crate::config_storage::ConfigStorage;
 use crate::doctor::DoctorHandle;
@@ -40,7 +40,6 @@ use super::types::{
     step_execution_to_record, AgenticOutcome, LoopConfig, LoopResult, PhaseResult, SweepResult,
 };
 use crate::step_executor::get_parent_task_id;
-use crate::str_utils::truncate_str;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 /// The main loop controller for unified workflows.
@@ -259,7 +258,7 @@ impl LoopController {
             .await;
         }
 
-        let result = self
+        let mut result = self
             .run_inner(
                 config,
                 setup_automation_steps,
@@ -270,6 +269,10 @@ impl LoopController {
                 completion_prompt_steps,
             )
             .await;
+
+        // Here, so that every exit of the run does it.
+        result.cost_limit = self.cost_limit_reached(&execution_id, None).await;
+        self.app_state.remove_cost_trackers(&execution_id).await;
 
         // Evict the binding + emit the Closed row so coord.sessions doesn't
         // leak a ghost row. A panicked/aborted run skips this; coord's
@@ -819,6 +822,8 @@ impl LoopController {
                     step_results: all_step_results,
                     duration_ms: start.elapsed().as_millis() as u64,
                     loop_result: None,
+                    summarized: false,
+                    cost_limit: None,
                     worktree_path: config.worktree_path.clone(),
                     worktree_branch: config.worktree_branch.clone(),
                     workflow_architecture: config.workflow_architecture.clone(),
@@ -968,6 +973,7 @@ impl LoopController {
                 continue;
             }
             let stage_num = stage_idx + 1;
+            let stage_start = std::time::Instant::now();
 
             // Evaluate conditional stage execution
             if let Some(ref condition) = stage.condition {
@@ -1025,12 +1031,38 @@ impl LoopController {
                     step_results: all_step_results,
                     duration_ms: start.elapsed().as_millis() as u64,
                     loop_result: last_loop_result,
+                    summarized: false,
+                    cost_limit: None,
                     worktree_path: config.worktree_path.clone(),
                     worktree_branch: config.worktree_branch.clone(),
                     workflow_architecture: config.workflow_architecture.clone(),
                     agentic_verification_config: config.agentic_verification_config.clone(),
                     multi_agent_pipeline_config: config.multi_agent_pipeline_config.clone(),
                 };
+            }
+
+            // A phase or loop can reach the limit without ending the run, and a
+            // resumed run can start at it. A stage of plain commands costs nothing
+            // and still runs; an agentic session it asks for is refused there.
+            let plans_ai_work = !stage.setup_prompt_steps.is_empty()
+                || !stage.agentic_steps.is_empty()
+                || !stage.completion_prompt_steps.is_empty();
+            let limit = match plans_ai_work {
+                true => self.cost_limit_reached(&config.execution_id, None).await,
+                false => None,
+            };
+            if let Some(reason) = limit {
+                warn!("Stopping run: stage {} not started: {}", stage_num, reason);
+                cost_stop = Some(format!("Stage {} was not started: {}", stage_num, reason));
+                last_loop_result = Some(
+                    self.stopped_result(
+                        &config.execution_id,
+                        total_iterations_across_stages,
+                        reason,
+                    )
+                    .await,
+                );
+                break;
             }
 
             // Check global max_sessions budget before starting a new stage
@@ -1082,6 +1114,8 @@ impl LoopController {
                             step_results: all_step_results,
                             duration_ms: start.elapsed().as_millis() as u64,
                             loop_result: last_loop_result,
+                            summarized: false,
+                            cost_limit: None,
                             worktree_path: config.worktree_path.clone(),
                             worktree_branch: config.worktree_branch.clone(),
                             workflow_architecture: config.workflow_architecture.clone(),
@@ -1215,25 +1249,42 @@ impl LoopController {
                     warn!("Stage {} setup failed", stage_num);
                     if config.stop_on_failure {
                         error!("stop_on_failure=true, aborting workflow");
+                        let cost_limit = self.cost_limit_reached(&config.execution_id, None).await;
+                        let cause = match &cost_limit {
+                            Some(reason) => {
+                                format!(
+                                    "Stage {} setup failed at the cost limit: {}",
+                                    stage_num, reason
+                                )
+                            }
+                            None => format!("Stage {} setup failed", stage_num),
+                        };
                         self.persist_workflow_state(
                             &config.execution_id,
-                            &UnifiedWorkflowState::failed_in_phase(
-                                format!("Stage {} setup failed", stage_num),
-                                "setup",
-                                None,
-                            ),
+                            &UnifiedWorkflowState::failed_in_phase(cause.clone(), "setup", None),
                         );
                         self.mark_task_failed(
                             &config.execution_id,
-                            &format!("Stage {} setup failed", stage_num),
+                            &cause,
                             Some(&config.workflow_id),
                         )
                         .await;
                         self.canvas_manager
                             .lock()
                             .await
-                            .on_workflow_failed(&format!("Stage {} setup failed", stage_num))
+                            .on_workflow_failed(&cause)
                             .await;
+                        if cost_limit.is_some() {
+                            super::post_run::summarize_run(
+                                &self.app_state.pg_db,
+                                &config.execution_id,
+                                cost_limit.as_deref(),
+                                None,
+                                None,
+                                None,
+                            )
+                            .await;
+                        }
                         Self::restore_canary_config(&canary_config_originals);
                         flow_enforcer.record_end(&config.workflow_id, None).await;
                         return WorkflowResult {
@@ -1242,12 +1293,34 @@ impl LoopController {
                             step_results: all_step_results,
                             duration_ms: start.elapsed().as_millis() as u64,
                             loop_result: last_loop_result,
+                            summarized: cost_limit.is_some(),
+                            cost_limit: None,
                             worktree_path: config.worktree_path.clone(),
                             worktree_branch: config.worktree_branch.clone(),
                             workflow_architecture: config.workflow_architecture.clone(),
                             agentic_verification_config: config.agentic_verification_config.clone(),
                             multi_agent_pipeline_config: config.multi_agent_pipeline_config.clone(),
                         };
+                    }
+                    // Refused prompts, not a broken setup: the run ends for cost.
+                    let limit = match stage.setup_prompt_steps.is_empty() {
+                        true => None,
+                        false => self.cost_limit_reached(&config.execution_id, None).await,
+                    };
+                    if let Some(reason) = limit {
+                        cost_stop = Some(format!(
+                            "Stage {} setup failed at the cost limit: {}",
+                            stage_num, reason
+                        ));
+                        last_loop_result = Some(
+                            self.stopped_result(
+                                &config.execution_id,
+                                total_iterations_across_stages,
+                                reason,
+                            )
+                            .await,
+                        );
+                        break;
                     }
                     // stop_on_failure=false: skip to next stage
                     info!("stop_on_failure=false, continuing to next stage");
@@ -1611,10 +1684,14 @@ impl LoopController {
                         // No verification loop ran, so without this the run
                         // would have no result: a plain error alert, criteria
                         // left pending, and a learning record of 0 iterations.
-                        last_loop_result = Some(LoopResult::stopped_for_cost(
-                            agentic_iteration,
-                            reason.clone(),
-                        ));
+                        last_loop_result = Some(
+                            self.stopped_result(
+                                &config.execution_id,
+                                agentic_iteration,
+                                reason.clone(),
+                            )
+                            .await,
+                        );
                         break;
                     }
 
@@ -1736,9 +1813,10 @@ impl LoopController {
 
                 // Record canary run outcome (all architectures)
                 if let Some((ref canary_id, _)) = config.active_canary {
-                    let stage_duration_ms = start.elapsed().as_millis() as f64;
+                    let stage_duration_ms = stage_start.elapsed().as_millis() as f64;
                     // This stage's cost: the metrics add up over stages, so the
                     // run's total would count earlier stages again.
+                    // Without the completion phase, which has not run yet.
                     let stage_cost = match self
                         .app_state
                         .pg_db
@@ -1748,7 +1826,7 @@ impl LoopController {
                         )
                         .await
                     {
-                        Ok(totals) => totals.cost_usd(),
+                        Ok(totals) => totals.complete_cost_usd(),
                         Err(e) => {
                             warn!("Canary: cannot read the stage's cost: {}", e);
                             None
@@ -1879,11 +1957,17 @@ impl LoopController {
                             .on_workflow_complete(&loop_result, start.elapsed(), sessions)
                             .await;
                     }
-                    if loop_result.cost_stop_reason.is_some() {
+                    let cost_limit = self
+                        .cost_limit_reached(
+                            &config.execution_id,
+                            loop_result.cost_stop_reason.as_ref().map(|_| &stage_cause),
+                        )
+                        .await;
+                    if cost_limit.is_some() {
                         super::post_run::summarize_run(
                             &self.app_state.pg_db,
                             &config.execution_id,
-                            Some(&stage_cause),
+                            cost_limit.as_deref(),
                             None,
                             None,
                             None,
@@ -1898,6 +1982,8 @@ impl LoopController {
                         step_results: all_step_results,
                         duration_ms: start.elapsed().as_millis() as u64,
                         loop_result: Some(loop_result),
+                        summarized: cost_limit.is_some(),
+                        cost_limit: None,
                         worktree_path: config.worktree_path.clone(),
                         worktree_branch: config.worktree_branch.clone(),
                         workflow_architecture: config.workflow_architecture.clone(),
@@ -1950,7 +2036,14 @@ impl LoopController {
             .unwrap_or(0);
 
         // ─── Completion Sweep (optional, runs after verification passes) ───
-        if config.enable_sweep && overall_passed && !self.is_task_stopped(&config.execution_id) {
+        if config.enable_sweep
+            && overall_passed
+            && !self.is_task_stopped(&config.execution_id)
+            && self
+                .cost_limit_reached(&config.execution_id, None)
+                .await
+                .is_none()
+        {
             info!(
                 "=== COMPLETION SWEEP (max {} iterations) ===",
                 config.max_sweep_iterations
@@ -1965,6 +2058,11 @@ impl LoopController {
                 sweep_result.iterations_run, sweep_result.no_more_steps
             );
         }
+
+        // Read after the sweep: completion work can reach the limit too.
+        let cost_limit = self
+            .cost_limit_reached(&config.execution_id, cost_stop.as_ref())
+            .await;
 
         if overall_passed {
             info!("=== WORKFLOW COMPLETED: All stages processed ===");
@@ -2092,7 +2190,8 @@ impl LoopController {
             super::post_run::summarize_run(
                 &self.app_state.pg_db,
                 &config.execution_id,
-                cost_stop.as_deref(),
+                super::post_run::summary_reason(cost_limit.as_ref(), config.auto_run_generated)
+                    .as_deref(),
                 self.doctor_handle.clone(),
                 config.model_override.clone(),
                 config.provider_override.clone(),
@@ -2213,7 +2312,8 @@ impl LoopController {
             super::post_run::summarize_run(
                 &self.app_state.pg_db,
                 &config.execution_id,
-                cost_stop.as_deref(),
+                super::post_run::summary_reason(cost_limit.as_ref(), config.auto_run_generated)
+                    .as_deref(),
                 self.doctor_handle.clone(),
                 config.model_override.clone(),
                 config.provider_override.clone(),
@@ -2224,7 +2324,7 @@ impl LoopController {
         }
 
         let launches = post_run_ai_launches(FinishedRun {
-            cost_stopped: cost_stop.is_some(),
+            cost_stopped: cost_limit.is_some(),
             is_generation: config.workflow_name.starts_with("AI Generate:"),
             is_dev_mode: config.is_dev_mode,
             overall_passed,
@@ -2232,7 +2332,7 @@ impl LoopController {
         });
         if !launches.withheld.is_empty() {
             info!(
-                "Run {} stopped for cost; not starting: {:?}",
+                "Run {} reached its cost limit; not starting: {:?}",
                 config.execution_id, launches.withheld
             );
         }
@@ -2292,6 +2392,12 @@ impl LoopController {
                     .any(|step| step.step_type == "ui_bridge")
             });
 
+            // Read now, so completion prompts and the sweep are in it.
+            let (run_tokens, run_cost_usd) = super::agentic_verification_loop::run_ledger_totals(
+                &self.app_state.pg_db,
+                &config.execution_id,
+            )
+            .await;
             let outcome = crate::orchestrator::learning_recorder::WorkflowOutcome {
                 task_run_id: config.execution_id.clone(),
                 workflow_name: config.workflow_name.clone(),
@@ -2324,8 +2430,8 @@ impl LoopController {
                 verification_step_count: Some(total_verification_steps as i64),
                 agentic_step_count: Some(total_agentic_steps as i64),
                 has_ui_bridge,
-                total_tokens: last_loop_result.as_ref().and_then(|r| r.total_tokens),
-                total_cost_usd: last_loop_result.as_ref().and_then(|r| r.total_cost_usd),
+                total_tokens: run_tokens,
+                total_cost_usd: run_cost_usd,
                 model_used: None,
             };
             let judge_task_run_id = outcome.task_run_id.clone();
@@ -2849,17 +2955,14 @@ impl LoopController {
         // Record flow control end for concurrency tracking
         flow_enforcer.record_end(&config.workflow_id, None).await;
 
-        // Clean up cost trackers for this run
-        self.app_state
-            .remove_cost_trackers(&config.execution_id)
-            .await;
-
         WorkflowResult {
             success: overall_passed,
             verification_passed: overall_passed,
             step_results: all_step_results,
             duration_ms: start.elapsed().as_millis() as u64,
             loop_result: last_loop_result,
+            summarized: true,
+            cost_limit: None,
             worktree_path: config.worktree_path.clone(),
             worktree_branch: config.worktree_branch.clone(),
             workflow_architecture: config.workflow_architecture.clone(),
@@ -2887,6 +2990,14 @@ impl LoopController {
         all_verification_steps: &[crate::step_executor::ExecutionStepConfig],
         logger: &StepEventLogger,
     ) -> super::multi_agent_fixer::MultiAgentFix {
+        if let Some(reason) = self.cost_limit_reached(&config.execution_id, None).await {
+            warn!("MULTI-AGENT: Not starting triage: {}", reason);
+            let spend = super::session_spend::SessionSpend::default();
+            return super::multi_agent_fixer::MultiAgentFix::Done(AgenticOutcome::BudgetExceeded {
+                reason,
+                spend,
+            });
+        }
         super::multi_agent_fixer::run_fix_agents(
             &WorkflowFixAgents {
                 controller: self,

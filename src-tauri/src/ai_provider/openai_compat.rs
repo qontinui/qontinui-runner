@@ -169,6 +169,7 @@ fn execute_chat_completion(
                             input + output
                         );
                         AiResponse::success_with_tokens(content, input, output)
+                            .ran_model(Some(model))
                     } else {
                         debug!(
                             "OpenAI-compatible API response missing token counts: usage={:?}",
@@ -281,6 +282,7 @@ mod tests {
 
         assert!(response.success, "expected success: {:?}", response.error);
         assert_eq!(response.output, "hello from mock");
+        assert_eq!(response.main_model.as_deref(), Some("test-model"));
         assert_eq!(response.input_tokens, Some(10));
         assert_eq!(response.output_tokens, Some(5));
 

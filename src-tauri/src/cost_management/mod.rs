@@ -44,6 +44,21 @@ impl RunCostTrackers {
             anomaly_detector: Arc::new(Mutex::new(CostAnomalyDetector::new())),
         }
     }
+
+    /// Why this run may start no more AI work, whichever phase or loop spent
+    /// the money; `None` while it may. The shares of the setup and completion
+    /// phases are not limits of the run: going over one ends nothing.
+    pub fn limit_reason(&self) -> Option<String> {
+        if self.budget.is_exhausted() {
+            Some("The run's budget is used up".to_string())
+        } else if self.circuit_breaker.is_tripped() {
+            Some("The cost circuit breaker has tripped".to_string())
+        } else if self.budget.phase_share_used_up("agentic") {
+            Some("The agentic phase's share of the budget is used up".to_string())
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -108,5 +123,35 @@ mod tests {
                 .sample_count(),
             0
         );
+    }
+
+    #[test]
+    fn a_run_is_at_its_limit_for_its_total_its_agentic_share_or_the_breaker() {
+        let run = || {
+            let budget = TokenBudget {
+                max_tokens_per_run: u64::MAX,
+                phase_budgets: [("setup".to_string(), 0.05), ("agentic".to_string(), 0.65)].into(),
+                ..one_dollar_budget()
+            };
+            RunCostTrackers::seeded(budget, PriorConsumption::default())
+        };
+
+        let setup_over_its_share = run();
+        setup_over_its_share.budget.record("setup", 1, 0.5);
+        assert_eq!(setup_over_its_share.limit_reason(), None);
+
+        let agentic_over_its_share = run();
+        agentic_over_its_share.budget.record("agentic", 1, 0.6);
+        assert_eq!(agentic_over_its_share.limit_reason(), None);
+        agentic_over_its_share.budget.record("agentic", 1, 0.1);
+        assert!(agentic_over_its_share.limit_reason().is_some());
+
+        let total = run();
+        total.budget.record("completion", 1, 1.5);
+        assert!(total.limit_reason().is_some());
+
+        let tripped = run();
+        tripped.circuit_breaker.check_single_call(1_000_000.0);
+        assert!(tripped.limit_reason().is_some());
     }
 }
