@@ -173,7 +173,9 @@ pub(crate) async fn end_by_order(
         .get(&id)
         .and_then(|pane| pane.coord_session_id());
     let answer = match still {
-        Ok(()) => carry_out(&here.manager, &here.store, &id, session.as_deref(), order).await,
+        Ok(()) => {
+            end_with_its_session(&here.manager, &here.store, &id, session.as_deref(), order).await
+        }
         Err(refusal) => Answer::Refused(refusal),
     };
     info!(
@@ -194,7 +196,7 @@ pub(crate) async fn end_by_order(
 }
 
 /// End the tab `id` with the session it belongs to, if it belongs to one.
-async fn carry_out(
+async fn end_with_its_session(
     manager: &Arc<TerminalManager>,
     store: &Arc<SessionLifecycleStore>,
     id: &str,

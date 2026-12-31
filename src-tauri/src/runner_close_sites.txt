@@ -87,7 +87,7 @@ session/closing/anyway.rs | exit_by_order | helper | exit_by_order(
 session/closing/anyway.rs | take_away | helper | take_away(
 session/closing/anyway.rs | end_by_its_x | helper | end_by_its_x(
 session/closing/anyway.rs | end_the_tab | helper | end_the_tab(
-session/closing/anyway.rs | carry_out | helper | carry_out(
+session/closing/anyway.rs | end_with_its_session | helper | end_with_its_session(
 session/closing/anyway.rs | end_by_order | helper | end_by_order(
 session/closing/anyway.rs | say_so | exempt | closes the coord registry row of a tab the order has just ended; External row — reaches no terminal
 session/closing/on_request.rs | close_anyway | helper | close_anyway(
