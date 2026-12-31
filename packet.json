@@ -5,19 +5,19 @@
   "code-reviewer"
  ],
  "repo": "qontinui/qontinui-runner",
- "onto": "d77be3c9df170657353cb0141d03f51b4108369a",
- "head": "6dfc27b6fd3498c5c818316d16701b22c9f198cc",
+ "onto": "b8b0345924de0868c70164e2296222631dcc8bc0",
+ "head": "d39bd7f3e101362cd9b5e46d81b09101da6582ca",
  "released_head": "17634c8474d6bf70f81a7ef66661e6fbfc810227",
  "commits": [
   {
    "released": "872899295f234b07ca2a899c10f422c8a0742fa2",
    "stem": "2026-12-26-followup-qontinui-runner-playwright-config-comment",
-   "resolved": "6d25a44ab425a5c18dabc4bae9b7fda22a292aea"
+   "resolved": "8bb6ca7522f0437640443805811a2825e5a8aa66"
   },
   {
    "released": "17634c8474d6bf70f81a7ef66661e6fbfc810227",
    "stem": "2026-12-26-supervisor-ci-shares-one-cargo-target-between-checkouts-and-can-pass-on-anothers-build",
-   "resolved": "6dfc27b6fd3498c5c818316d16701b22c9f198cc"
+   "resolved": "d39bd7f3e101362cd9b5e46d81b09101da6582ca"
   }
  ],
  "tools_commit": "unknown",
@@ -32,7 +32,7 @@
    "stem": "2026-12-26-followup-qontinui-runner-playwright-config-comment",
    "path": "playwright.config.ts",
    "released_commit": "872899295f234b07ca2a899c10f422c8a0742fa2",
-   "resolved_commit": "6d25a44ab425a5c18dabc4bae9b7fda22a292aea",
+   "resolved_commit": "8bb6ca7522f0437640443805811a2825e5a8aa66",
    "line": 6,
    "above": "// Four local signals say this file is dead: `./playwright-user-scripts` does\n// not exist in the source tree, no `*.spec.ts` files exist in this repo, no\n// npm script runs Playwright (`pnpm test` is vitest), and no CI workflow\n",
    "below": "//\n// - `testDir: \"./playwright-user-scripts\"` resolves to a RUNTIME directory\n//   created by the Rust backend next to the runner's `node_modules` (exe\n",
@@ -58,7 +58,7 @@
    "stem": "2026-12-26-followup-qontinui-runner-playwright-config-comment",
    "path": "playwright.config.ts",
    "released_commit": "872899295f234b07ca2a899c10f422c8a0742fa2",
-   "resolved_commit": "6d25a44ab425a5c18dabc4bae9b7fda22a292aea",
+   "resolved_commit": "8bb6ca7522f0437640443805811a2825e5a8aa66",
    "line": 10,
    "above": "//\n// - `testDir: \"./playwright-user-scripts\"` resolves to a RUNTIME directory\n//   created by the Rust backend next to the runner's `node_modules` (exe\n",
    "below": "//   The directory is gitignored (`playwright-user-scripts/`); in a dev build\n//   it materializes inside the checkout root at runtime.\n// - `@playwright/test` is a RUNTIME dependency: `find_playwright_dir` looks\n",
@@ -84,7 +84,7 @@
    "stem": "2026-12-26-followup-qontinui-runner-playwright-config-comment",
    "path": "playwright.config.ts",
    "released_commit": "872899295f234b07ca2a899c10f422c8a0742fa2",
-   "resolved_commit": "6d25a44ab425a5c18dabc4bae9b7fda22a292aea",
+   "resolved_commit": "8bb6ca7522f0437640443805811a2825e5a8aa66",
    "line": 16,
    "above": "//   applications \u2014 a product feature.\n//   The directory is gitignored (`playwright-user-scripts/`); in a dev build\n//   it materializes inside the checkout root at runtime.\n",
    "below": "//\n// Falsification record: qontinui-dev-notes/plans/\n//   2026-07-22-runner-playwright-config-looks-dead-but-is-a-live-product-path.md\n",
