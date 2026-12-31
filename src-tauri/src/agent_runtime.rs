@@ -26682,6 +26682,72 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner()) = ContinuationRegistry::default();
     }
 
+    /// A pre-claim CLI deferral leaves the production path holding nothing:
+    /// the reserved unit step 1 charged is given back, the in-process dedupe
+    /// claim is released, and the deferral is stamped. The unit is held by a
+    /// local of `run_gate_continuation_inner`, so only a drive of that fn sees
+    /// it returned.
+    #[cfg(unix)]
+    #[test]
+    fn a_pre_claim_cli_deferral_returns_the_reserved_unit() {
+        let _amb = crate::test_env::isolated_ambient();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let _bin_env = ClaudeBinEnv::prepend(&[]);
+        std::env::set_var("QONTINUI_CLAUDE_BIN", tmp.path().join("missing-claude"));
+        let _g = CONT_GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        clear_continuation_registry();
+
+        let gate_id = uuid::Uuid::now_v7();
+        let device_id = uuid::Uuid::now_v7();
+        let payload: GateContinuationPayload = serde_json::from_value(serde_json::json!({
+            "target_device_id": device_id,
+            "initial_prompt": "hi",
+            "presentation": "headless",
+            "gate_id": gate_id,
+        }))
+        .expect("payload");
+        assert!(claim_gate_dispatch(gate_id), "the dispatcher's claim");
+        let admission = evaluate_continuation_guard(
+            Some("pre-claim-deferral-anchor"),
+            &|_id: &str| false,
+            &|| thread_reading(Some(10)),
+        );
+        assert_eq!(admission.0, ContinuationGuard::Proceed);
+        assert_eq!(reserved_spawns_now(), 1, "the guard charged a unit");
+        // A load deferral gives the unit back the same way, so switch the
+        // session guard off: then only the CLI check can defer this run.
+        crate::settings::save_session_guard_settings(crate::settings::SessionGuardSettings {
+            enabled: false,
+            ..Default::default()
+        })
+        .expect("disable the session guard");
+        assert_eq!(
+            crate::resource_guard::probe_for_spawn(),
+            crate::resource_guard::SpawnGate::Proceed
+        );
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(run_gate_continuation_inner(
+                payload,
+                device_id,
+                ConsumeTarget::Gate(gate_id, 0),
+                Some(admission),
+            ))
+            .expect("a deferral is not an error");
+
+        assert_eq!(reserved_spawns_now(), 0, "the deferral gives the unit back");
+        assert!(
+            !should_post_deferred_stamp(gate_id, std::time::Instant::now()),
+            "the run must have ended in a stamped deferral, not an unstamped skip"
+        );
+        assert!(claim_gate_dispatch(gate_id), "the dedupe claim is released");
+        release_gate_dispatch(gate_id);
+        clear_continuation_registry();
+    }
+
     const CAP_ENV_KEYS: &[&str] = &[RETIRED_CONTINUATION_SESSION_CAP_ENV];
 
     /// The two read-only registry doors the Stop-hook verdict and the finish
