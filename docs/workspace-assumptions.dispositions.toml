@@ -869,7 +869,7 @@ class = "os_bound_tooling"
 file = "src/process_capture/process_tree.rs"
 symbol = "port_owner_pid_powershell"
 disposition = "fallback_correct"
-note = "The Windows-only Get-NetTCPConnection query, reached only through process_table's circuit when the in-process GetExtendedTcpTable listener read fails. Unix keeps its own lsof port_owner_pid."
+note = "The Windows-only Get-NetTCPConnection query, reached only through process_table's circuit when the in-process GetExtendedTcpTable listener read fails. Unix reads its listeners in port_listeners.rs (ss, then lsof)."
 reviewed = [
     "cfg(windows)-only fn `port_owner_pid_powershell` has no cfg(not(windows)) sibling in this file",
 ]

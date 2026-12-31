@@ -119,9 +119,16 @@ pub(crate) fn save_to(path: &Path, state: &OrphanState) -> std::io::Result<()> {
 
 /// Upsert a single process's descendant list and persist.
 ///
-/// Best-effort: failures are logged but don't propagate, since orphan
-/// reclaim is a safety net, not load-bearing for correctness.
+/// Best-effort: failures are logged but don't propagate. What is missing here
+/// is not ended: the startup reclaim passes it by, and a start whose port it
+/// holds is refused (`health::end_leftover_of`).
+///
+/// One write at a time: each reads the whole file and replaces it.
 pub fn record_tree(process_id: &str, descendants: &[PidWithSpawnedAt]) {
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = WRITING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut state = load();
     if descendants.is_empty() {
         state.trees.remove(process_id);

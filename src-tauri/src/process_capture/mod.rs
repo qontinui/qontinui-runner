@@ -31,6 +31,7 @@ pub mod commands;
 pub mod health;
 pub mod manager;
 pub mod orphan_state;
+pub(crate) mod port_listeners;
 pub mod primary_proxy;
 pub(crate) mod process;
 pub mod process_table;

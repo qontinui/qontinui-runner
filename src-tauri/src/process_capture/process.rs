@@ -38,7 +38,7 @@ pub(crate) enum ProcessMessage {
     /// Errors detected from stream parsing.
     Errors(Vec<ErrorEvent>),
     /// The child process exited.
-    Exited { code: Option<i32> },
+    Exited { code: Option<i32>, pid: Option<u32> },
 }
 
 /// Early-exit signal populated by the exit-monitor task as soon as
@@ -78,6 +78,11 @@ pub(crate) struct ManagedProcess {
     /// process is not running. Never aborted by `stop()` — use
     /// `abort_reconcile_loop` to shut it down.
     pub reconcile_task: Option<tokio::task::JoinHandle<()>>,
+    /// The spawned child, read right after the spawn, when its number cannot
+    /// name anything else. `None` when it had already ended, or its start
+    /// could not be read; always on Windows, where the first discovery pass
+    /// makes the record.
+    root: Option<super::port_listeners::LiveRecord>,
 }
 
 impl ManagedProcess {
@@ -91,7 +96,41 @@ impl ManagedProcess {
             task_handles: Vec::new(),
             health_task: None,
             reconcile_task: None,
+            root: None,
         }
+    }
+
+    /// The spawned child as a record, for the orphan state.
+    pub(crate) fn root_record(&self) -> Option<super::process_tree::PidWithSpawnedAt> {
+        self.root.map(|r| r.record)
+    }
+
+    /// Whether the end of the child `pid` is the end of the current run, rather
+    /// than of an earlier one whose child lived on beside it.
+    pub(crate) fn is_current_run(&self, pid: Option<u32>) -> bool {
+        self.runtime.pid.is_none() || self.runtime.pid == pid
+    }
+
+    /// The child's number while it still names the child. The exit monitor
+    /// reaps the child, and `runtime.pid` is cleared only when the manager has
+    /// handled the exit: until then the number may have gone to a stranger.
+    ///
+    /// A start that cannot be read does not rule the child out: until the
+    /// monitor has reaped it, nothing else can get its number.
+    fn living_root(&self) -> Option<u32> {
+        let pid = self.runtime.pid?;
+        #[cfg(unix)]
+        if self.root.is_some_and(|r| r.record.pid != pid) {
+            return None;
+        }
+        if self.early_exit.lock().map_or(true, |exit| exit.is_some()) {
+            return None;
+        }
+        #[cfg(unix)]
+        if self.root.is_some_and(|r| r.was_replaced()) {
+            return None;
+        }
+        Some(pid)
     }
 
     /// Start the process, spawning stream reader and exit monitor tasks.
@@ -117,11 +156,10 @@ impl ManagedProcess {
         // post-spawn discovery task ~3s after Running.
         self.runtime.descendant_pids.clear();
         self.runtime.service_pid = None;
-        // Clear any prior generation's early-exit signal so the readiness
-        // poll for this spawn doesn't immediately see a stale flag.
-        if let Ok(mut g) = self.early_exit.lock() {
-            *g = None;
-        }
+        // A signal of its own for this run: a child of an earlier run can still
+        // be alive (a start is allowed from `Failed`), and its end must not
+        // read as the end of this one.
+        self.early_exit = Arc::new(std::sync::Mutex::new(None));
 
         let (msg_tx, msg_rx) = mpsc::channel::<ProcessMessage>(500);
 
@@ -158,6 +196,11 @@ impl ManagedProcess {
         }
 
         self.runtime.pid = pid;
+        #[cfg(unix)]
+        {
+            // Before the exit monitor exists, so nothing has reaped the child.
+            self.root = pid.and_then(super::port_listeners::LiveRecord::of);
+        }
         self.runtime.state = ProcessState::Running;
         self.runtime.started_at = Some(std::time::Instant::now());
 
@@ -260,7 +303,7 @@ impl ManagedProcess {
             if let Ok(mut g) = early_exit.lock() {
                 *g = Some(EarlyExitInfo { code });
             }
-            let _ = exit_tx.send(ProcessMessage::Exited { code }).await;
+            let _ = exit_tx.send(ProcessMessage::Exited { code, pid }).await;
         });
         self.task_handles.push(exit_handle);
 
@@ -277,6 +320,15 @@ impl ManagedProcess {
         if self.runtime.state == ProcessState::Stopped {
             return;
         }
+        // The manager refuses this first. An adopted process is not the
+        // runner's, and there may be no record of a child to tell them apart.
+        if self.runtime.state == ProcessState::ExternallyOwned {
+            warn!(
+                "Process '{}' is not the runner's own and was left running",
+                self.config.name
+            );
+            return;
+        }
 
         self.runtime.state = ProcessState::Stopping;
         info!("Stopping process '{}'", self.config.name);
@@ -286,8 +338,15 @@ impl ManagedProcess {
             handle.abort();
         }
 
+        // Look at the tree once more while the root lives. After it has gone,
+        // a listener it started can only be recognised by a record, and a
+        // process stopped within seconds of its start has none yet.
+        if let (Some(root), Some(_)) = (self.living_root(), self.config.health_port) {
+            self.track_living_tree(root).await;
+        }
+
         // Kill the child process
-        if let Some(pid) = self.runtime.pid {
+        if let Some(pid) = self.living_root() {
             #[cfg(windows)]
             {
                 // On Windows, end the process tree in-process. Bounded and
@@ -303,12 +362,28 @@ impl ManagedProcess {
 
             #[cfg(not(windows))]
             {
+                // SAFETY: kill(2) takes no pointers.
                 unsafe {
                     libc::kill(pid as i32, libc::SIGTERM);
                 }
                 tokio::time::sleep(Duration::from_secs(3)).await;
-                unsafe {
-                    libc::kill(pid as i32, libc::SIGKILL);
+                // The exit monitor reaps the child, and its number may name
+                // another process by now.
+                match (self.living_root(), self.root) {
+                    (Some(_), Some(root)) => {
+                        if !super::port_listeners::end_if_same(pid, root.stamp) {
+                            warn!(
+                                "Process '{}' (pid {pid}) got no SIGKILL: it has just ended, or \
+                                 its start could not be read again",
+                                self.config.name
+                            );
+                        }
+                    }
+                    // SAFETY: kill(2) takes no pointers; the child is unreaped.
+                    (Some(_), None) => unsafe {
+                        libc::kill(pid as i32, libc::SIGKILL);
+                    },
+                    (None, _) => {}
                 }
             }
         }
@@ -325,20 +400,28 @@ impl ManagedProcess {
         // cannot reach a worker whose parent already exited (a reloader that
         // handed its listener to a child and died), so a port still held is
         // freed by reaping the TRACKED descendants first — each checked
-        // against its recorded creation time — then the port's owner, then
-        // waiting again (`health::free_port_after_stop`). The tracked set is
+        // against its recorded creation time — then the port's owner if it is
+        // one of them or descends from one, then waiting again
+        // (`health::free_port_after_stop`). The tracked set is
         // taken here, before the clear below, because this is its last use.
         if let Some(port) = self.config.health_port {
             let tracked = std::mem::take(&mut self.runtime.descendant_pids);
-            health::free_port_after_stop(
+            let own = &tracked;
+            let freed = health::free_port_after_stop(
                 &self.config.name,
                 port,
                 &tracked,
                 |p| health::wait_for_port_free(p, Duration::from_secs(5)),
                 health::kill_descendant_tree,
-                health::kill_port_process,
+                |p| async move { !health::kill_port_process(p, own).await.killed.is_empty() },
             )
             .await;
+            // An empty set says that nothing could be read, and would erase
+            // the record there is.
+            if !freed && !tracked.is_empty() {
+                // The next start frees the port only from what is recorded.
+                super::orphan_state::record_tree(&self.config.id, &tracked);
+            }
         }
 
         self.runtime.state = ProcessState::Stopped;
@@ -348,6 +431,41 @@ impl ManagedProcess {
         self.runtime.service_pid = None;
 
         info!("Process '{}' stopped", self.config.name);
+    }
+
+    /// Add the root's living descendants, and the root itself, to the tracked
+    /// set. Where the process table cannot be read (always on macOS), the root is
+    /// added, and what listens on the port if it descends from the root.
+    async fn track_living_tree(&mut self, root: u32) {
+        use super::process_tree::{discover_descendants_with_parent_map, merge_tracked};
+        if let Some(found) = discover_descendants_with_parent_map(root).await {
+            let mut tracked = merge_tracked(
+                &self.runtime.descendant_pids,
+                found.descendants,
+                &found.snapshot,
+            );
+            tracked.push(found.root);
+            self.runtime.descendant_pids = tracked;
+        } else if let Some(root) = self.root_record() {
+            #[allow(unused_mut)]
+            let mut seen = vec![root];
+            #[cfg(unix)]
+            if let Some(port) = self.config.health_port {
+                let holders =
+                    qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+                        super::port_listeners::holders_under(
+                            root,
+                            super::port_listeners::read_port(port),
+                        )
+                    });
+                seen.extend(holders.await.unwrap_or_default());
+            }
+            for record in seen {
+                if !self.runtime.descendant_pids.contains(&record) {
+                    self.runtime.descendant_pids.push(record);
+                }
+            }
+        }
     }
 
     /// Build the platform-appropriate command.
@@ -523,6 +641,148 @@ mod tests {
         }
     }
 
+    /// A child that is ended with the test, however the test ends.
+    #[cfg(unix)]
+    struct Ended(std::process::Child);
+
+    #[cfg(unix)]
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The check that spares a stranger must not spare the child itself, in
+    /// the first run or after a restart.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn stop_ends_its_own_living_child_again_after_a_restart() {
+        use super::super::port_listeners::LiveRecord;
+        let mut config = immediate_exit_config();
+        config.command = "sleep".to_string();
+        config.args = vec!["900".to_string()];
+        let mut process = ManagedProcess::new(config);
+        for run in ["first", "second"] {
+            let _messages = process.start().unwrap();
+            let pid = process.runtime.pid.unwrap();
+            let child = LiveRecord::of(pid).unwrap();
+            let recorded = process.root_record();
+            let known = process.living_root();
+            process.stop().await;
+            let alive = child.is_live();
+            super::super::port_listeners::end_if_same(pid, child.stamp);
+            assert!(!alive, "stop() left the child of the {run} run alive");
+            assert_eq!(recorded, Some(child.record), "{run} run");
+            assert_eq!(known, Some(pid), "{run} run");
+        }
+    }
+
+    /// A process that is stopped within seconds of its start has no recorded
+    /// tree yet. The look `stop()` takes while the root lives finds it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_living_tree_is_tracked_before_the_root_is_stopped() {
+        use std::io::BufRead;
+        // The child ends when its stdin does, and that is this guard's.
+        let mut root = Ended(
+            crate::process_helpers::no_window("bash")
+                .args(["-c", "cat <&0 >/dev/null & echo $!; wait"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut line = String::new();
+        std::io::BufReader::new(root.0.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let child: u32 = line.trim().parse().unwrap();
+
+        let mut process = ManagedProcess::new(immediate_exit_config());
+        process.track_living_tree(root.0.id()).await;
+        let tracked = process.runtime.descendant_pids.clone();
+        for pid in [child, root.0.id()] {
+            assert!(
+                tracked
+                    .iter()
+                    .any(|t| t.pid == pid && t.spawned_at_unix > 0),
+                "{pid} is not in {tracked:?}"
+            );
+        }
+    }
+
+    /// A start is allowed from `Failed` while the earlier child still lives.
+    /// When that one ends later, the new run goes on, and can be stopped.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn the_end_of_an_earlier_run_is_not_the_end_of_this_one() {
+        use super::super::port_listeners::{end_if_same, LiveRecord};
+        let mut config = immediate_exit_config();
+        config.command = "sleep".to_string();
+        config.args = vec!["900".to_string()];
+        let mut process = ManagedProcess::new(config);
+        let mut earlier_rx = process.start().unwrap();
+        let earlier = LiveRecord::of(process.runtime.pid.unwrap()).unwrap();
+        process.runtime.state = ProcessState::Failed;
+
+        let _messages = process.start().unwrap();
+        let pid = process.runtime.pid.unwrap();
+        let child = LiveRecord::of(pid).unwrap();
+        end_if_same(earlier.record.pid, earlier.stamp);
+        await_child_exit(&mut earlier_rx).await;
+
+        let known = process.living_root();
+        let current = [Some(earlier.record.pid), Some(pid)].map(|p| process.is_current_run(p));
+        process.stop().await;
+        let alive = child.is_live();
+        end_if_same(pid, child.stamp);
+        assert_eq!(known, Some(pid));
+        assert_eq!(current, [false, true]);
+        assert!(!alive, "stop() left the child of the current run alive");
+    }
+
+    /// The child has ended and its number now names a process of somebody
+    /// else, which `stop()` must neither signal nor take for its own. Both
+    /// signs of it are tried: the exit monitor has seen the end, and the start
+    /// under that number is another one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn stop_spares_a_stranger_that_took_over_the_childs_number() {
+        use super::super::port_listeners::LiveRecord;
+        let mut stranger = Ended(
+            crate::process_helpers::no_window("sleep")
+                .arg("900")
+                .spawn()
+                .unwrap(),
+        );
+        let live = LiveRecord::of(stranger.0.id()).unwrap();
+        let mut earlier = live;
+        earlier.stamp -= 1;
+
+        // One that was adopted, by an entry that never started a child.
+        let mut adopted = ManagedProcess::new(immediate_exit_config());
+        adopted.runtime.state = ProcessState::ExternallyOwned;
+        adopted.runtime.pid = Some(stranger.0.id());
+        adopted.stop().await;
+
+        for (root, exited) in [(live, true), (earlier, false)] {
+            let mut process = ManagedProcess::new(immediate_exit_config());
+            process.runtime.state = ProcessState::Running;
+            process.runtime.pid = Some(stranger.0.id());
+            process.root = Some(root);
+            if exited {
+                *process.early_exit.lock().unwrap() = Some(EarlyExitInfo { code: Some(0) });
+            }
+            assert_eq!(process.living_root(), None);
+            process.stop().await;
+        }
+        assert!(
+            stranger.0.try_wait().unwrap().is_none(),
+            "stop() ended a process it did not start"
+        );
+    }
+
     /// Drain the process channel until the child's `Exited` message lands,
     /// returning the exit code it carried.
     ///
@@ -548,7 +808,7 @@ mod tests {
 
         let exited = tokio::time::timeout(HANG_GUARD, async {
             while let Some(msg) = rx.recv().await {
-                if let ProcessMessage::Exited { code } = msg {
+                if let ProcessMessage::Exited { code, .. } = msg {
                     return Some(code);
                 }
             }
@@ -573,18 +833,18 @@ mod tests {
     #[tokio::test]
     async fn early_exit_signal_fires_on_immediate_exit() {
         let mut process = ManagedProcess::new(immediate_exit_config());
-        let early_exit = process.early_exit_handle();
-
-        // Pre-condition: signal starts empty.
-        assert!(
-            early_exit.lock().unwrap().is_none(),
-            "early_exit must start as None"
-        );
 
         // Spawn the child + reader tasks.
         let mut msg_rx = process
             .start()
             .expect("start should succeed for valid command");
+
+        // Pre-condition: signal starts empty. No task has been polled yet.
+        let early_exit = process.early_exit_handle();
+        assert!(
+            early_exit.lock().unwrap().is_none(),
+            "early_exit must start as None"
+        );
 
         let channel_code = await_child_exit(&mut msg_rx).await;
 
@@ -620,13 +880,12 @@ mod tests {
     #[tokio::test]
     async fn early_exit_signal_clears_on_restart() {
         let mut process = ManagedProcess::new(immediate_exit_config());
-        let early_exit = process.early_exit_handle();
 
         // First spawn: child exits immediately, signal populates.
         let mut gen1_rx = process.start().expect("first start should succeed");
         await_child_exit(&mut gen1_rx).await;
         assert!(
-            early_exit.lock().unwrap().is_some(),
+            process.early_exit.lock().unwrap().is_some(),
             "first generation early_exit should have populated"
         );
 
@@ -638,12 +897,13 @@ mod tests {
         let mut gen2_rx = process.start().expect("second start should succeed");
 
         // The clear is now asserted DIRECTLY, and deterministically. `start()`
-        // resets the slot synchronously before it spawns, and `#[tokio::test]`
+        // replaces the slot synchronously before it spawns, and `#[tokio::test]`
         // builds a current-thread runtime — so no `tokio::spawn`ed task,
         // including generation 2's exit monitor, can have been polled between
         // `start()` returning and the next `.await` below. There is no race to
         // lose. (The earlier version could not make this assertion and said so;
         // it holds as long as this test is not moved to `multi_thread`.)
+        let early_exit = process.early_exit_handle();
         assert!(
             early_exit.lock().unwrap().is_none(),
             "start() must clear the prior generation's early_exit signal"

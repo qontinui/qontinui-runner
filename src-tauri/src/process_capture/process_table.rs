@@ -545,7 +545,7 @@ pub(crate) fn in_process_disabled() -> bool {
 /// One in-process walk, stamped and validated: a table that lists no process,
 /// or does not list this process, is a failed read — the runner is always
 /// live.
-fn walk_in_process() -> Result<ProcessSnapshot, String> {
+pub(super) fn walk_in_process() -> Result<ProcessSnapshot, String> {
     if in_process_disabled() {
         return Err(format!("{ENV_IN_PROCESS}=0 disables the in-process read"));
     }
@@ -853,24 +853,32 @@ where
 
 /// The pid owning the LISTENING socket on local TCP `port` (Windows: the
 /// listener-class `GetExtendedTcpTable` read), with the external probe as the
-/// fallback when the table cannot be read. `None` = nothing listens there, or
-/// unknown. Unix callers keep their own `lsof` read
-/// ([`super::process_tree::port_owner_pid`]) and do not reach this.
-pub(crate) fn port_owner(port: u16) -> Option<u32> {
+/// fallback when the table cannot be read. `Ok(None)`: nothing listens there.
+/// `Err`: neither read answered. Unix reads its listeners in
+/// [`super::port_listeners`] and does not reach this.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn port_owner(port: u16) -> Result<Option<u32>, String> {
     let p = provider();
-    if !in_process_disabled() {
+    let why = if in_process_disabled() {
+        format!("{ENV_IN_PROCESS}=0 disables the in-process read")
+    } else {
         match platform::listening_port_owner(port) {
-            Ok(owner) => return owner,
-            Err(why) => p.note_read_failure("port-owner", &format!("port {port}: {why}")),
+            Ok(owner) => return Ok(owner),
+            Err(why) => {
+                let why = format!("port {port}: {why}");
+                p.note_read_failure("port-owner", &why);
+                why
+            }
         }
-    }
+    };
     match p.run_fallback(
         "port owner",
         || platform::fallback_port_owner(port),
         Option::is_some,
     ) {
-        FallbackRun::Ran(owner) => owner.flatten(),
-        FallbackRun::Skipped { .. } => None,
+        FallbackRun::Ran(Some(owner)) => Ok(owner),
+        FallbackRun::Ran(None) => Err(format!("{why}; the external query failed too")),
+        FallbackRun::Skipped { .. } => Err(format!("{why}; the external query is paused")),
     }
 }
 
@@ -1232,7 +1240,8 @@ mod platform {
         Ok(process_tree::proc_command_lines(pids))
     }
 
-    /// No in-process listener table here (Unix callers use `lsof`).
+    /// No in-process listener table here (`port_listeners::read_port` runs `ss`
+    /// or `lsof`).
     pub(super) fn listening_port_owner(_port: u16) -> Result<Option<u32>, String> {
         Err("no in-process listener-table read on this platform".to_string())
     }
