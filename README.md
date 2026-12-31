@@ -17,10 +17,10 @@ default branch; `successor`: a line that neither side wrote.
 
 Released commits: 4. Items to answer: 3. Generated files: none.
 Markers left: 0. Test guard: unknown guard_test_weakening.py is not there, 0 hits (questions, not a verdict).
-Checks from qontinui-claude-config `9d6178806d9a6704febe6346657bee4b631a3b71`.
+Checks from qontinui-claude-config `ec584aab96b5c13d54c9d7c5f617e378d1fd5935`.
 
 | # | Id | Kind | Plan | Place | Answer |
 |---|---|---|---|---|---|
-| [1](items/001-335df532c7564131.md) | `335df532c7564131` | outside | `2026-12-26-mouse-actions-resolve-state-and-text-targets` | `python-bridge/tests/test_state_region_registration.py`:59 | open: no answer |
-| [2](items/002-ce65c6f2e3897fa9.md) | `ce65c6f2e3897fa9` | outside | `2026-12-26-mouse-actions-resolve-state-and-text-targets` | `python-bridge/tests/test_state_region_registration.py`:81 | open: no answer |
-| [3](items/003-ff9da5ba892ef345.md) | `ff9da5ba892ef345` | outside | `2026-12-26-mouse-actions-resolve-state-and-text-targets` | `python-bridge/tests/test_state_region_registration.py`:153 | open: no answer |
+| [1](items/001-335df532c7564131.md) | `335df532c7564131` | outside | `2026-12-26-mouse-actions-resolve-state-and-text-targets` | `python-bridge/tests/test_state_region_registration.py`:59 | accepted |
+| [2](items/002-ce65c6f2e3897fa9.md) | `ce65c6f2e3897fa9` | outside | `2026-12-26-mouse-actions-resolve-state-and-text-targets` | `python-bridge/tests/test_state_region_registration.py`:81 | accepted |
+| [3](items/003-ff9da5ba892ef345.md) | `ff9da5ba892ef345` | outside | `2026-12-26-mouse-actions-resolve-state-and-text-targets` | `python-bridge/tests/test_state_region_registration.py`:153 | accepted |

@@ -1,31 +1,31 @@
 {
  "schema": "lane-resolution-answers/1",
- "reviewer": "",
- "arm": "",
+ "reviewer": "code-reviewer-lane-auto-6-1-round-1",
+ "arm": "code-reviewer",
  "answers": {
   "335df532c7564131": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "qontinui f89d1da1 (library main, 2026-12-27; the bridge-suite job installs library main, not the pin) stores five more fields (reference_image_id, position, offset_x, offset_y, fixed) in every registered region and location, so an exact comparison with the old field set can no longer hold.",
+   "lane_needs": "The lane's two registration tests need to compare every field the bridge sets, with a missing field still failing; the helper takes exactly the expected fields and raises KeyError on a missing one.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "python-bridge/tests/test_state_region_registration.py::test_region_is_registered_with_the_rectangle_that_was_drawn"
   },
   "ce65c6f2e3897fa9": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "qontinui f89d1da1 (library main, 2026-12-27; the bridge-suite job installs library main, not the pin) stores five more fields (reference_image_id, position, offset_x, offset_y, fixed) in every registered region, so an exact comparison with the old field set can no longer hold.",
+   "lane_needs": "The test must prove that a region is registered with the drawn rectangle, whether from bounds or top-level fields, with its monitors and name and without an error.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "python-bridge/tests/test_state_region_registration.py::test_region_is_registered_with_the_rectangle_that_was_drawn"
   },
   "ff9da5ba892ef345": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "qontinui f89d1da1 (library main, 2026-12-27; the bridge-suite job installs library main, not the pin) stores five more fields (reference_image_id, position, offset_x, offset_y, fixed) in every registered location, so an exact comparison with the old field set can no longer hold.",
+   "lane_needs": "The test must prove that a location is registered at its x and y, with its monitors and name and without an error.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "python-bridge/tests/test_state_region_registration.py::test_location_is_registered_where_it_was_placed"
   }
  }
 }
