@@ -79,7 +79,6 @@
 //! The admission-lease path (plan 2026-09-13 spawn-admission) is not landed
 //! here; once it is, a mid-batch refusal marks the rest `skipped(admission)`.
 
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -249,6 +248,10 @@ struct OpenRowFacts {
     /// Whether a terminal carries the row's `terminal_id`. `None` when the
     /// terminal registry could not be read — never "gone".
     terminal_live: Option<bool>,
+    /// A PTY holder outlives the runner, and the sweep leaves one it could not
+    /// adopt running with no terminal. True while this terminal's holder may be
+    /// alive.
+    holder_alive: bool,
     now_ms: i64,
 }
 
@@ -262,31 +265,18 @@ impl OpenRowFacts {
             || holder_boot_sweep::adoption_pending(terminal_id);
         Self {
             holder_pending,
-            terminal_live: terminal_ids_in_use(tm).map(|ids| ids.contains(terminal_id)),
+            terminal_live: tm
+                .rebind_live_terminal_ids()
+                .map(|ids| ids.contains(terminal_id)),
+            holder_alive: holder_boot_sweep::holder_may_be_alive(terminal_id),
             now_ms: chrono::Utc::now().timestamp_millis(),
         }
     }
 }
 
-/// Every terminal id a pane of this process carries or is about to: holder
-/// panes still being adopted, panes being built, and every registered terminal,
-/// a bare shell and an exited one included. `None` when that cannot be told:
-/// the holder census is not in, or the terminal registry is unreadable.
-///
-/// Read in that order — an id moves pending → being built → registered, so each
-/// later read sees where an earlier one missed it.
-pub(crate) fn terminal_ids_in_use(tm: &TerminalManager) -> Option<HashSet<String>> {
-    let mut ids: HashSet<String> = crate::terminal::holder_boot_sweep::live_holder_terminal_ids()?
-        .into_iter()
-        .collect();
-    ids.extend(tm.in_flight_ids());
-    ids.extend(tm.holder_states().ok()?.into_keys());
-    Some(ids)
-}
-
 /// Why an `open` row may not be resumed, or `None` when its terminal is proven
-/// gone. An `open` row is normally a running session; a runner restart also
-/// leaves one behind for each session of a page nobody has opened since. Any
+/// gone. An `open` row is normally a running session; a runner restart can
+/// also leave one behind, until its page is opened. Any
 /// doubt refuses: a wrong admission is a second process on one transcript.
 fn open_row_refusal(rec: &TerminalSessionRecord, facts: OpenRowFacts) -> Option<&'static str> {
     // The SessionManager hosts these, not a terminal, and one between turns has
@@ -301,6 +291,9 @@ fn open_row_refusal(rec: &TerminalSessionRecord, facts: OpenRowFacts) -> Option<
         None => return Some("terminal_registry_unreadable"),
         Some(true) => return Some("live_terminal"),
         Some(false) => {}
+    }
+    if facts.holder_alive {
+        return Some("live_holder");
     }
     // A marker in the future (clock skew) has a negative age: still pending.
     rec.restore_pending_at
@@ -857,8 +850,8 @@ async fn resume_one(
         None
     };
     // The CLI resolution and the gate above can wait, and a page opened
-    // meanwhile restores an open row itself. Last look, before the hop budget
-    // and with nothing but synchronous checks after it.
+    // meanwhile restores an open row itself. Look again before spending hop
+    // budget; `DoorRespawn::spawn_next` takes the last look, after its own waits.
     if let Err(why) = classify_now(store, tm, &cand.id) {
         if let Some(released) = released {
             released.refund();
@@ -879,8 +872,8 @@ async fn resume_one(
     // Every early return from here to the respawn gives the slot back.
     let cap_slot = crate::terminal::account_migration::CapSlot::new(&cand.id, now_ms);
 
-    // An operator resume is not a continuation. Drop the closed row's gate
-    // identity when its outcome is already owned: bound by this process, or
+    // An operator resume is not a continuation. Drop a closed row's gate
+    // identity (an open row keeps its own) when its outcome is already owned: bound by this process, or
     // past D2's decision (reported by the close observer, or owned by the
     // process that bound it). Otherwise `record_open`'s sticky merge carries it
     // into the reopened row, and the next non-restorable close posts a
@@ -902,6 +895,8 @@ async fn resume_one(
         tm: tm.clone(),
         registry: registry.clone(),
         cand: cand.clone(),
+        store,
+        row_changed: None,
     };
     let cap_stamp = cap_slot.launch();
     // Run ledger (plan 2026-10-23-session-duration-by-work-type-and-per-device-
@@ -929,7 +924,13 @@ async fn resume_one(
     }
     let terminal_id = match settle_respawn(&cand.id, cap_stamp, outcome) {
         Ok(terminal_id) => terminal_id,
-        Err(row) => return *row,
+        // Nothing failed: the row stopped being resumable before the spawn.
+        Err(row) => {
+            return match effects.row_changed.take() {
+                Some(why) => ResumeRow::skipped(&cand.id, why),
+                None => *row,
+            }
+        }
     };
     // Run ledger: a closed unfinished session resumed here — the closed record
     // re-opens, so this is its next run (`run_seq + 1`).
@@ -1028,23 +1029,26 @@ fn proven_terminal(
 /// [`crate::terminal::respawn_liveness::RespawnEffects`]: one resumed pane under
 /// the row's own account. Its PTY spawn runs inline on the async worker, like
 /// every other respawn caller's; only the model sniff goes to the blocking pool.
-struct DoorRespawn {
+struct DoorRespawn<'a> {
     /// The binary resolved before the cap slot was spent, for the first spawn.
     first_bin: Option<String>,
     app: tauri::AppHandle,
     tm: Arc<TerminalManager>,
     registry: Arc<SessionRegistry>,
     cand: Candidate,
+    store: &'a SessionLifecycleStore,
+    /// Why the first spawn's last look refused, when it did.
+    row_changed: Option<String>,
 }
 
-impl crate::terminal::respawn_liveness::RespawnEffects for DoorRespawn {
+impl crate::terminal::respawn_liveness::RespawnEffects for DoorRespawn<'_> {
     fn claude_session_id(&self) -> &str {
         &self.cand.id
     }
 
     async fn spawn_next(
         &mut self,
-        _spawned: &[String],
+        spawned: &[String],
     ) -> Result<
         crate::terminal::respawn_launch::SpawnedPane,
         crate::terminal::respawn_launch::SpawnNextError,
@@ -1078,6 +1082,15 @@ impl crate::terminal::respawn_liveness::RespawnEffects for DoorRespawn {
         let policy_tenant =
             crate::mcp::policy_tenant::new_session_policy_tenant(Path::new(&cand.working_dir))
                 .await;
+        // The last look: the waits above can take seconds, and a page opened
+        // meanwhile restores the session itself. Only before the first spawn —
+        // by a retry the row is bound to this door's own dead pane.
+        if spawned.is_empty() {
+            if let Err(why) = classify_now(self.store, &self.tm, &cand.id) {
+                self.row_changed = Some(why.clone());
+                return Err(crate::terminal::respawn_launch::SpawnNextError::Spawn(why));
+            }
+        }
         // The seam is synchronous and runs here, on the async worker, NOT on
         // the blocking pool, exactly as the migration's and the respawn
         // receiver's `spawn_next` do: a spawn handed to `spawn_blocking` keeps
@@ -1395,6 +1408,7 @@ mod tests {
     const GONE: OpenRowFacts = OpenRowFacts {
         holder_pending: false,
         terminal_live: Some(false),
+        holder_alive: false,
         now_ms: 1_000_000_000,
     };
 
@@ -1452,6 +1466,15 @@ mod tests {
             judge_open(&rec("open"), pending),
             refused("holder_sweep_pending")
         );
+    }
+
+    #[test]
+    fn an_open_row_whose_holder_may_be_alive_is_refused() {
+        let held = OpenRowFacts {
+            holder_alive: true,
+            ..GONE
+        };
+        assert_eq!(judge_open(&rec("open"), held), refused("live_holder"));
     }
 
     /// Pending up to and including the TTL (and for a marker in the future);
@@ -1544,29 +1567,38 @@ mod tests {
         assert_eq!(now(&store, &tm), Ok(()));
     }
 
-    /// Wiring no unit test reaches (`resume_one` needs an app): the row is read
-    /// again after the in-flight claim and before the process-table guard, and
-    /// once more after the spawn gate's wait and before the hop budget.
+    /// Wiring no unit test reaches (`resume_one` and its spawn need an app):
+    /// the row is read again after the in-flight claim and before the
+    /// process-table guard, again before the hop budget, and last inside
+    /// `spawn_next`, with no wait between that look and the spawn.
     #[test]
-    fn resume_one_reads_the_row_again_under_the_claim_and_before_the_spawn() {
+    fn the_row_is_read_again_under_the_claim_and_right_before_the_spawn() {
         const SRC: &str = include_str!("resume_door.rs");
-        let from = SRC.find("\nasync fn resume_one(").expect("resume_one");
-        let body = &SRC[from..];
-        let body = &body[..body.find("\n}\n").expect("its end")];
-        let at = |what: &str| body.find(what).unwrap_or_else(|| panic!("{what}"));
-        let looks: Vec<usize> = body
+        let body = |head: &str, end: &str| {
+            let body = &SRC[SRC.find(head).unwrap_or_else(|| panic!("{head}"))..];
+            &body[..body.find(end).expect("its end")]
+        };
+        let at = |body: &str, what: &str| body.find(what).unwrap_or_else(|| panic!("{what}"));
+
+        let one = body("\nasync fn resume_one(", "\n}\n");
+        let looks: Vec<usize> = one
             .match_indices("classify_now(store, tm, &cand.id)")
             .map(|(i, _)| i)
             .collect();
         assert_eq!(looks.len(), 2, "two looks");
-        assert!(at("claim_for_door(&cand.id)") < looks[0]);
-        assert!(at("await_cli_update_quiescent().await") < looks[0]);
-        assert!(looks[0] < at("live_holder(&cand.id).await"));
-        assert!(at("admit_or_defer(") < looks[1]);
-        assert!(looks[1] < at("admit(gate, ||"));
+        assert!(at(one, "claim_for_door(&cand.id)") < looks[0]);
+        assert!(at(one, "await_cli_update_quiescent().await") < looks[0]);
+        assert!(looks[0] < at(one, "live_holder(&cand.id).await"));
+        assert!(at(one, "admit_or_defer(") < looks[1]);
+        assert!(looks[1] < at(one, "admit(gate, ||"));
+
+        let spawn = body("\n    async fn spawn_next(", "\n    }\n");
+        let look = at(spawn, "classify_now(self.store, &self.tm, &cand.id)");
+        let pane = at(spawn, "::spawn_resumed_pane(");
+        assert!(look < pane);
         assert!(
-            !body[looks[1]..at("confirm_respawn(")].contains(".await"),
-            "nothing waits between the last look and the respawn"
+            !spawn[look..].contains(".await"),
+            "nothing waits between the last look and the spawn"
         );
     }
 

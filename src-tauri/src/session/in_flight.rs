@@ -64,6 +64,18 @@ pub(crate) fn is_in_flight(id: &str) -> bool {
         .contains_key(id)
 }
 
+/// Every session id a respawn is moving right now, sorted.
+pub(crate) fn ids() -> Vec<String> {
+    let mut ids: Vec<String> = IN_FLIGHT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .keys()
+        .cloned()
+        .collect();
+    ids.sort();
+    ids
+}
+
 /// Rewrite a liveness-poll verdict for a session a respawn is moving: only a
 /// confident `KeepAlive` passes; every close (and every tick-accumulating
 /// arm) becomes `Skip`.

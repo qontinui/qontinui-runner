@@ -209,6 +209,15 @@ impl SessionManager {
         }
     }
 
+    /// Every id [`Self::list_all_with_state`] lists, or `None` when a lock is
+    /// poisoned: for a caller to whom "no such session" is an answer.
+    pub fn ids_checked(&self) -> Option<std::collections::HashSet<String>> {
+        let mut ids: std::collections::HashSet<String> =
+            self.sessions.lock().ok()?.keys().cloned().collect();
+        ids.extend(self.inline_pids.lock().ok()?.keys().cloned());
+        Some(ids)
+    }
+
     /// List all sessions with their task_run_id, current state, and PID.
     /// Includes ClaudeSessions and inline PID registrations.
     /// Used by the stale task sweep to check session liveness.
