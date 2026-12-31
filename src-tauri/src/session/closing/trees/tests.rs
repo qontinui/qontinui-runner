@@ -85,15 +85,30 @@ async fn files_edited_elsewhere_are_named_or_said_to_be_unread() {
     let world = World::new();
     let file = world.app().join("new");
     write(&file, "new");
-    let edited = |limit| edited_elsewhere(vec![file.clone()], Vec::new(), limit);
+    let own = |all_known| Own {
+        all_known,
+        ..Own::of(Found::default(), Vec::new())
+    };
+    let edits = |files: &[&PathBuf]| Edits {
+        files: files.iter().map(|file| file.to_path_buf()).collect(),
+        unread: vec!["what one subagent wrote".into()],
+    };
+    let found = edited_elsewhere(edits(&[&file]), &own(true), SOON).await;
     let there = Elsewhere {
         root: world.app(),
         files: vec!["new".into()],
     };
-    assert_eq!(edited(SOON).await.still_modified, [there]);
-    assert_eq!(edited(Duration::ZERO).await.unread.len(), 1);
-    let none = edited_elsewhere(Vec::new(), Vec::new(), Duration::ZERO);
-    assert_eq!(none.await, Edited::default());
+    assert_eq!(found.still_modified, [there]);
+    assert_eq!(found.unread, ["what one subagent wrote"]);
+
+    let late = edited_elsewhere(edits(&[&file]), &own(true), Duration::ZERO).await;
+    assert_eq!((late.still_modified.len(), late.unread.len()), (0, 2));
+    // It may lie in a worktree of its own.
+    let unsure = edited_elsewhere(edits(&[&file]), &own(false), SOON).await;
+    assert_eq!((unsure.still_modified.len(), unsure.unread.len()), (0, 2));
+    // Without a file, neither matters.
+    let none = edited_elsewhere(edits(&[]), &own(false), Duration::ZERO).await;
+    assert_eq!(none, Edited::unread("what one subagent wrote".into()));
 }
 
 /// The pass keeps an answer for a while. Whoever asks now does not wait for that.

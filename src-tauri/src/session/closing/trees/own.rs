@@ -22,14 +22,14 @@ use tokio::sync::Semaphore;
 use walkdir::{DirEntry, WalkDir};
 
 use super::checkout::{around, at, is_there, readable, Checkout, Kind};
-use super::in_turn;
 use super::slots::{self, Recorded};
+use super::{in_turn, Edits};
 use crate::agent_worktree::canonical_paths::{
     path_is_within, SCRIPT_WORKTREE_ROOT_DIRNAME, WORKTREE_ROOT_DIRNAME,
 };
 use crate::auth::TenantScope;
-use crate::session::closing::coord;
 use crate::session::closing::tabs::Tab;
+use crate::session::closing::{coord, ledger};
 use crate::session::transcript_last_turn::{TAIL_FIRST, TAIL_WIDE};
 use crate::terminal::transcript::{session_transcript_in, transcript_search_dirs};
 use qontinui_runner_lib::file_tail::read_tail_lossy;
@@ -542,6 +542,24 @@ fn folders(
         }
     }
     (folders, unread)
+}
+
+/// The files that subagents of the session edited, as far as there is time until
+/// `until`.
+pub(super) fn edited_by_subagents(accounts: &[PathBuf], session: &str, until: Instant) -> Edits {
+    let mut edits = Edits::default();
+    for transcript in of_subagents(accounts, session) {
+        match transcript.and_then(|transcript| ledger::of_subagent(&transcript, until)) {
+            Ok(ledger) => edits.files.extend(ledger.edits().keys().map(PathBuf::from)),
+            Err(why) => edits.unread.push(why),
+        }
+        if Instant::now() >= until {
+            let why = "there was no time left for what all its subagents wrote";
+            edits.unread.push(why.into());
+            break;
+        }
+    }
+    edits
 }
 
 /// The transcripts of the session's subagents, and what could not be listed. They

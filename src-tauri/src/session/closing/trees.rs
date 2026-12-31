@@ -18,6 +18,7 @@ mod status;
 #[cfg(test)]
 mod testing;
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::LazyLock;
@@ -34,6 +35,7 @@ use super::beside::Beside;
 use super::tabs::Tab;
 use crate::auth::TenantScope;
 use crate::process_deadline::KILL_GRACE;
+use crate::terminal::transcript::transcript_search_dirs;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 /// After this time the worktrees of a session are looked at again. Somebody may
@@ -165,6 +167,14 @@ pub(super) struct Edited {
     pub unread: Vec<String>,
 }
 
+/// The files that a session and its subagents edited, wherever they are.
+#[derive(Debug, Default)]
+pub(super) struct Edits {
+    pub files: BTreeSet<PathBuf>,
+    /// What could not be read, and why. There may be more of them.
+    pub unread: Vec<String>,
+}
+
 impl Edited {
     pub fn unread(why: String) -> Self {
         Edited {
@@ -211,20 +221,40 @@ pub(super) async fn look_after_close(
     look_at_its_own(whose, now - LIST_KEPT, until, &BESIDE_THE_PASS).await
 }
 
-/// Which of `files`, that the session edited, are changed or new in a checkout
-/// that is not one of its `own`?
-pub(super) async fn edited_elsewhere(
-    files: Vec<PathBuf>,
-    own: Vec<PathBuf>,
-    limit: Duration,
-) -> Edited {
-    if files.is_empty() {
-        return Edited::default();
-    }
+/// What the subagents of the session in `tab` edited, waiting for the answer
+/// `limit` at most.
+pub(super) async fn edited_by_subagents(tab: &Tab, limit: Duration) -> Edits {
     let until = Instant::now() + limit.saturating_sub(ENDING);
-    let look = move || elsewhere::still_modified(&files, &own, until);
-    let edited = in_turn(&ASKED_NOW, until, look).await;
-    edited.unwrap_or_else(|| Edited::unread(no_answer(limit)))
+    let session = tab.record.claude_session_id.clone();
+    let account = tab.record.config_dir.clone();
+    let look = move || {
+        let accounts = transcript_search_dirs(account.as_deref());
+        own::edited_by_subagents(&accounts, &session, until)
+    };
+    let edits = in_turn(&ASKED_NOW, until, look).await;
+    edits.unwrap_or_else(|| Edits {
+        files: BTreeSet::new(),
+        unread: vec![format!("those of its subagents: {}", no_answer(limit))],
+    })
+}
+
+/// Which of these files are changed or new in a checkout that is not one of the
+/// session's `own`?
+pub(super) async fn edited_elsewhere(edits: Edits, own: &Own, limit: Duration) -> Edited {
+    let Edits { files, unread } = edits;
+    let mut edited = if files.is_empty() {
+        Edited::default()
+    } else if !own.all_known {
+        Edited::unread("which worktrees are its own was not all read".into())
+    } else {
+        let until = Instant::now() + limit.saturating_sub(ENDING);
+        let (files, own) = (Vec::from_iter(files), own.trees.clone());
+        let look = move || elsewhere::still_modified(&files, &own, until);
+        let edited = in_turn(&ASKED_NOW, until, look).await;
+        edited.unwrap_or_else(|| Edited::unread(no_answer(limit)))
+    };
+    edited.unread.extend(unread);
+    edited
 }
 
 /// Forget the sessions nobody asks about any more.

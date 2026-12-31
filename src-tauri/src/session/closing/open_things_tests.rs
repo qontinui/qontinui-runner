@@ -301,7 +301,7 @@ fn an_entry_has_exactly_the_agreed_fields() {
     );
     assert_eq!(
         list[1]["what"],
-        "2 files you edited are still modified in the shared checkout D:/shared"
+        "2 files you or an agent of yours edited are still modified in the shared checkout D:/shared"
     );
     assert_eq!(list[2]["questionId"], "q-1");
     assert_eq!(

@@ -1,6 +1,6 @@
 use serde_json::json;
 
-use super::super::testing::{git, link, out_of_reach, write, World};
+use super::super::testing::{git, link, out_of_reach, soon, write, World};
 use super::*;
 
 const SESSION: &str = "0b2f6c1e-5a55-4c0d-8f0e-3f5f3c6f7a10";
@@ -421,6 +421,43 @@ fn a_folder_closed_to_this_user_has_nothing_of_the_session() {
     let found = of_subagents(&accounts, SESSION);
     set_mode(0o700);
     assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn what_its_subagents_edited_is_in_their_transcripts() {
+    let account = tempfile::tempdir().unwrap();
+    let accounts = [account.path().to_path_buf()];
+    let session = account.path().join("projects/-ws").join(SESSION);
+    let agents = session.join("subagents");
+    let edit = |file: &str| {
+        let call = json!({ "type": "tool_use", "name": "Edit", "input": { "file_path": file } });
+        let record = json!({
+            "type": "assistant",
+            "isSidechain": true,
+            "timestamp": "2026-12-24T10:00:00.000Z",
+            "message": { "content": [call] },
+        });
+        format!("{record}\n")
+    };
+    write(
+        &agents.join("agent-a.jsonl"),
+        &(edit("D:/a") + &edit("D:/b")),
+    );
+    let deeper = agents.join("workflows/wf_1/agent-b.jsonl");
+    write(&deeper, &(edit("D:/b") + &edit("D:/c")));
+    let edits = edited_by_subagents(&accounts, SESSION, soon());
+    let files: Vec<&Path> = edits.files.iter().map(PathBuf::as_path).collect();
+    assert_eq!(files, ["D:/a", "D:/b", "D:/c"].map(Path::new));
+    assert_eq!(edits.unread, Vec::<String>::new());
+
+    std::fs::create_dir(agents.join("agent-c.jsonl")).unwrap();
+    let edits = edited_by_subagents(&accounts, SESSION, soon());
+    assert_eq!((edits.files.len(), edits.unread.len()), (3, 1));
+    // No time is left, not even for the rest of the one that is being read.
+    let edits = edited_by_subagents(&accounts, SESSION, Instant::now());
+    assert_eq!((edits.files.len(), edits.unread.len()), (0, 1));
+    let cut = ledger::of_subagent(&deeper, Instant::now()).unwrap();
+    assert!(cut.edits().is_empty());
 }
 
 #[test]

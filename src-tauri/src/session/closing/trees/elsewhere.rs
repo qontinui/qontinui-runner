@@ -1,5 +1,5 @@
-//! Files a session edited outside its own worktrees, mostly in a checkout it
-//! shares with others: which of them are not committed there?
+//! Files a session or a subagent of it edited outside its own worktrees, mostly
+//! in a checkout it shares with others: which of them are not committed there?
 //!
 //! Only what its edit tools wrote is known. A file that a shell command wrote is
 //! not among them.
