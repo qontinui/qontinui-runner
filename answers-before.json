@@ -3,6 +3,38 @@
  "reviewer": "code-reviewer subagent started by session c0cac16d-7d31-4635-8021-d712096d85c2",
  "arm": "code-reviewer",
  "answers": {
+  "f10fc6c9ce91d158": {
+   "verdict": "accept",
+   "landed_needs": "A crash resume must not bring back a session that had finished, so the place that decides about one has to reach the store that holds the mark.",
+   "lane_needs": "The waiter thread collects what it can see about the exit and leaves the judgement to `decide`, which needs no running app.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/session/structured_exit.rs::the_waiter_asks_whether_the_session_had_finished (pins that the waiter passes this `lifecycle`, so the crate does not compile without the line; it does not notice when the line itself finds no store)"
+  },
+  "49846ec4983d21e4": {
+   "verdict": "accept",
+   "landed_needs": "Before a crashed session is brought back, it is asked whether that session had finished, under the id its lifecycle row is keyed by.",
+   "lane_needs": "Every observation reaches `decide` as a field of `ExitObservation`, read once the child is gone and before the decision.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/session/structured_exit.rs::the_waiter_asks_whether_the_session_had_finished (fails when the question is gone, when it is asked with another store or id, and when the answer is changed on its way into the field)"
+  },
+  "322a6e68479712f2": {
+   "verdict": "accept",
+   "landed_needs": "A session that had finished is not brought back after a crash, and the recovery table has to say so.",
+   "lane_needs": "The table's `resume_same_id` row says for a structured session which crashes are only recorded and stated as manual.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "none: a doc comment; the behaviour it states is covered by src-tauri/src/session/structured_exit.rs::a_crash_does_not_bring_back_a_finished_session"
+  },
+  "b2071279f502df04": {
+   "verdict": "accept",
+   "landed_needs": "A finished session is not brought back after a crash, so every `ExitObservation` that is built whole has to say whether the session had finished, this one included.",
+   "lane_needs": "The lane's test beside the recovery executor has to compile and go on describing an idle session whose failure already has a name.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/session/failure_recovery/tests.rs::a_typed_failure_names_the_exit_that_follows_it (does not compile without the line, E0063; up to commit 4 the test stands in failure_recovery.rs)"
+  },
   "425d416ed761cb6f": {
    "verdict": "accept",
    "landed_needs": "Reword the comment on `stray_wait`: with the old finished-close arm gone, it only keeps the census from calling a finished session busy because of a wait loop that can never end.",
@@ -10,6 +42,62 @@
    "landed_kept": "yes",
    "lane_kept": "yes",
    "test": "src-tauri/src/commands/doctor.rs::a_doctor_stop_marks_the_exit_as_requested (imports session::structured_exit, so it does not compile without the declaration; the landed side changed only a comment, which no test covers)"
+  },
+  "02f5da9a3bbb60e1": {
+   "verdict": "accept",
+   "landed_needs": "The finished mark lives in the lifecycle store, so the function that reads it needs that type, and the error type that tells an unreadable store from a missing row.",
+   "lane_needs": "`structured_exit` stays a module of its own that imports only what it uses.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/session/structured_exit.rs::an_unreadable_finished_mark_withholds_the_restart (the module does not compile when either name is missing)"
+  },
+  "80ff4e99231797f0": {
+   "verdict": "accept",
+   "landed_needs": "A session whose lifecycle row carries the finished mark is not brought back after a crash.",
+   "lane_needs": "The module's own rule (structured_exit.rs:11-12): every doubtful observation withholds the restart, as an unreadable pid tracker does; a session without a row, such as a chat, is still resumed.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/session/structured_exit.rs::a_crash_does_not_bring_back_a_finished_session and src-tauri/src/session/structured_exit.rs::an_unreadable_finished_mark_withholds_the_restart (the second fails when a poisoned or a missing store reads as not finished, and when a degraded load reads as unknown)"
+  },
+  "3a6a68d0fdd048dd": {
+   "verdict": "accept",
+   "landed_needs": "What the waiter saw has to carry the finished mark, or that it could not be read, so that `decide` can refuse the restart.",
+   "lane_needs": "Each observation is a plain field that `decide` judges without a running app, and every place that builds a whole `ExitObservation` names it.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/session/structured_exit.rs::a_crash_does_not_bring_back_a_finished_session and src-tauri/src/session/failure_recovery/tests.rs::a_typed_failure_names_the_exit_that_follows_it (neither compiles without the field)"
+  },
+  "c5cf28dfd25ac7f6": {
+   "verdict": "accept",
+   "landed_needs": "After a crash a finished session stays gone, and the reason is stated.",
+   "lane_needs": "A refused crash is still recorded and stated as manual, doubt withholds the restart, and every other crash is resumed as before.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/session/structured_exit.rs::a_crash_does_not_bring_back_a_finished_session and src-tauri/src/session/structured_exit.rs::an_unreadable_finished_mark_withholds_the_restart (both fail with the `None` of a plain rebase); src-tauri/src/session/structured_exit.rs::an_unrecognised_crash_is_resumed_once fails when `Some(false)` refuses"
+  },
+  "94e9f73e8cf98391": {
+   "verdict": "accept",
+   "landed_needs": "The new test needs a lifecycle row it can mark finished.",
+   "lane_needs": "The lane's own test imports stay as they were.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/session/structured_exit.rs::a_crash_does_not_bring_back_a_finished_session (does not compile without the import)"
+  },
+  "3649a6315f2c4fd8": {
+   "verdict": "accept",
+   "landed_needs": "With the new field, the fixture has to say whether the session had finished.",
+   "lane_needs": "`mid_turn_crash` stays a session still at work, so the lane's tests mean what they meant before.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/session/structured_exit.rs::an_unrecognised_crash_is_resumed_once (fails when the fixture says `Some(true)` or `None`)"
+  },
+  "0d6c59459e41dbc7": {
+   "verdict": "accept",
+   "landed_needs": "Show for the structured lane that a crash does not bring back a finished session, that taking the mark back lifts that, and that the waiter asks the right store about the right session.",
+   "lane_needs": "The lane's other crash tests stay as they were, doubt withholds the restart as with the pid tracker, and what needs a running app is read from the source.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/session/structured_exit.rs::a_crash_does_not_bring_back_a_finished_session, src-tauri/src/session/structured_exit.rs::an_unreadable_finished_mark_withholds_the_restart and src-tauri/src/session/structured_exit.rs::the_waiter_asks_whether_the_session_had_finished (each fails on copies in which the behaviour it names is altered)"
   },
   "a4939770e0cd4332": {
    "verdict": "accept",
@@ -27,10 +115,10 @@
    "lane_kept": "yes",
    "test": "src-tauri/src/session/failure_recovery/tests.rs::a_waiting_crash_resume_yields_to_the_operator"
   },
-  "413d0e921dcec8d5": {
+  "7c86f2b95a5edbfd": {
    "verdict": "accept",
-   "landed_needs": "Test that a finished session is declined when its resume is planned and stops one that is already waiting.",
-   "lane_needs": "Move the tests module out of failure_recovery.rs into a file of its own.",
+   "landed_needs": "Test that a finished session is declined when its resume is planned, and that it stops one that is already waiting.",
+   "lane_needs": "Move the tests module out of failure_recovery.rs into a file of its own, without changing what a test checks.",
    "landed_kept": "yes",
    "lane_kept": "yes",
    "test": "src-tauri/src/session/failure_recovery/tests.rs::a_crash_resume_stands_down_for_another_owner_of_the_session and src-tauri/src/session/failure_recovery/tests.rs::a_waiting_crash_resume_yields_to_the_operator"
@@ -58,6 +146,14 @@
    "landed_kept": "yes",
    "lane_kept": "yes",
    "test": "src-tauri/src/session/failure_recovery/tests.rs::a_waiting_crash_resume_yields_to_the_operator"
+  },
+  "f349b1e2b686ebbe": {
+   "verdict": "accept",
+   "landed_needs": "A finished session is not brought back after a crash, so every `ExitObservation` that is built whole has to say whether the session had finished, this one included.",
+   "lane_needs": "The test moved to tests.rs with the rest of the module and otherwise stays as it was.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/session/failure_recovery/tests.rs::a_typed_failure_names_the_exit_that_follows_it (does not compile without the line, E0063, as at the earlier head dabf25d7a4e1)"
   },
   "fa216430c1a31074": {
    "verdict": "accept",
