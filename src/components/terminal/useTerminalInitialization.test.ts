@@ -480,6 +480,9 @@ describe("runVerifiedResume", () => {
       isReconnecting: false,
       resumeFailed: true,
     });
+    expect(mockInvoke).toHaveBeenCalledWith("terminal_session_note_restore_declined", {
+      claudeSessionId: "sess-1",
+    });
     expect(mockInvoke).not.toHaveBeenCalledWith("terminal_session_record_open", expect.anything());
     expect(mockInvoke).not.toHaveBeenCalledWith(
       "terminal_session_clear_restore_pending",
@@ -541,6 +544,10 @@ describe("runVerifiedResume", () => {
     expect(mockInvoke).toHaveBeenCalledWith("terminal_session_clear_restore_pending", {
       claudeSessionId: "sess-1",
     });
+    expect(mockInvoke).not.toHaveBeenCalledWith(
+      "terminal_session_note_restore_declined",
+      expect.anything(),
+    );
   });
 
   it("verified handshake → the marker is cleared only once the re-assert has settled (review r13 A4)", async () => {
@@ -1440,13 +1447,16 @@ describe("a lost holder's dead pane (Phase 6)", () => {
       ["s-other-run", "dead-3"],
     ]);
     const marked: unknown[] = [];
+    const noted: string[] = [];
     declineLeftoverDeadPanes(
       new Set(["s-made", "s-declined", "s-no-pane"]),
       new Set(["s-made"]),
       deadPaneFor,
       "page-1",
       (w) => marked.push(w),
+      (id) => noted.push(id),
     );
+    expect(noted).toEqual(["s-declined"]);
     expect(marked).toEqual([
       {
         sessionId: "s-declined",

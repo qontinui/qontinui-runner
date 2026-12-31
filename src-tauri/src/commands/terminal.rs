@@ -2027,6 +2027,7 @@ pub(crate) fn rebind_and_sync_page(
     // this dead session's facts could only veto them by disagreeing.
     // `rebind_terminal` clears any mark the record carried to another pane.
     store.rebind_terminal(claude_session_id, terminal_id, zone_index);
+    terminal_manager.restore_declines().clear(claude_session_id);
     // The page follows the pane: `rebind_terminal` moves only terminal + zone,
     // so otherwise `/sessions/history` names a page `/terminals` does not place
     // the session on. An unheld or dead pane names no page; the record keeps
@@ -2232,13 +2233,35 @@ pub fn claude_default_config_home() -> Option<String> {
 #[tauri::command]
 pub fn terminal_session_clear_restore_pending(
     store: tauri::State<'_, Arc<SessionLifecycleStore>>,
+    terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
     claude_session_id: String,
 ) -> Result<CommandResponse, String> {
     store.clear_restore_pending(&claude_session_id);
+    terminal_manager
+        .restore_declines()
+        .clear(&claude_session_id);
     // The restore resumed this session (or settled why not): a lost holder's
     // relaunch decision for it still waiting must not fire later (plan
     // 2026-09-12 Phase 6; review r2, N2).
     crate::terminal::holder_relaunch::cancel_for_session(&claude_session_id);
+    Ok(CommandResponse {
+        success: true,
+        message: None,
+        data: None,
+    })
+}
+
+/// The boot restore gave this session's row up: its create made no tab, its
+/// resume ended failed, or its lost holder's pane was left to the declined
+/// banner. The row stays restorable for the next boot; until it is restored or
+/// resumed here, it stops counting toward its page's load
+/// (`terminal::page_placement`). In memory only.
+#[tauri::command]
+pub fn terminal_session_note_restore_declined(
+    terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
+    claude_session_id: String,
+) -> Result<CommandResponse, String> {
+    terminal_manager.restore_declines().mark(&claude_session_id);
     Ok(CommandResponse {
         success: true,
         message: None,
@@ -4639,6 +4662,7 @@ pub fn plugin() -> TauriPlugin<tauri::Wry> {
             terminal_session_mark_restore_pending,
             terminal_session_note_created_pane,
             terminal_session_clear_restore_pending,
+            terminal_session_note_restore_declined,
             terminal_session_rebind_terminal,
             terminal_session_sync_zone,
             terminal_report_tree_reset,

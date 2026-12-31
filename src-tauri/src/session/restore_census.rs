@@ -56,7 +56,7 @@ use tracing::{info, warn};
 use crate::session::session_lifecycle_store::{
     SessionLifecycleStore, TerminalSessionRecord, RESTORE_TIER_FAILED,
 };
-use crate::session::shutdown_marker::BootClassification;
+use crate::session::shutdown_marker::{restore_admission_inputs_for, BootClassification};
 use crate::session::snapshot_history::{is_restorable_identity, TranscriptProbe};
 
 /// Every expected session came back, and nothing unexpected did.
@@ -284,7 +284,7 @@ pub fn latch_expected(
     now_ms: i64,
     boot: Option<BootClassification>,
 ) {
-    let boot_was_clean = boot.map(|c| !c.crash_recovery).unwrap_or(false);
+    let (_, boot_was_clean) = restore_admission_inputs_for(boot);
     let census = BootCensus {
         boot_at_ms: now_ms,
         expected: boot_expected(store, probe, boot),
@@ -309,8 +309,7 @@ pub(crate) fn boot_expected(
     probe: &dyn TranscriptProbe,
     boot: Option<BootClassification>,
 ) -> Vec<CensusExpected> {
-    let prior_marker_at = boot.and_then(|c| c.prior_marker_at);
-    let boot_was_clean = boot.map(|c| !c.crash_recovery).unwrap_or(false);
+    let (prior_marker_at, boot_was_clean) = restore_admission_inputs_for(boot);
     // Exactly the two arguments `terminal_session_list_open` passes (the boot
     // line is the store's own), so the latched set IS the set the restore path
     // will consume.

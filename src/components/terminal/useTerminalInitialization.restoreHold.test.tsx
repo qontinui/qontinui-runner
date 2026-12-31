@@ -75,15 +75,17 @@ type ScopeValue = {
   labels: ReturnType<typeof useZoneLabelsAndTags>;
   setInitialized: (v: boolean) => void;
   tabs: Tab[];
-  createTerminal: () => Promise<string>;
+  createTerminal: () => Promise<string | null>;
 };
 type Api = {
   zone: ScopeValue["zone"];
   tabs: Tab[];
   setTabs: (update: (tabs: Tab[]) => Tab[]) => void;
-  createTerminal: () => Promise<string>;
+  createTerminal: () => Promise<string | null>;
 };
 
+/** Creates that make no tab, as when the resource guard refuses one. */
+let refuseCreates = 0;
 let reconnectRuns = 0;
 let reconnectIndeterminate = false;
 const reconnect = async () => {
@@ -134,6 +136,10 @@ const Scope = memo(function Scope({
   );
   const createTerminal = useMemo(
     () => async () => {
+      if (refuseCreates > 0) {
+        refuseCreates--;
+        return null;
+      }
       const id = `tab${nextTab++}`;
       setTabs((p) => [...p, { id, isAlive: true }]);
       return id;
@@ -229,6 +235,7 @@ function mount(): Api {
 }
 
 beforeEach(() => {
+  refuseCreates = 0;
   reconnectRuns = 0;
   reconnectIndeterminate = false;
   api.current = null;
@@ -250,6 +257,25 @@ function saveLayout(origin: "auto" | "operator", page = PAGE, layoutId = "six-pa
     layoutOrigin: origin,
   });
 }
+
+describe("a restore that makes no tab", () => {
+  it("notes only that row as declined, so its page stops counting it", async () => {
+    refuseCreates = 1;
+    const noted: unknown[] = [];
+    fake.invoke = async (cmd, args) => {
+      if (cmd === "terminal_session_note_restore_declined") noted.push(args);
+      if (cmd === "terminal_session_list_open") {
+        return { success: true, data: { sessions: [record(1, 0), record(2, 1)] } };
+      }
+      return { success: true, data: {} };
+    };
+    saveLayout("operator");
+    mount();
+    await until("the second row's tab", () => (api.current?.tabs.length ?? 0) === 1);
+    await settle(50);
+    expect(noted).toEqual([{ claudeSessionId: record(1, 0).claudeSessionId }]);
+  });
+});
 
 describe("restore runs and the trim hold", () => {
   it("does not re-run a deferred restore in a loop while the drain lasts", async () => {

@@ -73,6 +73,12 @@ pub struct TerminalManager {
     /// build can insert over another (orphaning a session, unlisted but
     /// running), and the boot sweep skips them.
     in_flight: Mutex<HashSet<String>>,
+    /// The pages the page rule picked for creates still in flight
+    /// ([`super::page_placement::PageHold`]).
+    page_holds: super::page_placement::PageHolds,
+    /// The rows this process's boot restore gave up on
+    /// ([`super::page_placement::RestoreDeclines`]).
+    restore_declines: super::page_placement::RestoreDeclines,
     /// The runner-shutdown latch: set at the top of [`Self::close_all`],
     /// before anything is drained or killed. While set,
     /// `terminal_session_record_close` refuses a `pty-exit` close, so a
@@ -688,6 +694,8 @@ impl TerminalManager {
             remote_panes: Mutex::new(HashMap::new()),
             coord_bind_observer: OnceLock::new(),
             in_flight: Mutex::new(HashSet::new()),
+            page_holds: Default::default(),
+            restore_declines: Default::default(),
             shutting_down: AtomicBool::new(false),
         }
     }
@@ -914,7 +922,8 @@ impl TerminalManager {
         )
         .map_err(SpawnFailure::before_child)?;
 
-        let page_id = self.resolve_page_id(
+        // Held until this returns, so an overlapping create sees the zone taken.
+        let (page_id, _page_hold) = self.resolve_page_id(
             page_id,
             super::page_placement::lifecycle_store(&app_handle).as_deref(),
         );
@@ -1335,12 +1344,31 @@ impl TerminalManager {
     /// the webview's null-for-default to `"default"` first
     /// ([`super::page_placement::operator_page`]). Adoption (`insert_with_io`)
     /// keeps the recorded page and never comes here.
+    ///
+    /// An automatic pick comes with its reservation
+    /// ([`super::page_placement::PageHold`]); a named page takes none.
     pub(crate) fn resolve_page_id(
         &self,
         page_id: Option<String>,
         store: Option<&crate::session::session_lifecycle_store::SessionLifecycleStore>,
-    ) -> String {
-        page_id.unwrap_or_else(|| super::page_placement::pick_page_for_new_session(self, store))
+    ) -> (String, Option<super::page_placement::PageHold>) {
+        match page_id {
+            Some(named) => (named, None),
+            None => {
+                let hold = super::page_placement::pick_page_for_new_session(self, store);
+                (hold.page_id().to_string(), Some(hold))
+            }
+        }
+    }
+
+    /// The pages picked for creates still in flight.
+    pub(crate) fn page_holds(&self) -> &super::page_placement::PageHolds {
+        &self.page_holds
+    }
+
+    /// The rows this process's boot restore gave up on.
+    pub(crate) fn restore_declines(&self) -> &super::page_placement::RestoreDeclines {
+        &self.restore_declines
     }
 
     /// The grid page the LIVE pane `id` sits on right now, or `None` when no

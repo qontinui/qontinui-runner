@@ -40,21 +40,28 @@
 //!   awaiting restore — no restore in this process brings it back — so it does
 //!   not count, although the restorable set keeps it for a while for the NEXT
 //!   boot.
-//! - A prior-boot row the boot restore declines (a page no window owns, a
-//!   deselected or failed restore) keeps counting, for the life of the process,
-//!   until the store prunes it.
-//!   The restore marks rows one at a time as it reaches them, and is gated per
-//!   page, so "the restore has run" is not a signal that an unmarked row will
-//!   not come back; counting it costs automatic placements that page's room,
-//!   and placing a new session onto a page its restore then refills is the
-//!   defect this fixes.
-//! - A create still in flight is not in the live list yet, so a burst of
-//!   simultaneous unpaged creates can each read the same page as having room.
-//!   That predates this module and is out of its scope. The typed spawns close
-//!   it for themselves with a reservation (`spawn_pages::place`).
+//! - A prior-boot row the boot restore gave up on stops counting: its create
+//!   made no tab, its resume ended failed, or its lost holder's pane was left to
+//!   the declined banner. The webview says so per row ([`RestoreDeclines`]), in
+//!   memory only, so the next boot still offers the row. A row that can still
+//!   resolve in this process is never marked: one skipped as live, one waiting
+//!   for an account choice, one refused while the holder sweep is unsettled.
+//! - The rows of a page no window owns keep counting for the life of the process
+//!   (or until the store prunes them): nothing restores that page, so nothing
+//!   declines them either. "The restore has run" is no signal, because it is
+//!   gated per page and marks rows one at a time. Counting them costs automatic
+//!   placements that page's room, and placing a new session onto a page its
+//!   restore then refills is the defect this fixes.
+//! - A create still in flight is not in the live list yet, so the pick itself
+//!   reserves the page ([`PageHold`]) until the create returns: two overlapping
+//!   unpaged creates never both take a page's last zone. The hold counts for
+//!   other unpaged picks only, not in [`page_loads`]: that function runs under
+//!   the typed spawns' own reservation lock (`spawn_pages::place`), and they
+//!   never share a page with an unpaged pick. A create onto a NAMED page takes
+//!   no hold, so one in flight there is still uncounted.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::types::TerminalInfo;
 use super::TerminalManager;
@@ -201,18 +208,43 @@ fn page_loads_under(
     let restorable = store
         .map(|s| s.restorable_records(view.prior_marker_at, view.boot_was_clean))
         .unwrap_or_default();
-    loads_from(&tm.list(), &awaiting_restore(restorable, view))
+    let awaiting = awaiting_restore(restorable, view, tm.restore_declines());
+    loads_from(&tm.list(), &awaiting)
+}
+
+/// The sessions whose restore in THIS process ended without one, by Claude
+/// session id: one set per [`TerminalManager`], never persisted.
+#[derive(Debug, Default)]
+pub(crate) struct RestoreDeclines(Mutex<HashSet<String>>);
+
+impl RestoreDeclines {
+    /// The restore gave this session's row up.
+    pub(crate) fn mark(&self, claude_session_id: &str) {
+        self.set().insert(claude_session_id.to_string());
+    }
+
+    /// The row was restored or resumed after all.
+    pub(crate) fn clear(&self, claude_session_id: &str) {
+        self.set().remove(claude_session_id);
+    }
+
+    fn set(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// The restorable rows a restore in THIS process may still bring back: the
-/// set minus the rows this process closed (see the module doc).
+/// set minus the rows this process closed and the ones its restore gave up on
+/// (see the module doc).
 fn awaiting_restore(
     restorable: Vec<TerminalSessionRecord>,
     view: RestoreView,
+    declines: &RestoreDeclines,
 ) -> Vec<TerminalSessionRecord> {
+    let declined = declines.set();
     restorable
         .into_iter()
-        .filter(|row| !view.closed_since_boot(row))
+        .filter(|row| !view.closed_since_boot(row) && !declined.contains(&row.claude_session_id))
         .collect()
 }
 
@@ -235,25 +267,75 @@ fn untyped_loads(loads: Vec<(String, usize)>) -> Vec<(String, usize)> {
         .collect()
 }
 
+/// The pages picked for creates still in flight, counted per page: one table
+/// per [`TerminalManager`], next to the live list it completes.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PageHolds(Arc<Mutex<HashMap<String, usize>>>);
+
+/// A picked page, reserved until dropped. The create holds it until its
+/// terminal is in the live list (or it failed). A terminal already listed while
+/// its hold is still there counts twice for that moment: an overcount, never an
+/// under-fill.
+///
+/// Never drop one while holding the manager's session lock: a pick takes the
+/// two the other way round.
+#[derive(Debug)]
+#[must_use = "dropping the hold frees the page's zone for the next pick"]
+pub(crate) struct PageHold {
+    page_id: String,
+    holds: PageHolds,
+}
+
+impl PageHold {
+    pub(crate) fn page_id(&self) -> &str {
+        &self.page_id
+    }
+}
+
+impl Drop for PageHold {
+    fn drop(&mut self) {
+        let mut held = self.holds.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = held.get_mut(&self.page_id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                held.remove(&self.page_id);
+            }
+        }
+    }
+}
+
+/// The loads are read under the hold table's lock, so a create that lists its
+/// terminal and drops its hold cannot slip between the read and this pick's
+/// own hold.
 fn pick_under(
     tm: &TerminalManager,
     store: Option<&SessionLifecycleStore>,
     view: RestoreView,
-) -> String {
-    pick_page(
-        &untyped_loads(page_loads_under(tm, store, view)),
-        PAGE_ZONE_CEILING,
-        || uuid::Uuid::new_v4().to_string(),
-    )
+) -> PageHold {
+    let holds = tm.page_holds().clone();
+    let mut held = holds.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut per_page: HashMap<String, usize> = untyped_loads(page_loads_under(tm, store, view))
+        .into_iter()
+        .collect();
+    for (page, n) in held.iter() {
+        *per_page.entry(page.clone()).or_insert(0) += n;
+    }
+    let loads: Vec<(String, usize)> = per_page.into_iter().collect();
+    let page_id = pick_page(&loads, PAGE_ZONE_CEILING, || {
+        uuid::Uuid::new_v4().to_string()
+    });
+    *held.entry(page_id.clone()).or_insert(0) += 1;
+    drop(held);
+    PageHold { page_id, holds }
 }
 
 /// The page a new automatically placed session lands on: [`pick_page`] over
 /// [`page_loads`] at [`PAGE_ZONE_CEILING`], minting a fresh uuid page when
-/// every page is full.
+/// every page is full. Reserved until the returned hold is dropped.
 pub(crate) fn pick_page_for_new_session(
     tm: &TerminalManager,
     store: Option<&SessionLifecycleStore>,
-) -> String {
+) -> PageHold {
     pick_under(tm, store, RestoreView::current())
 }
 
@@ -280,7 +362,15 @@ mod tests {
     }
 
     fn pick(tm: &TerminalManager, store: &SessionLifecycleStore) -> String {
-        pick_under(tm, Some(store), VIEW)
+        pick_under(tm, Some(store), VIEW).page_id().to_string()
+    }
+
+    fn resolved(
+        tm: &TerminalManager,
+        named: Option<String>,
+        store: &SessionLifecycleStore,
+    ) -> String {
+        tm.resolve_page_id(named, Some(store)).0
     }
 
     fn page(id: &str, n: usize) -> (String, usize) {
@@ -506,7 +596,80 @@ mod tests {
         let tm = TerminalManager::new();
         live(&tm, "t-p1", "p1");
         let (_dir, store) = store_with(rows_on("default", 58));
-        assert_eq!(tm.resolve_page_id(None, Some(&store)), "p1");
+        assert_eq!(resolved(&tm, None, &store), "p1");
+    }
+
+    /// A row the restore gave up on frees its page's room, and takes it again
+    /// when the row comes back after all.
+    #[test]
+    fn a_declined_row_stops_counting_until_it_is_restored() {
+        let tm = TerminalManager::new();
+        let rows = rows_on("default", PAGE_ZONE_CEILING);
+        let declined = rows[0].claude_session_id.clone();
+        let (_dir, store) = store_with(rows);
+        assert_ne!(pick(&tm, &store), "default", "the restore will fill it");
+
+        tm.restore_declines().mark(&declined);
+        assert_eq!(
+            loads(&tm, &store),
+            vec![page("default", PAGE_ZONE_CEILING - 1)]
+        );
+        assert_eq!(pick(&tm, &store), "default");
+
+        tm.restore_declines().clear(&declined);
+        assert_ne!(pick(&tm, &store), "default");
+    }
+
+    /// Two creates overlap on a page with one zone left: the first one's hold
+    /// sends the second elsewhere, and a create that ends frees the zone.
+    #[test]
+    fn overlapping_picks_do_not_share_a_last_zone() {
+        let tm = TerminalManager::new();
+        for i in 0..PAGE_ZONE_CEILING - 1 {
+            live(&tm, &format!("t-{i}"), "default");
+        }
+        let (_dir, store) = store_with(Vec::new());
+        let (first, hold) = tm.resolve_page_id(None, Some(&store));
+        assert_eq!(first, "default");
+        assert!(hold.is_some(), "an automatic pick is held");
+        assert_eq!(
+            loads(&tm, &store),
+            vec![page("default", PAGE_ZONE_CEILING - 1)],
+            "a hold is not in the loads the typed spawns read"
+        );
+
+        // A burst with every page full shares the one page it minted.
+        let (second, second_hold) = tm.resolve_page_id(None, Some(&store));
+        assert_ne!(second, "default");
+        let (third, third_hold) = tm.resolve_page_id(None, Some(&store));
+        assert_eq!(third, second);
+
+        // The first create failed: its zone is free again.
+        drop(hold);
+        assert_eq!(resolved(&tm, None, &store), "default");
+        drop((second_hold, third_hold));
+        assert!(tm.page_holds().0.lock().unwrap().is_empty());
+
+        // A page the caller named is never held.
+        assert!(tm
+            .resolve_page_id(Some("default".to_string()), Some(&store))
+            .1
+            .is_none());
+    }
+
+    /// `create` keeps the hold for its whole body: bound to a name before the
+    /// spawn, so it is dropped at return, after the session lock's guard.
+    #[test]
+    fn create_holds_its_page_until_it_returns() {
+        let src = include_str!("manager.rs");
+        let create = src.split_once("    pub fn create(").expect("create").1;
+        let create = create.split_once("\n    }\n").expect("its end").0;
+        let bound = create
+            .find("let (page_id, _page_hold) = self.resolve_page_id(")
+            .expect("the hold is bound to a name");
+        let spawned = create.find("TerminalSession::spawn(").expect("the spawn");
+        assert!(bound < spawned);
+        assert!(!create.contains("drop(_page_hold)"));
     }
 
     /// An explicit page is the caller's (an operator spawning on the page they
@@ -516,13 +679,10 @@ mod tests {
         let tm = TerminalManager::new();
         let (_dir, store) = store_with(rows_on("default", 58));
         assert_eq!(
-            tm.resolve_page_id(Some("default".to_string()), Some(&store)),
+            resolved(&tm, Some("default".to_string()), &store),
             "default"
         );
-        assert_eq!(
-            tm.resolve_page_id(Some("p-op".to_string()), Some(&store)),
-            "p-op"
-        );
+        assert_eq!(resolved(&tm, Some("p-op".to_string()), &store), "p-op");
     }
 
     /// A pane this process saw exit is not awaiting restore; a prior-boot
@@ -542,7 +702,7 @@ mod tests {
             closed_at("exited-before-boot", BOOT_MS - 5),
             row("open-awaiting", "p1", ""),
         ];
-        let kept: Vec<String> = awaiting_restore(rows, VIEW)
+        let kept: Vec<String> = awaiting_restore(rows, VIEW, &RestoreDeclines::default())
             .into_iter()
             .map(|r| r.claude_session_id)
             .collect();
@@ -553,7 +713,12 @@ mod tests {
             ..VIEW
         };
         assert_eq!(
-            awaiting_restore(vec![closed_at("exited", BOOT_MS + 5)], unclassified).len(),
+            awaiting_restore(
+                vec![closed_at("exited", BOOT_MS + 5)],
+                unclassified,
+                &RestoreDeclines::default(),
+            )
+            .len(),
             1,
             "before the boot is classified nothing is known to be this process's exit"
         );
@@ -567,10 +732,7 @@ mod tests {
         assert_eq!(operator_page(Some("p-op".to_string())), "p-op");
         let tm = TerminalManager::new();
         let (_dir, store) = store_with(rows_on("default", 58));
-        assert_eq!(
-            tm.resolve_page_id(Some(operator_page(None)), Some(&store)),
-            "default"
-        );
+        assert_eq!(resolved(&tm, Some(operator_page(None)), &store), "default");
     }
 
     #[test]
@@ -578,6 +740,6 @@ mod tests {
         let tm = TerminalManager::new();
         live(&tm, "t1", "default");
         assert_eq!(page_loads(&tm, None), vec![page("default", 1)]);
-        assert_eq!(pick_page_for_new_session(&tm, None), "default");
+        assert_eq!(pick_page_for_new_session(&tm, None).page_id(), "default");
     }
 }
