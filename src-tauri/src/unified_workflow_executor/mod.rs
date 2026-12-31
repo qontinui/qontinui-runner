@@ -65,6 +65,7 @@ mod canvas_panels;
 pub mod compensation;
 pub mod conditional_routing;
 pub mod convergence;
+mod cost_stop;
 pub mod deferred_feedback;
 mod evaluate_verification;
 // The output log's summary line and its verdict words, for the parser's tests

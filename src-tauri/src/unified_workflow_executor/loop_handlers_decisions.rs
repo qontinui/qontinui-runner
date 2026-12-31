@@ -1019,6 +1019,62 @@ mod nothing_checked_decision_tests {
         assert!(!compensation_applies(&cost_stop, &RollbackPolicy::LastGood));
     }
 
+    /// The same holds for a cost stop converted from the agentic verification
+    /// loop or the multi-agent pipeline. The control: without the reason, each
+    /// converted result is a refuted run.
+    #[test]
+    fn a_converted_cost_stop_compensates_nothing() {
+        use crate::agentic_verification::{
+            AgenticVerificationResult, ExecutionDAG, MultiAgentPipelineResult,
+        };
+        let converted = |reason: Option<String>| {
+            [
+                AgenticVerificationResult {
+                    iterations_run: 2,
+                    goal_achieved: false,
+                    unreachable: false,
+                    was_stopped: false,
+                    max_iterations_reached: false,
+                    iteration_results: Vec::new(),
+                    final_verdict: None,
+                    total_tokens: None,
+                    total_cost_usd: None,
+                    cost_stop_reason: reason.clone(),
+                }
+                .to_loop_result(),
+                MultiAgentPipelineResult {
+                    total_iterations: 2,
+                    goal_achieved: false,
+                    was_stopped: false,
+                    max_iterations_reached: false,
+                    subtree_results: Vec::new(),
+                    integration_result: None,
+                    agent_traces: Vec::new(),
+                    dag: ExecutionDAG {
+                        nodes: std::collections::HashMap::new(),
+                        roots: Vec::new(),
+                        levels: Vec::new(),
+                        subtrees: Vec::new(),
+                    },
+                    total_criteria: 3,
+                    passed_criteria: 1,
+                    total_tokens: 0,
+                    total_cost_usd: 0.0,
+                    cost_stop_reason: reason,
+                }
+                .to_loop_result(),
+            ]
+        };
+        for policy in [RollbackPolicy::Clean, RollbackPolicy::LastGood] {
+            for cost_stop in converted(Some("over budget".to_string())) {
+                assert!(!compensation_applies(&cost_stop, &policy));
+            }
+            for refuted in converted(None) {
+                assert!(compensation_applies(&refuted, &policy));
+            }
+        }
+    }
+
     /// The control: a refuted run does compensate under either policy, and
     /// does not when no policy is configured.
     #[test]
