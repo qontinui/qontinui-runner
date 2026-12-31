@@ -14,6 +14,7 @@ use tracing::{debug, info, warn};
 // resolve through the trait on the registry's `Arc<dyn …>` entries.
 use qontinui_runner_lib::observable_bridge::RunnerObservableBridge;
 
+use super::usage_meter::{SessionUsageMeter, SessionUsageTotals};
 use crate::doctor::DoctorHandle;
 use crate::findings::{
     Finding, FindingCategoryExt, FindingParser, FindingSeverityExt, ParsedFinding,
@@ -48,6 +49,8 @@ pub struct CliSessionOutput {
     /// event's `total_cost_usd`). `None` when the CLI did not report one —
     /// callers then fall back to a price-table estimate.
     pub total_cost_usd: Option<f64>,
+    /// The model that did most of the work, as the CLI reported it.
+    pub main_model: Option<String>,
     /// Blueprint telemetry (Phase 4): de-duplicated, order-preserving list of
     /// tool names the agentic session actually used.
     pub tools_used: Vec<String>,
@@ -55,6 +58,31 @@ pub struct CliSessionOutput {
     /// tool-policy (0 or 1 today; Vec keeps it future-proof).
     pub tools_rejected: Vec<String>,
 }
+
+impl CliSessionOutput {
+    /// An output with its usage fields taken from the meter's totals, and no
+    /// injected steps or tool telemetry.
+    fn with_usage(success: bool, output: String, totals: Option<SessionUsageTotals>) -> Self {
+        let usage = totals.as_ref().map(|t| t.usage);
+        Self {
+            success,
+            output,
+            injected_steps: Vec::new(),
+            input_tokens: usage.map(|u| u.input),
+            output_tokens: usage.map(|u| u.output),
+            cache_creation_tokens: usage.map(|u| u.cache_creation),
+            cache_read_tokens: usage.map(|u| u.cache_read),
+            total_cost_usd: usage.and_then(|u| u.total_cost_usd),
+            main_model: totals.and_then(|t| t.main_model),
+            tools_used: Vec::new(),
+            tools_rejected: Vec::new(),
+        }
+    }
+}
+
+/// How long an ended interactive session's stdout may take to drain before its
+/// usage is read anyway.
+const INTERACTIVE_USAGE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Output from a CLI session with retry, including token usage data.
 pub struct CliSessionRetryOutput {
@@ -72,6 +100,8 @@ pub struct CliSessionRetryOutput {
     pub cache_read_tokens: Option<u64>,
     /// CLI-reported session cost (see [`CliSessionOutput::total_cost_usd`]).
     pub total_cost_usd: Option<f64>,
+    /// See [`CliSessionOutput::main_model`].
+    pub main_model: Option<String>,
     /// Blueprint telemetry (Phase 4): de-duplicated tool names used.
     pub tools_used: Vec<String>,
     /// Blueprint telemetry (Phase 4): tool names rejected by a FailNode policy.
@@ -309,55 +339,16 @@ fn push_tool_used(acc: &mut Vec<String>, tool_name: &str) {
     }
 }
 
-/// Token usage and reported cost carried by a Claude CLI stream-json
-/// `result` event — the end-of-session summary line.
-///
-/// The token counts are the `usage` object, read through the one stream-json
-/// usage shape ([`crate::claude_protocol::types::UsageInfo`]); the cost is the
-/// event's own `total_cost_usd`, which is what the CLI bills the session at.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub struct StreamJsonUsage {
-    pub input: u64,
-    pub output: u64,
-    /// `usage.cache_creation_input_tokens` (0 when absent).
-    pub cache_creation: u64,
-    /// `usage.cache_read_input_tokens` (0 when absent).
-    pub cache_read: u64,
-    /// `total_cost_usd`, when the CLI reported a finite, non-negative value.
-    /// `None` is "not reported", never "free".
-    pub total_cost_usd: Option<f64>,
-}
-
-/// Extract token usage (all four counters) and the reported session cost from
-/// a Claude CLI stream-json `result` message.
-///
-/// Returns `None` for any other line, and for a `result` line that carries no
-/// `usage.input_tokens` / `usage.output_tokens` (the two counters every
-/// result reports — without them there is nothing to record).
-fn extract_usage_from_stream_json(json_line: &str) -> Option<StreamJsonUsage> {
-    let parsed: serde_json::Value = serde_json::from_str(json_line).ok()?;
-    if parsed.get("type")?.as_str()? != "result" {
+/// The `result` frame on this stdout line, if it is one.
+fn result_frame(line: &str) -> Option<crate::claude_protocol::types::ResultMessage> {
+    // Most lines are not; do not decode them twice.
+    if !line.contains("\"result\"") {
         return None;
     }
-    // Usage can be at result.usage (object result) or top-level usage
-    let nested_result = parsed.get("result").filter(|r| r.is_object());
-    let usage_value = nested_result
-        .and_then(|r| r.get("usage"))
-        .or_else(|| parsed.get("usage"))?;
-    let usage: crate::claude_protocol::types::UsageInfo =
-        serde_json::from_value(usage_value.clone()).ok()?;
-    let total_cost_usd = parsed
-        .get("total_cost_usd")
-        .or_else(|| nested_result.and_then(|r| r.get("total_cost_usd")))
-        .and_then(|v| v.as_f64())
-        .filter(|c| c.is_finite() && *c >= 0.0);
-    Some(StreamJsonUsage {
-        input: usage.input_tokens?,
-        output: usage.output_tokens?,
-        cache_creation: usage.cache_creation_input_tokens.unwrap_or(0),
-        cache_read: usage.cache_read_input_tokens.unwrap_or(0),
-        total_cost_usd,
-    })
+    match crate::claude_protocol::codec::decode_message(line) {
+        Ok(crate::claude_protocol::types::ClaudeOutputMessage::Result(result)) => Some(result),
+        _ => None,
+    }
 }
 
 /// Extract text from Claude CLI stream-json output line
@@ -1101,7 +1092,7 @@ fn run_claude_session_inline(
     };
 
     // Shared token usage buffer — survives stdout thread join timeout
-    let shared_usage: Arc<std::sync::Mutex<Option<StreamJsonUsage>>> =
+    let shared_usage: Arc<std::sync::Mutex<Option<SessionUsageTotals>>> =
         Arc::new(std::sync::Mutex::new(None));
     let shared_usage_for_thread = shared_usage.clone();
 
@@ -1136,8 +1127,9 @@ fn run_claude_session_inline(
             None
         };
 
-        // Track token usage from the CLI result message
-        let mut session_usage: Option<StreamJsonUsage> = None;
+        // Track token usage from the CLI's result messages: one per turn, and
+        // background work can add one after the turn that looked final.
+        let mut usage_meter = SessionUsageMeter::new();
 
         // Buffer to accumulate text until we have complete lines for finding/progress parsing.
         // Stream-json sends partial text chunks (content_block_delta), so markers like
@@ -1148,14 +1140,11 @@ fn run_claude_session_inline(
         if let Some(stdout) = stdout {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
-                // Extract token usage from result message (comes at end of session)
-                if session_usage.is_none() {
-                    if let Some(usage) = extract_usage_from_stream_json(&line) {
-                        session_usage = Some(usage);
-                        // Sync to shared buffer so usage survives thread join timeout
-                        if let Ok(mut shared) = shared_usage_for_thread.lock() {
-                            *shared = Some(usage);
-                        }
+                if let Some(result) = result_frame(&line) {
+                    usage_meter.observe(&result);
+                    // Sync to shared buffer so usage survives thread join timeout
+                    if let Ok(mut shared) = shared_usage_for_thread.lock() {
+                        *shared = usage_meter.totals();
                     }
                 }
 
@@ -1322,7 +1311,7 @@ fn run_claude_session_inline(
             *buf = all_text.clone();
         }
 
-        (all_text, session_usage)
+        (all_text, usage_meter.totals())
     });
 
     // Finding processor thread - stores findings in DB and emits events
@@ -2246,7 +2235,7 @@ fn run_claude_session_inline(
     // On Windows the handle close above should make this return immediately, but
     // the timeout acts as a safety net.
     let (all_output, cli_token_usage) = {
-        let (join_tx, join_rx) = mpsc::channel::<(String, Option<StreamJsonUsage>)>();
+        let (join_tx, join_rx) = mpsc::channel::<(String, Option<SessionUsageTotals>)>();
         let _ = thread::spawn(move || {
             let result = stdout_handle
                 .join()
@@ -2266,7 +2255,7 @@ fn run_claude_session_inline(
                     .lock()
                     .map(|s| s.clone())
                     .unwrap_or_default();
-                let usage = shared_usage.lock().ok().and_then(|u| *u);
+                let usage = shared_usage.lock().ok().and_then(|u| u.clone());
                 (text, usage)
             }
         }
@@ -2436,7 +2425,7 @@ fn run_claude_session_inline(
         }));
     }
 
-    if let Some(usage) = cli_token_usage {
+    if let Some(usage) = cli_token_usage.as_ref().map(|t| t.usage) {
         info!(
             "Session {} token usage: input={}, output={}, cache_create={}, cache_read={}, total={}, reported_cost_usd={:?}",
             session_id,
@@ -2482,16 +2471,10 @@ fn run_claude_session_inline(
     let tools_used_final: Vec<String> = tools_used.lock().map(|v| v.clone()).unwrap_or_default();
 
     Ok(CliSessionOutput {
-        success,
-        output: all_output,
         injected_steps,
-        input_tokens: cli_token_usage.map(|u| u.input),
-        output_tokens: cli_token_usage.map(|u| u.output),
-        cache_creation_tokens: cli_token_usage.map(|u| u.cache_creation),
-        cache_read_tokens: cli_token_usage.map(|u| u.cache_read),
-        total_cost_usd: cli_token_usage.and_then(|u| u.total_cost_usd),
         tools_used: tools_used_final,
         tools_rejected,
+        ..CliSessionOutput::with_usage(success, all_output, cli_token_usage)
     })
 }
 
@@ -2563,6 +2546,7 @@ pub fn run_claude_session_with_retry(
                 cache_creation_tokens: result.cache_creation_tokens,
                 cache_read_tokens: result.cache_read_tokens,
                 total_cost_usd: result.total_cost_usd,
+                main_model: result.main_model,
                 tools_used: result.tools_used,
                 tools_rejected: result.tools_rejected,
             });
@@ -2632,6 +2616,7 @@ pub fn run_claude_session_with_retry(
                     cache_creation_tokens: cli_output.cache_creation_tokens,
                     cache_read_tokens: cli_output.cache_read_tokens,
                     total_cost_usd: cli_output.total_cost_usd,
+                    main_model: cli_output.main_model,
                     tools_used: cli_output.tools_used,
                     tools_rejected: cli_output.tools_rejected,
                 });
@@ -2830,19 +2815,9 @@ pub fn run_claude_session_interactive(
         output.len()
     );
 
-    // Note: Step injection and token tracking not implemented for interactive sessions yet
-    Ok(CliSessionOutput {
-        success,
-        output,
-        injected_steps: Vec::new(),
-        input_tokens: None,
-        output_tokens: None,
-        cache_creation_tokens: None,
-        cache_read_tokens: None,
-        total_cost_usd: None,
-        tools_used: Vec::new(),
-        tools_rejected: Vec::new(),
-    })
+    // Note: Step injection is not implemented for interactive sessions yet
+    let usage = session.final_usage_totals(INTERACTIVE_USAGE_WAIT);
+    Ok(CliSessionOutput::with_usage(success, output, usage))
 }
 
 /// Run an interactive Claude CLI session with retry support.
@@ -2902,6 +2877,7 @@ pub fn run_claude_session_interactive_with_retry(
                 cache_creation_tokens: result.cache_creation_tokens,
                 cache_read_tokens: result.cache_read_tokens,
                 total_cost_usd: result.total_cost_usd,
+                main_model: result.main_model,
                 tools_used: result.tools_used,
                 tools_rejected: result.tools_rejected,
             });
@@ -2964,6 +2940,7 @@ pub fn run_claude_session_interactive_with_retry(
                     cache_creation_tokens: cli_output.cache_creation_tokens,
                     cache_read_tokens: cli_output.cache_read_tokens,
                     total_cost_usd: cli_output.total_cost_usd,
+                    main_model: cli_output.main_model,
                     tools_used: cli_output.tools_used,
                     tools_rejected: cli_output.tools_rejected,
                 });
@@ -3030,33 +3007,47 @@ pub fn run_claude_session_interactive_with_retry(
 
 #[cfg(test)]
 mod usage_extraction_tests {
-    use super::{extract_usage_from_stream_json, StreamJsonUsage};
+    use super::*;
 
     /// A recorded `claude -p --output-format stream-json --verbose` session:
     /// init, three assistant messages (two sharing one API message id, as the
     /// CLI emits them per content block), a tool result, and the terminal
     /// `result` event that carries the session totals.
     const RECORDED_SESSION: &str = include_str!("fixtures/stream_json_session_with_cache.jsonl");
+    const TWO_TURNS: &str =
+        include_str!("../../tests/fixtures/cli_protocol/claude/2.1.358/two_turns.ndjson");
 
-    /// What the stdout loop in `run_claude_session_inline` does: the first
-    /// line that yields usage wins.
-    fn first_usage(transcript: &str) -> Option<StreamJsonUsage> {
-        transcript.lines().find_map(extract_usage_from_stream_json)
+    /// What the stdout loop in `run_claude_session_inline` does with the lines.
+    fn session_output(transcript: &str) -> CliSessionOutput {
+        let mut meter = SessionUsageMeter::new();
+        for result in transcript.lines().filter_map(result_frame) {
+            meter.observe(&result);
+        }
+        CliSessionOutput::with_usage(true, "out".to_string(), meter.totals())
+    }
+
+    fn fields(o: &CliSessionOutput) -> [Option<u64>; 4] {
+        [
+            o.input_tokens,
+            o.output_tokens,
+            o.cache_creation_tokens,
+            o.cache_read_tokens,
+        ]
     }
 
     #[test]
-    fn recorded_session_yields_all_four_counts_and_reported_cost() {
-        let usage = first_usage(RECORDED_SESSION).expect("the result event carries usage");
-        assert_eq!(
-            usage,
-            StreamJsonUsage {
-                input: 11,
-                output: 397,
-                cache_creation: 6402,
-                cache_read: 31002,
-                total_cost_usd: Some(0.03689355),
-            }
-        );
+    fn a_recorded_session_fills_every_usage_field() {
+        let o = session_output(RECORDED_SESSION);
+        assert_eq!(fields(&o), [Some(11), Some(397), Some(6402), Some(31002)]);
+        assert_eq!(o.total_cost_usd, Some(0.03689355));
+    }
+
+    #[test]
+    fn a_second_turn_is_counted() {
+        let o = session_output(TWO_TURNS);
+        assert_eq!(fields(&o), [Some(4), Some(12), Some(7184), Some(30941)]);
+        assert_eq!(o.total_cost_usd, Some(0.00175261));
+        assert_eq!(o.main_model.as_deref(), Some("claude-haiku-5-5"));
     }
 
     #[test]
@@ -3067,54 +3058,16 @@ mod usage_extraction_tests {
             .lines()
             .filter(|l| !l.contains(r#""type":"result""#))
         {
-            assert_eq!(extract_usage_from_stream_json(line), None, "line: {line}");
+            assert!(result_frame(line).is_none(), "line: {line}");
         }
     }
 
     #[test]
-    fn missing_cache_counters_read_as_zero_and_missing_cost_as_none() {
-        let line = r#"{"type":"result","subtype":"success","usage":{"input_tokens":120,"output_tokens":30}}"#;
-        assert_eq!(
-            extract_usage_from_stream_json(line),
-            Some(StreamJsonUsage {
-                input: 120,
-                output: 30,
-                cache_creation: 0,
-                cache_read: 0,
-                total_cost_usd: None,
-            })
-        );
-    }
-
-    #[test]
-    fn nested_object_result_usage_and_cost_are_read() {
-        let line = r#"{"type":"result","result":{"usage":{"input_tokens":5,"output_tokens":6,"cache_read_input_tokens":7},"total_cost_usd":0.0002}}"#;
-        assert_eq!(
-            extract_usage_from_stream_json(line),
-            Some(StreamJsonUsage {
-                input: 5,
-                output: 6,
-                cache_creation: 0,
-                cache_read: 7,
-                total_cost_usd: Some(0.0002),
-            })
-        );
-    }
-
-    #[test]
-    fn a_negative_reported_cost_is_not_a_cost() {
-        let line = r#"{"type":"result","total_cost_usd":-1.0,"usage":{"input_tokens":1,"output_tokens":1}}"#;
-        assert_eq!(
-            extract_usage_from_stream_json(line).and_then(|u| u.total_cost_usd),
-            None
-        );
-    }
-
-    #[test]
-    fn a_result_without_token_counts_yields_nothing() {
-        let line =
-            r#"{"type":"result","total_cost_usd":0.5,"usage":{"cache_read_input_tokens":9}}"#;
-        assert_eq!(extract_usage_from_stream_json(line), None);
+    fn a_session_that_reported_nothing_has_no_usage() {
+        let o = CliSessionOutput::with_usage(true, "out".to_string(), None);
+        assert_eq!(fields(&o), [None; 4]);
+        assert_eq!(o.total_cost_usd, None);
+        assert_eq!(o.main_model, None);
     }
 }
 

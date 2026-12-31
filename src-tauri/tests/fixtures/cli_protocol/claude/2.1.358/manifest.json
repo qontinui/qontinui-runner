@@ -1,0 +1,36 @@
+{
+  "cli": "claude",
+  "cli_version": "2.1.358",
+  "recorded": "2026-12-31",
+  "host_os": "linux",
+  "redaction": "uuids -> 00000000-0000-4000-8000-00000000000N (consistent per scenario across stdout/stdin); cwd -> /redacted/cwd; config dir -> /redacted/config; other home paths -> /redacted/path; run dir -> /redacted/run; usage scope ids -> redacted; thinking signatures -> redacted; pid -> 0; toolu_/msg_/req_ ids -> *_redacted_NN. Otherwise byte-for-byte CLI stdout.",
+  "scenarios": {
+    "two_turns": {
+      "stdout": "two_turns.ndjson",
+      "stdin": "two_turns.stdin.ndjson",
+      "argv": [
+        "-p",
+        "--output-format",
+        "stream-json",
+        "--input-format",
+        "stream-json",
+        "--verbose",
+        "--session-id",
+        "00000000-0000-4000-8000-000000000001",
+        "--model",
+        "haiku",
+        "--setting-sources",
+        "user,project",
+        "--strict-mcp-config"
+      ],
+      "extra_env": {},
+      "exit_code": 0,
+      "killed_by_probe_watchdog": false,
+      "probe_watchdog_secs": 100.0,
+      "control_requests_received": [],
+      "write_target_created": false,
+      "stderr": "",
+      "note": "Two user messages in one process; the second was sent after the first result. total_cost_usd and modelUsage of result 2 include result 1, usage does not."
+    }
+  }
+}

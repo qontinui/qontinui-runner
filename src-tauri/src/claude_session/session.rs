@@ -234,6 +234,8 @@ pub struct ClaudeSession {
     stop_heartbeat: Option<mpsc::Sender<()>>,
     /// Handle to the stdout reader thread.
     stdout_join: Mutex<Option<thread::JoinHandle<String>>>,
+    /// The CLI's usage totals, published by the stdout reader.
+    usage_totals: dispatcher::SharedUsageTotals,
     /// Handle to the stderr reader thread.
     stderr_join: Mutex<Option<thread::JoinHandle<String>>>,
     /// Handle to the heartbeat thread.
@@ -316,6 +318,25 @@ fn spawn_failure(
         crate::terminal::spawn_refusal::SpawnFailure::after_child(message)
     } else {
         crate::terminal::spawn_refusal::SpawnFailure::before_child(message)
+    }
+}
+
+/// Wait for the thread in `slot` to end, without joining it; `false` when it
+/// is still running at `timeout`. An empty slot is a thread already joined.
+fn wait_for_thread_end<T>(slot: &Mutex<Option<thread::JoinHandle<T>>>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let ended = slot
+            .lock()
+            .map(|h| h.as_ref().is_none_or(|h| h.is_finished()))
+            .unwrap_or(false);
+        if ended {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -932,11 +953,14 @@ impl ClaudeSession {
         // claude-shaped, Phase 8).
         let frame_ledger_key = session_id.to_string();
         let permissions_for_stdout = permissions.clone();
+        let usage_totals = dispatcher::SharedUsageTotals::default();
+        let usage_totals_for_stdout = usage_totals.clone();
 
         let stdout_handle = thread::spawn(move || {
             let mut all_text = String::new();
             let mut line_buffer = String::new();
-            let mut frame_ledger = dispatcher::FrameLedger::new(frame_ledger_key);
+            let mut frame_ledger = dispatcher::FrameLedger::new(frame_ledger_key)
+                .with_published_usage(usage_totals_for_stdout);
 
             let mut finding_parser = if finding_ctx_for_stdout.is_some() {
                 Some(FindingParser::new())
@@ -1604,6 +1628,7 @@ impl ClaudeSession {
             has_output,
             stop_heartbeat: Some(stop_tx),
             stdout_join: Mutex::new(Some(stdout_handle)),
+            usage_totals,
             stderr_join: Mutex::new(Some(stderr_handle)),
             heartbeat_join: Mutex::new(Some(heartbeat_handle)),
             finding_join: Mutex::new(Some(finding_handle)),
@@ -1949,6 +1974,26 @@ impl ClaudeSession {
 
             thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// The CLI's usage totals, once its stdout has been read to the end.
+    ///
+    /// The session closes when the CLI process exits, which can be before the
+    /// reader has taken the last `result` out of the pipe. This waits for the
+    /// reader up to `timeout` (a child that inherited the pipe can hold it
+    /// open for ever), then answers what was published by then.
+    pub fn final_usage_totals(
+        &self,
+        timeout: Duration,
+    ) -> Option<super::usage_meter::SessionUsageTotals> {
+        let ended = wait_for_thread_end(&self.stdout_join, timeout);
+        if !ended {
+            warn!(
+                "Session {}: stdout still open {:?} after the CLI ended; its usage totals may miss a late result",
+                self.session_id, timeout
+            );
+        }
+        self.usage_totals.lock().ok().and_then(|t| t.clone())
     }
 
     /// Flush any unpersisted accumulated output to `output_log` WITHOUT
@@ -2762,6 +2807,21 @@ fn commit_restart(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn waiting_for_a_reader_thread_is_bounded() {
+        use super::wait_for_thread_end;
+        use std::sync::{mpsc, Mutex};
+        use std::time::Duration;
+        let (tx, rx) = mpsc::channel::<()>();
+        let slot = Mutex::new(Some(std::thread::spawn(move || {
+            let _ = rx.recv();
+        })));
+        assert!(!wait_for_thread_end(&slot, Duration::from_millis(60)));
+        drop(tx);
+        assert!(wait_for_thread_end(&slot, Duration::from_secs(10)));
+        assert!(wait_for_thread_end::<()>(&Mutex::new(None), Duration::ZERO));
+    }
+
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 

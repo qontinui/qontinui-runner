@@ -192,6 +192,15 @@ fn lenient_bool<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Erro
     Ok(serde_json::Value::deserialize(d)?.as_bool())
 }
 
+/// Any typed value, or `None` when the frame carries something else there.
+fn lenient_typed<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).ok())
+}
+
 fn lenient_u16<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
     Ok(lenient_i64(d)?.and_then(|n| u16::try_from(n).ok()))
 }
@@ -407,8 +416,35 @@ pub struct ResultMessage {
     pub error: Option<String>,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// THIS turn's main-loop tokens, subagents excluded.
+    #[serde(default, deserialize_with = "lenient_typed")]
+    pub usage: Option<UsageInfo>,
+    /// The CLI process's running cost so far, NOT this turn's. Read it through
+    /// `claude_session::usage_meter`, which knows when the total restarts.
+    #[serde(default, deserialize_with = "lenient_typed")]
+    pub total_cost_usd: Option<f64>,
+    /// Running totals per model, subagents included; same span as
+    /// `total_cost_usd`.
+    #[serde(default, rename = "modelUsage", deserialize_with = "lenient_typed")]
+    pub model_usage: Option<std::collections::BTreeMap<String, ModelUsage>>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// One model's entry in a `result` frame's `modelUsage`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelUsage {
+    #[serde(default, deserialize_with = "lenient_typed")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "lenient_typed")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "lenient_typed")]
+    pub cache_creation_input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "lenient_typed")]
+    pub cache_read_input_tokens: Option<u64>,
+    #[serde(default, rename = "costUSD", deserialize_with = "lenient_typed")]
+    pub cost_usd: Option<f64>,
 }
 
 /// The `result` field can be either a string (interactive mode) or a structured
@@ -426,7 +462,7 @@ pub enum ResultField {
 pub struct ResultContent {
     #[serde(default)]
     pub content: Option<Vec<ContentBlock>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_typed")]
     pub usage: Option<UsageInfo>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -496,8 +532,7 @@ impl ResultMessage {
 /// Usage information — the ONE stream-json `usage` shape.
 ///
 /// Read both from an assistant message's `message.usage` and from the
-/// terminal `result` event's `usage` (see
-/// `claude_session::runner::extract_usage_from_stream_json`). The two prompt
+/// `result` event's `usage` (see `claude_session::usage_meter`). The two prompt
 /// cache counters are billed separately from `input_tokens`, at rates that
 /// differ from the base input price (and, for cache writes, by cache TTL), so
 /// a reader that drops them under-counts every cached call.

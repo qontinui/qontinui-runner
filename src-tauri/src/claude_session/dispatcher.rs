@@ -24,7 +24,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tauri::{Emitter, Manager};
 use tracing::{debug, info, trace, warn};
@@ -41,6 +41,7 @@ use crate::workflow_state::{ParsedProgress, ProgressParser};
 
 use super::permission::PermissionBroker;
 use super::state::{SessionState, SessionStateTracker};
+use super::usage_meter::{SessionUsageMeter, SessionUsageTotals};
 use super::writer::StdinWriter;
 
 // ============================================================================
@@ -66,7 +67,15 @@ pub struct FrameLedger {
     /// The CLI has sent at least one `session_state_changed`: from then on
     /// `idle`, not `result`, ends the turn.
     state_events_seen: bool,
+    /// Reads every `result`, whatever state the session is in: background
+    /// work can report one after the turn that looked final.
+    usage: SessionUsageMeter,
+    /// Where the session reads the meter's totals.
+    published_usage: SharedUsageTotals,
 }
+
+/// The latest usage totals of a session, written by its stdout reader.
+pub type SharedUsageTotals = Arc<Mutex<Option<SessionUsageTotals>>>;
 
 impl FrameLedger {
     pub fn new(session_key: impl Into<String>) -> Self {
@@ -76,7 +85,15 @@ impl FrameLedger {
             pending_error_code: None,
             cli_state: None,
             state_events_seen: false,
+            usage: SessionUsageMeter::new(),
+            published_usage: SharedUsageTotals::default(),
         }
+    }
+
+    /// Publish the usage totals to `handle` after every `result`.
+    pub fn with_published_usage(mut self, handle: SharedUsageTotals) -> Self {
+        self.published_usage = handle;
+        self
     }
 
     /// The failure-store key.
@@ -242,6 +259,10 @@ pub fn observe_frame(
         }
         ClaudeOutputMessage::Result(result) => {
             out.turn_ended = true;
+            ledger.usage.observe(result);
+            if let Ok(mut published) = ledger.published_usage.lock() {
+                *published = ledger.usage.totals();
+            }
             let error_code = ledger.pending_error_code.take();
             let success = result.is_success();
             info!("Received result message (success={})", success);
@@ -1203,6 +1224,30 @@ mod tests {
     use crate::session::failure::classify;
     use crate::session::failure_recovery::{RecoveryTarget, StructuredRestart};
     use qontinui_types::cli_session::{FailureConfidence, FailureEvidenceSource, FailureKind};
+
+    /// Background work can report a `result` after the one that made the
+    /// session Ready; its spend is published too.
+    #[test]
+    fn a_result_after_ready_is_published() {
+        let handle = SharedUsageTotals::default();
+        let mut ledger =
+            FrameLedger::new("dispatcher-test-usage").with_published_usage(handle.clone());
+        let tracker = SessionStateTracker::new();
+        tracker.transition(SessionState::Initializing).unwrap();
+        tracker.transition(SessionState::Ready).unwrap();
+        tracker.transition(SessionState::Processing).unwrap();
+        let mut costs = Vec::new();
+        for cost in ["0.25", "0.40"] {
+            let line = format!(
+                r#"{{"type":"result","subtype":"success","session_id":"s","total_cost_usd":{cost},"modelUsage":{{"m":{{"inputTokens":3,"outputTokens":2,"costUSD":{cost}}}}}}}"#
+            );
+            let msg = decode_message(&line).unwrap();
+            observe_frame(&mut ledger, &msg, line.len(), &tracker);
+            assert_eq!(tracker.get(), SessionState::Ready);
+            costs.push(handle.lock().unwrap().clone().unwrap().usage.total_cost_usd);
+        }
+        assert_eq!(costs, vec![Some(0.25), Some(0.40)]);
+    }
 
     fn fixture_dir() -> std::path::PathBuf {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))

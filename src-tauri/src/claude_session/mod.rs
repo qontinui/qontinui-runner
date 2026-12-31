@@ -25,6 +25,7 @@ pub mod spawn_preconditions;
 pub mod state;
 pub mod tool_policy_args;
 pub mod trust_gate;
+pub mod usage_meter;
 pub mod worker_message;
 pub mod workspace_trust;
 pub mod writer;
