@@ -59,10 +59,12 @@ pub(crate) struct LimitStop {
     /// The error entry's `uuid`. One stop is one entry, so this is the key a
     /// caller dedups a continue on.
     pub entry_uuid: String,
-    /// `quotaLimits.resetsAt`, converted from seconds to milliseconds since the
-    /// epoch. `None` when the entry carries no usable reset time.
+    /// `quotaLimits.resetsAt`, else the same field in
+    /// `apiErrorParams.rate_limit_info`, converted from seconds to milliseconds
+    /// since the epoch. `None` when the entry carries no usable reset time.
     pub resets_at_ms: Option<i64>,
-    /// `quotaLimits.rateLimitType` (`seven_day`, `five_hour`, …), as written.
+    /// `quotaLimits.rateLimitType` (`seven_day`, `five_hour`, …), as written,
+    /// else the same field in `apiErrorParams.rate_limit_info`.
     pub rate_limit_type: Option<String>,
     /// The error entry's own `timestamp` (RFC 3339), in milliseconds since
     /// the epoch: when the session stopped. `None` when absent or unparseable.
@@ -1078,6 +1080,8 @@ mod tests {
     #[test]
     fn a_fractional_reset_time_truncates_and_a_non_numeric_one_is_absent() {
         let mut entry = seven_day_error_entry();
+        // Unusable, so the fraction below can only come from `quotaLimits`.
+        entry["apiErrorParams"]["rate_limit_info"]["resetsAt"] = Value::String("soon".to_string());
         entry["quotaLimits"]["resetsAt"] = serde_json::json!(1_793_736_000.7);
         assert!(matches!(
             read(&format!("{entry}\n")),
@@ -1087,7 +1091,6 @@ mod tests {
             })
         ));
         entry["quotaLimits"]["resetsAt"] = Value::String("soon".to_string());
-        entry["apiErrorParams"]["rate_limit_info"]["resetsAt"] = Value::String("soon".to_string());
         assert!(matches!(
             read(&format!("{entry}\n")),
             LimitStopRead::Stopped(LimitStop {
