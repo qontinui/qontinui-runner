@@ -416,6 +416,12 @@ describe("decideReconnectOutcome (P1 null → abort-restore)", () => {
 describe("decideColdResume (P1 liveness gate before cold respawn)", () => {
   it("respawns only when the id is definitively not live", () => {
     expect(decideColdResume(new Set(["other"]), "sess-1")).toBe("respawn");
+  });
+
+  it("does not type a resume the runner is running itself, and does not call it live", () => {
+    const ids = Object.assign(new Set(["moving", "live"]), { respawning: new Set(["moving"]) });
+    expect(decideColdResume(ids, "moving")).toBe("skip-unknown");
+    expect(decideColdResume(ids, "live")).toBe("skip-alive");
     expect(decideColdResume(new Set(), "sess-1")).toBe("respawn");
   });
 
