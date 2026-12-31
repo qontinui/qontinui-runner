@@ -333,13 +333,22 @@ fn a_submodule_at_a_commit_nobody_has() {
 }
 
 #[test]
-fn a_submodule_that_is_not_checked_out_holds_nothing() {
+fn a_submodule_that_is_not_checked_out_holds_only_what_was_put_there() {
     let world = World::new();
     let (tree, _) = with_a_module(&world);
     let other = world.worktree("b");
     git(&other.path, &["reset", "-q", "--hard", "origin/a"]);
     let found = look_at(&world, &other);
     assert_eq!((found.only_here, found.unread), (vec![], vec![]));
+
+    // Git does not tell of it, and would remove it with the worktree.
+    write(&other.path.join("lib/mine"), "1");
+    assert_eq!(git(&other.path, &["status", "--porcelain"]), "");
+    let found = look_at(&world, &other);
+    assert_eq!(found.only_here, []);
+    let expected = "lib is not checked out, and there are files in it";
+    assert!(found.unread[0].ends_with(expected), "{:?}", found.unread);
+    assert_eq!(found.unread.len(), 1);
     drop(tree);
 }
 
