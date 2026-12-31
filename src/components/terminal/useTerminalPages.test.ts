@@ -296,6 +296,14 @@ describe("computeVisiblePages (default-tab visibility)", () => {
     expect(out.map((p) => p.id)).toEqual(["default"]);
   });
 
+  it("keeps an active 'default' visible until occupancy is known", () => {
+    const ids = (activeUntilKnown: string | null) =>
+      computeVisiblePages([OP_A, DEFAULT], new Set(), activeUntilKnown).map((p) => p.id);
+    expect(ids("default")).toEqual(["op-a", "default"]);
+    expect(ids("op-a")).toEqual(["op-a"]);
+    expect(ids(null)).toEqual(["op-a"]);
+  });
+
   it("active-page fallback: hiding an active empty default leaves a visible page to activate", () => {
     // The hook's normalize-active effect activates visiblePages[0] when the
     // active id has no visible tab. With default active+hidden, the first
