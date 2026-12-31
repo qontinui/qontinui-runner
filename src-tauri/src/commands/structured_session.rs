@@ -126,6 +126,7 @@ fn structured_record(
         pane_native_terminal: None,
         gate_dispatched_at: None,
         resume_flags: None,
+        migrated_at: None,
         // A structured launch is never a `/clear` adoption of another session.
         adopted_from: None,
         last_session_start_at: None,

@@ -725,7 +725,7 @@ const BARE_STOP_MENU: &str = "\
 /// Mutation checks: dropping `stand_down_on_limit` from `CATCH_UP_WAIT`, or
 /// the limit check from `idle_step`, fails the `LimitShown` assertions;
 /// dropping `limit_menu_stop` from `screen_shows_limit_stop` (round-21 R1)
-/// fails the bare-stop one; applying it to `IdleWait::NUDGE` fails the last
+/// fails the quoted-marker one; applying it to `IdleWait::NUDGE` fails the last
 /// two.
 #[test]
 fn the_catch_up_stands_down_on_a_usage_limit_stop() {
@@ -741,8 +741,7 @@ fn the_catch_up_stands_down_on_a_usage_limit_stop() {
         am::idle_step(scr(LIMIT_WAIT), &mut debounce, CATCH_UP_WAIT),
         am::IdleStep::LimitShown
     );
-    // Round-21 R1: the bare-"Stop" menu the scanner fires on, which
-    // `shows_rate_limit_menu` (it needs the full option text) does not admit.
+    // Round-21 R1: the bare-"Stop" menu the scanner fires on.
     let bare = scr(BARE_STOP_MENU);
     assert_eq!(
         crate::terminal::usage_limit::window_indicates_usage_limit(
@@ -752,9 +751,22 @@ fn the_catch_up_stands_down_on_a_usage_limit_stop() {
         Some("rate-limit menu: stop"),
         "the scanner fires on it"
     );
-    assert!(!crate::terminal::limit_reset::shows_rate_limit_menu(&bare));
+    assert!(crate::terminal::limit_reset::shows_rate_limit_menu(&bare));
     assert_eq!(
         am::idle_step(bare.clone(), &mut debounce, CATCH_UP_WAIT),
+        am::IdleStep::LimitShown
+    );
+    // Output far above the menu quotes the busy marker: the menu reader refuses
+    // the whole screen, and the stop is still read off the bottom rows.
+    let quoted = scr(&format!(
+        "● press esc to interrupt it\n{}{BARE_STOP_MENU}",
+        "output\n".repeat(20)
+    ));
+    assert!(!crate::terminal::limit_reset::shows_rate_limit_menu(
+        &quoted
+    ));
+    assert_eq!(
+        am::idle_step(quoted, &mut debounce, CATCH_UP_WAIT),
         am::IdleStep::LimitShown
     );
     assert!(matches!(

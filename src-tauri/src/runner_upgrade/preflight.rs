@@ -1915,6 +1915,7 @@ pub(crate) mod tests {
             pane_native_terminal: None,
             gate_dispatched_at: None,
             resume_flags: None,
+            migrated_at: None,
         }
     }
 

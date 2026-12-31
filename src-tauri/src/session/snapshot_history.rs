@@ -1067,6 +1067,7 @@ mod tests {
     fn snapshot_session_projects_registry_record() {
         let rec = TerminalSessionRecord {
             resume_flags: None,
+            migrated_at: None,
             claude_session_id: "sess-1".to_string(),
             config_dir: Some("C:/cfg".to_string()),
             working_dir: Some("D:/repo".to_string()),
@@ -1146,6 +1147,7 @@ mod tests {
     fn probe_rec(id: &str, confirmed: bool) -> TerminalSessionRecord {
         TerminalSessionRecord {
             resume_flags: None,
+            migrated_at: None,
             claude_session_id: id.to_string(),
             config_dir: Some("C:/cfg".to_string()),
             working_dir: Some("D:/repo".to_string()),
