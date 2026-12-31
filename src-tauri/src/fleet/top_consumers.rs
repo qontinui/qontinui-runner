@@ -381,7 +381,19 @@ pub(crate) fn parse_proc_stat_btime(stat: &str) -> Option<i64> {
         .and_then(|v| v.trim().parse().ok())
 }
 
+/// Open a `/proc/<pid>` directory and return a path that goes through the open
+/// handle. The handle stays bound to the process it was opened for: once that
+/// process is gone, reads through it fail, even if the pid has been reused.
+#[cfg(target_os = "linux")]
+fn pin_proc_dir(dir: &std::path::Path) -> Option<(std::fs::File, std::path::PathBuf)> {
+    use std::os::fd::AsRawFd;
+    let handle = std::fs::File::open(dir).ok()?;
+    let path = std::path::PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+    Some((handle, path))
+}
+
 /// Read one `/proc/<pid>` directory (or `/proc/self`). `None` = unreadable.
+/// Every read goes through one pinned handle, so a row never mixes two processes.
 #[cfg(target_os = "linux")]
 pub(crate) fn read_proc_dir(
     dir: &std::path::Path,
@@ -389,6 +401,7 @@ pub(crate) fn read_proc_dir(
     boot_secs: Option<i64>,
     clk_tck: Option<u64>,
 ) -> Option<ConsumerEntry> {
+    let (_handle, dir) = pin_proc_dir(dir)?;
     let (comm, private_bytes) = parse_proc_status(&read_proc_lossy(&dir.join("status"))?)?;
     let exe = std::fs::read_link(dir.join("exe")).ok();
     let name = proc_image_name(
@@ -634,6 +647,34 @@ mod tests {
 
         let broken = [me(), Err(std::io::Error::other("readdir failed"))];
         assert_eq!(walk_proc(broken.into_iter(), None, None), None);
+    }
+
+    /// A pinned `/proc/<pid>` reads its own process while that lives and nothing
+    /// after it is reaped, so a reused pid cannot supply the rest of a row.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_pinned_proc_dir_dies_with_its_process() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep");
+        let dir = std::path::PathBuf::from(format!("/proc/{}", child.id()));
+        let pinned = pin_proc_dir(&dir);
+        let alive = pinned
+            .as_ref()
+            .and_then(|(_, path)| read_proc_lossy(&path.join("status")));
+        child.kill().expect("kill");
+        child.wait().expect("reap");
+        let (_handle, path) = pinned.expect("open the child's /proc directory");
+        assert!(alive.is_some(), "readable while the process lives");
+        // ESRCH is the handle's answer. Reading by path says ENOENT here, and
+        // reads the wrong process once the pid is reused.
+        for file in ["status", "stat"] {
+            let err = std::fs::read(path.join(file)).expect_err("the process is gone");
+            assert_eq!(err.raw_os_error(), Some(libc::ESRCH), "{file}");
+        }
+        let err = std::fs::read_link(path.join("exe")).expect_err("the process is gone");
+        assert_eq!(err.raw_os_error(), Some(libc::ESRCH), "exe");
     }
 
     /// Allocate and TOUCH 320 MiB (nonzero bytes, so the pages are anonymous
