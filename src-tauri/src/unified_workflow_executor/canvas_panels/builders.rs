@@ -297,6 +297,50 @@ pub fn build_resource_dashboard(
     })
 }
 
+/// Build the Alert panel shown when the agentic verification loop exits.
+pub fn build_agentic_verification_exit_alert(
+    result: &crate::agentic_verification::AgenticVerificationResult,
+) -> Value {
+    let iterations = result.iterations_run;
+    // A cost stop left the last work unchecked, so an earlier verdict's
+    // confidence says nothing about it. A user's stop wins over a cost stop.
+    if let (false, Some(reason)) = (result.was_stopped, &result.cost_stop_reason) {
+        return json!({
+            "severity": "warning",
+            "message": format!(
+                "Stopped for cost: {}. The final result was not checked — {} iterations",
+                reason, iterations
+            ),
+        });
+    }
+
+    let (severity, reason) = if result.goal_achieved {
+        ("success", "Goal achieved")
+    } else if result.unreachable {
+        ("warning", "Goal unreachable")
+    } else if result.was_stopped {
+        ("warning", "Stopped by user")
+    } else if result.max_iterations_reached {
+        ("error", "Max iterations reached")
+    } else {
+        ("error", "Unknown")
+    };
+    let confidence_note = result
+        .final_verdict
+        .as_ref()
+        .map(|v| format!(" (confidence: {:.0}%)", v.confidence * 100.0))
+        .unwrap_or_default();
+
+    json!({
+        "severity": severity,
+        "message": format!("{}{} — {} iterations", reason, confidence_note, iterations),
+    })
+}
+
+/// What a cost stop leaves open and where its limit is set. It leads the
+/// outcome alert's details, for every loop that can stop for cost.
+const COST_STOP_DETAILS: &str = "The final result was not checked. Limits are under \"cost_budget\" in the runner's settings.json; a change applies to the next run. ";
+
 /// Build the Outcome Alert panel (Alert).
 pub fn build_outcome_alert(
     result: &LoopResult,
@@ -325,11 +369,17 @@ pub fn build_outcome_alert(
         // Nothing was checked, or a cost stop left the last fix unchecked.
         // That is unknown, not a failed check, so it
         // renders as a warning and is named from `summary()`.
+        let cost_details = if result.no_verification_steps {
+            ""
+        } else {
+            COST_STOP_DETAILS
+        };
         (
             "warning",
             result.summary(),
             format!(
-                "Duration: {} · {} AI session(s)",
+                "{}Duration: {} · {} AI session(s)",
+                cost_details,
                 format_duration(duration),
                 sessions
             ),
@@ -812,7 +862,10 @@ pub fn format_duration_pub(d: std::time::Duration) -> String {
 
 #[cfg(test)]
 mod outcome_alert_tests {
-    use super::build_outcome_alert;
+    use super::{build_agentic_verification_exit_alert, build_outcome_alert};
+    use crate::agentic_verification::{
+        AgenticVerificationResult, VerificationStatus, VerificationVerdict,
+    };
     use crate::unified_workflow_executor::types::LoopResult;
 
     fn loop_exit(verification_passed: bool, no_verification_steps: bool) -> LoopResult {
@@ -865,6 +918,98 @@ mod outcome_alert_tests {
             "STOPPED FOR COST after 1 iteration(s) - over budget"
         );
         assert_eq!(alert["severity"], "warning");
+        assert_eq!(
+            alert["details"],
+            "The final result was not checked. Limits are under \"cost_budget\" in the runner's settings.json; a change applies to the next run. Duration: 5.0s · 0 AI session(s)"
+        );
+    }
+
+    /// A run that checked nothing says so, not where the cost limits are.
+    #[test]
+    fn only_a_cost_stop_names_the_cost_limits() {
+        let nothing_checked = build_outcome_alert(
+            &loop_exit(false, true),
+            std::time::Duration::from_secs(5),
+            0,
+        );
+        assert_eq!(
+            nothing_checked["details"],
+            "Duration: 5.0s · 0 AI session(s)"
+        );
+    }
+
+    fn agentic_exit() -> AgenticVerificationResult {
+        AgenticVerificationResult {
+            iterations_run: 3,
+            goal_achieved: false,
+            unreachable: false,
+            was_stopped: false,
+            max_iterations_reached: false,
+            iteration_results: Vec::new(),
+            final_verdict: Some(VerificationVerdict {
+                status: VerificationStatus::Partial,
+                confidence: 0.4,
+                observations: "halfway".to_string(),
+                next_priority: None,
+                issues: vec![],
+                unreachable: false,
+                unreachable_reason: None,
+            }),
+            total_tokens: None,
+            total_cost_usd: None,
+            cost_stop_reason: None,
+        }
+    }
+
+    #[test]
+    fn an_agentic_cost_stop_is_announced_as_not_checked() {
+        let mut result = agentic_exit();
+        result.cost_stop_reason = Some("over budget".to_string());
+        let alert = build_agentic_verification_exit_alert(&result);
+        assert_eq!(
+            alert["message"],
+            "Stopped for cost: over budget. The final result was not checked — 3 iterations"
+        );
+        assert_eq!(alert["severity"], "warning");
+    }
+
+    /// Every other exit keeps its text and severity.
+    #[test]
+    fn the_other_agentic_exits_keep_their_alerts() {
+        type Set = fn(&mut AgenticVerificationResult);
+        let cases: [(Set, &str, &str); 5] = [
+            (
+                |r| r.goal_achieved = true,
+                "success",
+                "Goal achieved (confidence: 40%) — 3 iterations",
+            ),
+            (
+                |r| r.unreachable = true,
+                "warning",
+                "Goal unreachable (confidence: 40%) — 3 iterations",
+            ),
+            (
+                |r| {
+                    r.was_stopped = true;
+                    r.final_verdict = None;
+                },
+                "warning",
+                "Stopped by user — 3 iterations",
+            ),
+            (
+                |r| r.max_iterations_reached = true,
+                "error",
+                "Max iterations reached (confidence: 40%) — 3 iterations",
+            ),
+            (|_| {}, "error", "Unknown (confidence: 40%) — 3 iterations"),
+        ];
+        for (set, severity, message) in cases {
+            let mut result = agentic_exit();
+            set(&mut result);
+            let alert = build_agentic_verification_exit_alert(&result);
+            assert_eq!(alert["message"], message);
+            assert_eq!(alert["severity"], severity);
+        }
     }
 
     /// A stage stopped for cost before its verification loop ran has a result
