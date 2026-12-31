@@ -613,10 +613,10 @@ impl CanvasPanelManager {
             AgenticOutcome::Failed { error, .. } => {
                 format!("AI failed: {}", truncate_str(error, 80))
             }
-            AgenticOutcome::Error { error } => {
+            AgenticOutcome::Error { error, .. } => {
                 format!("AI error: {}", truncate_str(error, 80))
             }
-            AgenticOutcome::BudgetExceeded { reason } => {
+            AgenticOutcome::BudgetExceeded { reason, .. } => {
                 format!("AI budget exceeded: {}", truncate_str(reason, 80))
             }
             AgenticOutcome::Skipped => "AI phase skipped".to_string(),

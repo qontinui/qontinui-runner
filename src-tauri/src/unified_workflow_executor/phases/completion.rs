@@ -12,9 +12,8 @@ use crate::workflow_state::{CheckpointManager, StepCheckpoint};
 use crate::AppState;
 
 use super::super::phase_configs::{CompletionConfig, CompletionResult};
-use super::super::phase_helpers::{
-    build_llm_metrics, execute_prompt_response_mode, record_phase_token_usage,
-};
+use super::super::phase_helpers::{build_llm_metrics, execute_prompt_response_mode};
+use super::super::session_spend::{CallUsage, PaidCall, SessionSpend, SpendAccount, SpendKind};
 use super::{decode_journalled_ai_output, decode_journalled_step_result, journalled_step};
 
 // =============================================================================
@@ -27,6 +26,7 @@ pub struct CompletionExecutor {
     pub(crate) app_state: Arc<AppState>,
     executor: StepExecutor,
     ai_executor: UnifiedAiSessionExecutor,
+    broadcaster: crate::event_system::SharedEventBroadcaster,
 }
 
 impl CompletionExecutor {
@@ -43,6 +43,7 @@ impl CompletionExecutor {
                 config_storage,
                 app_handle.clone(),
             ),
+            broadcaster: crate::event_system::shared_broadcaster(app_handle.clone()),
             ai_executor: UnifiedAiSessionExecutor::new(app_state, app_handle, pid_tracker),
         }
     }
@@ -420,6 +421,14 @@ impl CompletionExecutor {
         checkpoint_mgr: &CheckpointManager,
         step_index_offset: usize,
     ) -> (bool, Vec<StepExecutionResult>) {
+        // This phase does not stop the run for cost itself; what it charges
+        // stops the agentic phase at that phase's next call.
+        let cost_trackers = self.app_state.get_cost_trackers(execution_id).await;
+        let account = SpendAccount {
+            pg: &self.app_state.pg_db,
+            trackers: cost_trackers.as_deref(),
+            broadcaster: Some(&self.broadcaster),
+        };
         let mut all_results = Vec::new();
         let mut overall_success = true;
 
@@ -566,7 +575,7 @@ impl CompletionExecutor {
                     // Step-level overrides take precedence over phase-level
                     let step_model = step.model.clone().or_else(|| model_override.clone());
                     let step_provider = step.provider.clone().or_else(|| provider_override.clone());
-                    match execute_prompt_response_mode(
+                    let resp = execute_prompt_response_mode(
                         step,
                         &self.app_state.pg_db,
                         Some(execution_id),
@@ -578,29 +587,37 @@ impl CompletionExecutor {
                         None,
                         None,
                     )
-                    .await
-                    {
-                        Ok(resp) => {
-                            let duration_ms = start.elapsed().as_millis() as u64;
-                            record_phase_token_usage(
-                                &self.app_state.pg_db,
-                                execution_id,
-                                "completion",
-                                stage_index,
-                                None,
-                                step_model.as_deref(),
-                                step_provider.as_deref(),
-                                resp.input_tokens,
-                                resp.output_tokens,
-                                Some(duration_ms),
-                            );
+                    .await;
+                    let duration_ms = start.elapsed().as_millis() as u64;
+                    let mut spend = SessionSpend::default();
+                    if let Some(usage) = &resp.usage {
+                        spend = account
+                            .record(
+                                &PaidCall {
+                                    execution_id,
+                                    phase: "completion",
+                                    stage_index,
+                                    iteration: None,
+                                    kind: SpendKind::SingleCall,
+                                    step_model: step_model.as_deref(),
+                                    phase_model: None,
+                                    provider: step_provider.as_deref(),
+                                    target_app: None,
+                                },
+                                usage,
+                                duration_ms,
+                            )
+                            .await
+                            .spend;
+                    }
+                    match resp.output {
+                        Ok(output) => {
                             let llm_metrics = build_llm_metrics(
                                 step_model.as_deref(),
                                 step_provider.as_deref(),
-                                resp.input_tokens,
-                                resp.output_tokens,
+                                spend.input_tokens,
+                                spend.output_tokens,
                             );
-                            let output = resp.output;
                             info!(
                                 "COMPLETION-PHASE: Response-mode step '{}' completed successfully ({} bytes)",
                                 step_name,
@@ -686,7 +703,6 @@ impl CompletionExecutor {
                             });
                         }
                         Err(e) => {
-                            let duration_ms = start.elapsed().as_millis() as u64;
                             warn!(
                                 "COMPLETION-PHASE: Response-mode step '{}' failed: {}",
                                 step_name, e
@@ -856,6 +872,23 @@ impl CompletionExecutor {
                                 .execute(&config, &completion_prompt, logger),
                         )
                         .await;
+                        account
+                            .record(
+                                &PaidCall {
+                                    execution_id,
+                                    phase: "completion",
+                                    stage_index,
+                                    iteration: None,
+                                    kind: SpendKind::Session,
+                                    step_model: None,
+                                    phase_model: model_override.as_deref(),
+                                    provider: provider_override.as_deref(),
+                                    target_app: None,
+                                },
+                                &CallUsage::from(&result),
+                                duration_ms,
+                            )
+                            .await;
                         let duration_ms = duration_ms as i64;
                         // Use Some(0) instead of None for iteration to ensure SQLite's
                         // UNIQUE constraint works correctly (NULL != NULL in SQLite)

@@ -19,9 +19,8 @@ use crate::workflow_state::{CheckpointManager, StepCheckpoint};
 use crate::AppState;
 
 use super::super::phase_configs::{SetupConfig, SetupResult};
-use super::super::phase_helpers::{
-    build_llm_metrics, execute_prompt_response_mode, record_phase_token_usage,
-};
+use super::super::phase_helpers::{build_llm_metrics, execute_prompt_response_mode};
+use super::super::session_spend::{CallUsage, PaidCall, SessionSpend, SpendAccount, SpendKind};
 use super::{decode_journalled_ai_output, decode_journalled_step_result, journalled_step};
 
 /// Executes the setup phase (runs once at the start).
@@ -32,6 +31,7 @@ pub struct SetupExecutor {
     pub(crate) app_state: Arc<AppState>,
     executor: StepExecutor,
     ai_executor: UnifiedAiSessionExecutor,
+    broadcaster: crate::event_system::SharedEventBroadcaster,
 }
 
 impl SetupExecutor {
@@ -48,6 +48,7 @@ impl SetupExecutor {
                 config_storage,
                 app_handle.clone(),
             ),
+            broadcaster: crate::event_system::shared_broadcaster(app_handle.clone()),
             ai_executor: UnifiedAiSessionExecutor::new(app_state, app_handle, pid_tracker),
         }
     }
@@ -119,6 +120,14 @@ impl SetupExecutor {
         model_override: Option<String>,
         provider_override: Option<String>,
     ) -> (bool, Vec<StepExecutionResult>) {
+        // This phase does not stop the run for cost itself; what it charges
+        // stops the agentic phase at that phase's next call.
+        let cost_trackers = self.app_state.get_cost_trackers(execution_id).await;
+        let account = SpendAccount {
+            pg: &self.app_state.pg_db,
+            trackers: cost_trackers.as_deref(),
+            broadcaster: Some(&self.broadcaster),
+        };
         let mut all_results = Vec::new();
         let mut overall_success = true;
 
@@ -419,7 +428,7 @@ impl SetupExecutor {
                     let resp_result = loop {
                         let doctor_handle = self.app_state.doctor_handle.lock().await.clone();
                         let start = std::time::Instant::now();
-                        match execute_prompt_response_mode(
+                        let resp = execute_prompt_response_mode(
                             step,
                             &self.app_state.pg_db,
                             Some(execution_id),
@@ -431,11 +440,33 @@ impl SetupExecutor {
                             None,
                             None,
                         )
-                        .await
-                        {
-                            Ok(resp) => break Ok((resp, start)),
+                        .await;
+                        let duration_ms = start.elapsed().as_millis() as u64;
+                        // Every attempt is accounted for, a failed one included.
+                        let mut spend = SessionSpend::default();
+                        if let Some(usage) = &resp.usage {
+                            spend = account
+                                .record(
+                                    &PaidCall {
+                                        execution_id,
+                                        phase: "setup",
+                                        stage_index,
+                                        iteration: Some(0),
+                                        kind: SpendKind::SingleCall,
+                                        step_model: step_model.as_deref(),
+                                        phase_model: None,
+                                        provider: step_provider.as_deref(),
+                                        target_app: None,
+                                    },
+                                    usage,
+                                    duration_ms,
+                                )
+                                .await
+                                .spend;
+                        }
+                        match resp.output {
+                            Ok(output) => break Ok((output, spend, duration_ms)),
                             Err(e) => {
-                                let duration_ms = start.elapsed().as_millis() as u64;
                                 if duration_ms < 5000 && retry_count < max_retries {
                                     retry_count += 1;
                                     let delay_secs = retry_delay_ms as f64 / 1000.0;
@@ -455,27 +486,13 @@ impl SetupExecutor {
                     };
 
                     match resp_result {
-                        Ok((resp, start)) => {
-                            let duration_ms = start.elapsed().as_millis() as u64;
-                            record_phase_token_usage(
-                                &self.app_state.pg_db,
-                                execution_id,
-                                "setup",
-                                stage_index,
-                                Some(0),
-                                step_model.as_deref(),
-                                step_provider.as_deref(),
-                                resp.input_tokens,
-                                resp.output_tokens,
-                                Some(duration_ms),
-                            );
+                        Ok((output, spend, duration_ms)) => {
                             let llm_metrics = build_llm_metrics(
                                 step_model.as_deref(),
                                 step_provider.as_deref(),
-                                resp.input_tokens,
-                                resp.output_tokens,
+                                spend.input_tokens,
+                                spend.output_tokens,
                             );
-                            let output = resp.output;
                             info!(
                                 "SETUP-PHASE: Response-mode step '{}' completed successfully ({} bytes)",
                                 step_name,
@@ -740,6 +757,23 @@ impl SetupExecutor {
                             self.ai_executor.execute(&config, &setup_prompt, logger),
                         )
                         .await;
+                        account
+                            .record(
+                                &PaidCall {
+                                    execution_id,
+                                    phase: "setup",
+                                    stage_index,
+                                    iteration: Some(0),
+                                    kind: SpendKind::Session,
+                                    step_model: None,
+                                    phase_model: model_override.as_deref(),
+                                    provider: provider_override.as_deref(),
+                                    target_app: None,
+                                },
+                                &CallUsage::from(&result),
+                                duration_ms,
+                            )
+                            .await;
                         let duration_ms = duration_ms as i64;
                         // Only fail overall setup if at least one session-mode step is required.
                         // Non-required steps failing should not block the setup phase.

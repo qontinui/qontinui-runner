@@ -23,7 +23,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::step_executor::StepExecutionResult;
+use tracing::{info, warn};
+
+use super::loop_handlers_decisions::{required_step_count, targeted_group_fixed};
+use super::phases::agentic::FocusedSession;
+use super::session_spend::{Accounted, SessionSpend};
+use super::types::AgenticOutcome;
+use crate::step_executor::{StepExecutionResult, VerificationPhaseResult};
 use crate::str_utils::{truncate_str, truncate_str_ellipsis};
 
 // =============================================================================
@@ -483,10 +489,155 @@ fn extract_json_from_response(response: &str) -> String {
     trimmed.to_string()
 }
 
+// =============================================================================
+// Running the agents
+// =============================================================================
+
+/// What runs the multi-agent fix's paid calls and its checks. Each call is
+/// accounted for before it returns.
+#[async_trait::async_trait]
+pub(super) trait FixAgents: Sync {
+    async fn triage(&self, prompt: &str) -> (Result<String, String>, Accounted);
+    async fn fix(&self, label: &str, prompt: &str) -> FocusedSession;
+    async fn verify(&self, step_indices: &[usize]) -> VerificationPhaseResult;
+}
+
+/// How a multi-agent fix ended.
+pub(super) enum MultiAgentFix {
+    Done(AgenticOutcome),
+    /// Triage found nothing to split up: run the standard session instead, and
+    /// count what triage spent as part of it.
+    FallBack(SessionSpend),
+}
+
+/// Triage the failures, then run one fix agent per group in dependency order,
+/// each followed by its targeted verification.
+///
+/// A call that reaches a cost limit ends the fix: no further agent starts, no
+/// verification runs, and the caller must not fall back to another session.
+pub(super) async fn run_fix_agents(
+    agents: &dyn FixAgents,
+    iteration: u32,
+    failure_context: &str,
+    step_results: &[StepExecutionResult],
+    base_prompt: &str,
+    working_dir: Option<&str>,
+) -> MultiAgentFix {
+    let (response, accounted) = agents
+        .triage(&build_triage_prompt(failure_context, step_results))
+        .await;
+    let mut spend = accounted.spend;
+    if let Some(reason) = accounted.stop {
+        return MultiAgentFix::Done(AgenticOutcome::BudgetExceeded { reason, spend });
+    }
+    let triage = match response.and_then(|r| parse_triage_response(&r)) {
+        Ok(triage) => {
+            info!(
+                "MULTI-AGENT: Triage classified {} failure group(s): {}",
+                triage.groups.len(),
+                triage.summary
+            );
+            triage
+        }
+        Err(e) => {
+            warn!(
+                "MULTI-AGENT: Triage failed ({}), using deterministic fallback",
+                e
+            );
+            deterministic_triage(step_results)
+        }
+    };
+    if triage.groups.is_empty() {
+        warn!("MULTI-AGENT: Triage produced no failure groups, falling back");
+        return MultiAgentFix::FallBack(spend);
+    }
+
+    let mut all_outputs = Vec::new();
+    let mut fixed_groups: Vec<&str> = Vec::new();
+    for group_id in &triage.execution_order {
+        let Some(group) = triage.groups.iter().find(|g| &g.id == group_id) else {
+            continue;
+        };
+
+        // Skip cascading failures whose dependencies haven't been fixed
+        if group.failure_type == FailureType::Cascading
+            && !group
+                .blocked_by
+                .iter()
+                .all(|dep| fixed_groups.contains(&dep.as_str()))
+        {
+            info!(
+                "MULTI-AGENT: Skipping cascading group '{}' (dependencies not yet fixed)",
+                group.id
+            );
+            continue;
+        }
+
+        let group_context = extract_group_failure_context(group, step_results);
+        let prompt = match group.failure_type {
+            FailureType::LintFormat | FailureType::Compilation => {
+                build_quick_fix_prompt(group, &group_context, working_dir)
+            }
+            _ => build_feature_fix_prompt(group, &group_context, base_prompt, working_dir),
+        };
+
+        let session = agents.fix(&format!("fix-{}", group.id), &prompt).await;
+        spend.add(session.accounted.spend);
+        if let Some(reason) = session.accounted.stop {
+            warn!(
+                "MULTI-AGENT: Stopping for cost after fix agent '{}'; later agents do not start",
+                group.id
+            );
+            return MultiAgentFix::Done(AgenticOutcome::BudgetExceeded { reason, spend });
+        }
+
+        let targeted = agents.verify(&group.step_indices).await;
+        // A targeted run that selected no required step checked nothing:
+        // no credit as fixed, whatever its `all_passed` says.
+        let verdict = if targeted_group_fixed(&targeted) {
+            fixed_groups.push(&group.id);
+            "PASSED"
+        } else if required_step_count(&targeted.step_results) == 0 {
+            "NOT CHECKED"
+        } else {
+            "FAILED"
+        };
+        info!(
+            "MULTI-AGENT: Group '{}': targeted verification {} ({}/{} passed)",
+            group.id, verdict, targeted.passed_steps, targeted.total_steps
+        );
+
+        all_outputs.push(format!(
+            "## Fix Agent: {} ({})\nSuccess: {}\nVerification: {}\n\n{}",
+            group.id,
+            group.failure_type,
+            session.success,
+            verdict,
+            truncate_str(&session.output, 2000),
+        ));
+    }
+
+    MultiAgentFix::Done(AgenticOutcome::Success {
+        output: format!(
+            "# Multi-Agent Fix Results (iteration {})\n\nGroups fixed: {}/{}\n\n{}",
+            iteration,
+            fixed_groups.len(),
+            triage.groups.len(),
+            all_outputs.join("\n---\n\n"),
+        ),
+        parsed: None,
+        spend,
+        tools_used: Vec::new(),
+        tools_rejected: Vec::new(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::step_executor::StepExecutionConfig;
+    use crate::unified_workflow_executor::session_spend::test_support::{reported, TestRun};
+    use crate::unified_workflow_executor::session_spend::SpendKind;
 
     #[test]
     fn test_deterministic_triage_lint() {
@@ -559,5 +710,148 @@ mod tests {
             extract_json_from_response("Here is the result:\n{\"groups\":[]}"),
             r#"{"groups":[]}"#
         );
+    }
+
+    /// Agents that charge a real run: triage answers `triage_reply`, and the
+    /// n-th fix agent costs `fix_costs[n]`.
+    struct FakeAgents {
+        run: TestRun,
+        triage_reply: String,
+        triage_cost: f64,
+        fix_costs: Vec<f64>,
+        fixes: std::sync::atomic::AtomicUsize,
+        verifications: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FakeAgents {
+        async fn new(cap: f64, groups: usize, triage_cost: f64, fix_costs: &[f64]) -> Self {
+            let ids: Vec<String> = (0..groups).map(|n| format!("g{n}")).collect();
+            let triage = TriageResult {
+                groups: ids
+                    .iter()
+                    .map(|id| FailureGroup {
+                        id: id.clone(),
+                        failure_type: FailureType::LintFormat,
+                        step_names: Vec::new(),
+                        step_indices: Vec::new(),
+                        priority: 1,
+                        strategy: String::new(),
+                        blocked_by: Vec::new(),
+                    })
+                    .collect(),
+                execution_order: ids,
+                summary: String::new(),
+            };
+            Self {
+                run: TestRun::new(cap).await,
+                triage_reply: serde_json::to_string(&triage).expect("triage serializes"),
+                triage_cost,
+                fix_costs: fix_costs.to_vec(),
+                fixes: Default::default(),
+                verifications: Default::default(),
+            }
+        }
+
+        async fn run_fix(&self) -> MultiAgentFix {
+            run_fix_agents(self, 1, "failed", &[], "base", None).await
+        }
+
+        fn counts(&self) -> (usize, usize) {
+            let n = std::sync::atomic::Ordering::SeqCst;
+            (self.fixes.load(n), self.verifications.load(n))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl FixAgents for FakeAgents {
+        async fn triage(&self, _prompt: &str) -> (Result<String, String>, Accounted) {
+            let call = self.run.call(SpendKind::SingleCall);
+            let accounted = self
+                .run
+                .account()
+                .record(&call, &reported(self.triage_cost), 1)
+                .await;
+            (Ok(self.triage_reply.clone()), accounted)
+        }
+
+        async fn fix(&self, _label: &str, _prompt: &str) -> FocusedSession {
+            let n = self.fixes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let call = self.run.call(SpendKind::Session);
+            FocusedSession {
+                success: true,
+                output: "fixed".to_string(),
+                accounted: self
+                    .run
+                    .account()
+                    .record(&call, &reported(self.fix_costs[n]), 1)
+                    .await,
+            }
+        }
+
+        async fn verify(&self, _step_indices: &[usize]) -> VerificationPhaseResult {
+            self.verifications
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            VerificationPhaseResult {
+                iteration: 1,
+                all_passed: false,
+                total_steps: 0,
+                passed_steps: 0,
+                failed_steps: 0,
+                skipped_steps: 0,
+                total_duration_ms: 0,
+                step_results: Vec::new(),
+                critical_failure: false,
+                console_errors: None,
+                app_health: None,
+                browser_events: None,
+                network_failures: None,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_fix_reports_what_triage_and_every_agent_spent() {
+        let agents = FakeAgents::new(5.0, 2, 0.25, &[0.5, 1.0]).await;
+        let MultiAgentFix::Done(outcome) = agents.run_fix().await else {
+            panic!("two groups must be fixed");
+        };
+        assert!(outcome.is_success());
+        assert_eq!(outcome.spend().cost_usd, Some(1.75));
+        assert_eq!(agents.run.rows().await.len(), 3);
+        assert_eq!(agents.counts(), (2, 2));
+    }
+
+    #[tokio::test]
+    async fn the_agent_that_reaches_the_cap_is_the_last_one() {
+        let agents = FakeAgents::new(1.0, 3, 0.0, &[0.5, 0.75, 0.5]).await;
+        let MultiAgentFix::Done(outcome) = agents.run_fix().await else {
+            panic!("a cost stop must not fall back to another session");
+        };
+        assert!(matches!(outcome, AgenticOutcome::BudgetExceeded { .. }));
+        assert_eq!(outcome.spend().cost_usd, Some(1.25));
+        // The second agent hit the cap: no third agent, and no verification
+        // after the second.
+        assert_eq!(agents.counts(), (2, 1));
+    }
+
+    #[tokio::test]
+    async fn a_triage_that_reaches_the_cap_starts_nothing() {
+        let agents = FakeAgents::new(1.0, 2, 1.5, &[0.5, 0.5]).await;
+        let MultiAgentFix::Done(outcome) = agents.run_fix().await else {
+            panic!("a cost stop must not fall back to another session");
+        };
+        assert!(matches!(outcome, AgenticOutcome::BudgetExceeded { .. }));
+        assert_eq!(outcome.spend().cost_usd, Some(1.5));
+        assert_eq!(agents.run.rows().await.len(), 1);
+        assert_eq!(agents.counts(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn triage_with_no_groups_hands_its_spend_to_the_fallback() {
+        let agents = FakeAgents::new(5.0, 0, 0.25, &[]).await;
+        let MultiAgentFix::FallBack(spend) = agents.run_fix().await else {
+            panic!("no groups means the standard session runs");
+        };
+        assert_eq!(spend.cost_usd, Some(0.25));
     }
 }

@@ -16,12 +16,16 @@ use crate::workflow_state::{CheckpointManager, StepCheckpoint};
 use crate::AppState;
 
 use super::super::output_parser;
+use super::super::session_spend::{
+    Accounted, CallUsage, PaidCall, SessionAttempt, SessionSpend, SettledSession, SpendAccount,
+    SpendKind,
+};
 use super::super::types::{AgenticOutcome, LoopConfig};
 use super::{
     build_compressed_iteration_history, build_execution_timing_context, build_llm_metrics,
     decode_journalled_ai_output, execute_prompt_response_mode, extract_and_preread_failure_files,
     get_active_sdk_app_name, journalled_step, preread_previously_edited_files,
-    record_phase_token_usage, record_phase_token_usage_with_cache, REFLECTION_MODE_PREAMBLE,
+    REFLECTION_MODE_PREAMBLE,
 };
 use crate::step_executor::get_parent_task_id;
 
@@ -128,7 +132,43 @@ impl AgenticExecutor {
     /// Set cost trackers for budget tracking and anomaly detection.
     /// Uses interior mutability so it can be called after Arc wrapping.
     pub fn set_cost_trackers(&self, trackers: Arc<crate::cost_management::RunCostTrackers>) {
-        *self.cost_trackers.lock().unwrap() = Some(trackers);
+        *self
+            .cost_trackers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(trackers);
+    }
+
+    /// Poison-safe: a panic here would unwind past the terminal status write
+    /// and leave a phase's row `running`.
+    fn cost_trackers(&self) -> Option<Arc<crate::cost_management::RunCostTrackers>> {
+        self.cost_trackers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn spend_account<'a>(
+        &'a self,
+        trackers: Option<&'a crate::cost_management::RunCostTrackers>,
+    ) -> SpendAccount<'a> {
+        SpendAccount {
+            pg: &self.app_state.pg_db,
+            trackers,
+            broadcaster: Some(&self.broadcaster),
+        }
+    }
+
+    /// Account for one agentic-phase call on this run's trackers.
+    async fn record_spend(
+        &self,
+        call: &PaidCall<'_>,
+        usage: &CallUsage,
+        duration_ms: u64,
+    ) -> Accounted {
+        let trackers = self.cost_trackers();
+        self.spend_account(trackers.as_deref())
+            .record(call, usage, duration_ms)
+            .await
     }
 
     /// Run the AI with the given prompt and failure context.
@@ -320,11 +360,7 @@ impl AgenticExecutor {
                         AgenticOutcome::Success {
                             output,
                             parsed: None,
-                            input_tokens: None,
-                            output_tokens: None,
-                            cache_creation_tokens: None,
-                            cache_read_tokens: None,
-                            reported_cost_usd: None,
+                            spend: SessionSpend::default(),
                             tools_used: Vec::new(),
                             tools_rejected: Vec::new(),
                         },
@@ -375,7 +411,7 @@ impl AgenticExecutor {
                     .provider
                     .clone()
                     .or_else(|| config.resolve_provider_for_phase("agentic"));
-                match execute_prompt_response_mode(
+                let resp = execute_prompt_response_mode(
                     &modified_step,
                     &self.app_state.pg_db,
                     Some(&config.execution_id),
@@ -387,164 +423,40 @@ impl AgenticExecutor {
                     config.resolve_fallback_model_for_phase("agentic"),
                     config.resolve_fallback_provider_for_phase("agentic"),
                 )
-                .await
-                {
-                    Ok(resp) => {
-                        let duration_ms = start.elapsed().as_millis() as u64;
-                        {
-                            let target_app = get_active_sdk_app_name(&self.app_state);
-                            record_phase_token_usage_with_cache(
-                                &self.app_state.pg_db,
-                                &config.execution_id,
-                                "agentic",
-                                config.stage_index,
-                                Some(iteration),
-                                step_model.as_deref(),
-                                step_provider.as_deref(),
-                                resp.input_tokens,
-                                resp.output_tokens,
-                                Some(duration_ms),
-                                resp.cache_creation_tokens,
-                                resp.cache_read_tokens,
-                                None,
-                                target_app.as_deref(),
-                                None,
-                            );
-                            // Emit realtime cost update event
-                            {
-                                // No token counts: the cost is UNKNOWN (`None`),
-                                // never a fabricated $0 fed to the budget tracker.
-                                let cost_usd: Option<f64> = if let (Some(input), Some(output)) =
-                                    (resp.input_tokens, resp.output_tokens)
-                                {
-                                    let cache_create = resp.cache_creation_tokens.unwrap_or(0);
-                                    let cache_read = resp.cache_read_tokens.unwrap_or(0);
-                                    Some(crate::ai_pricing::calculate_cost_usd_with_cache(
-                                        input,
-                                        output,
-                                        cache_create,
-                                        cache_read,
-                                        step_model.as_deref().unwrap_or("claude-sonnet-4-20250514"),
-                                    ))
-                                } else {
-                                    None
-                                };
-
-                                let cumulative = self
-                                    .cost_trackers
-                                    .lock()
-                                    .unwrap()
-                                    .as_ref()
-                                    .map(|t| t.budget.snapshot().total_cost_usd)
-                                    .unwrap_or(0.0);
-
-                                self.broadcaster.cost_update(
-                                    &config.execution_id,
-                                    "agentic",
-                                    Some(iteration),
-                                    resp.input_tokens.unwrap_or(0),
-                                    resp.output_tokens.unwrap_or(0),
-                                    resp.cache_creation_tokens.unwrap_or(0),
-                                    resp.cache_read_tokens.unwrap_or(0),
-                                    // Display value only; never recorded against the budget.
-                                    cost_usd.unwrap_or(0.0),
-                                    cumulative,
-                                );
-
-                                if cost_usd.is_none() {
-                                    warn!(
-                                        "agentic response-mode iteration {}: no token counts — \
-                                         cost UNKNOWN, not recorded in the budget tracker",
-                                        iteration
-                                    );
-                                }
-
-                                // Record cost in budget tracker and check safety limits
-                                let trackers = self.cost_trackers.lock().unwrap().clone();
-                                if let Some(trackers) = trackers.as_ref() {
-                                    let total_tokens = resp.input_tokens.unwrap_or(0)
-                                        + resp.output_tokens.unwrap_or(0);
-                                    // An UNKNOWN cost is not recorded (no fabricated $0).
-                                    if let Some(cost_usd) = cost_usd {
-                                        let budget_result = trackers.budget.record(
-                                            "agentic",
-                                            total_tokens,
-                                            cost_usd,
-                                        );
-
-                                        match budget_result {
-                                        crate::cost_management::budget::BudgetResult::Warning { remaining_fraction, message } => {
-                                            warn!("Budget warning ({}% remaining): {}", (remaining_fraction * 100.0) as u32, message);
-                                            self.broadcaster.budget_warning(
-                                                &config.execution_id,
-                                                remaining_fraction,
-                                                trackers.budget.snapshot().total_cost_usd,
-                                                trackers.budget.snapshot().max_cost_usd,
-                                                &message,
-                                            );
-                                        }
-                                        crate::cost_management::budget::BudgetResult::Exceeded { ref phase, overage_usd } => {
-                                            let reason = format!("Budget exceeded in phase {}: ${:.4} over limit", phase, overage_usd);
-                                            tracing::error!("{}", reason);
-                                            return (AgenticOutcome::BudgetExceeded { reason }, Vec::new());
-                                        }
-                                        crate::cost_management::budget::BudgetResult::Ok { .. } => {}
-                                    }
-                                    }
-
-                                    // Check circuit breaker. With an UNKNOWN cost, 0.0
-                                    // only consults the tripped flag (0 can neither trip
-                                    // nor warn), so a breaker tripped elsewhere still
-                                    // stops the run.
-                                    let cb_result = trackers
-                                        .circuit_breaker
-                                        .check_single_call(cost_usd.unwrap_or(0.0));
-                                    if let crate::cost_management::circuit_breaker::CircuitBreakerResult::Tripped(reason) = &cb_result {
-                                        tracing::error!("Cost circuit breaker tripped: {}", reason);
-                                        return (AgenticOutcome::BudgetExceeded { reason: reason.clone() }, Vec::new());
-                                    }
-
-                                    // Check cache health
-                                    let cache_create = resp.cache_creation_tokens.unwrap_or(0);
-                                    let cache_read = resp.cache_read_tokens.unwrap_or(0);
-                                    let cache_cb = trackers
-                                        .circuit_breaker
-                                        .record_cache_metrics(cache_create, cache_read);
-                                    if let crate::cost_management::circuit_breaker::CircuitBreakerResult::Tripped(reason) = &cache_cb {
-                                        tracing::error!("Cache circuit breaker tripped: {}", reason);
-                                        return (AgenticOutcome::BudgetExceeded { reason: reason.clone() }, Vec::new());
-                                    }
-
-                                    // Anomaly detection: only over known costs, so an
-                                    // unknown one does not drag the baseline down.
-                                    if let (Some(cost_usd), Ok(mut detector)) =
-                                        (cost_usd, trackers.anomaly_detector.lock())
-                                    {
-                                        if let Some(anomaly) = detector.check(cost_usd) {
-                                            warn!(
-                                                "Cost anomaly detected: ${:.4} (z-score: {:.2})",
-                                                anomaly.cost_usd, anomaly.z_score
-                                            );
-                                            self.broadcaster.cost_anomaly(
-                                                &config.execution_id,
-                                                anomaly.cost_usd,
-                                                anomaly.mean,
-                                                anomaly.std_dev,
-                                                anomaly.z_score,
-                                            );
-                                        }
-                                        detector.update(cost_usd);
-                                    }
-                                }
-                            }
-                        }
+                .await;
+                let duration_ms = start.elapsed().as_millis() as u64;
+                let mut spend = SessionSpend::default();
+                if let Some(usage) = &resp.usage {
+                    let accounted = self
+                        .record_spend(
+                            &PaidCall {
+                                execution_id: &config.execution_id,
+                                phase: "agentic",
+                                stage_index: config.stage_index,
+                                iteration: Some(iteration),
+                                kind: SpendKind::SingleCall,
+                                step_model: step_model.as_deref(),
+                                phase_model: None,
+                                provider: step_provider.as_deref(),
+                                target_app: get_active_sdk_app_name(&self.app_state).as_deref(),
+                            },
+                            usage,
+                            duration_ms,
+                        )
+                        .await;
+                    spend = accounted.spend;
+                    if let Some(reason) = accounted.stop {
+                        return (AgenticOutcome::BudgetExceeded { reason, spend }, Vec::new());
+                    }
+                }
+                match resp.output {
+                    Ok(output) => {
                         let resp_llm_metrics = build_llm_metrics(
                             step_model.as_deref(),
                             step_provider.as_deref(),
-                            resp.input_tokens,
-                            resp.output_tokens,
+                            spend.input_tokens,
+                            spend.output_tokens,
                         );
-                        let output = resp.output;
                         info!(
                             "AGENTIC-PHASE: Response-mode step '{}' completed ({} bytes, {}ms)",
                             step_name,
@@ -623,11 +535,7 @@ impl AgenticExecutor {
                             AgenticOutcome::Success {
                                 output,
                                 parsed: None,
-                                input_tokens: resp.input_tokens,
-                                output_tokens: resp.output_tokens,
-                                cache_creation_tokens: resp.cache_creation_tokens,
-                                cache_read_tokens: resp.cache_read_tokens,
-                                reported_cost_usd: None,
+                                spend,
                                 // API-provider path does not surface per-tool
                                 // telemetry (Phase 4); CLI path does.
                                 tools_used: Vec::new(),
@@ -637,7 +545,6 @@ impl AgenticExecutor {
                         );
                     }
                     Err(e) => {
-                        let duration_ms = start.elapsed().as_millis() as u64;
                         warn!(
                             "AGENTIC-PHASE: Response-mode step '{}' failed ({}ms): {}",
                             step_name, duration_ms, e
@@ -705,7 +612,7 @@ impl AgenticExecutor {
                         {
                             warn!("Failed to emit agentic response-mode error event: {}", e2);
                         }
-                        return (AgenticOutcome::Error { error: e }, Vec::new());
+                        return (AgenticOutcome::Error { error: e, spend }, Vec::new());
                     }
                 }
             }
@@ -751,11 +658,7 @@ impl AgenticExecutor {
                 AgenticOutcome::Success {
                     output,
                     parsed,
-                    input_tokens: None,
-                    output_tokens: None,
-                    cache_creation_tokens: None,
-                    cache_read_tokens: None,
-                    reported_cost_usd: None,
+                    spend: SessionSpend::default(),
                     tools_used: Vec::new(),
                     tools_rejected: Vec::new(),
                 },
@@ -1377,54 +1280,89 @@ impl AgenticExecutor {
         };
         let final_prompt = resume_prompt.as_deref().unwrap_or(&enhanced_prompt);
 
-        let (mut result, duration) = timeout_helper::timed_result_async(self.ai_executor.execute(
+        let (result, duration_ms) = timeout_helper::timed_result_async(self.ai_executor.execute(
             &ai_config,
             final_prompt,
             logger,
         ))
         .await;
-        let mut duration_ms = duration as i64;
+        let first = SessionAttempt {
+            result,
+            duration_ms,
+        };
 
-        // Fallback: if --resume failed, retry with a fresh session.
-        // This handles cases where the CLI session was not persisted, expired, or corrupted.
+        // Account for the session, a failed one included: its tokens were
+        // billed. If `--resume` failed, a fresh session replaces it. This handles
+        // a CLI session that was not persisted, expired, or was corrupted.
         // We check for failure regardless of output content, since the CLI may emit
         // error text (e.g., "Error: session not found") as non-empty output.
-        if is_resume && !result.success {
-            warn!(
-                "AGENTIC-PHASE: CLI session resume failed (error: {}, output_len: {}). Falling back to fresh session.",
-                result.error,
-                result.output.len()
-            );
-            release_resume_account(&mut ai_config);
-            // Create a fresh CLI session
-            let fresh_cli_id = uuid::Uuid::new_v4().to_string();
-            ai_config.cli_session_ctx = Some(crate::claude_session::runner::CliSessionContext {
-                cli_session_id: fresh_cli_id.clone(),
-                is_resume: false,
-            });
-            // Update the DB record with the new session ID; the guard follows
-            // the new attempt only when that re-create succeeded.
-            let created = self
-                .app_state
-                .pg_db
-                .create_workflow_ai_session(
-                    &parent_task_id,
-                    iteration as i32,
-                    session_phase,
-                    config.stage_index.map(|i| i as i32),
-                    &fresh_cli_id,
-                )
-                .await;
-            rekey_after_fallback_create(&mut session_guard, &fresh_cli_id, created);
-            // Retry with the full enhanced prompt
-            let (retry_result, retry_duration) = timeout_helper::timed_result_async(
-                self.ai_executor
-                    .execute(&ai_config, &enhanced_prompt, logger),
+        let session_model = config.resolve_model_for_phase("agentic");
+        let session_provider = config.resolve_provider_for_phase("agentic");
+        let trackers = self.cost_trackers();
+        let account = self.spend_account(trackers.as_deref());
+        let SettledSession { attempt, accounted } = account
+            .settle_session(
+                &PaidCall {
+                    execution_id: &config.execution_id,
+                    phase: "agentic",
+                    stage_index: config.stage_index,
+                    iteration: Some(iteration),
+                    kind: SpendKind::Session,
+                    step_model: None,
+                    phase_model: session_model.as_deref(),
+                    provider: session_provider.as_deref(),
+                    target_app: get_active_sdk_app_name(&self.app_state).as_deref(),
+                },
+                first,
+                is_resume,
+                || async {
+                    warn!(
+                        "AGENTIC-PHASE: CLI session resume failed. Falling back to fresh session."
+                    );
+                    release_resume_account(&mut ai_config);
+                    // Create a fresh CLI session
+                    let fresh_cli_id = uuid::Uuid::new_v4().to_string();
+                    ai_config.cli_session_ctx =
+                        Some(crate::claude_session::runner::CliSessionContext {
+                            cli_session_id: fresh_cli_id.clone(),
+                            is_resume: false,
+                        });
+                    // Update the DB record with the new session ID; the guard follows
+                    // the new attempt only when that re-create succeeded.
+                    let created = self
+                        .app_state
+                        .pg_db
+                        .create_workflow_ai_session(
+                            &parent_task_id,
+                            iteration as i32,
+                            session_phase,
+                            config.stage_index.map(|i| i as i32),
+                            &fresh_cli_id,
+                        )
+                        .await;
+                    rekey_after_fallback_create(&mut session_guard, &fresh_cli_id, created);
+                    // Retry with the full enhanced prompt
+                    let (result, duration_ms) = timeout_helper::timed_result_async(
+                        self.ai_executor
+                            .execute(&ai_config, &enhanced_prompt, logger),
+                    )
+                    .await;
+                    SessionAttempt {
+                        result,
+                        duration_ms,
+                    }
+                },
             )
             .await;
-            result = retry_result;
-            duration_ms = retry_duration as i64;
-        }
+        let SessionAttempt {
+            result,
+            duration_ms,
+        } = attempt;
+        let duration_ms = duration_ms as i64;
+        let Accounted {
+            spend,
+            stop: budget_stop,
+        } = accounted;
 
         // Checkpoint completion
         let mut completion_checkpoint = StepCheckpoint::new(
@@ -1451,27 +1389,12 @@ impl AgenticExecutor {
         // partially moved into the outcome variant.
         let session_tools_used = result.tools_used.clone();
         let session_tools_rejected = result.tools_rejected.clone();
-        // Usage is read from the session, not from the outcome: a failed session
-        // with no text becomes `AgenticOutcome::Error`, which has no usage
-        // fields, yet its tokens were still billed.
-        let (session_input_tokens, session_output_tokens) =
-            (result.input_tokens, result.output_tokens);
-        let (session_cache_creation, session_cache_read, session_reported_cost_usd) = (
-            result.cache_creation_tokens,
-            result.cache_read_tokens,
-            result.reported_cost_usd,
-        );
-
         let outcome = if result.success {
             completion_checkpoint.mark_success(Some(result.output.clone()), duration_ms);
             AgenticOutcome::Success {
                 output: result.output,
                 parsed: parsed_output,
-                input_tokens: result.input_tokens,
-                output_tokens: result.output_tokens,
-                cache_creation_tokens: result.cache_creation_tokens,
-                cache_read_tokens: result.cache_read_tokens,
-                reported_cost_usd: result.reported_cost_usd,
+                spend,
                 tools_used: session_tools_used,
                 tools_rejected: session_tools_rejected,
             }
@@ -1482,7 +1405,10 @@ impl AgenticExecutor {
                 format!("AI session failed: {}", result.error)
             };
             completion_checkpoint.mark_failed(&error_msg, duration_ms);
-            AgenticOutcome::Error { error: error_msg }
+            AgenticOutcome::Error {
+                error: error_msg,
+                spend,
+            }
         } else {
             let error_msg = if result.error.is_empty() {
                 "AI reported failure".to_string()
@@ -1494,11 +1420,7 @@ impl AgenticExecutor {
                 output: result.output,
                 error: error_msg,
                 parsed: parsed_output,
-                input_tokens: result.input_tokens,
-                output_tokens: result.output_tokens,
-                cache_creation_tokens: result.cache_creation_tokens,
-                cache_read_tokens: result.cache_read_tokens,
-                reported_cost_usd: result.reported_cost_usd,
+                spend,
                 tools_used: session_tools_used,
                 tools_rejected: session_tools_rejected,
             }
@@ -1506,162 +1428,6 @@ impl AgenticExecutor {
 
         if let Err(e) = checkpoint_mgr.save_step(&completion_checkpoint) {
             warn!("Failed to save agentic step completion checkpoint: {}", e);
-        }
-
-        // Record token usage for the main AI session and build LLM metrics
-        // Set when the budget is exceeded or the cost circuit breaker trips:
-        // the phase stops, but only after the terminal status is written below.
-        let mut budget_stop: Option<String> = None;
-        let session_model = config.resolve_model_for_phase("agentic");
-        let session_provider = config.resolve_provider_for_phase("agentic");
-        {
-            let target_app = get_active_sdk_app_name(&self.app_state);
-            record_phase_token_usage_with_cache(
-                &self.app_state.pg_db,
-                &config.execution_id,
-                "agentic",
-                config.stage_index,
-                Some(iteration),
-                session_model.as_deref(),
-                session_provider.as_deref(),
-                session_input_tokens,
-                session_output_tokens,
-                Some(duration_ms.max(0) as u64),
-                session_cache_creation,
-                session_cache_read,
-                session_reported_cost_usd,
-                target_app.as_deref(),
-                None,
-            );
-
-            // Emit realtime cost update for the main AI session
-            {
-                // The CLI's reported cost is its list-price figure (a
-                // list-price equivalent, not the user's bill); the cache-aware
-                // price table is the fallback when it is absent. With neither
-                // a reported cost nor token counts the cost is UNKNOWN: `None`,
-                // never a fabricated $0 fed to the budget tracker.
-                let cost_usd: Option<f64> = match (
-                    session_reported_cost_usd,
-                    session_input_tokens,
-                    session_output_tokens,
-                ) {
-                    (Some(reported), _, _) => Some(reported),
-                    (None, Some(input), Some(output)) => {
-                        Some(crate::ai_pricing::calculate_cost_usd_with_cache(
-                            input,
-                            output,
-                            session_cache_creation.unwrap_or(0),
-                            session_cache_read.unwrap_or(0),
-                            session_model
-                                .as_deref()
-                                .unwrap_or("claude-sonnet-4-20250514"),
-                        ))
-                    }
-                    _ => None,
-                };
-
-                // Poison-safe: a panic here would unwind past the terminal
-                // status write and leave this phase's row `running`.
-                let cumulative = self
-                    .cost_trackers
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
-                    .map(|t| t.budget.snapshot().total_cost_usd)
-                    .unwrap_or(0.0);
-
-                self.broadcaster.cost_update(
-                    &config.execution_id,
-                    "agentic",
-                    Some(iteration),
-                    session_input_tokens.unwrap_or(0),
-                    session_output_tokens.unwrap_or(0),
-                    session_cache_creation.unwrap_or(0),
-                    session_cache_read.unwrap_or(0),
-                    // The realtime event's shape has no "unknown"; 0 here is a
-                    // display value only, never recorded against the budget.
-                    cost_usd.unwrap_or(0.0),
-                    cumulative,
-                );
-
-                if cost_usd.is_none() {
-                    warn!(
-                        "agentic iteration {}: no reported cost and no token counts — \
-                         cost UNKNOWN, not recorded in the budget tracker",
-                        iteration
-                    );
-                }
-
-                // Record cost in budget tracker and check safety limits
-                let trackers = self
-                    .cost_trackers
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                if let Some(ref trackers) = trackers {
-                    let total_tokens =
-                        session_input_tokens.unwrap_or(0) + session_output_tokens.unwrap_or(0);
-                    // An UNKNOWN cost is not recorded (no fabricated $0).
-                    let budget_result =
-                        cost_usd.map(|cost| trackers.budget.record("agentic", total_tokens, cost));
-
-                    if let Some(crate::cost_management::budget::BudgetResult::Warning {
-                        remaining_fraction,
-                        ref message,
-                    }) = budget_result
-                    {
-                        warn!(
-                            "Budget warning ({}% remaining): {}",
-                            (remaining_fraction * 100.0) as u32,
-                            message
-                        );
-                        self.broadcaster.budget_warning(
-                            &config.execution_id,
-                            remaining_fraction,
-                            trackers.budget.snapshot().total_cost_usd,
-                            trackers.budget.snapshot().max_cost_usd,
-                            message,
-                        );
-                    }
-
-                    // Budget first, then the circuit breaker (only consulted
-                    // when the budget did not already stop the phase). This cost
-                    // is a whole multi-turn session, so the breaker's per-call
-                    // limit does not apply to it: the configured budget bounds
-                    // it. A breaker tripped elsewhere still stops the run.
-                    budget_stop = budget_stop_decision(budget_result.as_ref(), || {
-                        trackers.circuit_breaker.check_tripped()
-                    });
-                    if let Some(ref reason) = budget_stop {
-                        tracing::error!("Stopping agentic phase for cost: {}", reason);
-                    }
-
-                    // Anomaly detection: only over known costs, so an unknown one
-                    // does not drag the baseline down.
-                    if budget_stop.is_some() {
-                        // Stopping for cost: skip anomaly bookkeeping, as the
-                        // early return here always did.
-                    } else if let (Some(cost_usd), Ok(mut detector)) =
-                        (cost_usd, trackers.anomaly_detector.lock())
-                    {
-                        if let Some(anomaly) = detector.check(cost_usd) {
-                            warn!(
-                                "Cost anomaly detected: ${:.4} (z-score: {:.2})",
-                                anomaly.cost_usd, anomaly.z_score
-                            );
-                            self.broadcaster.cost_anomaly(
-                                &config.execution_id,
-                                anomaly.cost_usd,
-                                anomaly.mean,
-                                anomaly.std_dev,
-                                anomaly.z_score,
-                            );
-                        }
-                        detector.update(cost_usd);
-                    }
-                }
-            }
         }
 
         // A phase stopped for cost still records a terminal status, so its
@@ -1676,8 +1442,8 @@ impl AgenticExecutor {
         let session_llm_metrics = build_llm_metrics(
             session_model.as_deref(),
             session_provider.as_deref(),
-            session_input_tokens,
-            session_output_tokens,
+            spend.input_tokens,
+            spend.output_tokens,
         );
 
         // Mark the workflow AI session as completed/failed.
@@ -1705,7 +1471,7 @@ impl AgenticExecutor {
                     iteration, error
                 ),
             ),
-            AgenticOutcome::Error { error } => (
+            AgenticOutcome::Error { error, .. } => (
                 "error",
                 format!(
                     "Agentic AI session error (iteration {}): {}",
@@ -1713,7 +1479,7 @@ impl AgenticExecutor {
                 ),
             ),
             AgenticOutcome::Skipped => ("complete", "Agentic phase skipped".to_string()),
-            AgenticOutcome::BudgetExceeded { reason } => (
+            AgenticOutcome::BudgetExceeded { reason, .. } => (
                 "error",
                 format!(
                     "Agentic AI session budget exceeded (iteration {}): {}",
@@ -1779,31 +1545,30 @@ impl AgenticExecutor {
     /// It runs the provided prompt directly. Used by the multi-agent fixer to spawn
     /// specialized fix agents with narrow, targeted prompts.
     ///
-    /// Returns (success, output, duration_ms).
-    pub async fn run_focused_session(
+    /// The session is accounted for before this returns; the caller must not
+    /// start another one when `accounted.stop` is set.
+    pub(in crate::unified_workflow_executor) async fn run_focused_session(
         &self,
-        execution_id: &str,
-        workflow_name: &str,
+        config: &LoopConfig,
         iteration: u32,
         agent_label: &str,
         prompt: &str,
-        model_override: Option<String>,
         logger: &StepEventLogger,
-    ) -> (bool, String, u64) {
-        let start = std::time::Instant::now();
-        let parent_task_id = get_parent_task_id(execution_id);
+    ) -> FocusedSession {
+        let parent_task_id = get_parent_task_id(&config.execution_id);
 
         info!(
             "MULTI-AGENT: Running focused session '{}' (iteration {})",
             agent_label, iteration
         );
 
+        let model = config.resolve_model_for_phase("agentic");
         let mut ai_config = crate::unified_ai_session::AiSessionConfig::agentic(
-            execution_id,
-            workflow_name,
+            &config.execution_id,
+            &config.workflow_name,
             iteration,
         )
-        .with_model_override(model_override);
+        .with_model_override(model.clone());
 
         // Create a fresh CLI session for each focused agent
         let cli_session_id = uuid::Uuid::new_v4().to_string();
@@ -1812,55 +1577,102 @@ impl AgenticExecutor {
             is_resume: false,
         });
         ai_config.db_flush_ctx = Some(crate::claude_session::runner::DbFlushContext {
-            task_run_id: parent_task_id.clone(),
+            task_run_id: parent_task_id,
             iteration: iteration as i32,
         });
 
-        let result = self.ai_executor.execute(&ai_config, prompt, logger).await;
-
-        let duration_ms = start.elapsed().as_millis() as u64;
+        let (result, duration_ms) = timeout_helper::timed_result_async(
+            self.ai_executor.execute(&ai_config, prompt, logger),
+        )
+        .await;
 
         info!(
             "MULTI-AGENT: Focused session '{}' completed in {}ms (success={})",
             agent_label, duration_ms, result.success
         );
 
-        (result.success, result.output, duration_ms)
+        let accounted = self
+            .record_spend(
+                &PaidCall {
+                    execution_id: &config.execution_id,
+                    phase: "agentic",
+                    stage_index: config.stage_index,
+                    iteration: Some(iteration),
+                    kind: SpendKind::Session,
+                    step_model: None,
+                    phase_model: model.as_deref(),
+                    provider: config.resolve_provider_for_phase("agentic").as_deref(),
+                    target_app: get_active_sdk_app_name(&self.app_state).as_deref(),
+                },
+                &CallUsage::from(&result),
+                duration_ms,
+            )
+            .await;
+        FocusedSession {
+            success: result.success,
+            output: result.output,
+            accounted,
+        }
     }
 
     /// Run a triage prompt in response mode (fast, no session state).
     ///
     /// Used by the multi-agent fixer to classify verification failures
-    /// before spawning specialized fix agents.
-    pub async fn run_triage_prompt(
+    /// before spawning specialized fix agents. Accounted for before it returns,
+    /// whether or not the reply is usable.
+    pub(in crate::unified_workflow_executor) async fn run_triage_prompt(
         &self,
+        config: &LoopConfig,
+        iteration: u32,
         prompt: &str,
-        model_override: Option<String>,
-    ) -> Result<String, String> {
+    ) -> (Result<String, String>, Accounted) {
+        let model = config.resolve_model_for_phase("verification");
         let step = ExecutionStepConfig {
             step_type: "prompt".to_string(),
             name: Some("Multi-agent triage".to_string()),
             prompt_content: Some(prompt.to_string()),
             prompt_mode: Some("response".to_string()),
-            model: model_override.clone(),
+            model: model.clone(),
             ..Default::default()
         };
 
-        let result = execute_prompt_response_mode(
+        let start = std::time::Instant::now();
+        let response = execute_prompt_response_mode(
             &step,
             &self.app_state.pg_db,
             None,
             None,
-            model_override,
+            model.clone(),
             None,
             None,
             None,
             None,
             None,
         )
-        .await?;
+        .await;
 
-        Ok(result.output)
+        let accounted = match &response.usage {
+            Some(usage) => {
+                self.record_spend(
+                    &PaidCall {
+                        execution_id: &config.execution_id,
+                        phase: "agentic",
+                        stage_index: config.stage_index,
+                        iteration: Some(iteration),
+                        kind: SpendKind::SingleCall,
+                        step_model: model.as_deref(),
+                        phase_model: None,
+                        provider: None,
+                        target_app: get_active_sdk_app_name(&self.app_state).as_deref(),
+                    },
+                    usage,
+                    start.elapsed().as_millis() as u64,
+                )
+                .await
+            }
+            None => Accounted::default(),
+        };
+        (response.output, accounted)
     }
 
     /// Get progress marker context from previous checkpoints.
@@ -1875,6 +1687,13 @@ impl AgenticExecutor {
         // Progress marker context removed — all persistence now via PgDb.
         None
     }
+}
+
+/// What a multi-agent fix session returned.
+pub(in crate::unified_workflow_executor) struct FocusedSession {
+    pub success: bool,
+    pub output: String,
+    pub accounted: Accounted,
 }
 
 /// `workflow_ai_sessions.phase` key of the main agentic session.
@@ -1939,7 +1758,10 @@ fn cost_stop_terminal(
     session_outcome: &AgenticOutcome,
     reason: String,
 ) -> (AgenticOutcome, &'static str, i64) {
-    let stop = AgenticOutcome::BudgetExceeded { reason };
+    let stop = AgenticOutcome::BudgetExceeded {
+        reason,
+        spend: session_outcome.spend(),
+    };
     let status = workflow_ai_session_terminal_status(&stop);
     (stop, status, outcome_output_len(session_outcome))
 }
@@ -2214,6 +2036,7 @@ mod tests {
     fn budget_exceeded_exit_writes_failed() {
         let outcome = AgenticOutcome::BudgetExceeded {
             reason: "Budget exceeded in phase agentic: $0.5000 over limit".to_string(),
+            spend: SessionSpend::default(),
         };
         assert_eq!(workflow_ai_session_terminal_status(&outcome), "failed");
         // And a `failed` row is never resumed.
@@ -2226,11 +2049,7 @@ mod tests {
             AgenticOutcome::Success {
                 output: String::new(),
                 parsed: None,
-                input_tokens: None,
-                output_tokens: None,
-                cache_creation_tokens: None,
-                cache_read_tokens: None,
-                reported_cost_usd: None,
+                spend: SessionSpend::default(),
                 tools_used: Vec::new(),
                 tools_rejected: Vec::new(),
             },
@@ -2238,20 +2057,18 @@ mod tests {
                 output: String::new(),
                 error: "x".to_string(),
                 parsed: None,
-                input_tokens: None,
-                output_tokens: None,
-                cache_creation_tokens: None,
-                cache_read_tokens: None,
-                reported_cost_usd: None,
+                spend: SessionSpend::default(),
                 tools_used: Vec::new(),
                 tools_rejected: Vec::new(),
             },
             AgenticOutcome::Error {
                 error: "x".to_string(),
+                spend: SessionSpend::default(),
             },
             AgenticOutcome::Skipped,
             AgenticOutcome::BudgetExceeded {
                 reason: "x".to_string(),
+                spend: SessionSpend::default(),
             },
         ];
         for outcome in &outcomes {
@@ -2277,8 +2094,10 @@ mod tests {
             "{reason}"
         );
         // The stop is written `failed`, never resumed.
-        let status =
-            workflow_ai_session_terminal_status(&AgenticOutcome::BudgetExceeded { reason });
+        let status = workflow_ai_session_terminal_status(&AgenticOutcome::BudgetExceeded {
+            reason,
+            spend: SessionSpend::default(),
+        });
         assert_eq!(status, "failed");
     }
 
@@ -2348,16 +2167,12 @@ mod tests {
             output: "x".repeat(37),
             error: "e".to_string(),
             parsed: None,
-            input_tokens: None,
-            output_tokens: None,
-            cache_creation_tokens: None,
-            cache_read_tokens: None,
-            reported_cost_usd: None,
+            spend: SessionSpend::default(),
             tools_used: Vec::new(),
             tools_rejected: Vec::new(),
         };
         let (stop, status, output_len) = cost_stop_terminal(&real, "over".to_string());
-        assert!(matches!(&stop, AgenticOutcome::BudgetExceeded { reason } if reason == "over"));
+        assert!(matches!(&stop, AgenticOutcome::BudgetExceeded { reason, .. } if reason == "over"));
         assert_eq!(status, "failed");
         // 37 is the real session's output; measuring the stop instead would
         // give 4, the length of its reason string.

@@ -304,6 +304,8 @@ pub struct AiSessionResult {
     /// Session cost the CLI itself reported (`total_cost_usd`). `None` means
     /// not reported — the recorder then estimates from the token counts.
     pub reported_cost_usd: Option<f64>,
+    /// The model that did most of the work, as the CLI reported it.
+    pub main_model: Option<String>,
     /// Blueprint telemetry (Phase 4): de-duplicated, order-preserving list of
     /// tool names the agentic session actually used.
     pub tools_used: Vec<String>,
@@ -707,6 +709,7 @@ impl UnifiedAiSessionExecutor {
                 cache_creation_tokens: None,
                 cache_read_tokens: None,
                 reported_cost_usd: None,
+                main_model: None,
                 tools_used: Vec::new(),
                 tools_rejected: Vec::new(),
             };
@@ -911,6 +914,7 @@ impl UnifiedAiSessionExecutor {
                 let cli_cache_creation_tokens = cli_result.cache_creation_tokens;
                 let cli_cache_read_tokens = cli_result.cache_read_tokens;
                 let cli_reported_cost_usd = cli_result.total_cost_usd;
+                let cli_main_model = cli_result.main_model;
                 let cli_tools_used = cli_result.tools_used;
                 let cli_tools_rejected = cli_result.tools_rejected;
                 info!(
@@ -1074,6 +1078,7 @@ impl UnifiedAiSessionExecutor {
                     cache_creation_tokens: cli_cache_creation_tokens,
                     cache_read_tokens: cli_cache_read_tokens,
                     reported_cost_usd: cli_reported_cost_usd,
+                    main_model: cli_main_model,
                     tools_used: cli_tools_used,
                     tools_rejected: cli_tools_rejected,
                 }
@@ -1104,6 +1109,7 @@ impl UnifiedAiSessionExecutor {
                     cache_creation_tokens: None,
                     cache_read_tokens: None,
                     reported_cost_usd: None,
+                    main_model: None,
                     tools_used: Vec::new(),
                     tools_rejected: Vec::new(),
                 }
@@ -1135,6 +1141,7 @@ impl UnifiedAiSessionExecutor {
                     cache_creation_tokens: None,
                     cache_read_tokens: None,
                     reported_cost_usd: None,
+                    main_model: None,
                     tools_used: Vec::new(),
                     tools_rejected: Vec::new(),
                 }

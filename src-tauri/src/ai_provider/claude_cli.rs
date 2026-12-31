@@ -160,7 +160,10 @@ fn print_flags(session_id: &[String; 2], model_override: Option<&str>) -> String
     let model_flag = model_override
         .map(|m| format!(" --model {}", m))
         .unwrap_or_default();
-    format!("--print {} {}{}", session_id[0], session_id[1], model_flag)
+    format!(
+        "--print {} {}{} --output-format json",
+        session_id[0], session_id[1], model_flag
+    )
 }
 
 /// The shell script the file-piping one-shot hands its interpreter, per
@@ -246,6 +249,8 @@ fn arg_mode_argv(
         args.push("--model".to_string());
         args.push(model.to_string());
     }
+    args.push("--output-format".to_string());
+    args.push("json".to_string());
     args
 }
 
@@ -947,11 +952,75 @@ pub(crate) fn run_structured_oneshot_with(
         .ok_or_else(|| OneshotError::Unparseable(truncate_str(text.trim(), 160).to_string()))
 }
 
-/// Process CLI output into AiResponse
-///
-/// Note: CLI providers don't expose token counts in their output,
-/// so input_tokens and output_tokens will be None.
+/// What a one-shot's `--output-format json` stdout says.
+struct CliEnvelope {
+    /// The model's final text, or the CLI's error text.
+    text: String,
+    is_error: bool,
+    /// `None` when the envelope reported none.
+    usage: Option<crate::claude_session::usage_meter::SessionUsageTotals>,
+}
+
+/// Read the `result` envelope of a one-shot. With `verbose` set in the user's
+/// own settings the CLI prints the whole message list, so the last `result`
+/// of an array is read too. `None` when stdout is no such envelope: a CLI that
+/// ignored the flag printed plain text.
+fn cli_envelope(stdout: &str) -> Option<CliEnvelope> {
+    use crate::claude_protocol::types::{ResultField, ResultMessage};
+    let is_result =
+        |v: &serde_json::Value| v.get("type").and_then(|t| t.as_str()) == Some("result");
+    let value = match serde_json::from_str(stdout.trim()).ok()? {
+        serde_json::Value::Array(messages) => messages.into_iter().rev().find(is_result)?,
+        value => value,
+    };
+    if !is_result(&value) {
+        return None;
+    }
+    let result: ResultMessage = serde_json::from_value(value).ok()?;
+    let mut meter = crate::claude_session::usage_meter::SessionUsageMeter::new();
+    meter.observe(&result);
+    let text = match result.result {
+        Some(ResultField::Text(text)) => text,
+        // `error_*` results carry no text; name the subtype instead.
+        _ => result.subtype.clone().unwrap_or_default(),
+    };
+    Some(CliEnvelope {
+        text,
+        is_error: result.is_error == Some(true) || result.subtype.as_deref() != Some("success"),
+        usage: meter.totals(),
+    })
+}
+
+/// Process CLI output into AiResponse, with the usage and cost the CLI
+/// reported. A failed call keeps them: it was billed too.
 fn process_cli_output(output: std::process::Output) -> AiResponse {
+    let exited_ok = output.status.success();
+    let Some(envelope) = cli_envelope(&String::from_utf8_lossy(&output.stdout)) else {
+        return process_cli_text(output);
+    };
+    let mut response = if envelope.is_error && exited_ok {
+        let message = format!("Claude CLI reported an error: {}", envelope.text);
+        error!("{}", message);
+        AiResponse::error_with_output(envelope.text, message)
+    } else {
+        process_cli_text(std::process::Output {
+            stdout: envelope.text.into_bytes(),
+            ..output
+        })
+    };
+    if let Some(totals) = envelope.usage {
+        response.input_tokens = Some(totals.usage.input);
+        response.output_tokens = Some(totals.usage.output);
+        response.cache_creation_tokens = Some(totals.usage.cache_creation);
+        response.cache_read_tokens = Some(totals.usage.cache_read);
+        response.reported_cost_usd = totals.usage.total_cost_usd;
+        response.main_model = totals.main_model;
+    }
+    response
+}
+
+/// Process a CLI child's text and exit status into an AiResponse.
+fn process_cli_text(output: std::process::Output) -> AiResponse {
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
@@ -1123,13 +1192,24 @@ mod tests {
                 "-p",
                 "hello",
                 "--model",
-                "haiku"
+                "haiku",
+                "--output-format",
+                "json"
             ]
         );
         let wsl = arg_mode_argv(CliExecutionMode::Wsl, "claude", "hello", None, &id_args());
         assert_eq!(
             wsl,
-            ["claude", "--print", "--session-id", ID, "-p", "hello"]
+            [
+                "claude",
+                "--print",
+                "--session-id",
+                ID,
+                "-p",
+                "hello",
+                "--output-format",
+                "json"
+            ]
         );
         let win = arg_mode_argv(
             CliExecutionMode::WindowsNative,
@@ -1149,18 +1229,76 @@ mod tests {
                 "-p",
                 "hello",
                 "--model",
-                "haiku"
+                "haiku",
+                "--output-format",
+                "json"
             ]
         );
+    }
+
+    #[cfg(unix)]
+    fn exited(code: i32, stdout: &str) -> std::process::Output {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    const ENVELOPE: &str = r#"{"type":"result","subtype":"success","is_error":false,"result":"hello","session_id":"s","total_cost_usd":0.0042,"usage":{"input_tokens":3,"output_tokens":4},"modelUsage":{"claude-haiku-5-5":{"inputTokens":5,"outputTokens":6,"cacheReadInputTokens":7,"cacheCreationInputTokens":8,"costUSD":0.0042}}}"#;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_one_shot_reply_yields_its_text_usage_and_cost() {
+        let as_list = format!(r#"[{{"type":"system","subtype":"init"}},{ENVELOPE}]"#);
+        for stdout in [ENVELOPE, as_list.as_str()] {
+            let response = super::process_cli_output(exited(0, stdout));
+            assert!(response.success);
+            assert_eq!(response.output, "hello");
+            assert_eq!(response.input_tokens, Some(5));
+            assert_eq!(response.output_tokens, Some(6));
+            assert_eq!(response.cache_read_tokens, Some(7));
+            assert_eq!(response.cache_creation_tokens, Some(8));
+            assert_eq!(response.reported_cost_usd, Some(0.0042));
+            assert_eq!(response.main_model.as_deref(), Some("claude-haiku-5-5"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_one_shot_is_an_error_that_keeps_its_cost() {
+        let failed = ENVELOPE.replace("\"is_error\":false", "\"is_error\":true");
+        for code in [0, 1] {
+            let response = super::process_cli_output(exited(code, &failed));
+            assert!(!response.success);
+            assert!(response.error.expect("an error").contains("hello"));
+            assert_eq!(response.reported_cost_usd, Some(0.0042));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plain_text_from_a_cli_that_ignored_the_flag_is_the_answer() {
+        for text in ["just text", r#"{"groups":[]}"#] {
+            let response = super::process_cli_output(exited(0, text));
+            assert!(response.success);
+            assert_eq!(response.output, text);
+            assert_eq!(response.input_tokens, None);
+        }
     }
 
     #[test]
     fn print_flags_orders_print_then_id_then_model() {
         let id = ["--session-id".to_string(), ID.to_string()];
-        assert_eq!(print_flags(&id, None), format!("--print --session-id {ID}"));
+        assert_eq!(
+            print_flags(&id, None),
+            format!("--print --session-id {ID} --output-format json")
+        );
         assert_eq!(
             print_flags(&id, Some("haiku")),
-            format!("--print --session-id {ID} --model haiku")
+            format!("--print --session-id {ID} --model haiku --output-format json")
         );
     }
 

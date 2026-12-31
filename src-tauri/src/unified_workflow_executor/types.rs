@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::conditional_routing::{evaluate_routing_rules, ResolvedModelConfig, RoutingContext};
+use super::session_spend::SessionSpend;
 use crate::step_executor::StageConfig;
 use crate::unified_workflows::{ModelOverrideConfig, UnifiedWorkflowExt};
 
@@ -928,17 +929,8 @@ pub enum AgenticOutcome {
     Success {
         output: String,
         parsed: Option<super::agentic_output::AgenticPhaseOutput>,
-        /// Input tokens consumed (available for API providers only).
-        input_tokens: Option<u64>,
-        /// Output tokens generated (available for API providers only).
-        output_tokens: Option<u64>,
-        /// Prompt-cache write tokens, when the provider reported them.
-        cache_creation_tokens: Option<u64>,
-        /// Prompt-cache read tokens, when the provider reported them.
-        cache_read_tokens: Option<u64>,
-        /// Cost the provider itself reported (Claude CLI `total_cost_usd`).
-        /// `None` = not reported; the recorder estimates instead.
-        reported_cost_usd: Option<f64>,
+        /// Every AI call behind this outcome, as the ledger has it.
+        spend: SessionSpend,
         /// Blueprint telemetry (Phase 4): de-duplicated tool names used.
         tools_used: Vec<String>,
         /// Blueprint telemetry (Phase 4): tool names rejected by a FailNode policy.
@@ -949,26 +941,17 @@ pub enum AgenticOutcome {
         output: String,
         error: String,
         parsed: Option<super::agentic_output::AgenticPhaseOutput>,
-        /// Input tokens consumed (available for API providers only).
-        input_tokens: Option<u64>,
-        /// Output tokens generated (available for API providers only).
-        output_tokens: Option<u64>,
-        /// Prompt-cache write tokens, when the provider reported them.
-        cache_creation_tokens: Option<u64>,
-        /// Prompt-cache read tokens, when the provider reported them.
-        cache_read_tokens: Option<u64>,
-        /// Cost the provider itself reported (Claude CLI `total_cost_usd`).
-        /// `None` = not reported; the recorder estimates instead.
-        reported_cost_usd: Option<f64>,
+        /// Every AI call behind this outcome, as the ledger has it.
+        spend: SessionSpend,
         /// Blueprint telemetry (Phase 4): de-duplicated tool names used.
         tools_used: Vec<String>,
         /// Blueprint telemetry (Phase 4): tool names rejected by a FailNode policy.
         tools_rejected: Vec<String>,
     },
     /// AI execution errored out
-    Error { error: String },
+    Error { error: String, spend: SessionSpend },
     /// Budget exceeded or circuit breaker tripped — run should stop gracefully
-    BudgetExceeded { reason: String },
+    BudgetExceeded { reason: String, spend: SessionSpend },
     /// Skipped (no agentic steps defined)
     Skipped,
 }
@@ -982,30 +965,40 @@ impl AgenticOutcome {
         match self {
             AgenticOutcome::Success { output, .. } => Some(output),
             AgenticOutcome::Failed { output, .. } => Some(output),
-            AgenticOutcome::Error { error } | AgenticOutcome::BudgetExceeded { reason: error } => {
-                Some(error)
-            }
+            AgenticOutcome::Error { error, .. }
+            | AgenticOutcome::BudgetExceeded { reason: error, .. } => Some(error),
             AgenticOutcome::Skipped => None,
+        }
+    }
+
+    /// What every AI call behind this outcome used and cost. A failed session
+    /// and one stopped for cost were billed too.
+    pub fn spend(&self) -> SessionSpend {
+        match self {
+            AgenticOutcome::Success { spend, .. }
+            | AgenticOutcome::Failed { spend, .. }
+            | AgenticOutcome::Error { spend, .. }
+            | AgenticOutcome::BudgetExceeded { spend, .. } => *spend,
+            AgenticOutcome::Skipped => SessionSpend::default(),
+        }
+    }
+
+    /// Count `earlier` as part of this outcome: calls made on the way to it.
+    /// A skipped phase carries no spend.
+    pub fn add_spend(&mut self, earlier: SessionSpend) {
+        match self {
+            AgenticOutcome::Success { spend, .. }
+            | AgenticOutcome::Failed { spend, .. }
+            | AgenticOutcome::Error { spend, .. }
+            | AgenticOutcome::BudgetExceeded { spend, .. } => spend.add(earlier),
+            AgenticOutcome::Skipped => {}
         }
     }
 
     /// Get the token usage from the AI session, if available.
     pub fn token_usage(&self) -> (Option<u64>, Option<u64>) {
-        match self {
-            AgenticOutcome::Success {
-                input_tokens,
-                output_tokens,
-                ..
-            }
-            | AgenticOutcome::Failed {
-                input_tokens,
-                output_tokens,
-                ..
-            } => (*input_tokens, *output_tokens),
-            AgenticOutcome::Error { .. }
-            | AgenticOutcome::BudgetExceeded { .. }
-            | AgenticOutcome::Skipped => (None, None),
-        }
+        let spend = self.spend();
+        (spend.input_tokens, spend.output_tokens)
     }
 
     /// Blueprint telemetry (Phase 4): tools used / rejected by the AI session,

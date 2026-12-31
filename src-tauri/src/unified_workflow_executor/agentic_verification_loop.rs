@@ -691,7 +691,7 @@ impl LoopController {
                                 heuristic_verdict(output)
                             })
                     }
-                    AgenticOutcome::Error { error } => {
+                    AgenticOutcome::Error { error, .. } => {
                         warn!("AGENTIC-VERIFICATION: Verifier error: {}", error);
                         VerificationVerdict {
                             status: VerificationStatus::Fail,
@@ -707,7 +707,7 @@ impl LoopController {
                             unreachable_reason: None,
                         }
                     }
-                    AgenticOutcome::BudgetExceeded { reason } => {
+                    AgenticOutcome::BudgetExceeded { reason, .. } => {
                         warn!("AGENTIC-VERIFICATION: Budget exceeded: {}", reason);
                         VerificationVerdict {
                             status: VerificationStatus::Fail,
@@ -1213,8 +1213,8 @@ impl LoopController {
                     let output_preview: String = output.chars().take(200).collect();
                     Some(format!("Failed: {} (output: {}...)", error, output_preview))
                 }
-                AgenticOutcome::Error { error } => Some(format!("Error: {}", error)),
-                AgenticOutcome::BudgetExceeded { reason } => {
+                AgenticOutcome::Error { error, .. } => Some(format!("Error: {}", error)),
+                AgenticOutcome::BudgetExceeded { reason, .. } => {
                     Some(format!("Budget exceeded: {}", reason))
                 }
                 AgenticOutcome::Skipped => None,

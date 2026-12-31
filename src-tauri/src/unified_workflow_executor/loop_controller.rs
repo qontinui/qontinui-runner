@@ -30,8 +30,10 @@ use crate::step_registry::StepEventLogger;
 use crate::AppState;
 
 use super::canvas_panels::CanvasPanelManager;
+use super::phases::agentic::FocusedSession;
 use super::phases::{AgenticExecutor, CompletionExecutor, SetupExecutor, VerificationExecutor};
 use super::resume::{ResumeManager, ResumePoint};
+use super::session_spend::Accounted;
 use super::states::UnifiedWorkflowState;
 use super::types::{
     step_execution_to_record, AgenticOutcome, LoopConfig, LoopResult, PhaseResult, SweepResult,
@@ -72,6 +74,49 @@ pub struct LoopController {
     /// (`ResumeManager::prior_stages_checked_nothing`), so a crash after such a
     /// stage cannot let a later passing stage report the workflow passed.
     pub(super) stages_checked_nothing: bool,
+}
+
+/// [`FixAgents`](super::multi_agent_fixer::FixAgents) over a workflow run's own
+/// phase executors.
+struct WorkflowFixAgents<'a> {
+    controller: &'a LoopController,
+    config: &'a LoopConfig,
+    iteration: u32,
+    all_verification_steps: &'a [ExecutionStepConfig],
+    logger: &'a StepEventLogger,
+}
+
+#[async_trait::async_trait]
+impl super::multi_agent_fixer::FixAgents for WorkflowFixAgents<'_> {
+    async fn triage(&self, prompt: &str) -> (Result<String, String>, Accounted) {
+        self.controller
+            .agentic_executor
+            .run_triage_prompt(self.config, self.iteration, prompt)
+            .await
+    }
+
+    async fn fix(&self, label: &str, prompt: &str) -> FocusedSession {
+        self.controller
+            .agentic_executor
+            .run_focused_session(self.config, self.iteration, label, prompt, self.logger)
+            .await
+    }
+
+    async fn verify(
+        &self,
+        step_indices: &[usize],
+    ) -> crate::step_executor::VerificationPhaseResult {
+        self.controller
+            .verification_executor
+            .run_targeted_verification(
+                self.all_verification_steps,
+                step_indices,
+                &self.config.execution_id,
+                self.iteration,
+                &self.config.workflow_name,
+            )
+            .await
+    }
 }
 
 impl LoopController {
@@ -1517,7 +1562,7 @@ impl LoopController {
                                 agentic_iteration, error, output
                             )
                         }
-                        AgenticOutcome::Error { error } => {
+                        AgenticOutcome::Error { error, .. } => {
                             warn!(
                                 "Stage {} agentic-first errored: {}, continuing with verification",
                                 stage_num, error
@@ -1527,7 +1572,7 @@ impl LoopController {
                                 agentic_iteration, error
                             )
                         }
-                        AgenticOutcome::BudgetExceeded { reason } => {
+                        AgenticOutcome::BudgetExceeded { reason, .. } => {
                             warn!(
                                 "Stage {} agentic-first budget exceeded: {}, stopping",
                                 stage_num, reason
@@ -1559,7 +1604,7 @@ impl LoopController {
                     }
 
                     // If budget was exceeded, stop the run gracefully
-                    if let AgenticOutcome::BudgetExceeded { reason } = &outcome {
+                    if let AgenticOutcome::BudgetExceeded { reason, .. } = &outcome {
                         warn!("Stopping run due to budget exceeded");
                         cost_stop = Some(format!("Stage {}: {}", stage_num, reason));
                         // No verification loop ran, so without this the run
@@ -3079,10 +3124,10 @@ impl LoopController {
     }
 
     /// Multi-agent fix: triage failures into groups, run specialized fix agents
-    /// in dependency order with targeted verification between each.
+    /// in dependency order with targeted verification between each. The order
+    /// and the cost stop are [`run_fix_agents`]'s.
     ///
-    /// Returns Some((outcome, injected_steps)) on success, None if triage fails
-    /// and we should fall back to the standard monolithic session.
+    /// [`run_fix_agents`]: super::multi_agent_fixer::run_fix_agents
     pub(super) async fn run_multi_agent_fix(
         &self,
         config: &LoopConfig,
@@ -3091,191 +3136,22 @@ impl LoopController {
         verification_result: &crate::step_executor::VerificationPhaseResult,
         all_verification_steps: &[crate::step_executor::ExecutionStepConfig],
         logger: &StepEventLogger,
-    ) -> Option<(
-        super::types::AgenticOutcome,
-        Vec<crate::step_executor::ExecutionStepConfig>,
-    )> {
-        use super::multi_agent_fixer::*;
-
-        // Step 1: Triage — classify failures
-        let triage_prompt = build_triage_prompt(failure_context, &verification_result.step_results);
-
-        let triage_result = match self
-            .agentic_executor
-            .run_triage_prompt(
-                &triage_prompt,
-                config.resolve_model_for_phase("verification"),
-            )
-            .await
-        {
-            Ok(response) => match parse_triage_response(&response) {
-                Ok(result) => {
-                    info!(
-                        "MULTI-AGENT: Triage classified {} failure group(s): {}",
-                        result.groups.len(),
-                        result.summary
-                    );
-                    result
-                }
-                Err(e) => {
-                    warn!(
-                        "MULTI-AGENT: Triage parse failed ({}), using deterministic fallback",
-                        e
-                    );
-                    deterministic_triage(&verification_result.step_results)
-                }
+    ) -> super::multi_agent_fixer::MultiAgentFix {
+        super::multi_agent_fixer::run_fix_agents(
+            &WorkflowFixAgents {
+                controller: self,
+                config,
+                iteration,
+                all_verification_steps,
+                logger,
             },
-            Err(e) => {
-                warn!(
-                    "MULTI-AGENT: Triage prompt failed ({}), using deterministic fallback",
-                    e
-                );
-                deterministic_triage(&verification_result.step_results)
-            }
-        };
-
-        if triage_result.groups.is_empty() {
-            warn!("MULTI-AGENT: Triage produced no failure groups, falling back");
-            return None;
-        }
-
-        // Step 2: Execute fix agents in dependency order
-        let mut all_outputs = Vec::new();
-        let mut fixed_groups: Vec<String> = Vec::new();
-
-        for group_id in &triage_result.execution_order {
-            let group = match triage_result.groups.iter().find(|g| &g.id == group_id) {
-                Some(g) => g,
-                None => continue,
-            };
-
-            // Skip cascading failures whose dependencies haven't been fixed
-            if group.failure_type == FailureType::Cascading {
-                let deps_fixed = group
-                    .blocked_by
-                    .iter()
-                    .all(|dep| fixed_groups.contains(dep));
-                if !deps_fixed {
-                    info!(
-                        "MULTI-AGENT: Skipping cascading group '{}' (dependencies not yet fixed)",
-                        group.id
-                    );
-                    continue;
-                }
-            }
-
-            let group_failure_context =
-                extract_group_failure_context(group, &verification_result.step_results);
-
-            let working_dir = config.project_path.as_deref();
-
-            let prompt = match group.failure_type {
-                FailureType::LintFormat | FailureType::Compilation => {
-                    build_quick_fix_prompt(group, &group_failure_context, working_dir)
-                }
-                _ => build_feature_fix_prompt(
-                    group,
-                    &group_failure_context,
-                    &config.base_prompt,
-                    working_dir,
-                ),
-            };
-
-            let agent_label = format!("fix-{}", group.id);
-            let (success, output, duration_ms) = self
-                .agentic_executor
-                .run_focused_session(
-                    &config.execution_id,
-                    &config.workflow_name,
-                    iteration,
-                    &agent_label,
-                    &prompt,
-                    config.resolve_model_for_phase("agentic"),
-                    logger,
-                )
-                .await;
-
-            info!(
-                "MULTI-AGENT: Fix agent '{}' completed in {}ms (success={})",
-                group.id, duration_ms, success
-            );
-
-            let targeted_result = self
-                .verification_executor
-                .run_targeted_verification(
-                    all_verification_steps,
-                    &group.step_indices,
-                    &config.execution_id,
-                    iteration,
-                    &config.workflow_name,
-                )
-                .await;
-
-            // A targeted run that selected no required step checked nothing:
-            // no credit as fixed, whatever its `all_passed` says.
-            let group_passed =
-                super::loop_handlers_decisions::targeted_group_fixed(&targeted_result);
-            let group_checked_nothing =
-                super::loop_handlers_decisions::required_step_count(&targeted_result.step_results)
-                    == 0;
-            let group_verdict = if group_passed {
-                info!(
-                    "MULTI-AGENT: Group '{}' — targeted verification PASSED",
-                    group.id
-                );
-                fixed_groups.push(group.id.clone());
-                "PASSED"
-            } else if group_checked_nothing {
-                info!(
-                    "MULTI-AGENT: Group '{}' — targeted verification CHECKED NOTHING (no required step selected), not credited as fixed",
-                    group.id
-                );
-                "NOT CHECKED"
-            } else {
-                info!(
-                    "MULTI-AGENT: Group '{}' — targeted verification FAILED ({}/{} passed)",
-                    group.id, targeted_result.passed_steps, targeted_result.total_steps
-                );
-                "FAILED"
-            };
-
-            all_outputs.push(format!(
-                "## Fix Agent: {} ({})\nSuccess: {}\nVerification: {}\n\n{}",
-                group.id,
-                group.failure_type,
-                success,
-                group_verdict,
-                truncate_str(&output, 2000),
-            ));
-        }
-
-        let combined_output = format!(
-            "# Multi-Agent Fix Results (iteration {})\n\nGroups fixed: {}/{}\n\n{}",
             iteration,
-            fixed_groups.len(),
-            triage_result.groups.len(),
-            all_outputs.join("\n---\n\n"),
-        );
-
-        let outcome = if !combined_output.is_empty() {
-            super::types::AgenticOutcome::Success {
-                output: combined_output,
-                parsed: None,
-                input_tokens: None,
-                output_tokens: None,
-                cache_creation_tokens: None,
-                cache_read_tokens: None,
-                reported_cost_usd: None,
-                tools_used: Vec::new(),
-                tools_rejected: Vec::new(),
-            }
-        } else {
-            super::types::AgenticOutcome::Error {
-                error: "Multi-agent fix produced no output".to_string(),
-            }
-        };
-
-        Some((outcome, Vec::new()))
+            failure_context,
+            &verification_result.step_results,
+            &config.base_prompt,
+            config.project_path.as_deref(),
+        )
+        .await
     }
 
     /// - The task is stopped externally
@@ -3355,7 +3231,7 @@ impl LoopController {
                         output
                     )
                 }
-                AgenticOutcome::Error { error } => {
+                AgenticOutcome::Error { error, .. } => {
                     error!("SWEEP: Iteration {} errored: {}", iteration + 1, error);
                     format!(
                         "\n\n=== Completion Sweep (Iteration {}/{}, ERROR) ===\n\n{}",
@@ -3364,7 +3240,7 @@ impl LoopController {
                         error
                     )
                 }
-                AgenticOutcome::BudgetExceeded { reason } => {
+                AgenticOutcome::BudgetExceeded { reason, .. } => {
                     warn!(
                         "SWEEP: Iteration {} budget exceeded: {}",
                         iteration + 1,

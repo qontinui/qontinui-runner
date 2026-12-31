@@ -85,6 +85,7 @@ mod phases;
 pub mod prehydration;
 pub mod replay;
 mod resume;
+pub(crate) mod session_spend;
 pub(crate) mod startup_resume;
 pub mod states;
 mod task_lifecycle;

@@ -14,6 +14,10 @@ pub struct AiResponse {
     pub cache_creation_tokens: Option<u64>,
     /// Tokens read from Anthropic prompt cache (0.1x base input price)
     pub cache_read_tokens: Option<u64>,
+    /// What the provider itself says the call cost, in USD.
+    pub reported_cost_usd: Option<f64>,
+    /// The model the provider says ran.
+    pub main_model: Option<String>,
 }
 
 impl AiResponse {
@@ -27,6 +31,8 @@ impl AiResponse {
             output_tokens: Some(output_tokens),
             cache_creation_tokens: None,
             cache_read_tokens: None,
+            reported_cost_usd: None,
+            main_model: None,
         }
     }
 
@@ -54,6 +60,8 @@ impl AiResponse {
             } else {
                 None
             },
+            reported_cost_usd: None,
+            main_model: None,
         }
     }
 
@@ -67,6 +75,8 @@ impl AiResponse {
             output_tokens: None,
             cache_creation_tokens: None,
             cache_read_tokens: None,
+            reported_cost_usd: None,
+            main_model: None,
         }
     }
 
@@ -80,6 +90,8 @@ impl AiResponse {
             output_tokens: None,
             cache_creation_tokens: None,
             cache_read_tokens: None,
+            reported_cost_usd: None,
+            main_model: None,
         }
     }
 
@@ -93,6 +105,8 @@ impl AiResponse {
             output_tokens: None,
             cache_creation_tokens: None,
             cache_read_tokens: None,
+            reported_cost_usd: None,
+            main_model: None,
         }
     }
 

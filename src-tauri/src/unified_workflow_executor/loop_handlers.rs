@@ -27,6 +27,8 @@ use super::convergence::{ConvergenceAction, ConvergenceReport};
 use super::evaluate_verification::handle_evaluate_verification;
 use super::loop_handlers_decisions::compensation_applies;
 use super::loop_state_machine::{CompletionReason, LoopContext, LoopState};
+use super::multi_agent_fixer::MultiAgentFix;
+use super::session_spend::SessionSpend;
 use super::states::UnifiedWorkflowState;
 use super::types::{
     step_execution_to_record, AgenticOutcome, IterationResult, LoopConfig, LoopResult,
@@ -1490,11 +1492,7 @@ impl LoopController {
                                 result.summary, result.plan_actions,
                             ),
                             parsed: None,
-                            input_tokens: None,
-                            output_tokens: None,
-                            cache_creation_tokens: None,
-                            cache_read_tokens: None,
-                            reported_cost_usd: None,
+                            spend: SessionSpend::default(),
                             tools_used: Vec::new(),
                             tools_rejected: Vec::new(),
                         },
@@ -1554,11 +1552,12 @@ impl LoopController {
                     .await;
 
                 match ma_result {
-                    Some((outcome, steps)) => (outcome, steps),
-                    None => {
+                    MultiAgentFix::Done(outcome) => (outcome, Vec::new()),
+                    MultiAgentFix::FallBack(triage_spend) => {
                         // Multi-agent triage/fix failed, fall back to standard session
                         warn!("MULTI-AGENT: Falling back to standard agentic session");
-                        self.agentic_executor
+                        let (mut outcome, steps) = self
+                            .agentic_executor
                             .run_agentic(
                                 config,
                                 ctx.iteration,
@@ -1567,7 +1566,9 @@ impl LoopController {
                                 agentic_steps,
                                 logger,
                             )
-                            .await
+                            .await;
+                        outcome.add_spend(triage_spend);
+                        (outcome, steps)
                     }
                 }
             } else {
@@ -1630,8 +1631,8 @@ impl LoopController {
             let agentic_success = agentic_outcome.is_success();
             let failure_context_opt = match &agentic_outcome {
                 AgenticOutcome::Failed { error, .. } => Some(error.clone()),
-                AgenticOutcome::Error { error } => Some(error.clone()),
-                AgenticOutcome::BudgetExceeded { reason } => Some(reason.clone()),
+                AgenticOutcome::Error { error, .. } => Some(error.clone()),
+                AgenticOutcome::BudgetExceeded { reason, .. } => Some(reason.clone()),
                 AgenticOutcome::Success { .. } | AgenticOutcome::Skipped => None,
             };
             let step_source: &[ExecutionStepConfig] = if !new_injected_steps.is_empty() {
@@ -2045,13 +2046,13 @@ impl LoopController {
                         ctx.iteration, error
                     )
                 }
-                AgenticOutcome::Error { error } => {
+                AgenticOutcome::Error { error, .. } => {
                     format!(
                         "Iteration {}: Agentic phase error: {}",
                         ctx.iteration, error
                     )
                 }
-                AgenticOutcome::BudgetExceeded { reason } => {
+                AgenticOutcome::BudgetExceeded { reason, .. } => {
                     format!(
                         "Iteration {}: Agentic phase budget exceeded: {}",
                         ctx.iteration, reason
@@ -2179,11 +2180,11 @@ impl LoopController {
             match &agentic_outcome {
                 AgenticOutcome::Success { .. } => "Success",
                 AgenticOutcome::Failed { .. } => "Failed",
-                AgenticOutcome::Error { error } => {
+                AgenticOutcome::Error { error, .. } => {
                     error!("AGENTIC-OUTCOME: Error details: {}", error);
                     "Error"
                 }
-                AgenticOutcome::BudgetExceeded { reason } => {
+                AgenticOutcome::BudgetExceeded { reason, .. } => {
                     warn!("AGENTIC-OUTCOME: Budget exceeded: {}", reason);
                     "BudgetExceeded"
                 }
@@ -2287,7 +2288,7 @@ impl LoopController {
         let unfixable_reason = outcome.parsed().and_then(|p| p.unfixable_reason.clone());
 
         let cost_stop = match outcome {
-            AgenticOutcome::BudgetExceeded { reason } => Some(reason.clone()),
+            AgenticOutcome::BudgetExceeded { reason, .. } => Some(reason.clone()),
             _ => None,
         };
 

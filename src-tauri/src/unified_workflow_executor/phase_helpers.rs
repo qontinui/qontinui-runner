@@ -3,7 +3,7 @@
 //! Contains free functions that support the phase executors but are not
 //! phase executors themselves:
 //!
-//! - **Token usage tracking** — `record_phase_token_usage()`
+//! - **Phase cost** — `resolve_phase_cost()`
 //! - **LLM metrics conversion** — build_llm_metrics() for Opik integration
 //! - **Reflection mode preamble** — `REFLECTION_MODE_PREAMBLE` constant
 //! - **UI Bridge integration** — console error fetching, health checks, browser events, network failures
@@ -13,6 +13,7 @@
 
 use tracing::{debug, info, warn};
 
+use super::session_spend::CallUsage;
 use crate::ai_router::TaskContext;
 use crate::database::pg::token_usage::PhaseCost;
 use crate::database::pg::PgDb;
@@ -36,40 +37,6 @@ pub(super) fn get_active_sdk_app_name(app_state: &crate::commands::AppState) -> 
         mgr.active_connection()
             .map(|conn| conn.app_info.app_name.clone())
     })
-}
-
-/// Record token usage for a phase to the database.
-/// Uses PostgreSQL when available (non-blocking async write), falls back to SQLite.
-/// Silently ignores errors (best-effort tracking).
-pub(super) fn record_phase_token_usage(
-    pg_db: &std::sync::Arc<PgDb>,
-    task_run_id: &str,
-    phase: &str,
-    stage_index: Option<u32>,
-    iteration: Option<u32>,
-    model_used: Option<&str>,
-    provider_used: Option<&str>,
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    duration_ms: Option<u64>,
-) {
-    record_phase_token_usage_with_cache(
-        pg_db,
-        task_run_id,
-        phase,
-        stage_index,
-        iteration,
-        model_used,
-        provider_used,
-        input_tokens,
-        output_tokens,
-        duration_ms,
-        None,
-        None,
-        None,
-        None,
-        None,
-    );
 }
 
 /// Decide the cost triple a `phase_token_usage` row records.
@@ -116,93 +83,6 @@ pub(super) fn resolve_phase_cost(
         }
         _ => PhaseCost::cents_only(0),
     }
-}
-
-/// Record phase token usage including prompt cache metrics and, when the
-/// provider reported one, its own cost figure.
-///
-/// The cost recorded is decided by [`resolve_phase_cost`]: the reported cost
-/// when present (`cost_source = 'reported'`), else a cache-aware price-table
-/// estimate (`'estimated'`), with the sub-cent value in `cost_microusd`.
-pub(super) fn record_phase_token_usage_with_cache(
-    pg_db: &std::sync::Arc<PgDb>,
-    task_run_id: &str,
-    phase: &str,
-    stage_index: Option<u32>,
-    iteration: Option<u32>,
-    model_used: Option<&str>,
-    provider_used: Option<&str>,
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    duration_ms: Option<u64>,
-    cache_creation_tokens: Option<u64>,
-    cache_read_tokens: Option<u64>,
-    reported_cost_usd: Option<f64>,
-    target_app: Option<&str>,
-    target_page_url: Option<&str>,
-) {
-    let input = input_tokens.unwrap_or(0);
-    let output = output_tokens.unwrap_or(0);
-    let cache_creation = cache_creation_tokens.unwrap_or(0);
-    let cache_read = cache_read_tokens.unwrap_or(0);
-    // Only record if we have actual token data
-    if input == 0 && output == 0 {
-        return;
-    }
-    // `cost_cents` is non-nullable and `Commands::prior_consumption` reads
-    // this row back as a run's already-billed spend against
-    // `max_cost_per_run_usd`, so an unpriced model must never coerce to `0` —
-    // `resolve_phase_cost` estimates (and announces it) instead.
-    let cost = resolve_phase_cost(
-        reported_cost_usd,
-        model_used,
-        input_tokens,
-        output_tokens,
-        cache_creation,
-        cache_read,
-    );
-    info!(
-        "Recording phase token usage: task={}, phase={}, input={}, output={}, cache_create={}, cache_read={}, cost_cents={}, cost_microusd={:?}, cost_source={:?}{}",
-        task_run_id, phase, input, output, cache_creation, cache_read,
-        cost.cents, cost.microusd, cost.source,
-        target_app.map(|a| format!(", app={}", a)).unwrap_or_default()
-    );
-
-    // PG-primary: fire-and-forget async write to PostgreSQL
-    {
-        let pg = pg_db.clone();
-        let pg_task_run_id = task_run_id.to_string();
-        let pg_phase = phase.to_string();
-        let pg_model = model_used.map(|s| s.to_string());
-        let pg_provider = provider_used.map(|s| s.to_string());
-        let pg_app = target_app.map(|s| s.to_string());
-        let pg_page = target_page_url.map(|s| s.to_string());
-        tokio::spawn(async move {
-            if let Err(e) = pg
-                .create_phase_token_usage_with_cache(
-                    &pg_task_run_id,
-                    &pg_phase,
-                    stage_index,
-                    iteration,
-                    pg_model.as_deref(),
-                    pg_provider.as_deref(),
-                    input,
-                    output,
-                    cost,
-                    duration_ms,
-                    cache_creation,
-                    cache_read,
-                    pg_app.as_deref(),
-                    pg_page.as_deref(),
-                )
-                .await
-            {
-                warn!("PG token usage write failed: {}", e);
-            }
-        });
-    }
-
-    // SQLite write removed — all persistence now via PgDb.
 }
 
 /// Build LLM metrics for Opik integration from token usage data.
@@ -993,18 +873,15 @@ pub async fn try_auto_connect_sdk_for_ui_workflow(workflow_name: &str) {
 // Prompt Response Mode Helper
 // =============================================================================
 
-/// Result of a prompt-response mode execution, including token usage.
-pub(super) struct PromptResponseResult {
-    /// The AI output text.
-    pub output: String,
-    /// Input tokens consumed (API providers only).
-    pub input_tokens: Option<u64>,
-    /// Output tokens generated (API providers only).
-    pub output_tokens: Option<u64>,
-    /// Tokens written to Anthropic prompt cache (1.25x base input price).
-    pub cache_creation_tokens: Option<u64>,
-    /// Tokens read from Anthropic prompt cache (0.1x base input price).
-    pub cache_read_tokens: Option<u64>,
+/// A prompt-response mode step: what the model call used, and what came of it.
+///
+/// The two are separate because a call can be billed and still yield nothing
+/// usable. Account for `usage` before looking at `output`.
+pub(super) struct PromptResponse {
+    /// `None` when no call was made (empty prompt).
+    pub usage: Option<CallUsage>,
+    /// The AI output text, or why the step failed.
+    pub output: Result<String, String>,
 }
 
 /// Execute a single prompt step in "response" mode.
@@ -1026,7 +903,7 @@ pub(super) async fn execute_prompt_response_mode(
     max_tokens_override: Option<u32>,
     fallback_model: Option<String>,
     fallback_provider: Option<String>,
-) -> Result<PromptResponseResult, String> {
+) -> PromptResponse {
     // Build the prompt content
     let mut prompt = step.prompt_content.clone().unwrap_or_default();
 
@@ -1053,7 +930,10 @@ pub(super) async fn execute_prompt_response_mode(
     }
 
     if prompt.trim().is_empty() {
-        return Err("Prompt content is empty for response mode step".to_string());
+        return PromptResponse {
+            usage: None,
+            output: Err("Prompt content is empty for response mode step".to_string()),
+        };
     }
 
     // NOTE: Context compaction is applied via the structured prompt middleware chain
@@ -1069,7 +949,7 @@ pub(super) async fn execute_prompt_response_mode(
     // it uses the standard (non-cache) path since has_cached_blocks() is false.
     // This wires the structured path so that when cached blocks are eventually
     // passed in, it will automatically use the cache-aware path.
-    let result = spawn_blocking_tracked(move || {
+    let response = spawn_blocking_tracked(move || {
         let structured = crate::ai_provider::StructuredPrompt::uncached(prompt);
         crate::ai_provider::run_structured_prompt(
             &structured,
@@ -1083,21 +963,51 @@ pub(super) async fn execute_prompt_response_mode(
             fallback_provider.as_deref(),
         )
     })
-    .await
-    .map_err(|e| format!("Prompt execution task panicked: {}", e))?;
+    .await;
+    let response = match response {
+        Ok(response) => response,
+        Err(e) => {
+            return PromptResponse {
+                // Whether the call was billed is unknown, not zero.
+                usage: Some(CallUsage::default()),
+                output: Err(format!("Prompt execution task panicked: {}", e)),
+            };
+        }
+    };
 
-    if !result.success {
+    finish_prompt_response(step, pg_db, task_run_id, response).await
+}
+
+/// Keep what the call used, whatever its reply turns out to be worth.
+async fn finish_prompt_response(
+    step: &ExecutionStepConfig,
+    pg_db: &std::sync::Arc<PgDb>,
+    task_run_id: Option<&str>,
+    response: crate::ai_provider::AiResponse,
+) -> PromptResponse {
+    PromptResponse {
+        usage: Some(CallUsage::from(&response)),
+        output: accept_prompt_response(step, pg_db, task_run_id, response).await,
+    }
+}
+
+/// Turn a model reply into a response-mode step's output: reject a reply that
+/// is not usable, store its findings and write its output file.
+async fn accept_prompt_response(
+    step: &ExecutionStepConfig,
+    pg_db: &std::sync::Arc<PgDb>,
+    task_run_id: Option<&str>,
+    response: crate::ai_provider::AiResponse,
+) -> Result<String, String> {
+    if !response.success {
         return Err(format!(
             "AI prompt failed: {}",
-            result.error.unwrap_or_else(|| "Unknown error".to_string())
+            response
+                .error
+                .unwrap_or_else(|| "Unknown error".to_string())
         ));
     }
-
-    let input_tokens = result.input_tokens;
-    let output_tokens = result.output_tokens;
-    let cache_creation_tokens = result.cache_creation_tokens;
-    let cache_read_tokens = result.cache_read_tokens;
-    let output_text = result.output;
+    let output_text = response.output;
 
     // Detect empty AI response — Claude CLI can exit 0 with no output
     if output_text.trim().is_empty() {
@@ -1205,13 +1115,7 @@ pub(super) async fn execute_prompt_response_mode(
         );
     }
 
-    Ok(PromptResponseResult {
-        output: output_text,
-        input_tokens,
-        output_tokens,
-        cache_creation_tokens,
-        cache_read_tokens,
-    })
+    Ok(output_text)
 }
 
 /// Parse [FINDING:...] markers from a response-mode AI output.
@@ -1345,8 +1249,39 @@ pub(super) fn compute_embedding_sync(text: &str) -> Result<Vec<f32>, String> {
 
 #[cfg(test)]
 mod phase_cost_tests {
-    use super::resolve_phase_cost;
+    use super::{finish_prompt_response, resolve_phase_cost};
     use crate::database::pg::token_usage::{CostSource, PhaseCost};
+
+    #[tokio::test]
+    async fn a_billed_reply_that_is_not_usable_keeps_its_usage() {
+        let pg = crate::database::pg::PgDb::new_for_test().await;
+        let json_step = crate::step_executor::ExecutionStepConfig {
+            // Never written: the replies below fail before that.
+            output_path: Some("/nonexistent/out.json".to_string()),
+            ..Default::default()
+        };
+        let mut failed = crate::ai_provider::AiResponse::error("overloaded".to_string());
+        failed.input_tokens = Some(7);
+        failed.output_tokens = Some(0);
+        let replies = [
+            crate::ai_provider::AiResponse::success_with_tokens("  ".to_string(), 7, 0),
+            crate::ai_provider::AiResponse::success_with_tokens(
+                "Could you please approve this?".to_string(),
+                7,
+                0,
+            ),
+            failed,
+        ];
+        for reply in replies {
+            let text = reply.output.clone();
+            let response = finish_prompt_response(&json_step, &pg, None, reply).await;
+            assert!(response.output.is_err(), "{text:?} must be rejected");
+            assert_eq!(
+                response.usage.expect("a call was made").input_tokens,
+                Some(7)
+            );
+        }
+    }
 
     #[test]
     fn a_reported_cost_wins_and_keeps_sub_cent_precision() {
