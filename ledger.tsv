@@ -1,3 +1,4 @@
 # lane ledger v1 lane=qontinui/qontinui-runner/auto-24
 # time	event	batch	stem	from	to	review_id	banner	tip	extra
 2026-12-31T19:36:39Z	open	1						9a173ac76dce78c701f11c8943ed6c5ac41d14ab	base=main
+2026-12-31T19:36:47Z	acquire	1	2026-12-31-the-window-says-what-was-open-at-a-finish					9a173ac76dce78c701f11c8943ed6c5ac41d14ab	session=c6b67500-c933-4ec2-8768-e505789a5756 device=bcf4751a worktree=/data/qontinui/agent-worktrees/01a2cd93-7276-7883-b2f7-f20dc88eaa85/qontinui-runner
