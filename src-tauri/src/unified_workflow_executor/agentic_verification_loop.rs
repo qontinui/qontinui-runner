@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use tracing::{debug, info, warn};
 
+use crate::agentic_verification::*;
 use crate::orchestrator::brain_actor::{BrainActorConfig, BrainActorOrchestrator, BrainOutput};
 use crate::orchestrator::structured_output::StructuredSignal;
 use crate::step_executor::ExecutionStepConfig;
@@ -452,8 +453,6 @@ impl LoopController {
         _all_step_results: &mut Vec<crate::step_executor::StepExecutionResult>,
         logger: &StepEventLogger,
     ) -> LoopResult {
-        use crate::agentic_verification::*;
-
         let av_config = config
             .agentic_verification_config
             .clone()
@@ -1829,7 +1828,6 @@ mod tests {
 
     #[test]
     fn test_extract_iteration_summary_basic() {
-        use crate::agentic_verification::*;
         let verdict = VerificationVerdict {
             status: VerificationStatus::Fail,
             confidence: 0.3,
@@ -1853,7 +1851,6 @@ mod tests {
 
     #[test]
     fn test_extract_iteration_summary_no_worker() {
-        use crate::agentic_verification::*;
         let verdict = VerificationVerdict {
             status: VerificationStatus::Pass,
             confidence: 0.9,
@@ -1870,7 +1867,6 @@ mod tests {
 
     #[test]
     fn test_extract_iteration_summary_truncates_long_approach() {
-        use crate::agentic_verification::*;
         let verdict = VerificationVerdict {
             status: VerificationStatus::Partial,
             confidence: 0.5,
