@@ -1454,6 +1454,7 @@ describe("a lost holder's dead pane (Phase 6)", () => {
     declineLeftoverDeadPanes(
       new Set(["s-made", "s-declined", "s-no-pane"]),
       new Set(["s-made"]),
+      new Set(),
       deadPaneFor,
       "page-1",
       (w) => marked.push(w),
@@ -1469,6 +1470,27 @@ describe("a lost holder's dead pane (Phase 6)", () => {
       },
     ]);
     expect([...deadPaneFor.keys()].sort()).toEqual(["s-made", "s-other-run"]);
+  });
+
+  it("declineLeftoverDeadPanes banners a session that can still resolve, and notes nothing", () => {
+    const deadPaneFor = new Map([
+      ["s-live", "dead-1"],
+      ["s-declined", "dead-2"],
+    ]);
+    const marked: string[] = [];
+    const noted: string[] = [];
+    declineLeftoverDeadPanes(
+      new Set(["s-live", "s-declined"]),
+      new Set(),
+      new Set(["s-live"]),
+      deadPaneFor,
+      "page-1",
+      (w) => marked.push(w.sessionId),
+      (id) => noted.push(id),
+    );
+    expect(marked).toEqual(["s-live", "s-declined"]);
+    expect(noted).toEqual(["s-declined"]);
+    expect(deadPaneFor.size).toBe(0);
   });
 
   it("releaseAndRelaunch: still hosted (or unreadable) → no relaunch, the banner instead", async () => {

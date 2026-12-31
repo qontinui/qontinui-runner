@@ -350,11 +350,15 @@ export async function noteRestoreDeclined(claudeSessionId: string): Promise<void
  * dead pane and got NO replacement tab (`created`) was declined — skipped as
  * live, past its restorable window, refused by the resource guard. Banner its
  * dead pane instead of leaving it silently (review r2, N3), note its row as
- * declined, and forget it. Effects injected, exported for tests.
+ * declined, and forget it. A session in `unsettled` can still resolve in this
+ * process (live, or its liveness unread; held for an account choice; waiting on
+ * the holder sweep; claimed by another run): it gets the banner but no note, so
+ * its row keeps its place on the page. Effects injected, exported for tests.
  */
 export function declineLeftoverDeadPanes(
   asked: ReadonlySet<string>,
   created: ReadonlySet<string>,
+  unsettled: ReadonlySet<string>,
   deadPaneFor: Map<string, string>,
   pageId: string,
   markWithheld: (w: HolderRelaunchWithheld) => void,
@@ -365,7 +369,7 @@ export function declineLeftoverDeadPanes(
     if (terminalId === undefined || created.has(sessionId)) continue;
     deadPaneFor.delete(sessionId);
     markWithheld({ sessionId, terminalId, pageId, reason: "restore-declined" });
-    noteDeclined(sessionId);
+    if (!unsettled.has(sessionId)) noteDeclined(sessionId);
   }
 }
 
@@ -2320,6 +2324,8 @@ export function useTerminalInitialization({
     // Sessions with a dead pane this run was to replace: the ones it re-runs
     // for, or — in a full run — those `splitHeldRelaunches` gives it.
     let toRelaunch: ReadonlySet<string> = recheckOnly ?? new Set<string>();
+    // Sessions this run made no tab for that can still resolve in this process.
+    const unsettledThisRun = new Set<string>();
     // The drain withheld the restore set: this run restored nothing.
     let restoreDeferred = false;
     // Sessions THIS run refuses as live while the sweep is unsettled, and
@@ -2547,7 +2553,10 @@ export function useTerminalInitialization({
           held: sweepStatus.held,
         });
         const heldBackIds = new Set(heldBack.map((r) => r.terminalId));
-        for (const r of heldBack) heldBackWhileSweeping.push(r.claudeSessionId);
+        for (const r of heldBack) {
+          heldBackWhileSweeping.push(r.claudeSessionId);
+          unsettledThisRun.add(r.claudeSessionId);
+        }
         for (const [recIndex, rec] of openRecords.entries()) {
           // A re-run for the holder sweep's late settle restores ONLY the
           // sessions that settle showed resumable.
@@ -2624,6 +2633,7 @@ export function useTerminalInitialization({
               refusedWhileSweeping.push(rec.claudeSessionId);
             }
             if (resumeDecision !== "respawn") {
+              unsettledThisRun.add(rec.claudeSessionId);
               console.warn(
                 `[TerminalPage] skipping cold respawn for session ${rec.claudeSessionId}: ` +
                   (resumeDecision === "skip-alive"
@@ -2638,6 +2648,7 @@ export function useTerminalInitialization({
           // registry row untouched (like the skip-alive branch above). The
           // hook surfaces the record for an account choice instead.
           if (restoreAction === "needs-account") {
+            unsettledThisRun.add(rec.claudeSessionId);
             if (account.kind === "unknown") {
               console.warn(
                 `[TerminalPage] not resuming session ${rec.claudeSessionId}: account unknown ` +
@@ -2662,6 +2673,7 @@ export function useTerminalInitialization({
             !heldRelaunches.replace.has(rec.claudeSessionId) &&
             liveTabShowsSession(liveTabsRef.current, rec.claudeSessionId, replacedPanes())
           ) {
+            unsettledThisRun.add(rec.claudeSessionId);
             continue;
           }
 
@@ -2675,7 +2687,10 @@ export function useTerminalInitialization({
           // counts the records still ahead, this one included — an upper bound,
           // since reconnected and live records ahead will be skipped.
           // Another run in flight is already creating this session's tab.
-          if (!coldResumeGuard.current.tryClaim(rec.claudeSessionId)) continue;
+          if (!coldResumeGuard.current.tryClaim(rec.claudeSessionId)) {
+            unsettledThisRun.add(rec.claudeSessionId);
+            continue;
+          }
           coldClaims.push(rec.claudeSessionId);
           const tabName = restoreTabName(rec);
           const tabId = await createTerminal(tabName, rec.workingDir, undefined, {
@@ -3045,6 +3060,7 @@ export function useTerminalInitialization({
           declineLeftoverDeadPanes(
             toRelaunch,
             createdThisRun,
+            unsettledThisRun,
             deadPaneFor.current,
             initPageId,
             deadPaneActions.current.markWithheld,
