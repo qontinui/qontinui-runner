@@ -1091,6 +1091,10 @@ pub struct AccountUsageInfo {
     pub config_dir: String,
     pub label: String,
     pub utilization: f64,
+    /// `true` when the probe read NO weekly figure, so [`Self::utilization`]
+    /// is a placeholder. Set where the row is built; `false` means read.
+    #[serde(default)]
+    pub weekly_unread: bool,
     pub rate_limit_type: Option<String>,
     pub resets_at: Option<u64>,
     pub status: Option<String>,
@@ -1630,7 +1634,8 @@ mod usage_twin_report {
     #[derive(Serialize)]
     struct WireAccount<'a> {
         label: &'a str,
-        weekly_utilization: f64,
+        /// `null` = NO READING ([`AccountUsageInfo::weekly_unread`]).
+        weekly_utilization: Option<f64>,
         weekly_resets_at: Option<u64>,
         session_utilization: Option<f64>,
         session_resets_at: Option<u64>,
@@ -1776,7 +1781,7 @@ mod usage_twin_report {
                 })
                 .map(|(r, label)| WireAccount {
                     label,
-                    weekly_utilization: r.utilization,
+                    weekly_utilization: (!r.weekly_unread).then_some(r.utilization),
                     weekly_resets_at: r.resets_at,
                     session_utilization: r.session_utilization,
                     session_resets_at: r.session_resets_at,
@@ -2096,7 +2101,7 @@ mod usage_twin_report {
             let body = WireBody {
                 accounts: vec![WireAccount {
                     label: ".claude-hotmail",
-                    weekly_utilization: 0.25,
+                    weekly_utilization: Some(0.25),
                     weekly_resets_at: Some(1_700_000_000),
                     session_utilization: Some(0.5),
                     session_resets_at: None,
@@ -2224,6 +2229,41 @@ mod usage_twin_report {
             );
         }
 
+        /// An unread weekly figure goes out as an explicit `null`; a reading,
+        /// including an errored row's or a real 0 %, goes out as a number.
+        #[tokio::test]
+        async fn report_to_coord_sends_null_for_a_probe_that_read_nothing() {
+            let _amb = crate::test_env::isolated_ambient();
+            let coord = super::super::usage_report_scope_tests::FakeCoord::start().await;
+            let row = |label: &str, utilization: f64, weekly_unread, error: Option<&str>| {
+                crate::commands::ai_settings::AccountUsageInfo {
+                    config_dir: format!("/x/{label}"),
+                    label: label.into(),
+                    utilization,
+                    weekly_unread,
+                    error: error.map(str::to_string),
+                    ..Default::default()
+                }
+            };
+            let rows = [
+                row(".claude-failed", 1.0, true, Some("Network error: down")),
+                row(".claude-limited", 1.0, false, Some("429")),
+                row(".claude-idle", 0.0, false, None),
+            ];
+
+            report_to_coord(&coord.base, &rows, &Default::default(), &[], false).await;
+
+            let bodies = coord.bodies();
+            let accounts = bodies[0]["accounts"].as_array().expect("accounts");
+            assert_eq!(
+                accounts[0].get("weekly_utilization"),
+                Some(&serde_json::Value::Null)
+            );
+            assert_eq!(accounts[0]["error"], serde_json::json!(true));
+            assert_eq!(accounts[1]["weekly_utilization"], serde_json::json!(1.0));
+            assert_eq!(accounts[2]["weekly_utilization"], serde_json::json!(0.0));
+        }
+
         /// `is_active` is a per-account flag; a report where nothing has been
         /// resolved yet is all-`false`, not a missing key.
         #[test]
@@ -2232,7 +2272,7 @@ mod usage_twin_report {
             let body = WireBody {
                 accounts: vec![WireAccount {
                     label: ".claude-work",
-                    weekly_utilization: 0.0,
+                    weekly_utilization: None,
                     weekly_resets_at: None,
                     session_utilization: None,
                     session_resets_at: None,
