@@ -28,7 +28,7 @@ import { noteRecordedZone, recordedZoneLedgerFor, type SessionOpenArgs } from ".
 import { rememberSessionId } from "./lastKnownSessionIds";
 import { loadKnownPageIds, readPinnedPageId } from "./useTerminalPages";
 import { getPageBindings, type PageBindings } from "@/lib/pageBindings";
-import { fetchLiveClaudeSessionIds } from "./liveClaudeSessions";
+import { fetchLiveClaudeSessionIds, type LiveSessionIds } from "./liveClaudeSessions";
 import { runClaimedRestoreResume } from "./resumeGate";
 import { createLogger } from "@/lib/logger";
 import type { SpawnSource } from "./spawnSource";
@@ -1255,17 +1255,20 @@ export function splitHeldRelaunches(
  *   only rebind mechanism.
  * - `"skip-unknown"` — the live registry could not be read (`liveSessionIds
  *   === null`): FAIL CLOSED toward not-respawning. A missing tab is
- *   recoverable; a duplicate live session corrupts the transcript.
+ *   recoverable; a duplicate live session corrupts the transcript. Also an id
+ *   the runner is resuming itself (`respawning`) with no process seen yet:
+ *   that attempt can fail, so the conversation is not proven live.
  *
  * Pure + exported for direct unit tests.
  */
 export type ColdResumeDecision = "respawn" | "skip-alive" | "skip-unknown";
 
 export function decideColdResume(
-  liveSessionIds: ReadonlySet<string> | null,
+  liveSessionIds: LiveSessionIds | null,
   claudeSessionId: string,
 ): ColdResumeDecision {
   if (liveSessionIds === null) return "skip-unknown";
+  if (liveSessionIds.respawning?.has(claudeSessionId)) return "skip-unknown";
   return liveSessionIds.has(claudeSessionId) ? "skip-alive" : "respawn";
 }
 
@@ -1504,7 +1507,7 @@ export async function drainColdResume(params: {
         ? result.inFlight
           ? "a resume of this id is already in flight in this window — offering Retry"
           : "a live Claude process now hosts this id (typing --resume would fork it)"
-        : "live-session registry unreadable at drain time — failing closed toward not-respawning"),
+        : "its liveness is unknown at drain time (the registry is unreadable, or the runner is resuming it itself) — not respawning"),
   );
   await applyDrainSkip({
     decision,

@@ -596,6 +596,28 @@ fn holder_gone(pane_dir: &Path, adoption: &Adoption) -> bool {
     }
 }
 
+/// Whether a PTY holder may be running the pane of `terminal_id`, adopted or
+/// not: its lock is held, or could not be read. False only when the lock is
+/// free or absent, or the id can name no pane.
+pub(crate) fn holder_may_be_alive(terminal_id: &str) -> bool {
+    match super::daemon_pane_io::runner_pane_dir() {
+        Ok(pane_dir) => holder_may_be_alive_in(&pane_dir, terminal_id),
+        Err(_) => true,
+    }
+}
+
+fn holder_may_be_alive_in(pane_dir: &Path, terminal_id: &str) -> bool {
+    use qontinui_pty_holder::lock::{PaneLock, TryLock};
+    let Ok(pane) = PaneId::new(terminal_id) else {
+        return false;
+    };
+    match PaneLock::try_acquire_existing(&qontinui_pty_holder::pane::lock_path(pane_dir, &pane)) {
+        Ok(TryLock::Acquired(_)) => false,
+        Ok(TryLock::Held) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 /// How one adoption ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdoptOutcome {
@@ -1210,6 +1232,11 @@ impl SweepStateForTest {
 impl Drop for SweepStateForTest {
     fn drop(&mut self) {
         set_phase(Phase::NotStarted);
+        // A failed assertion must not leave its pane pending for later tests.
+        ADOPTION_PENDING
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 }
 
@@ -1231,6 +1258,34 @@ mod tests {
                 record: None,
             },
         }
+    }
+
+    /// A holder the sweep left unadopted still holds its pane's lock. A lock
+    /// that cannot be read is not a free one.
+    #[test]
+    fn a_held_or_unreadable_pane_lock_means_the_holder_may_be_alive() {
+        use qontinui_pty_holder::lock::{PaneLock, TryLock};
+        let dir = tempfile::tempdir().unwrap();
+        let alive = |id: &str| holder_may_be_alive_in(dir.path(), id);
+        assert!(!alive("t-none"), "no lock file");
+        assert!(!alive(""), "no such pane id");
+
+        let pane = PaneId::new("t-held").unwrap();
+        let path = qontinui_pty_holder::pane::lock_path(dir.path(), &pane);
+        let Ok(TryLock::Acquired(lock)) = PaneLock::try_acquire(&path) else {
+            panic!("a fresh lock is free");
+        };
+        assert!(alive("t-held"));
+        drop(lock);
+        assert!(!alive("t-held"), "its holder is gone");
+
+        let unreadable = PaneId::new("t-dir").unwrap();
+        std::fs::create_dir(qontinui_pty_holder::pane::lock_path(
+            dir.path(),
+            &unreadable,
+        ))
+        .unwrap();
+        assert!(alive("t-dir"));
     }
 
     #[test]

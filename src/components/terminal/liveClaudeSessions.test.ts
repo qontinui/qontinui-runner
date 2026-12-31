@@ -329,6 +329,21 @@ describe("fetchLiveClaudeSessionIds (P1 restore-idempotence liveness source)", (
     expect([...ids!].sort()).toEqual(["dup", "solo"]);
   });
 
+  it("names a session the runner is resuming itself, apart from the live ones", async () => {
+    const data = { sessions: [mk({ sessionId: "live" })], respawning: ["live", "moving"] };
+    mockInvoke.mockResolvedValueOnce({ success: true, message: null, data });
+    const ids = await fetchLiveClaudeSessionIds();
+    expect([...ids!].sort()).toEqual(["live", "moving"]);
+    expect([...ids!.respawning!]).toEqual(["moving"]);
+    // A shape we do not understand is indeterminate, never "none".
+    mockInvoke.mockResolvedValueOnce({
+      success: true,
+      message: null,
+      data: { ...data, respawning: "moving" },
+    });
+    expect(await fetchLiveClaudeSessionIds()).toBeNull();
+  });
+
   it("counts a row with no holding pane as LIVE, exactly like one inside a pane", async () => {
     // A claude outside every runner pane (or one whose pane is unknown) has no
     // terminalId — it is still a live holder of its id.
