@@ -227,8 +227,10 @@ pub struct WatchdogConfig {
     /// number" — §1.3's evidence-backed storm signal, one cycle early
     /// (`..._MIN_RECLAIM_BYTES`, default 64 MiB).
     pub min_reclaim_bytes: u64,
-    /// Whether the two ceilings mean something on this platform: the defaults
-    /// were fitted to WebView2, so elsewhere only values an operator SET count.
+    /// Whether a breach, of a ceiling or of a slope, may colour the `/health`
+    /// verdict. The one live baseline breaches both default ceilings (see the
+    /// module doc) and no calibration run has replaced them, so this is true only
+    /// when an operator SET both.
     pub calibrated: bool,
 }
 
@@ -249,7 +251,7 @@ impl Default for WatchdogConfig {
             reload_window: Duration::from_secs(15 * 60),
             settle_secs: 20,
             min_reclaim_bytes: 64 * 1024 * 1024,
-            calibrated: cfg!(target_os = "windows"),
+            calibrated: false,
         }
     }
 }
@@ -2738,6 +2740,23 @@ mod tests {
         assert!(heal_armed(true, true));
         #[cfg(target_os = "linux")]
         assert!(!heal_armed(true, HEAL_SUPPORTED));
+    }
+
+    /// The one live baseline, taken on Windows, breaches both default ceilings, so
+    /// they must not colour the `/health` verdict there, or anywhere else. The
+    /// source is checked too, so that a Windows-only default also fails on Linux.
+    #[test]
+    fn no_default_ceiling_is_calibrated_on_windows() {
+        assert!(!WatchdogConfig::default().calibrated);
+
+        let src = include_str!("renderer_watchdog.rs");
+        let (_, after) = src
+            .split_once("impl Default for WatchdogConfig {")
+            .expect("the defaults exist");
+        let (defaults, _) = after
+            .split_once("\nimpl WatchdogConfig {")
+            .expect("the block after the defaults exists");
+        assert!(!defaults.contains("windows"), "{defaults}");
     }
 
     /// The shadow branch must end the tick before anything that can reload.

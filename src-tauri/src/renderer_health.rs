@@ -9,9 +9,10 @@
 //!   read, a window with no renderer process, or a sample that stopped being
 //!   refreshed all read `unknown`, with the reason beside it.
 //! - **An uncalibrated ceiling decides nothing.** The watchdog's default
-//!   ceilings were fitted to WebView2. On WebKitGTK they are reported as what
-//!   the watchdog WOULD do (`shadow`), and do not colour the verdict until an
-//!   operator sets them.
+//!   ceilings were never confirmed by a calibration run. Until an operator sets
+//!   both, a breach, of a slope threshold too, is reported as `shadow` and does
+//!   not colour the verdict.
+//!   Healing, where it is supported and switched on, acts on them all the same.
 //! - **A leftover renderer is a warning whatever its size.** `orphanCount` is
 //!   how many renderer processes exist beyond the windows that could own them.
 
@@ -165,8 +166,8 @@ impl RendererHealth {
     }
 }
 
-/// Turn one sample into a reading. `calibrated` is whether the ceilings behind
-/// `breach` were fitted to this platform's renderer or set by an operator.
+/// Turn one sample into a reading. `calibrated` is whether an operator set the
+/// ceilings behind `breach`.
 pub fn assess(
     snapshot: &Snapshot,
     details: &[ProcessDetail],
@@ -221,7 +222,7 @@ pub fn assess(
     } else if !calibrated {
         (
             Verdict::Unknown,
-            "the memory ceilings are not calibrated for this platform's renderer",
+            "no operator has set both memory ceilings, and the defaults are not calibrated",
         )
     } else if short {
         (Verdict::Unknown, "a window has no renderer process")
@@ -534,9 +535,11 @@ mod tests {
     fn an_uncalibrated_ceiling_is_reported_but_decides_nothing() {
         let snap = snapshot(&[(1, Renderer, 2_000 * MIB)]);
         let details = [detail(1, BUILT)];
+        for breach in [Some("fast_slope"), Some("total_ceiling")] {
+            let h = assess(&snap, &details, windows(1), breach, false, BUILT);
+            assert_eq!((h.verdict, h.breach), (Verdict::Unknown, breach));
+        }
         let breach = Some("total_ceiling");
-        let h = assess(&snap, &details, windows(1), breach, false, BUILT);
-        assert_eq!((h.verdict, h.breach), (Verdict::Unknown, breach));
         let h = assess(&snap, &details, windows(1), breach, true, BUILT);
         assert_eq!(h.verdict, Verdict::Critical);
         let h = assess(&snap, &details, windows(1), None, true, BUILT);
