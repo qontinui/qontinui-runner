@@ -1047,9 +1047,10 @@ mod tests {
     }
 
     #[test]
-    fn a_limit_stop_without_quota_limits_has_no_reset_time() {
+    fn a_limit_stop_recorded_in_neither_copy_has_no_reset_time() {
         let mut entry = seven_day_error_entry();
         entry.as_object_mut().unwrap().remove("quotaLimits");
+        entry.as_object_mut().unwrap().remove("apiErrorParams");
         assert_eq!(
             read(&format!("{entry}\n")),
             LimitStopRead::Stopped(LimitStop {
@@ -1086,6 +1087,7 @@ mod tests {
             })
         ));
         entry["quotaLimits"]["resetsAt"] = Value::String("soon".to_string());
+        entry["apiErrorParams"]["rate_limit_info"]["resetsAt"] = Value::String("soon".to_string());
         assert!(matches!(
             read(&format!("{entry}\n")),
             LimitStopRead::Stopped(LimitStop {
@@ -1576,6 +1578,7 @@ mod tests {
             .unwrap();
         let mut entry: Value = serde_json::from_str(error_line).unwrap();
         entry.as_object_mut().unwrap().remove("quotaLimits");
+        entry.as_object_mut().unwrap().remove("apiErrorParams");
         assert!(countdown(&format!("{entry}\n")).is_err());
     }
 
