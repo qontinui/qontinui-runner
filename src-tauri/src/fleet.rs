@@ -1511,7 +1511,10 @@ pub fn spawn_budget_republisher(role: MachineRole) {
                 // Observation lane: best-effort, never retried, never fatal.
                 // A kill tick adds at most 3 s + 5 s here: the reporter waits
                 // out its journal lookahead, then reads under a 5 s deadline
-                // (`slice_oom::collect_from`).
+                // (`slice_oom::collect_from`). The one tick that finds a reboot
+                // adds up to 31 s more: two 10 s attempts at the boot records,
+                // 1 s apart, and 10 s for the hardware summary
+                // (`previous_shutdown::collect`).
                 let _ = resource_sample::publish_once().await;
                 reporter.tick().await;
 

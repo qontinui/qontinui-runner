@@ -45,8 +45,10 @@
 pub(crate) mod access;
 pub(crate) mod events;
 pub(crate) mod gpu;
+pub(crate) mod hardware_errors;
 pub(crate) mod identity;
 pub(crate) mod journal_oom;
+pub(crate) mod previous_shutdown;
 pub(crate) mod services;
 pub(crate) mod services_bound;
 pub(crate) mod slice_oom;
@@ -119,6 +121,9 @@ pub(crate) struct Observed {
     /// The host's OOM-placement reads (`slice_oom`), taken before the derive;
     /// empty for a guest.
     pub(crate) oom: slice_oom::OomReads,
+    /// How its earlier boots ended (`previous_shutdown`), read before the
+    /// derive on a tick that detects a reboot; a guest's is constant.
+    pub(crate) reboot: Option<previous_shutdown::RebootFacts>,
 }
 
 /// The deriver's view of one observed computer. PURE.
@@ -136,6 +141,7 @@ pub(crate) fn obs_input(o: &Observed) -> ObsInput<'_> {
         slices: o.oom.slices.as_ref(),
         journal: o.oom.journal.as_ref(),
         kernel: o.oom.kernel.as_ref(),
+        reboot: o.reboot.as_ref(),
     }
 }
 
@@ -251,6 +257,7 @@ pub(crate) fn guest_observed(g: &wsl_guest::GuestProbe, parent: &str) -> Observe
         },
         oom_kill_total: g.oom_kill_total,
         oom: slice_oom::OomReads::default(),
+        reboot: Some(previous_shutdown::RebootFacts::wsl_guest()),
         // Without systemd as PID 1 there was no one to ask: no information,
         // not "no units".
         //
@@ -770,6 +777,9 @@ pub(crate) struct Reporter {
     no_identity_logged: bool,
     facts: Option<StaticFacts>,
     access: Access,
+    /// Where a reboot tick reads how the previous boot ended; a test points
+    /// it at a fake.
+    reboot_sources: previous_shutdown::Sources,
     #[cfg(target_os = "linux")]
     watcher: services::linux::Watcher,
     /// Test seam: when set, [`Reporter::scan_host_services`] answers this scan
@@ -778,6 +788,10 @@ pub(crate) struct Reporter {
     /// ticks) on a box that hosts none.
     #[cfg(test)]
     scan_override: Option<ServiceScan>,
+    /// Test seam: when set, the host's kind, so a test means the same inside
+    /// a WSL guest or a container as on a host.
+    #[cfg(test)]
+    kind_override: Option<&'static str>,
 }
 
 impl Default for Reporter {
@@ -811,10 +825,13 @@ impl Reporter {
             no_identity_logged: false,
             facts: None,
             access: Access::default(),
+            reboot_sources: previous_shutdown::Sources::live(),
             #[cfg(target_os = "linux")]
             watcher: services::linux::Watcher::default(),
             #[cfg(test)]
             scan_override: None,
+            #[cfg(test)]
+            kind_override: None,
         }
     }
 
@@ -841,6 +858,15 @@ impl Reporter {
             Ok(Err(e)) => debug!("fleet::computer: could not persist observer state: {e}"),
             Err(e) => debug!("fleet::computer: the observer-state write did not finish: {e}"),
         }
+    }
+
+    /// What this computer is ([`identity::host_kind`]).
+    fn host_kind(&self) -> &'static str {
+        #[cfg(test)]
+        if let Some(kind) = self.kind_override {
+            return kind;
+        }
+        identity::host_kind()
     }
 
     async fn scan_host_services(&mut self) -> ServiceScan {
@@ -943,7 +969,7 @@ impl Reporter {
         let mut host = Observed {
             base: host_report(
                 host_id.clone(),
-                identity::host_kind(),
+                self.host_kind(),
                 &facts,
                 axes.boot_id.clone(),
                 Some(self.access.clone()),
@@ -951,15 +977,23 @@ impl Reporter {
             oom_kill_total: axes.oom_kill_total,
             scan: self.scan_host_services().await,
             oom: slice_oom::OomReads::default(),
+            reboot: None,
         };
-        // The OOM-placement reads run here, before the (sync, pure) derive,
-        // against the previous observation.
-        let oom = slice_oom::collect(
-            self.state.as_ref().and_then(|s| s.computers.get(&host_id)),
+        // The OOM-placement reads and, after a reboot, the machine's own boot
+        // records are read here, before the (sync, pure) derive, against the
+        // previous observation.
+        let prev = self.state.as_ref().and_then(|s| s.computers.get(&host_id));
+        let oom = slice_oom::collect(prev, &obs_input(&host)).await;
+        let reboot = previous_shutdown::collect(
+            prev,
             &obs_input(&host),
+            &host.base.kind,
+            &self.reboot_sources,
+            now,
         )
         .await;
         host.oom = oom;
+        host.reboot = reboot;
         let mut observed = vec![host];
         // Guests cost a `wsl.exe` fork each, so they are probed at the
         // full-snapshot cadence — or sooner when one has events waiting.
@@ -1450,6 +1484,7 @@ mod tests {
                 completable_kinds: services::LINUX_COMPLETABLE_KINDS,
             },
             oom: slice_oom::OomReads::default(),
+            reboot: None,
         }
     }
 
@@ -1482,6 +1517,7 @@ mod tests {
                 slices: None,
                 journal: None,
                 kernel: None,
+                reboot: None,
             }
         }
         let (_, obs0) = events::derive(None, &inp(&before, 5), t("2026-09-30T01:40:00Z"));
@@ -2559,6 +2595,8 @@ mod tests {
         ("identity.rs", include_str!("identity.rs")),
         ("slice_oom.rs", include_str!("slice_oom.rs")),
         ("journal_oom.rs", include_str!("journal_oom.rs")),
+        ("previous_shutdown.rs", include_str!("previous_shutdown.rs")),
+        ("hardware_errors.rs", include_str!("hardware_errors.rs")),
         ("gpu.rs", include_str!("gpu.rs")),
     ];
 
@@ -2727,6 +2765,16 @@ mod tests {
             "pub(crate) async fn scan(",
         );
         assert_only_tracked("windows scan", windows, "read_runner_file(");
+    }
+
+    /// The hardware summary's file read runs in a tracked blocking body.
+    #[test]
+    fn the_hardware_summary_is_never_read_inline() {
+        assert_only_tracked(
+            "previous_shutdown.rs",
+            reporter_prod("previous_shutdown.rs"),
+            "hardware_errors::read(",
+        );
     }
 
     /// No timer, task or thread of its own — a task would escape the gate.

@@ -1394,6 +1394,7 @@ mod tests {
             slices,
             journal: None,
             kernel: None,
+            reboot: None,
         }
     }
 
