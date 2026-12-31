@@ -1,5 +1,6 @@
 //! Which worktrees are a session's own: those coord allocated to it, those this
-//! runner made for it, and those it was in, as long as they are nobody else's.
+//! runner made for it, and those it or a subagent was in, as long as they are
+//! nobody else's.
 //! Of another session's worktree, only the files it edited there itself count, as
 //! in a checkout that all share.
 //!
@@ -8,8 +9,9 @@
 //! request has landed, and there may be work in both. A worktree that the
 //! transcript only mentions is not the session's own.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -17,6 +19,7 @@ use futures::StreamExt;
 use serde_json::Value;
 use session_lifecycle::closing::Ms;
 use tokio::sync::Semaphore;
+use walkdir::{DirEntry, WalkDir};
 
 use super::checkout::{around, at, is_there, readable, Checkout, Kind};
 use super::in_turn;
@@ -27,12 +30,15 @@ use crate::agent_worktree::canonical_paths::{
 use crate::auth::TenantScope;
 use crate::session::closing::coord;
 use crate::session::closing::tabs::Tab;
-use crate::session::transcript_last_turn::TAIL_WIDE;
-use crate::terminal::transcript::{find_transcript_config_dirs, session_transcript_in};
-use qontinui_runner_lib::cli_profile::claude::PROFILE as CLAUDE;
+use crate::session::transcript_last_turn::{TAIL_FIRST, TAIL_WIDE};
+use crate::terminal::transcript::{session_transcript_in, transcript_search_dirs};
 use qontinui_runner_lib::file_tail::read_tail_lossy;
 
 const COORD_LIMIT: Duration = Duration::from_secs(20);
+
+/// How far below `<session>/subagents` transcripts are looked for. A workflow
+/// has a folder there for each of its runs.
+const DEEPEST: usize = 4;
 
 /// Questions to coord at the same time.
 const AT_ONCE: usize = 4;
@@ -127,11 +133,14 @@ pub(super) async fn find(
     } = whose;
     let id = session.clone();
     let settled = on_disk(line, until, move || {
+        let accounts = transcript_search_dirs(account.as_deref());
+        let (folders, unread) = folders(&id, folder, account.as_deref(), &accounts);
         let sources = Sources {
             allocated,
             isolated,
             recorded,
-            folders: folders(&id, folder, account.as_deref()),
+            folders,
+            unread,
         };
         sources.settle(&id, &Layout::here())
     });
@@ -171,8 +180,10 @@ struct Sources {
     isolated: Result<Vec<PathBuf>, String>,
     /// Those it ended a turn in.
     recorded: Result<Recorded, String>,
-    /// Folders the session was in, inside of a worktree or not.
+    /// Folders the session or a subagent was in, inside of a worktree or not.
     folders: Vec<String>,
+    /// Transcripts that could not be read. There may be more folders.
+    unread: Vec<String>,
 }
 
 impl Sources {
@@ -198,7 +209,7 @@ impl Sources {
             unread: vec![why],
             ..Recorded::default()
         });
-        for why in recorded.unread {
+        for why in recorded.unread.into_iter().chain(self.unread) {
             found.unread(not_read(why));
         }
         // After its own, which are not looked at again.
@@ -501,26 +512,103 @@ fn places(path: &str, layout: &Result<Option<Layout>, String>) -> Result<Vec<Pat
     Ok(places)
 }
 
-/// The folder of the tab, and the last one that the transcript names. Claude Code
-/// can change into a worktree it made itself, and the tab does not hear of it.
-/// When the transcript cannot be read, that alone holds the tab.
-fn folders(session: &str, of_the_tab: Option<String>, account: Option<&str>) -> Vec<String> {
-    let accounts = account.map_or_else(
-        || find_transcript_config_dirs(&CLAUDE),
-        |account| vec![account.into()],
-    );
+/// The folder of the tab, and the last one that each transcript of the session
+/// names; then what could not be read. Claude Code can change into a worktree it
+/// made itself, or make one for a subagent, and the tab does not hear of it.
+/// `account` is that of the tab, `all` are those of this computer.
+fn folders(
+    session: &str,
+    of_the_tab: Option<String>,
+    account: Option<&str>,
+    all: &[PathBuf],
+) -> (Vec<String>, Vec<String>) {
     let folder = of_the_tab.as_deref().unwrap_or_default();
-    let written = |account: PathBuf| {
-        let path = session_transcript_in(&account, folder, session);
+    let written = |account: &PathBuf| {
+        let path = session_transcript_in(account, folder, session);
         Some((path.metadata().ok()?.modified().ok()?, path))
     };
-    let newest = accounts.into_iter().filter_map(written).max();
-    let tail = newest.and_then(|(_, transcript)| read_tail_lossy(&transcript, TAIL_WIDE));
-    let last = tail.unwrap_or_default().lines().rev().find_map(|line| {
-        let line: Value = serde_json::from_str(line).ok()?;
-        Some(line["cwd"].as_str()?.to_string())
-    });
-    of_the_tab.into_iter().chain(last).collect()
+    let newest = match account {
+        Some(account) => written(&PathBuf::from(account)),
+        None => all.iter().filter_map(written).max(),
+    };
+    let own = newest.map(|(_, transcript)| Ok(transcript));
+    let mut folders: Vec<String> = of_the_tab.into_iter().collect();
+    let mut unread = Vec::new();
+    for transcript in own.into_iter().chain(of_subagents(all, session)) {
+        match transcript.and_then(|transcript| last_folder(&transcript)) {
+            Ok(Some(folder)) if !folders.contains(&folder) => folders.push(folder),
+            Ok(_) => {}
+            Err(why) => unread.push(why),
+        }
+    }
+    (folders, unread)
+}
+
+/// The transcripts of the session's subagents, and what could not be listed. They
+/// are looked for under all accounts, in case one was not copied when the session
+/// moved to another. Of several copies only the longest counts: the others are
+/// how it began.
+fn of_subagents(accounts: &[PathBuf], session: &str) -> Vec<Result<PathBuf, String>> {
+    let is_transcript = |entry: &DirEntry| {
+        let name = entry.file_name().to_string_lossy();
+        name.starts_with("agent-") && name.ends_with(".jsonl")
+    };
+    let mut unread = Vec::new();
+    let mut listed = |entry: Result<DirEntry, walkdir::Error>| match entry {
+        Ok(entry) => Some(entry),
+        Err(e) => {
+            let kind = e.io_error().map(std::io::Error::kind);
+            // Most projects have nothing of this session. Nor has a folder that is
+            // closed to this user, because the session writes as the same one.
+            let has_nothing = match kind {
+                Some(ErrorKind::NotFound | ErrorKind::NotADirectory) => true,
+                Some(ErrorKind::PermissionDenied) => e.depth() == 0,
+                _ => false,
+            };
+            if !has_nothing {
+                unread.push(e.to_string());
+            }
+            None
+        }
+    };
+    let mut longest: BTreeMap<PathBuf, (u64, PathBuf)> = BTreeMap::new();
+    for account in accounts {
+        let projects = WalkDir::new(account.join("projects"));
+        for project in projects.min_depth(1).max_depth(1) {
+            let Some(project) = listed(project) else {
+                continue;
+            };
+            let folder = project.path().join(session).join("subagents");
+            for entry in WalkDir::new(&folder).max_depth(DEEPEST) {
+                let Some(entry) = listed(entry).filter(is_transcript) else {
+                    continue;
+                };
+                let name = entry.path().strip_prefix(&folder).unwrap_or(entry.path());
+                let length = entry.metadata().map_or(0, |meta| meta.len());
+                let kept = longest.entry(name.into()).or_default();
+                *kept = std::mem::take(kept).max((length, entry.into_path()));
+            }
+        }
+    }
+    let transcripts = longest.into_values().map(|(_, transcript)| Ok(transcript));
+    transcripts.chain(unread.into_iter().map(Err)).collect()
+}
+
+/// The last folder that a transcript names. Most lines name one, so little of a
+/// long file is enough.
+fn last_folder(transcript: &Path) -> Result<Option<String>, String> {
+    for most in [TAIL_FIRST, TAIL_WIDE] {
+        let tail = read_tail_lossy(transcript, most)
+            .ok_or_else(|| format!("{} could not be read", transcript.display()))?;
+        let folder = tail.lines().rev().find_map(|line| {
+            let line: Value = serde_json::from_str(line).ok()?;
+            Some(line["cwd"].as_str()?.to_string())
+        });
+        if folder.is_some() {
+            return Ok(folder);
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

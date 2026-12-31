@@ -22,6 +22,7 @@ fn nothing() -> Sources {
         isolated: Ok(Vec::new()),
         recorded: Ok(Recorded::default()),
         folders: Vec::new(),
+        unread: Vec::new(),
     }
 }
 
@@ -119,6 +120,7 @@ async fn a_worktree_counts_once_whoever_names_it() {
             deep.display().to_string(),
             String::new(),
         ],
+        unread: Vec::new(),
     };
     let found = found_by(sources, &layout(&world)).await;
     assert_eq!((found.trees, found.unread), (vec![tree], vec![]));
@@ -134,6 +136,7 @@ async fn every_way_leads_to_a_worktree() {
         recorded: ended_turns_in(&[&c.path]),
         // The folder itself is gone, the worktree is not.
         folders: vec![d.path.join("src/gone").display().to_string()],
+        unread: Vec::new(),
     };
     assert_eq!(found_by(sources, &layout(&world)).await.trees, [a, b, c, d]);
 }
@@ -187,6 +190,7 @@ async fn what_is_gone_is_no_worktree_and_what_is_out_of_reach_is_unread() {
         isolated: Ok(vec![world.path("ws/trees/b")]),
         recorded: ended_turns_in(&[&world.path("ws/trees/d")]),
         folders: vec![world.path("ws/trees/c").display().to_string()],
+        unread: Vec::new(),
     };
     let found = found_by(gone, &layout(&world)).await;
     assert_eq!((found.trees, found.unread), (vec![], vec![]));
@@ -197,6 +201,7 @@ async fn what_is_gone_is_no_worktree_and_what_is_out_of_reach_is_unread() {
         isolated: Ok(vec![disk.join("b")]),
         recorded: ended_turns_in(&[&disk.join("d")]),
         folders: vec![disk.join("c").display().to_string()],
+        unread: Vec::new(),
     };
     let found = found_by(away, &layout(&world)).await;
     assert_eq!(found.trees, []);
@@ -222,6 +227,7 @@ async fn sources_that_were_not_read_are_unread_beside_what_the_others_name() {
             ],
         }),
         folders: Vec::new(),
+        unread: vec!["what a subagent wrote is broken".into()],
     };
     let found = found_by(sources, &layout(&world)).await;
     assert_eq!(found.trees, [tree]);
@@ -229,6 +235,7 @@ async fn sources_that_were_not_read_are_unread_beside_what_the_others_name() {
         "which worktrees coord gave it: coord answered 503",
         "which worktrees it worked in: the list is broken",
         "which worktrees it worked in: one worktree is broken",
+        "which worktrees it worked in: what a subagent wrote is broken",
         "which worktrees it worked in: its repository is broken",
     ];
     assert_eq!(found.unread, expected);
@@ -289,10 +296,12 @@ fn what_coord_says_about_a_session() {
 #[test]
 fn the_last_folder_of_the_transcript_counts_beside_that_of_the_tab() {
     let account = tempfile::tempdir().unwrap();
-    let account = account.path().to_str().unwrap();
-    let all = || folders(SESSION, Some("D:/ws".into()), Some(account));
+    let accounts = [account.path().to_path_buf()];
+    let of_the_tab = account.path().to_str();
+    let read = || folders(SESSION, Some("D:/ws".into()), of_the_tab, &accounts);
+    let all = || read().0;
     assert_eq!(all(), ["D:/ws"]);
-    let transcript = session_transcript_in(Path::new(account), "D:/ws", SESSION);
+    let transcript = session_transcript_in(account.path(), "D:/ws", SESSION);
     write(
         &transcript,
         "{\"type\":\"user\",\"cwd\":\"D:/ws\"}\n\
@@ -301,6 +310,117 @@ fn the_last_folder_of_the_transcript_counts_beside_that_of_the_tab() {
          {\"type\":\"assistant\",\"cwd\":\"D:/ha",
     );
     assert_eq!(all(), ["D:/ws", "D:/ws/.claude/worktrees/x"]);
+
+    let of_an_agent = transcript
+        .with_extension("")
+        .join("subagents/agent-1.jsonl");
+    write(
+        &of_an_agent,
+        "{\"cwd\":\"D:/ws/.claude/worktrees/agent-1\"}\n",
+    );
+    let agents = "D:/ws/.claude/worktrees/agent-1";
+    assert_eq!(all(), ["D:/ws", "D:/ws/.claude/worktrees/x", agents]);
+    assert_eq!(read().1, Vec::<String>::new());
+
+    // One that is there and cannot be read. (On some file systems an empty folder
+    // reads like an empty file.)
+    let break_it = |transcript: &Path| {
+        std::fs::create_dir_all(transcript.join("x")).unwrap();
+        format!("{} could not be read", transcript.display())
+    };
+    let of_another = break_it(&of_an_agent.with_file_name("agent-2.jsonl"));
+    assert_eq!(all().len(), 3);
+    assert_eq!(read().1, [of_another.clone()]);
+    std::fs::remove_file(&transcript).unwrap();
+    let its_own = break_it(&transcript);
+    assert_eq!(all(), ["D:/ws", agents]);
+    assert_eq!(read().1, [its_own, of_another]);
+}
+
+/// One may have been left behind when the session moved to another account, and
+/// those of a workflow lie deeper than the others.
+#[test]
+fn the_transcripts_of_all_its_subagents_are_found() {
+    let home = tempfile::tempdir().unwrap();
+    let accounts = [home.path().join("one"), home.path().join("two")];
+    assert!(of_subagents(&accounts, SESSION).is_empty());
+    let beside = |account: &Path, file: &str| {
+        let session = account.join("projects/-ws").join(SESSION);
+        let file = session.join("subagents").join(file);
+        write(&file, "{\"cwd\":\"D:/ws\"}\n");
+        Ok(file)
+    };
+    let mut expected = [
+        beside(&accounts[0], "agent-a.jsonl"),
+        beside(&accounts[1], "workflows/wf_1/agent-b.jsonl"),
+    ];
+    let _ = beside(&accounts[1], "agent-a.meta.json");
+    let _ = beside(&accounts[1], "workflows/wf_1/journal.jsonl");
+    let found = || {
+        let mut found = of_subagents(&accounts, SESSION);
+        found.sort();
+        found
+    };
+    expected.sort();
+    assert_eq!(found(), expected);
+
+    // The copies of it from before the session moved, and before it was in
+    // another folder.
+    for older in ["two/projects/-ws", "one/projects/-other"] {
+        let folder = home.path().join(older).join(SESSION);
+        write(&folder.join("subagents/agent-a.jsonl"), "{\"cwd\":");
+    }
+    assert_eq!(found(), expected);
+}
+
+/// It cannot be said then that there are no more of them.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_listed_is_not_an_empty_one() {
+    use std::os::unix::fs::symlink;
+    let home = tempfile::tempdir().unwrap();
+    let unread = |account: &str| {
+        let found = of_subagents(&[home.path().join(account)], SESSION);
+        let [Err(why)] = &found[..] else {
+            panic!("{found:?}");
+        };
+        why.clone()
+    };
+    // Links to themselves: the folder names them, and asking them fails.
+    let projects = home.path().join("one/projects");
+    std::fs::create_dir_all(projects.parent().unwrap()).unwrap();
+    symlink(&projects, &projects).unwrap();
+    assert!(unread("one").contains("one/projects"));
+    let project = home.path().join("two/projects/-ws");
+    std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+    symlink(&project, &project).unwrap();
+    assert!(unread("two").contains("two/projects/-ws"));
+}
+
+/// The folder of a project belongs to root when somebody ran Claude Code there as
+/// root. It must not keep the tabs of all sessions open.
+#[cfg(unix)]
+#[test]
+fn a_folder_closed_to_this_user_has_nothing_of_the_session() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let accounts = [home.path().join("one"), home.path().join("two")];
+    let closed = [
+        accounts[0].join("projects"),
+        accounts[1].join("projects/-ws"),
+    ];
+    let set_mode = |mode: u32| {
+        for folder in &closed {
+            std::fs::set_permissions(folder, PermissionsExt::from_mode(mode)).unwrap();
+        }
+    };
+    for folder in &closed {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    set_mode(0o000);
+    let found = of_subagents(&accounts, SESSION);
+    set_mode(0o700);
+    assert!(found.is_empty(), "{found:?}");
 }
 
 #[test]
