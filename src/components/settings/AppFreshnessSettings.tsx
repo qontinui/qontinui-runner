@@ -309,6 +309,9 @@ export function AppFreshnessSettings({ onLog }: AppFreshnessSettingsProps) {
                   </select>
                 </label>
 
+                {/* `data-bridge-redact` on every element that shows a command:
+                    it can hold inline secrets, and the UI Bridge snapshot,
+                    which crosses the device relay, reads this page. */}
                 {isBuild && (
                   <div className="space-y-2">
                     <label className="block text-xs space-y-1">
@@ -319,6 +322,7 @@ export function AppFreshnessSettings({ onLog }: AppFreshnessSettingsProps) {
                         placeholder="npm run build"
                         className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono"
                         data-testid="app-freshness-build-command"
+                        data-bridge-redact="true"
                       />
                     </label>
                     <label className="block text-xs space-y-1">
@@ -331,6 +335,7 @@ export function AppFreshnessSettings({ onLog }: AppFreshnessSettingsProps) {
                         placeholder="npm run start"
                         className="w-full rounded-md border border-border bg-background px-2 py-1 font-mono"
                         data-testid="app-freshness-start-command"
+                        data-bridge-redact="true"
                       />
                     </label>
                     {falselyFresh && (
@@ -369,12 +374,18 @@ export function AppFreshnessSettings({ onLog }: AppFreshnessSettingsProps) {
                       if you switch back.
                     </p>
                     {stored.buildCommand && (
-                      <p className="text-xs font-mono text-muted-foreground">
+                      <p
+                        className="text-xs font-mono text-muted-foreground"
+                        data-bridge-redact="true"
+                      >
                         build: {stored.buildCommand}
                       </p>
                     )}
                     {stored.startCommand && (
-                      <p className="text-xs font-mono text-muted-foreground">
+                      <p
+                        className="text-xs font-mono text-muted-foreground"
+                        data-bridge-redact="true"
+                      >
                         start: {stored.startCommand}
                       </p>
                     )}
