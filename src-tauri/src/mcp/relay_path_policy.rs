@@ -114,13 +114,14 @@
 //! own: [`RELAYED_REQUEST_HEADER`]. It is inserted after the frame's headers are
 //! copied, so every relayed request carries it and no frame can strip or
 //! replace it. A handler that must answer a REMOTE caller more narrowly
-//! than a local one reads it through [`is_relayed_request`]. Three do today:
+//! than a local one reads it through [`is_relayed_request`]. Four do today:
 //! the component read (`ui_bridge::elements::ComponentSources`), which keeps
 //! a relayed read to the runner's own registry; the occlusion sweep
 //! (`ui_bridge::screenshots::disclose_occlusion_text`), which drops every
 //! occlusion and clipped entry's ids, label and text from a relayed report;
-//! and the app list (`spec_api::apps::handle_list_apps`), which drops every
-//! app's build and start command from a relayed answer.
+//! and the two app reads (`spec_api::apps::handle_list_apps`, and
+//! `handle_get_app` as a backstop, since its route is not listed), which drop
+//! every app's build and start command from a relayed answer.
 //!
 //! # The drift tripwire
 //!
