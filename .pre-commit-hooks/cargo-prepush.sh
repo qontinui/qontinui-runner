@@ -61,6 +61,37 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(git rev-parse --show-toplevel)"
 
+# Is stdin valid UTF-8, as judged by tool $1? Any name not listed fails. glibc
+# `iconv` is laxer than the rest: it accepts code points above U+10FFFF.
+utf8_valid() {
+  case "$1" in
+    iconv) iconv -f UTF-8 -t UTF-8 ;;
+    python3 | python) "$1" -I -c 'import sys; sys.stdin.buffer.read().decode("utf-8")' ;;
+    node) node -e 'new TextDecoder("utf-8", { fatal: true }).decode(require("fs").readFileSync(0))' ;;
+    *) return 1 ;;
+  esac >/dev/null 2>&1
+}
+
+# Set UTF8_CHECKER, once, to the first tool that can tell valid UTF-8 from
+# invalid here, or to `none`. Each candidate has to answer both samples
+# correctly, because being on PATH proves nothing: Git for Windows may ship no
+# `iconv`, and the Windows Store `python3` can be a stub that does not run. Call it
+# outside any pipe: a pipe stage is a subshell, and the answer would be lost.
+UTF8_CHECKER=""
+resolve_utf8_checker() {
+  [[ -z "$UTF8_CHECKER" ]] || return 0
+  local tool
+  for tool in iconv python3 python node; do
+    if printf 'caf\xc3\xa9' | utf8_valid "$tool" \
+       && ! printf 'caf\xe9 x' | utf8_valid "$tool"; then
+      UTF8_CHECKER="$tool"
+      return 0
+    fi
+  done
+  UTF8_CHECKER="none"
+  echo "[pre-push] NOTE: no working iconv, python3, python or node to check UTF-8 with, so content edits to markdown and embedded files run the full gate"
+}
+
 # If nothing the crate compiles changed in the pushed range, skip the cargo gate.
 #
 # THE RANGE COMES FROM THE PUSH, NOT FROM `HEAD`. `push_ranges` (in
@@ -156,7 +187,8 @@ if [[ -f "$PUSH_RANGE_LIB" && -f "$CRATE_INPUTS_LIB" ]]; then
       # build. ADDING, DELETING, RENAMING, COPYING or retyping one also breaks
       # it: `include_str!` of a missing path is a compile error. So a `.md` is
       # excused only on status `M` AND only when its pushed blob is valid UTF-8
-      # (an absent `iconv` counts as "not proven valid" and runs the gate).
+      # (with no working tool to check it, it counts as "not proven valid" and
+      # runs the gate; see `resolve_utf8_checker`).
       # Every other path under src-tauri/ counts on any status, exactly as
       # before.
       #
@@ -202,8 +234,9 @@ if [[ -f "$PUSH_RANGE_LIB" && -f "$CRATE_INPUTS_LIB" ]]; then
             if [[ "$status" == "M" ]] \
                && { [[ "$path" == src-tauri/*.md ]] \
                     || crate_path_is_embed_only "$path" ${embed_paths[@]+"${embed_paths[@]}"}; } \
+               && resolve_utf8_checker \
                && git -C "$ROOT" cat-file blob "$_tip:$path" 2>/dev/null \
-                  | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1; then
+                  | utf8_valid "$UTF8_CHECKER"; then
               excused_paths+=("$path")
             else
               gated_paths+=("$path")

@@ -20,6 +20,9 @@
 # shim was invoked rather than by paying a build. The last two cases DO need a
 # real `cargo` (they assert on cargo's own manifest-load error text) and are
 # SKIPPED WITH A STATED REASON when it is absent — never silently passed.
+# The cases that expect a content edit to be excused need a working UTF-8 check
+# (iconv, python3, python or node) and are SKIPPED the same way without one. The
+# arms that need one particular tool are counted as `not run` instead.
 #
 # THE REGRESSION THIS FILE EXISTS FOR
 #
@@ -72,6 +75,7 @@ unset PRE_COMMIT_FROM_REF PRE_COMMIT_TO_REF
 PASS=0
 FAIL=0
 SKIP=0
+NOT_RUN=0
 WORK=""
 UPSTREAM=""
 SHIM_LOG=""
@@ -107,6 +111,39 @@ fail_note() { printf '  FAIL %s\n' "$1"; FAIL=$((FAIL + 1)); }
 # rather than printed and forgotten: an arm that silently stops being exercised
 # reads exactly like an arm that passes.
 skip_note() { printf '  SKIP %s\n' "$1"; SKIP=$((SKIP + 1)); }
+# For the arms that need one particular tool: CI's self-hosted lane refuses a
+# summary holding the word SKIPPED, and of these tools it promises only node.
+not_run_note() { printf '  not run %s\n' "$1"; NOT_RUN=$((NOT_RUN + 1)); }
+
+# Does tool $1 work here as a strict UTF-8 check? This is the suite's OWN probe,
+# deliberately not the hook's: a suite that asked the hook which tools exist
+# would skip its cases whenever the hook's answer broke.
+utf8_tool_works() {
+    local -a cmd
+    case "$1" in
+        iconv) cmd=(iconv -f UTF-8 -t UTF-8) ;;
+        python3 | python) cmd=("$1" -I -c 'import sys; sys.stdin.buffer.read().decode("utf-8")') ;;
+        node) cmd=(node -e 'new TextDecoder("utf-8", { fatal: true }).decode(require("fs").readFileSync(0))') ;;
+        *) return 1 ;;
+    esac
+    printf 'ok \xc3\xa9' | "${cmd[@]}" >/dev/null 2>&1 \
+        && ! printf 'bad \xe9 x' | "${cmd[@]}" >/dev/null 2>&1
+}
+
+# The tools of the hook's list that work on this machine, space-separated.
+UTF8_TOOLS=""
+for _tool in iconv python3 python node; do
+    if utf8_tool_works "$_tool"; then UTF8_TOOLS="$UTF8_TOOLS $_tool"; fi
+done
+
+# True when the hook has some tool to prove a content edit valid UTF-8. Without
+# one it runs the gate by design, so a case expecting the excuse cannot be set
+# up: it is skipped, by name.
+can_excuse() {
+    [ -n "$UTF8_TOOLS" ] && return 0
+    skip_note "$1 (no working iconv, python3, python or node to check UTF-8 with)"
+    return 1
+}
 
 # --------------------------------------------------------------------------
 # Fixture: a repo with an `origin` remote whose `main` is the upstream of the
@@ -367,12 +404,14 @@ run_prepush
 # The exit code alone cannot tell a skip from a run (the shim exits 0 either
 # way); "cargo never invoked" is the assertion that decides this case.
 check "modified .md only -> hook exits 0" "0" "$HOOK_RC"
-check "modified .md only -> cargo never invoked" "no" "$(cargo_ran)"
-case "$HOOK_OUT" in
-    *"only content edits to src-tauri/ markdown"*"src-tauri/src/body.md"*)
-        pass_note "and it names the markdown paths it excused" ;;
-    *) fail_note "expected the excused .md paths to be listed, got: $HOOK_OUT" ;;
-esac
+if can_excuse "modified .md only -> cargo never invoked"; then
+    check "modified .md only -> cargo never invoked" "no" "$(cargo_ran)"
+    case "$HOOK_OUT" in
+        *"only content edits to src-tauri/ markdown"*"src-tauri/src/body.md"*)
+            pass_note "and it names the markdown paths it excused" ;;
+        *) fail_note "expected the excused .md paths to be listed, got: $HOOK_OUT" ;;
+    esac
+fi
 
 # ADDING one can break the build (a new include_str! pointing at it lands in the
 # same push), so it still runs.
@@ -404,6 +443,89 @@ git -C "$WORK" commit --quiet -m "re-encode body.md as latin-1"
 run_prepush
 check "modified .md that is no longer valid UTF-8 -> gate ATTEMPTED" "yes" "$(cargo_ran)"
 
+# The check must not depend on `iconv`: Git Bash on Windows may not ship it, and
+# there every markdown-only push paid for the whole gate. `shadow_tools` puts a
+# stub that fails ahead of the real tool on the hook's PATH, which is also what
+# the Windows Store `python3` can be.
+shadow_tools() {
+    local tool
+    for tool in "$@"; do
+        printf '#!/bin/sh\nexit 127\n' > "$SHIM_BIN/$tool"
+        chmod +x "$SHIM_BIN/$tool"
+    done
+}
+
+# $1 names the arm; the rest are the tools to shadow. Both directions, because a
+# fallback that accepts everything would pass the first alone.
+check_utf8_fallback() {
+    local arm="$1"
+    shift
+    fixture
+    shadow_tools "$@"
+    commit_change "src-tauri/src/body.md" "more prose"
+    run_prepush
+    check "$arm: modified .md -> hook exits 0" "0" "$HOOK_RC"
+    check "$arm: modified .md -> cargo never invoked" "no" "$(cargo_ran)"
+    case "$HOOK_OUT" in
+        *"only content edits to src-tauri/ markdown"*) pass_note "$arm: and it says why" ;;
+        *) fail_note "$arm: expected the excused .md to be named, got: $HOOK_OUT" ;;
+    esac
+    fixture
+    shadow_tools "$@"
+    printf '\xe9t\xe9\n' >> "$WORK/src-tauri/src/body.md"
+    git -C "$WORK" add -A >/dev/null
+    git -C "$WORK" commit --quiet -m "re-encode body.md as latin-1"
+    run_prepush
+    check "$arm: .md re-encoded as latin-1 -> gate ATTEMPTED" "yes" "$(cargo_ran)"
+}
+
+case "$UTF8_TOOLS" in
+    *python* | *node*) check_utf8_fallback "without iconv" iconv ;;
+    *) skip_note "without iconv (no working python3, python or node to fall back to)" ;;
+esac
+case "$UTF8_TOOLS" in
+    *node*) check_utf8_fallback "without iconv and Python" iconv python3 python ;;
+    *) skip_note "without iconv and Python (no working node to fall back to)" ;;
+esac
+case "$UTF8_TOOLS" in
+    *python*) check_utf8_fallback "without iconv and node" iconv node ;;
+    *) not_run_note "without iconv and node: no working python3 or python" ;;
+esac
+case "$UTF8_TOOLS " in
+    *" iconv "*) check_utf8_fallback "with iconv alone" python3 python node ;;
+    *) not_run_note "with iconv alone: no working iconv" ;;
+esac
+case "$UTF8_TOOLS " in
+    *" python3 "*) check_utf8_fallback "with python3 alone" iconv python node ;;
+    *) not_run_note "with python3 alone: no working python3" ;;
+esac
+case "$UTF8_TOOLS " in
+    *" python "*) check_utf8_fallback "with python alone" iconv python3 node ;;
+    *) not_run_note "with python alone: no working python" ;;
+esac
+
+# A tool that runs but accepts anything must be passed over, not trusted.
+fixture
+printf '#!/bin/sh\ncat\n' > "$SHIM_BIN/iconv"
+chmod +x "$SHIM_BIN/iconv"
+printf '\xe9t\xe9\n' >> "$WORK/src-tauri/src/body.md"
+git -C "$WORK" add -A >/dev/null
+git -C "$WORK" commit --quiet -m "re-encode body.md as latin-1"
+run_prepush
+check "an iconv that accepts anything: latin-1 .md -> gate ATTEMPTED" "yes" "$(cargo_ran)"
+
+# With no tool at all the hook cannot tell, so it runs the gate, and says why.
+fixture
+shadow_tools iconv python3 python node
+commit_change "src-tauri/src/body.md" "more prose"
+run_prepush
+check "no UTF-8 tool at all: modified .md -> gate ATTEMPTED" "yes" "$(cargo_ran)"
+case "$HOOK_OUT" in
+    *"NOTE: no working iconv, python3, python or node"*)
+        pass_note "and it names the tools it looked for" ;;
+    *) fail_note "expected the no-UTF-8-tool NOTE, got: $HOOK_OUT" ;;
+esac
+
 # A non-ASCII path is quoted by git unless -z is used, and a quoted path never
 # ends in .md — so without -z this edit would run the gate for nothing.
 fixture
@@ -423,7 +545,9 @@ check "non-ASCII fixture -> the pushed range holds exactly the edited path" \
     "src-tauri/src/"$'caf\xc3\xa9.md' \
     "$(git -C "$WORK" -c core.quotepath=false diff --name-only origin/main..HEAD)"
 run_prepush
-check "modified non-ASCII .md path -> cargo never invoked" "no" "$(cargo_ran)"
+if can_excuse "modified non-ASCII .md path -> cargo never invoked"; then
+    check "modified non-ASCII .md path -> cargo never invoked" "no" "$(cargo_ran)"
+fi
 
 # A markdown edit must not excuse the Rust change riding beside it.
 fixture
@@ -1101,7 +1225,9 @@ git -C "$WORK" commit --quiet -m "delete body.md on main"
 check "fixture is honest -> HEAD does not carry the path" \
     "" "$(git -C "$WORK" cat-file blob HEAD:src-tauri/src/body.md 2>/dev/null; echo -n '')"
 run_prepush_with_stdin "$(pushed_line mdbranch "$MD_SHA")"
-check "a modified .md is read at the pushed tip, not at HEAD -> gate SKIPPED" "no" "$(cargo_ran)"
+if can_excuse "a modified .md is read at the pushed tip, not at HEAD -> gate SKIPPED"; then
+    check "a modified .md is read at the pushed tip, not at HEAD -> gate SKIPPED" "no" "$(cargo_ran)"
+fi
 
 # A ref list that STALLS mid-stream must read as incomplete, not as the whole
 # push. If the dropped ref is the Rust-bearing one and a surviving ref is
@@ -1203,8 +1329,10 @@ check "a MODIFIED .md inside a path-dep crate is not excused -> gate ATTEMPTED" 
 fixture
 commit_change "src-tauri/src/body.md" "more prose"
 run_prepush
-check "a MODIFIED .md under src-tauri/ is still excused -> gate SKIPPED" \
-    "no" "$(cargo_ran)"
+if can_excuse "a MODIFIED .md under src-tauri/ is still excused -> gate SKIPPED"; then
+    check "a MODIFIED .md under src-tauri/ is still excused -> gate SKIPPED" \
+        "no" "$(cargo_ran)"
+fi
 
 # A path-dep .rs is a first-class Rust input, so a MODIFICATION gates even
 # though a modified embed of the same status would be excused. The excuse is
@@ -1290,7 +1418,9 @@ check "renaming an embedded file outside src-tauri/ -> gate ATTEMPTED" "yes" "$(
 embed_fixture
 commit_change "examples/setup.py" "print('more')"
 run_prepush
-check "editing an embedded file (valid UTF-8) -> gate SKIPPED" "no" "$(cargo_ran)"
+if can_excuse "editing an embedded file (valid UTF-8) -> gate SKIPPED"; then
+    check "editing an embedded file (valid UTF-8) -> gate SKIPPED" "no" "$(cargo_ran)"
+fi
 
 # ...but re-encoding it is a compile error for include_str!, exactly as under
 # src-tauri/.
@@ -1781,10 +1911,12 @@ expect "a syntax error in the root manifest -> neither missing nor out of memory
 check "a syntax error in the root manifest -> refused" "1" "$HOOK_RC"
 
 echo
+NOT_RUN_TEXT=""
+[ "$NOT_RUN" -eq 0 ] || NOT_RUN_TEXT=", $NOT_RUN not run (tool missing, named above)"
 if [ "$SKIP" -gt 0 ]; then
-    printf '%d passed, %d failed, %d SKIPPED (arms not exercised in this environment)\n' \
-        "$PASS" "$FAIL" "$SKIP"
+    printf '%d passed, %d failed, %d SKIPPED (arms not exercised in this environment)%s\n' \
+        "$PASS" "$FAIL" "$SKIP" "$NOT_RUN_TEXT"
 else
-    printf '%d passed, %d failed\n' "$PASS" "$FAIL"
+    printf '%d passed, %d failed%s\n' "$PASS" "$FAIL" "$NOT_RUN_TEXT"
 fi
 [ "$FAIL" -eq 0 ]
