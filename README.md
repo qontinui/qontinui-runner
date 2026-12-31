@@ -1,4 +1,4 @@
-# Resolution of `qontinui/qontinui-runner`, ec06609a4d80 on 7b2b795c47a0
+# Resolution of `qontinui/qontinui-runner`, 00ffea817705 on d77be3c9df17
 
 Every change that the hand-made rebase makes, against what a plain rebase makes of the released commits.
 **For the reviewer**, who has not resolved this rebase: for each item, find out from the commits named there what the
@@ -17,7 +17,7 @@ default branch; `successor`: a line that neither side wrote.
 
 Released commits: 3. Items to answer: 18. Generated files: {'pnpm-lock.yaml': 'proven'}.
 Markers left: 0. Test guard: unknown guard_test_weakening.py is not there, 0 hits (questions, not a verdict).
-Checks from qontinui-claude-config `4c326573b3c306c9481720dbfd1497e8c82054ea`.
+Checks from qontinui-claude-config `2f1e87fe17563b3e62c7c3075ef826e9bc188729`.
 
 | # | Id | Kind | Plan | Place | Answer |
 |---|---|---|---|---|---|
