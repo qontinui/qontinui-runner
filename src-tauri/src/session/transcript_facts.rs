@@ -149,6 +149,8 @@ pub fn facts_from_tail(tail: &str, whole_file: bool) -> TranscriptFacts {
     // as long as its end has not been written down.
     let mut running = false;
     let mut opened_by: Option<String> = None;
+    // The newest record of a turn's end belongs to the newest turn.
+    let mut end_written = false;
     // The prompt of the newest `user` record. Every record of a turn names the
     // same one, tool results included.
     let mut belongs_to: Option<String> = None;
@@ -176,6 +178,7 @@ pub fn facts_from_tail(tail: &str, whole_file: bool) -> TranscriptFacts {
         if kind == "system" && e.get("subtype").and_then(Value::as_str) == Some("turn_duration") {
             running = false;
             opened_by = None;
+            end_written = true;
             continue;
         }
         let Some(message) = e.get("message").filter(|m| m.is_object()) else {
@@ -227,11 +230,19 @@ pub fn facts_from_tail(tail: &str, whole_file: bool) -> TranscriptFacts {
                 let compact = flag("isCompactSummary");
                 let prompt_id = e.get("promptId").and_then(Value::as_str);
                 // A Stop hook that lets the turn go on: the rest of that turn,
-                // not a new one.
+                // not a new one. Where the tail begins after the prompt that
+                // opened the turn, its other records say which one it was. When
+                // there is none of them either, the turn is older than the tail:
+                // the hook runs at its end.
+                let newest_turn = match &opened_by {
+                    None if !end_written => belongs_to.as_deref(),
+                    opener => opener.as_deref(),
+                };
+                let older = newest_turn.is_none() && !end_written && !whole_file;
                 let goes_on = meta
                     && t.starts_with(STOP_HOOK_FEEDBACK)
                     && prompt_id.is_some()
-                    && prompt_id == opened_by.as_deref();
+                    && (prompt_id == newest_turn || older);
 
                 // A tool call that was killed leaves its turn open for ever. What
                 // is typed after it belongs to another prompt, so to another turn.
@@ -265,6 +276,7 @@ pub fn facts_from_tail(tail: &str, whole_file: bool) -> TranscriptFacts {
                         f.last_turn_open_ms = Some(at);
                         turn_text = unwrap_pasted(t).to_string();
                         opened_by = prompt_id.map(str::to_string);
+                        end_written = false;
                         running = true;
                     }
                 }
@@ -734,6 +746,40 @@ mod tests {
             (another.last_turn_open_ms, another.turn_ended),
             (Some(t(6)), false)
         );
+    }
+
+    /// A tail of a long turn holds no prompt, only what came after it.
+    #[test]
+    fn a_stop_hook_opens_none_in_a_tail_that_begins_inside_the_turn() {
+        let of = |sec: i64, prompt_id: &str, content: serde_json::Value| {
+            serde_json::json!({
+                "type": "user", "timestamp": at(sec), "promptId": prompt_id,
+                "isMeta": content.is_string(),
+                "message": {"role": "user", "content": content},
+            })
+            .to_string()
+        };
+        let result = || serde_json::json!([{"type": "tool_result", "content": "ok"}]);
+        let feedback = || serde_json::json!("Stop hook feedback:\nreport it first");
+        let over = serde_json::json!({
+            "type": "system", "timestamp": at(8), "subtype": "turn_duration",
+        });
+        let opened = |lines: &[String]| {
+            let f = facts_from_tail(&lines.join("\n"), false);
+            (f.last_turn_open_ms, f.turn_ended)
+        };
+        let of_p1 = [tool_call(5), of(6, "p1", result()), said(7, "end_turn")];
+        let then = |later: &[String]| opened(&[&of_p1[..], later].concat());
+        assert_eq!(then(&[of(9, "p1", feedback())]), (None, false));
+        assert_eq!(then(&[of(9, "p2", feedback())]), (Some(t(9)), false));
+        // The end of that turn is on record: nothing goes on with it.
+        let ended = [over.to_string(), of(9, "p1", feedback())];
+        assert_eq!(then(&ended), (Some(t(9)), false));
+
+        // One reply is longer than the tail, so no other record names the turn.
+        let only = [said(7, "end_turn"), of(9, "p1", feedback())];
+        assert_eq!(opened(&only), (None, false));
+        assert_eq!(facts(&only).last_turn_open_ms, Some(t(9)));
     }
 
     /// Its `claude` was killed during the call, so no result was ever written.
