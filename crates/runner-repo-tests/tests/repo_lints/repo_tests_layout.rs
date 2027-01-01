@@ -220,10 +220,14 @@ fn no_test_reads_a_path_relative_to_the_working_directory() {
 }
 
 /// The test targets that are NOT part of `repo_lints`, each with why.
-const SEPARATE_TARGETS: [(&str, &str); 8] = [
+const SEPARATE_TARGETS: [(&str, &str); 9] = [
     (
         "arena_cap_holds",
         "links the runner lib and re-executes itself",
+    ),
+    (
+        "claude_event_fixtures",
+        "links the runner lib to drive its hook-payload projection",
     ),
     (
         "cli_probes",

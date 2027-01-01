@@ -6,7 +6,7 @@ Phase 1 (kill-or-confirm). Probed 2026-09-30 on Linux (native ELF CLI,
 haiku`, outside any qontinui runner.
 
 The `*.json` files beside this one are type skeletons of every distinct payload
-shape observed per event (no values); `tests/claude_event_fixtures.rs` enforces
+shape observed per event (no values); `runner-repo-tests/tests/claude_event_fixtures.rs` enforces
 that. This file answers the plan's five questions. **UNKNOWN always carries the
 reason it could not be answered.**
 

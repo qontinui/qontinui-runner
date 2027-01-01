@@ -2440,6 +2440,12 @@ mod tests {
             "the ambient Claude config (`~/.claude.json`) a child with no account reads",
         ),
         (
+            "terminal/agent_metrics.rs",
+            1,
+            "`claude_json`: Claude Code's own `~/.claude.json` beside the default account home, \
+             read only for the usage figures it caches, never runner state",
+        ),
+        (
             "terminal/transcript.rs",
             1,
             "`ambient_claude_config_dir`: the `~/.claude` a `claude` child with no \
