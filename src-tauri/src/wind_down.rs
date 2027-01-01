@@ -22,21 +22,10 @@
 //!
 //! Evaluated in this fixed order, first match wins:
 //!
-//! 1. **Any unknown input → [`Eligibility::Unknown`].** An unreadable coord
-//!    work axis, an unreadable sideband slot, a pane that could not be
-//!    observed (its grid or its input area), or a children hint that could
-//!    not be computed. *"`finished` is a declaration, never an inference"* —
-//!    so an unknown is never promoted to anything that could later authorise
-//!    a close.
-//! 2. **A `working` sideband state → [`Eligibility::Ineligible`].** Because
-//!    the grace clock starts at the LATER of the transcript's last message and
-//!    the sideband's set-time (rule 8), a `working` report also restarts the
-//!    grace period once the session stops reporting `working`.
-//! 3. **Claude Code's own record is not `idle` → `Ineligible`** —
-//!    `record_busy`, `record_waiting` (blocked on a human: a permission prompt
-//!    or a question), `record_shell` (a background command), or
-//!    `record_unknown` (absent, unreadable, unrecognised). This is the "is it
-//!    working?" answer (plan
+//! 1. **Claude Code's own record says it is busy or waiting →
+//!    [`Eligibility::Ineligible`]** — `record_busy`, or `record_waiting`
+//!    (blocked on a human: a permission prompt or a question). This is the
+//!    "is it working?" answer (plan
 //!    `2026-10-23-wind-down-idle-check-mistakes-the-completed-turn-line-for-a-spinner`,
 //!    D3): the typed signal outranks the screen. The rendered grid's
 //!    turn-complete heuristic no longer decides it — a grid that reads busy
@@ -45,6 +34,28 @@
 //!    immediately before `/exit` is typed, includes `snapshot_looks_idle`, so
 //!    a pane the heuristic reads busy is refused at action time. That check
 //!    is not redundant with this verdict — do not remove it.
+//! 2. **A `working` sideband state, then a record that says `shell`
+//!    (`record_shell`, a background command) → `Ineligible`.** Because the
+//!    grace clock starts at the LATER of the transcript's last message and
+//!    the sideband's set-time (rule 8), a `working` report also restarts the
+//!    grace period once the session stops reporting `working`.
+//!
+//!    Rules 1 and 2 come before the unknowns, and in this order, because the
+//!    REASON is read, not only the verdict. `close-finished-sessions.py`
+//!    takes these words for a veto, and every [`UnknownReason`] for "decide
+//!    by your own checks": an unreadable coord must not hide that the session
+//!    is at work. `runner-sessions.py` names a session that waits on a human
+//!    by `record_waiting`, so an older `working` report must not hide that.
+//!    Of these words the first script lets only `record_shell` give way (to
+//!    proven stray shells), so it must not hide a `working` report.
+//! 3. **Any unknown input → [`Eligibility::Unknown`].** An unreadable coord
+//!    work axis, an unreadable sideband slot, a pane that could not be
+//!    observed (its grid or its input area), or a children hint that could
+//!    not be computed. *"`finished` is a declaration, never an inference"* —
+//!    so an unknown is never promoted to anything that could later authorise
+//!    a close. After those, a record that is itself unknown (absent,
+//!    unreadable, unrecognised) → `Ineligible` (`record_unknown`): it is no
+//!    evidence of work, so it does not outrank them.
 //! 4. **The input area is not an empty prompt → `Ineligible`
 //!    (`prompt_not_ready`).** The grid's one remaining job: a VETO on positive
 //!    evidence the record cannot see — an unsent draft, an open dialog, or no
@@ -132,7 +143,7 @@ pub fn grace_from_env() -> Duration {
 }
 
 /// What kind of session this is. Decides whether the `finished` declaration
-/// is required (rule 5).
+/// is required (rule 6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionKind {
@@ -424,7 +435,41 @@ impl Eligibility {
 pub fn eligibility(inputs: &EligibilityInputs, now_ms: i64) -> Eligibility {
     let finished_required = inputs.kind == SessionKind::Terminal;
 
-    // (1) Any unknown input.
+    // (1) Claude Code's record says the session is busy or waiting.
+    match inputs.record.status {
+        RecordStatus::Busy => {
+            return Eligibility::Ineligible {
+                reason: IneligibleReason::RecordBusy,
+            }
+        }
+        RecordStatus::Waiting => {
+            return Eligibility::Ineligible {
+                reason: IneligibleReason::RecordWaiting,
+            }
+        }
+        RecordStatus::Shell | RecordStatus::Idle | RecordStatus::Unknown => {}
+    }
+
+    // (2) A working sideband state, then the record's background command.
+    let sideband_set_at = match inputs.sideband {
+        Sideband::Reported {
+            state: SidebandState::Working,
+            ..
+        } => {
+            return Eligibility::Ineligible {
+                reason: IneligibleReason::SidebandWorking,
+            }
+        }
+        Sideband::Reported { set_at_ms, .. } => Some(set_at_ms),
+        Sideband::NeverReported | Sideband::Unreadable => None,
+    };
+    if inputs.record.status == RecordStatus::Shell {
+        return Eligibility::Ineligible {
+            reason: IneligibleReason::RecordShell,
+        };
+    }
+
+    // (3) Any unknown input, the record itself last.
     if finished_required && inputs.work_status == WorkStatus::Unknown {
         return Eligibility::Unknown {
             reason: UnknownReason::WorkStatusUnknown,
@@ -448,31 +493,10 @@ pub fn eligibility(inputs: &EligibilityInputs, now_ms: i64) -> Eligibility {
             reason: UnknownReason::ChildrenUnknown,
         };
     };
-
-    // (2) A working sideband state.
-    let sideband_set_at = match inputs.sideband {
-        Sideband::Reported {
-            state: SidebandState::Working,
-            ..
-        } => {
-            return Eligibility::Ineligible {
-                reason: IneligibleReason::SidebandWorking,
-            }
-        }
-        Sideband::Reported { set_at_ms, .. } => Some(set_at_ms),
-        Sideband::NeverReported | Sideband::Unreadable => None,
-    };
-
-    // (3) Claude Code's record: only `idle` can close.
-    let not_idle = match inputs.record.status {
-        RecordStatus::Idle => None,
-        RecordStatus::Busy => Some(IneligibleReason::RecordBusy),
-        RecordStatus::Waiting => Some(IneligibleReason::RecordWaiting),
-        RecordStatus::Shell => Some(IneligibleReason::RecordShell),
-        RecordStatus::Unknown => Some(IneligibleReason::RecordUnknown),
-    };
-    if let Some(reason) = not_idle {
-        return Eligibility::Ineligible { reason };
+    if inputs.record.status == RecordStatus::Unknown {
+        return Eligibility::Ineligible {
+            reason: IneligibleReason::RecordUnknown,
+        };
     }
 
     // (4) The grid's veto: an unsent draft, a dialog, no prompt.
@@ -990,7 +1014,7 @@ mod tests {
         assert!(!eligibility(&i, 1_000 + 4_999).is_eligible());
     }
 
-    // ---- rule 1: unknowns -------------------------------------------------
+    // ---- rule 3: unknowns -------------------------------------------------
 
     #[test]
     fn unknown_work_status_on_a_terminal_session_is_unknown() {
@@ -1040,20 +1064,151 @@ mod tests {
         );
     }
 
+    const WORKING: Sideband = Sideband::Reported {
+        state: SidebandState::Working,
+        set_at_ms: 2_000,
+    };
+
+    /// An eligible session with one input unreadable: every arm of rule 3, with
+    /// the reason it gives.
+    fn each_unknown_input() -> Vec<(EligibilityInputs, UnknownReason)> {
+        let base = eligible_terminal();
+        vec![
+            (
+                EligibilityInputs {
+                    work_status: WorkStatus::Unknown,
+                    ..base
+                },
+                UnknownReason::WorkStatusUnknown,
+            ),
+            (
+                EligibilityInputs {
+                    sideband: Sideband::Unreadable,
+                    ..base
+                },
+                UnknownReason::SidebandUnreadable,
+            ),
+            (
+                EligibilityInputs {
+                    grid: GridIdle::Unknown,
+                    ..base
+                },
+                UnknownReason::GridUnknown,
+            ),
+            (
+                EligibilityInputs {
+                    prompt: PromptScreen::Unknown,
+                    ..base
+                },
+                UnknownReason::GridUnknown,
+            ),
+            (
+                EligibilityInputs {
+                    screen_quiet_since_ms: None,
+                    ..base
+                },
+                UnknownReason::GridUnknown,
+            ),
+            (
+                EligibilityInputs {
+                    has_live_children: None,
+                    ..base
+                },
+                UnknownReason::ChildrenUnknown,
+            ),
+        ]
+    }
+
+    /// The reason is read as a veto outside this process, so an input that
+    /// could not be read must not hide that the session is at work.
     #[test]
-    fn an_unknown_input_outranks_a_definite_ineligibility() {
-        // "Any unknown input -> Unknown" is rule 1: a working sideband beside
-        // an unreadable coord still reads Unknown.
+    fn a_record_that_is_not_idle_outranks_every_unknown_input() {
+        for (inputs, unknown) in each_unknown_input() {
+            for (status, reason) in [
+                (RecordStatus::Busy, IneligibleReason::RecordBusy),
+                (RecordStatus::Waiting, IneligibleReason::RecordWaiting),
+                (RecordStatus::Shell, IneligibleReason::RecordShell),
+            ] {
+                let mut i = inputs;
+                i.record.status = status;
+                assert_eq!(
+                    eligibility(&i, i64::MAX),
+                    Eligibility::Ineligible { reason },
+                    "{status:?} beside {unknown:?}"
+                );
+            }
+        }
+    }
+
+    /// An idle record says nothing against the unknown, and an unreadable one
+    /// is no evidence of work: both leave the unknown input's own reason.
+    #[test]
+    fn an_idle_or_unknown_record_leaves_the_unknown_input_its_reason() {
+        for (inputs, reason) in each_unknown_input() {
+            for record in [inputs.record, SessionRecord::UNKNOWN] {
+                let i = EligibilityInputs { record, ..inputs };
+                assert_eq!(
+                    eligibility(&i, i64::MAX),
+                    Eligibility::Unknown { reason },
+                    "{record:?}"
+                );
+            }
+        }
+    }
+
+    /// Same for the session's own `working` report.
+    #[test]
+    fn a_working_sideband_outranks_every_unknown_input() {
+        for (mut i, unknown) in each_unknown_input() {
+            if unknown == UnknownReason::SidebandUnreadable {
+                continue; // it is this report that could not be read
+            }
+            i.sideband = WORKING;
+            assert_eq!(
+                eligibility(&i, i64::MAX),
+                Eligibility::Ineligible {
+                    reason: IneligibleReason::SidebandWorking
+                },
+                "beside {unknown:?}"
+            );
+        }
+    }
+
+    /// A wait on a human is named even when the last report was `working`; a
+    /// background command is not, because a reader lets `record_shell` give
+    /// way to stray shells.
+    #[test]
+    fn a_working_sideband_ranks_between_a_busy_or_waiting_record_and_a_shell() {
+        for (status, reason) in [
+            (RecordStatus::Busy, IneligibleReason::RecordBusy),
+            (RecordStatus::Waiting, IneligibleReason::RecordWaiting),
+            (RecordStatus::Shell, IneligibleReason::SidebandWorking),
+            (RecordStatus::Unknown, IneligibleReason::SidebandWorking),
+        ] {
+            let mut i = eligible_terminal();
+            i.sideband = WORKING;
+            i.record.status = status;
+            assert_eq!(
+                eligibility(&i, i64::MAX),
+                Eligibility::Ineligible { reason },
+                "{status:?}"
+            );
+        }
+    }
+
+    /// Everything after rule 3 waits for the unknowns to be settled.
+    #[test]
+    fn an_unknown_input_outranks_the_later_ineligibilities() {
         let mut i = eligible_terminal();
         i.work_status = WorkStatus::Unknown;
-        i.sideband = Sideband::Reported {
-            state: SidebandState::Working,
-            set_at_ms: 2_000,
-        };
-        assert!(matches!(
+        i.prompt = PromptScreen::NotReady;
+        i.has_live_children = Some(true);
+        assert_eq!(
             eligibility(&i, i64::MAX),
-            Eligibility::Unknown { .. }
-        ));
+            Eligibility::Unknown {
+                reason: UnknownReason::WorkStatusUnknown
+            }
+        );
     }
 
     // ---- rule 2: working sideband -----------------------------------------
@@ -1230,7 +1385,7 @@ mod tests {
         );
     }
 
-    // ---- rules 3 and 4: the record decides, the screen vetoes ---------------
+    // ---- rules 1, 2 and 4: the record decides, the screen vetoes ------------
 
     #[test]
     fn a_busy_grid_alone_no_longer_blocks_a_close() {
