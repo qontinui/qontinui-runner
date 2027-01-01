@@ -117,7 +117,8 @@ impl BearerReason {
 enum EnrichmentReason {
     /// No usable bearer to enrich with — see [`BearerReason`].
     Bearer(BearerReason),
-    /// `BEARER_BUDGET` overrun, and nothing usable in the token store.
+    /// `BEARER_BUDGET` overrun, and nothing usable in the token store: no
+    /// token, or one past its expiry.
     BearerBudgetExceededNoStoredToken,
     /// `ENRICHMENT_BUDGET` overrun.
     EnrichmentBudgetExceeded,
@@ -184,10 +185,14 @@ async fn web_backend_user_bearer(auth_manager: &AuthManager) -> Result<String, A
 /// tail rather than calling this, so the two messages stay separately worded
 /// while the reason they carry has exactly one definition.
 fn no_bearer_error(reason: BearerReason) -> AppError {
-    AppError::AuthError(format!(
-        "Not signed in to Qontinui ({}). Sign in via Settings → Account.",
-        reason.code()
-    ))
+    let code = reason.code();
+    AppError::AuthError(match reason {
+        BearerReason::CognitoRefreshFailedNoStoredToken => format!(
+            "Your sign-in to Qontinui could not be renewed just now ({code}). \
+             The runner tries again by itself."
+        ),
+        _ => format!("Not signed in to Qontinui ({code}). Sign in via Settings → Account."),
+    })
 }
 
 /// [`web_backend_user_bearer`] with the failure kept as a [`BearerReason`]
@@ -210,7 +215,23 @@ pub(crate) async fn web_backend_user_bearer_classified(
     auth_manager: &AuthManager,
 ) -> Result<String, BearerReason> {
     let (bearer, class) = refresh_cognito_bearer(auth_manager, false).await;
+    let now = chrono::Utc::now().timestamp();
+    let bearer = drop_expired_bearer(bearer, class, auth_manager.oauth_expires_at(), now);
     bearer_reason_code(bearer.as_deref(), class)
+}
+
+/// A refresh that failed hands back the stored token. Past its expiry it can
+/// only earn a bare HTTP 401, where the reason the refresh failed is what tells
+/// the person to sign in again. Before its expiry it still works: a refresh
+/// starts ahead of time.
+fn drop_expired_bearer(
+    bearer: Option<String>,
+    class: RefreshClass,
+    expires_at: Option<i64>,
+    now: i64,
+) -> Option<String> {
+    let failed = matches!(class, RefreshClass::Hard | RefreshClass::Transient);
+    bearer.filter(|_| !(failed && expires_at.is_some_and(|at| at <= now)))
 }
 
 /// Fold a [`refresh_cognito_bearer`] outcome into either the bearer to present
@@ -595,9 +616,10 @@ async fn check_auth_status_impl() -> Result<AuthStatus, AppError> {
                     "check_auth_status: bearer resolution exceeded {BEARER_BUDGET:?} — \
                      falling back to the stored access token for profile enrichment"
                 );
-                auth_manager
-                    .get_oauth_access_token()
-                    .ok()
+                let stored = auth_manager.get_oauth_access_token().ok();
+                let expires_at = auth_manager.oauth_expires_at();
+                let now = chrono::Utc::now().timestamp();
+                drop_expired_bearer(stored, RefreshClass::Transient, expires_at, now)
                     .filter(|t| !t.trim().is_empty())
                     .ok_or(EnrichmentReason::BearerBudgetExceededNoStoredToken)
             }
@@ -1755,19 +1777,19 @@ pub fn get_coord_device_token(tenant_id: Option<String>) -> Result<Option<String
     let tenant = parse_device_token_tenant(tenant_id.as_deref())?;
     let am = AuthManager::new();
     let held = crate::auth::HeldDeviceTenants::read(&am);
-    coord_device_token_for(&am, tenant, &held, device_token_door_default_slot_enabled()).map_err(
-        |e| {
-            // An expired credential is the caller's (and the operator's) problem,
-            // not the runner failing — and consumers probe this door hundreds of
-            // times a day while it lasts, so it is a warning, not an error.
-            if e.starts_with(DEVICE_TOKEN_EXPIRED) {
-                warn!("get_coord_device_token: {e}");
-            } else {
-                error!("get_coord_device_token: {e}");
-            }
-            e
-        },
-    )
+    coord_device_token_for(&am, tenant, &held, device_token_door_default_slot_enabled())
+        .inspect_err(|e| log_device_token_refusal(e))
+}
+
+/// An expired credential is the operator's to renew, and a call without an
+/// organisation is the caller's to complete. Neither is the runner failing, and
+/// consumers ask this door hundreds of times a day, so both are warnings.
+fn log_device_token_refusal(e: &str) {
+    if e.starts_with(DEVICE_TOKEN_EXPIRED) || e.starts_with(DEVICE_TOKEN_TENANT_REQUIRED) {
+        warn!("get_coord_device_token: {e}");
+    } else {
+        error!("get_coord_device_token: {e}");
+    }
 }
 
 /// Runner kill switch for P3's refusal: exactly `1` makes a tenant-less
@@ -2586,6 +2608,30 @@ mod tests {
         }
     }
 
+    /// An expired token is not sent; the person is told to sign in instead.
+    #[test]
+    fn a_stored_token_past_its_expiry_gives_way_to_the_reason() {
+        let ends = |class, expires_at| {
+            let kept = drop_expired_bearer(Some("tok".to_string()), class, expires_at, 1_000);
+            bearer_reason_code(kept.as_deref(), class)
+        };
+        assert_eq!(
+            ends(RefreshClass::Hard, Some(1_000)),
+            Err(BearerReason::CognitoRefreshTokenExpired)
+        );
+        assert_eq!(
+            ends(RefreshClass::Transient, Some(999)),
+            Err(BearerReason::CognitoRefreshFailedNoStoredToken)
+        );
+        for (class, expires_at) in [
+            (RefreshClass::Hard, Some(1_600)),
+            (RefreshClass::Hard, None),
+            (RefreshClass::Ok, Some(999)),
+        ] {
+            assert_eq!(ends(class, expires_at), Ok("tok".to_string()), "{class:?}");
+        }
+    }
+
     /// The rendered `AppError` must carry the code, not drop it:
     /// `get_user_projects` surfaces this string to the operator, and "Not
     /// signed in" alone is the wrong remediation for three of the four states.
@@ -2598,10 +2644,14 @@ mod tests {
                 rendered.contains(code),
                 "{rendered} lost its reason code {code}"
             );
-            assert!(
+            // An outage of the sign-in service is not the person's to end.
+            let waits = matches!(class, RefreshClass::Transient);
+            assert_eq!(
                 rendered.contains("Sign in via Settings"),
-                "{rendered} lost its remediation"
+                !waits,
+                "{rendered}"
             );
+            assert_eq!(rendered.contains("tries again"), waits, "{rendered}");
         }
     }
 }
@@ -2612,6 +2662,18 @@ mod tests {
 mod device_token_door_tests {
     use super::*;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
+    #[test]
+    fn only_a_failure_of_the_runner_is_logged_as_an_error() {
+        let logged =
+            |e: String| crate::resource_guard::capture_logs(|| log_device_token_refusal(&e)).1;
+        for prefix in [DEVICE_TOKEN_TENANT_REQUIRED, DEVICE_TOKEN_EXPIRED] {
+            let text = logged(format!("{prefix}: which organisation?"));
+            assert!(text.contains(" WARN ") && !text.contains("ERROR"), "{text}");
+        }
+        let text = logged("the credential store could not be read".to_string());
+        assert!(text.contains("ERROR"), "{text}");
+    }
 
     /// Shadows the production wrapper for this module: the door with NO
     /// published posture. The wrapper reads a process-global cell that the

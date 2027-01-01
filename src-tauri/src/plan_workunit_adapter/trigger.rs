@@ -4833,7 +4833,14 @@ const PAUSE_CYCLES: u32 = 30;
 pub struct FailureBreaker {
     consecutive_total_failures: u32,
     pause_cycles_remaining: u32,
+    /// Pauses since a push last went through.
+    trips_without_success: u32,
 }
+
+/// A backend that is down for a while pauses the sync once or twice, and the
+/// sync resumes by itself. From the third pause on, after more than an hour, it
+/// is an error.
+const TRIPS_BEFORE_ERROR: u32 = 3;
 
 impl FailureBreaker {
     pub fn new() -> Self {
@@ -4865,6 +4872,9 @@ impl FailureBreaker {
         let totally_failed = attempted > 0 && errors == attempted;
         if !totally_failed {
             self.consecutive_total_failures = 0;
+            if attempted > 0 {
+                self.trips_without_success = 0;
+            }
             return false;
         }
         self.consecutive_total_failures += 1;
@@ -4873,7 +4883,12 @@ impl FailureBreaker {
         }
         self.consecutive_total_failures = 0;
         self.pause_cycles_remaining = PAUSE_CYCLES;
+        self.trips_without_success = self.trips_without_success.saturating_add(1);
         true
+    }
+
+    pub fn is_lasting(&self) -> bool {
+        self.trips_without_success >= TRIPS_BEFORE_ERROR
     }
 
     pub fn is_paused(&self) -> bool {
@@ -5465,11 +5480,7 @@ impl BodySync {
             "plan library: body sync cycle complete"
         );
         if self.breaker.record_cycle(attempted, summary.errors) {
-            tracing::error!(
-                errors = summary.errors,
-                consecutive_cycles = TOTAL_FAILURE_CYCLES_BEFORE_PAUSE,
-                pause_cycles = PAUSE_CYCLES,
-                env_var = PLAN_LIBRARY_SYNC_ENV,
+            let text = format!(
                 "plan library: every push failed for {TOTAL_FAILURE_CYCLES_BEFORE_PAUSE} \
                  consecutive cycles — pausing the body sync for {PAUSE_CYCLES} cycles rather \
                  than retrying the same failures every tick. It RE-ARMS on its own; no restart \
@@ -5477,6 +5488,13 @@ impl BodySync {
                  backend/credential, or use `qontinui-pr plan-library-backfill` for a one-shot \
                  run."
             );
+            let errors = summary.errors;
+            let pauses = self.breaker.trips_without_success;
+            if self.breaker.is_lasting() {
+                tracing::error!(errors, pauses, env_var = PLAN_LIBRARY_SYNC_ENV, "{text}");
+            } else {
+                tracing::warn!(errors, pauses, env_var = PLAN_LIBRARY_SYNC_ENV, "{text}");
+            }
         }
     }
 }
@@ -8672,6 +8690,7 @@ Body.
         bs.breaker = FailureBreaker {
             consecutive_total_failures: 0,
             pause_cycles_remaining: 3,
+            trips_without_success: 0,
         };
         let metrics = metrics_with(measured_with(Ok(Some(NOW - 60)), 2153, 11));
 
@@ -8715,6 +8734,7 @@ Body.
         let armed = FailureBreaker {
             consecutive_total_failures: TOTAL_FAILURE_CYCLES_BEFORE_PAUSE - 1,
             pause_cycles_remaining: 0,
+            trips_without_success: 0,
         };
         bs.breaker = armed;
         let metrics = metrics_with(measured_with(Ok(Some(NOW - 60)), 5, 0));
@@ -10850,6 +10870,26 @@ Body.
         // A recovered backend then just works.
         assert!(!b.record_cycle(10, 0));
         assert!(!b.should_skip_cycle());
+    }
+
+    /// An outage of some minutes is a warning; one that lasts is an error.
+    #[test]
+    fn the_third_pause_without_a_push_is_a_lasting_outage() {
+        fn trip(b: &mut FailureBreaker) {
+            for _ in 0..TOTAL_FAILURE_CYCLES_BEFORE_PAUSE {
+                b.record_cycle(2, 2);
+            }
+        }
+        let mut b = FailureBreaker::new();
+        trip(&mut b);
+        trip(&mut b);
+        assert!(!b.is_lasting());
+        // A cycle that sent nothing proves nothing.
+        b.record_cycle(0, 0);
+        trip(&mut b);
+        assert!(b.is_lasting());
+        b.record_cycle(5, 4);
+        assert!(!b.is_lasting());
     }
 
     /// A cycle that made no network call at all is not a failure — otherwise a

@@ -19,7 +19,7 @@
 import { describe, expect, it } from "vitest";
 import { isExpectedNoCloudSession, isRetryableCredentialRace } from "./useProjectSelection";
 
-/** Exactly how `commands::auth::no_bearer_error` renders a refusal. */
+/** How `commands::auth::no_bearer_error` renders a refusal that asks to sign in. */
 const asRendered = (code: string) =>
   `Not signed in to Qontinui (${code}). Sign in via Settings → Account.`;
 

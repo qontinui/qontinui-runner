@@ -5893,6 +5893,23 @@ fn drift_report(
     )
 }
 
+/// The drift that was logged last. The record on disk is written every pass.
+static LAST_SKILL_DRIFT: std::sync::Mutex<Vec<SkillParityViolation>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Does this drift differ from the one before? Said once, it stands.
+fn drift_is_news(
+    last: &std::sync::Mutex<Vec<SkillParityViolation>>,
+    now: &[SkillParityViolation],
+) -> bool {
+    let mut last = last.lock().unwrap_or_else(|e| e.into_inner());
+    if *last == now {
+        return false;
+    }
+    *last = now.to_vec();
+    true
+}
+
 /// Say the verdict out loud. See the header block for why `Drifted` does not
 /// abort the publish, and why `Unknown` is a distinct level from `Drifted`
 /// rather than the same one: collapsing them makes a device that simply has no
@@ -5908,6 +5925,7 @@ fn report_skill_parity(
 ) {
     match verdict {
         SkillParityVerdict::InSync { compared, notes } => {
+            drift_is_news(&LAST_SKILL_DRIFT, &[]);
             debug!(
                 "fleet::skill_parity: IN SYNC — {compared} bundled file(s) match \
                  {source}{notes}",
@@ -5920,6 +5938,13 @@ fn report_skill_parity(
             compared,
             notes,
         } => {
+            if !drift_is_news(&LAST_SKILL_DRIFT, violations) {
+                debug!(
+                    "fleet::skill_parity: DRIFTED as before, {}",
+                    violations.len()
+                );
+                return;
+            }
             error!(
                 "fleet::skill_parity: {}",
                 drift_report(
@@ -13553,6 +13578,23 @@ Add-Content -LiteralPath $Out -Value $lines
                 "the atomic write must leave no temp file behind"
             );
         }
+    }
+
+    #[test]
+    fn a_standing_drift_is_logged_once() {
+        let of = |rel: &str| {
+            vec![SkillParityViolation {
+                rel: rel.to_string(),
+                kind: SkillParityViolationKind::Drifted,
+            }]
+        };
+        let last = std::sync::Mutex::new(Vec::new());
+        assert!(drift_is_news(&last, &of("a")));
+        assert!(!drift_is_news(&last, &of("a")));
+        assert!(drift_is_news(&last, &of("b")));
+        // After a pass in step, the same drift is news again.
+        drift_is_news(&last, &[]);
+        assert!(drift_is_news(&last, &of("b")));
     }
 
     /// The throttle's FLOOR, tested on the pure parser rather than through the

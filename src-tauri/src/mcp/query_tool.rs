@@ -11,7 +11,8 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tracing::{error, info};
+use tokio_postgres::error::SqlState;
+use tracing::{error, info, warn};
 
 use crate::database::embedding_client::EmbeddingClient;
 use crate::database::hybrid_search::HybridSearchConfig;
@@ -109,13 +110,88 @@ pub async fn query_runner_data(
     match result {
         Ok(response) => Ok(Json(ApiResponse::success(response))),
         Err(e) => {
-            error!("Query runner data failed: {}", e);
+            e.log();
             Err((
                 StatusCode::BAD_REQUEST,
                 Json(crate::mcp::types::api_error(format!("Query failed: {}", e))),
             ))
         }
     }
+}
+
+/// Why a query has no answer. A question this tool does not take is the
+/// caller's to correct; only the rest is a failure of the runner.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+enum QueryError {
+    #[error("{0}")]
+    Refused(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<String> for QueryError {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl QueryError {
+    fn refused(e: &str) -> Self {
+        Self::Refused(e.to_string())
+    }
+
+    fn log(&self) {
+        match self {
+            Self::Refused(e) => warn!("Query runner data refused: {e}"),
+            Self::Failed(e) => error!("Query runner data failed: {e}"),
+        }
+    }
+}
+
+impl From<tokio_postgres::Error> for QueryError {
+    fn from(e: tokio_postgres::Error) -> Self {
+        let source = std::error::Error::source(&e);
+        // By itself it only says "db error".
+        let text = match source {
+            Some(source) => format!("PG query error: {e}: {source}"),
+            None => format!("PG query error: {e}"),
+        };
+        if source.is_some_and(is_a_misfit) || e.code().is_some_and(is_the_questions_fault) {
+            return Self::Refused(text);
+        }
+        // Its detail can hold values of a row, which do not belong in the log.
+        // That of a refused question only repeats what was asked.
+        Self::Failed(match e.as_db_error() {
+            Some(db) => format!(
+                "PG query error: {} (SQLSTATE {})",
+                db.message(),
+                db.code().code()
+            ),
+            None => text,
+        })
+    }
+}
+
+/// A value of another type than its column, which is refused before it is sent.
+fn is_a_misfit(source: &(dyn std::error::Error + 'static)) -> bool {
+    source.is::<tokio_postgres::types::WrongType>()
+}
+
+/// A column or an operation that does not exist, a column that is not grouped
+/// by, a name that does not parse, or a value that does not fit its column.
+fn is_the_questions_fault(code: &SqlState) -> bool {
+    *code == SqlState::UNDEFINED_COLUMN
+        || *code == SqlState::UNDEFINED_FUNCTION
+        || *code == SqlState::GROUPING_ERROR
+        || *code == SqlState::SYNTAX_ERROR
+        || code.code().starts_with("22")
+}
+
+fn check_table(table: &str) -> Result<(), QueryError> {
+    if is_valid_table_pg(table) {
+        return Ok(());
+    }
+    Err(QueryError::Refused(format!("Invalid table name: {table}")))
 }
 
 /// Valid table names for dynamic queries (prevents SQL injection via table names).
@@ -195,10 +271,8 @@ fn is_jsonb_column_pg(table: &str, column: &str) -> bool {
 async fn execute_sql_query_pg(
     state: &Arc<ApiState>,
     request: &QueryRunnerDataRequest,
-) -> Result<QueryRunnerDataResponse, String> {
-    if !is_valid_table_pg(&request.table) {
-        return Err(format!("Invalid table name: {}", request.table));
-    }
+) -> Result<QueryRunnerDataResponse, QueryError> {
+    check_table(&request.table)?;
 
     // Build SELECT clause
     let select_clause = if request.select_columns.is_empty() {
@@ -324,10 +398,7 @@ async fn execute_sql_query_pg(
         .map(|v| v.as_ref() as &(dyn tokio_postgres::types::ToSql + Sync))
         .collect();
 
-    let rows: Vec<tokio_postgres::Row> = conn
-        .query(&sql, &params)
-        .await
-        .map_err(|e| format!("PG query error: {}", e))?;
+    let rows: Vec<tokio_postgres::Row> = conn.query(&sql, &params).await?;
 
     // Convert rows to JSON
     let results: Vec<serde_json::Value> = rows
@@ -433,11 +504,11 @@ fn pg_column_to_json(row: &tokio_postgres::Row, idx: usize) -> serde_json::Value
 async fn execute_vector_query(
     state: &Arc<ApiState>,
     request: &QueryRunnerDataRequest,
-) -> Result<QueryRunnerDataResponse, String> {
+) -> Result<QueryRunnerDataResponse, QueryError> {
     let search_text = request
         .search_text
         .as_deref()
-        .ok_or("search_text is required for vector queries")?;
+        .ok_or_else(|| QueryError::refused("search_text is required for vector queries"))?;
 
     // Compute query embedding
     let client = EmbeddingClient::new();
@@ -450,11 +521,11 @@ async fn execute_vector_query(
 async fn execute_hybrid_query(
     state: &Arc<ApiState>,
     request: &QueryRunnerDataRequest,
-) -> Result<QueryRunnerDataResponse, String> {
+) -> Result<QueryRunnerDataResponse, QueryError> {
     let search_text = request
         .search_text
         .as_deref()
-        .ok_or("search_text is required for hybrid queries")?;
+        .ok_or_else(|| QueryError::refused("search_text is required for hybrid queries"))?;
 
     // Compute query embedding
     let client = EmbeddingClient::new();
@@ -472,7 +543,7 @@ async fn execute_hybrid_with_embedding_pg(
     state: &Arc<ApiState>,
     request: &QueryRunnerDataRequest,
     query_embedding: &[f32],
-) -> Result<QueryRunnerDataResponse, String> {
+) -> Result<QueryRunnerDataResponse, QueryError> {
     let pg = &state.app_state.pg_db;
     let config = HybridSearchConfig {
         limit: request.limit,
@@ -511,7 +582,9 @@ async fn execute_hybrid_with_embedding_pg(
                 .map(|s| s.as_str())
                 .unwrap_or("");
             if task_run_id.is_empty() {
-                return Err("task_run_id filter is required for findings search".to_string());
+                return Err(QueryError::refused(
+                    "task_run_id filter is required for findings search",
+                ));
             }
             let findings = pg
                 .get_findings_for_task(task_run_id)
@@ -619,11 +692,11 @@ async fn execute_hybrid_with_embedding_pg(
                 .collect()
         }
         table => {
-            return Err(format!(
+            return Err(QueryError::Refused(format!(
                 "Hybrid/vector search not supported for table '{}'. \
                  Supported: task_run_findings, task_runs, error_events, task_knowledge, unified_workflows",
                 table
-            ));
+            )));
         }
     };
 
@@ -648,11 +721,11 @@ async fn execute_hybrid_with_embedding_pg(
 /// Execute a web search via the knowledge acquisition system.
 async fn execute_web_query(
     request: &QueryRunnerDataRequest,
-) -> Result<QueryRunnerDataResponse, String> {
+) -> Result<QueryRunnerDataResponse, QueryError> {
     let search_text = request
         .search_text
         .as_deref()
-        .ok_or("search_text is required for web queries")?;
+        .ok_or_else(|| QueryError::refused("search_text is required for web queries"))?;
 
     let domain = match request.filters.get("domain").map(|s| s.as_str()) {
         Some("vulnerability") => {
@@ -696,7 +769,31 @@ async fn execute_web_query(
 
 #[cfg(test)]
 mod tests {
-    use super::is_valid_table_pg;
+    use super::{
+        check_table, is_a_misfit, is_the_questions_fault, is_valid_table_pg, QueryError, SqlState,
+    };
+    use tokio_postgres::types::{Type, WrongType};
+
+    #[test]
+    fn a_question_it_does_not_take_is_not_an_error_of_the_runner() {
+        let logged = |e: &QueryError| crate::resource_guard::capture_logs(|| e.log()).1;
+        assert_eq!(check_table("task_runs"), Ok(()));
+        let refused = check_table("pg_shadow").unwrap_err();
+        assert_eq!(refused.to_string(), "Invalid table name: pg_shadow");
+        assert!(!logged(&refused).contains("ERROR"));
+        assert!(is_the_questions_fault(&SqlState::UNDEFINED_COLUMN));
+        assert!(is_the_questions_fault(
+            &SqlState::INVALID_TEXT_REPRESENTATION
+        ));
+        assert!(is_the_questions_fault(&SqlState::GROUPING_ERROR));
+        assert!(is_the_questions_fault(&SqlState::UNDEFINED_FUNCTION));
+        assert!(is_the_questions_fault(&SqlState::SYNTAX_ERROR));
+        assert!(!is_the_questions_fault(&SqlState::UNDEFINED_TABLE));
+        assert!(is_a_misfit(&WrongType::new::<String>(Type::INT4)));
+        assert!(!is_a_misfit(&std::io::Error::other("closed")));
+        let failed = QueryError::from("PG pool error: closed".to_string());
+        assert!(logged(&failed).contains("ERROR"));
+    }
 
     /// `project.sessions` / `project.session_events` lost their only writer
     /// (plan `2026-11-20-coord-native-sessions-phase-9-reverified-cleanup`
