@@ -30,18 +30,18 @@ fn registry(app: &tauri::AppHandle) -> Result<Arc<LoopingAgentRegistry>, String>
 
 /// List every looping agent with its live status.
 #[tauri::command]
-pub fn looping_agents_list(app: tauri::AppHandle) -> Result<Vec<LoopingAgentStatus>, String> {
+pub async fn looping_agents_list(app: tauri::AppHandle) -> Result<Vec<LoopingAgentStatus>, String> {
     let reg = registry(&app)?;
-    Ok(reg
-        .list()
-        .iter()
-        .map(|rec| status_snapshot(&app, rec))
-        .collect())
+    let mut statuses = Vec::new();
+    for rec in &reg.list() {
+        statuses.push(status_snapshot(&app, rec).await);
+    }
+    Ok(statuses)
 }
 
 /// Live status of one looping agent.
 #[tauri::command]
-pub fn looping_agent_status(
+pub async fn looping_agent_status(
     app: tauri::AppHandle,
     agent_id: String,
 ) -> Result<LoopingAgentStatus, String> {
@@ -49,7 +49,7 @@ pub fn looping_agent_status(
     let rec = reg
         .get(&agent_id)
         .ok_or_else(|| format!("unknown looping agent '{agent_id}'"))?;
-    Ok(status_snapshot(&app, &rec))
+    Ok(status_snapshot(&app, &rec).await)
 }
 
 /// Flip an agent's master switch. Enabling sets `desired_state=running` (the
@@ -57,7 +57,7 @@ pub fn looping_agent_status(
 /// (no more nudges/relaunches/respawns — an existing tab is left alone for
 /// the operator to inspect or close).
 #[tauri::command]
-pub fn looping_agent_set_enabled(
+pub async fn looping_agent_set_enabled(
     app: tauri::AppHandle,
     agent_id: String,
     enabled: bool,
@@ -71,5 +71,5 @@ pub fn looping_agent_set_enabled(
         enabled,
         "looping_agents: operator flipped looping agent"
     );
-    Ok(status_snapshot(&app, &rec))
+    Ok(status_snapshot(&app, &rec).await)
 }

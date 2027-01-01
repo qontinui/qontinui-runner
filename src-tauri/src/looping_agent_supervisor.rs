@@ -741,11 +741,10 @@ fn agent_posture(
 ///
 /// "Registered" alone used to mean live, so a tab whose `claude` had exited
 /// read [`Liveness::Live`] and the supervisor nudged into its dead PTY every
-/// tick for hours instead of respawning (coord finding `9089767f`). The
-/// process's own liveness ([`crate::terminal::session::TerminalSession::is_alive`],
-/// the same flag the PTY write gate refuses `TERMINAL_EXITED` on) now decides.
+/// tick for hours instead of respawning (coord finding `9089767f`). What the
+/// tab holds now decides ([`probe_tab`]).
 #[allow(clippy::type_complexity)]
-fn resolve_live_session(
+async fn resolve_live_session(
     app: &tauri::AppHandle,
     rec: &LoopingAgentRecord,
 ) -> (
@@ -760,20 +759,13 @@ fn resolve_live_session(
     };
     let tm = tm.inner();
 
-    let probe = |s: &Arc<crate::terminal::session::TerminalSession>| {
-        if s.is_alive() {
-            TabProbe::Running
-        } else {
-            TabProbe::Exited
-        }
-    };
-
     let mut live: Option<(String, Arc<crate::terminal::session::TerminalSession>)> = None;
+    let now_ms = chrono::Utc::now().timestamp_millis();
     let mut exited: Option<String> = None;
     let mut direct = TabProbe::Absent;
     if let Some(tid) = rec.runtime.terminal_id.as_deref() {
         if let Some(s) = tm.get(tid) {
-            direct = probe(&s);
+            direct = probe_tab(&s, rec, now_ms).await;
             match direct {
                 TabProbe::Running => live = Some((tid.to_string(), s)),
                 _ => exited = Some(tid.to_string()),
@@ -792,7 +784,7 @@ fn resolve_live_session(
                 if lrec.state == "open" {
                     lifecycle_open = true;
                     if let Some(s) = tm.get(&lrec.terminal_id) {
-                        lifecycle_tab = probe(&s);
+                        lifecycle_tab = probe_tab(&s, rec, now_ms).await;
                         match lifecycle_tab {
                             TabProbe::Running => live = Some((lrec.terminal_id.clone(), s)),
                             _ => {
@@ -809,6 +801,37 @@ fn resolve_live_session(
     let live_id = live.as_ref().map(|(tid, _)| tid.as_str());
     let exited = stale_tab_to_close(liveness, exited.as_deref(), live_id);
     (liveness, live, exited)
+}
+
+/// Does the agent still run in `tab`? A tab restored after a restart runs its
+/// `claude` under a shell, which outlives it: a bare shell counts as exited.
+///
+/// Everything short of that proof counts as running, because "exited" starts a
+/// second session: a look that failed, a tab without a local process, another
+/// program left in the tab, and a tab so new that its `claude` may still be
+/// coming up.
+async fn probe_tab(
+    tab: &crate::terminal::session::TerminalSession,
+    rec: &LoopingAgentRecord,
+    now_ms: i64,
+) -> TabProbe {
+    use crate::terminal::graceful_exit::{pane_holds, PaneHolds};
+    if !tab.is_alive() {
+        return TabProbe::Exited;
+    }
+    let opened_at_ms = i64::try_from(tab.info().created_at).unwrap_or(i64::MAX);
+    let started_at_ms = rec.runtime.last_spawn_at_ms.max(Some(opened_at_ms));
+    let grace_secs = rec.def.lifecycle_policy.spawn_grace_secs;
+    if !policy::spawn_grace_elapsed(now_ms, started_at_ms, grace_secs) {
+        return TabProbe::Running;
+    }
+    let Some(pid) = tab.child_pid() else {
+        return TabProbe::Running;
+    };
+    match pane_holds(pid).await {
+        Ok(PaneHolds::NoClaude { program: None }) => TabProbe::Exited,
+        _ => TabProbe::Running,
+    }
 }
 
 /// Which registered-but-exited tab, if any, the supervisor should close this
@@ -1008,10 +1031,10 @@ async fn supervise_one(
     // decision needs to know whether the tab the slot licenses is alive. One
     // observation per tick, threaded through — never a second read inside the
     // lease code that could disagree with this one. The resolution reads only
-    // the runtime record, the TerminalManager and the lifecycle store, none of
-    // which the lease reconcile touches, so the swap changes no other
-    // behaviour.
-    let (liveness, live, exited_tab) = resolve_live_session(app, rec);
+    // the runtime record, the TerminalManager, the lifecycle store and the
+    // process table, none of which the lease reconcile touches, so the swap
+    // changes no other behaviour.
+    let (liveness, live, exited_tab) = resolve_live_session(app, rec).await;
 
     // Re-attach bookkeeping: adopt a lifecycle-resolved terminal id so the
     // next tick (and the status command) hit it directly.
@@ -2953,11 +2976,11 @@ pub(crate) struct LoopingAgentStatus {
 }
 
 /// Assemble the live status for one record.
-pub(crate) fn status_snapshot(
+pub(crate) async fn status_snapshot(
     app: &tauri::AppHandle,
     rec: &LoopingAgentRecord,
 ) -> LoopingAgentStatus {
-    let (liveness, live, _exited) = resolve_live_session(app, rec);
+    let (liveness, live, _exited) = resolve_live_session(app, rec).await;
     let read = live.as_ref().map(|(_, session)| {
         let (lines, cursor_row) = session.grid_text();
         // Through `status_read`, never `nudge_safe_idle`: the nudge read skips
@@ -3879,6 +3902,35 @@ mod liveness_glue_tests {
                 claude_session_id: Some("00000000-0000-0000-0000-000000000001".to_string()),
                 ..Default::default()
             },
+        }
+    }
+
+    /// A tab whose shell lives: is the agent still in it?
+    #[tokio::test]
+    async fn a_tab_has_exited_only_when_a_look_past_the_grace_finds_a_bare_shell() {
+        use crate::terminal::session::tests::{
+            bare_shell_pane, idle_claude_pane_with_child, shell_pane_with,
+        };
+        let mut rec = record_on("term-x");
+        let spawned = 1_000_000;
+        let past = spawned + rec.def.lifecycle_policy.spawn_grace_secs as i64 * 1000;
+        rec.runtime.last_spawn_at_ms = Some(spawned);
+
+        let bare = shell_pane_with(&[]);
+        assert_eq!(probe_tab(&bare.session, &rec, past).await, TabProbe::Exited);
+        assert_eq!(
+            probe_tab(&bare.session, &rec, past - 1).await,
+            TabProbe::Running,
+            "its claude may still be starting"
+        );
+        for (pane, holds) in [
+            (idle_claude_pane_with_child(78), "a claude"),
+            (shell_pane_with(&[(77, "vim")]), "another program"),
+            // This fixture has no process table to look at.
+            (bare_shell_pane(), "nobody could look"),
+        ] {
+            let read = probe_tab(&pane.session, &rec, past).await;
+            assert_eq!(read, TabProbe::Running, "{holds}");
         }
     }
 
