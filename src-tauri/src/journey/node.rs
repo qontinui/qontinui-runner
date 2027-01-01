@@ -157,11 +157,33 @@ pub(crate) struct PageMark {
     digest: String,
 }
 
-/// The [`PageMark`] of a snapshot (its [`super::capture::snapshot_view`]).
-pub(crate) fn page_mark(snapshot: &serde_json::Value) -> PageMark {
-    PageMark {
-        identity: page_identity(snapshot),
-        digest: affordance_digest(&extract_affordances(snapshot)),
+impl PageMark {
+    /// Do both marks declare the same page, whatever affordances each shows?
+    pub(crate) fn same_page(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+
+/// The page one snapshot shows: its mark, and the affordances by element id.
+/// The mark's digest is a SET of fingerprints, so it cannot tell that two
+/// elements swapped ids; the affordances can.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Peeked {
+    pub mark: PageMark,
+    pub affordances: AffordanceIndex,
+}
+
+impl Peeked {
+    /// Read a snapshot (its [`super::capture::snapshot_view`]).
+    pub(crate) fn of(snapshot: &serde_json::Value) -> Self {
+        let affordances = extract_affordances(snapshot);
+        Self {
+            mark: PageMark {
+                identity: page_identity(snapshot),
+                digest: affordance_digest(&affordances),
+            },
+            affordances,
+        }
     }
 }
 
@@ -214,6 +236,17 @@ pub(crate) fn is_navigation_affordance(role: Option<&str>, element_type: Option<
             .is_some_and(|t| matches!(t.as_str(), "link" | "menuitem"))
 }
 
+/// Is this role or element type a menu item's: `menuitem`, or one of its
+/// stateful kinds (`menuitemcheckbox`, `menuitemradio`)? Wider than
+/// [`is_navigation_affordance`], which stays exact: this one only ever REFUSES
+/// a click, and widening that one would offer new ones.
+pub(crate) fn is_menu_item(role_or_type: &str) -> bool {
+    role_or_type
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("menuitem")
+}
+
 /// Digest of a snapshot's interactive ELEMENT affordances: the sorted,
 /// deduped set of their fingerprints, hashed. Two snapshots with equal node
 /// keys but different digests exposed different affordances, so an edge
@@ -249,9 +282,9 @@ pub(crate) struct ElementAffordance {
     /// the same snapshot layer as everything above, so a check of it can
     /// never look at a different layer of the answer than the index did.
     pub offers_click: bool,
-    /// Role or type `menuitem`. D4's navigation arm admits it, but a menu item
-    /// is as often a command ("Delete", "Log out") as a link, so the explorer
-    /// fires one only on a declared `read` (`explorer::live_activation`).
+    /// Role or type is a menu item's ([`is_menu_item`]). D4's navigation arm
+    /// admits it, but a menu item is as often a command ("Delete", "Log out") as
+    /// a link, so the explorer fires one only on a declared `read` (`explorer::live_activation`).
     pub menu_item: bool,
 }
 
@@ -482,7 +515,7 @@ pub(crate) fn extract_affordances(snapshot: &serde_json::Value) -> AffordanceInd
         ]
         .into_iter()
         .flatten()
-        .any(|s| s.trim().eq_ignore_ascii_case("menuitem"));
+        .any(is_menu_item);
         index.elements.insert(
             id.to_string(),
             ElementAffordance {

@@ -15,8 +15,9 @@
 //! 3. get to its node by replaying the shortest observed path (`steps_to`)
 //!    over the D4-SAFE edges only — an observed edge an agent took through a
 //!    `write` button is never replayed;
-//! 4. re-check D4 against the LIVE element ([`live_activation`]) and activate
-//!    it through the SAME SDK action handler agents use, inside
+//! 4. re-check D4 against the LIVE element ([`live_activation`]), check that it
+//!    is still that element (`Run::act_checked`, see "The click guard"), and
+//!    activate it through the SAME SDK action handler agents use, inside
 //!    [`super::capture::as_explorer`] — so the Phase 1 producer writes the edge
 //!    with `run_kind = explorer`. There is no private write path.
 //!
@@ -47,13 +48,39 @@
 //! counts a `sidebar` / `nav` parent context and would click a "Delete" button
 //! rendered in a sidebar.
 //!
-//! The explorer is stricter than D4 in one place: an undeclared `menuitem` is
-//! NOT activated. A menu's items are commands as often as links, and the
-//! acceptance target's own menus hold an undeclared "Delete" and "Log out"
-//! (qontinui-web `FolderTree.tsx`, `UserMenu.tsx`). Such an entry keeps its
+//! The explorer is stricter than D4 in one place: an undeclared menu item is
+//! NOT activated. Any role or type that starts with `menuitem` is one
+//! ([`super::node::is_menu_item`]: `menuitemcheckbox` and `menuitemradio`
+//! too), whatever else would make the element navigation. A menu's items are
+//! commands as often as links, and the acceptance target's own menus hold an
+//! undeclared "Delete" and "Log out" (qontinui-web `FolderTree.tsx`,
+//! `UserMenu.tsx`). Such an entry keeps its
 //! `not_yet_activated` row and is counted [`Unsettled::undrivable`], so it is
-//! reported and never reads as explored. A `menuitem` that declares `read` is
-//! activated like any other declared read.
+//! reported and never reads as explored. A menu item that declares `read` is
+//! activated like any other declared read. A frontier row records the role but
+//! not the type, so an item that is one by type alone is recognised once the run
+//! has seen it live; one known only from an earlier run can cost the actions of
+//! going to it, and is then refused.
+//!
+//! ## The click guard
+//!
+//! An action names an element ID, and a page may re-render after the look that
+//! chose it, so the id can come to name another control. Immediately before
+//! every activation and replay `Run::act_checked` — the only caller of
+//! `Run::act` — peeks at the page again. It acts when the page's mark is
+//! unchanged, the id still carries the chosen fingerprint, and the same D4 check
+//! still gives the same action. Otherwise it takes ONE fresh look: that look
+//! must resolve the expected node, the control is found again by fingerprint,
+//! and a second peek must show the same page with that id, fingerprint and
+//! action. Anything else, an unreadable page included, refuses: no action is
+//! spent, the attempt is counted failed, and the entry keeps its reason.
+//!
+//! What is left open: ONE ROUND TRIP separates the accepted peek from the
+//! action's arrival in the app. A page that re-renders inside it, and gives the
+//! id to another control, has that control clicked. Closing it needs the app to
+//! check an expected fingerprint when it acts, which ui-bridge's action route
+//! does not offer. An unchanged mark also does not prove the NODE unchanged: the
+//! mark sees the page identity and its affordances, not a spec's present states.
 //!
 //! ## Accounting — nothing vanishes
 //!
@@ -137,8 +164,7 @@ use super::capture::{
 use super::cursor::CursorKey;
 use super::frontier::d4_reason;
 use super::node::{
-    extract_affordances, is_navigation_affordance, page_mark, unknown_node, AffordanceIndex,
-    PageMark,
+    is_menu_item, is_navigation_affordance, unknown_node, AffordanceIndex, PageMark, Peeked,
 };
 
 // ---------------------------------------------------------------------------
@@ -303,7 +329,7 @@ fn parse_start(v: &Value) -> Result<ExploreStart, Refusal> {
 /// It must also be one the explorer CAN replay: a single action on an element.
 /// A component action is not driven, a batch is more than its first target,
 /// and an undeclared action other than `click` is never fired. An undeclared
-/// `menuitem` is refused as [`live_activation`] refuses it.
+/// menu item is refused as [`live_activation`] refuses it.
 pub(crate) fn replayable(edge: &JourneyEdgeObservation) -> bool {
     let trigger = &edge.trigger;
     let passed_live = edge.run_kind == RunKind::Explorer;
@@ -314,7 +340,7 @@ pub(crate) fn replayable(edge: &JourneyEdgeObservation) -> bool {
         .target_fingerprint
         .as_deref()
         .is_some_and(|fp| !fp.starts_with("component:"));
-    let menu_item = menu_item_role(trigger.target_role.as_deref());
+    let menu_item = trigger.target_role.as_deref().is_some_and(is_menu_item);
     let fireable = trigger.declared_effect == Some(IrEffect::Read)
         || (trigger.action_type == "click" && !menu_item);
     on_an_element
@@ -378,6 +404,42 @@ pub(crate) fn live_replay(
     let el = affordances.elements.get(element_id)?;
     (el.action_effects.get(action_type) == Some(&Some(IrEffect::Read)))
         .then(|| action_type.to_string())
+}
+
+/// The live check that licensed an action, so that it can be asked again.
+#[derive(Debug, Clone, Copy)]
+enum LiveRule<'a> {
+    /// [`live_activation`].
+    Activation,
+    /// [`live_replay`] of this observed action type.
+    Replay(&'a str),
+}
+
+/// A control chosen at a look: what must still be true of an element id when
+/// the action is fired at it.
+#[derive(Debug, Clone, Copy)]
+struct Target<'a> {
+    /// The node the control was chosen at.
+    node_key: &'a str,
+    fingerprint: &'a str,
+    rule: LiveRule<'a>,
+    action: &'a str,
+}
+
+impl Target<'_> {
+    /// Does `element_id` carry the chosen control, still licensed for the same
+    /// action by the same rule?
+    fn held_by(&self, affordances: &AffordanceIndex, element_id: &str) -> bool {
+        let carried = affordances
+            .elements
+            .get(element_id)
+            .is_some_and(|el| el.affordance.fingerprint == self.fingerprint);
+        let allowed = match self.rule {
+            LiveRule::Activation => live_activation(affordances, element_id).ok(),
+            LiveRule::Replay(observed) => live_replay(affordances, element_id, observed),
+        };
+        carried && allowed.as_deref() == Some(self.action)
+    }
 }
 
 /// The reason the producer writes for a live element's frontier row (plan D4
@@ -559,15 +621,17 @@ pub struct NotActivated {
 pub struct Unsettled {
     /// Activatable entries with no observed safe route (last selection) —
     /// those in the start's component, and those at a node the run stood on
-    /// that its routing graph cannot reach from the start, or that only a step
-    /// which did not hold this run leads to.
+    /// that its routing graph cannot reach from the start, that only a step
+    /// which did not hold this run leads to, or that nothing leads to from the
+    /// node the start URL now lands on.
     pub unroutable: u32,
     /// D4-safe component actions the explorer does not drive (last
     /// selection): activatable frontier it left by construction.
     pub component_actions: u32,
     /// Entries this run attempted that did not become an edge it could
     /// account for: the replayed path did not hold, the element was not on
-    /// the live page, or the app failed the activation.
+    /// the live page, the page changed under the chosen control (the module's
+    /// click guard), or the app failed the activation.
     pub attempts_failed: u32,
     /// Entries whose ledger row is still `not_yet_activated` but that offer
     /// nothing the explorer may fire ([`live_activation`]): every undeclared
@@ -746,11 +810,6 @@ pub(crate) fn without_broken(
         .collect()
 }
 
-/// Is this role a menu item's? (`ElementAffordance::menu_item`, on the record.)
-fn menu_item_role(role: Option<&str>) -> bool {
-    role.is_some_and(|r| r.trim().eq_ignore_ascii_case("menuitem"))
-}
-
 /// Hop count from `from` to `to` over the graph's navigation edges, with the
 /// path; `Some((0, []))` when they are the same node.
 fn hops(graph: &JourneyGraph, from: &str, to: &str) -> Option<(u32, Vec<JourneyGraphEdge>)> {
@@ -790,7 +849,13 @@ fn hops(graph: &JourneyGraph, from: &str, to: &str) -> Option<(u32, Vec<JourneyG
 ///
 /// An undeclared menu item is not a candidate either: [`live_activation`]
 /// would refuse it, so no action is spent on the way to one and no budget is
-/// what kept it from the run. It is counted ([`Selection::menu_items`]).
+/// what kept it from the run. It is counted ([`Selection::menu_items`]). The
+/// row's role says so, or `live_menu_items` does: the entries the run saw live
+/// as undeclared menu items, whose type the row does not record.
+///
+/// `url_lands_on` is the node the start URL last landed on (`None` = the run has
+/// no start URL). A route through the URL is planned from THERE, because an app
+/// may redirect it; depth is still counted from `start_key`.
 ///
 /// No candidate fits → `budget_actions`; none routable but some too deep →
 /// `budget_depth`; otherwise `frontier_exhausted` (unsettled by
@@ -799,12 +864,13 @@ fn hops(graph: &JourneyGraph, from: &str, to: &str) -> Option<(u32, Vec<JourneyG
 pub(crate) fn select_next(
     graph: &JourneyGraph,
     start_key: &str,
-    start_url: bool,
+    url_lands_on: Option<&str>,
     current_key: &str,
     max_depth: u32,
     actions_left: u32,
     attempted: &BTreeSet<EntryKey>,
     visited: &BTreeSet<String>,
+    live_menu_items: &BTreeSet<EntryKey>,
 ) -> Selection {
     let mut skipped = NotActivated::default();
     let mut budget_left = BTreeSet::new();
@@ -863,9 +929,9 @@ pub(crate) fn select_next(
             }
             continue;
         }
-        if menu_item_role(entry.affordance_role.as_deref())
-            && entry.declared_effect != Some(IrEffect::Read)
-        {
+        let menu_item_by_role = entry.affordance_role.as_deref().is_some_and(is_menu_item)
+            && entry.declared_effect != Some(IrEffect::Read);
+        if menu_item_by_role || live_menu_items.contains(&entry_key(entry)) {
             if from_start.is_some() || stood_there {
                 menu_items += 1;
             }
@@ -885,21 +951,19 @@ pub(crate) fn select_next(
             budget_left.insert(entry_key(entry));
             continue;
         }
-        let route = match hops(graph, current_key, &entry.node_key) {
-            Some((_, path)) => Route {
-                via_start_url: false,
-                path,
-            },
-            None if start_url => Route {
+        let from_here = hops(graph, current_key, &entry.node_key).map(|(_, path)| Route {
+            via_start_url: false,
+            path,
+        });
+        let Some(route) = from_here.or_else(|| {
+            let (_, path) = hops(graph, url_lands_on?, &entry.node_key)?;
+            Some(Route {
                 via_start_url: true,
-                path: hops(graph, start_key, &entry.node_key)
-                    .map(|(_, p)| p)
-                    .unwrap_or_default(),
-            },
-            None => {
-                skipped.unroutable += 1;
-                continue;
-            }
+                path,
+            })
+        }) else {
+            skipped.unroutable += 1;
+            continue;
         };
         budget_left.insert(entry_key(entry));
         if chosen.is_some() {
@@ -1159,10 +1223,10 @@ pub(crate) trait ExploreDriver: Send {
     /// An unfiltered snapshot of the app, through the snapshot route (which
     /// also feeds it to the journey producer).
     async fn snapshot(&mut self) -> Result<Value, DriveFailure>;
-    /// The page as it is now, through a snapshot the ledger IGNORES: it closes
-    /// no edge and resolves no node. `None` when it could not be read; the look
-    /// that follows says why.
-    async fn peek(&mut self) -> Option<PageMark>;
+    /// The page as it is now, its mark and affordances read off ONE snapshot the
+    /// ledger IGNORES: it closes no edge and resolves no node. `None` when it
+    /// could not be read; the look that follows says why.
+    async fn peek(&mut self) -> Option<Peeked>;
     /// Fire `action` on element `element_id` through the element-action route.
     async fn activate(&mut self, element_id: &str, action: &str)
         -> Result<ActResult, DriveFailure>;
@@ -1291,8 +1355,13 @@ struct Run<'a, D: ExploreDriver> {
     /// What the next look may still wait for the page to change
     /// ([`CHANGE_WAIT`]); zero when no edge awaits a change.
     change_owed: Duration,
-    /// The page at the last look.
+    /// The page at the last look or, once an action is fired, at the peek that
+    /// licensed it: what the page is compared with to see the action's change.
     mark: Option<PageMark>,
+    /// The node the start URL last landed on.
+    url_lands_on: Option<String>,
+    /// Entries whose live element the run last saw as an undeclared menu item.
+    live_menu_items: BTreeSet<EntryKey>,
     /// Steps this run replayed without arriving ([`without_broken`]).
     broken: BTreeSet<StepKey>,
     /// Nodes the observed paths reach from the start only over a `broken` step,
@@ -1310,6 +1379,26 @@ enum Halt {
     /// The loop counts it as a failed attempt at the entry it was routing to
     /// and carries on; it never ends a run.
     DetourRefused,
+}
+
+/// What [`Run::act_checked`] did.
+enum Checked {
+    Fired(ActResult),
+    /// The page no longer shows the chosen control where it was chosen: no
+    /// action was spent.
+    Refused,
+}
+
+/// What became of one replayed edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Replayed {
+    Arrived,
+    /// The app did not follow the observed step from its own node: the control
+    /// is gone, no longer safe, failed, or led elsewhere.
+    NotFollowed,
+    /// The step was not tried: the app is not at the edge's node, or the page
+    /// changed under its control. It says nothing about the edge.
+    NotThere,
 }
 
 fn internal(detail: impl Into<String>) -> Halt {
@@ -1341,7 +1430,37 @@ impl LookDeadline {
     }
 }
 
-impl<D: ExploreDriver> Run<'_, D> {
+impl<'a, D: ExploreDriver> Run<'a, D> {
+    fn new(d: &'a mut D, budget: ExploreBudget) -> Self {
+        let write_failures_at_start = d.ledger_write_failures();
+        Self {
+            d,
+            budget,
+            start_key: None,
+            spent_actions: 0,
+            spent_depth: 0,
+            accounting: Accounting::default(),
+            attempted: BTreeSet::new(),
+            in_flight: None,
+            visited: BTreeSet::new(),
+            node: None,
+            affordances: AffordanceIndex::default(),
+            fresh: false,
+            snapshots_seen: None,
+            unsettled: Unsettled::default(),
+            budget_left: BTreeSet::new(),
+            write_failures_at_start,
+            settle_owed: Duration::ZERO,
+            change_owed: Duration::ZERO,
+            mark: None,
+            url_lands_on: None,
+            live_menu_items: BTreeSet::new(),
+            broken: BTreeSet::new(),
+            cut_off: BTreeSet::new(),
+            undrivable_tried: 0,
+        }
+    }
+
     fn wall_clock(&self) -> Duration {
         Duration::from_secs(u64::from(self.budget.max_wall_clock_s))
     }
@@ -1509,7 +1628,7 @@ impl<D: ExploreDriver> Run<'_, D> {
             let asked = tokio::time::Instant::now();
             let bound = self.change_owed.min(dl.left());
             let peeked = tokio::time::timeout(bound, self.d.peek()).await;
-            if matches!(&peeked, Ok(Some(now)) if *now != before) {
+            if matches!(&peeked, Ok(Some(now)) if now.mark != before) {
                 break;
             }
             self.change_owed = self.change_owed.saturating_sub(asked.elapsed());
@@ -1566,8 +1685,10 @@ impl<D: ExploreDriver> Run<'_, D> {
                 "the journey producer resolved no node for the snapshot just taken",
             ));
         };
-        self.affordances = extract_affordances(snapshot_view(&snapshot));
-        self.mark = Some(page_mark(snapshot_view(&snapshot)));
+        let seen = Peeked::of(snapshot_view(&snapshot));
+        self.affordances = seen.affordances;
+        self.mark = Some(seen.mark);
+        self.note_menu_items(&node.key());
         self.visited.insert(node.key());
         self.node = Some(node.clone());
         self.fresh = true;
@@ -1578,6 +1699,31 @@ impl<D: ExploreDriver> Run<'_, D> {
             ));
         }
         Ok(node)
+    }
+
+    /// Keep which affordances at `node_key` the look just taken showed as
+    /// undeclared menu items. Of several elements with one fingerprint, the one
+    /// an activation would pick ([`element_with_fingerprint`]) decides.
+    fn note_menu_items(&mut self, node_key: &str) {
+        let mut picked: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
+        for (id, el) in &self.affordances.elements {
+            let undeclared_item =
+                el.menu_item && el.affordance.declared_effect != Some(IrEffect::Read);
+            let pick = picked
+                .entry(el.affordance.fingerprint.as_str())
+                .or_insert((id, undeclared_item));
+            if id.as_str() < pick.0 {
+                *pick = (id, undeclared_item);
+            }
+        }
+        for (fingerprint, (_, undeclared_item)) in picked {
+            let key = (node_key.to_string(), fingerprint.to_string());
+            if undeclared_item {
+                self.live_menu_items.insert(key);
+            } else {
+                self.live_menu_items.remove(&key);
+            }
+        }
     }
 
     async fn look(&mut self) -> Result<JourneyNode, Halt> {
@@ -1592,6 +1738,53 @@ impl<D: ExploreDriver> Run<'_, D> {
         debug_assert!(self.spent_actions < self.budget.max_actions);
         self.spent_actions += 1;
         self.fresh = false;
+    }
+
+    /// The page as it is now, within the time the budget has left.
+    async fn peek_in_budget(&mut self) -> Result<Option<Peeked>, Halt> {
+        self.check_time()?;
+        tokio::time::timeout(self.remaining(), self.d.peek())
+            .await
+            .map_err(|_| self.time_up())
+    }
+
+    /// Fire `target`'s action at `element_id`, only while the page still shows
+    /// that control there (the module's click guard). The ONLY caller of
+    /// [`Self::act`].
+    async fn act_checked(
+        &mut self,
+        target: Target<'_>,
+        element_id: String,
+    ) -> Result<Checked, Halt> {
+        let seen = self.peek_in_budget().await?.filter(|now| {
+            Some(&now.mark) == self.mark.as_ref() && target.held_by(&now.affordances, &element_id)
+        });
+        let (element_id, now) = match seen {
+            Some(now) => (element_id, now),
+            None => {
+                if self.look().await?.key() != target.node_key {
+                    return Ok(Checked::Refused);
+                }
+                let Some(found) = element_with_fingerprint(&self.affordances, target.fingerprint)
+                    .filter(|id| target.held_by(&self.affordances, id))
+                else {
+                    return Ok(Checked::Refused);
+                };
+                let seen = self.peek_in_budget().await?.filter(|now| {
+                    self.mark.as_ref().is_some_and(|m| m.same_page(&now.mark))
+                        && target.held_by(&now.affordances, &found)
+                });
+                match seen {
+                    Some(now) => (found, now),
+                    None => return Ok(Checked::Refused),
+                }
+            }
+        };
+        self.mark = Some(now.mark);
+        self.check_time()?;
+        self.act(&element_id, target.action)
+            .await
+            .map(Checked::Fired)
     }
 
     /// An action is never cut off mid-flight (the time budget may overrun by
@@ -1650,27 +1843,42 @@ impl<D: ExploreDriver> Run<'_, D> {
         self.rows_within(deadline).await
     }
 
-    /// Replay one D4-safe edge from the current node. `false` = the app did
-    /// not follow the observed path (the element is gone, no longer safe, or
-    /// it led elsewhere).
-    async fn replay(&mut self, edge: &JourneyGraphEdge) -> Result<bool, Halt> {
-        let Some(fp) = edge.trigger.target_fingerprint.as_deref() else {
-            return Ok(false);
+    /// Replay one D4-safe edge, from the node it was observed at only.
+    async fn replay(&mut self, edge: &JourneyGraphEdge) -> Result<Replayed, Halt> {
+        if self.node.as_ref().map(JourneyNode::key).as_ref() != Some(&edge.from_key) {
+            return Ok(Replayed::NotThere);
+        }
+        let observed = edge.trigger.action_type.as_str();
+        let Some(fingerprint) = edge.trigger.target_fingerprint.as_deref() else {
+            return Ok(Replayed::NotFollowed);
         };
-        let Some(id) = element_with_fingerprint(&self.affordances, fp) else {
-            return Ok(false);
+        let Some(id) = element_with_fingerprint(&self.affordances, fingerprint) else {
+            return Ok(Replayed::NotFollowed);
         };
-        let Some(action) = live_replay(&self.affordances, &id, &edge.trigger.action_type) else {
-            return Ok(false);
+        let Some(action) = live_replay(&self.affordances, &id, observed) else {
+            return Ok(Replayed::NotFollowed);
         };
-        self.check_time()?;
-        if let ActResult::Failed(_) = self.act(&id, &action).await? {
-            return Ok(false);
+        let target = Target {
+            node_key: &edge.from_key,
+            fingerprint,
+            rule: LiveRule::Replay(observed),
+            action: &action,
+        };
+        match self.act_checked(target, id).await? {
+            Checked::Refused => return Ok(Replayed::NotThere),
+            Checked::Fired(ActResult::Failed(_)) => return Ok(Replayed::NotFollowed),
+            Checked::Fired(ActResult::Acted) => {}
         }
         let node = self.look().await?;
-        Ok(node.key() == edge.to_key)
+        Ok(if node.key() == edge.to_key {
+            Replayed::Arrived
+        } else {
+            Replayed::NotFollowed
+        })
     }
 
+    /// Navigate to the start URL and look; where it landed is kept
+    /// ([`Self::url_lands_on`]).
     async fn go_to_start_url(&mut self, url: &str, first: bool) -> Result<JourneyNode, Halt> {
         self.check_time()?;
         if first {
@@ -1681,7 +1889,8 @@ impl<D: ExploreDriver> Run<'_, D> {
             self.mark = tokio::time::timeout(bound, self.d.peek())
                 .await
                 .ok()
-                .flatten();
+                .flatten()
+                .map(|now| now.mark);
         }
         self.spend();
         let answered = self.d.navigate(url).await;
@@ -1719,7 +1928,9 @@ impl<D: ExploreDriver> Run<'_, D> {
             // the entry it was routing to; the loop carries on.
             ActResult::Failed(_) => return Err(Halt::DetourRefused),
         }
-        self.look().await
+        let node = self.look().await?;
+        self.url_lands_on = Some(node.key());
+        Ok(node)
     }
 }
 
@@ -1728,31 +1939,7 @@ pub(crate) async fn explore<D: ExploreDriver>(
     d: &mut D,
     request: &ExploreRequest,
 ) -> Result<LoopOutcome, NoRow> {
-    let mut run = Run {
-        d,
-        budget: request.budget,
-        start_key: None,
-        spent_actions: 0,
-        spent_depth: 0,
-        accounting: Accounting::default(),
-        attempted: BTreeSet::new(),
-        in_flight: None,
-        visited: BTreeSet::new(),
-        node: None,
-        affordances: AffordanceIndex::default(),
-        fresh: false,
-        snapshots_seen: None,
-        unsettled: Unsettled::default(),
-        budget_left: BTreeSet::new(),
-        write_failures_at_start: 0,
-        settle_owed: Duration::ZERO,
-        change_owed: Duration::ZERO,
-        mark: None,
-        broken: BTreeSet::new(),
-        cut_off: BTreeSet::new(),
-        undrivable_tried: 0,
-    };
-    run.write_failures_at_start = run.d.ledger_write_failures();
+    let mut run = Run::new(d, request.budget);
     // The explorer's cursor outlives a run: its last node is the previous
     // run's. Forget it first — ONCE, for every start: a URL start acts BEFORE
     // any look, so its start navigation's edge must run from the unknown
@@ -1883,12 +2070,13 @@ pub(crate) async fn explore<D: ExploreDriver>(
                     let again = select_next(
                         &graph,
                         &start_key,
-                        start_url.is_some(),
+                        run.url_lands_on.as_deref(),
                         &here.key(),
                         run.budget.max_depth,
                         run.budget.max_actions - run.spent_actions,
                         &run.attempted,
                         &run.counted_nodes(),
+                        &run.live_menu_items,
                     );
                     run.unsettled.unroutable = again.skipped.unroutable;
                     run.unsettled.undrivable = run.undrivable_tried + again.menu_items;
@@ -2001,12 +2189,13 @@ async fn explore_inner<D: ExploreDriver>(
         let selection = select_next(
             &graph,
             &start_key,
-            start_url.is_some(),
+            run.url_lands_on.as_deref(),
             &here.key(),
             run.budget.max_depth,
             run.budget.max_actions - run.spent_actions,
             &run.attempted,
             &run.counted_nodes(),
+            &run.live_menu_items,
         );
         run.budget_left = selection.budget_left;
         *not_activated = selection.skipped;
@@ -2050,8 +2239,17 @@ async fn explore_inner<D: ExploreDriver>(
         let mut arrived = true;
         if route.via_start_url {
             if let Some(url) = start_url {
+                let planned_from = run.url_lands_on.clone();
                 match run.go_to_start_url(url, false).await {
-                    Ok(_) => {}
+                    Ok(_) if run.url_lands_on == planned_from => {}
+                    Ok(_) => {
+                        // The URL lands elsewhere now, so this route starts
+                        // where the app is not. Nothing was tried at the entry:
+                        // it is selected again, with a route from this node, or
+                        // counted unroutable when there is none.
+                        run.attempted.remove(&key);
+                        continue;
+                    }
                     Err(Halt::DetourRefused) => arrived = false,
                     Err(h) => return h,
                 }
@@ -2060,8 +2258,12 @@ async fn explore_inner<D: ExploreDriver>(
         if arrived {
             for edge in &route.path {
                 match run.replay(edge).await {
-                    Ok(true) => {}
-                    Ok(false) => {
+                    Ok(Replayed::Arrived) => {}
+                    Ok(Replayed::NotThere) => {
+                        arrived = false;
+                        break;
+                    }
+                    Ok(Replayed::NotFollowed) => {
                         run.broken.insert((
                             edge.from_key.clone(),
                             edge.to_key.clone(),
@@ -2122,15 +2324,24 @@ async fn explore_inner<D: ExploreDriver>(
                 continue;
             }
         };
-        if let Err(h) = run.check_time() {
-            return h;
-        }
-        match run.act(&element_id, &action).await {
-            Ok(ActResult::Acted) => {
+        let target = Target {
+            node_key: &entry.node_key,
+            fingerprint: &entry.affordance_fingerprint,
+            rule: LiveRule::Activation,
+            action: &action,
+        };
+        match run.act_checked(target, element_id).await {
+            Ok(Checked::Refused) => {
+                // The page changed under the control: nothing was fired.
+                run.accounting.remaining(key, entry.reason);
+                run.unsettled.attempts_failed += 1;
+                continue;
+            }
+            Ok(Checked::Fired(ActResult::Acted)) => {
                 run.accounting.activated(key);
                 run.spent_depth = run.spent_depth.max(depth);
             }
-            Ok(ActResult::Failed(_)) => {
+            Ok(Checked::Fired(ActResult::Failed(_))) => {
                 // The producer writes an `error` edge and keeps the row as
                 // `activation_failed`.
                 run.accounting
@@ -2781,8 +2992,24 @@ pub(crate) struct LiveDriver {
 
 impl LiveDriver {
     fn named(&self) -> HashMap<String, String> {
-        HashMap::from([("app_id".to_string(), self.app_id.clone())])
+        look_query(&self.app_id)
     }
+}
+
+/// The query of a look: it only names the app.
+fn look_query(app_id: &str) -> HashMap<String, String> {
+    HashMap::from([("app_id".to_string(), app_id.to_string())])
+}
+
+/// The query of a peek. `visibleOnly` marks the request filtered
+/// ([`capture::snapshot_query_is_filtered`]), so the ledger records nothing for
+/// it; the snapshot route does not forward it
+/// ([`crate::mcp::sdk_client::snapshot_forward`]), so the app answers with the
+/// same view a look gets.
+fn peek_query(app_id: &str) -> HashMap<String, String> {
+    let mut query = look_query(app_id);
+    query.insert("visibleOnly".to_string(), "true".to_string());
+    query
 }
 
 #[async_trait::async_trait]
@@ -2807,12 +3034,8 @@ impl ExploreDriver for LiveDriver {
         classify_snapshot(status, body)
     }
 
-    async fn peek(&mut self) -> Option<PageMark> {
-        // `visibleOnly` marks the request filtered, so the ledger records
-        // nothing for it; `handle_snapshot` does not forward it, so the app
-        // answers with the same view a look gets.
-        let mut query = self.named();
-        query.insert("visibleOnly".to_string(), "true".to_string());
+    async fn peek(&mut self) -> Option<Peeked> {
+        let query = peek_query(&self.app_id);
         let resp = capture::as_explorer(
             self.run.clone(),
             crate::mcp::sdk_client::handle_snapshot(State(Arc::clone(&self.state)), Query(query)),
@@ -2824,7 +3047,7 @@ impl ExploreDriver for LiveDriver {
             .await
             .ok()?;
         let body = classify_snapshot(status, serde_json::from_slice(&bytes).ok()?).ok()?;
-        Some(page_mark(snapshot_view(&body)))
+        Some(Peeked::of(snapshot_view(&body)))
     }
 
     async fn activate(

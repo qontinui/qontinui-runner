@@ -3164,6 +3164,51 @@ pub(crate) async fn handle_element_action(
     result.0
 }
 
+/// The connected tab a snapshot is pinned to (`?tabId=` / `?targetTabId=`), so a
+/// caller can snapshot tab A while tab B is the relay's primary.
+fn snapshot_tab_id(query: &HashMap<String, String>) -> Option<&str> {
+    query
+        .get("tabId")
+        .or_else(|| query.get("targetTabId"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+}
+
+/// What `handle_snapshot` sends the app for `query`: the WebSocket payload and
+/// the HTTP path. Only `recency`, `withDisabledOnly` (either spelling) and the
+/// tab reach the app; every other parameter, `visibleOnly` among them, is not
+/// forwarded, so the app answers it with the view it gives a bare request. Both
+/// transports carry the filter, or a WebSocket app would answer unfiltered where
+/// an HTTP one does not.
+pub(crate) fn snapshot_forward(query: &HashMap<String, String>) -> (serde_json::Value, String) {
+    let truthy = |v: &String| {
+        let s = v.trim();
+        s == "1" || s.eq_ignore_ascii_case("true")
+    };
+    let want_disabled_only = query.get("withDisabledOnly").is_some_and(truthy)
+        || query.get("with_disabled_only").is_some_and(truthy);
+    let mut ws_payload = serde_json::json!({});
+    let mut query_parts: Vec<String> = Vec::new();
+    if let Some(recency) = query.get("recency") {
+        ws_payload["recency"] = serde_json::Value::String(recency.clone());
+        query_parts.push(format!("recency={}", urlencoding::encode(recency)));
+    }
+    if want_disabled_only {
+        ws_payload["withDisabledOnly"] = serde_json::Value::Bool(true);
+        query_parts.push("withDisabledOnly=true".to_string());
+    }
+    if let Some(t) = snapshot_tab_id(query) {
+        ws_payload["targetTabId"] = serde_json::Value::String(t.to_string());
+        query_parts.push(format!("tabId={}", urlencoding::encode(t)));
+    }
+    let path = if query_parts.is_empty() {
+        "/control/snapshot".to_string()
+    } else {
+        format!("/control/snapshot?{}", query_parts.join("&"))
+    };
+    (ws_payload, path)
+}
+
 /// GET /ui-bridge/sdk/snapshot — Full UI snapshot
 ///
 /// Falls back to the runner's own control endpoint when no SDK app is connected.
@@ -3179,60 +3224,11 @@ pub(crate) async fn handle_snapshot(
     State(state): State<Arc<ApiState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
-    // Phase 1 wrapper framework: if the active app registered via WebSocket,
-    // dispatch getControlSnapshot over its socket.
-    //
-    // Manual-test remediation 2026-05-10 (Item 2): forward the
-    // `withDisabledOnly` filter to the SDK so the WS-transport snapshot path
-    // honours it. Without this the SDK app would receive an empty payload
-    // and silently return the unfiltered snapshot, while the runner-direct
-    // /ui-bridge/control/snapshot route (which applies the filter Rust-side)
-    // would honour it. We accept both camelCase and snake_case spellings to
-    // mirror the SDK's alias surface.
-    let truthy = |v: &String| {
-        let s = v.trim();
-        s == "1" || s.eq_ignore_ascii_case("true")
-    };
-    let want_disabled_only = query.get("withDisabledOnly").is_some_and(truthy)
-        || query.get("with_disabled_only").is_some_and(truthy);
     // A filtered snapshot is not the page's configuration: the journey ledger
     // records only unfiltered ones (M2).
     let filtered = crate::journey::capture::snapshot_query_is_filtered(&query);
-    // Per-tab routing (Item #4): pin the snapshot to a specific connected tab
-    // when `?tabId=` (or `?targetTabId=`) is supplied. Lets a caller snapshot
-    // tab A while tab B is the relay's primary, instead of always getting the
-    // primary tab's view.
-    let tab_id = query
-        .get("tabId")
-        .or_else(|| query.get("targetTabId"))
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
-    let mut ws_payload = serde_json::json!({});
-    if let Some(r) = query.get("recency") {
-        ws_payload["recency"] = serde_json::Value::String(r.clone());
-    }
-    if want_disabled_only {
-        ws_payload["withDisabledOnly"] = serde_json::Value::Bool(true);
-    }
-    if let Some(t) = tab_id {
-        ws_payload["targetTabId"] = serde_json::Value::String(t.to_string());
-    }
-    // Forward recency + withDisabledOnly query params to the SDK app
-    let mut query_parts: Vec<String> = Vec::new();
-    if let Some(recency) = query.get("recency") {
-        query_parts.push(format!("recency={}", urlencoding::encode(recency)));
-    }
-    if want_disabled_only {
-        query_parts.push("withDisabledOnly=true".to_string());
-    }
-    if let Some(t) = tab_id {
-        query_parts.push(format!("tabId={}", urlencoding::encode(t)));
-    }
-    let path = if query_parts.is_empty() {
-        "/control/snapshot".to_string()
-    } else {
-        format!("/control/snapshot?{}", query_parts.join("&"))
-    };
+    let tab_id = snapshot_tab_id(&query);
+    let (ws_payload, path) = snapshot_forward(&query);
 
     // Per-app-id dispatch: route to the named registered app and skip
     // both the active-SDK-connection probe and the IPC fallback (the

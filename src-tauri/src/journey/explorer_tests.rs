@@ -18,9 +18,7 @@ use serde_json::{json, Value};
 use super::*;
 use crate::journey::capture::{BarrierMiss, BARRIER_TIMEOUT};
 use crate::journey::frontier::{d4_reason, d4_reason_is_observation, effect_str};
-use crate::journey::node::{
-    extract_affordances, is_navigation_affordance, page_mark, unknown_node,
-};
+use crate::journey::node::{extract_affordances, is_navigation_affordance, unknown_node, Peeked};
 use crate::journey::test_fixtures::writing;
 
 // ---------------------------------------------------------------------------
@@ -190,12 +188,32 @@ struct SimApp {
     transition_in_flight: Option<(String, Duration)>,
     /// Every settle the run asked for, in order.
     settles: Vec<Duration>,
-    /// Peeks the run took.
+    /// Peeks the run took, and whether the app's answer to one is unreadable.
     peeks: usize,
+    peeks_unreadable: bool,
+    /// How long a peek takes to answer (tokio time).
+    peek_delay: Duration,
+    /// The element each activation reached, as the page showed it then.
+    clicked: Vec<Value>,
+    /// What changes in the app right after this many snapshots: between a look
+    /// and whatever the run does next.
+    after_snapshot: BTreeMap<usize, Change>,
+    /// `page -> route pattern` its snapshot declares (default `/<page>`).
+    routes: BTreeMap<String, String>,
     /// How long after each click the app cannot be read (a full page reload),
     /// and what is left of it now.
     blackout_on_click: Duration,
     blackout: Duration,
+}
+
+/// One change the simulated app makes on its own.
+enum Change {
+    /// This page now shows these elements.
+    Elements(String, Vec<Value>),
+    /// The app is now on this page.
+    Current(String),
+    /// This URL now leads to this page.
+    Url(String, String),
 }
 
 fn page_node(spec: &str) -> JourneyNode {
@@ -280,6 +298,11 @@ impl SimApp {
             transition_in_flight: None,
             settles: Vec::new(),
             peeks: 0,
+            peeks_unreadable: false,
+            peek_delay: Duration::ZERO,
+            clicked: Vec::new(),
+            after_snapshot: BTreeMap::new(),
+            routes: BTreeMap::new(),
             blackout_on_click: Duration::ZERO,
             blackout: Duration::ZERO,
         }
@@ -334,7 +357,16 @@ impl SimApp {
         let current = self.current.as_ref().expect("on a page");
         let page = &self.pages[current];
         let components = self.components.get(current).cloned().unwrap_or_default();
-        json!({ "elements": page.elements, "components": components })
+        let route = self
+            .routes
+            .get(current)
+            .cloned()
+            .unwrap_or_else(|| format!("/{current}"));
+        json!({
+            "page": { "route": { "pattern": route } },
+            "elements": page.elements,
+            "components": components,
+        })
     }
 
     fn ts(&mut self) -> String {
@@ -485,13 +517,28 @@ impl ExploreDriver for SimApp {
         // The live answer's shape: the SDK's `{success, data}` envelope, as
         // `handle_snapshot` returns it — so the explorer is tested reading the
         // layer it reads live.
-        Ok(json!({ "success": true, "data": self.snapshot_json() }))
+        let answer = json!({ "success": true, "data": self.snapshot_json() });
+        match self.after_snapshot.remove(&self.snapshots) {
+            Some(Change::Elements(page, elements)) => {
+                self.pages.get_mut(&page).expect("a page").elements = elements;
+            }
+            Some(Change::Current(page)) => self.current = Some(page),
+            Some(Change::Url(url, page)) => {
+                self.urls.insert(url, page);
+            }
+            None => {}
+        }
+        Ok(answer)
     }
 
     /// As the live driver's: it reaches neither the producer nor its counts.
-    async fn peek(&mut self) -> Option<PageMark> {
+    async fn peek(&mut self) -> Option<Peeked> {
         self.peeks += 1;
-        (self.alive() && self.current.is_some()).then(|| page_mark(&self.snapshot_json()))
+        if !self.peek_delay.is_zero() {
+            tokio::time::sleep(self.peek_delay).await;
+        }
+        (!self.peeks_unreadable && self.alive() && self.current.is_some())
+            .then(|| Peeked::of(&self.snapshot_json()))
     }
 
     async fn activate(
@@ -511,6 +558,13 @@ impl ExploreDriver for SimApp {
         }
         let queued = self.count_event();
         let page = self.current.clone().unwrap();
+        self.clicked.extend(
+            self.pages[&page]
+                .elements
+                .iter()
+                .find(|e| e["id"] == element_id)
+                .cloned(),
+        );
         if self.vanish_on_click.contains(element_id) {
             // The app fails the click; the producer keeps the row as
             // `activation_failed` (EDGE_WRITE_SQL's `error` branch).
@@ -1241,12 +1295,13 @@ fn selection_takes_the_oldest_safe_entry_and_fails_closed_on_a_stale_reason() {
     let pick = select_next(
         &graph,
         &key("home"),
-        false,
+        None,
         &key("home"),
         0,
         10,
         &BTreeSet::new(),
         &none,
+        &BTreeSet::new(),
     );
     let Choice::Next {
         entry: chosen,
@@ -1278,12 +1333,13 @@ fn selection_takes_the_oldest_safe_entry_and_fails_closed_on_a_stale_reason() {
     let stop = select_next(
         &graph,
         &key("home"),
-        false,
+        None,
         &key("home"),
         0,
         10,
         &attempted,
         &none,
+        &BTreeSet::new(),
     );
     assert_eq!(stop.choice, Choice::Stop(StopReason::FrontierExhausted));
     assert_eq!(stop.skipped.component_actions, 1);
@@ -1325,12 +1381,13 @@ fn selection_takes_the_oldest_safe_entry_and_fails_closed_on_a_stale_reason() {
     let stop = select_next(
         &graph,
         &key("home"),
-        false,
+        None,
         &key("home"),
         0,
         0,
         &BTreeSet::new(),
         &none,
+        &BTreeSet::new(),
     );
     assert_eq!(stop.choice, Choice::Stop(StopReason::BudgetActions));
 }
@@ -1353,12 +1410,13 @@ fn an_entry_outside_the_start_component_counts_only_where_the_run_stood() {
         select_next(
             &graph,
             &key("home"),
-            true,
+            Some(&key("home")),
             &key("home"),
             5,
             10,
             &BTreeSet::new(),
             visited,
+            &BTreeSet::new(),
         )
     };
     // Never stood there: not this run's frontier — uncounted.
@@ -2363,12 +2421,13 @@ fn an_open_activation_failed_row_is_counted_whether_or_not_it_was_retried() {
     let pick = select_next(
         &graph,
         &key("home"),
-        false,
+        None,
         &key("home"),
         0,
         10,
         &none,
         &nowhere,
+        &BTreeSet::new(),
     );
     let Choice::Next { entry: chosen, .. } = &pick.choice else {
         panic!("{pick:?}")
@@ -2384,12 +2443,13 @@ fn an_open_activation_failed_row_is_counted_whether_or_not_it_was_retried() {
     let stop = select_next(
         &graph,
         &key("home"),
-        false,
+        None,
         &key("home"),
         0,
         10,
         &attempted,
         &nowhere,
+        &BTreeSet::new(),
     );
     assert_eq!(stop.choice, Choice::Stop(StopReason::FrontierExhausted));
     assert_eq!(stop.failed_open, 1);
@@ -2406,12 +2466,13 @@ fn an_open_activation_failed_row_is_counted_whether_or_not_it_was_retried() {
     let far = select_next(
         &graph,
         &key("elsewhere"),
-        false,
+        None,
         &key("elsewhere"),
         0,
         10,
         &none,
         &nowhere,
+        &BTreeSet::new(),
     );
     assert_eq!(far.failed_open, 0);
 }
@@ -2737,7 +2798,7 @@ async fn a_runner_side_failure_is_no_row_never_app_unreachable() {
         async fn activate(&mut self, e: &str, a: &str) -> Result<ActResult, DriveFailure> {
             self.0.activate(e, a).await
         }
-        async fn peek(&mut self) -> Option<PageMark> {
+        async fn peek(&mut self) -> Option<Peeked> {
             self.0.peek().await
         }
         async fn navigate(&mut self, url: &str) -> Result<ActResult, DriveFailure> {
@@ -3248,7 +3309,7 @@ async fn a_runner_rejected_action_ends_the_run_without_a_row_never_app_unreachab
                 "failure_origin": "runner",
             }))
         }
-        async fn peek(&mut self) -> Option<PageMark> {
+        async fn peek(&mut self) -> Option<Peeked> {
             self.0.peek().await
         }
         async fn navigate(&mut self, url: &str) -> Result<ActResult, DriveFailure> {
@@ -3720,12 +3781,13 @@ fn an_undeclared_menu_item_is_no_candidate_and_no_budget_kept_it() {
         select_next(
             &routing_graph(&edges, rows, &writing()),
             &home,
-            false,
+            None,
             &home,
             max_depth,
             actions_left,
             &BTreeSet::new(),
             &BTreeSet::from([a.clone()]),
+            &BTreeSet::new(),
         )
     };
     let undeclared = [menu_row("fp-delete", None)];
@@ -3786,3 +3848,6 @@ async fn an_entry_cut_off_by_a_step_that_did_not_hold_is_counted_unroutable() {
     assert_eq!(o.unsettled.unroutable, 1, "{:?}", o.unsettled);
     assert!(app.activations.is_empty());
 }
+
+#[path = "explorer_guard_tests.rs"]
+mod guard;
