@@ -103,8 +103,14 @@ impl SessionLifecycleStore {
             // `open_locked` normalizes `rec`; the bind is the INCOMING
             // terminal, as in `record_open`.
             let bound = self.bound_by_this_process(&id);
-            let (_, superseded, mut runs) =
-                Self::open_locked(&mut m, rec, now, PaneInherit::FromPane, bound);
+            let (_, superseded, mut runs) = Self::open_locked(
+                &mut m,
+                rec,
+                now,
+                PaneInherit::FromPane,
+                bound,
+                &self.run_counter,
+            );
             self.note_bound(&id, &terminal_id);
             let merged = match m.get_mut(&id) {
                 Some(entry) => {
@@ -118,12 +124,12 @@ impl SessionLifecycleStore {
                     // A row whose run already ended (a boot restore, or a
                     // move off a previous process's pane) begins its NEXT run: `rec` arrives
                     // unconfirmed from the hook, so the merge did not.
-                    if begin_next_interval(entry, now, process_boot_ms()) {
+                    if begin_next_interval(entry, now, process_boot_ms(), &self.run_counter) {
                         if entry.spawn.is_none() {
                             entry.spawn = runs.launch_spawn.take();
                         }
                     } else {
-                        begin_run_if_due(entry);
+                        begin_run_if_due(entry, &self.run_counter);
                     }
                     runs.began |= claim_start(entry, false);
                     entry.clone()

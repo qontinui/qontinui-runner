@@ -95,6 +95,7 @@ use crate::session::session_lifecycle_store::{
     ORIGIN_RECONCILED, UNZONED_ZONE_INDEX,
 };
 use crate::terminal::graceful_exit::PaneLook;
+use live_headless::LiveHeadless;
 use qontinui_runner_lib::session_archive::discovery::config_dir_compare_key;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
@@ -104,6 +105,7 @@ use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 /// `2026-11-16-boot-reconcile-reverts-a-migrated-sessions-config-dir-so-the-next-migration-carries-a-stale-transcript`;
 /// the re-key: plan `2026-11-27-coord-message-to-cross-account-pane-never-pushed`).
 pub mod identity_repair;
+pub mod live_headless;
 pub mod resume_adoption;
 
 mod provider_rung;
@@ -561,6 +563,7 @@ pub fn run_reconcile<I: TranscriptIndex>(
         cmdline_ids,
         &HashMap::new(),
         &HandoffExclusions::default(),
+        &HashSet::new(),
     )
 }
 
@@ -570,7 +573,9 @@ pub fn run_reconcile<I: TranscriptIndex>(
 /// binds a session the provider says another live pane is running. A pane
 /// [`provider_rung::binder_exclusion`] names — its row's id is forked across
 /// panes, or it is one side of a migration hand-off (`exclusions`) — is left
-/// alone at every rung.
+/// alone at every rung. `live_headless` is claimed the same way: a transcript a
+/// live headless process is writing is no pane's.
+#[allow(clippy::too_many_arguments)]
 pub fn run_reconcile_with_provider<I: TranscriptIndex>(
     store: &SessionLifecycleStore,
     live: &[LivePty],
@@ -579,6 +584,7 @@ pub fn run_reconcile_with_provider<I: TranscriptIndex>(
     cmdline_ids: &HashMap<u32, String>,
     provider_rows: &HashMap<u32, ValidProviderRow>,
     exclusions: &HandoffExclusions,
+    live_headless: &HashSet<String>,
 ) -> Vec<ReconcileAction> {
     let forked = provider_rung::forked_session_ids(live.iter(), provider_rows);
     let live_terminal_ids: HashSet<String> = live.iter().map(|p| p.terminal_id.clone()).collect();
@@ -611,6 +617,7 @@ pub fn run_reconcile_with_provider<I: TranscriptIndex>(
     // The provider says these ids are running in specific live pids right now:
     // no OTHER pane's rung-3 guess may take one.
     claimed_ids.extend(provider_rows.values().map(|r| r.session_id.clone()));
+    claimed_ids.extend(live_headless.iter().cloned());
     let mut actions = Vec::new();
 
     // 1) Bind live PTYs lacking a confirmed record.
@@ -1833,6 +1840,7 @@ pub async fn run_reconcile_pass(
     live: &[LivePty],
     look: &PaneLook,
     registry: &RawRegistry,
+    live_headless: LiveHeadless<'_>,
     context: &str,
 ) -> Vec<ReconcileAction> {
     let snapshot = look.snapshot();
@@ -1912,6 +1920,7 @@ pub async fn run_reconcile_pass(
         &cmdline_ids,
         &provider_rows,
         &exclusions,
+        &live_headless(),
     );
 
     let bound = actions
@@ -1961,6 +1970,7 @@ pub async fn run_reconcile_pass(
 pub async fn run_at_boot(
     store: &SessionLifecycleStore,
     live: Vec<LivePty>,
+    live_headless: LiveHeadless<'_>,
 ) -> Vec<ReconcileAction> {
     // One-time P4 registry-corruption repair (plan
     // `2026-07-19-runner-session-restore-mass-strand-and-git-popup`, Phase 3):
@@ -1990,7 +2000,7 @@ pub async fn run_at_boot(
     let roots: Vec<u32> = live.iter().filter_map(|pty| pty.pid).collect();
     let look = PaneLook::take(&roots).await;
     let registry = read_registry_off_runtime().await;
-    run_reconcile_pass(store, &live, &look, &registry, "boot").await
+    run_reconcile_pass(store, &live, &look, &registry, live_headless, "boot").await
 }
 
 /// Read every account's `sessions/*.json` ONCE on the blocking pool — the

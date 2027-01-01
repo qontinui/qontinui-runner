@@ -65,6 +65,7 @@ use crate::session::run_record_emitter::{
     claim_start, end_evicted_run, end_run_if_due, previous_process_end_ms, process_boot_ms,
     valid_first_command, RunAccounting, RunEvent, RunRecordEmitter, SpawnFacts,
 };
+use crate::session::run_seq_counter::RunSeqCounter;
 use crate::session::snapshot_history::{SnapshotHistory, SnapshotSession, TranscriptProbe};
 
 mod identity_cas;
@@ -1928,6 +1929,9 @@ pub struct SessionLifecycleStore {
     /// records the load could not read. While `false`, [`Self::compact`] and
     /// [`Self::reload_from_disk`] keep the WAL and never touch the snapshot.
     snapshot_writable: AtomicBool,
+    /// Where this store's run numbers come from. A leaf lock, taken under
+    /// `map`.
+    run_counter: Arc<RunSeqCounter>,
 }
 
 /// What [`SessionLifecycleStore::redirect_finish`] did.
@@ -2176,7 +2180,20 @@ impl SessionLifecycleStore {
     /// [`replay_wal`]. When the replay found anything it could not use (a torn
     /// tail or an unparsable line), the store is compacted immediately so the
     /// next append can never be concatenated onto a partial line.
+    ///
+    /// For a reader, or a store that reports no runs: it numbers runs in memory,
+    /// and [`Self::attach_run_record_emitter`] refuses it an emitter that counts
+    /// by another counter, so no such number ever leaves this process.
     pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        Self::open_with_counter(path, Arc::new(RunSeqCounter::in_memory()))
+    }
+
+    /// [`Self::open`] for the store that reports runs: their numbers come from
+    /// `run_counter`, which is raised by every row's number first.
+    pub fn open_with_counter(
+        path: impl AsRef<Path>,
+        run_counter: Arc<RunSeqCounter>,
+    ) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -2190,6 +2207,7 @@ impl SessionLifecycleStore {
         // A held row is unbound by rule; a file written before the rule (or by
         // hand) may still carry its old terminal id.
         let detached = detach_held_rows(&mut map, Utc::now().timestamp_millis());
+        run_counter.raise(map.iter().map(|(id, rec)| (id.as_str(), rec.run.seq)));
         let store = Self {
             path,
             wal_path,
@@ -2216,6 +2234,7 @@ impl SessionLifecycleStore {
             unmarked_stamps: Mutex::new(HashMap::new()),
             load_degraded: AtomicU8::new(DegradedLoad::encode(load_degraded)),
             snapshot_writable: AtomicBool::new(snapshot_writable),
+            run_counter,
         };
         if replay.applied > 0 || replay.damaged {
             info!(
@@ -2306,8 +2325,14 @@ impl SessionLifecycleStore {
     }
 
     /// Attach the session RUN emitter (once, at startup). Without one every
-    /// run hook is a no-op — the store works standalone.
+    /// run hook is a no-op — the store works standalone. One that counts by
+    /// another counter than this store is refused: the two planes would give the
+    /// same number to two runs.
     pub fn attach_run_record_emitter(&self, emitter: Arc<RunRecordEmitter>) {
+        if !Arc::ptr_eq(emitter.counter(), &self.run_counter) {
+            error!("session_lifecycle_store: run-record emitter counts by another counter — not attached, this store reports no runs");
+            return;
+        }
         if self.run_emitter.set(emitter).is_err() {
             warn!("session_lifecycle_store: run-record emitter already attached — ignoring");
         }
@@ -2547,8 +2572,14 @@ impl SessionLifecycleStore {
             // nothing, so the merged record's terminal is not the test.
             let incoming_terminal = rec.terminal_id.clone();
             let bound = self.bound_by_this_process(&rec.claude_session_id);
-            let (merged, superseded, runs) =
-                Self::open_locked(&mut m, rec, now, PaneInherit::FromPane, bound);
+            let (merged, superseded, runs) = Self::open_locked(
+                &mut m,
+                rec,
+                now,
+                PaneInherit::FromPane,
+                bound,
+                &self.run_counter,
+            );
             self.note_bound(&merged.claude_session_id, &incoming_terminal);
             self.persist(m, &open_deltas(&merged, &superseded));
             (merged, superseded, runs)
@@ -2597,6 +2628,7 @@ impl SessionLifecycleStore {
         now: i64,
         inherit: PaneInherit,
         bound: bool,
+        run_counter: &RunSeqCounter,
     ) -> (TerminalSessionRecord, Vec<TerminalSessionRecord>, OpenRuns) {
         // Normalize a stray empty/whitespace-only config_dir to None: it must
         // never become a bogus `CLAUDE_CONFIG_DIR=""` on resume, and the sticky
@@ -2723,7 +2755,7 @@ impl SessionLifecycleStore {
                     && !r.terminal_id.trim().is_empty()
                     && r.terminal_id != new_terminal_id
             })
-            .and_then(|r| boot_restore_boundary(r, process_boot_ms()));
+            .and_then(|r| boot_restore_boundary(r, process_boot_ms(), run_counter));
         // Whether this write RE-OPENS a closed record — a new open
         // interval, so a new run once confirmed (D1: `run_seq + 1`).
         let reopening = m
@@ -2737,12 +2769,20 @@ impl SessionLifecycleStore {
             .get(&rec.claude_session_id)
             .is_some_and(|e| e.state == "open" && e.run.ended);
         let reopen_ended = rec.confirmed_at.is_some() && run_ended;
+        // Or a pane taking over a headless worker's open row (a resume typed
+        // while the worker runs): a second process, so an interval and launch
+        // facts of its own, not the worker's.
+        let from_headless = rec.lane == SessionLane::Pty
+            && m.get(&rec.claude_session_id).is_some_and(|e| {
+                e.state == "open" && e.lane == SessionLane::Structured && !e.run.started
+            });
+        let new_interval = reopening || from_headless;
         // The launcher's spawn facts: the launch site stamps the seam's
         // provisional row, and the account launcher's own typed row is the
         // one that runs. These describe THIS launch, not the session, so —
         // unlike the W-B fields above — a re-open and an eviction
         // (`PaneInherit::Never`) take the pane's too.
-        let inherited_spawn = if (is_new_record || reopening || run_ended)
+        let inherited_spawn = if (is_new_record || new_interval || run_ended)
             && rec.spawn.is_none()
             && !new_terminal_id.trim().is_empty()
         {
@@ -2770,11 +2810,11 @@ impl SessionLifecycleStore {
                     },
                     ..rec.clone()
                 });
-        if is_new_record || reopening {
+        if is_new_record || new_interval {
             entry.run.note_opened(now);
             // The new interval's facts are THIS launch's: the old run's
             // must not ride its start.
-            if reopening {
+            if new_interval {
                 entry.spawn = None;
             }
         }
@@ -2943,14 +2983,14 @@ impl SessionLifecycleStore {
         if reopen_ended {
             // The next interval on an open record (its facts reset by
             // `begin_next_interval`, then this launch's applied).
-            begin_next_interval(entry, now, process_boot_ms());
+            begin_next_interval(entry, now, process_boot_ms(), run_counter);
             if rec.spawn.is_some() {
                 entry.spawn = rec.spawn.clone();
             } else if entry.spawn.is_none() {
                 entry.spawn = inherited_spawn;
             }
         } else {
-            begin_run_if_due(entry);
+            begin_run_if_due(entry, run_counter);
         }
         // The start goes out now when the run carries its launch facts,
         // else it is HELD for the launcher's stamp (or the first touch).
@@ -3028,7 +3068,7 @@ impl SessionLifecycleStore {
                 } else if new_is_confirmed {
                     // Count a confirmed-but-uncounted prior run before it
                     // closes, so its end still reaches the run ledger.
-                    begin_run_if_due(other);
+                    begin_run_if_due(other, run_counter);
                     let end_due = end_run_if_due(other);
                     other.state = "closed".to_string();
                     other.closed_at = Some(now);
@@ -3288,6 +3328,12 @@ impl SessionLifecycleStore {
     /// failed respawn stamped is replaced by the old record's value, including
     /// its `None`. `opened_at` is the old record's own. Not a bind of a NEW
     /// session, so no sibling-eviction scan runs.
+    ///
+    /// The run is the one exception: `rec` was read before the respawn, and the
+    /// session may have begun another run since. The live row's run and launch
+    /// facts stay, or the next run would take a number already reported. A run
+    /// that has ended stays ended on the row put back open; the next proof of a
+    /// process opens the next one ([`begin_next_interval`]).
     pub fn restore_record_exact(&self, rec: TerminalSessionRecord) {
         let now = Utc::now().timestamp_millis();
         let restored = {
@@ -3298,11 +3344,17 @@ impl SessionLifecycleStore {
                     return;
                 }
             };
+            let (run, spawn) = match m.get(&rec.claude_session_id) {
+                Some(live) => (live.run.clone(), live.spawn.clone()),
+                None => (rec.run.clone(), rec.spawn.clone()),
+            };
             let restored = TerminalSessionRecord {
                 state: "open".to_string(),
                 closed_at: None,
                 close_reason: None,
                 last_seen_at: now,
+                run,
+                spawn,
                 ..rec
             };
             m.insert(restored.claude_session_id.clone(), restored.clone());
@@ -3664,7 +3716,7 @@ impl SessionLifecycleStore {
                 Some(rec) if rec.state == "open" => {
                     // Count an open+confirmed record that predates run
                     // accounting before it closes (no-op for a counted run).
-                    begin_run_if_due(rec);
+                    begin_run_if_due(rec, &self.run_counter);
                     let end_due = end_run_if_due(rec);
                     rec.state = "closed".to_string();
                     rec.closed_at = Some(now);
@@ -4278,7 +4330,7 @@ impl SessionLifecycleStore {
                 // The resume half of a boot restore: the previous runner's run
                 // ended. The resumed run starts only once the resume is
                 // VERIFIED (its confirming hook, or `clear_restore_pending`).
-                let boundary = boot_restore_boundary(rec, process_boot_ms());
+                let boundary = boot_restore_boundary(rec, process_boot_ms(), &self.run_counter);
                 (rec.clone(), boundary)
             }
             // An operator resume is not a boot restore: the run the row holds
@@ -5055,7 +5107,12 @@ impl SessionLifecycleStore {
                 // conversation is the record's next run (origin
                 // `boot_resume`). No-op when its confirming hook already
                 // started it.
-                begin_next_interval(rec, Utc::now().timestamp_millis(), process_boot_ms());
+                begin_next_interval(
+                    rec,
+                    Utc::now().timestamp_millis(),
+                    process_boot_ms(),
+                    &self.run_counter,
+                );
                 let start = claim_start(rec, false);
                 (rec.clone(), start)
             }
@@ -5095,7 +5152,7 @@ impl SessionLifecycleStore {
                 Some(rec) if rec.confirmed_at.is_none() => {
                     rec.confirmed_at = Some(now);
                     // Confirmation is what makes an open record a run.
-                    begin_run_if_due(rec);
+                    begin_run_if_due(rec, &self.run_counter);
                     let began = claim_start(rec, false);
                     (rec.clone(), began)
                 }
@@ -5141,7 +5198,7 @@ impl SessionLifecycleStore {
             else {
                 return false;
             };
-            if !begin_next_interval(rec, now, process_boot_ms()) {
+            if !begin_next_interval(rec, now, process_boot_ms(), &self.run_counter) {
                 return false;
             }
             let start = claim_start(rec, false);
@@ -5607,7 +5664,7 @@ impl SessionLifecycleStore {
             // was already split by `mark_restore_pending` (idempotent here); a
             // terminal-only or failed restore runs no conversation, so it only
             // ends the old run.
-            let boundary = boot_restore_boundary(rec, process_boot_ms());
+            let boundary = boot_restore_boundary(rec, process_boot_ms(), &self.run_counter);
             let changed = rec.clone();
             self.persist(
                 m,
@@ -5791,7 +5848,7 @@ impl SessionLifecycleStore {
             let mut evicted = if evicting { m.remove(new_id) } else { None };
             let evicted_run = evicted
                 .as_mut()
-                .and_then(|o| end_evicted_run(o, process_boot_ms()));
+                .and_then(|o| end_evicted_run(o, process_boot_ms(), &self.run_counter));
             rec.claude_session_id = new_id.to_string();
             if let Some(occupant) = &evicted {
                 // The SESSION's own fields, exactly as its earlier record held
@@ -5817,7 +5874,7 @@ impl SessionLifecycleStore {
             mutate(&mut rec);
             // Run ledger: a re-key that CONFIRMS the record makes it a run, as
             // `confirm_session` does.
-            begin_run_if_due(&mut rec);
+            begin_run_if_due(&mut rec, &self.run_counter);
             let runs = OpenRuns {
                 began: claim_start(&mut rec, false),
                 ends: evicted_run.into_iter().collect(),
@@ -6735,7 +6792,7 @@ impl SessionLifecycleStore {
                     && !live_terminal_ids.contains(&rec.terminal_id)
                     && now - rec.last_seen_at > OPEN_STALE_MS;
                 if stale_open {
-                    begin_run_if_due(rec);
+                    begin_run_if_due(rec, &self.run_counter);
                     if end_run_if_due(rec) {
                         let mut ended = rec.clone();
                         ended.state = "closed".to_string();
@@ -6938,7 +6995,7 @@ impl SessionLifecycleStore {
                     if let Some(rec) = m.get_mut(id.as_str()) {
                         // Boot repair is a close path too: count an uncounted
                         // confirmed run so its end reaches the run ledger.
-                        begin_run_if_due(rec);
+                        begin_run_if_due(rec, &self.run_counter);
                         let end_due = end_run_if_due(rec);
                         rec.state = "closed".to_string();
                         rec.closed_at = Some(now);

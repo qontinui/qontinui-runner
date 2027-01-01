@@ -100,6 +100,21 @@ impl SessionManager {
             .is_some_and(|session| session.state().is_active())
     }
 
+    /// The ids of every live session, as [`Self::holds_live_session`] counts
+    /// one. The states are read after the table's lock is released.
+    pub fn live_session_ids(&self) -> Vec<String> {
+        let sessions: Vec<(String, Arc<ClaudeSession>)> = self
+            .sessions
+            .lock()
+            .map(|guard| {
+                let all = guard.iter();
+                all.map(|(id, s)| (id.clone(), s.clone())).collect()
+            })
+            .unwrap_or_default();
+        let live = sessions.into_iter().filter(|(_, s)| s.state().is_active());
+        live.map(|(id, _)| id).collect()
+    }
+
     /// Remove and return a session.
     pub fn remove(&self, task_run_id: &str) -> Option<Arc<ClaudeSession>> {
         let removed = self

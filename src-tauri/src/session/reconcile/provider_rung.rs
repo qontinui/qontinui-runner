@@ -708,6 +708,7 @@ mod tests {
                 &no_cmdlines(),
                 &rows,
                 &none(),
+                &HashSet::new(),
             );
 
             assert!(
@@ -1023,6 +1024,7 @@ mod tests {
             &no_cmdlines(),
             &rows,
             &none(),
+            &HashSet::new(),
         );
         assert!(binds(&actions).is_empty(), "{actions:?}");
         assert!(store.get("0c4e3025").is_none());
@@ -1063,6 +1065,7 @@ mod tests {
             &no_cmdlines(),
             &HashMap::new(),
             &by_terminal,
+            &HashSet::new(),
         );
         assert!(binds(&actions).is_empty(), "{actions:?}");
         // Sanity: without the exclusion the same pane binds.
@@ -1075,6 +1078,7 @@ mod tests {
                 &no_cmdlines(),
                 &HashMap::new(),
                 &none(),
+                &HashSet::new()
             )),
             vec!["old-pane"]
         );
@@ -1104,6 +1108,7 @@ mod tests {
             &no_cmdlines(),
             &rows,
             &by_session,
+            &HashSet::new(),
         );
         assert!(binds(&actions).is_empty(), "{actions:?}");
     }
@@ -1867,7 +1872,16 @@ mod tests {
             config_dir: "C:/cfg".into(),
         };
         let run = |store: &SessionLifecycleStore, rows: &HashMap<u32, ValidProviderRow>| {
-            run_reconcile_with_provider(store, &live, &snapshot, &index, &cmdlines, rows, &none())
+            run_reconcile_with_provider(
+                store,
+                &live,
+                &snapshot,
+                &index,
+                &cmdlines,
+                rows,
+                &none(),
+                &HashSet::new(),
+            )
         };
         let t1_row: HashMap<u32, ValidProviderRow> = [(100, row("s"))].into_iter().collect();
 
