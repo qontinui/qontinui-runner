@@ -3994,7 +3994,7 @@ jobs:
         # 2026-12-27 at 12:38Z and turned `security` red on every merge candidate,
         # with no change to Cargo.lock (seen in run 52109179483).
         #
-        # Fixed in ^5.19.1 and >= 6.9.0. Cargo.lock's 5.x copy (5.19.2) has the
+        # Fixed in ^5.19.1 and >= 6.9.0. Cargo.lock's 5.x copy (5.19.3) has the
         # fix. No 4.x release does, and 4.4.0 is held by
         #
         #   atspi 0.22 and this repo's own `zbus = "4"`, which has to match
@@ -4019,7 +4019,7 @@ jobs:
         # 2026-12-29 and turned `security` red that day with no change to
         # Cargo.lock.
         #
-        # The 5.x copies have the fix (zbus 5.19.2, zvariant 5.15.2). These two
+        # The 5.x copies have the fix (zbus 5.19.3, zvariant 5.15.2). These two
         # ignores are for zbus 4.4.0 and zvariant 4.2.0, which no 4.x release
         # fixes; what holds them is listed under 0724 above.
         #
@@ -4033,9 +4033,30 @@ jobs:
         #
         # An ignore covers every version of a crate, so cargo audit no longer
         # reports a 5.x copy that falls back below the fix. Keep zbus 5.x at or
-        # above 5.19.2 while these stand.
+        # above 5.19.3 while these and 0752 below stand.
         #
         # Drop both ignores when Cargo.lock holds no zbus 4.x and no zvariant 4.x.
+        # REVIEW BY 2027-01-26
+        #
+        # --ignore RUSTSEC-2026-0752: a zbus service can deadlock and stop
+        # answering when one of its methods registers, unregisters or looks up an
+        # object while another caller reads the same interface (medium, denial of
+        # service only). Dated 2026-12-31; it turned `security` red on `main` on
+        # 2027-01-01 with no change to Cargo.lock (run 53074939998).
+        #
+        # Fixed in ^5.19.3 and >= 6.12.0, and Cargo.lock's 5.x copy is 5.19.3. The
+        # ignore is for zbus 4.4.0, which no 4.x release fixes; what holds it is
+        # listed under 0724 above.
+        #
+        # NOT REACHABLE through 4.4.0. Only a program that serves D-Bus objects is
+        # affected, and everything on 4.x here is a client: this repo's own code,
+        # atspi 0.22 and secret-service 4.0.0 contain no object server and no
+        # #[interface]. The runner's one zbus service, in
+        # tauri-plugin-single-instance 2.5.5, is on 5.x and serves one object that
+        # it never changes or looks up.
+        # Re-assess if this repo's code serves an object over zbus 4.x.
+        #
+        # Drop this ignore when Cargo.lock holds no zbus 4.x.
         # REVIEW BY 2027-01-26
         run: |
           # --locked: install cargo-audit against its OWN bundled Cargo.lock.
@@ -4045,7 +4066,7 @@ jobs:
           # and reds this job on every PR (an upstream ecosystem drift, not a
           # runner vulnerability). --locked pins to cargo-audit's tested deps.
           cargo install cargo-audit --locked
-          cargo audit --file Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620 --ignore RUSTSEC-2026-0724 --ignore RUSTSEC-2026-0740 --ignore RUSTSEC-2026-0741
+          cargo audit --file Cargo.lock --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0194 --ignore RUSTSEC-2026-0195 --ignore RUSTSEC-2026-0387 --ignore RUSTSEC-2026-0620 --ignore RUSTSEC-2026-0724 --ignore RUSTSEC-2026-0740 --ignore RUSTSEC-2026-0741 --ignore RUSTSEC-2026-0752
 
       # A hosted image ships node; a nawa org runner is not known to, and both
       # the gate script and pnpm need it. Caches off: this job installs no
