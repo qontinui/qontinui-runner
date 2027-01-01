@@ -201,9 +201,9 @@ fn lines(accounts: &[PathBuf], gone: Vec<Gone>) -> Vec<SessionOrgOp> {
         let copies = copies.ok().filter(|copies| !copies.is_empty());
         let seen = record.confirmed_at.is_some() || record.finished_at.is_some();
         let started = seen || copies.is_some() || unread;
-        // The list opens a session again with Claude Code. Of another CLI's session
-        // it names neither a command nor a folder: with those Claude Code would be
-        // asked for a conversation that it never had.
+        // Only Claude Code's conversations come back by the id recorded here. Of
+        // another CLI's session the line names neither a command nor a folder, so
+        // the list offers no way back that would not work.
         let claudes = record.provider == qontinui_runner_lib::cli_profile::claude::ID;
         let name = || {
             display_name(
@@ -220,7 +220,14 @@ fn lines(accounts: &[PathBuf], gone: Vec<Gone>) -> Vec<SessionOrgOp> {
             title: by.map(|_| name()).unwrap_or_default(),
             closed_at: at,
             resume_cmd: claudes
-                .then(|| resume_command_for_record(record.config_dir.as_deref(), working_dir, id))
+                .then(|| {
+                    resume_command_for_record(
+                        &record.provider,
+                        record.config_dir.as_deref(),
+                        working_dir,
+                        id,
+                    )
+                })
                 .flatten(),
             closed_by: by,
             last_message: copies.and_then(last_message),

@@ -670,8 +670,9 @@ export function useZoneLayout(
   // reconcile's tab list predates the tab: read as closed, it would lose its
   // zone and be auto-filled into the first empty one. So a reconcile keeps a
   // just-placed tab it does not list, for that ONE pass. Every placement also
-  // asks for a pass of its own (`settlePass`): it has the current list, drops a
-  // tab that really is gone, and leaves no mark behind for a later close.
+  // asks for a pass of its own (`settlePass`), which has the current list and
+  // leaves no mark behind for a later close. It drops a tab that really is gone
+  // when an older pass has used the mark; else the next reconcile drops it.
   const justPlacedRef = useRef<Set<string>>(new Set());
   const [settlePass, setSettlePass] = useState(0);
 
