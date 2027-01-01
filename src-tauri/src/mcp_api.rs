@@ -6840,6 +6840,12 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     "coord_recent_errors",
     "coord_recent_findings",
     "coord_record_decision",
+    // Plan 2026-12-27-observer-verdicts-are-not-kept-beside-the-real-user-outcomes-that-could-test-them
+    // Phase 3: what really happened with a landed change (twin
+    // `POST /coord/lands/outcome`). coord sets the reporter from the credential
+    // and refuses an anonymous mint; until coord serves it, it answers an
+    // unknown tool. The coverage read rides the `coord_query_` prefix.
+    "coord_record_user_outcome",
     // Plan 2026-09-20-trust-calibration-… Phase 4: the verdict write door the
     // `/reverify-shipped` lane POSTs through (coord refuses a verifier that is
     // the unit's author; this list only forwards).
@@ -18952,6 +18958,63 @@ mod coord_mcp_body_gate_tests {
             );
         }
         assert_eq!(parsed.allowed.len(), COORD_MCP_ALLOWED_TOOLS.len());
+    }
+
+    /// Plan `2026-12-27-observer-verdicts-are-not-kept-beside-the-real-user-outcomes-that-could-test-them`
+    /// Phase 3: the outcome write forwards by its own entry and is refused
+    /// wherever `coord_post_finding` is. Its coverage read is reached by the
+    /// `coord_query_` prefix alone.
+    #[test]
+    fn user_outcome_write_is_gated_like_post_finding_and_parses_from_source() {
+        const TOOL: &str = "coord_record_user_outcome";
+        const PEER: &str = "coord_post_finding";
+        let call = |name: &str| {
+            serde_json::json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":name,"arguments":{}}
+            })
+        };
+        assert!(gate(call(TOOL)).is_ok(), "{TOOL} must be callable");
+        assert!(COORD_MCP_ALLOWED_TOOLS.binary_search(&TOOL).is_ok());
+        assert!(!coord_mcp_withholding_is_deliberate(TOOL));
+
+        // Every shape that refuses the peer refuses this tool.
+        for name in [PEER, TOOL] {
+            for shape in [
+                serde_json::json!([call(name), call("coord_request_merge")]),
+                serde_json::json!({"jsonrpc":"2.0","id":1,"method":name,"params":{}}),
+                serde_json::json!({"jsonrpc":"2.0","id":1,"params":{"name":name}}),
+                serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","name":name}),
+                call(&format!("{name}_x")),
+                call(&format!(" {name}")),
+                call(&name.to_uppercase()),
+            ] {
+                assert!(gate(shape.clone()).is_err(), "must be refused: {shape}");
+            }
+        }
+
+        // `tools/list` keeps it, and the rung record calls it a write.
+        assert!(
+            filtered_names(TOOLS_LIST_REQ, &tools_list_response(&[TOOL, PEER])).is_none(),
+            "neither may be dropped from tools/list"
+        );
+        assert_eq!(
+            crate::session::coord_transport_rung::operation_for_call("tools/call", Some(TOOL)),
+            "write"
+        );
+
+        let parsed = working_tree_tool_policy();
+        assert_eq!(
+            parsed.allowed.iter().filter(|t| t.as_str() == TOOL).count(),
+            1,
+            "the parser must read {TOOL} exactly once: {:?}",
+            parsed.allowed
+        );
+        assert_eq!(parsed.allowed.len(), COORD_MCP_ALLOWED_TOOLS.len());
+
+        let coverage = "coord_query_outcome_coverage";
+        assert!(gate(call(coverage)).is_ok(), "{coverage} must be callable");
+        assert!(!COORD_MCP_ALLOWED_TOOLS.contains(&coverage));
     }
 
     /// The subproject tools (plan
