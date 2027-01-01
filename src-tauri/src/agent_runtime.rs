@@ -96,6 +96,9 @@ use precedence::{deserialize_lenient_precedence, Precedence};
 // 23k-line runtime only carries the dispatch.
 mod acp_continuation;
 use acp_continuation::{deserialize_lenient_harness, HarnessRequest};
+// What a runner that is stopping may still say about its continuations (plan
+// `2027-01-01-a-stopping-runner-reports-living-gate-continuations-as-ended`).
+mod stopping;
 
 // =============================================================================
 // Wire shapes (mirror of qontinui-coord/src/agents_spawn.rs)
@@ -2503,6 +2506,11 @@ fn start_launch_task(
         // Owned by the task: its drop removes the stop entry on every exit
         // route below, a panic unwinding the task included.
         let stop_registration = stop_registration;
+        // Until its first process starts, this launch ends when the runner
+        // begins to stop, and is given back to coord through this spool
+        // ([`stopping::launch_step`]).
+        let spool = crate::session::closeout_spool::global();
+        let progress = stopping::StartProgress::default();
         // Agent-registry spawn authorization (plan
         // `2026-07-28-migrate-claude-md-into-qontinui.md` Phase 4c, served
         // clause `agent-spawn-authorization`). This is coord's primary
@@ -2526,30 +2534,38 @@ fn start_launch_task(
         // (stoppable by coord's stop request) and is re-authorized the moment
         // autonomous spawns may run. The boot read comes first so a launch
         // delivered at boot is not judged against the not-yet-read state.
-        crate::coord_drain_state::await_boot_read(Duration::from_secs(15)).await;
-        let hold = hold_launch_for_drain(
-            || {
-                crate::agent_authorization::authorize_spawn(
-                    None,
-                    crate::agent_authorization::SpawnPath::StandingContinuation,
-                    crate::agent_authorization::DrainAdmission::work(
+        let held = async {
+            crate::coord_drain_state::await_boot_read(Duration::from_secs(15)).await;
+            hold_launch_for_drain(
+                || {
+                    crate::agent_authorization::authorize_spawn(
+                        None,
+                        crate::agent_authorization::SpawnPath::StandingContinuation,
+                        crate::agent_authorization::DrainAdmission::work(
+                            crate::coord_drain_state::SpawnOrigin::CoordDispatch,
+                            format!("agent:{agent_id}"),
+                        ),
+                    )
+                },
+                || {
+                    // Held by the drain: give the delivery-time admission (and
+                    // its unit) back now rather than pin headroom through the
+                    // hold; the launch is re-admitted against a fresh reading
+                    // once it ends.
+                    drop(lock_recover(&admitted_at_delivery, "launch_admission").take());
+                    crate::coord_drain_state::wait_until_allowed(
                         crate::coord_drain_state::SpawnOrigin::CoordDispatch,
-                        format!("agent:{agent_id}"),
-                    ),
-                )
-            },
-            || {
-                // Held by the drain: give the delivery-time admission (and its
-                // unit) back now rather than pin headroom through the hold; the
-                // launch is re-admitted against a fresh reading once it ends.
-                drop(lock_recover(&admitted_at_delivery, "launch_admission").take());
-                crate::coord_drain_state::wait_until_allowed(
-                    crate::coord_drain_state::SpawnOrigin::CoordDispatch,
-                )
-            },
-            &stop,
-        )
-        .await;
+                    )
+                },
+                &stop,
+            )
+            .await
+        };
+        let Some(hold) = stopping::launch_step(agent_id, &progress, spool.as_deref(), held).await
+        else {
+            drop(stop_registration);
+            return;
+        };
         let admission = admitted_at_delivery
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2646,7 +2662,6 @@ fn start_launch_task(
         // is sent from `run_agent_subprocess` once the agent process has
         // actually spawned ([`ack_launch_started`]).
         note_launch_admitted(agent_id);
-        let spool = crate::session::closeout_spool::global();
         withdraw_spooled_refusals(agent_id, spool.as_deref());
         // Armed from admission on: `run_agent_subprocess` may register a proxy
         // nonce, a live agent token and daemons, and a panic inside it must not
@@ -2655,7 +2670,10 @@ fn start_launch_task(
         // The projected-cost unit, parked for `run_agent_subprocess`'s first
         // start to settle; settled at the latest when this guard drops.
         let spawn_unit = LaunchSpawnUnit::hold(agent_id, spawn_unit);
-        if let Err(e) = run_agent_subprocess(payload, stop).await {
+        let run = run_agent_subprocess(payload, stop, progress.clone());
+        if let Some(Err(e)) =
+            stopping::launch_step(agent_id, &progress, spool.as_deref(), run).await
+        {
             error!("agent_runtime: run_agent_subprocess failed: {e:#}");
         }
         drop(spawn_unit);
@@ -4814,36 +4832,28 @@ fn continuation_addressed_to_self(
 }
 
 /// Drop registry entries whose terminal is no longer live, using `is_live`
-/// (`terminal_id -> bool`).
+/// (`terminal_id -> bool`), and report each of them.
 ///
-/// **Never runs `is_live` under the registry lock.** `is_live` reaches into
-/// Tauri-managed state (`live_terminal_predicate` → `try_state` →
-/// `TerminalManager::is_alive()`) — the highest-probability
-/// panic-while-holding-the-lock site. Instead: snapshot the terminal ids under
-/// the lock, RELEASE, evaluate liveness on the snapshot, then re-acquire and
-/// remove the dead ids. An entry registered between snapshot and re-acquire is
-/// simply not liveness-tested this round (it is freshly spawned, i.e. live);
-/// an entry removed concurrently makes the removal a no-op.
+/// Nothing is dropped and nothing is reported once this runner is stopping:
+/// the terminals the manager has let go of are unknown then, not dead
+/// ([`stopping::take_dead_continuations`]).
 fn prune_dead_continuations(is_live: &dyn Fn(&str) -> bool) {
-    let ids: Vec<String> = lock_recover(continuation_sessions(), "continuation_sessions")
-        .live
-        .keys()
-        .cloned()
-        .collect();
-    // Lock released — evaluate liveness on the snapshot only.
-    let dead: Vec<String> = ids.into_iter().filter(|tid| !is_live(tid)).collect();
-    if dead.is_empty() {
+    prune_dead_continuations_from(stopping::current_terminal_manager().as_deref(), is_live);
+}
+
+/// [`prune_dead_continuations`] for an explicit terminal manager, whose
+/// `is_shutting_down` says whether this runner is stopping. `None` (no Tauri
+/// runtime) is a runner that is not.
+fn prune_dead_continuations_from(
+    manager: Option<&crate::terminal::TerminalManager>,
+    is_live: &dyn Fn(&str) -> bool,
+) {
+    let reaped = stopping::take_dead_continuations(is_live, &|| {
+        manager.is_some_and(crate::terminal::TerminalManager::is_shutting_down)
+    });
+    if reaped.is_empty() {
         return;
     }
-    // Only `live` is reaped: a pending anchor has no terminal to test and is
-    // released by the dispatch that holds it (`AnchorReservation`).
-    let reaped: Vec<ExitedContinuation> = {
-        let mut registry = lock_recover(continuation_sessions(), "continuation_sessions");
-        dead.iter()
-            .filter_map(|tid| registry.live.remove(tid))
-            .map(ExitedContinuation::left_live)
-            .collect()
-    };
 
     // The reaper is the SECOND producer path, and the only one that covers the
     // two cases the PTY exit hook cannot:
@@ -6745,12 +6755,7 @@ async fn continuation_backstop_poll_loop(device_id: uuid::Uuid) {
 /// every terminal id reads as NOT live — the registry is empty there anyway, so
 /// the guard is a no-op.
 fn live_terminal_predicate() -> impl Fn(&str) -> bool {
-    use std::sync::Arc;
-    let manager: Option<Arc<crate::terminal::TerminalManager>> = crate::tauri_app_handle::current()
-        .and_then(|app| {
-            tauri::Manager::try_state::<Arc<crate::terminal::TerminalManager>>(&app)
-                .map(|s| s.inner().clone())
-        });
+    let manager = stopping::current_terminal_manager();
     move |terminal_id: &str| {
         manager
             .as_ref()
@@ -7454,6 +7459,12 @@ impl ReplayTrigger {
 ///   registry authorization then refuses the same launch and that refusal is
 ///   the one reported to coord.
 async fn pending_list_pass(device_id: uuid::Uuid) {
+    // Nothing listed now would be started: the next runner's first pass lists
+    // all of it again.
+    if stopping::runner_stopping() {
+        debug!("agent_runtime: pending-list pass skipped: this runner is stopping");
+        return;
+    }
     let continuations = fetch_pending_continuations(device_id).await;
     PENDING_REPLAY.note_progress();
     let unit_dispatches = fetch_pending_unit_dispatches(device_id).await;
@@ -9159,6 +9170,11 @@ enum PreClaim {
     /// coord's answer to the consume claim for a [`ConsumeTarget::Gate`], and
     /// `None` for the targets that post no claim.
     Ready { decision: Option<SpawnDecision> },
+    /// This runner has begun to stop: nothing is claimed or stamped, and the
+    /// local dispatch claim is released
+    /// ([`stopping::leave_for_the_next_runner`]). The caller returns without
+    /// spawning.
+    Stopping,
 }
 
 /// The step-1b-to-step-2 transition of [`run_gate_continuation_inner`]: check
@@ -9176,6 +9192,10 @@ enum PreClaim {
 ///
 /// Skipped for [`ConsumeTarget::None`]: the legacy path has no re-delivery,
 /// so a deferral there would be a silent drop.
+///
+/// The LAST look before the claim is whether this runner is stopping, and it
+/// holds for every target: a claimed row is not delivered again, and a start
+/// that begins now would end with the process.
 ///
 /// `post_claim` is the claim poster and `defer_unclaimed` the deferral poster;
 /// production passes [`post_continuation_claim`] and
@@ -9208,6 +9228,10 @@ where
             };
         }
     }
+    if stopping::runner_stopping() {
+        stopping::leave_for_the_next_runner(consume_target);
+        return PreClaim::Stopping;
+    }
     let decision = match consume_target {
         ConsumeTarget::Gate(gate_id, _) => Some(post_claim(gate_id).await),
         ConsumeTarget::Dispatch(_) | ConsumeTarget::None => None,
@@ -9232,6 +9256,10 @@ enum SpawnRefusal {
         path: String,
         fault: crate::terminal::pane_io::ExecFault,
     },
+    /// This runner began to stop: the start was given up while it waited, or
+    /// the stop ended its terminal before a turn was recorded
+    /// ([`stopping::refusal`]).
+    RunnerStopping,
 }
 
 impl std::fmt::Display for SpawnRefusal {
@@ -9252,6 +9280,7 @@ impl std::fmt::Display for SpawnRefusal {
                     fault.wire()
                 )
             }
+            SpawnRefusal::RunnerStopping => f.write_str("this runner is stopping"),
         }
     }
 }
@@ -9292,6 +9321,7 @@ impl SpawnRefusal {
             SpawnRefusal::ClaudeCliUnlaunchable { fault, .. } => {
                 claude_cli_unavailable_stamp_reason(CliFault::Exec(*fault))
             }
+            SpawnRefusal::RunnerStopping => stopping::RUNNER_STOPPING_STAMP.to_string(),
         }
     }
 }
@@ -9443,6 +9473,40 @@ where
         }
     }
     disposition
+}
+
+/// Record a CLAIMED gate's failed start with the posters production uses. ONE
+/// wiring statement (D5) for every step after the claim: the decision and both
+/// posters live in [`settle_failed_gate_spawn`], which the unit test drives.
+/// `true`: the gate was deferred unclaimed, which is not a failure.
+async fn record_failed_gate_start(
+    gate_id: uuid::Uuid,
+    consume_target: ConsumeTarget,
+    device_id: uuid::Uuid,
+    errored_claim: Option<ClaimSent>,
+    error: &anyhow::Error,
+    dispatched_at: Option<String>,
+    claim_confirmed: bool,
+) -> bool {
+    let disposition = settle_failed_gate_spawn(
+        gate_id,
+        errored_claim,
+        error,
+        |detail| {
+            post_spawn_outcome(
+                gate_id,
+                device_id,
+                ContinuationOutcome::SpawnFailed,
+                Some(detail),
+                None,
+                dispatched_at,
+                claim_confirmed,
+            )
+        },
+        |stamp| defer_continuation_unclaimed(consume_target, device_id, stamp),
+    )
+    .await;
+    matches!(disposition, FailedSpawnDisposition::DeferUnclaimed(_))
 }
 
 /// Spawn the run task for a gate continuation WITHOUT the coord claim/outcome
@@ -9792,6 +9856,7 @@ async fn run_gate_continuation_inner(
             return Ok(());
         }
         PreClaim::Ready { decision } => decision,
+        PreClaim::Stopping => return Ok(()),
     };
     // How far an ERRORED claim provably got — step 4 reads it (D5). `None` for
     // an accepted claim and for the targets that post none.
@@ -9835,7 +9900,36 @@ async fn run_gate_continuation_inner(
             }
         }
     }
+    run_claimed_continuation(
+        payload,
+        device_id,
+        consume_target,
+        claude_bin,
+        reservation,
+        errored_claim,
+        claim_confirmed,
+    )
+    .await
+}
 
+/// Steps 2b to 4 of [`run_gate_continuation_inner`]: everything after the claim
+/// (a work-unit dispatch and the legacy frame post none).
+///
+/// From here a local "not now" is no longer free: a claimed gate is not
+/// delivered again. So a runner that begins to stop ENDS a start that still
+/// waits, and records it in a form coord starts again ([`stopping`]). Two steps
+/// are interruptible, each on its own: the worktree acquire, which posts an
+/// outcome of its own when it fails, and the presentation, until its terminal
+/// or process is created. A start given up in either step is recorded once.
+async fn run_claimed_continuation(
+    payload: GateContinuationPayload,
+    device_id: uuid::Uuid,
+    consume_target: ConsumeTarget,
+    claude_bin: String,
+    reservation: AnchorReservation,
+    errored_claim: Option<ClaimSent>,
+    claim_confirmed: bool,
+) -> anyhow::Result<()> {
     // Step 2b: which harness this continuation runs under. Resolved AFTER the
     // claim (a refusal below is a recorded `spawn_failed`, and an outcome can
     // only be posted against a claimed gate) and BEFORE the worktree acquire, so
@@ -9948,21 +10042,51 @@ async fn run_gate_continuation_inner(
     // release a claim the re-delivered session holds.
     let pinned_session_id = uuid::Uuid::new_v4();
 
+    let progress = stopping::StartProgress::default();
+    let acquired = stopping::until_stopping(
+        stopping::runner_stopping,
+        &progress,
+        acquire_continuation_workdir(
+            &payload.repos,
+            &intent,
+            Some(pinned_session_id),
+            ContinuationAcquirePolicy::for_target(consume_target),
+        ),
+    )
+    .await;
     let ContinuationWorkdir {
         workdir,
         ctx,
         agent_id,
         no_worktree_cause,
-    } = match acquire_continuation_workdir(
-        &payload.repos,
-        &intent,
-        Some(pinned_session_id),
-        ContinuationAcquirePolicy::for_target(consume_target),
-    )
-    .await
-    {
-        Ok(w) => w,
-        Err(e) => {
+    } = match acquired {
+        Some(Ok(w)) => w,
+        // Given up: this runner is stopping. Recorded at once, with no removal
+        // and no lifecycle post in front of it, because the process ends within
+        // seconds. A unit records nothing: un-consumed, coord lists it again.
+        None => {
+            let e = stopping::given_up(
+                consume_target,
+                "the runner began to stop before this start had a worktree",
+            );
+            if let ConsumeTarget::Gate(gate_id, _) = consume_target {
+                if record_failed_gate_start(
+                    gate_id,
+                    consume_target,
+                    device_id,
+                    errored_claim,
+                    &e,
+                    payload.dispatched_at.clone(),
+                    claim_confirmed,
+                )
+                .await
+                {
+                    return Ok(());
+                }
+            }
+            return Err(e);
+        }
+        Some(Err(e)) => {
             warn!("agent_runtime: continuation worktree acquisition failed: {e:#}");
             // The gate claim was already posted (step 2): record the honest
             // outcome so coord doesn't show a perpetually-pending continuation.
@@ -10005,108 +10129,136 @@ async fn run_gate_continuation_inner(
     // none may be denied — no gate outcome is posted, no session bound, no
     // dispatch acked, and the hold is kept (bounded).
     let mut unobserved: Option<UnobservedStart> = None;
-    // Set when the ACP arm already posted `spawned` (at session start) and its
-    // own verdict: Step 4 must not post a second `spawned` over it.
-    let mut acp_arm_reported = false;
-    let result: anyhow::Result<Option<uuid::Uuid>> = match payload.presentation {
-        Presentation::Terminal => {
-            info!("agent_runtime: gate-continuation presentation=terminal agent_id={agent_id}");
-            let res = run_continuation_terminal(
-                agent_id,
-                &workdir,
-                &payload,
-                device_id,
-                claude_bin.clone(),
-                ctx,
-                reservation,
-                pinned_session_id,
-                no_worktree_cause.as_deref(),
-            )
-            .await;
-            let res = res.map(|start| {
-                exited_terminal = start.exited_terminal;
-                unobserved = start.unobserved;
-                start.session_id
-            });
-            presentation_bindable_session(PresentationResult::Terminal(res), pinned_session_id)
-        }
-        Presentation::Headless => {
-            info!("agent_runtime: gate-continuation presentation=headless agent_id={agent_id}");
-            // `ctx` is held until this `.await` resolves (the subprocess exits),
-            // matching the agent-spawn path's heartbeat-then-release lifecycle.
-            // Phase 1b, the headless half of the brief seam. This arm reaches
-            // `spawn_claude_child`, which renders the runner briefing into the
-            // child's ENV rather than into `--append-system-prompt`, so there
-            // is no system-prompt argv to extend here. The brief therefore
-            // rides on the PROMPT — byte-for-byte how coord itself delivers a
-            // registrant's `hint` (appended to `initial_prompt` after a blank
-            // line), so the two halves of one brief arrive the same way.
-            let headless_prompt = compose_continuation_headless_full_prompt(
-                &payload.initial_prompt,
-                payload.brief.as_ref(),
-                ctx.as_ref().map_or(&[][..], |c| c.sibling_notes.as_slice()),
-                &workdir,
-                no_worktree_cause.as_deref(),
-            );
-            // The gate this continuation reports its outcome against: a real
-            // gate row only (a work-unit dispatch has none).
-            let gate_identity = reportable_gate_id(&payload).map(|gate_id| {
-                crate::commands::terminal::GateIdentity {
-                    gate_id,
-                    consuming_device_id: device_id,
-                }
-            });
-            let harness = match acp_agent.as_ref() {
-                None => HeadlessHarness::ClaudeCli,
-                Some(agent) => acp_continuation::select_headless_harness(
-                    Some(agent),
+    // Set when the headless arm already posted `spawned` and its own verdict (an
+    // ACP run, or a child this runner lost): Step 4 must not post a second
+    // `spawned` over it.
+    let mut arm_reported = false;
+    let presented = stopping::until_stopping(stopping::runner_stopping, &progress, async {
+        match payload.presentation {
+            Presentation::Terminal => {
+                info!("agent_runtime: gate-continuation presentation=terminal agent_id={agent_id}");
+                let res = run_continuation_terminal(
+                    agent_id,
                     &workdir,
-                    acp_continuation::acp_launch_env(agent, gate_identity).await,
-                ),
-            };
-            let res = match harness {
-                // Known lag, accepted: the headless fn returns only after the
-                // child EXITS, so on this presentation the `spawned` outcome —
-                // and the session id with it — reaches coord at exit rather
-                // than at spawn. Headless continuations are rare and the
-                // binding is still correct, just late; when `spawned` is posted
-                // is deliberately unchanged.
-                HeadlessHarness::ClaudeCli => {
-                    run_continuation_headless(
-                        agent_id,
+                    &payload,
+                    device_id,
+                    claude_bin.clone(),
+                    ctx,
+                    reservation,
+                    pinned_session_id,
+                    no_worktree_cause.as_deref(),
+                    &progress,
+                )
+                .await;
+                let res = res.map(|start| {
+                    exited_terminal = start.exited_terminal;
+                    unobserved = start.unobserved;
+                    start.session_id
+                });
+                presentation_bindable_session(PresentationResult::Terminal(res), pinned_session_id)
+            }
+            Presentation::Headless => {
+                info!("agent_runtime: gate-continuation presentation=headless agent_id={agent_id}");
+                // `ctx` is held until this `.await` resolves (the subprocess exits),
+                // matching the agent-spawn path's heartbeat-then-release lifecycle.
+                // Phase 1b, the headless half of the brief seam. This arm reaches
+                // `spawn_claude_child`, which renders the runner briefing into the
+                // child's ENV rather than into `--append-system-prompt`, so there
+                // is no system-prompt argv to extend here. The brief therefore
+                // rides on the PROMPT — byte-for-byte how coord itself delivers a
+                // registrant's `hint` (appended to `initial_prompt` after a blank
+                // line), so the two halves of one brief arrive the same way.
+                let headless_prompt = compose_continuation_headless_full_prompt(
+                    &payload.initial_prompt,
+                    payload.brief.as_ref(),
+                    ctx.as_ref().map_or(&[][..], |c| c.sibling_notes.as_slice()),
+                    &workdir,
+                    no_worktree_cause.as_deref(),
+                );
+                // The gate this continuation reports its outcome against: a real
+                // gate row only (a work-unit dispatch has none).
+                let gate_identity = reportable_gate_id(&payload).map(|gate_id| {
+                    crate::commands::terminal::GateIdentity {
+                        gate_id,
+                        consuming_device_id: device_id,
+                    }
+                });
+                let started_gate = match consume_target {
+                    ConsumeTarget::Gate(gate_id, _) => Some(StartedGate {
+                        gate_id,
+                        device_id,
+                        dispatched_at: payload.dispatched_at.clone(),
+                        claim_confirmed,
+                    }),
+                    ConsumeTarget::Dispatch(_) | ConsumeTarget::None => None,
+                };
+                let harness = match acp_agent.as_ref() {
+                    None => HeadlessHarness::ClaudeCli,
+                    Some(agent) => acp_continuation::select_headless_harness(
+                        Some(agent),
                         &workdir,
-                        &headless_prompt,
-                        &claude_bin,
-                        reservation,
-                        pinned_session_id,
-                        ctx,
-                        &payload.launch,
-                    )
-                    .await
-                }
-                // The ACP arm posts `spawned` itself at SESSION START (an ACP
-                // agent does not exit at `end_turn`, so "at exit" would be
-                // never) and its own verdict at the end.
-                HeadlessHarness::Acp(launch) => {
-                    acp_continuation::run_continuation_acp(
-                        acp_continuation::AcpArm {
+                        acp_continuation::acp_launch_env(agent, gate_identity).await,
+                    ),
+                };
+                let res = match harness {
+                    // The headless fn returns only after the child EXITS. It
+                    // records a gate's `spawned` itself as soon as the child
+                    // exists, so a runner that stops meanwhile leaves no claimed
+                    // gate without an outcome. Step 4 posts `spawned` again at
+                    // exit: only then is it known whether the session id may be
+                    // bound. A unit is acknowledged at exit, as ever.
+                    HeadlessHarness::ClaudeCli => {
+                        run_continuation_headless(
                             agent_id,
-                            workdir: workdir.clone(),
-                            prompt: headless_prompt.clone(),
-                            acp_id: acp_agent.as_ref().map(|a| a.id.clone()).unwrap_or_default(),
-                            launch,
-                            gate: gate_identity,
-                        },
-                        reservation,
-                        ctx,
-                    )
-                    .await
-                }
-            };
-            acp_arm_reported = matches!(res, Ok(HeadlessExit::Acp));
-            presentation_bindable_session(PresentationResult::Headless(res), pinned_session_id)
+                            &workdir,
+                            &headless_prompt,
+                            &claude_bin,
+                            reservation,
+                            pinned_session_id,
+                            ctx,
+                            &payload.launch,
+                            &progress,
+                            started_gate,
+                        )
+                        .await
+                    }
+                    // The ACP arm posts `spawned` itself at SESSION START (an ACP
+                    // agent does not exit at `end_turn`, so "at exit" would be
+                    // never) and its own verdict at the end.
+                    HeadlessHarness::Acp(launch) => {
+                        acp_continuation::run_continuation_acp(
+                            acp_continuation::AcpArm {
+                                agent_id,
+                                workdir: workdir.clone(),
+                                prompt: headless_prompt.clone(),
+                                acp_id: acp_agent
+                                    .as_ref()
+                                    .map(|a| a.id.clone())
+                                    .unwrap_or_default(),
+                                launch,
+                                gate: gate_identity,
+                                progress: progress.clone(),
+                            },
+                            reservation,
+                            ctx,
+                        )
+                        .await
+                    }
+                };
+                arm_reported = headless_arm_reported(&res);
+                presentation_bindable_session(PresentationResult::Headless(res), pinned_session_id)
+            }
         }
-    };
+    })
+    .await;
+    // Given up before anything of it ran: a failed start with a typed cause,
+    // which Step 4 records like any other.
+    let result: anyhow::Result<Option<uuid::Uuid>> = presented.unwrap_or_else(|| {
+        Err(stopping::given_up(
+            consume_target,
+            "the runner began to stop while this start had no terminal and no process",
+        ))
+    });
 
     // coord's own dispatch-time allocation for this continuation (its
     // `dispatch_source` rows) learns the session too. The runner's allocation
@@ -10122,11 +10274,11 @@ async fn run_gate_continuation_inner(
 
     // Step 4: ack (best-effort) from the actual result, per consume target.
     match consume_target {
-        // The ACP arm posted `spawned` at session start and its own verdict at
-        // the end; posting `spawned` again over a `work_unreported` is refused.
-        ConsumeTarget::Gate(gate_id, _) if acp_arm_reported => {
-            // The ACP arm posts under its own identity and never reads the
-            // episode book; drop the entry so it does not linger.
+        // The arm posted `spawned` at the start and its own verdict at the end;
+        // posting `spawned` again over a `work_unreported` is refused.
+        ConsumeTarget::Gate(gate_id, _) if arm_reported => {
+            // The arm posts under its own identity and never reads the episode
+            // book; drop the entry so it does not linger.
             crate::session::continuation_outcome_outbox::take_episode(gate_id);
         }
         ConsumeTarget::Gate(gate_id, _) => {
@@ -10148,27 +10300,17 @@ async fn run_gate_continuation_inner(
                     )
                     .await
                 }
-                // ONE wiring statement (D5): the decision and both posters live
-                // in `settle_failed_gate_spawn`, which the unit test drives. A
-                // seam refusal after a claim that never reached coord is
+                // A seam refusal after a claim that never reached coord is
                 // deferred unclaimed, which is not a failure, so it returns `Ok`.
                 GateStep4::Settle(e) => {
-                    if let FailedSpawnDisposition::DeferUnclaimed(_) = settle_failed_gate_spawn(
+                    if record_failed_gate_start(
                         gate_id,
+                        consume_target,
+                        device_id,
                         errored_claim,
                         e,
-                        |detail| {
-                            post_spawn_outcome(
-                                gate_id,
-                                device_id,
-                                ContinuationOutcome::SpawnFailed,
-                                Some(detail),
-                                None,
-                                payload.dispatched_at.clone(),
-                                claim_confirmed,
-                            )
-                        },
-                        |stamp| defer_continuation_unclaimed(consume_target, device_id, stamp),
+                        payload.dispatched_at.clone(),
+                        claim_confirmed,
                     )
                     .await
                     {
@@ -10369,13 +10511,23 @@ enum HeadlessExit {
     /// at session start and its own verdict at the end, so Step 4 posts nothing,
     /// and there is no Claude session id to bind: the agent minted its own.
     Acp,
+    /// The child ran for a gate that was told `spawned`, and then this runner
+    /// lost it: waiting for it failed. The arm has posted
+    /// `work_unreported`, because coord refuses a `spawn_failed` after a
+    /// `spawned`. Step 4 posts nothing and binds nothing.
+    Lost,
+}
+
+/// Has the headless arm already posted the gate's final record itself?
+fn headless_arm_reported(run: &anyhow::Result<HeadlessExit>) -> bool {
+    matches!(run, Ok(HeadlessExit::Acp | HeadlessExit::Lost))
 }
 
 /// The session id the `spawned` outcome may bind for a headless child.
 fn headless_bindable_session(exit: HeadlessExit, pinned: uuid::Uuid) -> Option<uuid::Uuid> {
     match exit {
         HeadlessExit::Clean => Some(pinned),
-        HeadlessExit::NonZero | HeadlessExit::Acp => None,
+        HeadlessExit::NonZero | HeadlessExit::Acp | HeadlessExit::Lost => None,
     }
 }
 
@@ -10521,7 +10673,7 @@ pub(crate) fn build_continuation_claude_command(
 /// means "started", which is what the caller's `spawned` outcome claims; the
 /// [`TerminalStart`] names the session id that started and, when it had
 /// ALREADY exited by its verdict, the terminal whose exit path the caller fires
-/// once `spawned` is posted (see the tail of [`run_gate_continuation_inner`]).
+/// once `spawned` is posted (see the tail of [`run_claimed_continuation`]).
 async fn run_continuation_terminal(
     agent_id: uuid::Uuid,
     workdir: &str,
@@ -10543,13 +10695,16 @@ async fn run_continuation_terminal(
     reservation: AnchorReservation,
     // The Claude session id to pin on the FIRST start attempt, minted by the
     // caller before the worktree allocate so the allocation is bound to it (see
-    // `run_gate_continuation_inner`). A never-started retry pins a fresh id
+    // `run_claimed_continuation`). A never-started retry pins a fresh id
     // instead; the id that actually started is returned.
     pinned_session_id: uuid::Uuid,
     // Why the worktree acquire failed, when this continuation is running in the
     // fallback cwd because of it; `None` when a worktree was acquired or none
     // was intended. Becomes the runner's note in the system prompt.
     no_worktree_cause: Option<&str>,
+    // Marked while an attempt's terminal is created and watched, and taken back
+    // between attempts: only a start with no terminal is ended by a stop.
+    progress: &stopping::StartProgress,
 ) -> anyhow::Result<TerminalStart> {
     use std::sync::Arc;
 
@@ -10831,7 +10986,7 @@ async fn run_continuation_terminal(
         // Phase 1b: the generic runner context PLUS coord's dispatch-time brief.
         // This is the TERMINAL presentation arm; the HEADLESS arm is the other half
         // of the same seam and composes the brief into its prompt in
-        // `run_gate_continuation_inner` (it has no `--append-system-prompt` seam of
+        // `run_claimed_continuation` (it has no `--append-system-prompt` seam of
         // its own). A brief appended at only one of them reaches only one spawn
         // path. The briefing is then composed with the tenant's cached policy body
         // into one `--append-system-prompt-file` when that cache exists (plan
@@ -10960,6 +11115,7 @@ async fn run_continuation_terminal(
         )
         .with_add_dirs(&add_dirs);
 
+        progress.begun();
         // The create is SYNCHRONOUS (ConPTY open, `CreateProcess`, coord row
         // registration). One was measured at 38 s on 2026-10-27. So it runs on the
         // blocking pool instead of holding an async worker for that whole time
@@ -11119,6 +11275,8 @@ async fn run_continuation_terminal(
                 // taken off the stalled pane before the runner closed it.
                 ctx = inherited;
                 attempt += 1;
+                // Nothing of this start runs now: a stop may end it here.
+                progress.waiting();
                 tokio::time::sleep(CONTINUATION_START_RETRY_DELAY).await;
                 // Re-resolve: the first resolution may itself have run
                 // inside the reinstall window and fallen back to the bare
@@ -11189,6 +11347,37 @@ async fn run_continuation_terminal(
                     unobserved: Some(unobserved),
                 });
             }
+            AttemptStep::LetGo => {
+                // Started, as far as this runner will ever know: the stop let
+                // the pane go to its holder, where the session lives on and
+                // reports its own result. Returned at once, because `spawned`
+                // has to be recorded in the seconds this process has left: no
+                // registration, focus event or lifecycle post for a pane this
+                // runner no longer holds.
+                info!(
+                    "agent_runtime: gate-continuation terminal_id={terminal_id} was let go to its \
+                     holder by this runner's stop before its first turn was seen; it lives on \
+                     and counts as started"
+                );
+                // door-scan: keep(spawned) the session lives on in its tree
+                return Ok(TerminalStart {
+                    session_id: attempt_session_id,
+                    exited_terminal: None,
+                    unobserved: None,
+                });
+            }
+            AttemptStep::EndedByStop => {
+                // The stop ended the pane and no turn was recorded, so none can
+                // follow and starting again repeats no work.
+                warn!(
+                    "agent_runtime: gate-continuation terminal_id={terminal_id} was ended by this \
+                     runner's stop before its first turn"
+                );
+                // door-scan: keep(post-child) the pane ran a child, so its tree is kept
+                return Err(stopping::refusal(
+                    "the runner's stop ended this session's terminal before its first turn",
+                ));
+            }
             AttemptStep::Started {
                 pty_alive,
                 ctx: held,
@@ -11219,10 +11408,8 @@ async fn run_continuation_terminal(
                 // it after posting `spawned` — see this fn's doc. If the hook is
                 // merely running late, whichever deregisters first reports and
                 // the other is a no-op.
-                let exited = !pty_alive
-                    || !terminal_manager
-                        .get(&terminal_id)
-                        .is_some_and(|s| s.is_alive());
+                let exited =
+                    stopping::started_has_ended(&terminal_manager, &terminal_id, pty_alive);
                 // The session is intentionally left on `main` (docked, visible) — no
                 // pop-out window was opened, so there is nothing to reassign it to.
                 info!(
@@ -11992,6 +12179,11 @@ enum ContinuationStart {
     /// The manager no longer holds the pane: the operator closed it inside the
     /// window. Not retried (the close released the worktree claim).
     Closed,
+    /// This runner's stop let the pane go to its holder before a turn was seen.
+    /// It lives on and counts as started ([`stopping::stopping_start`]).
+    LetGo,
+    /// This runner's stop ended the pane, and no turn had been recorded.
+    EndedByStop,
 }
 
 /// Where a terminal continuation's pinned transcript may land.
@@ -12114,7 +12306,9 @@ impl SettledStart {
 ///
 /// A terminal the manager no longer holds (closed by the operator inside the
 /// window) is [`ContinuationStart::Closed`] unless its transcript proves it
-/// started — never a never-started launch to retry.
+/// started — never a never-started launch to retry. Once the manager has begun
+/// to stop, "no longer held" says nothing of the kind, and
+/// [`stopping::stopping_start`] decides instead.
 async fn await_continuation_start(
     terminal_manager: &std::sync::Arc<crate::terminal::TerminalManager>,
     terminal_id: &str,
@@ -12144,6 +12338,13 @@ async fn await_continuation_start(
 ///   verdict is `Started { pty_alive: true }` — the floor a process that
 ///   started is owed when a close cannot be justified — with the stall still
 ///   returned for the report.
+///
+/// **While the manager is stopping** the watch closes nothing and reaches no
+/// verdict of its own: without a transcript, how the manager stops and what
+/// the watch last saw of the pane decide, or nothing does yet and it goes on.
+/// The map is read first and the stop second, because `close_all` sets its mode
+/// before it empties the map: a pane it took out is never read as "closed by
+/// the operator".
 async fn await_continuation_start_within(
     terminal_manager: &std::sync::Arc<crate::terminal::TerminalManager>,
     terminal_id: &str,
@@ -12153,8 +12354,15 @@ async fn await_continuation_start_within(
     let begun = std::time::Instant::now();
     let mut last_bytes: Option<u64> = None;
     let mut last_output_at = begun;
+    // The pane as this watch last got it from the manager. It still answers
+    // after the manager has let it go.
+    let mut last_seen: Option<std::sync::Arc<crate::terminal::session::TerminalSession>> = None;
     loop {
         let session = terminal_manager.get(terminal_id);
+        let stop = terminal_manager.stop_mode();
+        if session.is_some() {
+            last_seen.clone_from(&session);
+        }
         if let Some(bytes) = session.as_ref().map(|s| s.total_bytes_produced()) {
             if last_bytes.is_some_and(|b| b != bytes) {
                 last_output_at = std::time::Instant::now();
@@ -12164,9 +12372,32 @@ async fn await_continuation_start_within(
         let elapsed = begun.elapsed();
         let obs = StartObservation {
             transcript: transcripts.read(),
-            pty_alive: session.as_ref().is_some_and(|s| s.is_alive()),
+            pty_alive: stopping::pane_may_run(session.as_deref(), last_seen.as_deref(), stop),
             quiet_for: last_output_at.elapsed(),
         };
+        if obs.transcript != TranscriptRead::Present {
+            let pane = last_seen.as_deref().map(stopping::PaneSeen::of);
+            match stopping::stopping_start(stop, pane) {
+                stopping::StoppingStart::NotStopping => {}
+                stopping::StoppingStart::LetGo => {
+                    return SettledStart::plain(ContinuationStart::LetGo)
+                }
+                // Its process is gone, so a transcript either exists by now or
+                // never will: one that appeared since this round's reading
+                // means the session did start.
+                stopping::StoppingStart::Ended => {
+                    return SettledStart::plain(if transcripts.read() == TranscriptRead::Present {
+                        ContinuationStart::Started { pty_alive: false }
+                    } else {
+                        ContinuationStart::EndedByStop
+                    })
+                }
+                stopping::StoppingStart::Undecided => {
+                    tokio::time::sleep(bounds.poll).await;
+                    continue;
+                }
+            }
+        }
         let pane_last_output = || {
             session.as_ref().and_then(|s| {
                 last_output_line(&String::from_utf8_lossy(&s.get_scrollback_buffer().0))
@@ -12221,6 +12452,18 @@ async fn await_continuation_start_within(
                 )
                 .await
                 {
+                    // The stop began between this round's look and the close,
+                    // so "gone" is its doing and no operator's: ask again. The
+                    // context goes back onto the pane, which may live on.
+                    StalledClose::Settled(settled)
+                        if settled.close == StallCloseOutcome::FailedPaneGone
+                            && terminal_manager.is_shutting_down() =>
+                    {
+                        let SettledStart { ctx, .. } = *settled;
+                        if let (Some(pane), Some(ctx)) = (&last_seen, ctx) {
+                            pane.set_isolated_edit_ctx(ctx);
+                        }
+                    }
                     StalledClose::Settled(settled) => return *settled,
                     // Output arrived between the verdict's sample and the
                     // close: not quiet after all. Keep watching; the ceiling
@@ -12587,6 +12830,14 @@ enum AttemptStep {
         pty_alive: bool,
         ctx: Option<crate::agent_worktree::isolated_edit::IsolatedEditContext>,
     },
+    /// This runner's stop let the pane go: it lives on in its holder. Reported
+    /// as started, and nothing else is done about it. Its context stayed on the
+    /// pane.
+    LetGo,
+    /// This runner's stop ended the pane before a turn was recorded. Not
+    /// retried here; recorded as [`SpawnRefusal::RunnerStopping`]. Its context
+    /// ended with the pane.
+    EndedByStop,
 }
 
 /// The pure per-attempt decision of [`run_continuation_terminal`], unit-tested:
@@ -12616,6 +12867,8 @@ fn continuation_attempt_step(
                 ctx,
             }
         }
+        ContinuationStart::LetGo => return AttemptStep::LetGo,
+        ContinuationStart::EndedByStop => return AttemptStep::EndedByStop,
         ContinuationStart::StallCloseUnknown(evidence) => {
             let reason = format!(
                 "{}; the runner's close of the pane did not complete, so it is not retried",
@@ -12766,10 +13019,16 @@ fn stalled_detail_head(evidence: &StalledEvidence, attempts: Option<u32>) -> Str
 /// report, so leaving the row `running` would be the same silence.
 fn condition_check_never_started_reason(start: &ContinuationStart) -> Option<String> {
     match start {
-        ContinuationStart::Started { .. } => None,
+        // Let go to its holder by this runner's stop: it lives on and owns its
+        // report, like any other started check.
+        ContinuationStart::Started { .. } | ContinuationStart::LetGo => None,
         ContinuationStart::Closed => {
             Some("condition-check pane was closed before the session started".to_string())
         }
+        ContinuationStart::EndedByStop => Some(format!(
+            "condition-check {} the runner's stop ended the check's terminal before its first turn",
+            stopping::RUNNER_STOPPING_HEAD
+        )),
         ContinuationStart::NeverStarted(evidence) => Some(format!(
             "condition-check never started: {}",
             never_started_detail(evidence)
@@ -12818,6 +13077,33 @@ pub(crate) async fn report_terminal_spawn_failed(agent_id: uuid::Uuid, error: &s
     report_spawn_failed_in_phase(agent_id, &reason, None, 0, None, phase).await;
 }
 
+/// Is this condition check meant for this device? coord's WS pattern filter is
+/// already device-scoped, so this is usually redundant; an explicit mismatch is
+/// honoured and says nothing to coord, because the run belongs to the other
+/// device. An absent or unparseable id proceeds (the filter gated delivery).
+fn condition_check_is_for(payload: &ConditionCheckPayload, device_id: uuid::Uuid) -> bool {
+    let Some(target) = payload.target_device_id.as_deref() else {
+        return true;
+    };
+    match uuid::Uuid::parse_str(target) {
+        Ok(t) if t != device_id => {
+            debug!(
+                "agent_runtime: condition-check target_device_id={t} != local {device_id}; \
+                 ignoring"
+            );
+            false
+        }
+        Ok(_) => true,
+        Err(_) => {
+            debug!(
+                "agent_runtime: condition-check target_device_id={target} unparseable; proceeding \
+                 (device-scoped WS filter already gated delivery)"
+            );
+            true
+        }
+    }
+}
+
 /// Dispatch a condition-check spawn frame (coord `source: "condition_check"`).
 ///
 /// Parallel to [`dispatch_gate_continuation`] but deliberately simpler: a
@@ -12831,10 +13117,19 @@ fn dispatch_condition_check(payload: ConditionCheckPayload, device_id: uuid::Uui
          target_device_id={:?}",
         payload.run_id, payload.target_url, payload.presentation, payload.target_device_id,
     );
-    let run_id = payload.run_id.clone();
+    if !condition_check_is_for(&payload, device_id) {
+        return;
+    }
+    // Shared with the start, for the report of a start this runner gives up.
+    let payload = std::sync::Arc::new(payload);
     tokio::spawn(async move {
-        if let Err(e) = run_condition_check_terminal(payload, device_id).await {
-            error!("agent_runtime: run_condition_check_terminal (run_id={run_id}) failed: {e:#}");
+        let progress = stopping::StartProgress::default();
+        let start = run_condition_check_terminal(payload.clone(), progress.clone());
+        if let Some(Err(e)) = stopping::condition_check_step(&payload, &progress, start).await {
+            error!(
+                "agent_runtime: run_condition_check_terminal (run_id={}) failed: {e:#}",
+                payload.run_id
+            );
         }
     });
 }
@@ -13154,30 +13449,12 @@ where
 /// credential-valid account the spawned `claude` would die instantly with a 401,
 /// so we abort with an actionable reason instead of leaving a dead pane.
 async fn run_condition_check_terminal(
-    payload: ConditionCheckPayload,
-    device_id: uuid::Uuid,
+    payload: std::sync::Arc<ConditionCheckPayload>,
+    // Marked before the terminal is created: until then a runner that begins
+    // to stop ends this start ([`stopping::condition_check_step`]).
+    progress: stopping::StartProgress,
 ) -> anyhow::Result<()> {
     use std::sync::Arc;
-
-    // Defensive device targeting. Coord's WS pattern filter is already
-    // device-scoped, so this is usually redundant; honor an explicit mismatch.
-    // An absent or unparseable id proceeds (the WS filter already gated delivery).
-    if let Some(target) = payload.target_device_id.as_deref() {
-        match uuid::Uuid::parse_str(target) {
-            Ok(t) if t != device_id => {
-                debug!(
-                    "agent_runtime: condition-check target_device_id={t} != local {device_id}; \
-                     ignoring"
-                );
-                return Ok(());
-            }
-            Ok(_) => {}
-            Err(_) => debug!(
-                "agent_runtime: condition-check target_device_id={target} unparseable; proceeding \
-                 (device-scoped WS filter already gated delivery)"
-            ),
-        }
-    }
 
     // Agent-registry spawn authorization (plan
     // `2026-07-28-migrate-claude-md-into-qontinui.md` Phase 4c, served clause
@@ -13523,6 +13800,7 @@ async fn run_condition_check_terminal(
     )
     .await;
 
+    progress.begun();
     // Synchronous create, run on the blocking pool for the same reason as the
     // gate-continuation site above (plan
     // 2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-continuation-cap, D2).
@@ -13741,7 +14019,7 @@ async fn acquire_continuation_workdir(
             phase: None,
             // Phase 1b: session-keyed worktree claims for the continuation. The
             // id is the continuation's pinned Claude session (see
-            // `run_gate_continuation_inner`), so the rows coord writes name it.
+            // `run_claimed_continuation`), so the rows coord writes name it.
             agent_session_id,
             // A gate continuation is coord-spawned: no spawn picker chose a
             // tenant, and its session id resolves its own.
@@ -14145,7 +14423,7 @@ fn headless_continuation_bound_port(resolve: impl FnOnce() -> Option<u16>) -> Op
 }
 
 /// Which harness a HEADLESS gate continuation runs under, chosen in the headless
-/// arm of `run_gate_continuation_inner` beside [`spawn_claude_child`].
+/// arm of `run_claimed_continuation` beside [`spawn_claude_child`].
 ///
 /// `ClaudeCli` is the default, so behaviour is unchanged unless a continuation
 /// asked for an ACP agent (`harness: {"acp": "<id>"}`). An `Acp` harness paired
@@ -14159,6 +14437,59 @@ enum HeadlessHarness {
     ClaudeCli,
     /// An ACP-native agent CLI over stdio ([`acp_continuation::run_continuation_acp`]).
     Acp(crate::acp_session::AcpLaunch),
+}
+
+/// The claimed gate on which [`run_continuation_headless`] records its child.
+struct StartedGate {
+    gate_id: uuid::Uuid,
+    device_id: uuid::Uuid,
+    dispatched_at: Option<String>,
+    claim_confirmed: bool,
+}
+
+impl StartedGate {
+    async fn post(&self, outcome: ContinuationOutcome, detail: Option<String>) {
+        post_spawn_outcome(
+            self.gate_id,
+            self.device_id,
+            outcome,
+            detail,
+            None,
+            self.dispatched_at.clone(),
+            self.claim_confirmed,
+        )
+        .await;
+    }
+}
+
+/// The end of a headless child that ran and that this runner then lost: waiting
+/// for it failed with `error`, so how it ended is unknown.
+///
+/// A gate that was told `spawned` gets `work_unreported: exit=unknown`. That is
+/// the one record a coord with the same plan's Phase 4 lets the session's own
+/// later report replace; an older coord keeps it. Without a gate the error
+/// stands, and an un-acknowledged unit is listed again.
+async fn settle_lost_child(
+    started_gate: Option<&StartedGate>,
+    agent_id: uuid::Uuid,
+    after: std::time::Duration,
+    error: anyhow::Error,
+) -> anyhow::Result<HeadlessExit> {
+    let Some(gate) = started_gate else {
+        return Err(error);
+    };
+    warn!(
+        "agent_runtime: gate={} agent_id={agent_id} headless child lost, recorded as unreported: \
+         {error:#}",
+        gate.gate_id
+    );
+    let detail = format!(
+        "exit=unknown code=none after={}s agent={agent_id} reason=child_lost",
+        after.as_secs()
+    );
+    gate.post(ContinuationOutcome::WorkUnreported, Some(detail))
+        .await;
+    Ok(HeadlessExit::Lost)
 }
 
 /// Run a gate continuation as a headless `claude` child (the existing
@@ -14180,7 +14511,7 @@ async fn run_continuation_headless(
     // it is released the moment the child exists; a spawn `Err` drops it.
     reservation: AnchorReservation,
     // The Claude session id to pin (`--session-id`), minted by the caller
-    // before the worktree allocate. See `run_gate_continuation_inner`.
+    // before the worktree allocate. See `run_claimed_continuation`.
     pinned_session_id: uuid::Uuid,
     // The continuation's worktree context. Held until this fn returns (the
     // subprocess exits), matching the agent-spawn path's heartbeat-then-release
@@ -14190,6 +14521,11 @@ async fn run_continuation_headless(
     // resolves its own payload's) and rendered as `--model` / `--effort` by
     // [`headless_agent_args`].
     launch: &LaunchFrame,
+    // Marked directly before the child is spawned: until then a runner that
+    // begins to stop ends this start, afterwards it never does.
+    progress: &stopping::StartProgress,
+    // `Some` for a claimed gate: its `spawned` is posted once the child exists.
+    started_gate: Option<StartedGate>,
 ) -> anyhow::Result<HeadlessExit> {
     let log_path = agent_log_path(agent_id);
     // No account pick here: `spawn_claude_child` takes this spawn's own pick.
@@ -14241,6 +14577,7 @@ async fn run_continuation_headless(
         &launch,
         pinned_session_args(pinned_session_id),
     );
+    progress.begun();
     match spawn_claude_child(
         workdir,
         initial_prompt,
@@ -14265,6 +14602,10 @@ async fn run_continuation_headless(
             let health_pid = child.id();
             if let Some(p) = health_pid {
                 crate::session::tracking_health::register_headless_claude_pid(p);
+            }
+            let started_at = std::time::Instant::now();
+            if let Some(gate) = &started_gate {
+                gate.post(ContinuationOutcome::Spawned, None).await;
             }
             report_spawn_complete(agent_id, pid, Some("gate continuation"), None).await;
             let exit = pump_subprocess(
@@ -14300,7 +14641,8 @@ async fn run_continuation_headless(
                     report_spawn_failed(agent_id, &format!("pump failure: {e}"), None, 0, None)
                         .await;
                     // door-scan: keep(post-child) the child ran; its pump failed
-                    Err(e)
+                    settle_lost_child(started_gate.as_ref(), agent_id, started_at.elapsed(), e)
+                        .await
                 }
             }
         }
@@ -14800,9 +15142,13 @@ pub(crate) fn resolve_spawn_account(
 /// 2. Spawn `claude` CLI in the first worktree with the initial prompt.
 /// 3. Start heartbeat + log-forwarder background tasks.
 /// 4. Wait for exit; restart up to 3× on crash; report final status.
+///
+/// `progress` is marked before the first process is created: until then a
+/// runner that begins to stop ends this run ([`stopping::launch_step`]).
 async fn run_agent_subprocess(
     mut payload: LaunchPayload,
     stop: tokio_util::sync::CancellationToken,
+    progress: stopping::StartProgress,
 ) -> anyhow::Result<()> {
     // Coord emits each worktree's `repo` as a full `owner/name` slug and its
     // `worktree_path` for COORD's OWN host (a Linux `/root/qontinui-root.wt/...`
@@ -15173,6 +15519,7 @@ async fn run_agent_subprocess(
     // Step 2: heartbeat task — runs for the agent's whole life.
     let hb_payload = payload.clone();
     let hb_task = tokio::spawn(async move { run_heartbeat_loop(hb_payload).await });
+    let hb_guard = stopping::AbortOnDrop(hb_task.abort_handle());
 
     // Step 3: subprocess + restart loop.
     let mut restarts = 0u32;
@@ -15224,6 +15571,13 @@ async fn run_agent_subprocess(
             // door-scan: keep(loop-exit) the tail after the loop removes the added trees when no child ran
             break;
         }
+        // A process of this launch has run and ended, and this runner is
+        // stopping: its last exit is the result, a restart would end with us.
+        if child_ever_started && stopping::runner_stopping() {
+            // door-scan: keep(loop-exit) the tail after the loop removes the added trees when no child ran
+            break;
+        }
+        progress.begun();
         // An ACP spawn runs ONCE under the ACP arm: no Claude session pin, no
         // restart loop (a partially-run agent session is not safely replayable).
         if let Some(agent) = acp_agent.as_ref() {
@@ -15420,6 +15774,10 @@ async fn run_agent_subprocess(
                     // door-scan: keep(loop-exit) the tail after the loop removes the added trees when no child ran
                     break;
                 }
+                if !child_ever_started {
+                    // Nothing of this launch runs: a stop may end the back-off.
+                    progress.waiting();
+                }
             }
         }
 
@@ -15432,7 +15790,7 @@ async fn run_agent_subprocess(
         tokio::time::sleep(Duration::from_secs(2u64.pow(restarts.min(3)))).await;
     }
 
-    hb_task.abort();
+    drop(hb_guard);
 
     // A supersede can also land asynchronously (the consumed-ack settle or the
     // spool drain) after the child already exited 0, without ever cancelling
@@ -18339,6 +18697,11 @@ mod gateway_spawn_refusal_tests;
 mod headless_refusal_tests;
 #[cfg(test)]
 mod pre_claim_readiness_tests;
+
+/// Plan `2027-01-01-a-stopping-runner-reports-living-gate-continuations-as-ended`:
+/// what a stopping runner keeps, reports and no longer starts.
+#[cfg(test)]
+mod stopping_tests;
 
 /// Plan `2026-11-26-runner-provisioned-subagent-definitions-dirty-every-tree-they-are-written-into`
 /// Phase 1: the subagent-definitions pass excludes what it writes from

@@ -130,7 +130,7 @@ pub fn already_drained() -> bool {
 /// owner discriminator. Phase 3 reuses this exact helper verbatim.
 ///
 /// (Gate continuations used to synthesize a v5 id the same way; they now pin
-/// a real Claude session id instead, see `agent_runtime::run_gate_continuation_inner`.)
+/// a real Claude session id instead, see `agent_runtime::run_claimed_continuation`.)
 pub fn stable_ai_session_id(task_run_id: &str) -> Uuid {
     let name = format!("ai-session:{task_run_id}");
     Uuid::new_v5(&AI_SESSION_NS, name.as_bytes())

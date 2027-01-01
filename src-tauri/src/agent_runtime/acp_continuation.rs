@@ -665,7 +665,7 @@ pub(crate) async fn finish_session(
     verdict
 }
 
-/// Everything the ACP arm needs beyond what `run_gate_continuation_inner` holds
+/// Everything the ACP arm needs beyond what `run_claimed_continuation` holds
 /// in locals.
 pub(crate) struct AcpArm {
     pub agent_id: uuid::Uuid,
@@ -676,6 +676,9 @@ pub(crate) struct AcpArm {
     pub launch: AcpLaunch,
     /// `Some` only for a real gate continuation (not a work-unit dispatch).
     pub gate: Option<GateIdentity>,
+    /// Marked directly before the agent is spawned: until then a runner that
+    /// begins to stop ends this start, afterwards it never does.
+    pub progress: super::stopping::StartProgress,
 }
 
 /// Run one continuation under an ACP agent: spawn, post `spawned`, drive the
@@ -701,6 +704,7 @@ pub(crate) async fn run_continuation_acp(
         acp_id,
         launch,
         gate,
+        progress,
     } = arm;
 
     // Pre-session refusals and spawn failures share one tail: the tree no child
@@ -757,6 +761,7 @@ pub(crate) async fn run_continuation_acp(
         handshake_timeout: crate::acp_session::HANDSHAKE_TIMEOUT,
     };
 
+    progress.begun();
     let mut session = match spawn_acp_agent(launch, coord_mcp, &served, cfg).await {
         Ok(s) => s,
         Err(e) => {

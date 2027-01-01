@@ -39,7 +39,7 @@ fn memory_observation() -> GateObservation {
     }
 }
 
-fn ready() -> SpawnReadiness {
+pub(super) fn ready() -> SpawnReadiness {
     SpawnReadiness {
         resource: SpawnGate::Proceed,
         cli: CliReadiness::Ready,
@@ -50,7 +50,7 @@ fn ready() -> SpawnReadiness {
 /// deferral poster that forwards to the REAL `defer_continuation_unclaimed`
 /// (so the local-claim release is the production one). Returns (result,
 /// claims posted, deferral stamps posted).
-async fn run_pre_claim(
+pub(super) async fn run_pre_claim(
     consume_target: ConsumeTarget,
     claude_bin: &str,
     readiness: SpawnReadiness,

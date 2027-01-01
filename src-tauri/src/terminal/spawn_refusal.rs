@@ -1770,7 +1770,7 @@ mod tests {
             ),
             (
                 "agent_runtime.rs",
-                "run_gate_continuation_inner",
+                "run_claimed_continuation",
                 Door(
                     &["run_continuation_terminal", "run_continuation_headless"],
                     "remove_unspawned_continuation(",
