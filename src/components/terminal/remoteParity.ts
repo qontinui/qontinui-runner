@@ -170,7 +170,7 @@ export const REMOTE_PARITY_MATRIX: readonly ParityRow[] = [
     verdict: "different-by-design",
     basis: "code-path",
     evidence:
-      "graceful_exit.rs probe_claude_under returns Unreadable for a pane with no local pid, and `drive` returns GracefulExitOutcome::ProbeUnavailable at its first probe (graceful_exit.rs:535), before anything is typed; the manager's close re-probe is never reached. Graceful exit has no tab chrome: its callers are the wind-down executor and the HTTP route, which receive this outcome and its detail.",
+      "graceful_exit.rs probe_claude_under returns Unreadable for a pane with no local pid, and `drive_graceful_exit` there returns GracefulExitOutcome::ProbeUnavailable at its first probe, before anything is typed; the manager's close re-probe is never reached. Graceful exit has no tab chrome: its callers are the wind-down executor and the HTTP route, which receive this outcome and its detail.",
     rosterIds: [],
     operatorCopy:
       "the pane has no local process id (a remote pane), so its subtree cannot be observed",
