@@ -1,4 +1,4 @@
-# Resolution of `qontinui/qontinui-runner`, 379771f2c31f on 9a173ac76dce
+# Resolution of `qontinui/qontinui-runner`, f62b3fa7c9d2 on 77cbf4e6ba31
 
 Every change that the hand-made rebase makes, against what a plain rebase makes of the released commits.
 **For the reviewer**, who has not resolved this rebase: for each item, find out from the commits named there what the
@@ -15,14 +15,15 @@ still served, also in other words; else `no`), and `test` (the test that would n
 Hints are questions, not findings. `original`: a line that the released commits added and that is gone; `main`: one of the
 default branch; `successor`: a line that neither side wrote.
 
-Released commits: 6. Items to answer: 5. Generated files: none.
+Released commits: 6. Items to answer: 6. Generated files: none.
 Markers left: 0. Test guard: unknown guard_test_weakening.py is not there, 0 hits (questions, not a verdict).
-Checks from qontinui-claude-config `549f8bcda9f310c30e99c491782f2ba6699bd5cd`.
+Checks from qontinui-claude-config `3bdc4750a7862398e428bed3531bfab5a5067cfe`.
 
 | # | Id | Kind | Plan | Place | Answer |
 |---|---|---|---|---|---|
-| [1](items/001-c5c161becc0c7fa2.md) | `c5c161becc0c7fa2` | conflict | `2026-12-29-repair-runner-pr-2134` | `src-tauri/src/mcp/restart_readiness.rs`:1042 | open: no answer |
-| [2](items/002-e2c16f7c3ec28cc7.md) | `e2c16f7c3ec28cc7` | outside | `2026-12-29-repair-runner-pr-2134` | `src-tauri/src/session/claude_activity.rs`:731 | open: no answer |
-| [3](items/003-57f1eab1634fc173.md) | `57f1eab1634fc173` | conflict | `2026-12-29-repair-runner-pr-2134` | `src-tauri/src/session/wind_down_executor.rs`:1000 | open: no answer |
-| [4](items/004-7baa602938a34ba4.md) | `7baa602938a34ba4` | conflict | `2026-12-30-followup-qontinui-runner-two-flaky-tests` | `src-tauri/src/session/stray_wait.rs`:2732 | open: no answer |
-| [5](items/005-df471f5389bbad6d.md) | `df471f5389bbad6d` | conflict | `2026-12-30-followup-qontinui-runner-two-flaky-tests` | `src-tauri/src/session/stray_wait.rs`:2740 | open: no answer |
+| [1](items/001-c5c161becc0c7fa2.md) | `c5c161becc0c7fa2` | conflict | `2026-12-29-repair-runner-pr-2134` | `src-tauri/src/mcp/restart_readiness.rs`:1042 | accepted |
+| [2](items/002-edf8bb6832128838.md) | `edf8bb6832128838` | outside | `2026-12-29-repair-runner-pr-2134` | `src-tauri/src/mcp_api.rs`:2132 | open: no answer |
+| [3](items/003-e2c16f7c3ec28cc7.md) | `e2c16f7c3ec28cc7` | outside | `2026-12-29-repair-runner-pr-2134` | `src-tauri/src/session/claude_activity.rs`:731 | accepted |
+| [4](items/004-57f1eab1634fc173.md) | `57f1eab1634fc173` | conflict | `2026-12-29-repair-runner-pr-2134` | `src-tauri/src/session/wind_down_executor.rs`:1000 | accepted |
+| [5](items/005-7baa602938a34ba4.md) | `7baa602938a34ba4` | conflict | `2026-12-30-followup-qontinui-runner-two-flaky-tests` | `src-tauri/src/session/stray_wait.rs`:2732 | accepted |
+| [6](items/006-df471f5389bbad6d.md) | `df471f5389bbad6d` | conflict | `2026-12-30-followup-qontinui-runner-two-flaky-tests` | `src-tauri/src/session/stray_wait.rs`:2740 | accepted |

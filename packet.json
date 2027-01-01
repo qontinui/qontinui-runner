@@ -1,46 +1,46 @@
 {
  "schema": "lane-resolution-packet/1",
  "signed": [
-  "",
-  ""
+  "code-reviewer subagent of session 974bdf11-55ed-485b-bd1a-33db457d26da (fresh context)",
+  "code-reviewer"
  ],
  "repo": "qontinui/qontinui-runner",
- "onto": "9a173ac76dce78c701f11c8943ed6c5ac41d14ab",
- "head": "379771f2c31fc53da7f01f28f5fd65ae7ab9f331",
+ "onto": "77cbf4e6ba314358335cac14a598aca153b0333c",
+ "head": "f62b3fa7c9d2c998a6ed8a2c12556b1af2281000",
  "released_head": "25631bdca20054d7ae455e11a3b38ed35fa9f3d2",
  "commits": [
   {
    "released": "b1db9a80952cdd4e931e0e05ba2edae59a664f95",
    "stem": "2026-12-22-runner-semantic-consolidation-pilot-rewrites-overlapping-prs-as-one",
-   "resolved": "ea03a0b5b9e68be71ed8d5a7dc0c4f96358de561"
+   "resolved": "21cb28b3949899be90bf2dd98c1d141cc06e73ab"
   },
   {
    "released": "d890a69a1c985454418ba476a3b5f6110dcabe45",
    "stem": "2026-12-29-repair-runner-pr-2134",
-   "resolved": "38124a40654b84325d8873c7ff9424611eefe19e"
+   "resolved": "9321b1c1252c1e1113866be0ba29f4f56f637bf5"
   },
   {
    "released": "a6c39946f389b28bd62024d6c76eb7991937e582",
    "stem": "2026-12-29-repair-runner-pr-1784",
-   "resolved": "bef53855ce322bf312f9707251110e12dd8e6ca7"
+   "resolved": "26e30566b7c3f491a6557bd3ef501dffad325e20"
   },
   {
    "released": "9f2d0bd489411719b40e898d15a9ca248bf8fc40",
    "stem": "2026-12-30-followup-qontinui-runner-two-flaky-tests",
-   "resolved": "abdfc7cc02f99891f953f5133090288f60bf7f69"
+   "resolved": "8138ebd08a59d13a91871d09a8291d5938337ddc"
   },
   {
    "released": "42e95d7f8f5e4c89fad17118a4367826ba1bf699",
    "stem": "2026-12-30-followup-qontinui-runner-two-flaky-tests",
-   "resolved": "03a0e903a7a35641b14f8b09c2369dca6de6416b"
+   "resolved": "1fcd1b893ee6b7af9b2ce18dccdce3969fee71c0"
   },
   {
    "released": "25631bdca20054d7ae455e11a3b38ed35fa9f3d2",
    "stem": "2026-12-30-runner-child-census-outlasts-its-deadline-and-two-load-sensitive-tests",
-   "resolved": "379771f2c31fc53da7f01f28f5fd65ae7ab9f331"
+   "resolved": "f62b3fa7c9d2c998a6ed8a2c12556b1af2281000"
   }
  ],
- "tools_commit": "549f8bcda9f310c30e99c491782f2ba6699bd5cd",
+ "tools_commit": "3bdc4750a7862398e428bed3531bfab5a5067cfe",
  "markers": [],
  "generated": {},
  "read_beside": {},
@@ -52,7 +52,7 @@
    "stem": "2026-12-29-repair-runner-pr-2134",
    "path": "src-tauri/src/mcp/restart_readiness.rs",
    "released_commit": "d890a69a1c985454418ba476a3b5f6110dcabe45",
-   "resolved_commit": "38124a40654b84325d8873c7ff9424611eefe19e",
+   "resolved_commit": "9321b1c1252c1e1113866be0ba29f4f56f637bf5",
    "line": 1042,
    "above": "{\n    let now_ms = chrono::Utc::now().timestamp_millis();\n    let pane_by_pid = pane_observations_by_pid(report, observed);\n",
    "below": "            let readings = claude_activity::read_records(\n                &config_dirs,\n                &pids,\n",
@@ -73,12 +73,72 @@
    ]
   },
   {
+   "id": "edf8bb6832128838",
+   "kind": "outside",
+   "stem": "2026-12-29-repair-runner-pr-2134",
+   "path": "src-tauri/src/mcp_api.rs",
+   "released_commit": "d890a69a1c985454418ba476a3b5f6110dcabe45",
+   "resolved_commit": "9321b1c1252c1e1113866be0ba29f4f56f637bf5",
+   "line": 2132,
+   "above": "    // pin read above. A join error established nothing: every field is UNKNOWN\n    // with that reason, never a zero. The ladder block reads settings.json, so it\n    // is built in the same task.\n",
+   "below": "        let capability = crate::fleet::machine_capability::probe();\n        let shadow = crate::resource_guard::commit_ladder::health_json(capability.ladder_basis);\n        (capability, shadow)\n",
+   "before": "",
+   "landed": "",
+   "lane": "    let (machine_capability, commit_ladder_shadow_json) = tokio::task::spawn_blocking(|| {\n",
+   "resolved": "    let (machine_capability, commit_ladder_shadow_json) = spawn_blocking_tracked(|| {\n",
+   "other_side": [
+    {
+     "commit": "f55988659964ccfbc88ce9567e95e83f23229527",
+     "subject": "feat(resource-guard): publish machine capability and shadow a scaled memory ladder",
+     "pull_request": null,
+     "plans": [
+      "2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated"
+     ],
+     "side": "landed"
+    },
+    {
+     "commit": "282539f1c9356b04bf1004d320116e17c0c7519b",
+     "subject": "fix(session): keep the run records cheap and count the ends coord ignores",
+     "pull_request": null,
+     "plans": [
+      "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread"
+     ],
+     "side": "landed"
+    },
+    {
+     "commit": "6330f208dfc8d54c249483bc955ad82f034fca6c",
+     "subject": "fix: run app commands off the window thread and correct the freeze notice",
+     "pull_request": null,
+     "plans": [
+      "2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread"
+     ],
+     "side": "landed"
+    },
+    {
+     "commit": "bf7d96468e4eb02400e18cf7538ddabb280c1edb",
+     "subject": "feat(session): durable run records for Claude session runs (supersedes #3794)",
+     "pull_request": null,
+     "plans": [
+      "2026-10-23-session-duration-by-work-type-and-per-device-session-load"
+     ],
+     "side": "landed"
+    },
+    {
+     "commit": "d1786905dda3c2a0ef79b3c294d2282e86c0a713",
+     "subject": "feat: allow coord_topic_vectors_pending/_submit through the coord-mcp proxy (topics Phase 4)",
+     "pull_request": null,
+     "plans": [],
+     "side": "landed"
+    }
+   ]
+  },
+  {
    "id": "e2c16f7c3ec28cc7",
    "kind": "outside",
    "stem": "2026-12-29-repair-runner-pr-2134",
    "path": "src-tauri/src/session/claude_activity.rs",
    "released_commit": "d890a69a1c985454418ba476a3b5f6110dcabe45",
-   "resolved_commit": "38124a40654b84325d8873c7ff9424611eefe19e",
+   "resolved_commit": "9321b1c1252c1e1113866be0ba29f4f56f637bf5",
    "line": 731,
    "above": "    let Some(guard) = InFlightRead::try_acquire(flag) else {\n        return Err(RecordReadMiss::InFlight);\n    };\n",
    "below": "        // Released when the read ENDS (or unwinds), not when the caller stops\n        // waiting for it.\n        let _guard = guard;\n",
@@ -104,7 +164,7 @@
    "stem": "2026-12-29-repair-runner-pr-2134",
    "path": "src-tauri/src/session/wind_down_executor.rs",
    "released_commit": "d890a69a1c985454418ba476a3b5f6110dcabe45",
-   "resolved_commit": "38124a40654b84325d8873c7ff9424611eefe19e",
+   "resolved_commit": "9321b1c1252c1e1113866be0ba29f4f56f637bf5",
    "line": 1000,
    "above": "\n#[async_trait::async_trait]\nimpl CloseEffects for LiveCloseEffects<'_> {\n",
    "below": "    }\n\n    async fn recheck(\n",
@@ -130,7 +190,7 @@
    "stem": "2026-12-30-followup-qontinui-runner-two-flaky-tests",
    "path": "src-tauri/src/session/stray_wait.rs",
    "released_commit": "42e95d7f8f5e4c89fad17118a4367826ba1bf699",
-   "resolved_commit": "03a0e903a7a35641b14f8b09c2369dca6de6416b",
+   "resolved_commit": "1fcd1b893ee6b7af9b2ce18dccdce3969fee71c0",
    "line": 2732,
    "above": "                let table = live::read_table().unwrap();\n                stray_verdict(&table, pid, &live::LiveFacts::new(), 0)\n            };\n",
    "below": "                }\n                std::thread::sleep(Duration::from_millis(50));\n                verdict = read();\n",
@@ -156,7 +216,7 @@
    "stem": "2026-12-30-followup-qontinui-runner-two-flaky-tests",
    "path": "src-tauri/src/session/stray_wait.rs",
    "released_commit": "42e95d7f8f5e4c89fad17118a4367826ba1bf699",
-   "resolved_commit": "03a0e903a7a35641b14f8b09c2369dca6de6416b",
+   "resolved_commit": "1fcd1b893ee6b7af9b2ce18dccdce3969fee71c0",
    "line": 2740,
    "above": "                std::thread::sleep(Duration::from_millis(50));\n                verdict = read();\n            }\n",
    "below": "        }\n\n        /// The class the plan exists for, on a real process: `pgrep -f` sees the\n",

@@ -1,0 +1,47 @@
+{
+ "schema": "lane-resolution-answers/1",
+ "reviewer": "code-reviewer subagent of session 974bdf11-55ed-485b-bd1a-33db457d26da (fresh context)",
+ "arm": "code-reviewer",
+ "answers": {
+  "c5c161becc0c7fa2": {
+   "verdict": "accept",
+   "landed_needs": "Reuse the records the same pass already read, and send the remaining read through the shared helper read_records_bounded, which holds the one-read-at-a-time flag and the timeout.",
+   "lane_needs": "The blocking record read must hold a BlockingSlot, so that the thread running it is not graded idle; that call now sits in read_records_bounded in claude_activity.rs, where it is tracked.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/wedge_diagnostics.rs::no_untracked_blocking_site_outside_the_allowlist (tracking); src-tauri/src/mcp/restart_readiness.rs::only_one_record_read_is_in_flight_at_a_time and ::gather_activity_evidence_reuses_the_passs_records (landed side)"
+  },
+  "e2c16f7c3ec28cc7": {
+   "verdict": "accept",
+   "landed_needs": "One bounded record read per flag, with a miss reported as in flight, failed or timed out, and the flag released when the read ends.",
+   "lane_needs": "No raw spawn_blocking may stay in production code, because the ratchet has an empty allowlist and the thread would read as idle; the read moved here from restart_readiness.rs.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/wedge_diagnostics.rs::no_untracked_blocking_site_outside_the_allowlist (tracking); src-tauri/src/session/claude_activity.rs::bounded_record_read_reports_every_miss (landed side)"
+  },
+  "57f1eab1634fc173": {
+   "verdict": "accept",
+   "landed_needs": "The executor keeps only its drain arm, so its effects need only still_drained; finished sessions are closed by session/closing instead.",
+   "lane_needs": "The transcript read before a finished close must hold a BlockingSlot; its function is gone, and the read that replaces it, in session/closing/facts.rs, is tracked.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/wedge_diagnostics.rs::no_untracked_blocking_site_outside_the_allowlist (tracking); src-tauri/src/session/wind_down_executor/tests.rs::the_drain_lifting_mid_batch_stops_the_pass (landed side, through a scripted still_drained)"
+  },
+  "7baa602938a34ba4": {
+   "verdict": "accept",
+   "landed_needs": "The runner only judges stray loops and ends none, so the record, re-proof and end code went with its tests, and one helper verdict_on samples a real loop until the verdict is as wanted.",
+   "lane_needs": "A re-proof test must not take the empty answer of an overrun budget for a verdict; reprove_strays and its budget no longer exist, so the helper past_budget has nothing left to ask.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "none: reprove_strays, REPROVE_BUDGET and the test that used past_budget are all gone at 9a173ac76, so there is no behaviour left to test"
+  },
+  "df471f5389bbad6d": {
+   "verdict": "accept",
+   "landed_needs": "Drop the tests of the removed re-proof and end code, and let the remaining tests on real loops sample through verdict_on.",
+   "lane_needs": "Tests on a real loop must not fail because the budget ran out or because one sample fell between two steps; the budget part has no subject any more, and the remaining tests all sample again.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/session/stray_wait.rs::a_real_self_matching_loop_is_stray_until_its_target_runs and ::a_real_loop_on_a_frozen_file_is_stray_until_the_file_lets_it_go (Linux only; without the resampling they would fail now and then, not every time)"
+  }
+ }
+}
