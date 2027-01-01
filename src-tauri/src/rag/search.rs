@@ -111,20 +111,10 @@ impl SemanticSearch {
         const SCRIPT_NAME: &str = "search_rag.py";
 
         let possible_paths = vec![
-            // When running from src-tauri/target/debug or release
-            std::env::current_dir().ok().and_then(|p| {
-                if p.ends_with("debug") || p.ends_with("release") {
-                    p.parent()
-                        .and_then(|p| p.parent())
-                        .and_then(|p| p.parent())
-                        .map(|p| p.join("python-bridge").join(SCRIPT_NAME))
-                } else if p.ends_with("src-tauri") {
-                    p.parent()
-                        .map(|p| p.join("python-bridge").join(SCRIPT_NAME))
-                } else {
-                    None
-                }
-            }),
+            // The checkout the executable sits in
+            crate::bundled_resources::checkout_file(
+                &std::path::Path::new("python-bridge").join(SCRIPT_NAME),
+            ),
             // When running from qontinui-runner directory
             std::env::current_dir()
                 .ok()
