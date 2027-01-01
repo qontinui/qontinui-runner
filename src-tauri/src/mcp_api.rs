@@ -8411,7 +8411,14 @@ const COORD_SET_PR_HOLD_TOOL: &str = "coord_set_pr_hold";
 /// principal is resolved, so agent sessions are refused too (one rule; they
 /// release through the HTTP door). Placing only tightens, so it is forwarded;
 /// anything but `held: true` is refused here.
-const COORD_MCP_PR_HOLD_RELEASE_REFUSAL: &str = "coord_set_pr_hold is forwarded by the      /coord-mcp proxy only to PLACE a hold (`held: true`). A release (`held: false`, or      no `held`) is refused here: this door is reachable with a session nonce, and a      release can cause a merge, so it stays off the nonce-bearing path (agent      sessions included, for one rule). Release a hold from the operator console      (/admin/coord/prs), or through coord's HTTP door      POST /coord/repos/:owner/:repo/pull-requests/:number/hold with the holder's own      credential.";
+const COORD_MCP_PR_HOLD_RELEASE_REFUSAL: &str = "coord_set_pr_hold is forwarded by the \
+     /coord-mcp proxy only to PLACE a hold (`held: true`). A release (`held: false`, or \
+     no `held`) is refused here: this door is reachable with a session nonce, and a \
+     release can cause a merge, so it stays off the nonce-bearing path (agent \
+     sessions included, for one rule). Release a hold from the operator console \
+     (/admin/coord/prs), or through coord's HTTP door \
+     POST /coord/repos/:owner/:repo/pull-requests/:number/hold with the holder's own \
+     credential.";
 
 // ---------------------------------------------------------------------------
 // Semantic recall: fill in `coord_memory_search`'s query vector
@@ -19938,7 +19945,9 @@ mod coord_mcp_body_gate_tests {
                       "arguments":{"repo":"o/r","pr_number":1,"held":false}}
         });
         let rej = coord_mcp_body_gate(
-            serde_json::json!([place.clone(), release]).to_string().as_bytes(),
+            serde_json::json!([place.clone(), release])
+                .to_string()
+                .as_bytes(),
         )
         .expect_err("a batch carrying a release must be refused");
         assert!(rej.argument_refused);
@@ -19946,8 +19955,12 @@ mod coord_mcp_body_gate_tests {
         assert_eq!(data["cause"], "argument_refused");
         assert_eq!(data["tool"], "coord_set_pr_hold");
         assert!(
-            coord_mcp_body_gate(serde_json::json!([place.clone(), place]).to_string().as_bytes())
-                .is_ok(),
+            coord_mcp_body_gate(
+                serde_json::json!([place.clone(), place])
+                    .to_string()
+                    .as_bytes()
+            )
+            .is_ok(),
             "a batch of placements must forward"
         );
         for withheld in ["coord_set_pr_draft", "coord_create_pr"] {
