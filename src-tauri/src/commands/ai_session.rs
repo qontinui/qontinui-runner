@@ -3005,7 +3005,10 @@ mod failed_task_run_teardown_tests {
             uuid::Uuid::new_v4(),
             Box::new(|_terminal: &str| None),
             Box::new(|| true),
-            AgenticRunLedger::open(None),
+            AgenticRunLedger::open(
+                None,
+                Arc::new(crate::session::run_seq_counter::RunSeqCounter::in_memory()),
+            ),
         )));
         (reg, run_outbox, dir)
     }

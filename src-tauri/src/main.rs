@@ -4670,9 +4670,23 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     Some(sub) => format!("terminal-sessions-{sub}.json"),
                     None => "terminal-sessions.json".to_string(),
                 };
+                // Every session run number comes from this one counter. The
+                // headless ledger and the registry store each raise it by the
+                // numbers they hold as they load, so both load before any run
+                // starts.
+                let run_seq_counter = std::sync::Arc::new(
+                    session::run_seq_counter::RunSeqCounter::open(
+                        session::run_seq_counter::run_seq_counter_path(),
+                    ),
+                );
+                let agentic_run_ledger = session::run_record_emitter::AgenticRunLedger::open(
+                    Some(session::run_record_emitter::agentic_ledger_path()),
+                    run_seq_counter.clone(),
+                );
                 let lifecycle_store = std::sync::Arc::new(
-                    match session::session_lifecycle_store::SessionLifecycleStore::open(
+                    match session::session_lifecycle_store::SessionLifecycleStore::open_with_counter(
                         &lifecycle_store_path,
+                        run_seq_counter.clone(),
                     ) {
                         Ok(s) => s,
                         Err(e) => {
@@ -4684,7 +4698,10 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                             let fallback = std::env::temp_dir().join(format!(
                                 "qontinui-runner-{lifecycle_fallback_name}"
                             ));
-                            session::session_lifecycle_store::SessionLifecycleStore::open(&fallback)
+                            session::session_lifecycle_store::SessionLifecycleStore::open_with_counter(
+                                &fallback,
+                                run_seq_counter,
+                            )
                                 .expect("session: ephemeral lifecycle store open failed")
                         }
                     },
@@ -5102,8 +5119,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // coord.session_runs row: `start` / `merge` / `end` rows ride the
                 // SAME outbox to `POST /coord/session-runs`, gated on
                 // Settings.session_metadata_sync_enabled like the restore mirror.
-                // The agentic plane (AiCoordRegistrar) shares the emitter so a
-                // session both planes see lands on one (ccsid, run_seq) row.
+                // The agentic plane (AiCoordRegistrar) shares the emitter: one
+                // process is one run, and both planes number runs from the one
+                // counter.
                 {
                     let tm = term_for_session.clone();
                     let run_record_emitter = std::sync::Arc::new(
@@ -5113,6 +5131,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                             Box::new(move |terminal_id: &str| {
                                 tm.get(terminal_id).and_then(|s| s.coord_session_id())
                             }),
+                            agentic_run_ledger,
                         ),
                     );
                     lifecycle_store.attach_run_record_emitter(run_record_emitter.clone());
@@ -5941,6 +5960,11 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                                 &live_ptys,
                                 &look,
                                 &tick_registry,
+                                &|| {
+                                    session::reconcile::live_headless::live_headless_ids(
+                                        session_mgr.as_ref().map(|m| m.inner().as_ref()),
+                                    )
+                                },
                                 "periodic",
                             )
                             .await;
@@ -6122,8 +6146,14 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     let provider_rows =
                         session::reconcile::compute_provider_rows(&live, &boot_look).await;
                     let actions =
-                        session::reconcile::run_at_boot(&reconcile_lifecycle_store, live.clone())
-                            .await;
+                        session::reconcile::run_at_boot(&reconcile_lifecycle_store, live.clone(), &|| {
+                            let sessions = reconcile_app_handle
+                                .try_state::<Arc<crate::claude_session::SessionManager>>();
+                            session::reconcile::live_headless::live_headless_ids(
+                                sessions.as_ref().map(|m| m.inner().as_ref()),
+                            )
+                        })
+                        .await;
                     // Config-dir repair (D2), from the same provider rows. A
                     // record the boot bind (or a migration racing it) wrote is
                     // past `pre_evidence`, so it waits for the periodic tick.

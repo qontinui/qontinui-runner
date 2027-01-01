@@ -9,9 +9,9 @@
 //! One open→close interval of one [`SessionLifecycleStore`] record (plan D1). A
 //! record re-opened after a close (boot resume, handoff adoption) keeps its
 //! `claude_session_id` and becomes run `seq + 1`, so wall time is never
-//! double-counted and a resume is visible as such. The run counter lives ON the
-//! record ([`RunAccounting`], persisted through the store's WAL), so it survives
-//! a runner restart.
+//! double-counted and a resume is visible as such. The record keeps its run's
+//! number ([`RunAccounting`], persisted through the store's WAL); the number
+//! itself is drawn from the one [`RunSeqCounter`] both planes share.
 //!
 //! A run is COUNTED only once the record is confirmed (`confirmed_at` set — the
 //! provider's SessionStart hook, or an observed transcript bind, proved a real
@@ -25,9 +25,36 @@
 //! registered through `claude_session/coord_register.rs`) has no store record
 //! that is ever confirmed, so it emits the same events through
 //! [`RunRecordEmitter::agentic_start`] / [`RunRecordEmitter::agentic_end`],
-//! with its own durable per-session counter ([`AgenticRunLedger`]). Both planes
-//! key the run on `(claude_code_session_id, run_seq)`, which is coord's
-//! idempotency key, so a session seen by both lands on ONE row.
+//! from its own durable ledger ([`AgenticRunLedger`]). Coord keys a run on
+//! `(tenant, device, claude_code_session_id, run_seq)` and keeps the first start
+//! and end it is told, so no number may be used for two runs.
+//!
+//! ## One process is one run
+//!
+//! Plan `2027-01-01-session-run-records-count-each-run-once-and-lose-no-end`,
+//! Phase 1. Both planes can see one session id. What that means is decided by
+//! how many processes there are:
+//!
+//! - **Two processes, one id.** Somebody types `claude --resume X` in a pane
+//!   while X runs headless. That is two runs: the pane's run draws the next
+//!   number, and each ends with its own process. The planes never share an open
+//!   run.
+//! - **One process, guessed for a pane.** The reconciler's rung 3 binds a pane
+//!   to the one transcript that fits. A transcript a live headless process is
+//!   writing is not the pane's, so those ids are claimed before rung 3 looks
+//!   ([`super::reconcile::live_headless`]).
+//! - **A headless worker's own row.** A row of lane
+//!   [`SessionLane::Structured`] is the grid's view of a headless process, whose
+//!   run the ledger counts: [`begin_run_if_due`] refuses it. A resume typed into
+//!   a pane makes the row [`SessionLane::Pty`], which is the first case.
+//!
+//! In the normal setup a headless child's own SessionStart hook confirms no row:
+//! `ClaudeSession::spawn` passes it neither the hook's settings nor a terminal
+//! id, and the hook's route refuses an empty terminal id. The lane rule holds
+//! for a child that gets a hook some other way.
+//!
+//! Left open: two runner instances on one device keep separate counters but are
+//! one device to coord, so a session moved between them can reuse a number.
 //!
 //! ## Wire
 //!
@@ -87,10 +114,12 @@ use serde_json::{json, Map, Value as JsonValue};
 use uuid::Uuid;
 
 use super::local_store::OutboxWriter;
+use super::run_seq_counter::RunSeqCounter;
 use super::session_lifecycle_store::{
-    TerminalSessionRecord, CLOSE_REASON_POLL_DEAD, ORIGIN_AUTHORITATIVE, ORIGIN_OBSERVED,
-    ORIGIN_RECONCILED,
+    SessionLane, TerminalSessionRecord, CLOSE_REASON_POLL_DEAD, ORIGIN_AUTHORITATIVE,
+    ORIGIN_OBSERVED, ORIGIN_RECONCILED,
 };
+use super::set_aside::{drop_old, set_aside};
 use super::SessionEventKind;
 use crate::coord_drain_state::SpawnOrigin;
 
@@ -360,12 +389,13 @@ pub fn process_boot_ms() -> i64 {
 pub fn boot_restore_boundary(
     rec: &mut TerminalSessionRecord,
     boot_ms: i64,
+    counter: &RunSeqCounter,
 ) -> Option<TerminalSessionRecord> {
     if rec.state != "open" || rec.run.opened_at.unwrap_or(rec.opened_at) >= boot_ms {
         return None;
     }
     // Count a confirmed-but-uncounted previous run so its end is not lost.
-    begin_run_if_due(rec);
+    begin_run_if_due(rec, counter);
     if !end_run_if_due(rec) {
         return None;
     }
@@ -430,11 +460,12 @@ pub fn carry_boot_resume_facts(
 pub fn end_evicted_run(
     occupant: &mut TerminalSessionRecord,
     boot_ms: i64,
+    counter: &RunSeqCounter,
 ) -> Option<TerminalSessionRecord> {
-    if let Some(ended) = boot_restore_boundary(occupant, boot_ms) {
+    if let Some(ended) = boot_restore_boundary(occupant, boot_ms, counter) {
         return Some(ended);
     }
-    begin_run_if_due(occupant);
+    begin_run_if_due(occupant, counter);
     if !end_run_if_due(occupant) {
         return None;
     }
@@ -451,8 +482,14 @@ pub fn end_evicted_run(
 /// record keeps its work's facts under origin `boot_resume`; any other re-open
 /// drops the old facts so the launcher's stamp (or terminal inheritance) fills
 /// them. Returns whether a run began (it needs confirmation, as every run).
-pub fn begin_next_interval(rec: &mut TerminalSessionRecord, now_ms: i64, boot_ms: i64) -> bool {
-    if rec.state != "open" || !rec.run.ended {
+/// Nothing changes on a headless worker's row: its runs are the ledger's.
+pub fn begin_next_interval(
+    rec: &mut TerminalSessionRecord,
+    now_ms: i64,
+    boot_ms: i64,
+    counter: &RunSeqCounter,
+) -> bool {
+    if rec.state != "open" || !rec.run.ended || rec.lane == SessionLane::Structured {
         return false;
     }
     rec.run.note_opened(now_ms);
@@ -464,7 +501,7 @@ pub fn begin_next_interval(rec: &mut TerminalSessionRecord, now_ms: i64, boot_ms
     } else {
         rec.spawn = None;
     }
-    begin_run_if_due(rec)
+    begin_run_if_due(rec, counter)
 }
 
 /// The wire spelling of a raw store close reason: kept when it matches
@@ -483,12 +520,18 @@ pub fn wire_close_reason(raw: &str) -> &str {
 }
 
 /// Count the record's current open interval as a run when it is due: open,
-/// confirmed, not yet counted. Returns `true` when this call began the run.
-pub fn begin_run_if_due(rec: &mut TerminalSessionRecord) -> bool {
-    if rec.state != "open" || rec.confirmed_at.is_none() || rec.run.started {
+/// confirmed, not yet counted, and not a headless worker's row, whose run the
+/// ledger counts. Its number is the next one of `counter`. Returns `true` when
+/// this call began the run.
+pub fn begin_run_if_due(rec: &mut TerminalSessionRecord, counter: &RunSeqCounter) -> bool {
+    if rec.state != "open"
+        || rec.confirmed_at.is_none()
+        || rec.run.started
+        || rec.lane == SessionLane::Structured
+    {
         return false;
     }
-    rec.run.seq = rec.run.seq.saturating_add(1);
+    rec.run.seq = counter.next(&rec.claude_session_id, rec.run.seq);
     rec.run.started = true;
     if rec.run.opened_at.is_none() {
         rec.run.opened_at = Some(rec.opened_at);
@@ -636,10 +679,10 @@ pub fn run_record_body(snap: &RunSnapshot, event: RunEvent) -> Option<JsonValue>
 }
 
 // ---------------------------------------------------------------------------
-// Agentic-plane ledger (durable run_seq for sessions with no store record)
+// Agentic-plane ledger (the runs of sessions with no store record)
 // ---------------------------------------------------------------------------
 
-/// One agentic-plane session's run counter.
+/// One agentic-plane session's last run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgenticRun {
@@ -674,59 +717,115 @@ fn close_previous_process_run(run: &AgenticRun, boot_ms: i64) -> AgenticRun {
 /// Closed agentic runs older than this are pruned from the ledger.
 const AGENTIC_LEDGER_RETENTION_MS: i64 = 30 * 24 * 3600 * 1000;
 
-/// Durable `claude_session_id → AgenticRun` map. The agentic plane's dedupe
-/// index is in-memory, so a session resumed after a restart re-registers — this
-/// file is what makes that re-registration run `seq + 1` instead of a second
-/// `run_seq = 1` that would overwrite the first run's row. `None` path ⇒ an
-/// in-memory ledger (tests, ephemeral fallbacks).
+/// Durable `claude_session_id → AgenticRun` map: what each headless session's
+/// last run was, so a run a stopped process left open still gets its end. Its
+/// numbers come from the [`RunSeqCounter`] it was opened with. `None` path ⇒ an
+/// in-memory ledger (tests).
 #[derive(Debug)]
 pub struct AgenticRunLedger {
     path: Option<PathBuf>,
     map: Mutex<HashMap<String, AgenticRun>>,
+    counter: Arc<RunSeqCounter>,
+}
+
+/// What a ledger file held.
+#[derive(Default)]
+struct LoadedLedger {
+    map: HashMap<String, AgenticRun>,
+    /// Every number that could be read, a damaged entry's too.
+    numbers: Vec<(String, u32)>,
+    /// Something in it was lost: the file must not be written over.
+    damaged: bool,
 }
 
 impl AgenticRunLedger {
-    pub fn open(path: Option<PathBuf>) -> Self {
-        let map = path.as_deref().map(Self::load).unwrap_or_default();
-        Self {
+    /// Load the ledger at `path` and raise `counter` by the numbers in it. A
+    /// damaged file is set aside, never written over; when it cannot be moved,
+    /// this process keeps its ledger in memory.
+    pub fn open(path: Option<PathBuf>, counter: Arc<RunSeqCounter>) -> Self {
+        let now = Utc::now().timestamp_millis();
+        let loaded = path.as_deref().map(Self::load).unwrap_or_default();
+        counter.raise(loaded.numbers.iter().map(|(id, seq)| (id.as_str(), *seq)));
+        let mut ledger = Self {
             path,
-            map: Mutex::new(map),
+            map: Mutex::new(loaded.map),
+            counter,
+        };
+        if let Some(path) = ledger.path.clone() {
+            drop_old(&path, now);
+            if loaded.damaged {
+                match set_aside(&path, now) {
+                    Ok(aside) => {
+                        tracing::warn!(kept = %aside.display(), "run_record_emitter: damaged agentic run ledger set aside");
+                        ledger.save();
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, path = %path.display(), "run_record_emitter: damaged agentic run ledger not set aside — this process keeps its ledger in memory");
+                        ledger.path = None;
+                    }
+                }
+            }
         }
+        ledger
     }
 
-    /// The ledger stored at `path`. A missing file is a first boot. One that
-    /// EXISTS but cannot be read or parsed is a LOST ledger: every `run_seq` it
-    /// held restarts at 1 and collides with coord's
-    /// `(tenant, device, session, run_seq)` key, so it is logged, never silent.
-    fn load(path: &Path) -> HashMap<String, AgenticRun> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+    /// Read the file entry by entry, so one bad entry costs only itself. An
+    /// entry whose launch facts alone cannot be read (a launch origin this build
+    /// does not know) keeps its run without them.
+    fn load(path: &Path) -> LoadedLedger {
+        let mut loaded = LoadedLedger::default();
+        let lost = |error: &dyn std::fmt::Display| {
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                "run_record_emitter: agentic run ledger unreadable — starting empty"
+            );
+        };
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return loaded,
             Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    path = %path.display(),
-                    "run_record_emitter: agentic run ledger unreadable — starting empty \
-                     (run_seq restarts at 1 for every session it held)"
-                );
-                return HashMap::new();
+                lost(&e);
+                loaded.damaged = true;
+                return loaded;
             }
         };
-        serde_json::from_str(&text).unwrap_or_else(|e| {
-            tracing::warn!(
-                error = %e,
-                path = %path.display(),
-                "run_record_emitter: agentic run ledger is not valid JSON — starting empty \
-                 (run_seq restarts at 1 for every session it held)"
-            );
-            HashMap::new()
-        })
+        let entries: HashMap<String, JsonValue> = match serde_json::from_slice(&bytes) {
+            Ok(entries) => entries,
+            Err(e) => {
+                lost(&e);
+                loaded.damaged = true;
+                return loaded;
+            }
+        };
+        for (id, mut entry) in entries {
+            let seq = entry.get("seq").and_then(JsonValue::as_u64);
+            if let Some(seq) = seq.and_then(|seq| u32::try_from(seq).ok()) {
+                loaded.numbers.push((id.clone(), seq));
+            }
+            let run = AgenticRun::deserialize(&entry).or_else(|_| {
+                if let Some(fields) = entry.as_object_mut() {
+                    fields.remove("spawn");
+                }
+                AgenticRun::deserialize(&entry)
+            });
+            match run {
+                Ok(run) => {
+                    loaded.map.insert(id, run);
+                }
+                Err(e) => {
+                    tracing::warn!(session = %id, error = %e, "run_record_emitter: agentic run ledger entry skipped");
+                    loaded.damaged = true;
+                }
+            }
+        }
+        loaded
     }
 
     /// Write the whole ledger, atomically and durably ([`crate::fs_atomic`]: a
     /// synced temp file renamed over the target, with the Windows rename retry).
     /// A map that cannot be serialized writes NOTHING — an empty file would read
-    /// back as an empty ledger and restart every `run_seq` at 1.
+    /// back as an empty ledger and lose every run it held.
     fn persist(&self, map: &HashMap<String, AgenticRun>) {
         let Some(path) = self.path.as_ref() else {
             return;
@@ -757,7 +856,7 @@ impl AgenticRunLedger {
         }
     }
 
-    /// Open a new run for `ccsid`: `seq + 1` of the last recorded run, or 1.
+    /// Open a new run for `ccsid` under the counter's next number.
     /// When the last run is still OPEN and a previous process opened it, that
     /// run ended when the process stopped: it is closed first (`runner-stopped`
     /// at its last known activity) and returned so its end is emitted. With no
@@ -780,7 +879,7 @@ impl AgenticRunLedger {
             .as_ref()
             .filter(|r| r.closed_at.is_none() && r.opened_at < boot_ms)
             .map(|r| close_previous_process_run(r, boot_ms));
-        let seq = prev.as_ref().map(|r| r.seq).unwrap_or(0).saturating_add(1);
+        let seq = self.counter.next(ccsid, prev.as_ref().map_or(0, |r| r.seq));
         let run = AgenticRun {
             seq,
             opened_at: now_ms,
@@ -809,7 +908,7 @@ impl AgenticRunLedger {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let run = m.get_mut(ccsid).filter(|r| r.closed_at.is_some())?;
         *run = AgenticRun {
-            seq: run.seq.saturating_add(1),
+            seq: self.counter.next(ccsid, run.seq),
             opened_at: now_ms,
             last_seen_at: now_ms,
             closed_at: None,
@@ -910,7 +1009,7 @@ impl AgenticRunLedger {
     }
 
     #[cfg(test)]
-    fn get(&self, ccsid: &str) -> Option<AgenticRun> {
+    pub(crate) fn get(&self, ccsid: &str) -> Option<AgenticRun> {
         self.map.lock().ok()?.get(ccsid).cloned()
     }
 }
@@ -984,20 +1083,21 @@ pub fn agentic_ledger_path() -> PathBuf {
 
 impl RunRecordEmitter {
     /// Production constructor: gate 1 reads the real
-    /// `Settings.session_metadata_sync_enabled`; the agentic ledger is durable
-    /// at [`agentic_ledger_path`]. The outbox MUST be the `Arc` the `CoordSync`
-    /// drain reads.
+    /// `Settings.session_metadata_sync_enabled`. `ledger` is the durable one at
+    /// [`agentic_ledger_path`], on the counter the registry store draws from.
+    /// The outbox MUST be the `Arc` the `CoordSync` drain reads.
     pub fn new(
         outbox: Arc<OutboxWriter>,
         machine_id: Uuid,
         resolver: CoordSessionResolver,
+        ledger: AgenticRunLedger,
     ) -> Self {
         Self::with_parts(
             outbox,
             machine_id,
             resolver,
             Box::new(crate::settings::get_session_metadata_sync_enabled),
-            AgenticRunLedger::open(Some(agentic_ledger_path())),
+            ledger,
         )
     }
 
@@ -1021,6 +1121,17 @@ impl RunRecordEmitter {
         }
     }
 
+    /// The counter this emitter's runs are numbered by.
+    pub fn counter(&self) -> &Arc<RunSeqCounter> {
+        &self.ledger.counter
+    }
+
+    /// The sessions whose headless run this process opened and has not ended.
+    pub fn open_headless_runs(&self) -> Vec<String> {
+        let runs = self.ledger.current_open_runs(process_boot_ms());
+        runs.into_iter().map(|(session, _)| session).collect()
+    }
+
     /// Emit `event` for `rec`'s current run. A record with no counted run
     /// emits nothing. Never fails the caller.
     pub fn emit(&self, rec: &TerminalSessionRecord, event: RunEvent) {
@@ -1035,7 +1146,7 @@ impl RunRecordEmitter {
     }
 
     /// Agentic plane: a session registered with coord through the registrar
-    /// began a run. `seq` comes from the durable [`AgenticRunLedger`].
+    /// began a run.
     pub fn agentic_start(
         &self,
         claude_session_id: &str,
@@ -1368,6 +1479,14 @@ pub fn agentic_headless_start(session_id: &str, spawn: SpawnFacts, tenant_id: Op
     }
 }
 
+/// [`RunRecordEmitter::open_headless_runs`] of the installed emitter.
+pub fn open_headless_runs() -> Vec<String> {
+    GLOBAL
+        .get()
+        .map(|emitter| emitter.open_headless_runs())
+        .unwrap_or_default()
+}
+
 /// The tenant a headless launch in `workdir` is owned by, as the registrar
 /// would resolve it (workspace + repo, plan 2026-09-20 Phase 5) — carried on its
 /// run rows so the drain presents that tenant's credential. `None` when no
@@ -1459,6 +1578,10 @@ pub(crate) mod tests {
         }
     }
 
+    fn no_file() -> Arc<RunSeqCounter> {
+        Arc::new(RunSeqCounter::in_memory())
+    }
+
     pub(crate) fn emitter(
         gate_open: bool,
     ) -> (RunRecordEmitter, Arc<OutboxWriter>, tempfile::TempDir) {
@@ -1469,12 +1592,12 @@ pub(crate) mod tests {
             Uuid::new_v4(),
             Box::new(|_t: &str| None),
             Box::new(move || gate_open),
-            AgenticRunLedger::open(Some(dir.path().join("agentic.json"))),
+            AgenticRunLedger::open(Some(dir.path().join("agentic.json")), no_file()),
         );
         (em, outbox, dir)
     }
 
-    fn bodies(outbox: &OutboxWriter) -> Vec<JsonValue> {
+    pub(crate) fn bodies(outbox: &OutboxWriter) -> Vec<JsonValue> {
         outbox
             .pending()
             .unwrap()
@@ -1490,7 +1613,7 @@ pub(crate) mod tests {
     fn start_then_end_carries_the_store_timestamps_and_raw_close_reason() {
         let (em, outbox, _d) = emitter(true);
         let mut r = rec(SID);
-        assert!(begin_run_if_due(&mut r));
+        assert!(begin_run_if_due(&mut r, &RunSeqCounter::in_memory()));
         r.spawn = Some(
             SpawnFacts::new(SpawnOrigin::GateContinuation)
                 .gate_id(Some("g-1".into()))
@@ -1528,9 +1651,9 @@ pub(crate) mod tests {
     #[test]
     fn reopen_increments_run_seq_and_uses_the_reopen_time() {
         let mut r = rec(SID);
-        assert!(begin_run_if_due(&mut r));
+        assert!(begin_run_if_due(&mut r, &RunSeqCounter::in_memory()));
         assert!(
-            !begin_run_if_due(&mut r),
+            !begin_run_if_due(&mut r, &RunSeqCounter::in_memory()),
             "a counted interval is not re-counted"
         );
         r.state = "closed".to_string();
@@ -1539,7 +1662,7 @@ pub(crate) mod tests {
         r.state = "open".to_string();
         r.closed_at = None;
         r.run.note_opened(1_700_001_000_000);
-        assert!(begin_run_if_due(&mut r));
+        assert!(begin_run_if_due(&mut r, &RunSeqCounter::in_memory()));
         assert_eq!(r.run.seq, 2);
         let snap = RunSnapshot::from_record(&r, None).unwrap();
         assert_eq!(snap.started_at_ms, 1_700_001_000_000);
@@ -1549,7 +1672,7 @@ pub(crate) mod tests {
     fn an_unconfirmed_record_is_not_a_run() {
         let mut r = rec(SID);
         r.confirmed_at = None;
-        assert!(!begin_run_if_due(&mut r));
+        assert!(!begin_run_if_due(&mut r, &RunSeqCounter::in_memory()));
         assert!(RunSnapshot::from_record(&r, None).is_none());
         let (em, outbox, _d) = emitter(true);
         em.emit(&r, RunEvent::Start);
@@ -1560,7 +1683,7 @@ pub(crate) mod tests {
     fn debounces_an_identical_event_but_not_a_new_fact() {
         let (em, outbox, _d) = emitter(true);
         let mut r = rec(SID);
-        begin_run_if_due(&mut r);
+        begin_run_if_due(&mut r, &RunSeqCounter::in_memory());
         em.emit(&r, RunEvent::Start);
         r.last_seen_at += 5_000; // liveness churn is not material
         em.emit(&r, RunEvent::Start);
@@ -1577,7 +1700,7 @@ pub(crate) mod tests {
     fn gate_off_writes_nothing_on_either_plane() {
         let (em, outbox, _d) = emitter(false);
         let mut r = rec(SID);
-        begin_run_if_due(&mut r);
+        begin_run_if_due(&mut r, &RunSeqCounter::in_memory());
         em.emit(&r, RunEvent::Start);
         em.agentic_start(SID, None, None, None);
         em.agentic_end(SID, None);
@@ -1588,7 +1711,7 @@ pub(crate) mod tests {
     fn a_non_uuid_session_id_is_skipped() {
         let (em, outbox, _d) = emitter(true);
         let mut r = rec("not-a-uuid");
-        begin_run_if_due(&mut r);
+        begin_run_if_due(&mut r, &RunSeqCounter::in_memory());
         em.emit(&r, RunEvent::Start);
         assert!(outbox.pending().unwrap().is_empty());
     }
@@ -1596,7 +1719,7 @@ pub(crate) mod tests {
     #[test]
     fn an_end_with_no_close_time_is_not_sent() {
         let mut r = rec(SID);
-        begin_run_if_due(&mut r);
+        begin_run_if_due(&mut r, &RunSeqCounter::in_memory());
         let snap = RunSnapshot::from_record(&r, None).unwrap();
         assert!(run_record_body(&snap, RunEvent::End).is_none());
     }
@@ -1604,7 +1727,7 @@ pub(crate) mod tests {
     #[test]
     fn observed_binds_read_as_authoritative_and_absent_as_reconciled() {
         let mut r = rec(SID);
-        begin_run_if_due(&mut r);
+        begin_run_if_due(&mut r, &RunSeqCounter::in_memory());
         r.origin = Some(ORIGIN_OBSERVED.to_string());
         assert_eq!(
             RunSnapshot::from_record(&r, None).unwrap().bind_origin,
@@ -1615,51 +1738,6 @@ pub(crate) mod tests {
             RunSnapshot::from_record(&r, None).unwrap().bind_origin,
             Some(ORIGIN_RECONCILED)
         );
-    }
-
-    /// A lost ledger is loud and never fatal: a file that cannot be parsed
-    /// loads as empty (and the next write replaces it with a valid one), a
-    /// directory where the file should be reads as empty without a panic, and a
-    /// path that cannot be written keeps counting in memory.
-    #[test]
-    fn a_damaged_agentic_ledger_loads_empty_and_the_next_write_repairs_it() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("agentic.json");
-        std::fs::write(&path, b"{ not json").unwrap();
-        let ledger = AgenticRunLedger::open(Some(path.clone()));
-        assert!(
-            ledger.get(SID).is_none(),
-            "an unparseable ledger loads empty"
-        );
-        let (_, run) = ledger.open_run(SID, 1_700_000_000_000, 1_700_000_000_000, None, None);
-        assert_eq!(run.seq, 1);
-        // The write that followed replaced the damaged file with a valid one.
-        let reread = AgenticRunLedger::open(Some(path.clone()));
-        assert_eq!(
-            reread.get(SID).unwrap().seq,
-            1,
-            "the repaired file reads back"
-        );
-        // The write is a synced temp file renamed over the target: nothing else is left behind.
-        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(leftovers, vec!["agentic.json".to_string()]);
-
-        // A directory where the file should be: unreadable (not "missing") — empty, no panic.
-        let as_dir = dir.path().join("a-directory");
-        std::fs::create_dir(&as_dir).unwrap();
-        assert!(AgenticRunLedger::open(Some(as_dir)).get(SID).is_none());
-
-        // A parent that is a FILE: the write cannot land, the in-memory count still advances.
-        let blocked = dir.path().join("agentic.json").join("nested.json");
-        let ledger = AgenticRunLedger::open(Some(blocked));
-        let (_, first) = ledger.open_run(SID, 1_700_000_000_000, 1_700_000_000_000, None, None);
-        ledger.close_run(SID, 1_700_000_001_000);
-        ledger.save();
-        let (_, second) = ledger.open_run(SID, 1_700_000_002_000, 1_700_000_000_000, None, None);
-        assert_eq!((first.seq, second.seq), (1, 2));
     }
 
     /// The consent gate guards what LEAVES the box, not the ledger's own
@@ -1677,7 +1755,7 @@ pub(crate) mod tests {
             Uuid::new_v4(),
             Box::new(|_t: &str| None),
             Box::new(move || gate.load(std::sync::atomic::Ordering::Relaxed)),
-            AgenticRunLedger::open(None),
+            AgenticRunLedger::open(None, no_file()),
         );
         em.agentic_start(
             SID,
@@ -1729,7 +1807,7 @@ pub(crate) mod tests {
                 let _ = std::fs::copy(&files.0, &files.1);
                 true
             }),
-            AgenticRunLedger::open(Some(ledger.clone())),
+            AgenticRunLedger::open(Some(ledger.clone()), no_file()),
         );
         em.agentic_start(
             SID,
@@ -1742,7 +1820,7 @@ pub(crate) mod tests {
 
         let next_boot = Utc::now().timestamp_millis() + 1;
         let swept = |file| {
-            AgenticRunLedger::open(Some(file))
+            AgenticRunLedger::open(Some(file), no_file())
                 .end_previous_process_runs(next_boot)
                 .len()
         };
@@ -1757,12 +1835,12 @@ pub(crate) mod tests {
             Uuid::new_v4(),
             Box::new(|_t: &str| None),
             Box::new(|| true),
-            AgenticRunLedger::open(None),
+            AgenticRunLedger::open(None, no_file()),
         );
         (em, outbox)
     }
 
-    fn events(outbox: &OutboxWriter) -> Vec<(String, u64)> {
+    pub(crate) fn events(outbox: &OutboxWriter) -> Vec<(String, u64)> {
         bodies(outbox)
             .iter()
             .map(|b| {
@@ -1867,7 +1945,7 @@ pub(crate) mod tests {
                 machine,
                 Box::new(|_t: &str| None),
                 Box::new(|| true),
-                AgenticRunLedger::open(Some(path.clone())),
+                AgenticRunLedger::open(Some(path.clone()), no_file()),
             )
         };
         let em = mk();
@@ -1940,7 +2018,7 @@ pub(crate) mod tests {
             Uuid::new_v4(),
             Box::new(|_t: &str| None),
             Box::new(|| true),
-            AgenticRunLedger::open(Some(path.clone())),
+            AgenticRunLedger::open(Some(path.clone()), no_file()),
         );
         // A re-registration ends the stale run first, then starts run 2.
         em.agentic_start(SID, None, None, None);
@@ -1988,7 +2066,7 @@ pub(crate) mod tests {
     fn a_long_run_refreshes_last_seen_once_per_cadence() {
         let (em, outbox, _d) = emitter(true);
         let mut r = rec(SID);
-        begin_run_if_due(&mut r);
+        begin_run_if_due(&mut r, &RunSeqCounter::in_memory());
         r.spawn = Some(SpawnFacts::new(SpawnOrigin::Steward));
         assert!(claim_start(&mut r, false));
         let t0 = Utc::now().timestamp_millis();
@@ -2043,10 +2121,10 @@ pub(crate) mod tests {
                     a.fetch_add(1, Relaxed);
                     consent
                 }),
-                AgenticRunLedger::open(None),
+                AgenticRunLedger::open(None, no_file()),
             );
             let mut r = rec(SID);
-            begin_run_if_due(&mut r);
+            begin_run_if_due(&mut r, &RunSeqCounter::in_memory());
             r.run.start_emitted = true;
             let t0 = Utc::now().timestamp_millis();
             let mut tick = |n: i64| {
@@ -2111,7 +2189,7 @@ pub(crate) mod tests {
         // A non-uuid id: its body can never be built, so nothing is recorded
         // as emitted for it.
         let mut r = rec("not-a-uuid");
-        begin_run_if_due(&mut r);
+        begin_run_if_due(&mut r, &RunSeqCounter::in_memory());
         r.run.start_emitted = true;
         let t0 = Utc::now().timestamp_millis();
         let snap = RunSnapshot::from_record(&r, None).unwrap();
@@ -2151,14 +2229,24 @@ pub(crate) mod tests {
             r
         };
         let mut pending = mk(true);
-        assert!(begin_next_interval(&mut pending, boot + 2, boot));
+        assert!(begin_next_interval(
+            &mut pending,
+            boot + 2,
+            boot,
+            &no_file()
+        ));
         assert_eq!(
             pending.spawn.as_ref().map(|f| f.spawn_origin),
             Some(SpawnOrigin::BootResume)
         );
         assert_eq!(pending.spawn.unwrap().gate_id.as_deref(), Some("g"));
         let mut settled = mk(false);
-        assert!(begin_next_interval(&mut settled, boot + 2, boot));
+        assert!(begin_next_interval(
+            &mut settled,
+            boot + 2,
+            boot,
+            &no_file()
+        ));
         assert!(
             settled.spawn.is_none(),
             "a failed restore no longer pending: fresh facts"
@@ -2183,7 +2271,7 @@ pub(crate) mod tests {
             assert_eq!(wire_close_reason(bad), "other", "{bad:?}");
         }
         let mut r = rec(SID);
-        begin_run_if_due(&mut r);
+        begin_run_if_due(&mut r, &RunSeqCounter::in_memory());
         r.state = "closed".to_string();
         r.closed_at = Some(1_700_000_900_000);
         r.close_reason = Some("orchestration dispatch could not bind the worker".to_string());
@@ -2202,7 +2290,7 @@ pub(crate) mod tests {
         let agent = Uuid::new_v4();
         let coord_session = Uuid::new_v4();
         let mut r = rec(SID);
-        begin_run_if_due(&mut r);
+        begin_run_if_due(&mut r, &RunSeqCounter::in_memory());
         r.spawn = Some(
             SpawnFacts::new(SpawnOrigin::GateContinuation)
                 .gate_id(Some(gate.to_string()))
@@ -2275,7 +2363,7 @@ pub(crate) mod tests {
         let (em, outbox, _d) = emitter(true);
         let mut r = rec(SID);
         r.tenant_id = Some("4f8c1c1e-1111-4222-8333-444455556666".to_string());
-        begin_run_if_due(&mut r);
+        begin_run_if_due(&mut r, &RunSeqCounter::in_memory());
         em.emit(&r, RunEvent::Start);
         let row = &outbox.pending().unwrap()[0];
         assert_eq!(
@@ -2291,7 +2379,8 @@ pub(crate) mod tests {
 
     fn store_with_emitter() -> (SessionLifecycleStore, Arc<OutboxWriter>, tempfile::TempDir) {
         let (em, outbox, dir) = emitter(true);
-        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).unwrap();
+        let path = dir.path().join("terminal-sessions.json");
+        let store = SessionLifecycleStore::open_with_counter(path, em.counter().clone()).unwrap();
         store.attach_run_record_emitter(Arc::new(em));
         (store, outbox, dir)
     }
@@ -2709,7 +2798,7 @@ pub(crate) mod tests {
         let mut m = HashMap::new();
         m.insert(SID.to_string(), r);
         std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
-        let store = SessionLifecycleStore::open(&path).unwrap();
+        let store = SessionLifecycleStore::open_with_counter(&path, em.counter().clone()).unwrap();
         store.attach_run_record_emitter(Arc::new(em));
         // The liveness poll finds it dead long after this process booted.
         store.record_close(SID, "poll-dead");
@@ -2768,7 +2857,7 @@ pub(crate) mod tests {
         let mut m = HashMap::new();
         m.insert(SID.to_string(), r);
         std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
-        let store = SessionLifecycleStore::open(&path).unwrap();
+        let store = SessionLifecycleStore::open_with_counter(&path, em.counter().clone()).unwrap();
         store.attach_run_record_emitter(Arc::new(em));
         (store, outbox, dir)
     }
