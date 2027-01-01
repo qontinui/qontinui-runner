@@ -165,7 +165,15 @@ __fleet_script_init() {
   if [ -n "$__fleet_gc" ]; then
     __fleet_gc="${__fleet_gc%/}"      # <checkout>/.git
     __fleet_gc="${__fleet_gc%/*}"     # <checkout>
-    __FLEET_GIT_ROOT="${__fleet_gc%/*}"
+    # The checkout IS the workspace root when it holds the config checkout (a
+    # workspace root that is its own git repo); otherwise its parent is. Plain
+    # parent-of-checkout landed one level too high there (plan
+    # 2026-11-02-gate-and-policy-loopback-sweeps-skip-a-stdio-shim-door, Phase 2).
+    # The test is the checkout's own .git, never the bare directory: a repo
+    # can TRACK a docs-only directory of that name, and a -d test resolved
+    # ROOT to that repo itself.
+    if [ -e "$__fleet_gc/qontinui-claude-config/.git" ]; then __FLEET_GIT_ROOT="$__fleet_gc"
+    else __FLEET_GIT_ROOT="${__fleet_gc%/*}"; fi
   fi
   unset __fleet_gc
   return 0
@@ -1087,7 +1095,14 @@ if [[ -z "$ROOT" ]]; then
     [[ -n "$GC" ]] || continue
     GC="$(cd "$anchor" 2>/dev/null && cd "$GC" 2>/dev/null && pwd)" || continue
     [[ -n "$GC" ]] || continue
-    ROOT="$(dirname "$(dirname "$GC")")"
+    # The MAIN checkout is the workspace root itself when it holds
+    # the config checkout (a workspace root that is its own git repo);
+    # otherwise the root is its parent -- the /gate Step-2 rule.
+    # The test is the checkout's own .git, never the bare directory: a repo
+    # can TRACK a docs-only directory of that name, and a -d test resolved
+    # ROOT to that repo itself.
+    GC="$(dirname "$GC")"
+    if [[ -e "$GC/qontinui-claude-config/.git" ]]; then ROOT="$GC"; else ROOT="$(dirname "$GC")"; fi
     break
   done
 fi

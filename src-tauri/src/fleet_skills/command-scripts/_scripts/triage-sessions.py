@@ -19,7 +19,10 @@ names are read from the runner webview's page list; a name no tab carries is
 refused (exit 2) rather than skipped, as is a blank name, and an unreadable
 page list for the runner on --port is UNKNOWN (exit 3). With --only as well, a terminal must satisfy both. With --act the steps run in this order:
 
-  close   close-finished-sessions.py --close: closes that script's CLOSABLE
+  close   On a runner that decides about its finished sessions itself
+          (GET /sessions/closing), runner-closing.py: its list and, with --act,
+          the closes it agrees to. On an older one
+          close-finished-sessions.py --close: closes that script's CLOSABLE
           tabs, FINISHED (a session coord reads finished) and EXITED-FINISHED,
           each re-screened and read back by that script. The report predicts
           from the same set, read off the same screen. Then, in every mode,
@@ -182,6 +185,9 @@ def ready_to_type(tid, idle_min, cooldown_h, own, want="STOPPED"):
     prep, prep_text = cfs.prepare_status()
     if prep != "clear":
         return False, f"re-screen: {prep_text}", tx
+    refused = nss.runner_refusal(tid)
+    if refused:
+        return False, f"re-screen: {refused}", tx
     # submit-prompt pastes onto whatever the input box holds, so a draft typed
     # during the re-screen must not ride along. The replay wraps at the pane's
     # width, as the screen's does, or a Windows idle prompt reads as a draft.
@@ -438,7 +444,8 @@ def choose_wait(tid, where=None, settle_s=8):
     automatically" option, by its text. Returns (state, message):
     "closed"   the menu is no longer open; nothing typed.
     "unread"   the screen could not be read; nothing typed.
-    "held"     a restart prepare is in force; nothing typed.
+    "held"     a restart prepare is in force, or the runner's list keeps
+               the tab; nothing typed.
     "armed"    the menu shows Claude's auto-resume already armed ("Don't
                continue automatically"); nothing typed, and nothing may be.
     "fallback" no single wait row on the screen read just before the key;
@@ -449,11 +456,12 @@ def choose_wait(tid, where=None, settle_s=8):
                read (a dialog queued behind the menu can take the screen:
                measured 2026-11-14, a subagent's permission prompt).
     "failed"   the digit went in and the menu is still open.
-    The prepare read comes first, so the screen read is the last read before
-    the key (ready_to_type's rule). One key at most, never a second: a second
+    The prepare read and the runner's list come first, so the screen read is the
+    last read before the key (ready_to_type's rule). One key at most, never a second: a second
     digit lands in whatever dialog the menu uncovered. `where`, when given, has
     its "step" set to name the key just before it is sent."""
     prep, prep_text = cfs.prepare_status()
+    refused = nss.runner_refusal(tid) if prep == "clear" else None
     text = screen_text(tid, chars=None)
     if text is None:
         return "unread", "its screen could not be read, so nothing was typed"
@@ -461,6 +469,8 @@ def choose_wait(tid, where=None, settle_s=8):
         return "closed", "its usage-limit menu is no longer open"
     if prep != "clear":
         return "held", f"its usage-limit menu was left open because a restart prepare is in force ({prep_text})"
+    if refused:
+        return "held", f"its usage-limit menu was left open: {refused}"
     if wait_armed(text):
         return "armed", ("its menu shows Claude's auto-resume already armed ('Don't continue automatically'); "
                          "nothing typed, since an Esc would cancel it")
@@ -674,13 +684,16 @@ def hand_off_limited(targets, a, own, outcomes=None):
         try:
             clear = cfs.prepare_status()[0] == "clear"
             text = screen_text(tid, chars=None) or ""
-            if clear and limit_menu_open(text) and not wait_armed(text) and not headroom:
-                where["step"] = "the account-usage read"
-                headroom.append(account_headroom())
-                # The probe took time: the prepare, then the look, again, so both are
-                # current and the look is the last read before this pane's key.
+            if clear and limit_menu_open(text) and not wait_armed(text):
+                if not headroom:
+                    where["step"] = "the account-usage read"
+                    headroom.append(account_headroom())
+                # The probe took time, and so does the runner's list: a tab that list
+                # keeps a prompt out of gets no key, and ready_to_type refuses its row
+                # in pass 3. Then the look again, as the last read before this pane's key.
+                where["step"] = "the runner's list of finished sessions"
+                clear = cfs.prepare_status()[0] == "clear" and not nss.runner_refusal(tid)
                 where["step"] = "the look for an open usage-limit menu"
-                clear = cfs.prepare_status()[0] == "clear"
                 text = screen_text(tid, chars=None) or ""
             if wait_armed(text):  # Claude waits for the reset by itself; an Esc would cancel that
                 end_wait_row(r, "waiting", "Claude's auto-resume is already armed on this pane (its limit-wait "
@@ -1459,14 +1472,14 @@ def would_close(res, ready_err=None):
 
 def list_custody(res):
     """Print, for the operator, each row the close screen read CUSTODY: finished,
-    but its directory is not a linked worktree (a primary checkout, the workspace
-    root, no repository) or could not be read (served finished-criteria condition
-    3). No step closes or nudges such a row, so the close step names every one,
+    but its directory is not a linked worktree (a primary checkout, or no
+    repository without the runner's proof that its recorded trees are clean) or
+    could not be read (served finished-criteria condition 3). No step closes or nudges such a row, so the close step names every one,
     as the nudge step names STUCK, in report and act mode alike."""
     for r in res:
         if r["screen"] == "CUSTODY":
             why = next((x for x in r.get("reasons") or [] if x.startswith("custody")), "; ".join(r.get("reasons") or []))
-            print(f"  CUSTODY      {r['terminalId'][:8]}  {r['tab']:<14.14}  {r['name'][:50]} - {why[:160]}; "
+            print(f"  CUSTODY      {r['terminalId'][:8]}  {r['tab']:<14.14}  {r['name'][:50]} - {why[:300]}; "
                   "for the operator")
 
 
@@ -1502,6 +1515,22 @@ def layout_argv(a, pages, res, skip, ready_err=None):
             + (["--assume-closed", ",".join(closing)] if closing else []) + (["--port", a.port] if a.port else []))
 
 
+def runner_closes(a):
+    """The close step on a runner that decides about its finished sessions
+    itself: runner-closing.py, which prints the runner's list and, with --act,
+    asks it to close. Returns whether that helper failed, or None on an older
+    runner, where this script's own close step runs. A runner that gives no
+    usable answer is not an older one: the helper says so and closes nothing."""
+    if nss.runner_list().state == nss.runner_closing.OLDER:
+        return None
+    print("\n== close (the runner decides)")
+    argv = ["--close", *PASS.rows_out("close")] if a.act else []
+    code, _ = run_helper("runner-closing.py", argv + (["--only", a.only] if a.only else [])
+                         + (["--port", a.port] if a.port else []))
+    PASS.step("close", by="runner", exit=code)
+    return code not in (0, 5)  # 5: none of the terminals under --only is on the runner's list
+
+
 def close_argv(a, rows_out=()):
     """The close step's argv for close-finished-sessions.py. The selftest parses
     it with that script's own parser (cfs.build_parser), so a flag the helper
@@ -1512,7 +1541,8 @@ def close_argv(a, rows_out=()):
 # Everything this script calls on its two imported siblings. The selftest
 # checks they still exist, so a rename there fails CI here rather than at the
 # first --act run.
-USES_NSS = ("judge", "row_facts", "screen", "external_signals", "STOPPED_FROM")
+USES_NSS = ("judge", "row_facts", "runner_closing", "runner_list", "runner_refusal", "screen", "external_signals",
+            "STOPPED_FROM")
 USES_CFS = ("API", "ANSI_RE", "CLOSABLE", "print_stranded", "EnvelopeUnknown", "READ_ERRORS", "build_parser", "classify", "codes_of",
             "git_rev_parse_dirs", "live_session_ids", "load", "open_rows", "output_moving", "page_names",
             "prepare_status", "proc_facts", "proc_table", "prompt_state", "raw_tail", "read", "readiness",
@@ -1534,10 +1564,10 @@ def selftest_prepare_hold():
         def __getattr__(self, _name):
             return lambda *a, **k: []
     keys_g = ("PASS", "run_helper", "hand_off_limited", "name_sessions", "aftercare", "custom_title", "screen_text",
-              "write_keys", "ready_to_type", "limit_menu_open")
+              "write_keys", "ready_to_type", "limit_menu_open", "account_headroom")
     keys_cfs = ("prepare_status", "terminals", "open_rows", "transcript_facts", "readiness", "classify", "proc_table",
                 "output_moving", "raw_tail")
-    keys_nss = ("screen", "external_signals", "judge", "row_facts")
+    keys_nss = ("screen", "external_signals", "judge", "row_facts", "runner_refusal")
     saved_g = {k: g[k] for k in keys_g}
     saved_cfs = {k: getattr(cfs, k) for k in keys_cfs}
     saved_nss = {k: getattr(nss, k) for k in keys_nss}
@@ -1586,6 +1616,16 @@ def selftest_prepare_hold():
             if ok or "held text" not in msg:
                 print(f"FAIL ready_to_type({want}) under a mid-run prepare: {ok} {msg!r}")
                 failures += 1
+        # So does the runner's own list, read at that moment.
+        cfs.prepare_status = lambda: ("clear", "")
+        nss.runner_refusal = lambda tid: f"the runner closes {tid} next"
+        for want in ("STOPPED", "LIMITED"):
+            nss.judge = lambda *a, want=want: (want, [])
+            ok, msg, _ = ready_to_type("t1", 0, 48, "", want=want)
+            if ok or "the runner closes t1 next" not in msg:
+                print(f"FAIL ready_to_type({want}) against the runner's list: {ok} {msg!r}")
+                failures += 1
+        cfs.prepare_status = lambda: ("held", "held text")
         # No key reaches a pane under a prepare: not the redirect's survey key,
         # and not the Esc the limit step sends to an open menu.
         keys = []
@@ -1612,6 +1652,17 @@ def selftest_prepare_hold():
         if keys:
             print(f"FAIL hand_off_limited sent keys under a prepare: {keys}")
             failures += 1
+        # Nor into a tab the runner's own list keeps a prompt out of, with an account left or none.
+        cfs.prepare_status = lambda: ("clear", "")
+        nss.runner_refusal = lambda tid: f"the runner closes {tid} next"
+        for headroom in (True, False):
+            g["account_headroom"] = lambda headroom=headroom: headroom
+            outcomes = {}
+            with contextlib.redirect_stdout(io.StringIO()):
+                saved_g["hand_off_limited"]([limited], argparse.Namespace(idle_min=0, cooldown_hours=48), "", outcomes)
+            if keys or list(outcomes.values()) != ["skipped"]:
+                print(f"FAIL hand_off_limited against the runner's list (headroom {headroom}): keys {keys}, {outcomes}")
+                failures += 1
     finally:
         sys.argv = saved_argv
         g.update(saved_g)
@@ -1776,7 +1827,7 @@ def selftest_wait_option():
     # verdict read back. The screen after the key: the banner, nothing, a menu still open, a dialog.
     g = globals()
     saved = {k: g[k] for k in ("screen_text", "write_keys", "time")}
-    saved_prep = cfs.prepare_status
+    saved_prep, saved_refusal = cfs.prepare_status, nss.runner_refusal
     banner = "Usage limit reached · continuing automatically at Nov 15, 4pm · esc to cancel\r❯ "
     dialog = "Do you want to proceed?\r❯1. Yes\r2. No\r\rEsc to cancel · Tab to amend"  # MEASURED, 6cbe5e90
     runs = [("banner", WAIT_MENU_JOINED, WAIT_MENU_JOINED + "\r" + banner, ("clear", ""), "waiting", [b"2"]),
@@ -1785,6 +1836,7 @@ def selftest_wait_option():
             ("narrow", WAIT_MENU_NARROW, WAIT_MENU_NARROW, ("clear", ""), "fallback", []),
             ("already armed", q + "2. Don't continue automatically\r" + h, banner, ("clear", ""), "armed", []),
             ("held by a prepare", WAIT_MENU_JOINED, banner, ("preparing", "p"), "held", []),
+            ("a tab the runner's list keeps a prompt out of", WAIT_MENU_JOINED, banner, ("clear", ""), "held", []),
             ("menu gone", "❯ ", "❯ ", ("clear", ""), "closed", []),
             ("screen unreadable", None, None, ("clear", ""), "unread", []),
             ("an old banner before the answered menu", banner + "\r" + WAIT_MENU_JOINED,
@@ -1798,13 +1850,14 @@ def selftest_wait_option():
             g["write_keys"] = lambda tid, k, keyed=keyed: keyed.append(k)
             g["time"] = FakeClock()
             cfs.prepare_status = lambda prep=prep: prep
+            nss.runner_refusal = lambda tid, name=name: "the runner closes it next" if "runner's list" in name else None
             got = choose_wait("t", {})[0]
             if got != want or keyed != keys:
                 bad.append(f"choose_wait, {name}: {got!r} with keys {keyed}; want {want!r} with {keys}")
     finally:
         for k, v in saved.items():
             g[k] = v
-        cfs.prepare_status = saved_prep
+        cfs.prepare_status, nss.runner_refusal = saved_prep, saved_refusal
     for line in bad:
         print(f"FAIL wait option: {line}")
     return len(bad), len(cases) + len(reads) + 1 + len(runs)
@@ -1846,6 +1899,8 @@ def typing_steps_held(prep, skip):
 
 
 def selftest():
+    # No case reads a real runner: to every one of them it is an older one.
+    nss.runner_list = lambda: nss.runner_closing.Answer(nss.runner_closing.OLDER, why="selftest")
     failures = 0
     for prep, skip, want in (("held", set(), ["limit", "name", "nudge"]), ("held", {"name"}, ["limit", "nudge"]),
                              ("clear", set(), []), ("unknown", set(), [])):
@@ -1981,6 +2036,8 @@ def selftest():
     failures += step_failures
     close_failures, close_rows, close_argvs, listings = selftest_close_step()
     failures += close_failures
+    runner_failures, runner_cells = selftest_runner_closes()
+    failures += runner_failures
     watch_failures, watch_cells = watch_selftest()
     failures += watch_failures
     reply_failures, reply_cells = reply_selftest()
@@ -2046,6 +2103,7 @@ def selftest():
     print(f"selftest: {len(cases)} name cases, {len(modes)} mode cases, {len(holds)} hold cases, "
           f"{len(reads)} dial reads, {len(sessions) + 1} session holds, {steps} name-step runs, "
           f"{len(tabs)} tab cases, {close_rows} close-prediction rows, {close_argvs} close-argv parses, "
+          f"{runner_cells} runner-decides cells, "
           f"{listings} listing checks (custody x2, held section, nudge x2), {watch_cells} watch cells, {reply_cells} reply/merge cells, {width_cells} prompt-width cells, "
           f"{wait_cells} wait-option cells, {pin}, {failures} failure(s)")
     return 1 if failures else 0
@@ -2436,7 +2494,7 @@ def selftest_close_step():
     txs = {f"s-{tid}": tx for tid, _, _, _, tx, _ in table}
     stubs = {"proc_facts": lambda tbl, pid, windows=None: ([11], [], []),
              "live_session_ids": lambda claudes: set(txs), "raw_tail": lambda tid, chars=30000: "screen",
-             "running_turn": lambda text: False, "prompt_state": lambda raw, *, cols: ("empty", ""),
+             "running_evidence": lambda text: None, "prompt_state": lambda raw, *, cols: ("empty", ""),
              "transcript_facts": lambda row: dict(txs[row["claudeSessionId"]]),
              "git_rev_parse_dirs": cfs.fake_git_dirs}  # the custody probe: no git runs
     saved_cfs = {k: getattr(cfs, k) for k in list(stubs) + ["terminals", "open_rows", "prepare_status", "API"]}
@@ -2569,6 +2627,75 @@ def selftest_close_step():
             setattr(cfs, k, v)
     failures += layout_step_selftest(res)
     return failures, len(table), len(argvs), 5
+
+
+def selftest_runner_closes():
+    """The close step by who decides, through main() with every door stubbed:
+    which helper runs and with what, that this script's own close step (its rule
+    and its would-close prediction) then stays out, and what the helper's exit
+    code does to the pass. (failures, cells)"""
+    import contextlib
+    import io
+    g = globals()
+    rc = nss.runner_closing
+    spec = importlib.util.spec_from_file_location("runner_closing_cli", os.path.join(_here, "runner-closing.py"))
+    helper = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(helper)
+    row = {"terminalId": "f1", "verdict": "FINISHED", "screen": "FINISHED", "tab": "t", "name": "n", "reasons": []}
+    saved_g = {k: g[k] for k in ("PASS", "run_helper")}
+    saved_cfs = {k: getattr(cfs, k) for k in ("terminals", "open_rows", "prepare_status", "API")}
+    saved_nss = {k: getattr(nss, k) for k in ("screen", "runner_list")}
+    saved_argv = sys.argv
+
+    class Recorder:
+        def rows_out(self, _step):
+            return ["--rows-out", "r"]
+
+        def __getattr__(self, _name):
+            return lambda *a, **k: None
+    cells = [  # who answers, the flags, the helper's exit code -> the close helper, its argv, the pass's exit code
+        (rc.ANSWERED, ["--act", "--only", "f", "--port", "9"], 0, "runner-closing.py",
+         ["--close", "--rows-out", "r", "--only", "f", "--port", "9"], 0),
+        (rc.ANSWERED, [], 0, "runner-closing.py", [], 0),
+        (rc.ANSWERED, ["--act"], 1, "runner-closing.py", ["--close", "--rows-out", "r"], 1),
+        (rc.ANSWERED, ["--act", "--only", "f"], 5, "runner-closing.py",
+         ["--close", "--rows-out", "r", "--only", "f"], 0),
+        (rc.UNREAD, ["--act"], 3, "runner-closing.py", ["--close", "--rows-out", "r"], 1),
+        (rc.OLDER, ["--act"], 0, "close-finished-sessions.py", ["--close", "--idle-min", "15", "--rows-out", "r"], 0),
+        (rc.ANSWERED, ["--act", "--skip", "close,limit,name,nudge"], 0, None, None, 0),
+    ]
+    failures = 0
+    try:
+        g["PASS"], cfs.terminals, cfs.open_rows = Recorder(), lambda: [{"id": "f1", "pageId": "p"}], lambda: {}
+        cfs.prepare_status = lambda: ("clear", "")
+        nss.screen = lambda *a, **k: ([dict(row)], [], None)
+        for state, flags, code, want_script, want_argv, want_exit in cells:
+            nss.runner_list = lambda state=state: rc.Answer(state)
+            ran = {}
+
+            def run(script, args, ran=ran, code=code):
+                ran[script] = list(args)
+                return (0 if script == "runner-layout.py" else code), ""
+            g["run_helper"] = run
+            sys.argv = ["triage-sessions.py", "--skip", "limit,name,nudge", *flags]
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                got_exit = main()
+            layout = ran.pop("runner-layout.py", None)
+            want = {want_script: want_argv} if want_script else {}
+            if ran != want or got_exit != want_exit or layout is None or \
+                    (want_script != "close-finished-sessions.py" and "--assume-closed" in layout):
+                print(f"FAIL close step on a runner that is {state} under {flags}: ran {ran}, layout {layout}, exit "
+                      f"{got_exit}; want {want}, exit {want_exit}: {out.getvalue()!r}")
+                failures += 1
+            if want_script == "runner-closing.py":
+                helper.build_parser().parse_args(want_argv)  # exits on a flag that the helper does not take
+    finally:
+        sys.argv = saved_argv
+        g.update(saved_g)
+        for mod, saved in ((cfs, saved_cfs), (nss, saved_nss)):
+            for k, v in saved.items():
+                setattr(mod, k, v)
+    return failures, len(cells)
 
 
 def layout_step_selftest(res):
@@ -2872,6 +2999,18 @@ def watch_selftest():
                 bad.append(f"never resolves, {step}: watch rows {rows}, exit {rc}, redirected {redirects}: {lines}")
             if step == "limit" and outcomes != {quiet: "sent_unconfirmed", asked: "sent_unconfirmed"}:
                 bad.append(f"never resolves, limit: outcomes {outcomes}, want both sent_unconfirmed")
+        # Plan 2026-11-21-triage-sessions-watch-misses-a-spinner-drawn-without-esc-to-interrupt-and-closeout-grammar-admits-unfinished-work,
+        # Phase 1: a nudged pane whose running spinner carries no `esc to interrupt` hint reads WORKING, not
+        # PENDING, and the pass exits 0. SYNTHESIZED screen: repaint fragments, the counter, then the chrome.
+        cells += 1
+        bare = "h0000001-nohint"
+        hintless = ("\u273bWorking\u2026\u2736\n\u273dWorking\u2026 (1m 14s \u00b7 \u21932.0k tokens)\n"
+                    "\u276f \n  \u23f5\u23f5 bypass permissions on (shift+tab to cycle)\n")
+        rc, text, reads, looked, typed, keyed, _ = act(
+            "nudge", screen_rows("STOPPED", [(bare, "s-bare")]), listed=[bare], registry={bare: "s-bare"},
+            screens={bare: hintless}, sends=[(bare, "NUDGED")])
+        if watch_rows(text) != {bare[:8]: ["WORKING"]} or rc:
+            bad.append(f"a hint-less running spinner: watch rows {watch_rows(text)}, exit {rc}; want WORKING, exit 0")
         # A look whose read raises (a torn body, which raw_tail does not catch)
         # keeps the pane for the next sweep and never ends the others' watch;
         # a pane whose every look fails reads PENDING, naming the failure.
@@ -3331,8 +3470,14 @@ def reply_selftest():
     cells += 1
     if UNKNOWN_NEXT_MOVE in wide[-600:]:
         bad.append("the wide fixture must put the reply outside the last 600 characters")
+    # Plan 2026-11-21-triage-sessions-watch-misses-a-spinner-drawn-without-esc-to-interrupt-and-closeout-grammar-admits-unfinished-work,
+    # Phase 1: a running spinner drawn WITHOUT the `esc to interrupt` hint in the read window (measured: that
+    # plan's Finding 1). SYNTHESIZED: before the reply it is stale; after it, the turn is running.
+    nohint = "✽Working… (1m 14s · ↓2.0k tokens)\n"
+    stale_nohint = "✻ Worked for 2m 3s\n" + nohint + "\n❯ /next-move\n  ⎿  " + UNKNOWN_NEXT_MOVE + "\n" + chrome
     for text, want in ((stale, False), (stale + "✢ Thinking… (esc to interrupt)\n", True),
-                       ("✢ Thinking… (esc to interrupt)\n", True)):
+                       ("✢ Thinking… (esc to interrupt)\n", True), (stale_nohint, False),
+                       (stale_nohint + nohint, True), (nohint, True)):
         cells += 1
         if running_now(text) != want:
             bad.append(f"running_now({text[-50:]!r}) = {running_now(text)}, want {want}")
@@ -3413,7 +3558,7 @@ def width_selftest():
     tid, real_wrap = term["id"], cfs.wrap_cols
     keys_cfs = ("API", "terminals", "readiness", "open_rows", "classify", "proc_table", "transcript_facts",
                 "output_moving", "prepare_status", "raw_tail", "wrap_cols")
-    keys_nss = ("external_signals", "judge", "row_facts")
+    keys_nss = ("external_signals", "judge", "row_facts", "runner_refusal")
     keys_g = ("screen_text", "submit", "write_keys", "time")
     saved_cfs = {k: getattr(cfs, k) for k in keys_cfs}
     saved_nss = {k: getattr(nss, k) for k in keys_nss}
@@ -3434,6 +3579,7 @@ def width_selftest():
         nss.external_signals = lambda *a, **k: None
         nss.row_facts = lambda *a: {}
         nss.judge = lambda *a: ("STOPPED", [])
+        nss.runner_refusal = lambda tid: None
         g["screen_text"] = lambda tid, chars=3000: "\u276f /next-move\n  " + UNKNOWN_NEXT_MOVE + "\n"
         g["submit"] = lambda tid, message: typed.append((tid, message)) or (True, "")
         g["write_keys"] = lambda tid, keys: bad.append(f"a width cell wrote {keys!r} into {tid}")
@@ -3582,6 +3728,10 @@ def main():
         skip.add(step)
 
     failed = 0
+    by_runner = None if "close" in skip else runner_closes(a)
+    if by_runner is not None:
+        failed += by_runner
+        skip.add("close")  # the step below is an older runner's
     if "close" not in skip:
         # The prediction is the closer's own: the close screen's verdict against its CLOSABLE set.
         closable = would_close(res, ready_err)

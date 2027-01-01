@@ -15,7 +15,9 @@ runner serves none), is reported and never closed. A finish is read by
 finish_state, the one rule nudge-stopped-sessions.py reads too: any turn after
 it reopens it (REVIVED), and a finish its own final message contradicts is
 CONTRADICTED. A finished session whose directory is not a linked worktree is
-CUSTODY (finished-criteria condition 3), never closed. So is one whose runner serves a `windDown.custody`
+CUSTODY (finished-criteria condition 3), never closed, with one exception: a
+directory in no repository, where the runner proved every tree the session
+recorded clean (custody_proven_by_runner). So is one whose runner serves a `windDown.custody`
 or `windDown.obligations` view that is not clean / not watched: those are the two halves of `closeable`
 the runner's finished_close arm judges (plan 2026-10-18-a-finished-session-is-safe-to-close-when-nothing-
 lives-only-in-it-and-coord-owns-whether-its-watchers-work, Phase 6), and this script reads them rather than
@@ -340,14 +342,14 @@ def _drop_safe_label(m):
                 or (sep and SAFE_REPORT_LINE.match(report)
                     and not (ZERO_CHECKED.search(report) and not NO_TREES.search(report))))
     # The rest of the line must not take it back ("Safe to close? Safe to close. Not really though.").
-    full_yes = full_yes and not (hedged(rest) or neg_hits(rest))
+    full_yes = full_yes and not (hedged(rest) or neg_hits(rest, fact_text=False))
     # Answered in place by a ZERO-tree report the grammar does not list ("- 0 trees: this session edited no files"):
     # the label goes only when nothing on the rest of the line hedges, promises, names work still owed or names
     # local state ("2 local commits", "3 commits ahead").
     zero = re.match(r"\**(?:[ \t]*[:\u2014\u2013]|[ \t]+-)[ \t]+0 (?:repository )?(?:trees?|worktrees?)"
                     r"(?: \w+)?[ \t]*[:,;]", rest)
     answered = (zero
-                and not (hedged(rest) or neg_hits(rest) or promise_hits(rest) or OWED_WORDS.search(rest))
+                and not (hedged(rest) or neg_hits(rest, fact_text=False) or promise_hits(rest) or OWED_WORDS.search(rest))
                 and _benign_rest(unnegated(rest)))  # and, by construction, nothing but clean-state reporting
     # Answered in place by ANY report after a spaced separator that the grammar does not list ("- Safe to close?
     # SAFE TO CLOSE - 2 trees reviewed, nothing only on disk."): it reads like the colon form - the label goes, for
@@ -356,7 +358,7 @@ def _drop_safe_label(m):
     # is open.") keeps its `?` and vetoes. A ZERO-tree report is `answered`'s alone, whose clause grammar is
     # stricter. Plan 2026-11-07-triage-sessions-ten-gaps-from-an-every-page-act-run, Phase 4.
     reported = (not zero and re.match(r"\**(?:[ \t]*[:=—–]|[ \t]+-)[ \t]+\S", rest)
-                and not (hedged(rest) or neg_hits(rest) or promise_hits(rest) or OWED_WORDS.search(rest)))
+                and not (hedged(rest) or neg_hits(rest, fact_text=False) or promise_hits(rest) or OWED_WORDS.search(rest)))
     return m.group(1) + m.group(2) + rest if full_yes or answered or reported else m.group(0)
 
 
@@ -419,7 +421,7 @@ def safe_to_close(text):
             # The bare headline, or "Safe to close." on its own line: the line
             # after it must not take it back ("But first: approve #12").
             following = next((ln for ln in text[m.end():].split("\n")[1:] if ln.strip()), "")
-            if hedged(following) or neg_hits(following):
+            if hedged(following) or neg_hits(following, fact_text=False):
                 no = True
             else:
                 yes = True
@@ -427,7 +429,7 @@ def safe_to_close(text):
         after = re.match(r"[ \t]*[.!][ \t]", line)
         if after:  # "Safe to close. <the rest of its line>": that rest must not take it back
             rest = line[after.end():]
-            if hedged(rest) or neg_hits(rest):
+            if hedged(rest) or neg_hits(rest, fact_text=False):
                 no = True
             else:
                 yes = True
@@ -618,6 +620,103 @@ FOOTER_LANDED_RE = re.compile(r"#\d+ (?:is|was|has been) (?:now )?(?:landed|merg
 FOOTER_HEDGE_RE = re.compile(
     r"\b(?:yet|still|but|once|unless|awaiting|waiting|(?:is|are) next|next steps?|to be (?:filed|done|run)|not (?:marked )?"
     r"(?:finished|done)|stays? open|remain(?:s|ing)? to|failing|red)\b", re.I)
+# Plan 2026-11-21-triage-sessions-watch-misses-a-spinner-drawn-without-esc-to-interrupt-and-closeout-grammar-admits-unfinished-work,
+# Phase 3 (coord finding c18b9532): a sentence that STATES unfinished work as a fact ("PR #14 is unmerged.",
+# "Phase 3 is not implemented.", "Two of four phases done.") vetoes a closeout beside it. NEGATIVE spoke only of
+# promises and asks before. The negation guard is IN THE PATTERN, so every reader of NEG_RE sees it: the two fact
+# arms read from a clause start (the message start, clause punctuation, a line break, or and/but/so/while/
+# whereas), a clause that OPENS on a negator (no, nothing, none, neither, nobody, zero, not one, not a single,
+# there is/are no) is a zero ("Nothing is unimplemented.", "No phase is left unimplemented.", "Not one PR is
+# unmerged.", "Phase 2 is done and nothing is unmerged."), and a negator INSIDE the subject is not one ("PR #14
+# with no open review threads is unmerged." vetoes). The subject run may not cross a connector, nor a
+# conditional or indirect word (whether, if, when, once, until, unless) that INTRODUCES a clause, i.e. stands
+# alone and is followed by a subject (a #N, a determiner, a pronoun, a number, PR, phase, branch): "I checked
+# whether PR #14 has merge conflicts" and "I don't know if two of four phases are done" state nothing, while
+# "The fix for the hang when idle is unmerged." and "The once-a-day job is not implemented." still do. The watched-PR mask ("PR #3 is not merged yet; a gate watches the merge.") is NOT
+# in the pattern: it is applied by neg_hits, so readers of neg_hits' fact arms (phrase_hits and
+# nudge-stopped-sessions' completion check) see it, and a raw NEG_RE search does not. safe_to_close skips the
+# fact arms (fact_text=False).
+# A checking verb reports what was checked: what follows it is its own clause ("I confirmed that no PR is
+# unmerged." states a zero). Not inside an aside ("Nothing, as far as I checked, is unimplemented."), and
+# "found that" is not one: it reports a finding, which can be owed work.
+_CHECKED = (r"\b(?:confirmed|verified|checked|ensured|double-checked|made[ \t]+sure)"
+            r"(?:[ \t]+that\b(?![ \t]*,)|(?![ \t]+that\b)(?![ \t]*,))")
+# A relative clause (where / which / whose / a relative "that") describes something; it does not state the
+# session's own unfinished work ("the check reports PRs that have merge conflicts"), so the subject run never
+# crosses into one. A relative clause the sentence closes again with a comma or ")" before its end is an aside
+# the main verb follows ("PR #15, which a gate watches, is unmerged", "PR #14 (which fixes the crash if idle) is
+# unmerged"), and "that" after a reporting verb is a complement ("I found that PR #14 ..."), so neither is a
+# barrier.
+_REL_OPEN = r"(?![^,.;:!?\n)]*[,)])"
+_RELATIVE_CLAUSE = (r"\b(?:where|which|whose)\b" + _REL_OPEN
+                    + r"|(?<!found )(?<!reported )(?<!noticed )(?<!saw )(?<!discovered )(?<!learned )"
+                    r"(?<!noted )(?<!shows )(?<!showed )(?<!says )(?<!said )(?<!means )\bthat\b" + _REL_OPEN)
+_FACT_CONNECTOR = (r"\b(?:and|but|while|whereas)\b|\bso\b(?![ \t]+far\b)|" + _RELATIVE_CLAUSE + r"|" + _CHECKED +
+                   r"|(?<![\w-])(?:whether|if|when|once|until|unless)[ \t]+(?=(?:#\d+|\d+\b|PRs?\b"
+                   r"|pull[ \t]+requests?\b|(?:the|a|an|this|that|these|those|it|its|they|we|I|you|all|any|some"
+                   r"|one|two|three|four|five|six|seven|eight|nine|ten)\b|phases?\b|branch(?:es)?\b|\w+'s\b))")
+_CLAUSE_NEGATOR = (r"[ \t]*(?:(?:[-*+>]|\d+[.)])[ \t]+)?"
+                   r"(?:(?:so[ \t]+far|currently|right[ \t]+now|now|also|today|still)[ \t]*,?[ \t]+)?"
+                   r"(?:no|nothing|none|neither|nobody|zero"
+                   r"|not[ \t]+(?:one|a[ \t]+single)|there(?:'s|[ \t]+(?:is|are|were|was))[ \t]+no)\b")
+# A clause starts at the message start, after . ; : ! ? a line break or a dash, or at and/but/so/while/whereas
+# ("so far" is not one). A comma is NOT a clause start: a negator that opens the clause governs its verb through
+# parenthetical asides ("No PR, as far as I can tell, is unmerged."), and a comma-dense text has only its
+# sentence and conjunction starts to scan from. The subject run may cross a comma ("PR #15, which a gate
+# watches, is unmerged"), but never into a comma clause that OPENS on a negator: that clause is its own zero
+# ("Phase 2 is done, no PR is unmerged.").
+_FACT_CLAUSE = (r"(?:^|(?<=[.;:!?\n\u2014\u2013])|\b(?:and|but|while|whereas)\b|\bso\b(?![ \t]+far\b)|"
+                + _CHECKED + r")"
+                r"(?!" + _CLAUSE_NEGATOR + r")"
+                r"(?:(?!" + _FACT_CONNECTOR + r"|," + _CLAUSE_NEGATOR + r")[^.;:!?\n\u2014\u2013]){0,400}?")
+# "... is not implemented by design" states a scope, not owed work.
+_NOT_OWED_AFTER = r"(?![ \t]+(?:by design|on purpose|intentionally|deliberately)\b)"
+# A terse statement with no verb ("PR #14 not merged yet.", "Phase 3 not implemented.") is read only when it
+# opens its clause on the thing it is about, so the subject itself rules out a negator.
+# (not right after "<digit>," : a position inside a "#1000, #1001, ..." list is no clause start)
+_TERSE_OPEN = r"(?:^|(?<=[.;:,!?\n(\u2014\u2013])(?<!\d,))[ \t]*(?:(?:[-*+>]|\d+[.)])[ \t]+)?"
+# one or more numbers: "3", "3-4", "3 and 4", "#14, #15"
+_TERSE_NUMS = r"#?\d+(?:[ \t]*(?:[-\u2013]|,|and|to)[ \t]*#?\d+)*"
+_TERSE_PR = r"(?:(?:the[ \t]+)?PRs?[ \t]*" + _TERSE_NUMS + r"|#\d+(?:[ \t]*(?:,|and)[ \t]*#\d+)*)"
+_TERSE_PHASE = r"(?:phases?|steps?|tasks?)[ \t]+(?:" + _TERSE_NUMS + r"|\w+)"
+# the separator may be ":" or a dash: "PR #14 \u2014 not merged yet.", "Phase 3 - not implemented."
+_TERSE_TAIL = r"[ \t]*(?:[:\u2014\u2013-][ \t]*)?(?:(?:still|yet)[ \t]+)?"
+# A terse "unmerged" / "unimplemented" ends its clause: followed by a noun it is an adjective on that noun
+# ("PR #14: unmerged commits from the old branch were dropped", "Phase 3: unimplemented stubs removed").
+_TERSE_ADJ_END = (r"(?![ \t]+(?!(?:and|but|or|so|yet|still|for|since|because|as|in|on|at|by|until|pending|now"
+                  r"|though|although|while)\b)[A-Za-z])")
+# A conflict reported as already dealt with ("merge conflicts resolved", "conflicts with main fixed") is no
+# conflict left.
+_CONFLICT_DONE = r"(?![ \t]+(?:with[ \t]+\S+[ \t]+)?(?:resolved|fixed|cleared|gone|removed)\b)"
+_NUMBER_WORDS = ("one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten")
+
+
+def _partial_count_pattern():
+    """`<n> [out] of [the] <m>` or `<n>/<m>`, then (phases|steps|tasks|PRs) [are|have [been]]
+    (done|complete|completed|landed|merged|shipped|implemented|finished); the verb first ("Completed 2 of 4
+    phases", "Implemented phases 1-2 of 4"); or a range ("Phases 1-2 of 4 done", the range END below the total),
+    for every
+    1 <= n < m <= 10, each number a numeral or its word (`n/m` numerals only): GENERATED, so "4 of 4 phases done"
+    and "all four phases done" can never match."""
+    def spell(k):
+        return (str(k), _NUMBER_WORDS[k - 1])
+    pairs = sorted({rf"{a}[ \t]+(?:out[ \t]+)?of[ \t]+(?:the[ \t]+)?{b}" for m in range(2, 11) for n in range(1, m)
+                    for a in spell(n) for b in spell(m)}
+                   | {rf"{n}/{m}" for m in range(2, 11) for n in range(1, m)}, key=lambda x: (-len(x), x))
+    count = r"(?<!\bnot )\b(?:" + "|".join(pairs) + r")(?![\d/])"
+    # a range whose END is below its total: "phases 1-2 of 4" (never "1-4 of 4")
+    ends = sorted({rf"{e}[ \t]+of[ \t]+{m}" for m in range(2, 11) for e in range(1, m)}, key=lambda x: (-len(x), x))
+    span = r"\d+[ \t]*[-\u2013][ \t]*(?:" + "|".join(ends) + r")(?!\d)"
+    noun = r"(?:phases|steps|tasks|PRs)"
+    verb = r"(?:done|complete|completed|landed|merged|shipped|implemented|finished)"
+    return (_FACT_CLAUSE + r"(?:" + count + r"[ \t]+" + noun + r"[ \t]+(?:(?:are|were|is|was|have|has)[ \t]+(?:been[ \t]+)?)?"
+            + verb + r"\b"
+            # verb first: "Completed 2 of 4 phases.", "Implemented phases 1-2 of 4."
+            + r"|\b" + verb + r"[ \t]+(?:only[ \t]+)?(?:" + count + r"[ \t]+" + noun + r"|" + noun + r"[ \t]+" + span + r")\b"
+            # noun first with a range: "Phases 1-2 of 4 done."
+            + r"|\b" + noun + r"[ \t]+" + span + r"[ \t]+(?:(?:are|were|have)[ \t]+(?:been[ \t]+)?)?" + verb + r"\b)")
+
+
 # Text near the end of the final message saying work remains.
 NEGATIVE = [
     ("I'll / we'll <next step>",
@@ -638,7 +737,59 @@ NEGATIVE = [
     ("waiting on the operator",
      r"\b(?:waiting (?:for|on)|awaiting|blocked on) (?:your|the operator'?s?|an? operator) "
      r"(?:answer|reply|decision|approval|input)?"),
+    # Unfinished work stated as a fact. "states a PR is unmerged" is masked in neg_hits when its own sentence
+    # (or bullet) names a watch or a gate: a watched open PR stays finished (PHRASE_CASES' "PR #3 checks in
+    # progress; a gate watches the merge.").
+    ("states a PR is unmerged",
+     _FACT_CLAUSE + r"(?:\b(?:is|are|remains?|stays?)[ \t]+(?:still[ \t]+)?"
+     # a coordinated "open" or "draft" first: "remains open and unmerged", "is open, not merged"; never
+     # closed / abandoned / superseded, which say the PR is not owed ("PR #12 is closed, not merged")
+     r"(?:(?:still[ \t]+)?(?:open|draft)(?:[ \t]*,|[ \t]+(?:and|but))[ \t]+)?(?:unmerged|not[ \t]+(?:yet[ \t]+)?merged)\b"
+     # present and perfect only: "was not merged" is as often a closed or superseded PR ("The old branch was
+     # not merged; it was superseded by #20.") as an owed one
+     r"|\b(?:is|are)n't[ \t]+(?:yet[ \t]+)?merged\b"
+     r"|\b(?:(?:has|have)[ \t]+not|hasn't|haven't)[ \t]+(?:yet[ \t]+)?(?:been[ \t]+)?merged\b)"
+     # terse: "PR #14 not merged yet.", "#14 still unmerged."
+     r"|" + _TERSE_OPEN + _TERSE_PR + _TERSE_TAIL + r"(?:unmerged\b" + _TERSE_ADJ_END
+     + r"|not[ \t]+(?:yet[ \t]+)?merged\b)"),
+    # Its own label, so the watched-PR mask (which reads "states a PR is unmerged" only) never blanks it: a
+    # watched PR with conflicts still owes the resolution. "no longer has", "never has", "doesn't have" and
+    # "does not have" report a zero.
+    ("states a PR has merge conflicts",
+     _FACT_CLAUSE + r"(?:(?<!\bno longer )(?<!\bnever )(?<!\bnot )(?<!\bno )(?<!n't )\b(?:has|have)[ \t]+(?:still[ \t]+)?"
+     r"(?:a[ \t]+)?(?:merge[ \t]+)?conflicts?\b" + _CONFLICT_DONE
+     + r"|\b(?:is|are)[ \t]+(?:still[ \t]+)?in[ \t]+conflict[ \t]+with\b"
+     r"|\bthere[ \t]+(?:is|are)[ \t]+(?:still[ \t]+)?(?:a[ \t]+)?merge[ \t]+conflicts?\b" + _CONFLICT_DONE + r")"
+     # terse: "PR #14: merge conflicts."
+     r"|" + _TERSE_OPEN + _TERSE_PR + _TERSE_TAIL + r"(?:a[ \t]+)?merge[ \t]+conflicts?\b" + _CONFLICT_DONE
+     # "PR #14 conflicts with main": the verb only right after the PR itself, so "resolved the conflicts with
+     # main" (a noun) and "PR #14 no longer conflicts with main" (a zero) are not read
+     + r"|" + _TERSE_OPEN + r"(?:" + _TERSE_PR + r"|(?:the|this|my|its)[ \t]+(?:PR|branch))"
+     r"[ \t]+(?:(?:still|now)[ \t]+)?conflicts[ \t]+with\b"),
+    ("states work is unimplemented",
+     _FACT_CLAUSE + r"(?:\b(?:is|are|remains?|stays?)[ \t]+(?:still[ \t]+)?(?:left[ \t]+)?"
+     r"(?:unimplemented|not[ \t]+(?:yet[ \t]+)?implemented)\b"
+     # present and perfect only, as for merged: "the Linux arm was not implemented, so ..." explains a cause
+     r"|\b(?:is|are)n't[ \t]+(?:yet[ \t]+)?implemented\b"
+     r"|\b(?:(?:has|have)[ \t]+not|hasn't|haven't)[ \t]+(?:yet[ \t]+)?been[ \t]+implemented\b"
+     # terse: "Phase 3 not implemented."
+     r"|" + _TERSE_OPEN + r"(?:" + _TERSE_PR + r"|" + _TERSE_PHASE + r")" + _TERSE_TAIL
+     + r"(?:unimplemented\b" + _TERSE_ADJ_END + r"|not[ \t]+(?:yet[ \t]+)?implemented\b))" + _NOT_OWED_AFTER),
+    # the session's own sentence, opening on its subject or on the bare verb: "Fixed the bug where the session
+    # ran out of context." names a past bug, not this session's state
+    ("ran out of context",
+     r"(?:^|(?<=[.;:!?\n]))[ \t]*(?:(?:[-*+>]|\d+[.)])[ \t]+)?(?:(?:then|but|and|so|unfortunately),?[ \t]+)?"
+     r"(?:(?:(?:I|we|this[ \t]+session|the[ \t]+session|it)(?:'ve|'d|[ \t]+(?:have|has|had))?[ \t]+)?"
+     r"(?:also[ \t]+|then[ \t]+)?(?:ran|run)[ \t]+out[ \t]+of"
+     r"|(?:I'm|I[ \t]+am|we're|we[ \t]+are|this[ \t]+session[ \t]+is)[ \t]+(?:now[ \t]+)?(?:running[ \t]+)?out[ \t]+of)"
+     r"[ \t]+(?:context|tokens)\b"
+     # "My context ran out.", "Context ran out before Phase 3."; not "... where the context ran out early."
+     r"|(?:^|(?<=[.;:!?\n]))[ \t]*(?:(?:[-*+>]|\d+[.)])[ \t]+)?(?:(?:my|our|the|this[ \t]+session's)[ \t]+)?"
+     r"context(?:[ \t]+window)?[ \t]+(?:(?:has|had)[ \t]+)?(?:ran|run)[ \t]+out\b"),
+    ("states a partial count done", _partial_count_pattern()),
 ]
+UNFINISHED_LABELS = ("states a PR is unmerged", "states a PR has merge conflicts", "states work is unimplemented",
+                     "ran out of context", "states a partial count done")
 # Pronoun-free promises (follow-up edge 67ecc4d7): "Doing it now." owes work as surely as "I'll do it".
 # Read by promise_hits over the CODE- AND QUOTE-FREE tail only (a quoted "doing it now" or a log line in a
 # fence is not the session speaking), and never by safe_to_close: a SAFE TO CLOSE that says what is running
@@ -848,21 +999,281 @@ def _mask_gated_footer(text):
     return STILL_RUNNING.sub(mask, text)
 
 
-def neg_hits(text, gated_footer=False):
-    """The NEGATIVE labels found in `text`, with a recorded next step masked for "states the next step" and,
-    when `gated_footer`, a gated footer entry masked for "still running/waiting"."""
+# A watch RELATION on the unmerged PR itself: a gate or the train holds it, so it is not owed. Three shapes, each
+# read in its own clause (cut at ; , : ( dashes and and/but/so/because/since/though/although) and void when a
+# negator stands ANYWHERE in that clause, before or after it:
+# - a watcher verb whose object is the PR: "a gate watches it / them / this PR / the PR / the merge / #<its own
+#   number>" ("a gate watches #15", "the gate watches CI", "the gate holds nothing" are not), or no object
+#   when the clause opens on a relative pronoun ("PR #15, which a gate watches, is unmerged.");
+# - "watched by a gate / the train / gate <id>" attached to the PR (the clause holds nothing else but "it is",
+#   "which is", "and" and the like);
+# "the merge of #15" names its own PR, and one relation holds a coordinated subject ("PR #14 and PR #15 are
+# unmerged") only when it holds every PR in it: "it" and "the merge" name one PR, so they do not.
+# - a footer state word attached the same way: "in-train", "in the merge train", "behind gates", "gated", but
+#   not "gated on CI" or "gated by ...".
+_WATCH_VERB = re.compile(r"\b(?:(?:a|the|its|coord's)[ \t]+)?(?:merge[ \t]+)?(?:gate|train|watcher)s?[ \t]+"
+                         r"(?:watch(?:es|ed)?|is[ \t]+watching|holds?|is[ \t]+holding)\b", re.I)
+_WATCH_OBJECT = re.compile(r"[ \t]+(?:(them|both)|(?:it|this[ \t]+PR|the[ \t]+PR|(?:the|its)[ \t]+merge"
+                           r"(?:[ \t]+of[ \t]+(?:it\b|(?:PR[ \t]+)?(?=#))|(?![ \t]+of\b)))"
+                           r"(?:[ \t]*#(\d+))?|(?:PRs?[ \t]+)?#(\d+))(?!\w)", re.I)
+# The rest of an id list after a watched "#14": "a gate watches #14 and #15".
+_WATCH_OBJECT_MORE = re.compile(r"(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)(?:PR[ \t]+)?#(\d+)\b", re.I)
+# With a singular verb the subject is its last #N, unless one of these joins an earlier one to it. With any other
+# verb every #N of the clause is in the subject, however they are joined ("#14/#15", "#14 (docs) and #15 (code)").
+_SUBJECT_JOINED = re.compile(r"#(\d+)[ \t]*(?:/|,?[ \t]+(?:as[ \t]+well[ \t]+as|along[ \t]+with|together[ \t]+with|plus)\b)"
+                             r"[ \t]*(?:PR[ \t]+)?$", re.I)
+_SUBJECT_START = re.compile(r"[.;:!?\n](?=\s|$)|\n")
+_SINGULAR_VERB = re.compile(r"\b(?:is|isn't|has|hasn't|remains|stays)\b", re.I)
+# A subject that names several PRs without numbering each: "Both PRs", "PR #14 and the web PR". "The changes in PR
+# #14 are unmerged" is one PR's work.
+_SEVERAL_PRS = re.compile(r"\bPRs\b|\bPR\b[^\n]{0,80}\band\b[^\n]{0,80}\bPR\b", re.I)
+# "#12 merged, #14 not merged yet": the first is done, not part of the unmerged subject.
+_LANDED_ID = re.compile(r"#\d+[ \t]+(?:(?:has|is|was)[ \t]+)?(?:merged|landed)\b", re.I)
+_ONE_PR = re.compile(r"\b(?:it|is|'s)\b", re.I)
+_WATCH_PASSIVE = re.compile(r"\b(?:watched|held)[ \t]+by[ \t]+(?:(?:a|the|its|coord's)[ \t]+)?(?:merge[ \t]+)?"
+                            r"(?:gate|watcher|train)\b", re.I)
+_WATCH_STATE = re.compile(r"\b(?:in[- ]train|in[ \t]+the[ \t]+merge[ \t]+train|behind[ \t]+(?:(?:a|the)[ \t]+)?gates?"
+                          r"|gated)\b(?![ \t]+(?:on|by|until|behind)\b)", re.I)
+_WATCH_ATTACHED = re.compile(r"\s*(?:(?:it|which|that)(?:'s|[ \t]+(?:is|are))?|and(?:[ \t]+(?:is|are))?|is|are"
+                             r"|stays|remains)?[ \t]*(?:(?:now|still)[ \t]+)?", re.I)
+_WATCH_RELATIVE = re.compile(r"\s*(?:which|that)[ \t]*", re.I)
+_WATCH_CLAUSE_CUT = re.compile(r"[;,:()—–]|\b(?:and|but|so|because|since|though|although)\b", re.I)
+_WATCH_NEGATOR = re.compile(r"\b(?:no|not|never|without|nothing|none|neither|nor)\b|n't\b", re.I)
+
+
+def _watch_held(run, rel, kind, owners, match_len, several):
+    """The PRs of `owners` (the subject's ids) that relation `rel` (a match in `run`, of `kind` verb/passive/state)
+    holds. `several` says the subject is more than one PR, so "it" and "the merge" hold none of them."""
+    none, every = set(), set(owners)
+    cuts_before = list(_WATCH_CLAUSE_CUT.finditer(run, 0, rel.start()))
+    start = cuts_before[-1].end() if cuts_before else (match_len if rel.start() >= match_len else 0)
+    after = _WATCH_CLAUSE_CUT.search(run, rel.end())
+    end = after.start() if after else len(run)
+    before = run[start:rel.start()]
+    if _WATCH_NEGATOR.search(before) or _WATCH_NEGATOR.search(run[rel.end():end]):
+        return none
+    if kind == "verb":
+        obj = _WATCH_OBJECT.match(run, rel.end())
+        if obj:
+            ids = [n for n in obj.groups()[1:] if n]
+            more = _WATCH_OBJECT_MORE.match(run, obj.end()) if ids else None
+            while more:
+                ids.append(more.group(1))
+                more = _WATCH_OBJECT_MORE.match(run, more.end())
+            return every & set(ids) if ids else every if obj.group(1) or not several else none
+        return every if _WATCH_RELATIVE.fullmatch(before) and not run[rel.end():end].strip() else none
+    return every if _WATCH_ATTACHED.fullmatch(before) and not (several and _ONE_PR.search(before)) else none
+
+
+def _mask_watched_unmerged(text):
+    """`text` with each "states a PR is unmerged" match blanked when a watch RELATION on that PR (above) follows
+    in its own run: the match and the rest of its sentence, up to the next unmerged statement (so "PR #14 is
+    unmerged and PR #15, which a gate watches, is unmerged." masks #15 only). Text BEFORE the match is never
+    read, so a previous sentence ("The gate passed. PR #14 is unmerged."), in a bullet or not, does not mask
+    it. Inside a policy footer a bullet entry's continuation lines after the match are read too. Plan
+    2026-11-21-triage-sessions-watch-misses-a-spinner-drawn-without-esc-to-interrupt-and-closeout-grammar-admits-unfinished-work."""
+    matches = list(UNMERGED.finditer(text))
+    heads = list(FOOTER_HEAD_RE.finditer(text))
+    foot = heads[0].start() if heads else len(text)
+    out = text
+    for i, m in enumerate(matches):
+        nxt = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        at = m.end() - 1
+        end = at + len(sentence_at(text, at))
+        ls = text.rfind("\n", 0, at) + 1
+        if m.start() >= foot and BULLET.match(text, ls):
+            end = max(end, _record_unit(text, m.start(), m.end())[1])
+        # The PR is the LAST #N in the match: the subject run can start in an earlier comma clause ("#12 is in
+        # the train, #14 is unmerged"), and nothing before that PR is read.
+        nums = list(re.finditer(r"#(\d+)", m.group(0)))
+        off = nums[-1].start() if nums else 0
+        own = nums[-1].group(1) if nums else None
+        run = text[m.start() + off:min(end, nxt)]
+        # "PR #14 and PR #15 are unmerged": every coordinated PR must be held (the match can start at the last).
+        owners = [own]
+        if nums:
+            upto = m.start() + off
+            before = text[max(0, upto - 1000):upto]
+            if _SINGULAR_VERB.search(m.group(0), off):
+                joined = _SUBJECT_JOINED.search(before)
+                owners += [joined.group(1)] if joined else []
+            else:
+                starts = [c.end() for c in _SUBJECT_START.finditer(before)]
+                owners += re.findall(r"#(\d+)", _LANDED_ID.sub(" ", before[starts[-1] if starts else 0:]))
+        clause = text[max(0, m.end() - 1000):m.end()]
+        starts = [c.end() for c in _SUBJECT_START.finditer(clause, 0, len(clause) - 1)]
+        clause = _LANDED_ID.sub(" ", clause[starts[-1] if starts else 0:])
+        several = len(set(owners)) > 1 or (not _SINGULAR_VERB.search(m.group(0), off)
+                                           and bool(_SEVERAL_PRS.search(clause)))
+        held = set()
+        for kind, rx in (("verb", _WATCH_VERB), ("passive", _WATCH_PASSIVE), ("state", _WATCH_STATE)):
+            for rel in rx.finditer(run):
+                held |= _watch_held(run, rel, kind, owners, len(m.group(0)) - off, several)
+        held = held >= set(owners)
+        if held:
+            out = out[:m.start()] + " " * (m.end() - m.start()) + out[m.end():]
+    return out
+
+# How far back phrase_hits and nudge-stopped-sessions' completion check read the unfinished-work arms: the
+# whole of any ordinary final message, bounded so a pasted log cannot make the grammar slow.
+FACT_READ_CHARS = 16000
+# A word each unfinished-work arm cannot match without: when the text lacks it the arm is skipped, so an ordinary
+# message pays for none of the clause scans (they are the slow part of this grammar).
+_FACT_KEYWORD = {label: re.compile(kw, re.I) for label, kw in (
+    ("states a PR is unmerged", r"merged"), ("states a PR has merge conflicts", r"conflict"),
+    ("states work is unimplemented", r"implemented"), ("ran out of context", r"\bout\b"),
+    ("states a partial count done", r"\b(?:phases|steps|tasks|PRs)\b"))}
+# "I found that PR #14 has merge conflicts; I rebased it and it merged." reports a conflict this session then
+# resolved, in the same sentence: reported speech plus a later resolution is not owed work.
+_REPORTED = re.compile(r"\b(?:found|reported|noticed|saw|discovered|saw)[ \t]+that\b", re.I)
+_RESOLVED_AFTER = re.compile(r"\b(?:rebased|resolved|fixed)\b", re.I)
+
+
+# The resolution must be DONE, and to the same PR: "it needs to be rebased", "to be resolved" and "#12 was rebased"
+# leave the conflict owed, and so does "I fixed the tests".
+_NOT_DONE = re.compile(r"\b(?:to|needs?|must|should|will|would|can|could|may|might|until|unless|once|if|when"
+                       r"|before|being|getting|gets?|wants?|requires?|pending)\b|'ll\b", re.I)
+_RESOLVED_OBJECT = re.compile(r"[ \t]*(?:$|[.;,:!?()\n]|(?:it|them|this|and|onto|on|in|by|now|already)\b"
+                              r"|(?:the|its|my|those|these|both|all)[ \t]+(?:merge[ \t]+)?(?:conflicts?|PR|branch)\b"
+                              r"|(?:PR[ \t]+)?#\d)", re.I)
+
+
+# What follows a resolution and takes it back: "I rebased it but the conflicts are still there", "two files remain".
+_REPORTED_ZERO = re.compile(r"\b(?:no|without|zero)[ \t]+(?:(?:more|other|new|merge|further)[ \t]+)*(?:conflicts?|failures?|errors?"
+                            r"|problems?|issues?)(?:[ \t]+(?:remain|left))?\b", re.I)
+_UNRESOLVED_AFTER = re.compile(r"\b(?:still|but|yet|however|though|although|remain(?:s|ing|ed)?|conflict(?:s|ed|ing)?"
+                               r"|fail(?:s|ed|ing)?|left|broken?|breaks)\b", re.I)
+
+
+def _mask_resolved_conflicts(text):
+    """`text` with each "states a PR has merge conflicts" match blanked when the match itself reports it
+    ("found that ...") and the rest of its sentence says it was resolved: every rebased / resolved / fixed there is
+    a completed one, of the conflict or the PR, in a clause that names no other PR, with no negator in the sentence and nothing after it that takes it back."""
+    def mask(m):
+        rest = sentence_at(text, m.end())
+        done = list(_RESOLVED_AFTER.finditer(rest))
+        if not done or not _REPORTED.search(m.group(0)):
+            return m.group(0)
+        own = set(re.findall(r"#(\d+)", m.group(0))[-1:])
+        for d in done:
+            cuts = list(_WATCH_CLAUSE_CUT.finditer(rest, 0, d.start()))
+            after = _WATCH_CLAUSE_CUT.search(rest, d.end())
+            clause = rest[cuts[-1].end() if cuts else 0:after.start() if after else len(rest)]
+            if _WATCH_NEGATOR.search(rest[:d.start()]) or _NOT_DONE.search(rest[:d.start()]) \
+                    or not _RESOLVED_OBJECT.match(rest, d.end()) or set(re.findall(r"#(\d+)", clause)) - own:
+                return m.group(0)
+        tail = rest[_RESOLVED_OBJECT.match(rest, done[-1].end()).end():]
+        tail = _REPORTED_ZERO.sub(" ", tail)
+        if _UNRESOLVED_AFTER.search(tail) or _WATCH_NEGATOR.search(tail):
+            return m.group(0)
+        return " " * len(m.group(0))
+    return CONFLICTS.sub(mask, text)
+
+
+# "1 of 2 PRs merged; the other is in the merge train." names where the missing item is: held by the train
+# or a gate, it is not owed. Object-scoped: the other / the remaining / the rest / its own #N / them / it, held
+# by a watch relation; "the other is still open" keeps the veto, and so does a negated relation.
+_COUNT_REST = (r"(?:(?:the[ \t]+)?(?:other|remaining|rest|last)(?:[ \t]+(?:one|ones|PRs?|phases?|steps?|tasks?))?"
+               r"|(?:phase|step|task|PR)[ \t]+#?\d+|#\d+|they|it|them)")
+_COUNT_HELD = re.compile(
+    r"(?<![#\w])" + _COUNT_REST + r"[ \t]+(?:is|are)[ \t]+(?:now[ \t]+)?(?:in[- ]train|in[ \t]+the[ \t]+merge[ \t]+train"
+    r"|behind[ \t]+(?:(?:a|the)[ \t]+)?gates?|gated(?![ \t]+(?:on|by|until)\b)"
+    r"|(?:watched|held)[ \t]+by[ \t]+(?:(?:a|the|its|coord's)[ \t]+)?(?:merge[ \t]+)?(?:gate|watcher|train))\b"
+    r"|\b(?:(?:a|the|its|coord's)[ \t]+)?(?:merge[ \t]+)?(?:gate|train|watcher)s?[ \t]+"
+    r"(?:watch(?:es|ed)?|is[ \t]+watching|holds?)[ \t]+" + _COUNT_REST + r"\b", re.I)
+
+
+_COUNT_WORDS = {w: i for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten".split())}
+_COUNT_ALL = re.compile(r"\b(?:remaining|rest)\b(?![ \t]+(?:one|PR|phase|step|task)\b)|\b(?:they|them)\b"
+                        r"|\b(?:other|last)[ \t]+(?:ones|PRs|phases|steps|tasks)\b", re.I)
+_COUNT_IDS_BEFORE = re.compile(r"(?:(?:PRs?[ \t]+)?#\d+(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+))+$", re.I)
+_COUNT_PRONOUN = re.compile(r"\b(?:they|them|it)\b", re.I)
+_NAMES_PR = re.compile(r"#\d|\bPRs?\b", re.I)
+
+
+def _count_missing(phrase):
+    """How many items a partial-count phrase ("2 of 4 phases", "3/4 phases", "Phases 1-2 of 4") leaves undone, or None
+    when its two numbers cannot be read (the caller then keeps the veto)."""
+    num = r"(\d+|%s)" % "|".join(_COUNT_WORDS)
+    pairs = re.findall(r"(?<!\w)" + num + r"(?:/|[ \t]+(?:out[ \t]+)?of[ \t]+(?:the[ \t]+)?)" + num + r"\b", phrase.lower())
+    if not pairs:
+        return None
+    done, total = (int(w) if w.isdigit() else _COUNT_WORDS[w] for w in pairs[-1])
+    return total - done
+
+
+def _mask_watched_count(text):
+    """`text` with each "states a partial count done" match blanked when the rest of its sentence names ALL the
+    missing items as held by a watch (_COUNT_HELD), in clauses with no negator. "the rest" names them all, "the
+    other", "it" and a numbered item name one each, and a PR number never stands for a missing phase: "2 of 4
+    phases done; #14 is in the merge train." still owes two phases."""
+    def mask(m):
+        rest = sentence_at(text, m.end())
+        missing, prs, held = _count_missing(m.group(0)), re.search(r"\bPRs\b", m.group(0), re.I), set()
+        for h in _COUNT_HELD.finditer(rest):
+            cuts = list(_WATCH_CLAUSE_CUT.finditer(rest, 0, h.start()))
+            after = _WATCH_CLAUSE_CUT.search(rest, h.end())
+            clause = rest[cuts[-1].end() if cuts else 0:after.start() if after else len(rest)]
+            if _WATCH_NEGATOR.search(clause):
+                continue
+            # A PR never stands for a missing phase, neither by name nor through a pronoun. For a count of PRs, "it"
+            # is the last #N before it and "them" is every one, so neither counts a PR twice.
+            pronoun, ahead = _COUNT_PRONOUN.search(h.group(0)), rest[:h.start()]
+            if not prs and (_NAMES_PR.search(h.group(0)) or (pronoun and _NAMES_PR.search(ahead))):
+                continue
+            if pronoun and re.search(r"#\d", ahead):
+                ids = re.findall(r"#(\d+)", _LANDED_ID.sub(" ", ahead)) or ["one"]
+                held.update(ids[-1:] if pronoun.group(0).lower() == "it" else ids)
+                continue
+            if _COUNT_ALL.search(h.group(0)):
+                return " " * len(m.group(0))
+            named = re.search(r"(?:\b(phase|step|task|PR)[ \t]+)?#?(\d+)", h.group(0), re.I)
+            if not named:
+                held.add("one")
+            elif bool(prs) == (not named.group(1) or named.group(1).upper() == "PR"):
+                before = _COUNT_IDS_BEFORE.search(rest[max(0, h.start() - 200):h.start()]) if prs else None
+                held.update([named.group(2)] + (re.findall(r"#(\d+)", before.group(0)) if before else []))
+        return " " * len(m.group(0)) if held and missing is not None and len(held) >= missing else m.group(0)
+    return COUNT.sub(mask, text)
+
+
+def neg_hits(text, gated_footer=False, fact_text=None):
+    """The NEGATIVE labels found in `text`, with a recorded next step masked for "states the next step", quoted
+    spans masked for the UNFINISHED_LABELS arms (a quoted "This has not merged in N days" is an example, not the
+    session stating a fact), a watched unmerged PR masked for "states a PR is unmerged" and, when
+    `gated_footer`, a gated footer entry masked for "still running/waiting". The UNFINISHED_LABELS arms read
+    `fact_text` when given (the code-free message: a fact quoted in code is not the session stating it), are
+    skipped when it is False, and otherwise read `text`."""
+    # Only the fact arms are bounded to the last FACT_READ_CHARS; every other arm reads all of `text`.
+    fact = (text if fact_text is None else fact_text or "")[-FACT_READ_CHARS:]
+    unquoted = QUOTED_SPANS.sub(lambda m: " " * len(m.group(0)), fact)
+
     def read(label):
         if label == "states the next step":
             return _mask_recorded_next(text)
         if label == "still running/waiting" and gated_footer:
             return _mask_gated_footer(text)
+        if label == "states a PR is unmerged":
+            return _mask_watched_unmerged(unquoted)
+        if label == "states a PR has merge conflicts":
+            return _mask_resolved_conflicts(unquoted)
+        if label == "states a partial count done":
+            return _mask_watched_count(unquoted)
+        if label in UNFINISHED_LABELS:
+            return unquoted
         return text
-    return [label for label, p in NEG_RE if p.search(read(label))]
+    return [label for label, p in NEG_RE
+            if not (label in UNFINISHED_LABELS and fact_text is False)
+            and not (label in _FACT_KEYWORD and not _FACT_KEYWORD[label].search(fact)) and p.search(read(label))]
 
 
 POS_RE = [(label, re.compile(p, re.I)) for label, p in POSITIVE]
 NEG_RE = [(label, re.compile(p, re.I)) for label, p in NEGATIVE]
 STILL_RUNNING = dict(NEG_RE)["still running/waiting"]
+UNMERGED = dict(NEG_RE)["states a PR is unmerged"]
+CONFLICTS = dict(NEG_RE)["states a PR has merge conflicts"]
+COUNT = dict(NEG_RE)["states a partial count done"]
 # Every account usage-limit notice Claude Code prints. "5-hour" is a renamed
 # session limit; a "monthly spend limit" (extra usage) notice names the
 # subscription window's reset ("your weekly limit resets Nov 4, 10pm"), after
@@ -913,7 +1324,8 @@ def phrase_hits(text):
     """(positive labels, negative labels) for a final assistant message. The
     "safe to close" vetoes are read over the WHOLE message, because /unattended
     puts its headline first and its detail after."""
-    bare = SAFE_LABEL.sub(_drop_safe_label, normalize(strip_code(text)))[-2500:]
+    codefree = SAFE_LABEL.sub(_drop_safe_label, normalize(strip_code(text)))
+    bare = codefree[-2500:]
     text = SAFE_LABEL.sub(_drop_safe_label, normalize(text))
     tail = text[-2500:]
     yes, no = safe_to_close(text)
@@ -929,8 +1341,13 @@ def phrase_hits(text):
             if not HEDGE.search(sentence_around(tail, start).replace(m.group(0).lstrip("\n"), " ")):
                 pos.append(label)
                 break
-    neg = ((["not safe to close"] if no else []) + neg_hits(tail[-1000:], gated_footer=yes and not no)
+    neg = ((["not safe to close"] if no else []) + neg_hits(tail[-1000:], gated_footer=yes and not no, fact_text=False)
            + promise_hits(bare[-1000:]))
+    # Unfinished work stated as a fact is read over the last FACT_READ_CHARS (neg_hits bounds the fact arms
+    # itself), not only the last 1000: a
+    # headline-first closeout ("SAFE TO CLOSE ...\n\nPR #14 is unmerged.") followed by a long policy footer
+    # would otherwise hide it. nudge-stopped-sessions' completion check reads the whole message too.
+    neg += [label for label in neg_hits(codefree) if label in UNFINISHED_LABELS and label not in neg]
     if re.search(r"\bsession finished[ \t]*[:.\u2014\u2013-]?[ \t]*(?:no|not)\b", tail, re.I):
         neg.append("session finished: no")
     # The policy footer follows the real ending; a question sits above it. Cut at
@@ -1506,6 +1923,203 @@ PHRASE_CASES += [
     ("The work is done, so it is safe to close.\n\n**POLICY_COMPLIANCE**\n- Final state: CI still running, gated.",
      "veto"),
 ]
+# Plan 2026-11-21-triage-sessions-watch-misses-a-spinner-drawn-without-esc-to-interrupt-and-closeout-grammar-admits-unfinished-work,
+# Phase 3 (coord finding c18b9532): a sentence stating unfinished work as a FACT, before the headline, vetoes it.
+# Each must-veto row has a must-not-veto twin; a watched or gated unmerged PR stays finished.
+_UNFINISHED_FACTS = [
+    "PR #14 has merge conflicts.", "PR #14 is unmerged.", "Phase 3 is unimplemented.", "Phase 3 is not implemented.",
+    "I ran out of context.", "Two of four phases done.", "PR #14 is not merged yet.",
+    # the arms' other spellings, and a watch that is NEGATED (it holds nothing)
+    "The branch isn't merged yet.", "#12 was merged; #14 is still unmerged.", "2 of 3 PRs landed.",
+    "Three of five steps are done.", "PR #14 is unmerged; no gate watches it.",
+    "PR #14 is unmerged. A gate watches CI.",
+    # review round 2: the watch is read in the unmerged PR's OWN sentence, never the one before it (A1)
+    "The gate passed. PR #14 is unmerged.", "CI was watched. PR #14 is unmerged.", "Gate 12 is closed! PR #14 is unmerged.",
+    # a negator inside the subject does not govern the clause, and a long subject still reads (A3)
+    "PR #14 (no conflicts) is unmerged.", "PR #14 with no open review threads is unmerged.",
+    "PR #14, which carries the runner's settings-path migration together with its three follow-up test fixtures and the "
+    "docs that describe them, is unmerged.",
+    "PR #14 with the runner's settings-path migration together with its three follow-up test fixtures and the docs "
+    "describing every one of them in detail is unmerged.",
+    # other spellings (A5)
+    "PR #14 has not been merged.", "Phase 3 has not been implemented.",
+    # review round 3: a bare gate word is not a watch, a negator reaches back across the relation's clause, and a
+    # watch on ANOTHER PR in the sentence does not hold this one
+    "PR #14 is unmerged because its gate failed.", "PR #14 is unmerged: the merge train ejected it.",
+    "PR #14 is unmerged; no merge gate watches it.",
+    # a conditional word inside the subject is not a clause barrier
+    "The fix for the hang when idle is unmerged.", "The once-a-day job is not implemented.",
+    "The retry-if-red path is not implemented.", "PR #14 (which fixes the crash if idle) is unmerged.",
+    # review round 4: a watch relation whose object is not this PR does not hold it
+    "PR #14 is unmerged; the gate watches CI.", "PR #14 is unmerged; a gate watches #15.",
+    "PR #14 is unmerged and a gate watches #15.", "PR #14 is unmerged, and the merge train holds #15.",
+    "PR #14 is unmerged; the gate holds nothing.", "PR #14 is unmerged; it is gated on CI which failed.",
+    # coordinated adjectives and the count arm's other verbs
+    "PR #14 remains open and unmerged.", "PR #14 is open, not merged.", "Two of four phases have landed.",
+    "1 of 2 PRs merged.", "Two out of four phases done.",
+    # review round 5: the watch never holds a PR's merge conflicts; "has not merged"; shipped / implemented counts
+    "PR #14 has merge conflicts; a gate watches it.", "PR #14 (in-train) has merge conflicts.",
+    "PR #14 hasn't merged yet.", "PR #14 has not merged.", "PRs #14 and #15 haven't merged.",
+    "3 of 5 phases shipped.", "3 of 5 phases implemented.",
+    # review round 6: terse spellings, "but" coordination, conflict wordings, other "out of context" forms
+    "PR #14 not merged yet.", "#14 still unmerged.", "Phase 3 not implemented.", "PR #14 is open but not merged.",
+    "PR #14 is in conflict with main.", "PR #14 conflicts with main.", "I've run out of context.",
+    "We have run out of context.", "Ran out of context before Phase 3.", "I'm out of context.",
+    # review round 7
+    "PR #14 has conflicts with main.", "This branch has conflicts that must be resolved.",
+    "There are merge conflicts on PR #14.", "PR #14: merge conflicts.",
+    "PR #14 \u2014 not merged yet.", "Phase 3 \u2013 not implemented.", "Phase 3 - not implemented.",
+    "Phases 3-4 not implemented.", "Phases 3 and 4 not implemented.",
+    "Completed 2 of 4 phases.", "Implemented phases 1-2 of 4.", "Done 2 of 4 phases.", "Phases 1-2 of 4 done.",
+    "I'm running out of context.", "My context ran out.", "Context ran out before Phase 3.",
+    # review round 8: the watch's PR is the one the verb is about
+    "#12 is in the train, #14 is unmerged; a gate watches #12.",
+    "I found that PR #14 has merge conflicts and left them.",
+    # review round 9: a count whose missing item is NOT held stays a veto
+    "1 of 2 PRs merged; the other is still open.",
+    # review round 10: a fact outside the code span still vetoes
+    "The selftest pins `#12` and PR #14 is unmerged.",
+    # review round 11: an aside after a comma is not a barrier; the main verb still reads
+    "PR #15, which is the docs fix, is unmerged.",
+    # review round 12: a terse adjective that ends its clause still states the fact
+    "PR #14: unmerged, pending review.",
+    "Two of the four phases are done.", "3/4 phases done.",
+    # review round 13: a watch must hold EVERY missing item or PR, and a resolution must be done, to the same PR
+    "2 of 4 phases done; #14 is in the merge train.", "1 of 5 PRs merged; #15 is in the merge train.",
+    "2 of 4 phases done; phases 3 and 4 are not started, #14 is in the merge train.",
+    "3 of 4 phases done; #14 is in the merge train.", "1 of 5 PRs merged; the other is in the merge train.",
+    "I found that PR #14 has merge conflicts; it needs to be rebased.",
+    "I found that PR #14 has merge conflicts to be resolved.",
+    "I found that PR #14 has merge conflicts; #12 was rebased.",
+    "I found that PR #14 has merge conflicts; I fixed the tests.",
+    "PR #14 and PR #15 are unmerged; a gate watches #15.", "PRs #14 and #15 are unmerged; a gate watches it.",
+    "PR #14 is unmerged; the train watches the merge of #15.",
+    # review round 14: a PR is not a phase, a resolution taken back, other joiners, a count its text runs into
+    "2 of 4 phases done; #14 and #15 are open, a gate watches them.",
+    "2 of 4 phases done; the last PRs are in the merge train.",
+    "3 of 4 phases done; the last PR is in the merge train.",
+    "Wave A/2 of 4 phases done.",
+    "plans/2 of 4 phases done; #14 is gated.",
+    "I found that PR #14 has merge conflicts; I rebased it but the conflicts are still there.",
+    "I found that PR #14 has merge conflicts; I rebased it and it still conflicts.",
+    "I found that PR #14 has merge conflicts; I rebased it, two files remain.",
+    "PRs #14/#15 are unmerged; a gate watches #15.",
+    "PR #14 (docs) and PR #15 (code) are unmerged; a gate watches #15.",
+    "PR #14 as well as PR #15 are unmerged; a gate watches #15.",
+    "PR #14 as well as PR #15 is unmerged; a gate watches #15.",
+    # review round 15: one PR named twice is one PR; a plural subject is not "it"
+    "1 of 3 PRs merged; #15 is in the merge train, a gate watches it.",
+    "Both PRs are unmerged; a gate watches it.",
+    "PR #14 and the web PR are unmerged; a gate watches it.",
+    "1 of 3 PRs merged; #12 landed, #14 is open and a gate watches them.",
+    "I found that PR #14 has merge conflicts; I rebased it and it broke again.",
+]
+_FINISHED_TWINS = [
+    "No merge conflicts.", "PR #14 is merged.", "All four phases done.", "4 of 4 phases done.",
+    "Nothing is unimplemented.", "PR #3 is not merged yet; a gate watches the merge.",
+    # the negation guard reads the whole clause up to the verb, and a count is partial only when n < m
+    "four of four phases done.", "Ten of ten tasks complete.", "No phase is left unimplemented.",
+    "Phase 2 is done and nothing is unmerged.", "PR #14 has no merge conflicts.", "Neither PR has merge conflicts.",
+    "Merge conflicts on #14 were resolved and it merged.", "I never ran out of context.",
+    "PR #14 is unmerged, watched by gate 4f2a-77.",
+    # review round 2: a clause-opening negator is a zero; a count n/m is partial only when n < m; scope and
+    # indirect questions state no owed work (A3, A5, A6)
+    "Not one PR is unmerged.", "There are no PRs that are unmerged.", "4/4 phases done.", "10/10 tasks done.",
+    "Phase 3 is not implemented by design; it was descoped.", "Fixed the bug where the session ran out of context.",
+    "I checked whether PR #14 has merge conflicts and it does not.",
+    "The old branch was not merged; it was superseded by #20.",
+    # review round 3: a watch RELATION holds the PR; an indirect question with a count states nothing
+    "PR #14 is unmerged; it is in the merge train.", "PR #14 is unmerged, behind gates.",
+    "I don't know if two of four phases are done.",
+    # review round 4: a relation on this PR's own number holds it; a reported zero of conflicts; full counts
+    "PR #14 is unmerged; a gate watches #14.", "PR #14 is unmerged; a gate watches it.",
+    "I rebased, so PR #14 no longer has merge conflicts.", "PR #14 now no longer has merge conflicts.",
+    "PR #14 doesn't have merge conflicts.", "2 of 2 PRs merged.", "Four out of four phases done.",
+    "PR #14 has merged.", "5 of 5 phases shipped.",
+    "PR #14 merged.", "Phase 3 implemented.", "PR #14 no longer conflicts with main.",
+    "PR #14 is not in conflict with main.", "I resolved the conflicts with main in PR #14.",
+    "There are no merge conflicts.", "This branch has no conflicts with the base branch.", "Phases 3-4 implemented.",
+    "Completed 4 of 4 phases.", "Phases 1-4 of 4 done.", "Fixed the bug where the context ran out early.",
+    # review round 8: a comma clause opening on a negator is a zero; a past-tense cause; a resolved report
+    "Phase 2 is done, no PR is unmerged.", "Checked every PR, none is unmerged.",
+    "Both PRs landed, neither has merge conflicts.", "All four phases shipped, nothing is unimplemented.",
+    "Verified on origin/main, zero phases are unimplemented.",
+    "The cause: the Linux arm was not implemented, so the hook no-oped; I implemented it in #14, which merged.",
+    "I found that PR #14 has merge conflicts; I rebased it and it merged.",
+    # review round 9: a clause-opening negator governs through asides; closed PRs; a count whose rest is held
+    "No PR, as far as I can tell, is unmerged.", "None of the PRs I opened, including #14, is unmerged.",
+    "Nothing, as far as I checked, is unimplemented.", "So far nothing is unmerged.",
+    "PR #12 is closed, not merged (superseded by #14).", "PR #12 is closed and unmerged; #14 replaced it.",
+    "1 of 2 PRs merged; the other is in the merge train.",
+    "2 of 3 PRs merged; #15 is in the merge train, watched by a gate.",
+    # review round 10: a checking verb's clause, code, a named missing item, "held by"
+    "I confirmed that no PR is unmerged.", "I confirmed no PR is unmerged.", "Verified that nothing is unimplemented.",
+    "I made sure no PR has merge conflicts.", "I checked that none of my PRs is unmerged.",
+    "3 of 4 phases merged; Phase 4 is in the merge train.", "PR #14 is unmerged, held by gate 4f2a.",
+    # review round 11: a relative clause describes, it does not state the session's own work
+    "Merged #20: the check reports PRs that have merge conflicts.",
+    "Fixed a bug where a PR that is unmerged was reported as merged. Landed in #20.",
+    "Merged #20, which makes the dashboard show which PRs are unmerged.",
+    "Merged #20 - the scanner skips plans whose phases are not implemented.",
+    "Added a lint: a file that has a conflict marker now fails CI.",
+    # review round 12: a problem reported as already fixed; a terse adjective on a following noun
+    "- PR #14: merge conflicts resolved, rebased and merged.", "PR #14 \u2014 merge conflicts fixed; it merged at abc123.",
+    "#14: merge conflicts with main resolved, now merged.", "PR #14 has merge conflicts resolved and is merged.",
+    "PR #14: unmerged commits from the old branch were dropped; it merged.",
+    "Phase 3: unimplemented stubs removed. All phases done; #14 merged.",
+    # review round 13: every missing item or PR held; a completed resolution of the same PR
+    "3 of 5 PRs merged; the rest are in the merge train.", "3 of 5 PRs merged; #14 and #15 are in the merge train.",
+    "PR #14 and PR #15 are unmerged; a gate watches them.", "PRs #14 and #15 are unmerged; a gate watches #14 and #15.",
+    "PRs #14 and #15 are unmerged, behind gates.", "PR #14 is unmerged; the train watches the merge of #14.",
+    "I found that PR #14 has merge conflicts; I resolved the conflicts and it merged.",
+    "I found that PR #14 has merge conflicts, so I rebased my branch and it merged.",
+    "I found that PR #14 has merge conflicts; after fetching main I rebased it and it merged.",
+    "PR #14 is unmerged; a gate watches PR #14.", "PRs #14 and #15 are unmerged; a gate watches both.",
+    "#12 merged, #14 is unmerged; a gate watches #14.", "#12 merged, #14 not merged yet; a gate watches #14.",
+    "2 of 3 PRs merged; #15 is open, a gate watches it.",
+    "The changes in PR #14 are unmerged; a gate watches it.",
+    "The changes in PR #14 are not merged yet; a gate watches the merge.",
+    "The docs changes are not merged yet; a gate watches the merge.",
+    "The docs changes are unmerged; a gate watches the PR.",
+    "2 of 3 PRs merged; the last PR is #15, it is in the merge train.",
+    "I found that PR #14 has merge conflicts; I rebased it, no conflicts remain, and it merged.",
+    "I found that PR #14 has merge conflicts; I rebased it and it merged with no failures.",
+    "I found that PR #14 has merge conflicts; I resolved the conflicts and pushed again, and it merged.", "plans/2 of 4 phases done; the rest are gated.",
+    # a quoted example is not the session stating a fact
+    'The ledger says "This has not merged in N days", never "you have work to do".',
+    'The probe was "PR #14 is unmerged." and it now vetoes.',
+]
+PHRASE_CASES += [
+    # the watch on #15 holds #15 only
+    ("PR #14 is unmerged and PR #15, which a gate watches, is unmerged.\nSAFE TO CLOSE", "veto"),
+    ("PR #15, which a gate watches, is unmerged.\nSAFE TO CLOSE", True),
+    # a watch named in the sentence BEFORE, inside a bullet, does not hold the PR
+    ("- The gate passed. PR #14 is unmerged.\nSAFE TO CLOSE", "veto"),
+    # a gated footer bullet whose watch sits on its continuation line still holds it
+    (_GATED + "- PR #12 is unmerged,\n  in-train.", True),
+]
+# review round 5: a stated fact above a policy footer longer than the 1000-character tail still vetoes; the same
+# closeout without it is a clean yes.
+_LONG_FOOTER_HEAD = "SAFE TO CLOSE \u2014 1 tree checked, nothing only on disk.\n\n"
+_LONG_FOOTER = ("**POLICY_COMPLIANCE**\n"
+                + "- Clauses applied: verification-and-evidence/pre-pr-review, planning-and-scope/finish-to-zero.\n" * 14)
+PHRASE_CASES += [
+    (_LONG_FOOTER_HEAD + "PR #14 is unmerged.\n\n" + _LONG_FOOTER, "veto"),
+    (_LONG_FOOTER_HEAD + "The fix landed in #14.\n\n" + _LONG_FOOTER, True),
+    # review round 10: the fact arms do not read code, inline or fenced
+    ("SAFE TO CLOSE. The selftest now pins `PR #14 is unmerged.` as a veto row.", True),
+    ("The new veto row:\n\n```\nPhase 3 is not implemented.\n```\n\nSAFE TO CLOSE", True),
+]
+PHRASE_CASES += [(fact + "\nSAFE TO CLOSE", "veto") for fact in _UNFINISHED_FACTS]
+PHRASE_CASES += [(twin + "\nSAFE TO CLOSE", True) for twin in _FINISHED_TWINS]
+PHRASE_CASES += [
+    # the other positive paths: a re-closeout and the finished marker statement
+    ("PR #14 is unmerged. Nothing left to do.", "veto"),
+    ("Session finished.\nPhase 3 is not implemented.", "veto"),
+    # a gated footer entry keeps an unmerged PR finished; an ungated one does not
+    (_GATED + "- PR #12 is unmerged, in-train.", True),
+    (_GATED + "- PR #12 is unmerged.", "veto"),
+]
 
 # Real closeouts from finished sessions in wordings the grammar does not list.
 # They need not read as a yes, but they must NOT veto a runner finished marker.
@@ -1844,6 +2458,18 @@ def selftest():
     claudes, shells, _ = proc_facts(table, 1, windows=True)
     if sorted(claudes) != [2, 3] or shells:
         bad.append(f"windows idle pane: claudes={claudes} shells={shells}")
+    for argv2, argv3, want in (([], [], [3]), (["-r", "u"], ["-r", "u"], [3]), (["-r", "u"], ["--ant-search-server"], []),
+                               (["-r", "u"], ["-p", "long job"], [3])):
+        t = {1: table[1], 2: (1, ["claude.exe"] + argv2), 3: (2, ["claude.exe"] + argv3)}
+        if nested_agents(t, proc_facts(t, 1, windows=True)[0]) != want:
+            bad.append(f"nested_agents {argv2} > {argv3}: {nested_agents(t, [2, 3])}, want {want}")
+    behind = {1: table[1], 2: (1, ["claude.exe"]), 3: (2, ["python.exe", "orch.py"]), 4: (3, ["claude.exe", "-p", "j"])}
+    if nested_agents(behind, [2, 4]) != [4] or nested_agents({2: (3, ["claude"]), 3: (2, ["x"])}, [2]) != []:
+        bad.append("nested_agents missed a worker behind another process, or looped on a parent cycle")
+    shim = {1: table[1], 2: (1, [r"C:\t\qontinui-identity-ee60\claude.exe", "-r"]),
+            3: (2, [r"C:\b\claude.exe", "-r", "--settings", "x"]), 4: (3, [r"C:\b\claude.exe", "-p", "job"])}
+    if nested_agents(shim, [2, 3, 4]) != [4]:
+        bad.append(f"nested_agents under the identity shim: {nested_agents(shim, [2, 3, 4])}, want [4]")
     table[7] = (3, win_argv(WIN_TOOL_BASH))
     if proc_facts(table, 1, windows=True)[1] != [7]:
         bad.append(f"windows tool bash not seen: {proc_facts(table, 1, windows=True)}")
@@ -2133,11 +2759,13 @@ def selftest():
     if two["t"]["claudeSessionId"] != "new":
         bad.append("a terminal with two open rows must resolve to the newest openedAt")
     finish_cases, condition_one_cases = finish_time_cases(bad)
+    session_rows_selftest(bad)
     reason_code_selftest(bad)
     roster_checks = roster_cases(bad)
     stranded_n = stranded_cases(bad)
     opener_n = opener_cases(bad)
-    compaction_n = compaction_cases(bad)
+    compaction_n = compaction_cases(bad) + hintless_spinner_cases(bad)
+    differential_n = unfinished_differential(bad) + fact_timing_cases(bad)
     menu_n = limit_menu_cases(bad)
     fit_n = report_fit_cases(bad)
     stray_cases = stray_selftest(bad, empty) + end_strays_selftest(bad) + zombie_live_selftest(bad)
@@ -2183,7 +2811,9 @@ def selftest():
           f"cases, {prompt_cases} prompt cases, {sgr_cases} SGR cases, {condition_one_cases} condition-1 cases, "
           f"{roster_checks} verdict-roster checks, {stranded_n} finish_stranded cases, {opener_n} opener-class cases, {compaction_n} compaction cases, "
           f"{menu_n} limit-menu cases, "
-          f"{stray_cases} stray-shell cases, {fit_n} report-fit cases, {len(bad)} failure(s)")
+          f"{stray_cases} stray-shell cases, {fit_n} report-fit cases, "
+          f"{differential_n} unfinished-work differential texts ({len(_UNFINISHED_FLIPS)} listed flips), "
+          f"{len(bad)} failure(s)")
     return 1 if bad else 0
 
 
@@ -2243,7 +2873,7 @@ def stranded_cases(bad):
     g = globals()
     stubs = {"proc_facts": lambda table, pid, windows=WINDOWS: ([11], [], []),
              "live_session_ids": lambda claudes: {"s1"}, "raw_tail": lambda tid, chars=30000: "screen",
-             "running_turn": lambda text: False, "prompt_state": lambda raw, *, cols: ("empty", ""),
+             "running_evidence": lambda text: None, "prompt_state": lambda raw, *, cols: ("empty", ""),
              "wrap_cols": lambda term, windows=None: None, "git_rev_parse_dirs": fake_git_dirs}
     names = list(stubs) + ["transcript_facts", "terminals", "open_rows", "page_names", "proc_table", "readiness",
                            "screen_one"]
@@ -2318,6 +2948,7 @@ def stranded_cases(bad):
 T0_CELLS = 1_790_000_000_000  # the t0 of finish_time_cases, stop_hook_transcript and opener_cases
 CLOSE_REASON_CODES = {
     "active.no_marker", "active.unanswered_prompt", "active.work_remains_phrase", "busy.idle_floor",
+    "busy.nested_claude",
     "busy.no_process_table", "busy.output_moving", "busy.output_unsampled", "busy.pending_tool",
     "busy.prompt_not_found", "busy.prompt_text", "busy.runner_veto", "busy.running_turn", "busy.screen_unreadable",
     "busy.tool_shell", "busy.wait_loop", "closeout.phrase_no_marker", "contradicted.coord_status",
@@ -2402,6 +3033,15 @@ def finish_time_cases(bad):
     bus = ("<system-reminder>Session Bus stuck_pr_nudge message. Message: PR #7 has had no review for three "
            "days</system-reminder>")
     no = "Pushed the fix to #12.\n\n**Safe to close:** no - PR #12 is still open."
+    # What a runner that proves the recorded trees serves, judged a minute ago, and a no-repository row with
+    # parts of it replaced.
+    judged = int(now - m)
+    proven = {"eligibility": "eligible", "custody": {"verdict": "clean", "recordedTreesRead": True, "judgedAt": judged},
+              "obligations": {"verdict": "watched", "itemsJudged": 2, "judgedAt": judged},
+              "closeGuard": {"verdict": "would_mint", "judgedAt": judged}}
+
+    def no_repo(**views):
+        return {}, dict(at(after), windDown=dict(proven, **views)), dict(base, cwd="/w/no-repo")
     cases = [  # (registry row, readiness row, transcript, want, reason fragment(s): all must appear, "!x" must not)
         ({}, at(before), base, "REVIVED", prompted),
         ({}, at(before), shut, "REVIVED", "predates that prompt"),
@@ -2762,7 +3402,47 @@ def finish_time_cases(bad):
          ("coord session_status=finished (", "custody: not a linked worktree (finished-criteria condition 3)",
           "is a primary checkout")),
         ({}, at(after), dict(base, cwd="/w/repo/sub"), "CUSTODY", "is a primary checkout"),
-        ({}, at(after), dict(base, cwd="/w/no-repo"), "CUSTODY", "is in no repository"),
+        ({}, at(after), dict(base, cwd="/w/no-repo"), "CUSTODY",
+         ("is in no repository", "did not prove its recorded trees clean (no verdict served)")),
+        # a directory in no repository holds no tree: the runner's proof over the recorded trees decides...
+        ({}, dict(at(after), windDown=proven), dict(base, cwd="/w/no-repo"), "FINISHED",
+         "coord session_status=finished ("),
+        # ...and every part of that proof is needed: a clean that does not say what it read (an older build)...
+        ({}, dict(at(after), windDown=WD_PASS), dict(base, cwd="/w/no-repo"), "CUSTODY",
+         ("is in no repository", "an older build")),
+        *[(*no_repo(custody=dict(proven["custody"], recordedTreesRead=v)), "CUSTODY", "an older build")
+          for v in (False, None, "true", 1)],
+        # ...a verdict that is not the passing word, a view that is no object, one with no verdict, or none...
+        *[(*no_repo(**{half: v}), "CUSTODY", f"did not prove {what}")
+          for half, what in (("custody", "its recorded trees clean"), ("obligations", "its obligations watched"),
+                             ("closeGuard", "its close guard passing"))
+          for v in (dict(proven[half], verdict="unknown"), proven[half]["verdict"], {}, None, [])],
+        *[({}, dict(at(after), windDown={k: v for k, v in proven.items() if k != half}),
+           dict(base, cwd="/w/no-repo"), "CUSTODY", "(no verdict served)")
+          for half in ("custody", "obligations", "closeGuard")],
+        # ...whose reason names what the runner said...
+        (*no_repo(custody=dict(proven["custody"], verdict="unknown", reason="no_tree_unproven")), "CUSTODY",
+         ("(unknown no_tree_unproven)", "runner's custody verdict is unknown")),
+        (*no_repo(obligations=dict(proven["obligations"], verdict="unknown", reason="obligations_deferred")),
+         "CUSTODY", "(unknown obligations_deferred)"),
+        # ...a guard holding the close for a first CI verdict or an undelivered message...
+        (*no_repo(closeGuard=dict(proven["closeGuard"], verdict="held", decidedBy="first_verdict",
+                                  reason="first_verdict_pending")), "CUSTODY",
+         "(held first_verdict first_verdict_pending)"),
+        # ...and a verdict from before the last turn, too old, from the future, or with no time on it.
+        *[(*no_repo(**{half: dict(proven[half], judgedAt=t)}), "CUSTODY", f"runner's {half} verdict is not {why}")
+          for half in ("custody", "obligations", "closeGuard")
+          for t, why in ((int(base["last_activity"]) - 1, "newer than"), (None, "newer than"), (True, "newer than"),
+                         (str(judged), "newer than"), (int(now - 11 * m), "from the last"),
+                         (int(now + 60 * m), "from the last"))],
+        # The proof answers for a missing tree only: a primary checkout and a directory git could not read keep
+        # their refusals beside it.
+        *[({}, dict(at(after), windDown=proven), dict(base, cwd=cwd), "CUSTODY", why)
+          for cwd, why in (("/w/repo", "is a primary checkout"), ("/w/slow", "git did not answer"),
+                           ("/w/broken", "git rev-parse exited 128"), (None, "records no working directory"))],
+        # ...nor does it stand in for coord's finish (condition 1).
+        ({}, dict(at(after), sessionStatus="working", windDown=proven), dict(shut, cwd="/w/no-repo"),
+         "CLOSEOUT", "condition 1"),
         ({}, at(after), dict(base, cwd=None), "CUSTODY", "custody UNKNOWN: the transcript records no working directory"),
         ({}, at(after), dict(base, cwd="/w/slow"), "CUSTODY", "custody UNKNOWN: git did not answer"),
         ({}, at(after), dict(base, cwd="/w/broken"), "CUSTODY", "custody UNKNOWN: git rev-parse exited 128"),
@@ -2812,7 +3492,7 @@ def finish_time_cases(bad):
     stubs = {"proc_facts": lambda table, pid, windows=WINDOWS: ([11], [], []),
              "live_session_ids": lambda claudes: {"s1"}, "raw_tail": lambda tid, chars=30000: "screen",
              # keyword-only like the real one, so a positional width in classify fails here
-             "running_turn": lambda text: False, "prompt_state": lambda raw, *, cols: ("empty", ""),
+             "running_evidence": lambda text: None, "prompt_state": lambda raw, *, cols: ("empty", ""),
              "wrap_cols": lambda term, windows=None: None, "git_rev_parse_dirs": fake_git_dirs}
     saved = {k: g[k] for k in list(stubs) + ["transcript_facts"]}
     term = {"id": "t1", "isAlive": True, "pid": 10}
@@ -2834,17 +3514,18 @@ def finish_time_cases(bad):
         got, why = classify(term, {"claudeSessionId": "s1"}, {10: (1, ["bash"])}, 15, "", {"s1": {}})
         if got != "ACTIVE" or got in CLOSABLE or codes_of(why) != ["active.no_marker"]:
             bad.append(f"classify(no marker, no closeout) = {got} {why}, want ACTIVE (active.no_marker)")
-        # Each screen-read BUSY cause is named for that cause, one at a time.
+        # Each of these BUSY causes is named for that cause, one at a time.
         idle = dict(base, pending_tool=False)
         g["transcript_facts"] = lambda r: dict(idle)
         for name, stub, want_code in [
+                ("nested_agents", lambda table, claudes: [12], "busy.nested_claude"),
                 ("raw_tail", lambda tid, chars=30000: None, "busy.screen_unreadable"),
-                ("running_turn", lambda text: True, "busy.running_turn"),
+                ("running_evidence", lambda text: "spinner", "busy.running_turn"),
                 ("prompt_state", lambda raw, cols=None: ("text", "draft"), "busy.prompt_text"),
                 ("prompt_state", lambda raw, cols=None: ("unknown", ""), "busy.prompt_not_found")]:
-            g[name] = stub
+            was, g[name] = g[name], stub
             got, why = classify(term, {"claudeSessionId": "s1"}, {10: (1, ["bash"])}, 15, "", {"s1": {}})
-            g[name] = stubs[name]
+            g[name] = was
             if got != "BUSY" or codes_of(why) != [want_code]:
                 bad.append(f"classify({name}) = {got} {codes_of(why)}, want BUSY {want_code}")
         # The stray note and the finished qualifier carry none.
@@ -2884,6 +3565,50 @@ def finish_time_cases(bad):
             bad.append(f"an exited pane in a primary checkout = {got} {why} (git asked about {asked}), "
                        "want EXITED-FINISHED with no custody probe")
         g["git_rev_parse_dirs"] = fake_git_dirs
+        # The proof's bounds that no classified row reaches: a verdict AS OLD as the last activity, an activity or a
+        # clock that was not read, and the age limit's two ends.
+        limit = RUNNER_PROOF_MAX_AGE_MS
+        for activity, clock, passes in ((judged - 1, judged, True), (judged, judged, False), (None, judged, False),
+                                        (judged - 1, None, False), (judged - 1, judged + limit, True),
+                                        (judged - 1, judged + limit + 1, False), (judged - 1, judged - 1, False)):
+            checks += 1
+            got = custody_proven_by_runner({"windDown": proven}, activity, clock)
+            if (got is None) != passes:
+                bad.append(f"custody_proven_by_runner(activity={activity}, now={clock}, judged={judged}) = {got!r}, "
+                           f"want {'None' if passes else 'a refusal'}")
+        # An earlier pass's guard beside this pass's obligations proves nothing about them.
+        checks += 1
+        got = custody_proven_by_runner({"windDown": dict(proven, closeGuard=dict(proven["closeGuard"],
+                                                                                 judgedAt=judged - 1))}, judged - 2, judged)
+        if not got or "earlier pass" not in got:
+            bad.append(f"a guard older than the obligations = {got!r}, want a refusal")
+        # A stray wait loop, seen by the runner or by this screen, keeps the row; a linked worktree still closes.
+        g["transcript_facts"] = lambda r: dict(base, cwd=where)
+        for where, count, seen_here, want in (("/w/no-repo", 0, [], "FINISHED"), ("/w/no-repo", 1, [], "CUSTODY"),
+                                              ("/w/no-repo", "x", [], "CUSTODY"),
+                                              ("/w/no-repo", 0, [(7, "a", "w")], "CUSTODY"),
+                                              (LINKED_CWD, 1, [(7, "a", "w")], "FINISHED")):
+            checks += 1
+            got, why = classify(term, {"claudeSessionId": "s1"}, {10: (1, ["bash"])}, 15, "",
+                                {"s1": dict(at(after), windDown=proven, strayWaitShells=count)}, list(seen_here))
+            if got != want or (want == "CUSTODY" and "stray wait loop is attached" not in " ".join(why)):
+                bad.append(f"strays at {where} (runner {count!r}, here {seen_here}) = {got} {why}, want {want}")
+        # git says "not a git repository" of a pruned worktree too, whose .git entry is still there: never proven.
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "pruned", "sub"))
+            with open(os.path.join(d, "pruned", ".git"), "w", encoding="utf-8") as fh:
+                fh.write("gitdir: /w/gone\n")
+            g["git_rev_parse_dirs"] = lambda cwd, timeout=None: GIT_ANSWERS["/w/no-repo"]
+            linked = [] if WINDOWS else ["link"]  # a symlink needs a privilege on Windows
+            for link in linked:
+                os.symlink(os.path.join(d, "pruned", "sub"), os.path.join(d, link))
+            want = "a .git that git cannot read"
+            for sub in [os.path.join("pruned", "sub"), "pruned"] + linked:
+                checks += 1
+                got = custody_refusal(os.path.join(d, sub), {"windDown": proven}, judged - 1, judged)
+                if not got or want not in got:
+                    bad.append(f"a damaged worktree at {sub} = {got!r}, want a refusal naming {want!r}")
+            g["git_rev_parse_dirs"] = fake_git_dirs
         # The custody probe decodes git's answer as UTF-8, the rule PR #2424 set for
         # every child read: under a cp1252 or C-locale default a non-ASCII path comes back garbled, and a
         # garbled --git-dir beside a relative --git-common-dir reads a primary checkout as a linked one.
@@ -3060,7 +3785,7 @@ def stop_hook_cells(bad, d, rec, said, tool, result, wake, term):
     g = globals()
     stubs = {"proc_facts": lambda table, pid, windows=WINDOWS: ([11], [], []),
              "live_session_ids": lambda claudes: {"s1"}, "raw_tail": lambda tid, chars=30000: "screen",
-             "running_turn": lambda text: False, "prompt_state": lambda raw, *, cols: ("empty", ""),
+             "running_evidence": lambda text: None, "prompt_state": lambda raw, *, cols: ("empty", ""),
              "wrap_cols": lambda term, windows=None: None, "git_rev_parse_dirs": fake_git_dirs}
     stamp = T0_CELLS + 30 * 1000
     revived = ("REVIVED", "a turn opened")
@@ -3188,7 +3913,7 @@ def opener_cases(bad):
     g = globals()
     stubs = {"proc_facts": lambda table, pid, windows=WINDOWS: ([11], [], []),
              "live_session_ids": lambda claudes: {"s1"}, "raw_tail": lambda tid, chars=30000: "screen",
-             "running_turn": lambda text: False, "prompt_state": lambda raw, *, cols: ("empty", ""),
+             "running_evidence": lambda text: None, "prompt_state": lambda raw, *, cols: ("empty", ""),
              "wrap_cols": lambda term, windows=None: None, "git_rev_parse_dirs": fake_git_dirs}
     term = {"id": "t1", "isAlive": True, "pid": 10}
     stamp = t0 + 30 * 1000
@@ -3269,6 +3994,276 @@ def compaction_cases(bad):
         if running_turn(text) != want:
             bad.append(f"running_turn {text[-70:]!r} expected {want}")
     return n
+
+
+
+def hintless_spinner_cases(bad):
+    """Plan 2026-11-21-triage-sessions-watch-misses-a-spinner-drawn-without-esc-to-interrupt-and-closeout-grammar-admits-unfinished-work,
+    Phases 1-2: the `esc to interrupt` hint can be absent from the read window while the spinner and its elapsed
+    counter are there (that plan's Finding 1; a custom statusLine suppresses it, plan
+    2026-09-20-terminal-session-state-comes-from-events-not-screen-scraping). The
+    fixtures are SYNTHESIZED in generic text, ANSI-stripped as running_turn reads it; no pane was reopened.
+    Every running fixture before this function carried the hint on the spinner line. Appends failures; returns
+    the count."""
+    # cursor-addressed repaint fragments: the glyph split from the verb, then the frame with its counter
+    hintless = ("\u273bWorking\u2026\u2736\n\u273dWorking\u2026 (1m 14s \u00b7 \u21932.0k tokens)\n\u276f\xa0\n"
+                "  \u23f5\u23f5 bypass permissions on (shift+tab to cycle)")
+    interrupt = "\n  \u23bf  Interrupted \u00b7 What should Claude do instead?\n\u276f\xa0"
+    n = 0
+    for label, text, want in [
+            ("RUN-NOHINT", hintless, True),
+            ("RUN-NOHINT-AFTER-END", "\u273b Worked for 2m 3s\n" + hintless, True),
+            ("RUN-NOHINT-MIDDOT", "\u00b7 Working\u2026 (1m 14s \u00b7 \u21932.0k tokens)", True),
+            ("RUN-NOHINT-HOURS", "\u2722 Thinking\u2026 (1h 2m 3s \u00b7 \u2193 9.1k tokens)", True),
+            ("COMPLETED", "\u2722 Thinking\u2026 (14s)\n\u273b Cooked for 1m 2s\n\u276f\xa0", False),
+            ("COMPLETED-CLEAR-HINT", "\u273b Cooked for 1m 2s\n\u276f\xa0\n  new task? /clear to save 12k tokens",
+             False),
+            ("ENDED-AFTER-NOHINT", hintless + "\n\u273b Worked for 1m 20s", False),
+            ("IDLE-COMPACT-NOHINT", "\u273b Worked for 3m 12s\n\u273d Compacting conversation\u2026 (12s\n"
+                                    "Conversation compacted (ctrl+o for history)\n\u276f\xa0", False),
+            ("IN-TURN-COMPACT-NOHINT", "\u273d Compacting conversation\u2026 (12s\nConversation compacted\n"
+                                       "\u2722 Thinking\u2026 (3s \u00b7 \u2193 40 tokens)", True),
+            ("THOUGHT-FOR-IS-NOT-A-SPINNER", "\u273b Worked for 2s\nThought for 12s\n\u276f\xa0", False),
+            # review round 3: an Esc interrupt ends the turn for the hint and the spinner alike
+            ("INTERRUPTED-NOHINT", "\u2722 Thinking\u2026 (14s \u00b7 \u2193 1.2k tokens)" + interrupt, False),
+            ("INTERRUPTED-HINT", "\u2722 Thinking\u2026 (esc to interrupt)" + interrupt, False),
+            ("INTERRUPTED-PLAIN", "\u2722 Thinking\u2026 (14s \u00b7 \u2193 1.2k tokens)\n  \u23bf  Interrupted\n\u276f\xa0",
+             False),
+            ("RUN-AFTER-INTERRUPT", "\u2722 Thinking\u2026 (9s)" + interrupt + "\n\u2722 Thinking\u2026 (2s \u00b7 \u2193 8 tokens)",
+             True),
+            # review round 13: tool output opening on the word is not the reply; a task's own text names the frame
+            ("INTERRUPTED-TOOL-OUTPUT", "\u273d Working\u2026 (12s \u00b7 esc to interrupt)\n  \u23bf  Interrupted by "
+                                        "signal 2\n\u276f\xa0", True),
+            ("RUN-NOHINT-TASK-TEXT", "\u273b Worked for 2s\n\u273d Update the docs\u2026 (12s \u00b7 \u2193 1k tokens)",
+             True),
+            ("RUN-NOHINT-HYPHEN-TEXT", "\u273b Worked for 2s\n\u273d Fixing the running-turn read\u2026 (12s \u00b7 \u2193 1k)",
+             True),
+            ("DONE-TASK-LINE", "\u273b Worked for 2s\n  \u2714 Ran the tests\u2026 (12s)\n\u276f\xa0", False),
+            # ...and only a spinner frame reads: the prompt glyph and a lowercase tool line do not
+            ("PROMPT-GLYPH", "\u273b Worked for 2s\n\u276f Retrying\u2026 (5s", False),
+            ("TOOL-ELAPSED", "\u273b Worked for 2s\nbuild\u2026 (12s elapsed)", False),
+            ("TOOL-ELAPSED-CAPITAL", "\u273b Worked for 2s\nBuild\u2026 (12s elapsed)", False)]:
+        n += 1
+        if running_turn(text) != want:
+            bad.append(f"running_turn {label} {text[-70:]!r} expected {want}")
+    # INTERRUPTED: the hinted spinner before Claude Code's interrupt reply and its hint-less twin read the same
+    # (both not running, above; no divergence between the two shapes).
+    n += 1
+    hinted = "\u2722 Thinking\u2026 (esc to interrupt)" + interrupt
+    bare = "\u2722 Thinking\u2026 (14s \u00b7 \u2193 1.2k tokens)" + interrupt
+    if running_turn(bare) != running_turn(hinted):
+        bad.append(f"running_turn INTERRUPTED: hint-less {running_turn(bare)} differs from hinted "
+                   f"{running_turn(hinted)}")
+    return n
+
+
+# The verdict differential for the unfinished-work arms (UNFINISHED_LABELS): every closeout fixture whose verdict
+# the arms change, with the arm that changes it. A flip missing from this table, or a listed flip that no longer
+# happens, fails the selftest, so no unexplained flip lands. Every entry here is a must-veto (the text states
+# unfinished work); a false veto is fixed by narrowing the arm and adding a must-not-veto twin, never listed here.
+_UNFINISHED_FLIPS = {fact + "\nSAFE TO CLOSE": arm for fact, arm in [
+    ("PR #14 has merge conflicts.", "states a PR has merge conflicts"),
+    ("PR #14 is unmerged.", "states a PR is unmerged"),
+    ("Phase 3 is unimplemented.", "states work is unimplemented"),
+    ("Phase 3 is not implemented.", "states work is unimplemented"),
+    ("I ran out of context.", "ran out of context"),
+    ("Two of four phases done.", "states a partial count done"),
+    ("PR #14 is not merged yet.", "states a PR is unmerged"),
+    ("The branch isn't merged yet.", "states a PR is unmerged"),
+    ("#12 was merged; #14 is still unmerged.", "states a PR is unmerged"),
+    ("2 of 3 PRs landed.", "states a partial count done"),
+    ("Three of five steps are done.", "states a partial count done"),
+    ("PR #14 is unmerged; no gate watches it.", "states a PR is unmerged"),
+    ("PR #14 is unmerged. A gate watches CI.", "states a PR is unmerged"),
+    ("The gate passed. PR #14 is unmerged.", "states a PR is unmerged"),
+    ("CI was watched. PR #14 is unmerged.", "states a PR is unmerged"),
+    ("Gate 12 is closed! PR #14 is unmerged.", "states a PR is unmerged"),
+    ("PR #14 (no conflicts) is unmerged.", "states a PR is unmerged"),
+    ("PR #14 with no open review threads is unmerged.", "states a PR is unmerged"),
+    ("PR #14, which carries the runner's settings-path migration together with its three follow-up test fixtures "
+     "and the docs that describe them, is unmerged.", "states a PR is unmerged"),
+    ("PR #14 with the runner's settings-path migration together with its three follow-up test fixtures and the "
+     "docs describing every one of them in detail is unmerged.", "states a PR is unmerged"),
+    ("PR #14 has not been merged.", "states a PR is unmerged"),
+    ("Phase 3 has not been implemented.", "states work is unimplemented"),
+    ("Two of the four phases are done.", "states a partial count done"),
+    ("3/4 phases done.", "states a partial count done"),
+    ("PR #14 is unmerged because its gate failed.", "states a PR is unmerged"),
+    ("PR #14 is unmerged: the merge train ejected it.", "states a PR is unmerged"),
+    ("PR #14 is unmerged; no merge gate watches it.", "states a PR is unmerged"),
+    ("The fix for the hang when idle is unmerged.", "states a PR is unmerged"),
+    ("The once-a-day job is not implemented.", "states work is unimplemented"),
+    ("The retry-if-red path is not implemented.", "states work is unimplemented"),
+    ("PR #14 (which fixes the crash if idle) is unmerged.", "states a PR is unmerged"),
+    ("PR #14 is unmerged and PR #15, which a gate watches, is unmerged.", "states a PR is unmerged"),
+    ("- The gate passed. PR #14 is unmerged.", "states a PR is unmerged"),
+    ("PR #14 is unmerged; the gate watches CI.", "states a PR is unmerged"),
+    ("PR #14 is unmerged; a gate watches #15.", "states a PR is unmerged"),
+    ("PR #14 is unmerged and a gate watches #15.", "states a PR is unmerged"),
+    ("PR #14 is unmerged, and the merge train holds #15.", "states a PR is unmerged"),
+    ("PR #14 is unmerged; the gate holds nothing.", "states a PR is unmerged"),
+    ("PR #14 is unmerged; it is gated on CI which failed.", "states a PR is unmerged"),
+    ("PR #14 remains open and unmerged.", "states a PR is unmerged"),
+    ("PR #14 is open, not merged.", "states a PR is unmerged"),
+    ("Two of four phases have landed.", "states a partial count done"),
+    ("1 of 2 PRs merged.", "states a partial count done"),
+    ("Two out of four phases done.", "states a partial count done"),
+    ("PR #14 has merge conflicts; a gate watches it.", "states a PR has merge conflicts"),
+    ("PR #14 (in-train) has merge conflicts.", "states a PR has merge conflicts"),
+    ("PR #14 hasn't merged yet.", "states a PR is unmerged"),
+    ("PR #14 has not merged.", "states a PR is unmerged"),
+    ("PRs #14 and #15 haven't merged.", "states a PR is unmerged"),
+    ("3 of 5 phases shipped.", "states a partial count done"),
+    ("3 of 5 phases implemented.", "states a partial count done"),
+    ("PR #14 not merged yet.", "states a PR is unmerged"),
+    ("#14 still unmerged.", "states a PR is unmerged"),
+    ("Phase 3 not implemented.", "states work is unimplemented"),
+    ("PR #14 is open but not merged.", "states a PR is unmerged"),
+    ("PR #14 is in conflict with main.", "states a PR has merge conflicts"),
+    ("PR #14 conflicts with main.", "states a PR has merge conflicts"),
+    ("I've run out of context.", "ran out of context"),
+    ("We have run out of context.", "ran out of context"),
+    ("Ran out of context before Phase 3.", "ran out of context"),
+    ("I'm out of context.", "ran out of context"),
+    ("PR #14 has conflicts with main.", "states a PR has merge conflicts"),
+    ("This branch has conflicts that must be resolved.", "states a PR has merge conflicts"),
+    ("There are merge conflicts on PR #14.", "states a PR has merge conflicts"),
+    ("PR #14: merge conflicts.", "states a PR has merge conflicts"),
+    ("PR #14 \u2014 not merged yet.", "states a PR is unmerged"),
+    ("Phase 3 \u2013 not implemented.", "states work is unimplemented"),
+    ("Phase 3 - not implemented.", "states work is unimplemented"),
+    ("Phases 3-4 not implemented.", "states work is unimplemented"),
+    ("Phases 3 and 4 not implemented.", "states work is unimplemented"),
+    ("Completed 2 of 4 phases.", "states a partial count done"),
+    ("Implemented phases 1-2 of 4.", "states a partial count done"),
+    ("Done 2 of 4 phases.", "states a partial count done"),
+    ("Phases 1-2 of 4 done.", "states a partial count done"),
+    ("I'm running out of context.", "ran out of context"),
+    ("My context ran out.", "ran out of context"),
+    ("Context ran out before Phase 3.", "ran out of context"),
+    ("#12 is in the train, #14 is unmerged; a gate watches #12.", "states a PR is unmerged"),
+    ("I found that PR #14 has merge conflicts and left them.", "states a PR has merge conflicts"),
+    ("1 of 2 PRs merged; the other is still open.", "states a partial count done"),
+    ("The selftest pins `#12` and PR #14 is unmerged.", "states a PR is unmerged"),
+    ("PR #15, which is the docs fix, is unmerged.", "states a PR is unmerged"),
+    ("PR #14: unmerged, pending review.", "states a PR is unmerged"),
+    ("2 of 4 phases done; #14 is in the merge train.", "states a partial count done"),
+    ("1 of 5 PRs merged; #15 is in the merge train.", "states a partial count done"),
+    ("2 of 4 phases done; phases 3 and 4 are not started, #14 is in the merge train.", "states a partial count done"),
+    ("3 of 4 phases done; #14 is in the merge train.", "states a partial count done"),
+    ("1 of 5 PRs merged; the other is in the merge train.", "states a partial count done"),
+    ("I found that PR #14 has merge conflicts; it needs to be rebased.", "states a PR has merge conflicts"),
+    ("I found that PR #14 has merge conflicts to be resolved.", "states a PR has merge conflicts"),
+    ("I found that PR #14 has merge conflicts; #12 was rebased.", "states a PR has merge conflicts"),
+    ("I found that PR #14 has merge conflicts; I fixed the tests.", "states a PR has merge conflicts"),
+    ("PR #14 and PR #15 are unmerged; a gate watches #15.", "states a PR is unmerged"),
+    ("PRs #14 and #15 are unmerged; a gate watches it.", "states a PR is unmerged"),
+    ("PR #14 is unmerged; the train watches the merge of #15.", "states a PR is unmerged"),
+    ("2 of 4 phases done; #14 and #15 are open, a gate watches them.",
+     "states a partial count done"),
+    ("2 of 4 phases done; the last PRs are in the merge train.",
+     "states a partial count done"),
+    ("3 of 4 phases done; the last PR is in the merge train.",
+     "states a partial count done"),
+    ("Wave A/2 of 4 phases done.",
+     "states a partial count done"),
+    ("plans/2 of 4 phases done; #14 is gated.",
+     "states a partial count done"),
+    ("I found that PR #14 has merge conflicts; I rebased it but the conflicts are still there.",
+     "states a PR has merge conflicts"),
+    ("I found that PR #14 has merge conflicts; I rebased it and it still conflicts.",
+     "states a PR has merge conflicts"),
+    ("I found that PR #14 has merge conflicts; I rebased it, two files remain.",
+     "states a PR has merge conflicts"),
+    ("PRs #14/#15 are unmerged; a gate watches #15.",
+     "states a PR is unmerged"),
+    ("PR #14 (docs) and PR #15 (code) are unmerged; a gate watches #15.",
+     "states a PR is unmerged"),
+    ("PR #14 as well as PR #15 are unmerged; a gate watches #15.",
+     "states a PR is unmerged"),
+    ("PR #14 as well as PR #15 is unmerged; a gate watches #15.",
+     "states a PR is unmerged"),
+    ("1 of 3 PRs merged; #15 is in the merge train, a gate watches it.",
+     "states a partial count done"),
+    ("Both PRs are unmerged; a gate watches it.",
+     "states a PR is unmerged"),
+    ("PR #14 and the web PR are unmerged; a gate watches it.",
+     "states a PR is unmerged"),
+    ("1 of 3 PRs merged; #12 landed, #14 is open and a gate watches them.",
+     "states a partial count done"),
+    ("I found that PR #14 has merge conflicts; I rebased it and it broke again.",
+     "states a PR has merge conflicts"),
+]}
+_UNFINISHED_FLIPS[_LONG_FOOTER_HEAD + "PR #14 is unmerged.\n\n" + _LONG_FOOTER] = "states a PR is unmerged"
+_UNFINISHED_FLIPS.update({
+    "PR #14 is unmerged. Nothing left to do.": "states a PR is unmerged",
+    "Session finished.\nPhase 3 is not implemented.": "states work is unimplemented",
+    _GATED + "- PR #12 is unmerged.": "states a PR is unmerged",
+})
+
+
+def fact_timing_cases(bad):
+    """The fact arms on three inputs shaped to make a backtracking grammar slow: a list of 400 PR ids (where a
+    terse subject could restart at every comma) and 16 KB of comma-dense text holding every arm's keyword, and a footer entry of 91 PRs and 201
+    watch phrases. Fails when neg_hits takes over 1 s of CPU on any, and when any NEGATIVE, LIVE_SPINNER or INTERRUPT_END pattern uses a
+    possessive quantifier or an atomic group, which Python before 3.11 cannot compile (these helpers are bundled
+    into the runner and run under whatever python3 a box has). Appends failures; returns the count."""
+    import time
+    ids = "Implemented the fix; touched " + ", ".join(f"#{1000 + i}" for i in range(400)) + "."
+    commas = ("PR #14 is merged, conflicts resolved, phases implemented, the steps, the tasks, " * 200)[:16000]
+    # every PR of a long subject against every watch phrase of its footer entry, all held only by the last one
+    held = ", ".join(f"#{i}" for i in range(10, 100))
+    pairs = ("**POLICY_COMPLIANCE**\n- " + held + " and #9 are unmerged" + ", a gate watches #8" * 200
+             + ", a gate watches " + held + " and #9")
+    for name, text in (("a 400-id #N list", ids), ("16 KB of comma-dense text", commas),
+                       ("91 PRs and 201 watch phrases", pairs)):
+        t0 = time.process_time()
+        neg_hits(text)
+        took = time.process_time() - t0
+        if took > 1.0:
+            bad.append(f"neg_hits on {name} took {took:.2f} s (bound 1 s)")
+    for label, rx in NEG_RE + [("LIVE_SPINNER", LIVE_SPINNER), ("INTERRUPT_END", INTERRUPT_END)]:
+        # escapes and character classes first, so "[-*+>]" is not read as a possessive "*+"
+        src = re.sub(r"\[[^\]]*\]", "x", re.sub(r"\\.", "x", rx.pattern))
+        if re.search(r"[?*+}]\+|\(\?>", src):
+            bad.append(f"pattern {label!r} uses a possessive quantifier or an atomic group (needs Python 3.11+)")
+    return 3
+
+
+def unfinished_differential(bad):
+    """Plan 2026-11-21-triage-sessions-watch-misses-a-spinner-drawn-without-esc-to-interrupt-and-closeout-grammar-admits-unfinished-work,
+    Phase 3: phrase_hits over every closeout fixture in this file's tables, with the UNFINISHED_LABELS arms and
+    with them excluded from NEG_RE, and every verdict that differs must be listed in _UNFINISHED_FLIPS with the
+    arm that caused it. Appends failures; returns the number of texts compared."""
+    global NEG_RE
+    corpus = {row[0] if isinstance(row, tuple) else row: None
+              for table in (PHRASE_CASES, NO_VETO_CASES, NO_VETO_CASES_PHASE2, NEG_HEADLINE_CASES, FOOTER_CASES,
+                            N3_LINES) for row in table}
+
+    def verdict(text):
+        pos, neg = phrase_hits(text)
+        return ("veto" if neg else bool(pos)), [n for n in neg if n in UNFINISHED_LABELS]
+    saved = NEG_RE
+    try:
+        NEG_RE = [(label, rx) for label, rx in saved if label not in UNFINISHED_LABELS]
+        before = {text: verdict(text)[0] for text in corpus}
+    finally:
+        NEG_RE = saved
+    flipped = {}
+    for text in corpus:
+        now, arms = verdict(text)
+        if now != before[text]:
+            flipped[text] = (before[text], now, arms)
+    for text, (was, now, arms) in flipped.items():
+        want = _UNFINISHED_FLIPS.get(text)
+        if want is None:
+            bad.append(f"unexplained verdict flip {was} -> {now} by {arms}: {text[-80:]!r}")
+        elif now != "veto" or want not in arms:
+            bad.append(f"flip {text[-60:]!r}: {was} -> {now} by {arms}, want a veto by {want!r}")
+    for text in _UNFINISHED_FLIPS:
+        if text not in flipped:
+            bad.append(f"listed flip did not happen (or the text left the tables): {text[-80:]!r}")
+    return len(corpus)
 
 
 def limit_menu_cases(bad):
@@ -3540,6 +4535,21 @@ def _tool_argv(cmd, acct="sales", cwd_file="/tmp/claude-1a2b-cwd"):
             + f"' < /dev/null && pwd -P >| {cwd_file}"]
 
 
+def session_rows_selftest(bad):
+    """A nested helper's row never replaces its session's top-level row, in either order."""
+    top = {"sessionId": "s", "nestedUnderClaude": False, "sessionStatus": "finished",
+           "windDown": {"reason": "record_busy"}}
+    nested = {"sessionId": "s", "nestedUnderClaude": True, "sessionStatus": None}
+    old = {"sessionId": "s", "sessionStatus": "working"}  # a build that serves no nestedUnderClaude
+    for procs, want in (([top, nested], top), ([nested, top], top), ([top, nested, nested], top),
+                        ([nested], nested), ([old, nested], old), ([nested, old], old)):
+        got = session_rows(procs)
+        if got.get("s") is not want or len(got) != 1:
+            bad.append(f"session_rows({procs}) kept {got}, want {want}")
+    if session_rows([None, "x", {}, {"sessionId": None}]) != {}:
+        bad.append("session_rows kept a row with no session id")
+
+
 def zombie_live_selftest(bad):
     """ProcFacts.zombie() on real /proc (Linux only; skipped elsewhere): an unreaped child
     reads zombie; a child whose MAIN thread exited while a worker still runs reads state Z
@@ -3554,6 +4564,11 @@ def zombie_live_selftest(bad):
         if dead == 0:
             os._exit(0)
         kids.append(dead)
+        split = os.fork()
+        if split == 0:  # PR_SET_NAME: a name cut inside a character, which is not UTF-8
+            ctypes.CDLL(None).prctl(15, b"aaaaaaaaaaaaaa\xc3", 0, 0, 0)
+            os._exit(0)
+        kids.append(split)
         r, w = os.pipe()
         busy = os.fork()
         if busy == 0:  # the main thread exits; the worker lives until the parent closes the pipe
@@ -3571,15 +4586,22 @@ def zombie_live_selftest(bad):
                 st = open(f"/proc/{busy}/stat").read().rsplit(")", 1)[1].split()[0]
             except (OSError, IndexError):
                 st = None
-            if t.get(dead, (0, ["x"]))[1] == [] and st == "Z" and t.get(busy, (0, ["x"]))[1] == []:
+            if t.get(dead, (0, ["x"]))[1] == [] and st == "Z" and t.get(busy, (0, ["x"]))[1] == [] \
+                    and t.get(split, (0, []))[1] == []:
                 f = ProcFacts(t)
                 got = (f.zombie(dead), f.zombie(busy))
+                try:
+                    named = f.zombie(split)
+                except ValueError as exc:  # unseen_work() calls zombie() with nothing to catch this
+                    named = f"raised {type(exc).__name__}"
                 break
         if got is None:
             return 0  # this kernel never showed both shapes inside the window: nothing to judge
         if got != (True, False):
             bad.append(f"zombie(): unreaped child / main-thread-exited live child = {got}, want (True, False)")
-        return 2
+        if named is not True:
+            bad.append(f"zombie() on an unreaped child whose comm is not UTF-8: {named}, want True")
+        return 3
     finally:
         try:
             os.close(w)
@@ -3590,6 +4612,13 @@ def zombie_live_selftest(bad):
                 os.waitpid(k, 0)
             except OSError:
                 pass
+
+
+def _live_tail_atom(path):
+    """`_atom` on a one-line grep wait over a real file, read live."""
+    table = {1: (0, ["/sbin/init"]), 40: (1, ["bash", "-c", "x"])}
+    pipe = [(["tail", "-n1", path], []), (["grep", "-qx", "done"], [])]
+    return _atom(table, 40, pipe, ProcFacts(table, self_pids=set()), 15)
 
 
 def end_strays_selftest(bad):
@@ -3683,6 +4712,43 @@ def end_strays_selftest(bad):
             pass
         if msg != f"; stray pid {a.pid} outlived the pane close; ended" or a.poll() is None:
             bad.append(f"end_strays did not end a recorded, unchanged stray: {msg!r}")
+        # A real file with a CR: the read must keep it visible, or grep's one line reads
+        # as two and the condition's status is wrong. Only a live read can see this.
+        n += 1
+        cr = os.path.join(d, "progress.log")
+        with open(cr, "w", encoding="utf-8", newline="") as fh:
+            fh.write("50%\rdone\n")
+        os.utime(cr, (time.time() - 7200, time.time() - 7200))
+        got = _live_tail_atom(cr)
+        if got is not None:
+            bad.append(f"a real file holding a CR was judged: {got!r}")
+        # comm is cut at 15 bytes, which can split a character: such a process must stay
+        # in the table, or a loop waiting on it reads as having no live target, and the
+        # group walk that reads every process's stat must not raise on it.
+        if os.path.exists("/bin/sleep"):
+            n += 1
+            split = os.path.join(d, "aaaaaaaaaaaaaa\u00e9")
+            try:
+                shutil.copy("/bin/sleep", split)
+                kid = subprocess.Popen([split, "3600"], start_new_session=True, stdin=subprocess.DEVNULL,
+                                       preexec_fn=die_with_parent, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except (OSError, UnicodeError):
+                kid = None  # a noexec temp dir, or a locale that cannot spell the name: not testable here
+            if kid is not None:
+                kids.append(kid)
+                for _ in range(600):
+                    try:
+                        with open(f"/proc/{kid.pid}/cmdline", "rb") as fh:
+                            if fh.read().endswith(b"3600\0"):
+                                break
+                    except OSError:
+                        pass
+                    time.sleep(0.05)
+                table = proc_table()
+                if not table or kid.pid not in table or proc_start(kid.pid) is None:
+                    bad.append(f"a process whose comm is not UTF-8 left the table: pid {kid.pid}")
+                elif not _group_is_the_loop(table, kid.pid):
+                    bad.append("the group walk misread a process whose comm is not UTF-8")
     finally:
         for kid in kids:  # this test's own children, each in its own session: never anything else
             if kid.poll() is None:
@@ -3818,6 +4884,15 @@ def stray_selftest(bad, empty_prompt=EMPTY_PROMPT_SCREEN):
                                                   dirs=set(), zombies=zs), 15)
             if got[0] is not want:
                 bad.append(f"an empty-argv child with zombies={zs}: {got}, want stray={want}")
+        # int() raises on both of these. stray_verdict would hide that as "not judged", so call the parse itself.
+        for count in ("²", "9" * 5000):
+            n += 1
+            try:
+                refused = _zero_or_negative(count)
+            except ValueError as exc:
+                refused = f"raised {type(exc).__name__}"
+            if refused is not True:
+                bad.append(f"grep -m count {count[:4]!r}: want refused, got {refused}")
         # The classifier, case by case: (want_stray, class or None, command, extra, files, start, kids).
         census = "/s/census/cargo.log"
         old, held = (now - 3 * 3600, set(), "Compiling x\n"), (now - 3 * 3600, {950}, "Compiling x\n")
@@ -3826,6 +4901,28 @@ def stray_selftest(bad, empty_prompt=EMPTY_PROMPT_SCREEN):
         esc = (f"L={census}; until grep -qE 'test result|^error|could not compile' $L || ! pgrep -f "
                "'cargo test -- zz_census' >/dev/null; do sleep 15; done; tail -8 $L")
         cases = [
+            # a condition with no grep stage: `cat` of an empty file exits 0, so the loop has ended
+            (False, None, "until cat /s/e.log >/dev/null; do sleep 5; done; ./deploy.sh", None,
+             {"/s/e.log": (now - 7200, set(), "")}, None, ()),
+            (False, None, "until tail -n1 /s/e.log >/dev/null; do sleep 5; done; ./deploy.sh", None,
+             {"/s/e.log": (now - 7200, set(), "")}, None, ()),
+            # tail -n0 prints nothing, and a \r is not a line ending to grep: neither is judged
+            (False, None, "until tail -n0 /s/a.log | grep -q done; do sleep 5; done", None,
+             {"/s/a.log": (now - 7200, set(), "x\n")}, None, ()),
+            (False, None, "while grep -qm0 x /s/a.log; do sleep 5; done; sleep 600", None,
+             {"/s/a.log": (now - 7200, set(), "x\n")}, None, ()),  # -m 0 exits 1: this loop has ended
+            # The same on a harness task file, which is exempt from "it passes now, so it can only
+            # change or go": read as a match, the old model called this ended loop frozen and stray.
+            (False, None, f"while grep -qm0 x {task}; do sleep 5; done; sleep 600", None,
+             {task: (now - 7200, set(), "x\n")}, None, ()),
+            (False, None, f"while grep -q --max-count=0 x {task}; do sleep 5; done; sleep 600", None,
+             {task: (now - 7200, set(), "x\n")}, None, ()),
+            (False, None, f"while grep -q -m 0 x {task}; do sleep 5; done; sleep 600", None,
+             {task: (now - 7200, set(), "x\n")}, None, ()),
+            (False, None, "until tail -n1 /s/a.log | grep -qx done; do sleep 5; done", None,
+             {"/s/a.log": (now - 7200, set(), "50%\rdone\n")}, None, ()),
+            (True, "b-file", "until tail -n1 /s/a.log | grep -qx done; do sleep 5; done", None,
+             {"/s/a.log": (now - 7200, set(), "50%\nnot yet\n")}, None, ()),
             # (5) a tasks/<id>.output marker wait
             (True, "b-file", twait, None, {task: old}, None, (("sleep", "20"),)),
             (False, None, twait, None, {task: held}, None, (("sleep", "20"),)),  # a process holds it open
@@ -4180,6 +5277,25 @@ def open_rows():
     return newest_open_rows(read("/sessions/history?limit=5000", "sessions"))
 
 
+def session_rows(procs):
+    """{claudeSessionId: process row}, a session's top-level row winning over a nested one.
+
+    Claude Code runs its search helper (`rg --ant-search-server`) as a child
+    `claude.exe`, which the runner lists under the parent's session id with
+    `nestedUnderClaude: true`, a null `sessionStatus` and no `windDown`. Keyed by
+    id alone, that later row hid the parent's coord status and wind-down veto, so
+    every finished session holding a helper read UNKNOWN (2026-12-23, on Windows).
+    A nested row is kept only when it is the session's only one."""
+    out = {}
+    for p in procs:
+        if not isinstance(p, dict) or not p.get("sessionId"):
+            continue
+        cur = out.get(p["sessionId"])
+        if cur is None or p.get("nestedUnderClaude") is not True or cur.get("nestedUnderClaude") is True:
+            out[p["sessionId"]] = p
+    return out
+
+
 def readiness():
     """({claudeSessionId: process row}, None), or ({}, why) when it cannot be read.
 
@@ -4192,7 +5308,7 @@ def readiness():
         return {}, str(e)
     if not isinstance(procs, list):
         return {}, f"terminal_sessions.processes is {type(procs).__name__}, not a list"
-    return {p["sessionId"]: p for p in procs if isinstance(p, dict) and p.get("sessionId")}, None
+    return session_rows(procs), None
 
 
 # The operator's restart prepare (plan
@@ -4640,6 +5756,31 @@ TURN_END = re.compile(r"[\u2700-\u27bf]\s*\w+\s*for\s*(?:\d+h\s*)?(?:\d+m\s*)?\d
 # inside a turn is followed by that turn's next spinner, which still counts.
 # Plan 2026-11-07-triage-sessions-ten-gaps-from-an-every-page-act-run, Phase 6 (N8).
 COMPACT_END = re.compile(r"Conversation compacted", re.I)
+# An Esc-interrupted turn draws no turn-end line, only Claude Code's reply "\u23bf  Interrupted \u00b7 What should
+# Claude do instead?" (or a plain "\u23bf  Interrupted" alone on its line; tool output such as "\u23bf  Interrupted by signal 2" is
+# not it), so that reply ends a spinner too, the hint's and the live
+# spinner's alike. Plan
+# 2026-11-21-triage-sessions-watch-misses-a-spinner-drawn-without-esc-to-interrupt-and-closeout-grammar-admits-unfinished-work.
+INTERRUPT_END = re.compile(r"\u23bf[ \t\xa0]*Interrupted[ \t\xa0]*(?=\u00b7|\r|\n|$)|\bInterrupted[ \t\xa0]*\u00b7[ \t\xa0]*What should Claude do instead\?")
+# A spinner frame of a running turn, read WITHOUT the hint. The `esc to interrupt` hint can be absent from the
+# read window while the spinner and its elapsed counter are there (measured on a running pane: plan
+# 2026-11-21-triage-sessions-watch-misses-a-spinner-drawn-without-esc-to-interrupt-and-closeout-grammar-admits-unfinished-work
+# Finding 1), and a custom statusLine suppresses the hint (plan 2026-09-20-terminal-session-state-comes-from-events-not-screen-scraping).
+# So a running turn can show only "<glyph> <Verb>\u2026 (1m 14s \u00b7 \u21932.0k tokens)", its spinner line
+# repainted in place with cursor-addressing escapes. The frame is a glyph (the `\u00b7` frame is outside TURN_END's
+# range; the prompt's \u276f is not a glyph), then up to eight words (a task's own text can replace the verb), the ellipsis and an OPEN "(" elapsed counter.
+# The repaint can split the glyph from the verb, so at a line start the glyph is optional, but the first word
+# is then capitalized as Claude Code's spinner verbs are ("build\u2026 (12s elapsed)" is not one). A completed
+# turn's line is "<glyph> <Verb>ed for 1m 2s" (no ellipsis), so it never matches; a stale frame is shadowed by
+# the turn-end, compaction-end or interrupt line after it, the same rule the hint reads under. That rests on a
+# finished turn drawing one of those lines after its last counter frame (pinned by ENDED-AFTER-NOHINT and
+# INTERRUPTED); a turn that ends with NONE of them (a format change) keeps its last frame and reads running, a
+# known limit and the safe direction for a close. The durable fix is plan 2026-09-20-terminal-session-state-comes-from-events-not-screen-scraping.
+# Plan 2026-11-21-triage-sessions-watch-misses-a-spinner-drawn-without-esc-to-interrupt-and-closeout-grammar-admits-unfinished-work.
+_SPIN_GLYPH = r"[\u00b7\u2700-\u2712\u2719-\u276e\u2770-\u27bf]"
+LIVE_SPINNER = re.compile(
+    r"(?:" + _SPIN_GLYPH + r"[ \t]*(?:[^\s\u2026]{1,40}[ \t]+){0,7}[^\s\u2026]{1,40}|(?m:^)[ \t]*[A-Z]\w*(?:[ \t]+\w+)?)"
+    r"\u2026\s*\(\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b(?![ \t]+elapsed)")
 # Status-line churn an idle Claude Code keeps redrawing (the auto-updater loops
 # on some boxes), which moves totalBytesProduced without any turn running.
 FOOTER_CHURN = re.compile(
@@ -4652,10 +5793,22 @@ def churn_free(text):
     return re.sub(r"[\W_]+", "", FOOTER_CHURN.sub("", text))
 
 
+def running_evidence(text):
+    """Which running-turn signal `text` shows after its last turn end, compaction end or interrupt reply: "hint" (`esc to
+    interrupt`), "spinner" (LIVE_SPINNER only), or None. The hint wins when both are there."""
+    last_end = max((m.start() for rx in (TURN_END, COMPACT_END, INTERRUPT_END) for m in rx.finditer(text)),
+                   default=-1)
+    for kind, rx in (("hint", BUSY_SCREEN), ("spinner", LIVE_SPINNER)):
+        if any(m.start() > last_end for m in rx.finditer(text)):
+            return kind
+    return None
+
+
 def running_turn(text):
-    spin = [m.start() for m in BUSY_SCREEN.finditer(text)]
-    ends = [m.start() for rx in (TURN_END, COMPACT_END) for m in rx.finditer(text)]
-    return bool(spin and (not ends or spin[-1] > max(ends)))
+    return running_evidence(text) is not None
+
+
+RUNNING_REASON = {"hint": "'esc to interrupt'", "spinner": "a live spinner with an elapsed counter"}
 
 
 # Claude Code's usage-limit menu (the one /rate-limit-options opens). It is painted
@@ -4786,7 +5939,10 @@ def proc_table():
         if not d.isdigit():
             continue
         try:
-            stat = open(f"/proc/{d}/stat").read()
+            # bytes: a command name that is not valid UTF-8 (`comm` is cut at a fixed byte
+            # length) must not drop the process, or a live target reads as gone.
+            with open(f"/proc/{d}/stat", "rb") as fh:
+                stat = fh.read().decode(errors="replace")
             ppid = int(stat.rsplit(")", 1)[1].split()[1])
             argv = open(f"/proc/{d}/cmdline", "rb").read().decode(errors="replace").split("\0")
         except (OSError, ValueError, IndexError):
@@ -5017,6 +6173,27 @@ def proc_facts(table, pid, windows=WINDOWS):
     other = [p for p in pids if p not in claudes and p not in shells and not is_bare_shell(table[p][1], windows)
              and not (windows and table[p][1] and exe_base(table[p][1][0]) == "conhost")]
     return claudes, shells, other
+
+
+def nested_agents(table, claudes):
+    """The claudes running under another claude, at any depth, as its worker (an
+    `exec claude -p` from a tool call leaves no tool shell to see). Two are not
+    workers: the search helper (`--ant-search-server`), and the real binary directly
+    under the runner's identity shim (`qontinui-identity-<hex>/claude.exe`). Anything
+    else is work: a finished parent does not vouch for it."""
+    out = []
+    for p in claudes:
+        ppid, argv = table.get(p) or (None, [])
+        above, seen = ppid, {p}
+        while above in table and above not in claudes and above not in seen:
+            seen.add(above)
+            above = table[above][0]
+        if above not in claudes or above in seen or "--ant-search-server" in argv:
+            continue
+        parent = (table.get(ppid) or (None, []))[1]
+        if not (parent and re.search(r"[\\/]qontinui-identity-[0-9a-f]+[\\/][^\\/]+$", parent[0])):
+            out.append(p)
+    return out
 
 
 def pid_alive(pid):
@@ -5472,7 +6649,8 @@ def proc_stat(pid):
     """/proc/<pid>/stat's fields after the command name, so index 0 is field 3
     (state): ppid is [1], pgid [2], start time in clock ticks [19]. None when unreadable."""
     try:
-        return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+        with open(f"/proc/{pid}/stat", "rb") as fh:  # bytes: see proc_table
+            return fh.read().decode(errors="replace").rsplit(")", 1)[1].split()
     except (OSError, IndexError):
         return None
 
@@ -5543,6 +6721,13 @@ def posix_re(pat, ere):
     return "".join(out)
 
 
+def _zero_or_negative(count):
+    """A grep -m count that is not plainly positive: 0, 00, +0, or a negative or unread one."""
+    digits = count[1:] if count.startswith("+") else count
+    # isdigit() admits `²` and any length, and int() raises on both.
+    return not re.fullmatch(r"[0-9]{1,18}", digits) or int(digits) == 0
+
+
 def grep_spec(words):
     """(patterns, mode, icase, invert, wordx, files) of a grep command's literal
     words, or None for options this does not model."""
@@ -5562,7 +6747,13 @@ def grep_spec(words):
             name, _, val = a[2:].partition("=")
             if name in ("quiet", "silent", "count", "no-messages", "line-number", "with-filename", "no-filename",
                         "files-with-matches", "only-matching", "color", "colour", "max-count"):
-                i += name == "max-count" and not val
+                if name == "max-count":
+                    if "=" in a and not val:
+                        return None
+                    count = val or (words[i] if i < len(words) else None)
+                    if count is None or _zero_or_negative(count):
+                        return None  # -m 0 exits 1 whatever the file holds
+                    i += not val
                 continue
             flag = {"invert-match": "v", "ignore-case": "i", "word-regexp": "w", "line-regexp": "x",
                     "extended-regexp": "E", "fixed-strings": "F", "basic-regexp": "G"}.get(name)
@@ -5591,6 +6782,8 @@ def grep_spec(words):
                     i += 1
                 if f == "e":
                     pats.append(val)
+                elif _zero_or_negative(val):
+                    return None  # -m 0 exits 1 whatever the file holds
                 break
             else:
                 return None  # -f, -r, -z, -P, -L, context lines ...: not modelled
@@ -5730,7 +6923,8 @@ class ProcFacts:
         if WINDOWS:
             return False
         try:
-            stat = open(f"/proc/{pid}/stat").read()
+            with open(f"/proc/{pid}/stat", "rb") as fh:  # bytes: see proc_table
+                stat = fh.read().decode(errors="replace")
         except FileNotFoundError:
             return True  # already reaped: it runs nothing
         except OSError:
@@ -5793,7 +6987,9 @@ class ProcFacts:
         text = None
         if st.st_size <= FILE_MAX:
             try:
-                with open(path, encoding="utf-8", errors="replace") as fh:
+                # newline="": grep and tail split on \n alone, so a \r must stay visible
+                # for _atom to refuse it.
+                with open(path, encoding="utf-8", errors="replace", newline="") as fh:
                     text = fh.read()
             except OSError:
                 return None
@@ -5995,12 +7191,19 @@ def _atom(table, shell, pipe, facts, idle_min):
                 else:
                     files.append(a)
                 k += 1
+            if n == 0:
+                return None  # `tail -n0` prints nothing, and `lines[-0:]` is every line
             filters = [(base, 10 if n is None else n)]
         for words2, inputs2 in pipe[1:]:
             spec = grep_spec(words2) if exe_base(words2[0]) in PROBES else None
             if spec is None or spec[5] or inputs2:
                 return None
             filters.append(spec)
+        if not any(f[0] not in ("cat", "tail", "head") for f in filters):
+            # No grep stage. `cat` of an empty file exits 0, so "it printed nothing" is
+            # not a failed condition: a loop that really ended, now in its post-loop
+            # `sleep`, would read as still waiting.
+            return None
     else:
         return None
     if not files:
@@ -6046,8 +7249,8 @@ def _atom(table, shell, pipe, facts, idle_min):
                 and not HARNESS_TASK_FILE_RE.search(f):
             return 1, False, "b-file", f"{f} passes its test now: this waits for it to go"
         if test is None:
-            if text is None:
-                return None
+            if text is None or "\r" in text:
+                return None  # too large, or a line ending this does not model
             lines += _lines(text)
     if test is not None:
         # texts[0]: False = gone; None = present but too large to read (so not empty)
@@ -6063,10 +7266,6 @@ def _atom(table, shell, pipe, facts, idle_min):
                 return None
             lines = [ln for ln in lines if m(ln)]
         status = 0 if lines else 1
-        # A bare read that printed nothing: its status is its exit code, not its output,
-        # 0 on an empty file and 1 on a gone one. Not modelled.
-        if len(filters) == 1 and filters[0][0] in ("cat", "tail", "head") and not lines:
-            return 1, False, "b-file", f"{files[0]} reads empty: a bare read's status is not known"
         # The same wait written as a read: it passes now, so it ends only when a file
         # changes or goes (`while grep -q holder lock`), and `grep -v` waits for its
         # matching lines to go. Nothing here can rule either out.
@@ -6706,8 +7905,8 @@ def transcript_facts(row):
 # What --close closes, and what triage-sessions.py predicts it will close. A live
 # session is FINISHED only when coord's session_status reads finished (served
 # finished-criteria condition 1), by the one finish rule both screens read
-# (finish_state), and its directory is a linked worktree (condition 3, CUSTODY
-# otherwise); EXITED-FINISHED is a pane whose claude has already exited, so
+# (finish_state), and its directory is a linked worktree, or is in no repository
+# while the runner proved its recorded trees clean (condition 3, CUSTODY otherwise); EXITED-FINISHED is a pane whose claude has already exited, so
 # closing it ends no session. CLOSEOUT and FOOTER-FINISHED rest on the final
 # reply's own words, which coord has not recorded: never closed.
 CLOSABLE = {"FINISHED", "EXITED-FINISHED"}
@@ -7166,12 +8365,14 @@ def git_rev_parse_dirs(cwd, timeout=CUSTODY_TIMEOUT_S):
     return p.returncode, p.stdout, p.stderr
 
 
-def custody_refusal(cwd):
+def custody_refusal(cwd, rp=None, last_activity=None, now=None, strays=()):
     """Served finished-criteria condition 3, as far as this screen can read it:
     None when the session's directory is in a LINKED worktree (its git dir is not
     the common one), the trees /next-move's custody probe reads; else why the
     close is withheld. A primary checkout mixes peers' state, so it is never
-    judged clean, and neither is a directory in no repository. No directory
+    judged clean, whatever the runner says of `rp`, the session's readiness row.
+    A directory in no repository holds no tree to judge: the trees the session
+    recorded decide, which the runner reads (custody_proven_by_runner). No directory
     recorded, one that is gone, or a git that does not answer is UNKNOWN, and an
     UNKNOWN withholds the close the same way."""
     rule = "(finished-criteria condition 3)"
@@ -7183,7 +8384,10 @@ def custody_refusal(cwd):
     code, out, err = got
     if code != 0:
         if "not a git repository" in (err or "").lower():
-            return f"custody: not a linked worktree {rule}: {cwd} is in no repository"
+            if git_entry_above(cwd):  # git says the same of a pruned or damaged worktree
+                return f"custody UNKNOWN: {cwd} has a .git that git cannot read {rule}"
+            unproven = custody_proven_by_runner(rp, last_activity, now, strays)
+            return unproven and f"custody: not a linked worktree {rule}: {cwd} is in no repository, and {unproven}"
         gone = "" if os.path.isdir(cwd) else " (the directory no longer exists)"
         return f"custody UNKNOWN: git rev-parse exited {code} for {cwd}{gone} {rule}"
     lines = [x.strip() for x in (out or "").splitlines() if x.strip()]
@@ -7195,10 +8399,80 @@ def custody_refusal(cwd):
     return None
 
 
+def git_entry_above(cwd):
+    """True when `cwd`, with its symlinks resolved as git does, or a directory
+    above it holds a `.git` entry."""
+    path = os.path.realpath(cwd)
+    while not os.path.lexists(os.path.join(path, ".git")):
+        parent = os.path.dirname(path)
+        if parent == path:
+            return False
+        path = parent
+    return True
+
+
+# How old a runner verdict may be and still permit a close. The runner judges every max(30 s, a quarter of its
+# grace), 150 s by default, and replaces its verdicts only when a pass completes, so a stalled arm keeps serving
+# old ones. The --close re-screen reads that same cache, not git or coord: this bound is what makes it fresh.
+RUNNER_PROOF_MAX_AGE_MS = 10 * 60 * 1000
+
+
+def custody_proven_by_runner(rp, last_activity, now, strays=()):
+    """None when the runner PROVED a session started in no repository clean, else
+    what is missing from the proof. Pure. The one place a runner view permits a
+    close instead of vetoing it, so everything absent refuses:
+      - `custody` reads `clean` and carries `recordedTreesRead` true: the runner
+        judged every tree coord attributes to the session or its transcript names,
+        and read that transcript whole. A build that serves `clean` without the key
+        cannot say what its `clean` rests on.
+      - `obligations` reads `watched`. The arm reads them only for a custody-clean
+        session and only a few per pass, so an absent view here is work not looked
+        at, not work that is fine.
+      - `closeGuard` reads `would_mint`: the runner's own last word before a close,
+        which also holds a pushed PR that has no first CI verdict and a session with
+        an undelivered message. This screen checks neither itself.
+      - each was judged after the session's last activity, and within
+        RUNNER_PROOF_MAX_AGE_MS of `now` (all unix ms), and the guard no earlier
+        than the obligations: the runner publishes it last, so an older one is a
+        previous pass's.
+      - no stray wait loop is attached, by the runner's count or this screen's
+        (`strays`). The guard discounts one, but the runner's own exit refuses it,
+        because served finished-criteria condition 2 does not admit it."""
+    wd = rp.get("windDown") if isinstance(rp, dict) else None
+    views = {k: wd.get(k) if isinstance(wd, dict) else None for k in ("custody", "obligations", "closeGuard")}
+
+    def said(key):
+        view = views[key]
+        if not isinstance(view, dict):
+            return "no verdict served"
+        words = [view.get("verdict"), view.get("decidedBy"), view.get("reason")]
+        return " ".join(w for w in words if isinstance(w, str)) or "no verdict served"
+
+    for key, passing, what in (("custody", "clean", "its recorded trees clean"),
+                               ("obligations", "watched", "its obligations watched"),
+                               ("closeGuard", "would_mint", "its close guard passing")):
+        if not isinstance(views[key], dict) or views[key].get("verdict") != passing:
+            return f"the runner did not prove {what} ({said(key)})"
+        if key == "custody" and views[key].get("recordedTreesRead") is not True:
+            return "the runner's clean verdict does not say it read the session's recorded trees (an older build)"
+    if strays or rp.get("strayWaitShells") not in (None, 0):
+        return "a stray wait loop is attached, which the runner's own close refuses"
+    for key, view in views.items():
+        at = view.get("judgedAt")
+        if type(at) is not int or not last_activity or at <= last_activity:
+            return f"the runner's {key} verdict is not newer than the session's last activity"
+        if not now or not now - RUNNER_PROOF_MAX_AGE_MS <= at <= now:
+            return f"the runner's {key} verdict is not from the last {RUNNER_PROOF_MAX_AGE_MS // 60000} min"
+    if views["closeGuard"]["judgedAt"] < views["obligations"]["judgedAt"]:
+        return "the runner's closeGuard verdict is from an earlier pass than its obligations"
+    return None
+
+
 # The two halves of `closeable` the runner's finished_close arm judges and serves on a readiness row's
 # `windDown` block (qontinui-runner wind_down.rs CustodyView / ObligationsView): the LOCAL half (every worktree
 # the session touched is clean and pushed) and the REMOTE half (every item coord's coord_session_obligations
-# attributes to it is watched). Only the arm's own word counts here, and only as a veto: an absent view means
+# attributes to it is watched). Only the arm's own word counts, and here only as a veto
+# (custody_proven_by_runner is the one reader that needs it to permit): an absent view means
 # the arm has not judged this session (it reads obligations only for a custody-clean one, and an older runner
 # serves neither), which is no information; a present view that is not the clean word, whatever else it says,
 # is a refusal. A view that is not an object, or carries no string verdict, is unreadable and refuses.
@@ -7356,6 +8630,9 @@ def classify_row(term, row, table, idle_min, own_tid, ready, strays):
     if work:
         busy.append(coded("busy.tool_shell", f"{len(work)} tool shell(s) running under claude (Bash/Monitor/background task)"))
         busy += [coded("busy.wait_loop", w) for w in waits]
+    agents = nested_agents(table, claudes)
+    if agents:
+        busy.append(coded("busy.nested_claude", f"{len(agents)} nested claude process(es) running under claude"))
     if tx["pending_tool"]:
         busy.append(coded("busy.pending_tool", "last assistant turn has a tool call with no result"))
     idle_for = (time.time() * 1000 - (tx["last_activity"] or 0)) / 60000
@@ -7394,8 +8671,9 @@ def classify_row(term, row, table, idle_min, own_tid, ready, strays):
     if raw is None:
         busy.append(coded("busy.screen_unreadable", "screen unreadable"))
     elif not menu:
-        if running_turn(ANSI_RE.sub("", raw[-4000:])):
-            busy.append(coded("busy.running_turn", "screen shows a running turn ('esc to interrupt' after the last turn end)"))
+        shown = running_evidence(ANSI_RE.sub("", raw[-4000:]))
+        if shown:
+            busy.append(coded("busy.running_turn", f"screen shows a running turn ({RUNNING_REASON[shown]} after the last turn end)"))
         state, typed = prompt_state(raw, cols=wrap_cols(term))
         if state == "text":
             busy.append(coded("busy.prompt_text", f"text at the input prompt (unsent draft or a dialog): {typed[:50]!r}"))
@@ -7436,7 +8714,8 @@ def classify_row(term, row, table, idle_min, own_tid, ready, strays):
     # session's own record contradicts is CONTRADICTED, never closed, and the nudge
     # screen sends it /next-move. Served condition 1 then withholds every finish coord
     # does not confirm (`unrecorded`), and condition 3 every one whose directory is
-    # not a linked worktree (custody_refusal).
+    # not a linked worktree (custody_refusal), unless it is in no repository and the
+    # runner proved the session's recorded trees clean (custody_proven_by_runner).
     fs = finish_state(row, rp, tx, now, (pos, [] if trusted else neg))
     held = [coded("held.finish_stranded", line) for line in [stranded_line(fs, row)] if line]  # finish_stranded.<rule> (plan Phase 2)
     if fs is not None and fs.state == "contradicted":
@@ -7491,7 +8770,7 @@ def classify_row(term, row, table, idle_min, own_tid, ready, strays):
         return "UNKNOWN", finish_coded(fs) + note + [coded("unrecorded.coord_status", unrecorded)] + binding
     else:
         finish = finish_coded(fs)
-    custody = custody_refusal(tx.get("cwd"))
+    custody = custody_refusal(tx.get("cwd"), rp, tx.get("last_activity"), now, strays)
     halves = runner_halves_refusal(rp)
     if custody or halves:
         return "CUSTODY", finish + note + ([coded("custody.not_clean_worktree", custody)] if custody else []) + (

@@ -391,14 +391,23 @@ and resolves who may attest/reject: `operator_only` | `agent_non_author` |
 `agent_any` (waives self-approval protection for that class). ⚠️ **The old
 "do not ask for `agent_non_author` on this fleet — nobody may attest" warning is
 SUPERSEDED** (canonical text and the re-verification: `_gate-registration` →
-"`gate_class`"). `non_author_allows_identities` is a six-tier ladder over
-`{device, agent, session}` in which **tier 3 (a different device)** and **tier 5
-(same device, both sides carrying a differing VERIFIED session)** resolve to
-NON-author — and this is not a one-device fleet in any case — so
-`agent_non_author` IS satisfiable here. It fails closed only in **tier 6**: same
-device with no proven session on one or both sides. Reach for `operator_only`
-when you want separation of duties **and** the clearer will be same-device and
-session-unproven — not reflexively. **NULL — or an
+"`gate_class`"). The ladder over `{device, agent, session}` —
+`non_author_verdict` since qontinui-coord#4928 (the landed successor of #2627),
+formerly `non_author_allows_identities` — refuses first at **tier 0** when the
+caller's credential is not `sod_actor_admitted`, and also refuses at tiers 1
+(internal producer), 2 (a device absent on either side), 4 (equal agent pair)
+and 5 (equal proven session pair). It admits **a different device** by identity
+(tier 3), and this is not a one-device fleet in any case, so `agent_non_author`
+IS satisfiable here. On the **same device** a differing session pair no longer
+admits on its own (#4928; a session id is caller-mintable, plan
+`2026-09-26-gate-ladder-session-rung-is-caller-mintable-so-tier-5-proves-a-session-not-an-actor`):
+an equal agent or proven-session pair refuses, and anything else admits only on
+a well-formed `independence` declaration (`{verified, against, context}`)
+passed on the attest / reject / force-clear / set-audience call and stored in
+`coord.gates.clear_independence`. Reach for `operator_only` when you want
+separation of duties **and** no clearer will be either a different device or a
+same-device context that can honestly declare its independence — not
+reflexively. **NULL — or an
 unmatched class — falls in the default bucket, never more permissive than today;
 unclassified is never a loophole. This tenant has zero configured
 `gate_clearance` rules as of 2026-08-03, so behavior is byte-identical to today
@@ -538,8 +547,10 @@ Candidate order (cwd → repo root → siblings):
 ```bash
 COORD_RPC='{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 # Workspace root = the directory containing your repo checkouts. $WORKSPACE_ROOT,
-# else the runner's $QONTINUI_ROOT, overrides; otherwise the parent of the MAIN checkout via `--git-common-dir`;
-# from a non-git cwd (e.g. the workspace root itself) fall back to $PWD.
+# else the runner's $QONTINUI_ROOT, overrides; otherwise, via `--git-common-dir`,
+# the MAIN checkout itself when it holds the config checkout (a workspace root
+# that is its own git repo), else that checkout's parent; from a non-git cwd
+# fall back to $PWD.
 #
 # NOT `--show-toplevel`: inside a LINKED GIT WORKTREE that returns the worktree
 # path, whose parent is the worktree container (`agent-worktrees/<uuid>`,
@@ -552,7 +563,18 @@ ROOT="${WORKSPACE_ROOT:-${QONTINUI_ROOT:-}}"
 if [ -z "$ROOT" ]; then
   GC="$(git rev-parse --git-common-dir 2>/dev/null)"
   [ -n "$GC" ] && GC="$(cd "$GC" 2>/dev/null && pwd)"
-  [ -n "$GC" ] && ROOT="$(dirname "$(dirname "$GC")")"
+  # The MAIN checkout is the parent of that .git. It IS the workspace root when
+  # it holds the config checkout (a cwd at a workspace root that is its own
+  # git repo); otherwise the workspace root is its parent. A bare dirname-twice
+  # lands one level too high in the first case, and loses every helper sourced
+  # from $ROOT along with the sibling sweep.
+  # The test is the checkout's own .git, never the bare directory: a repo
+  # can TRACK a docs-only directory of that name, and a -d test resolved
+  # ROOT to that repo itself.
+  if [ -n "$GC" ]; then
+    MAIN="$(dirname "$GC")"
+    if [ -e "$MAIN/qontinui-claude-config/.git" ]; then ROOT="$MAIN"; else ROOT="$(dirname "$MAIN")"; fi
+  fi
 fi
 if [ -z "$ROOT" ] || [ "$ROOT" = "." ]; then
   echo "warn: not inside a git checkout — assuming \$PWD is the workspace root (set QONTINUI_ROOT to override)" >&2
@@ -645,12 +667,19 @@ if command -v jq >/dev/null 2>&1; then
   mcp_key() { jq -r '(.mcpServers["coord-mcp"].headers // {}) as $h | if (($h.Authorization // "") | tostring) != "" then $h.Authorization else ($h["X-Coord-Mcp-Proxy-Key"] // "") end' < "$MCP_CFG" 2>/dev/null; }
   mcp_keyhdr() { jq -r 'if (((.mcpServers["coord-mcp"].headers.Authorization // "") | tostring) != "") then "Authorization" else "X-Coord-Mcp-Proxy-Key" end' < "$MCP_CFG" 2>/dev/null; }
 elif command -v python >/dev/null 2>&1; then
-  # The FILE PATH on argv is fine — it is not key material. The KEY still never
-  # reaches any argv: it is returned on stdout into a shell variable, exactly as
-  # the jq arm does. Same no-positionals rule as the jq arm: `$MCP_CFG`, never `$N`.
-  mcp_url() { python -c "import json,sys;print(json.load(open(sys.argv[1],encoding='utf-8')).get('mcpServers',{}).get('coord-mcp',{}).get('url',''))" "$MCP_CFG" 2>/dev/null; }
-  mcp_key() { python -c "import json,sys;h=json.load(open(sys.argv[1],encoding='utf-8')).get('mcpServers',{}).get('coord-mcp',{}).get('headers',{});print(h.get('Authorization') or h.get('X-Coord-Mcp-Proxy-Key','') or '')" "$MCP_CFG" 2>/dev/null; }
-  mcp_keyhdr() { python -c "import json,sys;h=json.load(open(sys.argv[1],encoding='utf-8')).get('mcpServers',{}).get('coord-mcp',{}).get('headers',{});print('Authorization' if h.get('Authorization') else 'X-Coord-Mcp-Proxy-Key')" "$MCP_CFG" 2>/dev/null; }
+  # BOTH the path and the key stay off argv. The KEY is credential material: it
+  # is returned on stdout into a shell variable, exactly as the jq arm does. The
+  # PATH is fed on STDIN because a NATIVE python.exe cannot open a POSIX path
+  # under an inherited MSYS_NO_PATHCONV=1 (FileNotFoundError, measured at vet of
+  # plan 2026-11-02-gate-and-policy-loopback-sweeps-skip-a-stdio-shim-door) -- and
+  # on a box with no jq this arm is the only arm, so every candidate read EMPTY.
+  # /policy's sweep and coord-revive.sh already read on stdin for this reason.
+  # `sys.stdin.buffer`, not `sys.stdin`: bytes let json detect UTF-8 itself,
+  # where text mode decodes with the locale codec on a native Windows python.
+  # Same no-positionals rule as the jq arm: `$MCP_CFG`, never `$N`.
+  mcp_url() { python -c "import json,sys;print(json.load(sys.stdin.buffer).get('mcpServers',{}).get('coord-mcp',{}).get('url',''))" < "$MCP_CFG" 2>/dev/null; }
+  mcp_key() { python -c "import json,sys;h=json.load(sys.stdin.buffer).get('mcpServers',{}).get('coord-mcp',{}).get('headers',{});print(h.get('Authorization') or h.get('X-Coord-Mcp-Proxy-Key','') or '')" < "$MCP_CFG" 2>/dev/null; }
+  mcp_keyhdr() { python -c "import json,sys;h=json.load(sys.stdin.buffer).get('mcpServers',{}).get('coord-mcp',{}).get('headers',{});print('Authorization' if h.get('Authorization') else 'X-Coord-Mcp-Proxy-Key')" < "$MCP_CFG" 2>/dev/null; }
 else
   echo "neither jq nor python can read .mcp.json — cannot probe any proxy candidate (LOCAL fault, not a coord verdict)" >&2
   exit 1
@@ -667,8 +696,29 @@ fi
 # Without the helper a key carrying a reference is skipped; a literal key still works.
 MCP_ENV_REF_LIB="$ROOT/qontinui-claude-config/scripts/lib/mcp-env-ref.sh"
 if [ -r "$MCP_ENV_REF_LIB" ]; then . "$MCP_ENV_REF_LIB"; else MCP_ENV_REF_LIB=""; fi
+# STDIO SHIM ENTRIES: the runner provisions `.mcp.json` as a stdio
+# `coord-mcp-shim.py --credential <file>` entry, which carries no `url` for the
+# readers above. The ONE bash opener for that shape is sourced here (plan
+# 2026-11-02-gate-and-policy-loopback-sweeps-skip-a-stdio-shim-door; its header
+# is the contract). Without it such an entry is NAMED as not opened, never
+# skipped in silence; a proxy-shaped entry needs no helper.
+MCP_STDIO_DOOR_LIB="$ROOT/qontinui-claude-config/scripts/lib/mcp-stdio-door.sh"
+if [ -r "$MCP_STDIO_DOOR_LIB" ]; then . "$MCP_STDIO_DOOR_LIB"; else MCP_STDIO_DOOR_LIB=""; fi
 
-LIVE_URL=""; LIVE_KEY=""; LIVE_HDR="X-Coord-Mcp-Proxy-Key"
+# LIVE_VIA says which shape won: `proxy` (LIVE_KEY/LIVE_HDR hold the nonce) or
+# `stdio` (LIVE_KEY is EMPTY; LIVE_CRED names the credential file the shim
+# re-stages from -- see the fresh-shell note below).
+LIVE_URL=""; LIVE_KEY=""; LIVE_HDR="X-Coord-Mcp-Proxy-Key"; LIVE_CRED=""; LIVE_VIA=""
+SEEN_CRED="|"
+# WHAT THIS SWEEP LEARNED ABOUT THIS WORKDIR'S OWN `.mcp.json`, for a later rung
+# that would re-provision -- and so EVICT -- this workdir's slot (/gate's
+# residual (a)). `absent` no file; `no-door` a file with no coord-mcp door in it;
+# `untested` a door the sweep did not probe, OR probed and got no definite
+# verdict on its nonce (000, a 403, a 5xx, any code but 401); `stdio-unopened` a
+# stdio entry the helper could not open (a typed STDIO_* / staging skip line);
+# `proxy-tested` / `stdio-tested` a door this sweep PROBED and found STALE (a
+# 401). Only `absent`, `no-door` and the two `-tested` values let (a) evict.
+WORKDIR_ENTRY=absent; [ -e "$PWD/.mcp.json" ] && WORKDIR_ENTRY=untested
 for f in "${CANDIDATES[@]}"; do
   [ -r "$f" ] || continue
   # jq reads via STDIN so bash opens the file and no path crosses to the NATIVE
@@ -685,20 +735,69 @@ for f in "${CANDIDATES[@]}"; do
   MCP_CFG="$f"
   url=$(mcp_url)
   key=$(mcp_key)
-  case "$url" in *"/coord-mcp"*) ;; *) continue ;; esac
-  [ -n "$key" ] || continue
-  if [ -n "$MCP_ENV_REF_LIB" ]; then
-    mcp_expand_env_ref_for_url key "$url" "$key" || continue   # names UNEXPANDED_ENV_REF <NAME>
-  else
-    case "$key" in *'${'*'}'*) echo "skip: $f -> its nonce is a \${...} reference and mcp-env-ref.sh is not reachable" >&2; continue ;; esac
+  via=proxy
+  case "$url" in
+    *"/coord-mcp"*) ;;
+    *)
+      # NOT proxy-shaped. A stdio `coord-mcp-shim.py --credential <file>` entry is
+      # this session's OWN door, opened through the shim's `--print-door` by the
+      # helper sourced above: it stages the nonce into $HDR (never argv), prints
+      # the loopback url, and runs only the shim beside itself -- never a shim
+      # path the entry names. A file that is neither shape is no door.
+      if [ -z "$MCP_STDIO_DOOR_LIB" ]; then
+        if grep -q 'coord-mcp-shim' "$f" 2>/dev/null; then
+          echo "skip: $f -> stdio coord-mcp-shim entry not opened (mcp-stdio-door.sh not reachable)"
+          [ "$f" = "$PWD/.mcp.json" ] && WORKDIR_ENTRY=stdio-unopened
+        else
+          [ "$f" = "$PWD/.mcp.json" ] && WORKDIR_ENTRY=no-door
+        fi
+        continue
+      fi
+      if ! cred=$(mcp_stdio_door_cred "$MCP_CFG"); then
+        # No credential read. A file still naming the shim is a stdio entry this
+        # reader could not take apart (no --credential, odd JSON): NAMED, and NOT
+        # a door-less file -- /gate's residual (a) would otherwise evict it.
+        if grep -q coord-mcp-shim "$f" 2>/dev/null; then
+          echo "skip: $f -> stdio coord-mcp-shim entry not opened (STDIO_ENTRY_UNREADABLE)"
+          [ "$f" = "$PWD/.mcp.json" ] && WORKDIR_ENTRY=stdio-unopened
+        else
+          [ "$f" = "$PWD/.mcp.json" ] && WORKDIR_ENTRY=no-door
+        fi
+        continue
+      fi
+      # Configs naming one credential are one door: probe it once.
+      case "$SEEN_CRED" in *"|$cred|"*) continue ;; esac
+      SEEN_CRED="$SEEN_CRED$cred|"
+      # The url and the typed failure line come back in TWO variables, never one
+      # merged stream: a stray warning on stderr must not become part of the url.
+      if ! mcp_stdio_door_stage_vars "$MCP_CFG" "$HDR"; then
+        # ONE typed LOCAL line (STDIO_CREDENTIAL_UNUSABLE, STDIO_SHIM_FAILED, ...).
+        # Nothing was sent, so this door was NOT tested: say so.
+        echo "skip: $f -> stdio coord-mcp-shim entry not opened ($MCP_STDIO_DOOR_WHY)"
+        [ "$f" = "$PWD/.mcp.json" ] && WORKDIR_ENTRY=stdio-unopened
+        continue
+      fi
+      url="$MCP_STDIO_DOOR_URL"; via=stdio
+      # AFTER the helper's own non-empty check: the session line alone must
+      # never make it pass.
+      caller_session_line >> "$HDR"
+      ;;
+  esac
+  if [ "$via" = proxy ]; then
+    [ -n "$key" ] || continue
+    if [ -n "$MCP_ENV_REF_LIB" ]; then
+      mcp_expand_env_ref_for_url key "$url" "$key" || continue   # names UNEXPANDED_ENV_REF <NAME>
+    else
+      case "$key" in *'${'*'}'*) echo "skip: $f -> its nonce is a \${...} reference and mcp-env-ref.sh is not reachable" >&2; continue ;; esac
+    fi
+    # Verify the staging: `curl -H @<empty file>` does NOT error, it sends the
+    # probe with NO credential — every door then 401s and the sweep concludes
+    # "no live proxy" while every door is fine.
+    { printf '%s: %s\n' "$(mcp_keyhdr)" "$key" > "$HDR"; } 2>/dev/null
+    [ -s "$HDR" ] || { echo "cannot stage the nonce header (LOCAL fault, not a coord verdict)" >&2; break; }
+    # AFTER the -s guard: the session line alone must never make it pass.
+    caller_session_line >> "$HDR"
   fi
-  # Verify the staging: `curl -H @<empty file>` does NOT error, it sends the
-  # probe with NO credential — every door then 401s and the sweep concludes
-  # "no live proxy" while every door is fine.
-  { printf '%s: %s\n' "$(mcp_keyhdr)" "$key" > "$HDR"; } 2>/dev/null
-  [ -s "$HDR" ] || { echo "cannot stage the nonce header (LOCAL fault, not a coord verdict)" >&2; break; }
-  # AFTER the -s guard: the session line alone must never make it pass.
-  caller_session_line >> "$HDR"
   # The x-qontinui-* headers DECLARE the rung (plan
   # 2026-09-20-first-rung-coord-reachability-is-unmeasured-then-unfixed);
   # reporter-step `probe` keeps a diagnostic sweep out of the reads coord's
@@ -708,7 +807,23 @@ for f in "${CANDIDATES[@]}"; do
     -H 'x-qontinui-transport: loopback_proxy' -H 'x-qontinui-reporter: gate' \
     -H 'x-qontinui-reporter-step: probe' \
     -H @"$(hdrp)" -d "$COORD_RPC")
-  if [ "$code" = "200" ]; then LIVE_URL="$url"; LIVE_KEY="$key"; LIVE_HDR="$(mcp_keyhdr)"; echo "live proxy: $f ($url)"; break; fi
+  # "Tested" means a DEFINITE stale-key verdict: the proxy refused this nonce
+  # with a 401. A 403 is NOT one -- the runner's origin guard answers 403 too,
+  # about the REQUEST rather than the nonce. A 000 (no answer, a timeout), a 5xx
+  # or any other code says nothing about the nonce either -- the slot may be live
+  # behind a busy runner -- so the entry stays `untested` and residual (a)
+  # refuses to evict it.
+  case "$code" in
+    401) [ "$f" = "$PWD/.mcp.json" ] && WORKDIR_ENTRY="$via-tested" ;;
+  esac
+  if [ "$code" = "200" ]; then
+    if [ "$via" = stdio ]; then
+      LIVE_URL="$url"; LIVE_KEY=""; LIVE_CRED="$cred"; LIVE_VIA=stdio; echo "live proxy: $f ($url) [stdio] cred=$cred"
+    else
+      LIVE_URL="$url"; LIVE_KEY="$key"; LIVE_HDR="$(mcp_keyhdr)"; LIVE_VIA=proxy; echo "live proxy: $f ($url)"
+    fi
+    break
+  fi
   echo "skip stale: $f -> HTTP $code"
 done
 
@@ -741,6 +856,27 @@ captured `work_unit_id`):
 #   HDR=$(mktemp); trap 'rm -f "$HDR"' EXIT
 #   printf '%s: %s\n' "$LIVE_HDR" "$LIVE_KEY" > "$HDR"   # $LIVE_HDR = the header name the sweep found the nonce under
 #   caller_session_line >> "$HDR"   # define caller_session_line as in the Step-2 sweep first
+# After a `[stdio]` win ($LIVE_VIA=stdio) $LIVE_KEY is EMPTY, so the printf line
+# above would stage nothing: re-stage from the credential file through the same
+# helper the sweep used. A fresh shell has no $LIVE_CRED, $LIVE_URL or $ROOT, so
+# take the credential off the sweep's PRINTED win line,
+# `live proxy: <file> (<url>) [stdio] cred=<path>`
+# (the cred= value is a file path or a ${...} reference, never a secret), take
+# the URL from what the helper prints -- the credential file is the authority for
+# both, so a runner restart that moved the port is followed rather than posted
+# to the port an earlier sweep saw -- and resolve the root here by the sweep's
+# own rule. The helper runs the shim beside
+# itself with native paths, writes the nonce to $HDR (never argv), checks $HDR is
+# non-empty, and on any failure prints ONE typed line and exits 2 -- so stop
+# there rather than send a probe:
+#   LIVE_CRED='<cred= path off the live proxy line>'
+#   ROOT="${WORKSPACE_ROOT:-${QONTINUI_ROOT:-}}"
+#   if [ -z "$ROOT" ]; then GC="$(git rev-parse --git-common-dir 2>/dev/null)"; [ -n "$GC" ] && GC="$(cd "$GC" 2>/dev/null && pwd)"
+#     [ -n "$GC" ] && { MAIN="$(dirname "$GC")"; if [ -e "$MAIN/qontinui-claude-config/.git" ]; then ROOT="$MAIN"; else ROOT="$(dirname "$MAIN")"; fi; }; fi
+#   [ -n "$ROOT" ] || ROOT="$PWD"
+#   . "$ROOT/qontinui-claude-config/scripts/lib/mcp-stdio-door.sh" || exit 1
+#   LIVE_URL="$(mcp_stdio_door_restage "$LIVE_CRED" "$HDR")" || exit 1
+#   caller_session_line >> "$HDR"
 #   hdrp() { command -v cygpath >/dev/null 2>&1 && cygpath -w "$HDR" || printf '%s' "$HDR"; }
 # The rung is DECLARED: the loopback proxy, reporter `gate`.
 curl -fsS -X POST "$LIVE_URL" -H "Content-Type: application/json" \
@@ -796,11 +932,16 @@ runner's HTTP API is fine. The forwarder authenticates on the registered
 on configs written after the Phase 2 header move — and injects a fresh device JWT upstream per
 request — no static bearer, no TTL worry.
 
-**Finding the nonce:** hunt the first `.mcp.json` whose coord-mcp entry is
-**proxy-shaped** (`url` + `headers["X-Coord-Mcp-Proxy-Key"]`, **or** `url` +
-`headers.Authorization` carrying a raw nonce) and whose
-`tools/list` probe returns HTTP 200 — reuse `$LIVE_URL`/`$LIVE_KEY` from Step 2
-if that sweep already found one; otherwise re-run the Step-2 sweep code above.
+**Finding the nonce:** hunt the first `.mcp.json` whose coord-mcp entry opens a
+door — either **proxy-shaped** (`url` + `headers["X-Coord-Mcp-Proxy-Key"]`,
+**or** `url` + `headers.Authorization` carrying a raw nonce) or a **stdio
+`coord-mcp-shim.py --credential <file>` entry**, which the Step-2 sweep opens
+through the `mcp-stdio-door.sh` helper (the shim's `--print-door` stages the
+nonce into `$HDR` and prints the loopback url) — and whose `tools/list` probe
+returns HTTP 200. Reuse `$LIVE_URL` and the staged `$HDR` from Step 2 if that
+sweep already found one (`$LIVE_KEY` is empty after a `[stdio]` win; re-stage
+from `$LIVE_CRED` per the fresh-shell note); otherwise re-run the Step-2 sweep
+code above.
 A stale nonce **401s** — a runner restart rotates the key and can move the
 port, so probe, never trust a file. If `tools/list` itself won't parse but the
 port answers, try a forwarder POST directly — a non-401 means the nonce is
@@ -830,7 +971,18 @@ RC_ROOT="${WORKSPACE_ROOT:-${QONTINUI_ROOT:-}}"
 if [ -z "$RC_ROOT" ]; then
   RC_GC="$(git rev-parse --git-common-dir 2>/dev/null)"
   [ -n "$RC_GC" ] && RC_GC="$(cd "$RC_GC" 2>/dev/null && pwd)"
-  [ -n "$RC_GC" ] && RC_ROOT="$(dirname "$(dirname "$RC_GC")")"
+  # The MAIN checkout is the parent of that .git. It IS the workspace root when
+  # it holds the config checkout (a cwd at a workspace root that is its own
+  # git repo); otherwise the workspace root is its parent. A bare dirname-twice
+  # lands one level too high in the first case, and loses every helper sourced
+  # from $RC_ROOT along with the sibling sweep.
+  # The test is the checkout's own .git, never the bare directory: a repo
+  # can TRACK a docs-only directory of that name, and a -d test resolved
+  # ROOT to that repo itself.
+  if [ -n "$RC_GC" ]; then
+    RC_MAIN="$(dirname "$RC_GC")"
+    if [ -e "$RC_MAIN/qontinui-claude-config/.git" ]; then RC_ROOT="$RC_MAIN"; else RC_ROOT="$(dirname "$RC_MAIN")"; fi
+  fi
 fi
 RC_LIB="${RC_ROOT:-$PWD}/qontinui-claude-config/scripts/lib/runner-call.sh"
 if [ -r "$RC_LIB" ]; then . "$RC_LIB"
@@ -887,7 +1039,9 @@ anchors today).
 
 **Residual last resort — three file-independent credentials, in order.** When no
 candidate `.mcp.json` yields a live proxy, nothing writes a bearer into any
-`.mcp.json` anymore (every config is proxy-shaped; the old
+`.mcp.json` anymore (every config is either proxy-shaped or a stdio
+`coord-mcp-shim.py --credential` entry, and the Step-2 sweep already tried
+both -- the stdio one through the `mcp-stdio-door.sh` helper; the old
 `headers.Authorization` hunt is deleted), so the remaining credentials are:
 
 **(a) Mint your OWN proxy nonce from the local runner — try this FIRST. It is
@@ -904,13 +1058,40 @@ put the nonce or the handshake secret on argv:
 # $ROOT is resolved exactly as in (c) below (`--git-common-dir`, NOT
 # `--show-toplevel`). The helper prints `url=` / `nonce=` on stdout and its
 # named diagnosis on stderr; it NEVER echoes the handshake secret.
-CPN="$ROOT/qontinui-claude-config/scripts/coord-provision-nonce.sh"
-NOUT=$(bash "$CPN" mint --cwd "$PWD") || {
-  echo "no proxy nonce (see the coord-provision-nonce line above for WHICH: no
-        handshake key / typed refusal / route absent / UNKNOWN) — try (b)"; }
-LIVE_URL=$(printf '%s\n' "$NOUT" | sed -n 's/^url=//p'   | head -n 1)
-LIVE_KEY=$(printf '%s\n' "$NOUT" | sed -n 's/^nonce=//p' | head -n 1)
-LIVE_HDR="X-Coord-Mcp-Proxy-Key"
+#
+# THE EVICTION GUARD. The mint re-provisions THIS workdir's slot, evicting the
+# key it holds -- safe only when the Step-2 sweep TESTED this workdir's own
+# entry (proxy or stdio) and the proxy refused its nonce with a 401, or there
+# is no door to evict. $WORKDIR_ENTRY is that sweep's record, and it exists ONLY in
+# the shell the sweep ran in. A stdio entry the sweep could not open (a `stdio
+# coord-mcp-shim entry not opened (...)` line), a door it never probed, and a
+# door that answered 000, a 403 (the origin guard's refusal too) or a 5xx were
+# NOT tested: skip (a), go to (b).
+# So (a) can evict a STDIO workdir entry only when the Step-2 sweep fence and
+# this fence run in ONE Bash invocation. In a fresh shell there is no record:
+# a proxy-shaped or absent entry keeps the old premise, but a stdio entry is
+# always skipped.
+A_OK=""
+case "${WORKDIR_ENTRY:-}" in
+  absent|no-door|proxy-tested|stdio-tested) A_OK=1 ;;
+  stdio-unopened|untested)
+    echo "residual (a) skipped: the Step-2 sweep did not test this workdir's own .mcp.json ($WORKDIR_ENTRY) -- a mint would evict its slot; go to (b)" >&2 ;;
+  *)
+    if [ -r "$PWD/.mcp.json" ] && grep -q 'coord-mcp-shim' "$PWD/.mcp.json" 2>/dev/null; then
+      echo "residual (a) skipped: this workdir's .mcp.json is a stdio coord-mcp-shim entry no Step-2 sweep in this shell tested -- run that sweep here first, or go to (b)" >&2
+    else
+      A_OK=1
+    fi ;;
+esac
+if [ -n "$A_OK" ]; then
+  CPN="$ROOT/qontinui-claude-config/scripts/coord-provision-nonce.sh"
+  NOUT=$(bash "$CPN" mint --cwd "$PWD") || {
+    echo "no proxy nonce (see the coord-provision-nonce line above for WHICH: no
+          handshake key / typed refusal / route absent / UNKNOWN) — try (b)"; }
+  LIVE_URL=$(printf '%s\n' "$NOUT" | sed -n 's/^url=//p'   | head -n 1)
+  LIVE_KEY=$(printf '%s\n' "$NOUT" | sed -n 's/^nonce=//p' | head -n 1)
+  LIVE_HDR="X-Coord-Mcp-Proxy-Key"; LIVE_VIA=proxy; LIVE_CRED=""   # a minted nonce is proxy-shaped
+fi
 # Stage it off argv, exactly as the Step-2 sweep does, then use Step 2's
 # JSON-RPC block or Step 3's REST block UNCHANGED:
 #   HDR=$(mktemp); trap 'rm -f "$HDR"' EXIT
@@ -923,9 +1104,25 @@ LIVE_HDR="X-Coord-Mcp-Proxy-Key"
 bound port; a scanned or assumed port answers `401`.
 
 ⚠️ **It re-provisions ONE slot, keyed by `cwd`.** Pass `--cwd "$PWD"` and
-nothing else: minting for another workdir evicts *that* workdir's live key. This
-is safe here because you only reach the residual block after the Step-2 sweep
-proved every readable `.mcp.json` — including this workdir's — dead.
+nothing else: minting for another workdir evicts *that* workdir's live key. It
+still evicts THIS workdir's key, so it is safe only when the Step-2 sweep
+**tested** this workdir's own entry — proxy-shaped or stdio — and the proxy
+refused its nonce with a `401`. That is no longer a premise taken on
+trust: the sweep records what it learned about `$PWD/.mcp.json` in
+`$WORKDIR_ENTRY`, and the block above runs (a) only for `absent`, `no-door`,
+`proxy-tested` or `stdio-tested`. A probe that got `000` (no answer), a `403`
+(which the runner's origin guard also answers, about the request rather than
+the nonce) or a `5xx` leaves the entry `untested`. A stdio `coord-mcp-shim` entry the sweep could not
+open (`stdio-unopened` — its `skip: … stdio coord-mcp-shim entry not opened
+(…)` line) was never probed. In both cases (a) is skipped and you go to (b).
+
+**`$WORKDIR_ENTRY` lives only in the shell the Step-2 sweep ran in.** So (a) can
+evict a stdio workdir entry ONLY when the sweep runs in the same invocation; in
+a fresh shell it is skipped for a stdio entry. To reach (a) on a stdio workdir,
+paste the Step-2 sweep fence and then this residual (a) fence into ONE Bash
+command, so the guard reads the sweep's own record. Before the sweep had a stdio arm it
+never tested that shape at all, and this mint could evict the session's own live
+door (plan `2026-11-02-gate-and-policy-loopback-sweeps-skip-a-stdio-shim-door`).
 
 The typed refusals each have a different fix, so read WHICH one you got rather
 than collapsing them: `..._NOT_OPTED_IN` (create the operator's opt-in marker
@@ -1076,8 +1273,8 @@ if ($absentNames -eq 2) {
   # The old path read $null off a HEALTHY runner and then threw 'signed out?' -
   # telling the operator to sign in a runner that was already holding a valid
   # token. Fallback kept so this resolves against either envelope.
-  # Every reader with a bash or python arm goes through scripts/lib/envelope.py
-  # / envelope.sh (its docstring is where the key table lives); PowerShell has
+  # Every reader with a bash or python arm goes through .claude/skills/command-scripts/_scripts/lib/envelope.py
+  # (carried; its docstring is where the key table lives) or its shell twin envelope.sh (not carried); PowerShell has
   # no arm, so these two reads carry the marker and lint-jwt-cascade-parity
   # A3 pins their order.
   $jwt = [string]$r.data.value  # envelope-ok: PowerShell has no envelope arm; live-first order pinned by lint-jwt-cascade-parity A3
@@ -1148,7 +1345,18 @@ ROOT="${WORKSPACE_ROOT:-${QONTINUI_ROOT:-}}"
 if [ -z "$ROOT" ]; then
   GC="$(git rev-parse --git-common-dir 2>/dev/null)"
   [ -n "$GC" ] && GC="$(cd "$GC" 2>/dev/null && pwd)"
-  [ -n "$GC" ] && ROOT="$(dirname "$(dirname "$GC")")"
+  # The MAIN checkout is the parent of that .git. It IS the workspace root when
+  # it holds the config checkout (a cwd at a workspace root that is its own
+  # git repo); otherwise the workspace root is its parent. A bare dirname-twice
+  # lands one level too high in the first case, and loses every helper sourced
+  # from $ROOT along with the sibling sweep.
+  # The test is the checkout's own .git, never the bare directory: a repo
+  # can TRACK a docs-only directory of that name, and a -d test resolved
+  # ROOT to that repo itself.
+  if [ -n "$GC" ]; then
+    MAIN="$(dirname "$GC")"
+    if [ -e "$MAIN/qontinui-claude-config/.git" ]; then ROOT="$MAIN"; else ROOT="$(dirname "$MAIN")"; fi
+  fi
 fi
 { [ -n "$ROOT" ] && [ "$ROOT" != "." ]; } || ROOT="$PWD"
 # STOP on a failed or empty mint — do not fall through. An empty $BEARER stages
@@ -1786,7 +1994,7 @@ a gate here — a seven-line probe report is still a sample, not a search:
 >    matches: `state=REMEDY_WORKS`, `REMEDY_PRECONDITION_UNMET` with
 >    `detail=` `session_not_owned_by_caller`, `caller_owns_no_active_session`,
 >    `harness_session_id_required_measured`, `header_not_honored` or
->    `stale_build`, and `REMEDY_FAILED detail=build_current`. Publish the
+>    `stale_build`, and `REMEDY_FAILED detail=build_current` or `detail=deliberate_exclusion`. Publish the
 >    precondition and its remedy instead of the negative. Every other line
 >    shows nothing either way: `UNKNOWN`, `NO_REMEDY_PROBE` (no probe ran),
 >    `REMEDY_FAILED detail=orient_refused` (the probe's own call was

@@ -246,16 +246,31 @@ Task 3: Fix runner issue Z
 
 - If **NO issues were found** or issues were **automation-only** (timing, selectors), skip this phase entirely.
 - If issues were found but **no code changes were made**, skip this phase.
-- Only restart the specific service whose code was modified.
-
-**NEVER restart the qontinui-runner unless you specifically modified files in the qontinui-runner directory.**
+- Only restart the specific service whose code was modified (never the Qontinui runner — see below).
 
 Restart only the service whose code changed, with the command your project
 already uses to restart it (its dev script, `docker compose restart <service>`,
 its process manager). This command does not ship a restart script: how services
 are started is a property of your project, not of Qontinui.
 
-After a runner restart, reload the last config the runner saved. The runner's
+**Never stop, kill, restart or rebuild the Qontinui runner yourself** — not even
+when your change touched runner code. It may be hosting live agent sessions,
+this one included. When the runner needs a restart, READ whether one is safe
+and report it; the user restarts it:
+
+```bash
+curl -sS --max-time 15 http://127.0.0.1:9876/restart-readiness  # envelope-ok: a bare object, not an ApiResponse; its four fields are reported by name below and an absent one is UNKNOWN
+```
+
+Report `safe_to_restart`, `terminal_sessions.count`, `ai_sessions.count` and
+`reason`. A read that fails or times out, or a body missing any of those
+fields, is UNKNOWN, never "safe".
+
+When runner code changed, stop after reporting readiness: do not reload the
+config or start Phase 5 until the user confirms the restart — a re-run before
+that reports on a build without your fix.
+
+After the user restarts the runner, reload the last config the runner saved. The runner's
 `POST /load-last-config` reloads that config and reports the workflow and
 monitor it saved, but selects neither: Phase 5 takes `workflow_name` and
 `monitor` from `execution.json` and passes them to `mcp__qontinui__run_workflow`.
@@ -280,9 +295,8 @@ command_script() {  # print the path of helper $CS_REL, carried by the command-s
 QH=$(CS_REL=qontinui-http.py command_script) && python3 "$QH" load-last-config
 ```
 
-**Note on qontinui-runner hot-reload:**
-- **Frontend (React/TypeScript)**: Hot-reloads automatically via Vite HMR - NO restart needed
-- **Rust backend**: Tauri auto-rebuilds when Rust code changes - the app will restart automatically
+**Note on the qontinui-runner:** it runs as a built executable, so neither its
+frontend nor its Rust changes take effect until the user rebuilds and restarts it.
 
 Wait for restarted services to be ready (only if services were restarted):
 ```bash
@@ -302,7 +316,7 @@ From the execution.json you read in Phase 1, extract:
 
 ### Step 5.2: Run the Workflow (Do NOT Reload Config)
 
-**IMPORTANT**: Do NOT reload the config or restart the runner. Just re-run the workflow with current settings.
+**IMPORTANT**: Do NOT restart the runner, and do not reload the config again: Phase 4 already reloaded it if the user restarted the runner. Just re-run the workflow with current settings.
 
 The runner already has the config loaded. Simply invoke `mcp__qontinui__run_workflow`:
 - Set `workflow_name` to the workflow name from execution.json
@@ -348,7 +362,7 @@ After the automation completes (success or failure), provide a summary:
 ## Services Restarted
 - [x] Backend
 - [x] Frontend
-- [ ] Runner (no changes)
+- [ ] Runner (user restart requested — readiness: safe_to_restart=<…>, terminal=<n>, ai=<n> / not needed)
 
 ## Automation Re-run Result
 - Status: {SUCCESS/FAILED}
@@ -365,8 +379,8 @@ After the automation completes (success or failure), provide a summary:
 ## Rules
 
 - **ALWAYS** view screenshots - they contain critical visual information
-- **ALWAYS** re-run automation after making fixes
-- **NEVER** ask the user questions - work autonomously
+- **ALWAYS** re-run automation after making fixes (after a runner-code fix, only once the user confirms the restart — Phase 4)
+- **NEVER** ask the user questions - work autonomously (reporting runner restart readiness and waiting for the user's restart is not a question)
 - **NEVER** skip issues - fix everything found
 - **USE PARALLEL AGENTS** - one agent per issue for speed
 - Focus on root causes, not symptoms

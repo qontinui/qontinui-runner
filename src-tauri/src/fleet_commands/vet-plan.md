@@ -254,7 +254,8 @@ so the next author does not reintroduce them:
   half of each key since qontinui-coord#2561 (`parse_actor_key`, landed
   2026-09-28, after the correction above), so a same-device agent JWT, however
   freshly allocated, is the same actor;
-  `non_author_allows_identities` is called only from `gates.rs`.
+  the gate ladder (`non_author_verdict` since qontinui-coord#4928, formerly
+  `non_author_allows_identities`) is called only from `gates.rs`.
 - It said *"a subagent never qualifies"*. The operator ruled the opposite on
   2026-09-03, and **that ruling stands unchanged**: independence means the
   attester did not hold the AUTHOR'S CONTEXT, a subagent with a fresh context
@@ -320,7 +321,7 @@ report the work as blocked because a status string could not be written.
 Publishing the plan buys reviewability; it does not by itself supply an
 attester. §5.4 covers what to write when the check actually refuses.
 
-⚠️ **Do NOT re-allocate to get past `self_attestation_forbidden`.** A re-allocate no longer changes the verdict by itself (qontinui-coord#2561 — the refusal now says in its own words that the compare reads the device, not the agent id). A different hole — in GATE clearance, not this refusal: the `agent_non_author` ladder's caller-mintable session rung — is tracked by plan `2026-09-26-gate-ladder-session-rung-is-caller-mintable-so-tier-5-proves-a-session-not-an-actor`. A `vetted` stamp obtained by any route around the compare is indistinguishable
+⚠️ **Do NOT re-allocate to get past `self_attestation_forbidden`.** A re-allocate no longer changes the verdict by itself (qontinui-coord#2561 — the refusal now says in its own words that the compare reads the device, not the agent id). A different hole — in GATE clearance, not this refusal: the `agent_non_author` ladder's caller-mintable session rung — was closed by qontinui-coord#4928 (plan `2026-09-26-gate-ladder-session-rung-is-caller-mintable-so-tier-5-proves-a-session-not-an-actor`): a differing session pair no longer admits, so minting one gets you nothing. A `vetted` stamp obtained by any route around the compare is indistinguishable
 from a real review forever after. (The re-allocate prohibition is that refusal's alone;
 `attester_unresolved` wants a caller coord admits as an SoD actor, which is
 §5.4's remedy, not a route around anything.)
@@ -846,7 +847,7 @@ conclusive ones). **Arm 6 is the DEFAULT**: anything not positively matched by
 |---|---|---|---|
 | 4 | the error `no work-unit with that slug` (the MCP tool appends ` in your tenant`; the HTTP twin's 404 body deliberately does not, so it cannot leak whether the slug belongs to another tenant — match on the short form) — **and** `recon-tenant.sh` answered `MATCH`, or `MULTI` with every listed tenant folded `clear` (below the table) | The unit does not exist **in any tenant this device is bound to**. **The COMMONEST case** — a first-time vet of a `DRAFT` plan has no work unit, because §5.4 upserts it at the *end* of this run. | **Proceed to vet, and SAY the read was not-found.** An absent unit and an uncited-but-present unit are different facts; do not fold one into the other. |
 | 3 | a top-level `merged_degraded_reason` is present | **UNKNOWN, whatever `delivery` says.** The field sits BESIDE `delivery` and is present even when the verdict could not be derived at all; while it is set, every citation's `merged: false` is UNKNOWN rather than an observation. | Treat as arm 2. |
-| 2 | `evidence_complete: false` — **regardless of `shipped`** | **UNKNOWN — never "undelivered".** `evidence_gaps` names each gap. | Fall through to the stamp arms and **say the read was inconclusive**, per `verification-and-evidence` `unknown-must-not-render-as-a-default`. |
+| 2 | `evidence_complete: false` — **regardless of `shipped`** | **UNKNOWN — never "undelivered".** `evidence_gaps` names each gap. | Fall through to the stamp arms and **say the read was inconclusive**, per `verification-and-evidence` `unknown-must-not-render-as-a-default`. Two gaps name their own repair (plan `2026-09-20-coord-reads-a-clean-not-delivered-for-work-that-landed-without-a-plan-trailer`): `DELIVERY CANDIDATE UNCONFIRMED: <repo>#<n> (<source>)` → check that PR against `origin/main` of its repo with `/plan-steward` Step 1.7's land test, then `coord_work_unit_resolve_citation_candidate` — `confirmed` only when the land test passes and its diff implements this plan's work, `dismissed` only when its diff delivers something else or `/plan-steward` Step 1.7 A.2's closed-and-`NONE` arm holds, and otherwise left unresolved and reported UNKNOWN — never a `delivery_scope` the PR body does not declare; `BODY CLAIMS DELIVERY UNCITED` → take the PRs the plan's SHIPPED stamp names as leads, not proof, because the stamp is the claim under test and a `manual_backfill` citation counts as delivery. Cite one with `coord_work_unit_add_citation` (`commit_sha` + source `landed_commit` for a PR-less land) only after `/plan-steward` Step 1.7's land test puts its content on `origin/main` and its diff implements this plan. A lead that fails either test is not cited. For both gaps, the land test is never GitHub's `merged` flag alone. After any such write, re-read `coord_work_unit_list_citations(<plan-stem>).delivery` and apply this table again from the top: a repair that makes the unit arm 1 routes to arm 1, not to the stamp arms. |
 | 1 | `shipped: true` ∧ `evidence_complete: true` ∧ the phase axis CORROBORATES it — a non-empty `phases_declared_indices`, and **either** `phases_complete_scope` the literal `true` **or** every declared phase covered by `phases_delivered` or a resolved `phases_attested` entry, with at least one declared index in `phases_delivered` (the three extra conjuncts below the table — do not apply this arm without them) | The plan is closed **in substance**. | **Do NOT vet** (see "Act here" below). Route to closeout. |
 | 5 | `delivery` present ∧ no `merged_degraded_reason` ∧ `evidence_complete: true` ∧ `shipped: false` — **and** `recon-tenant.sh` answered `MATCH`, or `MULTI` with every listed tenant folded `clear` (below the table) | A clean, complete observation of *not delivered* **in every tenant this device is bound to** — including the zero-citation case. | Proceed to vet. |
 | 6 | **DEFAULT — anything not positively matched above.** Any error other than arm 4's, any unparseable or non-2xx body, a `citations_error` / `delivery_error` key, an absent `delivery`, or the tool masked / absent / on a dead transport (`"Command failed with no output"`) | **UNKNOWN.** Includes coord's `citation surface unavailable for work-unit …` (whose own text says it is NOT "this unit has no citations") and its generic `citation list failed: …`. | Treat as arm 2. On a dead transport run **`/coord-revive`** and re-issue over the live door before concluding anything. |
@@ -3403,7 +3404,7 @@ decisions only — see the predicate guidance in `_gate-registration`).
 > The cancel is legal pre-dispatch too — `cancel_continuation` deliberately omits
 > the `continuation_dispatched_at IS NOT NULL` guard, *"the pre-dispatch stamp is
 > the whole point"*. Withdraw authorizes by registrant identity
-> (`caller_is_registrant`, `gates.rs:9029`), so when THIS vet and the
+> (`gates.rs::caller_is_registrant`), so when THIS vet and the
 > implementing session run on different devices (or other not-the-registrant
 > cases — MCP error or HTTP 403; `_gate-registration` → "Continuation cancel +
 > refresh", point 2) the withdraw answers `NotRegistrant`; Step 0.5 then falls back to the cancel alone,
@@ -4603,24 +4604,35 @@ token coord admits as an SoD actor, and `surface_unavailable` re-sends with the
 manifest key omitted (Step B). Two facts so you do not burn a cycle looking for a way
 around it:
 
-- **The check is the six-tier `non_author_allows_identities` ladder**
-  (`gates_authority.rs`) over `ActorIdentity { device, agent, session }` — the same
-  predicate the gate side uses, not a flat actor-key string compare. Tier 1: an
-  internal-producer caller refuses. Tier 2: either device absent refuses
-  (indeterminate ⇒ author). **Tier 3: a different device is NON-author.** Tier 4:
-  same device with BOTH agent ids present refuses outright on an equal pair and is
-  refuse-only since qontinui-coord#2561 — a differing pair falls through, because
-  every allocate rotates the agent id. **Tier 5: same device, not refused at
-  tier 4 (no agent pair, or a differing one), BOTH sessions proven — non-author
-  iff the sessions differ.** Tier 6:
-  anything else refuses, the device floor deciding. So on a single machine **tier 5
-  is what decides**: a *different session* carrying a proven session binding DOES
-  qualify, and **tier 6** — same device with no proven session on one or both
-  sides — is what still refuses. A *subagent you spawn* still does **not** qualify:
-  it inherits the caller's session binding as well as its actor key.
+- **This bullet describes the GATE ladder, not the check your `vetted` write
+  meets** — that is the different work-unit path correction (a) below describes.
+  The gate check is the `non_author_verdict` ladder (`gates_authority.rs`;
+  `non_author_allows_identities` until qontinui-coord#4928, the landed successor
+  of #2627) over
+  `ActorIdentity { device, agent, session }`, not a flat actor-key string
+  compare. Its doc comment is the authority; in outline: tier 0, a credential
+  that is not `sod_actor_admitted` (`Claims::admits_as_sod_actor`), refuses before
+  any identity comparison; tier 1, an internal-producer caller, and tier 2, an
+  absent device, refuse.
+  **Tier 3: a different device is NON-author.** Tier 4: same device with an EQUAL
+  agent pair refuses, even with a declaration — refuse-only since
+  qontinui-coord#2561, because every
+  allocate rotates the agent id. Tier 5: same device with an EQUAL proven session
+  pair refuses, even with a declaration — **refuse-only since qontinui-coord#4928**,
+  because a session id is caller-mintable (plan
+  `2026-09-26-gate-ladder-session-rung-is-caller-mintable-so-tier-5-proves-a-session-not-an-actor`).
+  **Tier 6: same device, not refused above, and a well-formed `independence`
+  declaration — NON-author, admitted on the declaration**, which a gate stores in
+  `coord.gates.clear_independence` (a work unit stores its declaration on the
+  unit, `metadata.attestations`, instead). Tier 7: anything else refuses. So on a
+  single machine **the declaration is what decides**: a *different session* no
+  longer qualifies on its id alone (until #4928 tier 5 admitted it). The sentence that
+  stood here said a *subagent you spawn* does not qualify because it inherits the
+  caller's session binding — see correction (b) below.
 
   ⚠️ **Two corrections to the paragraph above, and the second one matters more.**
-  (a) That six-tier ladder is the **GATE** side (`gates_authority.rs`). The
+  (a) That ladder is the **GATE** side (`gates_authority.rs`), as the bullet
+  says. The
   WORK-UNIT attestation this step performs goes through
   `work_unit_registry::authorize_target_transition`, which compares the DEVICE
   half of the owner and attester keys (`parse_actor_key`, since
@@ -4636,8 +4648,8 @@ around it:
   above is how you say so. The identity ladder is not the property; shared context is. And note the
   path that TIGHTENED — the same operator holding BOTH token shapes no longer
   passes on string inequality alone (`device:<d>` vs `device:<d>:agent:<a>`): on
-  the gate ladder it falls to tier 5 and refuses absent a proven session pair,
-  and on the work-unit check it refuses outright, because the compare reads the
+  the gate ladder it refuses absent a well-formed `independence` declaration
+  (qontinui-coord#4928), and on the work-unit check it refuses outright, because the compare reads the
   device (qontinui-coord#2561).
 - **The operator route** (`POST /coord/work-units/:slug/operator-transition`,
   admin/operator bearer) deliberately skips the SoD check. That is the operator's
@@ -4847,12 +4859,26 @@ leave it in the report.
   ⚠️ **The old "`agent_non_author` means nobody may attest — this is a ONE-DEVICE
   fleet" warning is SUPERSEDED (re-verified 2026-08-30).** Both premises changed:
   a tenant's fleet can have **several** device ids (this device's is in
-  `~/.qontinui/machine.json`), and `non_author_allows_identities` is now a
-  six-tier ladder in which **tier 3 (different device)** and **tier 5 (same
-  device, differing VERIFIED sessions)** both resolve to NON-author. It refuses
-  only in tier 6 — same device, no proven session on one or both sides. So
-  `agent_non_author` IS usable when the clearer is a different device or carries
-  proven session identity. ⚠️ **The sentence that used to follow — "the work-unit
+  `~/.qontinui/machine.json`), and the ladder — `gates_authority.rs::non_author_verdict`, formerly
+  `non_author_allows_identities` — runs tiers 0–7, and its doc comment is the
+  authority. **Tier 0** refuses first, before any identity comparison, when the
+  caller's credential is not `sod_actor_admitted`
+  (`Claims::admits_as_sod_actor`: an anonymously minted credential is refused;
+  admission is NOT proof that the caller holds the device — only an
+  `AllocatedAuthenticated` mint proves that, so read the field's doc). Tiers 1 (an internal-producer caller), 2 (a device absent on either
+  side), 4 (same device, EQUAL agent pair) and 5 (same device, EQUAL proven
+  session pair) refuse too; 4 and 5 refuse even with a declaration, and a
+  DIFFERING pair at either decides nothing, because both ids are caller-mintable.
+  Only **tier 3 (a different device)** admits by identity. Since
+  qontinui-coord#4928 (the successor of #2627, rebase-landed as `ba0fc8dbec`; plan
+  `2026-09-26-gate-ladder-session-rung-is-caller-mintable-so-tier-5-proves-a-session-not-an-actor`)
+  differing VERIFIED sessions no longer admit at tier 5: on the same device the
+  only admission is **tier 6**, a well-formed `independence` declaration
+  (`{verified, against, context}` on `coord_attest_gate` / `coord_reject_gate` /
+  `coord_force_clear_gate` / `coord_set_gate_audience`), stored in
+  `coord.gates.clear_independence`, and tier 7 refuses everything else. So
+  `agent_non_author` IS usable when the clearer is a different device, or a
+  same-device context that declares its independence. ⚠️ **The sentence that used to follow — "the work-unit
   attestation check now routes through this SAME ladder" — is FALSE and was
   removed 2026-09-03.** Re-verified on qontinui-coord `origin/main` 2026-10-03 at
   `f32fb04ad`: `work_unit_registry::authorize_target_transition` takes the two
@@ -4861,7 +4887,7 @@ leave it in the report.
   compare **only when no declaration is sent** — a well-formed one authorizes an
   Attested transition without that compare, while still refusing
   `attester_unresolved` when the caller's token derives no actor key;
-  `non_author_allows_identities` is called only from `gates.rs`. The ladder is
+  `non_author_verdict` is called only from `gates.rs`. The ladder is
   real for GATES and fictional for work-unit attestation — do not carry it
   across. ⚠️ **Whether the coord instance serving YOU advertises that field is a
   READ — and NOT the one your own tool list answers.** Measured 2026-09-23: the
@@ -4874,7 +4900,7 @@ leave it in the report.
   with `coord-revive.sh call coord_work_unit_transition '<json>'` rather than
   the tool your session advertises, and verify by read — a zero exit is not
   evidence the write landed. ⚠️ **Never re-allocate to get past
-  `self_attestation_forbidden`**: a re-allocate no longer changes the verdict by itself (qontinui-coord#2561 — the refusal now says in its own words that the compare reads the device, not the agent id). A different hole — in GATE clearance, not this refusal: the `agent_non_author` ladder's caller-mintable session rung — is tracked by plan `2026-09-26-gate-ladder-session-rung-is-caller-mintable-so-tier-5-proves-a-session-not-an-actor`. For the work-unit rule read policy live rather than restating it:
+  `self_attestation_forbidden`**: a re-allocate no longer changes the verdict by itself (qontinui-coord#2561 — the refusal now says in its own words that the compare reads the device, not the agent id). A different hole — in GATE clearance, not this refusal: the `agent_non_author` ladder's caller-mintable session rung — was closed by qontinui-coord#4928 (plan `2026-09-26-gate-ladder-session-rung-is-caller-mintable-so-tier-5-proves-a-session-not-an-actor`): a differing session pair no longer admits, so minting one gets you nothing. For the work-unit rule read policy live rather than restating it:
   `/policy get policy plan-discipline` and `verification-and-evidence`
   [policy: never-pin-a-mutable-policy-value]. (Canonical for gates:
   `_gate-registration` → "`gate_class`".)

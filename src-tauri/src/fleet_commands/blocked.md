@@ -428,7 +428,7 @@ Enumerate before you conclude —
 >    matches: `state=REMEDY_WORKS`, `REMEDY_PRECONDITION_UNMET` with
 >    `detail=` `session_not_owned_by_caller`, `caller_owns_no_active_session`,
 >    `harness_session_id_required_measured`, `header_not_honored` or
->    `stale_build`, and `REMEDY_FAILED detail=build_current`. Publish the
+>    `stale_build`, and `REMEDY_FAILED detail=build_current` or `detail=deliberate_exclusion`. Publish the
 >    precondition and its remedy instead of the negative. Every other line
 >    shows nothing either way: `UNKNOWN`, `NO_REMEDY_PROBE` (no probe ran),
 >    `REMEDY_FAILED detail=orient_refused` (the probe's own call was
