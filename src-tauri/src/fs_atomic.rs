@@ -53,7 +53,17 @@ fn is_transient_rename_denial(e: &io::Error) -> bool {
 /// test passed 34/34 (10 serial + 24 under 8-way parallel contention),
 /// because its reader uses `fs::read`, which opens WITH `FILE_SHARE_DELETE`
 /// and so never creates the denial at any load.
-fn rename_with_retry(tmp: &Path, path: &Path) -> io::Result<()> {
+///
+/// The SOURCE can be held too. Windows can refuse to rename a DIRECTORY while a
+/// file inside it is held open, which is what an antivirus scan of freshly
+/// written executables looks like. The CI node publishes a staged tool tree
+/// that way (`ci_node::tools`), which is why this is `pub`; the Windows test
+/// `publish_staged_waits_out_a_briefly_held_staged_file` there holds such a
+/// file and requires the denial to be one of the two codes retried here.
+///
+/// It blocks the calling thread for up to ~1 s on Windows, so async code runs
+/// it on a blocking thread.
+pub fn rename_with_retry(tmp: &Path, path: &Path) -> io::Result<()> {
     #[cfg(not(windows))]
     {
         fs::rename(tmp, path)

@@ -156,6 +156,7 @@ use tracing::{info, warn};
 use super::child_env::{self, ChildEnv};
 use super::manifest::CiTool;
 use super::package_index::PackageIndex;
+use qontinui_runner_lib::fs_atomic::rename_with_retry;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 /// Archive shape of a release asset.
@@ -958,7 +959,7 @@ async fn install(
     // `keep` disarms the auto-delete — from here the directory is either
     // renamed into place or left for the next dispatch's staging sweep.
     let staged_path = staging.keep();
-    match std::fs::rename(&staged_path, final_dir) {
+    match publish_staged(staged_path.clone(), final_dir.to_path_buf()).await {
         Ok(()) => Ok(()),
         Err(e) => {
             // A concurrent dispatch may have published the same pinned
@@ -985,6 +986,20 @@ async fn install(
             ))
         }
     }
+}
+
+/// Move a verified staging directory to its version-keyed final path.
+///
+/// On Windows a directory rename can be denied while a file inside it is held
+/// open, and the install has just written and run executables there, so a
+/// virus scanner may still hold one. `rename_with_retry` waits that out for
+/// about a second. It sleeps, so it runs on a blocking thread. A non-empty
+/// `final_dir` normally fails at once with os error 145, which is not retried;
+/// `install` then adopts it if it verifies.
+async fn publish_staged(staged: PathBuf, final_dir: PathBuf) -> std::io::Result<()> {
+    spawn_blocking_tracked(move || rename_with_retry(&staged, &final_dir))
+        .await
+        .map_err(std::io::Error::other)?
 }
 
 /// Remove staging directories left behind by a killed dispatch.
@@ -3674,5 +3689,68 @@ mod tests {
                 "{interpolated}"
             );
         }
+    }
+
+    /// A staged tree lands at the final path whole, and a failure that no wait
+    /// can clear (here: no parent directory) is returned, with the tree kept.
+    #[tokio::test]
+    async fn publish_staged_moves_the_tree_or_returns_the_os_error() {
+        let root = tempfile::tempdir().unwrap();
+        let staged = root.path().join("staged");
+        std::fs::create_dir_all(staged.join("bin")).unwrap();
+        std::fs::write(staged.join("bin/tool"), b"x").unwrap();
+
+        let error = publish_staged(staged.clone(), root.path().join("absent/final"))
+            .await
+            .expect_err("a rename into a missing parent must fail");
+        assert!(error.raw_os_error().is_some(), "{error}");
+        assert!(staged.join("bin/tool").exists());
+
+        let final_dir = root.path().join("final");
+        publish_staged(staged.clone(), final_dir.clone())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(final_dir.join("bin/tool")).unwrap(), b"x");
+        assert!(!staged.exists());
+    }
+
+    /// A handle open on a file INSIDE the staged tree denies the rename on
+    /// Windows. One that closes shortly afterwards must cost a wait, not the
+    /// publish.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn publish_staged_waits_out_a_briefly_held_staged_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let staged = root.path().join("staged");
+        let final_dir = root.path().join("final");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(staged.join("tool.exe"), b"x").unwrap();
+
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0) // no FILE_SHARE_READ/WRITE/DELETE
+            .open(staged.join("tool.exe"))
+            .unwrap();
+        // The denial is real, not assumed: a bare rename must fail here,
+        // otherwise this test proves nothing.
+        let denied = std::fs::rename(&staged, &final_dir)
+            .expect_err("a rename of a tree with a held file must be denied");
+        assert!(
+            matches!(denied.raw_os_error(), Some(5) | Some(32)),
+            "{denied}"
+        );
+
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+        publish_staged(staged.clone(), final_dir.clone())
+            .await
+            .expect("a file held for 100ms must be waited out, not refused");
+        holder.join().unwrap();
+        assert_eq!(std::fs::read(final_dir.join("tool.exe")).unwrap(), b"x");
+        assert!(!staged.exists());
     }
 }
