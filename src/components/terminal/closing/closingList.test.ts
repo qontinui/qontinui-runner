@@ -186,6 +186,18 @@ describe("work in the session's own worktree", () => {
   });
 });
 
+it("a session of another program stays until somebody closes it, and is nobody's task", () => {
+  const row = aHeldRow({ reasons: ["not_claude_code"] });
+  const [reason] = whatHolds(row, ON);
+  expect(`${reason.says}. ${reason.endedBy}`).toBe(
+    "The runner does not close tabs of this kind. It stays open until you close it.",
+  );
+  expect(reason.needsPerson).toBe(false);
+  expect(whatEndsWithTab(row)).toEqual([
+    "Whatever its program is doing: the runner cannot tell whether it is working",
+  ]);
+});
+
 it("a word this window does not know is shown, not hidden", () => {
   const [reason] = whatHolds(aHeldRow({ reasons: ["moon_phase"] }), ON);
   expect(reason.says).toBe("Held by “moon_phase”");

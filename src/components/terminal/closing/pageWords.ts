@@ -76,6 +76,15 @@ const NO_EXIT: HeldReason = {
 };
 
 const REASONS: Readonly<Record<string, HeldReason>> = {
+  not_claude_code: {
+    says: "The runner does not close tabs of this kind",
+    endedBy: "It stays open until you close it.",
+    endedByForOthers: "It stays open until its user closes it.",
+    counted: "of a kind that the runner does not close",
+    // As with “Hands off”: it may stay, so it is nobody's task.
+    needsPerson: false,
+    endsWithTab: "Whatever its program is doing: the runner cannot tell whether it is working",
+  },
   background_work: {
     says: "A command, an agent or a monitor is still running",
     endedBy: "It ends by itself; after three hours the hourly job asks the session about it.",

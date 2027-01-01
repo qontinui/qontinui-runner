@@ -366,6 +366,25 @@ fn row_3_the_transcript_decides_when_the_record_cannot_be_read() {
 }
 
 #[test]
+fn row_3_a_session_of_another_program_is_listed_at_once_and_never_closed() {
+    let f = with(|f| {
+        f.claude = Claude::NotItsSession;
+        f.transcript = Read::Unread;
+        f.prompt = Read::Unread;
+        f.own_work = OwnWork::OnlyHere;
+    });
+    let listed = (Step::List, 3, Some("not_claude_code"));
+    assert_eq!(says(&first(&f)), listed);
+    // What was not looked at is not called unreadable. What can be read of such a
+    // session is named.
+    let reasons = [Reason::NotClaudeCode, Reason::OwnUnsavedWork];
+    assert_eq!(first(&f).reasons, reasons);
+    let later = after(&f, 100 * HOUR);
+    assert_eq!(says(&later), listed);
+    assert_eq!((later.since, later.closes_at), (Some(NOW), None));
+}
+
+#[test]
 fn row_4_what_is_typed_holds() {
     for (prompt, reason) in [
         (Read::Known(Prompt::UnsentText), "unsent_text"),
