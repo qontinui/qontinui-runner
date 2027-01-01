@@ -708,12 +708,17 @@ pub(crate) async fn open_ai_session(
     // `QONTINUI_AGENT_LOGS_FROM_SESSIONS` gate is ON (the default) and the
     // coord session id resolved. `None` (gate disabled, or id unresolved) is a
     // strict no-op threaded through spawn.
-    let agent_log_emitter =
-        coord_session_id.and_then(crate::claude_session::coord_register::AgentLogEmitter::start);
+    let agent_log_emitter = coord_session_id.and_then(|id| {
+        crate::claude_session::coord_register::AgentLogEmitter::start(
+            id,
+            &task_run_id,
+            Some(ai_coord_registrar.inner().as_ref()),
+        )
+    });
     // Kept behind for the failed-insert teardown below: the emitter is MOVED
     // into the spawn closure, but a failed task-run insert has to close its
     // agent-log queue too (see the `create_result.is_err()` arm). Cloning the
-    // handle is cheap — it is a channel sender plus three ids.
+    // handle is cheap — it is a channel sender, three ids and an `Arc`.
     let emitter_for_teardown = agent_log_emitter.clone();
 
     // 2. Spawn and wait for session to be ready.
@@ -2328,8 +2333,13 @@ pub async fn resume_ai_sessions(
         };
         // Phase 1b/1c emitter — `None` (default) unless the
         // `QONTINUI_AGENT_LOGS_FROM_SESSIONS` gate is ON and the id resolved.
-        let agent_log_emitter = coord_session_id
-            .and_then(crate::claude_session::coord_register::AgentLogEmitter::start);
+        let agent_log_emitter = coord_session_id.and_then(|id| {
+            crate::claude_session::coord_register::AgentLogEmitter::start(
+                id,
+                &task_run_id,
+                ai_coord_registrar.as_deref(),
+            )
+        });
 
         let joined = spawn_blocking_tracked(move || -> Result<(), ResumeSpawnFailure> {
             let mut session_ctx = AiSessionContext::for_session(&trid, &name_for_ctx);

@@ -103,9 +103,9 @@
 //!
 //! - the session-output drain (the record's owning session), the PTY output
 //!   pipe (the session's scope), transcript-bind (the caller's tenant), the
-//!   transcript tailer / watcher and emitter (the tenant the registrar
-//!   recorded for the session), and the code mirror (the agent token's
-//!   `tenant_id` claim) — all ask in that tenant;
+//!   transcript tailer / watcher and emitter and the agent-log emitter (the
+//!   tenant the registrar recorded for the session), and the code mirror (the
+//!   agent token's `tenant_id` claim) — all ask in that tenant;
 //! - the web relay (`terminal_*`, `chat_get_output`, the `http_request`
 //!   task-run reads and the `terminal-*` / `ai-output` / `session-state`
 //!   forwards) and the target side of remote terminal attach ask in the tenant
@@ -133,7 +133,9 @@
 //! - transcript sync: [`transcript_sync_permitted`] / [`transcript_sync_gate_for`],
 //!   replacing every egress-path read of the user's `coord_sync_enabled`
 //!   (getter or field), plus the outbox drain
-//!   (`session::coord_sync::push_record`) as the last line;
+//!   (`session::coord_sync::push_record`) as the last line. The agent-log lane
+//!   (`claude_session::coord_register::AgentLogEmitter`) asks as a row is
+//!   queued and as it is sent, and sends it without its text when refused;
 //! - terminal stream: `session::output_pipe::flush`, the drain, the relay's
 //!   `terminal_*` / `chat_get_output` handlers and its `terminal-output` /
 //!   `ai-output` / `session-state` forwards,
@@ -2865,6 +2867,31 @@ mod tests {
             )),
             "the emitter asks in the session's recorded tenant"
         );
+        let agent_log = squash(include_str!("claude_session/coord_register.rs"));
+        assert!(
+            agent_log.contains(&squash(
+                "self.session.tenant() == self.tenant_id && transcripts_may_leave(self.tenant_id)"
+            )) && agent_log.contains(&squash(
+                "transcript_sync_gate_session(SessionScope::Tenant(t)).is_open()"
+            )),
+            "the agent-log emitter asks in the session's recorded tenant"
+        );
+        assert!(
+            watcher.contains(&squash(
+                "AgentLogEmitter::start(id, &session_id, registrar.as_deref())"
+            )),
+            "the watcher's agent-log emitter is given the registrar and its key"
+        );
+        let managed = squash(include_str!("commands/ai_session.rs"));
+        for start in [
+            "AgentLogEmitter::start(id, &task_run_id, Some(ai_coord_registrar.inner().as_ref()),)",
+            "AgentLogEmitter::start(id, &task_run_id, ai_coord_registrar.as_deref(),)",
+        ] {
+            assert!(
+                managed.contains(&squash(start)),
+                "a managed session's agent-log emitter is given the registrar and its key: {start}"
+            );
+        }
         let pusher = squash(include_str!("agent_pusher/mod.rs"));
         assert!(
             pusher.contains(&squash(

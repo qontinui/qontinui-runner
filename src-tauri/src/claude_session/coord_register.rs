@@ -2414,6 +2414,17 @@ use crate::session::{NewSessionTenant, SessionKind};
 // `agent_session_id` (one identity shared with Live Sessions). The runner's
 // `device_id` is read once from `~/.qontinui/machine.json`.
 //
+// ## What may leave
+//
+// A reply, a tool input, a stdout line and a session title are transcript text.
+// A row carries them only while the tenant recorded for its session is the one
+// the row goes under and lets transcripts leave ([`transcripts_may_leave`]),
+// asked when the row is queued and again each time it is sent. Once the
+// registrar no longer holds the session, as after its end, the switch of the
+// row's tenant decides alone. Otherwise the row goes with the size of its
+// payload instead. A row of a session recorded for another tenant does not go
+// at all.
+//
 // ## One service for the whole process, not one thread per session
 //
 // Every [`AgentLogEmitter`] handle is a clone of ONE `std::sync::mpsc` sender
@@ -2474,7 +2485,7 @@ const AGENT_LOG_BACKOFF: Duration = AGENT_LOG_FLUSH_INTERVAL;
 
 /// One `coord.agent_logs` row in coord's wire shape. `level` + `event` MUST be
 /// non-empty or coord rejects the whole batch with 400.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Clone, Serialize)]
 pub struct LogEntry {
     pub level: String,
     pub event: String,
@@ -2495,6 +2506,76 @@ pub struct LogEntry {
     pub tenant_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub occurred_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The session the row is of, asked again before the row is sent.
+    #[serde(skip)]
+    session: Arc<LogSession>,
+}
+
+impl LogEntry {
+    /// The row as it may leave now: whole if the words of its tenant's sessions
+    /// may (`open`), else with the payload's size in the payload's place, and
+    /// not at all once its session is recorded for another tenant.
+    fn settled(mut self, open: bool) -> Option<Self> {
+        // In this order, a session that ends in between still counts as held.
+        let held = self.session.is_held();
+        let own = self.session.tenant();
+        if own.is_some() && own != self.tenant_id {
+            return None;
+        }
+        // A session held for no tenant has no switch to go by.
+        if !open || (held && own.is_none()) {
+            let payload = self.payload.as_mut().filter(|p| !is_only_a_size(p));
+            if let Some(payload) = payload {
+                *payload = json!({ "withheld_bytes": payload.to_string().len() });
+            }
+        }
+        Some(self)
+    }
+}
+
+/// Whether `payload` is what [`LogEntry::settled`] puts in a payload's place.
+fn is_only_a_size(payload: &serde_json::Value) -> bool {
+    payload["withheld_bytes"].is_u64() && payload.as_object().is_some_and(|p| p.len() == 1)
+}
+
+/// The session a handle's rows are of.
+#[derive(Default)]
+struct LogSession {
+    registrar: Option<AiCoordRegistrar>,
+    /// The key the registrar records the session's tenant under.
+    key: String,
+}
+
+impl LogSession {
+    /// Whether the registrar holds the session, for a tenant or for none.
+    fn is_held(&self) -> bool {
+        let registrar = self.registrar.as_ref();
+        registrar.is_some_and(|r| r.session_id_for(&self.key).is_some())
+    }
+
+    fn tenant(&self) -> Option<Uuid> {
+        self.registrar.as_ref()?.recorded_tenant(&self.key)
+    }
+}
+
+/// Whether the words of `tenant`'s sessions may leave, asked of the transcript
+/// gate as `session_transcript_tailer` asks it. Without a tenant they may not.
+fn transcripts_may_leave(tenant: Option<Uuid>) -> bool {
+    use crate::egress::{transcript_sync_gate_session, SessionScope};
+    tenant.is_some_and(|t| transcript_sync_gate_session(SessionScope::Tenant(t)).is_open())
+}
+
+/// Mask the secrets in every text of a row's payload.
+fn mask_secrets(payload: &mut serde_json::Value) {
+    match payload {
+        serde_json::Value::String(text) => {
+            let masked = crate::session::redact::redact_secrets(text.as_bytes());
+            *text = String::from_utf8_lossy(&masked).into_owned();
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(mask_secrets),
+        serde_json::Value::Object(fields) => fields.values_mut().for_each(mask_secrets),
+        _ => {}
+    }
 }
 
 /// Messages every handle pushes to the one emitter service.
@@ -2592,10 +2673,11 @@ pub struct AgentLogEmitter {
     /// re-threading it.
     agent_id: Uuid,
     device_id: Option<Uuid>,
-    /// Phase 8b item 7 — the owning session's tenant binding, resolved once
-    /// at handle start (device DEFAULT for these runner-managed sessions)
-    /// and stamped on every entry.
+    /// Phase 8b item 7 — the device DEFAULT tenant, resolved once at handle
+    /// start and stamped on every entry. Rows of a session recorded for another
+    /// one are not sent ([`LogEntry::settled`]).
     tenant_id: Option<Uuid>,
+    session: Arc<LogSession>,
 }
 
 impl AgentLogEmitter {
@@ -2605,8 +2687,13 @@ impl AgentLogEmitter {
     /// fail-safe no-ops: coord's Phase-1a tenant fallback needs the
     /// `device_id`, so emitting without it is pointless. The first successful
     /// call in the process starts the emitter service; later calls only clone
-    /// its sender.
-    pub fn start(agent_id: Uuid) -> Option<Self> {
+    /// its sender. `registrar` records the session's tenant under `session_key`;
+    /// without one no payload leaves.
+    pub fn start(
+        agent_id: Uuid,
+        session_key: &str,
+        registrar: Option<&AiCoordRegistrar>,
+    ) -> Option<Self> {
         if !agent_logs_from_sessions_enabled() {
             return None;
         }
@@ -2635,6 +2722,10 @@ impl AgentLogEmitter {
             // coord-spawned agent sessions don't stream through this
             // emitter). Best-effort: `None` omits the field on the wire.
             crate::fleet::resolve_tenant_id(),
+            LogSession {
+                registrar: registrar.cloned(),
+                key: session_key.to_string(),
+            },
         ))
     }
 
@@ -2647,19 +2738,22 @@ impl AgentLogEmitter {
         agent_id: Uuid,
         device_id: Option<Uuid>,
         tenant_id: Option<Uuid>,
+        session: LogSession,
     ) -> Self {
         Self {
             tx: service.tx.clone(),
             agent_id,
             device_id,
             tenant_id,
+            session: Arc::new(session),
         }
     }
 
-    /// Build a `LogEntry` stamped with this handle's identity (agent session
-    /// id + device id + owning tenant), letting coord stamp `occurred_at`.
-    fn entry(&self, level: &str, event: &str, payload: Option<serde_json::Value>) -> LogEntry {
-        LogEntry {
+    /// The one way into the queue: a `LogEntry` stamped with this handle's
+    /// identity (agent session id + device id + tenant), letting coord stamp
+    /// `occurred_at`, as far as it may leave, and with its secrets masked.
+    fn queue(&self, level: &str, event: &str, payload: Option<serde_json::Value>) {
+        let entry = LogEntry {
             level: level.to_string(),
             event: event.to_string(),
             payload,
@@ -2667,7 +2761,17 @@ impl AgentLogEmitter {
             device_id: self.device_id,
             tenant_id: self.tenant_id,
             occurred_at: None,
+            session: self.session.clone(),
+        };
+        // While nothing is recorded for the session, its words stay here.
+        let open = self.session.tenant() == self.tenant_id && transcripts_may_leave(self.tenant_id);
+        let Some(mut entry) = entry.settled(open) else {
+            return;
+        };
+        if let Some(payload) = entry.payload.as_mut() {
+            mask_secrets(payload);
         }
+        let _ = self.tx.send(EmitMsg::Entry(entry));
     }
 
     /// Emit an arbitrary `LogEntry` with the given `level` / `event` /
@@ -2679,33 +2783,24 @@ impl AgentLogEmitter {
         if event.trim().is_empty() {
             return;
         }
-        let _ = self
-            .tx
-            .send(EmitMsg::Entry(self.entry(level, event, payload)));
+        self.queue(level, event, payload);
     }
 
     /// `session_started` milestone — one line at session start.
     pub fn started(&self, purpose: &str) {
-        let _ = self.tx.send(EmitMsg::Entry(self.entry(
-            "info",
-            "session_started",
-            Some(json!({ "purpose": purpose })),
-        )));
+        let payload = json!({ "purpose": purpose });
+        self.queue("info", "session_started", Some(payload));
     }
 
     /// Per-stdout-line activity. Empty lines are dropped (no signal, and an
     /// empty `event` would never happen here but an empty `text` is just
-    /// noise). `event` is the constant `"stdout"`; the raw line rides in
+    /// noise). `event` is the constant `"stdout"`; the line rides in
     /// `payload.text`.
     pub fn stream_line(&self, line: &str) {
         if line.trim().is_empty() {
             return;
         }
-        let _ = self.tx.send(EmitMsg::Entry(self.entry(
-            "info",
-            "stdout",
-            Some(json!({ "text": line })),
-        )));
+        self.queue("info", "stdout", Some(json!({ "text": line })));
     }
 
     /// Terminal `session_closed` milestone, then ask the service to flush this
@@ -2716,9 +2811,7 @@ impl AgentLogEmitter {
     /// finds no queue. An entry arriving after the close simply opens a fresh
     /// queue.
     pub fn close(&self) {
-        let _ = self
-            .tx
-            .send(EmitMsg::Entry(self.entry("info", "session_closed", None)));
+        self.queue("info", "session_closed", None);
         let _ = self.tx.send(EmitMsg::Close(self.agent_id));
     }
 }
@@ -2891,7 +2984,7 @@ fn absorb(
 ) {
     match msg {
         EmitMsg::Entry(entry) => {
-            // Every handle stamps its own id via `AgentLogEmitter::entry`; an
+            // Every handle stamps its own id via `AgentLogEmitter::queue`; an
             // unstamped entry has no queue to live in and no URL to go to.
             let Some(agent_id) = entry.agent_session_id else {
                 warn!(
@@ -2951,7 +3044,9 @@ enum Flush {
 /// base, client build failed, HTTP error) the drained slice is pushed back to
 /// the FRONT in order so nothing is lost and the next tick retries — bounded
 /// by the queue cap. Best-effort: never panics, never blocks a session. The
-/// returned [`Flush`] tells the service whether coord answered at all.
+/// returned [`Flush`] tells the service whether coord answered at all. What of
+/// the entries may leave is asked again here, once for the whole batch: it
+/// holds the rows of one tenant, and ends where the tenant changes.
 fn flush_batch(
     client: &mut Option<reqwest::blocking::Client>,
     base: Option<&str>,
@@ -2978,8 +3073,17 @@ fn flush_batch(
         return Flush::Skipped; // client build failed — keep buffering (capped), retry next flush.
     };
 
-    let take = queue.len().min(MAX_AGENT_LOG_BATCH);
-    let batch: Vec<LogEntry> = queue.drain(..take).collect();
+    let tenant = queue.front().and_then(|e| e.tenant_id);
+    let same = queue.iter().take_while(|e| e.tenant_id == tenant);
+    let take = same.take(MAX_AGENT_LOG_BATCH).count();
+    // Words still here were queued for their own session's tenant, which is the
+    // row's. So they can go by it after the registrar has forgotten the session.
+    let open = transcripts_may_leave(tenant);
+    let drained = queue.drain(..take);
+    let batch: Vec<LogEntry> = drained.filter_map(|e| e.settled(open)).collect();
+    if batch.is_empty() {
+        return Flush::Skipped;
+    }
 
     let url = format!("{base}/agents/{agent_id}/log");
     // Blocking sibling of the async helper — same token source (the default
@@ -3040,6 +3144,9 @@ fn requeue_front(queue: &mut std::collections::VecDeque<LogEntry>, batch: Vec<Lo
         queue.pop_front();
     }
 }
+
+#[cfg(test)]
+mod agent_log_egress_tests;
 
 #[cfg(test)]
 mod adopted_resume_patch_tests {
@@ -6280,7 +6387,7 @@ mod tests {
     fn emitter_off_gate_yields_no_emitter() {
         let _env = env_lock();
         std::env::set_var("QONTINUI_AGENT_LOGS_FROM_SESSIONS", "0");
-        assert!(AgentLogEmitter::start(Uuid::new_v4()).is_none());
+        assert!(AgentLogEmitter::start(Uuid::new_v4(), "a-session", None).is_none());
         std::env::remove_var("QONTINUI_AGENT_LOGS_FROM_SESSIONS");
     }
 
@@ -6348,7 +6455,9 @@ mod tests {
     fn close_after_emit_drops_the_agents_queue() {
         let (service, gauge) = offline_service();
         let agent = Uuid::new_v4();
-        let handle = AgentLogEmitter::with_service(&service, agent, Some(Uuid::new_v4()), None);
+        let device = Some(Uuid::new_v4());
+        let handle =
+            AgentLogEmitter::with_service(&service, agent, device, None, LogSession::default());
 
         handle.emit("info", "stdout", Some(json!({ "text": "hello" })));
         assert!(
@@ -6422,7 +6531,11 @@ mod tests {
             // Sync on THIS service's gauge before reading any name: the gauge
             // reaching 1 means the service thread has run a pass, and a thread
             // that has run is already named.
-            let sentinel = AgentLogEmitter::with_service(&service, Uuid::new_v4(), None, None);
+            let open = || {
+                let session = LogSession::default();
+                AgentLogEmitter::with_service(&service, Uuid::new_v4(), None, None, session)
+            };
+            let sentinel = open();
             sentinel.emit("info", "stdout", Some(json!({ "text": "sentinel" })));
             assert!(
                 wait_for_live_agents(gauge, 1),
@@ -6434,9 +6547,7 @@ mod tests {
                 "the service thread itself must exist while the service is alive"
             );
 
-            let handles: Vec<AgentLogEmitter> = (0..50)
-                .map(|_| AgentLogEmitter::with_service(&service, Uuid::new_v4(), None, None))
-                .collect();
+            let handles: Vec<AgentLogEmitter> = (0..50).map(|_| open()).collect();
             for handle in &handles {
                 handle.started("thread-count regression");
                 handle.stream_line("one line");
@@ -6481,9 +6592,11 @@ mod tests {
                     return;
                 };
                 let (service, gauge) = offline_service();
-                let handles: Vec<AgentLogEmitter> = (0..50)
-                    .map(|_| AgentLogEmitter::with_service(&service, Uuid::new_v4(), None, None))
-                    .collect();
+                let open = |_| {
+                    let session = LogSession::default();
+                    AgentLogEmitter::with_service(&service, Uuid::new_v4(), None, None, session)
+                };
+                let handles: Vec<AgentLogEmitter> = (0..50).map(open).collect();
                 for handle in &handles {
                     handle.started("thread-count regression");
                     handle.stream_line("one line");
@@ -6530,6 +6643,7 @@ mod tests {
             device_id: None,
             tenant_id: None,
             occurred_at: None,
+            session: Arc::default(),
         };
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         let mut queues = AgentQueues::new();
@@ -6600,6 +6714,7 @@ mod tests {
             device_id: None,
             tenant_id: None,
             occurred_at: None,
+            session: Arc::default(),
         };
         let (big, mid, small) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
         let mut queues = AgentQueues::new();
@@ -6648,6 +6763,7 @@ mod tests {
             device_id: None,
             tenant_id: None,
             occurred_at: None,
+            session: Arc::default(),
         };
         // A queue already at the cap, holding e3..; a failed batch e0,e1,e2
         // comes back to the front.
@@ -6703,6 +6819,7 @@ mod tests {
                 device_id: None,
                 tenant_id: None,
                 occurred_at: None,
+                session: Arc::default(),
             })
             .collect();
         let mut client = None;
@@ -6744,6 +6861,7 @@ mod tests {
             device_id: Some(device),
             tenant_id: Some(tenant),
             occurred_at: None,
+            session: Arc::default(),
         };
         let v = serde_json::to_value(&entry).unwrap();
         // Required non-empty fields coord validates.
@@ -6770,6 +6888,7 @@ mod tests {
             device_id: None,
             tenant_id: None,
             occurred_at: None,
+            session: Arc::default(),
         };
         let v = serde_json::to_value(&entry).unwrap();
         assert!(v.get("tenant_id").is_none());
@@ -6785,6 +6904,7 @@ mod tests {
             device_id: None,
             tenant_id: None,
             occurred_at: None,
+            session: Arc::default(),
         };
         let mut q: std::collections::VecDeque<LogEntry> = std::collections::VecDeque::new();
         q.push_back(mk(100)); // an existing tail entry

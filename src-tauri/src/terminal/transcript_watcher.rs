@@ -1506,9 +1506,9 @@ async fn tail_session(
     // Stream this PTY CLI session's assistant text + tool_use activity to
     // coord's `agent_logs` ingest so it appears on `/admin/coord/agents`. The
     // emitter is keyed on the transcript's own session UUID (the `.jsonl`
-    // stem); coord's Phase-1a fallback resolves the tenant from the `device_id`
-    // the emitter stamps, so there is NO separate `coord.sessions` registration
-    // step here. `start()` is a strict no-op (returns `None`, spawns nothing)
+    // stem), which is also the registrar's key for it: the tenant recorded
+    // there decides what may leave, and the bind started below records it.
+    // `start()` is a strict no-op (returns `None`, spawns nothing)
     // when the gate `QONTINUI_AGENT_LOGS_FROM_SESSIONS` is set OFF (it defaults
     // ON), the `device_id` is unreadable, or `session_id` isn't a UUID. Held
     // for the tail's lifetime; the handle owns no thread — its lines sit in
@@ -1531,7 +1531,7 @@ async fn tail_session(
     // genuine `ClaudeSession::spawn`.
     let agent_log_emitter = uuid::Uuid::parse_str(&session_id)
         .ok()
-        .and_then(AgentLogEmitter::start);
+        .and_then(|id| AgentLogEmitter::start(id, &session_id, registrar.as_deref()));
 
     // ── Sensitive-action notifier (plan
     // `2026-09-18-notifications-are-agent-actions-and-alerts-are-agent-work`,
@@ -1672,9 +1672,9 @@ async fn tail_session(
             // ── Interactive-agent log emit (Phase 2) ──────────────────────
             //
             // Stream assistant text + tool_use observations from this
-            // transcript line to coord. Pushing is a non-blocking channel
-            // send (safe from async); the gate/device-id check already
-            // happened in `start()`, so this is a strict no-op when off.
+            // transcript line to coord. `emit` asks what of it may leave, which
+            // can read the settings file, and pushes it onto a channel. It never
+            // waits for coord. Whether this lane runs was settled in `start()`.
             if let Some(em) = agent_log_emitter.as_ref() {
                 for obs in parse_line_for_agent_log(line) {
                     match obs {

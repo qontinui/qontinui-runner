@@ -1742,13 +1742,17 @@ pub enum AgentLogObs {
     },
 }
 
-/// Truncate `s` to at most `AGENT_LOG_TEXT_CAP` bytes on a char boundary,
-/// appending an ellipsis marker when it was cut. Bounds per-line volume.
+/// Mask the secrets in `s`, then truncate it to at most `AGENT_LOG_TEXT_CAP`
+/// bytes on a char boundary, appending an ellipsis marker when it was cut.
+/// Bounds per-line volume.
 #[expect(
     clippy::string_slice,
     reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
 )]
 fn truncate_for_log(s: &str) -> String {
+    // Before the cut: half a secret would no longer look like one.
+    let masked = crate::session::redact::redact_secrets(s.as_bytes());
+    let s = String::from_utf8_lossy(&masked);
     if s.len() <= AGENT_LOG_TEXT_CAP {
         return s.to_string();
     }
