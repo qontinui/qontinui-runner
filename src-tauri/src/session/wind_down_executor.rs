@@ -33,9 +33,8 @@
 //! [`WIND_DOWN_CLOSE_REFUSED`].
 //!
 //! Such a refusal leaves a pane with a bare shell. A steward in it counts as
-//! stopped ([`claude_left`]). A looping agent in it still counts as running until
-//! its supervisor relaunches it (`looping_agent_supervisor::resolve_live_session`
-//! looks at the shell).
+//! stopped ([`claude_left`]), and so does a looping agent once the grace after its
+//! start is over (`looping_agent_supervisor::resolve_live_session`).
 //!
 //! ## The grace period is wall-clock time
 //!
