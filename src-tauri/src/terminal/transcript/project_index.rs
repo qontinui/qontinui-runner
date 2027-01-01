@@ -37,9 +37,9 @@
 //! `MAX_PROJECT_DIR_NAME`, which is why this is a CHILD module of
 //! `terminal::transcript`.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // Claude Code caps an encoded project-directory name at
 // `MAX_PROJECT_DIR_NAME` (the parent module's constant, the one its
@@ -54,9 +54,10 @@ use super::MAX_PROJECT_DIR_NAME;
 /// What one config dir's `projects/` directory looked like at scan time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectsIndex {
-    /// `projects/` was read; holds the case-folded ([`fold_name`]) name of
-    /// every entry in it.
-    Present(HashSet<String>),
+    /// `projects/` was read: the case-folded ([`fold_name`]) name of every
+    /// entry in it, with the names as they are on the disk (more than one only
+    /// where names differ by case alone).
+    Present(HashMap<String, Vec<String>>),
     /// `projects/` does not exist — no pair under this config dir can have
     /// sessions.
     Absent,
@@ -82,11 +83,12 @@ impl ProjectsIndex {
             Err(e) if e.kind() == ErrorKind::NotFound => return ProjectsIndex::Absent,
             Err(e) => return ProjectsIndex::Unreadable(e.to_string()),
         };
-        let mut names = HashSet::new();
+        let mut names: HashMap<String, Vec<String>> = HashMap::new();
         for entry in entries {
             match entry {
                 Ok(entry) => {
-                    names.insert(fold_name(&entry.file_name().to_string_lossy()));
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    names.entry(fold_name(&name)).or_default().push(name);
                 }
                 Err(e) => return ProjectsIndex::Unreadable(e.to_string()),
             }
@@ -134,7 +136,7 @@ pub fn select_pairs(project_paths: &[String], indexes: &[ProjectsIndex]) -> Pair
         for (dir_idx, index) in indexes.iter().enumerate() {
             match index {
                 ProjectsIndex::Present(names) => {
-                    if names.contains(&folded) {
+                    if names.contains_key(&folded) {
                         sel.pairs.push((path_idx, dir_idx));
                     } else if long_name {
                         sel.pairs.push((path_idx, dir_idx));
@@ -154,14 +156,45 @@ pub fn select_pairs(project_paths: &[String], indexes: &[ProjectsIndex]) -> Pair
     sel
 }
 
+/// The folders of `index` whose name begins like a path beneath one of `roots`,
+/// sorted. Pure: no filesystem access, so a folder whose path was removed is
+/// found as well.
+///
+/// CANDIDATES only. The encoding turns every separator and punctuation mark into
+/// `-`, so `<root>-old/x` begins the same way as `<root>/old/x`: the caller asks
+/// the folder's own transcripts which path it stands for
+/// (`super::recorded_project_path`). An unreadable index names no folder.
+pub fn folders_beneath<'a>(roots: &[PathBuf], index: &'a ProjectsIndex) -> Vec<&'a str> {
+    let ProjectsIndex::Present(names) = index else {
+        return Vec::new();
+    };
+    let prefixes: Vec<String> = roots
+        .iter()
+        .map(|root| fold_name(&super::encode_project_path(&root.to_string_lossy())) + "-")
+        .collect();
+    let mut found: Vec<&str> = names
+        .iter()
+        .filter(|(folded, _)| prefixes.iter().any(|p| folded.starts_with(p.as_str())))
+        .flat_map(|(_, names)| names.iter().map(String::as_str))
+        .collect();
+    found.sort_unstable();
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{clear_cache_under, write_session_with_mtime};
     use super::super::{encode_project_path, list_sessions};
     use super::*;
+    use std::collections::HashSet;
 
     fn present(names: &[&str]) -> ProjectsIndex {
-        ProjectsIndex::Present(names.iter().map(|n| fold_name(n)).collect())
+        ProjectsIndex::Present(
+            names
+                .iter()
+                .map(|n| (fold_name(n), vec![n.to_string()]))
+                .collect(),
+        )
     }
 
     /// Workspace-shaped project paths `D:\ws\p00` .. `D:\ws\p{n-1}`.
@@ -280,16 +313,9 @@ mod tests {
         std::fs::create_dir_all(projects.join("d--ws-p01")).unwrap();
         std::fs::write(projects.join("notes.txt"), b"x").unwrap();
 
-        let expected: HashSet<String> = [
-            "MIXED-CASE".to_string(),
-            "D--WS-P01".to_string(),
-            "NOTES.TXT".to_string(),
-        ]
-        .into_iter()
-        .collect();
         assert_eq!(
             ProjectsIndex::read(temp.path()),
-            ProjectsIndex::Present(expected)
+            present(&["Mixed-Case", "d--ws-p01", "notes.txt"])
         );
     }
 
@@ -338,7 +364,7 @@ mod tests {
         let dirs = [dir_a, dir_b, dir_c];
         let indexes: Vec<ProjectsIndex> = dirs.iter().map(|d| ProjectsIndex::read(d)).collect();
         assert!(matches!(indexes[0], ProjectsIndex::Present(_)));
-        assert_eq!(indexes[1], ProjectsIndex::Present(HashSet::new()));
+        assert_eq!(indexes[1], present(&[]));
         assert_eq!(indexes[2], ProjectsIndex::Absent);
 
         let sel = select_pairs(&project_paths, &indexes);

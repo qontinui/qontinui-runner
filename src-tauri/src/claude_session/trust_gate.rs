@@ -1078,7 +1078,8 @@ fn same_resolved(a: &Path, b: &Path) -> bool {
 }
 
 /// Is `child`, as given, `root` as given, or beneath it? [`path_is_within`]
-/// asks this when either side does not resolve.
+/// asks this when either side does not resolve, and the transcript list of a
+/// worktree that may be gone.
 ///
 /// Off Windows the two are compared name by name (`Path::starts_with`), as
 /// [`resolved_within`] compares, once the verbatim prefix is stripped from
@@ -1090,7 +1091,7 @@ fn same_resolved(a: &Path, b: &Path) -> bool {
 /// compare decides ([`lexically_within`]).
 ///
 /// [`strip_verbatim_prefix`]: qontinui_runner_lib::instance_env::strip_verbatim_prefix
-fn unresolved_within(child: &Path, root: &Path) -> bool {
+pub(crate) fn unresolved_within(child: &Path, root: &Path) -> bool {
     if cfg!(windows) {
         return lexically_within(child, root);
     }
