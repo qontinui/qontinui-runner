@@ -11410,6 +11410,47 @@ mod tenant_slot_refresh_tests {
         assert_eq!(mgr.get_access_token().unwrap(), "legacy.default.jwt");
     }
 
+    /// A temporary runner is not on the account tier, so its loop renews the
+    /// tenant slots and never the default one.
+    #[tokio::test]
+    async fn the_default_sign_in_outlives_the_slot_that_is_not_renewed_off_the_account_tier() {
+        let _serialised = health_lock();
+        let mgr = test_auth_manager("default_sign_in_off_the_account_tier");
+        let (default, other) = (tenant(0), tenant(1));
+        let now = chrono::Utc::now().timestamp();
+        let expired = jwt_with_tenant_claim(default, now - 60);
+        mgr.store_tokens(&expired, "").expect("default slot");
+        for (t, left) in [(default, 3 * 60 * 60), (other, 30 * 60)] {
+            mgr.store_tenant_device_jwt(&t, &jwt_with_tenant_claim(t, now + left))
+                .expect("tenant slot");
+        }
+
+        let (base, _cap, _shutdown) = spawn_mock(vec![]);
+        let outcomes =
+            refresh_tenant_slots(&mgr, &base, "", DID, None, PosturePinInputs::UNPINNED).await;
+        assert_eq!(
+            outcomes,
+            vec![
+                (default, TenantSlotOutcome::SkippedFresh),
+                (other, TenantSlotOutcome::Refreshed)
+            ]
+        );
+        assert_eq!(
+            next_action(RunnerTier::Local, true),
+            Decision::IdleWrongTier
+        );
+        assert!(mgr.get_access_token().unwrap() == expired);
+
+        let bearer = crate::auth::select_scoped_bearer(
+            &mgr,
+            crate::auth::TenantScope::Device,
+            Some(default),
+            2,
+        );
+        assert!(bearer.is_some(), "the default sign-in is lost");
+        assert!(bearer == mgr.get_tenant_device_jwt(&default).unwrap());
+    }
+
     #[tokio::test]
     async fn failure_on_one_slot_does_not_abort_the_others() {
         let _serialised = health_lock();

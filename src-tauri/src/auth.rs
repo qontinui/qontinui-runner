@@ -2076,7 +2076,7 @@ pub(crate) fn select_device_bearer_result_with(
     binding_count: MeasuredBindingCount,
 ) -> Result<String, NoCredential> {
     let Some(t) = tenant else {
-        return legacy_slot_bearer(am).map_err(NoCredential::Slot);
+        return legacy_slot_bearer(am, default_tenant).map_err(NoCredential::Slot);
     };
     // Routed through [`read_tenant_slot`] so this selector and every REPORTER
     // of "can this device act in tenant T" apply one predicate. They did not:
@@ -2106,7 +2106,7 @@ pub(crate) fn select_device_bearer_result_with(
     // 2026-09-10-spawn-tenant-never-reaches-the-session-coord-credential,
     // re-review F2/P2).
     if default_tenant.as_ref() == Some(t) {
-        return match legacy_slot_bearer(am) {
+        return match legacy_slot_bearer(am, None) {
             Ok(jwt) => {
                 if legacy_token_serves_tenant(am, &jwt, t, binding_count) {
                     Ok(jwt)
@@ -2124,19 +2124,35 @@ pub(crate) fn select_device_bearer_result_with(
     Err(NoCredential::Slot(own))
 }
 
+/// `tenant`'s own slot, if it is usable and its claim names `tenant`.
+fn own_slot_bearer(am: &AuthManager, tenant: &Uuid) -> Option<String> {
+    match read_tenant_slot(am, tenant) {
+        SlotRead::Usable(jwt) if jwt_tenant_claim(&jwt) == Some(*tenant) => Some(jwt),
+        _ => None,
+    }
+}
+
 /// Read the legacy `access_token` slot (the DEFAULT binding's JWT) with the
 /// original never-fatal posture + once-per-process missing-token warning.
 ///
 /// `Err` carries the [`SlotState`] that decided the miss, so a caller
 /// diagnosing a refusal names the read this function actually took rather
 /// than one of its own.
-fn legacy_slot_bearer(am: &AuthManager) -> Result<String, SlotState> {
+///
+/// `stand_in` is the default binding's tenant. Its own slot answers for a DEAD
+/// legacy slot: a runner whose tier is not the account tier refreshes the
+/// tenant slots only, so the legacy one expires beside a live credential for
+/// the same tenant. An ABSENT legacy slot gets no stand-in — nobody is signed in.
+fn legacy_slot_bearer(am: &AuthManager, stand_in: Option<Uuid>) -> Result<String, SlotState> {
     match read_legacy_slot(am) {
         // Same validity gate as the per-tenant slot (Phase 1a): a dead default
         // credential must degrade to "no bearer" — which the proxy answers with
         // a typed refreshing/refusal status — rather than being forwarded.
         SlotRead::Usable(token) => Ok(token),
         SlotRead::PresentButDead => {
+            if let Some(own) = stand_in.and_then(|t| own_slot_bearer(am, &t)) {
+                return Ok(own);
+            }
             DEAD_LEGACY_SLOT_WARNED.call_once(|| {
                 warn!(
                     "coord data-plane: the default device-JWT slot holds an expired or                      opaque token — treating it as ABSENT and sending coord calls                      unauthenticated rather than forwarding a credential coord will                      reject; the refresher re-mints it, or re-pair this runner"
@@ -5477,6 +5493,42 @@ mod bearer_selection_tests {
                 "device-scoped selection must not vary with binding count ({count})"
             );
         }
+    }
+
+    /// The default slot is dead: only the default binding's own live credential
+    /// stands in for it, on any number of bindings.
+    #[test]
+    fn a_dead_default_slot_is_answered_only_by_the_default_bindings_own_slot() {
+        let (a, b) = (tenant(0xA4), tenant(0xB4));
+        let now = chrono::Utc::now().timestamp();
+        let live = |t: &Uuid| jwt_with_tenant(t, now + 3 * 60 * 60);
+        let dead = |t: &Uuid| jwt_with_tenant(t, now - 60 * 60);
+        let (jwt_a, jwt_b) = (live(&a), live(&b));
+        let cases = [
+            ("its_own", Some(jwt_a.clone()), Some(a), Some(jwt_a.clone())),
+            ("none", None, Some(a), None),
+            ("own_dead", Some(dead(&a)), Some(a), None),
+            ("anothers_in_it", Some(jwt_b.clone()), Some(a), None),
+            ("whose_is_unsaid", Some(live_jwt("a")), Some(a), None),
+            ("no_default", Some(jwt_a.clone()), None, None),
+        ];
+        for (case, slot_a, default, expected) in cases {
+            let mgr = create_test_auth_manager(&format!("dead_default_{case}"));
+            mgr.store_tokens(&dead_jwt("default"), "").unwrap();
+            mgr.store_tenant_device_jwt(&b, &jwt_b).unwrap();
+            if let Some(jwt) = slot_a {
+                mgr.store_tenant_device_jwt(&a, &jwt).unwrap();
+            }
+            for count in [1usize, 2] {
+                let got = select_scoped_bearer(&mgr, TenantScope::Device, default, count);
+                assert!(got == expected, "{case}, {count} bindings");
+            }
+        }
+
+        let signed_out = create_test_auth_manager("absent_default");
+        signed_out.store_tenant_device_jwt(&a, &jwt_a).unwrap();
+        let got = select_scoped_bearer(&signed_out, TenantScope::Device, Some(a), 2);
+        assert!(got.is_none(), "an absent sign-in stays absent");
     }
 
     /// `Owned(t)` presents `t`'s slot, not the default's — on both a single-
