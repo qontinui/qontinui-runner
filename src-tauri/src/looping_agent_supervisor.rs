@@ -67,6 +67,7 @@ use qontinui_runner_lib::looping_agent::registry::{
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 use crate::claude_session::spawn_preconditions::SpawnStalledBody;
+use crate::session::claude_session_registry::{self, RegistryRow, RowValidity};
 
 /// Supervisor tick interval. Overridable via
 /// `QONTINUI_LOOPING_AGENT_TICK_MS` (floored at 500ms). 5s is well under any
@@ -858,6 +859,49 @@ async fn has_still_exited(
     probe_agent_in_tab(&tab, rec, now_ms).await == TabProbe::Exited
 }
 
+/// Why an agent that reads as ended may not be started again yet: its session
+/// runs somewhere else, or `read` (Claude Code's own records of the sessions
+/// that run on this computer) could not tell. An empty shell, or no tab at all,
+/// does not show that an agent has ended: after a restart the restore resumes no
+/// session that runs elsewhere, nor one it could not read.
+async fn why_respawn_waits(
+    reason: SpawnReason,
+    rec: &LoopingAgentRecord,
+    read: impl std::future::Future<Output = Option<Vec<RegistryRow>>>,
+) -> Option<&'static str> {
+    let session_id = match reason {
+        SpawnReason::FirstSpawn => return None,
+        SpawnReason::DeathRespawn => rec.runtime.claude_session_id.as_deref()?,
+    };
+    const UNREAD: &str = "whether its session still runs could not be read";
+    let Some(rows) = read.await else {
+        return Some(UNREAD);
+    };
+    // A record that could not be read has no session id and may be this one's.
+    let may_be_its = |row: &&RegistryRow| row.session_id == session_id || row.session_id.is_empty();
+    let its: Vec<RowValidity> = rows.iter().filter(may_be_its).map(|r| r.validity).collect();
+    if its.iter().any(|validity| validity.is_valid()) {
+        Some("its session runs outside its tab")
+    } else if its.iter().any(|validity| validity.is_unknown()) {
+        Some(UNREAD)
+    } else {
+        None
+    }
+}
+
+/// The records for [`why_respawn_waits`], each held against the process it names,
+/// so that one left behind by a dead process does not count. `None` when the
+/// processes could not be read.
+async fn read_session_records() -> Option<Vec<RegistryRow>> {
+    let config_dirs = crate::terminal::transcript::find_transcript_config_dirs(
+        &qontinui_runner_lib::cli_profile::claude::PROFILE,
+    );
+    let snapshot = crate::process_capture::process_tree::snapshot_process_table_fresh().await;
+    claude_session_registry::live_pids_from_snapshot(&snapshot).ok()?;
+    let read = move || claude_session_registry::read_registry_rows(&config_dirs, &snapshot);
+    spawn_blocking_tracked(read).await.ok()
+}
+
 /// Which registered-but-exited tab, if any, the supervisor should close this
 /// tick. `Exited` hands its stale pane to the death-respawn arm. `Live` via a
 /// lifecycle re-attach hands over the abandoned DIRECT pane, which would
@@ -1405,6 +1449,17 @@ async fn supervise_one(
                     "looping_agent_supervisor: the tab died before its first transcript turn — \
                      charged to the spawn backoff; respawning when it elapses"
                 );
+                return;
+            }
+            if let Some(why) = why_respawn_waits(reason, rec, read_session_records()).await {
+                if nudge_hold_is_news(&LAST_RESPAWN_HOLD, &rec.def.id, why, now_ms) {
+                    warn!(
+                        agent = %rec.def.id,
+                        reason = why,
+                        "looping_agent_supervisor: the agent's tab has ended, but no second \
+                         session is started (looked at again every tick)"
+                    );
+                }
                 return;
             }
             // A registered tab whose process EXITED (coord finding `9089767f`):
@@ -3553,7 +3608,11 @@ enum NudgeError {
 #[allow(clippy::type_complexity)]
 static LAST_NUDGE_HOLD: Mutex<Option<HashMap<String, (String, i64)>>> = Mutex::new(None);
 
-/// Whether a held nudge is worth a log line: its reason changed, or
+/// The last respawn hold logged per agent ([`why_respawn_waits`]).
+#[allow(clippy::type_complexity)]
+static LAST_RESPAWN_HOLD: Mutex<Option<HashMap<String, (String, i64)>>> = Mutex::new(None);
+
+/// Whether a held nudge or respawn is worth a log line: its reason changed, or
 /// [`STUCK_IDLE_WARN_EVERY_MS`] passed since the last line. The tick retries
 /// every few seconds and an unattended screen does not change.
 #[allow(clippy::type_complexity)]
@@ -4002,6 +4061,51 @@ mod liveness_glue_tests {
         let busy = shell_pane_with(&[(77, "vim")]);
         tm.insert_for_test("term-x", busy.session.clone());
         assert!(!has_still_exited(&tm, "term-x", &rec).await, "in use");
+    }
+
+    #[tokio::test]
+    async fn an_agent_is_not_started_again_while_its_session_may_still_run() {
+        use crate::session::claude_session_registry::{StaleRow, UnknownRow};
+        use SpawnReason::{DeathRespawn, FirstSpawn};
+        let mut rec = record_on("term-x");
+        let id = rec.runtime.claude_session_id.clone().unwrap();
+        let row = |session_id: &str, validity| RegistryRow {
+            pid: 77,
+            session_id: session_id.to_string(),
+            config_dir: PathBuf::new(),
+            kind: None,
+            validity,
+        };
+        let stale = RowValidity::Stale(StaleRow::ProcStartMismatch);
+        let torn = RowValidity::Unknown(UnknownRow::UnreadableFile);
+        let old_cli = RowValidity::Unknown(UnknownRow::NoProcStart);
+        let cases = [
+            ("nothing was read", None, true),
+            ("no session runs", Some(vec![]), false),
+            ("it runs", Some(vec![row(&id, RowValidity::Valid)]), true),
+            (
+                "another runs",
+                Some(vec![row("other", RowValidity::Valid)]),
+                false,
+            ),
+            ("its process is gone", Some(vec![row(&id, stale)]), false),
+            (
+                "its record says too little",
+                Some(vec![row(&id, old_cli)]),
+                true,
+            ),
+            ("a record is unreadable", Some(vec![row("", torn)]), true),
+        ];
+        for (case, rows, waits) in cases {
+            let read = std::future::ready(rows);
+            let why = why_respawn_waits(DeathRespawn, &rec, read).await;
+            assert_eq!(why.is_some(), waits, "{case}: {why:?}");
+        }
+
+        let unread = || std::future::ready(None);
+        assert_eq!(why_respawn_waits(FirstSpawn, &rec, unread()).await, None);
+        rec.runtime.claude_session_id = None;
+        assert_eq!(why_respawn_waits(DeathRespawn, &rec, unread()).await, None);
     }
 
     #[test]

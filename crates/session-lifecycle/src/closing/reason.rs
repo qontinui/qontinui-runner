@@ -8,8 +8,8 @@ pub enum Reason {
     Exempt,
     /// Whether its user does could not be read.
     ExemptionUnread,
-    /// The session is another program's than Claude Code's. Nothing that can be
-    /// read tells when such a program is idle, so its tab is never closed.
+    /// The session is another program's than Claude Code's. The runner knows no
+    /// sign that such a program is idle, so its tab is never closed.
     NotClaudeCode,
     /// A command, an agent or a monitor is still running.
     BackgroundWork,
