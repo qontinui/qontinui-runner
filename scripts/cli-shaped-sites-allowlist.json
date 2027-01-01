@@ -1525,7 +1525,7 @@
       "file": "src/components/terminal/sessionClose.ts",
       "item": "untickedRiskyTargets",
       "pattern": "ident:is_claude",
-      "count": 6,
+      "count": 7,
       "class": "B",
       "reason": "graceful-exit outcome pid field on the wire; the name predates the provider seam"
     },
