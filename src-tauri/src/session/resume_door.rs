@@ -880,9 +880,9 @@ async fn resume_one(
     let cap_slot = crate::terminal::account_migration::CapSlot::new(&cand.id, now_ms);
 
     // An operator resume is not a continuation. Drop a closed row's gate
-    // identity (an open row keeps its own) when its outcome is already owned: bound by this process, or
+    // identity when its outcome is already owned: bound by this process, or
     // past D2's decision (reported by the close observer, or owned by the
-    // process that bound it). Otherwise `record_open`'s sticky merge carries it
+    // process that bound it). An open row keeps its own. Otherwise `record_open`'s sticky merge carries it
     // into the reopened row, and the next non-restorable close posts a
     // duplicate `runner_restart` report. An unreported gate is kept, so a
     // spawn that fails below loses nothing.
@@ -939,8 +939,9 @@ async fn resume_one(
             }
         }
     };
-    // Run ledger: a closed unfinished session resumed here — the closed record
-    // re-opens, so this is its next run (`run_seq + 1`).
+    // Run ledger: an unfinished session resumed here is its record's next run
+    // (`run_seq + 1`). A closed record re-opens at the spawn; one a restart left
+    // open starts that run when the resumed session's hook confirms it.
     crate::session::run_record_emitter::stamp_spawn_facts(
         app,
         &terminal_id,
