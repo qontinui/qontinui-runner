@@ -2,3 +2,4 @@
 # time	event	batch	stem	from	to	review_id	banner	tip	extra
 2027-01-01T10:54:43Z	open	1						ee2552671ec23ac7085869b039e862dbbceb39dc	base=main
 2027-01-01T10:54:51Z	acquire	1	2026-10-12-digital-twin-runner-panels-end-to-end					ee2552671ec23ac7085869b039e862dbbceb39dc	session=39742bb4-065d-4869-913a-ae49fc234fb2 device=bcf4751a worktree=/data/qontinui/agent-worktrees/01a2d0e2-0d02-7bb3-93c2-73ae0fa511cc/qontinui-runner
+2027-01-01T11:10:14Z	evict	1	2026-10-12-digital-twin-runner-panels-end-to-end	ee2552671ec23ac7085869b039e862dbbceb39dc	a3e15f25d503774d8981fd655883c9b0c2f3165f			ee2552671ec23ac7085869b039e862dbbceb39dc	ref=lane-evict/2026-10-12-digital-twin-runner-panels-end-to-end/39742bb4 evicted_session=39742bb4-065d-4869-913a-ae49fc234fb2 left_on=none device=bcf4751a worktree=/data/qontinui/agent-worktrees/01a2d0e2-0d02-7bb3-93c2-73ae0fa511cc/qontinui-runner
