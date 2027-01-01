@@ -153,7 +153,7 @@ export function describeGracefulOutcome(raw: unknown): Pick<CloseItemResult, "st
       return {
         state: "not-closed",
         detail:
-          "not closed: this runner cannot yet end a running Claude gracefully — nothing was typed; Force close kills the pane",
+          "not closed: Close cannot end a running Claude from here — nothing was typed; Force close kills the pane",
       };
     case "probe_unavailable":
       return {

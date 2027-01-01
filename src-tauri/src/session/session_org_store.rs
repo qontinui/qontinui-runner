@@ -504,20 +504,20 @@ impl SessionOrgStore {
         }
     }
 
-    /// The whole Recently closed list. `None` while the org is Unknown.
+    /// The whole Recently closed list. `None` while the org is Unknown, which is
+    /// not read again here: the closing pass asks over and over, and each failed
+    /// read logs a warning. A snapshot or an apply reads it again.
     pub fn closed_sessions(&self) -> Option<ClosedSessions> {
-        let mut state = self.state.lock().ok()?;
-        self.reread_if_unknown(&mut state);
-        match &*state {
+        match &*self.state.lock().ok()? {
             Loaded::Known(known) => Some(known.closed.clone()),
             Loaded::Unknown { .. } => None,
         }
     }
 
-    /// An Unknown org is read again on each access, so a lock that cleared or
-    /// a file repaired by hand is picked up without a restart — and a reset
-    /// never moves aside a file that has become readable. Only while the file
-    /// is still in place: after a reset whose write failed it has been moved
+    /// An Unknown org is read again on each snapshot and apply, so a lock that
+    /// cleared or a file repaired by hand is picked up without a restart — and a
+    /// reset never moves aside a file that has become readable. Only while the
+    /// file is still in place: after a reset whose write failed it has been moved
     /// aside, and reading "no file" would report a known, empty org.
     fn reread_if_unknown(&self, state: &mut Loaded) {
         if matches!(state, Loaded::Unknown { .. }) && self.path.exists() {
