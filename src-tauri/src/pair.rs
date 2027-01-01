@@ -5326,6 +5326,11 @@ mod tests {
                 r#"{"error":"X","coord_status":403,"coord_body":"b"}"#,
                 false,
             ),
+            // The owner withdrew the workspace: final until a person acts.
+            (
+                r#"{"error":"X","coord_status":409,"coord_body":"{\"code\":\"tenant_withdrawn_by_owner\"}"}"#,
+                false,
+            ),
             (r#"{"error":"coord_device_mismatch"}"#, false),
             (
                 r#"{"error":"X","message":"Coord pair-cli returned non-JSON."}"#,
