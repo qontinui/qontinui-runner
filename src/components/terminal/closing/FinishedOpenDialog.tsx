@@ -6,6 +6,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
+import { placeOf, returnFocusTo, type Place } from "@/lib/focusReturn";
 import { sessionOrgControlAttrs } from "../sessionOrgControls";
 import { closeOrders, isOver, useCloseOrders, type CloseOrders } from "./closeOrders";
 import {
@@ -17,7 +18,6 @@ import {
 } from "./closingList";
 import { closingList } from "./closingStore";
 import { FinishedOpenRow } from "./FinishedOpenRow";
-import { placeOf, returnFocusTo, type Place } from "./focusReturn";
 import { openTabs, type OpenTab } from "./openTabs";
 import { clockTime, closingIsPaused, counted } from "./pageWords";
 import { useReadState, type ReadState } from "./readStore";
