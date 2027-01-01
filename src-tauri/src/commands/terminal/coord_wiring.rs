@@ -436,6 +436,9 @@ pub(crate) fn redecision_step(decision: TerminalTenantDecision) -> Redecision {
 /// ([`SessionRegistry::post_withheld_row_with_tenant`]). Stops on a standing
 /// answer, when the session closes (the registry then refuses the post), or
 /// when the delays run out. Off the create's critical path.
+///
+/// `helper_dir` is where to install the git push credential helper once the
+/// row is posted ([`install_credential_helper`]); `None` installs none.
 pub(crate) fn spawn_tenant_redecision(
     registry: &Arc<SessionRegistry>,
     coord_id: Uuid,

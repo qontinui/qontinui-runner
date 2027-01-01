@@ -2567,11 +2567,11 @@ impl SessionRegistry {
         // narrowest funnel — every production teardown path (terminal_close,
         // the PTY exit watchers, session_close) reaches it; the test-only
         // `SessionHandle::close` does too. The id here is the coord
-        // session UUID, the same value the install sites stringify
-        // (`sid.to_string()` in commands/terminal.rs + productivity.rs),
+        // session UUID, the same value the per-pane install stringifies
+        // (`install_credential_helper` in commands/terminal/coord_wiring.rs),
         // so `id.to_string()` reproduces the exact registry key.
         // It runs AFTER the record is marked Closed, so an install that
-        // finishes late (`coord_wiring::spawn_tenant_redecision`) either sees
+        // finishes late (at create, or after a tenant re-decision) either sees
         // Closed and cleans up itself, or is cleaned up here.
         crate::credential_helper::cleanup_credential_helper(&id.to_string());
 
