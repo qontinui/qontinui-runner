@@ -219,6 +219,32 @@ fn the_rule_table_names_the_captured_prompt_classes_it_covers() {
     assert_eq!(classes, ["permission-prompt-bash-rm"]);
 }
 
+/// The fixtures below run on unix only, where glibc compiles an empty regex
+/// alternative. The regex library of Git Bash does not: `=~` returns 2, which
+/// the script reads as "no match", so on Windows the guard let through every
+/// command that builds the path in a variable first. No pattern may have one.
+#[test]
+fn no_pattern_has_an_alternative_git_bash_cannot_compile() {
+    let patterns: Vec<&str> = BASH_GUARD_HOOK_SCRIPT
+        .lines()
+        .map(str::trim_start)
+        .filter(|l| {
+            l.split_once('=').is_some_and(|(name, _)| {
+                name.ends_with("_re") || matches!(name, "N" | "V" | "op" | "start")
+            })
+        })
+        .collect();
+    assert!(
+        patterns.iter().any(|l| l.starts_with("assign_re=")),
+        "{patterns:?}"
+    );
+    for pattern in patterns {
+        for empty in ["(|", "|)", "||"] {
+            assert!(!pattern.contains(empty), "`{empty}` in {pattern}");
+        }
+    }
+}
+
 /// Run the bundled script with `payload` on stdin and an EMPTY `PATH`, so a
 /// child process it tried to start would be a visible `command not found`
 /// rather than a hidden cost. Asserts the fail-open contract every run shares:
