@@ -3721,6 +3721,35 @@ jobs:
         working-directory: ${{ runner.temp }}/design-kit
         run: npx playwright install chromium
 
+      # `design-kit compile` clones @qontinui/design-tokens itself, once, and one
+      # failed connection to github.com then reads as a red style guide (run
+      # 52299771180: no connection after 134 s). So the clone is made here, with
+      # retries, and DESIGN_TOKENS_REPO points the kit at it. The kit still checks
+      # out and builds the ref the source names.
+      # Longest case: 4 clones of 65 s plus 90 s of waits, 350 s.
+      - name: Clone @qontinui/design-tokens for the compile (retried)
+        timeout-minutes: 7
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -uo pipefail
+          src="$RUNNER_TEMP/design-tokens-src"
+          url=https://github.com/qontinui/qontinui-design-tokens.git
+          for attempt in 1 2 3 4; do
+            rm -rf "$src"
+            rc=0
+            timeout -k 5 60 git clone --quiet --no-checkout "$url" "$src" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              echo "DESIGN_TOKENS_REPO=$src" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            echo "attempt $attempt of 4 to clone $url failed (exit $rc; 124 = no answer within 60 s)"
+            if [ "$attempt" -lt 4 ]; then sleep $((attempt * 15)); fi
+          done
+          echo "::error::could not clone $url in 4 attempts; git's errors are above. No style-guide verdict was reached."
+          exit 1
+
       # 1. The committed outputs are a fresh compile of the source (a hand edit
       #    to the guide, or a source edit without a recompile, is red). The
       #    compile builds @qontinui/design-tokens at the ref the source names.
