@@ -25,3 +25,4 @@
 2026-12-31T11:28:52Z	gates	2							close_gate=dc104007-4463-479e-af60-365ff5e66862 backstop_gate=aba8f3a2-0d2d-41eb-90a4-847ffda425f1 pr_gate=none
 2026-12-31T14:31:16Z	gates	2							close_gate=c1c5feec-4f43-4b18-8b79-b731e6b1fe13 backstop_gate=8147b23f-098c-4336-984a-23f05c42f2d0 pr_gate=none
 2026-12-31T18:08:41Z	gates	2							close_gate=aea0aeef-58a1-4c43-8329-69a02fe302b1 backstop_gate=8cc1904e-745c-4b56-adde-9e3f7fd41516 pr_gate=none
+2027-01-01T14:29:16Z	closer	2							session=eab62602-6d9d-44c6-847b-7fa64e28f448 device=c79a07d5 worktree=D:/qontinui-root/agent-worktrees/01a2b573-3743-7af3-a36b-d531db4adac0/qontinui-runner
