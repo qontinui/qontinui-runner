@@ -436,6 +436,11 @@ fn printer_failure(error: &str) -> String {
 ///   `spawn <program> (direct: …; cmd /C: …)`) and the exact timeout shape
 ///   `<program> did not answer [<argv>] within <n>s` carry no child output,
 ///   so their first line passes.
+/// - Without ` exited `, three of `install`'s own file failures pass too, as
+///   [`is_file_failure`] recognises them: `publish <path> -> <path>: <os
+///   error>`, `create <path>: <os error>` and `write <path>: <os error>`.
+///   Its staging-directory failure does not: tempfile adds the path after the
+///   OS error, so that line is withheld.
 fn headline(e: &impl std::fmt::Display) -> String {
     let text = e.to_string();
     let first_line = text.lines().next().unwrap_or("");
@@ -447,7 +452,10 @@ fn headline(e: &impl std::fmt::Display) -> String {
         return withheld;
     }
     let Some((prefix, rest)) = first_line.split_once(" exited ") else {
-        if first_line.starts_with("spawn ") || is_did_not_answer(first_line) {
+        if first_line.starts_with("spawn ")
+            || is_did_not_answer(first_line)
+            || is_file_failure(first_line)
+        {
             return first_line.to_string();
         }
         return withheld;
@@ -479,6 +487,29 @@ fn is_did_not_answer(line: &str) -> bool {
             .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// `tools::install`'s file failures: an operation, its path or paths, then an
+/// OS error. The check is the line's start and its `(os error <n>)` end, not
+/// the text between them. That is safe because every producer formats only
+/// paths and a local OS error there, never child output:
+///
+/// - `publish <path> -> <path>: <os error>`, with both paths before the first
+///   `: `;
+/// - `create <path>: <os error>` and `write <path>: <os error>`.
+fn is_file_failure(line: &str) -> bool {
+    let Some((operation, error)) = line.split_once(": ") else {
+        return false;
+    };
+    let known = match operation.strip_prefix("publish ") {
+        Some(paths) => paths.contains(" -> "),
+        None => operation.starts_with("create ") || operation.starts_with("write "),
+    };
+    known
+        && error
+            .rsplit_once("(os error ")
+            .and_then(|(_, code)| code.strip_suffix(')'))
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
 #[test]
 fn headline_never_passes_child_output() {
     let cases = [
@@ -495,6 +526,8 @@ fn headline_never_passes_child_output() {
         "npm [\"ci\"] exited exit status: 1 (TOKEN=abc registry did not answer in time)",
         "npm [\"ci\"] exited exit status: 1 (TOKEN=abc)",
         "something else entirely: TOKEN=abc",
+        // ` exited ` wins over the publish shape: the output is cut off.
+        "publish a -> b: x exited 1 (TOKEN=abc) (os error 5)",
     ];
     for case in cases {
         let shown = headline(&case);
@@ -521,6 +554,46 @@ fn headline_never_passes_child_output() {
         headline(&"spawn python3: No such file or directory"),
         "spawn python3: No such file or directory"
     );
+}
+
+/// The OS error of a failed publish, create or write reaches the log: it is
+/// the whole diagnosis, and no child wrote it.
+#[test]
+fn headline_names_the_os_error_of_a_file_failure() {
+    for line in [
+        r"publish C:\t\.staging\npm-1 -> C:\t\npm\1: Access is denied. (os error 5)",
+        "create /t/npm: Permission denied (os error 13)",
+        "write /t/npm/pip.conf: No space left on device (os error 28)",
+    ] {
+        assert_eq!(headline(&line), line);
+    }
+}
+
+/// A line that only resembles a file failure is withheld whole.
+#[test]
+fn headline_withholds_a_near_miss_of_a_file_failure() {
+    for line in [
+        // no OS error at the end.
+        "publish a -> b: TOKEN=abc",
+        "create x: TOKEN=abc",
+        "write x: TOKEN=abc",
+        "create x: TOKEN=abc (os error )",
+        "create x: TOKEN=abc (os error 5x)",
+        "create x: denied (os error 5) TOKEN=abc",
+        // no path pair before the first `: `.
+        "publish TOKEN=abc",
+        "publish TOKEN=abc: denied (os error 5)",
+        "publish a: TOKEN=abc -> b: denied (os error 5)",
+        // an operation `install` does not report.
+        "remove TOKEN=abc: denied (os error 5)",
+        // `reported ` withholds any line.
+        "publish a -> b: reported TOKEN=abc (os error 5)",
+    ] {
+        assert_eq!(
+            headline(&line),
+            format!("<error withheld: {} bytes>", line.len())
+        );
+    }
 }
 
 /// A provisioning child sees the allowlist, the explicit pip config and its
