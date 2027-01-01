@@ -1569,8 +1569,8 @@ mod tests {
     fn the_row_is_read_again_under_the_claim_and_right_before_the_spawn() {
         const SRC: &str = include_str!("resume_door.rs");
         let body = |head: &str, end: &str| {
-            let body = &SRC[SRC.find(head).unwrap_or_else(|| panic!("{head}"))..];
-            &body[..body.find(end).expect("its end")]
+            let (_, rest) = SRC.split_once(head).unwrap_or_else(|| panic!("{head}"));
+            rest.split_once(end).expect("its end").0
         };
         let at = |body: &str, what: &str| body.find(what).unwrap_or_else(|| panic!("{what}"));
 
@@ -1593,7 +1593,9 @@ mod tests {
         let pane = at(spawn, "::spawn_resumed_pane(");
         assert!(look < pane);
         assert!(
-            !spawn[look..].contains(".await"),
+            spawn
+                .get(look..)
+                .is_some_and(|rest| !rest.contains(".await")),
             "nothing waits between the last look and the spawn"
         );
     }
