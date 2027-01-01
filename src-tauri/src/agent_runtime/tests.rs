@@ -6628,6 +6628,7 @@ async fn terminal_continuation_without_app_handle_fails_cleanly() {
         AnchorReservation::none(),
         uuid::Uuid::new_v4(),
         None,
+        &stopping::StartProgress::default(),
     )
     .await;
     assert!(
@@ -6765,6 +6766,8 @@ async fn gate_continuation_headless_spawns_child() {
         pinned,
         None,
         &LaunchFrame::default(),
+        &stopping::StartProgress::default(),
+        None,
     )
     .await;
     assert!(
@@ -10939,7 +10942,7 @@ fn spawn_resolution_outcome_threads_the_pinned_id_onto_spawned_only() {
 #[test]
 fn pinned_id_is_the_same_across_allocation_presentation_and_outcome() {
     let pinned = uuid::Uuid::new_v4();
-    // The id the allocate is handed in run_gate_continuation_inner.
+    // The id the allocate is handed in run_claimed_continuation.
     let allocated = Some(pinned);
     for presented in [
         presentation_bindable_session(PresentationResult::Terminal(Ok(pinned)), pinned),
@@ -11218,7 +11221,7 @@ fn session_work_outcomes_are_recognized_exactly() {
 
 /// Short bounds for the tests: a window `w`, a quiet period `q`, a
 /// ceiling `c`.
-fn bounds(w: u64, q: u64, c: u64) -> StartBounds {
+pub(super) fn bounds(w: u64, q: u64, c: u64) -> StartBounds {
     use std::time::Duration;
     StartBounds {
         window: Duration::from_millis(w),
@@ -11425,7 +11428,7 @@ fn continuation_transcripts_know_the_location_only_for_a_pinned_account() {
 }
 
 /// A fixture pane the manager holds, alive, PTY-less.
-fn live_fixture_pane(
+pub(super) fn live_fixture_pane(
     tm: &crate::terminal::TerminalManager,
     id: &str,
 ) -> std::sync::Arc<crate::terminal::session::TerminalSession> {
@@ -11439,7 +11442,7 @@ fn live_fixture_pane(
 
 /// A transcript probe whose pinned location is known and empty: `(account
 /// dir, cwd, probe)`.
-fn known_absent_transcripts(
+pub(super) fn known_absent_transcripts(
     sid: &str,
 ) -> (
     tempfile::TempDir,
@@ -11457,7 +11460,7 @@ fn known_absent_transcripts(
     (acct, cwd, t)
 }
 
-fn write_transcript(t: &ContinuationTranscripts) {
+pub(super) fn write_transcript(t: &ContinuationTranscripts) {
     std::fs::create_dir_all(t.paths[0].parent().unwrap()).unwrap();
     std::fs::write(&t.paths[0], "{}\n").unwrap();
 }
@@ -12676,6 +12679,16 @@ fn condition_check_never_started_reason_reports_every_non_start() {
         "{never}"
     );
     assert!(!never.contains('\n'), "{never}");
+    // A stop: let go to its holder, it reports for itself; ended, it cannot.
+    assert_eq!(
+        condition_check_never_started_reason(&ContinuationStart::LetGo),
+        None
+    );
+    let stopped = condition_check_never_started_reason(&ContinuationStart::EndedByStop).unwrap();
+    assert!(
+        stopped.starts_with("condition-check runner_stopping: "),
+        "{stopped}"
+    );
 }
 
 /// The overloaded `gate_id` slot: a work-unit DAG dispatch reuses it for a

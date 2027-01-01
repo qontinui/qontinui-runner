@@ -3,7 +3,6 @@
 //! Follows the same HashMap-based manager pattern as `claude_session::SessionManager`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tauri::{AppHandle, Emitter};
@@ -73,18 +72,22 @@ pub struct TerminalManager {
     /// build can insert over another (orphaning a session, unlisted but
     /// running), and the boot sweep skips them.
     in_flight: Mutex<HashSet<String>>,
-    /// The runner-shutdown latch: set at the top of [`Self::close_all`],
-    /// before anything is drained or killed. While set,
+    /// The runner-shutdown latch: set to the mode of [`Self::close_all`] at its
+    /// top, before anything is drained or killed. While set,
     /// `terminal_session_record_close` refuses a `pty-exit` close, so a
     /// lifecycle row's state after a runner shutdown is decided HERE — by the
     /// backend — and never by whether the webview could still service an
     /// `invoke` (plan `2026-10-28-force-exited-runner-restore-set-follow-ups`,
     /// Phase 6).
     ///
+    /// The mode is kept because a pane that is missing from the map after that
+    /// was either killed or let go to its holder, and only the mode tells the
+    /// two apart for a reader that never held the pane ([`Self::stop_mode`]).
+    ///
     /// It is never cleared: `close_all` runs only on the way to process exit.
     /// The known cost is that a PTY the user ends during the teardown window
     /// also leaves its row `open`, which restores it — the safe direction.
-    shutting_down: AtomicBool,
+    stop_mode: OnceLock<CloseMode>,
 }
 
 /// How [`TerminalManager::close_all`] treats the panes at shutdown — STATED by
@@ -688,7 +691,7 @@ impl TerminalManager {
             remote_panes: Mutex::new(HashMap::new()),
             coord_bind_observer: OnceLock::new(),
             in_flight: Mutex::new(HashSet::new()),
-            shutting_down: AtomicBool::new(false),
+            stop_mode: OnceLock::new(),
         }
     }
 
@@ -1829,7 +1832,15 @@ impl TerminalManager {
 
     /// Whether [`Self::close_all`] has begun. Monotonic: once true it stays true.
     pub fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::SeqCst)
+        self.stop_mode().is_some()
+    }
+
+    /// How [`Self::close_all`] treats the panes, once it has begun; `None`
+    /// before. A reader that found a pane missing from the map asks AFTER that
+    /// reading: the mode is set before the map is emptied, so whoever sees the
+    /// emptied map also sees the mode.
+    pub fn stop_mode(&self) -> Option<CloseMode> {
+        self.stop_mode.get().copied()
     }
 
     /// Close all terminal sessions, under a GLOBAL deadline. Called on app
@@ -1862,8 +1873,9 @@ impl TerminalManager {
     #[must_use = "the result says whether the teardown finished; the shutdown marker records it"]
     pub fn close_all(&self, deadline: std::time::Instant, mode: CloseMode) -> CloseAllOutcome {
         // Before anything is drained or killed, so no `pty-exit` caused by
-        // this teardown can reach the lifecycle store as a close.
-        self.shutting_down.store(true, Ordering::SeqCst);
+        // this teardown can reach the lifecycle store as a close. The teardown
+        // runs once per process; a second call would keep the first mode.
+        let _ = self.stop_mode.set(mode);
         let mut summary = HandoffSummary::default();
         let sessions: Vec<Arc<TerminalSession>> = {
             match self.sessions.lock() {

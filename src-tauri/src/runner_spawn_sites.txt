@@ -65,8 +65,8 @@
 
 agent_runtime.rs | run_agent_subprocess | autonomous | start_launch_task > run_agent_subprocess | headless
 agent_runtime.rs | run_condition_check_terminal | autonomous | run_condition_check_terminal | pty
-agent_runtime.rs | run_continuation_headless | autonomous | run_gate_continuation_inner > run_continuation_headless | headless
-agent_runtime.rs | run_continuation_terminal | autonomous | run_gate_continuation_inner | pty
+agent_runtime.rs | run_continuation_headless | autonomous | run_gate_continuation_inner > run_claimed_continuation > run_continuation_headless | headless
+agent_runtime.rs | run_continuation_terminal | autonomous | run_gate_continuation_inner > run_claimed_continuation | pty
 claude_session/runner.rs | run_claude_session_interactive | helper | run_claude_session_interactive(
 claude_session/runner.rs | run_claude_session_interactive_with_retry | helper | run_claude_session_interactive_with_retry(
 commands/ai_session.rs | create_ai_session | operator | -

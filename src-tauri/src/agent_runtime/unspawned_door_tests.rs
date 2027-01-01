@@ -126,6 +126,7 @@ async fn a_continuation_refused_before_its_create_removes_its_fresh_tree() {
         AnchorReservation::none(),
         uuid::Uuid::new_v4(),
         None,
+        &super::stopping::StartProgress::default(),
     )
     .await;
 
