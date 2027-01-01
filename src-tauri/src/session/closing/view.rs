@@ -436,14 +436,14 @@ mod tests {
     #[test]
     fn what_could_not_be_read_is_said_once() {
         let details = Details {
-            unread: vec!["coord's word on this session".into()],
+            unread: vec!["the fleet service's word on this session".into()],
             ..Details::default()
         };
         let reasons = vec![Reason::CoordUnreadable, Reason::ActivityUnreadable];
         let row = row(Step::Wait, reasons, &details).unwrap();
         assert_eq!(
             row.detail.as_deref(),
-            Some("could not be read: coord's word on this session")
+            Some("could not be read: the fleet service's word on this session")
         );
     }
 
