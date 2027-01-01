@@ -3889,7 +3889,8 @@ mod drain_rewrite_tests {
         let mark = retire.find("set_last_orphan_release(").unwrap();
         assert!(retire.find("registry.update_runtime(").unwrap() < mark);
         assert!(mark < retire.find("release_tabless_slot(").unwrap());
-        assert!(retire.contains("} else if excluded {"));
+        assert!(retire.contains("\"coord's rule excludes this device\").await"));
+        assert!(relaunch.contains("let mut old_tab_alive = true;"));
         assert!(
             spawn.contains("release_slot_after_spawn(app, &rec.def.id, outcome, false, now_ms)")
         );

@@ -662,15 +662,15 @@ pub fn handover_action(action: Action, hand_over: bool) -> Action {
 /// Is this tab at a relaunch boundary (turn complete, and context-low or out of
 /// cycles)? The decision core's own answer, before the lease, drain and registry
 /// rewrites, because that is a fact about the tab and not about whether a
-/// relaunch is allowed. It is judged on `quiescent`, not on the nudge-safe
-/// `idle`: a tab parked on a dialog would otherwise keep an excluded device's
-/// slot until someone answered it.
+/// relaunch is allowed.
+///
+/// A tab parked on a dialog (`quiescent`, but never nudge-safe `idle`) is at a
+/// boundary too, whatever its budget: no nudge can reach it, so its cycle count
+/// never rises, and it would keep an excluded device's slot until someone
+/// answered it.
 pub fn at_relaunch_boundary(input: &policy::TickInput, quiescent: bool) -> bool {
-    let decided = policy::decide(&policy::TickInput {
-        idle: quiescent,
-        ..*input
-    });
-    matches!(decided, Action::Relaunch(_))
+    let parked = input.tab_alive && input.spawn_grace_elapsed && quiescent && !input.idle;
+    parked || matches!(policy::decide(input), Action::Relaunch(_))
 }
 
 /// D4's action rewrite for an EXCLUDED device; every other exclusion passes
@@ -2521,25 +2521,30 @@ mod tests {
     /// still at its boundary, so an excluded device's slot is not pinned there.
     #[test]
     fn a_tab_parked_on_a_dialog_reaches_its_relaunch_boundary() {
-        let input = |context_low, grace| policy::TickInput {
+        let input = |idle, context_low, grace| policy::TickInput {
             enabled: true,
             desired_running: true,
             tab_alive: true,
             ever_spawned: true,
             spawn_backoff_elapsed: true,
             spawn_grace_elapsed: grace,
-            idle: false,
+            idle,
             context_low,
             cadence_elapsed: true,
             cycles_since_relaunch: 1,
             relaunch_every_cycles: 1_000,
         };
-        assert_eq!(policy::decide(&input(true, true)), Action::None);
-        assert!(at_relaunch_boundary(&input(true, true), true));
-        assert!(!at_relaunch_boundary(&input(true, true), false), "mid-turn");
-        assert!(!at_relaunch_boundary(&input(true, false), true), "booting");
+        let parked = |low, grace| input(false, low, grace);
+        for low in [true, false] {
+            assert_eq!(policy::decide(&parked(low, true)), Action::None);
+            assert!(at_relaunch_boundary(&parked(low, true), true));
+            assert!(!at_relaunch_boundary(&parked(low, true), false), "mid-turn");
+            assert!(!at_relaunch_boundary(&parked(low, false), true), "booting");
+        }
+        // A tab that can be nudged waits for its budget.
+        assert!(at_relaunch_boundary(&input(true, true, true), true));
         assert!(
-            !at_relaunch_boundary(&input(false, true), true),
+            !at_relaunch_boundary(&input(true, false, true), true),
             "mid-budget"
         );
     }
