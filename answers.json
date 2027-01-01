@@ -1,63 +1,63 @@
 {
  "schema": "lane-resolution-answers/1",
- "reviewer": "",
- "arm": "",
+ "reviewer": "code-reviewer-auto-15-1-r1",
+ "arm": "code-reviewer",
  "answers": {
   "fdf99ae290ab35c6": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "de1c31b66 added a launch test whose precondition is that the canonical checkout does not yet hold the pushed commit.",
+   "lane_needs": "Every test-side git spawn goes through process_helpers::no_window, so a git hook's GIT_DIR/GIT_INDEX_FILE cannot redirect a fixture, and the source guard rejects any unmarked raw spawn.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "process_helpers::raw_git_guard::no_git_spawn_anywhere_bypasses_the_chokepoint"
   },
   "1c9615dd4d4d3afb": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "de1c31b66 added a test that the allocate door masks a credential URL in the stderr of a failed git worktree add.",
+   "lane_needs": "The lane added the git_in helper, which builds git -C <dir> through no_window for this module's fixtures.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "agent_worktree::tests::the_allocate_add_failure_masks_a_credential_url (landed side); process_helpers::raw_git_guard::no_git_spawn_anywhere_bypasses_the_chokepoint (lane side; without git_in the module does not compile)"
   },
   "09ba0bb4b292b16b": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "de1c31b66 added parent_commit.rs with tests against real repositories that prove a coord-chosen parent commit is fetched and verified before git worktree add.",
+   "lane_needs": "The lane routes the spawns through no_window, which leaves the import of std::process::Command unused in this test module.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "none: an unused import is a compiler or clippy warning, not a test failure"
   },
   "38d056b32cccf053": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "de1c31b66 added parent_commit.rs with tests against real repositories that prove a coord-chosen parent commit is fetched and verified before git worktree add.",
+   "lane_needs": "Every test-side git spawn goes through process_helpers::no_window, so a git hook's GIT_DIR/GIT_INDEX_FILE cannot redirect a fixture, and the source guard rejects any unmarked raw spawn.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "process_helpers::raw_git_guard::no_git_spawn_anywhere_bypasses_the_chokepoint"
   },
   "a0e8024b7814a441": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "de1c31b66 added parent_commit.rs with tests against real repositories that prove a coord-chosen parent commit is fetched and verified before git worktree add.",
+   "lane_needs": "Every test-side git spawn goes through process_helpers::no_window, so a git hook's GIT_DIR/GIT_INDEX_FILE cannot redirect a fixture, and the source guard rejects any unmarked raw spawn.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "process_helpers::raw_git_guard::no_git_spawn_anywhere_bypasses_the_chokepoint"
   },
   "aecd5720679487ff": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "7260fa39b removed the old custody probe and its tests from wind_down_observer.rs, because the new closer in session/closing judges a finished session's worktrees instead.",
+   "lane_needs": "The lane dropped the probe's redundant GIT_DIR/GIT_WORK_TREE removals, because tokio_no_window already scrubs the whole repository-local list.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "session::closing::trees::git::tests::what_the_runner_was_started_with_does_not_reach_git"
   },
   "9d33056f091163a4": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "7260fa39b removed the old custody probe and its tests from wind_down_observer.rs, because the new closer in session/closing judges a finished session's worktrees instead.",
+   "lane_needs": "The lane routed the custody tests' git helper through no_window and dropped its partial env_remove list.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "process_helpers::raw_git_guard::no_git_spawn_anywhere_bypasses_the_chokepoint"
   }
  }
 }

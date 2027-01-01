@@ -1,0 +1,104 @@
+{
+ "schema": "lane-resolution-packet/1",
+ "signed": [
+  "code-reviewer-auto-15-1-r1",
+  "code-reviewer"
+ ],
+ "repo": "qontinui/qontinui-runner",
+ "onto": "ee2552671ec23ac7085869b039e862dbbceb39dc",
+ "head": "f71717f4534905a1f5f15eb195584fe54a4d462c",
+ "released_head": "6b1ce6078a7bdd45d8104c4cc765cdbecb4b0f1f",
+ "commits": [
+  {
+   "released": "36eb1ed922671df7a5e2fd7ce1d312c7e8a6b657",
+   "stem": "2026-11-09-runner-test-git-helpers-inherit-a-hooks-repo-local-git-env",
+   "resolved": "7ba052e6d0bd97da5db71c621c41398ba11df9ef"
+  },
+  {
+   "released": "9b12557597df272192e94538c260012555b4c131",
+   "stem": "2026-11-09-runner-test-git-helpers-inherit-a-hooks-repo-local-git-env",
+   "resolved": "8f975b370f74d931b33403263430dda03e1d62f8"
+  },
+  {
+   "released": "9b40829d30239dcc59d9d6b0d8b497f5f76f37f7",
+   "stem": "2026-12-31-devops-a-machine-whose-claude-accounts-were-never-opened-consumes-and-loses-every-gate-continuation",
+   "resolved": "a4bf26cccdfce774a3f3eec5dedc2f295f73fa5c"
+  },
+  {
+   "released": "6b1ce6078a7bdd45d8104c4cc765cdbecb4b0f1f",
+   "stem": "2026-12-31-devops-a-machine-whose-claude-accounts-were-never-opened-consumes-and-loses-every-gate-continuation",
+   "resolved": "f71717f4534905a1f5f15eb195584fe54a4d462c"
+  }
+ ],
+ "merges": [],
+ "tools_commit": "3bdc4750a7862398e428bed3531bfab5a5067cfe",
+ "markers": [],
+ "generated": {},
+ "read_beside": {},
+ "not_regenerated": [],
+ "items": [
+  {
+   "id": "fdf99ae290ab35c6",
+   "kind": "outside",
+   "stem": "2026-11-09-runner-test-git-helpers-inherit-a-hooks-repo-local-git-env",
+   "path": "src-tauri/src/agent_runtime.rs",
+   "commit": "7ba052e6d0bd97da5db71c621c41398ba11df9ef",
+   "state": "accepted",
+   "test": "process_helpers::raw_git_guard::no_git_spawn_anywhere_bypasses_the_chokepoint"
+  },
+  {
+   "id": "1c9615dd4d4d3afb",
+   "kind": "conflict",
+   "stem": "2026-11-09-runner-test-git-helpers-inherit-a-hooks-repo-local-git-env",
+   "path": "src-tauri/src/agent_worktree/mod.rs",
+   "commit": "7ba052e6d0bd97da5db71c621c41398ba11df9ef",
+   "state": "accepted",
+   "test": "agent_worktree::tests::the_allocate_add_failure_masks_a_credential_url (landed side); process_helpers::raw_git_guard::no_git_spawn_anywhere_bypasses_the_chokepoint (lane side; without git_in the module does not compile)"
+  },
+  {
+   "id": "09ba0bb4b292b16b",
+   "kind": "outside",
+   "stem": "2026-11-09-runner-test-git-helpers-inherit-a-hooks-repo-local-git-env",
+   "path": "src-tauri/src/agent_worktree/parent_commit.rs",
+   "commit": "7ba052e6d0bd97da5db71c621c41398ba11df9ef",
+   "state": "accepted",
+   "test": "none: an unused import is a compiler or clippy warning, not a test failure"
+  },
+  {
+   "id": "38d056b32cccf053",
+   "kind": "outside",
+   "stem": "2026-11-09-runner-test-git-helpers-inherit-a-hooks-repo-local-git-env",
+   "path": "src-tauri/src/agent_worktree/parent_commit.rs",
+   "commit": "7ba052e6d0bd97da5db71c621c41398ba11df9ef",
+   "state": "accepted",
+   "test": "process_helpers::raw_git_guard::no_git_spawn_anywhere_bypasses_the_chokepoint"
+  },
+  {
+   "id": "a0e8024b7814a441",
+   "kind": "outside",
+   "stem": "2026-11-09-runner-test-git-helpers-inherit-a-hooks-repo-local-git-env",
+   "path": "src-tauri/src/agent_worktree/parent_commit.rs",
+   "commit": "7ba052e6d0bd97da5db71c621c41398ba11df9ef",
+   "state": "accepted",
+   "test": "process_helpers::raw_git_guard::no_git_spawn_anywhere_bypasses_the_chokepoint"
+  },
+  {
+   "id": "aecd5720679487ff",
+   "kind": "conflict",
+   "stem": "2026-11-09-runner-test-git-helpers-inherit-a-hooks-repo-local-git-env",
+   "path": "src-tauri/src/session/wind_down_observer.rs",
+   "commit": "7ba052e6d0bd97da5db71c621c41398ba11df9ef",
+   "state": "accepted",
+   "test": "session::closing::trees::git::tests::what_the_runner_was_started_with_does_not_reach_git"
+  },
+  {
+   "id": "9d33056f091163a4",
+   "kind": "conflict",
+   "stem": "2026-11-09-runner-test-git-helpers-inherit-a-hooks-repo-local-git-env",
+   "path": "src-tauri/src/session/wind_down_observer.rs",
+   "commit": "7ba052e6d0bd97da5db71c621c41398ba11df9ef",
+   "state": "accepted",
+   "test": "process_helpers::raw_git_guard::no_git_spawn_anywhere_bypasses_the_chokepoint"
+  }
+ ]
+}
