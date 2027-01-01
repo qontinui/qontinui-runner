@@ -552,6 +552,7 @@ async fn a_rotating_restart_posts_first_and_a_held_lease_refuses_it() {
     exhaust(&kept);
     assert_eq!(held.events().len(), 1);
     assert!(kept.restarts.lock().unwrap().is_empty());
+    assert_eq!(known_lease("harness-session"), CrewLease::Held);
 
     // A spent billing budget rotates too, but it is no usage limit.
     let broke = child(&held);
