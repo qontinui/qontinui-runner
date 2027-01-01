@@ -144,7 +144,9 @@ impl Round {
                 details.question = question.map(str::to_string);
                 facts.question_open = Read::Known(question.is_some());
             }
-            Read::Unread => details.unread.push("the fleet service's word on this session".into()),
+            Read::Unread => details
+                .unread
+                .push("the fleet service's word on this session".into()),
         }
         let finished = match finish {
             Finish::Standing { at } => Some(at),
