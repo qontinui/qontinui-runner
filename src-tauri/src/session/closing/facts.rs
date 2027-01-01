@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use qontinui_runner_lib::cli_profile::{claude, profile_for};
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 use session_lifecycle::closing::{
     Claude, Elsewhere, ExitFailed, Facts, Finish, FirstResult, Ms, OwnWork, PausedBy, Prompt, Read,
@@ -132,8 +133,9 @@ impl Round {
             process_started,
         } = &mut look;
 
-        facts.claude = claude_in(tab.session.has_really_exited(), pane, details);
-        if facts.claude != Claude::Gone {
+        facts.claude = program_of(tab, pane, details);
+        let is_claudes = facts.claude != Claude::NotItsSession;
+        if is_claudes && facts.claude != Claude::Gone {
             facts.prompt = prompt_of(&tab.session.grid_screen(), details);
         }
         facts.coord_reads_finished = coord::reads_finished(self.row(tab));
@@ -148,14 +150,19 @@ impl Round {
             Finish::Standing { at } => Some(at),
             Finish::TakenBack { .. } => None,
         };
-        match self.activity(tab, finished, *process_started).await {
-            Ok(activity) => {
+        let activity = match is_claudes {
+            true => Some(self.activity(tab, finished, *process_started).await),
+            false => None,
+        };
+        match activity {
+            None => {}
+            Some(Ok(activity)) => {
                 details.running.extend(activity.in_words());
                 details.wake_up = activity.transcript.schedule.wake_up;
                 facts.transcript = Read::Known(activity.transcript);
                 *transcript = Some(activity.path);
             }
-            Err(why) => details.unread.push(why),
+            Some(Err(why)) => details.unread.push(why),
         }
         if let Finish::Standing { at } = finish {
             let (first_result, waits_for) =
@@ -267,6 +274,26 @@ impl Round {
             Err(_) => Err("its transcript: reading it took too long".into()),
         }
     }
+}
+
+/// Is the session one of a program the runner knows that is not Claude Code? A
+/// record without a provider is read as Claude Code's, and a provider the runner
+/// does not know says nothing: then the tab itself is looked at.
+fn is_another_program(provider: &str) -> bool {
+    profile_for(provider).is_some_and(|profile| profile.id != claude::ID)
+}
+
+/// Whose the session is, and then what Claude Code does in the tab. In this order:
+/// in the pane another program looks like a command that Claude Code left running.
+fn program_of(
+    tab: &Tab,
+    pane: Option<&Result<PaneHolds, String>>,
+    details: &mut Details,
+) -> Claude {
+    if is_another_program(&tab.record.provider) {
+        return Claude::NotItsSession;
+    }
+    claude_in(tab.session.has_really_exited(), pane, details)
 }
 
 /// When the `claude` in the tab began. One whose start is not known counts as
@@ -526,6 +553,28 @@ mod tests {
         let (read, details) = reading(false, Some(claude(Ok("idle"), &[8])));
         assert_eq!(read, Claude::Says(Status::Shell));
         assert_eq!(details.running.len(), 1);
+    }
+
+    /// Only a provider that the runner knows makes it another program's session.
+    #[test]
+    fn whose_the_session_is_comes_before_the_look_at_the_pane() {
+        let of = |provider: &str| {
+            let mut tab = tab("s", false);
+            tab.record.provider = provider.into();
+            let pane = Ok(PaneHolds::NoClaude {
+                program: Some("codex".into()),
+            });
+            let mut details = Details::default();
+            let claude = program_of(&tab, Some(&pane), &mut details);
+            (claude, details.running)
+        };
+        assert_eq!(of("codex"), (Claude::NotItsSession, vec![]));
+        let by_the_pane = (Claude::Says(Status::Shell), vec!["codex".to_string()]);
+        for provider in ["claude", "", "a later program"] {
+            assert_eq!(of(provider), by_the_pane, "{provider:?}");
+        }
+        // Without one the record reads as Claude Code's (`tab` names none).
+        assert_eq!(tab("s", false).record.provider, claude::ID);
     }
 
     #[test]

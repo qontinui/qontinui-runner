@@ -155,6 +155,9 @@ pub enum Claude {
     /// It is there and its record cannot be read. The transcript decides then;
     /// otherwise the next release that changes the record stops every close.
     Unread,
+    /// The session is another program's. Its tab, its transcript and its prompt
+    /// are not looked at: what they show is known of Claude Code only.
+    NotItsSession,
 }
 
 /// The words of Claude Code's status record.
@@ -450,10 +453,12 @@ pub fn decide(f: &Facts, before: &Holds) -> Decision {
     if f.coord_reads_finished == Read::Known(false) {
         rows.wait_then_list(2, Reason::CoordNotFinished);
     }
-    if f.transcript == Read::Unread {
+    if f.transcript == Read::Unread && f.claude != Claude::NotItsSession {
         rows.wait_then_list(2, Reason::ActivityUnreadable);
     }
-    if f.claude != Claude::Gone {
+    if f.claude == Claude::NotItsSession {
+        rows.hit(3, Step::List, Reason::NotClaudeCode, None);
+    } else if f.claude != Claude::Gone {
         row_3_running(f, &mut rows);
         match f.prompt {
             Read::Known(Prompt::Clear) => {}
@@ -573,7 +578,7 @@ pub fn may_be_told(f: &Facts) -> bool {
 /// read, the transcript does.
 fn row_3_running(f: &Facts, rows: &mut Rows<'_>) {
     match (f.claude, f.transcript) {
-        (Claude::Gone | Claude::Says(Status::Idle), _) => {}
+        (Claude::Gone | Claude::NotItsSession | Claude::Says(Status::Idle), _) => {}
         (Claude::Says(Status::Busy | Status::Shell), _) => {
             rows.wait_then_list(3, Reason::BackgroundWork);
         }

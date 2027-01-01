@@ -8,6 +8,9 @@ pub enum Reason {
     Exempt,
     /// Whether its user does could not be read.
     ExemptionUnread,
+    /// The session is another program's than Claude Code's. Nothing that can be
+    /// read tells when such a program is idle, so its tab is never closed.
+    NotClaudeCode,
     /// A command, an agent or a monitor is still running.
     BackgroundWork,
     /// A dialog is open.
@@ -95,6 +98,7 @@ impl Reason {
             // The words the button's own plan uses for `windDown.reason`.
             Reason::Exempt => "overlord_exempt",
             Reason::ExemptionUnread => "overlord_exemption_unreadable",
+            Reason::NotClaudeCode => "not_claude_code",
             Reason::BackgroundWork => "background_work",
             Reason::DialogOpen => "dialog_open",
             Reason::UnsentText => "unsent_text",
@@ -139,9 +143,10 @@ impl Reason {
 
 /// Every reason. `OwnWorkUnread` comes after the reason whose word it shares, so
 /// `own_unsaved_work` reads as work that is really there.
-const ALL: [Reason; 22] = [
+const ALL: [Reason; 23] = [
     Reason::Exempt,
     Reason::ExemptionUnread,
+    Reason::NotClaudeCode,
     Reason::BackgroundWork,
     Reason::DialogOpen,
     Reason::UnsentText,
