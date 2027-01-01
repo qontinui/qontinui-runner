@@ -3914,14 +3914,6 @@ mod liveness_glue_tests {
     }
 }
 
-/// Plan `2026-10-30-looping-agent-slot-holder-is-never-named`, Phase 3: the
-/// status payload's `slotHolder` key, as the Tauri commands serve it.
-///
-/// Bin-target test (`cargo test --bin qontinui-runner slot_holder`), not
-/// `--lib`: `LoopingAgentStatus` lives in the bin. The view's own key set is
-/// pinned under `--lib` by `holder::tests::slot_holder_view_serializes_camel_case`;
-/// this test pins only what the bin adds: the `slotHolder` key and its
-/// omission when `None`.
 #[cfg(test)]
 mod slot_walk_tests {
     use super::*;
@@ -4003,8 +3995,40 @@ mod slot_walk_tests {
         walk(agent, 1, 1).await;
         assert_eq!(logged_keys(agent), vec![format!("{agent}:0")]);
     }
+
+    #[tokio::test]
+    async fn acquiring_stops_the_walk_and_forgets_the_holder() {
+        let agent = "walk-acquires";
+        walk(agent, 1, 1).await;
+        let mut asked = Vec::new();
+        let tick = walk_slots(
+            agent,
+            keys(agent, 3),
+            0,
+            false,
+            |key| {
+                asked.push(key);
+                ready(lease::AcquireOutcome::Acquired)
+            },
+            |key, _| ready(view(key)),
+        )
+        .await;
+        assert!(tick.holds);
+        assert_eq!(asked, vec![format!("{agent}:0")]);
+        assert!(last_slot_holder_for(agent).is_none());
+        assert!(logged_keys(agent).is_empty());
+        clear_held_slot(agent);
+    }
 }
 
+/// Plan `2026-10-30-looping-agent-slot-holder-is-never-named`, Phase 3: the
+/// status payload's `slotHolder` key, as the Tauri commands serve it.
+///
+/// Bin-target test (`cargo test --bin qontinui-runner slot_holder`), not
+/// `--lib`: `LoopingAgentStatus` lives in the bin. The view's own key set is
+/// pinned under `--lib` by `holder::tests::slot_holder_view_serializes_camel_case`;
+/// this test pins only what the bin adds: the `slotHolder` key and its
+/// omission when `None`.
 #[cfg(test)]
 mod slot_holder_status_tests {
     use super::*;
