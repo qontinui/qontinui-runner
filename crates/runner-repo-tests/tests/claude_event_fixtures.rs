@@ -2,7 +2,8 @@
 //! hook command and to a `statusLine` command.
 //!
 //! Plan `2026-09-20-terminal-session-state-comes-from-events-not-screen-scraping`,
-//! Phase 1. The fixtures under `tests/fixtures/claude-events/<cli-version>/`
+//! Phase 1. The fixtures under
+//! `src-tauri/tests/fixtures/claude-events/<cli-version>/`
 //! were recorded by hand with the probe in
 //! `resources/session-restore/probe/` against a throwaway `claude` session run
 //! outside the runner; `PROBE.md` beside them answers the plan's five
@@ -31,6 +32,8 @@
 //! `synthesize` turns a skeleton variant into a concrete JSON value of the
 //! right shape. A consumer of these payloads runs its own projection over every
 //! variant here, so a newly recorded CLI version is checked with no edit.
+
+mod common;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -62,7 +65,7 @@ fn required_questions(version: &str) -> &'static [&'static str] {
 const LEAF_TYPES: &[&str] = &["string", "number", "boolean", "null"];
 
 fn fixtures_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+    common::runner_src_tauri()
         .join("tests")
         .join("fixtures")
         .join("claude-events")

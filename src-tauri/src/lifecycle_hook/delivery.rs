@@ -8,7 +8,7 @@ pub const ABSENT_AFTER_SUBMIT_MS: u64 = 10_000;
 
 /// CLI versions a probe recorded fixtures for
 /// (`tests/fixtures/claude-events/<version>/`), pinned to that directory by
-/// `tests/claude_event_fixtures.rs`.
+/// `runner-repo-tests/tests/claude_event_fixtures.rs`.
 pub const PROBED_CLI_VERSIONS: &[&str] = &["2.1.285", "2.1.358"];
 
 /// What the `--settings` carrier this runner writes holds.

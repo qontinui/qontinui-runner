@@ -10,7 +10,7 @@
 //! `tool_input`, `message`, `last_assistant_message`), so [`project`] reduces
 //! it to [`HookPayload`] the moment it parses and the parsed value is dropped.
 //!
-//! No I/O and no clock, so `tests/claude_event_fixtures.rs` drives the very
+//! No I/O and no clock, so `runner-repo-tests/tests/claude_event_fixtures.rs` drives the very
 //! projection the route runs.
 
 use serde_json::Value;

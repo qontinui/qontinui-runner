@@ -839,10 +839,7 @@ fn shadow_key(v: &serde_json::Value, managed: bool) -> Option<&'static str> {
 /// another account's directory is not seen here.
 fn settings_files(cwd: &str) -> Vec<(&'static str, PathBuf)> {
     let mut files = Vec::new();
-    let user = std::env::var_os("CLAUDE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| dirs::home_dir().map(|h| h.join(".claude")));
-    if let Some(dir) = user {
+    if let Some(dir) = super::transcript::ambient_claude_config_dir() {
         files.push(("user settings", dir.join("settings.json")));
     }
     if !cwd.is_empty() {
