@@ -1601,6 +1601,18 @@ mod tests {
         assert!(looks[0] < at(one, "live_holder(&cand.id).await"));
         assert!(at(one, "admit_or_defer(") < looks[1]);
         assert!(looks[1] < at(one, "admit(gate, ||"));
+        // Each look refuses: its `Err` ends the attempt before the next step.
+        let refuses = |body: &str, from: usize, to: usize, how: &str| {
+            body.get(from..to).is_some_and(|part| part.contains(how))
+        };
+        let skipped = "return ResumeRow::skipped(&cand.id, why)";
+        assert!(refuses(
+            one,
+            looks[0],
+            at(one, "live_gateway_refusal()"),
+            skipped
+        ));
+        assert!(refuses(one, looks[1], at(one, "let now_ms"), skipped));
         // Only a proven resume settles a boot restore that gave way to it.
         assert!(at(one, "match verify(") < at(one, "store.restore_landed(&cand.id)"));
 
@@ -1614,6 +1626,7 @@ mod tests {
                 .is_some_and(|rest| !rest.contains(".await")),
             "nothing waits between the last look and the spawn"
         );
+        assert!(refuses(spawn, look, pane, "return Err("));
     }
 
     /// A verified resume re-records the id on its new pane: the row stays

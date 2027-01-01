@@ -18,7 +18,7 @@ use crate::session::wind_down_executor::{
 use crate::terminal::graceful_exit::{ChildExemptions, GracefulExitOutcome, PaneHolds, PaneLook};
 
 /// Whoever wants to move the session meanwhile hears that this holds it.
-const HOLDER: &str = "finished-close";
+const HOLDER: &str = crate::session::in_flight::FINISHED_CLOSE;
 
 /// The proof that the rule has said `Close` about exactly this session in exactly
 /// this tab. Only [`end`] can make one, from such a decision, and
