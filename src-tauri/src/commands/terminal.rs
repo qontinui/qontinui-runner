@@ -3064,7 +3064,7 @@ pub async fn terminal_claude_session_list_live(
     };
     // Before the registry read: a respawn's claim ends once its `claude` is up,
     // so an id released in between is seen by the read below.
-    let respawning = crate::session::in_flight::ids();
+    let respawning = crate::session::in_flight::respawning_ids();
     // Re-check liveness: a crashed process cannot remove its own registry file,
     // so PID presence is the guard against reporting a dead session as open.
     //

@@ -44,7 +44,7 @@ const EXIT_WITHIN: Duration = Duration::from_secs(15);
 const GOES_WITHIN: Duration = Duration::from_secs(10);
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 /// Whoever wants to move the session meanwhile hears that this holds it.
-const HOLDER: &str = "persons-order";
+const HOLDER: &str = crate::session::in_flight::PERSONS_ORDER;
 
 /// How far the order goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
