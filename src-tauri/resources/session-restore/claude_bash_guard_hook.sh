@@ -178,8 +178,10 @@ collapses() {
     fi
     [[ $w =~ $var_re ]] || return 1
     name="${BASH_REMATCH[2]:-${BASH_REMATCH[1]}}"
-    # Its LAST assignment before the `rm` (`.*` is greedy).
-    assign_re="^(.*[;&|(){$NL]|)[[:space:]]*((then|do|else|export|local|readonly|declare)[[:space:]]+)*$name=([^[:space:];&|()<>]*)"
+    # Its LAST assignment before the `rm` (`.*` is greedy). The optional group is
+    # `( )?`, never an empty alternative `( |)`: the regex library of Git Bash
+    # refuses to compile that, and `=~` then reads as "no match".
+    assign_re="^(.*[;&|(){$NL])?[[:space:]]*((then|do|else|export|local|readonly|declare)[[:space:]]+)*$name=([^[:space:];&|()<>]*)"
     [[ $before =~ $assign_re ]] || return 1
     w="${BASH_REMATCH[4]}"
     reset_re="${start}((do|then|else)[[:space:]]+)?(for|unset([[:space:]]+[^;&|$NL]*)?)[[:space:]]+$name([[:space:];]|\$)"
