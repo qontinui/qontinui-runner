@@ -322,6 +322,10 @@ census_terminal_row() {
   # as the python arm's g() does: `$t.row.tenantId?` raised on a string `$t`
   # or `$t.row` (the `?` covers only the last step), which aborted jq at that
   # line and dropped every LATER field the python arm still read.
+  # Both arms print one field per line, and both strip CR: a native Windows jq or
+  # python writes CRLF, and Git Bash's `$( )` drops only the LAST line's, so an
+  # unstripped `tenancy=object<CR>` read as no tenancy block and a multi-bound
+  # device's writes were refused TENANT_UNKNOWN (2026-12-24, jq 1.8.2).
   if [ "$JSON_READER" = jq ]; then
     out="$(jq -r --arg term "$QONTINUI_TERMINAL_ID" '
       def s(v): if (v | type) == "string" then (v | gsub("[\r\n]"; " ")) else "" end;
@@ -343,7 +347,7 @@ census_terminal_row() {
               "spawn_default_status=\(s(g($t; ["row","spawnDeviceDefaultStatus"])))",
               "working_dir=\(s(g($r; ["placement","workingDir"])))"
           end
-      end' < "$body" 2>/dev/null)"  # envelope-ok: a predicate search over the census rows; every absent key maps to a named `unknown` reason or an empty field, never to a tenant
+      end' < "$body" 2>/dev/null | tr -d '\r')"  # envelope-ok: a predicate search over the census rows; every absent key maps to a named `unknown` reason or an empty field, never to a tenant
   else
     out="$(QT="$QONTINUI_TERMINAL_ID" "$JSON_READER" -c 'import json,os,sys
 try: d=json.load(sys.stdin)
@@ -675,7 +679,10 @@ cfg_ownership_label() { # <stdio|proxy>
 #       COORD_REVIVE_CALL_TIMEOUT budget
 #       already spent (DAT_CARRIED=budget) -- which is also where a census
 #       that ate the whole budget ends, since the census is read first.
-#       NOTHING was sent; the verb reports CALL_BUDGET_EXHAUSTED, exit 1.
+#       Over this door nothing was sent. A stdio door tried first may have
+#       been sent an identity read (return 10), or the read and a call POST
+#       it refused (401, curl 6/7). The verb reports
+#       CALL_BUDGET_EXHAUSTED, exit 1.
 # `call coord_query_identity` has no pre-flight (its own answer is read by
 # call_tenant_after; it is a read, so this gate never refuses it). Only a
 # non-uuid $QONTINUI_TENANT_ID refuses it, and that refusal is

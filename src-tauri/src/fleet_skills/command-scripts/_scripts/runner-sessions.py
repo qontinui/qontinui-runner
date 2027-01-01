@@ -12,7 +12,7 @@ and screens the same way. Strictly read-only: it types nothing, closes nothing,
 and samples nothing over time.
 
 ACTIVE needs evidence of a turn in progress: a running turn on screen ('esc to
-interrupt' after the last turn end), or a user/assistant transcript record
+interrupt', or a live spinner with its elapsed counter, after the last turn end), or a user/assistant transcript record
 newer than --idle-min. Background tool shells alone (a watcher left running
 after the turn ended) do not make a session active; they are named in the
 detail. A pane this script cannot read is UNKNOWN, never INACTIVE.

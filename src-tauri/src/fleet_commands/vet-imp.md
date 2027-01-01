@@ -1197,6 +1197,9 @@ states that legitimately stop the lifecycle must stop it here too:
   directory). Even a `CLEAR` across
   every listed tenant cannot see a peer writing under a tenant this device is NOT
   bound to, so it is never adoption evidence.
+  A `DELIVERY CANDIDATE UNCONFIRMED` or `BODY CLAIMS DELIVERY UNCITED` gap
+  names its own repair — apply `/vet-plan` §0.25 arm 2's action for it, then
+  re-read `delivery` and classify again from the top.
   **Everything else is UNKNOWN too — that is the DEFAULT, not a gap.** Any other
   error (coord's `citation surface unavailable for work-unit …`, whose own text
   says it is NOT "this unit has no citations"; its generic
@@ -1590,6 +1593,11 @@ path (plus any forwarded implement-only flags from `$ARGUMENTS`):
 Skill: implement-plan
 Args: <resolved plan path> [forwarded flags]
 ```
+
+Args carries the path and flags only; chain state (a reserve handed off, a net
+armed) is never passed as Args, because a hold gate copies Args into its
+continuation and the state is stale by the time it resumes (`/implement-plan`
+Step 0.47 step 3).
 
 `/implement-plan` takes over from VETTED: it runs its own dependency gate,
 concurrent-work reconnaissance, claim pre-flight, the IN PROGRESS stamp, the

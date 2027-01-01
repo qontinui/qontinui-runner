@@ -169,7 +169,8 @@ predicate (plan
 `2026-10-18-a-finished-session-is-safe-to-close-when-nothing-lives-only-in-it-and-coord-owns-whether-its-watchers-work`
 D1), computed where the files are by `scripts/session-closeable.sh`: every
 worktree the session holds is clean INCLUDING untracked files and pushed (no
-commit missing from every remote), and its own custody slot reads `wip_state`
+commit missing from every remote, unless the head of a PR coord reads landed
+covers them), and its own custody slot reads `wip_state`
 `clean` or `nothing_to_stash` (any other slot word is only UNKNOWN: the slot is
 written at the end of a turn, so the git probes decide); no live claim
 sits in the step 0.5 ledger; and every owed item reads `landed` or `watched`.
@@ -181,8 +182,27 @@ session never commits or discards such a path. "This session's slot" is one unde
 ANY id it is known by: the `SID` below, its environment's session ids and its
 current id in Claude Code's session registry, which a `/clear` or `/resume`
 moves while `$CLAUDE_CODE_SESSION_ID` stays the spawn id -- so the session's own
-dirt after a `/clear` refuses here like any other. `--no-worktrees` is checked
-the same way: a tree holding one of those slots is judged anyway. That includes
+dirt after a `/clear` refuses here like any other.
+
+"Every worktree the session holds" is read from the session's own records,
+not only its custody slots (plan
+`2026-11-20-triage-sessions-custody-reads-the-sessions-recorded-trees-not-its-cwd`
+Phase 3): the trees holding its slot and their allocation siblings; every tree
+its transcript -- main and subagent sidechains -- records as a cwd or as an
+Edit / Write / MultiEdit / NotebookEdit target; and every coord worktree row
+attributed to it. So a tree this session edited by absolute path from another
+directory is judged too, and a dirty one refuses here, slot or not. A recorded
+path in no repository names no tree; one under a gone allocation is judged by
+the branch it left in its primary checkout; a primary checkout among the
+recorded cwds reads `UNKNOWN shared_checkout`. With no tree found at all, a
+transcript read whole that calls no write-capable tool proves the session
+touched none (`NOTE no_tree_proven`, CLOSEABLE); anything else -- one `Bash`
+call is enough -- keeps `UNKNOWN worktrees_unknown`, which refuses here. This
+step cannot reach `no_tree_proven` for itself: the session's own transcript
+holds the `Bash` calls of steps 0.5 and 0.6, so it is for a judge reading
+another session's transcript (`/next-move`, the overlord finish guard).
+`--no-worktrees` is checked the same way: a tree holding one of those slots,
+or one the transcript names, is judged anyway. That includes
 a primary checkout the session ran in, which the custody recorder slots for the
 cwd every turn: it reads `UNKNOWN shared_checkout`, an ordinary UNKNOWN that
 lets the finish proceed (it once read CLOSEABLE).
@@ -192,13 +212,21 @@ means the work is not actually done. It also refuses when the script ran and
 left **no usable verdict** (plan
 `2026-11-17-port-session-closeable-hardening-onto-landed-2804` Phase 1): a
 timeout, a crash, a first line that is not the verdict its exit names, ANY
-failed git probe of a tree, no tree found or looked at, or a test seam honoured
+failed git probe of a tree (or a tree on this box that could not be entered, listed or resolved), no tree found or looked at, or a test seam honoured
 outside a test. Such a run shows less than any UNKNOWN reason does: a judge
 that dies cannot show that nothing of this session's is left. Only an ABSENT
 checker proceeds, with a WARNING: a `CCFG` that is a config checkout without
 the script means no checker exists on this box, a property of the deployment,
 and refusing on it would block every finish there. A `CCFG` that is no config
 checkout at all means the step did not run, and refuses.
+
+**A runner that judges finish reports judges the trees there, not here.** The
+block passes `--trees-by-report`, and the script asks the runner of this session
+for its finish check. When the runner answers, the trees are left to Part B: the
+runner looks at them when it takes the report, and refuses with what is open,
+twice at most, while a refusal here would have no such end. The verdict line then
+reads `worktrees=report`. When it does not answer (an older runner, a session it
+does not host, no runner), the trees are judged here as described above.
 
 Any other UNKNOWN closeability does not block the finish: blocking on it would
 keep idle sessions alive, which is the opposite of what finishing is for. Nor
@@ -216,9 +244,12 @@ open there. `/close-finished-sessions` reads no closeability input at all.
 ```bash
 # SID: the same id step 0.5 used. Each --worktree: a tree this session
 # allocated or edited (omit them all and the script finds the trees holding
-# this session's custody slot; finding none is UNKNOWN worktrees_unknown, which
-# REFUSES here, so set NO_TREES=1 -- --no-worktrees -- only when the session
-# touched no repository tree at all).
+# this session's custody slot, those its transcript records and those coord's
+# worktree ledger attributes to it; finding none is UNKNOWN worktrees_unknown,
+# which REFUSES here -- this session's own Bash calls keep its transcript from
+# proving no tree was touched -- so set
+# NO_TREES=1 -- --no-worktrees -- only when the session touched no repository
+# tree at all).
 # A non-empty list goes with --scan, so the list ADDS to that custody-slot
 # scan instead of replacing it: a list can miss the session's own tree.
 # --owed-items: what this session still owes, as a JSON list of
@@ -248,6 +279,8 @@ for t in "${TREES[@]}"; do CLOSEABLE_ARGS+=(--worktree "$t"); done
   # scripts/README.md is no proof, since other repos carry one too.
   CHECKER_ABSENT=''; NO_VERDICT=''; CHECKER="$CCFG/scripts/session-closeable.sh"
   if [ -f "$CHECKER" ]; then
+    # An older checker does not know the flag, and would end as a usage error.
+    if grep -q -- --trees-by-report "$CHECKER"; then CLOSEABLE_ARGS+=(--trees-by-report); fi
     CLOSEABLE_OUT="$(bash "$CHECKER" "$SID" "${CLOSEABLE_ARGS[@]}")"; CLOSEABLE_RC=$?
   elif [ -f "$CCFG/scripts/install-guard-hooks.sh" ]; then
     CLOSEABLE_OUT=''; CLOSEABLE_RC=127; CHECKER_ABSENT=1
@@ -300,12 +333,26 @@ all means the step did not run.
 | `refuse` | exit 1, first line `NOT_CLOSEABLE ...`, and SID did NOT come from `$CLAUDE_CODE_SESSION_ID` (it came from `$QONTINUI_AGENT_SESSION_ID` or the box-global file, which step 1a treats as possibly a peer's) | hold the verdict until step 1a has run. **If step 1a confirms the id is yours, the reasons are yours: apply the next row (do not finish).** If step 1a does not confirm the id (a peer's id, or an unproven one), step 1a's own refusal governs: the session is not finished, and these reasons are reported as UNKNOWN because they may be a peer's, not as your own not-closeable. A held claim was already refused by step 0.5 either way |
 | `refuse` | exit 1, first line `NOT_CLOSEABLE ...` | **do not finish.** A definite reason: a dirty or untracked tree, a commit on no remote, a live claim (a ledger row still held -- `stolen` / `lapsed` / `owner_gone` rows are not), or an owed item that is `not_watched`, `owed` or `dropped`. Quote every `NOT_CLOSEABLE <reason> <detail>` line, fix it (commit and push, release the claim, get the item landed or watched), then re-run this step. |
 | `refuse` | exit 2 (usage) | the call was malformed (an empty `--owed-items` / `--worktree` value, a non-uuid id): fix it and re-run; do not proceed on a usage error |
-| `refuse` | the block printed `NO USABLE VERDICT (<why>): do not finish`: the script left no verdict to act on -- exit 124 (a timeout), an exit outside 0-4 (127 included, unless the checker is absent: the `WARNING` row below), a first line that is not the verdict its exit names (`CLOSEABLE` for 0, `NOT_CLOSEABLE` for 1, `UNKNOWN` for 3, `HELD` for 4: a crash, or an exit 0 with nothing printed, as under `bash -t`, `bash -n` or a `SHELLOPTS` holding `onecmd` or `noexec`; re-run then from `env -u SHELLOPTS -u BASHOPTS bash ...`), ANY `UNKNOWN probe_failed` line (a git probe of a tree failed or warned -- rev-parse, status, unpushed, patch-landed, or either served-corpus `.claude/` listing), `UNKNOWN worktrees_unknown` (no tree found: fill `TREES`, or set `NO_TREES=1` when the session touched none), `UNKNOWN worktrees_unresolvable` (the workspace root to scan did not resolve, so a tree of this session's may be unseen), a `NOTE ... is honoured` line (a test seam took effect outside a test: unset `SESSION_CLOSEABLE_TEST_MODE`), or a `CCFG` that is not a config checkout | **do not finish.** Fix what it names and re-run this step (a timeout on a loaded box is retryable); `--force` is the deliberate override |
+| `refuse` | the block printed `NO USABLE VERDICT (<why>): do not finish`: the script left no verdict to act on -- exit 124 (a timeout), an exit outside 0-4 (127 included, unless the checker is absent: the `WARNING` row below), a first line that is not the verdict its exit names (`CLOSEABLE` for 0, `NOT_CLOSEABLE` for 1, `UNKNOWN` for 3, `HELD` for 4: a crash, or an exit 0 with nothing printed, as under `bash -t`, `bash -n` or a `SHELLOPTS` holding `onecmd` or `noexec`; re-run then from `env -u SHELLOPTS -u BASHOPTS bash ...`), ANY `UNKNOWN probe_failed` line (a git probe of a tree failed or warned -- rev-parse, status, unpushed, patch-landed, or either served-corpus `.claude/` listing -- or a tree on this box could not be entered, listed or resolved, so what it holds is unread), `UNKNOWN worktrees_unknown` (no tree found: fill `TREES`, or set `NO_TREES=1` when the session touched none), `UNKNOWN worktrees_unresolvable` (the workspace root to scan did not resolve, so a tree of this session's may be unseen), a `NOTE ... is honoured` line (a test seam took effect outside a test: unset `SESSION_CLOSEABLE_TEST_MODE`), or a `CCFG` that is not a config checkout | **do not finish.** Fix what it names and re-run this step (a timeout on a loaded box is retryable); `--force` is the deliberate override |
 | `proceed` | exit 0, `CLOSEABLE ...` | proceed to step 1 |
 | `proceed` | exit 3, first line `UNKNOWN ...`, and none of the lines above (`uncommitted_attributed_to_peer` and `custody_record_missing` are such UNKNOWNs) | **proceed with the finish** and put in the report: `closeable: UNKNOWN (<the UNKNOWN reason lines>) — finished`. When `HELD close_hold ...` lines follow the UNKNOWN ones (the default call above passes no `--owed-items`, so a hold exits 3 there), report `closeable: UNKNOWN (<the UNKNOWN reason lines>; HELD <the HELD lines>) — finished`, so the hold is not lost |
 | `proceed` | exit 4, first line `HELD ...`, and none of the refusing lines above | **proceed with the finish** and report `closeable: HELD (<the HELD lines>) — finished; no closer enforces this hold yet`. A HELD verdict is a close hold, not a missing verdict: it is not `NO USABLE VERDICT` |
 | `proceed` | `CCFG` is a config checkout (it has the file the block probes, which only the config repo carries and which predates the checker; a `scripts/README.md` alone is another repo and refuses) that carries no checker script, and the block printed `WARNING: ... no checker on this box` | proceed, and report `closeable: UNKNOWN (no checker on this box) — finished`. A deployment property, not a failed judge: refusing here would block every finish on a box whose checkout predates the script |
 | none | no `DECISION` line: the shell printed `SID: no session id: step 0.6 did NOT run` or `CCFG: fill CCFG ...: step 0.6 did NOT run` | **the step did not run.** Never proceed past it: fill `CCFG` (or resolve the session id) and re-run this step |
+
+**Before you act on `proceed`, sort the gates the check passed with a NOTE**, once
+per gate: each `NOTE owed_state_overrides_verdict "gates" ... state=watched` line.
+A gate there with no continuation, or only a `notify_only` or cancelled one, has
+nothing to act when it clears. Sort it by `_gate-registration.md` "At session
+close the default flips" (discharged, still owed, not this session's, only a land
+watch). To arm one that is still owed, register the same predicate and anchor with
+a `run_skill` continuation that does the work, and require `has_continuation` and
+`will_dispatch` both true on read-back. After changing any gate, re-run this step
+once and act on a refusal. If the work is still owed and no gate reads back armed
+for it, do not finish: report the gate and what was tried. Otherwise go on; the
+NOTE may stay. When the id did not come
+from `$CLAUDE_CODE_SESSION_ID`, do this only after step 1a confirms it is yours,
+because the gates may be a peer's.
 
 Report the closeable axis in exactly those words and nothing else: no
 paraphrase, and no sentence of your own about whether the session can be
@@ -510,7 +557,7 @@ it works from any harness with no MCP client. Read the verdict from both exit co
 
 | Signal | Meaning | Action |
 |---|---|---|
-| door exit 0, read exit 0, `coord_session_id` non-null, **no** `reason`, echoing the id you sent | the id is yours | **proceed**, then apply any verdict step 0.6 held: a held `NOT_CLOSEABLE` is now yours, so do not finish |
+| door exit 0, read exit 0, `coord_session_id` non-null, **no** `reason`, echoing the id you sent | the id is yours | **proceed**, then apply any verdict step 0.6 held: a held `NOT_CLOSEABLE` is now yours, so do not finish; and do the gate sort step 0.6 postponed |
 | door exit 0, read exit 0, **any** `reason` (`session_not_owned_by_caller`, `caller_owns_no_active_session`, …) | coord answered and refused | **REFUSE** |
 | door exit 0, read exit 0, but the id echoed is not the one you sent | you are reading somebody else's answer | **REFUSE** |
 | door exit 0, read exit non-zero — `3` (no `your_session` block, an `isError` result, a body that is not JSON) or `127` (no usable JSON reader on this box: no `jq`, and the python arm finds no `envelope.py` beside `envelope.sh`) | the answer could not be read as a `your_session` block | **UNKNOWN — REFUSE** |
@@ -1061,6 +1108,33 @@ path-addressed: it finishes exactly the id in its URL, whoever that id belongs
 to. That makes it immune to a peer-landing unscoped spelling. It does not make a
 wrong id safe, so a wrong id is still a wrong finish.
 
+### Two answers that end the cascade
+
+A runner that judges finish reports can answer one instead of recording it. The
+text starts with one of these words, and then has one line for each open thing:
+what it is, and what to do.
+
+- `refused:finish_work_open`: something of this session's own is still open, for
+  example files that exist only on this computer, a command that still runs, or
+  its own pull request with a failed check.
+- `recorded:waiting_human`: this session asked the operator something, and no
+  gate carries the answer. Coord now shows the session as waiting for the
+  operator, not as finished.
+
+Step 1 brings the text as `409`, in `error`. Steps 2 and 3 bring it as a tool
+result with `isError`. It is the runner's answer, not a dead door: **do not try
+the next step.** Do what each line says, then run the same step again. The runner
+refuses at most twice for the same thing.
+
+If you cannot do it now, end the turn, and say in your last message what is left:
+*"session NOT finished: the runner answered `<word>`"*, followed by its lines. A
+refused report is not lost: when the turn ends without another one, the runner
+takes it then, and keeps what is still open on record. One is not kept: a report
+made while an agent of this session is still at work. That answer ends with
+"Report finished again when that is done." A session recorded as
+waiting stays open until its question is answered. An older runner sends neither
+answer.
+
 ### Step 1 — Runner-local, path-addressed: `POST /sessions/<id>/finish` (probe: `/health` 200)
 
 This is the one rung whose target is the URL path. It names no work unit and
@@ -1101,7 +1175,8 @@ printf '%s' "$SID" | grep -Eq '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-
 [ -n "$(printenv QONTINUI_RUNNER_CONTEXT)" ] || echo "note: no runner context seen (UNKNOWN, not proof of unhosted)"
 [ "$(curl -s -m 15 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health")" = 200 ] \
   || { echo "runner not answering on $PORT: skip to Step 2"; exit 0; }
-curl -s -m 15 -w '\nHTTP %{http_code}\n' -X POST \
+# The runner may look for ten seconds at what is open before it answers.
+curl -s -m 30 -w '\nHTTP %{http_code}\n' -X POST \
   -H 'Content-Type: application/json' \
   -d "$BODY" \
   "http://127.0.0.1:$PORT/sessions/$SID/finish"
@@ -1134,6 +1209,7 @@ has ACKed it.
 | Answer | Meaning | Action |
 |---|---|---|
 | `404` | this runner holds no lifecycle record for that id. The session is not runner-hosted, is an SDK session spawned through `POST /sessions/spawn`, or belongs to a different runner instance. **On a build without the plan's Phase 1** a `404` also means "already in the requested state, and no reason was sent", and the body text says so | fall through to Step 2 |
+| `409`, `error` starts with `refused:finish_work_open` or `recorded:waiting_human` | the runner read the report and answered it | **stop the cascade** and do what the answer says: "Two answers that end the cascade", above |
 | `200`, `changed: "marker"`, `coord.queued: true` | resume set corrected AND the coord write is queued to `coord.coordSessionId`. On a restamping build this is also the answer to a reasoned re-finish: the mark was restamped and is re-sent | **queued** — not done until the read-back below and the coord read-back confirm. Report this rung and the `coordSessionId`, then (for a finish only — never after an `--undo`) do the read-back below |
 | `200`, `changed: "marker"`, `coord.queued: false` | the runner's resume set IS corrected, and coord is NOT told (`coord.reason`: `no_coord_session`, `outbox_write_failed` or `no_forwarder`) | say so in those words, quoting `coord.reason`, and **continue to Step 2** for the coord half. If Step 2 is then refused, Part A step 1b's runner-hosted arm applies — no create; terminal state `runner-hosted, own row unbound`, or `runner-hosted, own row not active` when the refusal is `session_not_active` (after Step 4's one re-read of a `stale` row) |
 | `200`, `changed: "none"` or `"reason_only"`, `finishSynced: true` | already finished, and the runner says coord has ACKed that mark — which may be an earlier one, and is not yet proof coord's row moved (see below the table). A `reason_only` (an older build's answer to a reasoned re-finish; it kept the old stamp) rewrote the reason **locally** only — the runner's finished row carries no reason text, so no reason from this rung ever reaches coord | As the answer to a finish's own POST (an older build's answer to a reasoned re-finish, or any build's answer to a blank reason): the runner sent coord nothing this time, so coord's finish time has not moved. **Continue to Step 2**, whose write restamps it on a coord build that restamps a finished-to-finished report (plan `2026-10-23-coord-records-a-session-finished-but-not-when-so-a-revival-cannot-be-told-from-a-re-finish` Phase 2); on an older coord the time stays at the first finish (the work-status read's `statuses[<id>].since` does not move). As a read-back: the runner says coord ACKed — confirm with the coord bullet of *Read back before you report* before reporting done; on `session_status` null or not `finished`, run Step 2's write (or Step 3's, over the proxy) and re-read. If Step 2 is then refused, Part A step 1b's runner-hosted arm applies — no create. As a read-back its terminal state is `runner-hosted, own row unbound`, or `runner-hosted, own row not active` when the refusal is `session_not_active` (after Step 4's one re-read of a `stale` row); as the answer to the finish's own POST, report as step 1b directs for this answer. Do not report a new reason as having reached coord |
@@ -1141,6 +1217,27 @@ has ACKed it.
 | `200`, `changed: "none"` or `"reason_only"`, `finishSynced: false` or absent, `coord.queued: false` | the runner holds no ACK from coord for the current state and nothing was re-queued (`coord.reason` names why; after an `--undo` this is the normal no-op answer). That is not proof coord lacks it: an earlier run's Step 2 or 3, or another finisher's direct write, may have landed it, and only the coord bullet of *Read back before you report* decides | quote `coord.reason`, say the runner holds no ACK from coord, and continue to Step 2. As the answer to a finish's own POST, if Step 2 is then refused, report as step 1b directs for this answer |
 | any other status (`500` = the runner's lifecycle store lock is poisoned, so whether it knows the id is itself unknown; `503` = lifecycle store unavailable), `HTTP 000`, or an empty or non-JSON body | the runner died or could not act between the probe and the call. Nothing is established | **UNKNOWN** — say so, and continue to Step 2 |
 | `200` with **no `coord` key at all** | the running runner build predates Phase 1. Its mark may or may not ever reach coord | treat `queued` as **UNKNOWN** and continue to Step 2. To confirm: `gitSha` from `GET /health`, then `git -C qontinui-runner merge-base --is-ancestor <the plan's Phase 1 commit> <gitSha>` after a fetch. Exit 128 means the sha is absent from your clone, which is UNKNOWN too |
+
+**Read `nets` as well.** A runner build carrying plan
+`2026-11-23-an-operator-finish-from-the-runner-ui-still-fires-the-finished-sessions-implement-ship-net`
+retires this session's implement→ship nets before it writes a finish mark, and
+reports that in the body's `nets` object. It changes no row above and never
+withholds the finish. Read it from the answer to the finish's own POST, because
+the read-back below answers `nets.skipped`.
+
+- Whatever the verdict, quote any `nets.inert` entry whose `why` is not
+  `verdict=withdrawn: already retired`: it is a net this door did not retire.
+- `verdict` `RETIRED` or `NONE`: nothing else to add.
+- `verdict` `NET_UNRETIRED` or `UNKNOWN`: put the verdict, every
+  `nets.unretired` entry and `nets.note` in the report. A net may still be
+  armed, and coord would then dispatch a duplicate `/implement-plan`.
+- `verdict` null with `nets.skipped`: the door did not try on this call (the
+  mark was already set and the reason blank). Report `skipped (<nets.skipped>)`.
+- A `200` with no `nets` object: the build predates the plan, so the door
+  retired nothing. On any other answer, or none, what it retired is UNKNOWN.
+- After `--undo` the object carries `nets.rearm` instead. A net that an earlier
+  finish retired is not restored, so say so in the report; `/implement-plan`
+  Step 0.5 arms it again if the session goes back to implementing that plan.
 
 **An absent `finishSynced` is not `true`.** A build carrying Phase 1 always
 returns the key in this response; only an older build (or an on-disk record)
@@ -1210,6 +1307,9 @@ placeholder. An invented work unit pollutes the peer-visible work ledger.
 
 - **Probe:** the tool exists. **unknown / method-not-found** = masked → fall to
   Step 3, do not stop.
+- **`isError` with `refused:finish_work_open` or `recorded:waiting_human`** is one
+  of the two answers above, not a refused call: do what it says, and do not go on
+  to Step 3.
 - **`--undo` runs here too, as a transition to `working`.** Coord's
   `SessionStatus` is `Working | Blocked | Stalled | WaitingHuman | Finished`
   (`qontinui-coord` `crates/coord/src/sessions.rs`) — there is **no "unset"
@@ -1253,6 +1353,7 @@ HTTP 200**. Resolve the workspace root with `git rev-parse --git-common-dir`,
 never `--show-toplevel` — the latter names the worktree inside a linked worktree.
 
 Then JSON-RPC `tools/call` `coord_report_status` with the same arguments as Step 2.
+The two answers above end the cascade here too: do not probe the next candidate.
 
 **Three rungs is the whole cascade.** Steps 2 and 3 carry the SAME tool to the
 SAME server over different transports, and share one ownership predicate. Step 1
@@ -1273,7 +1374,8 @@ Phase 1, and put it back here first. On an older build the table's
 
 ### Step 4 — Honest failure, and it has two shapes (never a silent no-op)
 
-Name **every** rung you probed and distinguish "not attempted" from
+The two answers above are not a failure and do not belong here. For anything
+else, name **every** rung you probed and distinguish "not attempted" from
 "unavailable". A Step 1 that answered `changed: "marker"` with `coord.queued: false` is
 neither: say
 *"resume set corrected locally; coord NOT told"* beside the coord-half failure
@@ -1454,7 +1556,8 @@ State: the session id you actually wrote to, the step that carried it (Step 1
 runner-local, Step 2 native tool, or Step 3 loopback proxy), and the reason
 recorded. For Step 1, also give `coord.queued`, `coordSessionId` and the
 read-back `finishSynced`, and the coord read-back's `session_status` and
-`coord_session_id` (or `coord.observed.sessionStatus`). When Step 1 corrected the resume set but coord's half
+`coord_session_id` (or `coord.observed.sessionStatus`), and the `nets` outcome
+as *Read `nets` as well* asks. When Step 1 corrected the resume set but coord's half
 came from Step 2 or 3, name both. **Coord is the store other sessions read**,
 and its read-back is what verifies the coord half.
 
@@ -1465,6 +1568,8 @@ exit and never the note's text. Then its `topics re-tag:` line. A run that
 skipped that step (`--undo`, or `/unattended` invoked this command) carries
 neither line.
 
+When the runner answered `refused:finish_work_open` or `recorded:waiting_human`,
+the line is the one Part B gives for it, with what you did about each open thing.
 If no rung landed, say so and say which of Part B Step 4's shapes you hit — a
 transport floor, an authorization verdict, or the runner-hosted `own row unbound`
 or `own row not active` terminal state. Each is a complete, honest

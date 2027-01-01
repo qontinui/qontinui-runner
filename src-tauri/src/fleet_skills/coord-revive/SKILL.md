@@ -55,7 +55,7 @@ Cascade — stops at the first LIVE door:
 
 | Step | Door | Why it can win when the session's transport is dead |
 |---|---|---|
-| L1 | Own cwd's `.mcp.json`, re-read fresh | A re-provision from the same workdir+terminal rewrites this file in place; the FILE holds the current key while the session still holds its startup snapshot (the client reads `.mcp.json` ONCE) |
+| L1 | Own cwd's `.mcp.json`, re-read fresh — a proxy-shaped entry, or a STDIO `coord-mcp-shim.py --credential <file>` entry (the shape the runner provisions), opened through the shim's own `--print-door` parser exactly as `call` does and reported as `transport=loopback-stdio-credential` | A re-provision from the same workdir+terminal rewrites this file in place; the FILE holds the current key while the session still holds its startup snapshot (the client reads `.mcp.json` ONCE). On the stdio shape the key lives in the credential file, which the shim and this rung re-read per request, so `door=` names a `.mcp.json` holding no nonce — never borrow a sibling's for a hand call |
 | L2 | Sibling sweep: `<workspace-root>/.mcp.json` + every `<workspace-root>/*/.mcp.json` | A sibling repo's config often holds the live key/port when yours was evicted (same loop as `/gate` Step 2) |
 | L3 | `coord-acting-bearer.sh` → direct coord MCP over HTTPS | Independent of the whole `.mcp.json` family; needs `$COORD_AGENT_JWT` |
 | L4 | **Device-JWT bearer**, three sources in the fleet's documented order — `$COORD_DEVICE_JWT`, then `~/.qontinui/coord-device-jwt`, then a **mint** from the runner: its **in-process invoke door first** — `POST /ui-bridge/invoke/get_coord_device_token` (no tier gate; `Dispatch::InProcess`, so it answers headless), sent `{"args": {"tenantId": "<the session's tenant>"}}` when that is known — the tenant goes INSIDE `args`, because the runner's `InvokeRequestBody` reads only `args` and drops a top-level key (see "The session's tenant" below), then `POST /ui-bridge/invoke/get_access_token_for_websocket` for a build carrying only the older entry — and the WebView eval mint (`/ui-bridge/control/page/evaluate`) **only** when the build answers the allowlist 400 for *both*. The eval door is refused outright on a CSP-enforcing build (see `RUNNER_EVAL_CSP_BLOCKED`), so it is a legacy rung, not a safety net. All against the same public coord MCP door; the door name says which answered (`source=runner-invoke:<command>` / `source=runner-eval`) | Independent of BOTH: none of them cares that every proxy key rotated, and none needs `$COORD_AGENT_JWT` (unset on this fleet) |
@@ -321,8 +321,12 @@ bash <path-to-this-skill-dir>/coord-revive.sh call coord_memory_search '{"query_
     identity read(s) and the call together: each spends what is left of it
     (the census and identity read also stay under
     `COORD_REVIVE_PROBE_TIMEOUT`), and the call POST gets the remainder. When
-    nothing is left before a request, that request is not sent:
-    `CALL_BUDGET_EXHAUSTED`, exit `1`, NOTHING sent. The census is read
+    nothing is left before a request, that request is not sent. The verb then
+    answers `CALL_BUDGET_EXHAUSTED`, exit `1`, and the call was NOT sent - or,
+    when a stdio door had already refused it, NOT carried, and the line says so;
+    an identity read may have been sent. (A budget spent on an identity read the door
+    did not carry gets the door's own verdict instead, unless there is still
+    a proxy entry to move to.) The census is read
     BEFORE the identity read (as in the PowerShell twin), so a slow identity
     read cannot starve the census into a `TENANT_UNKNOWN` (exit `8`); a census
     that spends the whole budget leaves the identity read nothing, and the
@@ -376,8 +380,11 @@ bash <path-to-this-skill-dir>/coord-revive.sh call coord_memory_search '{"query_
   double a write. The shim run is the one this script resolves
   for itself (the fleet config checkout's `scripts/`), **never** the
   path the `.mcp.json` entry names — that file comes from whatever repo `$PWD`
-  is in. Stated limit: the skill's `_scripts/` render does not carry the shim
-  yet, so a device with no checkout reads `STDIO_SHIM_PARSER_ABSENT`. Plan
+  is in. The skill's `_scripts/` render carries the shim (check #64's
+  roster), so a device with no checkout resolves that copy once the runner
+  bundle carries the render — until then, and wherever neither a checkout nor
+  the render is in reach, it reads `STDIO_SHIM_PARSER_ABSENT`. The cascade's L1 rung opens
+  the same door the same way. Plan
   `2026-10-01-coord-revive-call-cannot-ride-a-stdio-shim-mcp-json`.
 - **They NEVER mint.** `POST /coord-mcp/provision-session` re-provisions this
   workdir+terminal's key and evicts the live peer's binding — the failure class
@@ -468,7 +475,16 @@ bash <path-to-this-skill-dir>/coord-revive.sh call coord_memory_search '{"query_
   still prints nothing: name `$COORD_REVIVE_TIMING_FILE` and read its last
   `phase <name> <epoch ms>` line for a post-mortem (its lines are token-keyed —
   `rpc_send_ms <ms>` per POST, `phase <name> <ms>` per phase — so select by
-  token, never by position).
+  token, never by position). A `call` or `tools` run killed that way also
+  skips its cleanup, leaving its private temp dir behind with the staged nonce
+  in it (in `vhdr`, or only in `vdoorhdr` when the kill landed while a
+  stdio-shim door was being read). A later run of any mode removes such a dir
+  silently once no file in it has changed for a day. `cr_reap_stale_staging` in
+  the script states every condition, the per-run time budget
+  (`COORD_REVIVE_REAP_BUDGET_MS`, default 500), why a killed cascade's or
+  `observe`'s leftover is not matched, and where the sweep reaps nothing
+  (BSD/macOS `mktemp` names) or its owner test probably bounds nothing
+  (Git for Windows' `noacl` mount; unmeasured).
 - **A 401 names its recovery, per caller.** The binding was superseded or
   never registered while the transport stayed healthy. A hand-rolled caller
   re-reads `.mcp.json` — the verb just did, so the key on disk is stale too:
@@ -846,7 +862,7 @@ it does not work yet" until 2026-09-13; L5 has answered `200` from three boxes
 since 2026-09-04.) The design question
 this rung answers is whether a *credential-minting* route may be anonymous at
 all. Shipped plan `2026-08-14-runner-unauthenticated-coord-writers` drove bare
-coord writes 63 → 0 and left `src-tauri/tests/coord_auth_pin.rs` as the durable
+coord writes 63 → 0 and left `crates/runner-repo-tests/tests/coord_auth_pin.rs` as the durable
 guard — and it sanctioned exactly one carve-out shape,
 coord's own anonymous device-pairing surfaces — `post_pair_start` / `post_pair_complete` / `post_pair_cli` (`crates/coord/src/routes_phase3.rs`), registered ungated at `/coord/devices/pair-start|pair-complete|pair-cli` in `crates/coord/src/routes.rs`, which are anonymous **because they mint the
 credential, so requiring one is circular.** (That sentence cited
@@ -1542,7 +1558,8 @@ unreachable.** Every rung here probes a loopback proxy or an HTTPS bearer; none
 of them touches the session's own `coord_*` MCP tools, which are a *different
 transport*. The two genuinely disagree. On a **stdio-configured** session (root
 `.mcp.json` is `{"mcpServers":{"coord":{"command":…}}}`) the whole `.mcp.json`
-proxy family can be dead — L1 structurally cannot match, every sibling nonce
+proxy family can be dead — L1 cannot match an entry naming no `--credential`
+file (a runner-provisioned shim entry it now opens), every sibling nonce
 evicted by a runner restart, no `$COORD_AGENT_JWT` — while the native tools
 answer normally, because they never went through any of it. Observed 2026-08-08:
 `VERDICT: DEAD` and a successful `coord_gate_inspect` in the same minute.

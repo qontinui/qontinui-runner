@@ -764,8 +764,9 @@ only for what it sends you to fix:
   the red run, once. `steps` is OPTIONAL on GitHub's job object, so the `// []`
   matters: a bare `.steps[]` aborts the whole filter mid-stream on exactly the
   job Tier 2 exists to catch, printing a partial list that reads like a complete
-  one. `per_page=100` matters for the same reason — the default 30 silently
-  truncates a wide matrix. **Empty output is UNKNOWN, not “real failure”**: it
+  one. `--paginate` matters for the same reason — one page silently
+  truncates a wide matrix — and `per_page=30` because GitHub can answer a 100-job
+  page of a large run HTTP 502. **Empty output is UNKNOWN, not “real failure”**: it
   means no `failure`/`cancelled` job on this run, so go back and re-read the
   run's own conclusion before concluding anything.
 
@@ -781,7 +782,7 @@ only for what it sends you to fix:
 
   ```bash
   # FALLBACK (spends the shared user token) — only when coord_ci_run_jobs could not answer.
-  gh api "repos/OWNER/REPO/actions/runs/<run_id>/jobs?per_page=100" --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | {name, conclusion, steps: [(.steps // [])[] | {name, conclusion}]}'
+  gh api --paginate "repos/OWNER/REPO/actions/runs/<run_id>/jobs?per_page=30" --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | {name, conclusion, steps: [(.steps // [])[] | {name, conclusion}]}'
   ```
 
   **Coord doors for job and log reads.** Plan `2026-11-05-agent-github-reads-go-through-coord-not-the-shared-user-token`
@@ -1300,215 +1301,42 @@ not apply to this code), no override arranged by the agent.
 
 | `pending_gate` | What coord is waiting on | Action | Exit state |
 |---|---|---|---|
-| `migration_classifier` | the migration failed coord's additive-safety classifier (`qontinui-coord` `crates/coord/src/pr_merge/migration_classifier.rs`); `reason` names the op | Fix the named op in the migration and push — `auto_if_provably_safe` then lands it with no human. If the op is fine and the CLASSIFIER is wrong, fix the classifier in qontinui-coord (plan → `/vet-imp`) and file a finding; the PR waits on that fix — or, if the op is intended, clear it through the evidence door as an `agent` hit (step 6 below) | `fixed-and-gated` (migration fixed, or evidence bundle accepted and the hit cleared) or `blocked-legitimate` (classifier fix in flight) |
+| `migration_classifier` | the migration failed coord's additive-safety classifier (`qontinui-coord` `crates/coord/src/pr_merge/migration_classifier.rs`); `reason` names the op | Fix the named op in the migration and push — `auto_if_provably_safe` then lands it with no human. If the op is fine and the CLASSIFIER is wrong, fix the classifier in qontinui-coord (plan → `/vet-imp`) and file a finding; the PR waits on that fix — or, if the op is intended, clear it through `/submit-evidence` as an `agent` hit | `fixed-and-gated` (migration fixed, or evidence bundle accepted and the hit cleared) or `blocked-legitimate` (classifier fix in flight) |
 | `reversal_gate` | the repo's `Migration Reversal Gate` check at the head is absent or not green | Fix that check | `fixed-and-gated` |
 | `migration_disposition` | coord could not EVALUATE the migration (fetch failure, no GitHub App client, file missing at head) — not a check | Fix the cause `reason` names; if transient, re-evaluate (`coord_reevaluate`) | `fixed-and-gated` |
 | `secret_scan` | the secret scan must pass, and THEN an operator override is still required | Get the scan green, then ask the operator — secrets is closed-list item 1 | `operator-escalated` |
-| `awaiting_operator_override` | category `infra` / `dependencies` / `other`, any disposition — and also a `migrations` hit whose policy is `block_hard` / `block_soft`, or any hit on coord's secret floor. ⚠️ **Off the floor, the string predates coord's evidence door and does NOT mean operator-only** — coord's own `next_action` names the door for those hits, migrations included; only for a floor hit does it say operator-only, and mean it | Read the per-hit `clearable_by` table (next note) and act per hit: `agent` → submit an evidence bundle (a `migrations` hit adds the conditions in step 6 below); `operator` → ask the operator with a recommendation (closed-list item 2) | `fixed-and-gated` (bundle accepted, every hit cleared) or `operator-escalated` (an `operator` hit remains) |
+| `awaiting_operator_override` | category `infra` / `dependencies` / `other`, any disposition — and also a `migrations` hit whose policy is `block_hard` / `block_soft`, or any hit on coord's secret floor. ⚠️ **Off the floor, the string predates coord's evidence door and does NOT mean operator-only** — coord's own `next_action` names the door for those hits, migrations included; only for a floor hit does it say operator-only, and mean it | Read the per-hit `clearable_by` table (next note) and act per hit: `agent` → `/submit-evidence`; `operator` → ask the operator with a recommendation (closed-list item 2) | `fixed-and-gated` (bundle accepted, every hit cleared) or `operator-escalated` (an `operator` hit remains) |
 
-**Read `clearable_by` per HIT before deciding anyone but you acts — the
-verdict's `escalate` block does not carry it.** Coord appends a per-hit table
-(`path | glob | category | disposition | clearable_by`) to the merge-gate check
-run, and the same content flattened into `coord_pr_status` `blockers`
-(`escalate-path hits: agent: …; operator: …`). It is computed from the head's
-FILES (`qontinui-coord` `pr_merge::escalate_evidence::clearable_by` /
-`escalate_hit_rows`), so it is present even while an earlier tier masks the
-escalate one — the line then reads "pending behind `<code>`". That names a
-masking tier only when `<code>` is a real block code; then clear that tier
-first. **`none` is not one:** coord renders the verdict code `none` as a masking
-tier (`qontinui-coord` `mcp/tools.rs`, the `masking` match beside the
-`hit_table_blocker_line` call, which treats only `escalate-path-matched` and an
-absent code as unmasked; an absent code renders no line at all), so ``pending behind `none` `` names no tier at all.
-`none` is the PASS code: the predicate has already decided those hits do not
-block, and the line beside it is a card display defect. Do not wait for a
-`none` tier to clear (it never will), and do not spend a review on those hits
-for this reason — if the PR still does not land, re-evaluate it once (Step 5,
-lever 1) and treat the hits as blocking only if the fresh code is
-`escalate-path-matched`. The steward's Step 2 row **Green candidates discarded
-at the land seam** is the same case seen from the train. One PR can carry hits with different values; each is handled on its own:
+**`escalate-path-matched` hits are cleared with `/submit-evidence`, not by hand.** Run
+`/submit-evidence <owner/repo> <pr>`: it reads coord's per-hit `clearable_by` table (the
+verdict's `escalate` block does not carry it), stops on operator-only hits, has one
+fresh-context reviewer judge the head-pinned diff, and submits the bundle under the tenant that
+owns the repo. The by-hand recipe, the quote rules and the refusal causes are in
+`knowledge-base/qontinui-specific/coord-merge-train.md`, "Submitting escalate evidence by
+hand". Where `/submit-evidence` is not installed (it is fleet-only and not in the runner
+bundle) the door is plain HTTP and needs no command: `GET
+/pr-merge/repos/<owner%2Frepo>/pulls/<n>/agent/escalate-evidence` returns the needs-read (head,
+per-hit `clearable_by`, quote candidates); after an independent review of the head-pinned diff,
+put a `Coord-Reviewed-Head: <head-sha>` trailer line in the PR body, then `POST` the same URL
+with a bundle `{head_sha, hits[{path, disclosure}], review, independence{claim, verified,
+against}}` (no `repo` or `pr` field) under a bearer for the tenant that owns the repo, and
+re-read the verdict. Each hit is handled on its own:
 
-- **`agent`** (`infra`, `dependencies`, `other`, `migrations`, off the secret
-  floor, in every disposition including `block_hard`) — you clear it. Call `coord_submit_escalate_evidence` (on the device default tool
-  set; HTTP twin `POST /pr-merge/repos/:repo/pulls/:number/agent/escalate-evidence`;
-  both run the one core `pr_merge::escalate_evidence::submit_escalate_evidence`).
-  Arguments `{repo, pr, head_sha, hits, review, independence, category_proof?}`
-  — note `pr`, not the verdict tool's `pr_number`. Gather, for the CURRENT head:
-  1. `head_sha` — the PR's head now; a push after submission invalidates it.
-  2. An independent review of THIS head, recorded as a
-     `Coord-Reviewed-Head: <sha>` line in the PR body. Coord harvests that
-     trailer into a `coord:reviewed-head=` label and reads it itself
-     (`predicate::review_evidence`) rather than trusting `review`, which is
-     just your reference to it.
-  3. One `hits[]` entry per `agent` hit — evidence is all-or-nothing per head
-     (`hits_uncovered`). Each `disclosure` must QUOTE, verbatim, a line from
-     that file's diff at this head and say why the change is acceptable; coord
-     checks the quote mechanically. A `category_proof` does NOT replace that
-     grounding (`check_hit_evidence`) — quote the diff anyway. Coord builds
-     predating qontinui-coord#2642 (`d2bcce3be`) still describe the tool as if it did.
-     The quoted line is a changed (`+`/`-`) line of 12 or more non-whitespace
-     characters, matched after whitespace is collapsed and never case-folded;
-     in a file that has any such line, only such a line grounds. A file whose
-     changed lines are ALL shorter (a one-line `.gitignore` reading `/target`,
-     or, once step 4's audit is met, a `"libc",` `Cargo.lock` edit) cannot be
-     grounded on a coord build that does not serve qontinui-coord#3435: it is
-     refused `disclosure_unverifiable` with cause `no_quotable_lines` (over
-     MCP, a message that opens "could not be obtained" but says the section
-     "has no quotable changed line" — this cause, not a fetch failure). On a
-     build that serves it, quote one short changed line that holds a letter or
-     digit WHOLE — in backticks, single quotes or on a line of its own, EQUAL
-     to the line, never a substring — and name its hunk's `@@ -a,b +c,d @@`
-     range copied exactly as the diff prints it, in a disclosure of at most
-     4096 bytes that names no more hunk ranges than the file has hunks
-     (`escalate_evidence::disclosure_is_grounded`). A short line with no letter
-     or digit (`}`, `};`) never grounds, on any build. Whether the serving
-     build has #3435: its land commit — #3435's, or that of a PR adopting it
-     (`coord_pr_status` `merge_commit`, once `land_stamp` reads `terminal` or
-     `current_head`) — must be an ancestor of the `build_sha` that
-     `GET https://coord.qontinui.io/health` serves; then
-     `git merge-base --is-ancestor <merge_commit> <build_sha>` in a fetched
-     qontinui-coord checkout exits 0 when it is, 1 when it is not, and 128 (a
-     sha the clone lacks, or a `build_sha` of `unknown`) is UNKNOWN. No build
-     has it until #3435, or a PR adopting it, lands. The refusal tells too: a
-     file whose changed lines are all short, at least one holding a letter or
-     digit, is refused `no_quotable_lines` only by a build without #3435 (a
-     punctuation-only file is refused that way by every build).
-  4. A `dependencies` hit additionally needs a `category_proof` (version-only,
-     first-party provenance) or `package_audit` entries
-     `{package, publisher, verified}`; without one it is `dependency_not_audited`,
-     and the block carries your recommendation to the operator instead.
-  5. `independence` `{claim, verified, against}`, all non-empty. A subagent
-     handed the diff and not your reasoning qualifies, sharing your device
-     credential included — the recorded claim is the control.
-  6. A `migrations` hit — a migration the classifier REJECTED (a planned
-     `DROP`, a rewrite), or one under a `block_hard` / `block_soft` policy the
-     classifier never ran on — additionally needs: the `Migration Reversal
-     Gate` green at this head (coord reads it itself, and re-reads it at every
-     evaluation); ONE migration file per bundle, and not a merge revision; and
-     no change on the same head to what defines the gate (CI workflows or
-     actions, the alembic config). An additive migration the classifier
-     CLEARED is not a blocking hit, so the bundle does not cover it.
-     (`qontinui-coord` `escalate_evidence::clearable_by`, since
-     qontinui-coord#2869, `26fef6b6` + `86fde506`; builds before it answered `classifier` here and
-     refused the hit `not_agent_clearable`.)
+- **`agent`** (`infra`, `dependencies`, `other`, `migrations`, off the secret floor, in every
+  disposition including `block_hard`) — you clear it, through `/submit-evidence`. Exit state
+  `fixed-and-gated` once its verdict reads CLEARED, or ACCEPTED (the receipt clears every
+  hit, but the block in `blocker=` is what coord reports now: go on to that one), `operator-escalated` when it stops on an operator hit. When
+  no bundle can ground a hit (`NOT_GROUNDABLE`, a non-retryable `disclosure_unverifiable`),
+  the cause decides: `blocked-legitimate` only where a coord fix in flight would ground it,
+  else (a binary file, a pure rename, a mode change, a diff coord cannot read) ask the
+  operator for the override naming the cause, `operator-escalated`. Which cause is which:
+  `knowledge-base/qontinui-specific/coord-merge-train.md`, "Submitting escalate evidence by
+  hand".
 
-  The credential must be holder-issued (the anonymous `POST /agents/credential`
-  mint is refused) AND carry the `introspect` scope — the anonymous
-  `POST /agents/allocate` mint is holder-issued but lacks it, and is refused
-  too. Read the credential's claims before submitting, not after a refusal
-  (over MCP these two credential refusals come back as a message with no code;
-  every refusal from the shared core reads `<code>: <message>`). Coord recomputes the hits,
-  announces the clearance to the operator feed, and only then writes the marker
-  itself. Refusals name the failed check: `head_moved` (re-submit against
-  `current_head`), `review_not_for_head` (add the trailer), `disclosure_not_grounded`
-  (quote the diff as step 3 says), `dependency_not_audited`, `reversal_gate_not_green`
-  (retryable once the gate runs green — but when coord could not READ the gate
-  (the Unknown arm) read the cause before retrying: over MCP it is in the prose,
-  `(cause: job.read http_status=403)`; over HTTP it is the body's `cause` /
-  `http_status` when present; and it is structured on `coord_pr_status`
-  `last_escalate_refusal` (`null` = UNKNOWN). Do NOT loop: on "not retryable"
-  / `needs: coord_fix` (the same cause recurred across re-read windows) report
-  the coord defect instead of resubmitting; on a wait — the prose "after
-  <time>", a `coord_query_outbound_budget` pointer or `retry_after_secs=<n>`, the body's
-  `cooldown_until` / `retry_after_secs` — wait that long before one retry),
-  `reversal_gate_untrusted` (the head
-  also changes the gate's definition — land that separately first),
-  `migration_not_singular` (split the migrations, one per head),
-  `not_agent_clearable` (an `operator` hit was named), `notification_failed`
-  (retryable; no marker was written), and `disclosure_unverifiable` (no marker
-  was written; whether a retry helps is decided by its cause, never assumed —
-  the HTTP twin's JSON body carries `cause` and `retryable`, while over MCP
-  the refusal is the one line `<code>: <message>`, whose message says
-  `retryable` or `not retryable` and names the cause in prose). Two of its
-  causes, `patch_unavailable` and `not_in_listing`, read differently on a
-  coord build that serves the mirror change (the coord PR citing plan
-  `2026-11-03-escalate-evidence-mirror-grounds-patchless-files`; see the
-  next paragraph). On a build without it, only `fetch_failed` whose last read
-  failed transiently answers `retryable: true`: resubmit, and on a cool-down
-  (the body's `cooldown_until`) resubmit the SAME bundle unchanged when the
-  message says.
-  Every other cause comes back unchanged on resubmission. A file refused
-  `no_quotable_lines` whose changed lines are all short, at least one holding
-  a letter or digit, grounds only by step 3's whole-line quote once a build
-  serving qontinui-coord#3435 is live; until then no bundle clears it, so the
-  PR is `blocked-legitimate` (the coord fix is in flight), or, if it cannot
-  wait, ask the operator as below. On a build without the mirror change,
-  `not_in_listing` is GitHub's 3,000-file listing cap — split the PR.
-  A non-retryable `fetch_failed` means coord could not read the diff at all
-  (`unified_cause` / `files_api_cause`, or the message, name the failed read;
-  nothing in your bundle caused it). That, `patch_unavailable` on a build
-  without the mirror change (binary, or the file's own diff too large),
-  `not_in_diff`, `ambiguous_section`, and a `no_quotable_lines` file with
-  nothing to quote (binary, rename, mode change, punctuation only) leave no
-  disclosure that can ground the hit — ask the operator for the override with
-  a recommendation (closed-list item 2), naming the failed read where that is
-  the cause.
-
-  **On a coord build that serves the mirror change, a file GitHub serves no
-  patch for is grounded on coord's own mirror: `patch_unavailable` or
-  `not_in_listing` alone sends it to neither the operator nor a split.**
-  GitHub serves no `patch` for a file whose own diff is too large or that
-  falls past the PR's cumulative diff limit, and its listing stops at 3,000
-  files. A build serving the coord PR citing plan
-  `2026-11-03-escalate-evidence-mirror-grounds-patchless-files` reads such a
-  file's section from coord's bare mirror instead — the PR's pinned head
-  against its merge base, in GitHub's patch format — and grounds the
-  disclosure on it by step 3's rules, unchanged. On such a build:
-
-  - Quote the file from its section of the whole read
-    `git fetch origin <base> && git diff --unified=3 --inter-hunk-context=1 --find-renames -l1000 origin/<base>...<head>`
-    (`git fetch origin pull/<n>/head` first when your clone lacks `<head>`).
-    For a file whose changed lines are all short, name the `@@` range THAT
-    command prints: git's default `--inter-hunk-context=0` splits hunks
-    GitHub fuses, so a range copied from it can differ, and a range that
-    differs is refused. The exception is a section coord grounded during
-    its own GitHub cool-down: it reads at `--inter-hunk-context=0`, so a
-    refusal there names that command, and you quote from it. Read the PR
-    whole; never narrow a renamed file to
-    `-- <path>` alone, which turns it into a whole-file add — use
-    `-- <previous path> <path>`. `coord_submit_escalate_evidence`'s own
-    description says the same on such a build.
-  - Read `patch_unavailable` / `not_in_listing` together with their `mirror`
-    field, the code naming why coord's mirror could not stand in for that
-    file: the HTTP twin's body carries it beside `cause`, and the MCP line's
-    message names it. `retryable` is derived from that code, so resubmit on
-    `retryable: true` — the transient codes `no_mirror` (coord has begun a
-    background clone, which can take minutes), `fetch_failed`,
-    `fetch_timed_out` and `diff_failed` (coord's own git against its mirror,
-    not a GitHub read), and `busy` (another grounding holds coord's permit).
-    `head_absent` is `retryable: true` as well, but resubmit only after
-    re-reading the head, as the next bullet says; if `head_sha` is unchanged,
-    the same bundle is the right resubmission.
-  - On `mirror: head_absent`, coord's fresh fetch lacks the head you named:
-    GitHub's pull ref lags, or the head moved. Re-read `coord_pr_status` and
-    resubmit at its `head_sha` (a head that moved needs steps 1-3 again).
-    Never ask the operator for it.
-  - Ask the operator only when `mirror` names a non-retryable miss (for
-    example `too_large`, `disagrees_with_github` or `not_in_mirror_diff`), and
-    name that code in the ask — closed-list item 2, with a recommendation.
-  - A `disclosure_not_grounded` or `no_quotable_lines` refusal carrying
-    `section_source: "mirror"` was judged against the mirror's section; its
-    message names the command and the `merge_base` coord read, so re-quote
-    from that output. A binary file's mirror section still offers nothing to
-    quote, so it stays the operator's, as above.
-
-  Whether the serving build has the mirror change: that coord PR's land
-  commit — or that of a PR adopting it (`coord_pr_status` `merge_commit`, once
-  `land_stamp` reads `terminal` or `current_head`;
-  coord's work-unit citation list for that plan stem names the PR) — must be
-  an ancestor of the `build_sha` that `GET https://coord.qontinui.io/health`
-  serves, read with `git merge-base --is-ancestor <merge_commit> <build_sha>`
-  exactly as for #3435 above (exit 0 it is, 1 it is not, 128 UNKNOWN). No
-  build has it until that PR, or a PR adopting it, lands. The refusal tells
-  too, one way only: a `patch_unavailable` / `not_in_listing` refusal that
-  carries a `mirror` code came from a build with it. One without the code
-  settles nothing — read the build as above.
-
-  Verify by read — re-read `coord_pr_merge_verdict` — never by the call's own
-  success.
 - **A migration the classifier rejected** — two remedies, and the choice is
   yours. If the op is avoidable, fix it in the migration and push (the
   `migration_classifier` row above). If it is intended, clear it through the
-  door as an `agent` hit (step 6). Under `block_hard` / `block_soft` the
+  door as an `agent` hit (`/submit-evidence`). Under `block_hard` / `block_soft` the
   classifier never runs, so the door is the remedy; coord's own `next_action`
   (`merge_verdict::escalate_next_action_on_floor`) names it, with an operator
   override or an `auto_if_provably_safe` policy change as the alternatives.
@@ -2192,12 +2020,12 @@ Then:
    **Closing a duplicate this session superseded: the order that never fails the gate** (plan `2026-11-21-a-session-that-closes-its-own-superseded-duplicates-cannot-be-finished` Phase 4; it adds no rule, the served `git-operations` clauses `an-adoption-must-re-anchor-the-gates-watching-what-it-supersedes`, `a-landed-adoption-closes-its-predecessor` and `a-predecessor's-gates-include-those-whose-predicate-names-it` already hold it). A `pr_merged` gate on a PR that closes with no land record goes `failed`, and `coord_withdraw_gate` refuses anything that is not `open`, so closing first leaves a gate nothing can clear. Do it in this order, only after the successor has LANDED:
 
    (a) `coord_declare_supersession` {predecessor_repo, predecessor_pr, successor_repo, successor_pr}. Coord verifies server-side that the successor landed AND that the successor's own title or body references the predecessor; a successor that does not cannot be declared, so reference the predecessor in the successor's body first. Its read-back (`live: true`) is the evidence.
-   (b) On this session's own open `pr_merged` gate for the predecessor: `coord_cancel_continuation` if one is armed, then `coord_withdraw_gate`, and read the gate back (`withdrawn`). Coord's auto gate on every PR is withdrawable by another device in the tenant only through the supersession-discharge arm, which needs step 1's declaration first (cancel its armed continuation before withdrawing). A peer's gate is left to its registrant.
+   (b) On this session's own open `pr_merged` gate for the predecessor: `coord_cancel_continuation` if one is armed, then `coord_withdraw_gate`, and read the gate back (`withdrawn`). Coord's auto gate on every PR is withdrawable by another device in the tenant only through the supersession-discharge arm, which needs step (a)'s declaration first (cancel its armed continuation before withdrawing). A peer's gate is left to its registrant. When a withdraw of a gate you did not register (coord's auto gate) is refused, the refusal is one fixed sentence listing every condition of the supersession-discharge arm; coord writes the one that failed only to its own server log. A withdraw of your own gate never reads the successor, so what follows does not apply to it. One condition can fail after the successor landed: the arm judges the successor by the `pr_merged` gate's own land verdict, and a PR coord landed while GitHub still shows it open can carry `pr_state: open` in coord's record (a later GitHub observation replaced coord's `merged`), which that verdict reads as not landed. When the successor's `coord_pr_status` reads `pr_state: open` (or `draft`), wait until `github_observed_state` reads `closed` or `merged` (coord closes a PR it landed), then withdraw again; when it reads `pr_state: merged`, retry the withdraw once before waiting. Closing the predecessor first does not help, because the arm needs it unlanded, not open. If the successor is still open on GitHub after 30 minutes, or its card's `blockers` carries a `phantom-open close failing` line, coord's close is not coming: record a finding naming the gate and the successor instead of waiting. Step (a) refuses a successor whose verdict reads not landed, but that verdict can flip after a successful step (a): in the measured case #4965's own `pr_merged` gate read it landed about a minute before the refusal. Measured 2026-12-18 on `qontinui/qontinui-coord#4647` -> `#4965` (a title declaration of 2026-12-05): refused while #4965, which coord landed at 00:57Z, was still open on GitHub, and accepted 21 s after coord closed it. The cause is the most likely one by elimination against the arm's conditions, not a logged one (finding `3e7e4c9a`, which supersedes `fc692d49`).
    (c) Before step (d), read the predecessor's card back (`coord_pr_status`) and wait until its `superseded_by` entry carries a content verdict, or coord retires it through patch-id evidence. Coord records that verdict only in a sweep that probes an OPEN predecessor (30 min rest, doubling to 24 h), so declaring and closing within minutes leaves the PR reading `unknown`, not `retired`. If you must close sooner, expect `unknown` until the next sweep.
    (d) Only then close the PR. `coord_declare_supersession` says it itself: it does NOT close the predecessor, "closing stays yours, after you move or retire the gates".
 
    A gate already `failed` is not repaired (it cannot be withdrawn or re-pointed): record its discharge as a finding naming the dead `gate_id`. On a coord carrying the Phase 2 change, a closed superseded PR and its failed gate read `retired` when a landed declared successor's content verdict shows the PR's work carried, or when coord has patch-id land evidence for it. On a coord carrying plan `2026-11-26-a-closed-duplicate-whose-successor-carries-its-intent-with-different-content-can-be-finished` Phase 2, they also read `retired` when a reviewed intent attestation (below) stands for it. Otherwise they keep reading `not_watched` or `unknown`.
-   For an adoption this is the closing half: once the adopting PR has landed, run it for the original PR (the adopting PR's body already references the original through `Adoption-Supersedes:`, which satisfies step 1's reference requirement).
+   For an adoption this is the closing half: once the adopting PR has landed, run it for the original PR (the adopting PR's body already references the original through `Adoption-Supersedes:`, which satisfies step (a)'s reference requirement).
 
    **When the successor carries the duplicate's intent with DIFFERENT content: attest it, after an independent review** (plan `2026-11-26-a-closed-duplicate-whose-successor-carries-its-intent-with-different-content-can-be-finished` Phase 4). The rule is [policy: finished-criteria/a-closed-unmerged-pr-is-finished-when-its-work-is-on-the-default-branch], item 1's fourth form and item 4. It applies when the duplicate is closed unlanded and its successor LANDED, but no content verdict can read `noop`: its `superseded_by` content verdict was recorded and is not tree `noop`; the duplicate's head conflicts with the default branch under `git merge-tree`; the successor never references the duplicate, so `coord_declare_supersession` refuses; or `content` is null. No sweep fills a null `content` in for a closed or cross-repo duplicate, so measure it yourself: fetch both shas and run `git merge-tree --write-tree <successor merge_commit> <duplicate head_sha>`. Exit 1 with a tree oid on stdout's first line is a conflict. Exit 0 with a tree other than `<merge_commit>^{tree}` means the content differs, and one equal to it means the bytes match. Any other non-zero exit, or a cross-repo pair (no shared history), cannot be measured. Either way proceed, and tell the reviewer what you found. A declaration alone does not retire the failed gate here; the attestation does. Run it only once the successor's `coord_pr_status` reads `land_stamp` `terminal`; until then, register (vi)'s `time_elapsed` gate:
 
