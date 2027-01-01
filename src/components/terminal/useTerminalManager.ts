@@ -10,7 +10,7 @@ import {
 } from "./sessionRecordArgs";
 import { createLogger } from "@/lib/logger";
 import { describeThrown } from "@/lib/utils";
-import { spawnWithResourceGuard } from "@/lib/resourceGuard";
+import { parseResourceGuardRefusal, spawnWithResourceGuard } from "@/lib/resourceGuard";
 import { applyRemoteMark, type RemoteTabIdentity } from "./remoteTabs";
 import { holdPageMoveListener } from "./pageMoveListeners";
 import {
@@ -1899,7 +1899,10 @@ export function useTerminalManager(
           { label: spawnSource?.label ?? "new terminal", queued: spawnSource?.queued },
         );
 
-        if (!result.success || !result.data) return null;
+        if (!result.success || !result.data) {
+          spawnSource?.onNotCreated?.(result.message || "the runner gave no reason");
+          return null;
+        }
 
         const info = result.data as unknown as TerminalInfo;
         const tab: TerminalTab = {
@@ -1929,6 +1932,8 @@ export function useTerminalManager(
         return info.id;
       } catch (err) {
         console.error("Failed to create terminal:", err);
+        const refusal = parseResourceGuardRefusal(err)?.message;
+        spawnSource?.onNotCreated?.(refusal || describeThrown(err, "the runner gave no reason"));
         return null;
       }
     },

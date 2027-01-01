@@ -19,6 +19,6 @@ describe("the terminal page", () => {
   it("opens the same list from the line and from the session manager", () => {
     expect(source).toMatch(/onShowHere=\{\(\) => setShowFinishedOpen\(true\)\}/);
     expect(source).toMatch(/onShowFinishedOpen=\{\(\) => setShowFinishedOpen\(true\)\}/);
-    expect(source).toMatch(/\{showFinishedOpen && \(\s*<FinishedOpenDialog/);
+    expect(source).toMatch(/\{showFinishedOpen && !somethingAsks && \(\s*<FinishedOpenDialog/);
   });
 });

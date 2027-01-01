@@ -186,6 +186,12 @@ impl ClosedSessions {
             && !self.lines.iter().any(has_it)
     }
 
+    /// The line of a session, while it is kept.
+    pub fn line(&self, session_key: &str, now: i64) -> Option<&ClosedSession> {
+        let mut kept = self.lines.iter().filter(|line| still_kept(line, now));
+        kept.find(|line| line.session_key == session_key)
+    }
+
     /// The lines that do not say where to open the session again, or what it said
     /// last: by session, with the time of its close. The window does not know that
     /// of every session it closes.

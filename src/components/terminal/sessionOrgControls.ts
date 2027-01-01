@@ -101,6 +101,9 @@ export const SESSION_ORG_CONTROLS = {
   finishedOpenCloseAnyway: control("finished-open.close-anyway", "read"),
   finishedOpenCloseConfirm: control("finished-open.close-confirm", "destructive"),
   finishedOpenKeep: control("finished-open.keep", "read"),
+  finishedOpenPause: control("finished-open.pause", "read"),
+  finishedOpenReopen: control("finished-open.reopen", "write"),
+  finishedOpenLetGoOn: control("finished-open.let-go-on", "write"),
   finishedOpenDone: control("finished-open.done", "read"),
 } as const satisfies Record<string, SessionOrgControl>;
 

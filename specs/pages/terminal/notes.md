@@ -100,7 +100,8 @@ read the class from the IR, from this table, or off the element's own
 - **Write** (reversible org state, or starts a process): every group-menu
   item but Close group, every session-menu item but Close, the bulk bar's
   Finish / Add to group / New group / Pin / Unpin / Mute / Snooze / Move to
-  page / Resume, `recently-closed.resume`, `pile-line.put-away`, group
+  page / Resume, `recently-closed.resume`, `finished-open.reopen`, `finished-open.let-go-on`,
+  `pile-line.put-away`, group
   collapse, `query-save-view`, `query-delete-view`, and the component actions
   `session-org` create/rename/recolor/move/ungroup/delete-group,
   set-group-collapsed, add-to/remove-from-group, set-pinned, set-muted, snooze,

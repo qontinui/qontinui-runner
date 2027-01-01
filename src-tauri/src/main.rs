@@ -3775,6 +3775,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             // Phase 3: the Session Manager's Close (through graceful_exit only).
             // Move to page is `commands::terminal::terminal_set_page`.
             commands::session_close::terminal_graceful_close,
+            commands::closing_pause::let_closing_go_on,
             commands::session_org::session_org_get,
             commands::session_org::session_org_apply,
             // Plan 2026-05-22-coord-native-session-coordination §D12 / Phase 4 —

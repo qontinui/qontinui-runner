@@ -165,6 +165,8 @@ export interface ResumeSessionOptions {
   interactive?: boolean;
   /** From a caller whose click is long past by now (`spawnSource.ts`). */
   startedByPerson?: boolean | null;
+  /** Hears why no tab was created (`spawnSource.ts`). */
+  onNotCreated?: (why: string) => void;
 }
 
 export interface UseShellIntegrationResult {
@@ -433,7 +435,10 @@ export function useShellIntegration({
           start: (t, mode) => {
             beforeStart?.();
             // Or somebody has just answered the dialog in between.
-            return startResume(t, mode, { startedByPerson: asked || personActsNow() });
+            return startResume(t, mode, {
+              startedByPerson: asked || personActsNow(),
+              onNotCreated: opts.onNotCreated,
+            });
           },
           ask: askResumeGate,
           onFailed: (attempt, t) => {

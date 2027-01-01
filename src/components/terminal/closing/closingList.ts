@@ -4,6 +4,7 @@
  * reads and says it.
  */
 
+import type { ClosedSession } from "../sessionOrgTypes";
 import { heldReason, type HeldReason } from "./pageWords";
 
 export interface ClosingRow {
@@ -39,10 +40,28 @@ export interface ClosingSwitch {
   since: number | null;
 }
 
+/** A close after which something was found that it had ended. It paused closing. */
+export interface FalseClose {
+  claudeSessionId: string;
+  /** The first characters of the id when its name is not known any more. */
+  name: string;
+  /** What was still open in it, in the runner's words. */
+  reasons: string[];
+  closedAt: number | null;
+  /** How to open it again. Null when the runner has no record of that, or could not read it. */
+  closedSession: ClosedSession | null;
+}
+
 export interface ClosingList {
   deviceId: string | null;
   hostname: string | null;
   closing: ClosingSwitch;
+  /** While closing is paused, the one that paused it first. */
+  falseCloses: FalseClose[];
+  /** The runner could not read its list of closed sessions. */
+  closedListUnread: boolean;
+  /** When a person last let closing go on although it was paused. */
+  letGoOnAt: number | null;
   /** Counted at the time of the read, so right even when the rows are not known. */
   finishedOpen: number;
   overADay: number;
@@ -102,6 +121,33 @@ function readRow(value: unknown): ClosingRow {
   };
 }
 
+function readClosedSession(value: unknown): ClosedSession | null {
+  if (value === null || value === undefined) return null;
+  const closed = record(value, "a closed session");
+  return {
+    sessionKey: text(closed.sessionKey, "sessionKey"),
+    title: textOrNull(closed.title, "title") ?? "",
+    closedAt: number(closed.closedAt, "closedAt"),
+    resumeCmd: textOrNull(closed.resumeCmd, "resumeCmd"),
+    groupId: textOrNull(closed.groupId, "groupId"),
+    workingDir: textOrNull(closed.workingDir, "workingDir"),
+    configDir: textOrNull(closed.configDir, "configDir"),
+  };
+}
+
+function readFalseClose(value: unknown): FalseClose {
+  const close = record(value, "a close");
+  const claudeSessionId = text(close.claudeSessionId, "claudeSessionId");
+  const closedSession = readClosedSession(close.closedSession);
+  return {
+    claudeSessionId,
+    name: closedSession?.title || claudeSessionId.slice(0, 8),
+    reasons: list(close.reasons, "reasons").map((word) => text(word, "a reason")),
+    closedAt: numberOrNull(close.closedAt, "closedAt"),
+    closedSession,
+  };
+}
+
 /** Throws when anything is not as expected: that is a failed read, never "none". */
 export function parseClosingList(answer: unknown): ClosingList {
   const data = record(record(answer, "the answer").data, "data");
@@ -119,6 +165,10 @@ export function parseClosingList(answer: unknown): ClosingList {
       source: textOrNull(closing.source, "closing.source"),
       since: numberOrNull(closing.since, "closing.since"),
     },
+    falseCloses: list(closing.falseCloses, "falseCloses").map(readFalseClose),
+    closedListUnread: closing.closedListUnread === true,
+    letGoOnAt:
+      closing.letGoOn === null ? null : number(record(closing.letGoOn, "letGoOn").at, "letGoOn.at"),
     finishedOpen: number(counts.finishedOpen, "finishedOpen"),
     overADay: number(counts.overADay, "overADay"),
     rows: looked ? sessions.map(readRow) : null,

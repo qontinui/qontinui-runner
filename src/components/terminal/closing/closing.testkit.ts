@@ -2,7 +2,7 @@
 
 import type { CloseState } from "./closeOnRequest";
 import type { CloseOrder } from "./closeOrders";
-import type { ClosingList, ClosingRow } from "./closingList";
+import type { ClosingList, ClosingRow, FalseClose } from "./closingList";
 
 /** 23 December 2026, half past two in the afternoon, on the clock of the machine. */
 export const NOW = new Date(2026, 11, 23, 14, 30).getTime();
@@ -73,12 +73,47 @@ export function aList(over: Partial<ClosingList> = {}): ClosingList {
     deviceId: "device-here",
     hostname: "spaceship",
     closing: { state: "on", source: null, since: null },
+    falseCloses: [],
+    closedListUnread: false,
+    letGoOnAt: null,
     finishedOpen: rows?.length ?? 0,
     overADay: rows?.filter(({ finishedAt }) => NOW - finishedAt > DAY).length ?? 0,
     rows,
     lastLook: null,
     ...over,
   };
+}
+
+/** A session whose tab was closed while a command ran in it. */
+export function aFalseClose(over: Partial<FalseClose> = {}): FalseClose {
+  const claudeSessionId = over.claudeSessionId ?? "closed-1";
+  const name = over.name ?? "Fix the login page";
+  const closedAt = NOW - 70 * MINUTE;
+  return {
+    claudeSessionId,
+    name,
+    reasons: ["background_work"],
+    closedAt,
+    closedSession: {
+      sessionKey: claudeSessionId,
+      title: name,
+      closedAt,
+      resumeCmd: null,
+      groupId: null,
+      workingDir: "/work/login",
+      configDir: "/accounts/one",
+    },
+    ...over,
+  };
+}
+
+/** Closing is paused for an hour, because a tab was closed with work left. */
+export function aPausedList(over: Partial<ClosingList> = {}): ClosingList {
+  return aList({
+    closing: { state: "paused", source: "false_close", since: NOW - HOUR },
+    falseCloses: [aFalseClose()],
+    ...over,
+  });
 }
 
 /** The same list as the runner sends it (`GET /sessions/closing`). */
@@ -89,7 +124,13 @@ export function asSent(list: ClosingList, now: number = NOW) {
       computer: { deviceId: list.deviceId, hostname: list.hostname, buildId: "build" },
       readAt: now,
       passAt: list.rows === null ? list.lastLook : now - 20_000,
-      closing: { ...list.closing, pausedBy: null },
+      closing: {
+        ...list.closing,
+        pausedBy: null,
+        falseCloses: list.falseCloses.map(({ name: _, ...close }) => close),
+        closedListUnread: list.closedListUnread,
+        letGoOn: list.letGoOnAt === null ? null : { at: list.letGoOnAt, pause: {} },
+      },
       coordReadable: true,
       counts: {
         finishedOpen: list.finishedOpen,

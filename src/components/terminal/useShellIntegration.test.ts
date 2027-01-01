@@ -69,6 +69,7 @@ import { PaneOutputStream } from "./paneOutputStream";
 import { shellMarksSink } from "./shellIntegrationEvents";
 import { RunnerGate, chunk, paneWriter } from "./__fixtures__/runnerGateModel.testkit";
 import type { LiveClaudeSession } from "./liveClaudeSessions";
+import type { SpawnSource } from "./spawnSource";
 
 const SESSION_ID = "9b40e22d-deec-415c-9379-5f85ae994ad8";
 const OTHER_ID = "3da13dea-0000-4000-8000-000000000000";
@@ -336,6 +337,18 @@ describe("useShellIntegration — who started the resumed tab", () => {
       startedByPerson: true,
     });
     expect(startedByPerson(newTab)).toEqual([true]);
+  });
+
+  it("and whoever wants to hear why no tab was created hears it", async () => {
+    registry([]);
+    const newTab = vi.fn(async (...[, , , source]: unknown[]) => {
+      (source as SpawnSource).onNotCreated?.("The disk is full.");
+      return null;
+    });
+    const { hook } = useShellIntegrationWith(newTab);
+    const onNotCreated = vi.fn();
+    await hook.handleResumeSession(transcript("maxim"), { onNotCreated });
+    expect(onNotCreated.mock.calls).toEqual([["The disk is full."]]);
   });
 });
 

@@ -27,6 +27,8 @@ const TRY_AGAIN: Ms = 10 * MINUTE;
 #[serde(default, rename_all = "camelCase")]
 pub struct Memory {
     pub pause: Option<Pause>,
+    /// The last time a person let closing go on.
+    pub let_go_on: Option<LetGoOn>,
     /// By Claude session id: every session with a finish, or that a person used.
     pub sessions: BTreeMap<String, Kept>,
     /// The closes the closer made in the last two weeks.
@@ -64,6 +66,61 @@ impl Pause {
 pub struct FalseClose {
     pub claude_session_id: String,
     pub reasons: Vec<String>,
+    /// `None`: a build that did not note it wrote this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed_at: Option<Ms>,
+}
+
+/// A person's order to end a pause although its cause may stand, and what the pause
+/// was when they gave it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LetGoOn {
+    pub at: Ms,
+    pub pause: Pause,
+}
+
+/// A pause as a window showed it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeenPause {
+    pub since: Ms,
+    /// What paused it, in the words of [`PausedBy`].
+    pub source: String,
+    pub closes: Vec<SeenClose>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeenClose {
+    pub claude_session_id: String,
+    pub reasons: Vec<String>,
+}
+
+impl SeenPause {
+    /// Is there nothing in `pause` that this does not show?
+    fn is(&self, pause: &Pause) -> bool {
+        let same = |(close, seen): (&FalseClose, &SeenClose)| {
+            close.claude_session_id == seen.claude_session_id && close.reasons == seen.reasons
+        };
+        self.since == pause.since
+            && self.source == pause.by().word()
+            && self.closes.len() == pause.closes.len()
+            && pause.closes.iter().zip(&self.closes).all(same)
+    }
+}
+
+/// What came of a person's order to let closing go on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum Answer {
+    GoesOn {
+        at: Ms,
+    },
+    /// The pause is not the one they saw: nothing was changed.
+    Changed,
+    /// Somebody else has ended it already.
+    NotPaused,
 }
 
 /// A message to coord. The same `journal_id` makes a second delivery harmless.
@@ -352,21 +409,39 @@ impl Memory {
             };
             let reasons = open.iter().map(|w| (*w).to_string()).collect();
             let pause = self.pause.get_or_insert(since);
-            pause.found(&close.claude_session_id, reasons);
+            pause.found(close, reasons);
         }
         open
+    }
+
+    /// End the pause on a person's order. They answer for what they saw, and for
+    /// nothing that was found since.
+    pub fn let_go_on(&mut self, seen: &SeenPause, now: Ms) -> Answer {
+        let Some(pause) = self.pause.take() else {
+            return Answer::NotPaused;
+        };
+        if !seen.is(&pause) {
+            self.pause = Some(pause);
+            return Answer::Changed;
+        }
+        self.let_go_on = Some(LetGoOn { at: now, pause });
+        Answer::GoesOn { at: now }
     }
 }
 
 impl Pause {
-    fn found(&mut self, claude_session_id: &str, reasons: Vec<String>) {
-        let known = self.closes.iter_mut();
-        let mut known = known.filter(|close| close.claude_session_id == claude_session_id);
-        match known.next() {
-            Some(close) => close.reasons.extend(reasons),
+    fn found(&mut self, looked_at: &Closed, reasons: Vec<String>) {
+        let of_it =
+            |close: &&mut FalseClose| close.claude_session_id == looked_at.claude_session_id;
+        match self.closes.iter_mut().find(of_it) {
+            Some(close) => {
+                close.reasons.extend(reasons);
+                close.closed_at = Some(looked_at.at);
+            }
             None => self.closes.push(FalseClose {
-                claude_session_id: claude_session_id.to_string(),
+                claude_session_id: looked_at.claude_session_id.clone(),
                 reasons,
+                closed_at: Some(looked_at.at),
             }),
         }
     }
@@ -751,15 +826,16 @@ mod tests {
             m.looked(second, one, vec!["wake_up_pending"], NOW + 1),
             ["wake_up_pending"]
         );
-        let false_close = |id: &str, reason: &str| FalseClose {
+        let false_close = |id: &str, reason: &str, closed_at| FalseClose {
             claude_session_id: id.into(),
             reasons: vec![reason.into()],
+            closed_at: Some(closed_at),
         };
         let pause = Pause {
             since: NOW,
             closes: vec![
-                false_close("0", "own_unsaved_work"),
-                false_close("1", "wake_up_pending"),
+                false_close("0", "own_unsaved_work", NOW - 30 * HOUR),
+                false_close("1", "wake_up_pending", NOW - HOUR),
             ],
             memory_unreadable: false,
         };
@@ -785,5 +861,98 @@ mod tests {
             ["operator_question_open"]
         );
         assert!(m.pause.is_some());
+    }
+
+    /// The pause of `m` as a window shows it.
+    fn seen(m: &Memory) -> SeenPause {
+        let pause = m.pause.as_ref().unwrap();
+        let close = |close: &FalseClose| SeenClose {
+            claude_session_id: close.claude_session_id.clone(),
+            reasons: close.reasons.clone(),
+        };
+        SeenPause {
+            since: pause.since,
+            source: pause.by().word().into(),
+            closes: pause.closes.iter().map(close).collect(),
+        }
+    }
+
+    #[test]
+    fn a_person_lets_closing_go_on_and_that_is_kept_with_what_they_saw() {
+        let mut m = closes(&[NOW - HOUR]);
+        let look = m.looks_due(NOW, 1).remove(0);
+        m.looked(&look.0, look.1, vec!["wake_up_pending"], NOW);
+        let pause = m.pause.clone().unwrap();
+        let order = seen(&m);
+        assert_eq!(m.let_go_on(&order, NOW + 9), Answer::GoesOn { at: NOW + 9 });
+        assert_eq!(m.pause, None);
+        let kept = LetGoOn { at: NOW + 9, pause };
+        let text = serde_json::to_string(&m).unwrap();
+        let mut back: Memory = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.let_go_on.as_ref(), Some(&kept));
+        // Given twice, or after the hourly job was faster.
+        assert_eq!(back.let_go_on(&order, NOW + 10), Answer::NotPaused);
+        assert_eq!(back.let_go_on, Some(kept));
+    }
+
+    #[test]
+    fn an_order_does_not_cover_what_was_found_since_the_person_looked() {
+        let mut m = closes(&[NOW - 2 * HOUR, NOW - HOUR]);
+        let due = m.looks_due(NOW, 9);
+        let find = |m: &mut Memory, n: usize, what| m.looked(&due[n].0, due[n].1, vec![what], NOW);
+        find(&mut m, 0, "wake_up_pending");
+        let first = seen(&m);
+        find(&mut m, 1, "own_unsaved_work");
+        // Another close, and then more in one that was shown.
+        let both = seen(&m);
+        assert_eq!(m.let_go_on(&first, NOW + 1), Answer::Changed);
+        find(&mut m, 0, "operator_question_open");
+        let before = m.clone();
+        assert_eq!(m.let_go_on(&both, NOW + 1), Answer::Changed);
+        // A pause like this one that began at another time.
+        let other = SeenPause {
+            since: NOW - 1,
+            ..seen(&m)
+        };
+        assert_eq!(m.let_go_on(&other, NOW + 1), Answer::Changed);
+        assert_eq!(m, before);
+        let now = seen(&m);
+        assert_eq!(m.let_go_on(&now, NOW + 2), Answer::GoesOn { at: NOW + 2 });
+    }
+
+    #[test]
+    fn a_pause_without_a_close_is_ended_by_a_person_as_well() {
+        let pause = Pause {
+            since: NOW,
+            memory_unreadable: true,
+            ..Pause::default()
+        };
+        let mut m = Memory {
+            pause: Some(pause),
+            ..Memory::default()
+        };
+        let order = seen(&m);
+        assert_eq!(order.source, "memory_unreadable");
+        assert_eq!(m.let_go_on(&order, NOW + 1), Answer::GoesOn { at: NOW + 1 });
+    }
+
+    #[test]
+    fn a_pause_of_an_older_build_is_read_and_can_be_ended() {
+        let text = r#"{"pause":{"since":7,"closes":[{"claudeSessionId":"s",
+            "reasons":["wake_up_pending"]}],"memoryUnreadable":false}}"#;
+        let mut m: Memory = serde_json::from_str(text).unwrap();
+        assert_eq!(m.let_go_on, None);
+        assert_eq!(m.pause.as_ref().unwrap().closes[0].closed_at, None);
+        // As the window sends it.
+        let sent = r#"{"since":7,"source":"false_close",
+            "closes":[{"claudeSessionId":"s","reasons":["wake_up_pending"]}]}"#;
+        let sent: SeenPause = serde_json::from_str(sent).unwrap();
+        let answer = m.let_go_on(&sent, NOW);
+        let said = serde_json::json!({"result": "goes_on", "at": NOW});
+        assert_eq!(serde_json::to_value(answer).unwrap(), said);
+        assert_eq!(
+            serde_json::to_value(Answer::NotPaused).unwrap(),
+            serde_json::json!({"result": "not_paused"})
+        );
     }
 }

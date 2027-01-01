@@ -113,6 +113,31 @@ describe("createTerminal tells the runner whether a person is behind it", () => 
   });
 });
 
+describe("createTerminal says why it created nothing", () => {
+  const whyNot = async () => {
+    const onNotCreated = vi.fn();
+    await act(async () => {
+      const created = manager.createTerminal("a", undefined, undefined, { onNotCreated });
+      await Promise.resolve();
+      if (blocked) resolvePendingResourceBlock(false);
+      await created;
+    });
+    return onNotCreated.mock.calls;
+  };
+
+  it("in the words of the runner", async () => {
+    const gone = "The folder /work/a no longer exists, so nothing was started in it.";
+    answers.push(() => Promise.reject(gone));
+    expect(await whyNot()).toEqual([[gone]]);
+    answers.push(() => Promise.resolve({ success: false, message: "no more terminals" }));
+    expect(await whyNot()).toEqual([["no more terminals"]]);
+  });
+
+  it("and nothing when it did", async () => {
+    expect(await whyNot()).toEqual([]);
+  });
+});
+
 describe("personBehind", () => {
   it("looks for itself only when the caller says nothing", () => {
     personActs(true);

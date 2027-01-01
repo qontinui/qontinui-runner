@@ -11,9 +11,10 @@ use session_lifecycle::closing::{
 };
 use uuid::Uuid;
 
-use super::memory::{FalseClose, Kept, Pause, Subject};
+use super::memory::{FalseClose, Kept, LetGoOn, Pause, Subject};
 use super::on_request::custody;
 use super::trees::Tree;
+use crate::session::closed_sessions::{ClosedSession, ClosedSessions};
 use crate::terminal::layout::RegisteredPage;
 
 /// What stands behind the facts of one look.
@@ -210,11 +211,47 @@ pub(crate) struct Closing {
     pub paused_by: Option<FalseClose>,
     /// Every close that ended something since then, that one first. All of them
     /// are to be looked into before the pause is lifted.
-    pub false_closes: Vec<FalseClose>,
+    pub false_closes: Vec<NamedClose>,
+    /// The list of closed sessions could not be read, so `false_closes` does not say
+    /// how to open those sessions again.
+    pub closed_list_unread: bool,
+    /// The last time a person let closing go on, and the pause that ended.
+    pub let_go_on: Option<LetGoOn>,
+}
+
+/// A close that ended something, with what a person needs to open its session again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NamedClose {
+    pub claude_session_id: String,
+    pub reasons: Vec<String>,
+    pub closed_at: Option<Ms>,
+    /// Its line in the list of closed sessions. `None`: it is not there any more.
+    pub closed_session: Option<ClosedSession>,
+}
+
+impl NamedClose {
+    fn of(close: &FalseClose, closed: Option<&ClosedSessions>, now: Ms) -> Self {
+        let line = closed.and_then(|closed| closed.line(&close.claude_session_id, now));
+        NamedClose {
+            claude_session_id: close.claude_session_id.clone(),
+            reasons: close.reasons.clone(),
+            closed_at: close.closed_at.or(line.map(|line| line.closed_at)),
+            closed_session: line.cloned(),
+        }
+    }
 }
 
 impl Closing {
-    pub fn of(switch: Switch, pause: Option<&Pause>) -> Self {
+    /// `closed`: the list of closed sessions, `None` when it was not or could not be
+    /// read.
+    pub fn of(
+        switch: Switch,
+        pause: Option<&Pause>,
+        let_go_on: Option<&LetGoOn>,
+        closed: Option<&ClosedSessions>,
+        now: Ms,
+    ) -> Self {
         let (state, source) = match switch {
             Switch::On => ("on", None),
             Switch::Shadow => ("shadow", Some("setting")),
@@ -229,7 +266,13 @@ impl Closing {
             source,
             since: pause.map(|p| p.since),
             paused_by: pause.and_then(|p| p.closes.first().cloned()),
-            false_closes: pause.map(|p| p.closes.clone()).unwrap_or_default(),
+            false_closes: pause
+                .into_iter()
+                .flat_map(|p| &p.closes)
+                .map(|close| NamedClose::of(close, closed, now))
+                .collect(),
+            closed_list_unread: pause.is_some() && closed.is_none(),
+            let_go_on: let_go_on.cloned(),
         }
     }
 }
@@ -293,6 +336,8 @@ mod tests {
     use super::*;
     use serde_json::json;
     use session_lifecycle::closing::{Holds, HOUR};
+
+    const NOW: Ms = 1_800_000_000_000;
 
     fn decision(step: Step, reasons: Vec<Reason>) -> Decision {
         Decision {
@@ -446,39 +491,92 @@ mod tests {
 
     #[test]
     fn a_pause_is_named_only_while_it_is_what_stops_the_closing() {
-        let close = |id: &str, reason: &str| FalseClose {
+        let folder = tempfile::tempdir().unwrap();
+        let mut list = ClosedSessions::open(folder.path().join("closed.json"), vec![], NOW);
+        let line = ClosedSession {
+            session_key: "t".into(),
+            title: "Fix the login page".into(),
+            closed_at: NOW - HOUR,
+            resume_cmd: None,
+            group_id: None,
+            closed_by: None,
+            last_message: None,
+            working_dir: Some("/trees/a".into()),
+            config_dir: None,
+        };
+        list.record(line.clone(), NOW);
+        let close = |id: &str, reason: &str, closed_at| FalseClose {
             claude_session_id: id.into(),
             reasons: vec![reason.into()],
+            closed_at,
         };
         let mut pause = Pause {
             since: 7,
-            closes: vec![close("s", "wake_up_pending"), close("t", "dialog_open")],
+            closes: vec![
+                close("s", "wake_up_pending", Some(5)),
+                close("t", "dialog_open", None),
+            ],
             memory_unreadable: false,
         };
-        let paused = |pause: &Pause| {
-            serde_json::to_value(Closing::of(Switch::Paused(pause.by()), Some(pause)))
+        let paused = |pause: &Pause, list: Option<&ClosedSessions>| {
+            let closing = Closing::of(Switch::Paused(pause.by()), Some(pause), None, list, NOW);
+            serde_json::to_value(closing).unwrap()
         };
         assert_eq!(
-            paused(&pause).unwrap(),
+            paused(&pause, Some(&list)),
             json!({"state": "paused", "source": "false_close", "since": 7,
-            "pausedBy": {"claudeSessionId": "s", "reasons": ["wake_up_pending"]},
+            "pausedBy": {"claudeSessionId": "s", "reasons": ["wake_up_pending"], "closedAt": 5},
             "falseCloses": [
-                {"claudeSessionId": "s", "reasons": ["wake_up_pending"]},
-                {"claudeSessionId": "t", "reasons": ["dialog_open"]},
-            ]})
+                {"claudeSessionId": "s", "reasons": ["wake_up_pending"], "closedAt": 5,
+                 "closedSession": null},
+                {"claudeSessionId": "t", "reasons": ["dialog_open"], "closedAt": NOW - HOUR,
+                 "closedSession": line},
+            ],
+            "closedListUnread": false, "letGoOn": null})
         );
+        assert_eq!(paused(&pause, None)["closedListUnread"], json!(true));
         pause.memory_unreadable = true;
         pause.closes.clear();
         assert_eq!(
-            paused(&pause).unwrap(),
+            paused(&pause, Some(&list)),
             json!({"state": "paused", "source": "memory_unreadable", "since": 7,
-                   "pausedBy": null, "falseCloses": []})
+                   "pausedBy": null, "falseCloses": [], "closedListUnread": false,
+                   "letGoOn": null})
         );
-        let off = Closing::of(Switch::Off(OffBy::Setting), Some(&pause));
+        let off = Switch::Off(OffBy::Setting);
+        let off = Closing::of(off, Some(&pause), None, None, NOW);
         assert_eq!(
-            (off.state, off.source, off.paused_by),
-            ("off", Some("setting"), None)
+            (off.state, off.source, off.paused_by, off.closed_list_unread),
+            ("off", Some("setting"), None, false)
         );
-        assert_eq!(Closing::of(Switch::On, None).source, None);
+        assert_eq!(Closing::of(Switch::On, None, None, None, NOW).source, None);
+    }
+
+    #[test]
+    fn a_persons_order_is_served_with_what_it_covered() {
+        let close = FalseClose {
+            claude_session_id: "s".into(),
+            reasons: vec!["wake_up_pending".into()],
+            closed_at: Some(5),
+        };
+        let order = LetGoOn {
+            at: 9,
+            pause: Pause {
+                since: 7,
+                closes: vec![close],
+                memory_unreadable: false,
+            },
+        };
+        let closing = Closing::of(Switch::On, None, Some(&order), None, NOW);
+        let served = serde_json::to_value(closing).unwrap();
+        assert_eq!(
+            (&served["state"], &served["letGoOn"]),
+            (
+                &json!("on"),
+                &json!({"at": 9, "pause": {"since": 7, "memoryUnreadable": false, "closes": [
+                    {"claudeSessionId": "s", "reasons": ["wake_up_pending"], "closedAt": 5},
+                ]}})
+            )
+        );
     }
 }

@@ -15,6 +15,11 @@ export interface SpawnSource extends Partial<ResourceGuardSource> {
    * itself. Absent: `createTerminal` looks for itself.
    */
   startedByPerson?: boolean | null;
+  /**
+   * Hears why no tab was created, which `createTerminal` itself only logs: its
+   * answer is then null.
+   */
+  onNotCreated?: (why: string) => void;
 }
 
 /**

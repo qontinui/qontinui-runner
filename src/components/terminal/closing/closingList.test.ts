@@ -30,7 +30,15 @@ describe("the answer of the runner", () => {
       computer: { deviceId: "d-1", hostname: "spaceship", buildId: "e6cd" },
       readAt: NOW,
       passAt: NOW - 20_000,
-      closing: { state: "on", source: null, since: null, pausedBy: null },
+      closing: {
+        state: "on",
+        source: null,
+        since: null,
+        pausedBy: null,
+        falseCloses: [],
+        closedListUnread: false,
+        letGoOn: null,
+      },
       coordReadable: true,
       counts: { finishedOpen: 1, overThreeHours: 1, overADay: 0 },
       sessions: [
@@ -66,6 +74,9 @@ describe("the answer of the runner", () => {
       deviceId: "d-1",
       hostname: "spaceship",
       closing: ON,
+      falseCloses: [],
+      closedListUnread: false,
+      letGoOnAt: null,
       finishedOpen: 1,
       overADay: 0,
       lastLook: null,
@@ -105,6 +116,41 @@ describe("the answer of the runner", () => {
     expect(old).toMatchObject({ finishedOpen: 1, rows: null, lastLook: NOW - 6 * MINUTE });
     const never = parseClosingList(without((data) => (data.passAt = null)));
     expect(never).toMatchObject({ finishedOpen: 1, rows: null, lastLook: null });
+  });
+
+  it("names what paused closing, with the way to open it again", () => {
+    const closed = {
+      sessionKey: "0b9d2f31-7c4e",
+      title: "Fix the login page",
+      closedAt: NOW - HOUR,
+      resumeCmd: null,
+      groupId: "g",
+      workingDir: "/work/login",
+      configDir: null,
+    };
+    const close = { claudeSessionId: "0b9d2f31-7c4e", reasons: ["wake_up_pending"] };
+    const list = parseClosingList(
+      without((data) => {
+        data.closing = {
+          ...PAUSED,
+          pausedBy: null,
+          falseCloses: [
+            { ...close, closedAt: NOW - HOUR, closedSession: { ...closed, closedBy: "runner" } },
+            { ...close, closedAt: null, closedSession: null },
+          ],
+          closedListUnread: false,
+          letGoOn: { at: NOW - 2 * HOUR, pause: {} },
+        };
+      }),
+    );
+    expect(list).toMatchObject({
+      closing: PAUSED,
+      letGoOnAt: NOW - 2 * HOUR,
+      falseCloses: [
+        { ...close, name: "Fix the login page", closedAt: NOW - HOUR, closedSession: closed },
+        { ...close, name: "0b9d2f31", closedAt: null, closedSession: null },
+      ],
+    });
   });
 
   it("gives no time for a session that closes right now", () => {

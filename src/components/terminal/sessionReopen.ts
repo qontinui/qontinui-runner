@@ -182,6 +182,8 @@ export interface ReopenEffects<R> {
   resume: (row: R) => Promise<ResumeOutcome | null>;
   /** Resumes one that is not listed. */
   resumeRecorded: (target: ResumeTarget) => Promise<ResumeOutcome>;
+  /** Why no tab could be created for it, once one was tried. Null when nobody said. */
+  whyNoTab: () => string | null;
   /** The folder a listed session is resumed in. */
   folderOf: (row: R) => string | null;
   /** Only when that is certain. */
@@ -232,7 +234,7 @@ export async function reopenClosedSession<R extends ReopenRow>(
     const folder = plan.kind === "resume" ? effects.folderOf(plan.row) : plan.target.workingDir;
     // The terminal would open in the home folder, where Claude Code does not find it.
     if (folder && (await effects.folderIsGone(folder))) {
-      return notReopened(`the folder it ran in is gone: ${folder}`);
+      return notReopened(`the folder ${folder} no longer exists, so nothing was started in it`);
     }
     outcome =
       plan.kind === "resume"
@@ -252,7 +254,9 @@ export async function reopenClosedSession<R extends ReopenRow>(
   }
   // That left a tab, and a second try there can still bring the session back.
   if (outcome === "failed") await backInItsGroup(entry, plan, effects.applyOrg);
-  return notReopened(outcome === null ? "there is nothing to resume" : NOT_BACK[outcome]);
+  if (outcome === null) return notReopened("there is nothing to resume");
+  const why = outcome === "refused" ? effects.whyNoTab() : null;
+  return notReopened(why ?? NOT_BACK[outcome]);
 }
 
 /**

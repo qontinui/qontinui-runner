@@ -457,6 +457,8 @@ export interface ClickResumeOptions {
   conversationName?: string | null;
   /** From a caller whose click is long past by now (`spawnSource.ts`). */
   startedByPerson?: boolean | null;
+  /** Hears why no tab was created (`spawnSource.ts`). */
+  onNotCreated?: (why: string) => void;
 }
 
 /**

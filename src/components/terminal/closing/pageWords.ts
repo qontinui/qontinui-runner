@@ -317,12 +317,13 @@ export interface Pause {
   source: string | null;
 }
 
-function whyPaused(source: string | null): string {
+/** `where`: "there ", "here ", or nothing. */
+export function whyPaused(source: string | null, where: string, noMemory = NO_MEMORY): string {
   switch (source) {
     case MEMORY_UNREADABLE:
-      return NO_MEMORY;
+      return noMemory;
     case FALSE_CLOSE:
-      return "a tab was closed there with work left";
+      return `a tab was closed ${where}with work left`;
     case null:
       return "of something that is not known here";
     default:
@@ -332,7 +333,7 @@ function whyPaused(source: string | null): string {
 
 export function closingIsPaused(hostname: string, { since, source }: Pause, now: number): string {
   const long = isOverADay(since, now);
-  const paused = `Closing ${long ? "has been" : "is"} paused on ${hostname} ${sinceWhen(since, now)}, because ${whyPaused(source)}.`;
+  const paused = `Closing ${long ? "has been" : "is"} paused on ${hostname} ${sinceWhen(since, now)}, because ${whyPaused(source, "there ")}.`;
   return long
     ? `${paused} In a day the hourly job has not lifted the pause.`
     : `${paused} The hourly job lifts the pause once it has the cause.`;

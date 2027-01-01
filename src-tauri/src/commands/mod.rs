@@ -129,6 +129,7 @@ pub mod chunk_labels; // Per-config user-chosen chunk label overrides for chunke
 pub mod claims; // Plan 2026-05-18-agent-spawn-coordination Phase 3 — Tauri wrappers around coord's /claims/* API
 pub mod cli_availability; // cli_profile_availability — is a CLI profile's program installed? (plan 2026-09-20-ai-session-handling-is-claude-shaped, Phase 6)
 pub mod clipboard; // Clipboard sync: share text to mobile via backend relay
+pub mod closing_pause; // A person's order that finished sessions close by themselves again
 pub mod command_interpreter; // Phase 8 — Tier-3 free-text → registry action via local `claude` CLI
 pub mod comparison; // Side-by-side architecture comparison runs
 pub mod compartments; // Workstream C: scoped wrappers around Arc<AppState> for gradual migration

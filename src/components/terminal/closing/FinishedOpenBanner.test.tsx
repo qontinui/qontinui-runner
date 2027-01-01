@@ -24,7 +24,7 @@ describe("the line", () => {
     expect(line(aList({ rows: [free] }))).toEqual({
       text: "1 finished session closes by itself",
       tone: "quiet",
-      canShow: true,
+      button: "Show them",
     });
     const two = [free, aRow({ terminalId: "t2" })];
     expect(line(aList({ rows: two }))?.text).toBe("2 finished sessions close by themselves");
@@ -34,7 +34,7 @@ describe("the line", () => {
     expect(line(aList({ rows: [free, held] }))).toEqual({
       text: "2 finished sessions are still open",
       tone: "held",
-      canShow: true,
+      button: "Show them",
     });
   });
 
@@ -42,7 +42,7 @@ describe("the line", () => {
     expect(line(aList({ rows: [free, held, needsYou] }))).toEqual({
       text: "3 finished sessions are still open, 1 needs you",
       tone: "asks",
-      canShow: true,
+      button: "Show them",
     });
   });
 

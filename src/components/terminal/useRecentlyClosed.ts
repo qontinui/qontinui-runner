@@ -53,7 +53,7 @@ export interface UseRecentlyClosedDeps<R extends ReopenRow> {
   applyOrg: (ops: SessionOrgOp[]) => Promise<SessionOrgApplyResponse>;
   resume: (
     row: R,
-    opts: Pick<ClickResumeOptions, "startedByPerson">,
+    opts: Pick<ClickResumeOptions, "startedByPerson" | "onNotCreated">,
   ) => Promise<ResumeOutcome | null>;
   /** The same for a session whose transcript this window does not list. */
   resumeTarget: (target: ResumeTarget, opts: ClickResumeOptions) => Promise<ResumeOutcome>;
@@ -123,17 +123,27 @@ export function useRecentlyClosed<R extends ReopenRow>({
   }, [known, unknownReason, whereabouts, readMore]);
 
   const run = useCallback(
-    (entry: ClosedSession, startedByPerson = personActsNow()): Promise<ReopenResult> =>
-      reopenClosedSession(entry, whereabouts()(entry), known, {
-        resume: (row) => resume(row, { startedByPerson }),
+    (entry: ClosedSession, startedByPerson = personActsNow()): Promise<ReopenResult> => {
+      let noTab: string | null = null;
+      const onNotCreated = (why: string) => {
+        noTab = why;
+      };
+      return reopenClosedSession(entry, whereabouts()(entry), known, {
+        resume: (row) => resume(row, { startedByPerson, onNotCreated }),
         resumeRecorded: (target) =>
-          resumeTarget(target, { startedByPerson, conversationName: target.displayName }),
+          resumeTarget(target, {
+            startedByPerson,
+            onNotCreated,
+            conversationName: target.displayName,
+          }),
+        whyNoTab: () => noTab,
         folderOf,
         folderIsGone,
         focus,
         goToTab,
         applyOrg,
-      }),
+      });
+    },
     [whereabouts, known, applyOrg, resume, resumeTarget, folderOf, focus, goToTab],
   );
 
