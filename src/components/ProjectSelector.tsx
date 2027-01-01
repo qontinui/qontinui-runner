@@ -91,12 +91,12 @@ export function ProjectSelector({ onProjectLoad, onLog }: ProjectSelectorProps) 
         }
 
         const data = await response.json();
-        if (data.success && data.data?.success) {
+        if (data.success && data.data?.loaded) {
           setSelectedProjectId(project.project_id);
           onProjectLoad?.(project.project_id, project.project_name);
-          onLog?.("info", `Loaded RAG project: ${project.project_name}`);
+          onLog?.("info", `Runner loaded RAG project: ${project.project_name}`);
         } else {
-          throw new Error(data.data?.message || data.error || "Unknown error");
+          throw new Error(data.error || "The runner could not load the project");
         }
       } catch (err) {
         const message = describeThrown(err, "Failed to load project");

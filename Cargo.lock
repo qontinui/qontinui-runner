@@ -6770,6 +6770,7 @@ dependencies = [
  "sentry",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "serde_yaml",
  "session-lifecycle",
  "sha2 0.10.9",

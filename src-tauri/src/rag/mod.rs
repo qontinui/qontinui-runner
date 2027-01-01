@@ -23,13 +23,14 @@
 //!
 //! The runner accepts the full `QontinuiConfig` format directly from the frontend.
 //! This avoids format transformation and ensures consistency with the Python library.
-//! The runner stores the full config as-is and extracts what it needs internally.
+//! The runner stores the received document as-is (`ImportedConfig`) and reads what it
+//! needs from a typed view of it (`QontinuiConfig`), which is never written back.
 //!
 //! # Workflow
 //!
 //! 1. Web app exports QontinuiConfig JSON
 //! 2. Runner receives import request via API (accepts QontinuiConfig directly)
-//! 3. Runner saves full config to ~/.qontinui/rag/{project_id}/config.json
+//! 3. Runner saves the received document to ~/.qontinui/rag/{project_id}/config.json
 //! 4. Runner extracts and saves images from config.images[]
 //! 5. Runner triggers Python embedding generation (background process)
 //! 6. Embeddings are generated for patterns referenced in states[].stateImages[]
@@ -50,10 +51,53 @@ use crate::config::Category;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// A project as it was received: the JSON document, and the typed view read from it.
+///
+/// Deserializing one refuses a document that [`QontinuiConfig`] cannot read.
+/// What is stored is always [`document`](Self::document), so keys the view does
+/// not know survive and an absent key stays absent instead of becoming `null`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+pub struct ImportedConfig {
+    document: serde_json::Value,
+    view: QontinuiConfig,
+}
+
+impl TryFrom<serde_json::Value> for ImportedConfig {
+    /// Names the path of the field that could not be read.
+    type Error = serde_path_to_error::Error<serde_json::Error>;
+
+    fn try_from(document: serde_json::Value) -> Result<Self, Self::Error> {
+        let view = serde_path_to_error::deserialize(&document)?;
+        Ok(Self { document, view })
+    }
+}
+
+impl ImportedConfig {
+    /// The document exactly as it was received.
+    pub fn document(&self) -> &serde_json::Value {
+        &self.document
+    }
+
+    /// The typed, read-only view of the document.
+    pub fn view(&self) -> &QontinuiConfig {
+        &self.view
+    }
+
+    /// Give up the view and keep the document.
+    pub fn into_document(self) -> serde_json::Value {
+        self.document
+    }
+}
+
 /// Full QontinuiConfig format - matches the TypeScript/Python export schema.
 /// Uses serde_json::Value for complex nested structures to avoid duplicating
 /// all the type definitions from export-schema.ts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+///
+/// This is a read-only view, and deliberately not `Serialize`: it does not know
+/// every key a project can hold, so writing it back would lose the others. Store
+/// the document itself, which [`ImportedConfig`] keeps beside this view.
+#[derive(Debug, Clone, Deserialize)]
 pub struct QontinuiConfig {
     /// Schema version (e.g., "2.6.0")
     pub version: String,
@@ -95,7 +139,7 @@ pub struct QontinuiConfig {
 }
 
 /// Configuration metadata
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ConfigMetadata {
     pub name: String,
     #[serde(default)]
@@ -113,7 +157,7 @@ pub struct ConfigMetadata {
 }
 
 /// Image asset with base64 data
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct ImageAsset {
     pub id: String,
     pub name: String,
@@ -126,7 +170,7 @@ pub struct ImageAsset {
 }
 
 /// State containing stateImages for RAG processing
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct State {
     pub id: String,
     pub name: String,
@@ -152,19 +196,19 @@ pub struct State {
     #[serde(default, rename = "isFinal")]
     pub is_final: Option<bool>,
     /// Rich description for AI verification agent
-    #[serde(skip_serializing_if = "Option::is_none", rename = "aiDescription")]
+    #[serde(default, rename = "aiDescription")]
     pub ai_description: Option<StateDescription>,
 }
 
 /// Position coordinates
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Position {
     pub x: i32,
     pub y: i32,
 }
 
 /// StateImage containing patterns - the core of RAG indexing
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct StateImage {
     pub id: String,
     pub name: String,
@@ -183,7 +227,7 @@ pub struct StateImage {
 }
 
 /// Pattern - references an image for template matching
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct Pattern {
     pub id: String,
     #[serde(default)]
@@ -316,6 +360,7 @@ pub struct SearchResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::rag::ImportRAGRequest;
 
     #[test]
     fn test_rag_config_with_categories() {
@@ -338,5 +383,22 @@ mod tests {
         assert!(config.categories[0].automation_enabled);
         assert_eq!(config.categories[1].name, "Incoming Transitions");
         assert!(!config.categories[1].automation_enabled);
+    }
+
+    #[test]
+    fn a_document_without_a_project_name_is_refused() {
+        let request = serde_json::json!({"config": {
+            "version": "2.0.0",
+            "metadata": {
+                "created": "2025-01-01T00:00:00Z",
+                "modified": "2025-01-01T00:00:00Z"
+            }
+        }});
+
+        let error = serde_json::from_value::<ImportRAGRequest>(request).unwrap_err();
+        assert!(
+            error.to_string().contains("metadata: missing field `name`"),
+            "{error}"
+        );
     }
 }

@@ -11,7 +11,7 @@ use tracing::{error, info, warn};
 use crate::commands::rag::send_embeddings_to_web;
 use crate::executor::with_default_bridge;
 use crate::mcp::types::{api_error, ApiResponse, ApiState};
-use crate::rag::{ImportResult, QontinuiConfig, RAGConfigSummary};
+use crate::rag::{ImportResult, ImportedConfig, RAGConfigSummary};
 use crate::timeout_config::Timeouts;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
@@ -26,8 +26,8 @@ use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 /// This eliminates the need for frontend transformation code.
 #[derive(Debug, Deserialize)]
 pub struct ImportRAGRequest {
-    /// Full QontinuiConfig - the canonical format from TypeScript/Python
-    pub config: QontinuiConfig,
+    /// The full project, kept as it was sent - the canonical format from TypeScript/Python
+    pub config: ImportedConfig,
     /// Optional project_id override (defaults to derived from metadata.name)
     #[serde(default)]
     pub project_id: Option<String>,
@@ -84,27 +84,29 @@ pub async fn import_rag(
     State(state): State<Arc<ApiState>>,
     Json(request): Json<ImportRAGRequest>,
 ) -> Result<Json<ApiResponse<ImportResult>>, (StatusCode, Json<ApiResponse<()>>)> {
+    let config = request.config.view();
+
     // Use provided project_id or derive from metadata.name
     let project_id = request
         .project_id
         .clone()
-        .unwrap_or_else(|| request.config.project_id());
+        .unwrap_or_else(|| config.project_id());
 
-    let image_count = request.config.images.len();
-    let state_image_count = request.config.state_image_count();
-    let pattern_count = request.config.pattern_count();
+    let image_count = config.images.len();
+    let state_image_count = config.state_image_count();
+    let pattern_count = config.pattern_count();
 
     info!(
         "MCP API: Importing QontinuiConfig: project_id={}, name={}, images={}, states={}, stateImages={}, patterns={}",
         project_id,
-        request.config.metadata.name,
+        config.metadata.name,
         image_count,
-        request.config.states.len(),
+        config.states.len(),
         state_image_count,
         pattern_count
     );
 
-    // Save the full QontinuiConfig
+    // Save the project as it was sent
     let storage = state.rag_state.storage.lock().await;
     let storage_path = storage
         .save_qontinui_config(&project_id, &request.config)
@@ -118,9 +120,9 @@ pub async fn import_rag(
 
     // Extract and save images from config.images[]
     // Only save images that are referenced by patterns
-    let referenced_ids = request.config.referenced_image_ids();
+    let referenced_ids = config.referenced_image_ids();
     let saved_image_count = storage
-        .save_images_from_config(&project_id, &request.config.images, &referenced_ids)
+        .save_images_from_config(&project_id, &config.images, &referenced_ids)
         .map_err(|e| {
             error!("Failed to save images: {}", e);
             (
@@ -184,27 +186,31 @@ pub async fn import_rag(
     });
 
     // Auto-add to ConfigStorage (database)
-    let config_name = request.config.metadata.name.clone();
-    if let Ok(config_json) = serde_json::to_value(&request.config) {
-        let save_result = state
-            .app_state
-            .pg_db
-            .save_config_with_id(&project_id, config_json, &config_name, "web", None)
-            .await;
-        if let Err(e) = save_result {
-            warn!(
-                "MCP API: Failed to auto-store config in ConfigStorage: {}",
-                e
-            );
-        } else {
-            info!(
-                "MCP API: Auto-stored config '{}' with id '{}' in ConfigStorage",
-                config_name, project_id
-            );
-            // Store current config ID
-            if let Ok(mut current_id) = state.current_config_id.lock() {
-                *current_id = Some(project_id.clone());
-            }
+    let config_name = config.metadata.name.clone();
+    let save_result = state
+        .app_state
+        .pg_db
+        .save_config_with_id(
+            &project_id,
+            request.config.document().clone(),
+            &config_name,
+            "web",
+            None,
+        )
+        .await;
+    if let Err(e) = save_result {
+        warn!(
+            "MCP API: Failed to auto-store config in ConfigStorage: {}",
+            e
+        );
+    } else {
+        info!(
+            "MCP API: Auto-stored config '{}' with id '{}' in ConfigStorage",
+            config_name, project_id
+        );
+        // Store current config ID
+        if let Ok(mut current_id) = state.current_config_id.lock() {
+            *current_id = Some(project_id.clone());
         }
     }
 
@@ -213,7 +219,7 @@ pub async fn import_rag(
         project_id: project_id.clone(),
         message: format!(
             "Successfully imported QontinuiConfig '{}' with {} images ({} saved for RAG) and {} patterns. Embedding generation started.",
-            request.config.metadata.name, image_count, saved_image_count, pattern_count
+            config.metadata.name, image_count, saved_image_count, pattern_count
         ),
         screenshot_count: saved_image_count,
         element_count: pattern_count,

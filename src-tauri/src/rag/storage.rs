@@ -17,7 +17,7 @@
 //!   └── ...
 //! ```
 
-use super::{ImageAsset, QontinuiConfig, RAGConfigSummary};
+use super::{ImageAsset, ImportedConfig, QontinuiConfig, RAGConfigSummary};
 use base64::{engine::general_purpose, Engine};
 use std::fs;
 use std::io::Write;
@@ -116,17 +116,17 @@ impl RAGStorage {
         self.get_config_path(project_id).exists()
     }
 
-    /// Save a QontinuiConfig to disk
+    /// Save an imported project to disk, as the document that was received
     pub fn save_qontinui_config(
         &self,
         project_id: &str,
-        config: &QontinuiConfig,
+        config: &ImportedConfig,
     ) -> Result<PathBuf, RAGStorageError> {
         let project_path = self.get_project_path(project_id);
         fs::create_dir_all(&project_path)?;
 
         let config_path = self.get_config_path(project_id);
-        let config_json = serde_json::to_string_pretty(config)?;
+        let config_json = serde_json::to_string_pretty(config.document())?;
 
         let mut file = fs::File::create(&config_path)?;
         file.write_all(config_json.as_bytes())?;
@@ -135,18 +135,33 @@ impl RAGStorage {
             "QontinuiConfig saved: project_id={}, path={:?}, states={}, patterns={}",
             project_id,
             config_path,
-            config.states.len(),
-            config.pattern_count()
+            config.view().states.len(),
+            config.view().pattern_count()
         );
 
         Ok(config_path)
     }
 
-    /// Load a QontinuiConfig from disk
+    /// Load the typed view of a stored project
     pub fn load_qontinui_config(
         &self,
         project_id: &str,
     ) -> Result<QontinuiConfig, RAGStorageError> {
+        self.load_stored(project_id)
+    }
+
+    /// Load a stored project with its document, as [`Self::save_qontinui_config`] wrote it
+    pub fn load_imported_config(
+        &self,
+        project_id: &str,
+    ) -> Result<ImportedConfig, RAGStorageError> {
+        self.load_stored(project_id)
+    }
+
+    fn load_stored<T: serde::de::DeserializeOwned>(
+        &self,
+        project_id: &str,
+    ) -> Result<T, RAGStorageError> {
         let config_path = self.get_config_path(project_id);
 
         if !config_path.exists() {
@@ -154,14 +169,9 @@ impl RAGStorage {
         }
 
         let config_json = fs::read_to_string(&config_path)?;
-        let config: QontinuiConfig = serde_json::from_str(&config_json)?;
+        let config = serde_json::from_str(&config_json)?;
 
-        info!(
-            "QontinuiConfig loaded: project_id={}, states={}, patterns={}",
-            project_id,
-            config.states.len(),
-            config.pattern_count()
-        );
+        info!("QontinuiConfig loaded: project_id={}", project_id);
 
         Ok(config)
     }
@@ -394,45 +404,75 @@ impl StorageUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rag::{ConfigMetadata, Position, State};
+    use crate::config::ConfigLoader;
+    use crate::mcp::rag::ImportRAGRequest;
+    use serde_json::{json, Value};
     use tempfile::TempDir;
 
-    fn create_test_config() -> QontinuiConfig {
-        QontinuiConfig {
-            version: "2.9.0".to_string(),
-            metadata: ConfigMetadata {
-                name: "Test Project".to_string(),
-                description: Some("A test project".to_string()),
-                author: None,
-                created: "2025-01-01T00:00:00Z".to_string(),
-                modified: "2025-01-01T00:00:00Z".to_string(),
-                tags: None,
-                target_application: None,
-                compatible_versions: None,
+    /// A project as the web exports it. The Python suite reads the same file with
+    /// the library's `ConfigParser` (`test_rag_import_project.py`).
+    const WEB_PROJECT: &str =
+        include_str!("../../../python-bridge/tests/fixtures/rag_import_project.json");
+
+    fn import(config: Value) -> ImportRAGRequest {
+        serde_json::from_value(json!({ "config": config })).unwrap()
+    }
+
+    fn small_project(name: &str) -> Value {
+        json!({
+            "version": "2.9.0",
+            "metadata": {
+                "name": name,
+                "created": "2025-01-01T00:00:00Z",
+                "modified": "2025-01-01T00:00:00Z"
             },
-            images: vec![],
-            workflows: vec![],
-            states: vec![State {
-                id: "state1".to_string(),
-                name: "Test State".to_string(),
-                description: Some("A test state".to_string()),
-                state_images: vec![],
-                regions: None,
-                locations: None,
-                strings: None,
-                position: Position { x: 0, y: 0 },
-                entry_actions: None,
-                exit_actions: None,
-                timeout: None,
-                is_initial: Some(true),
-                is_final: None,
-                ai_description: None,
-            }],
-            transitions: vec![],
-            categories: vec![],
-            settings: None,
-            schedules: None,
-            execution_records: None,
+            "states": [
+                {"id": "state1", "name": "Test State", "position": {"x": 0, "y": 0}}
+            ]
+        })
+    }
+
+    #[test]
+    fn a_saved_config_is_the_document_that_was_imported() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = RAGStorage::with_path(temp_dir.path().to_path_buf()).unwrap();
+        let sent: Value = serde_json::from_str(WEB_PROJECT).unwrap();
+
+        let path = storage
+            .save_qontinui_config("web", &import(sent.clone()).config)
+            .unwrap();
+
+        let saved: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(saved, sent);
+    }
+
+    #[test]
+    fn a_stored_project_is_returned_as_it_was_sent() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = RAGStorage::with_path(temp_dir.path().to_path_buf()).unwrap();
+        let sent: Value = serde_json::from_str(WEB_PROJECT).unwrap();
+        storage
+            .save_qontinui_config("web", &import(sent.clone()).config)
+            .unwrap();
+
+        let loaded = storage.load_imported_config("web").unwrap();
+        assert_eq!(loaded.into_document(), sent);
+    }
+
+    /// `/rag/{id}/load` reads the stored file with `ConfigLoader`.
+    #[test]
+    fn a_stored_project_loads_without_the_keys_it_leaves_out() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = RAGStorage::with_path(temp_dir.path().to_path_buf()).unwrap();
+
+        for project in [
+            serde_json::from_str(WEB_PROJECT).unwrap(),
+            small_project("Small"),
+        ] {
+            let path = storage
+                .save_qontinui_config("project", &import(project).config)
+                .unwrap();
+            ConfigLoader::load_from_file(path).unwrap();
         }
     }
 
@@ -441,7 +481,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let storage = RAGStorage::with_path(temp_dir.path().to_path_buf()).unwrap();
 
-        let config = create_test_config();
+        let config = import(small_project("Test Project")).config;
 
         // Save config
         let saved_path = storage
@@ -451,7 +491,7 @@ mod tests {
 
         // Load config
         let loaded_config = storage.load_qontinui_config("test-project").unwrap();
-        assert_eq!(loaded_config.metadata.name, config.metadata.name);
+        assert_eq!(loaded_config.metadata.name, "Test Project");
         assert_eq!(loaded_config.states.len(), 1);
     }
 
@@ -460,13 +500,12 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let storage = RAGStorage::with_path(temp_dir.path().to_path_buf()).unwrap();
 
-        let config1 = create_test_config();
+        let config1 = import(small_project("Test Project")).config;
         storage
             .save_qontinui_config("test-project-1", &config1)
             .unwrap();
 
-        let mut config2 = create_test_config();
-        config2.metadata.name = "Test Project 2".to_string();
+        let config2 = import(small_project("Test Project 2")).config;
         storage
             .save_qontinui_config("test-project-2", &config2)
             .unwrap();
@@ -480,7 +519,7 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let storage = RAGStorage::with_path(temp_dir.path().to_path_buf()).unwrap();
 
-        let config = create_test_config();
+        let config = import(small_project("Test Project")).config;
         storage
             .save_qontinui_config("test-project", &config)
             .unwrap();

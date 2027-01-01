@@ -7,7 +7,7 @@ use crate::auth::AuthManager;
 use crate::error::AppError;
 use crate::event_system::EventEmitter;
 use crate::rag::{
-    EmbeddingGenerator, EmbeddingStatus, ImportResult, QontinuiConfig, RAGStorage, SearchFilters,
+    EmbeddingGenerator, EmbeddingStatus, ImportResult, ImportedConfig, RAGStorage, SearchFilters,
     SearchResult, SemanticSearch,
 };
 use base64::Engine as _;
@@ -247,7 +247,7 @@ impl RAGState {
 #[tauri::command]
 pub async fn import_rag_config(
     project_id: String,
-    config: QontinuiConfig,
+    config: ImportedConfig,
     state: State<'_, Arc<RAGState>>,
 ) -> Result<CommandResponse, String> {
     import_rag_config_impl(project_id, config, state)
@@ -257,14 +257,15 @@ pub async fn import_rag_config(
 
 async fn import_rag_config_impl(
     project_id: String,
-    config: QontinuiConfig,
+    config: ImportedConfig,
     state: State<'_, Arc<RAGState>>,
 ) -> Result<CommandResponse, AppError> {
+    let view = config.view();
     info!(
         "Importing RAG config: project_id={}, images={}, states={}",
         project_id,
-        config.images.len(),
-        config.states.len()
+        view.images.len(),
+        view.states.len()
     );
 
     // Validate configuration
@@ -274,17 +275,17 @@ async fn import_rag_config_impl(
         ));
     }
 
-    let image_count = config.images.len();
-    let pattern_count = config.pattern_count();
+    let image_count = view.images.len();
+    let pattern_count = view.pattern_count();
 
     // Save configuration
     let storage = state.storage.lock().await;
     let storage_path = storage.save_qontinui_config(&project_id, &config)?;
 
     // Save images from config
-    let referenced_ids = config.referenced_image_ids();
+    let referenced_ids = view.referenced_image_ids();
     let saved_count =
-        storage.save_images_from_config(&project_id, &config.images, &referenced_ids)?;
+        storage.save_images_from_config(&project_id, &view.images, &referenced_ids)?;
 
     let storage_path_str = storage_path.to_string_lossy().to_string();
     drop(storage); // Release lock before starting async task
@@ -668,12 +669,12 @@ async fn get_rag_config_impl(
     info!("Getting RAG config: project_id={}", project_id);
 
     let storage = state.storage.lock().await;
-    let config = storage.load_qontinui_config(&project_id)?;
+    let config = storage.load_imported_config(&project_id)?;
 
     Ok(CommandResponse {
         success: true,
         message: Some(format!("Successfully loaded config for {}", project_id)),
-        data: serde_json::to_value(config).ok(),
+        data: Some(config.into_document()),
     })
 }
 
@@ -742,7 +743,7 @@ async fn get_rag_storage_usage_impl(
 #[tauri::command]
 pub async fn start_rag_processing(
     project_id: String,
-    config: Option<QontinuiConfig>,
+    config: Option<ImportedConfig>,
     app_handle: AppHandle,
     state: State<'_, Arc<RAGState>>,
 ) -> Result<CommandResponse, String> {
@@ -753,7 +754,7 @@ pub async fn start_rag_processing(
 
 async fn start_rag_processing_impl(
     project_id: String,
-    config: Option<QontinuiConfig>,
+    config: Option<ImportedConfig>,
     app_handle: AppHandle,
     state: State<'_, Arc<RAGState>>,
 ) -> Result<CommandResponse, AppError> {
@@ -777,7 +778,7 @@ async fn start_rag_processing_impl(
             let images_path = storage.get_images_path(&project_id);
             std::fs::create_dir_all(&images_path)?;
 
-            for image in &cfg.images {
+            for image in &cfg.view().images {
                 let image_path = images_path.join(format!("{}.png", image.id));
                 if let Ok(image_data) =
                     base64::engine::general_purpose::STANDARD.decode(&image.data)
