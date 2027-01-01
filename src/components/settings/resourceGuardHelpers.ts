@@ -93,7 +93,7 @@ export function unsetConcurrencyText(suggestion: CiNodeHostSuggestion | null): s
         : sum < r.count
           ? `, raised from ${sum} (minimum 1)`
           : "";
-    return `Unset gives ${r.count} now, from coord's capacity model (${r.running_at_sample} running + ${r.slots_c1} free CI slots${capped}; static ceiling ${r.static_partition}).`;
+    return `Unset gives ${r.count} now, from the fleet service's capacity model (${r.running_at_sample} running + ${r.slots_c1} free CI slots${capped}; static ceiling ${r.static_partition}).`;
   }
   return `Unset gives ${r.count} now, the host suggestion — the capacity model did not answer: ${r.unknown_reason}.`;
 }

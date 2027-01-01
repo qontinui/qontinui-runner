@@ -641,7 +641,7 @@ export async function fetchRestoreSet(
       deferredByDrain:
         typeof reason === "string" && reason.length > 0
           ? reason
-          : "deferred by the coord device drain",
+          : "deferred while the fleet service has drained this device",
     };
   }
   const sessions = data?.sessions;

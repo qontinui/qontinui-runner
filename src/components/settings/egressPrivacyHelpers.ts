@@ -30,19 +30,19 @@ export const EGRESS_FLOWS = [
     id: "transcript_sync",
     label: "Transcript sync",
     description:
-      "AI session transcripts, tenant memory records and memory queries, sent to your coord tenant. Also needs your own AI content sync toggle.",
+      "AI session transcripts, tenant memory records and memory queries, sent to your tenant in the fleet service. Also needs your own AI content sync toggle.",
   },
   {
     id: "code_mirror",
     label: "Code mirror",
     description:
-      "Agent branches pushed to coord's git origin every few minutes. While it is off, that copy is not made, so work on this machine is not protected against loss.",
+      "Agent branches pushed to the fleet service's git server every few minutes. While it is off, that copy is not made, so work on this machine is not protected against loss.",
   },
   {
     id: "terminal_stream",
     label: "Terminal streaming",
     description:
-      "Raw terminal output sent to coord and through the web relay, remote terminal attach in either direction, and AI session output streamed live to the web and mobile consoles.",
+      "Raw terminal output sent to the fleet service and through the web relay, remote terminal attach in either direction, and AI session output streamed live to the web and mobile consoles.",
   },
   {
     id: "telemetry",
@@ -72,7 +72,7 @@ export const TENANT_POLICY_PATH = "/admin/coord/tenant-policy";
 export function describeEgressSource(source: string, decidedBy?: string | null): string {
   const origin =
     decidedBy === "deployment_profile"
-      ? "this deployment's default (self-hosted coord)"
+      ? "this deployment's default (self-hosted fleet service)"
       : decidedBy === "tenant_row"
         ? "set for this project in the web console"
         : decidedBy === "legacy_store"
@@ -80,15 +80,15 @@ export function describeEgressSource(source: string, decidedBy?: string | null):
           : null;
   switch (source) {
     case "coord":
-      return origin ?? "decided by coord";
+      return origin ?? "decided by the fleet service";
     case "persisted":
-      return `${origin ?? "decided by coord"} — last answer, coord has not answered since this start`;
+      return `${origin ?? "decided by the fleet service"} — last answer, the service has not answered since this start`;
     case "profile":
       return "this machine's profile default";
     case "product_default":
       return "product default";
     case "unknown":
-      return "unknown — coord has not answered for this project yet, so it is refused until it does";
+      return "unknown — the fleet service has not answered for this project yet, so it is refused until it does";
     default:
       return `unrecognised source "${source}"`;
   }

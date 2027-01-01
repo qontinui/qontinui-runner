@@ -131,7 +131,7 @@ describe("SessionInfoDropdown row titles on the value span", () => {
       [
         `Acting tenant: ${QONTINUI} (qontinui) — source credential`,
         `Bound tenants (4): ${MERYTS}, ${QONTINUI}, ${BAUHAUS}, ${PIZZERIA}`,
-        `Coord session row: ${QONTINUI} (as registered by this runner)`,
+        `Session record in the fleet service: ${QONTINUI} (as registered by this runner)`,
       ].join("\n"),
     );
   });

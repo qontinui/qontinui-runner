@@ -485,7 +485,7 @@ export function ResourceGuardSettings({ onLog }: ResourceGuardSettingsProps) {
     <div className="space-y-6">
       <SectionHeader
         title="Resource Guard"
-        description="Limits that protect this machine. The session limits warn (and can block) before a new terminal is spawned onto a box that is out of commit or out of OS threads; the CI-node floors decide whether coord may send this machine build work."
+        description="Limits that protect this machine. The session limits warn (and can block) before a new terminal is spawned onto a box that is out of commit or out of OS threads; the CI-node floors decide whether the fleet service may send this machine build work."
         icon={<ShieldAlert className="w-6 h-6" />}
       />
 
@@ -525,11 +525,11 @@ export function ResourceGuardSettings({ onLog }: ResourceGuardSettingsProps) {
 
         <div className="flex items-center justify-between">
           <div>
-            <h4 className="font-medium text-sm">Report stops to coord</h4>
+            <h4 className="font-medium text-sm">Report stops to the fleet service</h4>
             <p className="text-xs text-muted-foreground">
-              Each refusal or deferral is recorded in coord with this box&apos;s session count, CI
-              occupancy and limits at that moment. Numbers and fixed labels only — no paths,
-              commands or prompts.
+              Each refusal or deferral is recorded in the fleet service with this box&apos;s session
+              count, CI occupancy and limits at that moment. Numbers and fixed labels only — no
+              paths, commands or prompts.
             </p>
           </div>
           {reportStops === null ? (
@@ -767,11 +767,11 @@ export function ResourceGuardSettings({ onLog }: ResourceGuardSettingsProps) {
             but never given more blocking-pool headroom than the calibration box had, and never set
             below the built-in 256 / 400. <strong>Your value replaces that default</strong> — looser
             or tighter — within a lower clamp this machine can still spawn under and an upper bound
-            of {THREAD_CEILING_ABS_MAX}. Your tenant&apos;s fleet ceiling can only tighten (coord
-            publishes no thread column yet, so it is dormant today). The &quot;Enforced&quot; lines
-            are the runner&apos;s own numbers, with the term that decided each. The heavier of the
-            two lanes decides; on a tie the memory lane is the one quoted in the message, and the
-            other is still written to the log.
+            of {THREAD_CEILING_ABS_MAX}. Your tenant&apos;s fleet ceiling can only tighten (the
+            fleet service publishes no thread column yet, so it is dormant today). The
+            &quot;Enforced&quot; lines are the runner&apos;s own numbers, with the term that decided
+            each. The heavier of the two lanes decides; on a tie the memory lane is the one quoted
+            in the message, and the other is still written to the log.
           </p>
         </div>
       </div>
@@ -879,10 +879,10 @@ export function ResourceGuardSettings({ onLog }: ResourceGuardSettingsProps) {
               ) : null;
             })()}
           <p className="text-[10px] text-muted-foreground">
-            Also the build capacity this device advertises to coord. Unset follows coord&apos;s
-            capacity model when it answers, else the host suggestion; an explicit value always wins,
-            and &quot;Clear to unset&quot; returns to it. Range {MAX_CONCURRENT_BUILDS_MIN}-
-            {MAX_CONCURRENT_BUILDS_MAX}.
+            Also the build capacity this device advertises to the fleet service. Unset follows that
+            service&apos;s capacity model when it answers, else the host suggestion; an explicit
+            value always wins, and &quot;Clear to unset&quot; returns to it. Range{" "}
+            {MAX_CONCURRENT_BUILDS_MIN}-{MAX_CONCURRENT_BUILDS_MAX}.
           </p>
         </div>
 
@@ -933,10 +933,10 @@ export function ResourceGuardSettings({ onLog }: ResourceGuardSettingsProps) {
             className="w-full px-2.5 py-1.5 text-sm font-mono bg-muted/50 rounded-md outline-hidden focus:ring-1 focus:ring-primary/50 disabled:opacity-50"
           />
           <p className="text-[10px] text-muted-foreground">
-            One repo per line (or comma-separated). Either the coord <code>owner/name</code> slug or
+            One repo per line (or comma-separated). Either the full <code>owner/name</code> slug or
             the bare repo basename. <strong>Empty means nothing is runnable</strong>, even when
-            enabled, and <code>*</code> is refused — the same rule coord&apos;s remote configuration
-            door enforces.
+            enabled, and <code>*</code> is refused — the same rule the fleet service&apos;s remote
+            configuration door enforces.
           </p>
         </div>
       </div>

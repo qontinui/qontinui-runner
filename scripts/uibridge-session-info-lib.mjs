@@ -1902,8 +1902,8 @@ export const REDACTED_ATTR_VALUE = "[REDACTED]";
  *   the count and that names every bound tenant id; unmeasured → a line
  *   `Bound tenants: unknown — …`.
  * - `tenancy.coordRow.status == "registered"` → a line
- *   `Coord session row: <coordRow.tenantId> (…)`; `not_applicable` → the
- *   exact terminal-hosted line; `unknown` → `Coord session row: unknown — <reason>`.
+ *   `Session record in the fleet service: <coordRow.tenantId> (…)`; `not_applicable` → the
+ *   exact terminal-hosted line; `unknown` → `Session record in the fleet service: unknown — <reason>`.
  *
  * A session with no `tenancy.display` has no tenancy to compare the title
  * against (the span then titles itself with the row's absent-display text),
@@ -2004,14 +2004,14 @@ export function tenantRowTitleFindings({ title, tenancy, label }) {
   // --- coord session row ---------------------------------------------------
   // Mirrors the renderer's four arms (useSessionInfo.ts `tenantRowTitle`).
   const coordRow = tenancy?.coordRow ?? null;
-  const coordLine = lines.find((l) => l.startsWith("Coord session row: "));
+  const coordLine = lines.find((l) => l.startsWith("Session record in the fleet service: "));
   if (!coordLine) {
     findings.push({
       status: "FAIL",
-      detail: `${label}: the title has no 'Coord session row:' line`,
+      detail: `${label}: the title has no 'Session record in the fleet service:' line`,
     });
   } else if (!coordRow) {
-    const want = "Coord session row: unknown — runner predates the leg";
+    const want = "Session record in the fleet service: unknown — this runner does not report it";
     findings.push(
       coordLine === want
         ? {
@@ -2025,7 +2025,7 @@ export function tenantRowTitleFindings({ title, tenancy, label }) {
     );
   } else if (coordRow.status === "registered") {
     if (!coordRow.tenantId) {
-      const want = "Coord session row: ? (";
+      const want = "Session record in the fleet service: ? (";
       findings.push(
         coordLine.startsWith(want)
           ? {
@@ -2038,7 +2038,7 @@ export function tenantRowTitleFindings({ title, tenancy, label }) {
             },
       );
     } else {
-      const want = `Coord session row: ${coordRow.tenantId} (`;
+      const want = `Session record in the fleet service: ${coordRow.tenantId} (`;
       findings.push(
         coordLine.startsWith(want)
           ? { status: "PASS", detail: `${label}: coord row ${coordRow.tenantId}` }
@@ -2046,7 +2046,8 @@ export function tenantRowTitleFindings({ title, tenancy, label }) {
       );
     }
   } else if (coordRow.status === "not_applicable") {
-    const want = "Coord session row: terminal-hosted — its tenant is the data-plane leg above";
+    const want =
+      "Session record in the fleet service: terminal-hosted — its tenant is the data-plane leg above";
     findings.push(
       coordLine === want
         ? { status: "PASS", detail: `${label}: coord row terminal-hosted` }
@@ -2056,7 +2057,7 @@ export function tenantRowTitleFindings({ title, tenancy, label }) {
           },
     );
   } else {
-    const want = `Coord session row: unknown — ${coordRow.reason ?? "no reason given"}`;
+    const want = `Session record in the fleet service: unknown — ${coordRow.reason ?? "no reason given"}`;
     findings.push(
       coordLine === want
         ? {

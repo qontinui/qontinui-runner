@@ -198,7 +198,7 @@ export function repoTenantHint(answer: unknown, candidates: readonly string[]): 
       return {
         inferred: id,
         note: `repo: ${shortTenantId(id)} (not paired)`,
-        detail: `Repo ${text(a.repo)} belongs to tenant ${id}, which this device is not paired for — a session here would read another tenant's coord.`,
+        detail: `Repo ${text(a.repo)} belongs to tenant ${id}, which this device is not paired for — a session here would read another tenant's fleet data.`,
       };
     }
     case "no_repo":
@@ -325,7 +325,7 @@ export function SpawnTenantPicker({ cwd, className }: SpawnTenantPickerProps) {
       title={
         "Tenant for the NEXT session spawned from this page. " +
         '"device default" sends no tenant, and the runner uses this device\'s default. ' +
-        '"(repo)" marks the tenant coord associates with this repo — a hint; pick it to use it. ' +
+        '"(repo)" marks the tenant the fleet service associates with this repo — a hint; pick it to use it. ' +
         "A running session's tenant never changes."
       }
     >

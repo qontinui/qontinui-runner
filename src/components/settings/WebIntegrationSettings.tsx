@@ -596,14 +596,14 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
         coordSyncEnabled: newValue,
       });
       if (result?.success) {
-        onLog("success", `Coord session sync ${newValue ? "enabled" : "disabled"}`);
+        onLog("success", `Session metadata sync ${newValue ? "enabled" : "disabled"}`);
       } else {
-        onLog("error", "Failed to save coord session sync setting");
+        onLog("error", "Failed to save session metadata sync setting");
         setCoordSyncEnabled(!newValue);
       }
     } catch (err) {
       console.error("Failed to save coord sync setting:", err);
-      onLog("error", `Failed to save coord session sync setting: ${err}`);
+      onLog("error", `Failed to save session metadata sync setting: ${err}`);
       setCoordSyncEnabled(!newValue);
     } finally {
       setCoordSyncSaving(false);
@@ -1470,13 +1470,13 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
       <div className="space-y-4 rounded-lg bg-card/50 p-4">
         <label className="flex items-center justify-between cursor-pointer p-3 rounded-lg bg-muted/30 hover:bg-muted/50 transition-colors">
           <div className="space-y-1 pr-4">
-            <div className="text-sm font-medium">Coord sync — session metadata</div>
+            <div className="text-sm font-medium">Fleet sync — session metadata</div>
             <div className="text-sm text-muted-foreground">
               <strong className="font-medium text-foreground">On by default.</strong> Shares session
-              lifecycle info (provider, working directory, last command) with your coord tenant so a
-              session can be resumed or handed off from another machine. Recommended — no
-              conversation content leaves this machine. Off: this session can only be resumed on
-              this machine.
+              lifecycle info (provider, working directory, last command) with your tenant in the
+              fleet service so a session can be resumed or handed off from another machine.
+              Recommended — no conversation content leaves this machine. Off: this session can only
+              be resumed on this machine.
             </div>
           </div>
           {sessionMetadataSyncEnabled === null ? (
@@ -1524,13 +1524,13 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
       <div className="space-y-4 rounded-lg bg-card/50 p-4">
         <label className="flex items-center justify-between cursor-pointer p-3 rounded-lg bg-muted/30 hover:bg-muted/50 transition-colors">
           <div className="space-y-1 pr-4">
-            <div className="text-sm font-medium">Coord sync — AI content</div>
+            <div className="text-sm font-medium">Fleet sync — AI content</div>
             <div className="text-sm text-muted-foreground">
               <strong className="font-medium text-foreground">On by default.</strong> Syncs AI
               conversation transcripts and tenant agentic memory (task outcomes, reflection fixes)
-              to your coord tenant. Retained in the warm tier for ~7 days after the session closes,
-              then in a cold archive for 90 days. Off: no conversation or memory content leaves this
-              machine.
+              to your tenant in the fleet service. Retained in the warm tier for ~7 days after the
+              session closes, then in a cold archive for 90 days. Off: no conversation or memory
+              content leaves this machine.
             </div>
             <div className="text-[10px] text-muted-foreground">
               Secrets matching common credential patterns are redacted before upload —
@@ -1590,11 +1590,12 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
             <div className="text-sm font-medium">Share terminal output</div>
             <div className="text-sm text-muted-foreground">
               <strong className="font-medium text-foreground">On by default.</strong> Default for
-              new sessions: stream this session&apos;s terminal output to your coord tenant through
-              the same retention as AI content sync above (warm ~7 days after the session closes,
-              cold archive 90 days). Off: a new session&apos;s output stays local, whether or not AI
-              content sync is on. Existing sessions keep whatever they started with — this sets the
-              default for sessions started after the change, not a live switch on open ones.
+              new sessions: stream this session&apos;s terminal output to your tenant in the fleet
+              service through the same retention as AI content sync above (warm ~7 days after the
+              session closes, cold archive 90 days). Off: a new session&apos;s output stays local,
+              whether or not AI content sync is on. Existing sessions keep whatever they started
+              with — this sets the default for sessions started after the change, not a live switch
+              on open ones.
             </div>
           </div>
           {perfCapsLoadState !== "loaded" ? (
@@ -1703,7 +1704,8 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
             ) : (
               <p className="text-[10px] text-muted-foreground">
                 User-facing web frontend origin for sign-in links. Leave empty to derive it from the
-                Backend URL. Set this for split web/coord dev (e.g. web on :3001 vs API on :8000).
+                Backend URL. Set this when the web app and its API run apart in development (e.g.
+                web on :3001 vs API on :8000).
               </p>
             )}
           </div>

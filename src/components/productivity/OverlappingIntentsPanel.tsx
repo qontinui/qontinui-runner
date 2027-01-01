@@ -195,7 +195,7 @@ export function OverlappingIntentsPanel() {
             {view.error
               ? "The last read of overlapping intents failed, so whether any agents overlap right now is not known."
               : loading
-                ? "Reading overlapping intents from coord…"
+                ? "Reading overlapping intents from the fleet service…"
                 : "Overlapping intents have not been read yet."}
           </p>
           {view.error ? (
@@ -209,8 +209,9 @@ export function OverlappingIntentsPanel() {
           className="rounded-md border border-border/40 bg-muted/10 p-3 text-xs text-muted-foreground"
           data-ui-bridge-id="productivity.coord-overlapping-intents-empty"
         >
-          No overlapping agent intents detected. Agents declare paths at allocation; coord flags
-          pairs whose declared sets intersect. Empty here = no L2 contention right now.
+          No overlapping agent intents detected. Agents declare paths at allocation; the fleet
+          service flags pairs whose declared sets intersect. Empty here = no L2 contention right
+          now.
         </div>
       ) : (
         <ul className="flex flex-col gap-2">

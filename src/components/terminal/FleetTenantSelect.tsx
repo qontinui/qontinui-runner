@@ -182,7 +182,7 @@ export function FleetTenantSelect({
       onChange={(e) =>
         onChange(e.target.value === FLEET_TENANT_DEFAULT_VALUE ? null : e.target.value)
       }
-      title="Which tenant's fleet to read. coord shows only the sessions of the tenant whose credential this runner presents, so “all tenants” reads each bound tenant separately and merges the rows — each row keeps the tenant it was served under. Affects this view only — it does not change the default tenant for new sessions."
+      title="Which tenant's fleet to read. The fleet service shows only the sessions of the tenant whose credential this runner presents, so “all tenants” reads each bound tenant separately and merges the rows — each row keeps the tenant it was served under. Affects this view only — it does not change the default tenant for new sessions."
       className={className}
     >
       <option value={FLEET_TENANT_ALL_VALUE} title="One read per bound tenant, merged">

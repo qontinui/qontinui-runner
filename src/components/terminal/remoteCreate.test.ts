@@ -174,7 +174,7 @@ describe("describeRemoteCreateFailure", () => {
       createdTerminalId: "t-4",
     });
     expect(r.strandedTerminalId).toBe("t-4");
-    expect(r.remedy.join("\n")).toContain("coord session id");
+    expect(r.remedy.join("\n")).toContain("fleet session id");
   });
 
   /**

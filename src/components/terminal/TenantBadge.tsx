@@ -163,8 +163,8 @@ export function repoExpectedText(repo: TenancyRepoExpected | null | undefined): 
       where = `unknown (${repo.reason ?? "no reason given"})`;
   }
   const verdict = repo.verdict
-    ? ` — latest coord answer: ${repo.verdict}${repo.verdictDetail ? ` (${repo.verdictDetail})` : ""}`
-    : " — no coord answer compared yet";
+    ? ` — latest answer of the fleet service: ${repo.verdict}${repo.verdictDetail ? ` (${repo.verdictDetail})` : ""}`
+    : " — no answer of the fleet service compared yet";
   return `${named}${where}${verdict}`;
 }
 
@@ -172,7 +172,7 @@ export function repoExpectedText(repo: TenancyRepoExpected | null | undefined): 
  * resume-probe answer named it. Pure. */
 function coordRowText(tenancy: SessionTenancy): string {
   const row = tenancy.coordRow;
-  if (!row) return "unknown (this runner does not report the coord-row leg)";
+  if (!row) return "unknown (this runner does not report the fleet's session record)";
   if (row.status === "registered") {
     return `${row.tenantId ?? "?"} (${coordRowSourceText(row.source)})`;
   }
@@ -260,11 +260,11 @@ export function tenantBadgeLabel(
             })`)
       }`,
       `Runner writes: ${tenancy.dataPlane.tenantId ?? tenancy.dataPlane.status}`,
-      `coord-mcp writes (memory, prompt documents, gates): ${
+      `Writes through its fleet tools (memory, prompt documents, gates): ${
         credential ?? `unknown (${tenancy.credential.reason ?? "no reason given"})`
       }`,
       `Repo in the working directory belongs to: ${repoExpectedText(tenancy.repoExpected)}`,
-      `Coord session row: ${coordRowText(tenancy)}`,
+      `Session record in the fleet service: ${coordRowText(tenancy)}`,
     ];
     // Membership is the display's acting tenant's, so the line says which leg.
     const boundText = badgeBoundSetText(display, display?.tenantId);
@@ -283,7 +283,7 @@ export function tenantBadgeLabel(
   if (!stamped && resolvedActing && display) {
     const how =
       display.source === "credential"
-        ? "via its coord credential"
+        ? "via its fleet credential"
         : display.source === "credential_default_slot"
           ? "via its default-slot credential (the device default binding)"
           : display.source === "data_plane_device"
@@ -295,7 +295,7 @@ export function tenantBadgeLabel(
     // one: the coord-mcp writes' tenant is unknown, so the chip says so.
     const unknownCredential =
       credentialUnknown && tenancy
-        ? ` The tenant its coord-mcp writes go to is UNKNOWN (${
+        ? ` The tenant its fleet tools write to is UNKNOWN (${
             tenancy.credential.reason ?? display.reason ?? "no reason given"
           }).`
         : "";
@@ -321,7 +321,7 @@ export function tenantBadgeLabel(
       text: `${stem(acting)}?`,
       title:
         `This session was spawned for tenant ${acting}, but the tenant its ` +
-        `coord-mcp writes go to is UNKNOWN (${tenancy.credential.reason ?? "no reason given"}).` +
+        `fleet tools write to is UNKNOWN (${tenancy.credential.reason ?? "no reason given"}).` +
         `${boundSetClause(display, acting)} ${fixed}`,
       diverged: false,
       credentialUnknown: true,
@@ -332,7 +332,7 @@ export function tenantBadgeLabel(
   // half says so rather than lending the plain label a confirmation.
   const unconfirmed =
     tenancy && tenancy.divergence === "unknown"
-      ? ` Whether its coord-mcp writes go to the same tenant could not be compared.`
+      ? ` Whether its fleet tools write to the same tenant could not be compared.`
       : "";
   const repoLine = tenancy
     ? ` Repo in the working directory belongs to: ${repoExpectedText(tenancy.repoExpected)}.`

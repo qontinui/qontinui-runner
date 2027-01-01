@@ -97,7 +97,7 @@ export function drainBannerModel(s: CoordDrainSnapshot | null): DrainBannerModel
     return {
       kind: "drained",
       status: "warning",
-      heading: "Runner drained by coord — autonomous spawns deferred",
+      heading: "The fleet service drained this runner — autonomous spawns deferred",
       detail: parts.length > 0 ? parts.join(" · ") : null,
       deferredLabel: deferredLabel(s.deferredCount, s.deferredCapped ?? false),
       // Lifting the drain does not lift a closing dispatch role, so do not
@@ -132,7 +132,7 @@ export function drainBannerModel(s: CoordDrainSnapshot | null): DrainBannerModel
       // not re-served since, says so rather than reading as fresh.
       detail:
         s.dispatchRoleSource === "persisted"
-          ? `as coord last served it${
+          ? `as the fleet service last gave it${
               s.dispatchRoleObservedAt ? ` (${formatUntil(s.dispatchRoleObservedAt)})` : ""
             }, before this runner started — not re-confirmed yet`
           : null,
@@ -149,7 +149,8 @@ export function drainBannerModel(s: CoordDrainSnapshot | null): DrainBannerModel
       kind: "unknown",
       status: "error",
       heading: ROLE_UNKNOWN_HEADING,
-      detail: "coord has not served this machine's dispatch role since the runner started",
+      detail:
+        "The fleet service has not given this machine's dispatch role since the runner started",
       deferredLabel: deferredLabel(s.deferredCount, s.deferredCapped ?? false),
       restoreNote: RESTORE_NOTE,
       episodeKey: "role_unknown",

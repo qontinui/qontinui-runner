@@ -1073,7 +1073,7 @@ describe("fleetEmptyReadMessage — three facts and two scopes, never merged", (
 
   it("blames the filters only when coord actually had some", () => {
     const r = fleetEmptyReadMessage(FILTERED, "", TENANT, COMPLETE);
-    expect(r.message).toMatch(/what coord returned for them/i);
+    expect(r.message).toMatch(/what the fleet service returned for them/i);
     expect(r.offerClear).toBe(true);
   });
 
@@ -1086,10 +1086,10 @@ describe("fleetEmptyReadMessage — three facts and two scopes, never merged", (
   it("clears the text box of suspicion instead of blaming it", () => {
     const r = fleetEmptyReadMessage(DEFAULT_FLEET_SERVER_FILTER, "foo", TENANT, COMPLETE);
     expect(r.message).toBe(
-      `No open sessions in tenant ${TENANT}. Your text filter is not sent to coord, ` +
+      `No open sessions in tenant ${TENANT}. Your text filter is not sent to the fleet service, ` +
         `so it is not what emptied this list.`,
     );
-    expect(r.message).not.toMatch(/what coord returned for them/i);
+    expect(r.message).not.toMatch(/what the fleet service returned for them/i);
     expect(r.offerClear).toBe(true);
   });
 
@@ -1149,7 +1149,7 @@ describe("fleetEmptyReadMessage — three facts and two scopes, never merged", (
     // branch therefore says WHICH scope it could not name.
     for (const t of [null, "", "   "]) {
       expect(fleetEmptyReadMessage(DEFAULT_FLEET_SERVER_FILTER, "", t, COMPLETE).message).toBe(
-        "No open sessions in an unnamed tenant. coord's response did not name the tenant this " +
+        "No open sessions in an unnamed tenant. The fleet service's answer did not name the tenant this " +
           "read covered.",
       );
       // ORDER: the note follows the sentence carrying the scope, not the end
@@ -1157,13 +1157,13 @@ describe("fleetEmptyReadMessage — three facts and two scopes, never merged", (
       // the filtered branch "that tenant" attached to `an empty tenant` in the
       // sentence before it, so the message said the opposite of what it meant.
       expect(fleetEmptyReadMessage(DEFAULT_FLEET_SERVER_FILTER, "foo", t, COMPLETE).message).toBe(
-        "No open sessions in an unnamed tenant. coord's response did not name the tenant this " +
-          "read covered. Your text filter is not sent to coord, so it is not what emptied " +
+        "No open sessions in an unnamed tenant. The fleet service's answer did not name the tenant this " +
+          "read covered. Your text filter is not sent to the fleet service, so it is not what emptied " +
           "this list.",
       );
       expect(fleetEmptyReadMessage(FILTERED, "", t, COMPLETE).message).toBe(
-        "These filters matched no session in an unnamed tenant. coord's response did not name " +
-          "the tenant this read covered. This is what coord returned for them — not " +
+        "These filters matched no session in an unnamed tenant. The fleet service's answer did not name " +
+          "the tenant this read covered. This is what the fleet service returned for them — not " +
           "necessarily an empty tenant.",
       );
     }
@@ -1177,7 +1177,7 @@ describe("fleetEmptyReadMessage — three facts and two scopes, never merged", (
     // session in <long scope> matches these filters" puts a verb-ending
     // modifier between the subject and its own verb.
     expect(r.message).toBe(
-      `These filters matched no session in tenant ${TENANT}. This is what coord returned for ` +
+      `These filters matched no session in tenant ${TENANT}. This is what the fleet service returned for ` +
         `them — not necessarily an empty tenant.`,
     );
   });
@@ -1225,7 +1225,7 @@ describe("fleetEmptyReadMessage — three facts and two scopes, never merged", (
   // anyone can see today.
 
   it("scopes the HEAD when completeness is unconfirmed — never asserts then retracts", () => {
-    // The defect this shape avoids: "No open sessions in tenant X. coord has
+    // The defect this shape avoids: "No open sessions in tenant X. The fleet service has
     // not confirmed this is the whole list." asserts the tenant claim and then
     // withdraws it, and a reader who stops at the full stop has been told
     // something false. So the head itself is narrowed, and the trailing clause
@@ -1233,12 +1233,12 @@ describe("fleetEmptyReadMessage — three facts and two scopes, never merged", (
     // `fleetFilteredOutMessage` already uses.
     const r = fleetEmptyReadMessage(DEFAULT_FLEET_SERVER_FILTER, "", TENANT);
     expect(r.message).toBe(
-      `No open sessions in what has been read so far from tenant ${TENANT}. coord has not ` +
+      `No open sessions in what has been read so far from tenant ${TENANT}. The fleet service has not ` +
         `confirmed this is the whole list.`,
     );
     for (const [server, text] of BRANCHES) {
       const m = fleetEmptyReadMessage(server, text, TENANT).message;
-      expect(m).toMatch(/coord has not confirmed this is the whole list\./);
+      expect(m).toMatch(/The fleet service has not confirmed this is the whole list\./);
       // The unqualified claim must not appear as a standalone sentence.
       expect(m).not.toMatch(
         new RegExp(`(^|\\s)No (open sessions|session) in tenant ${TENANT}[.\\s]`),
@@ -1272,8 +1272,8 @@ describe("fleetEmptyReadMessage — three facts and two scopes, never merged", (
     // Asserted whole rather than by fragment, so swapping the two trailing
     // clauses cannot stay green.
     expect(fleetEmptyReadMessage(DEFAULT_FLEET_SERVER_FILTER, "", null).message).toBe(
-      "No open sessions in what has been read so far from an unnamed tenant. coord's response " +
-        "did not name the tenant this read covered. coord has not confirmed this is the " +
+      "No open sessions in what has been read so far from an unnamed tenant. The fleet service's answer " +
+        "did not name the tenant this read covered. The fleet service has not confirmed this is the " +
         "whole list.",
     );
   });
@@ -1312,13 +1312,13 @@ describe("fleetFilteredOutMessage under a walk — 'not loaded' is not 'not ther
     // at the ceiling. With a cursor it is not: the way to widen what the box
     // sees is one click away, and saying so is what keeps it true.
     const msg = fleetFilteredOutMessage(100, 0, "zzz", true);
-    expect(msg).toMatch(/coord has more/i);
+    expect(msg).toMatch(/the fleet service has more/i);
     expect(msg).toMatch(/load another page/i);
   });
 
   it("does NOT promise a next page when coord said there is none", () => {
     const msg = fleetFilteredOutMessage(100, 0, "zzz", false);
-    expect(msg).not.toMatch(/coord has more/i);
+    expect(msg).not.toMatch(/the fleet service has more/i);
     expect(msg).toMatch(/filters only those/i);
   });
 });

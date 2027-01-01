@@ -305,8 +305,8 @@ function ReviewTab(): React.JSX.Element {
         <div>
           <h2 className="text-base font-semibold text-text-primary">Helper answers</h2>
           <p className="mt-1 text-sm text-text-muted">
-            Verdicts your helpers submitted for tasks this runner emitted. The runner polls coord
-            every minute while emission is enabled; answers also feed the reflection agent
+            Verdicts your helpers submitted for tasks this runner emitted. The runner asks the fleet
+            service every minute while emission is enabled; answers also feed the reflection agent
             automatically.
           </p>
         </div>

@@ -171,9 +171,9 @@ export const PERF_CAP_FIELDS: readonly PerfCapField[] = [
   {
     key: "share_terminal_output",
     type: "boolean",
-    label: "Share terminal output with coord",
+    label: "Share terminal output with the fleet service",
     description:
-      "Declares Intent.share_output on terminal sessions mirrored into coord. This is a configuration and privacy choice, not a performance one — no per-terminal output pipe exists either way. Applies to terminals opened after the save.",
+      "Declares Intent.share_output on terminal sessions mirrored into the fleet service. This is a configuration and privacy choice, not a performance one — no per-terminal output pipe exists either way. Applies to terminals opened after the save.",
   },
   {
     key: "redact_terminal_secrets",

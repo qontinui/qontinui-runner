@@ -151,7 +151,7 @@ describe("drainBannerModel", () => {
       }),
     );
     expect(m?.status).toBe("warning");
-    expect(m?.heading).toMatch(/drained by coord/);
+    expect(m?.heading).toMatch(/The fleet service drained this runner/);
     expect(m?.detail).toMatch(/^until .+ · rebuild runner$/);
     expect(m?.deferredLabel).toBe("3 deferred work items");
   });

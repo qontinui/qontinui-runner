@@ -116,14 +116,14 @@ function describeFinish(raw: unknown): Pick<BulkItemResult, "state" | "detail"> 
   const changed = r.data?.changed;
   const head = changed === "none" ? "Already marked finished" : "Marked finished";
   const coord = r.data?.coord;
-  if (coord?.queued === true) return { state: "done", detail: `${head} · coord told` };
+  if (coord?.queued === true) return { state: "done", detail: `${head} · fleet told` };
   if (coord?.queued === false) {
     return {
       state: "done",
-      detail: `${head} · local only, coord not told (${coord.reason ?? "no reason given"})`,
+      detail: `${head} · local only, fleet not told (${coord.reason ?? "no reason given"})`,
     };
   }
-  return { state: "done", detail: `${head} · whether coord was told is unknown` };
+  return { state: "done", detail: `${head} · whether the fleet was told is unknown` };
 }
 
 /** Mark each item's work finished; one call per session, all at once. */

@@ -51,7 +51,7 @@ export function bearerFromDeviceToken(
   }
   if (args.tenantId) {
     throw new UnpairedError(
-      `This runner holds no usable coord credential for tenant ${args.tenantId}. ` +
+      `This runner holds no usable fleet credential for tenant ${args.tenantId}. ` +
         "Pair this device for that tenant, or switch the default tenant under Settings → Account.",
     );
   }

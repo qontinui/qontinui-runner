@@ -641,24 +641,24 @@ export function planScanStatusLabel(active: boolean, scanRoots: number | null): 
  */
 export function planScanStatusNote(resolved: ResolvedPaths): string {
   if (!resolved.plan_tier_active) {
-    return "No device-wide plans directory is in effect, so nothing is scanned and no work units reach coord. Set one below to turn the tier on.";
+    return "No device-wide plans directory is in effect, so nothing is scanned and no work units reach the fleet service. Set one below to turn the tier on.";
   }
   const scanning = "The adapter is scanning the device-wide plans directory";
   const posture = resolved.plan_work_unit_posture;
   switch (posture?.state) {
     case "write":
-      return `${scanning} and pushing work units to coord.`;
+      return `${scanning} and pushing work units to the fleet service.`;
     case "withheld_multi_bound": {
       const bound =
         posture.tenants === undefined ? "more than one tenant" : `${posture.tenants} tenants`;
-      return `${scanning}, but pushes no work units to coord: this device is bound to ${bound} and a plan's owning tenant cannot be resolved here, so the adapter withholds them rather than filing them under the wrong one. A session can still register its own plan's work unit.`;
+      return `${scanning}, but pushes no work units to the fleet service: this device is bound to ${bound} and a plan's owning tenant cannot be resolved here, so the adapter withholds them rather than filing them under the wrong one. A session can still register its own plan's work unit.`;
     }
     case "withheld_bindings_unknown":
-      return `${scanning}, but pushes no work units to coord: coord's record of this device's tenant bindings is missing or stale, so the adapter withholds them rather than assume one tenant. Only the primary runner's heartbeat writes that record; a secondary or temporary runner never has one.`;
+      return `${scanning}, but pushes no work units to the fleet service: its record of this device's tenant bindings is missing or stale, so the adapter withholds them rather than assume one tenant. Only the primary runner's heartbeat writes that record; a secondary or temporary runner never has one.`;
     default:
       // Past tense only: on a runner whose adapter never started (no coord base
       // resolves) no cycle is coming, so promising one would be false.
-      return `${scanning}, but has not completed a scan cycle since the runner started, so whether it pushes work units to coord is unknown.`;
+      return `${scanning}, but has not completed a scan cycle since the runner started, so whether it pushes work units to the fleet service is unknown.`;
   }
 }
 

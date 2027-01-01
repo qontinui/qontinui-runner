@@ -50,7 +50,7 @@ const UNKNOWN_REASON_TEXT: Record<string, string> = {
   stale: "last measurement is stale",
   held_by_other_source: "held by another device",
   target_unreachable: "target unreachable",
-  events_unreadable: "coord could not read its observations",
+  events_unreadable: "the fleet service could not read its observations",
   target_predates_input_ack: "target predates input acknowledgements",
 };
 

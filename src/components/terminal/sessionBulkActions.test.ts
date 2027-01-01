@@ -565,8 +565,8 @@ describe("bulkMarkFinished", () => {
       "done",
       "not-done",
     ]);
-    expect(results[0].detail).toBe("Marked finished · coord told");
-    expect(results[4].detail).toContain("local only, coord not told (offline)");
+    expect(results[0].detail).toBe("Marked finished · fleet told");
+    expect(results[4].detail).toContain("local only, fleet not told (offline)");
     expect(results[5].detail).toContain("no Claude session id");
     expect(setFinished).toHaveBeenCalledTimes(5);
   });

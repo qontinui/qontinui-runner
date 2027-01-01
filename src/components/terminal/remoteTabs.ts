@@ -124,14 +124,15 @@ export function attachButtonState(
   if (!s.deviceId?.trim()) {
     return {
       disabled: true,
-      reason: "coord did not report which device this session runs on — cannot address it.",
+      reason:
+        "The fleet service did not report which device this session runs on — cannot address it.",
     };
   }
   if (deviceIdentityColumnsPresent === false) {
     return {
       disabled: true,
       reason:
-        "coord could not read device identity for this read — the device id is unknown, not confirmed. Refresh and try again.",
+        "The fleet service could not read device identity for this read — the device id is unknown, not confirmed. Refresh and try again.",
     };
   }
   return { disabled: false, reason: null };
@@ -192,7 +193,7 @@ export function remoteBadgeLabel(
     text: label,
     title:
       `Remote tab — this session runs on device ${remote.deviceId} ` +
-      `(coord session ${remote.sessionId}). Closing this tab detaches; it does not end the session.`,
+      `(fleet session ${remote.sessionId}). Closing this tab detaches; it does not end the session.`,
   };
 }
 

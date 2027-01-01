@@ -188,7 +188,7 @@ export const REASON_LABEL: Record<SkipReason, string> = {
   "undeclared-not-removable": "undeclared",
   "landed-idle-not-removable": "idle, keep-only",
   "not-cleared": "not cleared",
-  "coord-unreachable": "coord offline",
+  "coord-unreachable": "fleet service unreachable",
   absent: "gone",
   "not-reapable": "not reapable",
   "sibling-busy": "sibling busy",
