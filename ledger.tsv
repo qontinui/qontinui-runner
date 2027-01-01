@@ -2,3 +2,4 @@
 # time	event	batch	stem	from	to	review_id	banner	tip	extra
 2027-01-01T10:35:46Z	open	1						ee2552671ec23ac7085869b039e862dbbceb39dc	base=main
 2027-01-01T10:35:54Z	acquire	1	2027-01-01-session-run-records-count-each-run-once-and-lose-no-end					ee2552671ec23ac7085869b039e862dbbceb39dc	session=f2d8eb86-d5ef-46f8-964e-2431af3d8474 device=bcf4751a worktree=/data/qontinui/agent-worktrees/01a2d0d0-eaaa-7792-8750-15f6a7beb778/qontinui-runner
+2027-01-01T13:10:52Z	evict	1	2027-01-01-session-run-records-count-each-run-once-and-lose-no-end	ee2552671ec23ac7085869b039e862dbbceb39dc	b5d96444143382f2f316412092183402760ec17f			ee2552671ec23ac7085869b039e862dbbceb39dc	ref=lane-evict/2027-01-01-session-run-records-count-each-run-once-and-lose-no-end/f2d8eb86 evicted_session=f2d8eb86-d5ef-46f8-964e-2431af3d8474 left_on=none device=bcf4751a worktree=/data/qontinui/agent-worktrees/01a2d0d0-eaaa-7792-8750-15f6a7beb778/qontinui-runner
