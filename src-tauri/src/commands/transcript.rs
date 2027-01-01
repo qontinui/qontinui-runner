@@ -8,6 +8,7 @@ use crate::commands::CommandResponse;
 use crate::terminal::transcript;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -43,7 +44,84 @@ fn collect_workspace_project_paths() -> Vec<String> {
     paths
 }
 
-/// Collect all transcript sessions across all project paths and config dirs, deduplicated.
+/// What a scan of all projects covers: [`collect_workspace_project_paths`] and
+/// the folders agent worktrees are made in. Those folders are paths of the scan
+/// too, so its cache entry never answers for a scan of one project.
+fn all_projects() -> (Vec<String>, Vec<PathBuf>) {
+    let mut paths = collect_workspace_project_paths();
+    let roots: Vec<PathBuf> = crate::claude_session::trust_gate::agent_worktree_roots()
+        .into_iter()
+        .map(|(_, root)| root)
+        .collect();
+    for root in &roots {
+        let root = root.to_string_lossy().into_owned();
+        if !paths.contains(&root) {
+            paths.push(root);
+        }
+    }
+    (paths, roots)
+}
+
+/// The paths worktrees of `root` are known by: `root` as given and resolved, and
+/// the folder on another volume its entries link to. An allocation is placed
+/// there as `<root>/<id>` -> `<volume>/<id>`, and a session started in it may
+/// name either. One link answers for all: this lists `root` once and looks at no
+/// other worktree. When the last link is gone, so is the volume's spelling.
+fn worktree_root_spellings(root: &Path) -> Vec<PathBuf> {
+    let mut spellings = vec![root.to_path_buf()];
+    let resolved = std::fs::canonicalize(root)
+        .ok()
+        .map(|p| qontinui_runner_lib::instance_env::strip_verbatim_prefix(&p));
+    let volume = std::fs::read_dir(root).ok().and_then(|entries| {
+        entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_symlink()))
+            .filter_map(|entry| Some((entry.file_name(), std::fs::read_link(entry.path()).ok()?)))
+            .find(|(name, target)| {
+                target.is_absolute() && target.file_name() == Some(name.as_os_str())
+            })
+            .and_then(|(_, target)| target.parent().map(Path::to_path_buf))
+    });
+    for other in [resolved, volume].into_iter().flatten() {
+        if !spellings.contains(&other) {
+            spellings.push(other);
+        }
+    }
+    spellings
+}
+
+/// The project folders of worktrees beneath `roots`, as `(index into config_dirs,
+/// worktree path)`. Matched against the folder names the scan already holds, so a
+/// worktree that was removed is found too; then the path each folder recorded
+/// decides, because `<root>-old/x` has a name that begins the same way. A folder
+/// that recorded no path is left out.
+fn worktree_projects(
+    roots: &[PathBuf],
+    config_dirs: &[PathBuf],
+    indexes: &[transcript::ProjectsIndex],
+) -> Vec<(usize, String)> {
+    let roots: Vec<PathBuf> = roots
+        .iter()
+        .flat_map(|root| worktree_root_spellings(root))
+        .collect();
+    let mut found = Vec::new();
+    for (dir_idx, (dir, index)) in config_dirs.iter().zip(indexes).enumerate() {
+        for folder in transcript::folders_beneath(&roots, index) {
+            let Some(path) = transcript::recorded_project_path(dir, folder) else {
+                continue;
+            };
+            if roots.iter().any(|root| {
+                crate::claude_session::trust_gate::unresolved_within(Path::new(&path), root)
+            }) {
+                found.push((dir_idx, path));
+            }
+        }
+    }
+    found
+}
+
+/// Collect all transcript sessions across all project paths, the worktrees beneath
+/// `worktree_roots`, and all config dirs, deduplicated.
 ///
 /// Reads each config dir's `projects/` ONCE ([`transcript::ProjectsIndex`])
 /// and probes only the `(project, config dir)` pairs the index cannot rule out
@@ -53,6 +131,7 @@ fn collect_workspace_project_paths() -> Vec<String> {
 /// Logs exactly one aggregate `transcript scan:` line per scan.
 fn collect_all_sessions(
     project_paths: &[String],
+    worktree_roots: &[PathBuf],
     config_dirs: &[std::path::PathBuf],
 ) -> Vec<transcript::TranscriptSession> {
     let started = Instant::now();
@@ -66,14 +145,20 @@ fn collect_all_sessions(
         }
     }
     let selection = transcript::select_pairs(project_paths, &indexes);
+    let worktrees = worktree_projects(worktree_roots, config_dirs, &indexes);
 
     let mut all_sessions = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
 
     // `select_pairs` emits project-major, config-dir-minor — the order the
     // exhaustive loop used — so dedup still keeps the same first copy.
-    for &(path_idx, dir_idx) in &selection.pairs {
-        let (project, dir) = (&project_paths[path_idx], &config_dirs[dir_idx]);
+    let projects = selection
+        .pairs
+        .iter()
+        .map(|&(path_idx, dir_idx)| (&project_paths[path_idx], dir_idx))
+        .chain(worktrees.iter().map(|(dir_idx, path)| (path, *dir_idx)));
+    for (project, dir_idx) in projects {
+        let dir = &config_dirs[dir_idx];
         match transcript::list_sessions(dir, project) {
             Ok(sessions) => {
                 for session in sessions {
@@ -104,6 +189,7 @@ fn collect_all_sessions(
             absent,
             unreadable,
             &selection,
+            worktrees.len(),
             all_sessions.len(),
             started.elapsed(),
         )
@@ -113,19 +199,22 @@ fn collect_all_sessions(
 
 /// The one aggregate line a transcript scan logs. Pure, so its wording is
 /// pinned by a test.
+#[allow(clippy::too_many_arguments)]
 fn scan_summary_line(
     project_paths: usize,
     config_dirs: usize,
     absent: usize,
     unreadable: usize,
     selection: &transcript::PairSelection,
+    worktrees: usize,
     sessions: usize,
     elapsed: Duration,
 ) -> String {
     format!(
         "transcript scan: {project_paths} project paths x {config_dirs} config dirs \
          ({absent} without projects/, {unreadable} unreadable) — probed {} pairs \
-         ({} unreadable-dir, {} long-name), skipped {}, {sessions} sessions, {} ms",
+         ({} unreadable-dir, {} long-name), skipped {}, {worktrees} worktree folders, \
+         {sessions} sessions, {} ms",
         selection.pairs.len(),
         selection.probed_unreadable,
         selection.probed_long_name,
@@ -586,12 +675,13 @@ async fn await_scan(mut rx: broadcast::Receiver<ScanResult>) -> Vec<transcript::
 /// blocking filesystem work moved onto a private OS thread.
 async fn collect_all_sessions_cached(
     project_paths: &[String],
+    worktree_roots: Vec<PathBuf>,
     config_dirs: &[std::path::PathBuf],
 ) -> Vec<transcript::TranscriptSession> {
     let paths = project_paths.to_vec();
     let dirs = config_dirs.to_vec();
     collect_all_sessions_cached_with(project_paths, config_dirs, move || {
-        collect_all_sessions(&paths, &dirs)
+        collect_all_sessions(&paths, &worktree_roots, &dirs)
     })
     .await
 }
@@ -719,14 +809,15 @@ where
 ///
 /// When `all_projects` is true, scans the workspace root **and** all immediate
 /// child directories (the individual repos in the monorepo) so sessions started
-/// from subdirectories are visible too.
+/// from subdirectories are visible too, and every agent worktree, removed ones
+/// included.
 #[tauri::command]
 pub async fn transcript_list_sessions(
     project_path: Option<String>,
     all_projects: Option<bool>,
 ) -> Result<CommandResponse, String> {
-    let project_paths: Vec<String> = if all_projects.unwrap_or(true) {
-        collect_workspace_project_paths()
+    let (project_paths, worktree_roots) = if all_projects.unwrap_or(true) {
+        self::all_projects()
     } else {
         let project = project_path.unwrap_or_else(|| {
             crate::mcp::shared::get_workspace_paths_internal()
@@ -740,7 +831,7 @@ pub async fn transcript_list_sessions(
                 data: None,
             });
         }
-        vec![project]
+        (vec![project], Vec::new())
     };
 
     let config_dirs =
@@ -761,7 +852,7 @@ pub async fn transcript_list_sessions(
     let all_sessions = if config_dirs.is_empty() {
         Vec::new()
     } else {
-        collect_all_sessions_cached(&project_paths, &config_dirs).await
+        collect_all_sessions_cached(&project_paths, worktree_roots, &config_dirs).await
     };
 
     // Phase 5.1 of the UI Bridge discoverability/effectiveness plan:
@@ -966,7 +1057,7 @@ pub async fn transcript_get_latest(
 pub async fn transcript_session_digests(
     session_ids: Vec<String>,
 ) -> Result<CommandResponse, String> {
-    let project_paths = collect_workspace_project_paths();
+    let (project_paths, worktree_roots) = all_projects();
     let config_dirs =
         transcript::find_transcript_config_dirs(&qontinui_runner_lib::cli_profile::claude::PROFILE);
     if config_dirs.is_empty() {
@@ -981,7 +1072,8 @@ pub async fn transcript_session_digests(
     // this runs once per tab ON MOUNT, so six tabs previously meant six more
     // full scans stacked on top of the poll bursts during startup — the
     // busiest moment the runner has.
-    let all_sessions = collect_all_sessions_cached(&project_paths, &config_dirs).await;
+    let all_sessions =
+        collect_all_sessions_cached(&project_paths, worktree_roots, &config_dirs).await;
     let requested = sessions_by_id(all_sessions, &session_ids);
 
     // Digest computation reads the TAIL OF EVERY requested session file, so it
@@ -2365,7 +2457,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let (paths, dirs) = scan_fixture(temp.path(), n, &[3, 7]);
             let (sessions, logged) = capture_at(tracing::Level::TRACE, || {
-                collect_all_sessions(&paths, &dirs)
+                collect_all_sessions(&paths, &[], &dirs)
             });
             assert!(sessions.is_empty(), "the fixture holds no transcripts");
 
@@ -2411,6 +2503,76 @@ mod tests {
         );
     }
 
+    /// A transcript in the project folder of `cwd` that records `recorded`.
+    fn write_transcript(config_dir: &Path, cwd: &str, recorded: &str, id: &str) {
+        let file = transcript::session_transcript_path(config_dir, cwd, id);
+        std::fs::create_dir_all(file.parent().expect("a project dir")).unwrap();
+        let record = serde_json::json!({
+            "type": "user", "uuid": "u1", "cwd": recorded,
+            "timestamp": "2026-01-01T00:00:00Z",
+            "message": {"role": "user", "content": "hello"},
+        });
+        std::fs::write(file, record.to_string()).unwrap();
+    }
+
+    /// `(session id, project path)` of every listed session, sorted.
+    fn listed(roots: &[PathBuf], config_dirs: &[PathBuf]) -> Vec<(String, String)> {
+        let mut listed: Vec<(String, String)> = collect_all_sessions(&[], roots, config_dirs)
+            .into_iter()
+            .map(|s| (s.session_id, s.project_path))
+            .collect();
+        listed.sort();
+        listed
+    }
+
+    #[test]
+    fn a_session_in_a_worktree_is_listed_after_the_worktree_was_removed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("agent-worktrees");
+        // Neither the worktree nor its root is on the disk.
+        let worktree = root.join("0a1b").join("repo.x").display().to_string();
+        let (a, b) = (temp.path().join("cfg-a"), temp.path().join("cfg-b"));
+        write_transcript(&a, &worktree, &worktree, "s-1");
+        write_transcript(&b, &worktree, &worktree, "s-2");
+        assert_eq!(
+            listed(&[root], &[a, b]),
+            [
+                ("s-1".to_string(), worktree.clone()),
+                ("s-2".to_string(), worktree)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_folder_beside_the_worktree_root_is_not_taken_for_a_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("agent-worktrees");
+        let cfg = temp.path().join("cfg");
+        let neighbour = temp.path().join("agent-worktrees-old").join("x");
+        let neighbour = neighbour.display().to_string();
+        write_transcript(&cfg, &neighbour, &neighbour, "s-old");
+        // The folder name reads as a worktree; what it recorded is elsewhere.
+        let unproven = root.join("y").display().to_string();
+        write_transcript(&cfg, &unproven, "/somewhere/else", "s-unproven");
+        assert!(listed(&[root], &[cfg]).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_worktree_named_by_the_volume_it_is_placed_on_is_listed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws").join("agent-worktrees");
+        let volume = temp.path().join("data").join("trees");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(volume.join("id-1")).unwrap();
+        std::os::unix::fs::symlink(volume.join("id-1"), root.join("id-1")).unwrap();
+        let cfg = temp.path().join("cfg");
+        // Another worktree of that volume, already removed.
+        let removed = volume.join("id-2").display().to_string();
+        write_transcript(&cfg, &removed, &removed, "s-1");
+        assert_eq!(listed(&[root], &[cfg]), [("s-1".to_string(), removed)]);
+    }
+
     /// Entered through `get_latest_session_id` — a periodic caller that still
     /// reaches `list_sessions`' miss branch (its no-`.claude.json` fallback),
     /// so this observes the demotion where that population enters.
@@ -2447,9 +2609,9 @@ mod tests {
             probed_long_name: 0,
         };
         assert_eq!(
-            scan_summary_line(744, 18, 3, 0, &selection, 57, Duration::from_millis(42)),
+            scan_summary_line(744, 18, 3, 0, &selection, 9, 57, Duration::from_millis(42)),
             "transcript scan: 744 project paths x 18 config dirs (3 without projects/, 0 unreadable) \
-             — probed 2 pairs (0 unreadable-dir, 0 long-name), skipped 13390, 57 sessions, 42 ms"
+             — probed 2 pairs (0 unreadable-dir, 0 long-name), skipped 13390, 9 worktree folders, 57 sessions, 42 ms"
         );
         let with_reasons = transcript::PairSelection {
             pairs: vec![(0, 0), (1, 1), (2, 1)],
@@ -2458,9 +2620,9 @@ mod tests {
             probed_long_name: 1,
         };
         assert_eq!(
-            scan_summary_line(3, 2, 0, 1, &with_reasons, 0, Duration::from_millis(7)),
+            scan_summary_line(3, 2, 0, 1, &with_reasons, 0, 0, Duration::from_millis(7)),
             "transcript scan: 3 project paths x 2 config dirs (0 without projects/, 1 unreadable) \
-             — probed 3 pairs (2 unreadable-dir, 1 long-name), skipped 5, 0 sessions, 7 ms"
+             — probed 3 pairs (2 unreadable-dir, 1 long-name), skipped 5, 0 worktree folders, 0 sessions, 7 ms"
         );
     }
 

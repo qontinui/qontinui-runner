@@ -15,7 +15,7 @@ use std::time::SystemTime;
 use tracing::{debug, trace};
 
 mod project_index;
-pub use project_index::{select_pairs, PairSelection, ProjectsIndex};
+pub use project_index::{folders_beneath, select_pairs, PairSelection, ProjectsIndex};
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -407,6 +407,48 @@ fn dir_records_cwd(dir: &Path, cwd: &str) -> bool {
                     .is_some_and(|c| same_cwd(c, cwd))
             })
     })
+}
+
+/// The path the project folder `<config_dir>/projects/<folder>` stands for, as a
+/// transcript in it recorded it; `None` when none did. A folder name cannot be
+/// decoded back to its path, and a session may move to another folder after its
+/// start, so only a recorded path that encodes to this very name counts.
+///
+/// A folder never changes the path it stands for, so an answer is kept and each
+/// folder is read once.
+pub fn recorded_project_path(config_dir: &Path, folder: &str) -> Option<String> {
+    static KNOWN: once_cell::sync::Lazy<Mutex<HashMap<PathBuf, String>>> =
+        once_cell::sync::Lazy::new(Mutex::default);
+    let dir = config_dir.join("projects").join(folder);
+    if let Some(path) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get(&dir) {
+        return Some(path.clone());
+    }
+    let stands_for = |cwd: &str| {
+        let encoded = encode_project_path(cwd);
+        match encoded.get(..MAX_PROJECT_DIR_NAME) {
+            Some(head) if encoded.len() > MAX_PROJECT_DIR_NAME => {
+                folder.starts_with(&format!("{head}-"))
+            }
+            _ => encoded.eq_ignore_ascii_case(folder),
+        }
+    };
+    let path = fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|x| x == "jsonl"))
+        .find_map(|path| {
+            read_head_lines(&path, 20)?
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .filter_map(|record| Some(record.get("cwd")?.as_str()?.to_string()))
+                .find(|cwd| stands_for(cwd))
+        })?;
+    KNOWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(dir, path.clone());
+    Some(path)
 }
 
 /// Two cwd spellings name the same dir: trailing separators ignored, `\\` and
