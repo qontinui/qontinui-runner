@@ -79,6 +79,24 @@ it("shows each refused folder once, and the other tabs still open", async () => 
   expect(shown()).toEqual([]);
 });
 
+it("shows a start the runner answered with no, unless the caller shows it itself", async () => {
+  const no = () => Promise.resolve({ success: false, message: "The page is closed." });
+  answers.push(no, () => Promise.reject(gone("/w/a")), no);
+  const heard: string[] = [];
+  const onNotCreated = (why: string) => heard.push(why);
+  const start = (source?: { onNotCreated: typeof onNotCreated }) =>
+    act(async () => {
+      await manager.createTerminal(undefined, undefined, undefined, source);
+    });
+  await start({ onNotCreated });
+  await start({ onNotCreated });
+  expect(heard).toEqual(["The page is closed.", gone("/w/a")]);
+  expect(shown()).toEqual([]);
+
+  await start();
+  expect(shown()).toEqual(["The page is closed."]);
+});
+
 it("says nothing more about a start the person declined in the resource dialog", async () => {
   answers.push(() => Promise.reject(`${CRITICAL_REFUSAL_PREFIX}free_commit_bytes: too little`));
   let created: Promise<string | null>;

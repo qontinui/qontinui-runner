@@ -1861,6 +1861,11 @@ export function useTerminalManager(
       // First of all: a click is forgotten a few seconds later, and the
       // resource dialog below can stay open longer than that.
       const startedByPerson = personBehind(spawnSource);
+      const notCreated = (why: string) => {
+        // A caller that listens shows the reason in its own place.
+        if (spawnSource?.onNotCreated) spawnSource.onNotCreated(why);
+        else setStartFailures((prev) => (prev.includes(why) ? prev : [...prev, why]));
+      };
       try {
         const displayTitle = title ?? `Terminal ${nextTitleNum.current++}`;
         // Attended spawn: the first invoke goes without an override. If the
@@ -1902,7 +1907,7 @@ export function useTerminalManager(
         );
 
         if (!result.success || !result.data) {
-          spawnSource?.onNotCreated?.(result.message || "the runner gave no reason");
+          notCreated(result.message || "the runner gave no reason");
           return null;
         }
 
@@ -1935,15 +1940,9 @@ export function useTerminalManager(
       } catch (err) {
         console.error("Failed to create terminal:", err);
         const refusal = parseResourceGuardRefusal(err);
-        if (spawnSource?.onNotCreated) {
-          // This caller shows the reason in its own place.
-          const why = refusal?.message || describeThrown(err, "the runner gave no reason");
-          spawnSource.onNotCreated(why);
-        } else if (refusal === null) {
-          // A resource refusal was already answered in its own dialog.
-          const why = describeThrown(err, "The terminal could not be started.");
-          setStartFailures((prev) => (prev.includes(why) ? prev : [...prev, why]));
-        }
+        const why = refusal?.message || describeThrown(err, "the runner gave no reason");
+        // A resource refusal was already answered in its own dialog.
+        if (refusal === null || spawnSource?.onNotCreated) notCreated(why);
         return null;
       }
     },
