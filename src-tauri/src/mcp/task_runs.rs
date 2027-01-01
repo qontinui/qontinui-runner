@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
+use crate::claude_session::outgoing::{LogCopy, Outgoing};
 use crate::database::{CreateTaskRunInput, TaskRun};
 use crate::mcp::shared::{emit_ai_output, AiSessionContext};
 use crate::mcp::types::{ApiResponse, ApiState};
@@ -2103,45 +2104,25 @@ pub async fn send_message_to_session(
         .append_task_output_ex(&id, &msg, false, false)
         .await
         .err();
-    if let Some(e) = append_err {
-        warn!("Failed to persist user message to output_log: {}", e);
-    }
-
-    // Build the effective message by prepending any pending context (system notes
-    // from workflow generation, etc.) and the first-interaction note if applicable.
-    let mut prefix_parts: Vec<String> = Vec::new();
-
-    // Drain pending context (system notes queued since last user message)
-    if let Some(pending) = session_manager.drain_pending_context(&id) {
-        info!(
-            "Prepending pending context to user message for task_run_id={}",
-            id
-        );
-        prefix_parts.push(pending);
-    }
+    let copy = match append_err {
+        Some(e) => {
+            warn!("Failed to persist user message to output_log: {}", e);
+            LogCopy::NotStored
+        }
+        None => LogCopy::Stored,
+    };
 
     // First-interaction context switch
-    if !session.has_user_interacted() {
+    let first_interaction = !session.has_user_interacted();
+    if first_interaction {
         info!(
             "First user interaction detected for task_run_id={}, injecting context switch note",
             id
         );
-        prefix_parts.push(
-            "[SYSTEM NOTE: A user is now watching and interacting with this session. \
-             Please acknowledge their message and respond conversationally while continuing \
-             your work. The user's message follows.]"
-                .to_string(),
-        );
     }
+    let note = first_interaction.then_some(crate::claude_session::manager::FIRST_INTERACTION_NOTE);
 
-    let effective_message = if prefix_parts.is_empty() {
-        req.message.clone()
-    } else {
-        prefix_parts.push(req.message.clone());
-        prefix_parts.join("\n\n")
-    };
-
-    match session.send_user_message(&effective_message) {
+    match session_manager.send_user_message(&id, &session, note, &req.message, copy) {
         Ok(sent_immediately) => {
             let queued = !sent_immediately;
             let new_state = session.state();
@@ -2461,7 +2442,7 @@ pub async fn create_ai_session(
             );
 
             // Send the system prompt as initial prompt
-            if let Err(e) = session.send_initial_prompt(&system_prompt) {
+            if let Err(e) = session.send_initial_prompt(Outgoing::unstored(system_prompt)) {
                 warn!("Failed to send initial prompt for AI session: {}", e);
                 return Ok(Json(serde_json::json!({
                     "id": task_run_id,

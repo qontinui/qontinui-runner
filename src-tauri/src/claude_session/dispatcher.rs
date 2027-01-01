@@ -21,7 +21,7 @@
 //!   the CLI sends it (it arrives AFTER `result`); a CLI that never sends it
 //!   gets the `result`-driven transition, as before.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -41,7 +41,7 @@ use crate::workflow_state::{ParsedProgress, ProgressParser};
 
 use super::permission::PermissionBroker;
 use super::state::{SessionState, SessionStateTracker};
-use super::writer::StdinWriter;
+use super::turn_start::TurnStarter;
 
 // ============================================================================
 // Frame meaning (pure — no Tauri)
@@ -278,6 +278,19 @@ pub fn observe_frame(
     out
 }
 
+/// Whether `msg` belongs to a turn, so the CLI has read the message that
+/// started it. The others can arrive while it is still unread: the answer to an
+/// interrupt, the end of the turn before, an account's rate-limit status.
+fn shows_the_message_was_read(msg: &ClaudeOutputMessage) -> bool {
+    match msg {
+        ClaudeOutputMessage::ControlResponse(_)
+        | ClaudeOutputMessage::RateLimitEvent(_)
+        | ClaudeOutputMessage::Other(_) => false,
+        ClaudeOutputMessage::System(sys) => sys.state != Some(CliSessionState::Idle),
+        _ => true,
+    }
+}
+
 /// Why an unsuccessful `result` is NOT a session failure, or `None` when it
 /// is one. Two turn ends are asked for rather than suffered:
 ///
@@ -301,9 +314,35 @@ pub fn unsuccessful_but_not_failed(
     None
 }
 
+/// Take one frame into the ledger, the session state and the record of the
+/// running turn. `on_transition` runs once the frame has moved the state.
+fn settle_frame(
+    ledger: &mut FrameLedger,
+    msg: &ClaudeOutputMessage,
+    bytes: usize,
+    state_tracker: &SessionStateTracker,
+    turns: &TurnStarter,
+    on_transition: impl FnOnce(SessionState),
+) -> FrameOutcome {
+    if shows_the_message_was_read(msg) {
+        turns.first_frame_arrived();
+    }
+    // The transition lets another thread start the next turn at once.
+    let turn = turns.running_turn();
+    let outcome = observe_frame(ledger, msg, bytes, state_tracker);
+    if let Some(state) = outcome.transitioned_to {
+        on_transition(state);
+    }
+    if outcome.turn_ended && outcome.failure.is_none() {
+        // A turn that ended in a failure stays: its recovery tries it again.
+        turns.turn_finished(turn);
+    }
+    outcome
+}
+
 /// The turn is over once the session is `Ready`, so any interrupt of it is too:
 /// the broker parks and answers permission requests again.
-fn release_interrupt_at_turn_end(permissions: &PermissionBroker, state: SessionState) {
+pub(super) fn release_interrupt_at_turn_end(permissions: &PermissionBroker, state: SessionState) {
     if state == SessionState::Ready {
         permissions.end_interrupt();
     }
@@ -408,7 +447,7 @@ fn report_structured_failure(
 // ============================================================================
 
 /// Emit a session state event if we have enough context.
-fn emit_state_if_possible(
+pub(super) fn emit_state_if_possible(
     app_handle: &tauri::AppHandle,
     session_ctx: Option<&AiSessionContext>,
     state: SessionState,
@@ -482,10 +521,9 @@ pub fn dispatch_line(
     progress_tx: &Sender<ParsedProgress>,
     line_buffer: &mut String,
     state_tracker: &SessionStateTracker,
-    stdin_writer: &Arc<StdinWriter>,
-    pending_messages: &Arc<std::sync::Mutex<VecDeque<String>>>,
+    // Starts the next queued message's turn when one ends.
+    turns: &TurnStarter,
     accumulated_output: &Arc<std::sync::Mutex<String>>,
-    user_has_interacted: &std::sync::atomic::AtomicBool,
     turn_persist_tx: &Option<super::session::TurnPersistSender>,
     persisted_output_len: &AtomicUsize,
     // Fallback session ID for file locking when session_ctx is None
@@ -510,10 +548,9 @@ pub fn dispatch_line(
         }
     };
 
-    let outcome = observe_frame(ledger, &msg, line.len(), state_tracker);
-    if let Some(state) = outcome.transitioned_to {
+    let outcome = settle_frame(ledger, &msg, line.len(), state_tracker, turns, |state| {
         release_interrupt_at_turn_end(permissions, state);
-    }
+    });
     announce_outcome(
         &outcome,
         |signal| report_structured_failure(app_handle, session_ctx, ledger.session_key(), signal),
@@ -625,14 +662,7 @@ pub fn dispatch_line(
 
         // Check for pending user messages and send the next one
         if outcome.ready_for_next {
-            send_next_pending_message(
-                state_tracker,
-                stdin_writer,
-                pending_messages,
-                user_has_interacted,
-                app_handle,
-                session_ctx,
-            );
+            turns.send_next();
         }
 
         // Skip text extraction for result messages — the text was already
@@ -644,14 +674,7 @@ pub fn dispatch_line(
     // `session_state_changed: idle` ended the turn: the next queued message
     // may go now.
     if outcome.ready_for_next {
-        send_next_pending_message(
-            state_tracker,
-            stdin_writer,
-            pending_messages,
-            user_has_interacted,
-            app_handle,
-            session_ctx,
-        );
+        turns.send_next();
         return None;
     }
 
@@ -1136,50 +1159,6 @@ fn short_path(path: &str) -> String {
     }
 }
 
-/// Check pending messages and send the next one if the session is Ready.
-fn send_next_pending_message(
-    state_tracker: &SessionStateTracker,
-    stdin_writer: &Arc<StdinWriter>,
-    pending_messages: &Arc<std::sync::Mutex<VecDeque<String>>>,
-    user_has_interacted: &std::sync::atomic::AtomicBool,
-    app_handle: &tauri::AppHandle,
-    session_ctx: Option<&AiSessionContext>,
-) {
-    if state_tracker.get() != SessionState::Ready {
-        return;
-    }
-
-    let next_msg = pending_messages.lock().ok().and_then(|mut q| q.pop_front());
-
-    if let Some(message) = next_msg {
-        info!("Sending queued user message ({} chars)", message.len());
-
-        // Build the user input message
-        let user_msg = crate::claude_protocol::types::UserInputMessage::new(&message, "default");
-
-        match stdin_writer.write_message(&user_msg) {
-            Ok(()) => {
-                user_has_interacted.store(true, std::sync::atomic::Ordering::Relaxed);
-                // Transition to Processing
-                match state_tracker.transition(SessionState::Processing) {
-                    Ok(_) => {
-                        emit_state_if_possible(app_handle, session_ctx, SessionState::Processing);
-                    }
-                    Err(e) => {
-                        warn!(
-                            "Failed to transition to Processing after sending queued message: {}",
-                            e
-                        );
-                    }
-                }
-            }
-            Err(e) => {
-                warn!("Failed to send queued user message: {}", e);
-            }
-        }
-    }
-}
-
 /// Process any remaining text in the line buffer (final line without trailing newline).
 pub fn flush_line_buffer(
     line_buffer: &str,
@@ -1401,7 +1380,10 @@ mod tests {
             target(),
             provider,
             None,
-            FailureSignal::Exit { code: exit_code },
+            FailureSignal::Exit {
+                code: exit_code,
+                signal: None,
+            },
         );
         assert_eq!(on_stderr.unwrap().id, recorded.id);
         assert_eq!(on_exit.unwrap().id, recorded.id);
@@ -1499,6 +1481,47 @@ mod tests {
         line: &str,
     ) -> FrameOutcome {
         observe_frame(ledger, &decode_message(line).unwrap(), line.len(), tracker)
+    }
+
+    /// The CLI's first frame shows that it read the message.
+    #[test]
+    fn the_first_frame_marks_the_message_as_read() {
+        use crate::claude_session::turn_start::test_support::{harness, tracker_at, typed};
+        let tracker = tracker_at(&[SessionState::Initializing, SessionState::Ready]);
+        let h = harness(&tracker);
+        h.turns.send_or_queue(typed("task")).unwrap();
+        let line = r#"{"type":"assistant","message":{"role":"assistant","content":[]}}"#;
+        settle_frame(
+            &mut FrameLedger::new("dispatcher-test-first-frame"),
+            &decode_message(line).unwrap(),
+            line.len(),
+            &tracker,
+            &h.turns,
+            |_| {},
+        );
+        let owed = h.turns.take_undelivered();
+        assert_eq!((owed.messages, owed.started), (vec![], vec![typed("task")]));
+    }
+
+    /// Without state events a `result` leaves the session idle at once, so the
+    /// next turn can start before that frame is dealt with. The frame ends its
+    /// own turn, not that one.
+    #[test]
+    fn a_turn_started_while_the_last_one_ends_is_not_retired() {
+        use crate::claude_session::turn_start::test_support::{harness, tracker_at, typed};
+        let tracker = tracker_at(&[SessionState::Initializing, SessionState::Ready]);
+        let h = harness(&tracker);
+        h.turns.send_or_queue(typed("task")).unwrap();
+        let line = r#"{"type":"result","subtype":"success","is_error":false}"#;
+        settle_frame(
+            &mut FrameLedger::new("dispatcher-test-turn-race"),
+            &decode_message(line).unwrap(),
+            line.len(),
+            &tracker,
+            &h.turns,
+            |_| assert_eq!(h.turns.send_or_queue(typed("next")), Ok(true)),
+        );
+        assert_eq!(h.turns.take_undelivered().messages, [typed("next")]);
     }
 
     /// A non-allowed rate-limit status is a Confirmed structured failure;
@@ -1727,6 +1750,30 @@ mod tests {
         );
     }
 
+    /// The first frame of a real turn shows its message was read; what can
+    /// arrive before that does not.
+    #[test]
+    fn a_turns_first_frame_shows_its_message_was_read() {
+        for stem in [
+            "plain_turn",
+            "can_use_tool_sdk_allow_with_session_state_events",
+        ] {
+            let text =
+                std::fs::read_to_string(fixture_dir().join(format!("{stem}.ndjson"))).unwrap();
+            let read: Vec<bool> = text
+                .lines()
+                .map(|line| shows_the_message_was_read(&decode_message(line).unwrap()))
+                .collect();
+            assert_eq!(read[..2], [false, true], "{stem}: handshake, then the turn");
+        }
+        for line in [
+            r#"{"type":"system","subtype":"session_state_changed","state":"idle"}"#,
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}"#,
+        ] {
+            assert!(!shows_the_message_was_read(&decode_message(line).unwrap()));
+        }
+    }
+
     /// M1, from the wire: one turn's `rate_limit_event` reports `rejected`
     /// (the account's window is spent), then its `result` errors with HTTP
     /// 429. Both are recorded; the child's exit executes the QUOTA's
@@ -1777,7 +1824,10 @@ mod tests {
             },
             provider,
             None,
-            FailureSignal::Exit { code: Some(1) },
+            FailureSignal::Exit {
+                code: Some(1),
+                signal: None,
+            },
         )
         .unwrap();
         assert_eq!(decided.kind, FailureKind::QuotaExhausted);
@@ -1813,11 +1863,11 @@ mod tests {
             crate::session::launch_spec::PermissionMode::Prompt,
             std::time::Duration::from_secs(60),
         );
-        assert!(b.begin_interrupt());
+        assert!(b.begin_interrupt().is_some());
         super::release_interrupt_at_turn_end(&b, SessionState::Processing);
-        assert!(!b.begin_interrupt(), "still held mid-turn");
+        assert!(b.begin_interrupt().is_none(), "still held mid-turn");
         super::release_interrupt_at_turn_end(&b, SessionState::Ready);
-        assert!(b.begin_interrupt(), "released at the turn's end");
+        assert!(b.begin_interrupt().is_some(), "released at the turn's end");
     }
 
     /// Replay `stem` through the frame logic and a broker in `mode`, the way

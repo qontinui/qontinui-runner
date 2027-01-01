@@ -756,11 +756,12 @@ impl Dispatcher for AiSessionDispatcher {
             .ok_or_else(|| "reprompt: SessionManager not available".to_string())?
             .inner()
             .clone();
+        let id = task_run_id.to_string();
         let session = mgr
-            .get(&task_run_id.to_string())
+            .get(&id)
             .ok_or_else(|| format!("reprompt: no session for {task_run_id}"))?;
-        session
-            .send_user_message(message)
+        let copy = crate::claude_session::outgoing::LogCopy::NotStored;
+        mgr.send_user_message(&id, &session, None, message, copy)
             .map(|_| ())
             .map_err(|e| format!("reprompt: send_user_message: {e}"))
     }

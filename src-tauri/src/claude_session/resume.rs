@@ -5,7 +5,7 @@
 //! resuming interrupted sessions.
 
 /// Role of a conversation turn.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnRole {
     User,
     Assistant,
@@ -14,7 +14,7 @@ pub enum TurnRole {
 }
 
 /// A single turn in a conversation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConversationTurn {
     pub role: TurnRole,
     pub content: String,

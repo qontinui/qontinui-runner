@@ -5,8 +5,16 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use tracing::{debug, info};
 
+use super::outgoing::{without_history, LogCopy, Outgoing};
 use super::session::ClaudeSession;
 use super::state::SessionState;
+
+/// Goes ahead of the first message a user sends into a session that has been
+/// working on its own.
+pub const FIRST_INTERACTION_NOTE: &str =
+    "[SYSTEM NOTE: A user is now watching and interacting with this session. \
+     Please acknowledge their message and respond conversationally while continuing \
+     your work. The user's message follows.]";
 
 /// Manages active Claude CLI sessions, keyed by task_run_id.
 pub struct SessionManager {
@@ -17,8 +25,9 @@ pub struct SessionManager {
     inline_pids: Mutex<HashMap<String, u32>>,
     /// Pending context to prepend to the next user message for a given task_run_id.
     /// Used for system notes that should be delivered with the next user message
-    /// rather than sent as standalone messages (which would trigger unwanted response turns).
-    pending_context: Mutex<HashMap<String, Vec<String>>>,
+    /// rather than sent as standalone messages (which would trigger unwanted response turns),
+    /// and for messages a restart may not start a turn for.
+    pending_context: Mutex<HashMap<String, Vec<Outgoing>>>,
 }
 
 impl SessionManager {
@@ -51,26 +60,27 @@ impl SessionManager {
 
     /// Replace the session registered under `task_run_id` with `session`,
     /// atomically, only when `expected` approves the one registered now.
-    /// `Err` (nothing changed) when no session is registered or `expected`
-    /// refuses it — the caller's view of what it is replacing is stale.
+    /// Returns the session it replaced. `Err` (nothing changed) when no session
+    /// is registered or `expected` refuses it — the caller's view of what it is
+    /// replacing is stale.
     pub fn replace_if(
         &self,
         task_run_id: &str,
         session: Arc<ClaudeSession>,
         expected: impl FnOnce(&ClaudeSession) -> bool,
-    ) -> Result<(), String> {
+    ) -> Result<Arc<ClaudeSession>, String> {
         let mut guard = self
             .sessions
             .lock()
             .map_err(|e| format!("SessionManager lock poisoned: {}", e))?;
-        replace_entry_if(
+        let replaced = replace_entry_if(
             &mut guard,
             task_run_id,
             session,
             |cur: &Arc<ClaudeSession>| expected(cur),
         )?;
         info!("SessionManager: replaced session for {}", task_run_id);
-        Ok(())
+        Ok(replaced)
     }
 
     /// Get a session by task_run_id.
@@ -325,40 +335,123 @@ impl SessionManager {
 
     /// Add pending context that will be prepended to the next user message.
     /// This is used for system notes that Claude should see but that should NOT
-    /// trigger a standalone response turn.
+    /// trigger a standalone response turn. The caller has them in the
+    /// `output_log` as notes.
     pub fn push_pending_context(&self, task_run_id: &str, context: String) {
+        self.push_waiting(task_run_id, Outgoing::note(context));
+    }
+
+    /// [`Self::push_pending_context`] for a text that knows its origin.
+    pub(super) fn push_waiting(&self, task_run_id: &str, waiting: Outgoing) {
         if let Ok(mut guard) = self.pending_context.lock() {
-            let len = context.len();
+            info!(
+                "SessionManager: queued pending context for {} ({} chars)",
+                task_run_id,
+                waiting.text().len()
+            );
             guard
                 .entry(task_run_id.to_string())
                 .or_default()
-                .push(context);
-            info!(
-                "SessionManager: queued pending context for {} ({} chars)",
-                task_run_id, len
-            );
+                .push(waiting);
         }
     }
 
-    /// Drain all pending context for a task_run_id, returning it as a single
-    /// string to prepend to the next user message. Returns None if no pending context.
-    pub fn drain_pending_context(&self, task_run_id: &str) -> Option<String> {
+    /// Set the replayed conversation that waits for the next user message, ahead
+    /// of all other context. It replaces every earlier replay still waiting,
+    /// which it contains; `None` only takes those away.
+    pub fn set_waiting_history(&self, task_run_id: &str, history: Option<String>) {
         if let Ok(mut guard) = self.pending_context.lock() {
-            if let Some(contexts) = guard.remove(task_run_id) {
-                if contexts.is_empty() {
-                    return None;
-                }
-                let combined = contexts.join("\n\n");
-                info!(
-                    "SessionManager: drained {} pending context(s) for {} ({} chars)",
-                    contexts.len(),
-                    task_run_id,
-                    combined.len()
-                );
-                return Some(combined);
+            let waiting = guard.entry(task_run_id.to_string()).or_default();
+            *waiting = without_history(std::mem::take(waiting));
+            if let Some(text) = history {
+                waiting.insert(0, Outgoing::history(text));
             }
         }
-        None
+    }
+
+    /// The messages waiting for the next one whose copy is in the `output_log`,
+    /// as that has them.
+    pub(super) fn waiting_stored_texts(&self, task_run_id: &str) -> Vec<String> {
+        let guard = self
+            .pending_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(task_run_id)
+            .into_iter()
+            .flatten()
+            .flat_map(Outgoing::stored_texts)
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Take all pending context for a task_run_id, to prepend to the next user
+    /// message.
+    fn drain_pending_context(&self, task_run_id: &str) -> Vec<Outgoing> {
+        let contexts = self
+            .pending_context
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.remove(task_run_id))
+            .unwrap_or_default();
+        if !contexts.is_empty() {
+            info!(
+                "SessionManager: drained {} pending context(s) for {}",
+                contexts.len(),
+                task_run_id
+            );
+        }
+        contexts
+    }
+
+    /// Send a user message into `session`, registered as `task_run_id`: the ONE
+    /// way in, so context waiting for the next message always goes with it.
+    /// The text is that context, then `note`, then `message`. `copy` says whether
+    /// the caller has put `message` into the `output_log`. Returns true if sent
+    /// at once, false if queued behind the running turn.
+    pub fn send_user_message(
+        &self,
+        task_run_id: &str,
+        session: &ClaudeSession,
+        note: Option<&str>,
+        message: &str,
+        copy: LogCopy,
+    ) -> Result<bool, String> {
+        let message = Outgoing::message(message, copy);
+        self.deliver_with_pending_context(task_run_id, note, message, |outgoing| {
+            session.send_user_message(outgoing)
+        })
+    }
+
+    /// [`Self::send_user_message`] with the send passed in. Context that did
+    /// not go out waits for the next message again.
+    pub(super) fn deliver_with_pending_context(
+        &self,
+        task_run_id: &str,
+        note: Option<&str>,
+        message: Outgoing,
+        send: impl FnOnce(Outgoing) -> Result<bool, String>,
+    ) -> Result<bool, String> {
+        let mut pending = self.drain_pending_context(task_run_id);
+        let outgoing = pending
+            .iter()
+            .cloned()
+            .chain(note.map(Outgoing::note))
+            .fold(Outgoing::default(), Outgoing::then)
+            .then(message);
+        let sent = send(outgoing);
+        if sent.is_err() && !pending.is_empty() {
+            if let Ok(mut guard) = self.pending_context.lock() {
+                let newer = guard.entry(task_run_id.to_string()).or_default();
+                // A restart may have set a newer history meanwhile.
+                if newer.iter().any(Outgoing::has_history) {
+                    pending = without_history(pending);
+                }
+                pending.append(newer);
+                *newer = pending;
+            }
+        }
+        sent
     }
 
     /// Close and remove all active sessions (used during app shutdown or stop-all).
@@ -556,28 +649,26 @@ impl std::fmt::Debug for SessionManager {
 
 /// The compare-and-swap at the heart of [`SessionManager::replace_if`]:
 /// replace `map[key]` with `value` only when an entry exists and `expected`
-/// approves it. `Err` (map untouched) otherwise.
+/// approves it, and return the old one. `Err` (map untouched) otherwise.
 fn replace_entry_if<T>(
     map: &mut HashMap<String, T>,
     key: &str,
     value: T,
     expected: impl FnOnce(&T) -> bool,
-) -> Result<(), String> {
-    match map.get(key) {
+) -> Result<T, String> {
+    match map.get_mut(key) {
         None => Err(format!("no session registered for {key} — it was closed")),
         Some(current) if !expected(current) => Err(format!(
             "the session registered for {key} is no longer the one being replaced"
         )),
-        Some(_) => {
-            map.insert(key.to_string(), value);
-            Ok(())
-        }
+        Some(current) => Ok(std::mem::replace(current, value)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::claude_session::turn_start::test_support::typed;
 
     /// No session under the id: nothing holds it, so a failed resume or an
     /// exiting process may end the run.
@@ -607,6 +698,32 @@ mod tests {
         assert!(manager.sessions.lock().is_err(), "the table is poisoned");
 
         assert!(!manager.holds_live_session("any-task-run"));
+    }
+
+    /// Context parked for a session goes out once, ahead of the message, and
+    /// is not lost when the send fails.
+    #[test]
+    fn a_user_message_carries_the_waiting_context_once() {
+        let sm = SessionManager::new();
+        sm.push_pending_context("s", "earlier conversation".into());
+
+        let refused = sm
+            .deliver_with_pending_context("s", None, typed("hi"), |_| Err("session closed".into()));
+        assert!(refused.is_err());
+
+        let mut sent = Vec::new();
+        for message in ["hello", "again"] {
+            let delivered =
+                sm.deliver_with_pending_context("s", Some("note"), typed(message), |out| {
+                    sent.push(out.text());
+                    Ok(true)
+                });
+            assert_eq!(delivered, Ok(true));
+        }
+        assert_eq!(
+            sent,
+            ["earlier conversation\n\nnote\n\nhello", "note\n\nagain"]
+        );
     }
 
     fn candidate(task_run_id: &str, path: &str, parked: bool) -> WorkdirCandidate {
@@ -785,6 +902,39 @@ mod tests {
         );
     }
 
+    /// Each restart of an idle session replays its history; the next message
+    /// carries only the last one, ahead of everything else.
+    #[test]
+    fn a_waiting_history_replaces_the_one_before() {
+        let sm = SessionManager::new();
+        let next = |sm: &SessionManager| {
+            let mut sent = String::new();
+            sm.deliver_with_pending_context("s", None, typed("hi"), |out| {
+                sent = out.text();
+                Ok(true)
+            })
+            .unwrap();
+            sent
+        };
+        sm.push_pending_context("s", "a note".into());
+        sm.set_waiting_history("s", Some("first".into()));
+        sm.set_waiting_history("s", Some("second".into()));
+        assert_eq!(next(&sm), "second\n\na note\n\nhi");
+
+        sm.set_waiting_history("s", Some("sent with a turn meanwhile".into()));
+        sm.set_waiting_history("s", None);
+        assert_eq!(next(&sm), "hi");
+
+        // A restart while a message to the dead session is being refused.
+        sm.set_waiting_history("s", Some("old".into()));
+        let refused = sm.deliver_with_pending_context("s", None, typed("hi"), |_| {
+            sm.set_waiting_history("s", Some("new".into()));
+            Err("session closed".into())
+        });
+        assert!(refused.is_err());
+        assert_eq!(next(&sm), "new\n\nhi");
+    }
+
     /// `replace_if` refuses when the registered instance is no longer the one
     /// the restart set out to replace (the operator closed it and something
     /// re-registered, or a peer restart won), and leaves the map untouched.
@@ -813,8 +963,10 @@ mod tests {
 
         // Still the dead instance: swapped.
         map.insert("s".to_string(), dead.clone());
-        replace_entry_if(&mut map, "s", fresh.clone(), |cur| cur.same_instance(&dead)).unwrap();
+        let replaced =
+            replace_entry_if(&mut map, "s", fresh.clone(), |cur| cur.same_instance(&dead)).unwrap();
         assert!(map["s"].same_instance(&fresh));
+        assert!(replaced.same_instance(&dead), "the old one is handed back");
     }
 
     #[test]
