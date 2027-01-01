@@ -2800,6 +2800,31 @@ pub(crate) mod tests {
         assert_eq!(b[1]["facts"]["gate_id"], "g", "the work's facts carry over");
     }
 
+    /// A boot restore skipped because the runner already resumes the session:
+    /// giving the restore up starts no run, the other resume's proof starts one.
+    #[test]
+    fn a_skipped_boot_restore_starts_the_next_run_only_once_the_other_resume_is_proved() {
+        let (store, outbox, _d) = previous_process_store(Some(
+            SpawnFacts::new(SpawnOrigin::GateContinuation).gate_id(Some("g".into())),
+        ));
+        store.mark_restore_pending(SID, true);
+        store.abandon_restore_pending(SID);
+        assert_eq!(
+            events(&outbox),
+            vec![("end".to_string(), 1)],
+            "a skipped restore ran no conversation"
+        );
+        store.restore_landed(SID);
+        store.restore_landed(SID); // proved once
+        assert_eq!(
+            events(&outbox),
+            vec![("end".to_string(), 1), ("start".to_string(), 2)]
+        );
+        let b = bodies(&outbox);
+        assert_eq!(b[1]["facts"]["spawn_origin"], "boot_resume");
+        assert_eq!(b[1]["facts"]["gate_id"], "g", "the work's facts carry over");
+    }
+
     #[test]
     fn a_resume_typed_into_a_terminal_only_tile_is_the_next_run() {
         let (store, outbox, _d) = previous_process_store(Some(
