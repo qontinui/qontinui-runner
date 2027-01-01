@@ -129,9 +129,9 @@ interface PathFieldCopy {
 const FIELD_COPY: Record<PathField, PathFieldCopy> = {
   plans_dir: {
     label: "Plans directory",
-    does: "The directory of markdown plans the plan adapter scans: each plan becomes a coord work unit.",
+    does: "The directory of markdown plans the plan adapter scans: each plan becomes a work unit of your fleet.",
     whenUnset:
-      "Unset means plan scanning is off and no work units are pushed to coord. Either way, a session receives QONTINUI_PLANS_DIR from this directory only when its tenant has no override below.",
+      "Unset means plan scanning is off and no work units are pushed to the fleet service. Either way, a session receives QONTINUI_PLANS_DIR from this directory only when its tenant has no override below.",
     placeholder: "e.g. /home/you/qontinui-dev-notes/plans",
   },
   prompts_dir: {
@@ -349,7 +349,7 @@ export function PathsSettings({ onLog }: PathsSettingsProps) {
     <div className="space-y-6">
       <SectionHeader
         title="Paths"
-        description="The directories this runner reads: the plan and prompt corpus it scans for coord, the workspace the repos live in, and where its own logs go. Each field shows what is saved and what is in effect right now."
+        description="The directories this runner reads: the plan and prompt corpus it scans for the fleet service, the workspace the repos live in, and where its own logs go. Each field shows what is saved and what is in effect right now."
         icon={<FolderTree className="w-6 h-6" />}
       />
 
@@ -771,7 +771,7 @@ export function PerTenantPaths({
           <p className="text-[10px] text-muted-foreground">
             <strong>Per-tenant paths do not turn scanning on.</strong> They still decide what a
             session writes into, but nothing written to them — or to the device-wide directories —
-            reaches coord until a device-wide plans directory is set above.
+            reaches the fleet service until a device-wide plans directory is set above.
           </p>
         )}
         {hasUnbound && (

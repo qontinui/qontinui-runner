@@ -278,15 +278,15 @@ export type CredentialDarkCause =
 
 const CREDENTIAL_DARK_TITLES: Record<CredentialDarkCause, string> = {
   cognito_hard: "Autonomous sessions paused",
-  expired: "Coord credential expired",
-  unrefreshable: "Coord credential expired — automatic refresh failed",
-  absent: "This runner has no coord credential",
-  upstream_401: "Coord is rejecting this runner's credential",
+  expired: "Fleet credential expired",
+  unrefreshable: "Fleet credential expired — automatic refresh failed",
+  absent: "This runner has no fleet credential",
+  upstream_401: "The fleet service is rejecting this runner's credential",
   // Plan 2026-09-29-vanished-paired-user-json-…-no-coord-credential Phase 3:
   // a valid per-tenant credential IS held; what is missing is the default
   // binding (paired_user.json) that points at it. Rendering this as `absent`
   // was the 2026-09-28 misreport.
-  no_default_binding: "Coord credential present, but no default binding points at it",
+  no_default_binding: "Fleet credential present, but no default binding points at it",
 };
 
 /** Title for a cause, or `null` for one this build does not know. */
@@ -441,8 +441,8 @@ export function credentialDarkPresentation(
   const namesTenant = signal.tenantId !== null && TENANT_NAMING_CAUSES.includes(signal.cause);
   const title =
     namesTenant && signal.cause === "absent"
-      ? `No usable coord credential for tenant ${signal.tenantId}`
-      : (credentialDarkTitle(signal.cause) ?? "Coord credential problem");
+      ? `No usable fleet credential for tenant ${signal.tenantId}`
+      : (credentialDarkTitle(signal.cause) ?? "Fleet credential problem");
   const prefix =
     typeof signal.since === "number" && Number.isFinite(signal.since)
       ? `Since ${formatTime(signal.since)} — `

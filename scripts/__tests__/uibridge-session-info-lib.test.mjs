@@ -1281,7 +1281,7 @@ describe("compareBadgeElement", () => {
   test("resolved acting tenant: label, diverged and acting all PASS", () => {
     const t = tenancy({ display: DISPLAY_RESOLVED });
     const el = badge({
-      label: `This session acts as tenant ${T_ACT} via its coord credential.`,
+      label: `This session acts as tenant ${T_ACT} via its fleet credential.`,
       dataset: {
         tenantDiverged: "false",
         tenantDisplayStatus: "resolved",
@@ -1710,7 +1710,7 @@ function tenancyOf({ bound, coordRow }) {
 const TITLE_OK = [
   `Acting tenant: ${TA} — source credential`,
   `Bound tenants (3): ${TA}, ${TB}, ${TC}`,
-  `Coord session row: ${TB} (as registered by this runner)`,
+  `Session record in the fleet service: ${TB} (as registered by this runner)`,
 ].join("\n");
 
 const titleStatuses = (fs) => fs.map((f) => f.status);
@@ -1792,7 +1792,7 @@ describe("tenantRowTitleFindings", () => {
   });
   test("a coord-row tenant that only PREFIXES the named one does not pass", () => {
     const fs = tenantRowTitleFindings({
-      title: `Bound tenants (1): ${TA}\nCoord session row: ${TA}xyz (as registered by this runner)`,
+      title: `Bound tenants (1): ${TA}\nSession record in the fleet service: ${TA}xyz (as registered by this runner)`,
       tenancy: tenancyOf({
         bound: { status: "measured", tenantIds: [TA] },
         coordRow: { status: "registered", tenantId: TA },
@@ -1804,13 +1804,14 @@ describe("tenantRowTitleFindings", () => {
   test("unmeasured bound requires the unknown line", () => {
     const unmeasured = { status: "unknown", tenantIds: [], reason: "no credential" };
     const ok = tenantRowTitleFindings({
-      title: "Bound tenants: unknown — no credential\nCoord session row: unknown — x",
+      title:
+        "Bound tenants: unknown — no credential\nSession record in the fleet service: unknown — x",
       tenancy: tenancyOf({ bound: unmeasured, coordRow: { status: "unknown", reason: "x" } }),
       label: "zone 0",
     });
     assert.deepEqual(titleStatuses(ok), ["PASS", "UNKNOWN"]);
     const bad = tenantRowTitleFindings({
-      title: "Coord session row: unknown — x",
+      title: "Session record in the fleet service: unknown — x",
       tenancy: tenancyOf({ bound: unmeasured, coordRow: { status: "unknown", reason: "x" } }),
       label: "zone 0",
     });
@@ -1841,7 +1842,7 @@ describe("tenantRowTitleFindings", () => {
     });
     assert.deepEqual(titleStatuses(fs), ["FAIL"]);
   });
-  test("a missing Coord session row line FAILs", () => {
+  test("a missing Session record in the fleet service line FAILs", () => {
     const fs = tenantRowTitleFindings({
       title: `Bound tenants (3): ${TA}, ${TB}, ${TC}`,
       tenancy: tenancyOf({ bound: measured, coordRow: registered }),
@@ -1853,7 +1854,7 @@ describe("tenantRowTitleFindings", () => {
 
 describe("tenantRowTitleFindings — the branches a mutation would otherwise survive", () => {
   const registered = { status: "registered", tenantId: TB, source: "registered" };
-  const coordLine = `Coord session row: ${TB} (as registered by this runner)`;
+  const coordLine = `Session record in the fleet service: ${TB} (as registered by this runner)`;
 
   test("every id named under the wrong count FAILs", () => {
     const fs = tenantRowTitleFindings({
@@ -1914,13 +1915,13 @@ describe("tenantRowTitleFindings — the branches a mutation would otherwise sur
       },
     };
     const ok = tenantRowTitleFindings({
-      title: `Bound tenants (1): ${TA}\nCoord session row: unknown — runner predates the leg`,
+      title: `Bound tenants (1): ${TA}\nSession record in the fleet service: unknown — this runner does not report it`,
       tenancy,
       label: "zone 0",
     });
     assert.deepEqual(titleStatuses(ok), ["PASS", "UNKNOWN"]);
     const bad = tenantRowTitleFindings({
-      title: `Bound tenants (1): ${TA}\nCoord session row: ${TA} (as registered by this runner)`,
+      title: `Bound tenants (1): ${TA}\nSession record in the fleet service: ${TA} (as registered by this runner)`,
       tenancy,
       label: "zone 0",
     });
@@ -1932,13 +1933,13 @@ describe("tenantRowTitleFindings — the branches a mutation would otherwise sur
       coordRow: { status: "registered", tenantId: null },
     });
     const ok = tenantRowTitleFindings({
-      title: `Bound tenants (1): ${TA}\nCoord session row: ? (as registered by this runner)`,
+      title: `Bound tenants (1): ${TA}\nSession record in the fleet service: ? (as registered by this runner)`,
       tenancy,
       label: "zone 0",
     });
     assert.deepEqual(titleStatuses(ok), ["PASS", "UNKNOWN"]);
     const bad = tenantRowTitleFindings({
-      title: `Bound tenants (1): ${TA}\nCoord session row: ${TB} (as registered by this runner)`,
+      title: `Bound tenants (1): ${TA}\nSession record in the fleet service: ${TB} (as registered by this runner)`,
       tenancy,
       label: "zone 0",
     });
@@ -1950,13 +1951,13 @@ describe("tenantRowTitleFindings — the branches a mutation would otherwise sur
       coordRow: { status: "not_applicable", tenantId: null },
     });
     const ok = tenantRowTitleFindings({
-      title: `Bound tenants (1): ${TA}\nCoord session row: terminal-hosted — its tenant is the data-plane leg above`,
+      title: `Bound tenants (1): ${TA}\nSession record in the fleet service: terminal-hosted — its tenant is the data-plane leg above`,
       tenancy,
       label: "z",
     });
     assert.deepEqual(titleStatuses(ok), ["PASS", "PASS"]);
     const bad = tenantRowTitleFindings({
-      title: `Bound tenants (1): ${TA}\nCoord session row: ${TA} (as registered by this runner)`,
+      title: `Bound tenants (1): ${TA}\nSession record in the fleet service: ${TA} (as registered by this runner)`,
       tenancy,
       label: "z",
     });
@@ -1964,7 +1965,7 @@ describe("tenantRowTitleFindings — the branches a mutation would otherwise sur
   });
   test("an unknown coord row whose line names a tenant FAILs", () => {
     const fs = tenantRowTitleFindings({
-      title: `Bound tenants (1): ${TA}\nCoord session row: ${TA} (as registered by this runner)`,
+      title: `Bound tenants (1): ${TA}\nSession record in the fleet service: ${TA} (as registered by this runner)`,
       tenancy: tenancyOf({
         bound: { status: "measured", tenantIds: [TA] },
         coordRow: { status: "unknown", reason: "terminal_row_resume_unconfirmed" },

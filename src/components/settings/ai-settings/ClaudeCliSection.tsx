@@ -751,7 +751,7 @@ export function ClaudeCliSection({
                   <span
                     data-testid="account-selection-fleet-unread"
                     className="text-[10px] px-1.5 py-0.5 rounded-full bg-muted text-muted-foreground font-medium"
-                    title="This runner has not yet heard from coord whether the fleet sets an account selection mode. The mode chosen here applies until it does; pin it to keep it either way."
+                    title="This runner has not yet heard from the fleet service whether the fleet sets an account selection mode. The mode chosen here applies until it does; pin it to keep it either way."
                   >
                     Fleet policy not read yet
                   </span>

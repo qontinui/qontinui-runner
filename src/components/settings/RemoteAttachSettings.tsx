@@ -30,12 +30,14 @@ export const ACCEPT_REMOTE_ATTACH_OPTIONS: ReadonlyArray<{
   {
     value: "tenant",
     label: "Whole tenant",
-    explain: "Any device in this tenant may attach, still one coord-minted grant per session.",
+    explain:
+      "Any device in this tenant may attach, still with one grant from the fleet service per session.",
   },
   {
     value: "off",
     label: "Off",
-    explain: "No remote attach at all; coord refuses to mint a grant for sessions on this device.",
+    explain:
+      "No remote attach at all; the fleet service refuses to mint a grant for sessions on this device.",
   },
 ];
 
@@ -87,8 +89,8 @@ export function RemoteAttachSettings({ onLog }: { onLog: LogFunction }) {
         const mirrored = r.data?.mirrored !== false;
         setStatus(
           mirrored
-            ? "Saved and mirrored to coord."
-            : `Saved locally; coord mirror failed (${r.data?.mirror_error ?? "unknown"}) — retried on the next relay connect. Until then coord may mint against the previous value.`,
+            ? "Saved and mirrored to the fleet service."
+            : `Saved locally; mirroring it to the fleet service failed (${r.data?.mirror_error ?? "unknown"}) — retried on the next relay connect. Until then the fleet service may grant an attach by the previous value.`,
         );
         onLog(
           mirrored ? "success" : "warning",
@@ -113,8 +115,8 @@ export function RemoteAttachSettings({ onLog }: { onLog: LogFunction }) {
       </div>
       <p className="text-xs text-muted-foreground">
         Whether other machines in this tenant may open a tab onto a terminal session running here.
-        Every attach also needs a per-session grant minted by coord and checked by this runner
-        before any keystroke lands; this setting is the off switch, not the safeguard.
+        Every attach also needs a per-session grant from the fleet service, which is checked by this
+        runner before any keystroke lands; this setting is the off switch, not the safeguard.
       </p>
       {loadError && (
         <p className="text-xs text-red-400" data-ui-bridge-id="settings.remote-attach-load-error">

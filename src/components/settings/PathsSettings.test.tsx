@@ -101,13 +101,13 @@ describe("PlanScanStatus banner", () => {
   it("claims work units reach coord only when the adapter is pushing them", () => {
     const banner = (posture: WorkUnitPostureView | null) =>
       renderToStaticMarkup(<PlanScanStatus resolved={resolved(true, posture)} />);
-    const PUSHING = "pushing work units to coord";
+    const PUSHING = "pushing work units to the fleet service";
 
     expect(banner({ state: "write" })).toContain(PUSHING);
 
     const multi = banner({ state: "withheld_multi_bound", tenants: 3 });
     expect(multi).not.toContain(PUSHING);
-    expect(multi).toContain("pushes no work units to coord");
+    expect(multi).toContain("pushes no work units to the fleet service");
     expect(multi).toContain("bound to 3 tenants");
 
     const unknownBindings = banner({ state: "withheld_bindings_unknown" });

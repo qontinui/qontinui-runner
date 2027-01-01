@@ -627,7 +627,12 @@ export function FileActivityPanel({
             <Flame className="w-3 h-3" />
             Live worktree heatmap
             {!liveGate.coordDisabled && liveHeatmap.isStale && (
-              <span title={liveHeatmap.error ?? "coord degraded — showing last good"}>
+              <span
+                title={
+                  liveHeatmap.error ??
+                  "The fleet service could not be read — showing its last good answer"
+                }
+              >
                 <Clock className="w-3 h-3 text-amber-500" />
               </span>
             )}

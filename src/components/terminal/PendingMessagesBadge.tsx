@@ -95,11 +95,11 @@ export function paneBadge(view: PendingView | null, terminalId: string, nowMs: n
 export function paneBadgeText(badge: PaneBadge): string {
   switch (badge.kind) {
     case "unknown":
-      return `Pending coord messages: unknown (${badge.reason})`;
+      return `Pending fleet messages: unknown (${badge.reason})`;
     case "none":
-      return "No pending coord messages";
+      return "No pending fleet messages";
     case "pending":
-      return `${badge.entries.length} pending coord message${badge.entries.length === 1 ? "" : "s"}: ${badge.entries
+      return `${badge.entries.length} pending fleet message${badge.entries.length === 1 ? "" : "s"}: ${badge.entries
         .map(
           (e) =>
             `${e.messageId} (${e.priority}, ${e.reason}${e.veto ? ` [${e.veto}]` : ""}${e.blockedSince ? `, since ${e.blockedSince}` : ""})`,

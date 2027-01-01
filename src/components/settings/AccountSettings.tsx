@@ -146,12 +146,12 @@ export function AccountSettings({ onLog, onOpenBackendConnection }: AccountSetti
       onLog(
         report.overall_ok ? "success" : "info",
         report.overall_ok
-          ? "Coord Doctor: all checks passed — this runner can set gates"
-          : `Coord Doctor: '${firstFail?.name ?? "a check"}' failed — ${firstFail?.fix ?? "see report"}`,
+          ? "Fleet connection check: all checks passed — this runner can set gates"
+          : `Fleet connection check: '${firstFail?.name ?? "a check"}' failed — ${firstFail?.fix ?? "see report"}`,
       );
     } catch (err) {
       const msg = typeof err === "string" ? err : String(err);
-      onLog("error", `Coord Doctor failed to run: ${msg}`);
+      onLog("error", `The fleet connection check failed to run: ${msg}`);
     } finally {
       setDoctorRunning(false);
     }
@@ -374,7 +374,7 @@ export function AccountSettings({ onLog, onOpenBackendConnection }: AccountSetti
       <div className="p-4">
         <SectionHeader
           title="Qontinui Account"
-          description="Sign in to enable coord sync and remote runner dispatch."
+          description="Sign in to enable fleet sync and remote runner dispatch."
           icon={<UserCircle2 />}
         />
         <div className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -392,7 +392,7 @@ export function AccountSettings({ onLog, onOpenBackendConnection }: AccountSetti
         description={
           isTier2
             ? "This runner is signed in to a Qontinui account (Tier 2)."
-            : "Sign in to enable coord sync, remote runner dispatch, and qontinui-web integration."
+            : "Sign in to enable fleet sync, remote runner dispatch, and qontinui-web integration."
         }
         icon={<UserCircle2 />}
       />
@@ -401,12 +401,11 @@ export function AccountSettings({ onLog, onOpenBackendConnection }: AccountSetti
         <div className="flex items-start justify-between gap-3">
           <div className="min-w-0">
             <div className="flex items-center gap-2 text-sm font-medium text-foreground">
-              <Stethoscope className="w-4 h-4" />
-              Coord Doctor
+              <Stethoscope className="w-4 h-4" /> Fleet connection check{" "}
             </div>
             <div className="text-xs text-muted-foreground mt-0.5">
-              Diagnose whether this runner can reach coord and set gates — runs 7 ordered checks and
-              names the first thing to fix.
+              Diagnose whether this runner can reach the fleet service and set gates — runs 7
+              ordered checks and names the first thing to fix.
             </div>
           </div>
           <button
@@ -420,7 +419,7 @@ export function AccountSettings({ onLog, onOpenBackendConnection }: AccountSetti
             ) : (
               <Stethoscope className="w-4 h-4" />
             )}
-            {doctorRunning ? "Running…" : "Run Coord Doctor"}
+            {doctorRunning ? "Running…" : "Check the connection"}
           </button>
         </div>
 

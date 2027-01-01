@@ -108,7 +108,7 @@ function preferenceOffRemedy(
     );
   } else {
     steps.push(
-      `Set \`${preference}\` on that device — the runner writes it to settings and mirrors it to coord.`,
+      `Set \`${preference}\` on that device — the runner writes it to settings and mirrors it to the fleet service.`,
     );
   }
   return steps;
@@ -179,22 +179,22 @@ export function describeRemoteCreateFailure(err: unknown): RemoteCreateRefusal {
     };
   }
   if (stage === "mint" && code.startsWith("create_forbidden")) {
-    return { ...base, headline: "coord refused to mint a create grant", remedy: [] };
+    return { ...base, headline: "The fleet service refused to give a create grant", remedy: [] };
   }
   if (code === "device_not_found") {
     return {
       ...base,
-      headline: "coord has no row for that device",
+      headline: "The fleet service does not know that device",
       remedy: ["Refresh the fleet list — the device id this action used may be stale."],
     };
   }
   if (code === "coord_unreachable" || code === "coord_client_unavailable") {
     return {
       ...base,
-      headline: "coord did not answer",
+      headline: "The fleet service did not answer",
       remedy: [
         "This is a reachability answer, not a policy one — nothing about the target device is known from it.",
-        "Retry once coord is reachable.",
+        "Retry once the fleet service is reachable.",
       ],
     };
   }
@@ -208,7 +208,7 @@ export function describeRemoteCreateFailure(err: unknown): RemoteCreateRefusal {
       ...base,
       headline: "That device is drained — it is not accepting new work",
       remedy: [
-        "coord has drained that device, and its runner refuses remote creates until the drain lifts or expires. Nothing was spawned, and the create is not queued.",
+        "The fleet service has drained that device, and its runner refuses remote creates until the drain lifts or expires. Nothing was spawned, and the create is not queued.",
         "This is not the create dial: changing `accept_remote_create` will not help. Retry once the drain is lifted, or pick another device.",
       ],
     };
@@ -220,7 +220,7 @@ export function describeRemoteCreateFailure(err: unknown): RemoteCreateRefusal {
       ...base,
       headline: "That device does not take sessions — its dispatch role closes the agent lane",
       remedy: [
-        "coord's dispatch role for that machine closes the agent lane (`ci_node` or `bench`), so its runner refuses remote creates. Nothing was spawned, and the create is not queued.",
+        "The fleet's dispatch role for that machine closes the agent lane (`ci_node` or `bench`), so its runner refuses remote creates. Nothing was spawned, and the create is not queued.",
         "This is not the create dial and not a drain: pick another device, or change the machine's role.",
       ],
     };
@@ -230,8 +230,8 @@ export function describeRemoteCreateFailure(err: unknown): RemoteCreateRefusal {
       ...base,
       headline: "That device cannot read its own drain state",
       remedy: [
-        "Until it can confirm with coord that it is not drained, its runner fails closed and refuses remote creates. Nothing was spawned, and the create is not queued.",
-        "This reflects that runner's connection to coord, not anything about this request or your permissions: retry once it reads its drain state again.",
+        "Until it can confirm with the fleet service that it is not drained, its runner fails closed and refuses remote creates. Nothing was spawned, and the create is not queued.",
+        "This reflects that runner's connection to the fleet service, not anything about this request or your permissions: retry once it reads its drain state again.",
       ],
     };
   }
@@ -242,7 +242,7 @@ export function describeRemoteCreateFailure(err: unknown): RemoteCreateRefusal {
       ...base,
       headline: "The target runner itself refuses remote creates",
       remedy: [
-        "coord minted the grant, and the target's OWN dial still said no — the runner enforces its local setting.",
+        "The fleet service gave the grant, and the target's OWN dial still said no — the runner enforces its local setting.",
         "Set `remote_create.accept_remote_create` to `same_user` or `tenant` in that runner's settings.json.",
         "The two stores are mirrored, so a disagreement here usually means the mirror has not run since the change.",
       ],
@@ -276,7 +276,7 @@ export function describeRemoteCreateFailure(err: unknown): RemoteCreateRefusal {
       ...base,
       headline: "The target did not recognise the grant",
       remedy: [
-        "Create grants are single-use and short-lived, and the target checks them against coord's own directive rather than the relay's word.",
+        "Create grants are single-use and short-lived, and the target checks them against the fleet service's own word rather than the relay's.",
         "Try again — a retry mints a fresh grant.",
       ],
     };
@@ -309,7 +309,7 @@ export function describeRemoteCreateFailure(err: unknown): RemoteCreateRefusal {
         ...base,
         headline: "The terminal was created, but it is not addressable",
         remedy: [
-          "The target reported no coord session id, so no attach grant can be minted for the terminal it spawned.",
+          "The target reported no fleet session id, so no attach grant can be minted for the terminal it spawned.",
           "Its runner build may predate remote-create session registration; that runner's log says which.",
         ],
       };
@@ -356,7 +356,7 @@ export function createButtonState(group: { deviceId: string; isCallerDevice: boo
     };
   }
   if (!group.deviceId?.trim()) {
-    return { disabled: true, reason: "coord did not report a device id to address." };
+    return { disabled: true, reason: "The fleet service did not report a device id to address." };
   }
   return { disabled: false, reason: null };
 }

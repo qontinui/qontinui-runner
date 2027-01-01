@@ -232,7 +232,8 @@ export function buildRow(outcome: LedgerOutcome, ctx: RowContext): SinceRestartR
   } else if (ctx.progress.deferredPages.has(outcome.pageId)) {
     state = "waiting-drain";
     label = "waiting: restore deferred by drain";
-    detail = "the coord device drain defers restores; this page restores when it lifts";
+    detail =
+      "the fleet service has drained this device, which defers restores; this page restores when it lifts";
   } else if (!pageRestoreSettled(outcome.pageId, ctx.progress)) {
     state = "waiting-page";
     label = "waiting: page not opened";

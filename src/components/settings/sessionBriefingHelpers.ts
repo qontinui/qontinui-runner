@@ -109,9 +109,9 @@ export function describePlanCaptureClause(
   if (included) {
     return fromDocument
       ? "Included — the fleet plan-capture dial is at `record`, so this document's text is appended to the briefing above."
-      : "Included — the fleet plan-capture dial is at `record`, so a clause is appended to the briefing above. It is the compiled-in text, not a coord document: none was rendered.";
+      : "Included — the fleet plan-capture dial is at `record`, so a clause is appended to the briefing above. It is the compiled-in text, not a document from the fleet service: none was rendered.";
   }
   return fromDocument
     ? "Omitted — the fleet plan-capture dial is off for this tenant. The dial is the authorization, not the document: the state below is the document itself, which is cached and ready but not injected."
-    : "Omitted — the fleet plan-capture dial is off for this tenant, AND no coord document was rendered for this clause. Turning the dial on would append the compiled-in text; the state below says why the document is not the one in play.";
+    : "Omitted — the fleet plan-capture dial is off for this tenant, AND no document from the fleet service was rendered for this clause. Turning the dial on would append the compiled-in text; the state below says why the document is not the one in play.";
 }

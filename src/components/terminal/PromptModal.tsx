@@ -504,7 +504,7 @@ function DegradedState({
     auth.state === "unpaired" ? "Runner not paired" : "Not authorized to read the prompt library";
   const hint =
     auth.state === "unpaired"
-      ? "Pair this runner with coord to load your prompt library."
+      ? "Pair this runner with the fleet service to load your prompt library."
       : "The runner's device credential was rejected — re-pairing usually fixes this.";
   return (
     <div className="flex-1 flex flex-col items-center justify-center gap-2 px-8 text-center">

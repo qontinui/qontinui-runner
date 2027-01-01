@@ -314,7 +314,7 @@ function QueryInput({
         onScroll={(e) => {
           if (overlayRef.current) overlayRef.current.scrollLeft = e.currentTarget.scrollLeft;
         }}
-        placeholder='is:needs-you repo:coord text:"merge train"'
+        placeholder='is:needs-you repo:web text:"merge train"'
         title="Words match title, topic and preview. Fields: is: where: group: color: tag: account: repo: branch: pr: plan: unit: device: page: title: text: started: — and idle>30m, age<2h, msgs>100, -negation, OR"
         className="relative w-full pl-7 pr-6 py-1 text-xs bg-transparent text-transparent caret-[#c0caf5] placeholder-[#414868] focus:outline-none"
       />

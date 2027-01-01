@@ -106,19 +106,20 @@ export function endButtonState(
     return { disabled: true, reason: "This session runs on this machine — end it locally." };
   }
   if (s.closedAt || s.state?.trim() === "closed") {
-    return { disabled: true, reason: "coord already records this session as closed." };
+    return { disabled: true, reason: "The fleet service already records this session as closed." };
   }
   if (!s.deviceId?.trim()) {
     return {
       disabled: true,
-      reason: "coord did not report which device this session runs on — cannot address it.",
+      reason:
+        "The fleet service did not report which device this session runs on — cannot address it.",
     };
   }
   if (deviceIdentityColumnsPresent === false) {
     return {
       disabled: true,
       reason:
-        "coord could not read device identity for this read — the device id is unknown, not confirmed.",
+        "The fleet service could not read device identity for this read — the device id is unknown, not confirmed.",
     };
   }
   return { disabled: false, reason: null };

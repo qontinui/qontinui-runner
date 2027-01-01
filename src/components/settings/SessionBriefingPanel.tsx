@@ -218,9 +218,9 @@ export function SessionBriefingPanel() {
             <h4 className="font-medium text-sm">Session Briefing (read-only)</h4>
             <p className="text-xs text-muted-foreground">
               The exact system-prompt text this runner appends to every session it hosts. Edit it in
-              the web console under Coord → Prompt Documents; edits reach sessions spawned after the
-              next runner poll (≤ 45 s), and sessions already running keep the prompt they started
-              with.
+              the web console under Intent → Prompt Documents; edits reach sessions spawned after
+              the next runner poll (≤ 45 s), and sessions already running keep the prompt they
+              started with.
             </p>
           </div>
         </div>

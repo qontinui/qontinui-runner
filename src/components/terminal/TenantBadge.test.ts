@@ -183,7 +183,7 @@ describe("the fourth tenancy leg (plan 2026-09-20 Phase 2)", () => {
     );
     expect(label?.diverged).toBe(true);
     expect(label?.title).toContain(`Repo in the working directory belongs to: ${B}`);
-    expect(label?.title).toContain("latest coord answer: mismatch");
+    expect(label?.title).toContain("latest answer of the fleet service: mismatch");
   });
 
   it("says every non-resolved arm in words, never as agreement", () => {
@@ -200,7 +200,7 @@ describe("the fourth tenancy leg (plan 2026-09-20 Phase 2)", () => {
       "unknown (nonce_not_live)",
     );
     expect(repoExpectedText(repoLeg({ status: "no_repo" }))).toContain(
-      "no coord answer compared yet",
+      "no answer of the fleet service compared yet",
     );
   });
 
@@ -333,7 +333,9 @@ describe("tenantBadgeLabel — the session's tenancy (plan 2026-09-10 P0)", () =
     expect(label?.text).toBe("91ffaa20≠6b1f4b0e");
     expect(label?.title).toContain("TENANT MISMATCH");
     expect(label?.title).toContain(`Spawned for: ${B}`);
-    expect(label?.title).toContain(`coord-mcp writes (memory, prompt documents, gates): ${A}`);
+    expect(label?.title).toContain(
+      `Writes through its fleet tools (memory, prompt documents, gates): ${A}`,
+    );
   });
 
   it("still renders a divergence when the tab carries no stamped tenant", () => {
@@ -731,7 +733,7 @@ describe("tenantBadgeLabel — the acting tenant when no tenant was stamped (pla
     expect(label?.text).toBe("6b1f4b0e");
     expect(label?.diverged).toBe(false);
     expect(label?.title).toBe(
-      `This session acts as tenant ${A} (acme) via its coord credential. Its spawn chose no ` +
+      `This session acts as tenant ${A} (acme) via its fleet credential. Its spawn chose no ` +
         `tenant (device default). Tenant 6b1f4b0e is 1 of the 2 tenants this runner is bound ` +
         `to. A session's tenant is fixed at spawn — switching the active tenant only affects ` +
         `future sessions.`,
@@ -812,7 +814,9 @@ describe("tenantBadgeLabel — the acting tenant when no tenant was stamped (pla
     );
     expect(label?.text).toBe("6b1f4b0e≠91ffaa20");
     expect(label?.diverged).toBe(true);
-    expect(label?.title).toContain(`Coord session row: ${B} (as registered by this runner)`);
+    expect(label?.title).toContain(
+      `Session record in the fleet service: ${B} (as registered by this runner)`,
+    );
   });
 
   it("flags a data-plane answer beside an UNKNOWN credential instead of a confident stem", () => {
@@ -833,7 +837,7 @@ describe("tenantBadgeLabel — the acting tenant when no tenant was stamped (pla
       expect(label?.credentialUnknown, source).toBe(true);
       expect(label?.diverged, source).toBe(false);
       expect(label?.title, source).toContain(
-        "The tenant its coord-mcp writes go to is UNKNOWN (nonce_not_live).",
+        "The tenant its fleet tools write to is UNKNOWN (nonce_not_live).",
       );
     }
   });
@@ -873,7 +877,7 @@ describe("tenantBadgeLabel — the acting tenant when no tenant was stamped (pla
       }),
     );
     expect(label?.title).toContain(
-      "Coord session row: terminal-hosted — its tenant is what the runner writes under (above)",
+      "Session record in the fleet service: terminal-hosted — its tenant is what the runner writes under (above)",
     );
     expect(label?.title).not.toContain("terminal_plane_row_is_the_data_plane_leg");
   });

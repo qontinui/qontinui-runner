@@ -211,7 +211,8 @@ export const REMOTE_PARITY_MATRIX: readonly ParityRow[] = [
     evidence:
       "remoteCreate.ts; plan 2026-08-31-remote-session-tabs-in-runner-terminal Phases 3-5 (landed per that plan). The created tab carries the remote badge naming its machine.",
     rosterIds: [],
-    operatorCopy: "Remote tab — this session runs on device <deviceId> (coord session <sessionId>).",
+    operatorCopy:
+      "Remote tab — this session runs on device <deviceId> (fleet session <sessionId>).",
   },
   {
     id: "maximize",

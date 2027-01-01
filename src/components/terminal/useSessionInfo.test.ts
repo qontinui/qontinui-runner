@@ -273,7 +273,7 @@ describe("prRowChip", () => {
       { repo: "qontinui/qontinui-runner", prNumber: 1, landedAt: null, landSignal: "coord-label" },
       undefined,
     );
-    expect(chip).toEqual({ text: "landed (coord)", tone: "landed" });
+    expect(chip).toEqual({ text: "landed (fleet)", tone: "landed" });
   });
 
   it("shows an unrecognised land signal verbatim rather than inventing a name", () => {
@@ -342,7 +342,7 @@ describe("prRowChip", () => {
 
     // The coord-vs-GitHub contradiction names both sides.
     expect(landUnknownReasonLabel("coord_chip_on_open_pr")).toBe(
-      "coord says landed, GitHub says open",
+      "the fleet says landed, GitHub says open",
     );
     // An unrecognised reason renders as itself rather than being invented.
     expect(landUnknownReasonLabel("some_future_reason")).toBe("some_future_reason");
@@ -1286,9 +1286,9 @@ describe("tenantRow — the acting tenant, never the spawn stamp", () => {
     };
     const title = tenantRow(t).title ?? "";
     expect(title).toContain(
-      "Coord session row: terminal-hosted — its tenant is the data-plane leg above",
+      "Session record in the fleet service: terminal-hosted — its tenant is the data-plane leg above",
     );
-    expect(title).not.toContain("Coord session row: unknown");
+    expect(title).not.toContain("Session record in the fleet service: unknown");
   });
 
   it("shows a verdict-only mismatch's detail inline", () => {
@@ -1310,7 +1310,7 @@ describe("tenantRow — the acting tenant, never the spawn stamp", () => {
     expect(title.split("\n")).toEqual([
       `Acting tenant: ${QONTINUI} (qontinui) — source credential`,
       `Bound tenants (4): ${MERYTS}, ${QONTINUI}, ${BAUHAUS}, ${PIZZERIA}`,
-      `Coord session row: ${QONTINUI} (as registered by this runner)`,
+      `Session record in the fleet service: ${QONTINUI} (as registered by this runner)`,
     ]);
   });
 
@@ -1573,7 +1573,7 @@ describe("tenancy.display Rust-fixture contract", () => {
     expect(t?.divergence).toBe("unknown");
     expect(tenantRow(t).display).toBe("qontinui (c231d9da) · via credential · 1 of 4 bound");
     expect(tenantRow(t).title ?? "").toContain(
-      "Coord session row: unknown — terminal_row_resume_unconfirmed",
+      "Session record in the fleet service: unknown — terminal_row_resume_unconfirmed",
     );
   });
 
@@ -1598,7 +1598,7 @@ describe("tenancy.display Rust-fixture contract", () => {
     const title = tenantRow(t).title ?? "";
     expect(title).toContain(`Conflict — coord_row: ${PIZZERIA}`);
     expect(title).toContain(
-      `Coord session row: ${PIZZERIA} (as coord answered this runner's resume probe)`,
+      `Session record in the fleet service: ${PIZZERIA} (as the fleet service answered this runner's resume probe)`,
     );
   });
 
@@ -1608,7 +1608,7 @@ describe("tenancy.display Rust-fixture contract", () => {
     expect(t?.coordRow?.reason).toBe("adopted_row_tenant_not_observed");
     expect(t?.divergence).toBe("unknown");
     expect(tenantRow(t).title ?? "").toContain(
-      "Coord session row: unknown — adopted_row_tenant_not_observed",
+      "Session record in the fleet service: unknown — adopted_row_tenant_not_observed",
     );
   });
 
@@ -1642,7 +1642,9 @@ describe("tenancy.display Rust-fixture contract", () => {
 describe("coordRowSourceText", () => {
   it("names the two known provenances", () => {
     expect(coordRowSourceText("registrar")).toBe("as registered by this runner");
-    expect(coordRowSourceText("resume_probe")).toBe("as coord answered this runner's resume probe");
+    expect(coordRowSourceText("resume_probe")).toBe(
+      "as the fleet service answered this runner's resume probe",
+    );
   });
 
   it("never gives an unknown or absent source a provenance", () => {

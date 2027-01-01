@@ -132,7 +132,7 @@ export function fleetCursorStalled(sent: string | null, received: string | null)
 
 /** What to say when the walk cannot advance because the cursor came back unchanged. */
 export const FLEET_CURSOR_STALLED_MESSAGE =
-  "coord returned the same page cursor it was given, so the walk cannot advance — " +
+  "The fleet service returned the same page cursor it was given, so the walk cannot advance — " +
   "this list may be incomplete. The pages already loaded are shown.";
 
 /**
@@ -272,7 +272,7 @@ export type FleetTruncation =
  * sessions that start afterwards.
  */
 export const FLEET_COMPLETE_AS_OF_NOW =
-  "Start the list again from coord's first page. A complete list is complete as of its " +
+  "Start the list again from its first page. A complete list is complete as of its " +
   "last read — sessions started since then need a fresh one.";
 
 /**
@@ -321,7 +321,7 @@ export function fleetTruncation(
       kind: "unreachable",
       shown: loaded,
       message:
-        `${loaded} loaded — coord has more matching sessions, but this list's page cursor is ` +
+        `${loaded} loaded — the fleet service has more matching sessions, but this list's page cursor is ` +
         `no longer usable, so the next page cannot be fetched from it. Refresh to start the ` +
         `walk again, or narrow by device or state.`,
     };
@@ -334,7 +334,7 @@ export function fleetTruncation(
     shown: loaded,
     pageSize,
     message:
-      `${loaded} loaded so far — coord has more matching sessions, and they are reachable. ` +
+      `${loaded} loaded so far — the fleet service has more matching sessions, and they are reachable. ` +
       `Load the next ${pageSize}, or narrow by device or state. The text box filters only ` +
       `what is loaded.`,
   };
@@ -385,7 +385,7 @@ export function fleetUnionTruncation(walks: FleetWalkCompleteness[]): FleetTrunc
       shown,
       pageSize,
       message:
-        `${shown} loaded so far across ${tenants} — coord has more matching sessions in ` +
+        `${shown} loaded so far across ${tenants} — the fleet service has more matching sessions in ` +
         `${advancing.length} of them, and they are reachable. Load the next ${pageSize} from ` +
         `${advancing.length === 1 ? "it" : "each"}, or narrow by device or state. The text box ` +
         `filters only what is loaded.`,
@@ -398,7 +398,7 @@ export function fleetUnionTruncation(walks: FleetWalkCompleteness[]): FleetTrunc
       kind: "unreachable",
       shown,
       message:
-        `${shown} loaded across ${tenants} — coord has more matching sessions in ${stuck} of ` +
+        `${shown} loaded across ${tenants} — the fleet service has more matching sessions in ${stuck} of ` +
         `them, but ${stuck === 1 ? "that walk's page cursor is" : "those walks' page cursors are"} ` +
         `no longer usable, so the next page cannot be fetched from ${stuck === 1 ? "it" : "them"}. ` +
         `Refresh to start the walks again, or narrow by device or state.`,
@@ -493,20 +493,20 @@ export function fleetErrorMessage(code: FleetErrorCode | null, raw: unknown): st
       return "The filters changed while a page was loading — starting the list again.";
     case "cursor_malformed":
       return (
-        "coord rejected this list's page cursor as malformed. The pages already loaded are " +
+        "The fleet service rejected this list's page cursor as malformed. The pages already loaded are " +
         "shown and there may be more — refresh to start the list again."
       );
     case "cursor_version_unsupported":
       return (
-        "coord does not support this page cursor's version — this runner and coord disagree " +
+        "The fleet service does not support this page cursor's version — this runner and the service disagree " +
         "about the cursor format. The pages already loaded are shown and there may be more; " +
         "refresh to start the list again."
       );
     case "limit_not_positive":
-      return "coord refused the read: the page size must be a positive number.";
+      return "The fleet service refused the read: the page size must be a positive number.";
     case "unknown_state":
       return (
-        "coord does not recognise the selected state filter — the lists of session states " +
+        "The fleet service does not recognise the selected state filter — the lists of session states " +
         "in play disagree. Clear the state filter to list every state."
       );
     case "work_axis_columns_absent":
@@ -515,7 +515,7 @@ export function fleetErrorMessage(code: FleetErrorCode | null, raw: unknown): st
       // (unknown) the work-axis columns, so which sessions are finished is
       // UNKNOWN. Never rendered as "0 finished".
       return (
-        "The finished filter is unavailable — coord cannot read session status right now, so " +
+        "The finished filter is unavailable — the fleet service cannot read session status right now, so " +
         "which sessions are finished is unknown."
       );
     default:
@@ -1044,22 +1044,24 @@ export function fleetEmptyReadMessage(
   const unknownNote = !unnamed
     ? ""
     : answered.length === 1
-      ? " coord's response did not name the tenant this read covered."
-      : " coord's response did not name the tenant one of these reads covered.";
+      ? " The fleet service's answer did not name the tenant this read covered."
+      : " The fleet service's answer did not name the tenant one of these reads covered.";
   const failedNote = failedTenantsNote(failed);
-  const partialTail = readIsComplete ? "" : " coord has not confirmed this is the whole list.";
+  const partialTail = readIsComplete
+    ? ""
+    : " The fleet service has not confirmed this is the whole list.";
 
   if (hasNarrowingServerFilter(server)) {
     // Verb-early, so the scope attaches to the SESSIONS rather than to the
     // filters, without the long-modifier garden path that noun-first produced.
     return {
-      message: `These filters matched no session ${where}.${unknownNote}${failedNote} This is what coord returned for them — not necessarily an empty tenant.${partialTail}`,
+      message: `These filters matched no session ${where}.${unknownNote}${failedNote} This is what the fleet service returned for them — not necessarily an empty tenant.${partialTail}`,
       offerClear: true,
     };
   }
   if (fleetSearchTerms(text).length > 0) {
     return {
-      message: `No open sessions ${where}.${unknownNote}${failedNote} Your text filter is not sent to coord, so it is not what emptied this list.${partialTail}`,
+      message: `No open sessions ${where}.${unknownNote}${failedNote} Your text filter is not sent to the fleet service, so it is not what emptied this list.${partialTail}`,
       offerClear: true,
     };
   }
@@ -1134,7 +1136,9 @@ export function fleetFilteredOutMessage(
   const q = text.trim();
   if (!q) return null;
   const head = `No loaded session matches “${q}”. ${loaded} session${loaded === 1 ? " is" : "s are"} loaded; this box filters only those.`;
-  return moreAvailable ? `${head} coord has more — load another page to widen what it sees.` : head;
+  return moreAvailable
+    ? `${head} The fleet service has more — load another page to widen what it sees.`
+    : head;
 }
 
 /**
@@ -1151,7 +1155,7 @@ export function fleetFilteredOutMessage(
  */
 export function fleetFilterConflict(server: FleetServerFilter): string | null {
   if (server.state === "closed" && !server.includeClosed) {
-    return "state=closed while closed sessions are excluded — coord filters those out, so this pair returns (almost) nothing. Turn on “closed” to see them.";
+    return "state=closed while closed sessions are excluded — the fleet service filters those out, so this pair returns (almost) nothing. Turn on “closed” to see them.";
   }
   return null;
 }

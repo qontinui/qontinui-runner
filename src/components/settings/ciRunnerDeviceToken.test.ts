@@ -43,7 +43,7 @@ describe("bearerFromDeviceToken (R2)", () => {
       err = e;
     }
     expect(err).toBeInstanceOf(UnpairedError);
-    expect((err as Error).message).toContain(`no usable coord credential for tenant ${B}`);
+    expect((err as Error).message).toContain(`no usable fleet credential for tenant ${B}`);
     expect((err as Error).message).not.toBe(UNPAIRED_ERROR);
   });
 });

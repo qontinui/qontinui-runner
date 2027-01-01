@@ -597,7 +597,7 @@ export type PrChipTone = "landed" | "unknown" | "not-landed" | "open";
 export const LAND_SIGNAL_LABELS: Readonly<Record<string, string>> = {
   "github-merge": "merged",
   "ff-land": "landed (ff)",
-  "coord-label": "landed (coord)",
+  "coord-label": "landed (fleet)",
 };
 
 /** Human label for a land signal; `null` ⇒ landed by a signal we did not
@@ -622,7 +622,7 @@ export function landSignalLabel(signal: string | null): string {
  */
 export const LAND_UNKNOWN_REASONS: Readonly<Record<string, string>> = {
   rebase_land_or_abandoned: "not on the base branch — may have rebase-landed",
-  coord_chip_on_open_pr: "coord says landed, GitHub says open",
+  coord_chip_on_open_pr: "the fleet says landed, GitHub says open",
   pr_state_unobserved: "GitHub state not observed",
   ref_stale: "local base ref is stale",
   head_object_missing: "head commit not present locally",
@@ -845,7 +845,7 @@ export function tenantBoundMembership(d: TenantDisplay): TenantBoundMembership |
 
 /** How a `registered` coord row's tenant became known, in words. Pure. */
 export function coordRowSourceText(source: string | null): string {
-  if (source === "resume_probe") return "as coord answered this runner's resume probe";
+  if (source === "resume_probe") return "as the fleet service answered this runner's resume probe";
   if (source === "registrar") return "as registered by this runner";
   // An unrecognised or absent source is shown as such, never given a provenance.
   return `source ${source ?? "unstated"}`;
@@ -877,12 +877,12 @@ function tenantRowTitle(d: TenantDisplay, coordRow: TenancyCoordRow | null): str
   );
   lines.push(
     !coordRow
-      ? "Coord session row: unknown — runner predates the leg"
+      ? "Session record in the fleet service: unknown — this runner does not report it"
       : coordRow.status === "registered"
-        ? `Coord session row: ${coordRow.tenantId ?? "?"} (${coordRowSourceText(coordRow.source)})`
+        ? `Session record in the fleet service: ${coordRow.tenantId ?? "?"} (${coordRowSourceText(coordRow.source)})`
         : coordRow.status === "not_applicable"
-          ? "Coord session row: terminal-hosted — its tenant is the data-plane leg above"
-          : `Coord session row: unknown — ${coordRow.reason ?? "no reason given"}`,
+          ? "Session record in the fleet service: terminal-hosted — its tenant is the data-plane leg above"
+          : `Session record in the fleet service: unknown — ${coordRow.reason ?? "no reason given"}`,
   );
   return lines.join("\n");
 }

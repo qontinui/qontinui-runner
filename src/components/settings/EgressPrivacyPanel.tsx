@@ -151,7 +151,7 @@ export function EgressPrivacyPanel({ webAppUrl }: { webAppUrl: string | null }) 
                     Change in web console <ExternalLink className="w-3 h-3" />
                   </button>
                 ) : (
-                  <span>Change it in the web console under Coord → Tenant policy</span>
+                  <span>Change it in the web console under Access → Tenant Policy</span>
                 )}
               </div>
             </li>

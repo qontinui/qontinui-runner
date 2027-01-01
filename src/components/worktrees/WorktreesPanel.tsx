@@ -131,7 +131,7 @@ function CensusFreshness({ survey }: { survey: WorktreeSurvey }) {
             data-testid="worktrees-coord-pull-age"
             data-coord-pull-source={survey.coord_pull_source}
           >
-            {` · coord decision as of ${formatAge(survey.coord_pull_age_secs)}`}
+            {` · fleet decision as of ${formatAge(survey.coord_pull_age_secs)}`}
           </span>
         )}
       </span>
@@ -254,7 +254,7 @@ export function WorktreesPanel({ defaultOpen = false, highlightPath = null }: Wo
               title={
                 reapable.length === 0
                   ? "Nothing is currently safe to clean up"
-                  : `Remove ${reapable.length} worktree(s) coord has cleared — dirty, unreadable, pinned, session-live and building trees are never touched`
+                  : `Remove ${reapable.length} worktree(s) the fleet service has cleared — dirty, unreadable, pinned, session-live and building trees are never touched`
               }
               data-testid="worktrees-cleanup-button"
             >
@@ -269,7 +269,7 @@ export function WorktreesPanel({ defaultOpen = false, highlightPath = null }: Wo
               onClick={() => void refresh(true)}
               disabled={loading}
               className="p-1 rounded text-[#565f89] hover:text-[#c0caf5] hover:bg-[#2a2d3d] transition-colors"
-              title="Re-check with coord and start a fresh disk scan in the background (the scan takes several minutes on a big workspace — the list updates when it lands)"
+              title="Re-check with the fleet service and start a fresh disk scan in the background (the scan takes several minutes on a big workspace — the list updates when it lands)"
               data-testid="worktrees-rescan-button"
             >
               <RefreshCw className={`w-3 h-3 ${loading ? "animate-spin" : ""}`} />
@@ -284,7 +284,7 @@ export function WorktreesPanel({ defaultOpen = false, highlightPath = null }: Wo
             <div className="mx-3 mb-2 px-2 py-1 rounded bg-[#f7768e]/10 text-[10px] text-[#f7768e] flex items-start gap-1 shrink-0">
               <AlertTriangle className="w-3 h-3 mt-px shrink-0" />
               <span>
-                coord is unreachable — nothing can be cleaned up without its decision.
+                The fleet service is unreachable — nothing can be cleaned up without its decision.
                 {survey.coord_error ? ` (${survey.coord_error})` : ""}
               </span>
             </div>

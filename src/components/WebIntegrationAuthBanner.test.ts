@@ -294,7 +294,7 @@ describe("statusSignature carries the credential posture", () => {
 describe("credentialDarkPresentation", () => {
   it("renders the cause, the time it started, and the CTA that cause needs", () => {
     const p = credentialDarkPresentation(darkExpired, stubTime);
-    expect(p.title).toBe("Coord credential expired");
+    expect(p.title).toBe("Fleet credential expired");
     expect(p.body).toContain("Since 03:54");
     expect(p.body).toContain("no coord access");
     expect(p.ctaLabel).toBe("Retry refresh now");
@@ -331,16 +331,16 @@ describe("credentialDarkPresentation", () => {
     );
     expect(title).toContain("present");
     expect(title).toContain("default binding");
-    expect(title).not.toContain("no coord credential");
+    expect(title).not.toContain("no fleet credential");
   });
 
   it("an unknown cause still renders, under the generic title", () => {
     expect(
       credentialDarkPresentation({ ...darkExpired, cause: "some_future_cause" }, stubTime).title,
-    ).toBe("Coord credential problem");
+    ).toBe("Fleet credential problem");
     // A prototype key is not a cause.
     expect(credentialDarkPresentation({ ...darkExpired, cause: "toString" }, stubTime).title).toBe(
-      "Coord credential problem",
+      "Fleet credential problem",
     );
   });
 
@@ -414,7 +414,7 @@ describe("credentialDarkPresentation", () => {
     // A newer runner binary may emit a cause this build has never heard of.
     // Falling through to nothing would re-create the silence.
     const p = credentialDarkPresentation({ ...darkExpired, cause: "some_future_cause" }, stubTime);
-    expect(p.title).toBe("Coord credential problem");
+    expect(p.title).toBe("Fleet credential problem");
     expect(p.body).toContain("no coord access");
   });
 });
@@ -591,7 +591,7 @@ describe("credentialDarkFromPostureSnapshot", () => {
     expect(signal?.dark).toBe(true);
     expect(signal?.cause).toBe("no_default_binding");
     const p = credentialDarkPresentation(signal!, stubTime);
-    expect(p.title).toBe("Coord credential present, but no default binding points at it");
+    expect(p.title).toBe("Fleet credential present, but no default binding points at it");
     expect(p.body).toContain("Why: coord's bound-tenant set is UNKNOWN");
     expect(p.ctaAction).toBe("cognito_sign_in");
     expect(p.ctaLabel).toBe("Sign in to re-pair");
@@ -756,7 +756,7 @@ describe("pinned-tenant credential banner (absent/dark with a tenant)", () => {
     const absentNoTenant: CredentialDarkSignal = { ...absentT, message: generic, tenantId: null };
     const p = credentialDarkPresentation(absentNoTenant, stubTime, true);
     expect(p.body).toBe(generic);
-    expect(p.title).toBe("This runner has no coord credential");
+    expect(p.title).toBe("This runner has no fleet credential");
     expect(p.showSwitchTenant).toBe(false);
   });
 
@@ -895,7 +895,7 @@ describe("retry refresh CTA reports the concluded posture", () => {
     const presentation = credentialDarkPresentation(shown!, () => "03:57");
     expect(presentation.ctaLabel).toBe("Sign in to re-pair");
     expect(presentation.ctaAction).toBe("cognito_sign_in");
-    expect(presentation.title).toBe("Coord credential expired — automatic refresh failed");
+    expect(presentation.title).toBe("Fleet credential expired — automatic refresh failed");
   });
 
   it("a `live` result clears the banner with no error", () => {

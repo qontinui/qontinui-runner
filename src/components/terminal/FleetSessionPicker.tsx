@@ -299,7 +299,7 @@ export function degradedNoticeForAll(
   const order = ["harness session ids", "work status", "device hostnames"].filter((m) =>
     missing.has(m),
   );
-  return `coord could not read ${order.join(", ")} — those fields are unknown, not empty.`;
+  return `The fleet service could not read ${order.join(", ")} — those fields are unknown, not empty.`;
 }
 
 /** Per-row attach state: pending, or the last typed failure (kept inline). */
@@ -1019,7 +1019,7 @@ export function FleetSessionPicker() {
             aria-label="Clear fleet filters"
             onClick={clearFilters}
             className="flex items-center gap-0.5 px-1 py-0.5 rounded text-[9px] text-[#565f89] hover:text-[#c0caf5] hover:bg-[#2a2d3d] transition-colors"
-            title="Clear every filter and go back to coord's default page"
+            title="Clear every filter and go back to the fleet service's default page"
           >
             <X className="w-2.5 h-2.5" />
             Clear
@@ -1097,7 +1097,7 @@ export function FleetSessionPicker() {
             value={text}
             onChange={(e) => setText(e.target.value)}
             placeholder="Filter loaded sessions…"
-            title="Matches work unit, intent, repo, branch, device, state, provider and ids. Filters only the sessions loaded so far — loading another page widens what it can see, and the device/state filters are applied by coord in SQL."
+            title="Matches work unit, intent, repo, branch, device, state, provider and ids. Filters only the sessions loaded so far — loading another page widens what it can see, and the device/state filters are applied by the fleet service, so they narrow the whole list."
             className="w-full pl-7 pr-2 py-1 text-[11px] bg-[#1a1b26] border border-[#2a2d3d] rounded text-[#a9b1d6] placeholder-[#414868] focus:outline-none focus:border-[#7aa2f7]/50"
           />
         </div>
@@ -1124,7 +1124,7 @@ export function FleetSessionPicker() {
               setServer((s) => ({ ...s, deviceId: v === "" ? null : v }));
             }}
             placeholder="device uuid"
-            title="A device whose sessions all fall past the pages loaded so far never reaches the dropdown — coord serves no device list. Paste its uuid here instead."
+            title="A device whose sessions all fall past the pages loaded so far never reaches the dropdown — the fleet service gives no list of devices. Paste its uuid here instead."
             className={SELECT_CLASS + " placeholder-[#414868]"}
           />
         ) : (
@@ -1135,7 +1135,7 @@ export function FleetSessionPicker() {
             onChange={(e) =>
               setServer((s) => ({ ...s, deviceId: e.target.value === "" ? null : e.target.value }))
             }
-            title="Asks coord for one device only — applied in SQL, so it narrows the whole walk rather than the rows on screen. Lists only devices seen in the pages loaded so far; use “id” for one that is not here."
+            title="Asks the fleet service for one device only — applied in SQL, so it narrows the whole walk rather than the rows on screen. Lists only devices seen in the pages loaded so far; use “id” for one that is not here."
             className={SELECT_CLASS}
           >
             <option value="">All devices</option>
@@ -1168,7 +1168,7 @@ export function FleetSessionPicker() {
           onChange={(e) =>
             setServer((s) => ({ ...s, state: e.target.value === "" ? null : e.target.value }))
           }
-          title="Asks coord for one session state only — applied in SQL, so it narrows the whole walk rather than the rows on screen"
+          title="Asks the fleet service for one session state only — applied in SQL, so it narrows the whole walk rather than the rows on screen"
           className={SELECT_CLASS}
         >
           <option value="">Any state</option>
@@ -1274,7 +1274,7 @@ export function FleetSessionPicker() {
             onClick={() => void loadMore()}
             disabled={loading || loadingMore}
             className="ml-auto shrink-0 flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#7aa2f7]/20 text-[#7aa2f7] hover:bg-[#7aa2f7]/35 transition-colors disabled:opacity-50"
-            title={`Fetch coord's next page of ${truncation.pageSize} and append it to this list`}
+            title={`Fetch the next page of ${truncation.pageSize} and append it to this list`}
           >
             {loadingMore ? (
               <div className="w-2.5 h-2.5 border-2 border-[#7aa2f7] border-t-transparent rounded-full animate-spin" />
@@ -1323,8 +1323,8 @@ export function FleetSessionPicker() {
         >
           <AlertTriangle className="w-3 h-3 mt-px shrink-0" />
           <span>
-            “{server.deviceId}” is not a device uuid — coord rejects the read rather than returning
-            no sessions.
+            “{server.deviceId}” is not a device uuid — the fleet service rejects the read rather
+            than returning no sessions.
           </span>
         </div>
       )}
@@ -1377,7 +1377,7 @@ export function FleetSessionPicker() {
                 the next reader does not take it for an observed state. */}
             <div className="mt-1 text-[#565f89]">
               {walkStalled
-                ? "coord answered — this page was empty and the walk cannot advance past it."
+                ? "The fleet service answered — this page was empty and the walk cannot advance past it."
                 : "This is a failed read, not an empty fleet."}
             </div>
             <button
@@ -1504,7 +1504,9 @@ export function FleetSessionPicker() {
                 className="flex items-center gap-1.5 px-3 py-1 text-[10px] text-[#565f89] border-b border-[#2a2d3d]"
               >
                 <div className="w-2.5 h-2.5 border-2 border-[#565f89] border-t-transparent rounded-full animate-spin shrink-0" />
-                <span>Re-reading coord — the rows below are from the previous read.</span>
+                <span>
+                  Reading the fleet service again — the rows below are from the previous read.
+                </span>
               </div>
             )}
             {/*
@@ -1761,7 +1763,7 @@ export function FleetSessionPicker() {
                                   ) : null,
                                 )}
                                 {surface && (
-                                  <span title="Whether coord classifies this session as a remote PTY">
+                                  <span title="Whether the fleet service classifies this session as a remote PTY">
                                     {read || write ? " · " : ""}
                                     {surface}
                                   </span>

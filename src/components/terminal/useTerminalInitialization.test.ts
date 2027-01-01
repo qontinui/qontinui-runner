@@ -1755,7 +1755,7 @@ describe("fetchRestoreSet — coord device drain", () => {
       data: { sessions: [], deferredByDrain: { state: "unknown" } },
     });
     expect((await fetchRestoreSet("default")).deferredByDrain).toBe(
-      "deferred by the coord device drain",
+      "deferred while the fleet service has drained this device",
     );
   });
 

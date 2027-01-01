@@ -402,7 +402,7 @@ describe("unsetConcurrencyText / unsetConcurrencyCount", () => {
   it("names the model's total, not the static suggestion, when the model answers", () => {
     const s = model(2, 3, 5);
     const text = unsetConcurrencyText(s);
-    expect(text).toMatch(/^Unset gives 5 now, from coord's capacity model/);
+    expect(text).toMatch(/^Unset gives 5 now, from the fleet service's capacity model/);
     expect(text).toMatch(/2 running \+ 3 free CI slots;/);
     expect(text).not.toMatch(/capped/);
     expect(text).not.toMatch(/in use/);

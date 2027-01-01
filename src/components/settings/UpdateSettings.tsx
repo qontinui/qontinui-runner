@@ -173,7 +173,7 @@ export function UpdateSettings({ onLog }: UpdateSettingsProps) {
                   className="text-xs text-muted-foreground"
                 >
                   This runner made no request for a newer version. The setting belongs to your
-                  project and is changed in the web console under Coord → Tenant policy.
+                  project and is changed in the web console under Access → Tenant Policy.
                 </div>
               </div>
             </div>
