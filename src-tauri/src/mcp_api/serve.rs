@@ -630,6 +630,11 @@ fn serve_on_dedicated_runtime(
             qontinui_runner_lib::peer_user_guard::GuardedListener::wrap(listener, "local-api")?;
         // The peer's address rides each request so the lifecycle hook route can
         // ask which process is calling (`peer_user_guard::peer_process`).
+        //
+        // Serve a make-service, never the bare `router`: axum 0.8 re-applies the
+        // state of a bare `Router` for every accepted connection, which rebuilds
+        // the whole route table in the accept loop. A make-service applies it
+        // once (`router_state_tests`).
         let service = router.into_make_service_with_connect_info::<PeerConn>();
         axum::serve(listener, service).await
     };
@@ -1080,5 +1085,110 @@ mod listener_adoption_tests {
         );
 
         served.abort();
+    }
+}
+
+/// The route table is built once, not once per connection (plan
+/// 2027-01-01-devops-runner-local-api-starves-on-a-two-arena-malloc-lock-and-a-
+/// router-rebuilt-per-connection, Phase 2).
+#[cfg(test)]
+mod router_state_tests {
+    use super::serve_on_dedicated_runtime;
+    use axum::extract::State;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const ROUTES: usize = 200;
+    const CONNECTIONS: usize = 20;
+
+    /// State that counts its clones. Each route holds one, so copying the route
+    /// table clones it once per route.
+    struct CountingState(Arc<AtomicUsize>);
+
+    impl Clone for CountingState {
+        fn clone(&self) -> Self {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Self(Arc::clone(&self.0))
+        }
+    }
+
+    fn counting_router(clones: &Arc<AtomicUsize>) -> axum::Router {
+        let mut router = axum::Router::new();
+        for i in 0..ROUTES {
+            router = router.route(
+                &format!("/r{i}"),
+                axum::routing::get(|State(_): State<CountingState>| async { "ok" }),
+            );
+        }
+        router.with_state(CountingState(Arc::clone(clones)))
+    }
+
+    fn loopback_listener() -> (std::net::TcpListener, SocketAddr) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        (listener, addr)
+    }
+
+    /// One fresh connection asking for a path no route matches, so no handler
+    /// adds a clone of its own.
+    async fn request_unrouted(addr: SocketAddr) {
+        let exchange = async {
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            stream
+                .write_all(b"GET /unrouted HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).await.unwrap();
+            assert!(
+                reply.starts_with("HTTP/1.1 404"),
+                "unexpected reply: {reply}"
+            );
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), exchange)
+            .await
+            .expect("the server answers");
+    }
+
+    /// Clones made by [`CONNECTIONS`] connections, counted once the server has
+    /// answered a first one, so nothing done at startup is in the number.
+    async fn clones_over_connections(addr: SocketAddr, clones: &AtomicUsize) -> usize {
+        request_unrouted(addr).await;
+        let before = clones.load(Ordering::SeqCst);
+        for _ in 0..CONNECTIONS {
+            request_unrouted(addr).await;
+        }
+        clones.load(Ordering::SeqCst) - before
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_accepted_connection_does_not_rebuild_the_router() {
+        let clones = Arc::new(AtomicUsize::new(0));
+        let (listener, addr) = loopback_listener();
+        let served = serve_on_dedicated_runtime(listener, counting_router(&clones), addr.port());
+        let ours = clones_over_connections(addr, &clones).await;
+        served.abort();
+        assert!(
+            ours < ROUTES,
+            "{ours} state clones over {CONNECTIONS} connections: the route table \
+             is rebuilt per connection"
+        );
+
+        // Control: a bare router does rebuild it, so the measurement above can fail.
+        let clones = Arc::new(AtomicUsize::new(0));
+        let (listener, addr) = loopback_listener();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let router = counting_router(&clones);
+        let served = tokio::spawn(async move { axum::serve(listener, router).await });
+        let bare = clones_over_connections(addr, &clones).await;
+        served.abort();
+        assert!(
+            bare >= ROUTES * CONNECTIONS,
+            "control: only {bare} state clones for a bare router, so this test no \
+             longer measures the per-connection rebuild"
+        );
     }
 }
