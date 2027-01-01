@@ -354,7 +354,7 @@ impl SessionLifecycleStore {
             // Run ledger: the evicted record's run ended with its pane.
             let evicted_run = evicted
                 .as_mut()
-                .and_then(|o| end_evicted_run(o, process_boot_ms()));
+                .and_then(|o| end_evicted_run(o, process_boot_ms(), &self.run_counter));
             let mut successor = successor;
             if let Some(occupant) = &evicted {
                 inherit_session_fields(&mut successor, occupant, boot_ms);
@@ -370,7 +370,7 @@ impl SessionLifecycleStore {
             };
             let bound = self.bound_by_this_process(&successor_id);
             let (mut merged, superseded, mut runs) =
-                Self::open_locked(&mut m, successor, now, inherit, bound);
+                Self::open_locked(&mut m, successor, now, inherit, bound, &self.run_counter);
             runs.ends.extend(evicted_run);
             if let Some(occupant) = &evicted {
                 // `open_locked` stamps a brand-new record's `opened_at` with
