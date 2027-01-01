@@ -769,6 +769,7 @@ jobs:
         if: matrix.platform == 'ubuntu-22.04'
         uses: softprops/action-gh-release@v1
         with:
+          tag_name: v${{ needs.create-release.outputs.release_version }}
           draft: true
           prerelease: true
           files: |
@@ -782,6 +783,7 @@ jobs:
         if: runner.os == 'macOS'
         uses: softprops/action-gh-release@v1
         with:
+          tag_name: v${{ needs.create-release.outputs.release_version }}
           draft: true
           prerelease: true
           files: |
@@ -828,6 +830,7 @@ jobs:
         if: runner.os == 'Windows'
         uses: softprops/action-gh-release@v1
         with:
+          tag_name: v${{ needs.create-release.outputs.release_version }}
           draft: true
           prerelease: true
           files: |

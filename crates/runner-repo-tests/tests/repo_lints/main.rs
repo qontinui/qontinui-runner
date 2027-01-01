@@ -35,6 +35,7 @@ mod interactive_signout_marker_guard;
 mod keychain_call_sites_are_enumerated;
 mod lib_doctests_are_not_silently_skipped;
 mod oauth_slot_readers_are_allow_listed;
+mod release_uploads_name_their_tag;
 mod repo_tests_layout;
 mod runner_self_urls_use_ipv4_loopback;
 mod runner_text_never_says_set_qontinui_root;
