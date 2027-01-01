@@ -1329,7 +1329,9 @@ pub struct WorktreeCensus {
     /// `2026-09-07-shared-checkout-occupancy-is-invisible-to-coord`,
     /// Phase 1c). Slots are never pruned by the hook and the runner does NO
     /// liveness filtering: the consumer ages each entry by its own
-    /// `last_seen`. `None` when the tree has no slot at all.
+    /// `last_seen`. `[]` = read, and nobody has taken a turn here. OMITTED when
+    /// `None` = UNKNOWN (the slots could not be read, or a runner from before
+    /// this distinction): never a reason to act as if the tree were unused.
     ///
     /// A session whose only record is a pre-`custody.d` mirror (the upgrade
     /// case) appears in the scalar `custody_session_id` but NOT here, so a
@@ -1385,10 +1387,16 @@ impl From<&super::custody::CustodyRecord> for CustodyOccupant {
     }
 }
 
-/// Map the slot records to occupants; `None` when there are none, so the
-/// field is omitted from the POST body rather than sent as `[]`.
-fn occupants_from_slots(slots: &[super::custody::CustodyRecord]) -> Option<Vec<CustodyOccupant>> {
-    (!slots.is_empty()).then(|| slots.iter().map(CustodyOccupant::from).collect())
+/// Who has taken a turn in `worktree`; `None` when that could not be read, so
+/// the field is omitted from the POST body rather than sent as `[]`.
+fn custody_occupants(worktree: &Path) -> Option<Vec<CustodyOccupant>> {
+    match super::custody::read_custody_slots(worktree) {
+        Ok(slots) => Some(slots.iter().map(CustodyOccupant::from).collect()),
+        Err(why) => {
+            debug!(%why, "worktree_census: who works in this worktree could not be read");
+            None
+        }
+    }
 }
 
 /// Full census body POSTed to coord.
@@ -2754,7 +2762,7 @@ fn capture_worktree_with(
     // Every per-session slot, not just the newest-wins mirror above — the
     // mirror collapses cohabiting sessions to one. Same bounded, spawn-free
     // reads (one directory listing plus one read per slot).
-    let custody_occupants = occupants_from_slots(&super::custody::read_custody_slots(worktree));
+    let custody_occupants = custody_occupants(worktree);
 
     let last_access_mtime = std::fs::metadata(worktree)
         .ok()
@@ -4275,28 +4283,37 @@ mod tests {
     }
 
     #[test]
-    fn custody_occupants_are_none_without_slots_and_omit_absent_fields() {
-        assert_eq!(occupants_from_slots(&[]), None);
+    fn a_tree_nobody_works_in_has_no_occupants_and_an_unreadable_one_has_unknown_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git_dir = tmp.path().join(".git");
+        std::fs::create_dir(&git_dir).unwrap();
+        assert_eq!(custody_occupants(tmp.path()), Some(vec![]));
 
-        let slots = vec![
-            super::super::custody::CustodyRecord {
-                session_id: Some("newer".into()),
-                session_name: Some("amber-otter".into()),
-                last_seen_epoch: Some(2_000),
-                wip_state: Some("captured".into()),
-                wip_ref: Some("refs/wip/newer".into()),
-                // Fields outside the occupant shape must not leak into it.
-                intent: Some("not an occupant field".into()),
-                ..Default::default()
-            },
-            super::super::custody::CustodyRecord {
-                session_id: Some("older".into()),
-                ..Default::default()
-            },
-        ];
-        let occ = occupants_from_slots(&slots).expect("two slots");
-        assert_eq!(occ.len(), 2, "one occupant per slot, order preserved");
-        let json = serde_json::to_value(&occ).unwrap();
+        std::fs::write(git_dir.join(super::super::custody::CUSTODY_SLOT_DIR), "").unwrap();
+        assert_eq!(custody_occupants(tmp.path()), None);
+    }
+
+    #[test]
+    fn an_occupant_carries_its_own_fields_and_omits_absent_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slots = tmp
+            .path()
+            .join(".git")
+            .join(super::super::custody::CUSTODY_SLOT_DIR);
+        std::fs::create_dir_all(&slots).unwrap();
+        let newer = serde_json::json!({
+            "session_id": "newer",
+            "session_name": "amber-otter",
+            "last_seen_epoch": 2000,
+            "wip_state": "captured",
+            "wip_ref": "refs/wip/newer",
+            // Fields outside the occupant shape must not leak into it.
+            "intent": "not an occupant field",
+        });
+        std::fs::write(slots.join("newer.json"), newer.to_string()).unwrap();
+        std::fs::write(slots.join("older.json"), r#"{"session_id": "older"}"#).unwrap();
+
+        let json = serde_json::to_value(custody_occupants(tmp.path()).unwrap()).unwrap();
         assert_eq!(
             json,
             serde_json::json!([
