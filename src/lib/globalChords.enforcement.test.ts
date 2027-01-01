@@ -505,7 +505,6 @@ const KEY_FIELD_ROSTER: readonly string[] = [
   "components/ui-bridge/StateDiscoveryCards.tsx",
   "components/ui/BatchDeleteDialog.tsx",
   "components/ui/BuilderToolbar.tsx",
-  "components/ui/ConfirmDialog.tsx",
   "components/unified-search/CommandPalette.tsx",
   "components/widgets/ai-conversation/AiConversationSummary.tsx",
   "components/widgets/ai-conversation/AiConversationWidget.tsx",

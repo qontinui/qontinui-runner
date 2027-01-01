@@ -6,7 +6,9 @@
  */
 
 import type { ReactNode } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
 import { AlertTriangle, Info, X, Loader2 } from "lucide-react";
+import { useFocusReturn } from "@/lib/focusReturn";
 
 type DialogVariant = "warning" | "info" | "danger";
 
@@ -27,7 +29,7 @@ interface ConfirmDialogProps {
   cancelText?: string;
   /** Whether an action is in progress */
   isLoading?: boolean;
-  /** Called when the dialog is closed (cancel or backdrop click) */
+  /** Called when the dialog is closed (cancel, Escape or a click outside) */
   onClose: () => void;
   /** Called when user confirms */
   onConfirm: () => void;
@@ -97,86 +99,80 @@ export function ConfirmDialog({
   confirmId,
   cancelId,
 }: ConfirmDialogProps) {
+  const focusReturn = useFocusReturn();
+
   if (!open) return null;
 
   const styles = variantStyles[variant];
   const { Icon } = styles;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center">
-      {/* Backdrop */}
-      <div
-        className="absolute inset-0 bg-black/50"
-        onClick={isLoading ? undefined : onClose}
-        onKeyDown={(e) => {
-          if (e.key === "Escape" && !isLoading) onClose();
-        }}
-        role="button"
-        tabIndex={-1}
-        aria-label="Close dialog"
-      />
-
-      {/* Dialog */}
-      <div
-        data-ui-bridge-id={dialogId}
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-        className="relative bg-zinc-900 border border-zinc-700 rounded-lg shadow-xl w-full max-w-md mx-4 overflow-hidden"
-      >
-        {/* Header */}
-        <div
-          className={`flex items-center justify-between px-6 py-4 border-b border-zinc-700 ${styles.headerBg}`}
+    <Dialog.Root open onOpenChange={(next) => !next && !isLoading && onClose()}>
+      <div className="fixed inset-0 z-50 flex items-center justify-center">
+        <Dialog.Overlay className="absolute inset-0 bg-black/50" />
+        <Dialog.Content
+          {...focusReturn}
+          data-ui-bridge-id={dialogId}
+          aria-modal="true"
+          className="relative bg-zinc-900 border border-zinc-700 rounded-lg shadow-xl w-full max-w-md mx-4 overflow-hidden focus:outline-none"
         >
-          <div className="flex items-center gap-2">
-            <Icon className={`w-5 h-5 ${styles.iconColor}`} />
-            <h3 className={`text-lg font-semibold ${styles.titleColor}`}>{title}</h3>
-          </div>
-          <button
-            onClick={onClose}
-            disabled={isLoading}
-            className="p-1 text-zinc-400 hover:text-zinc-200 transition-colors disabled:opacity-50"
+          {/* Header */}
+          <div
+            className={`flex items-center justify-between px-6 py-4 border-b border-zinc-700 ${styles.headerBg}`}
           >
-            <X className="w-5 h-5" />
-          </button>
-        </div>
-
-        {/* Content */}
-        <div className="p-6 space-y-3">
-          <p className="text-zinc-300">{message}</p>
-          {description && <p className="text-sm text-zinc-400">{description}</p>}
-          {children}
-        </div>
-
-        {/* Footer */}
-        <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-zinc-700 bg-zinc-800/50">
-          <button
-            data-ui-bridge-id={cancelId}
-            onClick={onClose}
-            disabled={isLoading}
-            className="px-4 py-2 text-sm font-medium text-zinc-300 hover:text-zinc-100 transition-colors disabled:opacity-50"
-          >
-            {cancelText}
-          </button>
-          {!hideConfirm && (
+            <div className="flex items-center gap-2">
+              <Icon className={`w-5 h-5 ${styles.iconColor}`} />
+              <Dialog.Title asChild>
+                <h3 className={`text-lg font-semibold ${styles.titleColor}`}>{title}</h3>
+              </Dialog.Title>
+            </div>
             <button
-              data-ui-bridge-id={confirmId}
-              onClick={onConfirm}
+              onClick={onClose}
               disabled={isLoading}
-              className={`flex items-center gap-2 px-4 py-2 text-sm font-medium ${styles.buttonBg} ${styles.buttonHover} text-white rounded-md transition-colors disabled:opacity-50`}
+              aria-label="Close"
+              className="p-1 text-zinc-400 hover:text-zinc-200 transition-colors disabled:opacity-50"
             >
-              {isLoading ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  Loading...
-                </>
-              ) : (
-                confirmText
-              )}
+              <X className="w-5 h-5" />
             </button>
-          )}
-        </div>
+          </div>
+
+          {/* Content */}
+          <div className="p-6 space-y-3">
+            <Dialog.Description className="text-zinc-300">{message}</Dialog.Description>
+            {description && <p className="text-sm text-zinc-400">{description}</p>}
+            {children}
+          </div>
+
+          {/* Footer */}
+          <div className="flex items-center justify-end gap-3 px-6 py-4 border-t border-zinc-700 bg-zinc-800/50">
+            <button
+              data-ui-bridge-id={cancelId}
+              onClick={onClose}
+              disabled={isLoading}
+              className="px-4 py-2 text-sm font-medium text-zinc-300 hover:text-zinc-100 transition-colors disabled:opacity-50"
+            >
+              {cancelText}
+            </button>
+            {!hideConfirm && (
+              <button
+                data-ui-bridge-id={confirmId}
+                onClick={onConfirm}
+                disabled={isLoading}
+                className={`flex items-center gap-2 px-4 py-2 text-sm font-medium ${styles.buttonBg} ${styles.buttonHover} text-white rounded-md transition-colors disabled:opacity-50`}
+              >
+                {isLoading ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    Loading...
+                  </>
+                ) : (
+                  confirmText
+                )}
+              </button>
+            )}
+          </div>
+        </Dialog.Content>
       </div>
-    </div>
+    </Dialog.Root>
   );
 }

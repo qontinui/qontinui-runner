@@ -9,6 +9,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { X, Sparkles } from "lucide-react";
 import { ProjectSelector } from "./ProjectSelector";
 import { useState, useEffect } from "react";
+import { useFocusReturn } from "@/lib/focusReturn";
 
 export interface RAGProjectModalProps {
   isOpen: boolean;
@@ -18,6 +19,7 @@ export interface RAGProjectModalProps {
 
 export function RAGProjectModal({ isOpen, onClose, onLog }: RAGProjectModalProps) {
   const [loading, setLoading] = useState(false);
+  const focusReturn = useFocusReturn();
 
   // Handle successful project load
   const handleProjectLoad = (projectId: string, projectName: string) => {
@@ -44,6 +46,7 @@ export function RAGProjectModal({ isOpen, onClose, onLog }: RAGProjectModalProps
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 bg-black/50 backdrop-blur-sm z-40" />
         <Dialog.Content
+          {...focusReturn}
           className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-card border border-border rounded-xl shadow-2xl z-40 max-h-[70vh] w-[90vw] max-w-2xl overflow-hidden flex flex-col"
           aria-describedby="rag-modal-description"
         >

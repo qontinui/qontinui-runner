@@ -9,6 +9,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { X, ZoomIn, ZoomOut, RotateCw } from "lucide-react";
 import { useState, useCallback } from "react";
 import { cn } from "../../lib/utils";
+import { useFocusReturn } from "@/lib/focusReturn";
 
 interface ImageViewerModalProps {
   /** Base64 encoded image data (without data URL prefix) */
@@ -32,6 +33,7 @@ export function ImageViewerModal({
 }: ImageViewerModalProps) {
   const [zoom, setZoom] = useState(1);
   const [rotation, setRotation] = useState(0);
+  const focusReturn = useFocusReturn();
 
   const handleZoomIn = useCallback(() => {
     setZoom((prev) => Math.min(prev * 1.5, 5));
@@ -71,7 +73,10 @@ export function ImageViewerModal({
     <Dialog.Root open={isOpen} onOpenChange={handleOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 bg-black/80 z-50 animate-in fade-in duration-200" />
-        <Dialog.Content className="fixed inset-4 z-50 flex flex-col items-center justify-center animate-in fade-in zoom-in-95 duration-200">
+        <Dialog.Content
+          {...focusReturn}
+          className="fixed inset-4 z-50 flex flex-col items-center justify-center animate-in fade-in zoom-in-95 duration-200"
+        >
           <Dialog.Title className="sr-only">{title}</Dialog.Title>
           <Dialog.Description className="sr-only">
             Full resolution preview of {title}

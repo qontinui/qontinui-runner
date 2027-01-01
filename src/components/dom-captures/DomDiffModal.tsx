@@ -9,6 +9,7 @@ import { useState, useMemo } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { X, Copy, Download, ChevronLeft, ChevronRight, Layers } from "lucide-react";
 import * as Diff from "diff";
+import { useFocusReturn } from "@/lib/focusReturn";
 
 interface DomDiffModalProps {
   isOpen: boolean;
@@ -35,6 +36,7 @@ export function DomDiffModal({
 }: DomDiffModalProps) {
   const [viewMode, setViewMode] = useState<ViewMode>("unified");
   const [showOnlyChanges, setShowOnlyChanges] = useState(true);
+  const focusReturn = useFocusReturn();
 
   // Compute the diff
   const diffResult = useMemo(() => {
@@ -101,7 +103,10 @@ export function DomDiffModal({
     <Dialog.Root open={isOpen} onOpenChange={(open) => !open && onClose()}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 bg-black/70 z-50" />
-        <Dialog.Content className="fixed inset-4 bg-card rounded-lg shadow-2xl z-50 flex flex-col overflow-hidden">
+        <Dialog.Content
+          {...focusReturn}
+          className="fixed inset-4 bg-card rounded-lg shadow-2xl z-50 flex flex-col overflow-hidden"
+        >
           {/* Header */}
           <div className="flex items-center justify-between p-4 border-b border-border">
             <div className="flex items-center gap-4">
@@ -170,6 +175,7 @@ export function DomDiffModal({
               </button>
               <Dialog.Close asChild>
                 <button
+                  aria-label="Close"
                   className="p-2 text-muted-foreground hover:text-white hover:bg-muted/80 rounded"
                   title="Close"
                 >
