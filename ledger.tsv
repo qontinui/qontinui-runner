@@ -2,3 +2,4 @@
 # time	event	batch	stem	from	to	review_id	banner	tip	extra
 2027-01-01T06:39:51Z	open	1						a6b99f7f8f1c5b7282e718b45fe1e3fb826da65f	base=main
 2027-01-01T06:40:00Z	acquire	1	2026-10-28-merge-shepherd-slot-is-won-by-any-runner-regardless-of-role-or-load					a6b99f7f8f1c5b7282e718b45fe1e3fb826da65f	session=6bc97f1a-a0ed-482f-995f-87839fc3c7f8 device=bcf4751a worktree=/data/qontinui/agent-worktrees/01a2cff8-a1f6-7c50-a13e-28031f17834b/qontinui-runner
+2027-01-01T17:18:02Z	release	1	2026-10-28-merge-shepherd-slot-is-won-by-any-runner-regardless-of-role-or-load	a6b99f7f8f1c5b7282e718b45fe1e3fb826da65f	fb7c7110751e1b81629cfbe03549f71abc94d0b2	review-arm:6bc97f1a-a0ed-482f-995f-87839fc3c7f8@fb7c7110751e1b81629cfbe03549f71abc94d0b2	Tests  7869 passed (7869)	fb7c7110751e1b81629cfbe03549f71abc94d0b2	commits=2
