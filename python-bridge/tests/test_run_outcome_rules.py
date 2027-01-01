@@ -292,22 +292,11 @@ def test_a_run_whose_thread_cannot_start_still_ends(bridge, monkeypatch):
     assert bridge.command("status")["is_running"] is False
 
 
-def test_an_action_by_itself_is_not_part_of_the_run_that_is_on(bridge):
+def test_an_action_by_itself_is_not_part_of_the_run_before_it(bridge):
     bridge.load(configuration(step("a", "Open")))
-    first = bridge.blocker("a")
     bridge.start()
-    first.wait_entered()
-    answers: list[dict] = []
-    asking = threading.Thread(
-        target=lambda: answers.append(bridge.command("execute_action", image_id="img"))
-    )
-    # Its lock keeps the run from ending before the action has been carried out.
-    with bridge.executor._run_lock:
-        asking.start()
-        first.release.set()
-        asking.join(PATIENCE_SECONDS)
     assert verdict(bridge.only_end()) == ("completed", True)
-    assert [a["success"] for a in answers] == [True]
+    assert bridge.command("execute_action", image_id="img")["success"] is True
     alone = [s for s in bridge.steps() if s["node"]["id"] != "a"]
     assert [("run_number" in s, "step_number" in s) for s in alone] == [(False, False)]
 

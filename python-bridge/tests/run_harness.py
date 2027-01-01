@@ -335,6 +335,7 @@ class Bridge:
         for thread in set(threading.enumerate()) - self._threads_before - stay:
             if thread in step_threads.threads:
                 continue  # Made since
+            self.wait_until(lambda t=thread: t.ident is not None, f"{thread.name} to start")
             thread.join(PATIENCE_SECONDS)
             assert not thread.is_alive(), f"{thread.name} did not finish"
         self.wait_until(lambda: step_threads.all_free, "the last step to return")

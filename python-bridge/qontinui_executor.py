@@ -27,7 +27,7 @@ import threading
 import time
 import traceback
 import uuid
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterator
 from concurrent.futures import Future, wait
 from pathlib import Path
 from typing import Any, ClassVar
@@ -149,6 +149,13 @@ if not QONTINUI_AVAILABLE:
     )
 
 
+NAVIGATION = "navigation"
+
+
+class Refused(Exception):  # noqa: N818  # an answer, not a fault
+    """Something else is on, so this was not begun. The text says what."""
+
+
 class StateMemoryAdapter:
     """Adapter to bridge StateExecutor interface to UnifiedDataCollector's expected interface."""
 
@@ -213,9 +220,10 @@ class QontinuiExecutor(
         self._run_lock = threading.RLock()
         # The run that is on, from the accepted start to its announced end
         self._run: Run | None = None
-        # The run that was started last; its last step may outlive its end
-        self._last_run: Run | None = None
-        self._navigating = False
+        # What is done outside a run: a navigation, a single action or a load
+        self._alone: Work | None = None
+        # What was begun last; its last step may outlive its end
+        self._last_work: Work | None = None
         self._start_refusal: str | None = None
         self._load_error: str | None = None
         # What the step in progress gets to return in after a stop or the limit
@@ -850,16 +858,49 @@ class QontinuiExecutor(
     @property
     def is_running(self) -> bool:
         """A run is on until its end is announced; a navigation until it returns."""
-        return self._run is not None or self._navigating
+        navigating = self._alone is not None and self._alone.kind == NAVIGATION
+        return self._run is not None or navigating
+
+    def _in_the_way(self) -> str | None:
+        """Why nothing else can be begun now. The caller holds ``_run_lock``."""
+        if self._run is not None:
+            return "The previous run is still ending." if self._run.over else "A run is already on."
+        if self._alone is not None:
+            return f"A {self._alone.kind} is still on."
+        if self._last_work is not None and not self._last_work.returned:
+            return (
+                f"The last step of the previous {self._last_work.kind} has not returned yet. "
+                "If it never does, restart the executor."
+            )
+        return None
+
+    @contextlib.contextmanager
+    def _alone_as(self, kind: str) -> Iterator[Work]:
+        """Do something outside a run, while nothing else is done; ``Refused`` if it is."""
+        with self._run_lock:
+            reason = self._in_the_way()
+            if reason:
+                self.event_manager.emit_log("warning", f"A {kind} was refused: {reason}")
+                raise Refused(reason)
+            self._alone = self._last_work = work = Work(kind)
+            # A workflow outside a run goes on only while this is set; a stop clears it.
+            if self.gui_automation:
+                self.gui_automation.set_running(True)
+        try:
+            with by_itself(work):
+                yield work
+        finally:
+            with self._run_lock:
+                self._alone = None
+                if self.gui_automation:
+                    self.gui_automation.set_running(False)
+                self._clear_pause()
 
     def _refusal(self, max_duration_seconds: Any) -> str | None:
         """Why no run can start now."""
-        if self._run is not None:
-            return "The previous run is still ending." if self._run.over else "A run is already on."
-        if self._navigating:
-            return "A navigation is still on."
-        if self._last_run is not None and not self._last_run.returned:
-            return "The last step of the previous run has not returned yet."
+        reason = self._in_the_way()
+        if reason:
+            return reason
         if not self.gui_automation:
             return self._nothing_loaded()
         if max_duration_seconds is not None and not (
@@ -890,7 +931,7 @@ class QontinuiExecutor(
             if self._start_refusal:
                 self.event_manager.emit_log("warning", f"Start refused: {self._start_refusal}")
                 return None
-            self._run = self._last_run = Run(
+            self._run = self._last_work = Run(
                 number=str(run_number or uuid.uuid4()),
                 workflow_id=workflow_id,
                 limit_seconds=(
@@ -1099,12 +1140,12 @@ class QontinuiExecutor(
                 self.event_manager.emit_event(EventType.EXECUTION_RESUMED, {"paused": False})
 
     def navigate_to_state(self, target_state_id: str) -> dict[str, Any]:
-        """Navigate to a target state via navigation API.
-
-        Not part of a run, also while one is on: its steps are not the run's.
-        """
-        with by_itself(Work("navigation")):
-            return self._navigate_to_state(target_state_id)
+        """Navigate to a target state via navigation API. Refused while a run is on."""
+        try:
+            with self._alone_as(NAVIGATION):
+                return self._navigate_to_state(target_state_id)
+        except Refused as e:
+            return {"success": False, "error": str(e)}
 
     def _navigate_to_state(self, target_state_id: str) -> dict[str, Any]:
         self.event_manager.emit_log(
@@ -1131,49 +1172,36 @@ class QontinuiExecutor(
             # Emit workflow_started
             self.event_manager.emit_tree_event("workflow_started", nav_node, None)
 
-            # A workflow outside a run carries its actions out only while gui_automation
-            # is set running; a stop clears that.
-            with self._run_lock:
-                was_navigating = self._navigating
-                self.gui_automation.set_running(True)
-                self._navigating = True
-
             # Navigate
-            try:
-                result = navigation_api.open_state(target_state_id)
+            result = navigation_api.open_state(target_state_id)
 
-                # Update node status
-                success = result.get("success", False) if isinstance(result, dict) else result
-                nav_node.status = "completed" if success else "failed"
-                if not success:
-                    nav_node.error = (
-                        result.get("error", "Navigation failed")
-                        if isinstance(result, dict)
-                        else "Navigation failed"
-                    )
-
-                # Emit completion
-                self.event_manager.emit_tree_event(
-                    "workflow_completed" if success else "workflow_failed",
-                    nav_node,
-                    None,
+            # Update node status
+            success = result.get("success", False) if isinstance(result, dict) else result
+            nav_node.status = "completed" if success else "failed"
+            if not success:
+                nav_node.error = (
+                    result.get("error", "Navigation failed")
+                    if isinstance(result, dict)
+                    else "Navigation failed"
                 )
 
-                return {
-                    "success": success,
-                    "target_state": target_state_id,
-                    "active_states": (
-                        self.executor_core.state_executor.get_active_states()
-                        if self.executor_core.state_executor
-                        else []
-                    ),
-                    "path": result.get("path", []) if isinstance(result, dict) else [],
-                }
-            finally:
-                if not was_navigating:
-                    with self._run_lock:
-                        self._navigating = False
-                        self.gui_automation.set_running(False)
+            # Emit completion
+            self.event_manager.emit_tree_event(
+                "workflow_completed" if success else "workflow_failed",
+                nav_node,
+                None,
+            )
+
+            return {
+                "success": success,
+                "target_state": target_state_id,
+                "active_states": (
+                    self.executor_core.state_executor.get_active_states()
+                    if self.executor_core.state_executor
+                    else []
+                ),
+                "path": result.get("path", []) if isinstance(result, dict) else [],
+            }
         except Exception as e:
             logger.error(f"Failed to navigate to state {target_state_id}: {e}")
 
@@ -1209,8 +1237,12 @@ class QontinuiExecutor(
         config_path = params.get("config_path")
         if not config_path:
             return {"success": False, "error": "config_path is required"}
-        if self.load_configuration(config_path):
-            return {"success": True}
+        try:
+            with self._alone_as("load"):
+                if self.load_configuration(config_path):
+                    return {"success": True}
+        except Refused as e:
+            return {"success": False, "error": str(e)}
         return {"success": False, "error": self._load_error or self.executor_core.load_error}
 
     def _cmd_start(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1272,6 +1304,20 @@ class QontinuiExecutor(
         if not self.gui_automation:
             return {"success": False, "error": "GUI automation not initialized"}
 
+        try:
+            with self._alone_as("single action") as work:
+                return self._execute_single_action(work, action_type, image_id, monitor_index)
+        except Refused as e:
+            return {
+                "success": False,
+                "action_type": action_type,
+                "image_id": image_id,
+                "error": str(e),
+            }
+
+    def _execute_single_action(
+        self, work: Work, action_type: str, image_id: str, monitor_index: int | None
+    ) -> dict[str, Any]:
         self.event_manager.emit_log(
             "info",
             f"[EXECUTE_ACTION] Executing {action_type} on image: {image_id}",
@@ -1295,11 +1341,9 @@ class QontinuiExecutor(
                 self.executor_core.state_executor.set_monitor(monitor_index)
 
             # Execute the action (async method called from sync context)
-            alone = Work("single action")
-            with by_itself(alone):
-                action = self._run_on_loop(
-                    alone, lambda: self.gui_automation.execute_action(action_data)
-                )
+            action = self._run_on_loop(
+                work, lambda: self.gui_automation.execute_action(action_data)
+            )
             success = self._result_within(
                 self.action_limit_seconds, action, f"{action_type} on {image_id}"
             )

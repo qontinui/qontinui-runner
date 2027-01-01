@@ -1,5 +1,6 @@
 __del__
 __init__
+_alone_as
 _announce_start
 _can_pause
 _capture_screenshot_for_processing
@@ -22,6 +23,7 @@ _cmd_stop
 _cmd_update_capture_settings
 _emit_event_wrapper
 _end_run
+_execute_single_action
 _fetch_contexts_content
 _get_accessibility_capture_service
 _get_ai_builder_generator_service
@@ -143,6 +145,7 @@ _handle_testing_start_run
 _handle_testing_traverse_to_state
 _handle_verification_capture_screenshot
 _handle_verify_elements
+_in_the_way
 _initialize_unified_data_services
 _map_transitions_to_states
 _navigate_to_state

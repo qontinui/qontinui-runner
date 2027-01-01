@@ -430,7 +430,7 @@ def test_build_command_table_rejects_a_mixin_that_is_not_a_base():
 # ``_cmd_test_results_*`` handlers deleted with the QA-results handler, and
 # `_handle_testing_run_test_case` (see test_snapshot_has_113_commands); plus the twelve
 # that give a run one start and one end (`_nothing_loaded` to `_end_run`).
-METHOD_COUNT = 171
+METHOD_COUNT = 174
 QONTINUI_EXECUTOR_MAX_LINES = 1700
 MIXIN_MAX_LINES = 1000
 
