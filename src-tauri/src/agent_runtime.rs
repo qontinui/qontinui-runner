@@ -8533,6 +8533,9 @@ pub(crate) async fn run_headless_continuation_for_test(
         uuid::Uuid::new_v4(),
         None,
         &LaunchFrame::default(),
+        crate::session::run_record_emitter::SpawnFacts::new(
+            crate::coord_drain_state::SpawnOrigin::GateContinuation,
+        ),
         account_pin,
     )
     .await
