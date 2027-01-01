@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { State } from "@qontinui/ui-bridge";
-import { Button, RecordListPage, TextInput } from "@qontinui/design-kit";
+import { AppShell, Button, RecordListPage, TextInput, type AppShellSection } from "@qontinui/design-kit";
 
 interface Item {
   id: string;
@@ -12,6 +12,14 @@ const COLUMNS = [
   { key: "name", header: "Name", render: (row: Item) => row.name },
   { key: "status", header: "Status", render: (row: Item) => row.status },
 ];
+
+/** The shell's navigation: one entry per page a user goes to. See "The app shell" in CLAUDE.md. */
+const SECTIONS: readonly AppShellSection[] = [
+  { id: "pages", label: "Pages", entries: [{ id: "home", label: "Home", href: "/" }] },
+];
+
+/** No entry needs a permission yet. Answer from the signed-in role once one does. */
+const can = (_permission: string): boolean => false;
 
 /**
  * Replace this loader with the app's real data source. Every state of the page
@@ -48,37 +56,39 @@ export default function App() {
   const rows = items.filter((item) => item.name.toLowerCase().includes(filter.toLowerCase()));
 
   return (
-    <State
-      id="home"
-      name="Home"
-      metadata={{ description: "Starter home page for {{name}}" }}
-    >
-      <RecordListPage
-        title="{{name}}"
-        columns={COLUMNS}
-        rows={rows}
-        rowKey={(row) => row.id}
-        isLoading={isLoading}
-        isFiltered={filter !== ""}
-        failed={failed}
-        empty="No items yet. An item is one thing this app tracks; add the first one."
-        loading="Loading items."
-        error="Items could not be loaded. Check the connection and retry."
-        filteredEmpty="No items match this filter. Clear the filter to see all items."
-        actions={
-          <>
-            <TextInput
-              aria-label="Filter items"
-              placeholder="Filter items"
-              value={filter}
-              onChange={(event) => setFilter(event.target.value)}
-            />
-            <Button variant="primary" onClick={() => setFilter("")}>
-              Clear filter
-            </Button>
-          </>
-        }
-      />
-    </State>
+    <AppShell id="shell" product="{{name}}" sections={SECTIONS} can={can} current="home">
+      <State
+        id="home"
+        name="Home"
+        metadata={{ description: "Starter home page for {{name}}" }}
+      >
+        <RecordListPage
+          title="{{name}}"
+          columns={COLUMNS}
+          rows={rows}
+          rowKey={(row) => row.id}
+          isLoading={isLoading}
+          isFiltered={filter !== ""}
+          failed={failed}
+          empty="No items yet. An item is one thing this app tracks; add the first one."
+          loading="Loading items."
+          error="Items could not be loaded. Check the connection and retry."
+          filteredEmpty="No items match this filter. Clear the filter to see all items."
+          actions={
+            <>
+              <TextInput
+                aria-label="Filter items"
+                placeholder="Filter items"
+                value={filter}
+                onChange={(event) => setFilter(event.target.value)}
+              />
+              <Button variant="primary" onClick={() => setFilter("")}>
+                Clear filter
+              </Button>
+            </>
+          }
+        />
+      </State>
+    </AppShell>
   );
 }

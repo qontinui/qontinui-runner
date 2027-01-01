@@ -245,6 +245,114 @@ fn design_violations(files: &[TemplateFile], runner_package_json: &str) -> Vec<S
             bad.push(format!("ci.yml contains `{needle}`: {why}"));
         }
     }
+
+    bad.extend(shell_violations(
+        get("src/App.tsx").unwrap_or(""),
+        get("src/main.tsx").unwrap_or(""),
+        claude,
+        get("src/design/tokens.css").unwrap_or(""),
+        get("src/design/conditions.css").unwrap_or(""),
+    ));
+    bad
+}
+
+/// The `--dk-*` token names the kit's component index records for AppShell,
+/// expanded from its `Tokens:` line (`color-role-{accent,text}` is two names).
+/// The index is generated from the kit, so a token a later kit adds is checked
+/// without editing this file.
+fn app_shell_tokens(claude: &str) -> Vec<String> {
+    let Some((_, section)) = claude.split_once("\n### AppShell\n") else {
+        return Vec::new();
+    };
+    let section = section.split("\n### ").next().unwrap_or("");
+    let Some(line) = section.lines().find_map(|l| l.strip_prefix("Tokens: ")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for group in line.split_whitespace() {
+        match group.split_once('{') {
+            Some((prefix, names)) => out.extend(
+                names
+                    .trim_end_matches('}')
+                    .split(',')
+                    .map(|n| format!("{prefix}{n}")),
+            ),
+            None => out.extend(group.split(',').map(str::to_string)),
+        }
+    }
+    out
+}
+
+/// The default shell, as named violations: the page renders inside `AppShell`,
+/// every token the shell reads is compiled, and its conditional rules exist and
+/// load after the kit's stylesheet (they override rules of equal specificity
+/// only by coming later).
+fn shell_violations(app: &str, main: &str, claude: &str, tokens: &str, css: &str) -> Vec<String> {
+    let mut bad = Vec::new();
+    let imported = app
+        .lines()
+        .any(|l| l.contains("AppShell,") && l.contains("from \"@qontinui/design-kit\""));
+    let wraps_page = app
+        .split_once("<AppShell ")
+        .and_then(|(_, rest)| rest.split_once("</AppShell>"))
+        .is_some_and(|(inside, _)| inside.contains("<State") && inside.contains("<RecordListPage"));
+    if !imported || !wraps_page {
+        bad.push("App.tsx does not render the page inside AppShell".to_string());
+    }
+    // The navigation: the shell is given SECTIONS, and the page it marks as
+    // current is an entry there. A section has an `id` too, so look in `entries`.
+    let entries: String = app
+        .split_once("const SECTIONS")
+        .and_then(|(_, rest)| rest.split_once("\n];"))
+        .map(|(list, _)| {
+            list.split("entries: [")
+                .skip(1)
+                .filter_map(|s| s.split(']').next())
+                .collect()
+        })
+        .unwrap_or_default();
+    let current = app
+        .split_once("current=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(id, _)| id);
+    if !app.contains("sections={SECTIONS}")
+        || !current.is_some_and(|id| entries.contains(&format!("{{ id: \"{id}\"")))
+    {
+        bad.push("App.tsx gives the shell no entry for the current page".to_string());
+    }
+
+    let names = app_shell_tokens(claude);
+    if !names.iter().any(|n| n == "layout-shell-bar") {
+        bad.push("the component index records no AppShell tokens".to_string());
+    }
+    for name in names {
+        if !tokens.contains(&format!("--dk-{name}:")) {
+            bad.push(format!("tokens.css lacks the shell token --dk-{name}"));
+        }
+    }
+
+    // Each condition's block: from its marker to the next one.
+    for (marker, query) in [
+        ("wide", "@media (width >= "),
+        ("short", "@media (height < "),
+    ] {
+        let block = css
+            .split_once(&format!("\n/* {marker} */\n"))
+            .map(|(_, rest)| rest.split("\n/* ").next().unwrap_or(""))
+            .unwrap_or("");
+        if !block.starts_with(query) || !block.contains(".dk-app-shell") {
+            bad.push(format!("conditions.css lacks the shell's `{marker}` rules"));
+        }
+    }
+    if !main.contains("\nimport conditionsCss from \"./design/conditions.css?inline\"") {
+        bad.push("main.tsx does not import the compiled conditions".to_string());
+    }
+    if !main.contains("`${kitCss()}\\n${conditionsCss}`") {
+        bad.push("main.tsx does not append the conditions after kitCss()".to_string());
+    }
+    if !main.contains("\ndocument.head.appendChild(style);") {
+        bad.push("main.tsx does not attach the kit's stylesheet".to_string());
+    }
     bad
 }
 
@@ -276,6 +384,12 @@ fn react_template_is_fully_parameterized() {
     let app = files.iter().find(|f| f.path == "src/App.tsx").unwrap();
     assert!(app.content.contains("<State"));
     assert!(app.content.contains("id=\"home\""));
+    // The project opens inside the kit's shell, under its own name.
+    assert!(app.content.contains("import { AppShell,"));
+    assert!(app
+        .content
+        .contains("<AppShell id=\"shell\" product=\"My-App\""));
+    assert!(app.content.contains("current=\"home\""));
     // Every state of the page is handled: the four required props.
     for prop in ["empty=", "loading=", "error=", "filteredEmpty="] {
         assert!(app.content.contains(prop), "App.tsx lacks {prop}");
@@ -482,6 +596,93 @@ fn design_checks_redden_on_each_seeded_violation() {
                 .replace('\0', INDEX_END)
         }),
         "lacks the index markers",
+    );
+    // The shell: each seed changes one file and reddens the rule it names.
+    let seed = |path: &str, from: &str, to: &str, expected: &str| {
+        reddens(
+            mutate(path, &|c| {
+                let out = c.replace(from, to);
+                assert_ne!(out, c, "shell seed `{from}` changed nothing in {path}");
+                out
+            }),
+            expected,
+        );
+    };
+    let outside = "does not render the page inside AppShell";
+    seed("src/App.tsx", "AppShell", "Fragment", outside);
+    seed("src/App.tsx", "import { AppShell, ", "import { ", outside);
+    // The shell is there, but the page is not in it.
+    seed(
+        "src/App.tsx",
+        "current=\"home\">",
+        "current=\"home\"></AppShell>",
+        outside,
+    );
+    let no_entry = "gives the shell no entry for the current page";
+    for (from, to) in [
+        ("sections={SECTIONS}", "sections={[]}"),
+        ("entries: [{ id: \"home\"", "entries: [{ id: \"start\""),
+        ("current=\"home\"", "current=\"orders\""),
+        // A later section may share the id; only an entry counts.
+        (
+            "entries: [{ id: \"home\"",
+            "entries: [] },\n  { id: \"home\", label: \"Home\", entries: [{ id: \"start\"",
+        ),
+        (
+            "entries: [{ id: \"home\", label: \"Home\", href: \"/\" }]",
+            "entries: []",
+        ),
+    ] {
+        seed("src/App.tsx", from, to, no_entry);
+    }
+    for token in [
+        "layout-shell-bar",
+        "layout-shell-sidebar",
+        "space-focus-width",
+    ] {
+        seed(
+            "src/design/tokens.css",
+            &format!("--dk-{token}:"),
+            "--dk-gone:",
+            &format!("lacks the shell token --dk-{token}"),
+        );
+    }
+    seed(
+        "CLAUDE.md",
+        "### AppShell\n",
+        "### Shell\n",
+        "records no AppShell tokens",
+    );
+    for (marker, query) in [
+        ("wide", "@media (width >= "),
+        ("short", "@media (height < "),
+    ] {
+        let expected = format!("lacks the shell's `{marker}` rules");
+        seed(
+            "src/design/conditions.css",
+            &format!("/* {marker} */"),
+            "/* gone */",
+            &expected,
+        );
+        seed("src/design/conditions.css", query, "@media (", &expected);
+    }
+    seed(
+        "src/main.tsx",
+        "import conditionsCss from \"./design/conditions.css?inline\";\n",
+        "",
+        "does not import the compiled conditions",
+    );
+    seed(
+        "src/main.tsx",
+        "`${kitCss()}\\n${conditionsCss}`",
+        "`${conditionsCss}\\n${kitCss()}`",
+        "does not append the conditions after kitCss()",
+    );
+    seed(
+        "src/main.tsx",
+        "document.head.appendChild(style);",
+        "",
+        "does not attach the kit's stylesheet",
     );
     // Each ci.yml mutation must redden the rule it seeds, named.
     for (needle, replacement, expected) in [
