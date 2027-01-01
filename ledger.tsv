@@ -43,3 +43,4 @@
 2026-12-31T23:58:42Z	release	2	2026-10-19-published-v1-0-12-workspace-root-resolves-unresolved-in-the-installed-build	e82408491c9891a444b962c582adf40b77c27784	5a2bb217e0687383dc7137120b8b8b8c2fdd7744	review-arm:fbc4b5bc-3a3d-451e-ad0d-11e26cf28d8e@106e4cf0b2be4fecd5b5cd29f96eaad2810e04d6	Tests  7571 passed (7571)	5a2bb217e0687383dc7137120b8b8b8c2fdd7744	commits=2
 2027-01-01T00:02:34Z	gates	1							close_gate=05462476-c939-449d-b9e6-d5e05fd8a356 backstop_gate=99919455-1017-4ce5-ba02-ecc97f6ed982 pr_gate=none
 2027-01-01T07:08:35Z	gates	2							close_gate=a1c0cb2d-8914-4e3c-ac7c-84ea22eb544f backstop_gate=c0efc173-a2d4-42c0-82a6-296a83583409 pr_gate=none
+2027-01-01T22:07:40Z	gates	1							close_gate=cc6cc01e-3212-4f63-8e45-1d63af3f5d71 backstop_gate=32f00ff5-af30-4e64-bb81-685c9c7ee704 pr_gate=none
