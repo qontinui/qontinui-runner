@@ -137,6 +137,7 @@ import { useRegistryAwareness } from "./useRegistryAwareness";
 import { useMidSessionProbe, useMidSessionProbeEnabled } from "./useMidSessionProbe";
 import { MidSessionToast } from "./MidSessionToast";
 import { RemoteCloseNotice } from "./RemoteCloseNotice";
+import { StartFailureNotice } from "./StartFailureNotice";
 import { HoldingLockBanner, shouldShowHoldingBanner } from "./HoldingLockBanner";
 import { WaitingLockBanner } from "./WaitingLockBanner";
 import { DeconflictAdvisoryBanner } from "./DeconflictAdvisoryBanner";
@@ -272,6 +273,8 @@ function TerminalPageInner({
     restoreHiddenWorkers,
     remoteCloseNotice,
     dismissRemoteCloseNotice,
+    startFailures,
+    dismissStartFailures,
     pageId,
     zoneLayout,
     terminalRefs,
@@ -1954,6 +1957,9 @@ function TerminalPageInner({
             reason: the tab it refers to is gone by now. */}
           {remoteCloseNotice && (
             <RemoteCloseNotice notice={remoteCloseNotice} onDismiss={dismissRemoteCloseNotice} />
+          )}
+          {startFailures.length > 0 && (
+            <StartFailureNotice failures={startFailures} onDismiss={dismissStartFailures} />
           )}
 
           {/* The session search palette (Ctrl+Shift+Space, /sessions.find) —

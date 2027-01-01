@@ -62,19 +62,13 @@ impl Transport for PtyTransport {
             )));
         }
 
-        let working_dir = intent
-            .repo
-            .clone()
-            .filter(|r| !r.is_empty())
-            .or_else(|| crate::mcp::shared::current_project_path());
-
         let title = Some(intent.purpose.clone());
 
         let info = self
             .manager
             .create(
                 title,
-                working_dir,
+                super::folder_of(intent),
                 None,
                 None,
                 None,

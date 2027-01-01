@@ -1098,6 +1098,8 @@ export function useTerminalManager(
    * time, and the newest answer is the one that matters.
    */
   const [remoteCloseNotice, setRemoteCloseNotice] = useState<RemoteCloseNoticeState | null>(null);
+  /** Why terminals could not be started, each text once, until dismissed. */
+  const [startFailures, setStartFailures] = useState<readonly string[]>([]);
   const nextTitleNum = useRef(1);
   const [initialized, setInitialized] = useState(false);
   /**
@@ -1932,8 +1934,16 @@ export function useTerminalManager(
         return info.id;
       } catch (err) {
         console.error("Failed to create terminal:", err);
-        const refusal = parseResourceGuardRefusal(err)?.message;
-        spawnSource?.onNotCreated?.(refusal || describeThrown(err, "the runner gave no reason"));
+        const refusal = parseResourceGuardRefusal(err);
+        if (spawnSource?.onNotCreated) {
+          // This caller shows the reason in its own place.
+          const why = refusal?.message || describeThrown(err, "the runner gave no reason");
+          spawnSource.onNotCreated(why);
+        } else if (refusal === null) {
+          // A resource refusal was already answered in its own dialog.
+          const why = describeThrown(err, "The terminal could not be started.");
+          setStartFailures((prev) => (prev.includes(why) ? prev : [...prev, why]));
+        }
         return null;
       }
     },
@@ -2255,6 +2265,7 @@ export function useTerminalManager(
   );
 
   const dismissRemoteCloseNotice = useCallback(() => setRemoteCloseNotice(null), []);
+  const dismissStartFailures = useCallback(() => setStartFailures([]), []);
 
   const renameTab = useCallback((id: string, title: string) => {
     setTabs((prev) => renameTabIn(prev, id, title));
@@ -2325,5 +2336,8 @@ export function useTerminalManager(
      */
     remoteCloseNotice,
     dismissRemoteCloseNotice,
+    /** Rendered by `StartFailureNotice`. */
+    startFailures,
+    dismissStartFailures,
   };
 }
