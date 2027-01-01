@@ -10136,17 +10136,23 @@ async fn run_gate_continuation_inner(
         }
     };
 
+    // An ACP agent whose settings name no account variable runs under no Claude
+    // account, so a pin has nothing to apply to. One that names a variable gets
+    // the pinned account in it, or is refused like a Claude child.
+    let takes_no_account = acp_agent
+        .as_ref()
+        .is_some_and(|agent| agent.env_account_var.is_none());
     let account_pin = match account_pin {
-        Ok(pin) => pin,
-        // An ACP agent has no Claude account, so there is nothing to refuse.
-        Err(refusal) if acp_agent.is_some() => {
+        Ok(None) => None,
+        pin if takes_no_account => {
             warn!(
-                "agent_runtime: gate-continuation runs an ACP agent; its unusable account pin \
-                 is ignored: {}",
-                refusal.why
+                "agent_runtime: gate-continuation runs an ACP agent that takes no account; the \
+                 frame's account pin does not apply (honourable here: {})",
+                pin.is_ok()
             );
             None
         }
+        Ok(pin) => pin,
         Err(refusal) => {
             let gate_id = match consume_target {
                 ConsumeTarget::Gate(gate_id, _) => Some(gate_id),
@@ -10328,7 +10334,8 @@ async fn run_gate_continuation_inner(
                 Some(agent) => acp_continuation::select_headless_harness(
                     Some(agent),
                     &workdir,
-                    acp_continuation::acp_launch_env(agent, gate_identity).await,
+                    acp_continuation::acp_launch_env(agent, gate_identity, account_pin.clone())
+                        .await,
                 ),
             };
             let res = match harness {
@@ -10357,12 +10364,6 @@ async fn run_gate_continuation_inner(
                 // agent does not exit at `end_turn`, so "at exit" would be
                 // never) and its own verdict at the end.
                 HeadlessHarness::Acp(launch) => {
-                    if account_pin.is_some() {
-                        warn!(
-                            "agent_runtime: gate-continuation runs an ACP agent, which has no \
-                             Claude account: the frame's account pin does not apply"
-                        );
-                    }
                     acp_continuation::run_continuation_acp(
                         acp_continuation::AcpArm {
                             agent_id,

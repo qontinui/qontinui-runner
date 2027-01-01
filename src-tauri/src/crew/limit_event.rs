@@ -182,7 +182,9 @@ fn stopped_model_family(transcript: &Path, entry_uuid: &str) -> Option<&'static 
     if !file_names(transcript, entry_uuid).ok()? {
         return None;
     }
-    model_family(&crate::terminal::resume_facts::resume_facts(transcript).model?)
+    model_family(&crate::terminal::account_migration::transcript_last_model(
+        transcript,
+    )?)
 }
 
 /// Whether any line of the file at `path` names `entry_uuid`. Read a line at a
@@ -300,27 +302,13 @@ static ANSWERED: LazyLock<Mutex<HashMap<(String, String), AnsweredCell>>> =
 /// Coord's latest answer for each session, whichever stop it was about.
 static LATEST_ANSWER: LazyLock<Mutex<HashMap<String, CrewLease>>> = LazyLock::new(Default::default);
 
-/// When this runner process started, epoch ms; `None` when never anchored.
-fn process_started_at_ms() -> Option<i64> {
-    let uptime = i64::try_from(crate::util::egress_context::process_uptime_ms()?).ok()?;
-    Some(chrono::Utc::now().timestamp_millis() - uptime)
-}
-
-/// The stop is older than this runner process, so a migration since is not
-/// remembered: only the process that made one keeps its time.
-fn predates_process(stop: &LimitStop, process_started_at_ms: Option<i64>) -> bool {
-    matches!(
-        (stop.stopped_at_ms, process_started_at_ms),
-        (Some(stopped), Some(started)) if stopped < started
-    )
-}
-
-/// Whether a stop this process has no memory of may have been hit on another
-/// account. Posting it against the account the session runs on now would have
-/// coord hold a healthy one.
+/// Whether a stop may have been hit on another account than the one the session
+/// runs on now. Posting it against this one would have coord hold a healthy
+/// account.
 ///
-/// Moving a session copies its transcript and leaves the source file behind
-/// (`terminal::session_carry`), so the files say it. A session no other account
+/// A migration's time is remembered only by the process that made it, and a
+/// respawn on another account (`session::respawn`) records none. Both copy the
+/// session's transcript and leave the source file behind, so the files say it. A session no other account
 /// in `search_dirs` holds was never moved. One that was moved hit the stop here
 /// only when this account's copy has the stop and no other copy does; a copy
 /// that cannot be read settles nothing. Blocking.
@@ -373,24 +361,15 @@ pub(crate) async fn report_pane_stop(
     config_dir: &str,
     stop: &LimitStop,
 ) -> CrewLease {
-    let unremembered = predates_process(stop, process_started_at_ms());
-    report_stop(
-        record,
-        config_dir,
-        stop,
-        unremembered,
-        transcript_search_dirs,
-    )
-    .await
+    report_stop(record, config_dir, stop, transcript_search_dirs).await
 }
 
-/// [`report_pane_stop`]; `unremembered` says a migration since the stop would
-/// not be known, and `search_dirs` lists the accounts to look in then.
+/// [`report_pane_stop`]; `search_dirs` lists the accounts [`carried_here`] looks
+/// in.
 async fn report_stop(
     record: &TerminalSessionRecord,
     config_dir: &str,
     stop: &LimitStop,
-    unremembered: bool,
     search_dirs: impl FnOnce(Option<&str>) -> Vec<PathBuf> + Send + 'static,
 ) -> CrewLease {
     let session = &record.claude_session_id;
@@ -403,7 +382,7 @@ async fn report_stop(
     };
     // A stop coord has answered for keeps that answer: the files are not read
     // again, so one that cannot be read later changes nothing.
-    if unremembered && cell.get().is_none() {
+    if cell.get().is_none() {
         let (id, dir, entry) = (
             session.clone(),
             config_dir.to_string(),

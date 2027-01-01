@@ -209,19 +209,21 @@ pub(crate) fn acp_child_env(
 
 /// The launch env of `agent`'s child: [`acp_child_env`] over the live gate
 /// identity, the autonomous git identity and, when the agent's settings name an
-/// `env_account_var`, the config dir of the account the runner's selector picks
-/// for this spawn (the same selection `claude -p` gets, exported under the
-/// per-agent variable instead of `CLAUDE_CONFIG_DIR`).
+/// `env_account_var`, the config dir of the spawn's account: `account_pin`, the
+/// one coord pinned the continuation to, else the one the runner's selector picks
+/// (the same selection `claude -p` gets, exported under the per-agent variable
+/// instead of `CLAUDE_CONFIG_DIR`).
 pub(crate) async fn acp_launch_env(
     agent: &ResolvedAcpAgent,
     gate: Option<GateIdentity>,
+    account_pin: Option<crate::ai_provider::AccountChoice>,
 ) -> Vec<(String, String)> {
     let account = match &agent.env_account_var {
         None => None,
         Some(var) => {
             // This spawn's own pick, resolved once — never the shared
             // resolved dir a concurrent sibling's pick can rewrite.
-            super::resolve_account_for_spawn(None)
+            super::resolve_account_for_spawn(account_pin)
                 .await
                 .dir
                 .map(|dir| (var.clone(), dir))
@@ -858,17 +860,20 @@ pub(crate) async fn run_agent_spawn_acp(
     let served = crate::served_corpus::probe_async(workdir).await;
     let briefing =
         crate::terminal::runner_context(crate::terminal::spawn_seam_api_port(), coord_mcp, &served);
-    let launch =
-        match select_headless_harness(Some(agent), workdir, acp_launch_env(agent, None).await) {
-            HeadlessHarness::Acp(l) => l,
-            // `Some(agent)` always selects ACP.
-            HeadlessHarness::ClaudeCli => {
-                return AcpSpawnEnd::Failed {
-                    reason: "acp harness selection returned the Claude harness".to_string(),
-                    child_started: false,
-                }
+    let launch = match select_headless_harness(
+        Some(agent),
+        workdir,
+        acp_launch_env(agent, None, None).await,
+    ) {
+        HeadlessHarness::Acp(l) => l,
+        // `Some(agent)` always selects ACP.
+        HeadlessHarness::ClaudeCli => {
+            return AcpSpawnEnd::Failed {
+                reason: "acp harness selection returned the Claude harness".to_string(),
+                child_started: false,
             }
-        };
+        }
+    };
     let mcp_workdir = workdir.to_string();
     let cfg = crate::acp_session::SessionConfig {
         cwd: PathBuf::from(workdir),

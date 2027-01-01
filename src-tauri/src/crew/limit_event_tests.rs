@@ -336,10 +336,9 @@ async fn an_undelivered_event_is_posted_on_reentry() {
     assert_eq!((down.events().len(), up.events().len()), (1, 1));
 }
 
-/// After a runner restart a stop is read with no memory of a migration since.
-/// The transcripts say where it was hit: a moved session leaves its old file.
+/// A stop can be read with no memory of a move since. The transcripts say where it was hit: a moved session leaves its old file.
 #[test]
-fn a_stop_from_before_the_process_is_reported_unless_another_account_hit_it() {
+fn a_stop_is_this_accounts_unless_another_account_hit_it() {
     let root = tempfile::tempdir().unwrap();
     let account = |name: &str| root.path().join(name);
     let write = |name: &str, text: &str| {
@@ -372,26 +371,40 @@ fn a_stop_from_before_the_process_is_reported_unless_another_account_hit_it() {
     assert!(carried());
 }
 
-#[test]
-fn a_stop_older_than_the_process_is_checked_before_it_is_posted() {
-    let stop = |stopped_at_ms| LimitStop {
-        entry_uuid: STOP_UUID.to_string(),
-        resets_at_ms: None,
-        rate_limit_type: None,
-        stopped_at_ms,
+/// A respawn moves a session to another account and remembers nothing of it, in
+/// this same process: a fresh stop the old account's transcript has too is not
+/// posted against the new one, and one hit after the move is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fresh_stop_carried_by_a_respawn_is_not_posted() {
+    let _amb = crate::test_env::isolated_ambient();
+    let coord = FakeCoord::holding(serde_json::json!(false)).await;
+    let (root, dir) = account_dir();
+    let pane = Pane::new(&dir, &coord);
+    let old = root.path().join(".claude-old");
+    let write = |account: &Path, uuids: &[&str]| {
+        let project = account.join("projects").join("-work-tree");
+        std::fs::create_dir_all(&project).unwrap();
+        let text: String = uuids
+            .iter()
+            .map(|uuid| format!("{{\"uuid\":\"{uuid}\"}}\n"))
+            .collect();
+        let file = format!("{}.jsonl", pane.record.claude_session_id);
+        std::fs::write(project.join(file), text).unwrap();
     };
-    assert!(predates_process(&stop(Some(999)), Some(1_000)));
-    assert!(!predates_process(&stop(Some(1_000)), Some(1_000)));
-    assert!(!predates_process(&stop(None), Some(1_000)));
-    assert!(!predates_process(&stop(Some(999)), None));
-    let (_, reporter) = include_str!("limit_event.rs")
-        .split_once("pub(crate) async fn report_pane_stop(")
-        .expect("the reporter");
-    assert!(reporter
-        .split_once("\n}")
-        .expect("its end")
-        .0
-        .contains("predates_process(stop, process_started_at_ms())"));
+    write(&old, &[STOP_UUID]);
+    write(Path::new(&dir), &[STOP_UUID, "after-the-move"]);
+    let ask = |uuid: &str| {
+        let mut stop = pane.stop.clone();
+        stop.entry_uuid = uuid.to_string();
+        let dirs = vec![PathBuf::from(&dir), old.clone()];
+        let (record, dir) = (pane.record.clone(), dir.clone());
+        async move { report_stop(&record, &dir, &stop, move |_| dirs).await }
+    };
+
+    assert_eq!(ask(STOP_UUID).await, CrewLease::NotHeld);
+    assert!(coord.events().is_empty(), "it was hit on the old account");
+    assert_eq!(ask("after-the-move").await, CrewLease::NotHeld);
+    assert_eq!(coord.events().len(), 1);
 }
 
 #[test]
@@ -462,7 +475,7 @@ async fn an_answered_stop_is_not_placed_again() {
     let other = root.path().join(".claude-other");
     let ask = |stop: LimitStop, dirs: Vec<PathBuf>| {
         let (record, dir) = (pane.record.clone(), dir.clone());
-        async move { report_stop(&record, &dir, &stop, true, move |_| dirs).await }
+        async move { report_stop(&record, &dir, &stop, move |_| dirs).await }
     };
 
     assert_eq!(

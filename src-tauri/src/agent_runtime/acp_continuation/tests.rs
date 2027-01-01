@@ -1020,3 +1020,29 @@ async fn a_child_that_never_answers_the_handshake_is_timed_out_and_killed() {
         "the silent child {pid} must be killed"
     );
 }
+
+/// An agent that takes the account through its own variable gets the one the
+/// continuation was pinned to, never this runner's pick; an agent that names no
+/// variable gets none.
+#[tokio::test]
+async fn a_pinned_continuation_exports_the_pinned_account_to_the_agent() {
+    let _amb = crate::test_env::isolated_ambient();
+    let (_guard, pinned) = crate::ai_provider::config::test_support::dir_with_live_credentials();
+    let pin = crate::ai_provider::AccountChoice::Pinned(pinned.clone());
+    let agent = |var: Option<&str>| ResolvedAcpAgent {
+        id: "gemini".to_string(),
+        program: PathBuf::from("gemini"),
+        args: Vec::new(),
+        env_account_var: var.map(str::to_string),
+    };
+    let env = acp_launch_env(&agent(Some("GEMINI_HOME")), None, Some(pin.clone())).await;
+    assert!(
+        env.contains(&("GEMINI_HOME".to_string(), pinned.clone())),
+        "{env:?}"
+    );
+    let env = acp_launch_env(&agent(None), None, Some(pin)).await;
+    assert!(env.iter().all(|(_, value)| *value != pinned), "{env:?}");
+
+    let dispatch = include_str!("../../agent_runtime.rs");
+    assert!(dispatch.contains("acp_launch_env(agent, gate_identity, account_pin.clone())"));
+}

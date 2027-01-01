@@ -135,9 +135,9 @@ pub(crate) async fn run_hint(env: &impl HintEnv, config_dir: &str) -> HintFlow {
     }
     // Coord hears of the stop before anything is decided about it. A stop a
     // migration carried here was hit on the OLD account, so it is not this
-    // account's to report. (Migration times are kept in memory only;
-    // `report_pane_stop` tells the two apart for a stop older than this
-    // process.)
+    // account's to report. (Migration times are kept in memory only,
+    // and a respawn records none; `report_pane_stop` checks the transcripts
+    // for a move this time does not know of.)
     let migrated_at = env.migrated_at();
     let crew_lease = match &read {
         LimitStopRead::Stopped(stop) if migrated_since(stop, migrated_at).is_none() => {
