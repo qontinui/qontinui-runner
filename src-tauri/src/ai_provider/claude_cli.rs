@@ -91,6 +91,8 @@ fn run_claude_cli_with_file(
     let prompt_file = temp_dir.join(format!("ai-prompt-{}.txt", uuid::Uuid::new_v4()));
 
     if let Err(e) = std::fs::write(&prompt_file, prompt) {
+        // Said here: the caller cannot tell it from an answer of the model.
+        error!("Failed to write prompt to temp file: {}", e);
         return AiResponse::error(format!("Failed to write prompt to temp file: {}", e));
     }
 
@@ -148,7 +150,7 @@ fn run_claude_cli_with_file(
                 "Failed to execute Claude CLI: {}. Is Claude Code installed and in PATH?",
                 e
             );
-            error!("{}", error_msg);
+            error!(error_of = "child", "{}", error_msg);
             AiResponse::error(error_msg)
         }
     }
@@ -302,7 +304,7 @@ fn run_claude_cli_with_arg(
                 "Failed to execute Claude CLI: {}. Is Claude Code installed and in PATH?",
                 e
             );
-            error!("{}", error_msg);
+            error!(error_of = "child", "{}", error_msg);
             AiResponse::error(error_msg)
         }
     }
@@ -1008,7 +1010,7 @@ fn process_cli_output(output: std::process::Output) -> AiResponse {
             format!("Claude CLI failed (exit {}): {}", exit_code, stderr)
         };
 
-        error!("{}", diagnostic);
+        error!(error_of = "child", "{}", diagnostic);
         AiResponse::error_with_output(stdout, diagnostic)
     }
 }

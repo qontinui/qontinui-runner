@@ -158,7 +158,10 @@ pub(crate) fn run_pi_cli_in_dir(
             stdout,
             stderr,
         } => {
-            error!("pi CLI failed (exit {:?}): {}", code, stderr);
+            error!(
+                error_of = "child",
+                "pi CLI failed (exit {:?}): {}", code, stderr
+            );
             AiResponse::error_with_output(stdout, format!("pi CLI failed: {}", stderr))
         }
         ExecOutcome::Timeout => AiResponse::error(format!(

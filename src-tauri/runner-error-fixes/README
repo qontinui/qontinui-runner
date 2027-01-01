@@ -1,0 +1,7 @@
+# Fixes for errors the runner reported
+
+A file here says that this source contains a fix for one reported error.
+Its name is `<signature>-<first 8 characters of the report's id>`, its one line the source file the fix changes.
+Add it in the commit that carries the fix, and never edit or remove one: a revert of the fix takes it along.
+The build script compiles the names in, and that is how a runner knows whether it has the fix.
+Write nothing about the error itself in it: this repository is public.

@@ -48,7 +48,7 @@ export const EGRESS_FLOWS = [
     id: "telemetry",
     label: "Telemetry",
     description:
-      "Crash reports, OpenTelemetry traces, and UI-error / crash notices forwarded to the web console.",
+      "Crash reports, OpenTelemetry traces, and UI-error / crash notices forwarded to the web console and, only on a computer signed in to the organisation that owns the runner's source, reports of the runner's own errors to that organisation, without their text.",
   },
   {
     id: "update_check",

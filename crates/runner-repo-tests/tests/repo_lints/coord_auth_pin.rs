@@ -1422,6 +1422,7 @@ const EXPECTED_GATED_SITES: &[(&str, usize)] = &[
     // runs, unauthenticated and declaring nothing, so a dead slot is still
     // reported (and so re-minted).
     ("mcp/device_jwt_refresher.rs", 1),
+    ("runner_errors/sender.rs", 1),
     ("session/closing/coord.rs", 1),
     ("session/coord_sync.rs", 2),
     ("session/duplicate_hosts.rs", 1),

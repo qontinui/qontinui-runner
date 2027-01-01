@@ -2973,6 +2973,9 @@ async fn health(
         // is also logged at info ("re-offered ...'s finish to pane row").
         "registrarFinishReoffers":
             crate::claude_session::coord_register::registrar_finish_reoffers(),
+        // Does this runner record its own errors? Counts only; the texts are
+        // behind `GET /runner-errors`.
+        "runnerErrors": crate::runner_errors::routes::health_json(),
         // Browser-origin guard (plan 2026-09-17-runner-loopback-api-accepts-
         // any-origin): kill-switch state, route-policy mode, per-class refusal
         // and shadow counts, and the last 20 non-admit tuples — withheld from a
@@ -8171,6 +8174,8 @@ fn render_observed_coord_mcp_drift(observed: Option<&ObservedCoordMcpDrift>) -> 
 /// Best-effort and bounded: one attempt, 10 s, a failure is logged once —
 /// this is bookkeeping and must never block or retry inside a `tools/list`.
 async fn post_coord_mcp_drift_finding(coord_base: String, bearer: String, drifted: Vec<String>) {
+    use crate::coord_findings::Answer;
+
     let git_sha = env!("QONTINUI_GIT_SHA");
     let body = serde_json::json!({
         "title": format!(
@@ -8206,7 +8211,7 @@ async fn post_coord_mcp_drift_finding(coord_base: String, bearer: String, drifte
             return;
         }
     };
-    let url = format!("{}/coord/agent-findings", coord_base.trim_end_matches('/'));
+    let url = crate::coord_findings::url(&coord_base);
     // coord-auth-exempt(forwarder): the same proxy-hop posture as this file's
     // other three. `bearer` is the credential the `tools/list` that OBSERVED
     // this drift actually presented (the re-selected one, when the first was
@@ -8216,22 +8221,24 @@ async fn post_coord_mcp_drift_finding(coord_base: String, bearer: String, drifte
     // allowlist gap is being reported, which would make the finding's own
     // subject unreadable. Fail-soft either way: a refused post is warned and
     // left unmarked, so the next observation offers it again.
-    match client
-        .post(&url)
-        .bearer_auth(bearer)
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => {
+    let request = client.post(&url).bearer_auth(bearer).json(&body);
+    match crate::coord_findings::post(request).await {
+        Answer::Confirmed(_) => {
             mark_coord_mcp_drift_posted(&drifted);
             info!(drifted = %drifted.join(","), "coord-mcp drift finding posted to coord");
         }
-        Ok(resp) => warn!(
-            status = %resp.status(),
+        Answer::Refused { status, reason } => warn!(
+            status,
+            reason = %reason,
             "coord-mcp drift finding: coord refused the post; not retried"
         ),
-        Err(e) => warn!(error = %e, "coord-mcp drift finding: post failed; not retried"),
+        Answer::NotSent(e) => {
+            warn!(error = %e, "coord-mcp drift finding: post failed; not retried")
+        }
+        unstored @ (Answer::NotStored(_) | Answer::Unreadable(_)) => warn!(
+            answer = ?unstored,
+            "coord-mcp drift finding: coord did not say it was stored; offered again"
+        ),
     }
 }
 
@@ -14310,6 +14317,7 @@ pub fn create_router(
         // it is relayed (as a read only) and every route there is refused
         // over the relay by construction; see the module docs.
         .merge(crate::mcp::terminal_layout::routes())
+        .merge(crate::runner_errors::routes::routes())
         .merge(crate::mcp::steward::routes())
         .merge(crate::mcp::testing::routes())
         .merge(crate::mcp::triggers::routes())

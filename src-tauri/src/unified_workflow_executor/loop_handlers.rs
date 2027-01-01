@@ -2180,7 +2180,10 @@ impl LoopController {
                 AgenticOutcome::Success { .. } => "Success",
                 AgenticOutcome::Failed { .. } => "Failed",
                 AgenticOutcome::Error { error } => {
-                    error!("AGENTIC-OUTCOME: Error details: {}", error);
+                    error!(
+                        error_of = "child",
+                        "AGENTIC-OUTCOME: Error details: {}", error
+                    );
                     "Error"
                 }
                 AgenticOutcome::BudgetExceeded { reason } => {

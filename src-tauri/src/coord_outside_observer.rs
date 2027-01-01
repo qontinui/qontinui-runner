@@ -173,6 +173,7 @@ use serde_json::{json, Value as JsonValue};
 use tracing::{debug, error, info, warn};
 
 use crate::auth::TenantScope;
+use crate::coord_findings::Answer;
 
 /// Per-machine kill switch. Exactly `"0"` disables the observer; absent,
 /// `"1"`, or anything else leaves it on (`engineering-priorities`
@@ -1835,16 +1836,10 @@ pub async fn probe_door(client: &reqwest::Client, url: &str, scope: TenantScope)
 ///   read after an unexplained outage precisely because
 ///   `runner-lifecycle.log` is truncated at every startup.
 ///
-/// The log line and the breadcrumb are unconditional; the card needs an
+/// The log line follows in [`log_fault`]. The breadcrumb is unconditional; the card needs an
 /// `AppHandle`, which a headless runner does not have. That asymmetry is
 /// deliberate: a server-mode runner still leaves the durable evidence.
 fn surface(app: Option<&tauri::AppHandle>, report: &Report) {
-    error!(
-        class = report.class.breadcrumb_reason(),
-        summary = %report.summary,
-        "coord outside observer: {}",
-        report.class.title()
-    );
     crate::health_monitor::append_wedge_incident(
         report.class.breadcrumb_reason(),
         &format!("{} — {}", report.class.title(), report.summary),
@@ -1878,6 +1873,18 @@ fn surface(app: Option<&tauri::AppHandle>, report: &Report) {
     // turn that into a second failure. The incident line above is already on
     // disk either way.
     let _ = crate::error::emit_user_facing_error(app, &err);
+}
+
+/// The log line. It comes last because it says whether coord has a finding about
+/// the fault: then the runner's list of its own errors reports it no second time.
+fn log_fault(report: &Report, coord_has_it: bool) {
+    error!(
+        error_of = coord_has_it.then_some("own_finding"),
+        class = report.class.breadcrumb_reason(),
+        summary = %report.summary,
+        "coord outside observer: {}",
+        report.class.title()
+    );
 }
 
 /// Tell the operator surface that a fault it was shown a card for has been
@@ -2169,7 +2176,7 @@ async fn read_prior_worker_report(
     scope: TenantScope,
     worker_key: &str,
 ) -> PriorReportRead {
-    let url = format!("{}/coord/agent-findings", base.trim_end_matches('/'));
+    let url = crate::coord_findings::url(base);
     let limit = PRIOR_REPORT_READ_LIMIT.to_string();
     let rb = crate::auth::attach_device_auth_for(
         client
@@ -2199,14 +2206,15 @@ async fn read_prior_worker_report(
 /// the same worker is younger than [`WORKER_DEAD_REREPORT_SECS`]. The
 /// operator card ([`surface`]) is not routed through here, so each device's
 /// operator still sees its own card.
+///
+/// Returns whether coord has a finding about it now.
 async fn carry_finding(
     client: &reqwest::Client,
     door: &qontinui_runner_lib::coord_doctor::CoordMcpDoor,
     report: &Report,
-) {
+) -> bool {
     let (FaultClass::WorkerDead, Some(worker)) = (&report.class, &report.worker) else {
-        post_finding(client, door, report).await;
-        return;
+        return post_finding(client, door, report).await;
     };
     let key = worker_resource_key(worker);
     let read = read_prior_worker_report(client, &door.base, scope_for(door.pin), &key).await;
@@ -2214,14 +2222,17 @@ async fn carry_finding(
         RereportDecision::Skip {
             prior_finding_id,
             age_secs,
-        } => info!(
-            worker = %worker,
-            prior_finding_id = prior_finding_id.as_deref().unwrap_or("unknown"),
-            age_secs,
-            window_secs = WORKER_DEAD_REREPORT_SECS,
-            "coord outside observer: worker-dead finding SKIPPED — coord already holds a recent \
-             one for this worker (fleet-wide re-report fold)"
-        ),
+        } => {
+            info!(
+                worker = %worker,
+                prior_finding_id = prior_finding_id.as_deref().unwrap_or("unknown"),
+                age_secs,
+                window_secs = WORKER_DEAD_REREPORT_SECS,
+                "coord outside observer: worker-dead finding SKIPPED — coord already holds a \
+                 recent one for this worker (fleet-wide re-report fold)"
+            );
+            true
+        }
         RereportDecision::Post { prior_age_secs } => {
             info!(
                 worker = %worker,
@@ -2230,7 +2241,7 @@ async fn carry_finding(
                 "coord outside observer: worker-dead finding POSTED — coord holds no recent one \
                  for this worker"
             );
-            post_finding(client, door, report).await;
+            post_finding(client, door, report).await
         }
         RereportDecision::PostReadUnknown { reason } => {
             warn!(
@@ -2239,7 +2250,7 @@ async fn carry_finding(
                 "coord outside observer: worker-dead finding POSTED because the re-report read \
                  was UNKNOWN — a skip on an unknown would be a silent drop"
             );
-            post_finding(client, door, report).await;
+            post_finding(client, door, report).await
         }
     }
 }
@@ -2250,13 +2261,13 @@ async fn carry_finding(
 /// Best-effort, warn-and-continue, one attempt — the `agent_runtime.rs`
 /// posture. Gated by the caller on the read having SUCCEEDED on this same
 /// cycle, which is what keeps Phase 3b from ever writing into a coord that may
-/// be the thing that is broken.
+/// be the thing that is broken. Returns whether coord stored it.
 async fn post_finding(
     client: &reqwest::Client,
     door: &qontinui_runner_lib::coord_doctor::CoordMcpDoor,
     report: &Report,
-) {
-    let url = format!("{}/coord/agent-findings", door.base.trim_end_matches('/'));
+) -> bool {
+    let url = crate::coord_findings::url(&door.base);
     // Body shape pinned to `qontinui-coord` `findings.rs` `PostFindingBody`
     // (`deny_unknown_fields`; identity fields are a 400, so none are sent) —
     // the same shape `mcp_api::post_coord_mcp_drift_finding` posts.
@@ -2283,49 +2294,40 @@ async fn post_finding(
     });
     let rb =
         crate::auth::attach_device_auth_for(client.post(&url).json(&body), scope_for(door.pin));
-    match rb.send().await {
-        Ok(resp) if resp.status().is_success() => {
-            // A 2xx is not storage. With the `coord_findings` migration
-            // unapplied coord answers **200** with `{"posted": false,
-            // "reason": …}` rather than an error — the graceful degradation
-            // `session::coord_sync::finding_outcome` documents and handles in
-            // this same repo. Logging success on any 2xx made this observer
-            // claim a finding a later session will never find. Not retried:
-            // a retry cannot apply a migration.
-            let status = resp.status();
-            match resp.json::<JsonValue>().await {
-                Ok(body) if body.get("posted").and_then(JsonValue::as_bool) == Some(false) => {
-                    warn!(
-                        class = report.class.breadcrumb_reason(),
-                        reason = ?body.get("reason").and_then(JsonValue::as_str),
-                        "coord outside observer: coord accepted the observation but did NOT \
-                         store it (coord.findings not provisioned) — the finding is LOST"
-                    );
-                }
-                Ok(_) => info!(
-                    class = report.class.breadcrumb_reason(),
-                    "coord outside observer: observation posted to coord as a finding"
-                ),
-                Err(e) => warn!(
-                    class = report.class.breadcrumb_reason(),
-                    status = %status,
-                    error = %e,
-                    "coord outside observer: coord answered 2xx with a body this runner could \
-                     not read — storage is NOT confirmed"
-                ),
-            }
-        }
-        Ok(resp) => warn!(
-            status = %resp.status(),
-            class = report.class.breadcrumb_reason(),
+    let answer = crate::coord_findings::post(rb).await;
+    let class = report.class.breadcrumb_reason();
+    // None is retried: a retry cannot apply a migration, and the next episode
+    // reports again.
+    match &answer {
+        Answer::Confirmed(_) => info!(
+            class,
+            "coord outside observer: observation posted to coord as a finding"
+        ),
+        Answer::NotStored(reason) => warn!(
+            class,
+            reason = ?reason,
+            "coord outside observer: coord accepted the observation but did NOT store it \
+             (coord.findings not provisioned) — the finding is LOST"
+        ),
+        Answer::Unreadable(e) => warn!(
+            class,
+            error = %e,
+            "coord outside observer: coord answered 2xx with a body this runner could not read \
+             — storage is NOT confirmed"
+        ),
+        Answer::Refused { status, reason } => warn!(
+            status,
+            reason = %reason,
+            class,
             "coord outside observer: coord refused the finding; not retried"
         ),
-        Err(e) => warn!(
+        Answer::NotSent(e) => warn!(
             error = %e,
-            class = report.class.breadcrumb_reason(),
+            class,
             "coord outside observer: posting the finding failed; not retried"
         ),
     }
+    matches!(answer, Answer::Confirmed(_))
 }
 
 // ---------------------------------------------------------------------------
@@ -2516,13 +2518,15 @@ impl CoordOutsideObserver {
         }
         for report in &reports {
             surface(app, report);
+            let mut coord_has_it = false;
             // The write is gated on coord having ANSWERED this cycle, not on
             // the report's class alone — `post_finding` is false for
             // `Unreachable` anyway, but the conjunction is what makes "never
             // write into a coord that may be broken" true by construction.
             if report.post_finding && coord_answered {
-                carry_finding(&self.http, &door, report).await;
+                coord_has_it = carry_finding(&self.http, &door, report).await;
             }
+            log_fault(report, coord_has_it);
         }
     }
 }
@@ -5143,26 +5147,47 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_non_worker_dead_report_is_posted_without_the_prior_report_read() {
-        let (base, queries, posts) =
-            stub_findings_door(200, r#"{"available": true, "findings": []}"#).await;
-        let door = qontinui_runner_lib::coord_doctor::CoordMcpDoor {
+    fn door(base: String) -> qontinui_runner_lib::coord_doctor::CoordMcpDoor {
+        qontinui_runner_lib::coord_doctor::CoordMcpDoor {
             url: format!("{base}/mcp"),
             base,
             base_source: qontinui_runner_lib::profiles::CoordBaseSource::Env,
             pin: qontinui_runner_lib::tenant_pin::TenantPin::Unpinned,
             tenant: None,
             probed_slot: "test",
-        };
-        let report = Report {
+        }
+    }
+
+    fn no_leader() -> Report {
+        Report {
             class: FaultClass::NoLeader,
             summary: "coord reports 3 leader-gated workers with no leader.".into(),
             raw: "{}".into(),
             post_finding: true,
             worker: None,
-        };
-        carry_finding(&stub_client(), &door, &report).await;
+        }
+    }
+
+    /// Only then does the runner's list of its own errors leave the line out.
+    #[tokio::test]
+    async fn the_log_line_says_whether_coord_has_the_finding() {
+        use crate::runner_errors::{capture::logged_mark, kind::About};
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let nobody = door(format!("http://{}", closed.local_addr().unwrap()));
+        drop(closed);
+        assert!(!carry_finding(&stub_client(), &nobody, &no_leader()).await);
+        assert_eq!(logged_mark(|| log_fault(&no_leader(), false)), None);
+        assert_eq!(
+            logged_mark(|| log_fault(&no_leader(), true)),
+            Some(About::OwnFinding)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_worker_dead_report_is_posted_without_the_prior_report_read() {
+        let (base, queries, posts) =
+            stub_findings_door(200, r#"{"available": true, "findings": []}"#).await;
+        assert!(carry_finding(&stub_client(), &door(base), &no_leader()).await);
         assert!(
             queries.lock().unwrap().is_empty(),
             "a non-WorkerDead report must never issue the fold read"

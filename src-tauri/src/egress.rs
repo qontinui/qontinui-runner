@@ -11,7 +11,7 @@
 //! | `TranscriptSync` | `egress_transcript_sync` | AI session transcripts, tenant memory records and memory queries, to coord / qontinui-web |
 //! | `CodeMirror` | `egress_code_mirror` | agent branches, `git push`ed to coord's git origin |
 //! | `TerminalStream` | `egress_terminal_stream` | raw terminal (PTY) output to coord and through the web relay, remote terminal attach, AND the relay's AI-session content (`ai-output` / `session-state` forwards, `chat_get_output`) |
-//! | `Telemetry` | `egress_telemetry` | crash reports (Sentry), OTLP spans, and the relay's `ui-error` / `recent-crash` forwards |
+//! | `Telemetry` | `egress_telemetry` | crash reports (Sentry), OTLP spans, the relay's `ui-error` / `recent-crash` forwards and, only on a computer signed in to the organisation that owns the runner's source, reports of the runner's own errors to that organisation, without their text |
 //! | `UpdateCheck` | `egress_update_check` | the updater's request for the latest release manifest |
 //! | `SkillMirror` | `egress_skill_mirror` | the `git fetch` of the canonical skill/command corpus |
 //!

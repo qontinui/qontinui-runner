@@ -485,7 +485,7 @@ impl AgenticExecutor {
                                         }
                                         crate::cost_management::budget::BudgetResult::Exceeded { ref phase, overage_usd } => {
                                             let reason = format!("Budget exceeded in phase {}: ${:.4} over limit", phase, overage_usd);
-                                            tracing::error!("{}", reason);
+                                            tracing::error!(error_of = "child", "{}", reason);
                                             return (AgenticOutcome::BudgetExceeded { reason }, Vec::new());
                                         }
                                         crate::cost_management::budget::BudgetResult::Ok { .. } => {}
@@ -500,7 +500,7 @@ impl AgenticExecutor {
                                         .circuit_breaker
                                         .check_single_call(cost_usd.unwrap_or(0.0));
                                     if let crate::cost_management::circuit_breaker::CircuitBreakerResult::Tripped(reason) = &cb_result {
-                                        tracing::error!("Cost circuit breaker tripped: {}", reason);
+                                        tracing::error!(error_of = "child", "Cost circuit breaker tripped: {}", reason);
                                         return (AgenticOutcome::BudgetExceeded { reason: reason.clone() }, Vec::new());
                                     }
 
@@ -511,7 +511,7 @@ impl AgenticExecutor {
                                         .circuit_breaker
                                         .record_cache_metrics(cache_create, cache_read);
                                     if let crate::cost_management::circuit_breaker::CircuitBreakerResult::Tripped(reason) = &cache_cb {
-                                        tracing::error!("Cache circuit breaker tripped: {}", reason);
+                                        tracing::error!(error_of = "child", "Cache circuit breaker tripped: {}", reason);
                                         return (AgenticOutcome::BudgetExceeded { reason: reason.clone() }, Vec::new());
                                     }
 
@@ -1634,7 +1634,11 @@ impl AgenticExecutor {
                         trackers.circuit_breaker.check_tripped()
                     });
                     if let Some(ref reason) = budget_stop {
-                        tracing::error!("Stopping agentic phase for cost: {}", reason);
+                        tracing::error!(
+                            error_of = "child",
+                            "Stopping agentic phase for cost: {}",
+                            reason
+                        );
                     }
 
                     // Anomaly detection: only over known costs, so an unknown one

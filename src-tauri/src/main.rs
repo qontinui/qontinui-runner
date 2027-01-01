@@ -102,6 +102,7 @@ mod container;
 mod context;
 mod coord_doctor_cmd;
 mod coord_drain_state;
+mod coord_findings;
 mod coord_http;
 mod coord_mcp;
 pub(crate) use qontinui_runner_lib::coord_mcp_config;
@@ -294,6 +295,7 @@ mod resource_guard;
 mod restate;
 mod rework;
 mod routing;
+mod runner_errors; // The runner's list of its own errors (plan 2026-12-30-runner-errors-start-their-own-investigation)
 mod runtime_env;
 mod safe_lock;
 mod saved_api_requests;
@@ -395,6 +397,8 @@ mod vga;
 mod video_recorder;
 mod vision;
 mod wake_handler; // Phase F.1 — qontinui:// custom-URL deep-link wake handler
+#[cfg(target_os = "linux")]
+mod web_process_end; // Why a window's WebKit process ended
 mod webview_recovery; // Dead-webview detection (WebView2 ProcessFailed) + in-process recovery
 mod win32_compat;
 mod window_assignments;
@@ -1943,11 +1947,13 @@ fn main() {
         Ok(Err(e)) => {
             error!("Application error: {}", e);
             debug_lifecycle::log_exit(&format!("Application error: {}", e), 1);
+            runner_errors::flush_blocking();
             std::process::exit(1);
         }
         Err(panic) => {
             error!("Application panicked: {:?}", panic);
             debug_lifecycle::log_exit(&format!("Panic in main: {:?}", panic), 2);
+            runner_errors::died_of_panic();
             std::process::exit(2);
         }
     }
@@ -1996,6 +2002,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
         Ok(false) => {}
         Err(e) => {
             error!("runner upgrade: not starting as the successor: {e}");
+            runner_errors::flush_blocking();
             std::process::exit(1);
         }
     }
@@ -2321,6 +2328,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // (plan 2026-12-09-pressure-stops-from-secondary-runners-
                 // never-reach-coord). The republisher above stays primary-only.
                 pressure_stop::spawn_flusher();
+                // On this thread because a busy main runtime cannot starve it.
+                runner_errors::spawn_recorder();
+                runner_errors::sender::spawn_sender();
                 // The `runner_database` report rides this thread too: it must
                 // keep reporting when the box is in trouble, which is exactly
                 // when the publishers runtime is blocked.
@@ -3372,7 +3382,6 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             error_monitor::commands::resolve_error,
             error_monitor::commands::search_errors,
             error_monitor::commands::update_error_status,
-            error_monitor::workflow::check_fixable_errors,
             commands::event_search::search_events,
             commands::execution::bridge_execution::get_bridge_info,
             commands::execution::bridge_execution::list_bridges,
@@ -4009,6 +4018,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             ui_error::clear_ui_error,
             ui_error::get_ui_error,
             ui_error::report_ui_error,
+            runner_errors::window::report_window_error,
             commands::video::get_video_recording_status,
             commands::video::start_video_recording,
             commands::video::stop_video_recording,
@@ -7704,6 +7714,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     // stopped on the clean path. An orphaned `postgres` holds
                     // the data dir and the port and blocks the next start.
                     commands::logging::flush_ai_output_log();
+                    runner_errors::flush_blocking();
                     crate::embedded_pg::stop_on_exit();
                     std::process::exit(0);
                 });
@@ -7851,6 +7862,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         0,
                     );
                     commands::logging::flush_ai_output_log();
+                    runner_errors::flush_blocking();
                     // Same reason as the watchdog above: a hard exit skips
                     // `RunEvent::ExitRequested`, so PostgreSQL is stopped here
                     // or orphaned.
@@ -7869,6 +7881,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
         // the lines needed to explain why the session ended.
         if let tauri::RunEvent::Exit = event {
             commands::logging::flush_ai_output_log();
+            runner_errors::flush_blocking();
             return;
         }
         if let tauri::RunEvent::ExitRequested { api, .. } = event {

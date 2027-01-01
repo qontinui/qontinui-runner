@@ -17,7 +17,11 @@ impl OutputProcessor {
         clippy::string_slice,
         reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
     )]
-    pub fn log_python_stderr(line: &str) {
+    pub fn log_python_stderr(line: &str, ready: bool) {
+        // Before READY it is the runner that did not get its executor started;
+        // after it, it is what the user runs in it.
+        let error_of = ready.then_some("child");
+
         // Python structlog outputs in format: "YYYY-MM-DD HH:MM:SS [level    ] message"
         // Also handle plain output like "[EventTranslator] message"
 
@@ -32,8 +36,8 @@ impl OutputProcessor {
                     "debug" => debug!("Python: {}", line),
                     "info" => info!("Python: {}", line),
                     "warning" | "warn" => tracing::warn!("Python: {}", line),
-                    "error" => error!("Python: {}", line),
-                    "critical" => error!("Python CRITICAL: {}", line),
+                    "error" => error!(error_of, "Python: {}", line),
+                    "critical" => error!(error_of, "Python CRITICAL: {}", line),
                     _ => {
                         // Not a recognized log level, check if it's an info-level message
                         // (like "[EventTranslator] message")
@@ -51,7 +55,7 @@ impl OutputProcessor {
 
         // No brackets found, treat as info if it looks informational, debug otherwise
         if line.contains("error") || line.contains("Error") || line.contains("ERROR") {
-            error!("Python: {}", line);
+            error!(error_of, "Python: {}", line);
         } else if line.contains("warning") || line.contains("Warning") || line.contains("WARN") {
             tracing::warn!("Python: {}", line);
         } else if !line.trim().is_empty() {
@@ -177,16 +181,21 @@ impl OutputProcessor {
 
     /// Stderr reader task with log level parsing.
     ///
+    /// Runs on a thread of its own, never on a runtime: it blocks.
+    ///
     /// If `error_monitor_tx` is provided, stderr lines are also forwarded to the
     /// error monitor ingestion task for automatic error detection and storage.
     pub fn stderr_reader_task(
         stderr: std::process::ChildStderr,
+        lifecycle: Arc<RwLock<ExecutorLifecycle>>,
         error_monitor_tx: Option<tokio::sync::mpsc::Sender<String>>,
     ) {
         let reader = BufReader::new(stderr);
         let mut dropped_count: u64 = 0;
+        let mut ready = false;
         for line in reader.lines().map_while(Result::ok) {
-            Self::log_python_stderr(&line);
+            ready = ready || lifecycle.blocking_read().is_ready_blocking();
+            Self::log_python_stderr(&line, ready);
 
             // Forward to error monitor if channel is available.
             // Use try_send to avoid blocking the stderr reader thread;

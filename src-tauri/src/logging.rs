@@ -582,6 +582,9 @@ pub fn init_logging(config: LoggingConfig) -> anyhow::Result<LoggingInitResult> 
     #[cfg(feature = "debug-tokio-console")]
     let registry = registry.with(tokio_console::layer());
 
+    // The runner's list of its own errors. Here for the same reason.
+    let registry = registry.with(crate::runner_errors::capture_layer());
+
     // Hoisted so the WorkerGuard survives past this function and rides home in
     // `LoggingInitResult`; dropping it here would kill the writer thread.
     let mut file_guard = None;
@@ -818,6 +821,7 @@ pub(crate) fn format_crash_dump(
         Timestamp: {}\n\
         Version: {}\n\
         {} {}\n\
+        {}\n\
         \n\
         === PANIC LOCATION ===\n\
         {}\n\
@@ -842,6 +846,7 @@ pub(crate) fn format_crash_dump(
         env!("CARGO_PKG_VERSION"),
         CRASH_DUMP_PID_PREFIX,
         pid,
+        crate::runner_errors::crash::build_lines(),
         location,
         message,
         std::env::consts::OS,
@@ -853,25 +858,31 @@ pub(crate) fn format_crash_dump(
     )
 }
 
-/// Write a crash dump file with detailed information
-pub fn write_crash_dump(location: &str, message: &str, backtrace: &str) {
+/// Write a crash dump file with detailed information. Returns its name.
+pub fn write_crash_dump(location: &str, message: &str, backtrace: &str) -> Option<String> {
     // Prevent recursive crash handling
     if CRASH_HANDLING.swap(true, Ordering::SeqCst) {
         safe_eprintln("RECURSIVE CRASH DETECTED - skipping crash dump");
-        return;
+        return None;
     }
 
     let crash_dir = get_crash_dump_dir();
     let _ = std::fs::create_dir_all(&crash_dir);
 
-    let timestamp = Local::now().format("%Y%m%d_%H%M%S");
-    let crash_file = crash_dir.join(format!("crash_{}.txt", timestamp));
+    // Milliseconds and the pid, so that two crashes in one second are two files.
+    let pid = std::process::id();
+    let name = format!(
+        "crash_{}_{pid}.txt",
+        Local::now().format("%Y%m%d_%H%M%S_%3f")
+    );
+    let crash_file = crash_dir.join(&name);
+    let mut written = None;
 
     // `std::process::id()` is read HERE, inside the dying process, so the
     // dump names the pid that actually crashed — a reader (the restarted
     // runner's `/health.recent_crash.pid`, the supervisor) never has to guess
     // it from whichever process later happens to hold the port.
-    let crash_content = format_crash_dump(location, message, backtrace, std::process::id());
+    let crash_content = format_crash_dump(location, message, backtrace, pid);
 
     // Write to file
     match std::fs::File::create(&crash_file) {
@@ -881,6 +892,7 @@ pub fn write_crash_dump(location: &str, message: &str, backtrace: &str) {
             // Remember it so a catch handler on THIS thread can downgrade it if
             // the panic turns out to be caught. See `retract_last_crash_dump`.
             LAST_CRASH_DUMP.with(|cell| *cell.borrow_mut() = Some(crash_file.clone()));
+            written = Some(name);
         }
         Err(e) => {
             safe_eprintln(&format!("Failed to write crash dump: {}", e));
@@ -905,6 +917,7 @@ pub fn write_crash_dump(location: &str, message: &str, backtrace: &str) {
     safe_eprintln(&format!("\n{}", crash_content));
 
     CRASH_HANDLING.store(false, Ordering::SeqCst);
+    written
 }
 
 pub fn log_panic(info: &std::panic::PanicHookInfo) {
@@ -959,7 +972,7 @@ pub fn log_panic(info: &std::panic::PanicHookInfo) {
         }
 
         // Write crash dump to file
-        write_crash_dump(&location, &message, &backtrace);
+        let dump = write_crash_dump(&location, &message, &backtrace);
 
         // Also log to lifecycle debug
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -968,7 +981,12 @@ pub fn log_panic(info: &std::panic::PanicHookInfo) {
 
         // Try to log via tracing (may fail if tracing is not initialized or broken)
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // The fields are for the runner's list of its own errors.
             tracing::error!(
+                panic_file = info.location().map_or("", |l| l.file()),
+                panic_line = info.location().map(|l| l.line()),
+                panic_message = message.as_str(),
+                panic_dump = dump.as_deref(),
                 "PANIC at {}: {}\nBacktrace:\n{}",
                 location,
                 message,

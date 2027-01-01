@@ -24,6 +24,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
+use crate::coord_findings::Answer;
+
 use super::record::{self, UpgradeRecord, UpgradeState};
 
 /// The finding topic every upgrade report carries.
@@ -120,40 +122,37 @@ pub async fn post_outcome(rec: &UpgradeRecord) -> Result<(), String> {
         crate::coord_http::coord_client().ok_or_else(|| "no coord HTTP client".to_string())?;
     let device = qontinui_runner_lib::machine_identity::read_device_id()
         .unwrap_or_else(|_| "unknown".to_string());
-    let base = base.trim_end_matches('/');
-    for (url, body) in [
-        (
-            format!("{base}/coord/agent-findings"),
-            finding_body(rec, &device),
-        ),
-        (
-            format!("{base}/coord/agent-notifications"),
-            notification_body(rec),
-        ),
-    ] {
-        let resp =
-            crate::coord_http::coord_post_for(client, &url, crate::auth::TenantScope::Device)
-                .timeout(Duration::from_secs(10))
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| format!("POST {url}: {e}"))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        if !status.is_success() {
-            return Err(format!("POST {url}: {status}: {text}"));
-        }
-        // coord answers 200 `{"posted": false}` when its table is not
-        // provisioned: accepted is not stored.
-        if serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| v.get("posted").and_then(Value::as_bool))
-            == Some(false)
-        {
-            return Err(format!(
-                "POST {url}: coord accepted but did not store it: {text}"
-            ));
-        }
+    let request = |url: &str, body: Value| {
+        crate::coord_http::coord_post_for(client, url, crate::auth::TenantScope::Device)
+            .timeout(Duration::from_secs(10))
+            .json(&body)
+    };
+    let finding = request(
+        &crate::coord_findings::url(&base),
+        finding_body(rec, &device),
+    );
+    match crate::coord_findings::post(finding).await {
+        Answer::Confirmed(_) => {}
+        answer => return Err(format!("the finding: {answer:?}")),
+    }
+
+    let url = format!("{}/coord/agent-notifications", base.trim_end_matches('/'));
+    let resp = request(&url, notification_body(rec))
+        .send()
+        .await
+        .map_err(|e| format!("POST {url}: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("POST {url}: {status}: {text}"));
+    }
+    // coord answers 200 `{"posted": false}` when its table is not provisioned:
+    // accepted is not stored.
+    let answer: Option<Value> = serde_json::from_str(&text).ok();
+    if answer.and_then(|v| v.get("posted")?.as_bool()) == Some(false) {
+        return Err(format!(
+            "POST {url}: coord accepted but did not store it: {text}"
+        ));
     }
     Ok(())
 }

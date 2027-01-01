@@ -85,7 +85,7 @@ pub(super) fn run_gemini_cli(
                 // Gemini CLI doesn't expose token counts in stdout
                 AiResponse::success(stdout)
             } else {
-                error!("Gemini CLI failed: {}", stderr);
+                error!(error_of = "child", "Gemini CLI failed: {}", stderr);
                 AiResponse::error_with_output(stdout, format!("Gemini CLI failed: {}", stderr))
             }
         }
@@ -94,7 +94,7 @@ pub(super) fn run_gemini_cli(
                 "Failed to execute Gemini CLI: {}. Is Gemini CLI installed and in PATH?",
                 e
             );
-            error!("{}", error_msg);
+            error!(error_of = "child", "{}", error_msg);
             AiResponse::error(error_msg)
         }
     }

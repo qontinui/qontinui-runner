@@ -1168,7 +1168,10 @@ impl LoopController {
                 if !setup_ok {
                     warn!("Stage {} setup failed", stage_num);
                     if config.stop_on_failure {
-                        error!("stop_on_failure=true, aborting workflow");
+                        error!(
+                            error_of = "child",
+                            "stop_on_failure=true, aborting workflow"
+                        );
                         self.persist_workflow_state(
                             &config.execution_id,
                             &UnifiedWorkflowState::failed_in_phase(
@@ -3356,7 +3359,12 @@ impl LoopController {
                     )
                 }
                 AgenticOutcome::Error { error } => {
-                    error!("SWEEP: Iteration {} errored: {}", iteration + 1, error);
+                    error!(
+                        error_of = "child",
+                        "SWEEP: Iteration {} errored: {}",
+                        iteration + 1,
+                        error
+                    );
                     format!(
                         "\n\n=== Completion Sweep (Iteration {}/{}, ERROR) ===\n\n{}",
                         iteration + 1,

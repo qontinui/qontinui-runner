@@ -239,8 +239,11 @@ where
             // Safety cap: don't spin forever if every account is persistently exhausted
             if account_waits > MAX_ACCOUNT_WAITS {
                 error!(
+                    error_of = "child",
                     "{}: exceeded max account waits ({}) across all accounts, giving up: {}",
-                    operation_name, MAX_ACCOUNT_WAITS, error_msg
+                    operation_name,
+                    MAX_ACCOUNT_WAITS,
+                    error_msg
                 );
                 return response;
             }
@@ -307,8 +310,12 @@ where
         // gets the standard exponential backoff on the same account.
         if attempt >= MAX_AI_RETRIES {
             error!(
+                error_of = "child",
                 "{} failed after {} retries and {} account waits: {}",
-                operation_name, attempt, account_waits, error_msg
+                operation_name,
+                attempt,
+                account_waits,
+                error_msg
             );
             return response;
         }

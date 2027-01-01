@@ -71,6 +71,7 @@ export const RUST_SRC_PATHSPECS = [
   "src-tauri/build.rs",
   "src-tauri/Cargo.toml",
   "src-tauri/capabilities",
+  "src-tauri/runner-error-fixes",
   "src-tauri/tauri.conf.json",
   "src-tauri/resources",
   "src-tauri/icons",

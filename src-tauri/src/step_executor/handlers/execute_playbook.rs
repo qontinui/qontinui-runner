@@ -281,7 +281,7 @@ impl StepHandler for ExecutePlaybookHandler {
                             "Playbook step {} transition to '{}' error: {}",
                             pb_step.number, resolved_target, e,
                         );
-                        error!("{}", msg);
+                        error!(error_of = "child", "{}", msg);
                         failed = true;
                         failure_message = msg;
                         completed_steps.push(json!({
@@ -351,7 +351,7 @@ impl StepHandler for ExecutePlaybookHandler {
                     }
                     Err(e) => {
                         let msg = format!("Playbook step {} action error: {}", pb_step.number, e,);
-                        error!("{}", msg);
+                        error!(error_of = "child", "{}", msg);
                         failed = true;
                         failure_message = msg;
                         completed_steps.push(json!({

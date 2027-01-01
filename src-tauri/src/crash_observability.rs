@@ -51,8 +51,10 @@ use std::path::Path;
 #[cfg(windows)]
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 
+use crate::runner_errors::crash::Ended;
 use crate::session::shutdown_marker::BootClassification;
 
 /// Hard bound on the Windows event-log query so a hung `powershell` can never
@@ -151,7 +153,18 @@ pub fn harvest_boot_crash_evidence(boot: BootClassification) {
         //    the startup scan to flag `derived_status: errored` this boot.
         let minimal =
             format_harvest_breadcrumb(detected_at_ms, prior, &CrashEvidence::empty(), &exhaustion);
+        let ended = Ended {
+            began: boot_time(prior.unwrap_or(0)),
+            found: boot_time(detected_at_ms),
+            build: crate::session::shutdown_marker::prior_build(),
+            exception: None,
+            allocation_failed: exhaustion
+                .iter()
+                .any(|line| line.token == "alloc_failure" && line.last_in_window),
+        };
         if let Err(e) = write_breadcrumb(&path, &minimal) {
+            // The list of errors does not need the breadcrumb.
+            crate::runner_errors::ended(ended);
             warn!(
                 error = %e,
                 path = %path.display(),
@@ -167,11 +180,21 @@ pub fn harvest_boot_crash_evidence(boot: BootClassification) {
 
         // 2) Enrich with WER detail off the boot path. The gather is bounded
         //    and fail-open; if it finds nothing the minimal breadcrumb stands.
+        let without_detail = ended.clone();
         let spawn = std::thread::Builder::new()
             .name("crash-harvest".into())
             .spawn(move || {
                 let _ = std::panic::catch_unwind(move || {
                     let evidence = gather_windows_crash_evidence();
+                    crate::runner_errors::ended(Ended {
+                        exception: evidence.exception_code.clone().zip(
+                            evidence
+                                .event_time
+                                .as_deref()
+                                .and_then(|at| at.parse::<DateTime<Utc>>().ok()),
+                        ),
+                        ..ended
+                    });
                     if evidence.is_empty() {
                         return;
                     }
@@ -188,9 +211,14 @@ pub fn harvest_boot_crash_evidence(boot: BootClassification) {
                 });
             });
         if let Err(e) = spawn {
+            crate::runner_errors::ended(without_detail);
             warn!(error = %e, "crash harvest: could not spawn enrichment thread (minimal breadcrumb stands)");
         }
     });
+}
+
+fn boot_time(unix_ms: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(unix_ms).unwrap_or_default()
 }
 
 /// Install the best-effort live crash writer.

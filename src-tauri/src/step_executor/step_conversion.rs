@@ -149,7 +149,7 @@ fn convert_step_value(
         Ok(config) => config,
         Err(e) if fallback_refused(step) => {
             let err = StepConversionError::new(step, &e);
-            tracing::error!("{err}; the step will fail at execution");
+            tracing::error!(error_of = "child", "{err}; the step will fail at execution");
             failing_step(step, &err)
         }
         Err(_) => {

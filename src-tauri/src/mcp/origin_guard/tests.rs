@@ -1583,6 +1583,32 @@ fn runner_upgrade_routes_are_credential_doors_and_on_no_allowlist() {
     assert!(registered.contains(&("GET".to_string(), "/runner/upgrade/preflight".to_string())));
 }
 
+/// The runner's own errors are text of this computer: no web origin reads them,
+/// the runner's own window and a caller without an origin do.
+#[test]
+fn runner_errors_are_doors_and_on_no_allowlist() {
+    let registered = crate::mcp::relay_path_policy::tests::registered_routes();
+    for (m, p) in [
+        ("GET", "/runner-errors"),
+        ("GET", "/runner-errors/{sig}"),
+        ("POST", "/runner-errors/{sig}/report"),
+        ("POST", "/runner-errors/{sig}/issue-opened"),
+    ] {
+        assert!(is_credential_door(m, p), "{m} {p}");
+        for list in [TRUSTED_ROUTES, FOREIGN_ROUTES, REVIEWED_NOT_DOOR] {
+            assert!(!list.contains(&(m, p)), "{m} {p}");
+        }
+        for origin in [OriginClass::Trusted, OriginClass::Foreign] {
+            assert!(!route_allowed(origin, m, p), "{m} {p}");
+        }
+        assert!(route_allowed(OriginClass::NonBrowser, m, p), "{m} {p}");
+        assert!(
+            registered.contains(&(m.to_string(), p.to_string())),
+            "{m} {p}"
+        );
+    }
+}
+
 /// Vet V4 of plan
 /// `2026-10-10-a-session-cannot-declare-the-sibling-it-will-edit-so-the-store-override-hides-its-edits`:
 /// the mid-session edit-sibling route writes under a caller-named path, so it

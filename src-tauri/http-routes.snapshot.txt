@@ -404,6 +404,8 @@ GET /restart-readiness restart_readiness_handler
 GET /restate/health restate_health
 GET /restate/workflows/{execution_id}/state get_restate_workflow_state
 GET /reviews/recent get_recent_reviews
+GET /runner-errors list_handler
+GET /runner-errors/{sig} entry_handler
 GET /runner/upgrade/preflight get_preflight
 GET /runners list_runners
 GET /runs list_automation_runs
@@ -1004,6 +1006,7 @@ MERGE resume_door::routes
 MERGE reviews::routes
 MERGE routes::router
 MERGE routes::routes
+MERGE routes::routes
 MERGE saved_api_requests::routes
 MERGE scenarios::routes
 MERGE scheduler::routes
@@ -1166,7 +1169,6 @@ POST /drain drain_handler
 POST /error-monitor/errors/{id}/acknowledge acknowledge_error_monitor_error
 POST /error-monitor/errors/{id}/resolve resolve_error_monitor_error
 POST /error-monitor/errors/{id}/status update_error_status
-POST /error-monitor/fix-workflow generate_fix_workflow
 POST /evaluation/repair-guidance repair_guidance_handler
 POST /evaluation/step evaluate_step_handler
 POST /evaluation/workflow evaluate_workflow_handler
@@ -1298,6 +1300,8 @@ POST /restate/workflows/{execution_id}/stop stop_restate_workflow
 POST /restore restore_backup_handler
 POST /reviews post_review
 POST /run-workflow run_workflow
+POST /runner-errors/{sig}/issue-opened issue_opened_handler
+POST /runner-errors/{sig}/report report_handler
 POST /runner/upgrade post_upgrade
 POST /saved-api-requests create_saved_api_request
 POST /saved-api-requests/{id}/duplicate duplicate_saved_api_request

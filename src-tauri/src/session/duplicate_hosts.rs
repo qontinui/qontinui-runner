@@ -39,6 +39,7 @@ use std::sync::Mutex;
 
 use serde_json::json;
 
+use crate::coord_findings::Answer;
 use crate::session::claude_session_registry::{RawRegistry, RegistryRow, RowValidity, UnknownRow};
 use crate::session::reconcile::LivePty;
 use crate::session::session_lifecycle_store::SessionLifecycleStore;
@@ -614,40 +615,6 @@ fn log_withheld(who: &str, claude_session_id: &str, why: &FindingWithheld) {
     }
 }
 
-/// What coord's findings door answered. A 2xx alone is not storage: with the
-/// `coord_findings` migration unapplied coord answers **200** with
-/// `{"posted": false, "reason": …}` (`coord_outside_observer`'s finding post
-/// and `session::coord_sync::finding_outcome` read it the same way).
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum FindingAnswer {
-    /// `201`, or a body saying `posted: true`.
-    Stored,
-    /// `posted: false`, with coord's reason when it gave one.
-    NotStored(Option<String>),
-    /// Another 2xx whose body does not say it was stored.
-    Unconfirmed,
-}
-
-/// Pure: classify a 2xx answer from the findings door.
-pub(crate) fn classify_finding_answer(
-    status: u16,
-    body: Option<&serde_json::Value>,
-) -> FindingAnswer {
-    let posted = body
-        .and_then(|b| b.get("posted"))
-        .and_then(serde_json::Value::as_bool);
-    match posted {
-        Some(false) => FindingAnswer::NotStored(
-            body.and_then(|b| b.get("reason"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_string),
-        ),
-        Some(true) => FindingAnswer::Stored,
-        None if status == 201 => FindingAnswer::Stored,
-        None => FindingAnswer::Unconfirmed,
-    }
-}
-
 /// The ONE door this module and the account migration's stall report
 /// (`terminal::account_migration::followup`, plan
 /// `2026-10-21-account-migration-strands-subagent-transcripts-and-forks-live-sessions`
@@ -716,53 +683,43 @@ async fn send_session_finding(
             return;
         }
     };
-    let url = format!("{}/coord/agent-findings", base.trim_end_matches('/'));
+    let url = crate::coord_findings::url(&base);
     // coord-auth-exempt(device-jwt-required): `token` is the session owner's
     // device JWT, resolved once by the caller through the bearer layer's own
     // selection; this function takes it by value and is called only with a
     // resolved one, so it never posts anonymously. coord stamps the finding's
     // tenant from that bearer, so the fail-soft helper (which would send bare
     // on a miss) is wrong here.
-    match client
-        .post(&url)
-        .bearer_auth(&token)
-        .json(&body)
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => {
-            let status = resp.status();
-            let answer = resp.json::<serde_json::Value>().await.ok();
-            match classify_finding_answer(status.as_u16(), answer.as_ref()) {
-                FindingAnswer::Stored => tracing::info!(
-                    claude_session = %claude_session_id,
-                    "{who}: finding posted to coord"
-                ),
-                FindingAnswer::NotStored(reason) => tracing::warn!(
-                    claude_session = %claude_session_id,
-                    reason = ?reason,
-                    "{who}: coord accepted the finding but did NOT store it \
-                     (coord.findings not provisioned) — the finding is LOST"
-                ),
-                FindingAnswer::Unconfirmed => tracing::warn!(
-                    claude_session = %claude_session_id,
-                    status = %status,
-                    "{who}: coord answered 2xx without saying the finding was stored — \
-                     storage is NOT confirmed"
-                ),
-            }
-        }
-        Ok(resp) if resp.status() == reqwest::StatusCode::UNAUTHORIZED => tracing::warn!(
+    let request = client.post(&url).bearer_auth(&token).json(&body);
+    match crate::coord_findings::post(request).await {
+        Answer::Confirmed(_) => tracing::info!(
+            claude_session = %claude_session_id,
+            "{who}: finding posted to coord"
+        ),
+        Answer::NotStored(reason) => tracing::warn!(
+            claude_session = %claude_session_id,
+            reason = ?reason,
+            "{who}: coord accepted the finding but did NOT store it \
+             (coord.findings not provisioned) — the finding is LOST"
+        ),
+        Answer::Unreadable(e) => tracing::warn!(
+            claude_session = %claude_session_id,
+            error = %e,
+            "{who}: coord answered 2xx without saying the finding was stored — \
+             storage is NOT confirmed"
+        ),
+        Answer::Refused { status: 401, .. } => tracing::warn!(
             claude_session = %claude_session_id,
             "{who}: coord answered 401 to the session owner's credential (it resolved \
              locally, so coord rejected it — expired or revoked); not retried"
         ),
-        Ok(resp) => tracing::warn!(
-            status = %resp.status(),
+        Answer::Refused { status, reason } => tracing::warn!(
+            status,
+            reason = %reason,
             claude_session = %claude_session_id,
             "{who}: coord refused the finding; not retried"
         ),
-        Err(e) => tracing::warn!(
+        Answer::NotSent(e) => tracing::warn!(
             error = %e,
             claude_session = %claude_session_id,
             "{who}: posting the finding failed; not retried"
@@ -1560,35 +1517,5 @@ mod tests {
         for banned in PIN_READERS {
             assert!(!r.contains(banned), "read_session_owner reads `{banned}`");
         }
-    }
-
-    /// Success is logged only for a STORED finding: `201`, or `posted: true`.
-    /// coord's unprovisioned-table answer is a 200 with `posted: false`.
-    #[test]
-    fn a_2xx_is_stored_only_when_coord_says_so() {
-        assert_eq!(classify_finding_answer(201, None), FindingAnswer::Stored);
-        assert_eq!(
-            classify_finding_answer(200, Some(&json!({"posted": true}))),
-            FindingAnswer::Stored
-        );
-        assert_eq!(
-            classify_finding_answer(
-                200,
-                Some(&json!({"posted": false, "reason": "coord.findings not provisioned"}))
-            ),
-            FindingAnswer::NotStored(Some("coord.findings not provisioned".into()))
-        );
-        assert_eq!(
-            classify_finding_answer(201, Some(&json!({"posted": false}))),
-            FindingAnswer::NotStored(None)
-        );
-        assert_eq!(
-            classify_finding_answer(200, None),
-            FindingAnswer::Unconfirmed
-        );
-        assert_eq!(
-            classify_finding_answer(200, Some(&json!({}))),
-            FindingAnswer::Unconfirmed
-        );
     }
 }

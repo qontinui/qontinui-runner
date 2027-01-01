@@ -6804,6 +6804,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-appender",
+ "tracing-log",
  "tracing-opentelemetry",
  "tracing-subscriber",
  "tree-sitter",
@@ -6864,7 +6865,7 @@ dependencies = [
 
 [[package]]
 name = "qontinui-types"
-version = "9.1.0"
+version = "9.4.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",

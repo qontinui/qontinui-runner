@@ -220,6 +220,14 @@ impl ExecutorLifecycle {
         state
     }
 
+    /// Is it READY, or running something? For a plain thread: it blocks.
+    pub fn is_ready_blocking(&self) -> bool {
+        matches!(
+            *self.state.blocking_read(),
+            ExecutorState::Ready { .. } | ExecutorState::Running { .. }
+        )
+    }
+
     /// Sets a new state with validation
     pub async fn set_state(&self, new_state: ExecutorState) -> Result<(), AppError> {
         let mut state = self.state.write().await;

@@ -325,7 +325,10 @@ pub fn execute_check(check_def: &CheckDefinition) -> CheckExecutionResult {
         Ok(output) => output,
         Err(e) => {
             let duration_ms = start_time.elapsed().as_millis() as u64;
-            error!("Failed to execute check {}: {}", check_def.id, e);
+            error!(
+                error_of = "child",
+                "Failed to execute check {}: {}", check_def.id, e
+            );
             return CheckExecutionResult {
                 check_id: check_def.id.clone(),
                 check_name: check_def.name.clone(),

@@ -4167,6 +4167,7 @@ pub mod emergency_quit {
             // the AI-output writer's queued tail is drained here or lost, and
             // the embedded PostgreSQL is stopped here or orphaned.
             crate::commands::logging::flush_ai_output_log();
+            crate::runner_errors::flush_blocking();
             stop_embedded_pg_before_hard_exit();
             std::process::exit(0);
         });
@@ -4199,6 +4200,7 @@ pub mod emergency_quit {
                 shutdown_budget::FORCE_EXIT_MARGIN.as_secs()
             );
             crate::commands::logging::flush_ai_output_log();
+            crate::runner_errors::flush_blocking();
             stop_embedded_pg_before_hard_exit();
             std::process::exit(0);
         });

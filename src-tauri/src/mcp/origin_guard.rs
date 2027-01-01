@@ -321,6 +321,9 @@ pub const CREDENTIAL_DOORS: &[&str] = &[
     // `sec-fetch-site` again. So it classifies NonBrowser and is admitted (plan
     // `2026-11-08-save-per-tab-runner-session-lists-on-sessions-page-kept-14-days`).
     "GET /terminal-layout",
+    // The runner's own errors, in its own words: text of this computer.
+    "/runner-errors",
+    "/runner-errors/*",
     // Reads a local Claude Code transcript and queues it for coord: it decides
     // whose conversation leaves the machine. Authorized on the coord-mcp proxy
     // nonce in the handler; no browser caller has any business here.
@@ -655,7 +658,6 @@ pub const TRUSTED_ROUTES: &[(&str, &str)] = &[
     ("GET", "/error-monitor/errors"),
     ("POST", "/error-monitor/errors/{id}/acknowledge"),
     ("POST", "/error-monitor/errors/{id}/resolve"),
-    ("POST", "/error-monitor/fix-workflow"),
     ("POST", "/execute"),
     ("GET", "/extraction/status"),
     ("POST", "/extraction/stop"),

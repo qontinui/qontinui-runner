@@ -1106,7 +1106,7 @@ impl StepHandler for UiBridgeHandler {
                             "UI Bridge SDK is not connected (checked {} — no active connection after reconnect attempts)",
                             status_url
                         );
-                        error!("{}", msg);
+                        error!(error_of = "child", "{}", msg);
                         return StepHandlerResult::failure(msg);
                     }
                 }
@@ -1141,7 +1141,7 @@ impl StepHandler for UiBridgeHandler {
                                         "UI Bridge at {} is not reachable (health check failed after 3 attempts: {})",
                                         base_url, e
                                     );
-                                    error!("{}", msg);
+                                    error!(error_of = "child", "{}", msg);
                                     return StepHandlerResult::failure(msg);
                                 }
                             }
@@ -1152,7 +1152,7 @@ impl StepHandler for UiBridgeHandler {
                             "UI Bridge at {} is not reachable after 3 attempts",
                             base_url,
                         );
-                        error!("{}", msg);
+                        error!(error_of = "child", "{}", msg);
                         return StepHandlerResult::failure(msg);
                     }
                 }
@@ -1475,7 +1475,7 @@ impl StepHandler for UiBridgeHandler {
                         continue;
                     }
 
-                    error!("{}", msg);
+                    error!(error_of = "child", "{}", msg);
                     let result = StepHandlerResult::failure(msg);
                     self.track_result(context, base_url, &result).await;
                     return result;
@@ -1490,7 +1490,7 @@ impl StepHandler for UiBridgeHandler {
                 action, max_attempts
             )
         });
-        error!("{}", msg);
+        error!(error_of = "child", "{}", msg);
         let result = StepHandlerResult::failure(msg);
         self.track_result(context, base_url, &result).await;
         result

@@ -18,6 +18,19 @@ use super::process_tree::PidWithSpawnedAt;
 use super::types::*;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
+/// The mark of an error of this process: it is the user's own, unless it is the
+/// embedding service, which the runner needs itself.
+async fn error_of(
+    processes: &RwLock<HashMap<String, ManagedProcess>>,
+    id: &str,
+) -> Option<&'static str> {
+    let processes = processes.read().await;
+    let own = processes
+        .get(id)
+        .is_some_and(|p| crate::dev_services::is_embedding_service(&p.config));
+    (!own).then_some("child")
+}
+
 /// Manages all spawned child processes.
 pub struct ProcessCaptureManager {
     processes: Arc<RwLock<HashMap<String, ManagedProcess>>>,
@@ -692,7 +705,8 @@ impl ProcessCaptureManager {
 
             for (id, health_port) in &entries {
                 if let Err(e) = self.start_process(id).await {
-                    error!("Failed to auto-start process '{}': {}", id, e);
+                    let error_of = error_of(&self.processes, id).await;
+                    error!(error_of, "Failed to auto-start process '{}': {}", id, e);
                 }
                 if let Some(port) = health_port {
                     health_ports.push(*port);
@@ -1280,7 +1294,9 @@ impl ProcessCaptureManager {
                 HealthRestartAction::CapReached => {
                     if !health_restart_cap_logged {
                         health_restart_cap_logged = true;
+                        let error_of = error_of(&processes, &process_id).await;
                         tracing::error!(
+                            error_of,
                             "health_restart: '{}' port {} still dead after {} restart attempts \
                              — giving up; the process will settle into Failed and needs \
                              operator attention",
@@ -1310,7 +1326,9 @@ impl ProcessCaptureManager {
                         app_handle: app_handle.clone(),
                     };
                     if let Err(e) = manager.restart_process(&process_id).await {
+                        let error_of = error_of(&processes, &process_id).await;
                         tracing::error!(
+                            error_of,
                             "health_restart: restart of '{}' failed: {}",
                             process_id,
                             e
@@ -1854,7 +1872,8 @@ impl ProcessCaptureManager {
                 self.start_process(id).await
             }
             Err(e) => {
-                error!("Build failed for '{}': {}", process_name, e);
+                let error_of = error_of(&self.processes, id).await;
+                error!(error_of, "Build failed for '{}': {}", process_name, e);
                 let fail_line = OutputLine {
                     timestamp: chrono::Utc::now().to_rfc3339(),
                     stream: OutputStream::Stderr,

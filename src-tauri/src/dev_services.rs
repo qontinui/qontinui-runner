@@ -47,6 +47,7 @@ const DOCKER_SERVICE_ID_SUFFIX: &str = "dev-docker";
 const BACKEND_SERVICE_ID_SUFFIX: &str = "dev-backend";
 const FRONTEND_SERVICE_ID_SUFFIX: &str = "dev-frontend";
 const EMBEDDING_SERVICE_ID_SUFFIX: &str = "dev-embedding";
+const EMBEDDING_SCRIPT: &str = "embedding_server.py";
 
 /// Names a dev-service default used to carry, each with the id suffix of the
 /// default that carried it. A stored entry still wearing one was named by the
@@ -81,6 +82,15 @@ fn dev_service_id(workspace: &Path, suffix: &str) -> String {
     // Use the DNS namespace as a base; the actual uniqueness comes from the name string.
     let name = format!("{}\0{}", workspace.to_string_lossy(), suffix);
     Uuid::new_v5(&Uuid::NAMESPACE_DNS, name.as_bytes()).to_string()
+}
+
+/// The one default service that the runner itself needs, by the script it runs:
+/// its id depends on a workspace path that a caller may not have.
+pub fn is_embedding_service(config: &ProcessConfig) -> bool {
+    config
+        .args
+        .iter()
+        .any(|arg| arg.ends_with(EMBEDDING_SCRIPT))
 }
 
 /// Generate default dev-mode ProcessConfigs for the qontinui stack.
@@ -218,7 +228,7 @@ pub fn get_default_dev_services(workspace: &Path) -> Vec<ProcessConfig> {
     // Standalone FastAPI server used by the runner's EmbeddingClient for
     // hybrid search and knowledge graph embeddings.
     let runner_dir = workspace.join("qontinui-runner");
-    let embedding_script = runner_dir.join("python-bridge").join("embedding_server.py");
+    let embedding_script = runner_dir.join("python-bridge").join(EMBEDDING_SCRIPT);
     if embedding_script.exists() {
         services.push(ProcessConfig {
             id: dev_service_id(workspace, EMBEDDING_SERVICE_ID_SUFFIX),
@@ -774,6 +784,9 @@ mod tests {
             .find(|s| s.health_port == Some(8001))
             .expect("embedding dev service should be emitted when embedding_server.py exists");
 
+        // The runner tells it apart from the user's own processes.
+        let own = services.iter().filter(|s| is_embedding_service(s));
+        assert_eq!(own.map(|s| &s.id).collect::<Vec<_>>(), [&embedding.id]);
         assert_eq!(
             embedding.command, "poetry",
             "embedding service must launch via poetry, not bare python; got {:?}",

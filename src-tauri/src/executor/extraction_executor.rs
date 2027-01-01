@@ -131,8 +131,9 @@ impl ExtractionExecutor {
 
         // Spawn stderr reader task using output processor
         // (No error monitor integration for extraction executor — it's short-lived)
+        let lifecycle_stderr = Arc::clone(&lifecycle);
         std::thread::spawn(move || {
-            OutputProcessor::stderr_reader_task(stderr, None);
+            OutputProcessor::stderr_reader_task(stderr, lifecycle_stderr, None);
         });
 
         // Spawn command sender task using protocol handler

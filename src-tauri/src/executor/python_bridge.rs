@@ -209,8 +209,9 @@ impl PythonBridge {
         };
 
         // Spawn stderr reader task using output processor
+        let lifecycle_stderr = Arc::clone(&self.lifecycle);
         std::thread::spawn(move || {
-            OutputProcessor::stderr_reader_task(stderr, error_monitor_tx);
+            OutputProcessor::stderr_reader_task(stderr, lifecycle_stderr, error_monitor_tx);
         });
 
         // Spawn command sender task using protocol handler

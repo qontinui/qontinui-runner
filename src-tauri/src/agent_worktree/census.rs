@@ -3242,6 +3242,29 @@ fn warn_on_low_disk(
     log_low_disk_verdict(&low_disk_alarms(volumes, in_use, external_mount, floors))
 }
 
+static CRITICAL_DISKS: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// The volumes the last check found critical; `None` before the first one, and
+/// in a runner that does not check.
+pub fn critical_disks() -> Option<Vec<String>> {
+    CRITICAL_DISKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+fn remember_critical_disks(verdict: &LowDiskVerdict<'_>) {
+    let critical = verdict
+        .alarms
+        .iter()
+        .filter(|(_, level)| *level == LowDiskLevel::Critical)
+        .map(|(v, _)| v.volume.clone())
+        .collect();
+    *CRITICAL_DISKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(critical);
+}
+
 /// Log one verdict: an `error!`/`warn!` per alarm, and ONE `info!` per
 /// process for each removable volume it silenced, so a missing alarm can be
 /// explained from the log. Returns whether an alarm was emitted (the
@@ -3387,6 +3410,7 @@ fn warn_on_walked_low_disk(
     let volumes = collect_volumes(mounts, &in_use, |_| InodeReading::default());
     in_use.extend_from_slice(essential);
     let verdict = low_disk_alarms(&volumes, Some(&in_use), external_mount, floors);
+    remember_critical_disks(&verdict);
     log_low_disk_verdict(&verdict);
     verdict
         .alarms
@@ -3511,6 +3535,7 @@ fn warn_on_low_disk_throttled(
     external_mount: Option<&Path>,
     floors: LowDiskFloors,
 ) {
+    remember_critical_disks(&low_disk_alarms(volumes, in_use, external_mount, floors));
     emit_throttled(
         &LAST_LOW_DISK_LOG_EPOCH,
         now_epoch_secs(),

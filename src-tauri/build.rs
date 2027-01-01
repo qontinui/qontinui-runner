@@ -90,6 +90,7 @@ fn main() {
     // updated ACL (e.g. adding a window label); otherwise gen/ stays stale and
     // the new permission silently never takes effect until a clean build.
     println!("cargo:rerun-if-changed=capabilities");
+    emit_runner_error_fixes();
     // Re-run when this script itself changes. This does NOT "force a re-run on
     // every cargo build", which is what this comment used to claim: emitting
     // ANY `rerun-if-changed` NARROWS cargo's default ("any file in the
@@ -119,6 +120,17 @@ fn main() {
         })
         .unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=QONTINUI_GIT_SHA={}", git_sha_short);
+
+    // The same commit in full: a report of the runner's own errors names it
+    // (`runner_errors`), and coord compares it with others. Empty when unknown.
+    let git_commit = build_script_git()
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .unwrap_or_default();
+    println!("cargo:rustc-env=QONTINUI_GIT_COMMIT={}", git_commit.trim());
 
     // RUNNER_BUILD_ID — compile-time build provenance, surfaced on /health.
     // Vite is the single source of truth: `vite.config.ts` computes the value
@@ -220,6 +232,67 @@ fn main() {
     stamp_build_profile();
 
     tauri_build::build()
+}
+
+/// One file per fix of an error the runner had reported; its `README` says more
+/// (no extension: the schema drift check reads a build script that names markdown
+/// as markdown that can reach the schemas).
+const RUNNER_ERROR_FIXES: &str = "runner-error-fixes";
+
+/// Emit `$OUT_DIR/runner_error_fixes.rs` for `runner_errors::fixes`. A file that
+/// is not a mark stops the build: a runner that misses a mark would ask for the
+/// same fix again.
+///
+/// A source without the folder has no fixes. Worktrees share one target dir, in
+/// which cargo can run this very script for a branch that predates the folder;
+/// a test in `runner_errors::fixes` notices when it is lost.
+fn emit_runner_error_fixes() {
+    let dir = std::path::Path::new(RUNNER_ERROR_FIXES);
+    let table = if dir.exists() {
+        println!("cargo:rerun-if-changed={RUNNER_ERROR_FIXES}");
+        runner_error_fixes(dir).unwrap_or_else(|e| panic!("{e}; see {RUNNER_ERROR_FIXES}/README"))
+    } else {
+        "&[]\n".to_owned()
+    };
+    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR is always set for build scripts");
+    std::fs::write(
+        std::path::Path::new(&out_dir).join("runner_error_fixes.rs"),
+        table,
+    )
+    .expect("OUT_DIR is writable");
+}
+
+/// The marks in `dir`, by name, as the Rust source of a `&[Mark]`.
+fn runner_error_fixes(dir: &std::path::Path) -> Result<String, String> {
+    let is_hex = |text: &str, len: usize| {
+        text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    let mut marks = std::collections::BTreeMap::new();
+    let files = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for file in files {
+        let path = file.map_err(|e| e.to_string())?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if name == "README" {
+            continue;
+        }
+        if !name
+            .split_once('-')
+            .is_some_and(|(sig, report)| is_hex(sig, 16) && is_hex(report, 8))
+        {
+            return Err(format!("{name}: not `<16 hex>-<8 hex>`"));
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{name}: {e}"))?;
+        let source = text.trim_end();
+        if source.is_empty() || source.contains(char::is_whitespace) {
+            return Err(format!("{name}: not the path of one source file"));
+        }
+        marks.insert(name.into_owned(), source.to_owned());
+    }
+    let rows: String = marks
+        .iter()
+        .map(|(name, file)| format!("    Mark {{ name: {name:?}, file: {file:?} }},\n"))
+        .collect();
+    Ok(format!("&[\n{rows}]\n"))
 }
 
 /// Emit `$OUT_DIR/valid_tab_ids.rs` containing the `VALID_TAB_IDS` slice used
@@ -1111,6 +1184,7 @@ const RUST_SRC_PATHSPECS: &[&str] = &[
     "src-tauri/build.rs",
     "src-tauri/Cargo.toml",
     "src-tauri/capabilities",
+    "src-tauri/runner-error-fixes",
     "src-tauri/tauri.conf.json",
     "src-tauri/resources",
     "src-tauri/icons",
@@ -2527,6 +2601,52 @@ mod build_script_git_tests {
                 "{var} must be removed on build_script_git so an inherited value never \
                  reaches the build script's git; envs: {envs:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod runner_error_fixes_tests {
+    use super::*;
+
+    fn table(files: &[(&str, &str)]) -> Result<String, String> {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, text) in files {
+            std::fs::write(dir.path().join(name), text).unwrap();
+        }
+        runner_error_fixes(dir.path())
+    }
+
+    const NAME: &str = "8cde81e045eae6b2-498fa38c";
+
+    #[test]
+    fn every_file_but_the_readme_is_a_row() {
+        let two = [
+            ("README", "words"),
+            ("d0eed7943de34f32-8a2ac33b", "src-tauri/src/b.rs"),
+            (NAME, "src-tauri/src/a.rs\n"),
+        ];
+        assert_eq!(
+            table(&two).unwrap(),
+            "&[\n    Mark { name: \"8cde81e045eae6b2-498fa38c\", file: \"src-tauri/src/a.rs\" },\n    \
+             Mark { name: \"d0eed7943de34f32-8a2ac33b\", file: \"src-tauri/src/b.rs\" },\n]\n"
+        );
+        assert_eq!(table(&[("README", "words")]).unwrap(), "&[\n]\n");
+    }
+
+    #[test]
+    fn a_file_that_is_no_mark_is_refused() {
+        for name in [
+            "8cde81e045eae6b2",
+            "8cde81e045eae6b2-498fa38",
+            "8cde81e045eae6b-498fa38c1",
+            "8CDE81E045EAE6B2-498fa38c",
+            "8cde81e045eae6b2-498fa38c.txt",
+        ] {
+            assert!(table(&[(name, "a.rs")]).is_err(), "{name}");
+        }
+        for text in ["", "\n", "a.rs\nb.rs", "it is fixed"] {
+            assert!(table(&[(NAME, text)]).is_err(), "{text:?}");
         }
     }
 }

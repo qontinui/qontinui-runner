@@ -92,6 +92,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
+use crate::coord_findings::Answer;
+
 /// The npm package the updater manages.
 pub const CLI_PACKAGE: &str = "@anthropic-ai/claude-code";
 
@@ -1423,38 +1425,6 @@ fn finding_body(last: &LastInstall, device_id: &str) -> serde_json::Value {
     })
 }
 
-/// What one finding post established about storage.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PostOutcome {
-    /// 2xx with a readable body that does not say `posted: false`.
-    Confirmed,
-    /// 2xx `{"posted": false, "reason": …}`: coord.findings not provisioned.
-    NotStored(Option<String>),
-    /// 2xx whose body could not be read: storage UNKNOWN.
-    Unreadable(String),
-    /// A non-2xx answer.
-    Refused(u16),
-}
-
-/// Pure: classify coord's answer to a finding post. Only [`PostOutcome::Confirmed`]
-/// counts as stored; every other arm leaves the failure to be offered again.
-fn classify_post(status: u16, body: Result<serde_json::Value, String>) -> PostOutcome {
-    if !(200..300).contains(&status) {
-        return PostOutcome::Refused(status);
-    }
-    match body {
-        Ok(b) if b.get("posted").and_then(serde_json::Value::as_bool) == Some(false) => {
-            PostOutcome::NotStored(
-                b.get("reason")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_string),
-            )
-        }
-        Ok(_) => PostOutcome::Confirmed,
-        Err(e) => PostOutcome::Unreadable(e),
-    }
-}
-
 /// Carry one failed install to coord as a finding. Best-effort, one attempt,
 /// warn-and-continue. The triple is recorded (durably and in `ledger`) only
 /// once coord confirms it STORED the finding; any other outcome releases the
@@ -1466,7 +1436,7 @@ async fn post_did_not_take(last: LastInstall, ledger: std::sync::Arc<ReportLedge
         .unwrap_or_else(|_| "unknown".to_string());
     let body = finding_body(&last, &device_id);
     let (base, _source) = qontinui_runner_lib::profiles::coord_base_with_source();
-    let url = format!("{}/coord/agent-findings", base.trim_end_matches('/'));
+    let url = crate::coord_findings::url(&base);
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()
@@ -1490,37 +1460,13 @@ async fn post_did_not_take(last: LastInstall, ledger: std::sync::Arc<ReportLedge
         client.post(&url).json(&body),
         crate::auth::TenantScope::Device,
     );
-    let outcome = match rb.send().await {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            // A 2xx is not storage: coord answers 200 `{"posted": false}` when
-            // `coord.findings` is not provisioned.
-            let body = if resp.status().is_success() {
-                resp.json::<serde_json::Value>()
-                    .await
-                    .map_err(|e| e.to_string())
-            } else {
-                Err("not read: non-2xx".to_string())
-            };
-            classify_post(status, body)
-        }
-        Err(e) => {
-            warn!(
-                error = %e,
-                "cli-update: posting the install-failure finding failed — it is LOST until the \
-                 next did-not-take tick"
-            );
-            ledger.failed(&triple);
-            return;
-        }
-    };
-    match outcome {
-        PostOutcome::Confirmed => {
+    match crate::coord_findings::post(rb).await {
+        Answer::Confirmed(_) => {
             persist_reported_triple(&triple);
             ledger.confirmed(&triple);
             info!("cli-update: install-failure finding posted to coord");
         }
-        PostOutcome::NotStored(reason) => {
+        Answer::NotStored(reason) => {
             warn!(
                 reason = ?reason,
                 "cli-update: coord accepted the install-failure finding but did NOT store it — \
@@ -1528,7 +1474,15 @@ async fn post_did_not_take(last: LastInstall, ledger: std::sync::Arc<ReportLedge
             );
             ledger.failed(&triple);
         }
-        PostOutcome::Unreadable(e) => {
+        Answer::NotSent(e) => {
+            warn!(
+                error = %e,
+                "cli-update: posting the install-failure finding failed — it is LOST until the \
+                 next did-not-take tick"
+            );
+            ledger.failed(&triple);
+        }
+        Answer::Unreadable(e) => {
             warn!(
                 error = %e,
                 "cli-update: coord answered 2xx with a body this runner could not read — storage \
@@ -1536,9 +1490,10 @@ async fn post_did_not_take(last: LastInstall, ledger: std::sync::Arc<ReportLedge
             );
             ledger.failed(&triple);
         }
-        PostOutcome::Refused(status) => {
+        Answer::Refused { status, reason } => {
             warn!(
                 status,
+                reason = %reason,
                 "cli-update: coord refused the install-failure finding — it is LOST until the \
                  next did-not-take tick"
             );
@@ -2384,31 +2339,6 @@ mod tests {
         l.confirmed(&t(243));
         assert!(!l.begin(&t(243)), "confirmed");
         assert!(l.begin(&t(1)), "a changed triple is a new finding");
-    }
-
-    /// Review A7: only a readable 2xx that does not say `posted: false` is
-    /// storage.
-    #[test]
-    fn cli_update_only_a_confirmed_post_counts_as_stored() {
-        assert_eq!(
-            classify_post(200, Ok(serde_json::json!({"id": "x"}))),
-            PostOutcome::Confirmed
-        );
-        assert_eq!(
-            classify_post(
-                200,
-                Ok(serde_json::json!({"posted": false, "reason": "no table"}))
-            ),
-            PostOutcome::NotStored(Some("no table".into()))
-        );
-        assert_eq!(
-            classify_post(503, Ok(serde_json::json!({}))),
-            PostOutcome::Refused(503)
-        );
-        assert_eq!(
-            classify_post(201, Err("eof".into())),
-            PostOutcome::Unreadable("eof".into())
-        );
     }
 
     #[test]

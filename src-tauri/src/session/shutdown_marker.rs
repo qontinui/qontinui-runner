@@ -51,6 +51,8 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::runner_errors::ledger::Build;
+
 /// Persisted clean-shutdown marker. `at` is unix epoch millis of the last
 /// write.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +68,10 @@ pub struct ShutdownMarker {
     /// before the field existed, which reads `false`.
     #[serde(default)]
     pub teardown_complete: bool,
+    /// The build that wrote it, so that the next start can say which build
+    /// ended. Absent in a marker written before the field existed.
+    #[serde(default)]
+    pub build: Option<Build>,
 }
 
 /// Resolve the marker path for this runner instance — INSTANCE-scoped via
@@ -217,6 +223,12 @@ pub fn describe_on_disk(path: &Path) -> String {
 }
 
 static BOOT_CLASSIFICATION: OnceLock<BootClassification> = OnceLock::new();
+static PRIOR_BUILD: OnceLock<Option<Build>> = OnceLock::new();
+
+/// The build of the run before this one, once [`classify_boot`] has run.
+pub fn prior_build() -> Option<Build> {
+    PRIOR_BUILD.get().cloned().flatten()
+}
 
 /// Classify this boot EXACTLY ONCE: read the prior marker, stash the
 /// classification process-wide, and immediately (re)write the marker
@@ -226,10 +238,10 @@ static BOOT_CLASSIFICATION: OnceLock<BootClassification> = OnceLock::new();
 /// AI-session resume spawn) cannot double-classify or double-overwrite.
 pub fn classify_boot(path: &Path) -> BootClassification {
     *BOOT_CLASSIFICATION.get_or_init(|| {
-        let classification = classify_prior_marker(
-            read_marker(path).as_ref(),
-            chrono::Utc::now().timestamp_millis(),
-        );
+        let prior = read_marker(path);
+        let classification =
+            classify_prior_marker(prior.as_ref(), chrono::Utc::now().timestamp_millis());
+        let _ = PRIOR_BUILD.set(prior.and_then(|marker| marker.build));
         mark_running(path);
         classification
     })
@@ -311,6 +323,7 @@ fn write_marker(path: &Path, clean: bool, teardown_complete: bool) {
         clean,
         at: chrono::Utc::now().timestamp_millis(),
         teardown_complete,
+        build: Some(Build::running()),
     };
     match write_atomic(path, &marker) {
         Ok(()) => {
@@ -429,6 +442,7 @@ mod tests {
                 clean: true,
                 at: 1_000,
                 teardown_complete: false,
+                build: None,
             }),
             7,
         );
@@ -442,6 +456,7 @@ mod tests {
                 clean: true,
                 at: 1_500,
                 teardown_complete: true,
+                build: None,
             }),
             7,
         );
@@ -456,6 +471,7 @@ mod tests {
                 clean: false,
                 at: 2_000,
                 teardown_complete: false,
+                build: None,
             }),
             7,
         );

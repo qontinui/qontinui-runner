@@ -3110,34 +3110,36 @@ fn attach_process_failed(window: &tauri::WebviewWindow, role: ProcessFailedRole)
     }
 }
 
-/// Non-Windows stub — **a deliberate no-op, not an oversight.**
-///
-/// macOS (`WKNavigationDelegate::webViewWebContentProcessDidTerminate:`) and
-/// Linux (WebKitGTK's `web-process-terminated` signal) do expose equivalent
-/// termination signals, but neither is reachable through Tauri's
-/// `PlatformWebview` without hand-rolled delegate/GObject plumbing that has no
-/// precedent in this codebase. Rather than ship a half-wired platform path,
-/// those platforms rely on the plan's **Phase 1b heartbeat-staleness backstop**
+/// Off Windows nothing here starts a recovery: these platforms rely on the
+/// plan's **Phase 1b heartbeat-staleness backstop**
 /// (`ui_stale(last_pong, pong_age_ms, UI_DEAD_AFTER_MS)`), which is
 /// cross-platform by construction and calls [`trigger_ui_recovery`] with
 /// [`RecoveryReason::HeartbeatStale`]. The recovery ladder itself
 /// ([`trigger_ui_recovery`], [`build_main_window`]) is fully cross-platform, so
 /// only the *detection latency* differs off Windows.
+///
+/// On Linux the end of the process is also logged with its reason
+/// ([`crate::web_process_end`]); macOS has nothing yet.
 #[cfg(not(windows))]
-pub fn attach_process_failed_handler(_window: &tauri::WebviewWindow) {
+pub fn attach_process_failed_handler(window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "linux")]
+    crate::web_process_end::log_end_of(window);
     debug!(
+        window = window.label(),
         "ProcessFailed subscription is Windows-only; this platform relies on the \
          heartbeat-staleness backstop for dead-webview detection"
     );
 }
 
-/// Non-Windows stub for the non-main subscription — same deliberate no-op as
-/// [`attach_process_failed_handler`] above, for the same reason.
+/// The same for a non-main window: logged on Linux, invisible on macOS.
 #[cfg(not(windows))]
-pub fn attach_non_main_process_failed_handler(_window: &tauri::WebviewWindow) {
+pub fn attach_non_main_process_failed_handler(window: &tauri::WebviewWindow) {
+    #[cfg(target_os = "linux")]
+    crate::web_process_end::log_end_of(window);
+    #[cfg(not(target_os = "linux"))]
     debug!(
-        "ProcessFailed subscription is Windows-only; a non-main webview's death is \
-         invisible on this platform"
+        window = window.label(),
+        "a non-main webview's death is invisible on this platform"
     );
 }
 

@@ -592,8 +592,8 @@ pub(crate) async fn handle_evaluate_verification(
 
         VerificationEvalDecision::CriticalFailure => {
             error!(
-                "*** CRITICAL FAILURE on iteration {} - stopping loop ***",
-                ctx.iteration
+                error_of = "child",
+                "*** CRITICAL FAILURE on iteration {} - stopping loop ***", ctx.iteration
             );
 
             ctx.iteration_results.push(IterationResult {
