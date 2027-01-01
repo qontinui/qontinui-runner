@@ -27,7 +27,7 @@ import threading
 import time
 import traceback
 import uuid
-from collections.abc import Callable, Coroutine, Iterator
+from collections.abc import Callable, Coroutine
 from concurrent.futures import Future, wait
 from pathlib import Path
 from typing import Any, ClassVar
@@ -150,10 +150,6 @@ if not QONTINUI_AVAILABLE:
 
 
 NAVIGATION = "navigation"
-
-
-class Refused(Exception):  # noqa: N818  # an answer, not a fault
-    """Something else is on, so this was not begun. The text says what."""
 
 
 class StateMemoryAdapter:
@@ -752,7 +748,7 @@ class QontinuiExecutor(
         try:
             # Run async workflow in sync context. A thread that the library started on its
             # own does not say which run it belongs to; it can only be the one that is on.
-            work = current_work(default=self._run)
+            work = current_work(default=self._run or self._alone)
             workflow = self._run_on_loop(
                 work, lambda: self.gui_automation.execute_workflow(workflow_id, transition_context)
             )
@@ -762,8 +758,9 @@ class QontinuiExecutor(
                     wait([workflow], timeout=0.5)
                 wait([workflow], timeout=self.stop_grace_seconds)
                 late = f"The run ended before the workflow '{workflow_id}' was done."
-                return {"success": self._result_or_give_up(workflow, late)}
-            return {"success": self._result_within(self.workflow_limit_seconds, workflow, name)}
+                return {"success": self._result_or_give_up(work, workflow, late)}
+            done = self._result_within(self.workflow_limit_seconds, work, workflow, name)
+            return {"success": done}
         except Exception as e:
             self.event_manager.emit_log("error", f"Workflow execution failed: {e}")
             return {"success": False, "error": error_text(e)}
@@ -874,21 +871,19 @@ class QontinuiExecutor(
             )
         return None
 
-    @contextlib.contextmanager
-    def _alone_as(self, kind: str) -> Iterator[Work]:
-        """Do something outside a run, while nothing else is done; ``Refused`` if it is."""
+    def _do_alone(self, kind: str, do: Callable[[Work], dict[str, Any]]) -> dict[str, Any]:
+        """Do something outside a run while nothing else is done, or say why not."""
         with self._run_lock:
             reason = self._in_the_way()
             if reason:
                 self.event_manager.emit_log("warning", f"A {kind} was refused: {reason}")
-                raise Refused(reason)
+                return {"success": False, "error": reason}
             self._alone = self._last_work = work = Work(kind)
-            # A workflow outside a run goes on only while this is set; a stop clears it.
             if self.gui_automation:
                 self.gui_automation.set_running(True)
         try:
             with by_itself(work):
-                yield work
+                return do(work)
         finally:
             with self._run_lock:
                 self._alone = None
@@ -1033,32 +1028,48 @@ class QontinuiExecutor(
     ) -> "Future[bool]":
         """Carry something out on the async loop, as a part of ``work``.
 
-        ``work`` has not returned while this is at work, also when nobody waits for it
-        any more.
+        ``work`` has not returned from here until this is done or dropped, also when
+        nobody waits for it any more. Nothing is carried out once ``work`` is over.
         """
         import asyncio
 
         async def counted() -> bool:
-            if work is not None:
-                work.begin_work()
+            # Reached also when the caller gave up while this waited for its turn: a
+            # cancel comes to the loop after this, so what was counted in is counted out.
             try:
+                if work is not None and work.over:
+                    return False
                 return await carry_out()
             finally:
                 if work is not None:
                     work.end_work()
 
         loop = self._get_or_create_async_loop()
-        with belonging_to(work):
-            return asyncio.run_coroutine_threadsafe(counted(), loop)
+        if work is not None:
+            work.begin_work()
+        part = counted()
+        try:
+            with belonging_to(work):
+                return asyncio.run_coroutine_threadsafe(part, loop)
+        except BaseException:  # The loop takes nothing more
+            part.close()
+            if work is not None:
+                work.end_work()
+            raise
 
     @classmethod
-    def _result_within(cls, seconds: float, asked: "Future[bool]", name: str) -> bool:
+    def _result_within(
+        cls, seconds: float, work: Work | None, asked: "Future[bool]", name: str
+    ) -> bool:
         wait([asked], timeout=seconds)
-        return cls._result_or_give_up(asked, f"{name} was not done after {duration(seconds)}.")
+        too_late = f"{name} was not done after {duration(seconds)}."
+        return cls._result_or_give_up(work, asked, too_late)
 
     @staticmethod
-    def _result_or_give_up(asked: "Future[bool]", too_late: str) -> bool:
+    def _result_or_give_up(work: Work | None, asked: "Future[bool]", too_late: str) -> bool:
         """The result, or, if there is none yet, see to it that nothing more is started."""
+        if work is not None and not asked.done():
+            work.request_stop()
         if asked.cancel():
             raise TimeoutError(too_late)
         return asked.result()
@@ -1104,8 +1115,9 @@ class QontinuiExecutor(
             if not self.is_running:
                 return
             self.event_manager.emit_log("info", "Stopping execution...")
-            if self._run is not None:
-                self._run.request_stop()
+            on = self._run or self._alone
+            if on is not None:
+                on.request_stop()
             if self.gui_automation:
                 self.gui_automation.set_running(False)
             self._clear_pause()
@@ -1141,11 +1153,7 @@ class QontinuiExecutor(
 
     def navigate_to_state(self, target_state_id: str) -> dict[str, Any]:
         """Navigate to a target state via navigation API. Refused while a run is on."""
-        try:
-            with self._alone_as(NAVIGATION):
-                return self._navigate_to_state(target_state_id)
-        except Refused as e:
-            return {"success": False, "error": str(e)}
+        return self._do_alone(NAVIGATION, lambda _: self._navigate_to_state(target_state_id))
 
     def _navigate_to_state(self, target_state_id: str) -> dict[str, Any]:
         self.event_manager.emit_log(
@@ -1237,13 +1245,13 @@ class QontinuiExecutor(
         config_path = params.get("config_path")
         if not config_path:
             return {"success": False, "error": "config_path is required"}
-        try:
-            with self._alone_as("load"):
-                if self.load_configuration(config_path):
-                    return {"success": True}
-        except Refused as e:
-            return {"success": False, "error": str(e)}
-        return {"success": False, "error": self._load_error or self.executor_core.load_error}
+
+        def load(_work: Work) -> dict[str, Any]:
+            if self.load_configuration(config_path):
+                return {"success": True}
+            return {"success": False, "error": self._load_error or self.executor_core.load_error}
+
+        return self._do_alone("load", load)
 
     def _cmd_start(self, params: dict[str, Any]) -> dict[str, Any]:
         """Handle the ``start`` command."""
@@ -1304,16 +1312,11 @@ class QontinuiExecutor(
         if not self.gui_automation:
             return {"success": False, "error": "GUI automation not initialized"}
 
-        try:
-            with self._alone_as("single action") as work:
-                return self._execute_single_action(work, action_type, image_id, monitor_index)
-        except Refused as e:
-            return {
-                "success": False,
-                "action_type": action_type,
-                "image_id": image_id,
-                "error": str(e),
-            }
+        answer = self._do_alone(
+            "single action",
+            lambda work: self._execute_single_action(work, action_type, image_id, monitor_index),
+        )
+        return {"action_type": action_type, "image_id": image_id, **answer}
 
     def _execute_single_action(
         self, work: Work, action_type: str, image_id: str, monitor_index: int | None
@@ -1345,7 +1348,7 @@ class QontinuiExecutor(
                 work, lambda: self.gui_automation.execute_action(action_data)
             )
             success = self._result_within(
-                self.action_limit_seconds, action, f"{action_type} on {image_id}"
+                self.action_limit_seconds, work, action, f"{action_type} on {image_id}"
             )
 
             self.event_manager.emit_log(

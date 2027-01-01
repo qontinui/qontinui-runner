@@ -318,6 +318,10 @@ class Bridge:
         )
         return end["data"]
 
+    def gives_up_after(self, monkeypatch: Any, happened: Callable[[], Any]) -> None:
+        """A limit outside a run is reached once this has happened, and not by the clock."""
+        monkeypatch.setattr(self.modules.executor, "wait", lambda _asked, timeout: happened())
+
     def wait_until(self, happened: Callable[[], bool], what: str) -> None:
         """Wait for something the bridge sends no message about."""
         deadline = time.monotonic() + PATIENCE_SECONDS
@@ -339,6 +343,8 @@ class Bridge:
             thread.join(PATIENCE_SECONDS)
             assert not thread.is_alive(), f"{thread.name} did not finish"
         self.wait_until(lambda: step_threads.all_free, "the last step to return")
+        last = self.executor._last_work
+        self.wait_until(lambda: last is None or last.returned, "the last command to return")
 
     def only_end(self) -> Message:
         """The end of the one run there was, once nothing more can come."""

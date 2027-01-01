@@ -49,6 +49,19 @@ class Work:
         self._at_work = 0  # threads and coroutines that have not returned yet
         self._returned = threading.Event()
         self._returned.set()
+        self._called_off = False
+
+    @property
+    def over(self) -> bool:
+        """No further step may start."""
+        return self._called_off
+
+    def request_stop(self) -> bool:
+        """Ask for the stop, or give it up. False if it was over before."""
+        with self.lock:
+            was_on = not self._called_off
+            self._called_off = True
+            return was_on
 
     def begin_work(self) -> None:
         with self.lock:

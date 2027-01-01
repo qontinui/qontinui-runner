@@ -19,7 +19,7 @@ from typing import Any
 
 from ai_prompt_executor import AIPromptExecutor
 from gemini_executor import GeminiExecutor
-from run_outcome import Run, current_run, current_work, note_problem
+from run_outcome import Work, current_run, current_work, note_problem
 from services.accessibility_capture_service import AccessibilityCaptureService
 from step_failure import Step, current_step, error_text, in_step, plain
 from step_threads import StepThreads
@@ -783,9 +783,9 @@ class GUIAutomation:
             note_problem(plain(error_text(e)))
             return False
 
-    def _may_go_on(self, run: Run | None) -> bool:
-        """Whether a workflow may start its next step: its run says so, if it has one."""
-        return self.is_running if run is None else not run.over
+    def _may_go_on(self, work: Work | None) -> bool:
+        """Whether a workflow may start its next step: what it is a part of says so."""
+        return self.is_running if work is None else not work.over
 
     def _find_workflow(self, workflow_id: str) -> tuple[str, Any]:
         """The id and the data of a loaded workflow, asked for by its id or its name."""
@@ -813,8 +813,9 @@ class GUIAutomation:
         Returns:
             True if workflow succeeded, False otherwise
         """
+        work = current_work()
         run = current_run()
-        if run is not None and run.over:
+        if work is not None and work.over:
             return False
 
         # Get workflow data
@@ -869,7 +870,7 @@ class GUIAutomation:
         try:
             for position, action in enumerate(actions, start=1):
                 # Check for pause - wait until resumed or stopped
-                while self._is_paused and self._may_go_on(run):
+                while self._is_paused and self._may_go_on(work):
                     if self._pause_event:
                         # Wait on the event with a timeout so we can check for a stop
                         self._pause_event.wait(timeout=0.5)
@@ -879,7 +880,7 @@ class GUIAutomation:
 
                         time_module.sleep(0.1)
 
-                if not self._may_go_on(run):
+                if not self._may_go_on(work):
                     success = False
                     cut_short = "Stopped before its last step."
                     break

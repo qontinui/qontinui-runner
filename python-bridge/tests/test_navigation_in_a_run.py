@@ -8,6 +8,8 @@ answer there. A stand-in step does the same here (``Bridge.navigates``);
 from __future__ import annotations
 
 import threading
+import time
+from unittest.mock import MagicMock
 
 import pytest
 from run_harness import (
@@ -167,10 +169,36 @@ def test_a_given_up_transition_workflow_does_not_start_later(bridge):
     assert bridge.library.done == []
 
 
-def test_a_workflow_that_is_given_up_is_closed_in_the_tree(bridge):
+def test_a_given_up_transition_workflow_starts_no_further_step(bridge, monkeypatch):
+    bridge.load(configuration(workflows=[workflow("way", step("w1"), step("w2"))]))
+    # The limit is reached in the pause between the two steps.
+    pause = Blocker()
+    clock = MagicMock(wraps=time, sleep=lambda _seconds: pause())
+    monkeypatch.setattr(bridge.modules.gui, "time", clock)
+    bridge.gives_up_after(monkeypatch, pause.wait_entered)
+    answers: list[dict] = []
+
+    def open_state(_name: str) -> dict:
+        answers.append(bridge.executor.execute_workflow("way"))
+        # The library is still on its way when the pause is over.
+        pause.release.set()
+        bridge.executor._last_work.wait_returned(PATIENCE_SECONDS)
+        return answers[-1]
+
+    bridge.navigation.open_state = open_state
+
+    assert bridge.command("navigate_to_state", target_state_id="s2")["success"] is False
+    assert answers == [
+        {"success": False, "error": "The workflow 'way' was not done after 10 minutes."}
+    ]
+    bridge.settle()
+    assert bridge.library.done == ["w1"]
+
+
+def test_a_workflow_that_is_given_up_is_closed_in_the_tree(bridge, monkeypatch):
     bridge.load(shop())
-    bridge.executor.workflow_limit_seconds = 0.05
     hangs = bridge.blocker("w1")
+    bridge.gives_up_after(monkeypatch, hangs.wait_entered)
     bridge.navigation.open_state = lambda _name: bridge.executor.execute_workflow(
         "way", {"transition_id": "t1", "transition_name": "Outgoing Transition"}
     )

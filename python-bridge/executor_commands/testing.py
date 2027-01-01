@@ -84,8 +84,9 @@ class TestingCommands(ExecutorHost):
         if not target_state:
             return {"success": False, "error": "target_state is required"}
 
-        result = service.traverse_to_state(target_state, execute=execute)
-        return result
+        return self._do_alone(
+            "navigation", lambda _: service.traverse_to_state(target_state, execute=execute)
+        )
 
     def _handle_testing_get_active_states(self) -> dict[str, Any]:
         """Handle get active states command for integration testing."""

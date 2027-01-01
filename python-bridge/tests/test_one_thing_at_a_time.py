@@ -49,11 +49,21 @@ def navigate(bridge: Bridge) -> dict:
     return bridge.command("navigate_to_state", target_state_id="s2")
 
 
+def traverse(bridge: Bridge) -> dict:
+    return bridge.command("testing_traverse_to_state", target_state="s2")
+
+
 def act(bridge: Bridge) -> dict:
     return bridge.command("execute_action", image_id="img")
 
 
-COMMANDS = {"load": load_another, "start": Bridge.start, "navigate": navigate, "act": act}
+COMMANDS = {
+    "load": load_another,
+    "start": Bridge.start,
+    "navigate": navigate,
+    "traverse": traverse,
+    "act": act,
+}
 
 every_command = pytest.mark.parametrize("command", COMMANDS.values(), ids=COMMANDS.keys())
 
@@ -100,7 +110,7 @@ def test_nothing_else_is_done_until_the_last_step_has_returned(bridge, command):
 
     hangs.release.set()
     bridge.settle()
-    assert command(bridge)["success"] is True
+    assert command(bridge)["success"]
     bridge.settle()
 
 
@@ -120,7 +130,7 @@ def test_nothing_else_is_done_during_a_navigation(bridge, command):
     navigation.join(PATIENCE_SECONDS)
     assert bridge.command("status")["is_running"] is False
     bridge.navigation.open_state = lambda _name: {"success": True}
-    assert command(bridge)["success"] is True
+    assert command(bridge)["success"]
     bridge.settle()
 
 
@@ -136,16 +146,16 @@ def test_nothing_else_is_done_during_a_single_action(bridge, command, monkeypatc
     clicks.release.set()
     action.join(PATIENCE_SECONDS)
     bridge.navigation.open_state = lambda _name: {"success": True}
-    assert command(bridge)["success"] is True
+    assert command(bridge)["success"]
     bridge.settle()
 
 
 def test_a_single_action_that_hangs_is_given_up_and_still_holds_the_next(bridge, monkeypatch):
     clicks = Blocker()
     monkeypatch.setattr(bridge.library, "steps", AnyStep(clicks))
-    bridge.executor.action_limit_seconds = 0.05
+    bridge.gives_up_after(monkeypatch, clicks.wait_entered)
 
-    assert refused(act(bridge)) == "CLICK on img was not done after 0.05 seconds."
+    assert refused(act(bridge)) == "CLICK on img was not done after 2 minutes."
     assert refused(bridge.start()) == (
         f"The last step of the previous single action has not returned yet. {RESTART}"
     )
@@ -156,11 +166,32 @@ def test_a_single_action_that_hangs_is_given_up_and_still_holds_the_next(bridge,
     bridge.only_end()
 
 
-def test_a_navigation_that_is_given_up_still_holds_the_next(bridge):
-    bridge.executor.workflow_limit_seconds = 0.05
+def test_a_single_action_given_up_before_its_turn_is_never_done(bridge):
+    bridge.executor.action_limit_seconds = 0.05
+    holds = Blocker()  # Something else holds the bridge's loop
+    loop = bridge.executor._get_or_create_async_loop()
+    loop.call_soon_threadsafe(holds)
+    holds.wait_entered()
+
+    assert refused(act(bridge)) == "CLICK on img was not done after 0.05 seconds."
+    # It may still be waiting for its turn, so nothing else begins.
+    assert refused(bridge.start()) == (
+        f"The last step of the previous single action has not returned yet. {RESTART}"
+    )
+
+    holds.release.set()
+    bridge.settle()
+    assert bridge.start()["success"] is True
+    assert verdict(bridge.only_end()) == ("completed", True)
+    assert bridge.library.done == ["a", "b"]
+
+
+def test_a_navigation_that_is_given_up_still_holds_the_next(bridge, monkeypatch):
     hangs = bridge.blocker("a")
     bridge.navigation.open_state = lambda _name: bridge.executor.execute_workflow("wf")
-    assert navigate(bridge)["success"] is False
+    with monkeypatch.context() as limited:
+        bridge.gives_up_after(limited, hangs.wait_entered)
+        assert navigate(bridge)["success"] is False
 
     why = refused(navigate(bridge))
     assert why == f"The last step of the previous navigation has not returned yet. {RESTART}"
@@ -168,6 +199,22 @@ def test_a_navigation_that_is_given_up_still_holds_the_next(bridge):
     hangs.release.set()
     bridge.settle()
     assert navigate(bridge)["success"] is True
+
+
+def test_a_thread_of_the_librarys_own_counts_for_the_navigation_that_is_on(bridge):
+    hangs = bridge.blocker("a")
+
+    def open_state(_name: str) -> dict:
+        # A new thread does not say what it is a part of.
+        in_background(lambda: bridge.executor.execute_workflow("wf"))
+        hangs.wait_entered()
+        return {"success": True}
+
+    bridge.navigation.open_state = open_state
+    assert navigate(bridge)["success"] is True
+
+    why = refused(bridge.start())
+    assert why == f"The last step of the previous navigation has not returned yet. {RESTART}"
 
 
 def test_a_transition_of_the_run_itself_is_never_refused(bridge):

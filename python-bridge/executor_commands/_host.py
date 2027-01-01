@@ -9,8 +9,11 @@ them. A mixin that starts reading another executor attribute adds it here.
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from event_manager import EventManager
     from executor_core import ExecutorCore
+    from run_outcome import Work
     from services.ui_bridge_explorer_service import UIBridgeExplorerService
     from services.uitars_extraction_service import UITarsExtractionService
 
@@ -53,6 +56,8 @@ if TYPE_CHECKING:
         _element_resolver: Any
 
         def _emit_event_wrapper(self, event_type: str, data: dict[str, Any]) -> None: ...
+
+        def _do_alone(self, kind: str, do: Callable[[Work], dict[str, Any]]) -> dict[str, Any]: ...
 
         def _get_or_create_async_loop(self) -> Any: ...
 

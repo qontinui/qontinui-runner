@@ -1,6 +1,5 @@
 __del__
 __init__
-_alone_as
 _announce_start
 _can_pause
 _capture_screenshot_for_processing
@@ -21,6 +20,7 @@ _cmd_start
 _cmd_status
 _cmd_stop
 _cmd_update_capture_settings
+_do_alone
 _emit_event_wrapper
 _end_run
 _execute_single_action
