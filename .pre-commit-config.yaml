@@ -192,7 +192,7 @@ repos:
         name: gen-events drift — repo-root resolution tests
         entry: bash .pre-commit-hooks/gen-events-drift-root-test.sh
         language: system
-        files: '^\.pre-commit-hooks/(gen-events-drift\.sh|gen-events-drift-root-test\.sh)$'
+        files: '^\.pre-commit-hooks/(gen-events-drift\.sh|gen-events-drift-(root|attribution)-test\.sh|lib/(push-range|gen-events-attribution)\.sh)$'
         pass_filenames: false
         # pre-commit only: adding a pre-push id would change the armed stage's id
         # set, which install-repo-git-hooks.sh --check reports as DRIFT.
@@ -503,7 +503,7 @@ repos:
         language: system
         stages: [pre-commit]
         verbose: true
-        files: '^(\.pre-commit-hooks/untimed-subprocess(-test)?\.sh|scripts/check_untimed_subprocess\.py)$'
+        files: '^(\.pre-commit-hooks/(untimed-subprocess(-test)?|lib/push-range)\.sh|scripts/check_untimed_subprocess\.py)$'
         pass_filenames: false
 
 ci:

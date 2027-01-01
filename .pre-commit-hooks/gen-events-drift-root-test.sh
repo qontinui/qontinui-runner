@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# Tests for how `gen-events-drift.sh` finds the repository root.
+# Tests for how `gen-events-drift.sh` finds the repository root, and for the
+# pushes that it and its attribution suite decline (the last section).
 #
 # Run: bash .pre-commit-hooks/gen-events-drift-root-test.sh
 #
@@ -87,6 +88,75 @@ cp -R "$HOOK_DIR" "$T/ws/wt/.pre-commit-hooks"
 WT_GIT_DIR="$(git -C "$T/ws/wt" rev-parse --absolute-git-dir)"
 out="$(cd "$T/ws/wt" && GIT_DIR="$WT_GIT_DIR" bash "$T/ws/wt/.pre-commit-hooks/gen-events-drift.sh" </dev/null 2>&1)"
 expect_root "in place in a linked worktree under the hook's GIT_DIR uses that worktree" "$WS/wt" "$out"
+
+echo "gen-events-drift and its suite: no work for a push that carries no input"
+
+# A checkout whose branch changes a document, then a codegen input, then a hook
+# script, then Cargo.lock. The hook is fed git's pre-push line, as the shim feeds
+# it. It either declines, or gets as far as the sibling check that ends every
+# case above.
+P="$T/ws/push"
+mkdir -p "$P/src-tauri/src" "$P/docs" "$P/.pre-commit-hooks"
+git -C "$P" init -q --initial-branch=main
+g() { git -C "$P" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"; }
+step() { printf '%s\n' "$2" >> "$P/$1"; g add -A; g commit -q -m "$1"; g rev-parse HEAD; }
+BASE="$(step src-tauri/src/lib.rs "// base")"
+g update-ref refs/remotes/origin/main "$BASE"
+DOCS="$(step docs/a.md one)"
+INPUT="$(step src-tauri/src/lib.rs "// own")"
+HOOKS="$(step .pre-commit-hooks/x.sh "# x")"
+LOCK="$(step Cargo.lock "# own")"
+
+pushing() {  # tip, remote sha, command...
+  local line="refs/heads/x $1 refs/heads/x $2"; shift 2
+  (cd "$P" && "$@" <<< "$line" 2>&1)
+}
+expect_declined() {  # name, output, exit code
+  case "$3:$2" in
+    0:*"not found at"*|0:*FATAL*) bad "$1 (expected it to decline)" "$2" ;;
+    0:*"NOT NEEDED"*) ok "$1" ;;
+    *) bad "$1 (expected exit 0 and NOT NEEDED, got exit $3)" "$2" ;;
+  esac
+}
+
+out="$(pushing "$DOCS" "$BASE" bash "$EXTRACTED")"; rc=$?
+expect_declined "a docs push starts no build, though the checked-out branch changes an input" "$out" "$rc"
+out="$(pushing "$INPUT" "$BASE" bash "$EXTRACTED")"
+expect_root "a push that carries an input is checked" "$WS/push" "$out"
+out="$(pushing "$LOCK" "$HOOKS" bash "$EXTRACTED")"
+expect_root "  also one outside src-tauri/src/" "$WS/push" "$out"
+out="$(pushing "$HOOKS" "$INPUT" bash "$EXTRACTED")"
+expect_root "  and one that changes a hook script" "$WS/push" "$out"
+out="$(pushing "$DOCS" "$BASE" env QONTINUI_GEN_EVENTS_DRIFT_STRICT=1 bash "$EXTRACTED")"; rc=$?
+expect_root "under STRICT a docs push is checked too" "$WS/push" "$out"
+[ "$rc" -ne 0 ] && ok "  and what cannot be evaluated still fails there" || bad "  STRICT exited 0" "$out"
+out="$(cd "$P" && bash "$EXTRACTED" </dev/null 2>&1)"
+expect_root "by hand, with no ref list, it is checked" "$WS/push" "$out"
+out="$(cd "$P" && PRE_COMMIT_TO_REF="$DOCS" PRE_COMMIT_FROM_REF="$BASE" bash "$EXTRACTED" </dev/null 2>&1)"
+expect_root "under pre-commit, whose own filter chose it, it is checked" "$WS/push" "$out"
+
+# The attribution suite. Where it does run it must not run here, for a minute:
+# a mktemp that fails stops it at its first fixture, which it says.
+SUITE="$T/extract/hooks/gen-events-drift-attribution-test.sh"
+mkdir -p "$T/nomktemp"
+printf '#!/bin/sh\nexit 1\n' > "$T/nomktemp/mktemp"
+chmod +x "$T/nomktemp/mktemp"
+expect_started() {  # name, output
+  case "$2" in
+    *"could not create a fixture directory"*) ok "$1" ;;
+    *) bad "$1 (expected the suite to start)" "$2" ;;
+  esac
+}
+out="$(pushing "$DOCS" "$BASE" env PATH="$T/nomktemp:$PATH" bash "$SUITE")"; rc=$?
+expect_declined "the attribution suite does not start for a docs push" "$out" "$rc"
+out="$(pushing "$INPUT" "$DOCS" env PATH="$T/nomktemp:$PATH" bash "$SUITE")"
+expect_started "  it starts for a push that carries a codegen input" "$out"
+out="$(pushing "$HOOKS" "$INPUT" env PATH="$T/nomktemp:$PATH" bash "$SUITE")"
+expect_started "  and for one that changes a hook script" "$out"
+out="$(cd "$P" && PATH="$T/nomktemp:$PATH" bash "$SUITE" </dev/null 2>&1)"
+expect_started "  and by hand" "$out"
+out="$(cd "$P" && PRE_COMMIT_TO_REF="$DOCS" PRE_COMMIT_FROM_REF="$BASE" PATH="$T/nomktemp:$PATH" bash "$SUITE" </dev/null 2>&1)"
+expect_started "  and under pre-commit" "$out"
 
 echo "gen-events-drift-root: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

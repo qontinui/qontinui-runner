@@ -17,6 +17,10 @@ WRAPPER="$HERE/untimed-subprocess.sh"
 # for the TEST — only the wrapper is forbidden from deriving it that way.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_COMMON_DIR \
     GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES QONTINUI_HOOK_REPO_ROOT
+# The wrapper reads a pushed-ref list from stdin, and these two variables tell
+# it that pre-commit runs it. Every case below sets its own.
+unset PRE_COMMIT_TO_REF PRE_COMMIT_REMOTE_NAME
+exec </dev/null
 REPO_ROOT="$(cd "$HERE/.." && pwd)"
 
 pass=0; failn=0
@@ -141,6 +145,41 @@ else
         bad "--list-roots did not report src-tauri/src"
     fi
 fi
+
+# 7. A push that carries none of the files the checker reads does not start it.
+#    Anything else does: each such file, an argument, pre-commit, no ref list.
+#    The fake repo's commits are linear, so each push below is one step of it.
+g() { git -C "$FAKE" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"; }
+step() { mkdir -p "$FAKE/$(dirname "$1")"; printf '# %s\n' "$1" >>"$FAKE/$1"; g add -A; g commit -q -m "$1"; g rev-parse HEAD; }
+pushing() {  # tip, parent, wrapper arguments... -> yes|no: did the checker run
+    local line="refs/heads/x $1 refs/heads/x $2"; shift 2
+    : >"$OUT"
+    SAID="$(cd "$FAKE" && STUB_OUT="$OUT" STUB_RC="${WANT_RC:-0}" bash "$WRAPPER" "$@" <<<"$line" 2>&1)"; rc=$?
+    if [ -s "$OUT" ]; then ran=yes; else ran=no; fi
+}
+prev="$(step README.md)"
+g update-ref refs/remotes/origin/main "$prev"
+docs="$(step docs/a.md)"
+pushing "$docs" "$prev"
+if [ "$ran:$rc" = "no:0" ] && [[ "$SAID" == *"NOT NEEDED"* ]]; then
+    ok "a docs push does not start the checker, and says so"
+else
+    bad "docs push: ran=$ran rc=$rc said=$SAID"
+fi
+WANT_RC=5 pushing "$docs" "$prev" --list
+[ "$ran:$rc" = "yes:5" ] && ok "  with an argument it does" || bad "docs push with an argument: ran=$ran rc=$rc"
+export PRE_COMMIT_TO_REF="$docs"
+pushing "$docs" "$prev"
+unset PRE_COMMIT_TO_REF
+[ "$ran" = yes ] && ok "  and under pre-commit" || bad "docs push under pre-commit: ran=$ran"
+prev="$docs"
+for path in deep/down/x.rs deep/down/LOUD.RS deep/Cargo.toml scripts/check_untimed_subprocess.py \
+    scripts/untimed-subprocess-baseline.json .pre-commit-hooks/lib/push-range.sh; do
+    next="$(step "$path")"
+    pushing "$next" "$prev"
+    [ "$ran" = yes ] && ok "a push that changes $path starts it" || bad "push of $path: ran=$ran rc=$rc said=$SAID"
+    prev="$next"
+done
 
 echo "untimed-subprocess wrapper: $pass passed, $failn failed"
 [ "$failn" -eq 0 ]

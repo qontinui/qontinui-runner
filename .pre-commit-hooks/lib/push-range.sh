@@ -2,12 +2,12 @@
 #
 # push-range.sh — "which ref is this push measured against?"
 #
-# Sourced by `.pre-commit-hooks/cargo-prepush.sh` and by
-# `.pre-commit-hooks/lib/gen-events-attribution.sh`. Split into its own neutral
-# file because BOTH pre-push hooks need the same question answered and neither
-# owns the answer: it used to live inside the attribution library, where the
-# cargo gate could not reach it without dragging in codegen-attribution state
-# it has nothing to do with.
+# Sourced by `.pre-commit-hooks/cargo-prepush.sh`, `untimed-subprocess.sh` and
+# `lib/gen-events-attribution.sh`. Split into its own neutral file because
+# several pre-push hooks need the same question answered and none of them owns
+# the answer: it used to live inside the attribution library, where the cargo
+# gate could not reach it without dragging in codegen-attribution state it has
+# nothing to do with.
 #
 # THE PROBLEM THIS SOLVES
 #
@@ -26,15 +26,15 @@
 #
 # `push_base_ref` takes NO position on what to do when every candidate fails.
 # It prints a ref and returns 0, or prints nothing and returns non-zero. That
-# is not indecision — its two callers want OPPOSITE defaults:
+# is not indecision — its callers want OPPOSITE defaults:
 #
 #   * gen-events attribution fails CLOSED (unknown base -> never clear the
 #     pusher, because clearing a guilty push loses the signal)
 #   * the cargo pre-push gate fails OPEN (unknown base -> run the full gate,
 #     because skipping it would let an unlinted push through)
 #
-# Baking either default in here would make the function unusable by the other
-# caller. Keep it neutral.
+# Baking either default in here would make the function unusable by the others.
+# Keep it neutral.
 #
 # THE SECOND PROBLEM: `HEAD` IS NOT WHAT IS BEING PUSHED
 #
@@ -195,8 +195,10 @@ push_pushed_refs() {
         # mid-stream would report as the COMPLETE push. If the dropped ref is
         # the Rust-bearing one and a surviving ref is TS-only, the verdict over
         # the "union" is a skip: the exact false skip this file exists to stop.
-        # Every other "could not tell" here fails open; so does this.
-        if [ "$read_rc" -gt 128 ]; then
+        # Every other "could not tell" here fails open; so does this. A last
+        # line without its newline is the same cut: `read` reports EOF for it,
+        # but leaves what it got in the variables, which a complete list does not.
+        if [ "$read_rc" -gt 128 ] || [ -n "${local_ref:-}" ]; then
             return 2
         fi
         # A line that failed the well-formedness screen was DROPPED, not
@@ -276,4 +278,68 @@ EOF
 
     { [ "$emitted" -eq 1 ] && [ "$incomplete" -eq 0 ]; } || return 1
     return 0
+}
+
+# Does this push leave the named files ALONE?
+#
+#   push_leaves_alone <repo> <pushed refs> <pathspec>...
+#
+# For a check whose verdict depends only on the named files, 0 means it has
+# nothing to say about this push. <pushed refs> is what `push_pushed_refs`
+# printed with exit 0. Each pathspec is taken from the top of the tree, and `*`
+# crosses `/` (`*.rs` means every Rust file). Pass plain ones only, no `:(…)`.
+#
+#   0 — at EVERY pushed tip the named files are the same as in a commit the
+#       remote already has: the one the pushed ref points at now, or the one
+#       where the tip left the default branch. The second covers a new branch,
+#       and a rebase, whose old head differs by all that main gained meanwhile.
+#   1 — some pushed tip differs, or it could not be told (no ref list or no
+#       room to read it back, no default branch or one that is not origin's, a
+#       failing git call). The caller runs its check in full.
+#
+# WHY. The fleet's direct pre-push shim ignores a hook's `files:` filter and
+# counts on each hook to decline cheaply. Three of this repo's five did not.
+# So EVERY push, even one that carries a single text file, paid for an export
+# build in release mode, the attribution suite (61 s, 139 s of CPU) and the
+# subprocess scan (45 s). The build is the worst of them, because it joins the
+# machine's build group: measured 2027-01-01 on a 128-core machine whose group
+# other builds had filled, it got 2 s of CPU in 58 s and was stopped unfinished.
+push_leaves_alone() {
+    local repo="$1" refs="$2" tip remote_sha base_ref base path
+    local specs=()
+    shift 2
+    [ -n "$refs" ] || return 1
+    for path in "$@"; do specs+=(":(top)$path"); done
+    while IFS=' ' read -r tip remote_sha; do
+        [ -n "$tip" ] || continue
+        if [ -n "$remote_sha" ] && ! push_range_is_zero_sha "$remote_sha" \
+           && _push_same_files "$repo" "$remote_sha" "$tip" "${specs[@]}"; then
+            continue
+        fi
+        base_ref="$(push_default_base_ref "$repo" "$tip")" || return 1
+        # The cascade may also answer with a local branch or with another
+        # remote's. Neither shows what origin has.
+        case "$base_ref" in refs/remotes/origin/*) ;; *) return 1 ;; esac
+        base="$(git -C "$repo" merge-base "$base_ref" "$tip" 2>/dev/null)" || return 1
+        _push_same_files "$repo" "$base" "$tip" "${specs[@]}" || return 1
+    # bash may write a here-string to a temp file. When it cannot, the loop
+    # never runs, and without this "no ref looked at" would read as "alone".
+    done <<< "$refs" || return 1
+    return 0
+}
+
+# True when the pathspecs select the same content in commits $2 and $3 of the
+# repo at $1. git's 1 (they differ) and its errors (an object this checkout
+# does not hold) are both false. `git --literal-pathspecs push` and its
+# siblings export a variable to every hook, and under it `*.rs` names one file
+# called `*.rs`: nothing would ever differ. So those are dropped here. So is
+# `diff.relative`, which hides what is outside the directory git runs in.
+_push_same_files() {
+    local repo="$1" from="$2" to="$3"
+    shift 3
+    env -u GIT_LITERAL_PATHSPECS -u GIT_GLOB_PATHSPECS -u GIT_NOGLOB_PATHSPECS \
+        -u GIT_ICASE_PATHSPECS \
+        git -C "$repo" -c diff.relative=false \
+        diff --quiet --no-ext-diff --no-renames "$from" "$to" -- "$@" \
+        >/dev/null 2>&1
 }

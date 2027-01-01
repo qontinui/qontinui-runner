@@ -21,6 +21,12 @@
 #     the checker takes none — with no arguments it scans the whole discovered
 #     scope of the repo, which is what both callers need.
 #   * the checker's exit code is this script's exit code.
+#   * a push that changes no Rust file, no Cargo.toml and no part of the check
+#     itself does not start the checker, and a line says so. The shim starts
+#     this hook on every push whatever its `files:` filter says, and the scan
+#     takes 45 s. Only git's own ref list on stdin is asked: by hand, in CI,
+#     with arguments and under pre-commit (whose filter has already decided)
+#     the checker always runs.
 #
 # Run: bash .pre-commit-hooks/untimed-subprocess.sh [checker args...]
 
@@ -38,6 +44,20 @@ fi
 # Absolute, so the checker path stays valid after the `cd` below even when the
 # root was given relative.
 ROOT="$(cd "$ROOT" && pwd)" || exit 2
+
+# The library comes from beside this script, which under the shim is the same
+# commit. A copy that stands alone runs the checker.
+PUSH_RANGE_LIB="$(dirname "${BASH_SOURCE[0]}")/lib/push-range.sh"
+if [ "$#" -eq 0 ] && [ -z "${PRE_COMMIT_TO_REF:-}${PRE_COMMIT_REMOTE_NAME:-}" ] && [ -f "$PUSH_RANGE_LIB" ]; then
+    # shellcheck source=lib/push-range.sh
+    . "$PUSH_RANGE_LIB"
+    if PUSHED_REFS="$(push_pushed_refs 2>/dev/null)" \
+       && push_leaves_alone "$ROOT" "$PUSHED_REFS" '*.[rR][sS]' '*Cargo.toml' .pre-commit-hooks/ \
+              scripts/check_untimed_subprocess.py scripts/untimed-subprocess-baseline.json; then
+        echo "untimed-subprocess: NOT NEEDED — every Rust file, every Cargo.toml and this check are as in a commit the remote already has"
+        exit 0
+    fi
+fi
 
 CHECKER="$ROOT/scripts/check_untimed_subprocess.py"
 if [ ! -f "$CHECKER" ]; then

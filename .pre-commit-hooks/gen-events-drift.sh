@@ -230,6 +230,41 @@ fi
 # otherwise report on THIS repo. See the function's own comment.
 gen_events_clear_inherited_git_env
 
+# ── Does this push carry any of the inputs? ─────────────────────────────────
+#
+# Asked before anything else, because the answer needs a few cheap git calls and
+# the check needs a release build of the export crate (`push_leaves_alone` has
+# the measurements). The direct pre-push shim starts this hook on every push,
+# its `files:` filter notwithstanding.
+#
+# A push whose tips carry the same inputs as a commit the remote already has
+# cannot have moved a binding. Whatever the regeneration found would be drift
+# that is there without it. That holds too when the CHECKED-OUT branch, or the
+# working tree, does change inputs: they are not what is being pushed, and their
+# own push gets the full check.
+#
+# Two things change with it. The full check measures a branch against main, so
+# it used to block a docs push for a binding change that the same branch had
+# pushed before; now only the push that carries the change is checked. And
+# until the branch is merged, nothing else reports the drift: CI's
+# `qontinui-types drift` runs only for a pull request that touches one of the few
+# files named in it.
+#
+# The whole input list is used, without the markdown and fleet_skills
+# exclusions: those rest on a premise guard, and here a miss only costs the
+# build that ran before. `.pre-commit-hooks/` is added because this check is made
+# of it. STRICT also blocks on drift that is already there, so it always runs
+# the check.
+if [ "$STRICT" != "1" ] && [ -n "$GEN_EVENTS_PUSHED_REFS" ] \
+   && push_leaves_alone "$RUNNER_DIR" "$GEN_EVENTS_PUSHED_REFS" \
+          .pre-commit-hooks/ "${GEN_EVENTS_ATTRIBUTION_PATHS[@]}"; then
+    log "NOT NEEDED — at every pushed tip, the sources the bindings are made from are"
+    log "the same as in a commit the remote already has. So this push cannot have moved"
+    log "a binding, and no build was started."
+    log "To run the check anyway: bash .pre-commit-hooks/gen-events-drift.sh"
+    exit 0
+fi
+
 # Exit path for "the local environment cannot answer the question". Loud by
 # construction: it always states the reason, the remedy, and what coverage is
 # actually left. Never a bare `exit 0`.

@@ -36,6 +36,20 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # hypothetical: it happened the first time this script ran from a pre-push hook.
 gen_events_clear_inherited_git_env
 
+# This suite's verdict depends on two things: the scripts in this directory,
+# and (some of its cases read the real tree) the codegen inputs. A push that
+# leaves both alone cannot change it, and the direct pre-push shim starts the
+# suite on every push whatever its `files:` filter says: a minute, and 139 s of
+# CPU, each time. Only git's own ref list on stdin is asked. By hand and in CI
+# there is none, and under pre-commit the filter has already decided: there the
+# suite always runs.
+if [ -z "${PRE_COMMIT_TO_REF:-}${PRE_COMMIT_REMOTE_NAME:-}" ] \
+   && PUSHED_REFS="$(push_pushed_refs 2>/dev/null)" \
+   && push_leaves_alone . "$PUSHED_REFS" .pre-commit-hooks/ "${GEN_EVENTS_ATTRIBUTION_PATHS[@]}"; then
+    echo "gen-events-drift attribution: NOT NEEDED — .pre-commit-hooks/ and the codegen inputs are as in a commit the remote already has"
+    exit 0
+fi
+
 # The same for the HOOK-STAGE environment. pre-commit runs this suite at
 # pre-push as well as pre-commit (it has no `stages:`), exporting
 # PRE_COMMIT_TO_REF / FROM_REF / REMOTE_NAME / …; the direct shim hands it
@@ -43,8 +57,9 @@ gen_events_clear_inherited_git_env
 # GEN_EVENTS_STAGE_HINT. Every stage-sensitive case below would then read
 # `push` whatever it set up — measured: 8 failures under
 # `PRE_COMMIT_REMOTE_NAME=origin PRE_COMMIT_TO_REF=bbbb`. So the suite starts
-# from none of it, and never reads git's stdin: it neither needs it nor may
-# consume it. Cases that want a push stage set it themselves.
+# from none of it, and the cases never see git's stdin: the question above was
+# the only reader (the shim gives each hook its own copy). Cases that want a
+# push stage set it themselves.
 #
 # Command-line git config too. Under `git -c k=v <cmd>` or `git --config-env
 # k=ENV <cmd>` git exports GIT_CONFIG_PARAMETERS to every hook, and it

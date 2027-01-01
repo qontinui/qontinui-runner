@@ -460,10 +460,19 @@ _gen_events_canon_file() {
 # push_pushed_refs drops zero-sha lines, since a deletion carries no commits.
 # That costs only wording, on a push that regenerates nothing of its own.
 # An inherited hint is cleared first: it describes some other process.
+#
+# The list itself is kept in GEN_EVENTS_PUSHED_REFS (`<local sha> <remote sha>`
+# lines; empty when there was none), because stdin can be read only once. It is
+# set only from git's own protocol: under pre-commit, which hands on ONE ref
+# pair of a push that may carry several, it stays empty.
+GEN_EVENTS_PUSHED_REFS=""
 gen_events_detect_stage_from_stdin() {
+    local refs
     unset GEN_EVENTS_STAGE_HINT
+    GEN_EVENTS_PUSHED_REFS=""
     [ -z "${PRE_COMMIT_TO_REF:-}${PRE_COMMIT_REMOTE_NAME:-}" ] || return 0
-    if push_pushed_refs >/dev/null 2>&1; then
+    if refs="$(push_pushed_refs 2>/dev/null)"; then
+        GEN_EVENTS_PUSHED_REFS="$refs"
         GEN_EVENTS_STAGE_HINT=push
         export GEN_EVENTS_STAGE_HINT
     fi

@@ -1,5 +1,6 @@
 import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
+import { availableParallelism } from "os";
 import { resolve } from "path";
 
 // Timeouts are a LOAD allowance, not a test budget. On a loaded runner a cheap
@@ -23,6 +24,24 @@ if (onCi) {
   console.warn(`[vitest.config] CI timeouts: test=${testTimeout}ms hook=${hookTimeout}ms`);
 }
 
+// How many test workers one run starts. Vitest's own default is one per core
+// (less one), which on a 128-core machine means 127 processes and 13 GiB for a
+// suite that keeps about 11 cores busy on average: the single main process that
+// transforms the modules is what limits it. Several sessions run this suite on
+// the same machine at once, and the terminal windows share its cores. Measured
+// 2027-01-01 on such a machine, whole suite (7,904 tests), one run each (two
+// runs of the same size differ by up to 10 s, so only the memory tells them
+// apart):
+//
+//     8 workers   37 s   1.8 GiB        32 workers   28 s    4.4 GiB
+//    16 workers   29 s   2.7 GiB       127 workers   33 s   13.0 GiB
+//
+// So: an eighth of the cores, at least 8. Under 16 cores vitest's default
+// stands; in watch mode that is half the cores, which is fewer than 8 there.
+// VITEST_MAX_WORKERS (most CI jobs set it) and `--maxWorkers` win over this.
+const cores = availableParallelism();
+const maxWorkers = cores >= 16 ? Math.max(8, Math.ceil(cores / 8)) : undefined;
+
 export default defineConfig({
   plugins: [react()],
   test: {
@@ -30,6 +49,7 @@ export default defineConfig({
     environment: "node",
     testTimeout,
     hookTimeout,
+    maxWorkers,
     include: ["src/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}"],
     exclude: ["node_modules", "src-tauri"],
     coverage: {

@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 #
 # Tests for `lib/push-range.sh` — the base-ref cascade that decides what
-# "the pushed range" means — and for the two behaviours `cargo-prepush.sh`
-# builds on top of it: the src-tauri/ diff scoping, and the workspace preflight
-# that declines when cargo cannot load the manifest tree.
+# "the pushed range" means, and `push_leaves_alone`, by which a check declines
+# a push that carries none of its files — and for the two behaviours
+# `cargo-prepush.sh` builds on top of the cascade: the src-tauri/ diff scoping,
+# and the workspace preflight that declines when cargo cannot load the manifest
+# tree.
 #
 # Run: bash .pre-commit-hooks/push-range-test.sh
 #
@@ -1141,6 +1143,14 @@ REFS
 )"
 check "a complete multi-ref list reads as COMPLETE" "rc=0 lines=2" "$WHOLE_OUT"
 
+# A list cut off inside its last line ends in EOF, not in a timeout.
+CUT_OUT="$(cd "$WORK" && bash -c '
+    . "'"$SCRIPT_DIR"'/lib/push-range.sh"
+    out="$(push_pushed_refs)"; rc=$?
+    printf "rc=%s lines=%s" "$rc" "$(printf "%s\n" "$out" | grep -c .)"
+  ' < <(printf "refs/heads/a %s refs/heads/a %s\nrefs/heads/b 22222" "$(printf '1%.0s' $(seq 40))" "$ZERO_SHA"))"
+check "a ref list whose last line is cut off reads as INCOMPLETE" "rc=2 lines=1" "$CUT_OUT"
+
 echo "  -- everything the gate COMPILES is in scope, not just src-tauri/ --"
 
 # THE live false skip this section exists for. `cd src-tauri && cargo clippy`
@@ -1328,6 +1338,130 @@ case "$HOOK_OUT" in
     *"could not tell which files outside src-tauri/"*) pass_note "and it names the UNKNOWN as the reason" ;;
     *) fail_note "expected the UNKNOWN-input-set note, got: $HOOK_OUT" ;;
 esac
+
+# --------------------------------------------------------------------------
+# push_leaves_alone: the question a check asks before it costs a minute. What
+# matters most is the direction of every doubt: "alone" skips a check, so each
+# case that could not be settled must read "not proven".
+# --------------------------------------------------------------------------
+echo "  -- push_leaves_alone: a check that has nothing to say about a push --"
+
+ZERO_SHA=0000000000000000000000000000000000000000
+leaves() { if push_leaves_alone "$@"; then echo alone; else echo "not proven"; fi; }
+sha_of() { git -C "$WORK" rev-parse "$1"; }
+
+fixture
+commit_change docs/a.md one
+DOCS1="$(sha_of HEAD)"
+commit_change src-tauri/src/lib.rs "// own"
+RUST="$(sha_of HEAD)"
+commit_change docs/a.md two
+DOCS2="$(sha_of HEAD)"
+check "a new branch whose commits leave the files alone" alone \
+    "$(leaves "$WORK" "$DOCS1 $ZERO_SHA" src-tauri/src/)"
+check "a new branch that changes one of them" "not proven" \
+    "$(leaves "$WORK" "$RUST $ZERO_SHA" src-tauri/src/)"
+check "  the same push, for a check that reads other files" alone \
+    "$(leaves "$WORK" "$RUST $ZERO_SHA" src/app.ts crates/thing/)"
+check "a later docs push onto a branch that the remote has with the change" alone \
+    "$(leaves "$WORK" "$DOCS2 $RUST" src-tauri/src/)"
+check "  and the push that brings the change along with docs" "not proven" \
+    "$(leaves "$WORK" "$DOCS2 $DOCS1" src-tauri/src/)"
+check "two refs: one that changes them is enough, first or last" "not proven|not proven|alone" \
+    "$(leaves "$WORK" "$RUST $ZERO_SHA"$'\n'"$DOCS1 $ZERO_SHA" src-tauri/src/)|$(leaves "$WORK" "$DOCS1 $ZERO_SHA"$'\n'"$RUST $ZERO_SHA" src-tauri/src/)|$(leaves "$WORK" "$DOCS1 $ZERO_SHA"$'\n'"$DOCS2 $RUST" src-tauri/src/)"
+UNHELD=1111111111111111111111111111111111111111
+check "a remote commit this checkout does not hold: the fork point decides" "alone|not proven" \
+    "$(leaves "$WORK" "$DOCS1 $UNHELD" src-tauri/src/)|$(leaves "$WORK" "$DOCS2 $UNHELD" src-tauri/src/)"
+git -C "$WORK" revert --no-edit "$RUST" >/dev/null 2>&1
+check "a change that the branch takes back: as main has it" "a new commit, alone" \
+    "$([ "$(sha_of HEAD)" != "$DOCS2" ] && echo "a new commit"), $(leaves "$WORK" "$(sha_of HEAD) $DOCS2" src-tauri/src/)"
+check "no ref list: not proven" "not proven" "$(leaves "$WORK" "" src-tauri/src/)"
+
+# The loop reads the list from a here-string, which bash up to 5.0 (and every
+# bash at that compat level) writes to a temp file first. On a full disk the
+# loop never runs, and no ref has been looked at. A file size limit of 0 stands
+# in for the full disk.
+if (trap '' XFSZ; ulimit -f 0; BASH_COMPAT=5.0; read -r _ <<< x) 2>/dev/null; then
+    skip_note "a ref list that cannot be read back: this shell reads a here-string with no room to write one"
+else
+    check "a ref list that cannot be read back" "not proven" \
+        "$( (trap '' XFSZ; ulimit -f 0; BASH_COMPAT=5.0; leaves "$WORK" "$RUST $ZERO_SHA" src-tauri/src/) 2>/dev/null)"
+fi
+
+# Only a branch of origin shows what origin has. The base lookup also answers
+# with a local branch that origin/HEAD names, or with the branch's upstream on
+# another remote, and both may already carry the change.
+git -C "$WORK" symbolic-ref refs/remotes/origin/HEAD refs/heads/main
+check "origin/HEAD names a local branch that has the change" "not proven" \
+    "$(leaves "$WORK" "$RUST $ZERO_SHA" src-tauri/src/)"
+git -C "$WORK" symbolic-ref --delete refs/remotes/origin/HEAD
+git -C "$WORK" update-ref -d refs/remotes/origin/main
+git -C "$WORK" remote add fork "$UPSTREAM"
+git -C "$WORK" update-ref refs/remotes/fork/topic "$RUST"
+git -C "$WORK" config "branch.main.remote" fork
+git -C "$WORK" config "branch.main.merge" refs/heads/topic
+check "the only base is a fork's branch that has the change" "refs/remotes/fork/topic, not proven" \
+    "$(cd "$WORK" && push_default_base_ref "$WORK" "$RUST"), $(leaves "$WORK" "$RUST $ZERO_SHA" src-tauri/src/)"
+
+fixture
+git -C "$WORK" checkout --quiet -b topic
+commit_change docs/b.md one
+BEFORE_REBASE="$(sha_of HEAD)"
+printf '// peer\n' >> "$UPSTREAM/src-tauri/src/lib.rs"
+git -C "$UPSTREAM" commit --quiet -am "a peer changes one of the files"
+git -C "$WORK" fetch --quiet origin
+git -C "$WORK" rebase --quiet origin/main >/dev/null 2>&1
+check "a rebase onto a main that changed them: the peer's change is not this push's" "a new commit, alone" \
+    "$([ "$(sha_of HEAD)" != "$BEFORE_REBASE" ] && echo "a new commit"), $(leaves "$WORK" "$(sha_of HEAD) $BEFORE_REBASE" src-tauri/src/)"
+commit_change src-tauri/src/lib.rs "// own"
+check "  and the rebased branch with a change of its own" "not proven" \
+    "$(leaves "$WORK" "$(sha_of HEAD) $BEFORE_REBASE" src-tauri/src/)"
+check "a push of main itself with such a change" "not proven" \
+    "$(leaves "$WORK" "$(sha_of HEAD) $(sha_of origin/main)" src-tauri/src/)"
+
+# A plan lane's ledger: one text file on a branch that shares no commit with
+# main. Every row is a push of its own.
+ledger_row() {
+    local blob tree
+    blob="$(printf '%s\n' "$1" | git -C "$WORK" hash-object -w --stdin)"
+    tree="$(printf '100644 blob %s\tledger.tsv\n' "$blob" | git -C "$WORK" mktree)"
+    git -C "$WORK" commit-tree "$tree" ${2:+-p "$2"} -m row
+}
+ROW1="$(ledger_row one)"
+ROW2="$(ledger_row two "$ROW1")"
+check "a row on a lane's ledger, whatever the checked-out branch changes" alone \
+    "$(leaves "$WORK" "$ROW2 $ROW1" src-tauri/src/ '*.rs')"
+check "  the ledger's first push has nothing to compare with" "not proven" \
+    "$(leaves "$WORK" "$ROW1 $ZERO_SHA" src-tauri/src/)"
+
+fixture
+git -C "$WORK" tag -a v1 -m v1
+check "an annotated tag on a commit of main" alone \
+    "$(leaves "$WORK" "$(sha_of v1) $ZERO_SHA" src-tauri/src/)"
+git -C "$WORK" rm --quiet src-tauri/src/body.md
+git -C "$WORK" commit --quiet -m "delete one"
+check "a deleted file is a change" "not proven" \
+    "$(leaves "$WORK" "$(sha_of HEAD) $ZERO_SHA" src-tauri/src/)"
+commit_change docs/c.md one
+git -C "$WORK" branch --unset-upstream >/dev/null 2>&1
+git -C "$WORK" symbolic-ref --delete refs/remotes/origin/HEAD >/dev/null 2>&1
+git -C "$WORK" update-ref -d refs/remotes/origin/main
+check "no default branch to compare a new branch with" "not proven" \
+    "$(leaves "$WORK" "$(sha_of HEAD) $ZERO_SHA" src/app.ts)"
+
+fixture
+commit_change crates/thing/src/lib.rs "// own"
+check "a star crosses directories, also under git --literal-pathspecs" "not proven|not proven" \
+    "$(leaves "$WORK" "$(sha_of HEAD) $ZERO_SHA" '*.rs')|$(export GIT_LITERAL_PATHSPECS=1; leaves "$WORK" "$(sha_of HEAD) $ZERO_SHA" '*.rs')"
+check "asked from a subdirectory, paths still start at the top" "not proven" \
+    "$(leaves "$WORK/src" "$(sha_of HEAD) $ZERO_SHA" crates/thing/)"
+git -C "$WORK" config diff.relative true
+check "  also where git is set to show only that directory" "not proven" \
+    "$(leaves "$WORK/src" "$(sha_of HEAD) $ZERO_SHA" crates/thing/)"
+git -C "$WORK" config diff.external true
+git -C "$WORK" config diff.trustExitCode true
+check "  and where git is set to trust an outside diff that sees no change" "not proven" \
+    "$(leaves "$WORK" "$(sha_of HEAD) $ZERO_SHA" crates/thing/)"
 
 echo
 if [ "$SKIP" -gt 0 ]; then
