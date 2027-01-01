@@ -1098,6 +1098,54 @@
       "reason": "test fixture: a typed Claude resume line in a pane"
     },
     {
+      "file": "src-tauri/src/terminal/agent_metrics.rs",
+      "item": "claude_json",
+      "pattern": ".claude/",
+      "count": 1,
+      "class": "K",
+      "reason": "finds Claude Code's own .claude.json beside its default config home, read for the usage figures it caches"
+    },
+    {
+      "file": "src-tauri/src/terminal/agent_state.rs",
+      "item": "AgentStateSlot::new",
+      "pattern": "lit:claude",
+      "count": 1,
+      "class": "S",
+      "reason": "capability table of the event-fed session state; a pane's CLI is not fixed at spawn, and one without hooks never reaches the sources it grants"
+    },
+    {
+      "file": "src-tauri/src/terminal/agent_state.rs",
+      "item": "note_shim_beacon",
+      "pattern": "lit:claude",
+      "count": 1,
+      "class": "S",
+      "reason": "hook-delivery evidence: only the claude shim appends the --settings carrier that registers the state hooks"
+    },
+    {
+      "file": "src-tauri/src/terminal/agent_state.rs",
+      "item": "refresh_cli_version_if_due",
+      "pattern": "lit:claude",
+      "count": 1,
+      "class": "S",
+      "reason": "probes the installed Claude Code version the recorded hook payload fixtures are compared with"
+    },
+    {
+      "file": "src-tauri/src/terminal/agent_state.rs",
+      "item": "settings_files",
+      "pattern": ".claude/",
+      "count": 1,
+      "class": "K",
+      "reason": "Claude Code's own project settings files, read to see whether they disable the delivered hooks"
+    },
+    {
+      "file": "src-tauri/src/terminal/agent_state.rs",
+      "item": "still_runs",
+      "pattern": "lit:claude",
+      "count": 1,
+      "class": "S",
+      "reason": "pid-reuse check behind the session state: a process named claude is UNKNOWN, never gone, after a clock step"
+    },
+    {
       "file": "src-tauri/src/terminal/graceful_exit.rs",
       "item": "ChildExemption::GracefulExitOutcome",
       "pattern": "ident:is_claude",
@@ -1498,6 +1546,14 @@
       "reason": "screen-scraped needs-input detector option - sibling plan terminal-session-state-comes-from-events"
     },
     {
+      "file": "src/components/terminal/sessionStateDetector.ts",
+      "item": "needsInputShape",
+      "pattern": "bypassPermissions",
+      "count": 2,
+      "class": "S",
+      "reason": "screen-scraped needs-input shape offered to the event-fed state reducer as its weakest source"
+    },
+    {
       "file": "src/components/terminal/terminalLaunchMenuActions.ts",
       "item": "buildTerminalLaunchMenuActions",
       "pattern": "CLAUDE_CONFIG_DIR",
@@ -1581,33 +1637,17 @@
       "file": "src/components/terminal/useSessionStateTracking.ts",
       "item": "useSessionStateTracking::handleActivityDigest",
       "pattern": "bypassPermissions",
-      "count": 2,
+      "count": 4,
       "class": "S",
-      "reason": "feeds the tab bypass mark into detectSessionState - sibling plan's screen-scraped state"
-    },
-    {
-      "file": "src/components/terminal/useSessionStateTracking.ts",
-      "item": "useSessionStateTracking::handleActivityDigest::detected",
-      "pattern": "bypassPermissions",
-      "count": 1,
-      "class": "S",
-      "reason": "feeds the tab bypass mark into detectSessionState - sibling plan's screen-scraped state"
+      "reason": "feeds the tab bypass mark into detectSessionState and needsInputShape - sibling plan's screen-scraped state"
     },
     {
       "file": "src/components/terminal/useSessionStateTracking.ts",
       "item": "useSessionStateTracking::handleOutput",
       "pattern": "bypassPermissions",
-      "count": 2,
+      "count": 4,
       "class": "S",
-      "reason": "feeds the tab bypass mark into detectSessionState - sibling plan's screen-scraped state"
-    },
-    {
-      "file": "src/components/terminal/useSessionStateTracking.ts",
-      "item": "useSessionStateTracking::handleOutput::detected",
-      "pattern": "bypassPermissions",
-      "count": 1,
-      "class": "S",
-      "reason": "feeds the tab bypass mark into detectSessionState - sibling plan's screen-scraped state"
+      "reason": "feeds the tab bypass mark into detectSessionState and needsInputShape - sibling plan's screen-scraped state"
     },
     {
       "file": "src/components/terminal/useTerminalInitialization.ts",
