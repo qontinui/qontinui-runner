@@ -359,6 +359,14 @@ pub(crate) fn known_lease(session_id: &str) -> CrewLease {
         .unwrap_or(CrewLease::NotHeld)
 }
 
+/// Keep coord's answer for a session, for [`known_lease`].
+fn remember_answer(session_id: &str, lease: CrewLease) {
+    LATEST_ANSWER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(session_id.to_string(), lease);
+}
+
 /// Post a pane's stop, once, and say whether its crew lease decides it.
 pub(crate) async fn report_pane_stop(
     record: &TerminalSessionRecord,
@@ -432,10 +440,7 @@ async fn report_stop(
             };
             match post(&base, &event).await {
                 PostOutcome::Answered(lease) => {
-                    LATEST_ANSWER
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(session.clone(), lease);
+                    remember_answer(session, lease);
                     Ok(lease)
                 }
                 unanswered => Err(unanswered.lease(RECORD_CARRIES_CREW_IDENTITY)),
@@ -519,6 +524,9 @@ pub(crate) fn before_rotating_restart(
             .join()
     })
     .unwrap_or_else(|_| PostOutcome::Failed("the post panicked".to_string()));
+    if let PostOutcome::Answered(lease) = &outcome {
+        remember_answer(&subject.pane_session_id, *lease);
+    }
     match outcome.lease(RECORD_CARRIES_CREW_IDENTITY) {
         CrewLease::NotHeld => Ok(()),
         CrewLease::Held => Err(

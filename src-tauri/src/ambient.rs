@@ -2429,6 +2429,18 @@ mod tests {
              (`account_hash_for`) — Claude Code's own file, reported, never runner state",
         ),
         (
+            "crew/account_pin.rs",
+            1,
+            "the `account_hash_for` read of `~/.claude.json` that checks a frame's account pin \
+             against the account a config dir is signed in to — Claude Code's own file",
+        ),
+        (
+            "crew/limit_event.rs",
+            1,
+            "the `account_hash_for` read of `~/.claude.json` that names the account a limit \
+             event is about — Claude Code's own file",
+        ),
+        (
             "claude_session/workspace_trust.rs",
             2,
             "the ambient Claude config (`~/.claude.json`) a child with no account resolves — \
