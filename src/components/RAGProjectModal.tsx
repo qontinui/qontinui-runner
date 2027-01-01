@@ -22,7 +22,7 @@ export function RAGProjectModal({ isOpen, onClose, onLog }: RAGProjectModalProps
   // Handle successful project load
   const handleProjectLoad = (projectId: string, projectName: string) => {
     setLoading(true);
-    onLog?.("success", `Loaded RAG project: ${projectName}`);
+    onLog?.("info", `Selected RAG project: ${projectName}`);
 
     // Close modal after a short delay to show success feedback
     setTimeout(() => {
