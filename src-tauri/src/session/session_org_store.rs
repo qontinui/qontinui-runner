@@ -46,7 +46,8 @@
 //!
 //! A MISSING file is a fresh install: a known, empty org. An UNREADABLE file is
 //! not: it loads as [`SessionOrgStatus::Unknown`] and is LEFT IN PLACE, so every
-//! later start reads it as Unknown too. Every op is refused until a client sends
+//! later start reads it as Unknown too. While it is in place each read or apply
+//! tries it again; until it reads, every op is refused unless a client sends
 //! [`SessionOrgOp::ResetAfterUnknown`], which moves the bytes aside to
 //! `session-org.corrupt-<ms>.json` before writing a fresh org, so nothing is
 //! lost. An automatic op (a focus-driven `markSeen`) — or a restart — therefore
@@ -495,16 +496,32 @@ impl SessionOrgStore {
 
     fn snapshot_at(&self, closed: usize, now: i64) -> SessionOrgSnapshot {
         match self.state.lock() {
-            Ok(state) => snapshot_of(&state, closed, now),
+            Ok(mut state) => {
+                self.reread_if_unknown(&mut state);
+                snapshot_of(&state, closed, now)
+            }
             Err(e) => unknown_snapshot(format!("store lock poisoned: {e}"), None),
         }
     }
 
     /// The whole Recently closed list. `None` while the org is Unknown.
     pub fn closed_sessions(&self) -> Option<ClosedSessions> {
-        match &*self.state.lock().ok()? {
+        let mut state = self.state.lock().ok()?;
+        self.reread_if_unknown(&mut state);
+        match &*state {
             Loaded::Known(known) => Some(known.closed.clone()),
             Loaded::Unknown { .. } => None,
+        }
+    }
+
+    /// An Unknown org is read again on each access, so a lock that cleared or
+    /// a file repaired by hand is picked up without a restart — and a reset
+    /// never moves aside a file that has become readable. Only while the file
+    /// is still in place: after a reset whose write failed it has been moved
+    /// aside, and reading "no file" would report a known, empty org.
+    fn reread_if_unknown(&self, state: &mut Loaded) {
+        if matches!(state, Loaded::Unknown { .. }) && self.path.exists() {
+            *state = load(&self.path);
         }
     }
 
@@ -518,6 +535,7 @@ impl SessionOrgStore {
             .state
             .lock()
             .map_err(|e| format!("session_org: store lock poisoned: {e}"))?;
+        self.reread_if_unknown(&mut state);
 
         let mut working: Option<Known> = match &*state {
             Loaded::Known(known) => {
@@ -1424,6 +1442,32 @@ mod tests {
             Some(aside.display().to_string().as_str()),
             "preservedAt must name where the bytes actually are"
         );
+    }
+
+    /// A file that becomes readable again is picked up by the next read, and
+    /// a reset that arrives afterwards leaves it where it is.
+    #[test]
+    fn session_org_repaired_file_is_reread_and_not_reset_away() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(STORE_FILE_NAME);
+        std::fs::write(&path, b"not json").unwrap();
+        let store = SessionOrgStore::open(&path).unwrap();
+        assert_eq!(store.snapshot(None).status, SessionOrgStatus::Unknown);
+
+        let repaired = serde_json::to_vec(&SessionOrg::default()).unwrap();
+        std::fs::write(&path, &repaired).unwrap();
+        assert_eq!(store.snapshot(None).status, SessionOrgStatus::Known);
+
+        // Same through apply, without a read in between.
+        std::fs::write(&path, b"not json").unwrap();
+        let store = SessionOrgStore::open(&path).unwrap();
+        std::fs::write(&path, &repaired).unwrap();
+        let resp = store
+            .apply_at(&[SessionOrgOp::ResetAfterUnknown], T0)
+            .unwrap();
+        assert_eq!(resp.snapshot.status, SessionOrgStatus::Known);
+        assert_eq!(std::fs::read(&path).unwrap(), repaired);
+        assert!(!corrupt_aside_path(&path, T0).exists());
     }
 
     /// Enumerate: deleting a group with members ungroups them — every member
