@@ -30,6 +30,13 @@ except ImportError:
     QONTINUI_AVAILABLE = False
     logger.debug("Qontinui library not available")
 
+# The limit that the library sets for the workflows it nests itself.
+MAX_NESTED_WORKFLOWS = 50
+
+
+class WorkflowNestingError(Exception):
+    """Workflows call each other too deeply, which mostly means without an end."""
+
 
 class GUIAutomation:
     """
@@ -85,6 +92,8 @@ class GUIAutomation:
         self._is_paused = False
         self._pause_event = None  # Will be set by executor
         self._last_find_location = None
+        self._workflow_depth = 0  # How many workflows are running inside each other
+        self._nesting_error: WorkflowNestingError | None = None  # Ends the whole run
 
         # Initialize AI prompt executors for AI_PROMPT and RUN_PROMPT_SEQUENCE actions
         self.ai_prompt_executor = AIPromptExecutor(emit_log_fn=emit_log_fn)
@@ -364,6 +373,7 @@ class GUIAutomation:
         start_time = time.time()
         success = False
         error_message = None
+        after_failure = False  # A repetition that succeeded after a failed try
 
         try:
             self.emit_log("info", f"Executing action: {action_type}")
@@ -388,7 +398,7 @@ class GUIAutomation:
             if action_type == "RUN_WORKFLOW":
                 workflow_id = config.get("workflowId")
                 if workflow_id:
-                    success = await self.execute_workflow(workflow_id)
+                    success, after_failure = await self._run_called_workflow(workflow_id, config)
                 else:
                     self.emit_log("error", "RUN_WORKFLOW action missing workflowId")
                     success = False
@@ -585,6 +595,9 @@ class GUIAutomation:
 
             # End action in execution tree
             self.execution_tree.end_action(action_id, success=success, error=error_message)
+            if after_failure and node.children[-1].status == "success":
+                # The tree fails an action with a failed child: here a try before the success.
+                node.status, node.error = "success", None
 
             # Emit tree event with enriched metadata
             self.emit_tree_event("action_completed" if success else "action_failed", node, None)
@@ -593,6 +606,77 @@ class GUIAutomation:
             self._emit_capture_for_action(action_type, success)
 
         return success
+
+    async def _run_called_workflow(
+        self, workflow_id: str, config: dict[str, Any]
+    ) -> tuple[bool, bool]:
+        """Run the workflow that a RUN_WORKFLOW calls as often as its ``repetition`` says.
+
+        ``maxRepeats`` comes on top of the first run. With ``untilSuccess`` the first success
+        ends it and decides. Without that every run has to succeed, and a failed one does not
+        end it, as a failed action ends no workflow here. A stop makes it fail.
+
+        Args:
+            workflow_id: ID of the called workflow
+            config: The action's config. qontinui-web's exporter calls the setting
+                ``workflowRepetition``, the format calls it ``repetition``.
+
+        Returns:
+            Whether the call succeeded, and whether it did so after a failed try
+
+        Raises:
+            ValueError: If the setting cannot be followed
+            WorkflowNestingError: If workflows are nested too deeply
+        """
+        repetition = config.get("repetition")
+        if repetition is None:
+            repetition = config.get("workflowRepetition")
+        if repetition is not None and not isinstance(repetition, dict):
+            raise ValueError("repetition: should be an object")
+
+        repeats, delay, until_success = 0, 0, False
+        if repetition and repetition.get("enabled"):
+            if repetition.get("maxRepeats") is None:
+                raise ValueError("repetition.maxRepeats: is missing")
+            repeats = self._whole_number(repetition, "maxRepeats")
+            delay = self._whole_number(repetition, "delay")
+            until_success = bool(repetition.get("untilSuccess"))
+
+        success = await self.execute_workflow(workflow_id)
+        after_failure = False
+        for _ in range(repeats):
+            if (until_success and success) or not self._wait_while_running(delay / 1000):
+                break
+            again = await self.execute_workflow(workflow_id)
+            after_failure = until_success and again
+            success = again if until_success else success and again
+        if self._nesting_error is not None:
+            raise self._nesting_error
+        if repeats and not self.is_running:
+            return False, False  # a run that a stop cut short ends as a success
+        return success, after_failure
+
+    @staticmethod
+    def _whole_number(repetition: dict[str, Any], name: str) -> int:
+        """A count or a delay of a repetition: 0 or more, and 0 when it is not set."""
+        value = repetition.get(name)
+        if value is None:
+            return 0
+        if isinstance(value, bool) or not isinstance(value, int | float) or value != int(value):
+            raise ValueError(f"repetition.{name}: should be a whole number, not {value!r}")
+        if value < 0:
+            raise ValueError(f"repetition.{name}: should be 0 or more, not {value!r}")
+        return int(value)
+
+    def _wait_while_running(self, seconds: float) -> bool:
+        """Wait, but not past a stop. Returns whether the run still goes on."""
+        end = time.monotonic() + seconds
+        while self.is_running and self._nesting_error is None:
+            left = end - time.monotonic()
+            if left <= 0:
+                return True
+            time.sleep(min(left, 0.1))
+        return False
 
     async def execute_workflow(
         self, workflow_id: str, transition_context: dict | None = None
@@ -658,7 +742,28 @@ class GUIAutomation:
 
         Returns:
             True if workflow succeeded, False otherwise
+
+        Raises:
+            WorkflowNestingError: If workflows are nested too deeply
         """
+        if self._workflow_depth >= MAX_NESTED_WORKFLOWS:
+            self._nesting_error = WorkflowNestingError(
+                f"Workflows are nested more than {MAX_NESTED_WORKFLOWS} deep: "
+                f"'{workflow_id}' is not started. Does a workflow call itself?"
+            )
+        if self._nesting_error is not None:
+            raise self._nesting_error
+
+        self._workflow_depth += 1
+        try:
+            return await self._run_workflow_actions(workflow_id)
+        finally:
+            self._workflow_depth -= 1
+            if self._workflow_depth == 0:
+                self._nesting_error = None
+
+    async def _run_workflow_actions(self, workflow_id: str) -> bool:
+        """Run the actions of a workflow, one after the other. Returns whether all succeeded."""
         # Get workflow data
         workflow_data = None
         workflow_name = workflow_id
@@ -745,6 +850,8 @@ class GUIAutomation:
                     self.emit_log(
                         "debug", "Action failed, continuing workflow (resilient automation)"
                     )
+                    if self._nesting_error is not None:
+                        break
 
                 # Small delay between actions
                 time.sleep(0.5)
@@ -898,6 +1005,9 @@ class GUIAutomation:
             is_running: True to set running, False to stop
         """
         self.is_running = is_running
+        if is_running:
+            # A run that still hangs in an action keeps the error of its time alive.
+            self._nesting_error = None
 
     def set_paused(self, is_paused: bool):
         """

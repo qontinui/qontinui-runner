@@ -844,7 +844,10 @@ class QontinuiExecutor(
             future = asyncio.run_coroutine_threadsafe(
                 self.gui_automation.execute_workflow(workflow_id), loop
             )
-            success = future.result(timeout=600)  # 10 minute timeout for workflows
+            try:
+                success = future.result(timeout=600)  # 10 minute timeout for workflows
+            except TimeoutError:
+                raise TimeoutError("The run was ended: it may take 10 minutes at most") from None
 
             self.event_manager.emit_event(
                 EventType.EXECUTION_COMPLETED,
