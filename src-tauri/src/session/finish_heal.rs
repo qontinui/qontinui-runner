@@ -136,7 +136,9 @@ use uuid::Uuid;
 use super::session_lifecycle_store::{FinishSync, SessionLifecycleStore, TerminalSessionRecord};
 use super::tracking_health::SessionWorkStatus;
 use crate::claude_session::coord_register::AiCoordRegistrar;
-use crate::mcp::session_work_status::{self, ObservedRow, StatusFetch, MAX_IDS};
+use crate::mcp::session_work_status::{
+    self, ObservedRow, StatusFetch, BACKGROUND_FETCH_TIMEOUT, FETCH_TIMEOUT,
+};
 
 /// Marks finished longer ago than this are never healed (14 days).
 pub const HEAL_WINDOW_MS: i64 = 14 * 24 * 60 * 60 * 1000;
@@ -375,9 +377,8 @@ impl HealOutcome {
     }
 }
 
-/// coord's work-status rows for a set of sessions, possibly assembled from
-/// several bounded reads: a session whose read was degraded is UNREADABLE,
-/// never "no row".
+/// coord's work-status rows for a set of sessions: one coord did not answer
+/// for is UNREADABLE, never "no row".
 #[derive(Debug, Default)]
 pub struct Observations {
     rows: HashMap<String, ObservedRow>,
@@ -385,33 +386,21 @@ pub struct Observations {
 }
 
 impl Observations {
-    /// Fold in one read made for `ids`. A degraded read makes every id
-    /// unreadable; a read whose input was truncated (coord's cap, or the
-    /// runner's own clamp) makes every id it served no row for unreadable —
-    /// such an id may simply not have been asked about, so it is never read
-    /// as `no_coord_row`.
-    pub fn absorb(&mut self, ids: &[String], fetch: &StatusFetch) {
-        if fetch.degraded {
-            self.unreadable.extend(ids.iter().cloned());
-            return;
-        }
+    /// What one read made for `ids` said. An id coord did not answer for is
+    /// unreadable, never `no_coord_row`.
+    pub fn from_fetch(ids: &[String], fetch: &StatusFetch) -> Self {
+        let mut o = Self::default();
         for id in ids {
             match fetch.rows_by_session_id.get(id) {
                 Some(row) => {
-                    self.rows.insert(id.clone(), row.clone());
+                    o.rows.insert(id.clone(), row.clone());
                 }
-                None if fetch.input_truncated => {
-                    self.unreadable.insert(id.clone());
+                None if fetch.is_unread(id) => {
+                    o.unreadable.insert(id.clone());
                 }
                 None => {}
             }
         }
-    }
-
-    /// One read made for `ids`.
-    pub fn from_fetch(ids: &[String], fetch: &StatusFetch) -> Self {
-        let mut o = Self::default();
-        o.absorb(ids, fetch);
         o
     }
 
@@ -643,14 +632,13 @@ pub async fn heal_sweep(
     include_unsynced: bool,
 ) -> Vec<(String, HealOutcome)> {
     heal_sweep_with(store, port, only, include_unsynced, |ids| async move {
-        session_work_status::fetch(&ids).await
+        session_work_status::fetch(&ids, BACKGROUND_FETCH_TIMEOUT).await
     })
     .await
 }
 
-/// [`heal_sweep`] over an explicit work-status reader (the test seam). Ids
-/// are read in chunks of at most [`MAX_IDS`] — coord's own per-request cap —
-/// so an id past the cap is never misread as `no_coord_row`.
+/// [`heal_sweep`] over an explicit work-status reader (the test seam), asked
+/// once, for every in-window mark.
 pub async fn heal_sweep_with<F, Fut>(
     store: &SessionLifecycleStore,
     port: Option<&dyn HealPort>,
@@ -659,7 +647,7 @@ pub async fn heal_sweep_with<F, Fut>(
     fetch: F,
 ) -> Vec<(String, HealOutcome)>
 where
-    F: Fn(Vec<String>) -> Fut,
+    F: FnOnce(Vec<String>) -> Fut,
     Fut: Future<Output = StatusFetch>,
 {
     let now_ms = Utc::now().timestamp_millis();
@@ -677,11 +665,8 @@ where
         })
         .map(|r| r.claude_session_id.clone())
         .collect();
-    let mut obs = Observations::default();
-    for chunk in ids.chunks(MAX_IDS) {
-        let read = fetch(chunk.to_vec()).await;
-        obs.absorb(chunk, &read);
-    }
+    let read = fetch(ids.clone()).await;
+    let obs = Observations::from_fetch(&ids, &read);
     apply_heal_observed(store, port, &candidates, &obs, now_ms, include_unsynced)
 }
 
@@ -742,7 +727,7 @@ pub async fn read_back(
     port: Option<&dyn HealPort>,
     csid: &str,
 ) -> ReadBack {
-    let fetch = session_work_status::fetch(&[csid.to_string()]).await;
+    let fetch = session_work_status::fetch(&[csid.to_string()], FETCH_TIMEOUT).await;
     read_back_from(store, port, csid, &fetch, Utc::now())
 }
 
@@ -754,7 +739,7 @@ pub async fn observe(
     port: Option<&dyn HealPort>,
     csid: &str,
 ) -> ReadBack {
-    let fetch = session_work_status::fetch(&[csid.to_string()]).await;
+    let fetch = session_work_status::fetch(&[csid.to_string()], FETCH_TIMEOUT).await;
     observe_from(store, port, csid, &fetch, Utc::now())
 }
 
@@ -769,7 +754,7 @@ pub fn observe_from(
 ) -> ReadBack {
     let rec = store.get(csid);
     let own_row = rec.as_ref().and_then(|r| port.and_then(|p| p.own_row(r)));
-    let (observed, unobserved_reason) = if fetch.degraded {
+    let (observed, unobserved_reason) = if fetch.is_unread(csid) {
         (None, Some(fetch.note.clone()))
     } else {
         match fetch.rows_by_session_id.get(csid) {

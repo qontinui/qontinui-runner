@@ -39,19 +39,24 @@
 //! it. **A coord round-trip must therefore never make it fail or hang.** So:
 //!
 //! - a [`CREDENTIAL_TIMEOUT`] of 2 s on resolving the device JWT and a
-//!   [`FETCH_TIMEOUT`] of 2 s on the HTTP call — **≈4 s worst case in total**,
-//!   and that is the honest number: `AuthManager::get_access_token()` is
-//!   SYNCHRONOUS and can reach the OS keychain (bounded there at 3 s by
-//!   `auth::KEYCHAIN_CALL_TIMEOUT`), so it is run on `spawn_blocking` under
-//!   its own timeout rather than on a tokio worker thread. Timing out on the
-//!   credential is a `degraded` result like any other;
+//!   [`FETCH_TIMEOUT`] of 2 s on the HTTP calls together, **4 s worst case in
+//!   total**. `AuthManager::get_access_token()` is SYNCHRONOUS and can reach
+//!   the OS keychain (bounded there at 3 s by `auth::KEYCHAIN_CALL_TIMEOUT`),
+//!   so it is run on `spawn_blocking` under its own timeout rather than on a
+//!   tokio worker thread. Timing out on the credential is a `degraded` result
+//!   like any other;
+//! - the ids are asked about in groups of [`GROUP_SIZE`], at most
+//!   [`GROUPS_AT_ONCE`] side by side, all under the one limit. A group that
+//!   fails leaves the others read: its sessions are UNREAD
+//!   ([`StatusFetch::is_unread`]), and the read as a whole is `degraded`;
 //! - an empty id list short-circuits with **zero** coord traffic;
 //! - **every** failure — no JWT, transport error, timeout, non-2xx,
-//!   undecodable body, `sessionBridgeColumnPresent: false` — yields an EMPTY
-//!   map plus `degraded: true` and a note naming what was seen.
+//!   undecodable body, `sessionBridgeColumnPresent: false` — yields no entry
+//!   for the ids it was about, plus `degraded: true` and a note naming what
+//!   was seen.
 //!
-//! An empty map is not a special case: with no statuses resolved, every live
-//! process blocks, which is bit-for-bit the pre-2026-09-10 verdict. The
+//! A missing entry is not a special case: a session with no status blocks, so
+//! with none resolved the verdict is bit-for-bit the pre-2026-09-10 one. The
 //! degradation is reported in the response body rather than escalating the
 //! whole verdict to UNKNOWN — escalating would make a coord blip unreadable
 //! without making it any safer than fail-closed already is.
@@ -76,21 +81,27 @@
 //! `unknown`, so the continuation arm never fired for it. On a multi-bound
 //! device the census still reads those sessions as `unknown`; that is a
 //! separate gap, recorded on the plan. A caller that needs their rows asks a
-//! second time, under their own tenant's credential ([`fetch_rows_for`]).
+//! second time, under their own tenant's credential ([`fetch_for_tenant`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
+use futures::StreamExt;
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::time::Instant;
 use tracing::debug;
 
 use crate::mcp::policy_tenant::PolicyTarget;
 use crate::session::tracking_health::SessionWorkStatus;
 
-/// Hard client timeout for the work-axis read. See module docs — this sits in
-/// front of a human deciding whether to destroy running work.
+/// How long coord has to answer a read that somebody waits for. See module docs
+/// — this sits in front of a human deciding whether to destroy running work.
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long it has in the background, where nobody waits and a late answer is
+/// worth more than none: the closer, and the finish heal's sweep.
+pub const BACKGROUND_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Hard bound on resolving the device JWT. `AuthManager::get_access_token()`
 /// reads secure storage and, on a miss, the OS keychain — **it does not
@@ -99,12 +110,13 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_secs(2);
 /// keychain costs a `degraded` answer rather than a stalled executor thread.
 pub const CREDENTIAL_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// coord's own clamp (`session_work_status::MAX_IDS`). Two orders of magnitude
-/// above the busiest box measured (16), but a caller must not silently send
-/// more than coord will answer: over the cap we send the first [`MAX_IDS`] and
-/// SAY the request was clamped — the remainder resolve to no status and
-/// therefore block.
-pub const MAX_IDS: usize = 500;
+/// How many sessions one request asks about. Coord answers a small question
+/// sooner, and one slow answer then costs these sessions only. Well below
+/// coord's own cap of 500 ids.
+const GROUP_SIZE: usize = 50;
+
+/// How many groups of one read are asked at the same time.
+const GROUPS_AT_ONCE: usize = 6;
 
 /// The route, quoted verbatim in the response so a reader can re-run it.
 pub const DOOR: &str = "GET {coord}/coord/sessions/work-status?claude_code_session_ids=<csv>";
@@ -217,15 +229,16 @@ pub struct StatusFetch {
     /// maps above leave out as UNKNOWN). The finish heal needs that null —
     /// it is exactly what a lost finish leaves (plan
     /// `2026-11-05-finish-synced-is-stamped-on-a-2xx-that-did-not-move-session-status`,
-    /// Phase 5). Empty on a degraded read.
+    /// Phase 5). Without the ids that are [unread](Self::is_unread).
     pub rows_by_session_id: HashMap<String, ObservedRow>,
-    /// Some ids were NOT asked about: coord cut the input list
-    /// (`input_truncated`), or the runner clamped it at [`MAX_IDS`]. An id
-    /// absent from the maps above is then UNKNOWN, not "no row".
-    pub input_truncated: bool,
-    /// `"coord"` when the door answered, `"unavailable"` when it did not,
+    /// The ids coord did not answer for. Ask [`Self::is_unread`], which also
+    /// covers a read that reached nobody.
+    unread: HashSet<String>,
+    /// `"coord"` when the door answered for at least one group of ids,
+    /// `"unavailable"` when it did not,
     /// `"not_needed"` when there was nothing to ask about.
     pub source: &'static str,
+    /// Some id is unread.
     pub degraded: bool,
     /// Names what was actually seen. Empty on a clean read.
     pub note: String,
@@ -343,19 +356,115 @@ impl StatusFetch {
         )
     }
 
-    /// A degraded result: empty map, cause named, every process blocks.
+    /// Nothing was read: empty map, cause named, every process blocks.
     fn degraded(requested: usize, note: impl Into<String>) -> Self {
+        Self {
+            source: "unavailable",
+            degraded: true,
+            note: note.into(),
+            requested,
+            ..Self::not_needed()
+        }
+    }
+
+    /// There was nothing to ask about.
+    fn not_needed() -> Self {
         Self {
             by_session_id: HashMap::new(),
             since_by_session_id: HashMap::new(),
             finished_at_by_session_id: HashMap::new(),
             rows_by_session_id: HashMap::new(),
-            input_truncated: false,
-            source: "unavailable",
-            degraded: true,
-            note: note.into(),
-            requested,
+            unread: HashSet::new(),
+            source: "not_needed",
+            degraded: false,
+            note: String::new(),
+            requested: 0,
             resolved: 0,
+        }
+    }
+
+    /// Coord did not answer for this session, so nothing is known of it: not
+    /// that it is unfinished, and not that coord has no row for it.
+    pub fn is_unread(&self, id: &str) -> bool {
+        self.source == "unavailable" || self.unread.contains(id)
+    }
+
+    /// What the groups of one read came back with. Pure.
+    fn from_groups(requested: usize, groups: Vec<Group>) -> Self {
+        let mut whole = WireResponse {
+            statuses: HashMap::new(),
+            unknown: Vec::new(),
+            invalid: Vec::new(),
+            input_truncated: false,
+            session_bridge_column_present: true,
+        };
+        let mut unread = HashSet::new();
+        let mut causes: BTreeMap<String, usize> = BTreeMap::new();
+        let mut answered = false;
+        for Group { ids, answer } in groups {
+            match answer {
+                Ok(body) if body.session_bridge_column_present => {
+                    answered = true;
+                    if body.input_truncated {
+                        // One without a row may not have been asked about.
+                        let rowless = ids.into_iter().filter(|id| !body.statuses.contains_key(id));
+                        unread.extend(rowless);
+                    }
+                    whole.statuses.extend(body.statuses);
+                    whole.unknown.extend(body.unknown);
+                    whole.invalid.extend(body.invalid);
+                    whole.input_truncated |= body.input_truncated;
+                }
+                // The whole body is discarded, so this is no answer.
+                Ok(_) => {
+                    *causes.entry(BRIDGE_COLUMN_ABSENT.to_string()).or_default() += ids.len();
+                    unread.extend(ids);
+                }
+                Err(cause) => {
+                    *causes.entry(cause).or_default() += ids.len();
+                    unread.extend(ids);
+                }
+            }
+        }
+        if !answered {
+            let causes: Vec<String> = causes.into_keys().collect();
+            return Self::degraded(requested, causes.join("; "));
+        }
+
+        let (by_session_id, note) = map_from_body(&whole);
+        let mut notes: Vec<String> = causes
+            .into_iter()
+            .map(|(cause, n)| {
+                format!(
+                    "{n} of {requested} id(s) were not read (unread, not \"unfinished\"): {cause}"
+                )
+            })
+            .collect();
+        if !note.is_empty() {
+            notes.push(note);
+        }
+        let resolved = by_session_id.len();
+        if resolved == 0 && notes.is_empty() {
+            // coord answered, named no unknown or invalid id, and still resolved
+            // no status for anything we asked about. That is a REAL observation
+            // (every row's work axis is unset) — but it is byte-identical, from
+            // the counts alone, to a join that silently matched nothing. Say which
+            // question was asked so a reader can tell them apart.
+            notes.push(format!(
+                "coord answered for all {requested} id(s) and resolved no work-axis status for any of them (every row's axis is unset, or no row matched) — nothing was discounted"
+            ));
+        }
+        Self {
+            since_by_session_id: since_from_body(&whole),
+            finished_at_by_session_id: finished_at_from_body(&whole),
+            rows_by_session_id: rows_from_body(&whole),
+            by_session_id,
+            source: "coord",
+            degraded: !unread.is_empty(),
+            unread,
+            note: notes.join("; "),
+            requested,
+            resolved,
         }
     }
 }
@@ -370,9 +479,10 @@ pub struct SessionStatusSource {
     pub door: &'static str,
     pub requested: usize,
     pub resolved: usize,
-    /// `true` when the work axis could NOT be read. Every process then blocks
-    /// — the verdict is the pre-work-axis one, and this field is how a reader
-    /// tells that apart from "coord said nothing is finished".
+    /// `true` when the work axis could NOT be read for every session asked
+    /// about. Each process of a session that was not read then blocks, and
+    /// this field is how a reader tells that apart from "coord said nothing is
+    /// finished". `source` is `"coord"` when some of them were read.
     pub degraded: bool,
     /// What was seen. Empty on a clean read.
     pub note: String,
@@ -395,6 +505,10 @@ impl From<&StatusFetch> for SessionStatusSource {
 // Pure shaping (the unit-test surface)
 // ---------------------------------------------------------------------------
 
+const BRIDGE_COLUMN_ABSENT: &str =
+    "coord reported sessionBridgeColumnPresent: false — the work-axis join \
+     is not expressible on that database, so no status was observed";
+
 /// Turn a decoded coord body into the map [`crate::session::tracking_health`]
 /// consumes. Pure — no I/O, no clock.
 ///
@@ -404,12 +518,7 @@ impl From<&StatusFetch> for SessionStatusSource {
 /// simply produce no entry, which is UNKNOWN, which blocks.
 fn map_from_body(body: &WireResponse) -> (HashMap<String, SessionWorkStatus>, String) {
     if !body.session_bridge_column_present {
-        return (
-            HashMap::new(),
-            "coord reported sessionBridgeColumnPresent: false — the work-axis join \
-             is not expressible on that database, so no status was observed"
-                .to_string(),
-        );
+        return (HashMap::new(), BRIDGE_COLUMN_ABSENT.to_string());
     }
     let mut out = HashMap::new();
     for (id, row) in &body.statuses {
@@ -546,23 +655,27 @@ fn rows_from_body(body: &WireResponse) -> HashMap<String, ObservedRow> {
         .collect()
 }
 
-/// A clean [`StatusFetch`] built from a raw coord body — the test seam for
-/// consumers that need a real fetch result without the network.
+/// The [`StatusFetch`] of one raw coord body — the test seam for consumers
+/// that need a real fetch result without the network.
 #[cfg(test)]
 pub(crate) fn fetch_from_body_for_test(json: serde_json::Value, requested: usize) -> StatusFetch {
-    let body: WireResponse = serde_json::from_value(json).expect("decode");
-    let (by_session_id, note) = map_from_body(&body);
-    StatusFetch {
-        since_by_session_id: since_from_body(&body),
-        finished_at_by_session_id: finished_at_from_body(&body),
-        rows_by_session_id: rows_from_body(&body),
-        input_truncated: body.input_truncated || requested > MAX_IDS,
-        resolved: by_session_id.len(),
-        by_session_id,
-        source: "coord",
-        degraded: false,
-        note,
-        requested,
+    StatusFetch::from_groups(requested, vec![Group::for_test(&[], json)])
+}
+
+/// The same for the question about exactly these sessions, where it matters
+/// which of them the answer leaves out.
+#[cfg(test)]
+pub(crate) fn fetch_of_ids_for_test(ids: &[&str], json: serde_json::Value) -> StatusFetch {
+    StatusFetch::from_groups(ids.len(), vec![Group::for_test(ids, json)])
+}
+
+#[cfg(test)]
+impl Group {
+    fn for_test(ids: &[&str], json: serde_json::Value) -> Self {
+        Self {
+            ids: ids.iter().map(|id| (*id).to_string()).collect(),
+            answer: Ok(serde_json::from_value(json).expect("decode")),
+        }
     }
 }
 
@@ -599,6 +712,13 @@ fn cached_credential_now() -> Option<(String, String)> {
         .map(|(_, b, j)| (b.clone(), j.clone()))
 }
 
+fn credential_too_late() -> String {
+    format!(
+        "coord work-status: credential resolution timed out after {}s",
+        CREDENTIAL_TIMEOUT.as_secs()
+    )
+}
+
 /// The coord base + device JWT, reused for [`CREDENTIAL_REUSE`].
 async fn cached_credential() -> Result<(String, String), String> {
     if let Some(p) = cached_credential_now() {
@@ -621,12 +741,7 @@ async fn cached_credential() -> Result<(String, String), String> {
                 "coord work-status: credential resolution panicked ({e})"
             ))
         }
-        Err(_) => {
-            return Err(format!(
-                "coord work-status: credential resolution timed out after {}s",
-                CREDENTIAL_TIMEOUT.as_secs()
-            ))
-        }
+        Err(_) => return Err(credential_too_late()),
     };
     *CREDENTIAL
         .lock()
@@ -635,13 +750,14 @@ async fn cached_credential() -> Result<(String, String), String> {
     Ok((base, jwt))
 }
 
-/// One pooled client for every work-status read.
+/// One pooled client for every work-status read. Every read carries a limit of
+/// its own ([`execute_wire`]).
 fn shared_client() -> Result<reqwest::Client, reqwest::Error> {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     if let Some(c) = CLIENT.get() {
         return Ok(c.clone());
     }
-    let c = reqwest::Client::builder().timeout(FETCH_TIMEOUT).build()?;
+    let c = reqwest::Client::builder().build()?;
     Ok(CLIENT.get_or_init(|| c).clone())
 }
 
@@ -658,155 +774,143 @@ fn work_status_url(base: &str, csv: &str) -> String {
     format!("{base}/coord/sessions/work-status?claude_code_session_ids={csv}")
 }
 
-/// Send one work-status request and decode its body. The ONE transport /
-/// status / decode path every read here shares, so the census and the
-/// one-session read cannot disagree about the door. `note_suffix` is appended
-/// to every degraded note (the census's clamp note).
+/// When coord's answer is too late, and how long it had.
+#[derive(Debug, Clone, Copy)]
+struct Limit {
+    until: Instant,
+    length: Duration,
+}
+
+impl Limit {
+    fn from_now(length: Duration) -> Self {
+        Self {
+            until: Instant::now() + length,
+            length,
+        }
+    }
+}
+
+/// Send one work-status request and decode its body, all within `limit`. The
+/// ONE transport / status / decode path every read here shares, so the census
+/// and the one-session read cannot disagree about the door.
 async fn execute_wire(
     client: &reqwest::Client,
     request: reqwest::Request,
-    note_suffix: &str,
+    limit: Limit,
 ) -> Result<WireResponse, String> {
-    let resp = match client.execute(request).await {
-        Ok(r) => r,
-        Err(e) => {
-            let what = if e.is_timeout() {
-                format!("request timed out after {}s", FETCH_TIMEOUT.as_secs())
-            } else {
-                format!("request failed ({e})")
-            };
-            return Err(format!("coord work-status: {what}{note_suffix}"));
+    let answer = async {
+        let resp = client
+            .execute(request)
+            .await
+            .map_err(|e| format!("request failed ({})", e.without_url()))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(format!("HTTP {}", status.as_u16()));
         }
+        resp.json()
+            .await
+            .map_err(|e| format!("undecodable 2xx body ({})", e.without_url()))
     };
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!(
-            "coord work-status: HTTP {}{note_suffix}",
-            status.as_u16()
-        ));
-    }
-    resp.json()
+    // Over the whole answer, so a limit that falls into its text is told as
+    // one and not as a text that cannot be read.
+    tokio::time::timeout_at(limit.until, answer)
         .await
-        .map_err(|e| format!("coord work-status: undecodable 2xx body ({e}){note_suffix}"))
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "coord's answer came too late (not complete after {}s)",
+                limit.length.as_secs()
+            ))
+        })
+        .map_err(|what| format!("coord work-status: {what}"))
 }
 
-/// One raw coord read: the decoded body plus the clamp note, or the note of
-/// whatever degraded it. Shared by [`fetch`] (the work axis) and
-/// [`resolve_coord_rows`] (which row answered) so there is ONE credential /
-/// timeout / decode path for the device census.
-async fn fetch_wire(ids: &[String]) -> Result<(WireResponse, String), String> {
-    let requested = ids.len();
-    let clamped: Vec<&String> = ids.iter().take(MAX_IDS).collect();
-    let clamp_note = if requested > MAX_IDS {
-        format!(
-            "; only the first {MAX_IDS} of {requested} ids were sent (coord's cap) — \
-             the remainder have no status and therefore block"
-        )
-    } else {
-        String::new()
-    };
+/// Some of the ids of one read, and what coord answered for them.
+struct Group {
+    ids: Vec<String>,
+    answer: Result<WireResponse, String>,
+}
 
-    // Reuse the existing device-JWT + coord-base resolution rather than
-    // growing a second auth path. It reads the runner's OWN stored device
-    // token (secure storage, then the OS keychain) — NOT the routinely stale
-    // `~/.qontinui/coord-device-jwt` file — but it neither refreshes nor
-    // validates it, so an expired token surfaces below as an HTTP 401 and
-    // therefore as `degraded`, never as "nothing is finished".
-    //
-    // It is SYNCHRONOUS and can block (file I/O, then a keychain call bounded
-    // at 3 s), so it runs on a blocking thread under its own timeout. See
-    // `CREDENTIAL_TIMEOUT`.
-    let (base, jwt) = match cached_credential().await {
-        Ok(p) => p,
-        Err(e) => return Err(format!("{e}{clamp_note}")),
-    };
-    let client = match shared_client() {
-        Ok(c) => c,
-        Err(e) => {
-            return Err(format!(
-                "coord work-status: client build failed ({e}){clamp_note}"
-            ))
-        }
-    };
+/// Ask about every group side by side, [`GROUPS_AT_ONCE`] of them at most. A
+/// group whose turn does not come within `limit` is too late like a slow one,
+/// so the whole never takes longer than that.
+async fn ask_in_groups(
+    client: &reqwest::Client,
+    groups: Vec<(Vec<String>, Result<reqwest::Request, String>)>,
+    limit: Limit,
+) -> Vec<Group> {
+    futures::stream::iter(groups)
+        .map(|(ids, request)| async move {
+            let answer = match request {
+                Ok(request) => execute_wire(client, request, limit).await,
+                Err(e) => Err(e),
+            };
+            Group { ids, answer }
+        })
+        .buffer_unordered(GROUPS_AT_ONCE)
+        .collect()
+        .await
+}
 
-    let csv = clamped
-        .iter()
-        .map(|s| s.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
-    let request = match client
-        .get(work_status_url(&base, &csv))
-        .bearer_auth(&jwt)
+/// The device census's request about `ids`.
+///
+/// `jwt` is the runner's OWN stored device token (secure storage, then the OS
+/// keychain) — NOT the routinely stale `~/.qontinui/coord-device-jwt` file. It
+/// is neither refreshed nor validated here, so an expired one surfaces as an
+/// HTTP 401 and therefore as `degraded`, never as "nothing is finished".
+fn census_request(
+    client: &reqwest::Client,
+    (base, jwt): &(String, String),
+    ids: &[String],
+) -> Result<reqwest::Request, String> {
+    client
+        .get(work_status_url(base, &ids.join(",")))
+        .bearer_auth(jwt)
         .build()
-    {
-        Ok(r) => r,
-        Err(e) => {
-            return Err(format!(
-                "coord work-status: request build failed ({e}){clamp_note}"
-            ))
-        }
-    };
-    let body = execute_wire(&client, request, &clamp_note).await?;
-    Ok((body, clamp_note))
+        .map_err(|e| {
+            format!(
+                "coord work-status: request build failed ({})",
+                e.without_url()
+            )
+        })
+}
+
+fn no_client(e: reqwest::Error) -> String {
+    format!("coord work-status: client build failed ({e})")
 }
 
 /// Bulk-read the coord work axis for `ids`. **Never fails** — see module docs.
-pub async fn fetch(ids: &[String]) -> StatusFetch {
+/// Takes [`CREDENTIAL_TIMEOUT`] plus `limit` at most, however many they are.
+pub async fn fetch(ids: &[String], limit: Duration) -> StatusFetch {
     if ids.is_empty() {
-        return StatusFetch {
-            by_session_id: HashMap::new(),
-            since_by_session_id: HashMap::new(),
-            finished_at_by_session_id: HashMap::new(),
-            rows_by_session_id: HashMap::new(),
-            input_truncated: false,
-            source: "not_needed",
-            degraded: false,
-            note: String::new(),
-            requested: 0,
-            resolved: 0,
-        };
+        return StatusFetch::not_needed();
     }
+    // Over the wait for another caller's resolution too.
+    let credential = tokio::time::timeout(CREDENTIAL_TIMEOUT, cached_credential()).await;
+    match credential.unwrap_or_else(|_| Err(credential_too_late())) {
+        Ok(credential) => fetch_with(&credential, ids, limit).await,
+        Err(note) => StatusFetch::degraded(ids.len(), note),
+    }
+}
 
-    let requested = ids.len();
-    let (body, clamp_note) = match fetch_wire(ids).await {
-        Ok(x) => x,
-        Err(note) => return StatusFetch::degraded(requested, note),
+/// [`fetch`] once the `(coord base, device JWT)` pair is there.
+async fn fetch_with(credential: &(String, String), ids: &[String], limit: Duration) -> StatusFetch {
+    let client = match shared_client() {
+        Ok(c) => c,
+        Err(e) => return StatusFetch::degraded(ids.len(), no_client(e)),
     };
-
-    let (by_session_id, mut note) = map_from_body(&body);
-    if !body.session_bridge_column_present {
-        // The whole body was discarded — that is a DEGRADED read, not a clean
-        // one that happened to find nothing.
-        return StatusFetch::degraded(requested, format!("{note}{clamp_note}"));
-    }
-    note.push_str(&clamp_note);
-    let resolved = by_session_id.len();
-    if resolved == 0 && note.is_empty() {
-        // coord answered, named no unknown or invalid id, and still resolved
-        // no status for anything we asked about. That is a REAL observation
-        // (every row's work axis is unset) — but it is byte-identical, from
-        // the counts alone, to a join that silently matched nothing. Say which
-        // question was asked so a reader can tell them apart.
-        note = format!(
-            "coord answered for all {requested} id(s) and resolved no work-axis status for any of them (every row's axis is unset, or no row matched) — nothing was discounted"
-        );
-    }
+    let groups = ids
+        .chunks(GROUP_SIZE)
+        .map(|ids| (ids.to_vec(), census_request(&client, credential, ids)))
+        .collect();
+    let answers = ask_in_groups(&client, groups, Limit::from_now(limit)).await;
+    let read = StatusFetch::from_groups(ids.len(), answers);
     debug!(
-        requested,
-        resolved, "restart-readiness: coord work-axis read completed"
+        requested = read.requested,
+        resolved = read.resolved,
+        degraded = read.degraded,
+        "coord work-axis read completed"
     );
-    StatusFetch {
-        since_by_session_id: since_from_body(&body),
-        finished_at_by_session_id: finished_at_from_body(&body),
-        rows_by_session_id: rows_from_body(&body),
-        input_truncated: body.input_truncated || requested > MAX_IDS,
-        by_session_id,
-        source: "coord",
-        degraded: false,
-        note: note.trim_start_matches("; ").to_string(),
-        requested,
-        resolved,
-    }
+    read
 }
 
 // ---------------------------------------------------------------------------
@@ -866,8 +970,14 @@ pub async fn resolve_coord_row(csid: &str) -> RowResolution {
     let Ok(_slot) = RESOLUTION_SLOTS.acquire().await else {
         return RowResolution::Unresolved("resolution semaphore closed".to_string());
     };
-    match fetch_wire(&[csid.to_string()]).await {
-        Ok((body, _)) => resolution_from_body(&body, csid),
+    let answer = async {
+        let credential = cached_credential().await?;
+        let client = shared_client().map_err(no_client)?;
+        let request = census_request(&client, &credential, &[csid.to_string()])?;
+        execute_wire(&client, request, Limit::from_now(FETCH_TIMEOUT)).await
+    };
+    match answer.await {
+        Ok(body) => resolution_from_body(&body, csid),
         Err(note) => RowResolution::Unresolved(note),
     }
 }
@@ -1038,12 +1148,7 @@ async fn tenant_request(
                 "coord work-status: credential resolution panicked ({e})"
             ))
         }
-        Err(_) => {
-            return Err(format!(
-                "coord work-status: credential resolution timed out after {}s",
-                CREDENTIAL_TIMEOUT.as_secs()
-            ))
-        }
+        Err(_) => return Err(credential_too_late()),
     };
     if let Some(authorization) = request.headers().get(reqwest::header::AUTHORIZATION) {
         tenant_credential_store(
@@ -1056,8 +1161,7 @@ async fn tenant_request(
     Ok(request)
 }
 
-/// Read ONE harness session's work axis over the same door, decode path and
-/// timeouts as [`fetch`], under the credential of `target` — the session's own
+/// Read ONE harness session's work axis over the same door and decode path as [`fetch`], under the credential of `target` — the session's own
 /// tenant, decided by the Stop-hook verdict
 /// ([`crate::mcp::continuation_verdict`]). Never errors — see [`OneStatus`].
 pub async fn fetch_one_for(csid: &str, target: PolicyTarget) -> OneStatus {
@@ -1071,53 +1175,52 @@ pub async fn fetch_one_for(csid: &str, target: PolicyTarget) -> OneStatus {
     let id = id.to_string();
     let client = match shared_client() {
         Ok(c) => c,
-        Err(e) => {
-            return OneStatus::Unresolved(format!("coord work-status: client build failed ({e})"))
-        }
+        Err(e) => return OneStatus::Unresolved(no_client(e)),
     };
     let request = match tenant_request(&client, &id, target).await {
         Ok(request) => request,
         Err(note) => return OneStatus::Unresolved(note),
     };
-    match execute_wire(&client, request, "").await {
+    match execute_wire(&client, request, Limit::from_now(FETCH_TIMEOUT)).await {
         Ok(body) => one_status_from_body(&body, &id),
         Err(note) => OneStatus::Unresolved(note),
     }
 }
 
-/// Coord's rows for sessions of ONE tenant, under that tenant's credential. An
-/// id coord has no row for is absent from the answer; an id that is not a UUID
-/// is never sent. `Err` when coord could not be read at all.
-pub async fn fetch_rows_for(
-    ids: &[String],
-    tenant: uuid::Uuid,
-) -> Result<HashMap<String, ObservedRow>, String> {
-    let ids: Vec<String> = ids
-        .iter()
-        .filter_map(|id| uuid::Uuid::parse_str(id.trim()).ok())
-        .map(|id| id.to_string())
-        .collect();
+/// [`fetch`] for sessions of ONE tenant, under that tenant's credential. An id
+/// that is not a UUID is never sent. Takes `limit` at most, the credential
+/// included.
+pub async fn fetch_for_tenant(ids: &[String], tenant: uuid::Uuid, limit: Duration) -> StatusFetch {
+    let is_uuid = |id: &&String| uuid::Uuid::parse_str(id).is_ok();
+    let ids: Vec<String> = ids.iter().filter(is_uuid).cloned().collect();
     if ids.is_empty() {
-        return Ok(HashMap::new());
+        return StatusFetch::not_needed();
     }
-    if ids.len() > MAX_IDS {
-        return Err(format!(
-            "coord work-status: {} ids are more than one request may carry ({MAX_IDS})",
-            ids.len()
-        ));
-    }
-    let client =
-        shared_client().map_err(|e| format!("coord work-status: client build failed ({e})"))?;
+    let limit = Limit::from_now(limit);
+    let client = match shared_client() {
+        Ok(c) => c,
+        Err(e) => return StatusFetch::degraded(ids.len(), no_client(e)),
+    };
     let target = PolicyTarget {
         scope: crate::auth::TenantScope::Owned(tenant),
         tenant: Some(tenant),
     };
-    let request = tenant_request(&client, &ids.join(","), target).await?;
-    let body = execute_wire(&client, request, "").await?;
-    if !body.session_bridge_column_present {
-        return Err("coord reported sessionBridgeColumnPresent: false".to_string());
+    // One after the other: the first resolves the credential the rest reuse.
+    let requests = async {
+        let mut groups = Vec::new();
+        for ids in ids.chunks(GROUP_SIZE) {
+            let request = tenant_request(&client, &ids.join(","), target).await?;
+            groups.push((ids.to_vec(), Ok(request)));
+        }
+        Ok(groups)
+    };
+    let groups = tokio::time::timeout_at(limit.until, requests).await;
+    match groups.unwrap_or_else(|_| Err(credential_too_late())) {
+        Ok(groups) => {
+            StatusFetch::from_groups(ids.len(), ask_in_groups(&client, groups, limit).await)
+        }
+        Err(note) => StatusFetch::degraded(ids.len(), note),
     }
-    Ok(rows_from_body(&body))
 }
 
 // ---------------------------------------------------------------------------
@@ -1683,7 +1786,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_ids_costs_no_coord_traffic() {
-        let f = fetch(&[]).await;
+        let f = fetch(&[], FETCH_TIMEOUT).await;
         assert_eq!(f.source, "not_needed");
         assert!(!f.degraded);
         assert_eq!(f.requested, 0);
@@ -1700,6 +1803,118 @@ mod tests {
         assert_eq!(src.resolved, 0);
         assert_eq!(src.door, DOOR);
         assert!(src.note.contains("timed out"));
+    }
+
+    // ── fetch: groups ────────────────────────────────────────────────────────
+
+    fn session_ids(n: u32) -> Vec<String> {
+        (0..n)
+            .map(|i| format!("00000000-0000-7000-8000-{i:012}"))
+            .collect()
+    }
+
+    /// A coord that reads every session as finished, and never answers a
+    /// question about one of `never`.
+    async fn coord_that_never_answers_for(
+        never: Vec<String>,
+    ) -> (
+        (String, String),
+        std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    ) {
+        let asked: std::sync::Arc<std::sync::Mutex<Vec<usize>>> = Default::default();
+        let seen = asked.clone();
+        let answer =
+            move |axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>| {
+                let (never, seen) = (never.clone(), seen.clone());
+                async move {
+                    let ids: Vec<&str> = q["claude_code_session_ids"].split(',').collect();
+                    seen.lock().unwrap().push(ids.len());
+                    if ids.iter().any(|id| never.iter().any(|n| n == id)) {
+                        std::future::pending::<()>().await;
+                    }
+                    let statuses: serde_json::Map<String, Value> = ids
+                        .iter()
+                        .map(|id| ((*id).to_string(), row(0, json!("finished"), Value::Null)))
+                        .collect();
+                    axum::Json(json!({
+                        "statuses": statuses, "unknown": [], "invalid": [], "accepted": ids.len(),
+                        "input_truncated": false, "sessionBridgeColumnPresent": true
+                    }))
+                }
+            };
+        let app =
+            axum::Router::new().route("/coord/sessions/work-status", axum::routing::get(answer));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        ((base, "not-a-credential".to_string()), asked)
+    }
+
+    /// More sessions than one request of coord may carry (500), one group of
+    /// which coord never answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_group_of_sessions_leaves_the_other_groups_read() {
+        let ids = session_ids(510);
+        let slow = &ids[..GROUP_SIZE];
+        let (credential, asked) = coord_that_never_answers_for(vec![slow[7].clone()]).await;
+
+        let limit = Duration::from_secs(5);
+        let began = std::time::Instant::now();
+        let read = fetch_with(&credential, &ids, limit).await;
+        assert!(
+            began.elapsed() >= limit,
+            "the slow group had its whole limit"
+        );
+
+        let mut asked = asked.lock().unwrap().clone();
+        asked.sort_unstable();
+        assert_eq!(asked.iter().sum::<usize>(), ids.len());
+        assert_eq!((asked[0], *asked.last().unwrap()), (10, GROUP_SIZE));
+
+        for id in slow {
+            assert!(read.is_unread(id), "{id}");
+            // No word at all, so it blocks a restart.
+            assert_eq!(read.by_session_id.get(id), None, "{id}");
+        }
+        for id in &ids[GROUP_SIZE..] {
+            assert!(!read.is_unread(id), "{id}");
+            assert_eq!(
+                read.by_session_id.get(id),
+                Some(&SessionWorkStatus::Finished),
+                "{id}"
+            );
+        }
+        assert_eq!((read.requested, read.resolved), (510, 460));
+        assert!(read.degraded);
+        assert_eq!(read.source, "coord");
+        assert!(read.note.starts_with("50 of 510 id(s)"), "{}", read.note);
+        assert!(read.note.contains("too late"), "{}", read.note);
+    }
+
+    /// Coord begins its answer and does not end it in time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_limit_that_falls_into_the_answers_text_is_told_as_too_late() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let (begun, was_begun) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0u8; 4096]).await.unwrap();
+            let begins =
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 900\r\n\r\n{";
+            socket.write_all(begins).await.unwrap();
+            socket.flush().await.unwrap();
+            begun.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        let ids = session_ids(1);
+        let credential = (base, "not-a-credential".to_string());
+        let read = fetch_with(&credential, &ids, Duration::from_secs(3)).await;
+        was_begun.await.expect("the answer had begun");
+        assert!(read.is_unread(&ids[0]));
+        assert!(read.note.contains("too late"), "{}", read.note);
+        assert!(!read.note.contains("undecodable"), "{}", read.note);
     }
 
     // ── fetch_one_for: the session's tenant (plan 2026-11-13-runner-stop-hook-…) ──

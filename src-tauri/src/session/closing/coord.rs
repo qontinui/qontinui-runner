@@ -13,7 +13,8 @@ use super::standing::{Row, Status};
 use super::Here;
 use crate::auth::TenantScope;
 use crate::mcp::session_work_status::{
-    fetch, fetch_rows_for, ObservedRow, OperatorQuestion, StatusFetch, WaitingMessages,
+    fetch, fetch_for_tenant, ObservedRow, OperatorQuestion, StatusFetch, WaitingMessages,
+    BACKGROUND_FETCH_TIMEOUT,
 };
 use crate::session::session_lifecycle_store::TerminalSessionRecord;
 use crate::session::tracking_health::SessionWorkStatus;
@@ -89,15 +90,15 @@ pub(super) fn scope_of(tenant: Option<Uuid>) -> TenantScope {
     }
 }
 
-/// Coord's row of every session in `asked`, with at most one request for the
-/// default organisation and one for every other.
+/// Coord's row of every session in `asked`. Asks the default organisation first
+/// and then the others side by side, so it takes 22 seconds at most.
 pub(super) async fn rows(asked: &[(String, TenantScope)]) -> HashMap<String, SessionRow> {
     let ids: Vec<String> = asked.iter().map(|(id, _)| id.clone()).collect();
-    let first = fetch(&ids).await;
+    let first = fetch(&ids, BACKGROUND_FETCH_TIMEOUT).await;
     let mut others: HashMap<Uuid, Vec<String>> = HashMap::new();
     let mut rows: HashMap<String, SessionRow> = HashMap::new();
     for (id, tenant) in asked {
-        let row = under_the_default(&first, id);
+        let row = row_in(&first, id);
         // Without a row there it may be another organisation's session.
         if let (Read::Known(None), TenantScope::Owned(tenant)) = (&row, tenant) {
             others.entry(*tenant).or_default().push(id.clone());
@@ -112,25 +113,22 @@ pub(super) async fn rows(asked: &[(String, TenantScope)]) -> HashMap<String, Ses
     let default = crate::auth::default_binding_tenant();
     others.retain(|tenant, _| Some(*tenant) != default);
     let answers = others.into_iter().map(|(tenant, ids)| async move {
-        let answer = fetch_rows_for(&ids, tenant).await;
+        let answer = fetch_for_tenant(&ids, tenant, BACKGROUND_FETCH_TIMEOUT).await;
         (ids, answer)
     });
     for (ids, answer) in futures::future::join_all(answers).await {
         for id in ids {
-            let row = match &answer {
-                Ok(found) => Read::Known(found.get(&id).cloned()),
-                Err(_) => Read::Unread,
-            };
+            let row = row_in(&answer, &id);
             rows.insert(id, row);
         }
     }
     rows
 }
 
-fn under_the_default(answer: &StatusFetch, id: &str) -> SessionRow {
+fn row_in(answer: &StatusFetch, id: &str) -> SessionRow {
     match answer.rows_by_session_id.get(id) {
         Some(row) => Read::Known(Some(row.clone())),
-        None if answer.degraded || answer.input_truncated => Read::Unread,
+        None if answer.is_unread(id) => Read::Unread,
         None => Read::Known(None),
     }
 }
@@ -204,7 +202,9 @@ pub(super) fn messages(row: &SessionRow) -> Read<Option<(u64, &str)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::session_work_status::{degraded_fetch_for_test, fetch_from_body_for_test};
+    use crate::mcp::session_work_status::{
+        degraded_fetch_for_test, fetch_from_body_for_test, fetch_of_ids_for_test,
+    };
     use serde_json::json;
 
     fn row(status: &str, question: OperatorQuestion) -> ObservedRow {
@@ -223,20 +223,14 @@ mod tests {
             "sessionBridgeColumnPresent": true
         });
         let read = fetch_from_body_for_test(body.clone(), 2);
-        assert!(matches!(
-            under_the_default(&read, "a"),
-            Read::Known(Some(_))
-        ));
-        assert_eq!(under_the_default(&read, "b"), Read::Known(None));
+        assert!(matches!(row_in(&read, "a"), Read::Known(Some(_))));
+        assert_eq!(row_in(&read, "b"), Read::Known(None));
 
         let mut cut = body;
         cut["input_truncated"] = json!(true);
-        let cut = fetch_from_body_for_test(cut, 2);
-        assert_eq!(under_the_default(&cut, "b"), Read::Unread);
-        assert_eq!(
-            under_the_default(&degraded_fetch_for_test("down"), "a"),
-            Read::Unread
-        );
+        let cut = fetch_of_ids_for_test(&["a", "b"], cut);
+        assert_eq!(row_in(&cut, "b"), Read::Unread);
+        assert_eq!(row_in(&degraded_fetch_for_test("down"), "a"), Read::Unread);
     }
 
     #[test]

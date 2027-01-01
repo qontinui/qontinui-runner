@@ -55,7 +55,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::mcp::session_work_status::StatusFetch;
+use crate::mcp::session_work_status::{self, StatusFetch};
 use crate::session::claude_activity;
 use crate::session::session_lifecycle_store::TerminalSessionRecord;
 use crate::session::tracking_health::{
@@ -272,7 +272,7 @@ pub async fn fresh_pass(
                 .collect()
         });
     let status_fetch: StatusFetch = match &open_ids {
-        Some(ids) => crate::mcp::session_work_status::fetch(ids).await,
+        Some(ids) => session_work_status::fetch(ids, session_work_status::FETCH_TIMEOUT).await,
         // An unresolvable store is NOT "there was nothing to ask about" — it is
         // an axis that could not be consulted at all.
         None => StatusFetch::store_unavailable(),

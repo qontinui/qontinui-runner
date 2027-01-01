@@ -1045,7 +1045,10 @@ async fn get_session(
         store.as_ref().map(|s| s.inner().as_ref()),
         port,
         &id,
-        |id| async move { crate::mcp::session_work_status::fetch(&[id]).await },
+        |id| async move {
+            use crate::mcp::session_work_status::{fetch, FETCH_TIMEOUT};
+            fetch(&[id], FETCH_TIMEOUT).await
+        },
     )
     .await
 }
