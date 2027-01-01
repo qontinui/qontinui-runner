@@ -2649,6 +2649,19 @@ mod tests {
         // This test is about the Stop flag; the guard's dial has its own.
         let guard = crate::mcp::fleet_policy_poller::command_safety::pin_for_test();
         guard.set(crate::mcp::fleet_policy_poller::command_safety::CommandSafetyRewriteLevel::Off);
+        // The lifecycle Stop event is an http hook in both variants; only the
+        // turn-end COMMAND follows the flag.
+        let stop_commands = |carrier: &Path| {
+            let v: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(carrier).unwrap()).unwrap();
+            v["hooks"]["Stop"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|block| block["hooks"].as_array().unwrap())
+                .filter(|hook| hook["type"] == "command")
+                .count()
+        };
 
         let dark_dir = tempfile::tempdir().unwrap();
         std::env::remove_var(FLAG_ENV);
@@ -2658,9 +2671,7 @@ mod tests {
             settings_file_name(StopHookRegistration::Omitted, LifecycleHooks::from_env()),
             "the DEFAULT posture delivers the no-Stop settings file"
         );
-        let v: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&dark).unwrap()).unwrap();
-        assert!(!v["hooks"].as_object().unwrap().contains_key("Stop"));
+        assert_eq!(stop_commands(&dark), 0);
 
         let armed_dir = tempfile::tempdir().unwrap();
         std::env::set_var(FLAG_ENV, "observe");
@@ -2670,6 +2681,7 @@ mod tests {
             settings_file_name(StopHookRegistration::Registered, LifecycleHooks::from_env()),
             "an armed flag delivers the Stop-registering settings file"
         );
+        assert_eq!(stop_commands(&armed), 1);
     }
 
     /// ARMING (Phase 82; black box through the production entry point, so it
