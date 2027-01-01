@@ -1673,13 +1673,26 @@ mod tests {
 
     #[test]
     fn refining_moves_the_pace_and_never_the_exhausted_verdict() {
-        let dir = "/test/config/refined";
-        refine_account_usage(dir, 1.0, 0.1);
-        assert!(!account_known_exhausted(dir), "nothing measured it yet");
-        record_account_usage(&[(dir.to_string(), 0.2, Some(-0.3), Some(0.5), true)]);
-        refine_account_usage(dir, 0.4, 0.6);
-        assert_eq!(usage_rank_highest_expected(dir), Some(0.6));
-        assert!(account_known_exhausted(dir));
+        let usable = "/test/config/refined_usable";
+        refine_account_usage(usable, 0.4, 0.6);
+        assert_eq!(
+            usage_rank_highest_expected(usable),
+            None,
+            "an account no probe measured stays unmeasured"
+        );
+        record_account_usage(&[(usable.to_string(), 0.2, Some(-0.3), Some(0.5), false)]);
+        refine_account_usage(usable, 0.4, 0.6);
+        assert_eq!(usage_rank_highest_expected(usable), Some(0.6));
+        refine_account_usage(usable, 1.0, 0.6);
+        assert!(!account_known_exhausted(usable), "only a probe exhausts");
+
+        // An exhausted account stays exhausted, and so unranked, however good
+        // the refined pace looks.
+        let exhausted = "/test/config/refined_exhausted";
+        record_account_usage(&[(exhausted.to_string(), 1.0, Some(0.5), Some(0.5), true)]);
+        refine_account_usage(exhausted, 0.4, 0.6);
+        assert!(account_known_exhausted(exhausted));
+        assert_eq!(usage_rank_highest_expected(exhausted), None);
     }
 
     #[test]

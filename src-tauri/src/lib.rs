@@ -226,7 +226,7 @@ pub mod peer_user_guard;
 
 // What a lifecycle hook payload means and whether hooks reach the runner at
 // all (plan `2026-09-20-terminal-session-state-comes-from-events-not-screen-scraping`,
-// Phases 3 and 4). In the LIB so `tests/claude_event_fixtures.rs` drives the
+// Phases 3 and 4). In the LIB so `runner-repo-tests/tests/claude_event_fixtures.rs` drives the
 // projection the route runs.
 pub mod lifecycle_hook;
 

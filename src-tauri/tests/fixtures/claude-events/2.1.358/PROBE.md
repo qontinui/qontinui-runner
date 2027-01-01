@@ -5,7 +5,7 @@ Phase 1. Probed 2026-12-27 on Windows 11 (`claude --version` =
 `2.1.358 (Claude Code)`), `--model haiku`, outside any qontinui runner.
 
 The `*.json` files beside this one are type skeletons, never values;
-`tests/claude_event_fixtures.rs` enforces that. **UNKNOWN always carries the
+`runner-repo-tests/tests/claude_event_fixtures.rs` enforces that. **UNKNOWN always carries the
 reason it could not be answered.** The 2.1.285 answers next door cover the
 statusLine questions, which are closed: no statusLine is registered.
 

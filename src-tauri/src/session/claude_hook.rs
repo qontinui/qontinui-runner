@@ -2542,7 +2542,7 @@ mod tests {
         let dark = materialize(dark_dir.path()).unwrap();
         assert_eq!(
             dark.file_name().unwrap().to_string_lossy(),
-            HOOK_SETTINGS_NAME_NOSTOP,
+            settings_file_name(StopHookRegistration::Omitted, LifecycleHooks::from_env()),
             "the DEFAULT posture delivers the no-Stop settings file"
         );
         let v: serde_json::Value =
@@ -2554,7 +2554,7 @@ mod tests {
         let armed = materialize(armed_dir.path()).unwrap();
         assert_eq!(
             armed.file_name().unwrap().to_string_lossy(),
-            HOOK_SETTINGS_NAME,
+            settings_file_name(StopHookRegistration::Registered, LifecycleHooks::from_env()),
             "an armed flag delivers the Stop-registering settings file"
         );
     }
@@ -2562,13 +2562,17 @@ mod tests {
     /// ARMING (Phase 82; black box through the production entry point, so it
     /// builds against the base): whatever the Stop-hook flag says, the carrier
     /// [`materialize`] hands every spawn turns Claude Code's auto-updater off
-    /// (`env.DISABLE_AUTOUPDATER = "1"`) and registers only command hooks —
-    /// this build serves no lifecycle route, so it writes no http hook.
+    /// (`env.DISABLE_AUTOUPDATER = "1"`), and its only http hooks POST to this
+    /// runner's own lifecycle route on loopback.
     #[test]
     fn every_spawned_session_carrier_turns_the_auto_updater_off() {
         use crate::mcp::continuation_verdict::FLAG_ENV;
         let _lock = crate::test_env::env_lock();
         let _restore = crate::test_env::EnvVarRestore::capture(&[FLAG_ENV]);
+        let route = format!(
+            "http://127.0.0.1:{}/lifecycle/hook/",
+            crate::terminal::spawn_seam_api_port()
+        );
         for flag in [None, Some("observe")] {
             match flag {
                 Some(value) => std::env::set_var(FLAG_ENV, value),
@@ -2582,7 +2586,12 @@ mod tests {
             for blocks in v["hooks"].as_object().unwrap().values() {
                 for block in blocks.as_array().unwrap() {
                     for entry in block["hooks"].as_array().unwrap() {
-                        assert_eq!(entry["type"], "command", "{flag:?}: {entry}");
+                        if entry["type"] == "http" {
+                            let url = entry["url"].as_str().unwrap();
+                            assert!(url.starts_with(&route), "{flag:?}: {url}");
+                        } else {
+                            assert_eq!(entry["type"], "command", "{flag:?}: {entry}");
+                        }
                     }
                 }
             }
