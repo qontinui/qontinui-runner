@@ -465,6 +465,145 @@ async fn a_held_sessions_own_keepalive_is_not_serving_evidence() {
     assert_eq!(kinds(&pending_of(&outbox, s)), vec!["finished"]);
 }
 
+/// The session's own 503 arrives before its keep-alive is sent, which happens
+/// whenever the other chains fill every slot: the sign of life still goes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_sessions_own_503_does_not_stop_its_keepalive() {
+    let held = Uuid::new_v4();
+    let in_time = Arc::new(tokio::sync::Semaphore::new(0));
+    let finish_status = Arc::new(std::sync::atomic::AtomicU16::new(200));
+
+    // Every row of another session is answered only after the held session's
+    // keep-alive, so the held session's finish is the first to come back and
+    // the keep-alive takes the slot it leaves.
+    let answer = {
+        let (in_time, finish_status) = (in_time.clone(), finish_status.clone());
+        move |AxumPath(id): AxumPath<Uuid>, Json(body): Json<JsonValue>| {
+            let (in_time, finish_status) = (in_time.clone(), finish_status.clone());
+            async move {
+                let mut status = 200;
+                if id != held {
+                    in_time.acquire().await.unwrap().forget();
+                } else if body["heartbeat"] == true {
+                    in_time.add_permits(MAX_CONCURRENT_PUSH_CHAINS);
+                } else {
+                    status = finish_status.load(Ordering::SeqCst);
+                }
+                (
+                    AxumStatus::from_u16(status).unwrap(),
+                    Json(json!({ "id": id, "session_status": "working" })),
+                )
+            }
+        }
+    };
+    let app = Router::new().route("/sessions/{id}", patch(answer));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let outbox = build_outbox(dir.path());
+    let coord = CoordSync::new_for_test(
+        outbox.clone(),
+        base,
+        Duration::from_secs(3600),
+        Duration::from_secs(3600),
+    );
+    let mut state = DrainState::default();
+    queue_finish(&outbox, held, "csid-own-503", 42);
+    drain_tick(&coord.inner, &mut state).await;
+    assert!(
+        state.retry[&held].unconfirmed_finish.is_some(),
+        "keep-alive is on"
+    );
+
+    finish_status.store(503, Ordering::SeqCst);
+    let machine = Uuid::from_u128(0xeb2155ed_4152_4a91_be82_5d4346f717fc);
+    for _ in 1..MAX_CONCURRENT_PUSH_CHAINS {
+        let other = Uuid::new_v4();
+        outbox
+            .record(
+                machine,
+                other,
+                SessionEventKind::StateChange,
+                json!({ "id": other, "state": "active" }),
+            )
+            .unwrap();
+    }
+    outbox
+        .record(
+            machine,
+            held,
+            SessionEventKind::Heartbeat,
+            json!({ "id": held }),
+        )
+        .unwrap();
+    retry_now(&mut state, held);
+    let tick = drain_tick(&coord.inner, &mut state);
+    tokio::time::timeout(Duration::from_secs(20), tick)
+        .await
+        .expect("the keep-alive was never sent, so nobody else was answered");
+
+    assert_eq!(kinds(&pending_of(&outbox, held)), vec!["finished"]);
+    assert_eq!(state.retry[&held].failures, 2, "the 503 was this tick's");
+}
+
+/// A keep-alive runs on past its own session's failure and past nothing else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_outage_stops_a_keepalive_too() {
+    let (held, other) = (Uuid::new_v4(), Uuid::new_v4());
+    for (what, failures, goes_out) in [
+        ("its own 503", vec![(held, Some(503))], true),
+        (
+            "its own 503s",
+            vec![(held, Some(503)), (held, Some(502))],
+            true,
+        ),
+        ("coord was not reached", vec![(held, None)], false),
+        ("another session failed", vec![(other, Some(503))], false),
+        (
+            "both failed",
+            vec![(held, Some(503)), (other, Some(503))],
+            false,
+        ),
+        (
+            "its own 503, then coord was not reached",
+            vec![(held, Some(503)), (held, None)],
+            false,
+        ),
+    ] {
+        let (_d, outbox, coord, rec, _acks) = finish_rig(None).await;
+        outbox
+            .record(
+                Uuid::new_v4(),
+                held,
+                SessionEventKind::Heartbeat,
+                json!({ "id": held }),
+            )
+            .unwrap();
+        let abort = Arc::new(TickAbort::default());
+        for (session, status) in failures {
+            abort.trip(session, status);
+        }
+        let chain = outbox.pending().unwrap();
+        let push = |keepalive| {
+            push_chain(
+                coord.inner.clone(),
+                chain.clone(),
+                HashMap::new(),
+                abort.clone(),
+                true,
+                keepalive,
+            )
+        };
+        assert!(push(false).await.aborted, "{what}: an ordinary chain stops");
+        assert_eq!(rec.lock().await.patches.len(), 0, "{what}");
+        assert_eq!(push(true).await.aborted, !goes_out, "{what}");
+        let sent = rec.lock().await.patches.len();
+        assert_eq!(sent, usize::from(goes_out), "{what}");
+    }
+}
+
 /// Final review 3: once the recorded unconfirmed finish is no longer the row
 /// blocking the session, its record is cleared — so the keep-alive turns off
 /// and no stale count or age carries over.
