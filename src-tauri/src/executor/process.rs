@@ -238,31 +238,10 @@ impl ProcessManager {
         let script_name = &self.script_name;
 
         let possible_paths = vec![
-            // Based on executable location (most reliable - works with supervisor)
-            // Binary is at: qontinui-runner/src-tauri/target/debug/qontinui-runner.exe
-            // Script is at: qontinui-runner/python-bridge/qontinui_executor.py
-            std::env::current_exe().ok().and_then(|p| {
-                // Go up from binary to target/debug or target/release
-                p.parent() // target/debug/
-                    .and_then(|p| p.parent()) // target/
-                    .and_then(|p| p.parent()) // src-tauri/
-                    .and_then(|p| p.parent()) // qontinui-runner/
-                    .map(|p| p.join("python-bridge").join(script_name))
-            }),
-            // When running from src-tauri/target/debug or release
-            std::env::current_dir().ok().and_then(|p| {
-                if p.ends_with("debug") || p.ends_with("release") {
-                    p.parent()
-                        .and_then(|p| p.parent())
-                        .and_then(|p| p.parent())
-                        .map(|p| p.join("python-bridge").join(script_name))
-                } else if p.ends_with("src-tauri") {
-                    p.parent()
-                        .map(|p| p.join("python-bridge").join(script_name))
-                } else {
-                    None
-                }
-            }),
+            // The checkout the executable sits in (works with the supervisor)
+            crate::bundled_resources::checkout_file(
+                &std::path::Path::new("python-bridge").join(script_name),
+            ),
             // When running from qontinui-runner directory
             std::env::current_dir()
                 .ok()
