@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use qontinui_runner_lib::looping_agent::turn_ending::UnreadReason;
+use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 use session_lifecycle::closing::tell::Ended;
 use session_lifecycle::closing::{Ms, MINUTE};
 use tauri::Manager;
@@ -63,6 +64,14 @@ pub(super) struct Gone {
 fn the_list(here: &Here) -> Option<Arc<SessionOrgStore>> {
     let store = here.app.try_state::<Arc<SessionOrgStore>>()?;
     Some(store.inner().clone())
+}
+
+/// The list, to name a session from it. `None`: it could not be read.
+pub(super) async fn read(here: &Here) -> Option<ClosedSessions> {
+    let list = the_list(here)?;
+    // Blocks while somebody writes the list.
+    let read = spawn_blocking_tracked(move || list.closed_sessions()).await;
+    read.ok().flatten()
 }
 
 /// Put every finished session on the list that is not there and has no tab any

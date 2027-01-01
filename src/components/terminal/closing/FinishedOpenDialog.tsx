@@ -8,6 +8,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
 import { placeOf, returnFocusTo, type Place } from "@/lib/focusReturn";
 import { sessionOrgControlAttrs } from "../sessionOrgControls";
+import { ClosingPause, type ReopenDoor } from "./ClosingPause";
 import { closeOrders, isOver, useCloseOrders, type CloseOrders } from "./closeOrders";
 import {
   isKept,
@@ -18,18 +19,19 @@ import {
 } from "./closingList";
 import { closingList } from "./closingStore";
 import { FinishedOpenRow } from "./FinishedOpenRow";
-import { openTabs, type OpenTab } from "./openTabs";
-import { clockTime, closingIsPaused, counted } from "./pageWords";
+import { countOpen, openTabs, type OpenTab } from "./openTabs";
+import { clockTime, counted } from "./pageWords";
+import { afterTheOrder, pauseOrders, usePauseOrders } from "./pauseOrders";
+import { isPaused, pausedHere } from "./pauseWords";
 import { useReadState, type ReadState } from "./readStore";
 import { useMinuteClock } from "./useMinuteClock";
 
 const THIS_COMPUTER = "this computer";
 
 /** Whether tabs close by themselves here, and if not, who changes that. */
-function howItCloses({ closing, hostname }: ClosingList, now: number): string {
-  if (closing.state === "paused") {
-    return closingIsPaused(hostname ?? THIS_COMPUTER, closing, now);
-  }
+function howItCloses(list: ClosingList, now: number): string {
+  const { closing, hostname } = list;
+  if (isPaused(closing)) return pausedHere(hostname ?? THIS_COMPUTER, list, now);
   const stopped = whyNotByItself(closing);
   return stopped === null
     ? "A finished session closes by itself as soon as nothing holds its tab any more."
@@ -122,11 +124,19 @@ function useFocusStaysInList() {
 interface FinishedOpenDialogProps {
   pages: readonly { id: string; name: string }[];
   onGoToTab: (row: ClosingRow) => void;
+  /** The window's way to open a closed session again. */
+  closed: ReopenDoor;
   onDismiss: () => void;
 }
 
-export function FinishedOpenDialog({ pages, onGoToTab, onDismiss }: FinishedOpenDialogProps) {
-  const read = useReadState(closingList);
+export function FinishedOpenDialog({
+  pages,
+  onGoToTab,
+  closed,
+  onDismiss,
+}: FinishedOpenDialogProps) {
+  const ordered = usePauseOrders();
+  const read = afterTheOrder(useReadState(closingList), ordered);
   const orders = useCloseOrders();
   const now = useMinuteClock();
   const [asked, setAsked] = useState<ClosingRow | null>(null);
@@ -149,7 +159,15 @@ export function FinishedOpenDialog({ pages, onGoToTab, onDismiss }: FinishedOpen
 
   const dismiss = () => {
     closeOrders.forgetSettled();
+    pauseOrders.forgetSaid();
     onDismiss();
+  };
+
+  /** The tab takes the keyboard, not the one who had it before. */
+  const leaveFor = (goThere: () => void) => {
+    before.current = [];
+    dismiss();
+    goThere();
   };
 
   return (
@@ -189,6 +207,15 @@ export function FinishedOpenDialog({ pages, onGoToTab, onDismiss }: FinishedOpen
           <Dialog.Description className="px-3 pt-2 text-[11px] text-[#a9b1d6]">
             {list === null ? "" : howItCloses(list, now)}
           </Dialog.Description>
+          {list !== null && (
+            <ClosingPause
+              list={list}
+              orders={ordered}
+              waiting={list.rows === null ? list.finishedOpen : countOpen(tabs, list.closing).open}
+              door={{ ...closed, goToTab: (entry) => leaveFor(() => closed.goToTab(entry)) }}
+              now={now}
+            />
+          )}
           <p role="status" className="sr-only">
             {lastOutcome(tabs, orders)}
           </p>
@@ -209,12 +236,7 @@ export function FinishedOpenDialog({ pages, onGoToTab, onDismiss }: FinishedOpen
                   asked={asked?.terminalId === tab.row.terminalId ? asked : null}
                   onAsk={setAsked}
                   onClose={(row, how) => void closeOrders.give(row, how)}
-                  onGoToTab={(row) => {
-                    // The tab takes the keyboard, not the one who had it before.
-                    before.current = [];
-                    dismiss();
-                    onGoToTab(row);
-                  }}
+                  onGoToTab={(row) => leaveFor(() => onGoToTab(row))}
                 />
               ))}
             </ul>

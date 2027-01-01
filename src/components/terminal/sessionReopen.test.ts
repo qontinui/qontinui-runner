@@ -230,6 +230,7 @@ describe("reopenClosedSession", () => {
     ({
       resume: vi.fn(async () => outcome),
       resumeRecorded: vi.fn(async () => outcome),
+      whyNoTab: vi.fn((): string | null => null),
       folderOf: vi.fn((): string | null => FOLDER),
       folderIsGone: vi.fn(async () => false),
       focus: vi.fn(),
@@ -295,7 +296,7 @@ describe("reopenClosedSession", () => {
       const fx = { ...effects("resumed"), folderIsGone: vi.fn(async () => true) };
       expect(await reopenClosedSession(recorded("a"), where, store, fx)).toEqual({
         state: "not-done",
-        detail: `not reopened: the folder it ran in is gone: ${FOLDER}`,
+        detail: `not reopened: the folder ${FOLDER} no longer exists, so nothing was started in it`,
       });
       expect(fx.folderIsGone).toHaveBeenCalledWith(FOLDER);
       expect(fx.resume).not.toHaveBeenCalled();

@@ -1561,7 +1561,7 @@
     {
       "id": "session-org-finished-open",
       "name": "Finished Sessions Still Open (Panel Line)",
-      "description": "One line above the session list says how many finished sessions still have their tab open and how many of them need a person (`data-tone` = `asks` / `held` / `quiet`). A session that closes by itself is nobody's task, so the line about it is quiet. The runner alone decides what holds a tab (`GET /sessions/closing`); a list that could not be read is said as such, without Show them. Conditional state: a finished session is still open on this computer, or the list of them could not be read.",
+      "description": "One line above the session list says how many finished sessions still have their tab open and how many of them need a person (`data-tone` = `asks` / `held` / `quiet`). A session that closes by itself is nobody's task, so the line about it is quiet. The runner alone decides what holds a tab (`GET /sessions/closing`); a list that could not be read is said as such, without Show them. While closing is paused the line says so instead, always as `asks`, also when no finished session is open, and the button reads See it. Conditional state: a finished session is still open on this computer, closing is paused, or the list of them could not be read.",
       "isInitial": false,
       "assertions": [
         {
@@ -1606,7 +1606,7 @@
     {
       "id": "session-org-finished-open-list",
       "name": "Finished Sessions Still Open (List)",
-      "description": "A dialog with one line for each finished session whose tab is still open: what holds it, since when, who ends that, and when it closes by itself. A line carries `data-decision` (the runner's `wait`, `list` or `close`) and, after an order to close it, `data-order` (`closing`, `closed`, `gone`, `outlived`, `not_closed`, `left_alone` or `unknown`); only the runner's own word is shown as closed. Close (`terminal.session-org.finished-open.close-<terminalId>`, destructive) is there when nothing holds the tab. Close anyway (`….close-anyway-<terminalId>`, read) only names what would end with the tab; Close the tab (`….close-confirm-<terminalId>`, destructive) then sends it. Conditional state: Show them was pressed in the panel or in the line above the terminals.",
+      "description": "A dialog with one line for each finished session whose tab is still open: what holds it, since when, who ends that, and when it closes by itself. A line carries `data-decision` (the runner's `wait`, `list` or `close`) and, after an order to close it, `data-order` (`closing`, `closed`, `gone`, `outlived`, `not_closed`, `left_alone` or `unknown`); only the runner's own word is shown as closed. Close (`terminal.session-org.finished-open.close-<terminalId>`, destructive) is there when nothing holds the tab. Close anyway (`….close-anyway-<terminalId>`, read) only names what would end with the tab; Close the tab (`….close-confirm-<terminalId>`, destructive) then sends it. While closing is paused a block stands above the lines (`….pause`): each tab that was closed with work left, with Open it again (`….reopen-<claudeSessionId>`, write; Go to its tab once it runs again), and Let closing go on (`….let-go-on`, write), which covers only the closes shown. Conditional state: Show them was pressed in the panel or in the line above the terminals.",
       "isInitial": false,
       "assertions": [
         {

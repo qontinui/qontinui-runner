@@ -12,14 +12,16 @@ import type { ClosingList } from "./closingList";
 import { closingList } from "./closingStore";
 import { countOpen, openTabs } from "./openTabs";
 import { counted } from "./pageWords";
+import { afterTheOrder, usePauseOrders } from "./pauseOrders";
+import { isPaused, pausedLine } from "./pauseWords";
 import { useReadState, type ReadState } from "./readStore";
 import { useMinuteClock } from "./useMinuteClock";
 
 export interface BannerLine {
   text: string;
   tone: "asks" | "held" | "quiet";
-  /** False when there is nothing to list. */
-  canShow: boolean;
+  /** The button that opens the list. Null when there is nothing to list. */
+  button: "Show them" | "See it" | null;
 }
 
 /** Null when there is nothing to say. A failed read is not "none". */
@@ -33,10 +35,14 @@ export function bannerLine(
     return {
       text: "Which finished sessions are still open could not be read.",
       tone: "quiet",
-      canShow: false,
+      button: null,
     };
   }
   const { closing, finishedOpen, rows } = read.value;
+  // Also when none is open: the tab that was closed is what to look at.
+  if (isPaused(closing)) {
+    return { text: pausedLine(read.value, now), tone: "asks", button: "See it" };
+  }
   const { open, held, needPerson } =
     rows === null
       ? { open: finishedOpen, held: finishedOpen, needPerson: 0 }
@@ -47,14 +53,14 @@ export function bannerLine(
     return {
       text: `${sessions} ${open === 1 ? "closes by itself" : "close by themselves"}`,
       tone: "quiet",
-      canShow: true,
+      button: "Show them",
     };
   }
   const need = needPerson === 0 ? "" : `, ${needPerson} ${needPerson === 1 ? "needs" : "need"} you`;
   return {
     text: `${sessions} ${open === 1 ? "is" : "are"} still open${need}`,
     tone: needPerson > 0 ? "asks" : "held",
-    canShow: true,
+    button: "Show them",
   };
 }
 
@@ -65,7 +71,8 @@ const TONE: Record<BannerLine["tone"], string> = {
 };
 
 export function FinishedOpenBanner({ onShow }: { onShow: () => void }) {
-  const line = bannerLine(useReadState(closingList), useCloseOrders(), useMinuteClock());
+  const read = afterTheOrder(useReadState(closingList), usePauseOrders());
+  const line = bannerLine(read, useCloseOrders(), useMinuteClock());
   if (line === null) return null;
   const Icon = line.tone === "asks" ? AlertTriangle : CheckCircle2;
   return (
@@ -74,19 +81,26 @@ export function FinishedOpenBanner({ onShow }: { onShow: () => void }) {
       data-tone={line.tone}
       className={`flex items-center gap-2 px-3 py-1 text-[10px] border-b border-[#2a2d3d] ${TONE[line.tone]}`}
     >
-      {line.canShow && <Icon className="w-3 h-3 shrink-0" aria-hidden />}
-      <span className="flex-1 truncate" title={line.text}>
+      {line.button !== null && <Icon className="w-3 h-3 shrink-0" aria-hidden />}
+      <span
+        className={`min-w-0 flex-1 ${line.button === "See it" ? "" : "truncate"}`}
+        title={line.text}
+      >
         {line.text}
       </span>
-      {line.canShow && (
+      {line.button !== null && (
         <button
           type="button"
           {...sessionOrgControlAttrs("finishedOpenShow")}
           onClick={onShow}
-          className="px-1.5 py-0.5 rounded font-medium text-[#a9b1d6] hover:bg-[#2a2d3d]"
-          title="List them with what holds each one, and close one from there"
+          className="px-1.5 py-0.5 rounded font-medium text-[#a9b1d6] hover:bg-[#2a2d3d] focus-visible:outline-2 focus-visible:outline-[#7aa2f7]"
+          title={
+            line.button === "See it"
+              ? "See what was closed, open it again, and let closing go on"
+              : "List them with what holds each one, and close one from there"
+          }
         >
-          Show them
+          {line.button}
         </button>
       )}
     </div>

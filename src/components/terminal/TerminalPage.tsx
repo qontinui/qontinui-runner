@@ -143,6 +143,7 @@ import { DeconflictAdvisoryBanner } from "./DeconflictAdvisoryBanner";
 import { CoordWarningBanner } from "./CoordWarningBanner";
 import { SessionCountBanner } from "./SessionCountBanner";
 import { closingList } from "./closing/closingStore";
+import { usePendingResourceBlock } from "@/lib/resourceGuard";
 import { FinishedOpenDialog } from "./closing/FinishedOpenDialog";
 import { otherComputers } from "./closing/otherComputers";
 import { PileLine } from "./closing/PileLine";
@@ -1104,6 +1105,9 @@ function TerminalPageInner({
   const { handleRestartInZone } = transitionEffects;
 
   const { workflowGen, sessionManager, shellIntegration } = session;
+  // The questions a reopen can ask lie under a dialog, out of reach.
+  const resourceBlock = usePendingResourceBlock();
+  const somethingAsks = shellIntegration.resumeGatePrompt !== null || resourceBlock !== null;
 
   // Resume a historical (Previous Sessions) record — through THE click gate
   // (`resumeClick` → `resumeGate.runClickResume` → `resumeInNewTab`), which
@@ -2213,7 +2217,7 @@ function TerminalPageInner({
             or when liveness could not be read. */}
           <ResumeGateHost />
 
-          {showFinishedOpen && (
+          {showFinishedOpen && !somethingAsks && (
             <FinishedOpenDialog
               pages={pages ?? []}
               onGoToTab={({ terminalId, page, name }) => {
@@ -2225,6 +2229,16 @@ function TerminalPageInner({
                       : `“${name}” is not on its page any more: its tab has ended or was moved.`,
                   type: "error",
                 });
+              }}
+              closed={{
+                reopen: sessionManager.reopenClosed,
+                isOpen: sessionManager.recentlyClosed.isOpenAgain,
+                goToTab: (entry) =>
+                  // Of a session that runs here this shows its tab.
+                  void sessionManager.reopenClosed(entry).then(({ state, detail }) => {
+                    if (state === "done") return;
+                    workflowGen.setNotification({ message: detail, type: "error" });
+                  }),
               }}
               onDismiss={() => setShowFinishedOpen(false)}
             />

@@ -40,6 +40,7 @@ async function open(list: ClosingList | null = runner.list) {
     <FinishedOpenDialog
       pages={[{ id: "p1", name: "Runner" }]}
       onGoToTab={onGoToTab}
+      closed={{ reopen: vi.fn(), isOpen: () => false, goToTab: vi.fn() }}
       onDismiss={onDismiss}
     />,
   );
@@ -159,15 +160,6 @@ describe("where tabs do not close by themselves", () => {
     );
     expect(page.text()).not.toContain("closes by itself");
   });
-
-  it("a pause says since when, and what ends it", async () => {
-    const closing = { state: "paused", source: "false_close", since: NOW - HOUR };
-    await open(aList({ closing, rows: [aRow()] }));
-    expect(page.text()).toContain(
-      "Closing is paused on spaceship since 13:30, because a tab was closed there with work left. " +
-        "The hourly job lifts the pause once it has the cause.",
-    );
-  });
 });
 
 describe("without lines", () => {
@@ -209,7 +201,7 @@ describe("“Close”", () => {
     expect(words()).toContain("Closed 14:30.");
     expect(line()?.querySelectorAll("button")).toHaveLength(0);
     // For who cannot see the line change.
-    expect(document.querySelector('[role="status"]')?.textContent).toBe(
+    expect(document.querySelector('.sr-only[role="status"]')?.textContent).toBe(
       "Runner fixes: Closed 14:30.",
     );
   });
@@ -247,7 +239,7 @@ describe("“Close”", () => {
     await page.show(null);
     await open();
     expect(line()).toBeNull();
-    expect(document.querySelector('[role="status"]')?.textContent).toBe("");
+    expect(document.querySelector('.sr-only[role="status"]')?.textContent).toBe("");
   });
 
   it("offers no close where the runner says that the tab is to be left alone", async () => {

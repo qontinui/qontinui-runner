@@ -93,7 +93,9 @@ describe("the reopen shortcut", () => {
   it("takes the newest that can be reopened, without asking for more", async () => {
     await over([closed("gone", false), closed("new")], 300);
     expect(await result.reopenLastClosed()).toMatchObject({ state: "done" });
-    expect(resume.mock.calls).toEqual([[row("new"), { startedByPerson: true }]]);
+    expect(resume.mock.calls).toEqual([
+      [row("new"), { startedByPerson: true, onNotCreated: expect.any(Function) }],
+    ]);
     expect(readClosed).not.toHaveBeenCalled();
   });
 
@@ -106,7 +108,9 @@ describe("the reopen shortcut", () => {
     await over([closed("gone", false)], 300);
     expect(await result.reopenLastClosed()).toMatchObject({ state: "done" });
     expect(readClosed).toHaveBeenCalledWith(300);
-    expect(resume.mock.calls).toEqual([[row("old"), { startedByPerson: true }]]);
+    expect(resume.mock.calls).toEqual([
+      [row("old"), { startedByPerson: true, onNotCreated: expect.any(Function) }],
+    ]);
   });
 
   it("does not say that there is none when the older ones could not be read", async () => {
@@ -137,7 +141,9 @@ describe("the reopen shortcut", () => {
     const rows = [row("again"), row("new"), row("again", "tab")];
     await over([closed("again"), closed("new")], 2, rows);
     expect(await result.reopenLastClosed()).toMatchObject({ state: "done" });
-    expect(resume.mock.calls).toEqual([[row("new"), { startedByPerson: true }]]);
+    expect(resume.mock.calls).toEqual([
+      [row("new"), { startedByPerson: true, onNotCreated: expect.any(Function) }],
+    ]);
     expect(focus).not.toHaveBeenCalled();
   });
 });
@@ -159,7 +165,10 @@ describe("a session whose transcript this window does not list", () => {
     await over([inAWorktree], 1);
     expect(await result.reopenClosed(inAWorktree)).toEqual({ state: "done", detail: "Reopened" });
     expect(resumeTarget.mock.calls).toEqual([
-      [target, { startedByPerson: true, conversationName: "deep" }],
+      [
+        target,
+        { startedByPerson: true, onNotCreated: expect.any(Function), conversationName: "deep" },
+      ],
     ]);
     expect(resume).not.toHaveBeenCalled();
   });
@@ -169,7 +178,7 @@ describe("a session whose transcript this window does not list", () => {
     await over([inAWorktree], 1);
     expect(await result.reopenClosed(inAWorktree)).toEqual({
       state: "not-done",
-      detail: "not reopened: the folder it ran in is gone: D:/wt/deep",
+      detail: "not reopened: the folder D:/wt/deep no longer exists, so nothing was started in it",
     });
     expect(resumeTarget).not.toHaveBeenCalled();
   });
@@ -186,9 +195,24 @@ it("opens nothing for a listed conversation either when its folder is gone", asy
   invoke.mockResolvedValue(true);
   await over([closed("new")], 1);
   expect(await result.reopenClosed(closed("new"))).toMatchObject({
-    detail: "not reopened: the folder it ran in is gone: D:/wt/new",
+    detail: "not reopened: the folder D:/wt/new no longer exists, so nothing was started in it",
   });
   expect(resume).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["a listed session", [row("new")], resume],
+  ["one that is not listed", [], resumeTarget],
+])("says why the runner started nothing for %s", async (_, rows, door) => {
+  door.mockImplementation(async (_what, opts) => {
+    opts.onNotCreated?.("The disk is full.");
+    return "refused";
+  });
+  await over([closed("new")], 1, rows);
+  expect(await result.reopenClosed(closed("new"))).toEqual({
+    state: "not-done",
+    detail: "not reopened: The disk is full.",
+  });
 });
 
 it("says which of them runs again in this runner", async () => {

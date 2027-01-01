@@ -166,6 +166,8 @@ export interface ResumeSessionOptions {
   interactive?: boolean;
   /** From a caller whose click is long past by now (`spawnSource.ts`). */
   startedByPerson?: boolean | null;
+  /** Hears why no tab was created (`spawnSource.ts`). */
+  onNotCreated?: (why: string) => void;
 }
 
 /** What {@link useShellIntegration}'s `resumeClickInTab` came to. */
@@ -457,6 +459,7 @@ export function useShellIntegration({
             // Or somebody has just answered the dialog in between.
             const started = await startResume(t, mode, {
               startedByPerson: asked || personActsNow(),
+              onNotCreated: opts.onNotCreated,
             });
             onAttempt?.(started, mode);
             return started;

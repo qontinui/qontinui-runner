@@ -12,7 +12,9 @@
 //!   Another one, or one that has worked again since, is not ended
 //!   (`session_changed`).
 //! - `POST /sessions/closing/unpause`: closing by itself goes on after a close
-//!   that ended something, once a finding names the cause.
+//!   that ended something, once a finding names the cause. A person's order to let
+//!   it go on without one is a command of the window
+//!   ([`crate::commands::closing_pause`]).
 //! - `GET /sessions/{id}/finish-check`: what a session still has open, and what
 //!   it would be answered if it reported finished now. Changes nothing.
 //!

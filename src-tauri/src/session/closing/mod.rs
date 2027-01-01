@@ -135,6 +135,10 @@ pub(crate) async fn overview(app: &AppHandle) -> Option<Overview> {
         let finished_at = tab.record.finished_at?;
         Some((tab.claude_session_id(), finished_at))
     });
+    let closed = match state::with(|s| s.memory.pause.is_some()) {
+        true => recently_closed::read(&here).await,
+        false => None,
+    };
     let at = now();
     let device = crate::fleet::load_device_file().map(|device| device.device_id);
     let mut overview = state::with(|s| Overview {
@@ -148,6 +152,9 @@ pub(crate) async fn overview(app: &AppHandle) -> Option<Overview> {
         closing: Closing::of(
             switch::switch(s.memory.pause.as_ref().map(memory::Pause::by)),
             s.memory.pause.as_ref(),
+            s.memory.let_go_on.as_ref(),
+            closed.as_ref(),
+            at,
         ),
         coord_readable: s.coord_readable,
         counts: Counts::of(finished, &s.rows, at),
