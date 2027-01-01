@@ -2044,8 +2044,9 @@ fn strip_xml_tags(text: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FirstCommandObservation {
     /// Not the session's first operator prompt — a non-`user` record, a
-    /// machine-authored one, a `tool_result`, or harness noise (a caveat, a
-    /// system reminder). Keep looking.
+    /// machine-authored one, a `tool_result`, harness noise (a caveat, a system
+    /// reminder), or one of Claude Code's own commands with its output. Keep
+    /// looking.
     NotAPrompt,
     /// The first operator prompt is a `<command-name>/x</command-name>` block
     /// naming `x`. The RAW name (leading `/` kept) — the caller validates it
@@ -2104,11 +2105,18 @@ pub(crate) fn first_command_of_line(line: &str) -> FirstCommandObservation {
             })
             .map(|n| n.trim().to_string());
         return match name {
+            Some(n) if super::builtin_commands::is_builtin_command(&n) => {
+                FirstCommandObservation::NotAPrompt
+            }
             Some(n) if !n.is_empty() => FirstCommandObservation::Command(n),
             _ => FirstCommandObservation::NotACommand,
         };
     }
-    if is_system_or_noise(t) {
+    // The output of a command is noise here only: the session list shows it.
+    if is_system_or_noise(t)
+        || t.starts_with("<local-command-stdout>")
+        || t.starts_with("<local-command-stderr>")
+    {
         return FirstCommandObservation::NotAPrompt;
     }
     FirstCommandObservation::NotACommand
@@ -2796,6 +2804,33 @@ mod tests {
             first_command_of_line("not json \"user\""),
             FirstCommandObservation::NotAPrompt
         );
+    }
+
+    /// What a whole transcript settles on, as the watcher reads it.
+    fn first_command_of(prompts: &[&str]) -> Option<FirstCommandObservation> {
+        prompts
+            .iter()
+            .map(|p| first_command_of_line(&user_line(serde_json::json!(p))))
+            .find(|o| *o != FirstCommandObservation::NotAPrompt)
+    }
+
+    #[test]
+    fn first_command_is_the_work_after_a_builtin_and_its_output() {
+        const CLEAR: &str = "<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>";
+        const OUTPUT: &str = "<local-command-stdout></local-command-stdout>";
+        let vet =
+            "<command-message>vet-imp</command-message>\n<command-name>/vet-imp</command-name>";
+        assert_eq!(
+            first_command_of(&[CLEAR, OUTPUT, vet]),
+            Some(FirstCommandObservation::Command("/vet-imp".to_string()))
+        );
+        assert_eq!(
+            first_command_of(&[CLEAR, OUTPUT, "fix the test", vet]),
+            Some(FirstCommandObservation::NotACommand)
+        );
+        assert_eq!(first_command_of(&[CLEAR, OUTPUT]), None, "undecided");
+        // The session list goes on showing what a command printed.
+        assert!(!is_system_or_noise(OUTPUT));
     }
 
     #[test]

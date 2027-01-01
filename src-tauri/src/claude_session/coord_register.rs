@@ -148,10 +148,6 @@ struct RegisterOverrides {
     /// id refuses; so does a contested row the key holds by the pin seed
     /// alone (the pin is not evidence of what the pane runs after `/clear`).
     take_from_live_pane: bool,
-    /// The launcher's spawn facts for the agentic plane's run `start` (run
-    /// ledger, Phase 4). `None` ⇒ the run is emitted with no origin, which
-    /// coord classifies `unknown`.
-    spawn: Option<crate::session::run_record_emitter::SpawnFacts>,
 }
 
 /// The parameters a later `claude --resume` must be pinned to: which account's
@@ -470,21 +466,44 @@ impl AiCoordRegistrar {
         }
     }
 
-    /// Whether the agentic plane owns `claude_session_id`'s run accounting:
-    /// an emitter is attached and the lifecycle store holds no CONFIRMED
-    /// record for it (a confirmed record is a counted run the store emits).
-    fn agentic_run_emitter(
+    /// The launch of the registered session `session_key` succeeded: its process
+    /// runs, and that is one run of the run ledger's agentic plane. Registering is
+    /// not enough, because it comes before the spawn: a spawn that fails is no
+    /// run. Its process exit ends the run
+    /// (`run_record_emitter::agentic_process_exited`), and one that came before
+    /// this call is caught by `holder_live`, which is
+    /// `SessionManager::holds_live_session` for the id.
+    ///
+    /// Does nothing for a session this process has not registered, and while a
+    /// headless run of it is open. A terminal record of the same session, live or
+    /// closed, is another process and another run.
+    pub fn open_launched_run(
         &self,
-        claude_session_id: &str,
-    ) -> Option<&Arc<crate::session::run_record_emitter::RunRecordEmitter>> {
-        let emitter = self.inner.run_emitter.get()?;
-        let store_owns = self
+        session_key: &str,
+        spawn: crate::session::run_record_emitter::SpawnFacts,
+        holder_live: impl FnOnce() -> bool,
+    ) {
+        let Some(coord_session_id) = self.session_id_for(session_key) else {
+            return;
+        };
+        let Some(emitter) = self.inner.run_emitter.get() else {
+            return;
+        };
+        let tenant = self
             .inner
-            .lifecycle_store
-            .get()
-            .and_then(|s| s.get(claude_session_id))
-            .is_some_and(|r| r.confirmed_at.is_some());
-        (!store_owns).then_some(emitter)
+            .tenants
+            .lock()
+            .ok()
+            .and_then(|tenants| tenants.get(&coord_session_id).copied());
+        let opened = emitter.agentic_start(
+            session_key,
+            Some(spawn),
+            tenant.map(|t| t.to_string()),
+            Some(coord_session_id),
+        );
+        if opened {
+            emitter.agentic_end_unless_live(session_key, holder_live);
+        }
     }
 
     /// Attach the terminal plane's harness-id → coord-id lookup (once, at
@@ -827,11 +846,6 @@ impl AiCoordRegistrar {
         purpose: &str,
         repo: Option<String>,
         workdir: Option<&std::path::Path>,
-        // The run ledger's spawn facts. `Some` ⇒ this registration IS one run
-        // of a `ClaudeSession` pinned to `task_run_id` (its process exit ends
-        // the run); `None` ⇒ the registration is not a run of its own (a
-        // unified workflow's umbrella row, whose phases are the sessions).
-        spawn: Option<crate::session::run_record_emitter::SpawnFacts>,
     ) -> Option<Uuid> {
         let Some(workdir) = workdir else {
             return self
@@ -840,10 +854,7 @@ impl AiCoordRegistrar {
                     Some(task_run_id),
                     purpose,
                     repo,
-                    RegisterOverrides {
-                        spawn,
-                        ..RegisterOverrides::default()
-                    },
+                    RegisterOverrides::default(),
                 )
                 .ok();
         };
@@ -858,7 +869,6 @@ impl AiCoordRegistrar {
             repo,
             RegisterOverrides {
                 decided_tenant: Some(decided),
-                spawn,
                 ..RegisterOverrides::default()
             },
         )
@@ -960,9 +970,6 @@ impl AiCoordRegistrar {
                 decided_tenant: None,
                 door: Some(BindDoor::Transcript),
                 take_from_live_pane: false,
-                // A transcript bind is a terminal session the lifecycle store
-                // counts itself — never an agentic run.
-                spawn: None,
             },
         )
     }
@@ -1002,9 +1009,6 @@ impl AiCoordRegistrar {
                 decided_tenant: Some(tenant),
                 door: Some(BindDoor::Transcript),
                 take_from_live_pane: true,
-                // A transcript bind is a terminal session the lifecycle store
-                // counts itself — never an agentic run.
-                spawn: None,
             },
         )?;
         if bound == row {
@@ -1364,22 +1368,6 @@ impl AiCoordRegistrar {
         // and the server-side rebind keyed on `claude_session_id` refreshes
         // `current_agent_session_id` on the existing handle row.
         self.spawn_handle_register(claude_session_id, session_id, task_run_id, name_alias);
-
-        // Run ledger, agentic plane: a FRESH pinned registration that states
-        // spawn facts is a run start (its `ClaudeSession`'s process exit ends
-        // it — `run_record_emitter::agentic_process_exited`). The sniffed plane
-        // is a terminal session the lifecycle store counts itself; an adoption
-        // binds a row that already exists.
-        if task_run_id.is_some() && adopt_coord_session.is_none() && overrides.spawn.is_some() {
-            if let Some(emitter) = self.agentic_run_emitter(claude_session_id) {
-                emitter.agentic_start(
-                    claude_session_id,
-                    overrides.spawn.clone(),
-                    tenant.map(|t| t.to_string()),
-                    Some(session_id),
-                );
-            }
-        }
 
         // A finished marker set while this session had no coord row in this
         // process (before its first registration, or before a runner restart
@@ -2266,9 +2254,25 @@ impl AiCoordRegistrar {
     /// BOTH"). So this parameter is NOT named for either plane — the two live
     /// caller classes prove it: `commands::ai_session` / `loop_controller` pass
     /// a `task_run_id`, and `main.rs`'s lifecycle-store close observer passes a
-    /// `claude_session_id`. A key from neither plane is an index miss, which is
+    /// `claude_session_id` (through `close_session_of_record`). A key from neither plane is an index miss, which is
     /// the documented no-op.
+    ///
+    /// Ends the session's open headless run too: the caller ended that session.
+    /// A terminal record that closes says nothing about a headless process, and
+    /// goes through [`Self::close_session_of_record`].
     pub fn close_session(&self, session_key: &str) {
+        self.close_registration(session_key, true);
+    }
+
+    /// [`Self::close_session`] for the lifecycle store's close observer. A
+    /// headless process can run under the same id as the record that closed (a
+    /// resume typed in a terminal). Its run ends with its own exit, which every
+    /// headless process reports (`run_record_emitter::agentic_process_exited`).
+    pub fn close_session_of_record(&self, claude_session_id: &str) {
+        self.close_registration(claude_session_id, false);
+    }
+
+    fn close_registration(&self, session_key: &str, ends_headless_run: bool) {
         // Before anything is evicted: the observer's rows (the session's final
         // usage totals) resolve through the binding and tenant evicted below,
         // and must queue AHEAD of the `Closed` row.
@@ -2305,8 +2309,10 @@ impl AiCoordRegistrar {
 
         // Run ledger, agentic plane: the run ends here (a no-op for an id the
         // agentic ledger holds no open run for — e.g. a sniffed session).
-        if let Some(emitter) = self.agentic_run_emitter(session_key) {
-            emitter.agentic_end(session_key, Some(session_id));
+        if ends_headless_run {
+            if let Some(emitter) = self.inner.run_emitter.get() {
+                emitter.agentic_end(session_key, Some(session_id));
+            }
         }
 
         // A `Closed` row carries no body — the drain loop maps it to
@@ -5271,7 +5277,7 @@ mod tests {
             let reg = Arc::downgrade(&reg);
             store.attach_close_observer(move |csid| {
                 if let Some(r) = reg.upgrade() {
-                    r.close_session(csid);
+                    r.close_session_of_record(csid);
                 }
             });
         }
@@ -5926,7 +5932,7 @@ mod tests {
     #[test]
     fn store_close_observer_closes_sniffed_coord_row() {
         // Review W2 end-to-end (minus Tauri): wire a lifecycle store's close
-        // observer to close_session the way main.rs does, register a sniffed
+        // observer to close_session_of_record the way main.rs does, register a sniffed
         // session, then record_close the record — the coord row must get a
         // Closed outbox row and the index must evict.
         let _amb = crate::test_env::isolated_ambient();
@@ -5944,7 +5950,7 @@ mod tests {
             // test uses a plain clone (registrar is cheap-to-clone shared
             // state, and the test scope owns both ends).
             let reg_for_obs = reg.clone();
-            store.attach_close_observer(move |csid| reg_for_obs.close_session(csid));
+            store.attach_close_observer(move |csid| reg_for_obs.close_session_of_record(csid));
         }
 
         let csid = Uuid::new_v4().to_string();

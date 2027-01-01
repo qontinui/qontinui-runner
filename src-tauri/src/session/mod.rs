@@ -104,6 +104,8 @@ pub mod restore_census; // Pre/post-restart session census — the G6 outcome ch
 pub mod restore_record_emitter;
 pub mod resume_argv; // The persisted launch argv and the shell-inert `--resume` relaunch built from it (plan 2026-09-12-out-of-process-pty-owner-for-terminal-hosted-sessions, Phase 6 / D11)
 pub mod resume_door; // POST /control/sessions/resume — local resume of closed unfinished sessions (plan 2026-10-06-closed-sessions-whose-work-is-unfinished, Phase 4)
+#[cfg(test)]
+mod run_record_begin_tests;
 pub mod run_record_emitter; // Session RUN records -> coord.session_runs (plan 2026-10-23-session-duration-by-work-type-and-per-device-session-load, Phase 4)
 #[cfg(test)]
 mod run_record_numbering_tests;

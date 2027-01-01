@@ -2042,8 +2042,9 @@ async fn push_chain(
                 break;
             }
             PushOutcome::PermanentFailure(reason) => {
-                // We treat 4xx (other than 409) as "the runner sent
-                // a bad record that coord refuses". ACK it locally
+                // A 4xx no arm of `push_record` claimed: "the runner sent
+                // a bad record that coord refuses". For a run row that
+                // includes a 409. ACK it locally
                 // so the queue moves forward — the dashboard will
                 // miss this event but the session itself isn't
                 // hostage to a corrupt row. Logged with the status and a
@@ -2878,10 +2879,13 @@ enum PushOutcome {
     /// The runner flips the session to `PendingResolution` and surfaces
     /// the conflict to the frontend.
     Conflict { row: Option<JsonValue> },
-    /// Network / 5xx / timeout — or a 429 on a kind that retries one
-    /// (`output_chunk`, the lifecycle kinds). Re-try on the session's backoff.
+    /// Network / 5xx / timeout — or a 4xx that says nothing about the row: a 429
+    /// on a kind that retries one (`output_chunk`, `session_run`, the lifecycle
+    /// kinds), a `session_run` 401 that waits for this device's credential.
+    /// Re-try on the session's backoff.
     Transport(String),
-    /// 4xx (other than 409) — coord refuses this payload permanently.
+    /// Any other 4xx — coord refuses this payload permanently. A 409 is one only
+    /// on a `session_run` row; the other kinds read it as their own answer.
     /// ACK locally so the queue moves forward.
     PermanentFailure(String),
     /// coord answered `409 harness_session_already_bound` to a re-key
@@ -3459,9 +3463,9 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             // Session RUN ledger (plan
             // 2026-10-23-session-duration-by-work-type-and-per-device-session-load,
             // Phase 4). POST /coord/session-runs with `payload.body` forwarded
-            // verbatim — NOT the session-events ingest. Coord upserts on
-            // (tenant, claude_code_session_id, run_seq), so the outbox may
-            // replay freely. `payload.tenant_id` selected `scope` above and is
+            // verbatim — NOT the session-events ingest. Coord keys a run on
+            // (tenant, device, claude_code_session_id, run_seq) and keeps the
+            // first start and end it is told, so the outbox may replay freely. `payload.tenant_id` selected `scope` above and is
             // not part of the body.
             //
             // ⚠️ THIS ARM IS LOAD-BEARING, same hazard as
@@ -3637,8 +3641,11 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                     let answer = resp.json::<JsonValue>().await.unwrap_or(JsonValue::Null);
                     if answer["end_conflict"].as_bool() == Some(true) {
                         SESSION_RUN_CONFLICTS.fetch_add(1, Ordering::Relaxed);
+                        // `rec.session_id` is the run LANE, not the session.
+                        let run = &rec.payload["body"];
                         tracing::warn!(
-                            session = %rec.session_id,
+                            session = run["claude_code_session_id"].as_str().unwrap_or("?"),
+                            run_seq = run["run_seq"].as_u64(),
                             seq = rec.seq,
                             "coord_sync: coord already holds another end for this session run and kept it — counted"
                         );
@@ -3721,6 +3728,7 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                 // A route-wide fact (every row 404s until coord ships it), so
                 // logged on the first drop and every 1000th, with the total;
                 // `GET /health` `sessionRuns.drainDropped` carries the count.
+                drain_body(resp).await;
                 let n = SESSION_RUN_DROPPED_NO_ROUTE.fetch_add(1, Ordering::Relaxed) + 1;
                 if n == 1 || n.is_multiple_of(1000) {
                     tracing::info!(
@@ -3744,6 +3752,7 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                 // no-bearer cause — an expired or not-yet-minted device JWT, a
                 // slot miss on an unpaired device — can recover, so it takes
                 // the bounded credential wait below instead.
+                drain_body(resp).await;
                 SESSION_RUN_DROPPED_NO_CREDENTIAL.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
                     session = %rec.session_id,
@@ -3759,6 +3768,7 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             {
                 // A credential that has not recovered in a day will not: cap
                 // the wait, drop, count.
+                drain_body(resp).await;
                 SESSION_RUN_DROPPED_CREDENTIAL_WAIT.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(
                     session = %rec.session_id,
@@ -3867,8 +3877,9 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
             // A 409 on a run row means nothing to coord's run ledger: it goes
             // on to the shared classifier, which drops and counts it.
             if status == StatusCode::CONFLICT && kind != "session_run" {
-                // Plan §Phase 3 conflict-on-acquire. Only POST
-                // /sessions carries semantic meaning for 409; for a PATCH
+                // Plan §Phase 3 conflict-on-acquire. Of the kinds that get
+                // here, only POST /sessions carries semantic meaning for 409;
+                // for a PATCH
                 // (heartbeat, state_change, and `closed`, which is a PATCH
                 // into `closed`) it means "row gone or already in target
                 // state", which we treat as success (idempotent).
@@ -7028,15 +7039,148 @@ mod tests {
 
     /// Coord keeps the end it already holds for a run and answers `200`: the
     /// row is ACKed, but COUNTED. An end it did record is not. (Exact counts:
-    /// no other test makes coord answer so.)
+    /// no other test makes coord answer so.) The warning names the session and
+    /// the run.
     #[tokio::test]
     async fn session_run_conflict_is_counted_not_silent() {
+        let (_log, lines) = capture_warnings();
         let before = SESSION_RUN_CONFLICTS.load(Ordering::Relaxed);
         assert_eq!(drain_one_session_run(None).await.len(), 1);
         assert_eq!(SESSION_RUN_CONFLICTS.load(Ordering::Relaxed), before);
         let posted = drain_one_session_run_answering(None, true).await;
         assert_eq!(posted.len(), 1, "delivered once, not retried");
         assert_eq!(SESSION_RUN_CONFLICTS.load(Ordering::Relaxed), before + 1);
+        let said = String::from_utf8(lines.lock().unwrap().clone()).unwrap();
+        let said = said
+            .lines()
+            .find(|l| l.contains("already holds another end"))
+            .unwrap_or_else(|| panic!("no warning in {said:?}"));
+        assert!(
+            said.contains("0b0e8d2c-7a51-4b8e-9c9a-3f1f6a5e2d10") && said.contains("run_seq=1"),
+            "{said}"
+        );
+    }
+
+    /// This thread's warnings, for as long as the guard lives.
+    fn capture_warnings() -> (
+        tracing::subscriber::DefaultGuard,
+        Arc<std::sync::Mutex<Vec<u8>>>,
+    ) {
+        #[derive(Clone)]
+        struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let lines = Lines(Arc::default());
+        let sink = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        (tracing::subscriber::set_default(subscriber), lines.0)
+    }
+
+    /// A coord that answers every POST with `status`, its body a moment after the
+    /// headers. The counter is of the connections it was opened.
+    async fn slow_body_coord(status: u16) -> (String, Arc<AtomicU64>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicU64::new(0));
+        let opened = connections.clone();
+        tokio::spawn(async move {
+            while let Ok((mut io, _)) = listener.accept().await {
+                opened.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut seen = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        // One whole request: the headers, then their length.
+                        let end = loop {
+                            let text = String::from_utf8_lossy(&seen).to_lowercase();
+                            let length = text
+                                .split_once("content-length: ")
+                                .and_then(|(_, rest)| rest.split("\r\n").next())
+                                .and_then(|n| n.parse::<usize>().ok());
+                            if let (Some(head), Some(length)) = (text.find("\r\n\r\n"), length) {
+                                if seen.len() >= head + 4 + length {
+                                    break head + 4 + length;
+                                }
+                            }
+                            match io.read(&mut buf).await {
+                                Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                                _ => return,
+                            }
+                        };
+                        seen.drain(..end);
+                        let head = format!("HTTP/1.1 {status} X\r\ncontent-length: 4\r\n\r\n");
+                        if io.write_all(head.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        if io.write_all(b"null").await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (base, connections)
+    }
+
+    /// Push one run row twice over one client and count the connections. An
+    /// answer whose body was left unread costs the next push a new one.
+    async fn connections_of_two_pushes(status: u16, recorded_hours_ago: i64) -> u64 {
+        let (base, connections) = slow_body_coord(status).await;
+        let (outbox, _rec, _coord, _dir) = start_session_run_drain(1, &[], None).await;
+        let coord = CoordSync::new_for_test(
+            outbox.clone(),
+            base,
+            Duration::from_millis(50),
+            Duration::from_secs(10),
+        );
+        let mut row = outbox.pending().unwrap().remove(0);
+        row.recorded_at -= chrono::Duration::hours(recorded_hours_ago);
+        for _ in 0..2 {
+            let outcome = push_record(&coord.inner, &row).await;
+            assert!(matches!(outcome, PushOutcome::Acked), "{status}: dropped");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        connections.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn session_run_drops_read_the_answer_and_keep_the_connection() {
+        let amb = crate::test_env::isolated_ambient();
+        amb.write_machine_json("{\"device_id\":\"fixture-device\"}");
+        assert_eq!(connections_of_two_pushes(404, 0).await, 1, "no route");
+        let waited = SESSION_RUN_DROPPED_CREDENTIAL_WAIT.load(Ordering::Relaxed);
+        assert_eq!(connections_of_two_pushes(401, 25).await, 1, "past the wait");
+        assert!(SESSION_RUN_DROPPED_CREDENTIAL_WAIT.load(Ordering::Relaxed) >= waited + 2);
+
+        // Two bindings and a row that names none: no credential, ever.
+        let storage = std::path::PathBuf::from(
+            std::env::var("QONTINUI_SECURE_STORAGE_DIR")
+                .expect("the ambient fixture pins the secure-storage dir"),
+        );
+        std::fs::create_dir_all(&storage).unwrap();
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        std::fs::write(
+            storage.join("paired_user.json"),
+            json!({"default_tenant_id": a, "bindings": [{ "tenant_id": a }, { "tenant_id": b }]})
+                .to_string(),
+        )
+        .unwrap();
+        let refused = SESSION_RUN_DROPPED_NO_CREDENTIAL.load(Ordering::Relaxed);
+        assert_eq!(connections_of_two_pushes(401, 0).await, 1, "no credential");
+        assert!(SESSION_RUN_DROPPED_NO_CREDENTIAL.load(Ordering::Relaxed) >= refused + 2);
     }
 
     /// `operator_touch_close` end-to-end through a real drain, recorded by the

@@ -1816,7 +1816,7 @@ fn latest_restore_record_from_sse(buf: &str) -> Option<serde_json::Value> {
 ///   that has no conversation to resume.)
 ///
 /// `record_open` stamps the timestamps; placeholders here are overwritten.
-fn registry_record_from_restore_payload(
+pub(super) fn registry_record_from_restore_payload(
     payload: &serde_json::Value,
     terminal_id: &str,
     source_session_id: Uuid,
@@ -1914,14 +1914,18 @@ fn registry_record_from_restore_payload(
         pane_native_terminal: None,
         // Run ledger (plan 2026-10-23-session-duration-by-work-type-and-per-
         // device-session-load, Phase 4): a session coord handed to this device.
-        // Its run begins when the restore flow resumes it here.
+        // Its run begins when the restore flow resumes it here: a `full` row is
+        // written confirmed, before any provider runs in the new pane.
         spawn: Some(
             crate::session::run_record_emitter::SpawnFacts::new(
                 crate::coord_drain_state::SpawnOrigin::CoordDispatch,
             )
             .spawn_kind("handoff"),
         ),
-        run: Default::default(),
+        run: crate::session::run_record_emitter::RunAccounting {
+            awaiting_proof: confirmed_at.is_some(),
+            ..Default::default()
+        },
         gate_dispatched_at: None,
     }
 }

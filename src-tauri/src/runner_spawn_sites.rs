@@ -303,19 +303,18 @@ fn primitive_families() -> Vec<(&'static str, Vec<Regex>)> {
     ]
 }
 
-/// A literal call token (`foo(`, `.start_inner(`) as a regex that tolerates
-/// whitespace before the paren.
+/// A literal token as a regex that matches it whole: `foo(` is not found in
+/// `unfoo(`, nor `A::B` in `A::Bc`. Whitespace before a closing paren token's
+/// `(` is tolerated.
 pub(crate) fn token_re(token: &str) -> Regex {
-    let (head, paren) = match token.strip_suffix('(') {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let (head, end) = match token.strip_suffix('(') {
         Some(h) => (h, r"\s*\("),
+        None if token.ends_with(word) => (token, r"\b"),
         None => (token, ""),
     };
-    let boundary = if head.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
-        r"\b"
-    } else {
-        ""
-    };
-    Regex::new(&format!("{boundary}{}{paren}", regex::escape(head))).expect("token regex")
+    let boundary = if head.starts_with(word) { r"\b" } else { "" };
+    Regex::new(&format!("{boundary}{}{end}", regex::escape(head))).expect("token regex")
 }
 
 /// `(file, fn)` for every production call of any pattern in `patterns`.
@@ -777,7 +776,7 @@ const NO_GATE_CALL: &str = "(a pty site whose own body calls no unattended_spawn
 fn run_facts_route_tokens(route: &str) -> Option<&'static [&'static str]> {
     match route {
         "stamp" => Some(&["stamp_spawn_facts("]),
-        "agentic" => Some(&["register_session_in(", "agentic_headless_start("]),
+        "agentic" => Some(&["open_launched_run(", "agentic_headless_start("]),
         "record" => Some(&["spawn: Some("]),
         _ => None,
     }
@@ -830,7 +829,14 @@ fn sites_missing_run_facts(sources: &Sources, rows: &Rows) -> Vec<String> {
             out.push(format!("{site} (unknown facts route {route:?})"));
             continue;
         };
-        let Some(site_body) = sources.get(file).and_then(|s| fn_body(s, func)) else {
+        // A name inside a string literal states no fact.
+        let code_of = |f: &str, name: &str| {
+            let body = sources.get(f).and_then(|s| fn_body(s, name))?;
+            Some(crate::runner_close_sites::blank_literals_and_comments(
+                &body,
+            ))
+        };
+        let Some(site_body) = code_of(file, func) else {
             out.push(format!("{site} (site fn not found)"));
             continue;
         };
@@ -838,7 +844,7 @@ fn sites_missing_run_facts(sources: &Sources, rows: &Rows) -> Vec<String> {
             out.push(format!("{site} (empty hop in {facts:?})"));
             continue;
         }
-        let body_of = |(f, name): (&str, &str)| sources.get(f).and_then(|s| fn_body(s, name));
+        let body_of = |(f, name): (&str, &str)| code_of(f, name);
         // The facts fn: the last hop, else the site itself.
         let facts_body = match hops.last().map(|h| resolve_hop(h, file)) {
             Some(hop) => match body_of(hop) {
@@ -878,7 +884,7 @@ fn sites_missing_run_facts(sources: &Sources, rows: &Rows) -> Vec<String> {
             }
         }
         // The route's carrying call.
-        let carries = |body: &String| route_tokens.iter().any(|t| body.contains(t));
+        let carries = |body: &String| route_tokens.iter().any(|t| token_re(t).is_match(body));
         let carried = match route {
             "record" => carries(&facts_body),
             "agentic" => carries(&site_body) || called_hop_bodies.iter().any(carries),
@@ -891,13 +897,13 @@ fn sites_missing_run_facts(sources: &Sources, rows: &Rows) -> Vec<String> {
             continue;
         }
         // The facts themselves, with every declared origin.
-        if !facts_body.contains("SpawnFacts::new(") {
+        if !token_re("SpawnFacts::new(").is_match(&facts_body) {
             out.push(format!("{site} (no `SpawnFacts::new(` in the facts fn)"));
             continue;
         }
         for origin in origins.split('+').map(str::trim) {
             if origin == "caller" {
-                if !facts_body.contains("SpawnFacts::new(origin") {
+                if !token_re("SpawnFacts::new(origin").is_match(&facts_body) {
                     out.push(format!(
                         "{site} (origin `caller` needs `SpawnFacts::new(origin` in the facts fn)"
                     ));
@@ -910,7 +916,7 @@ fn sites_missing_run_facts(sources: &Sources, rows: &Rows) -> Vec<String> {
                 ));
                 continue;
             };
-            if !facts_body.contains(&format!("SpawnOrigin::{variant}")) {
+            if !token_re(&format!("SpawnOrigin::{variant}")).is_match(&facts_body) {
                 out.push(format!(
                     "{site} (declares origin {origin} but the facts fn never names SpawnOrigin::{variant})"
                 ));
@@ -1491,12 +1497,12 @@ fn a_wrong_origin_a_broken_hop_or_a_bare_none_fails_the_run_facts_guard() {
          fn facts_of() -> F {\n    SpawnFacts::new(SpawnOrigin::Respawn)\n}\n\
          fn unconnected() {\n    stamp_spawn_facts(a, t, f, s);\n}\n\
          fn by_caller(origin: O) {\n    stamp_spawn_facts(a, t, SpawnFacts::new(origin), s);\n}\n\
-         fn shared_body() {\n    register_session_in(SpawnFacts::new(SpawnOrigin::OperatorChat));\n}\n\
+         fn shared_body() {\n    open_launched_run(SpawnFacts::new(SpawnOrigin::OperatorChat));\n}\n\
          fn via_shared_body() {\n    shared_body();\n}\n\
          fn unregistered_body() {\n    SpawnFacts::new(SpawnOrigin::OperatorChat);\n}\n\
          fn via_unregistered_body() {\n    unregistered_body();\n}\n\
          fn called_by_registrar() {\n    spawn();\n}\n\
-         fn registrar() {\n    register_session_in(SpawnFacts::new(SpawnOrigin::OperatorChat));\n    called_by_registrar();\n}\n"
+         fn registrar() {\n    open_launched_run(SpawnFacts::new(SpawnOrigin::OperatorChat));\n    called_by_registrar();\n}\n"
             .to_string(),
     );
     let row = |facts: &str| Row {
@@ -1541,15 +1547,58 @@ fn a_wrong_origin_a_broken_hop_or_a_bare_none_fails_the_run_facts_guard() {
         vec![
             "x.rs:bad_name (site fn not found)".to_string(),
             "x.rs:bare_none (`none:` must say why — got \" x\")".to_string(),
-            "x.rs:called_by_registrar (route `agentic` needs one of [\"register_session_in(\", \"agentic_headless_start(\"] — the facts never reach the run ledger)"
+            "x.rs:called_by_registrar (route `agentic` needs one of [\"open_launched_run(\", \"agentic_headless_start(\"] — the facts never reach the run ledger)"
                 .to_string(),
             "x.rs:unconnected (facts chain is not connected to the site: neither calls the other)"
                 .to_string(),
-            "x.rs:via_unregistered_body (route `agentic` needs one of [\"register_session_in(\", \"agentic_headless_start(\"] — the facts never reach the run ledger)"
+            "x.rs:via_unregistered_body (route `agentic` needs one of [\"open_launched_run(\", \"agentic_headless_start(\"] — the facts never reach the run ledger)"
                 .to_string(),
             "x.rs:wrong_origin (declares origin respawn but the facts fn never names SpawnOrigin::Respawn)"
                 .to_string(),
         ]
+    );
+}
+
+/// A name that only looks like the token, or stands in a string, is not it.
+#[test]
+fn the_run_facts_guard_matches_whole_tokens_in_code() {
+    let check = |body: &str, facts: &str| {
+        let sources = BTreeMap::from([("x.rs".to_string(), format!("fn site() {{\n{body}\n}}\n"))]);
+        let row = Row {
+            class: "autonomous".into(),
+            detail: "-".into(),
+            kind: None,
+            facts: Some(facts.into()),
+        };
+        sites_missing_run_facts(
+            &sources,
+            &BTreeMap::from([(("x.rs".into(), "site".into()), row)]),
+        )
+    };
+    const GOOD: &str = "    stamp_spawn_facts(a, SpawnFacts::new(SpawnOrigin::Steward));";
+    assert_eq!(check(GOOD, "stamp steward"), Vec::<String>::new());
+    for (bad, what) in [
+        (GOOD.replace("stamp_", "unstamp_"), "another function"),
+        (GOOD.replace("Steward", "StewardX"), "another origin"),
+        (GOOD.replace("SpawnFacts", "NoSpawnFacts"), "another type"),
+        (
+            "    log(\"stamp_spawn_facts(SpawnFacts::new(SpawnOrigin::Steward))\");".to_string(),
+            "only in a string",
+        ),
+        (
+            "    stamp_spawn_facts(a, SpawnFacts::new(o)); // SpawnOrigin::Steward".to_string(),
+            "only in a comment",
+        ),
+    ] {
+        assert_eq!(check(&bad, "stamp steward").len(), 1, "{what}: {bad}");
+    }
+    assert_eq!(
+        check(
+            "    stamp_spawn_facts(a, SpawnFacts::new(original));",
+            "stamp caller"
+        )
+        .len(),
+        1
     );
 }
 

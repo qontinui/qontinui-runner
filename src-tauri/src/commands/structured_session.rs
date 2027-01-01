@@ -133,9 +133,9 @@ fn structured_record(
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
         // Run ledger (plan 2026-10-23-session-duration-by-work-type-and-per-
-        // device-session-load, Phase 4): the facts `open_ai_session` registered
-        // this session's run with, so a later confirmation of this record names
-        // the same launch.
+        // device-session-load, Phase 4): the facts `open_ai_session` opened this
+        // session's run with. That run is the headless ledger's: a Structured
+        // record opens none.
         spawn: Some(crate::session::run_record_emitter::SpawnFacts::new(
             crate::coord_drain_state::SpawnOrigin::OperatorChat,
         )),

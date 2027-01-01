@@ -115,6 +115,7 @@ use uuid::Uuid;
 
 use super::local_store::OutboxWriter;
 use super::run_seq_counter::RunSeqCounter;
+use super::session_lifecycle_store::run_ends::{owe_end, OwedEnd};
 use super::session_lifecycle_store::{
     SessionLane, TerminalSessionRecord, CLOSE_REASON_POLL_DEAD, ORIGIN_AUTHORITATIVE,
     ORIGIN_OBSERVED, ORIGIN_RECONCILED,
@@ -298,7 +299,7 @@ pub struct RunAccounting {
     /// The current open interval has been counted as run `seq`.
     #[serde(default)]
     pub started: bool,
-    /// Run `seq`'s END has been emitted — so a later close of the same record
+    /// Run `seq`'s END has been written down as owed (`owed_ends`) — so a later close of the same record
     /// (a terminal-only tile closed long after the runner restart ended its
     /// run) can never emit a second, later end for it.
     #[serde(default)]
@@ -314,6 +315,29 @@ pub struct RunAccounting {
     /// Already validated by [`valid_first_command`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_command: Option<String>,
+    /// Ends written down with the close and not yet queued, one per run: an
+    /// older run's can still be owed when the record re-opened and closed
+    /// again. See [`super::session_lifecycle_store::run_ends`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owed_ends: Vec<OwedEnd>,
+    /// The open interval holds no run until something shows that its provider
+    /// runs: the record was confirmed in an EARLIER interval, or by a handoff
+    /// that has started nothing yet. Cleared by [`Self::prove`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_proof: bool,
+    /// Launch facts that arrived while the record's run had ended and its next
+    /// one had not begun. [`begin_next_interval`] uses them once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_spawn: Option<PendingSpawn>,
+}
+
+/// Launch facts kept for a run that has not begun, and the terminal they are
+/// about: on any other terminal they say nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSpawn {
+    pub terminal_id: String,
+    pub facts: SpawnFacts,
 }
 
 impl RunAccounting {
@@ -328,6 +352,18 @@ impl RunAccounting {
         self.started = false;
         self.ended = false;
         self.start_emitted = false;
+        self.awaiting_proof = false;
+        self.pending_spawn = None;
+    }
+
+    /// The provider runs in the record's pane. An interval that waited for this
+    /// begins now, not when its tab was opened. Returns whether one did.
+    pub fn prove(&mut self, now_ms: i64) -> bool {
+        let waited = std::mem::take(&mut self.awaiting_proof);
+        if waited {
+            self.opened_at = Some(now_ms);
+        }
+        waited
     }
 }
 
@@ -348,8 +384,9 @@ pub fn claim_start(rec: &mut TerminalSessionRecord, release_held: bool) -> bool 
     due
 }
 
-/// Mark the counted run's end as emitted. `true` exactly once per counted run
-/// — the caller emits [`RunEvent::End`] for the record when it returns `true`.
+/// Mark the counted run as ended. `true` exactly once per counted run — the
+/// caller then writes the end on the record as owed, in the same registry write
+/// as the close, and queues it once the lock is released.
 /// Every close path calls [`begin_run_if_due`] first (on the still-open record)
 /// so an open+confirmed record that predates run accounting is counted at its
 /// close.
@@ -376,8 +413,8 @@ pub fn process_boot_ms() -> i64 {
 
 /// A boot restore is re-materializing `rec`, which a PREVIOUS runner process
 /// was running. That process's run ended when it stopped (D4 `runner_stopped`):
-/// end it — once — at the last moment that process saw it alive. Returns the
-/// ended snapshot to emit [`RunEvent::End`] for.
+/// end it — once — at the last moment that process saw it alive. The end is
+/// written on `rec` as owed and returned, for the caller to queue.
 ///
 /// It never STARTS the next run: a resume is a new run only once its handshake
 /// is verified (the provider's confirming hook re-asserting the record, or
@@ -390,8 +427,14 @@ pub fn boot_restore_boundary(
     rec: &mut TerminalSessionRecord,
     boot_ms: i64,
     counter: &RunSeqCounter,
-) -> Option<TerminalSessionRecord> {
+) -> Option<OwedEnd> {
     if rec.state != "open" || rec.run.opened_at.unwrap_or(rec.opened_at) >= boot_ms {
+        return None;
+    }
+    // A resume that never came up was no run. The interval is over all the
+    // same: what this boot resumes is the next one.
+    if std::mem::take(&mut rec.run.awaiting_proof) {
+        rec.run.ended = true;
         return None;
     }
     // Count a confirmed-but-uncounted previous run so its end is not lost.
@@ -403,7 +446,7 @@ pub fn boot_restore_boundary(
     ended.state = "closed".to_string();
     ended.closed_at = Some(rec.last_seen_at.min(boot_ms));
     ended.close_reason = Some(RUNNER_STOPPED_CLOSE_REASON.to_string());
-    Some(ended)
+    owe_end(rec, &ended)
 }
 
 /// The end time to REPORT for a run closed now. A run a previous process
@@ -453,15 +496,16 @@ pub fn carry_boot_resume_facts(
 }
 
 /// End the run of a record about to be EVICTED from the registry: its pane is
-/// gone and another record takes its session id. Returns the record to report,
-/// or `None` when no run was open (a boot restore already ended it). A run a
+/// gone and another record takes its session id. The end is written on
+/// `occupant` as owed — the record that replaces it takes that over — and
+/// returned. `None` when no run was open (a boot restore already ended it). A run a
 /// previous process opened ends at its boot boundary; one this process opened
 /// ends at its last sighting.
 pub fn end_evicted_run(
     occupant: &mut TerminalSessionRecord,
     boot_ms: i64,
     counter: &RunSeqCounter,
-) -> Option<TerminalSessionRecord> {
+) -> Option<OwedEnd> {
     if let Some(ended) = boot_restore_boundary(occupant, boot_ms, counter) {
         return Some(ended);
     }
@@ -473,15 +517,15 @@ pub fn end_evicted_run(
     ended.state = "closed".to_string();
     ended.closed_at = Some(occupant.last_seen_at);
     ended.close_reason = Some(CLOSE_REASON_POLL_DEAD.to_string());
-    Some(ended)
+    owe_end(occupant, &ended)
 }
 
 /// Open the record's NEXT run interval on an OPEN record whose run already
 /// ended (a resume verified after a boot restore, or a resume typed into a
 /// terminal-only tile). The launch facts are this interval's: a boot-restored
 /// record keeps its work's facts under origin `boot_resume`; any other re-open
-/// drops the old facts so the launcher's stamp (or terminal inheritance) fills
-/// them. Returns whether a run began (it needs confirmation, as every run).
+/// takes the facts kept for it ([`PendingSpawn`]) when they are about its
+/// terminal, and has none otherwise. Returns whether a run began (it needs confirmation, as every run).
 /// Nothing changes on a headless worker's row: its runs are the ledger's.
 pub fn begin_next_interval(
     rec: &mut TerminalSessionRecord,
@@ -492,6 +536,7 @@ pub fn begin_next_interval(
     if rec.state != "open" || !rec.run.ended || rec.lane == SessionLane::Structured {
         return false;
     }
+    let pending = rec.run.pending_spawn.take();
     rec.run.note_opened(now_ms);
     if runner_resumed(rec, boot_ms) {
         match rec.spawn.as_mut() {
@@ -499,7 +544,9 @@ pub fn begin_next_interval(
             None => rec.spawn = Some(SpawnFacts::new(SpawnOrigin::BootResume)),
         }
     } else {
-        rec.spawn = None;
+        rec.spawn = pending
+            .filter(|p| p.terminal_id == rec.terminal_id)
+            .map(|p| p.facts);
     }
     begin_run_if_due(rec, counter)
 }
@@ -520,12 +567,13 @@ pub fn wire_close_reason(raw: &str) -> &str {
 }
 
 /// Count the record's current open interval as a run when it is due: open,
-/// confirmed, not yet counted, and not a headless worker's row, whose run the
+/// confirmed, not waiting for proof, not yet counted, and not a headless worker's row, whose run the
 /// ledger counts. Its number is the next one of `counter`. Returns `true` when
 /// this call began the run.
 pub fn begin_run_if_due(rec: &mut TerminalSessionRecord, counter: &RunSeqCounter) -> bool {
     if rec.state != "open"
         || rec.confirmed_at.is_none()
+        || rec.run.awaiting_proof
         || rec.run.started
         || rec.lane == SessionLane::Structured
     {
@@ -557,7 +605,8 @@ pub fn valid_first_command(raw: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 /// Everything one wire body needs, independent of which plane produced it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RunSnapshot {
     pub claude_session_id: String,
     pub run_seq: u32,
@@ -565,13 +614,21 @@ pub struct RunSnapshot {
     pub ended_at_ms: Option<i64>,
     pub close_reason: Option<String>,
     pub last_seen_at_ms: Option<i64>,
+    #[serde(default, deserialize_with = "known_facts")]
     pub spawn: Option<SpawnFacts>,
     pub first_command: Option<String>,
-    pub bind_origin: Option<&'static str>,
+    pub bind_origin: Option<String>,
     pub account_label: Option<String>,
     pub provider: Option<String>,
     pub coord_session_id: Option<Uuid>,
     pub tenant_id: Option<String>,
+}
+
+/// Launch facts this build cannot read (a launch origin of a newer one) are
+/// left out: they must not cost the run its end, or the registry its row.
+fn known_facts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SpawnFacts>, D::Error> {
+    let facts = JsonValue::deserialize(d)?;
+    Ok(SpawnFacts::deserialize(facts).ok())
 }
 
 /// The store's `origin` in the contract's two-value `bind_origin`
@@ -609,7 +666,7 @@ impl RunSnapshot {
             last_seen_at_ms: Some(rec.last_seen_at),
             spawn: rec.spawn.clone(),
             first_command: rec.run.first_command.clone(),
-            bind_origin: Some(bind_origin_of(rec.origin.as_deref())),
+            bind_origin: Some(bind_origin_of(rec.origin.as_deref()).to_string()),
             account_label: rec.account_label.clone(),
             provider: Some(rec.provider.clone()),
             coord_session_id,
@@ -653,7 +710,7 @@ pub fn run_record_body(snap: &RunSnapshot, event: RunEvent) -> Option<JsonValue>
         snap.coord_session_id.map(|u| u.to_string()),
     );
     put("first_command", snap.first_command.clone());
-    put("bind_origin", snap.bind_origin.map(str::to_string));
+    put("bind_origin", snap.bind_origin.clone());
     put("account_label", snap.account_label.clone());
     put("provider", snap.provider.clone());
 
@@ -703,6 +760,32 @@ pub struct AgenticRun {
     pub spawn: Option<SpawnFacts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
+    /// The coord session the run belongs to, when its registration named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coord_session_id: Option<Uuid>,
+    /// Ends of this session's runs that the outbox refused, this run's or an
+    /// earlier one's. The liveness tick and the next start send them again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owed_ends: Vec<RunSnapshot>,
+}
+
+/// What a headless launch says about its run.
+#[derive(Debug, Clone, Default)]
+pub struct AgenticLaunch {
+    pub spawn: Option<SpawnFacts>,
+    pub tenant_id: Option<String>,
+    pub coord_session_id: Option<Uuid>,
+}
+
+/// Queue the end `snap`; one that is refused stays owed on `owed`.
+fn queue_or_owe(
+    owed: &mut Vec<RunSnapshot>,
+    snap: RunSnapshot,
+    queue: &mut impl FnMut(&RunSnapshot) -> bool,
+) {
+    if !queue(&snap) {
+        owed.push(snap);
+    }
 }
 
 /// `run` as a previous process left it, ended at its last known activity
@@ -856,29 +939,48 @@ impl AgenticRunLedger {
         }
     }
 
-    /// Open a new run for `ccsid` under the counter's next number.
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, AgenticRun>> {
+        self.map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Open a new run for `ccsid` under the counter's next number. `None` while
+    /// a run that this process opened is still open: two launches that both found
+    /// the session up are one process, and so one run.
     /// When the last run is still OPEN and a previous process opened it, that
     /// run ended when the process stopped: it is closed first (`runner-stopped`
-    /// at its last known activity) and returned so its end is emitted. With no
+    /// at its last known activity) and its end handed to `queue`. With no
     /// facts given, the previous run's facts carry over (a re-registration of
     /// the same work).
+    ///
+    /// `queue` answers whether an end needs no further attempt. It runs under
+    /// this ledger's lock, as in [`Self::close_run`].
     pub fn open_run(
         &self,
         ccsid: &str,
         now_ms: i64,
         boot_ms: i64,
-        spawn: Option<SpawnFacts>,
-        tenant_id: Option<String>,
-    ) -> (Option<AgenticRun>, AgenticRun) {
-        let mut m = self
-            .map
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        launch: AgenticLaunch,
+        mut queue: impl FnMut(&RunSnapshot) -> bool,
+    ) -> Option<AgenticRun> {
+        let mut m = self.lock();
         let prev = m.get(ccsid).cloned();
-        let ended = prev
+        if prev
             .as_ref()
-            .filter(|r| r.closed_at.is_none() && r.opened_at < boot_ms)
-            .map(|r| close_previous_process_run(r, boot_ms));
+            .is_some_and(|r| r.closed_at.is_none() && r.opened_at >= boot_ms)
+        {
+            return None;
+        }
+        let mut owed_ends = prev
+            .as_ref()
+            .map(|r| r.owed_ends.clone())
+            .unwrap_or_default();
+        if let Some(left) = prev.as_ref().filter(|r| r.closed_at.is_none()) {
+            let ended = close_previous_process_run(left, boot_ms);
+            let snap = agentic_snapshot(ccsid, &ended);
+            queue_or_owe(&mut owed_ends, snap, &mut queue);
+        }
         let seq = self.counter.next(ccsid, prev.as_ref().map_or(0, |r| r.seq));
         let run = AgenticRun {
             seq,
@@ -886,26 +988,38 @@ impl AgenticRunLedger {
             last_seen_at: now_ms,
             closed_at: None,
             close_reason: None,
-            spawn: spawn.or_else(|| prev.as_ref().and_then(|r| r.spawn.clone())),
-            tenant_id: tenant_id.or_else(|| prev.as_ref().and_then(|r| r.tenant_id.clone())),
+            spawn: launch
+                .spawn
+                .or_else(|| prev.as_ref().and_then(|r| r.spawn.clone())),
+            tenant_id: launch
+                .tenant_id
+                .or_else(|| prev.as_ref().and_then(|r| r.tenant_id.clone())),
+            coord_session_id: launch.coord_session_id,
+            owed_ends,
         };
         m.insert(ccsid.to_string(), run.clone());
-        m.retain(|_, r| {
-            r.closed_at
-                .is_none_or(|c| now_ms - c <= AGENTIC_LEDGER_RETENTION_MS)
+        m.retain(|session, r| {
+            let keep = r
+                .closed_at
+                .is_none_or(|c| now_ms - c <= AGENTIC_LEDGER_RETENTION_MS);
+            if !keep && !r.owed_ends.is_empty() {
+                tracing::warn!(
+                    session = %session,
+                    owed = r.owed_ends.len(),
+                    "run_record_emitter: headless entry dropped with a run end that could never be queued"
+                );
+            }
+            keep
         });
         self.persist(&m);
-        (ended, run)
+        Some(run)
     }
 
     /// Open the next run of a session whose last run has ENDED, carrying that
-    /// run's facts and tenant on. `None` when the ledger holds no run for
+    /// run's facts, tenant and coord session on. `None` when the ledger holds no run for
     /// `ccsid` (it was never registered as one) or its run is still open.
     pub fn continue_run(&self, ccsid: &str, now_ms: i64) -> Option<AgenticRun> {
-        let mut m = self
-            .map
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut m = self.lock();
         let run = m.get_mut(ccsid).filter(|r| r.closed_at.is_some())?;
         *run = AgenticRun {
             seq: self.counter.next(ccsid, run.seq),
@@ -915,33 +1029,68 @@ impl AgenticRunLedger {
             close_reason: None,
             spawn: run.spawn.clone(),
             tenant_id: run.tenant_id.clone(),
+            coord_session_id: run.coord_session_id,
+            owed_ends: run.owed_ends.clone(),
         };
         let next = run.clone();
         self.persist(&m);
         Some(next)
     }
 
-    /// Close `ccsid`'s open run in memory; [`Self::save`] writes it down.
-    /// `None` when it has no open run.
-    fn close_run(&self, ccsid: &str, now_ms: i64) -> Option<AgenticRun> {
-        let mut m = self
-            .map
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let run = m.get_mut(ccsid).filter(|r| r.closed_at.is_none())?;
+    /// Close `ccsid`'s open run, hand its end to `queue`, and only then write
+    /// the ledger down. Nothing happens when it has no open run.
+    ///
+    /// The lock is held from the close to the write, so that no other write can
+    /// save the run as closed before its end is queued: the boot sweep skips a
+    /// closed run, and a runner that stopped in between would never report it.
+    /// One that stops before the write ends the run again at the next start, and
+    /// coord keeps the first end. Nothing `queue` locks reaches back in here.
+    pub(crate) fn close_run(
+        &self,
+        ccsid: &str,
+        now_ms: i64,
+        coord_session_id: Option<Uuid>,
+        mut queue: impl FnMut(&RunSnapshot) -> bool,
+    ) {
+        let mut m = self.lock();
+        let Some(run) = m.get_mut(ccsid).filter(|r| r.closed_at.is_none()) else {
+            return;
+        };
         run.closed_at = Some(now_ms);
         run.last_seen_at = run.last_seen_at.max(now_ms);
         run.close_reason = Some(AGENTIC_CLOSE_REASON.to_string());
-        Some(run.clone())
+        run.coord_session_id = coord_session_id.or(run.coord_session_id);
+        let snap = agentic_snapshot(ccsid, run);
+        queue_or_owe(&mut run.owed_ends, snap, &mut queue);
+        self.persist(&m);
+    }
+
+    /// Whether any run's end is still owed.
+    fn owes_an_end(&self) -> bool {
+        self.lock().values().any(|r| !r.owed_ends.is_empty())
+    }
+
+    /// Hand every end still owed to `queue` again. The first one it refuses is
+    /// the last one tried: the outbox takes no rows now.
+    fn send_owed_ends(&self, mut queue: impl FnMut(&RunSnapshot) -> bool) {
+        let mut m = self.lock();
+        let (mut changed, mut refused) = (false, false);
+        for run in m.values_mut() {
+            let before = run.owed_ends.len();
+            run.owed_ends.retain(|snap| {
+                refused = refused || !queue(snap);
+                refused
+            });
+            changed |= run.owed_ends.len() != before;
+        }
+        if changed {
+            self.persist(&m);
+        }
     }
 
     /// Write the ledger as it stands now.
     fn save(&self) {
-        let m = self
-            .map
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.persist(&m);
+        self.persist(&self.lock());
     }
 
     /// [`Self::touch`] for several runs, persisted ONCE.
@@ -988,24 +1137,26 @@ impl AgenticRunLedger {
 
     /// End every run a PREVIOUS process left open (`runner-stopped`, at its
     /// last known activity) — the boot sweep, so a session that is never
-    /// re-registered does not stay open on coord forever. Returns the
-    /// `(ccsid, ended run)` pairs to emit.
-    pub fn end_previous_process_runs(&self, boot_ms: i64) -> Vec<(String, AgenticRun)> {
-        let mut m = self
-            .map
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut ended = Vec::new();
+    /// re-registered does not stay open on coord forever. Each end goes to
+    /// `queue` before the ledger is written, as in [`Self::close_run`].
+    pub fn end_previous_process_runs(
+        &self,
+        boot_ms: i64,
+        mut queue: impl FnMut(&RunSnapshot) -> bool,
+    ) {
+        let mut m = self.lock();
+        let mut changed = false;
         for (ccsid, run) in m.iter_mut() {
             if run.closed_at.is_none() && run.opened_at < boot_ms {
                 *run = close_previous_process_run(run, boot_ms);
-                ended.push((ccsid.clone(), run.clone()));
+                let snap = agentic_snapshot(ccsid, run);
+                queue_or_owe(&mut run.owed_ends, snap, &mut queue);
+                changed = true;
             }
         }
-        if !ended.is_empty() {
+        if changed {
             self.persist(&m);
         }
-        ended
     }
 
     #[cfg(test)]
@@ -1017,6 +1168,27 @@ impl AgenticRunLedger {
 // ---------------------------------------------------------------------------
 // The emitter
 // ---------------------------------------------------------------------------
+
+/// What became of an event that was to be queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sent {
+    /// It is in the outbox, now or from an identical event before.
+    Queued,
+    /// No consent: nothing leaves the machine, now or later.
+    Withheld,
+    /// No body can be built: the session id is not a uuid, or a time is out of
+    /// range.
+    Unsendable,
+    /// The outbox did not take it.
+    Failed,
+}
+
+impl Sent {
+    /// Whether the event needs no further attempt.
+    pub fn is_settled(self) -> bool {
+        self != Sent::Failed
+    }
+}
 
 /// Gate-1 probe (`Settings.session_metadata_sync_enabled`), injectable.
 pub type ConsentGate = Box<dyn Fn() -> bool + Send + Sync>;
@@ -1048,6 +1220,10 @@ struct Emitted {
 /// cadence, driven by the existing liveness poll (never a loop of its own).
 pub const LIVENESS_MERGE_EVERY_MS: i64 = 30 * 60 * 1000;
 
+/// How long a refused consent holds for the terminal sessions' liveness rows.
+/// Every open session is due while it is off, and asking loads the settings.
+const LIVENESS_CONSENT_RECHECK_MS: i64 = 60 * 1000;
+
 /// Bound on the debounce map; past it the map is cleared (a re-emit is an
 /// idempotent upsert, so forgetting is safe).
 const DEBOUNCE_CAP: usize = 4096;
@@ -1064,6 +1240,8 @@ pub struct RunRecordEmitter {
     last_emitted: Mutex<DebounceState>,
     /// Per run: when a liveness merge was last ATTEMPTED (emitted or not).
     liveness_attempts: Mutex<HashMap<(String, u32), i64>>,
+    /// When consent was last refused to a liveness row (Unix ms).
+    liveness_refused_at: Mutex<Option<i64>>,
     skipped: Mutex<HashSet<String>>,
 }
 
@@ -1117,6 +1295,7 @@ impl RunRecordEmitter {
             ledger,
             last_emitted: Mutex::new(HashMap::new()),
             liveness_attempts: Mutex::new(HashMap::new()),
+            liveness_refused_at: Mutex::new(None),
             skipped: Mutex::new(HashSet::new()),
         }
     }
@@ -1145,32 +1324,63 @@ impl RunRecordEmitter {
         self.emit_snapshot(&snap, event);
     }
 
-    /// Agentic plane: a session registered with coord through the registrar
-    /// began a run.
+    /// Queue an end the registry holds as owed. Call with no registry lock held:
+    /// the coord session is looked up on the pane the run was on, and the one
+    /// written down with the end counts when that pane is gone.
+    pub fn emit_end(&self, end: &OwedEnd) -> Sent {
+        if !(self.gate)() {
+            return Sent::Withheld;
+        }
+        let mut snap = end.run.clone();
+        snap.coord_session_id = self
+            .coord_session_on(&end.terminal_id)
+            .or(snap.coord_session_id);
+        self.emit_snapshot(&snap, RunEvent::End)
+    }
+
+    /// The coord session of the pane `terminal_id`, while there is one. Asks for
+    /// all terminals: call with no registry lock held.
+    pub fn coord_session_on(&self, terminal_id: &str) -> Option<Uuid> {
+        (self.resolver)(terminal_id)
+    }
+
+    /// What the headless ledger hands its ends to. Consent is asked here, before
+    /// the ledger's lock is taken, because that loads the settings.
+    fn end_queue(&self) -> impl FnMut(&RunSnapshot) -> bool + '_ {
+        let consent = (self.gate)();
+        move |snap| !consent || self.emit_snapshot(snap, RunEvent::End).is_settled()
+    }
+
+    /// Agentic plane: the process of a session registered with coord through the
+    /// registrar runs, which is a run. Returns whether one began: not while the
+    /// session's last one is open, nor without consent.
     pub fn agentic_start(
         &self,
         claude_session_id: &str,
         spawn: Option<SpawnFacts>,
         tenant_id: Option<String>,
         coord_session_id: Option<Uuid>,
-    ) {
+    ) -> bool {
         if !(self.gate)() {
-            return;
+            return false;
         }
         let now = Utc::now().timestamp_millis();
-        let (ended, run) =
-            self.ledger
-                .open_run(claude_session_id, now, process_boot_ms(), spawn, tenant_id);
-        if let Some(prev) = ended {
-            self.emit_snapshot(
-                &agentic_snapshot(claude_session_id, &prev, None),
-                RunEvent::End,
-            );
-        }
-        self.emit_snapshot(
-            &agentic_snapshot(claude_session_id, &run, coord_session_id),
-            RunEvent::Start,
+        let opened = self.ledger.open_run(
+            claude_session_id,
+            now,
+            process_boot_ms(),
+            AgenticLaunch {
+                spawn,
+                tenant_id,
+                coord_session_id,
+            },
+            |snap| self.emit_snapshot(snap, RunEvent::End).is_settled(),
         );
+        let Some(run) = opened else {
+            return false;
+        };
+        self.emit_snapshot(&agentic_snapshot(claude_session_id, &run), RunEvent::Start);
+        true
     }
 
     /// Agentic plane: a new process took over `claude_session_id` after the
@@ -1184,10 +1394,12 @@ impl RunRecordEmitter {
         }
         let now = Utc::now().timestamp_millis();
         if let Some(run) = self.ledger.continue_run(claude_session_id, now) {
-            self.emit_snapshot(
-                &agentic_snapshot(claude_session_id, &run, None),
-                RunEvent::Start,
+            tracing::info!(
+                session = claude_session_id,
+                run_seq = run.seq,
+                "run ledger: a new process took the session over — its next run begins"
             );
+            self.emit_snapshot(&agentic_snapshot(claude_session_id, &run), RunEvent::Start);
         }
     }
 
@@ -1196,7 +1408,11 @@ impl RunRecordEmitter {
     /// exited first found no open run to end, and nothing else would end this
     /// one. Ask `holder_live` only after the run is open; an exit after that
     /// read finds the run and ends it.
-    fn agentic_end_unless_live(&self, claude_session_id: &str, holder_live: impl FnOnce() -> bool) {
+    pub fn agentic_end_unless_live(
+        &self,
+        claude_session_id: &str,
+        holder_live: impl FnOnce() -> bool,
+    ) {
         if !holder_live() {
             self.agentic_end(claude_session_id, None);
         }
@@ -1266,11 +1482,29 @@ impl RunRecordEmitter {
         if !self.liveness_due(&snap, now_ms) {
             return;
         }
-        self.note_liveness_attempt(&snap, now_ms);
-        if (self.gate)() {
-            snap.coord_session_id = (self.resolver)(&rec.terminal_id);
-            self.emit_snapshot_at(&snap, RunEvent::Merge, true, now_ms);
+        // A refusal is no attempt: the row stays due, and goes out soon after
+        // consent is back.
+        if !self.liveness_consent(now_ms) {
+            return;
         }
+        self.note_liveness_attempt(&snap, now_ms);
+        snap.coord_session_id = (self.resolver)(&rec.terminal_id);
+        self.emit_snapshot_at(&snap, RunEvent::Merge, true, now_ms);
+    }
+
+    /// Consent for a liveness row. A refusal answers for every session until
+    /// [`LIVENESS_CONSENT_RECHECK_MS`] later.
+    fn liveness_consent(&self, now_ms: i64) -> bool {
+        let mut refused_at = self
+            .liveness_refused_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if refused_at.is_some_and(|at| (0..LIVENESS_CONSENT_RECHECK_MS).contains(&(now_ms - at))) {
+            return false;
+        }
+        let given = (self.gate)();
+        *refused_at = (!given).then_some(now_ms);
+        given
     }
 
     /// Agentic plane, from the liveness poll's tick: every run THIS process
@@ -1282,13 +1516,16 @@ impl RunRecordEmitter {
     }
 
     fn agentic_liveness_tick_at(&self, now_ms: i64) {
+        if self.ledger.owes_an_end() {
+            self.ledger.send_owed_ends(self.end_queue());
+        }
         if !(self.gate)() {
             return;
         }
         let mut due = Vec::new();
         for (ccsid, mut run) in self.ledger.current_open_runs(process_boot_ms()) {
             run.last_seen_at = now_ms;
-            let snap = agentic_snapshot(&ccsid, &run, None);
+            let snap = agentic_snapshot(&ccsid, &run);
             if self.liveness_due(&snap, now_ms) {
                 due.push((ccsid, snap));
             }
@@ -1312,48 +1549,40 @@ impl RunRecordEmitter {
             .touch(claude_session_id, Utc::now().timestamp_millis());
     }
 
-    /// Boot sweep: end every agentic run a previous process left open. Called
-    /// once at startup, after the emitter is installed.
+    /// Boot sweep: end every agentic run a previous process left open, and send
+    /// the ends it still owed. Called once at startup, after the emitter is
+    /// installed.
     pub fn end_previous_process_agentic_runs(&self) {
-        if !(self.gate)() {
-            return;
-        }
-        for (ccsid, run) in self.ledger.end_previous_process_runs(process_boot_ms()) {
-            self.emit_snapshot(&agentic_snapshot(&ccsid, &run, None), RunEvent::End);
-        }
+        self.ledger.send_owed_ends(self.end_queue());
+        self.ledger
+            .end_previous_process_runs(process_boot_ms(), self.end_queue());
     }
 
     /// Agentic plane: the registrar closed the session. No-op when the ledger
     /// holds no open run for it.
     pub fn agentic_end(&self, claude_session_id: &str, coord_session_id: Option<Uuid>) {
         let now = Utc::now().timestamp_millis();
-        // The ledger run closes whether or not rows may go out. Returning on a
-        // closed consent gate BEFORE this would leave a run the gate-on start
-        // opened open for good: the liveness tick refreshes every open run, so
+        // The ledger run closes whether or not rows may go out. A run left open
+        // because consent was off would be refreshed by every liveness tick, so
         // once consent came back it would keep a finished session alive.
-        let Some(run) = self.ledger.close_run(claude_session_id, now) else {
-            return;
-        };
-        if (self.gate)() {
-            self.emit_snapshot(
-                &agentic_snapshot(claude_session_id, &run, coord_session_id),
-                RunEvent::End,
-            );
-        }
-        // Saved only now. The boot sweep skips a run that is saved as closed, so
-        // a runner that stopped before the end was queued would never report
-        // it. One that stops here ends the run again, and coord keeps the first.
-        self.ledger.save();
+        self.ledger
+            .close_run(claude_session_id, now, coord_session_id, self.end_queue());
     }
 
-    fn emit_snapshot(&self, snap: &RunSnapshot, event: RunEvent) {
-        self.emit_snapshot_at(snap, event, false, Utc::now().timestamp_millis());
+    fn emit_snapshot(&self, snap: &RunSnapshot, event: RunEvent) -> Sent {
+        self.emit_snapshot_at(snap, event, false, Utc::now().timestamp_millis())
     }
 
     /// [`Self::emit_snapshot`] with the clock injected; `liveness` bypasses the
     /// body debounce (the liveness merge's body differs only in `last_seen_at`,
     /// which the debounce deliberately ignores).
-    fn emit_snapshot_at(&self, snap: &RunSnapshot, event: RunEvent, liveness: bool, now_ms: i64) {
+    fn emit_snapshot_at(
+        &self,
+        snap: &RunSnapshot,
+        event: RunEvent,
+        liveness: bool,
+        now_ms: i64,
+    ) -> Sent {
         let Some(body) = run_record_body(snap, event) else {
             let mut skipped = self
                 .skipped
@@ -1366,7 +1595,7 @@ impl RunRecordEmitter {
                     "run_record_emitter: session id is not a uuid (or a timestamp is out of range) — run not mirrored"
                 );
             }
-            return;
+            return Sent::Unsendable;
         };
         let mut material = body.clone();
         if let Some(o) = material.as_object_mut() {
@@ -1382,7 +1611,7 @@ impl RunRecordEmitter {
                 .get(&key)
                 .is_some_and(|e| e.event == event && e.material == material)
         {
-            return;
+            return Sent::Queued;
         }
         let mut payload = json!({ "body": body });
         if let Some(t) = snap.tenant_id.as_deref().filter(|t| !t.is_empty()) {
@@ -1407,14 +1636,18 @@ impl RunRecordEmitter {
                         last_seen_ms: snap.last_seen_at_ms,
                     },
                 );
+                Sent::Queued
             }
-            Err(e) => tracing::warn!(
-                session = %snap.claude_session_id,
-                run_seq = snap.run_seq,
-                event = event.as_wire(),
-                error = %e,
-                "run_record_emitter: outbox append failed (best-effort) — run event dropped locally"
-            ),
+            Err(e) => {
+                tracing::warn!(
+                    session = %snap.claude_session_id,
+                    run_seq = snap.run_seq,
+                    event = event.as_wire(),
+                    error = %e,
+                    "run_record_emitter: outbox append failed — an end stays owed, any other event is dropped"
+                );
+                Sent::Failed
+            }
         }
     }
 }
@@ -1461,15 +1694,6 @@ pub fn agentic_successor_registered(session_id: &str, holder_live: impl FnOnce()
     }
 }
 
-/// A run was opened for a process that was ALREADY live: end it when that
-/// process exited in between
-/// ([`RunRecordEmitter::agentic_end_unless_live`]).
-pub fn agentic_opened_after_launch(session_id: &str, holder_live: impl FnOnce() -> bool) {
-    if let Some(emitter) = GLOBAL.get() {
-        emitter.agentic_end_unless_live(session_id, holder_live);
-    }
-}
-
 /// A HEADLESS child pinned to `session_id` started — a session with neither a
 /// lifecycle record nor a registrar registration, so its run rides the agentic
 /// ledger directly. Its exit is [`agentic_process_exited`].
@@ -1498,7 +1722,7 @@ pub async fn headless_run_tenant(workdir: &str) -> Option<String> {
         .map(|t| t.to_string())
 }
 
-fn agentic_snapshot(ccsid: &str, run: &AgenticRun, coord_session_id: Option<Uuid>) -> RunSnapshot {
+fn agentic_snapshot(ccsid: &str, run: &AgenticRun) -> RunSnapshot {
     RunSnapshot {
         claude_session_id: ccsid.to_string(),
         run_seq: run.seq,
@@ -1510,10 +1734,10 @@ fn agentic_snapshot(ccsid: &str, run: &AgenticRun, coord_session_id: Option<Uuid
         first_command: None,
         // The agentic plane pins `--session-id` to its task_run_id, so it
         // KNOWS the id exactly.
-        bind_origin: Some(ORIGIN_AUTHORITATIVE),
+        bind_origin: Some(ORIGIN_AUTHORITATIVE.to_string()),
         account_label: None,
         provider: Some(super::session_lifecycle_store::DEFAULT_PROVIDER.to_string()),
-        coord_session_id,
+        coord_session_id: run.coord_session_id,
         tenant_id: run.tenant_id.clone(),
     }
 }
@@ -1731,12 +1955,12 @@ pub(crate) mod tests {
         r.origin = Some(ORIGIN_OBSERVED.to_string());
         assert_eq!(
             RunSnapshot::from_record(&r, None).unwrap().bind_origin,
-            Some(ORIGIN_AUTHORITATIVE)
+            Some(ORIGIN_AUTHORITATIVE.to_string())
         );
         r.origin = None;
         assert_eq!(
             RunSnapshot::from_record(&r, None).unwrap().bind_origin,
-            Some(ORIGIN_RECONCILED)
+            Some(ORIGIN_RECONCILED.to_string())
         );
     }
 
@@ -1796,17 +2020,11 @@ pub(crate) mod tests {
         let ledger = dir.path().join("agentic.json");
         let at_the_stop = dir.path().join("at-the-stop.json");
         let outbox = Arc::new(OutboxWriter::open(dir.path().join("outbox.jsonl")).unwrap());
-        // Consent is asked right before a row is queued. What is on disk at that
-        // moment is what a stop there leaves behind.
-        let files = (ledger.clone(), at_the_stop.clone());
         let em = RunRecordEmitter::with_parts(
             outbox.clone(),
             Uuid::new_v4(),
             Box::new(|_t: &str| None),
-            Box::new(move || {
-                let _ = std::fs::copy(&files.0, &files.1);
-                true
-            }),
+            Box::new(|| true),
             AgenticRunLedger::open(Some(ledger.clone()), no_file()),
         );
         em.agentic_start(
@@ -1815,14 +2033,25 @@ pub(crate) mod tests {
             None,
             None,
         );
-        em.agentic_end(SID, None);
+        // What is on disk while the end is queued is what a stop there leaves.
+        let mut queue = em.end_queue();
+        em.ledger.close_run(SID, 1_900_000_000_000, None, |snap| {
+            std::fs::copy(&ledger, &at_the_stop).unwrap();
+            queue(snap)
+        });
         assert_eq!(bodies(&outbox)[1]["event"], "end");
 
         let next_boot = Utc::now().timestamp_millis() + 1;
         let swept = |file| {
-            AgenticRunLedger::open(Some(file), no_file())
-                .end_previous_process_runs(next_boot)
-                .len()
+            let mut ends = 0;
+            AgenticRunLedger::open(Some(file), no_file()).end_previous_process_runs(
+                next_boot,
+                |_| {
+                    ends += 1;
+                    true
+                },
+            );
+            ends
         };
         assert_eq!(swept(at_the_stop), 1, "stopped before the end was queued");
         assert_eq!(swept(ledger), 0, "an end that was queued is not sent again");
@@ -1908,6 +2137,21 @@ pub(crate) mod tests {
         em.agentic_end_unless_live(SID, || true);
         assert!(events(&outbox).is_empty());
         assert!(em.ledger.get(SID).is_none());
+    }
+
+    /// A resume and its duplicate both find the session up. It is one process.
+    #[test]
+    fn a_second_launch_of_an_open_run_is_no_run() {
+        let dir = tempdir().unwrap();
+        let (em, outbox) = agentic_emitter(dir.path());
+        assert!(em.agentic_start(SID, None, None, None));
+        assert!(!em.agentic_start(SID, None, None, None));
+        em.agentic_end(SID, None);
+        assert_eq!(
+            events(&outbox),
+            vec![("start".to_string(), 1), ("end".to_string(), 1)]
+        );
+        assert!(em.agentic_start(SID, None, None, None), "after its end");
     }
 
     /// An orchestration worker is live before its run opens. One that died in
@@ -1996,6 +2240,8 @@ pub(crate) mod tests {
                 close_reason: None,
                 spawn: Some(SpawnFacts::new(SpawnOrigin::OperatorChat)),
                 tenant_id: None,
+                coord_session_id: None,
+                owed_ends: Vec::new(),
             },
         );
         let other = "1b0e8d2c-7a51-4b8e-9c9a-3f1f6a5e2d11";
@@ -2009,6 +2255,8 @@ pub(crate) mod tests {
                 close_reason: None,
                 spawn: None,
                 tenant_id: None,
+                coord_session_id: None,
+                owed_ends: Vec::new(),
             },
         );
         std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
@@ -2163,7 +2411,7 @@ pub(crate) mod tests {
             SID,
             Some(SpawnFacts::new(SpawnOrigin::Scheduler)),
             None,
-            None,
+            Some(Uuid::from_u128(77)),
         );
         let t0 = Utc::now().timestamp_millis();
         em.agentic_liveness_tick_at(t0 + 60_000);
@@ -2176,6 +2424,10 @@ pub(crate) mod tests {
         assert_eq!(b[1]["event"], "merge");
         assert_eq!(b[1]["run_seq"], 1);
         assert_eq!(b[1]["last_seen_at"], rfc3339(later).unwrap());
+        assert_eq!(
+            b[1]["facts"]["coord_session_id"],
+            Uuid::from_u128(77).to_string()
+        );
         assert_eq!(em.ledger.get(SID).unwrap().last_seen_at, later, "persisted");
         // A closed run is never refreshed.
         em.agentic_end(SID, None);
@@ -2207,6 +2459,54 @@ pub(crate) mod tests {
         );
     }
 
+    /// Consent off: ten due sessions ask once a minute between them, not once
+    /// each per tick. Back on: their rows go out at the next due tick.
+    #[test]
+    fn a_liveness_row_held_back_by_consent_goes_out_soon_after_it_is_given() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let dir = tempdir().unwrap();
+        let outbox = Arc::new(OutboxWriter::open(dir.path().join("outbox.jsonl")).unwrap());
+        let (consent, asked) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let hook = (consent.clone(), asked.clone());
+        let em = RunRecordEmitter::with_parts(
+            outbox.clone(),
+            Uuid::new_v4(),
+            Box::new(|_t: &str| None),
+            Box::new(move || {
+                hook.1.fetch_add(1, Ordering::SeqCst);
+                hook.0.load(Ordering::SeqCst)
+            }),
+            AgenticRunLedger::open(None, no_file()),
+        );
+        let t0 = Utc::now().timestamp_millis();
+        let open: Vec<_> = (0..10)
+            .map(|n| {
+                let mut r = rec(&Uuid::from_u128(n + 1).to_string());
+                begin_run_if_due(&mut r, &RunSeqCounter::in_memory());
+                r.run.start_emitted = true;
+                r.last_seen_at = t0;
+                r
+            })
+            .collect();
+        let tick = |at: i64| open.iter().for_each(|r| em.liveness_at(r, at));
+        for at in [t0, t0 + 20_000, t0 + 40_000] {
+            tick(at);
+        }
+        assert_eq!(
+            asked.load(Ordering::SeqCst),
+            1,
+            "ten sessions, one question"
+        );
+        consent.store(true, Ordering::SeqCst);
+        tick(t0 + 59_999);
+        assert!(bodies(&outbox).is_empty(), "the refusal still holds");
+        tick(t0 + 60_000);
+        assert_eq!(bodies(&outbox).len(), 10, "not half an hour later");
+    }
+
     #[test]
     fn a_failed_tier_keeps_the_runners_facts_only_while_its_restore_is_pending() {
         let boot = process_boot_ms();
@@ -2219,6 +2519,9 @@ pub(crate) mod tests {
                 ended: true,
                 start_emitted: true,
                 first_command: None,
+                owed_ends: Vec::new(),
+                awaiting_proof: false,
+                pending_spawn: None,
             };
             r.restored_from_boot_at = Some(boot + 1);
             r.restore_tier =
@@ -2686,7 +2989,7 @@ pub(crate) mod tests {
     }
 
     /// The launcher stamped the pane's pin before the hook arrived. Mutation
-    /// check: without `launch_spawn` run 2 starts with no origin.
+    /// check: without the pending facts run 2 starts with no origin.
     #[test]
     fn a_hook_started_next_run_takes_the_panes_launch_facts() {
         let (store, outbox, _d) = previous_process_store(None);
@@ -2794,6 +3097,8 @@ pub(crate) mod tests {
             ended: false,
             start_emitted: true,
             first_command: None,
+            owed_ends: Vec::new(),
+            ..Default::default()
         };
         let mut m = HashMap::new();
         m.insert(SID.to_string(), r);
@@ -2852,6 +3157,8 @@ pub(crate) mod tests {
             ended: false,
             start_emitted: true,
             first_command: None,
+            owed_ends: Vec::new(),
+            ..Default::default()
         };
         r.spawn = spawn;
         let mut m = HashMap::new();

@@ -7,8 +7,9 @@
 //! Every number is drawn here instead, and no number is given out twice for one
 //! session.
 //!
-//! The file is append-only, one line per number given out. The line is on disk
-//! before the run is reported. At boot it is rewritten with one line per
+//! The file is append-only, one line per number given out. The line is
+//! written before the run is reported: it survives a stop of the runner, while a
+//! power cut can lose it. At boot it is rewritten with one line per
 //! session, and a session is dropped when its last number is older than
 //! [`KEPT_FOR_MS`].
 //!
@@ -196,8 +197,9 @@ fn append(path: &Path, text: &[u8]) -> std::io::Result<()> {
         .create(true)
         .append(true)
         .open(path)?;
-    file.write_all(text)?;
-    file.sync_data()
+    // Not synced: this runs under the registry lock. A written line outlives the
+    // runner, and after a power cut the rows raise the count again at the boot.
+    file.write_all(text)
 }
 
 #[cfg(test)]

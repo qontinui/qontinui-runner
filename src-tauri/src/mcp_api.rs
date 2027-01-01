@@ -2667,12 +2667,12 @@ async fn health(
         // the emitting box.
         "transportRung": transport_rung_health_snapshot(),
         // Session run ledger rows (plan 2026-10-23-session-duration-by-work-
-        // type-and-per-device-session-load, Phase 4) the outbox drain
-        // ACK-dropped because the serving coord answered 404/405 for
-        // `POST /coord/session-runs` — a coord build predating the route.
-        // Non-zero means the run ledger is under-counting on this box.
+        // type-and-per-device-session-load, Phase 4) that coord did not take,
+        // by cause, since this process started. All but `conflict` were dropped,
+        // and the run ledger under-counts on this box by them.
         "sessionRuns": {
             "drainDropped": {
+                // 404/405: a coord build predating `POST /coord/session-runs`.
                 "noRoute": crate::session::coord_sync::SESSION_RUN_DROPPED_NO_ROUTE
                     .load(Ordering::Relaxed),
                 // Ends coord did not keep, because it already holds another
@@ -6833,8 +6833,7 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     // Phase 4: the session-load read (stats / concurrency / growth over
     // `coord.session_runs`). Also covered by the `coord_query_` read-family
     // prefix; named so the run ledger's agent door survives a narrowing of that
-    // prefix. coord's `TWIN_READ_TOOLS` grant is the authority; this list only
-    // forwards.
+    // prefix. coord's own grant is the authority; this list only forwards.
     "coord_query_session_load",
     "coord_query_verification_metrics",
     "coord_recent_errors",
