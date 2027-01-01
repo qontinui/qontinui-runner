@@ -563,11 +563,14 @@ mod tests {
         let of = |provider: &str| {
             let mut tab = tab("s", false);
             tab.record.provider = provider.into();
+            // `tab` lets go of the pane, which marks it as ended.
+            tab.session.set_alive_for_test(true);
             let pane = Ok(PaneHolds::NoClaude {
                 program: Some("codex".into()),
             });
             let mut details = Details::default();
             let claude = program_of(&tab, Some(&pane), &mut details);
+            tab.session.set_alive_for_test(false);
             (claude, details.running)
         };
         assert_eq!(of("codex"), (Claude::NotItsSession, vec![]));
