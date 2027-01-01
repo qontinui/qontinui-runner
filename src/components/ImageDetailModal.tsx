@@ -10,6 +10,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { X, Maximize2, CheckCircle2, XCircle, Target, Monitor } from "lucide-react";
 import { ImageRecognitionEntry } from "../managers/LogManager";
 import { cn } from "../lib/utils";
+import { useFocusReturn } from "@/lib/focusReturn";
 import { getAccentColors, getStatusColors } from "@/design-system";
 
 interface ImageDetailModalProps {
@@ -48,6 +49,7 @@ interface ImageViewerProps {
 }
 
 function ImageViewer({ imagePath, imageData, title, isOpen, onClose }: ImageViewerProps) {
+  const focusReturn = useFocusReturn();
   const imageSrc = imageData
     ? `data:image/png;base64,${imageData}`
     : imagePath
@@ -61,6 +63,7 @@ function ImageViewer({ imagePath, imageData, title, isOpen, onClose }: ImageView
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 bg-black/80 z-50" />
         <Dialog.Content
+          {...focusReturn}
           className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-50 max-h-[90vh] max-w-[90vw]"
           aria-describedby="image-description"
         >
@@ -96,6 +99,7 @@ export default function ImageDetailModal({ entry, isOpen, onClose }: ImageDetail
   const [screenshotViewerOpen, setScreenshotViewerOpen] = useState(false);
   const [templateViewerOpen, setTemplateViewerOpen] = useState(false);
   const [matchedRegionViewerOpen, setMatchedRegionViewerOpen] = useState(false);
+  const focusReturn = useFocusReturn();
 
   if (!entry) return null;
 
@@ -105,6 +109,7 @@ export default function ImageDetailModal({ entry, isOpen, onClose }: ImageDetail
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 bg-black/50 backdrop-blur-sm z-40" />
           <Dialog.Content
+            {...focusReturn}
             className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-card border border-border rounded-xl shadow-2xl z-40 max-h-[90vh] w-[90vw] max-w-4xl overflow-hidden flex flex-col"
             aria-describedby="image-detail-description"
           >

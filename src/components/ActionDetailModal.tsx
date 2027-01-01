@@ -7,6 +7,7 @@
 
 import React, { useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
+import { useFocusReturn } from "@/lib/focusReturn";
 import { X, Clock, CheckCircle2, XCircle, Maximize2 } from "lucide-react";
 import { DisplayNode } from "../types/treeEvents";
 import { ActionLogEntry } from "../types/displayProfile";
@@ -128,11 +129,13 @@ interface ScreenshotViewerProps {
 }
 
 function ScreenshotViewer({ screenshotPath, isOpen, onClose }: ScreenshotViewerProps) {
+  const focusReturn = useFocusReturn();
   return (
     <Dialog.Root open={isOpen} onOpenChange={onClose}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 bg-black/80 z-50" />
         <Dialog.Content
+          {...focusReturn}
           className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-50 max-h-[90vh] max-w-[90vw]"
           aria-describedby="screenshot-description"
         >
@@ -207,6 +210,7 @@ function getRuntimeArray(runtime: Record<string, unknown>, key: string): unknown
  */
 export default function ActionDetailModal({ action, isOpen, onClose }: ActionDetailModalProps) {
   const [screenshotViewerOpen, setScreenshotViewerOpen] = useState(false);
+  const focusReturn = useFocusReturn();
 
   if (!action) return null;
 
@@ -235,6 +239,7 @@ export default function ActionDetailModal({ action, isOpen, onClose }: ActionDet
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 bg-black/50 z-40" />
           <Dialog.Content
+            {...focusReturn}
             className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 bg-background border border-border rounded-lg shadow-lg w-full max-w-4xl max-h-[90vh] overflow-hidden z-50 flex flex-col"
             aria-describedby="action-detail-description"
           >

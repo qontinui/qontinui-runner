@@ -11,9 +11,11 @@ import { AlertTriangle, ImageIcon, X } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle, Badge, ScrollArea, Progress } from "../ui";
 import type { StatusPanelProps } from "./types";
 import { getAccentColors, getStatusColors } from "@/design-system";
+import { useFocusReturn } from "@/lib/focusReturn";
 
 export function StatusPanel({ executionState }: StatusPanelProps) {
   const [selectedScreenshot, setSelectedScreenshot] = useState<string | null>(null);
+  const focusReturn = useFocusReturn();
 
   const formatTime = (seconds: number) => {
     const mins = Math.floor(seconds / 60);
@@ -226,6 +228,7 @@ export function StatusPanel({ executionState }: StatusPanelProps) {
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 bg-black/80 z-50" />
           <Dialog.Content
+            {...focusReturn}
             className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-50 max-w-4xl w-full"
             aria-describedby="screenshot-preview-description"
           >

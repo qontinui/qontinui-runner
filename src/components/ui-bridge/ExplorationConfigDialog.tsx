@@ -9,6 +9,7 @@
 import { useState, useCallback, useEffect } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import * as Dialog from "@radix-ui/react-dialog";
+import { useFocusReturn } from "@/lib/focusReturn";
 import {
   X,
   Compass,
@@ -111,6 +112,7 @@ export function ExplorationConfigDialog({
   wasStopped = false,
 }: ExplorationConfigDialogProps) {
   const [config, setConfig] = useState<ExplorationConfig>(DEFAULT_CONFIG);
+  const focusReturn = useFocusReturn();
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [blockedKeywordsInput, setBlockedKeywordsInput] = useState(() =>
     DEFAULT_CONFIG.blockedKeywords.join(", "),
@@ -264,7 +266,10 @@ export function ExplorationConfigDialog({
     <Dialog.Root open={isOpen} onOpenChange={(open) => !open && onClose()}>
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 bg-black/60 z-50" />
-        <Dialog.Content className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-[500px] max-h-[85vh] overflow-hidden bg-background rounded-lg shadow-xl border border-border flex flex-col">
+        <Dialog.Content
+          {...focusReturn}
+          className="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-[500px] max-h-[85vh] overflow-hidden bg-background rounded-lg shadow-xl border border-border flex flex-col"
+        >
           {/* Header */}
           <div className="flex items-center justify-between p-4 border-b border-border">
             <div className="flex items-center gap-2">
@@ -274,7 +279,7 @@ export function ExplorationConfigDialog({
               </Dialog.Title>
             </div>
             <Dialog.Close asChild>
-              <button className="p-1 hover:bg-muted rounded">
+              <button aria-label="Close" className="p-1 hover:bg-muted rounded">
                 <X className="w-5 h-5" />
               </button>
             </Dialog.Close>
