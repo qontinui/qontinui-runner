@@ -150,7 +150,7 @@ export function useRecentlyClosed<R extends ReopenRow>({
     await loadCliProfiles();
     const { recentlyClosed: newest, recentlyClosedTotal: total } = known;
     const whereIs = whereabouts();
-    let lookedAt = newest;
+    let lookedAt: readonly ClosedSession[] = newest;
     let next = lastReopenable(newest, whereIs, known);
     if (next === null && newest.length < total) {
       const all = await readClosed(total).catch(() => null);
