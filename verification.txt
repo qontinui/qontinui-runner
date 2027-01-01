@@ -1,0 +1,6 @@
+lane-verify: commit=d39bd7f3e101362cd9b5e46d81b09101da6582ca tree=e9448890a1f4dd58a7bf277a6df4810adb82148c exit=0 clean_before=yes unchanged=yes untracked=0 start=2026-12-31T13:44:47Z end=2026-12-31T13:45:39Z cmd=6c6a740b8cd5efc4ef42612941dca90dd2df9eb2 command=pnpm exec vitest run --maxWorkers=24
+Tests  7869 passed (7869)
+lane-verify: commit=d39bd7f3e101362cd9b5e46d81b09101da6582ca tree=e9448890a1f4dd58a7bf277a6df4810adb82148c exit=0 clean_before=yes unchanged=yes untracked=0 start=2026-12-31T13:41:28Z end=2026-12-31T13:41:37Z cmd=50cd06f4f77528a83a3159a4aa22c3732cb8364a command=node --test scripts/__tests__/cargo-test-executables.test.mjs scripts/__tests__/ci-audit-ignore-review.test.mjs scripts/__tests__/ci-expiry-phase-summary.test.mjs scripts/__tests__/ci-flake-analyze.te
+ℹ pass 721
+lane-verify: commit=d39bd7f3e101362cd9b5e46d81b09101da6582ca tree=e9448890a1f4dd58a7bf277a6df4810adb82148c exit=0 clean_before=yes unchanged=yes untracked=0 start=2027-01-01T02:14:27Z end=2027-01-01T02:14:33Z cmd=12c7e7f39e00dd07cc5745f7712a046d6260c32e command=python3 /home/jspinak/.qontinui/lane-verify/qontinui-runner-auto-4-1-d39bd7f3e/ci-wait-gh246.py qontinui/qontinui-runner 53046258262 3600 test\ \(ubuntu-22.04\)
+ci-wait: run 53046258262 of commit d39bd7f3e101362cd9b5e46d81b09101da6582ca: required jobs succeeded, tests_ran=23849

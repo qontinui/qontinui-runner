@@ -1,0 +1,58 @@
+{
+ "schema": "lane-resolution-packet/1",
+ "signed": [
+  "code-reviewer-subagent-of-5911dcfa",
+  "code-reviewer"
+ ],
+ "repo": "qontinui/qontinui-runner",
+ "onto": "b8b0345924de0868c70164e2296222631dcc8bc0",
+ "head": "d39bd7f3e101362cd9b5e46d81b09101da6582ca",
+ "released_head": "17634c8474d6bf70f81a7ef66661e6fbfc810227",
+ "commits": [
+  {
+   "released": "872899295f234b07ca2a899c10f422c8a0742fa2",
+   "stem": "2026-12-26-followup-qontinui-runner-playwright-config-comment",
+   "resolved": "8bb6ca7522f0437640443805811a2825e5a8aa66"
+  },
+  {
+   "released": "17634c8474d6bf70f81a7ef66661e6fbfc810227",
+   "stem": "2026-12-26-supervisor-ci-shares-one-cargo-target-between-checkouts-and-can-pass-on-anothers-build",
+   "resolved": "d39bd7f3e101362cd9b5e46d81b09101da6582ca"
+  }
+ ],
+ "merges": [],
+ "tools_commit": "3bdc4750a7862398e428bed3531bfab5a5067cfe",
+ "markers": [],
+ "generated": {},
+ "read_beside": {},
+ "not_regenerated": [],
+ "items": [
+  {
+   "id": "dbd37ef1d051c79a",
+   "kind": "outside",
+   "stem": "2026-12-26-followup-qontinui-runner-playwright-config-comment",
+   "path": "playwright.config.ts",
+   "commit": "8bb6ca7522f0437640443805811a2825e5a8aa66",
+   "state": "accepted",
+   "test": "none: only comment text changes, and no test reads the header of playwright.config.ts"
+  },
+  {
+   "id": "79cb9171beb02eaf",
+   "kind": "conflict",
+   "stem": "2026-12-26-followup-qontinui-runner-playwright-config-comment",
+   "path": "playwright.config.ts",
+   "commit": "8bb6ca7522f0437640443805811a2825e5a8aa66",
+   "state": "accepted",
+   "test": "none: only comment text changes, and no test reads the header of playwright.config.ts"
+  },
+  {
+   "id": "ea780e59712de992",
+   "kind": "conflict",
+   "stem": "2026-12-26-followup-qontinui-runner-playwright-config-comment",
+   "path": "playwright.config.ts",
+   "commit": "8bb6ca7522f0437640443805811a2825e5a8aa66",
+   "state": "accepted",
+   "test": "none: only comment text changes, and no test reads the header of playwright.config.ts; playwright::executor::tests::a_flow_script_runs exercises the behaviour that the CI sentence describes, not its wording"
+  }
+ ]
+}
