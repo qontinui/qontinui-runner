@@ -2319,7 +2319,7 @@ mod tests {
             let p = paths.clone();
             let d = key_a.clone();
             handles.push(tokio::spawn(async move {
-                collect_all_sessions_cached(&p, &d).await
+                collect_all_sessions_cached(&p, Vec::new(), &d).await
             }));
         }
         for h in handles {
@@ -2332,7 +2332,7 @@ mod tests {
         );
 
         // A further poll inside the TTL is served from the entry.
-        let _ = collect_all_sessions_cached(&paths, &key_a).await;
+        let _ = collect_all_sessions_cached(&paths, Vec::new(), &key_a).await;
         assert_eq!(
             scans_performed() - before,
             1,
@@ -2340,7 +2340,8 @@ mod tests {
         );
 
         // Different inputs get their own scan — the key is honoured.
-        let _ = collect_all_sessions_cached(&paths, &dirs(&["scan-cache-test-b"])).await;
+        let _ =
+            collect_all_sessions_cached(&paths, Vec::new(), &dirs(&["scan-cache-test-b"])).await;
         assert_eq!(
             scans_performed() - before,
             2,
