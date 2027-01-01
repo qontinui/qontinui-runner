@@ -2168,6 +2168,24 @@ pub struct IdleQuiescence {
     pub lines: Vec<String>,
 }
 
+/// `path` can be started in; otherwise why not, in words for the person at the
+/// window.
+fn require_folder(path: &str) -> Result<(), String> {
+    use std::io::ErrorKind;
+    match std::fs::metadata(path) {
+        Ok(found) if found.is_dir() => Ok(()),
+        Ok(_) => Err(format!(
+            "{path} is not a folder, so nothing was started in it."
+        )),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Err(
+            format!("The folder {path} no longer exists, so nothing was started in it."),
+        ),
+        Err(e) => Err(format!(
+            "The folder {path} could not be opened ({e}), so nothing was started in it."
+        )),
+    }
+}
+
 impl TerminalSession {
     /// Spawn a new terminal session with a shell process.
     ///
@@ -2204,7 +2222,9 @@ impl TerminalSession {
         page_id: String,
         cols: u16,
         rows: u16,
-        app_handle: AppHandle,
+        // `None` only in a unit test, which cannot build one: such a spawn stops
+        // once its folder is accepted.
+        app_handle: Option<AppHandle>,
         interceptor: Arc<OutputInterceptor>,
         command: Option<Vec<String>>,
         extra_env: Option<Vec<(String, String)>>,
@@ -2229,7 +2249,7 @@ impl TerminalSession {
         crate::resource_guard::admit_spawn_observed(
             "terminal session",
             resource_override,
-            Some(&app_handle),
+            app_handle.as_ref(),
         )
         .map_err(|refusal| {
             SpawnFailure::before_child(refusal.message).with_cause(Some(
@@ -2281,8 +2301,12 @@ impl TerminalSession {
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|| ".".to_string())
         } else {
+            // The PTY library opens the home folder instead of one it cannot use.
+            require_folder(&working_dir).map_err(SpawnFailure::before_child)?;
             working_dir.clone()
         };
+        let app_handle =
+            app_handle.ok_or_else(|| SpawnFailure::before_child("this spawn has no app"))?;
         cmd.cwd(&cwd);
         // Start the served-corpus measurement NOW and join it inside the
         // identity seam, so it overlaps the seam's other work (plan
@@ -6790,6 +6814,70 @@ impl Drop for TerminalSession {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Why a start in `working_dir` was refused, and whether a child had begun.
+    fn spawn_in(working_dir: &std::path::Path) -> (String, bool) {
+        let failure = super::TerminalSession::spawn(
+            "folder-check".to_string(),
+            "t".to_string(),
+            working_dir.to_string_lossy().into_owned(),
+            "default".to_string(),
+            80,
+            24,
+            None,
+            std::sync::Arc::new(super::OutputInterceptor::new()),
+            None,
+            None,
+            true,
+            None,
+        )
+        .err()
+        .expect("a spawn without an app never succeeds");
+        (failure.message, failure.child_started)
+    }
+
+    #[test]
+    fn a_start_in_a_removed_folder_is_refused_naming_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let gone = temp.path().join("removed");
+        let file = temp.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        for path in [gone, file.join("below")] {
+            let sentence = format!(
+                "The folder {} no longer exists, so nothing was started in it.",
+                path.display()
+            );
+            assert_eq!(spawn_in(&path), (sentence, false));
+        }
+        let sentence = format!(
+            "{} is not a folder, so nothing was started in it.",
+            file.display()
+        );
+        assert_eq!(spawn_in(&file), (sentence, false));
+
+        // An existing folder, and none given at all, pass the check.
+        let passed = ("this spawn has no app".to_string(), false);
+        assert_eq!(spawn_in(temp.path()), passed);
+        assert_eq!(spawn_in(std::path::Path::new("")), passed);
+    }
+
+    /// A folder that could not be looked at is not called gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_looked_at_is_refused_as_that() {
+        let temp = tempfile::tempdir().unwrap();
+        // A link to itself fails with an I/O error for every user, root included.
+        let looped = temp.path().join("loop");
+        std::os::unix::fs::symlink(&looped, &looped).unwrap();
+        let (message, child_started) = spawn_in(&looped);
+        let start = format!("The folder {} could not be opened (", looped.display());
+        assert!(message.starts_with(&start), "{message}");
+        assert!(
+            message.ends_with("), so nothing was started in it."),
+            "{message}"
+        );
+        assert!(!child_started);
+    }
+
     use super::*;
 
     #[test]

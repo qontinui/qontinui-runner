@@ -83,17 +83,11 @@ impl Transport for ClaudeCliTransport {
                 // frontend pre-fills it via `terminal_write`). The title is
                 // set to the session purpose so the dashboard shows what
                 // it's for.
-                let working_dir = intent
-                    .repo
-                    .clone()
-                    .filter(|r| !r.is_empty())
-                    .or_else(|| crate::mcp::shared::current_project_path());
-
                 let info = self
                     .terminal_manager
                     .create(
                         Some(intent.purpose.clone()),
-                        working_dir,
+                        super::folder_of(intent),
                         None,
                         None,
                         None,

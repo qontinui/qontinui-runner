@@ -21,6 +21,16 @@ use std::sync::Arc;
 
 use super::intent::Intent;
 
+/// The folder `intent` asks its terminal to open in. Its `repo` is usually a
+/// name (`qontinui-runner`), which is no folder; `None` leaves the choice to
+/// [`crate::terminal::TerminalManager::create`].
+fn folder_of(intent: &Intent) -> Option<String> {
+    intent
+        .repo
+        .clone()
+        .filter(|repo| std::path::Path::new(repo).is_absolute())
+}
+
 /// Concrete handle returned by [`Transport::start`]. Holds whatever each
 /// transport needs to route subsequent input / resize / close calls back
 /// to its underlying subprocess.

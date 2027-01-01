@@ -872,8 +872,10 @@ impl TerminalManager {
         let working_dir = working_dir
             .filter(|d| !d.is_empty())
             .or_else(|| {
-                // Default to workspace root (parent of qontinui-runner)
+                // Default to workspace root (parent of qontinui-runner). Nobody
+                // asked for it, so without one the home folder opens.
                 crate::mcp::shared::current_project_path()
+                    .filter(|root| std::path::Path::new(root).is_dir())
             })
             .unwrap_or_default();
 
@@ -951,7 +953,7 @@ impl TerminalManager {
             page_id,
             cols,
             rows,
-            app_handle,
+            Some(app_handle),
             self.interceptor.clone(),
             command,
             extra_env,
