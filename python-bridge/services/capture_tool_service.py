@@ -325,7 +325,8 @@ class CaptureToolService:
 
         elif self.settings.screens.type == "primary":  # type: ignore[union-attr]
             # Capture primary monitor only
-            image = self.mss_capture.capture_screen(None)  # type: ignore[union-attr]
+            primary = self.mss_capture.get_primary_monitor()  # type: ignore[union-attr]
+            image = self.mss_capture.capture_screen(primary.index)  # type: ignore[union-attr]
             print(
                 f"[CaptureService] Captured primary monitor: {image.width}x{image.height}",
                 file=sys.stderr,
@@ -515,27 +516,22 @@ class ManualClickListener:
                 print(
                     "[ManualClickListener] Screen selection: PRIMARY", file=sys.stderr, flush=True
                 )
-                for monitor in monitors:
-                    print(
-                        f"[ManualClickListener]   Checking monitor {monitor.index}: primary={monitor.is_primary}",
-                        file=sys.stderr,
-                        flush=True,
-                    )
-                    if monitor.is_primary:
-                        bounds.append(
-                            {
-                                "x": monitor.x,
-                                "y": monitor.y,
-                                "width": monitor.width,
-                                "height": monitor.height,
-                            }
-                        )
-                        print(
-                            f"[ManualClickListener]   Primary monitor found: x={monitor.x}, y={monitor.y}, w={monitor.width}, h={monitor.height}",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        break
+                # The system may mark no monitor as primary, so ask the library,
+                # as _capture_screens does
+                monitor = self.capture_service.mss_capture.get_primary_monitor()
+                bounds.append(
+                    {
+                        "x": monitor.x,
+                        "y": monitor.y,
+                        "width": monitor.width,
+                        "height": monitor.height,
+                    }
+                )
+                print(
+                    f"[ManualClickListener]   Primary monitor: x={monitor.x}, y={monitor.y}, w={monitor.width}, h={monitor.height}",
+                    file=sys.stderr,
+                    flush=True,
+                )
             elif settings.screens.type == "specific" and settings.screens.indices:  # type: ignore[union-attr]
                 # Specific monitors
                 print(
