@@ -57,7 +57,7 @@ def id_to_uuid(element_id: str) -> str:
         UUID string in standard format
     """
     # Use a fixed namespace for all Qontinui RAG elements
-    namespace = uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")  # URL namespace
+    namespace = uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")  # DNS namespace
     return str(uuid.uuid5(namespace, element_id))
 
 

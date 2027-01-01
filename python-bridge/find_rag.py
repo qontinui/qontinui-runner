@@ -229,27 +229,15 @@ async def find_elements(
                 if visual_sim < min_similarity:
                     continue
 
-                # Calculate text similarity if available
-                text_sim: float | None = None
-                if element.text_embedding and segment.text_embedding:
-                    text_sim = vectorizer._cosine_similarity(
-                        element.text_embedding,
-                        segment.text_embedding,
-                    )
-
-                # Calculate combined score
-                combined_score = visual_sim * 0.7
-                if text_sim is not None:
-                    combined_score += text_sim * 0.3
-                else:
-                    combined_score += visual_sim * 0.3
-
+                # Ranked by appearance alone: a segment's text embedding is
+                # CLIP's (512 values) and an element's is MiniLM's (384), so
+                # the two cannot be compared
                 match_info: dict[str, Any] = {
                     "element_id": element.id,
-                    "element_name": element.name,  # type: ignore[attr-defined]
+                    "element_name": element.name,
                     "visual_similarity": float(visual_sim),
-                    "text_similarity": float(text_sim) if text_sim else None,
-                    "combined_score": float(combined_score),
+                    "text_similarity": None,
+                    "combined_score": float(visual_sim),
                     "element_type": element.element_type.value if element.element_type else None,
                     "text_description": element.text_description or "",
                     "state_id": element.state_id,
