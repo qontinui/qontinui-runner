@@ -34,3 +34,9 @@ pub fn has_cargo_marker(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir.join("CACHEDIR.TAG")).is_ok()
         || std::fs::symlink_metadata(dir.join(".rustc_info.json")).is_ok()
 }
+
+/// The cargo profile output directories a runner checkout builds into: `dev`
+/// writes `debug/`, and `pnpm run build:exe` (so the primary) writes
+/// `release-checked/` by default. A check that names only `debug` and `release`
+/// does not see a primary build.
+pub const PROFILE_DIR_NAMES: [&str; 3] = ["debug", "release", "release-checked"];

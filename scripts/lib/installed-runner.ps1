@@ -58,7 +58,7 @@
 #      binary; a checkout's target/debug is not named "Qontinui Runner".
 #   2. Assert-InstalledRunnerExe re-checks the leaf name, REQUIRES the parent
 #      directory's leaf to be $InstalledDirName, and refuses any path under a
-#      cargo build dir (target/debug, target/release) even when the caller
+#      cargo build dir (target/debug, release-checked, release) even when the caller
 #      pointed -InstallRoot straight at one.
 #   3. On no match it THROWS, naming every path it probed and listing what the
 #      install directory actually holds when it exists, so the next rename is
@@ -151,7 +151,7 @@ function Assert-InstalledRunnerExe {
     }
     # Normalize separators so the build-dir guard is not defeated by forward slashes.
     $norm = ($Path -replace '/', '\')
-    if ($norm -match '(?i)\\target\\(debug|release)\\') {
+    if ($norm -match '(?i)\\target\\(debug|release-checked|release)\\') {
         throw ("Refusing '$Path': it lives under a cargo build directory. The published-build " +
                "parity leg must run the INSTALLED artifact, never anything out of target/.")
     }

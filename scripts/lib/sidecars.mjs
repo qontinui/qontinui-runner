@@ -33,7 +33,7 @@ export const SIDECAR_PACKAGES = ["qontinui-runner", "qontinui-pty-holder"];
 //     setup (credential_helper.rs); when it is absent the
 //     helper is skipped with only a debug line;
 //   - `wrappers_mcp` is the wrappers MCP launcher (wrappers/launcher.rs); when
-//     it is absent the launcher falls back to a target*/release/ scan, else
+//     it is absent the launcher falls back to a target*/release{,-checked}/ scan, else
 //     DevBuildMissing.
 export const PRIMARY_EXTRA_BINS = ["qontinui-shim", "qontinui-git-credential", "wrappers_mcp"];
 

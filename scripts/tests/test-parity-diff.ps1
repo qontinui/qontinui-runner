@@ -849,6 +849,7 @@ Assert-True  "host platform is one of three"   (@('windows', 'linux', 'macos') -
 Assert-True  "backslash build dir accepted"    (Test-ParityDevBuildPath 'D:\a\qontinui-runner\target\debug\qontinui-runner.exe')
 Assert-True  "slash build dir accepted"        (Test-ParityDevBuildPath '/home/runner/work/qontinui-runner/target/debug/qontinui-runner')
 Assert-True  "release profile accepted"        (Test-ParityDevBuildPath '/w/target/release/qontinui-runner')
+Assert-True  "release-checked accepted"        (Test-ParityDevBuildPath '/w/target/release-checked/qontinui-runner')
 Assert-True  "an unpacked prefix is NOT one"   (-not (Test-ParityDevBuildPath '/tmp/prefix/usr/bin/qontinui-runner'))
 Assert-True  "an install dir is NOT one"       (-not (Test-ParityDevBuildPath 'C:\Users\u\AppData\Local\Qontinui Runner\qontinui-runner.exe'))
 Assert-True  "a target-agent dir is NOT one"   (-not (Test-ParityDevBuildPath '/w/target-agent/debug/qontinui-runner'))

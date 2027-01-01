@@ -1393,15 +1393,15 @@ function Get-ParityDevExeName {
     return 'qontinui-runner'
 }
 
-# True when $Path lies under a cargo build directory (target/debug or
-# target/release), with EITHER separator. The dev leg is required to be such a
+# True when $Path lies under a cargo build directory (target/debug,
+# target/release-checked or target/release), with EITHER separator. The dev leg is required to be such a
 # path, so this is one half of the disjointness the harness header promises. It
 # used to match only `\target\`, which on Linux would refuse every dev binary.
 function Test-ParityDevBuildPath {
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
     $norm = ($Path -replace '\\', '/')
-    return [bool]($norm -match '(?i)/target/(debug|release)/')
+    return [bool]($norm -match '(?i)/target/(debug|release-checked|release)/')
 }
 
 # One line of /proc/<pid>/stat -> { ProcessId, ParentProcessId, Name,
