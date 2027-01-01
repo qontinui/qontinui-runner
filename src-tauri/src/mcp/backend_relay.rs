@@ -3637,8 +3637,9 @@ fn http_relay_error(request_id: &Value, status: u16, message: &str) -> Value {
 /// | `GET /processes` | none — process names and states |
 /// | `GET /processes/{id}/output` | terminal stream, strictest (a process names no session), refuse |
 /// | `POST /processes/{id}/start`, `/stop`, `/restart` | none — actions |
-/// | `GET /worktrees`; `POST /worktrees/merge`, `/merge-force`, `/remove` | none — paths, branch names, action results |
-/// | `POST /worktrees/diff` | code mirror, the branch's worktree owner AND the repo's, refuse ([`code_mirror_egress_refusal`]) |
+/// | `GET /worktrees` | none — paths and branch names |
+/// | `POST /worktrees/merge`, `/merge-force`, `/remove` | code mirror, the owners of the repo and of every worktree the request names by branch or path, redact — the action runs, its answer is blanked ([`redact_code_metadata`]) |
+/// | `POST /worktrees/diff` | code mirror, the owners of both branches' worktrees AND the repo's, refuse ([`code_mirror_gate`]) |
 /// | `GET /files/roots` | none — the configured roots |
 /// | `GET /files/browse`, `/files/read` | code mirror, the path's owner, refuse |
 /// | `GET /prompts*`, `/skills*`, `POST /skills/{id}/instantiate` | none — the prompt and skill library |
