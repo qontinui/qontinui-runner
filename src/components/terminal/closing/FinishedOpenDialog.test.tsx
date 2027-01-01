@@ -42,6 +42,7 @@ async function open(list: ClosingList | null = runner.list) {
       onGoToTab={onGoToTab}
       closed={{ reopen: vi.fn(), isOpen: () => false, goToTab: vi.fn() }}
       onDismiss={onDismiss}
+      somethingAsks={false}
     />,
   );
 }

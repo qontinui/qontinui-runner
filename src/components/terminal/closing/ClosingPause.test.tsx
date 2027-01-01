@@ -47,6 +47,7 @@ const list = (
     onGoToTab={() => {}}
     closed={{ reopen, isOpen: () => isOpen, goToTab }}
     onDismiss={onDismiss}
+    somethingAsks={false}
   />
 );
 
