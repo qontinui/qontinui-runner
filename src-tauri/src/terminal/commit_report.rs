@@ -605,6 +605,9 @@ pub fn dispatch_stats() -> (u64, u64) {
 //    a call that succeeded, was not interrupted and did not run in the
 //    background. The output is read ONCE per tool call, and a `From <url>`
 //    (fetch) table never counts.
+//    A declared target is often written as a shell variable (`$B`), because
+//    the transcript holds the command BEFORE the shell expanded it. It is
+//    never sent like that: see "Naming a declared target" below.
 // 4. **Suppress one shape only (plan design decision D8)**: a force-push or
 //    delete of the agent's OWN working branch, verified on every clause of
 //    [`may_suppress`]. Everything else — anything unusual, anything git
@@ -666,7 +669,7 @@ const EMITTED_MEMORY: usize = 4096;
 /// Longest `artifact` / `undo` string sent. Coord caps posted fields at 2000
 /// chars; the runner stays well under so a pathological ref name cannot turn
 /// the notification into a 400 (which would LOSE it).
-const MAX_NOTIFICATION_FIELD_CHARS: usize = 500;
+const MAX_NOTIFICATION_FIELD_CHARS: usize = 900;
 
 /// Coord's `detail.action` discriminator, restricted to the three verbs a
 /// shell command can be classified as.
@@ -782,6 +785,10 @@ pub(crate) struct SegCtx {
     pub background: bool,
     /// Next to a `(` / `)`: inside a group or a `case` arm.
     pub grouped: bool,
+    /// Between a `(` and its `)` — a subshell, so a variable set here is gone
+    /// after it — or the rest of a command a `)` stands in. Not part of
+    /// [`SegCtx::unsure`].
+    pub nested: bool,
 }
 
 impl SegCtx {
@@ -790,6 +797,7 @@ impl SegCtx {
         self.piped |= o.piped;
         self.background |= o.background;
         self.grouped |= o.grouped;
+        self.nested |= o.nested;
     }
 
     /// Whether a `cd` in this segment may not run, or runs in a subshell.
@@ -797,6 +805,11 @@ impl SegCtx {
         self.conditional || self.piped || self.background || self.grouped
     }
 }
+
+/// An UNQUOTED backquote, as the lexer hands it on. It splits the command
+/// inside at spaces and separators like any other text, and [`canonical_words`]
+/// has to tell it from a quoted one, which is a plain character.
+const OPEN_TICK: char = '\u{1}';
 
 /// Split a shell command into segments of words, each with how it is
 /// reached ([`SegCtx`]) — the quote-aware form of the split
@@ -820,6 +833,13 @@ pub(crate) fn shell_segments_ctx(command: &str) -> Vec<(Vec<String>, SegCtx)> {
         in_word: bool,
         /// Context of the segment being built.
         pending: SegCtx,
+        /// Open parentheses at this point.
+        parens: u32,
+        /// A `)` closed and no `;` or newline followed yet: the next words
+        /// continue the command it stood in (`echo $(x) B=y`).
+        glued: bool,
+        /// Inside an unquoted backquoted command, a subshell too.
+        ticked: bool,
     }
     impl Lexer {
         fn end_word(&mut self) {
@@ -834,7 +854,8 @@ pub(crate) fn shell_segments_ctx(command: &str) -> Vec<(Vec<String>, SegCtx)> {
             if self.words.is_empty() {
                 self.pending.merge(next);
             } else {
-                let ctx = std::mem::replace(&mut self.pending, next);
+                let mut ctx = std::mem::replace(&mut self.pending, next);
+                ctx.nested = self.parens > 0 || self.ticked || self.glued;
                 self.segments.push((std::mem::take(&mut self.words), ctx));
             }
         }
@@ -850,6 +871,7 @@ pub(crate) fn shell_segments_ctx(command: &str) -> Vec<(Vec<String>, SegCtx)> {
         piped: false,
         background: false,
         grouped: false,
+        nested: false,
     };
 
     let chars: Vec<char> = command.chars().collect();
@@ -860,6 +882,9 @@ pub(crate) fn shell_segments_ctx(command: &str) -> Vec<(Vec<String>, SegCtx)> {
         cur: String::new(),
         in_word: false,
         pending: PLAIN,
+        parens: 0,
+        glued: false,
+        ticked: false,
     };
     // Heredoc delimiters opened on the current line: (delimiter, strip_tabs).
     let mut heredocs: Vec<(String, bool)> = Vec::new();
@@ -910,6 +935,7 @@ pub(crate) fn shell_segments_ctx(command: &str) -> Vec<(Vec<String>, SegCtx)> {
             }
             '\n' => {
                 lx.end_segment(PLAIN);
+                lx.glued = false;
                 i += 1;
                 // Skip the bodies of any heredocs opened on the line just ended.
                 for (delim, strip_tabs) in std::mem::take(&mut heredocs) {
@@ -937,6 +963,7 @@ pub(crate) fn shell_segments_ctx(command: &str) -> Vec<(Vec<String>, SegCtx)> {
             }
             ';' => {
                 lx.end_segment(PLAIN);
+                lx.glued = false;
                 i += 1;
             }
             '|' if i + 1 < n && chars[i + 1] == '|' => {
@@ -963,6 +990,10 @@ pub(crate) fn shell_segments_ctx(command: &str) -> Vec<(Vec<String>, SegCtx)> {
                 lx.end_segment(grouped);
                 if c == ')' {
                     lx.mark_last(grouped);
+                    lx.parens = lx.parens.saturating_sub(1);
+                    lx.glued = true;
+                } else {
+                    lx.parens += 1;
                 }
                 i += 1;
             }
@@ -990,6 +1021,13 @@ pub(crate) fn shell_segments_ctx(command: &str) -> Vec<(Vec<String>, SegCtx)> {
                     });
                     i += 1;
                 }
+            }
+            '`' => {
+                lx.cur.push(OPEN_TICK);
+                lx.in_word = true;
+                lx.ticked = !lx.ticked;
+                lx.glued = true; // both halves are part of a larger command
+                i += 1;
             }
             '#' if !lx.in_word => {
                 while i < n && chars[i] != '\n' {
@@ -1207,6 +1245,11 @@ pub struct ClassifiedCommand {
     /// (relative paths against the directory in effect, never the runner's
     /// own cwd) and by the segment's own `git -C`. Empty = unknown.
     pub dir: String,
+    /// Variables the same call set to one plain literal before this command.
+    /// Used only to NAME a target, never to suppress a notice.
+    pub literals: Literals,
+    /// It may have run several times.
+    pub may_repeat: bool,
 }
 
 /// One Bash call, classified.
@@ -1263,11 +1306,28 @@ pub fn classify_commands(command: &str, cwd: &str) -> Vec<ClassifiedCommand> {
 
 fn classify_into(st: &mut ClassifyState, command: &str, cwd: &str, depth: u8) {
     let grouped = has_unquoted_group(command);
+    let segments = shell_segments_ctx(command);
+    let assigned = literal_assignments(&segments);
+    let mut literals = Literals::new();
+    // A nested shell, a loop or a function body may run more than once.
+    let repeats = depth > 0
+        || segments.iter().flat_map(|(seg, _)| seg).any(|w| {
+            matches!(
+                w.as_str(),
+                "for" | "while" | "until" | "select" | "function" | "{"
+            )
+        });
     let mut dir = cwd.to_string();
     // Depth of `if`/`case`/`while`/`until`/`for`/`select` blocks: a `cd`
     // inside one may run zero times, or once per arm.
     let mut block_depth: u32 = 0;
-    for (seg, ctx) in shell_segments_ctx(command) {
+    for (index, (seg, ctx)) in segments.into_iter().enumerate() {
+        literals.extend(
+            assigned
+                .iter()
+                .filter(|(at, _, _)| *at < index)
+                .map(|(_, name, value)| (name.clone(), value.clone())),
+        );
         // Directory changes a segment can make that are not a `cd`.
         for (k, w) in seg.iter().enumerate() {
             if w.starts_with("GIT_DIR=")
@@ -1374,7 +1434,12 @@ fn classify_into(st: &mut ClassifyState, command: &str, cwd: &str, depth: u8) {
             if matches!(cmd, SensitiveCommand::GitPush(_)) {
                 st.push_segments += 1;
             }
-            st.commands.push(ClassifiedCommand { cmd, dir: seg_dir });
+            st.commands.push(ClassifiedCommand {
+                cmd,
+                dir: seg_dir,
+                literals: literals.clone(),
+                may_repeat: repeats || block_depth > 0,
+            });
         }
     }
 }
@@ -1471,7 +1536,7 @@ fn join_dir(base: &str, rel: &str) -> String {
     if rel.is_empty() {
         return base.to_string();
     }
-    if rel.starts_with('~') || rel.contains('$') {
+    if rel.starts_with('~') || rel.contains(['$', '`', OPEN_TICK]) {
         return String::new();
     }
     let bytes = rel.as_bytes();
@@ -1515,7 +1580,8 @@ pub fn classify_sensitive_command(command: &str) -> Vec<SensitiveCommand> {
 
 fn classify_segment(words: &[String]) -> Option<SensitiveCommand> {
     let program = words.first()?;
-    let rest = &words[1..];
+    let rest = canonical_words(&words[1..]);
+    let rest = rest.as_slice();
     if program_is(program, "git") {
         classify_git(rest)
     } else if program_is(program, "gh") {
@@ -2078,6 +2144,9 @@ pub struct DetectedAction {
     /// Set ONLY for the one action that could be the suppressible shape; the
     /// worker completes and applies it. `None` = always notify.
     pub suppression: Option<SuppressionCheck>,
+    /// Set when the target comes from the command text and no output
+    /// confirmed it (see "Naming a declared target").
+    pub declared: Option<DeclaredTarget>,
 }
 
 fn cap_field(s: &str) -> String {
@@ -2094,8 +2163,27 @@ impl DetectedAction {
     /// `AgentNotificationBody`). Optional fields are OMITTED rather than sent
     /// as `null`: coord's body is `deny_unknown_fields`, and `undo` in
     /// particular is unknown to a coord that predates the plan's Phase 4.
+    ///
+    /// A target the command names only through the shell is described, never
+    /// sent as `$B`. Its reversibility is then omitted: nobody can restore
+    /// what nobody can name.
     pub fn body(&self) -> serde_json::Value {
-        let artifact = if self.hedged {
+        let unnamed = self.declared.as_ref().filter(|d| d.is_unnamed());
+        let artifact = if let Some(d) = unnamed {
+            d.describe(self)
+        } else if let Some(Settled { after, likely }) =
+            self.declared.as_ref().and_then(|d| d.settled.as_ref())
+        {
+            let mut text = self.artifact.clone();
+            if let Some(after) = after {
+                text.push_str(&format!(" (now {})", short_sha(after)));
+            }
+            if *likely {
+                // In front: coord's one-line rendering cuts a long name's tail.
+                text = format!("probably {text} (the one change GitHub shows that fits)");
+            }
+            text
+        } else if self.hedged {
             let verb = match self.action {
                 SensitiveAction::ForcePush => "force-pushed",
                 SensitiveAction::Delete => "deleted",
@@ -2111,8 +2199,13 @@ impl DetectedAction {
         let mut body = serde_json::json!({
             "action": self.action.as_str(),
             "artifact": cap_field(&artifact),
-            "reversible": self.reversible,
         });
+        if unnamed.is_none() && self.repo_is_unnamed() {
+            body["artifact"] = cap_field(&format!("{artifact} (repository not known)")).into();
+        }
+        if unnamed.is_none() {
+            body["reversible"] = self.reversible.into();
+        }
         if let Some(repo) = &self.repo {
             body["repo"] = serde_json::Value::String(repo.clone());
         }
@@ -2348,12 +2441,7 @@ pub fn interpret_tool_use(
             _ => None,
         })
         .collect();
-    let sensitive: Vec<(&GitPushIntent, &str)> = pushes
-        .iter()
-        .copied()
-        .filter(|(i, _)| intent_is_sensitive(i))
-        .collect();
-    if !sensitive.is_empty() {
+    if pushes.iter().any(|(i, _)| intent_is_sensitive(i)) {
         let blocks = parse_push_blocks(output);
         // The suppression candidate: (a) one push segment, (b) one plain
         // destination, (c) a certain directory.
@@ -2396,6 +2484,7 @@ pub fn interpret_tool_use(
                     working_dir: dir_for_all.to_string(),
                     hedged: false,
                     suppression,
+                    declared: None,
                 });
             };
             for (dst, prior) in &block.forced {
@@ -2412,13 +2501,23 @@ pub fn interpret_tool_use(
         }
         let call_failed =
             failed || any_line_starts_with(output, &["fatal:", "error: failed to push"]);
-        for (intent, dir) in &sensitive {
-            out.extend(declared_actions(intent, dir, &blocks, call_failed));
+        for (index, c) in call.commands.iter().enumerate() {
+            let SensitiveCommand::GitPush(intent) = &c.cmd else {
+                continue;
+            };
+            if !intent_is_sensitive(intent) {
+                continue;
+            }
+            let mut named = declared_actions(intent, &c.dir, &c.literals, &blocks, call_failed);
+            for d in named.iter_mut().filter_map(|a| a.declared.as_mut()) {
+                d.same_run = (!c.may_repeat).then_some(index);
+            }
+            out.extend(named);
         }
     }
     for c in &call.commands {
         if !matches!(c.cmd, SensitiveCommand::GitPush(_)) {
-            out.extend(interpret_other(&c.cmd, output, &c.dir, failed));
+            out.extend(interpret_other(&c.cmd, output, &c.dir, &c.literals, failed));
         }
     }
     let mut seen = std::collections::HashSet::new();
@@ -2441,6 +2540,7 @@ pub fn interpret_tool_use(
 fn declared_actions(
     intent: &GitPushIntent,
     dir: &str,
+    literals: &Literals,
     blocks: &[PushBlock],
     hedged: bool,
 ) -> Vec<DetectedAction> {
@@ -2448,7 +2548,15 @@ fn declared_actions(
         .remote
         .clone()
         .unwrap_or_else(|| "origin".to_string());
-    let url = url_remote(&remote);
+    let remote_known = !has_expansion(&remote);
+    let remote_text = if remote_known {
+        remote.as_str()
+    } else {
+        "a remote not known"
+    };
+    let url = Some(&remote)
+        .filter(|_| remote_known)
+        .and_then(|r| url_remote(r));
     if url.as_deref().is_some_and(|u| !is_hosted_remote(u)) {
         return Vec::new();
     }
@@ -2464,7 +2572,7 @@ fn declared_actions(
             .any(|b| b.refs.iter().any(|x| short_ref(x) == short_ref(r))),
         _ => kind_seen,
     };
-    let make = |action, artifact: String, artifact_name| DetectedAction {
+    let make = |action, artifact: String, artifact_name, declared| DetectedAction {
         action,
         artifact,
         artifact_name,
@@ -2484,34 +2592,51 @@ fn declared_actions(
         working_dir: dir.to_string(),
         hedged,
         suppression: None,
+        declared,
     };
-    let named = |r: &str| -> (String, ArtifactName) {
+    let named = |action, r: &str| -> DetectedAction {
         if r == "HEAD" || r == "@" {
-            (
+            make(
+                action,
                 CURRENT_BRANCH_ARTIFACT.to_string(),
                 ArtifactName::CurrentBranch,
+                Some(DeclaredTarget::any_branch(action)),
             )
         } else {
-            (r.to_string(), ArtifactName::Literal)
+            make(
+                action,
+                r.to_string(),
+                ArtifactName::Literal,
+                Some(DeclaredTarget::git_ref(action, r)),
+            )
         }
     };
     let mut out = Vec::new();
     if let Some(declared) = &intent.force {
         if declared.is_empty() && !accounted(None, any_forced) {
             let (artifact, name) = if intent.all_refs || intent.matching {
-                (format!("all branches on {remote}"), ArtifactName::Literal)
+                (
+                    format!("all branches on {remote_text}"),
+                    ArtifactName::Literal,
+                )
             } else {
                 (
                     CURRENT_BRANCH_ARTIFACT.to_string(),
                     ArtifactName::PushDefault,
                 )
             };
-            out.push(make(SensitiveAction::ForcePush, artifact, name));
+            let declared = (name == ArtifactName::PushDefault)
+                .then(|| DeclaredTarget::any_branch(SensitiveAction::ForcePush));
+            out.push(make(SensitiveAction::ForcePush, artifact, name, declared));
         }
         for r in declared {
+            // Looked up as TYPED: a table line that merely names the same
+            // branch may belong to an earlier plain push in this call.
             if !accounted(Some(r), any_forced) {
-                let (artifact, name) = named(r);
-                out.push(make(SensitiveAction::ForcePush, artifact, name));
+                out.push(named(
+                    SensitiveAction::ForcePush,
+                    &fill_literals(r, literals),
+                ));
             }
         }
     }
@@ -2520,14 +2645,14 @@ fn declared_actions(
             // `xargs git push origin --delete`: the refs came from stdin.
             out.push(make(
                 SensitiveAction::Delete,
-                format!("ref(s) on {remote}"),
+                format!("ref(s) on {remote_text}"),
                 ArtifactName::Literal,
+                None,
             ));
         }
         for r in declared {
             if !accounted(Some(r), any_deleted) {
-                let (artifact, name) = named(r);
-                out.push(make(SensitiveAction::Delete, artifact, name));
+                out.push(named(SensitiveAction::Delete, &fill_literals(r, literals)));
             }
         }
     }
@@ -2538,6 +2663,7 @@ fn interpret_other(
     cmd: &SensitiveCommand,
     output: &str,
     working_dir: &str,
+    literals: &Literals,
     failed: bool,
 ) -> Vec<DetectedAction> {
     match cmd {
@@ -2557,16 +2683,41 @@ fn interpret_other(
             {
                 return Vec::new();
             }
-            let tag_txt = tag.clone().unwrap_or_else(|| "(unnamed tag)".to_string());
-            let repo = repo.clone().or_else(|| {
-                // `gh release create` prints the release URL:
-                // https://github.com/<owner>/<repo>/releases/tag/<tag>
-                output
-                    .split_whitespace()
-                    .find_map(|w| w.split_once("/releases/").map(|(base, _)| base))
-                    .and_then(parse_repo_full_name)
-            });
-            let repo_from_remote = if repo.is_none() {
+            // `gh release create` prints the release URL:
+            // https://github.com/<owner>/<repo>/releases/tag/<tag>
+            let printed = output
+                .split_whitespace()
+                .find_map(|w| w.split_once("/releases/"));
+            let tag_txt = tag
+                .as_deref()
+                .map(|t| fill_literals(t, literals))
+                .map(
+                    |t| match printed.and_then(|(_, t)| t.strip_prefix("tag/")) {
+                        Some(real) if has_expansion(&t) && !real.is_empty() => real.to_string(),
+                        _ => t,
+                    },
+                )
+                .unwrap_or_else(|| "(unnamed tag)".to_string());
+            let declared = DeclaredTarget::unnamed(
+                "release",
+                if *delete {
+                    "gh release delete"
+                } else {
+                    "gh release create"
+                },
+                &tag_txt,
+            );
+            // A `-R "$R"` names ANOTHER repository than the folder's: it is kept
+            // as a remote no git knows, so the folder's is not guessed.
+            let typed_unknown = repo.clone().filter(|r| has_expansion(r));
+            let repo = repo
+                .clone()
+                .filter(|r| !has_expansion(r))
+                .map(|r| strip_userinfo(&r))
+                .or_else(|| printed.and_then(|(base, _)| parse_repo_full_name(base)));
+            let repo_from_remote = if repo.is_none() && typed_unknown.is_some() {
+                typed_unknown
+            } else if repo.is_none() {
                 Some("origin".to_string())
             } else {
                 None
@@ -2604,6 +2755,7 @@ fn interpret_other(
                 remote_url: None,
                 hedged: false,
                 suppression: None,
+                declared,
             }]
         }
         SensitiveCommand::NpmPublish { spec } => {
@@ -2627,11 +2779,18 @@ fn interpret_other(
             if failed || any_line_starts_with(output, &["npm err!", "npm error"]) {
                 return Vec::new();
             }
-            let artifact = match spec {
+            let spec = spec.as_deref().map(|s| fill_literals(s, literals));
+            let declared = spec
+                .as_deref()
+                .and_then(|s| DeclaredTarget::unnamed("npm package", "npm publish", s));
+            let artifact = match &spec {
                 Some(s) => format!("npm package {}", dir_basename(s)),
-                None => format!("npm package in ./{}", dir_basename(working_dir)),
+                None => format!("npm package in {}", folder_text(working_dir)),
             };
-            vec![registry_publish(artifact, working_dir)]
+            vec![DetectedAction {
+                declared,
+                ..registry_publish(artifact, working_dir)
+            }]
         }
         SensitiveCommand::CargoPublish { package } => {
             // cargo prints `Published <name> v<version> at registry …` per
@@ -2667,11 +2826,18 @@ fn interpret_other(
                     .map(|p| registry_publish(p, working_dir))
                     .collect();
             }
-            let artifact = match package {
+            let package = package.as_deref().map(|p| fill_literals(p, literals));
+            let declared = package
+                .as_deref()
+                .and_then(|p| DeclaredTarget::unnamed("crate", "cargo publish", p));
+            let artifact = match &package {
                 Some(p) => format!("crate {p}"),
-                None => format!("crate in ./{}", dir_basename(working_dir)),
+                None => format!("crate in {}", folder_text(working_dir)),
             };
-            vec![registry_publish(artifact, working_dir)]
+            vec![DetectedAction {
+                declared,
+                ..registry_publish(artifact, working_dir)
+            }]
         }
     }
 }
@@ -2691,6 +2857,7 @@ fn registry_publish(artifact: String, working_dir: &str) -> DetectedAction {
         remote_url: None,
         hedged: false,
         suppression: None,
+        declared: None,
     }
 }
 
@@ -2798,6 +2965,7 @@ pub fn finalize_detected_action(mut action: DetectedAction) -> Option<DetectedAc
                         return None;
                     }
                     action.repo = parse_repo_full_name(&u);
+                    action.remote_url = Some(u);
                 }
             }
         }
@@ -2820,6 +2988,9 @@ pub fn finalize_detected_action(mut action: DetectedAction) -> Option<DetectedAc
             .filter(|s| !s.is_empty()),
         };
         if let Some(name) = resolved {
+            if let Some(d) = action.declared.as_mut() {
+                d.pieces = vec![name.clone()];
+            }
             action.artifact = name;
         }
     }
@@ -2836,10 +3007,827 @@ pub fn finalize_detected_action(mut action: DetectedAction) -> Option<DetectedAc
     Some(action)
 }
 
+// ── Naming a declared target ─────────────────────────────────────────────────
+//
+// The transcript holds a command as the agent TYPED it. In
+// `git push -q origin --delete "$B"` the shell knows the branch and nobody
+// else does: the words say `$B`, and a quiet push prints no ref table. The
+// name is then looked for in this order, and never sent as `$B`:
+//
+// 1. a plain `B=feat/x` earlier in the same call ([`literal_assignments`]);
+// 2. GitHub's own record of branch changes in that repository while the
+//    command ran ([`settle_declared_targets`]), which also gives the old and
+//    the new commit;
+// 3. otherwise the notice says "target not known" and what IS known.
+//
+// A folder or a remote written as a variable stays UNKNOWN even when its
+// literal is in the call: naming one wrong would silence a real notice (a push
+// to a local path is not reported) or name another repository's branch.
+//
+// No command text is ever sent: what stands inside `${…}`, `$(…)` and
+// backquotes is dropped when the command is parsed, because it can hold a
+// secret, and only a variable's NAME and plain ref characters survive.
+
+/// Variable name → the one literal the call gave it.
+pub type Literals = std::collections::BTreeMap<String, String>;
+
+/// Text that is safe to repeat as (part of) a name or a folder: ref, path and
+/// URL characters only, and nothing that looks like a credential.
+fn is_plain_text(v: &str) -> bool {
+    const SECRET_STARTS: [&str; 10] = [
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "eyJ",
+        "sk-",
+        "npm_",
+        "AKIA",
+    ];
+    v.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "._/-:@+%=,#".contains(c))
+        && !v
+            .split(['/', ':', '@', '=', ','])
+            .any(|part| SECRET_STARTS.iter().any(|s| part.starts_with(s)))
+}
+
+/// The variables this command list sets to one plain literal, as
+/// `(segment index, name, value)`.
+///
+/// Deliberately narrow, because a wrong name is worse than none: the name is
+/// bound exactly ONCE in the list, by a segment made of assignments only
+/// (`B=x`, `export B=x`), which surely runs in this shell — not after `&&`,
+/// in a pipe, a group, a block or a function. `for B in …`, `read B`, a
+/// second `B=`, a value with an expansion, or any `source` / `eval` leaves
+/// it unknown.
+fn literal_assignments(segments: &[(Vec<String>, SegCtx)]) -> Vec<(usize, String, String)> {
+    fn split_assignment(w: &str) -> Option<(&str, &str)> {
+        let (name, value) = w.split_once('=')?;
+        let name = name.strip_suffix('+').unwrap_or(name);
+        is_variable_name(name).then_some((name, value))
+    }
+    let mut times: HashMap<&str, usize> = HashMap::new();
+    let mut found = Vec::new();
+    // Counting one block too many only leaves a name unknown; one too few
+    // would trust an assignment that may never run.
+    let mut depth = 0u32;
+    for (index, (seg, ctx)) in segments.iter().enumerate() {
+        let lead = seg.first().map(String::as_str).unwrap_or("");
+        if matches!(lead, "fi" | "esac" | "done" | "}") {
+            depth = depth.saturating_sub(1);
+        }
+        let words = command_words(seg);
+        let program = words.first().map(String::as_str).unwrap_or("");
+        if matches!(program, "source" | "." | "eval") {
+            return Vec::new();
+        }
+        for (name, _) in seg.iter().filter_map(|w| split_assignment(w)) {
+            *times.entry(name).or_default() += 1;
+        }
+        // Commands that set the variables they NAME.
+        if matches!(
+            program,
+            "for" | "select" | "read" | "mapfile" | "readarray" | "printf" | "getopts" | "unset"
+        ) {
+            for w in words[1..].iter().filter(|w| is_variable_name(w)) {
+                *times.entry(w.as_str()).or_default() += 2;
+            }
+        }
+        let plain = match lead {
+            "export" => &seg[1..],
+            _ => seg.as_slice(),
+        };
+        // Not `unsure()`: its `grouped` also marks the segment AFTER a `)`.
+        let may_not_run = ctx.conditional || ctx.piped || ctx.background || ctx.nested;
+        if depth == 0 && !may_not_run && !plain.is_empty() {
+            let all: Option<Vec<_>> = plain
+                .iter()
+                .map(|w| split_assignment(w).filter(|_| is_env_assignment(w)))
+                .collect();
+            for (name, value) in all.into_iter().flatten() {
+                if !value.is_empty() && is_plain_text(value) {
+                    found.push((index, name, value));
+                }
+            }
+        }
+        let opens = |w: &&String| {
+            matches!(
+                w.as_str(),
+                "if" | "case" | "while" | "until" | "for" | "select"
+            )
+        };
+        let named = if lead == "function" { 2 } else { 0 };
+        let keywords = seg.iter().skip(named).take_while(|w| {
+            opens(w) || matches!(w.as_str(), "then" | "do" | "else" | "elif" | "!" | "{")
+        });
+        let braces = seg.iter().filter(|w| w.as_str() == "{").count();
+        depth += (keywords.filter(opens).count() + braces) as u32;
+    }
+    found
+        .into_iter()
+        .filter(|(_, name, _)| times.get(name) == Some(&1))
+        .map(|(i, n, v)| (i, n.to_string(), v.to_string()))
+        .collect()
+}
+
+fn is_variable_name(w: &str) -> bool {
+    !w.is_empty()
+        && !w.starts_with(|c: char| c.is_ascii_digit())
+        && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// One piece of a shell word.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WordPart {
+    Text(String),
+    /// `$B`, `${B}`, `$1`; `whole` is false for `${B:-x}`, `${B%/*}` ….
+    Variable {
+        name: String,
+        whole: bool,
+    },
+    /// `$(…)`, a backquoted command, or a `$` whose name is not in the word.
+    Command,
+}
+
+/// Split a word at its expansions. What stands INSIDE an expansion is dropped.
+fn word_parts(word: &str) -> Vec<WordPart> {
+    let chars: Vec<char> = word.chars().collect();
+    let mut parts = Vec::new();
+    let mut text = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c != '$' && c != '`' {
+            text.push(c);
+            i += 1;
+            continue;
+        }
+        if !text.is_empty() {
+            parts.push(WordPart::Text(std::mem::take(&mut text)));
+        }
+        i += 1;
+        let next = chars.get(i).copied();
+        match (c, next) {
+            ('`', _) => {
+                while i < chars.len() && chars[i] != '`' {
+                    i += 1;
+                }
+                i += 1;
+                parts.push(WordPart::Command);
+            }
+            (_, Some(open @ ('(' | '{'))) => {
+                let close = if open == '(' { ')' } else { '}' };
+                let start = i + 1;
+                let mut depth = 0u32;
+                while i < chars.len() {
+                    if chars[i] == open {
+                        depth += 1;
+                    } else if chars[i] == close {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                let inner: String = chars[start.min(i)..i.min(chars.len())].iter().collect();
+                i += 1;
+                let name: String = inner
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                parts.push(if open == '{' && !name.is_empty() {
+                    WordPart::Variable {
+                        whole: name == inner,
+                        name,
+                    }
+                } else {
+                    WordPart::Command
+                });
+            }
+            (_, Some(d)) if d.is_ascii_digit() || "@*#?!$-".contains(d) => {
+                i += 1;
+                parts.push(WordPart::Variable {
+                    name: d.to_string(),
+                    whole: false,
+                });
+            }
+            _ => {
+                let start = i;
+                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                    i += 1;
+                }
+                let name: String = chars[start..i].iter().collect();
+                parts.push(if name.is_empty() {
+                    WordPart::Command
+                } else {
+                    WordPart::Variable { name, whole: true }
+                });
+            }
+        }
+    }
+    if !text.is_empty() {
+        parts.push(WordPart::Text(text));
+    }
+    parts
+}
+
+/// The word with every expansion reduced to `${NAME}` (a value taken whole),
+/// `${NAME?…}` (an edited one) or `${?…}`, where `…` is a digest that only
+/// keeps two different expansions apart. Done before a command is parsed, so
+/// a default value (`${B:-x:y}`) or an inner command can neither be read as a
+/// refspec nor be repeated. Flags keep their letters: `-${F:-f}` is a force.
+fn canonical_word(word: &str) -> String {
+    let flag = word.starts_with('-') && !word.contains('=');
+    if flag || !has_expansion(word) {
+        return word.to_string();
+    }
+    let digest = || {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        word.hash(&mut h);
+        format!("{:016x}", h.finish())
+    };
+    word_parts(word)
+        .into_iter()
+        .map(|p| match p {
+            WordPart::Text(t) => t,
+            WordPart::Variable { name, whole: true } => format!("${{{name}}}"),
+            WordPart::Variable { name, .. } => format!("${{{name}?{}}}", digest()),
+            WordPart::Command => format!("${{?{}}}", digest()),
+        })
+        .collect()
+}
+
+/// [`canonical_word`] over a command's arguments. The lexer splits an unquoted
+/// backquoted command at its spaces, so its words are joined again first —
+/// otherwise its arguments would be read as refs, and repeated.
+fn canonical_words(words: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let mut word = words[i].clone();
+        i += 1;
+        let ticks = |w: &str| w.matches(OPEN_TICK).count() % 2 == 1;
+        if ticks(&word) {
+            // `x` + backquote and nothing more: the END of a command this
+            // one stands in.
+            if let Some(end) = word.strip_suffix(OPEN_TICK).filter(|w| !w.is_empty()) {
+                word = end.to_string();
+            } else {
+                while i < words.len() && ticks(&word) {
+                    word.push(' ');
+                    word.push_str(&words[i]);
+                    i += 1;
+                }
+            }
+        }
+        out.push(canonical_word(&word.replace(OPEN_TICK, "`")));
+    }
+    out
+}
+
+fn has_expansion(word: &str) -> bool {
+    word.contains(['$', '`'])
+}
+
+/// Replace the variables whose literal is known, in a canonical word.
+fn fill_literals(word: &str, literals: &Literals) -> String {
+    literals.iter().fold(word.to_string(), |w, (name, value)| {
+        w.replace(&format!("${{{name}}}"), value)
+    })
+}
+
+/// A target taken from the command text, which no output confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredTarget {
+    /// `branch or tag`, `release`, `npm package`, `crate`.
+    what: &'static str,
+    /// The command, without its arguments.
+    command: &'static str,
+    /// The literal text around the expansions: one piece = the whole name is
+    /// known, `["", "-final"]` = `$V-final`. `refs/heads/` is stripped.
+    pieces: Vec<String>,
+    /// The names of the variables in it.
+    variables: Vec<String>,
+    /// The canonical word, without `refs/heads/`.
+    word: String,
+    /// The whole name, once a sibling target gave the variable's value.
+    solved: Option<String>,
+    /// The push it belongs to, when that ran once: its variables have one
+    /// value each.
+    same_run: Option<usize>,
+    /// Whether GitHub's branch record can hold it (not a tag, not a release).
+    branch: bool,
+    session: Option<String>,
+    /// When the command started and when its result was written.
+    ran: Option<(chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>)>,
+    /// What GitHub answered: the matching branches, or `None` = not asked or
+    /// no usable answer.
+    matches: Option<Vec<String>>,
+    settled: Option<Settled>,
+}
+
+/// GitHub's record named the target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settled {
+    /// The commit a force-push left the branch on.
+    after: Option<String>,
+    /// The name was not spelled out: it fits, and nothing else did.
+    likely: bool,
+}
+
+impl DeclaredTarget {
+    fn new(what: &'static str, command: &'static str, name: &str) -> Self {
+        let mut pieces = vec![String::new()];
+        let mut variables = Vec::new();
+        for part in word_parts(name) {
+            match part {
+                WordPart::Text(t) => {
+                    if let Some(last) = pieces.last_mut() {
+                        last.push_str(&t);
+                    }
+                }
+                WordPart::Variable { name, .. } => {
+                    if !variables.contains(&name) {
+                        variables.push(name);
+                    }
+                    pieces.push(String::new());
+                }
+                WordPart::Command => pieces.push(String::new()),
+            }
+        }
+        // Text that cannot be a name is not repeated either.
+        if pieces.len() > 1 {
+            for p in pieces.iter_mut().filter(|p| !is_plain_text(p)) {
+                p.clear();
+            }
+        }
+        Self {
+            what,
+            command,
+            pieces,
+            variables,
+            word: artifact_ref(name),
+            solved: None,
+            same_run: None,
+            branch: false,
+            session: None,
+            ran: None,
+            matches: None,
+            settled: None,
+        }
+    }
+
+    fn git_command(action: SensitiveAction) -> &'static str {
+        match action {
+            SensitiveAction::Delete => "git push --delete",
+            _ => "git push --force",
+        }
+    }
+
+    /// A ref named in a push.
+    fn git_ref(action: SensitiveAction, name: &str) -> Self {
+        let mut d = Self::new("branch or tag", Self::git_command(action), name);
+        d.branch = !d.pieces[0].starts_with("refs/") || d.pieces[0].starts_with("refs/heads/");
+        d.pieces[0] = artifact_ref(&d.pieces[0]);
+        d
+    }
+
+    /// The branch only git knows (`HEAD`, no refspec).
+    fn any_branch(action: SensitiveAction) -> Self {
+        let mut d = Self::new("branch", Self::git_command(action), "");
+        d.pieces = vec![String::new(); 2];
+        d.branch = true;
+        d
+    }
+
+    /// `Some` only when `name` holds an expansion.
+    fn unnamed(what: &'static str, command: &'static str, name: &str) -> Option<Self> {
+        has_expansion(name).then(|| Self::new(what, command, name))
+    }
+
+    /// The command names it through the shell, and nothing settled it.
+    fn is_unnamed(&self) -> bool {
+        self.pieces.len() > 1 && self.settled.is_none()
+    }
+
+    fn fixed_chars(&self) -> usize {
+        self.pieces.iter().map(String::len).sum()
+    }
+
+    /// Whether `branch` (without `refs/heads/`) can be this target.
+    fn fits(&self, branch: &str) -> bool {
+        if let Some(name) = &self.solved {
+            return name == branch;
+        }
+        let Some((first, rest)) = self.pieces.split_first() else {
+            return false;
+        };
+        let Some((last, middle)) = rest.split_last() else {
+            return first == branch;
+        };
+        let Some(mut left) = branch.strip_prefix(first.as_str()) else {
+            return false;
+        };
+        for piece in middle {
+            match left.split_once(piece.as_str()) {
+                Some((_, after)) => left = after,
+                None => return false,
+            }
+        }
+        left.ends_with(last.as_str())
+    }
+
+    /// The value `branch` gives to this target's one variable.
+    fn value_in(&self, branch: &str) -> Option<(String, String)> {
+        let [name] = self.variables.as_slice() else {
+            return None;
+        };
+        let whole = format!("${{{name}}}");
+        let (before, after) = self.word.split_once(&whole)?;
+        if has_expansion(before) || has_expansion(after) {
+            return None;
+        }
+        let value = branch.strip_prefix(before)?.strip_suffix(after)?;
+        Some((whole, value.to_string()))
+    }
+
+    /// The artifact of a target nobody could name. The part that matters comes
+    /// first: coord's one-line rendering keeps 120 characters.
+    fn describe(&self, of: &DetectedAction) -> String {
+        let (noun, verb) = match of.action {
+            SensitiveAction::ForcePush => ("force-push", "force-pushed"),
+            SensitiveAction::Delete => ("deletion", "deleted"),
+            SensitiveAction::Publish => ("publication", "published"),
+        };
+        let mut text = format!("{}, target not known", self.what);
+        match self.matches.as_deref() {
+            Some([]) => text.push_str(&format!(
+                " (GitHub shows no matching branch {noun} by a person while the command ran)"
+            )),
+            Some(refs) => {
+                const SHOWN: usize = 3;
+                let shown: Vec<&str> = refs.iter().take(SHOWN).map(String::as_str).collect();
+                text.push_str(&format!(" (could be {}", shown.join(", ")));
+                if refs.len() > SHOWN {
+                    text.push_str(&format!(" or {} more", refs.len() - SHOWN));
+                }
+                text.push(')');
+            }
+            None => {}
+        }
+        if of.hedged {
+            text.push_str(&format!("; may have been {verb}, the call failed"));
+        }
+        if self.variables.is_empty() {
+            text.push_str("; the command does not spell its name out");
+        } else {
+            text.push_str(&format!(
+                "; the command gives its name only as shell variable {}",
+                self.variables.join(", ")
+            ));
+        }
+        let fixed: Vec<String> = self
+            .pieces
+            .iter()
+            .filter(|p| !p.is_empty())
+            .map(|p| format!("\"{p}\""))
+            .collect();
+        if !fixed.is_empty() {
+            text.push_str(&format!(" with {}", fixed.join(" and ")));
+        }
+        if of.repo.is_none() {
+            text.push_str("; repository not known");
+        }
+        let session = self.session.as_deref().unwrap_or("not known");
+        text.push_str(&format!(
+            "; folder {}; session {session}; command {}",
+            folder_text(&of.working_dir),
+            self.command
+        ));
+        text
+    }
+}
+
+impl DetectedAction {
+    /// The command names the repository itself through a variable.
+    fn repo_is_unnamed(&self) -> bool {
+        self.repo.is_none() && self.repo_from_remote.as_deref().is_some_and(has_expansion)
+    }
+}
+
+/// `./name` of a folder, never the full path.
+fn folder_text(dir: &str) -> String {
+    match dir_basename(dir) {
+        "" => "a folder not known".to_string(),
+        name => format!("./{name}"),
+    }
+}
+
+fn short_sha(sha: &str) -> &str {
+    sha.get(..9).unwrap_or(sha)
+}
+
+/// One row of GitHub's branch record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BranchChange {
+    /// Without `refs/heads/`.
+    branch: String,
+    before: String,
+    after: String,
+}
+
+/// Name the declared targets from GitHub's record of branch changes.
+/// `changes(repo, action, from, to)` answers `None` when it cannot tell.
+///
+/// A branch is taken only when it is the ONE that fits, most specific name
+/// first, and no branch is taken twice — so in `--delete $V $V-final` the
+/// second names itself and the first is what is left.
+fn name_from_changes(
+    actions: &mut [DetectedAction],
+    mut changes: impl FnMut(
+        &str,
+        SensitiveAction,
+        chrono::DateTime<chrono::Utc>,
+        chrono::DateTime<chrono::Utc>,
+    ) -> Option<Vec<BranchChange>>,
+) {
+    let mut groups: Vec<(String, SensitiveAction)> = Vec::new();
+    for a in actions.iter() {
+        if let Some(repo) = lookup_repo(a) {
+            if !groups.contains(&(repo.clone(), a.action)) {
+                groups.push((repo, a.action));
+            }
+        }
+    }
+    for (repo, kind) in groups {
+        let mut open: Vec<usize> = (0..actions.len())
+            .filter(|i| {
+                actions[*i].action == kind && lookup_repo(&actions[*i]).as_ref() == Some(&repo)
+            })
+            .collect();
+        let Some((from, to)) = open
+            .first()
+            .and_then(|i| actions[*i].declared.as_ref())
+            .and_then(|d| d.ran)
+        else {
+            continue;
+        };
+        let Some(rows) = changes(&repo, kind, from, to) else {
+            continue;
+        };
+        // One entry per branch: the oldest `before`, the newest `after`.
+        let mut left: Vec<BranchChange> = Vec::new();
+        for row in rows {
+            match left.iter_mut().find(|r| r.branch == row.branch) {
+                Some(r) => r.after = row.after,
+                None => left.push(row),
+            }
+        }
+        open.sort_by_key(|i| {
+            let d = actions[*i].declared.as_ref();
+            let exact = d.is_some_and(|d| d.pieces.len() == 1);
+            (
+                !exact,
+                std::cmp::Reverse(d.map_or(0, DeclaredTarget::fixed_chars)),
+            )
+        });
+        loop {
+            let fitting = |i: usize| -> Vec<usize> {
+                let d = actions[i].declared.as_ref();
+                (0..left.len())
+                    .filter(|k| d.is_some_and(|d| d.fits(&left[*k].branch)))
+                    .collect()
+            };
+            let Some((at, row)) =
+                open.iter()
+                    .enumerate()
+                    .find_map(|(at, i)| match fitting(*i).as_slice() {
+                        [only] => Some((at, *only)),
+                        _ => None,
+                    })
+            else {
+                break;
+            };
+            let settled = open.remove(at);
+            let row = left.remove(row);
+            // One variable, one value: `$V-final` = `a-final` makes `$V` `a`.
+            // Only within one push that ran once.
+            let from = actions[settled].declared.as_ref();
+            let run = from.and_then(|d| d.same_run);
+            let value = from.and_then(|d| d.value_in(&row.branch));
+            if let (Some((whole, value)), Some(_)) = (value, run) {
+                for i in &open {
+                    let Some(d) = actions[*i].declared.as_mut() else {
+                        continue;
+                    };
+                    let name = d.word.replace(&whole, &value);
+                    if d.same_run == run
+                        && d.solved.is_none()
+                        && name != d.word
+                        && !has_expansion(&name)
+                    {
+                        d.solved = Some(name);
+                    }
+                }
+            }
+            let action = &mut actions[settled];
+            action.artifact = row.branch;
+            action.hedged = false;
+            if !row.before.is_empty() {
+                action.undo = Some(row.before);
+                action.reversible = reversibility::RESTORE;
+            }
+            if let Some(d) = action.declared.as_mut() {
+                d.settled = Some(Settled {
+                    after: Some(row.after)
+                        .filter(|a| kind == SensitiveAction::ForcePush && !a.is_empty()),
+                    // Every session pushes as the same person, so a peer's
+                    // branch can fit anything but a full name.
+                    likely: d.pieces.len() > 1,
+                });
+            }
+        }
+        for i in open {
+            if let Some(d) = actions[i].declared.as_mut() {
+                let fit = left
+                    .iter()
+                    .filter(|r| d.fits(&r.branch))
+                    .map(|r| r.branch.clone())
+                    .collect();
+                d.matches = Some(fit);
+            }
+        }
+    }
+}
+
+/// The github.com `owner/repo` to ask about a declared branch.
+fn lookup_repo(a: &DetectedAction) -> Option<String> {
+    let d = a.declared.as_ref()?;
+    if !d.branch || d.ran.is_none() {
+        return None;
+    }
+    let (host, path) = normalize_remote_url(a.remote_url.as_deref()?)?;
+    let plain = path.split('/').count() == 2
+        && path
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-/".contains(c));
+    (host == "github.com" && plain).then_some(path)
+}
+
+/// Waits before each question to GitHub: its record can lag the push.
+const SETTLE_WAITS: [Duration; 2] = [Duration::from_secs(3), Duration::from_secs(10)];
+
+/// The worker that waits for GitHub. Separate from the git worker, which also
+/// carries the commit reports and must not wait.
+static SETTLE_DISPATCHER: Lazy<PushDispatcher> =
+    Lazy::new(|| PushDispatcher::new(PUSH_QUEUE_CAPACITY));
+
+/// How long a notice may stand in that worker's queue and still be looked up.
+const SETTLE_PATIENCE: Duration = Duration::from_secs(30);
+
+/// Settle `actions` on the waiting worker, then `send` each. When that worker
+/// has no room they are sent at once, as they are: late names are worth less
+/// than the notice. The same once [`SETTLE_PATIENCE`] passed in the queue, so
+/// a notice is a minute and a half late at worst. A runner that stops within
+/// that time loses it.
+fn send_when_settled(
+    worker: &PushDispatcher,
+    actions: Vec<DetectedAction>,
+    send: impl Fn(&DetectedAction) + Clone + Send + 'static,
+) {
+    let (waiting, later) = (actions.clone(), send.clone());
+    let asked = Instant::now();
+    let queued = worker.try_dispatch(move || {
+        let settled = if asked.elapsed() < SETTLE_PATIENCE {
+            settle_declared_targets(waiting)
+        } else {
+            waiting
+        };
+        settled.iter().for_each(later);
+    });
+    if !queued {
+        actions.iter().for_each(send);
+    }
+}
+
+/// Name what the command text alone could not. A target GitHub cannot settle
+/// is returned as it came; nothing is dropped.
+fn settle_declared_targets(actions: Vec<DetectedAction>) -> Vec<DetectedAction> {
+    let mut best = actions.clone();
+    for wait in SETTLE_WAITS {
+        std::thread::sleep(wait);
+        best = actions.clone();
+        name_from_changes(&mut best, github_branch_changes);
+        // A name that only FITS is taken from the last answer: before that, a
+        // peer's branch may be there and this call's own not yet.
+        let sure = |a: &DetectedAction| {
+            let settled = a.declared.as_ref().and_then(|d| d.settled.as_ref());
+            settled.is_some_and(|s| !s.likely)
+        };
+        if best.iter().all(sure) {
+            break;
+        }
+    }
+    best
+}
+
+/// `GET /repos/{repo}/activity` through the machine's own `gh` login: the
+/// force-pushes or deletions of branches between `from` and `to`, oldest
+/// first. Bots are left out — coord reports its own ref writes. `None` when
+/// `gh` is missing, signed out, slow, or its page does not reach back to
+/// `from`.
+fn github_branch_changes(
+    repo: &str,
+    action: SensitiveAction,
+    from: chrono::DateTime<chrono::Utc>,
+    to: chrono::DateTime<chrono::Utc>,
+) -> Option<Vec<BranchChange>> {
+    let kind = match action {
+        SensitiveAction::ForcePush => "force_push",
+        SensitiveAction::Delete => "branch_deletion",
+        SensitiveAction::Publish => return None,
+    };
+    let mut cmd = crate::process_helpers::no_window("gh");
+    cmd.env("GH_PROMPT_DISABLED", "1").args([
+        "api",
+        "--hostname",
+        "github.com",
+        &format!(
+            "repos/{repo}/activity?activity_type={kind}&time_period=day&per_page={ACTIVITY_PAGE}"
+        ),
+    ]);
+    match crate::process_helpers::run_with_timeout(cmd, git_timeout()) {
+        Ok(crate::process_helpers::TimedOutput::Completed(o)) if o.status.success() => {
+            parse_branch_changes(&o.stdout, from, to)
+        }
+        _ => {
+            debug!("commit_report: GitHub's branch record could not be read — target stays as declared");
+            None
+        }
+    }
+}
+
+const ACTIVITY_PAGE: usize = 100;
+
+/// The rows of one activity page (newest first) inside the window.
+fn parse_branch_changes(
+    page: &[u8],
+    from: chrono::DateTime<chrono::Utc>,
+    to: chrono::DateTime<chrono::Utc>,
+) -> Option<Vec<BranchChange>> {
+    // This machine's clock against GitHub's.
+    let skew = chrono::Duration::seconds(5);
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(page).ok()?;
+    let full = rows.len() >= ACTIVITY_PAGE;
+    let mut out = Vec::new();
+    let mut reached = false;
+    for row in &rows {
+        let at = record_time(row)?;
+        if at < from - skew {
+            reached = true;
+            continue;
+        }
+        let login = row["actor"]["login"].as_str().unwrap_or("");
+        let Some(branch) = row["ref"]
+            .as_str()
+            .and_then(|r| r.strip_prefix("refs/heads/"))
+        else {
+            continue;
+        };
+        if at > to + skew || login.ends_with("[bot]") {
+            continue;
+        }
+        let sha = |key: &str| {
+            row[key]
+                .as_str()
+                .filter(|s| s.chars().any(|c| c != '0'))
+                .unwrap_or("")
+                .to_string()
+        };
+        out.push(BranchChange {
+            branch: branch.to_string(),
+            before: sha("before"),
+            after: sha("after"),
+        });
+    }
+    if full && !reached {
+        return None;
+    }
+    out.reverse();
+    Some(out)
+}
+
 // ── The pending map ──────────────────────────────────────────────────────────
 
 struct PendingAction {
     call: ClassifiedCall,
+    /// The record's own `sessionId` and `timestamp`.
+    session: Option<String>,
+    started: Option<chrono::DateTime<chrono::Utc>>,
     observed_at: Instant,
 }
 
@@ -3044,6 +4032,11 @@ impl SensitiveActionTracker {
                 id.to_string(),
                 PendingAction {
                     call,
+                    session: record
+                        .get("sessionId")
+                        .and_then(|s| s.as_str())
+                        .map(str::to_string),
+                    started: record_time(record),
                     observed_at: now,
                 },
             );
@@ -3108,7 +4101,11 @@ impl SensitiveActionTracker {
                 .and_then(|i| i.as_bool())
                 == Some(true);
             let output = result_output(block, side);
-            let actions = interpret_tool_use(&pending.call, &output, is_error || interrupted);
+            let mut actions = interpret_tool_use(&pending.call, &output, is_error || interrupted);
+            for d in actions.iter_mut().filter_map(|a| a.declared.as_mut()) {
+                d.session = pending.session.clone();
+                d.ran = pending.started.zip(record_time(record));
+            }
             if actions.is_empty() {
                 continue;
             }
@@ -3125,15 +4122,18 @@ impl SensitiveActionTracker {
 /// a line from a transcript being re-read long after the fact. A missing or
 /// unparseable timestamp is NOT stale.
 fn record_is_stale(record: &serde_json::Value) -> bool {
-    let Some(ts) = record
-        .get("timestamp")
-        .and_then(|t| t.as_str())
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-    else {
+    let Some(ts) = record_time(record) else {
         return false;
     };
-    let age = chrono::Utc::now().signed_duration_since(ts.with_timezone(&chrono::Utc));
+    let age = chrono::Utc::now().signed_duration_since(ts);
     age.to_std().is_ok_and(|a| a > PENDING_ACTION_TTL)
+}
+
+/// A transcript record's own `timestamp`.
+fn record_time(record: &serde_json::Value) -> Option<chrono::DateTime<chrono::Utc>> {
+    let text = record.get("timestamp")?.as_str()?;
+    let at = chrono::DateTime::parse_from_rfc3339(text).ok()?;
+    Some(at.with_timezone(&chrono::Utc))
 }
 
 /// The output of one Bash call. Claude Code records it TWICE: as the
@@ -3185,10 +4185,18 @@ pub fn dispatch_detected_tool_use(
     let id = detected.tool_use_id.clone();
     let count = detected.actions.len();
     let accepted = PUSH_DISPATCHER.try_dispatch(move || {
-        for action in detected.actions {
-            if let Some(action) = finalize_detected_action(action) {
-                registrar.report_agent_notification(lane, action.body());
-            }
+        let (ask, ready): (Vec<_>, Vec<_>) = detected
+            .actions
+            .into_iter()
+            .filter_map(finalize_detected_action)
+            .partition(|a| lookup_repo(a).is_some());
+        for action in ready {
+            registrar.report_agent_notification(lane, action.body());
+        }
+        if !ask.is_empty() {
+            send_when_settled(&SETTLE_DISPATCHER, ask, move |a| {
+                registrar.report_agent_notification(lane, a.body())
+            });
         }
     });
     if !accepted {
@@ -3862,6 +4870,8 @@ mod sensitive_action_tests {
             commands: vec![ClassifiedCommand {
                 cmd,
                 dir: dir.to_string(),
+                literals: Literals::new(),
+                may_repeat: false,
             }],
             push_segments: 0,
             dir_certain: true,
@@ -4120,7 +5130,7 @@ mod sensitive_action_tests {
         let got = interpret_tool_use(&call("git push -q -f origin HEAD"), "", false);
         assert_eq!(got[0].artifact_name, ArtifactName::CurrentBranch);
         let got = interpret_tool_use(&call("git push -q -f origin \"$B\""), "", false);
-        assert_eq!(got[0].artifact, "$B");
+        assert_eq!(got[0].artifact, "${B}", "internal; body() never sends it");
         assert_eq!(got[0].artifact_name, ArtifactName::Literal);
     }
 
@@ -4268,6 +5278,7 @@ mod sensitive_action_tests {
             working_dir: String::new(),
             hedged: false,
             suppression: None,
+            declared: None,
         };
         assert_eq!(
             a.body(),
@@ -5014,6 +6025,402 @@ mod sensitive_action_tests {
         assert_ne!(
             a,
             agent_notification_lane("0f6c1c4e-0000-4000-8000-000000000002")
+        );
+    }
+
+    // ── Naming a declared target ─────────────────────────────────────────
+
+    /// Feed one Bash call and its result through the tracker.
+    fn observed(cmd: &str, output: &str, failed: bool) -> Vec<DetectedAction> {
+        let now = chrono::Utc::now();
+        let at = |s: i64| (now - chrono::Duration::seconds(s)).to_rfc3339();
+        let mut t = SensitiveActionTracker::new();
+        let id = format!("toolu_{}", uuid::Uuid::new_v4());
+        let ask = json!({"type": "assistant", "cwd": "/home/someone/work/repo-x",
+            "sessionId": "5e551011", "timestamp": at(60),
+            "message": {"content": [{"type": "tool_use", "id": id, "name": "Bash",
+                "input": {"command": cmd}}]}});
+        let answer = json!({"type": "user", "timestamp": at(20),
+            "message": {"content": [{"type": "tool_result", "tool_use_id": id,
+                "content": output, "is_error": failed}]}});
+        t.observe_line(&ask.to_string(), Instant::now());
+        t.observe_line(&answer.to_string(), Instant::now())
+            .into_iter()
+            .flat_map(|d| d.actions)
+            .map(|mut a| {
+                // What the worker reads from `git remote get-url`.
+                if a.repo_from_remote.is_some() {
+                    a.repo = Some("o/r".into());
+                    a.remote_url = Some("https://github.com/o/r.git".into());
+                }
+                a
+            })
+            .collect()
+    }
+
+    fn change(branch: &str, before: &str, after: &str) -> BranchChange {
+        BranchChange {
+            branch: branch.into(),
+            before: before.into(),
+            after: after.into(),
+        }
+    }
+
+    fn named(cmd: &str, failed: bool, rows: &[BranchChange]) -> Vec<DetectedAction> {
+        let mut got = observed(cmd, "", failed);
+        name_from_changes(&mut got, |repo, _, from, to| {
+            assert_eq!(repo, "o/r");
+            assert!(from < to);
+            Some(rows.to_vec())
+        });
+        got
+    }
+
+    fn artifact(a: &DetectedAction) -> String {
+        a.body()["artifact"].as_str().unwrap().to_string()
+    }
+
+    /// 2027-01-01 05:57 UTC: four deletions reported as `$V`, `$V-final`,
+    /// `$V-joined`, `$V-phase3`.
+    #[test]
+    fn four_variable_deletions_get_their_branches_from_github() {
+        let v = "verify/busy-host";
+        let rows = [
+            change(v, "dbb0c6996e17", ""),
+            change(&format!("{v}-final"), "277571c5fd05", ""),
+            change(&format!("{v}-joined"), "b145c1e3fb56", ""),
+            change(&format!("{v}-phase3"), "0fcf7c8eb386", ""),
+        ];
+        let got = named(
+            "git push -q origin --delete $V \"$V-final\" ${V}-joined $V-phase3",
+            false,
+            &rows,
+        );
+        let seen: Vec<(&str, Option<&str>)> = got
+            .iter()
+            .map(|a| (a.artifact.as_str(), a.undo.as_deref()))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("verify/busy-host", Some("dbb0c6996e17")),
+                ("verify/busy-host-final", Some("277571c5fd05")),
+                ("verify/busy-host-joined", Some("b145c1e3fb56")),
+                ("verify/busy-host-phase3", Some("0fcf7c8eb386")),
+            ]
+        );
+        assert_eq!(
+            artifact(&got[1]),
+            "probably verify/busy-host-final (the one change GitHub shows that fits)"
+        );
+        assert_eq!(got[1].body()["reversible"], "restore");
+    }
+
+    #[test]
+    fn a_force_push_gets_its_old_and_new_commit() {
+        let rows = [
+            change("verify/card-red", "210a45b2da13aa", "e62e065c8112bb"),
+            change("other", "1", "2"),
+        ];
+        let got = named("git push -q -f origin HEAD:refs/heads/$P-red", false, &rows);
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            artifact(&got[0]),
+            "probably verify/card-red (now e62e065c8) (the one change GitHub shows that fits)"
+        );
+        assert_eq!(got[0].undo.as_deref(), Some("210a45b2da13aa"));
+        assert_eq!(got[0].reversible, reversibility::RESTORE);
+    }
+
+    /// One `--delete` in a loop is one command and several deletions.
+    #[test]
+    fn several_fitting_branches_are_listed_not_chosen() {
+        let rows = [
+            change("verify/a", "1", ""),
+            change("verify/a-bin", "2", ""),
+            change("verify/a-pin", "3", ""),
+            change("feat/peer", "4", ""),
+        ];
+        let got = named(
+            "for b in '' -bin -pin; do git push -q origin --delete verify/a$b; done",
+            false,
+            &rows,
+        );
+        assert_eq!(got.len(), 1);
+        let text = artifact(&got[0]);
+        assert!(
+            text.starts_with(
+                "branch or tag, target not known (could be verify/a, verify/a-bin, verify/a-pin)"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("folder ./repo-x; session 5e551011; command git push --delete"));
+        assert!(text.contains("shell variable b with \"verify/a\""));
+        assert!(!text.contains('$') && !text.contains("someone"), "{text}");
+        assert!(got[0].body().get("reversible").is_none());
+        assert!(got[0].body().get("undo").is_none());
+    }
+
+    #[test]
+    fn a_failed_call_github_knows_nothing_of_says_so() {
+        let got = named("git push -q origin --delete refs/heads/$OLD", true, &[]);
+        let text = artifact(&got[0]);
+        assert!(
+            text.starts_with(
+                "branch or tag, target not known (GitHub shows no matching branch deletion by a person"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("may have been deleted, the call failed"));
+        // A failed call whose deletion GitHub DID record is a fact again.
+        let got = named(
+            "git push -q origin --delete refs/heads/$OLD-x",
+            true,
+            &[change("a/old-x", "9", "")],
+        );
+        assert!(got[0].declared.as_ref().unwrap().settled.is_some());
+        assert!(!got[0].hedged);
+        assert!(artifact(&got[0]).starts_with("probably a/old-x (the one"));
+    }
+
+    /// A name spelled out is a fact; one that only fits is "probably".
+    #[test]
+    fn a_full_name_is_confirmed_and_takes_its_branch_first() {
+        let rows = [change("feat/a", "1", "2"), change("feat/b", "3", "4")];
+        let got = named("git push -q -f origin $B feat/a", true, &rows);
+        assert_eq!(artifact(&got[1]), "feat/a (now 2)");
+        assert_eq!(got[1].undo.as_deref(), Some("1"));
+        assert!(artifact(&got[0]).starts_with("probably feat/b (now 4) (the one"));
+    }
+
+    /// `$V-final` = `a-final` means `$V` is `a`, not a peer's branch.
+    #[test]
+    fn one_variable_has_one_value() {
+        let rows = [
+            change("feat/peer", "1", ""),
+            change("verify/a-final", "2", ""),
+        ];
+        let got = named("git push -q origin --delete $V \"$V-final\"", false, &rows);
+        assert!(artifact(&got[1]).starts_with("probably verify/a-final (the one"));
+        let text = artifact(&got[0]);
+        assert!(
+            text.starts_with("branch or tag, target not known (GitHub shows no"),
+            "{text}"
+        );
+        // Two pushes, or a loop, can give it two.
+        let rows = [change("a-final", "1", ""), change("b", "2", "")];
+        let cmd =
+            "V=$(x); git push -q origin --delete $V-final; V=$(y); git push -q origin --delete $V";
+        assert!(artifact(&named(cmd, false, &rows)[1]).starts_with("probably b "));
+        let rows = [
+            change("a", "1", ""),
+            change("a-final", "2", ""),
+            change("b", "3", ""),
+        ];
+        let cmd = "for V in a b; do git push -q origin --delete $V $V-final; done";
+        assert!(artifact(&named(cmd, false, &rows)[0]).contains("(could be a, b)"));
+    }
+
+    /// Notices that were sent before this section existed are still sent.
+    #[test]
+    fn naming_loses_no_notice() {
+        // A quiet force-push after a plain push of the same branch.
+        let out = "To https://github.com/o/r.git\n * [new branch]      feat/x -> feat/x\n";
+        let got = observed(
+            "B=feat/x; git push origin $B; git push -q -f origin $B",
+            out,
+            false,
+        );
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].artifact, "feat/x");
+        // A folder or remote in a variable stays unknown, so nothing is taken
+        // for a push to a local path.
+        let got = observed(
+            "D=/tmp/f; (cd $D && git status); git push -q -f origin main",
+            "",
+            false,
+        );
+        assert_eq!(got[0].working_dir, "");
+        assert_eq!(
+            observed("R=/srv/r.git; git push -q -f $R main", "", false).len(),
+            1
+        );
+        for two in [
+            "git push -q origin --delete \"$(cat a)\" \"$(cat b)\"",
+            "git push -q -f $R1 main; git push -q -f $R2 main",
+            "gh release create v1 -R $A; gh release create v1 -R $B",
+        ] {
+            assert_eq!(observed(two, "", false).len(), 2, "{two}");
+        }
+        for cmd in [
+            "git push -q -${F:-f} origin x",
+            "git push -o 'a`b' -f origin x",
+            "x=`cd a; git push -q -f origin y`",
+        ] {
+            assert_eq!(observed(cmd, "", false).len(), 1, "{cmd}");
+        }
+        let got = observed(
+            "gh release create v1 --notes 'fix ` typo' -R o/other",
+            "",
+            false,
+        );
+        assert_eq!(got[0].repo.as_deref(), Some("o/other"));
+        let draft = "gh release create v1 --notes 'a ` b' --draft";
+        assert!(observed(draft, "", false).is_empty());
+    }
+
+    #[test]
+    fn a_full_waiting_queue_still_sends() {
+        let worker = PushDispatcher::new(1);
+        let (started, running) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        assert!(worker.try_dispatch(move || {
+            started.send(()).unwrap();
+            let _ = held.recv();
+        }));
+        running.recv().unwrap();
+        assert!(worker.try_dispatch(|| ()), "the one free place");
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let sink = sent.clone();
+        let actions = observed("git push -q -f origin $B", "", false);
+        send_when_settled(&worker, actions, move |a| {
+            sink.lock().unwrap().push(artifact(a));
+        });
+        assert_eq!(sent.lock().unwrap().len(), 1);
+        drop(release);
+    }
+
+    #[test]
+    fn no_answer_from_github_leaves_what_is_known() {
+        let mut got = observed("git push -q -f origin $B", "", false);
+        name_from_changes(&mut got, |_, _, _, _| None);
+        let text = artifact(&got[0]);
+        assert!(
+            text.starts_with("branch or tag, target not known; the command gives"),
+            "{text}"
+        );
+        // A tag and a foreign host are never asked about.
+        for cmd in [
+            "git push -q origin --delete refs/tags/$T",
+            "git push -q -f https://gitlab.com/o/r.git $B",
+        ] {
+            let got = observed(cmd, "", false);
+            assert_eq!(lookup_repo(&got[0]), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn a_plain_assignment_in_the_call_names_the_target() {
+        let name = |cmd: &str| observed(cmd, "", false)[0].artifact.clone();
+        for cmd in [
+            "B=feat/x; git push -q origin --delete $B",
+            "export B='feat/x'\ngit push -q origin --delete \"${B}\"",
+            "H=$(git rev-parse HEAD); B=feat/x; git push -q origin --delete refs/heads/$B",
+        ] {
+            assert!(name(cmd).ends_with("feat/x"), "{cmd}: {}", name(cmd));
+        }
+        for cmd in [
+            "B=feat/x git push -q origin --delete $B", // expanded before it is set
+            "git push -q origin --delete $B; B=feat/x",
+            "B=feat/x; B=feat/y; git push -q origin --delete $B",
+            "[ -d a ] && B=feat/x; git push -q origin --delete $B",
+            "if a; then B=feat/x; fi; git push -q origin --delete $B",
+            "(cd a; B=feat/x; ls); git push -q origin --delete $B",
+            "x=`ls; B=feat/x; ls`; git push -q origin --delete $B",
+            "echo $(date) B=feat/x; git push -q origin --delete $B",
+            "if a; then if b; then c; fi; B=feat/x; fi; git push -q origin --delete $B",
+            "function f { if a; then :; fi; B=feat/x; }; git push -q origin --delete $B",
+            "function f {\nB=feat/x\n}\ngit push -q origin --delete $B",
+            "f() { ls; B=feat/x; }; git push -q origin --delete $B",
+            "B=feat/x; read -r B < f; git push -q origin --delete $B",
+            "B=feat/x; . ./env; git push -q origin --delete $B",
+            "B=feat/x; git push -q origin --delete ${B%/*}",
+            "B=$(git branch --show-current); git push -q origin --delete $B",
+        ] {
+            assert!(has_expansion(&name(cmd)), "{cmd}: {}", name(cmd));
+        }
+    }
+
+    #[test]
+    fn no_secret_and_no_bare_variable_reaches_the_notice() {
+        for cmd in [
+            "git push -q -f origin ${B:-ghp_SECRET:x}",
+            "git push -q -f origin +HEAD:${B:-ghp_SECRET}",
+            "git push -q origin --delete \"$(curl -H 'Authorization: ghp_SECRET' u)\"",
+            "git push -q origin --delete `echo ghp_SECRET`",
+            "git push -q origin --delete `curl -H ghp_SECRET https://h/b`",
+            "git push -q origin --delete `a ghp_SECRET | b` x",
+            "gh release create v1 -R https://x:SECRET@github.com/o/r",
+            "R=https://x:SECRET@github.com/o/r; gh release create v1 -R $R",
+            "git push -q origin --delete ghp_SECRET$B",
+            "B=ghp_SECRET; git push -q origin --delete $B",
+            "T=ghp_SECRET; git push -q -f https://x:$T@github.com/o/r.git $B",
+            "U=https://x:ghp_SECRET@github.com/o/r.git; git push -q -f $U $B",
+            "git push -q --all -f $U",
+            "git push -q -f $U $B",
+            "cd `cat ghp_SECRET`; npm publish",
+            "cd \"`cat ghp_SECRET`\"; cargo publish",
+            "gh release create $TAG -R $R",
+            "gh release delete ${TAG:-ghp_SECRET} -y",
+            "npm publish $P",
+            "cargo publish -p ${P:-ghp_SECRET}",
+        ] {
+            let got = observed(cmd, "", false);
+            assert!(!got.is_empty(), "{cmd}");
+            for a in got {
+                let body = a.body().to_string();
+                assert!(!body.contains("SECRET"), "{cmd}: {body}");
+                assert!(!body.contains(['$', '`']), "{cmd}: {body}");
+                assert!(!body.contains("\\u0"), "{cmd}: {body}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_release_tag_is_read_from_the_printed_url() {
+        let got = observed(
+            "gh release create \"$TAG\" --generate-notes",
+            "https://github.com/o/r/releases/tag/v2.0.0\n",
+            false,
+        );
+        assert_eq!(artifact(&got[0]), "release v2.0.0");
+        let got = observed("gh release delete $TAG -y", "", false);
+        assert!(artifact(&got[0]).starts_with("release, target not known"));
+    }
+
+    #[test]
+    fn activity_page_keeps_the_window_and_drops_bots() {
+        let t = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        };
+        let row = |at: &str, name: &str, login: &str| {
+            json!({"timestamp": at, "ref": format!("refs/heads/{name}"), "before": "ab12",
+                "after": "0000000000000000000000000000000000000000", "actor": {"login": login}})
+        };
+        let (from, to) = (t("2027-01-01T05:54:00Z"), t("2027-01-01T05:57:20Z"));
+        let page = json!([
+            row("2027-01-01T05:59:00Z", "later", "me"),
+            row("2027-01-01T05:56:00Z", "second", "me"),
+            row("2027-01-01T05:55:00Z", "bot", "orchestrator[bot]"),
+            row("2027-01-01T05:54:34Z", "first", "me"),
+            row("2027-01-01T05:50:00Z", "before", "me"),
+        ]);
+        let got = parse_branch_changes(page.to_string().as_bytes(), from, to).unwrap();
+        assert_eq!(
+            got,
+            vec![change("first", "ab12", ""), change("second", "ab12", "")]
+        );
+        // A full page that does not reach back to the start proves nothing.
+        let full: Vec<_> = (0..ACTIVITY_PAGE)
+            .map(|_| row("2027-01-01T05:56:00Z", "x", "me"))
+            .collect();
+        let full = json!(full).to_string();
+        assert_eq!(parse_branch_changes(full.as_bytes(), from, to), None);
+        assert_eq!(
+            parse_branch_changes(b"{\"message\":\"no\"}", from, to),
+            None
         );
     }
 }
