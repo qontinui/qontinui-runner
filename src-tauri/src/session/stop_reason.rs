@@ -1568,6 +1568,12 @@ mod tests {
                 "write_on_purpose",
                 "CLOSE_REASON_EXPLICIT",
             ),
+            // On the run end a closed record owes, not on the record.
+            (
+                "session/session_lifecycle_store/run_ends.rs",
+                "SessionLifecycleStore::settle_run_end",
+                "CLOSE_REASON_EXPLICIT",
+            ),
             (
                 "session/session_lifecycle_store.rs",
                 "SessionLifecycleStore::closed_on_purpose",
@@ -1704,6 +1710,9 @@ mod tests {
             // ledger's own `AgenticRun` (not a `TerminalSessionRecord`), or on
             // a `RunSnapshot` view that copies a stored record's reason. Coord
             // maps the raw value and keeps an unmapped one under `other`.
+            // The one exception is `prune`: a stale row stays in the registry
+            // with this reason for as long as the outbox refuses its run's end,
+            // and reads as an unknown stop meanwhile, which is what it is.
             (
                 "session/run_record_emitter.rs",
                 "AgenticRunLedger::close_run",

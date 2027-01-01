@@ -1,5 +1,9 @@
 use super::*;
 use crate::session::in_flight::is_in_flight;
+use crate::session::local_store::OutboxWriter;
+use crate::session::run_record_emitter::tests::bodies;
+use crate::session::run_record_emitter::{AgenticRunLedger, RunRecordEmitter};
+use crate::session::run_seq_counter::RunSeqCounter;
 use crate::session::session_lifecycle_store::{test_open_record, ORIGIN_AUTHORITATIVE};
 use crate::terminal::session::tests::{
     bare_shell_pane, live_claude_pane, live_claude_pane_with_child, npm_claude_pane,
@@ -14,6 +18,7 @@ pub(crate) struct OneTab {
     pane: ScriptedPane,
     id: String,
     session: String,
+    outbox: Arc<OutboxWriter>,
     _folder: tempfile::TempDir,
 }
 
@@ -23,7 +28,17 @@ impl OneTab {
         // Which tabs are ending and which sessions are moving is known to the
         // whole process, so no two tests may use the same ids.
         let [id, session] = [(); 2].map(|()| Uuid::new_v4().to_string());
-        let records = SessionLifecycleStore::open(folder.path().join("records.json")).unwrap();
+        let counter = Arc::new(RunSeqCounter::in_memory());
+        let file = folder.path().join("records.json");
+        let records = SessionLifecycleStore::open_with_counter(file, counter.clone()).unwrap();
+        let outbox = Arc::new(OutboxWriter::open(folder.path().join("outbox.jsonl")).unwrap());
+        records.attach_run_record_emitter(Arc::new(RunRecordEmitter::with_parts(
+            outbox.clone(),
+            Uuid::from_u128(7),
+            Box::new(|_: &str| None),
+            Box::new(|| true),
+            AgenticRunLedger::open(None, counter),
+        )));
         records.record_open(TerminalSessionRecord {
             terminal_id: id.clone(),
             origin: Some(ORIGIN_AUTHORITATIVE.to_string()),
@@ -38,6 +53,7 @@ impl OneTab {
             pane,
             id,
             session,
+            outbox,
             _folder: folder,
         }
     }
@@ -72,6 +88,51 @@ impl OneTab {
 
     pub(crate) fn is_there(&self) -> bool {
         self.manager.get(&self.id).is_some()
+    }
+
+    /// The run began, and its start is out.
+    fn running(self) -> Self {
+        self.records.touch(&self.session);
+        self
+    }
+
+    /// Every start and end reported: which, of which run, and why.
+    fn runs(&self) -> Vec<(String, u64, Option<String>)> {
+        let all = bodies(&self.outbox).into_iter();
+        all.filter(|b| b["event"] != "merge")
+            .map(|b| {
+                (
+                    b["event"].as_str().unwrap().to_string(),
+                    b["run_seq"].as_u64().unwrap(),
+                    b["close_reason"].as_str().map(str::to_string),
+                )
+            })
+            .collect()
+    }
+
+    /// When the run ended, as it was reported.
+    fn ended_at(&self) -> i64 {
+        let all = bodies(&self.outbox);
+        let end = all.iter().find(|b| b["event"] == "end").unwrap();
+        let at = end["ended_at"].as_str().unwrap();
+        let at = chrono::DateTime::parse_from_rfc3339(at).unwrap();
+        at.timestamp_millis()
+    }
+
+    /// The order, up to where the tab is taken away.
+    async fn held_and_closed(&self) -> RunHeld {
+        let session = self.session.as_str();
+        let run = RunHeld::of(
+            &self.manager,
+            &self.records,
+            &self.id,
+            session,
+            Order::Anyway,
+        );
+        write_on_purpose(&self.manager, &self.records, &self.id, Some(session))
+            .await
+            .unwrap();
+        run
     }
 
     /// Why the session's record is closed; `None` while it is open.
@@ -271,24 +332,189 @@ fn a_tab_is_away_only_when_somebody_took_it() {
     assert_eq!(is_away(unread.clone(), false), unread);
 }
 
+fn start_of(run: u64) -> (String, u64, Option<String>) {
+    ("start".to_string(), run, None)
+}
+
+fn end_of(run: u64, why: &str) -> (String, u64, Option<String>) {
+    ("end".to_string(), run, Some(why.to_string()))
+}
+
 /// The end was written down before it was tried.
 #[tokio::test]
 async fn a_session_whose_tab_did_not_go_comes_back_with_the_next_start() {
-    let tab = OneTab::with(live_claude_pane());
-    let before = tab.records.get(&tab.session);
-    let session = Some(tab.session.as_str());
-    write_on_purpose(&tab.manager, &tab.records, &tab.id, session)
-        .await
-        .unwrap();
-    let closed = tab.records.get(&tab.session);
-    assert!(!tabs::is_open(closed.as_ref().unwrap()));
-    // One that was closed before the order stays so.
-    open_again(&tab.records, closed).await;
+    let tab = OneTab::with(live_claude_pane()).running();
+    let run = tab.held_and_closed().await;
     assert_eq!(tab.closed_for(), on_purpose());
-    open_again(&tab.records, before).await;
+    run.settle(None).await;
     let now = tab.records.get(&tab.session).unwrap();
     assert!(tabs::is_open(&now));
     assert_eq!((now.close_reason, now.terminal_id), (None, tab.id.clone()));
+    // Its run went on all the time.
+    tab.records.touch(&tab.session);
+    tab.records.send_owed_ends();
+    assert_eq!(tab.runs(), [start_of(1)]);
+    tab.records.record_close(&tab.session, "pty-exit");
+    assert_eq!(tab.runs(), [start_of(1), end_of(1, "pty-exit")]);
+
+    // One that was closed before the order stays so.
+    tab.held_and_closed().await.settle(None).await;
+    assert_eq!(tab.closed_for(), on_purpose());
+    assert_eq!(tab.runs().len(), 2);
+}
+
+/// An order that is given up half-way settles by what became of the tab.
+#[tokio::test]
+async fn an_order_given_up_half_way_leaves_no_run_in_doubt() {
+    for goes in [false, true] {
+        let tab = OneTab::with(live_claude_pane()).running();
+        let run = tab.held_and_closed().await;
+        if goes {
+            tab.manager.close(&tab.id).unwrap();
+        }
+        drop(run);
+        let settled = || match goes {
+            true => tab.runs().len() == 2,
+            false => tab.closed_for().is_none(),
+        };
+        for _ in 0..2_000 {
+            if settled() {
+                break;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+        assert!(settled(), "goes: {goes}");
+        let expected = [start_of(1), end_of(1, CLOSE_REASON_EXPLICIT)];
+        assert_eq!(tab.runs(), expected[..1 + usize::from(goes)]);
+    }
+}
+
+/// The window says `pty-exit` as soon as the process is gone, before or after the
+/// order has written its own close. The run ends once, on purpose, when the
+/// process went.
+#[tokio::test(start_paused = true)]
+async fn a_forced_end_is_one_end_on_purpose_at_the_time_the_process_went() {
+    for order in [Order::Exit, Order::Anyway] {
+        let tab = OneTab::with(live_claude_pane()).running();
+        let went = std::cell::Cell::new((0, 0));
+        let leaves = async {
+            tab.leaves_when(|pane| {
+                let typed = exit_typed(pane);
+                if typed {
+                    // The order is older than the end of the process by this.
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                typed
+            })
+            .await;
+            let from = Utc::now().timestamp_millis();
+            tab.records.record_close(&tab.session, "pty-exit");
+            went.set((from, Utc::now().timestamp_millis()));
+            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(tab.runs(), [start_of(1)], "{order:?}: not known yet");
+        };
+        let (answer, ()) = tokio::join!(tab.order(order), leaves);
+        assert_eq!(answer, Answer::Ended(Way::Exit));
+        let expected = [start_of(1), end_of(1, CLOSE_REASON_EXPLICIT)];
+        assert_eq!(tab.runs(), expected, "{order:?}");
+        let (from, to) = went.get();
+        assert!((from..=to).contains(&tab.ended_at()), "{order:?}");
+    }
+}
+
+/// Nobody but the order saw it go: then it ended when the tab was gone.
+#[tokio::test(start_paused = true)]
+async fn a_forced_end_nobody_else_saw_ends_when_the_tab_is_gone() {
+    let tab = OneTab::with(live_claude_pane()).running();
+    let went = std::cell::Cell::new(0);
+    let leaves = async {
+        tab.leaves_when(|pane| {
+            let typed = exit_typed(pane);
+            if typed {
+                std::thread::sleep(Duration::from_millis(30));
+                went.set(Utc::now().timestamp_millis());
+            }
+            typed
+        })
+        .await;
+    };
+    let (_, ()) = tokio::join!(tab.order(Order::Anyway), leaves);
+    assert_eq!(tab.runs().len(), 2);
+    assert!(tab.ended_at() >= went.get());
+}
+
+/// While Claude Code still runs, its hook may open the record again.
+#[tokio::test(start_paused = true)]
+async fn a_record_opened_again_during_the_order_keeps_its_one_run() {
+    let tab = OneTab::with(live_claude_pane()).running();
+    let leaves = async {
+        tab.leaves_when(|pane| {
+            let typed = exit_typed(pane);
+            if typed {
+                assert_eq!(tab.closed_for(), on_purpose());
+                let mut again = tab.records.get(&tab.session).unwrap();
+                again.state = "open".to_string();
+                tab.records.record_open(again);
+                tab.records.touch(&tab.session);
+                assert_eq!(tab.closed_for(), None);
+            }
+            typed
+        })
+        .await;
+    };
+    let (answer, ()) = tokio::join!(tab.order(Order::Anyway), leaves);
+    assert_eq!(answer, Answer::Ended(Way::Exit));
+    assert_eq!(tab.closed_for(), on_purpose());
+    assert_eq!(tab.runs(), [start_of(1), end_of(1, CLOSE_REASON_EXPLICIT)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_or_failed_order_ends_no_run() {
+    let tab = OneTab::with(live_claude_pane()).running();
+    tab.records.hold_session_closes(&tab.session);
+    assert_eq!(
+        tab.order(Order::Anyway).await,
+        Answer::Refused(Refusal::BeingMoved)
+    );
+    tab.records.release_session_hold(&tab.session);
+    tab.records.touch(&tab.session);
+    assert_eq!(tab.runs(), [start_of(1)]);
+    // Nothing is held any more: an ordinary end is reported at once, as it was.
+    tab.records.record_close(&tab.session, "pty-exit");
+    assert_eq!(tab.runs(), [start_of(1), end_of(1, "pty-exit")]);
+
+    let tab = OneTab::with(live_claude_pane()).running();
+    let answer = tab.order(Order::Exit).await;
+    assert!(matches!(answer, Answer::StillThere(_)), "{answer:?}");
+    assert_eq!(tab.runs(), [start_of(1)]);
+}
+
+/// The runner stops while the tab is being ended: the next start reports the end
+/// the order wrote down.
+#[tokio::test]
+async fn a_stop_during_the_order_leaves_one_end_for_the_next_start() {
+    let tab = OneTab::with(live_claude_pane()).running();
+    let run = tab.held_and_closed().await;
+    tab.records.send_owed_ends();
+    assert_eq!(
+        tab.runs(),
+        [start_of(1)],
+        "the poll does not send it either"
+    );
+    let next = tempfile::tempdir().unwrap();
+    for file in std::fs::read_dir(tab._folder.path()).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), next.path().join(file.file_name())).unwrap();
+    }
+    run.settle(None).await;
+    let owed = SessionLifecycleStore::open(next.path().join("records.json"))
+        .unwrap()
+        .get(&tab.session)
+        .unwrap()
+        .run
+        .owed_ends;
+    assert_eq!(owed.len(), 1);
+    assert_eq!(owed[0].run.close_reason, on_purpose());
 }
 
 #[tokio::test(start_paused = true)]

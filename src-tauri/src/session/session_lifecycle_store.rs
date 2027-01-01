@@ -62,14 +62,16 @@ use crate::session::observation_epoch::{ObservationEpoch, Observed};
 use crate::session::restore_record_emitter::RestoreRecordEmitter;
 use crate::session::run_record_emitter::{
     begin_next_interval, begin_run_if_due, boot_restore_boundary, carry_boot_resume_facts,
-    claim_start, end_evicted_run, end_run_if_due, previous_process_end_ms, process_boot_ms,
-    valid_first_command, RunAccounting, RunEvent, RunRecordEmitter, SpawnFacts,
+    claim_start, end_evicted_run, end_run_if_due, process_boot_ms, valid_first_command,
+    PendingSpawn, RunAccounting, RunEvent, RunRecordEmitter, SpawnFacts,
 };
 use crate::session::run_seq_counter::RunSeqCounter;
 use crate::session::snapshot_history::{SnapshotHistory, SnapshotSession, TranscriptProbe};
 
 mod identity_cas;
 pub use identity_cas::{IdentityCas, RekeyOutcome, SuccessorOutcome};
+pub(crate) mod run_ends;
+use run_ends::{carry_owed_ends, owe_end_of_closed, OwedEnd, RunEndHolds, OWED_END_RETENTION_MS};
 mod running_id_adoption;
 pub use running_id_adoption::{AdoptionGuard, OpenConfirmed};
 
@@ -615,6 +617,7 @@ pub(crate) fn inherit_session_fields(
     // occupant's own open run is ended by the caller (`end_evicted_run`).
     rec.run.seq = rec.run.seq.max(occupant.run.seq);
     prefer(&mut rec.run.first_command, &occupant.run.first_command);
+    carry_owed_ends(&mut rec.run, &occupant.run);
     carry_boot_resume_facts(rec, occupant, boot_ms);
 }
 
@@ -1560,13 +1563,9 @@ impl TerminalSessionRecord {
 pub(super) struct OpenRuns {
     /// The opened record's run START is due now.
     began: bool,
-    /// Records whose run END is due: superseded siblings, and a record evicted
-    /// from a gone pane.
-    ends: Vec<TerminalSessionRecord>,
-    /// This launch's spawn facts — the write's own, else the pane's — for a
-    /// caller that begins the next run itself after the merge
-    /// (`record_open_confirmed`, whose record arrives unconfirmed).
-    pub(super) launch_spawn: Option<SpawnFacts>,
+    /// The run ENDS the same write recorded as owed: superseded siblings', and
+    /// that of a record evicted from a gone pane.
+    ends: Vec<OwedEnd>,
 }
 
 /// Whether [`SessionLifecycleStore::open_locked`] lets a brand-new record
@@ -1618,6 +1617,40 @@ impl<T: PartialEq + Clone> Agreement<T> {
             Agreement::None | Agreement::Disagree => None,
         }
     }
+}
+
+/// The launch facts the open records of `terminal_id` other than `session`
+/// agree on: this pane's own records (`pane_native_terminal`) are asked first,
+/// the others only when none of those carries any. Two that disagree leave it
+/// unknown which launch this is, and so give none.
+fn pane_spawn_facts(
+    m: &HashMap<String, TerminalSessionRecord>,
+    terminal_id: &str,
+    session: &str,
+) -> Option<SpawnFacts> {
+    let of = |native: bool| {
+        Agreement::of(
+            m.values()
+                .filter(|o| {
+                    open_on_terminal(o, terminal_id)
+                        && o.claude_session_id != session
+                        && (o.pane_native_terminal.as_deref() == Some(terminal_id)) == native
+                })
+                .map(|o| o.spawn.as_ref()),
+        )
+    };
+    let facts = match of(true) {
+        Agreement::None => of(false),
+        own => own,
+    };
+    if facts == Agreement::Disagree {
+        info!(
+            terminal_id,
+            claude_session_id = session,
+            "run ledger: the records on this terminal name different launches — the run gets no launch facts"
+        );
+    }
+    facts.value()
 }
 
 pub use crate::session::resume_argv::CLOSED_NOT_STARTUP;
@@ -1751,6 +1784,9 @@ pub struct SessionLifecycleStore {
     /// knows yet. Process-local, like `superseded_terminals`. LOCK ORDER —
     /// never held together with `map`.
     held_sessions: Mutex<HashMap<String, SessionHold>>,
+    /// Sessions whose run ends wait for the outcome of a person's order
+    /// ([`Self::hold_run_end`]).
+    run_end_holds: Mutex<RunEndHolds>,
     /// Test seam: run once at the START of the next hold release, before its
     /// lock is taken — a close "landing" at exactly that instant.
     #[cfg(test)]
@@ -1835,11 +1871,11 @@ pub struct SessionLifecycleStore {
     /// Optional close observer (session-identity fabric Phase 3, review W2):
     /// invoked with the `claude_session_id` AFTER a record actually flips
     /// open→closed (never on a repeat/absent close). main.rs attaches a
-    /// closure that calls `AiCoordRegistrar::close_session` (through a Weak,
+    /// closure that calls `AiCoordRegistrar::close_session_of_record` (through a Weak,
     /// avoiding the Arc cycle with the registrar's attached store), so
     /// sniffed-registered sessions don't accrue as never-closing
     /// `coord.sessions` rows when their terminal dies. A csid the registrar
-    /// never registered no-ops inside `close_session` (index miss).
+    /// never registered no-ops inside `close_session_of_record` (index miss).
     /// Unattached (tests, ephemeral fallbacks) → no-op.
     close_observer: OnceLock<CloseObserver>,
     /// Optional finish observer (plan
@@ -2215,6 +2251,7 @@ impl SessionLifecycleStore {
             map: Mutex::new(map),
             superseded_terminals: Mutex::new(HashSet::new()),
             held_sessions: Mutex::new(HashMap::new()),
+            run_end_holds: Mutex::new(RunEndHolds::default()),
             #[cfg(test)]
             release_hook: Mutex::new(None),
             handed_off_terminals: Mutex::new(HashSet::new()),
@@ -2344,24 +2381,6 @@ impl SessionLifecycleStore {
     fn emit_run(&self, rec: &TerminalSessionRecord, event: RunEvent) {
         if let Some(emitter) = self.run_emitter.get() {
             emitter.emit(rec, event);
-        }
-    }
-
-    /// Emit the END of each record in `ended` — the records whose close made
-    /// [`end_run_if_due`] answer `true` under the map lock. Every close path
-    /// reports through here, so each gets the same previous-process clamp: a
-    /// run a previous runner process opened and this one never saw alive ended
-    /// at `min(last_seen_at, boot)`, not when this process got round to it.
-    fn emit_run_ends<'a>(&self, ended: impl IntoIterator<Item = &'a TerminalSessionRecord>) {
-        for rec in ended {
-            match previous_process_end_ms(rec, process_boot_ms()) {
-                Some(at) => {
-                    let mut clamped = rec.clone();
-                    clamped.closed_at = Some(at);
-                    self.emit_run(&clamped, RunEvent::End);
-                }
-                None => self.emit_run(rec, RunEvent::End),
-            }
         }
     }
 
@@ -2572,6 +2591,7 @@ impl SessionLifecycleStore {
             // nothing, so the merged record's terminal is not the test.
             let incoming_terminal = rec.terminal_id.clone();
             let bound = self.bound_by_this_process(&rec.claude_session_id);
+            self.continue_held_run(&mut m, &rec);
             let (merged, superseded, runs) = Self::open_locked(
                 &mut m,
                 rec,
@@ -2600,7 +2620,7 @@ impl SessionLifecycleStore {
     ) {
         // Run ledger — the superseded tenants' runs end before the new one
         // starts, the order they happened in on this terminal.
-        self.emit_run_ends(runs.ends.iter());
+        self.queue_ends(runs.ends);
         if runs.began {
             self.emit_run(&merged, RunEvent::Start);
         }
@@ -2786,17 +2806,14 @@ impl SessionLifecycleStore {
             && rec.spawn.is_none()
             && !new_terminal_id.trim().is_empty()
         {
-            m.values()
-                .filter(|o| {
-                    o.state == "open"
-                        && o.terminal_id == new_terminal_id
-                        && o.claude_session_id != rec.claude_session_id
-                })
-                .find_map(|o| o.spawn.clone())
+            pane_spawn_facts(m, &new_terminal_id, &rec.claude_session_id)
         } else {
             None
         };
         let launch_spawn = rec.spawn.clone().or_else(|| inherited_spawn.clone());
+        // An incoming confirmation says the provider runs, except a handoff's:
+        // that one is about the source device.
+        let proven = rec.confirmed_at.is_some() && !rec.run.awaiting_proof;
         let entry =
             m.entry(rec.claude_session_id.clone())
                 .or_insert_with(|| TerminalSessionRecord {
@@ -2806,16 +2823,33 @@ impl SessionLifecycleStore {
                     // record it replaces (`inherit_session_fields`).
                     run: match inherit {
                         PaneInherit::Never => rec.run.clone(),
-                        PaneInherit::FromPane => RunAccounting::default(),
+                        PaneInherit::FromPane => RunAccounting {
+                            awaiting_proof: rec.run.awaiting_proof,
+                            ..RunAccounting::default()
+                        },
                     },
                     ..rec.clone()
                 });
         if is_new_record || new_interval {
             entry.run.note_opened(now);
-            // The new interval's facts are THIS launch's: the old run's
-            // must not ride its start.
+            // An earlier interval's confirmation does not say that THIS launch
+            // came up. The new interval's facts are this launch's too: the old
+            // run's must not ride its start.
+            entry.run.awaiting_proof = new_interval || rec.run.awaiting_proof;
             if new_interval {
                 entry.spawn = None;
+            }
+        }
+        if proven {
+            entry.run.prove(now);
+        }
+        // The next run has not begun: keep this launch's facts for it.
+        if run_ended {
+            if let Some(facts) = launch_spawn {
+                entry.run.pending_spawn = Some(PendingSpawn {
+                    terminal_id: new_terminal_id.clone(),
+                    facts,
+                });
             }
         }
         // A launcher that states facts wins (it is THIS launch's); absent
@@ -2981,13 +3015,11 @@ impl SessionLifecycleStore {
         }
         entry.last_seen_at = now;
         if reopen_ended {
-            // The next interval on an open record (its facts reset by
-            // `begin_next_interval`, then this launch's applied).
+            // The next interval on an open record, with the facts kept above.
+            // Facts the write itself states win over a boot resume's.
             begin_next_interval(entry, now, process_boot_ms(), run_counter);
             if rec.spawn.is_some() {
                 entry.spawn = rec.spawn.clone();
-            } else if entry.spawn.is_none() {
-                entry.spawn = inherited_spawn;
             }
         } else {
             begin_run_if_due(entry, run_counter);
@@ -2997,7 +3029,6 @@ impl SessionLifecycleStore {
         let mut runs = OpenRuns {
             began: claim_start(entry, false),
             ends: left_run.into_iter().collect(),
-            launch_spawn,
         };
         let merged = entry.clone();
 
@@ -3074,7 +3105,7 @@ impl SessionLifecycleStore {
                     other.closed_at = Some(now);
                     other.close_reason = Some(CLOSE_REASON_SUPERSEDED_TERMINAL_REUSE.to_string());
                     if end_due {
-                        runs.ends.push(other.clone());
+                        runs.ends.extend(owe_end_of_closed(other));
                     }
                     // A closed record's restore can never be retried — see
                     // `reap_restore_marker_on_close`.
@@ -3658,7 +3689,7 @@ impl SessionLifecycleStore {
             return held;
         }
 
-        let (outcome, closed_id, closed, closed_workdir, workdir_still_in_use, run_end_due) = {
+        let (outcome, closed_id, closed, closed_workdir, workdir_still_in_use, run_end) = {
             let mut m = match self.map.lock() {
                 Ok(m) => m,
                 Err(e) => {
@@ -3671,6 +3702,8 @@ impl SessionLifecycleStore {
             };
 
             let (target, outcome) = resolve_close_target(&m, claude_session_id, expect);
+            let closing = target.as_deref().unwrap_or(claude_session_id);
+            self.note_run_end_arrival(closing, expect, reason, now);
 
             let Some(target) = target else {
                 // Nothing to mutate. Report before dropping the lock.
@@ -3724,12 +3757,13 @@ impl SessionLifecycleStore {
                     // A closed record's restore can never be retried — see
                     // `reap_restore_marker_on_close`.
                     reap_restore_marker_on_close(rec);
-                    (rec.clone(), end_due)
+                    let end = end_due.then(|| owe_end_of_closed(rec)).flatten();
+                    (rec.clone(), end)
                 }
                 // Unreachable: `resolve_close_target` only names OPEN rows.
                 _ => return outcome,
             };
-            let (closed, run_end_due) = closed;
+            let (closed, run_end) = closed;
             let workdir = closed.working_dir.clone();
             // Answered under the lock rather than off a full-map clone — the
             // clone existed only to serve this one query.
@@ -3743,12 +3777,10 @@ impl SessionLifecycleStore {
                     rec: Box::new(closed.clone()),
                 }],
             );
-            (outcome, target, closed, workdir, still_in_use, run_end_due)
+            (outcome, target, closed, workdir, still_in_use, run_end)
         };
         // Run ledger: the store's own close time and RAW close reason.
-        if run_end_due {
-            self.emit_run_ends(std::iter::once(&closed));
-        }
+        self.queue_ends(run_end.into_iter().collect());
         self.snapshot_change(std::iter::once(closed));
         // Fabric Phase 3 (review W2): notify AFTER the durable local write,
         // outside the map lock, and only on a REAL open→closed transition
@@ -4347,9 +4379,7 @@ impl SessionLifecycleStore {
                 rec: Box::new(changed.clone()),
             }],
         );
-        if let Some(ended) = boundary.as_ref() {
-            self.emit_run(ended, RunEvent::End);
-        }
+        self.queue_ends(boundary.into_iter().collect());
     }
 
     /// Drop a CLOSED record's gate identity (`gate_id`,
@@ -5107,12 +5137,12 @@ impl SessionLifecycleStore {
                 // conversation is the record's next run (origin
                 // `boot_resume`). No-op when its confirming hook already
                 // started it.
-                begin_next_interval(
-                    rec,
-                    Utc::now().timestamp_millis(),
-                    process_boot_ms(),
-                    &self.run_counter,
-                );
+                let now = Utc::now().timestamp_millis();
+                if rec.run.prove(now) {
+                    begin_run_if_due(rec, &self.run_counter);
+                } else {
+                    begin_next_interval(rec, now, process_boot_ms(), &self.run_counter);
+                }
                 let start = claim_start(rec, false);
                 (rec.clone(), start)
             }
@@ -5133,8 +5163,10 @@ impl SessionLifecycleStore {
     /// Flip a present session from PROVISIONAL to CONFIRMED (a provider's
     /// SessionStart hook fired for this session id — session-restore-redesign
     /// Phase 2). Stamps `confirmed_at` with now iff it is not already set
-    /// (confirmation is monotonic — the first hook wins; a later resume hook is
-    /// a no-op). No-op (no write) if the session is absent or already confirmed.
+    /// (confirmation is monotonic — the first hook wins). A record confirmed
+    /// before and open again is waiting for exactly this to become a run
+    /// (`RunAccounting::awaiting_proof`). No-op (no write) if the session is
+    /// absent, or confirmed and not waiting.
     ///
     /// Phase 4 reads `confirmed_at` (OR a real transcript on disk) to decide
     /// auto-resume vs treat-as-plain-shell; this method just records the signal.
@@ -5149,8 +5181,9 @@ impl SessionLifecycleStore {
                 }
             };
             let (confirmed, run_began) = match m.get_mut(claude_session_id) {
-                Some(rec) if rec.confirmed_at.is_none() => {
-                    rec.confirmed_at = Some(now);
+                Some(rec) if rec.confirmed_at.is_none() || rec.run.awaiting_proof => {
+                    rec.confirmed_at.get_or_insert(now);
+                    rec.run.prove(now);
                     // Confirmation is what makes an open record a run.
                     begin_run_if_due(rec, &self.run_counter);
                     let began = claim_start(rec, false);
@@ -5177,10 +5210,10 @@ impl SessionLifecycleStore {
     }
 
     /// Start the NEXT run of a confirmed record open on `terminal_id` whose
-    /// run already ended, because the pane's own valid provider row says the
-    /// session is running there. The SessionStart hook normally starts it
-    /// ([`Self::record_open_confirmed`]); that POST is best-effort, and
-    /// without it a live session would have no run. A terminal-only tile is
+    /// run already ended, or whose resume still waits for proof, because the
+    /// pane's own valid provider row says the session is running there. The
+    /// SessionStart hook normally starts it ([`Self::record_open_confirmed`]);
+    /// that POST is best-effort, and without it a live session would have no run. A terminal-only tile is
     /// alive too, so `touch` must never do this. Returns whether a run began.
     pub fn resume_ended_run(&self, claude_session_id: &str, terminal_id: &str) -> bool {
         let now = Utc::now().timestamp_millis();
@@ -5198,7 +5231,13 @@ impl SessionLifecycleStore {
             else {
                 return false;
             };
-            if !begin_next_interval(rec, now, process_boot_ms(), &self.run_counter) {
+            // Before the test for an ended run: one that waits has none.
+            let began = if rec.run.prove(now) {
+                begin_run_if_due(rec, &self.run_counter)
+            } else {
+                begin_next_interval(rec, now, process_boot_ms(), &self.run_counter)
+            };
+            if !began {
                 return false;
             }
             let start = claim_start(rec, false);
@@ -5518,9 +5557,14 @@ impl SessionLifecycleStore {
     /// Written only onto a record whose CURRENT open interval began at or after
     /// `spawned_since_ms` (taken by the caller before the spawn): a record that
     /// merely moved onto this terminal (an account migration of a live session)
-    /// keeps the facts of the launch that started it. When the run is already
-    /// counted the change is mirrored as a `merge`. Returns whether a record
-    /// took the facts.
+    /// keeps the facts of the launch that started it. Of several, the most
+    /// recently opened takes them. When the run is already counted the change is
+    /// mirrored as a `merge`.
+    ///
+    /// A record there whose run has ended, and whose next one has not begun,
+    /// keeps the facts for that run: a typed resume moves its session's record
+    /// onto this terminal before its hook arrives. Returns whether a record took
+    /// or kept the facts.
     pub fn record_spawn_facts(
         &self,
         terminal_id: &str,
@@ -5538,43 +5582,67 @@ impl SessionLifecycleStore {
                     return false;
                 }
             };
-            let Some(rec) = m.values_mut().find(|r| {
-                r.state == "open"
-                    && r.terminal_id == terminal_id
-                    && r.run.opened_at.unwrap_or(r.opened_at) >= spawned_since_ms
-            }) else {
+            let pending = PendingSpawn {
+                terminal_id: terminal_id.to_string(),
+                facts,
+            };
+            let mut deltas = Vec::new();
+            let mut kept = false;
+            for rec in m
+                .values_mut()
+                .filter(|r| open_on_terminal(r, terminal_id) && r.run.ended)
+            {
+                kept = true;
+                if rec.run.pending_spawn.as_ref() != Some(&pending) {
+                    rec.run.pending_spawn = Some(pending.clone());
+                    deltas.push(LifecycleDelta::Upsert {
+                        rec: Box::new(rec.clone()),
+                    });
+                }
+            }
+            let opened = |r: &TerminalSessionRecord| r.run.opened_at.unwrap_or(r.opened_at);
+            let taker = m
+                .values_mut()
+                .filter(|r| {
+                    open_on_terminal(r, terminal_id)
+                        && !r.run.ended
+                        && opened(r) >= spawned_since_ms
+                })
+                .max_by(|a, b| {
+                    (opened(a), &a.claude_session_id).cmp(&(opened(b), &b.claude_session_id))
+                });
+            if taker.is_none() && !kept {
                 debug!(
                     terminal_id,
                     "session_lifecycle_store: no record this spawn opened on the terminal — spawn facts dropped"
                 );
                 return false;
-            };
-            if rec.spawn.as_ref() == Some(&facts) {
-                return true;
             }
-            let had_start = rec.run.start_emitted;
-            rec.spawn = Some(facts);
-            // A start HELD for these facts goes out now, carrying them; an
-            // already-emitted start gets them as a merge.
-            let start = claim_start(rec, false);
-            let event = if start {
-                Some(RunEvent::Start)
-            } else if had_start && rec.run.started && !rec.run.ended {
-                Some(RunEvent::Merge)
-            } else {
-                None
-            };
-            let changed = rec.clone();
-            self.persist(
-                m,
-                &[LifecycleDelta::Upsert {
-                    rec: Box::new(changed.clone()),
-                }],
-            );
-            (changed, event)
+            let taken = taker
+                .filter(|rec| rec.spawn.as_ref() != Some(&pending.facts))
+                .map(|rec| {
+                    let had_start = rec.run.start_emitted;
+                    rec.spawn = Some(pending.facts);
+                    // A start HELD for these facts goes out now, carrying them;
+                    // an already-emitted start gets them as a merge.
+                    let event = if claim_start(rec, false) {
+                        Some(RunEvent::Start)
+                    } else if had_start && rec.run.started {
+                        Some(RunEvent::Merge)
+                    } else {
+                        None
+                    };
+                    deltas.push(LifecycleDelta::Upsert {
+                        rec: Box::new(rec.clone()),
+                    });
+                    (rec.clone(), event)
+                });
+            if !deltas.is_empty() {
+                self.persist(m, &deltas);
+            }
+            taken
         };
-        let (changed, event) = changed;
-        if let Some(event) = event {
+        if let Some((changed, Some(event))) = changed {
             self.emit_run(&changed, event);
         }
         true
@@ -5675,9 +5743,7 @@ impl SessionLifecycleStore {
             (changed, boundary)
         };
         let (changed, boundary) = changed;
-        if let Some(ended) = boundary.as_ref() {
-            self.emit_run(ended, RunEvent::End);
-        }
+        self.queue_ends(boundary.into_iter().collect());
         info!(
             claude_session_id,
             tier, "session-restore: record marked as restored from boot"
@@ -5878,7 +5944,6 @@ impl SessionLifecycleStore {
             let runs = OpenRuns {
                 began: claim_start(&mut rec, false),
                 ends: evicted_run.into_iter().collect(),
-                launch_spawn: None,
             };
             // A non-evicting re-key keeps the pin's mark (the pin renamed:
             // still this pane's facts) only while the record stays on the
@@ -5901,7 +5966,7 @@ impl SessionLifecycleStore {
             );
             (rec, runs)
         };
-        self.emit_run_ends(runs.ends.iter());
+        self.queue_ends(runs.ends);
         if runs.began {
             self.emit_run(&rekeyed, RunEvent::Start);
         }
@@ -5929,15 +5994,17 @@ impl SessionLifecycleStore {
                 return;
             }
         };
-        if m.remove(claude_session_id).is_none() {
+        let Some(removed) = m.remove(claude_session_id) else {
             return; // absent — nothing to flush
-        }
+        };
         self.persist(
             m,
             &[LifecycleDelta::Remove {
                 id: claude_session_id.to_string(),
             }],
         );
+        // The row that owed them is gone, so this is their only attempt.
+        self.queue_ends_now(removed.run.owed_ends);
     }
 
     /// Clone of the open record whose session is RUNNING on `terminal_id`, if
@@ -6758,9 +6825,46 @@ impl SessionLifecycleStore {
     /// Atomic-writes only if something changed.
     pub fn prune(&self, now: i64, live_terminal_ids: &HashSet<String>) {
         // Run ledger: a stale OPEN record pruned here was never observed to
-        // close — its run's end is reported at its last sighting before the
-        // row is deleted, rather than left open on coord.
-        let mut run_ends: Vec<TerminalSessionRecord> = Vec::new();
+        // close. Its run ended at its last sighting, so the row is written as
+        // closed then, owing that end, and is dropped below once the end is
+        // queued.
+        let mut ends: Vec<OwedEnd> = Vec::new();
+        let mut ended_here: HashSet<String> = HashSet::new();
+        {
+            let mut m = match self.map.lock() {
+                Ok(m) => m,
+                Err(e) => {
+                    warn!(error = %e, "session_lifecycle_store: lock poisoned on prune");
+                    return;
+                }
+            };
+            let mut deltas = Vec::new();
+            for rec in m.values_mut() {
+                let stale_open = rec.state != "closed"
+                    && !live_terminal_ids.contains(&rec.terminal_id)
+                    && now - rec.last_seen_at > OPEN_STALE_MS;
+                if !stale_open {
+                    continue;
+                }
+                begin_run_if_due(rec, &self.run_counter);
+                if !end_run_if_due(rec) {
+                    continue;
+                }
+                rec.state = "closed".to_string();
+                rec.closed_at = Some(rec.last_seen_at);
+                rec.close_reason = Some(PRUNED_STALE_OPEN_CLOSE_REASON.to_string());
+                reap_restore_marker_on_close(rec);
+                ends.extend(owe_end_of_closed(rec));
+                ended_here.insert(rec.claude_session_id.clone());
+                deltas.push(LifecycleDelta::Upsert {
+                    rec: Box::new(rec.clone()),
+                });
+            }
+            if !deltas.is_empty() {
+                self.persist(m, &deltas);
+            }
+        }
+        self.queue_ends(ends);
         {
             let mut m = match self.map.lock() {
                 Ok(m) => m,
@@ -6787,21 +6891,6 @@ impl SessionLifecycleStore {
                 .map(|(k, v)| (k.to_string(), v))
                 .collect();
             let before = m.len();
-            for rec in m.values_mut() {
-                let stale_open = rec.state != "closed"
-                    && !live_terminal_ids.contains(&rec.terminal_id)
-                    && now - rec.last_seen_at > OPEN_STALE_MS;
-                if stale_open {
-                    begin_run_if_due(rec, &self.run_counter);
-                    if end_run_if_due(rec) {
-                        let mut ended = rec.clone();
-                        ended.state = "closed".to_string();
-                        ended.closed_at = Some(rec.last_seen_at);
-                        ended.close_reason = Some(PRUNED_STALE_OPEN_CLOSE_REASON.to_string());
-                        run_ends.push(ended);
-                    }
-                }
-            }
             m.retain(|_, rec| {
                 let terminal_live = live_terminal_ids.contains(&rec.terminal_id);
                 // A non-closed record whose terminal is STILL LIVE is never
@@ -6809,18 +6898,34 @@ impl SessionLifecycleStore {
                 if terminal_live && rec.state != "closed" {
                     return true;
                 }
+                // Live terminal: its newest closed row is the recorded-then-closed
+                // proof — exempt from retention. Older siblings age out normally.
+                if terminal_live
+                    && rec.closed_at.is_some()
+                    && newest_closed.get(&rec.terminal_id) == rec.closed_at.as_ref()
+                {
+                    return true;
+                }
+                // It still owes an end: kept until that is queued, or until the
+                // outbox has refused it for a month. An open row can, too, when
+                // its run ended with an earlier runner.
+                if !rec.run.owed_ends.is_empty() {
+                    let since = rec.closed_at.unwrap_or(rec.last_seen_at);
+                    let keep = now - since <= OWED_END_RETENTION_MS;
+                    if !keep {
+                        warn!(
+                            claude_session_id = %rec.claude_session_id,
+                            owed = rec.run.owed_ends.len(),
+                            "session_lifecycle_store: row dropped with a run end that could never be queued"
+                        );
+                    }
+                    return keep;
+                }
                 if rec.state == "closed" {
                     match rec.closed_at {
                         Some(closed_at) => {
-                            // Live terminal: its newest closed row is the
-                            // recorded-then-closed proof — exempt from
-                            // retention. Older siblings age out normally.
-                            if terminal_live
-                                && newest_closed.get(&rec.terminal_id) == Some(&closed_at)
-                            {
-                                return true;
-                            }
-                            now - closed_at <= CLOSED_RETENTION_MS
+                            !ended_here.contains(&rec.claude_session_id)
+                                && now - closed_at <= CLOSED_RETENTION_MS
                         }
                         // Closed without a timestamp — keep (shouldn't happen).
                         None => true,
@@ -6844,9 +6949,6 @@ impl SessionLifecycleStore {
         // whole map, so it is O(N) by construction — fold straight into a fresh
         // snapshot rather than appending N `Remove` deltas. Runs on the slow
         // liveness poll, never on the spawn path.
-        // The ends go out BEFORE the deletion is persisted, so a crash between
-        // the two can never lose an end whose row is already gone.
-        self.emit_run_ends(run_ends.iter());
         self.compact();
     }
 
@@ -6943,7 +7045,7 @@ impl SessionLifecycleStore {
             }
             let mut closed = 0usize;
             let mut closed_recs: Vec<TerminalSessionRecord> = Vec::new();
-            let mut run_ends: Vec<TerminalSessionRecord> = Vec::new();
+            let mut run_ends: Vec<OwedEnd> = Vec::new();
             for (_terminal, ids) in by_terminal {
                 if ids.len() < 2 {
                     continue; // no collision on this terminal
@@ -7004,7 +7106,7 @@ impl SessionLifecycleStore {
                         // `reap_restore_marker_on_close`.
                         reap_restore_marker_on_close(rec);
                         if end_due {
-                            run_ends.push(rec.clone());
+                            run_ends.extend(owe_end_of_closed(rec));
                         }
                         closed_recs.push(rec.clone());
                         closed += 1;
@@ -7018,7 +7120,7 @@ impl SessionLifecycleStore {
         };
         // Boot-time bulk repair — one compaction rather than N deltas.
         self.compact();
-        self.emit_run_ends(run_ends.iter());
+        self.queue_ends(run_ends);
         self.snapshot_change(closed_recs);
         closed
     }

@@ -241,6 +241,7 @@ impl SessionLifecycleStore {
                 update.apply(rec);
                 rec.origin = Some(ORIGIN_OBSERVED.to_string());
                 rec.confirmed_at = Some(confirmed_at_ms);
+                rec.run.prove(confirmed_at_ms);
             },
         )
     }
@@ -369,6 +370,7 @@ impl SessionLifecycleStore {
                 PaneInherit::FromPane
             };
             let bound = self.bound_by_this_process(&successor_id);
+            self.continue_held_run(&mut m, &successor);
             let (mut merged, superseded, mut runs) =
                 Self::open_locked(&mut m, successor, now, inherit, bound, &self.run_counter);
             runs.ends.extend(evicted_run);

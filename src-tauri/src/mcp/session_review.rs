@@ -48,8 +48,9 @@
 //! 600 s idle and revived on the next write is covered by the same call. When
 //! the target terminal exits, its still-`submitted` notes settle to `unknown`
 //! ([`settle_on_terminal_exit`]) — never to `confirmed` on a guess. A task-run
-//! target settles the same way when its stream-json worker process ends with
-//! no successor ([`settle_on_task_run_end`]). `unknown` is not terminal: a
+//! target settles the same way when its stream-json worker process has ended,
+//! the automatic recovery from that is over, and no live successor holds the id
+//! ([`settle_on_task_run_end`]). `unknown` is not terminal: a
 //! later sighting of the marker is positive evidence the prompt arrived, so
 //! `unknown → confirmed` is an edge.
 //!
@@ -1542,10 +1543,10 @@ pub fn settle_on_terminal_exit(app: tauri::AppHandle, terminal_id: String) {
 
 /// End hook for a stream-json task-run worker's process-exit waiter
 /// (`claude_session/session.rs`): its transcript is never tailed, so without
-/// this a note sent to it would sit `submitted` forever. Settles to `unknown`
-/// only when no live session holds the task-run id any more — a rate-limit
-/// auto-restart re-registers a successor under the same id BEFORE the old
-/// process's waiter gets here, and that successor can still receive the turn.
+/// this a note sent to it would sit `submitted` forever. The waiter calls it
+/// last, after any automatic restart: a restart that worked has registered its
+/// successor under the same id by then, and that successor can still receive
+/// the turn. Settles to `unknown` only when no live session holds the id.
 /// Fire-and-forget; needs no caller runtime.
 pub fn settle_on_task_run_end(app: tauri::AppHandle, task_run_id: String) {
     use tauri::Manager;
@@ -1565,7 +1566,7 @@ pub fn settle_on_task_run_end(app: tauri::AppHandle, task_run_id: String) {
 
 /// Whether a task-run worker's end settles its notes: only when no live
 /// session took over the id.
-fn task_run_end_settles(successor_live: bool) -> bool {
+pub(crate) fn task_run_end_settles(successor_live: bool) -> bool {
     !successor_live
 }
 

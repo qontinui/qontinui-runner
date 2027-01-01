@@ -493,8 +493,8 @@ fn teardown_coord_session_for_failed_task_run(
 
 /// [`teardown_coord_session_for_failed_task_run`]'s resume twin: a resumed
 /// session that did not come up (its spawn failed, or its spawn task panicked)
-/// was registered with coord, and its run started in the run ledger, BEFORE that
-/// spawn (`register_session_in`). Ending the registration ends the run with it.
+/// was registered with coord BEFORE that spawn (`register_session_in`). It opened
+/// no run.
 /// `None` registrar (not managed) and a never-registered id are both no-ops.
 ///
 /// Not for an id a live session holds: [`settle_resume_spawn`] asks the
@@ -510,35 +510,35 @@ fn end_registration_of_failed_resume(
 
 /// The command's answer for the spawn that ran beside the task-run insert, once
 /// that insert has succeeded. A spawn that was refused, or whose task panicked,
-/// never produced a session: `teardown` ends the coord registration (and the
-/// run it started) `register_session_in` made before it, as
-/// [`teardown_coord_session_for_failed_task_run`] does for a failed insert.
+/// never produced a session: `teardown` ends the coord registration
+/// `register_session_in` made before it, as
+/// [`teardown_coord_session_for_failed_task_run`] does for a failed insert. One
+/// that did produce a session is a run: `came_up` opens it
+/// (`AiCoordRegistrar::open_launched_run`).
 ///
-/// `teardown` is the seam the tests drive; the command passes that function.
-/// The arms live here, and not inline in the command, so a test that drives
+/// `came_up` and `teardown` are the seams the tests drive. The arms live here, and not inline in the command, so a test that drives
 /// both failing shapes fails when either stops tearing down.
 fn settle_create_spawn(
     spawn_result: Result<Result<(), String>, tokio::task::JoinError>,
     task_run_id: &str,
     working_dir: Option<String>,
+    came_up: impl FnOnce(),
     teardown: impl FnOnce(),
 ) -> CommandResponse {
     match spawn_result {
-        Ok(Ok(())) => CommandResponse {
-            success: true,
-            message: Some("AI session ready".to_string()),
-            data: Some(serde_json::json!({
-                "task_run_id": task_run_id,
-                "state": "ready",
-                "working_dir": working_dir,
-            })),
-        },
+        Ok(Ok(())) => {
+            came_up();
+            CommandResponse {
+                success: true,
+                message: Some("AI session ready".to_string()),
+                data: Some(serde_json::json!({
+                    "task_run_id": task_run_id,
+                    "state": "ready",
+                    "working_dir": working_dir,
+                })),
+            }
+        }
         Ok(Err(e)) => {
-            // `register_session_in` ran BEFORE the spawn and started this
-            // session's run in the run ledger. A session that never came up
-            // must not leave that run open: the liveness tick refreshes every
-            // open agentic run, so coord's 6 h silence backstop would never
-            // close it (only the next boot's sweep would).
             teardown();
             CommandResponse {
                 success: false,
@@ -691,17 +691,7 @@ pub(crate) async fn open_ai_session(
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::current_dir().ok());
     let coord_session_id = ai_coord_registrar
-        .register_session_in(
-            &task_run_id,
-            &name,
-            None,
-            spawn_cwd.as_deref(),
-            // Run ledger facts (plan 2026-10-23-session-duration-…, Phase 4):
-            // the runner UI's own "new chat", or its structured launch.
-            Some(crate::session::run_record_emitter::SpawnFacts::new(
-                crate::coord_drain_state::SpawnOrigin::OperatorChat,
-            )),
-        )
+        .register_session_in(&task_run_id, &name, None, spawn_cwd.as_deref())
         .await;
 
     // Phase 1b/1c — build the interactive-agent log emitter when the
@@ -846,6 +836,17 @@ pub(crate) async fn open_ai_session(
         spawn_result,
         &task_run_id,
         working_dir_for_response,
+        || {
+            // Run ledger facts (plan 2026-10-23-session-duration-…, Phase 4):
+            // the runner UI's own "new chat", or its structured launch.
+            ai_coord_registrar.open_launched_run(
+                &task_run_id,
+                crate::session::run_record_emitter::SpawnFacts::new(
+                    crate::coord_drain_state::SpawnOrigin::OperatorChat,
+                ),
+                || session_manager.holds_live_session(&task_run_id),
+            )
+        },
         || {
             teardown_coord_session_for_failed_task_run(
                 ai_coord_registrar,
@@ -1915,8 +1916,11 @@ fn abandon_before_resume_spawn(
 /// `child_started`; a join error (a panic, possibly after the CLI went live)
 /// hands nothing over. The answer keeps the shape the resume loop matches on.
 ///
-/// It also ends the session's coord registration — and with it the run the
-/// pre-spawn `register_session_in` started in the run ledger — through
+/// A session that came up is a run: `is_up` opens it
+/// (`AiCoordRegistrar::open_launched_run`). So is one whose initial prompt failed
+/// while it goes on running.
+///
+/// It also ends the coord registration the session got before its spawn, through
 /// `end_registration`, after EVERY failure (a refused spawn, including one
 /// refused after its CLI started; a failed registration or initial prompt; a
 /// join error, where the task panicked and how far it got is unknown) unless
@@ -1929,29 +1933,37 @@ fn abandon_before_resume_spawn(
 /// once the attempt's own unregistered session has been dropped (which closes
 /// it).
 ///
-/// `remove`, `holds_live_session` and `end_registration` are the seams the tests
-/// drive; the resume passes `IsolatedEditContext::remove_unspawned`,
-/// `SessionManager::holds_live_session` and
+/// `remove`, `holds_live_session`, `is_up` and `end_registration` are the seams
+/// the tests drive; the resume passes `IsolatedEditContext::remove_unspawned`,
+/// `SessionManager::holds_live_session`, `AiCoordRegistrar::open_launched_run` and
 /// [`end_registration_of_failed_resume`].
 fn settle_resume_spawn(
     joined: Result<Result<(), ResumeSpawnFailure>, tokio::task::JoinError>,
     remove: impl FnOnce(crate::agent_worktree::isolated_edit::IsolatedEditContext, bool, &str),
     holds_live_session: impl FnOnce() -> bool,
+    is_up: impl FnOnce(),
     end_registration: impl FnOnce(),
 ) -> Result<Result<(), String>, tokio::task::JoinError> {
     match joined {
-        Ok(Ok(())) => Ok(Ok(())),
+        Ok(Ok(())) => {
+            is_up();
+            Ok(Ok(()))
+        }
         Ok(Err(failure)) => {
             if let Some(ctx) = failure.ctx {
                 remove(*ctx, failure.child_started, &failure.message);
             }
-            if !holds_live_session() {
+            if holds_live_session() {
+                is_up();
+            } else {
                 end_registration();
             }
             Ok(Err(failure.message))
         }
         Err(join) => {
-            if !holds_live_session() {
+            if holds_live_session() {
+                is_up();
+            } else {
                 end_registration();
             }
             Err(join)
@@ -2316,11 +2328,6 @@ pub async fn resume_ai_sessions(
                     &task_name,
                     None,
                     Some(std::path::Path::new(&working_dir_for_spawn)),
-                    // Run ledger facts: a boot-time resume of an AI session —
-                    // a new run of the same session id.
-                    Some(crate::session::run_record_emitter::SpawnFacts::new(
-                        crate::coord_drain_state::SpawnOrigin::BootResume,
-                    )),
                 )
                 .await
             }
@@ -2448,10 +2455,22 @@ pub async fn resume_ai_sessions(
                 }
                 held
             },
-            // `register_session_in` ran before the spawn and started this
-            // session's run; a resume that did not come up, and that no live
-            // session holds the id for, must not leave it open (the liveness
-            // tick refreshes every open agentic run).
+            || {
+                // Run ledger facts: a boot-time resume of an AI session, a new
+                // run of the same session id.
+                if let Some(registrar) = ai_coord_registrar.as_deref() {
+                    registrar.open_launched_run(
+                        &task_run_id,
+                        crate::session::run_record_emitter::SpawnFacts::new(
+                            crate::coord_drain_state::SpawnOrigin::BootResume,
+                        ),
+                        || session_manager.holds_live_session(&task_run_id),
+                    );
+                }
+            },
+            // `register_session_in` ran before the spawn: a resume that did not
+            // come up, and that no live session holds the id for, must not leave
+            // that registration behind.
             || end_registration_of_failed_resume(ai_coord_registrar.as_deref(), &task_run_id),
         );
 
@@ -3028,27 +3047,102 @@ mod failed_task_run_teardown_tests {
             .collect()
     }
 
-    /// Register a fresh session the way a launch door does before its spawn:
-    /// with spawn facts, which start the session's run. `workdir: None` takes
+    /// Register a fresh session the way a launch door does before its spawn.
+    /// `workdir: None` takes
     /// `register_session_in`'s no-network path (no `.await` before
     /// `register_inner`), so a bare runtime drives the future to completion.
     fn register_launch(reg: &AiCoordRegistrar) -> String {
-        use crate::coord_drain_state::SpawnOrigin;
-        use crate::session::run_record_emitter::SpawnFacts;
-
         let task_run_id = uuid::Uuid::new_v4().to_string();
         tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime")
-            .block_on(reg.register_session_in(
-                &task_run_id,
-                "New Chat",
-                None,
-                None,
-                Some(SpawnFacts::new(SpawnOrigin::OperatorChat)),
-            ))
+            .block_on(reg.register_session_in(&task_run_id, "New Chat", None, None))
             .expect("registration enabled by default");
         task_run_id
+    }
+
+    /// What a launch door does once its session is up. `live`: whether its
+    /// process still runs by then.
+    fn comes_up(reg: &AiCoordRegistrar, task_run_id: &str, live: bool) {
+        use crate::coord_drain_state::SpawnOrigin;
+        use crate::session::run_record_emitter::SpawnFacts;
+
+        let facts = SpawnFacts::new(SpawnOrigin::OperatorChat);
+        reg.open_launched_run(task_run_id, facts, || live);
+    }
+
+    /// A headless process is a run of its own, whatever terminal record its
+    /// session has: a closed or live pane's, or the worker's own confirmed one.
+    #[test]
+    fn a_headless_launch_is_a_run_beside_any_record_of_its_session() {
+        use crate::session::run_record_emitter::tests::rec;
+        use crate::session::session_lifecycle_store::{SessionLane, SessionLifecycleStore};
+
+        let _env = env_lock();
+        std::env::remove_var("QONTINUI_SESSION_AUTOMATION_REGISTER");
+        for (label, lane, closed) in [
+            ("a closed pane", SessionLane::Pty, true),
+            ("a live pane", SessionLane::Pty, false),
+            ("the worker's own", SessionLane::Structured, false),
+        ] {
+            let (reg, run_outbox, dir) = run_fixture();
+            let store = Arc::new(
+                SessionLifecycleStore::open(dir.path().join("terminal-sessions.json"))
+                    .expect("store"),
+            );
+            reg.attach_lifecycle_store(store.clone());
+            let task_run_id = register_launch(&reg);
+            let mut row = rec(&task_run_id);
+            row.lane = lane;
+            store.record_open(row);
+            if closed {
+                store.record_close(&task_run_id, "pty-exit");
+            }
+            assert!(store.get(&task_run_id).unwrap().confirmed_at.is_some());
+
+            comes_up(&reg, &task_run_id, true);
+            comes_up(&reg, &task_run_id, true);
+            assert_eq!(run_events(&run_outbox), ["start"], "{label}");
+            reg.close_session(&task_run_id);
+            assert_eq!(run_events(&run_outbox), ["start", "end"], "{label}");
+        }
+    }
+
+    /// A person resumes a chat in a terminal and closes that terminal. The chat's
+    /// own process is still there, and so is its run.
+    #[test]
+    fn a_terminal_record_that_closes_leaves_the_headless_run_open() {
+        use crate::session::run_record_emitter::tests::rec;
+        use crate::session::session_lifecycle_store::SessionLifecycleStore;
+
+        let _env = env_lock();
+        std::env::remove_var("QONTINUI_SESSION_AUTOMATION_REGISTER");
+        let (reg, run_outbox, dir) = run_fixture();
+        let reg = Arc::new(reg);
+        let store = Arc::new(
+            SessionLifecycleStore::open(dir.path().join("terminal-sessions.json")).expect("store"),
+        );
+        reg.attach_lifecycle_store(store.clone());
+        let observer = Arc::downgrade(&reg);
+        store.attach_close_observer(move |csid| {
+            if let Some(reg) = observer.upgrade() {
+                reg.close_session_of_record(csid);
+            }
+        });
+        let task_run_id = register_launch(&reg);
+        comes_up(&reg, &task_run_id, true);
+        store.record_open(rec(&task_run_id));
+        store.record_close(&task_run_id, "pty-exit");
+        assert_eq!(reg.session_id_for(&task_run_id), None, "it was observed");
+        assert_eq!(run_events(&run_outbox), ["start"]);
+
+        // The runner's own observer goes the same way.
+        let observer = include_str!("../main.rs")
+            .split_once("lifecycle_store.attach_close_observer(")
+            .expect("the observer is attached")
+            .1;
+        let close = observer.split_once("r.close_session").expect("it closes").1;
+        assert!(close.starts_with("_of_record(csid)"));
     }
 
     /// A join error: what a panicked spawn task answers.
@@ -3060,69 +3154,84 @@ mod failed_task_run_teardown_tests {
             .expect_err("a panicking task is a join error")
     }
 
-    /// The run ledger's half of the create path. `register_session_in` — which
-    /// the command calls BEFORE its spawn — starts the session's run, and the
-    /// liveness tick refreshes every open agentic run, so a spawn that then
-    /// fails must END that run: left open it never goes silent for coord's 6 h
-    /// backstop to close it. Each shape is driven through
-    /// [`settle_create_spawn`], which holds the command's two failing arms, so
-    /// the test fails when either arm stops tearing the registration down — and
-    /// when the ready arm starts to.
+    /// The run ledger's half of the create path. The registration comes before the
+    /// spawn and opens no run; a spawn that fails leaves no row at all, and one
+    /// that works is the run. Each shape is driven through
+    /// [`settle_create_spawn`], which holds the command's three arms, so the test
+    /// fails when a failing arm stops tearing the registration down, and when the
+    /// ready arm starts to or opens no run.
     #[test]
-    fn a_failed_create_spawn_ends_the_run_its_registration_started() {
+    fn a_failed_create_spawn_is_no_run_and_one_that_works_is() {
         let _env = env_lock();
         std::env::remove_var("QONTINUI_SESSION_AUTOMATION_REGISTER");
 
-        // (label, what the spawn task answered, whether the run must end)
+        // (label, what the spawn task answered, whether it failed)
         let cases = vec![
             ("spawn refused", Ok(Err("boom".to_string())), true),
             ("spawn task panicked", Err(join_error()), true),
             ("spawn ready", Ok(Ok(())), false),
         ];
-        for (label, result, ends_the_run) in cases {
+        for (label, result, failed) in cases {
             let (reg, run_outbox, _dir) = run_fixture();
             let task_run_id = register_launch(&reg);
-            assert_eq!(
-                run_events(&run_outbox),
-                ["start"],
-                "{label}: the registration started the run"
+
+            let response = settle_create_spawn(
+                result,
+                &task_run_id,
+                Some("/w/repo".to_string()),
+                || comes_up(&reg, &task_run_id, true),
+                || teardown_coord_session_for_failed_task_run(&reg, None, &task_run_id),
             );
 
-            let response =
-                settle_create_spawn(result, &task_run_id, Some("/w/repo".to_string()), || {
-                    teardown_coord_session_for_failed_task_run(&reg, None, &task_run_id)
-                });
-
-            assert_eq!(response.success, !ends_the_run, "{label}: the answer");
+            assert_eq!(response.success, !failed, "{label}: the answer");
             assert_eq!(
                 response.data.map(|d| d["working_dir"].clone()),
-                (!ends_the_run).then(|| serde_json::json!("/w/repo")),
+                (!failed).then(|| serde_json::json!("/w/repo")),
                 "{label}: a ready session names the directory it was launched in"
             );
-            let expected: &[&str] = if ends_the_run {
-                &["start", "end"]
-            } else {
-                &["start"]
-            };
+            let expected: &[&str] = if failed { &[] } else { &["start"] };
             assert_eq!(run_events(&run_outbox), expected, "{label}: the run");
             assert_eq!(
                 reg.session_id_for(&task_run_id).is_some(),
-                !ends_the_run,
+                !failed,
                 "{label}: the registration"
             );
         }
     }
 
+    /// A process that exits between its spawn and the opening of its run found no
+    /// run to end. And a second report that the session is up opens no second run.
+    #[test]
+    fn a_process_that_went_before_its_run_opened_is_one_start_and_one_end() {
+        let _env = env_lock();
+        std::env::remove_var("QONTINUI_SESSION_AUTOMATION_REGISTER");
+
+        let (reg, run_outbox, _dir) = run_fixture();
+        let task_run_id = register_launch(&reg);
+        comes_up(&reg, &task_run_id, false);
+        assert_eq!(run_events(&run_outbox), ["start", "end"]);
+
+        let (reg, run_outbox, _dir) = run_fixture();
+        let task_run_id = register_launch(&reg);
+        comes_up(&reg, &task_run_id, true);
+        comes_up(&reg, &task_run_id, true);
+        assert_eq!(run_events(&run_outbox), ["start"]);
+
+        // One that was never registered is nobody's run.
+        comes_up(&reg, &uuid::Uuid::new_v4().to_string(), true);
+        assert_eq!(run_events(&run_outbox), ["start"]);
+    }
+
     /// The resume's half. Driven through [`settle_resume_spawn`], which ends a
-    /// failed resume's registration (and so its run) unless a live session
+    /// failed resume's registration unless a live session
     /// holds the task run id, with a fresh registrar per shape so an earlier
     /// teardown cannot make a later assertion vacuous. The rows are the seam's
     /// inputs, each distinct: what the spawn task answered, and what the
     /// `SessionManager` says about the id.
-    /// - a failure (whether or not its CLI had started) and a panicked task end
-    ///   the run when no live session holds the id;
-    /// - both keep the registration and the run when one does: its own close
-    ///   ends them, and its process exit ends the run. That is a resume whose
+    /// - a failure (whether or not its CLI had started) and a panicked task are no
+    ///   run when no live session holds the id;
+    /// - both keep the registration when one does, and that session is a run: its
+    ///   own close ends them, and its process exit ends the run. That is a resume whose
     ///   initial prompt failed on a registered session, and one refused because
     ///   another session already held the id;
     /// - a resume that came up never asks.
@@ -3131,7 +3240,7 @@ mod failed_task_run_teardown_tests {
     /// `SessionManager::holds_live_session`'s, and the closure that hands it to
     /// the seam in `resume_ai_sessions` is not entered by any test.
     #[test]
-    fn a_failed_resume_ends_its_run_unless_a_live_session_holds_the_id() {
+    fn a_failed_resume_is_no_run_unless_a_live_session_holds_the_id() {
         let _env = env_lock();
         std::env::remove_var("QONTINUI_SESSION_AUTOMATION_REGISTER");
 
@@ -3144,7 +3253,7 @@ mod failed_task_run_teardown_tests {
         }
 
         // (label, what the spawn task answered, what the manager says about the
-        // id — `None`: the seam must not ask, whether the run must end).
+        // id — `None`: the seam must not ask, whether there is no session).
         let cases = vec![
             (
                 "failure, no live session holds the id",
@@ -3178,14 +3287,9 @@ mod failed_task_run_teardown_tests {
             ),
             ("resume came up", Ok(Ok(())), None, false),
         ];
-        for (label, joined, holder, ends_the_run) in cases {
+        for (label, joined, holder, no_session) in cases {
             let (reg, run_outbox, _dir) = run_fixture();
             let task_run_id = register_launch(&reg);
-            assert_eq!(
-                run_events(&run_outbox),
-                ["start"],
-                "{label}: the registration started the run"
-            );
 
             let came_up = matches!(joined, Ok(Ok(())));
             let asked = std::cell::Cell::new(0_usize);
@@ -3196,6 +3300,7 @@ mod failed_task_run_teardown_tests {
                     asked.set(asked.get() + 1);
                     holder.expect("a resume that came up must not ask who holds the id")
                 },
+                || comes_up(&reg, &task_run_id, true),
                 || end_registration_of_failed_resume(Some(&reg), &task_run_id),
             );
 
@@ -3209,15 +3314,11 @@ mod failed_task_run_teardown_tests {
                 usize::from(holder.is_some()),
                 "{label}: asked once on a failure, never on success"
             );
-            let expected: &[&str] = if ends_the_run {
-                &["start", "end"]
-            } else {
-                &["start"]
-            };
+            let expected: &[&str] = if no_session { &[] } else { &["start"] };
             assert_eq!(run_events(&run_outbox), expected, "{label}: the run");
             assert_eq!(
                 reg.session_id_for(&task_run_id).is_some(),
-                !ends_the_run,
+                !no_session,
                 "{label}: the registration"
             );
         }
@@ -3233,6 +3334,7 @@ mod failed_task_run_teardown_tests {
 
         let (reg, run_outbox, _dir) = run_fixture();
         let task_run_id = register_launch(&reg);
+        comes_up(&reg, &task_run_id, true);
 
         end_registration_of_failed_resume(None, &task_run_id);
         assert_eq!(
@@ -3282,6 +3384,7 @@ mod resume_unspawned_tests {
                 |c, started, msg| handed.push((c.agent_id.clone(), started, msg.to_string())),
                 || false,
                 || {},
+                || {},
             );
             assert_eq!(
                 out.expect("not a join error"),
@@ -3304,14 +3407,14 @@ mod resume_unspawned_tests {
             child_started: false,
             ctx: None,
         }));
-        let _ = settle_resume_spawn(joined, |_, _, _| calls += 1, || false, || {});
+        let _ = settle_resume_spawn(joined, |_, _, _| calls += 1, || false, || {}, || {});
         assert_eq!(calls, 0, "no context, nothing to hand over");
 
         let join = tokio::spawn(async { panic!("panicked after the CLI went live") })
             .await
             .expect_err("a panicking task is a join error");
         let mut calls = 0;
-        let out = settle_resume_spawn(Err(join), |_, _, _| calls += 1, || false, || {});
+        let out = settle_resume_spawn(Err(join), |_, _, _| calls += 1, || false, || {}, || {});
         assert!(out.is_err());
         assert_eq!(calls, 0, "a join error hands nothing over");
     }

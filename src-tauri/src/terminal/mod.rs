@@ -14,6 +14,7 @@ pub mod account_migration;
 pub mod agent_status_sideband;
 pub mod auto_response;
 pub mod auto_response_fleet;
+pub(crate) mod builtin_commands; // Claude Code's own commands that start no work (plan 2027-01-01-session-run-records-count-each-run-once-and-lose-no-end, Phase 6)
 pub mod child_path; // The base PATH every hosted-session child is composed from (plan 2026-11-12-runner-hosted-linux-session-has-no-cargo-on-path)
 pub(crate) mod cli_availability; // An account migration holds for a stably launchable `claude` (plan 2026-11-10-migration-holds-for-missing-claude-cli, Phase 4)
 pub mod close_authority;
