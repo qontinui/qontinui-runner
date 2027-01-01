@@ -17,12 +17,12 @@ default branch; `successor`: a line that neither side wrote.
 
 Released commits: 6. Items to answer: 6. Generated files: none.
 Markers left: 0. Test guard: unknown guard_test_weakening.py is not there, 0 hits (questions, not a verdict).
-Checks from qontinui-claude-config `3bdc4750a7862398e428bed3531bfab5a5067cfe`.
+Checks from qontinui-claude-config `22db711be840305fee07228ca420a2639b056252`.
 
 | # | Id | Kind | Plan | Place | Answer |
 |---|---|---|---|---|---|
 | [1](items/001-c5c161becc0c7fa2.md) | `c5c161becc0c7fa2` | conflict | `2026-12-29-repair-runner-pr-2134` | `src-tauri/src/mcp/restart_readiness.rs`:1042 | accepted |
-| [2](items/002-edf8bb6832128838.md) | `edf8bb6832128838` | outside | `2026-12-29-repair-runner-pr-2134` | `src-tauri/src/mcp_api.rs`:2132 | open: no answer |
+| [2](items/002-edf8bb6832128838.md) | `edf8bb6832128838` | outside | `2026-12-29-repair-runner-pr-2134` | `src-tauri/src/mcp_api.rs`:2132 | accepted |
 | [3](items/003-e2c16f7c3ec28cc7.md) | `e2c16f7c3ec28cc7` | outside | `2026-12-29-repair-runner-pr-2134` | `src-tauri/src/session/claude_activity.rs`:731 | accepted |
 | [4](items/004-57f1eab1634fc173.md) | `57f1eab1634fc173` | conflict | `2026-12-29-repair-runner-pr-2134` | `src-tauri/src/session/wind_down_executor.rs`:1000 | accepted |
 | [5](items/005-7baa602938a34ba4.md) | `7baa602938a34ba4` | conflict | `2026-12-30-followup-qontinui-runner-two-flaky-tests` | `src-tauri/src/session/stray_wait.rs`:2732 | accepted |

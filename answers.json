@@ -12,12 +12,12 @@
    "test": "src-tauri/src/wedge_diagnostics.rs::no_untracked_blocking_site_outside_the_allowlist (tracking); src-tauri/src/mcp/restart_readiness.rs::only_one_record_read_is_in_flight_at_a_time and ::gather_activity_evidence_reuses_the_passs_records (landed side)"
   },
   "edf8bb6832128838": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "f55988659 makes /health publish the machine capability and the shadow commit ladder, probed together in one blocking-pool task because both do blocking reads, with a failed join reported as UNKNOWN and a reason, never as zero.",
+   "lane_needs": "Every body that enters the blocking pool must hold a BlockingSlot, because an untracked one is graded as an idle thread and the ratchet has an empty allowlist; the landed commit added a new raw spawn_blocking call here.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/wedge_diagnostics.rs::no_untracked_blocking_site_outside_the_allowlist"
   },
   "e2c16f7c3ec28cc7": {
    "verdict": "accept",
