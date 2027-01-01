@@ -22,7 +22,7 @@ pub(super) fn read_task_run_blocking(
 ) -> Result<Option<crate::database::TaskRun>, String> {
     let handle = tokio::runtime::Handle::try_current().map_err(|_| "no tokio runtime")?;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        tokio::task::block_in_place(|| handle.block_on(pg_db.get_task_run(task_id)))
+        handle.block_on(pg_db.get_task_run(task_id))
     }))
     .unwrap_or_else(|_| Err("block_in_place panicked".to_string()))
 }

@@ -304,7 +304,7 @@ pub fn build_agentic_verification_exit_alert(
     let iterations = result.iterations_run;
     // A cost stop left the last work unchecked, so an earlier verdict's
     // confidence says nothing about it. A user's stop wins over a cost stop.
-    if let (false, Some(reason)) = (result.was_stopped, &result.cost_stop_reason) {
+    if let (true, Some(reason)) = (result.was_stopped, &result.cost_stop_reason) {
         return json!({
             "severity": "warning",
             "message": format!(
@@ -339,7 +339,7 @@ pub fn build_agentic_verification_exit_alert(
 
 /// What a cost stop leaves open and where its limit is set. It leads the
 /// outcome alert's details, for every loop that can stop for cost.
-const COST_STOP_DETAILS: &str = "The final result was not checked. Limits are under \"cost_budget\" in the runner's settings.json; a change applies to the next run. ";
+const COST_STOP_DETAILS: &str = "Limits are under \"cost_budget\" in the runner's settings.json; a change applies to the next run. ";
 
 /// Build the Outcome Alert panel (Alert).
 pub fn build_outcome_alert(

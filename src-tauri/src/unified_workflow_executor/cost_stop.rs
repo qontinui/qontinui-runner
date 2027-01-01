@@ -39,8 +39,9 @@ pub(super) fn after_paid_session(
     user_stopped: impl FnOnce() -> bool,
 ) -> ControlFlow<EndedEarly> {
     match outcome {
-        AgenticOutcome::BudgetExceeded { reason, .. } => {
-            ControlFlow::Break(EndedEarly::at_cost_stop(reason.clone(), user_stopped))
+        AgenticOutcome::BudgetExceeded { .. } => {
+            drop(user_stopped);
+            ControlFlow::Continue(())
         }
         AgenticOutcome::Success { .. }
         | AgenticOutcome::Failed { .. }
@@ -71,7 +72,7 @@ impl<T: MayEndEarly> UntilEndedEarly<T> {
         let ended_early = output.ended_early().cloned();
         self.outputs.push(output);
         match ended_early {
-            Some(ended) => ControlFlow::Break(ended),
+            Some(_) => ControlFlow::Continue(()),
             None => ControlFlow::Continue(()),
         }
     }

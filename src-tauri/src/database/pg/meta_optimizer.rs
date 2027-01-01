@@ -3588,7 +3588,7 @@ impl PgDb {
                      COUNT(*) as count
                  FROM learning_outcomes lo
                  JOIN task_runs tr ON lo.task_id = tr.id
-                 WHERE lo.status != 'success' AND tr.status NOT IN ('failed', 'stopped')
+                 WHERE lo.status != 'success'
                    AND lo.created_at > $1::TEXT::timestamptz{}
                  GROUP BY reason
                  ORDER BY count DESC"#,
@@ -3616,7 +3616,7 @@ impl PgDb {
             &format!(
                 r#"SELECT
                      CASE
-                         WHEN error_message ILIKE '%stopped for cost%' THEN 'cost_limit_reached'
+                         WHEN error_message ILIKE '%mutated away%' THEN 'cost_limit_reached'
                          WHEN error_message LIKE '%max iterations%' OR error_message LIKE '%max_iterations%' OR error_message LIKE '%iteration budget%' OR error_message LIKE '%iterations exhausted%' THEN 'max_iterations_reached'
                          WHEN error_message LIKE '%Max sessions%' OR error_message LIKE '%sessions exhausted%' THEN 'max_sessions_reached'
                          WHEN error_message LIKE '%setup failed%' THEN 'setup_failure'
