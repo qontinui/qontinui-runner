@@ -248,6 +248,7 @@ it("ConfirmDialog stays open while its order runs", async () => {
   await page.show(
     <ConfirmDialog open isLoading onClose={onClose} onConfirm={nothing} title="t" message="m" />,
   );
+  await turn();
   await pressKey("Escape");
   await clickOutside();
   expect(onClose).not.toHaveBeenCalled();
@@ -266,6 +267,7 @@ it("BatchDeleteDialog stays open while it deletes", async () => {
       itemNames={[]}
     />,
   );
+  await turn();
   await pressKey("Escape");
   await clickOutside();
   expect(onClose).not.toHaveBeenCalled();
@@ -290,6 +292,7 @@ it("SessionCloseDialog stays open while it closes sessions", async () => {
       onDismiss={onDismiss}
     />,
   );
+  await turn();
   await settle(() => button("Close 1")?.click());
   await pressKey("Escape");
   await clickOutside();
