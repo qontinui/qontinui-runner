@@ -237,6 +237,21 @@ pub const CUSTODY_MAX_SLOTS: usize = 64;
 /// walk into thousands of reads per worktree.
 const CUSTODY_MAX_SLOT_SCAN: usize = 4 * CUSTODY_MAX_SLOTS;
 
+/// The slot in the file at `path`; `None` when no file is there (any more).
+fn slot_at(path: &Path) -> Option<CustodyRecord> {
+    match std::fs::metadata(path) {
+        Ok(found) if !found.is_file() => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        _ => {}
+    }
+    let read = read_bounded(path, CUSTODY_MAX_BYTES)
+        .and_then(|raw| serde_json::from_str::<CustodyRecord>(&raw).ok());
+    Some(read.unwrap_or_else(|| CustodyRecord {
+        session_id: path.file_stem().map(|id| id.to_string_lossy().into_owned()),
+        ..Default::default()
+    }))
+}
+
 /// Read EVERY per-session custody slot for `worktree`, newest first.
 ///
 /// ## Why the mirror is not enough
@@ -255,8 +270,9 @@ const CUSTODY_MAX_SLOT_SCAN: usize = 4 * CUSTODY_MAX_SLOTS;
 /// No liveness filtering: the hook never prunes slots, so a consumer must age
 /// each one by its own `last_seen`. No subprocess: `$GIT_DIR` comes from
 /// [`git_dir_for`]. Every slot goes through the same bounded read as the
-/// mirror; a non-file, an oversize file, or an unparseable one is skipped,
-/// never fatal. Only `*.json` is considered, so the hook's in-flight
+/// mirror. One that is there but cannot be read, is too big or does not parse
+/// still names its session, by its file name, and says nothing else
+/// ([`slot_at`]). Only `*.json` is considered, so the hook's in-flight
 /// `*.json.tmp.<pid>` files are never read half-written.
 ///
 /// Ordering: `last_seen_epoch` descending (a slot with no epoch sorts after
@@ -298,8 +314,7 @@ pub fn read_custody_slots(worktree: &Path) -> Result<Vec<CustodyRecord>, String>
 
     let mut slots: Vec<CustodyRecord> = candidates
         .iter()
-        .filter_map(|(_, p)| read_bounded(p, CUSTODY_MAX_BYTES))
-        .filter_map(|raw| serde_json::from_str::<CustodyRecord>(&raw).ok())
+        .filter_map(|(_, path)| slot_at(path))
         .collect();
     slots.sort_by(|a, b| {
         b.last_seen_epoch
@@ -2777,7 +2792,7 @@ mod tests {
     }
 
     #[test]
-    fn a_malformed_slot_is_skipped_not_fatal() {
+    fn a_malformed_slot_still_names_its_session() {
         let tmp = primary_with_slots(&[
             ("good.json", &slot("good", 5)),
             ("bad.json", "{ not json"),
@@ -2792,8 +2807,9 @@ mod tests {
         )
         .unwrap();
         let got = read_custody_slots(tmp.path()).unwrap();
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].session_id.as_deref(), Some("good"));
+        let ids: Vec<_> = got.iter().map(|r| r.session_id.as_deref()).collect();
+        assert_eq!(ids, vec![Some("good"), Some("bad")]);
+        assert_eq!(got[1].last_seen_epoch, None);
     }
 
     #[test]
@@ -2831,7 +2847,7 @@ mod tests {
     }
 
     #[test]
-    fn an_oversize_slot_is_skipped() {
+    fn an_oversize_slot_still_names_its_session() {
         let mut big = slot("big", 7);
         big.pop(); // drop the closing brace, pad, restore it: still valid JSON
         big.push_str(&format!(",\"pad\":\"{}\"}}", "x".repeat(70 * 1024)));
@@ -2839,7 +2855,7 @@ mod tests {
         let tmp = primary_with_slots(&[("big.json", &big), ("small.json", &slot("small", 1))]);
         let got = read_custody_slots(tmp.path()).unwrap();
         let ids: Vec<_> = got.iter().map(|r| r.session_id.as_deref()).collect();
-        assert_eq!(ids, vec![Some("small")]);
+        assert_eq!(ids, vec![Some("small"), Some("big")]);
     }
 
     #[test]

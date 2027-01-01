@@ -1537,7 +1537,7 @@ const EXPECTED_UNGATED_SITES: &[(&str, usize, &str)] = &[
     (
         "mcp/session_work_status.rs",
         1,
-        "`fetch_rows_for`, the closer's READ of coord's rows: a GET whose tenant \
+        "`fetch_for_tenant`, the closer's READ of coord's rows: a GET whose tenant \
          is the caller's own parameter and selects only the bearer. Its caller \
          names a tenant only out of an `Owned` scope that the gate made.",
     ),
