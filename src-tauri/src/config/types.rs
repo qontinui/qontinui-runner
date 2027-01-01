@@ -93,9 +93,13 @@ pub struct ConfigMetadata {
 pub struct QontinuiConfig {
     pub version: String,
     pub metadata: ConfigMetadata,
+    #[serde(default)]
     pub images: Vec<Value>,
+    #[serde(default)]
     pub workflows: Vec<Value>,
+    #[serde(default)]
     pub states: Vec<Value>,
+    #[serde(default)]
     pub transitions: Vec<Value>,
     #[serde(default, deserialize_with = "deserialize_categories")]
     pub categories: Vec<Category>,

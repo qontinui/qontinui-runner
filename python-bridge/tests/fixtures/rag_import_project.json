@@ -1,0 +1,64 @@
+{
+  "version": "2.12.0",
+  "metadata": {
+    "name": "Sign In",
+    "created": "2027-01-01T00:00:00Z",
+    "modified": "2027-01-01T00:00:00Z",
+    "projectId": "5f0c7b1e-3f0e-4a52-9f0b-2f6f7c1f4a10"
+  },
+  "images": [
+    {
+      "id": "image-1",
+      "name": "Sign in button",
+      "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+      "format": "png",
+      "width": 1,
+      "height": 1
+    }
+  ],
+  "workflows": [
+    {
+      "id": "workflow-1",
+      "name": "Click sign in",
+      "category": "Main",
+      "format": "graph",
+      "version": "1.0.0",
+      "actions": [
+        {
+          "id": "action-1",
+          "type": "CLICK",
+          "config": {
+            "target": { "type": "image", "imageId": "state-image-1" }
+          },
+          "base": { "pauseBeforeBegin": 250 },
+          "execution": { "retryCount": 2 },
+          "position": [0, 0]
+        }
+      ],
+      "connections": {},
+      "initialStateIds": ["state-1"]
+    }
+  ],
+  "states": [
+    {
+      "id": "state-1",
+      "name": "Sign in page",
+      "stateImages": [
+        {
+          "id": "state-image-1",
+          "name": "Sign in button",
+          "patterns": [
+            { "id": "pattern-1", "imageId": "image-1", "fixed": false }
+          ],
+          "shared": false,
+          "searchMode": "combined"
+        }
+      ],
+      "position": { "x": 0, "y": 0 },
+      "isInitial": true
+    }
+  ],
+  "transitions": [],
+  "categories": [{ "name": "Main", "automationEnabled": true }],
+  "aKeyNoTypeKnows": { "kept": true }
+}
