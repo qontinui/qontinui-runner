@@ -94,14 +94,30 @@ curl -s -X POST http://127.0.0.1:9876/ui-bridge/vision/describe \
 
 `target` resolves, in order, against: a registered physical device (its proxy
 url), a registered app (its base url), then an adb serial / `emulator-NNNN`.
-An unknown id returns a 500 with `unknown vision target '<id>'`. If the target
-is reachable but serves no screenshot (no `screenshotProvider` wired), the call
-fails loudly with a "no `screenshot` field" error rather than silently falling
-back to the runner desktop — so a green result always reflects the intended
-surface. `target` is part of the cache key, so device frames never collide with
-desktop frames. Omit `target` for the default runner-desktop behavior.
+An unknown id is a 400 `UNKNOWN_VISION_TARGET`, and a target its transport
+cannot capture is a 422 `FRAME_SOURCE_UNSUPPORTED`. A target that is
+unreachable or reports a failed capture is **not** an HTTP error: `extract` and
+`describe` answer 200 `success: true` with `status: "unknown"` (see Response
+Shapes), never a runner-desktop fallback. `target` is part of the cache key, so
+device frames never collide with desktop frames. Omit `target` for the default
+runner-desktop behavior.
+
+A phone on `@qontinui/ui-bridge-native` 0.11.0 or later that requires pairing
+must be paired with the runner first: the runner signs the frame request once it
+holds the phone's token, and until then the answer is `unknown`
+(`app_unreachable`) with a `detail` saying how to pair. Get the `{id}` from
+`GET http://127.0.0.1:9876/ui-bridge/devices`, then
+`POST /ui-bridge/devices/{id}/pair` (`{}` over a USB cable, `{"code": "123456"}`
+from the app's Settings on Wi-Fi, plus `"replace": true` after a revoke; prefer
+the cable, a Wi-Fi pairing is plain HTTP). `page-health` carries the full note.
 
 ## Response Shapes
+
+Both routes answer `data` as an **observation envelope**. `status` is
+`measured`, `absent` or `unknown`; `value` is present only when `measured`;
+`unknown: {code, detail}` only when `unknown`; `provenance` always. `absent`
+means the producer looked and found nothing. `unknown` means it could not look:
+never read it as an empty screen, even though the response says `success: true`.
 
 ### `/vision/extract`
 
@@ -109,15 +125,18 @@ desktop frames. Omit `target` for the default runner-desktop behavior.
 {
   "success": true,
   "data": {
-    "blocks": [
-      { "bbox": {"x": 120, "y": 44, "w": 88, "h": 32},
-        "text": "Save", "confidence": 0.97 },
-      { "bbox": {"x": 220, "y": 44, "w": 88, "h": 32},
-        "text": "Cancel", "confidence": 0.95 }
-    ],
-    "aggregateText": "Save\nCancel",
-    "model": "paddleocr",
-    "cached": false
+    "status": "measured",
+    "value": {
+      "blocks": [
+        { "bbox": {"x": 120, "y": 44, "w": 88, "h": 32},
+          "text": "Save", "confidence": 0.97 },
+        { "bbox": {"x": 220, "y": 44, "w": 88, "h": 32},
+          "text": "Cancel", "confidence": 0.95 }
+      ],
+      "aggregateText": "Save\nCancel",
+      "dropped": { "...": "blocks removed by post-processing" }
+    },
+    "provenance": { "source": {"model": "paddleocr"}, "...": "..." }
   }
 }
 ```
@@ -128,31 +147,37 @@ desktop frames. Omit `target` for the default runner-desktop behavior.
 ### `/vision/describe`
 
 `describe` is **dual-audience** (UI Bridge diagnostic-discipline plan §8
-Phase 4). It returns the prose caption *and* a closed-schema machine twin:
+Phase 4). It returns the prose caption *and* a closed-schema machine twin, which
+is an observation of its own at `data.value.structured`:
 
 ```json
 {
   "success": true,
   "data": {
-    "description": "A modal dialog asking the user to confirm deletion of \"workflow-3\". Two buttons: Save (disabled, gray) and Cancel (enabled, blue) in the bottom-right.",
-    "structured": {
-      "elements": [
-        { "role": "button", "text": "Save", "state": ["disabled"],
-          "color": "gray", "bbox": {"x": 612, "y": 430, "w": 88, "h": 32} },
-        { "role": "button", "text": "Cancel", "color": "blue",
-          "bbox": {"x": 712, "y": 430, "w": 88, "h": 32} }
-      ],
-      "modals": [
-        { "kind": "confirm", "title": "Delete workflow-3?",
-          "ctas": ["Save", "Cancel"] }
-      ],
-      "overlays": [],
-      "layout": "centered",
-      "confidence": 0.92
+    "status": "measured",
+    "value": {
+      "description": "A modal dialog asking the user to confirm deletion of \"workflow-3\". Two buttons: Save (disabled, gray) and Cancel (enabled, blue) in the bottom-right.",
+      "structured": {
+        "status": "measured",
+        "value": {
+          "elements": [
+            { "role": "button", "text": "Save", "state": ["disabled"],
+              "color": "gray", "bbox": {"x": 612, "y": 430, "w": 88, "h": 32} },
+            { "role": "button", "text": "Cancel", "color": "blue",
+              "bbox": {"x": 712, "y": 430, "w": 88, "h": 32} }
+          ],
+          "modals": [
+            { "kind": "confirm", "title": "Delete workflow-3?",
+              "ctas": ["Save", "Cancel"] }
+          ],
+          "overlays": [],
+          "layout": "centered",
+          "confidence": 0.92
+        },
+        "provenance": { "...": "..." }
+      }
     },
-    "tokens": { "promptTokens": 1184, "completionTokens": 41, "totalTokens": 1225 },
-    "model": "qontinui-grounding-v1",
-    "cached": true
+    "provenance": { "source": {"model": "qontinui-grounding-v1", "tokens": {"promptTokens": 1184, "completionTokens": 41, "totalTokens": 1225}}, "...": "..." }
   }
 }
 ```
@@ -171,16 +196,15 @@ on `structured` — never regex-parse `description`. The closed schema:
 Arrays are always present (possibly `[]`). Optional object keys are
 **omitted, not null** when absent.
 
-**`structured` is `Option` — it can be absent.** When the VLM reply was
-prose-only or failed strict schema validation, the response falls back to
-**prose-only**: `description` is still populated (best-effort caption) and
-the `structured` key is **omitted entirely**. The runner logs a
-`UB-VLM-STRUCTURED-PARSE-FAIL` diagnostic on that path. So:
+`provenance.source.tokens` on a describe answer may be `null`.
 
-- `structured` present → branch on it (preferred).
-- `structured` absent → degrade to reading `description` as before; this
-  is the documented graceful-fallback contract, never an error (the
-  endpoint does **not** 500 on a structured-parse failure).
+**`structured.status` can be other than `measured`.** A prose-only VLM reply
+gives `absent`; a twin that failed strict schema validation gives `unknown`
+(`model_reply_unparseable`). Either way `description` is still populated and the
+call does not fail, so:
+
+- `structured.status == "measured"` → branch on `structured.value` (preferred).
+- otherwise → read `description`.
 
 ## Cache Behavior
 
@@ -190,7 +214,8 @@ Both endpoints are cache-keyed on `(mutation_id, request shape, model,
 `__UI_BRIDGE__.mutationOccurred()` signal. Cache hits return in <5ms;
 misses pay the model latency (~300ms for OCR, ~1–2s for VLM cold path).
 
-Force a fresh call by passing `"force": true`.
+Whether an answer was cached is in `data.provenance.cache`. Force a fresh call
+by passing `"force": true`.
 
 ## Skill Recipe
 
@@ -206,18 +231,33 @@ DESCRIBE=$(curl -s -X POST http://127.0.0.1:9876/ui-bridge/vision/describe \
   -H "Content-Type: application/json" -d '{"maxTokens": 256}')
 
 # 3. Combine — text is usually enough; structured twin disambiguates
-echo "TEXT BLOCKS:"; echo "$EXTRACT" | jq -r '.data.aggregateText'
-echo
-# Prefer the structured twin; fall back to prose only if it is absent.
-echo "STRUCTURED:"; echo "$DESCRIBE" | jq -e '.data.structured' 2>/dev/null \
-  || echo "$DESCRIBE" | jq -r '.data.description'
+# Typed reads: an absent key prints `UNKNOWN: ...` and fails, never empty text.
+. <workspace-root>/qontinui-claude-config/scripts/lib/envelope.sh
+E='POST /ui-bridge/vision/extract'
+D='POST /ui-bridge/vision/describe'
+echo "TEXT BLOCKS:"
+if [ "$(printf '%s' "$EXTRACT" | envelope_require "$E" data.status -)" = '"measured"' ]; then
+  printf '%s' "$EXTRACT" | envelope_require "$E" data.value.aggregateText - | jq -r .
+else
+  printf '%s' "$EXTRACT" | envelope_require "$E" data -   # status and reason
+fi
+# Prefer the structured twin; fall back to prose only if it is not measured.
+echo "STRUCTURED:"
+if [ "$(printf '%s' "$DESCRIBE" | envelope_require "$D" data.status -)" != '"measured"' ]; then
+  printf '%s' "$DESCRIBE" | envelope_require "$D" data -
+elif [ "$(printf '%s' "$DESCRIBE" | envelope_require "$D" data.value.structured.status -)" = '"measured"' ]; then
+  printf '%s' "$DESCRIBE" | envelope_require "$D" data.value.structured.value -
+else
+  printf '%s' "$DESCRIBE" | envelope_require "$D" data.value.description - | jq -r .
+fi
 ```
 
 The OCR alone usually answers "is the right text on screen?" The VLM
 `structured` twin disambiguates "what is this UI?" — elements, modals,
 overlays, layout — as machine-readable data. `description` is the human
-sibling; read it only when `structured` is absent (the documented
-prose-only fallback).
+sibling; read it only when `structured` is not measured. An `UNKNOWN:` line
+means the body had no envelope: an error response (read `error` and `code`), or a
+runner build that predates the envelope. Read the raw body.
 
 ## Configuration
 
@@ -235,9 +275,9 @@ Both default to llama-swap's local port (matches WSV's
 llama-swap or a different multiplexer by overriding before runner
 startup.
 
-If the model isn't reachable, the endpoint returns 500 with the
-underlying error. Callers should fall back to `vision/capture` + their
-own model, or to `discover` for a pixel-free structural snapshot.
+If the model isn't reachable, the answer is `unknown` with a `detail` naming
+the failure, not an HTTP error. Fall back to `vision/capture` + your own model,
+or to `discover` for a pixel-free structural snapshot.
 
 ## Why "no pixels in the response"?
 

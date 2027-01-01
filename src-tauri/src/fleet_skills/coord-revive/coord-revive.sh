@@ -1177,7 +1177,15 @@ __fleet_script_init() {
   if [ -n "$__fleet_gc" ]; then
     __fleet_gc="${__fleet_gc%/}"      # <checkout>/.git
     __fleet_gc="${__fleet_gc%/*}"     # <checkout>
-    __FLEET_GIT_ROOT="${__fleet_gc%/*}"
+    # The checkout IS the workspace root when it holds the config checkout (a
+    # workspace root that is its own git repo); otherwise its parent is. Plain
+    # parent-of-checkout landed one level too high there (plan
+    # 2026-11-02-gate-and-policy-loopback-sweeps-skip-a-stdio-shim-door, Phase 2).
+    # The test is the checkout's own .git, never the bare directory: a repo
+    # can TRACK a docs-only directory of that name, and a -d test resolved
+    # ROOT to that repo itself.
+    if [ -e "$__fleet_gc/qontinui-claude-config/.git" ]; then __FLEET_GIT_ROOT="$__fleet_gc"
+    else __FLEET_GIT_ROOT="${__fleet_gc%/*}"; fi
   fi
   unset __fleet_gc
   return 0
@@ -1356,6 +1364,207 @@ else
   mcp_expand_env_ref_for_url() { mcp_expand_env_ref_to "$1" "$3"; }
 fi
 
+# ----- REAPING the staging dirs a SIGKILL left behind -------------------------
+# The `call` and `tools` verbs write the JSON-RPC body to `$TMPD/rpc` and stage
+# the proxy nonce in `$TMPD/vhdr` (headers for `curl -H @file`). They delete
+# `vhdr` once the POST returns, and only the EXIT trap below removes $TMPD
+# itself. A SIGKILL runs no trap: a caller's `timeout -s KILL`, a harness
+# killing the process group, a Python caller's subprocess timeout. A kill
+# between staging and that delete leaves a `tmp.XXXXXXXXXX` directory behind
+# with the nonce still in `vhdr`. Over a stdio-shim `.mcp.json` entry there is
+# an earlier window too: the shim writes the door's headers, nonce included, to
+# `$TMPD/vdoorhdr` before `vhdr` exists, and the forks between the two (the
+# shim's exit, `stdio_door`'s `sed|tr` and `printf|grep`, `ct_deadline_start`'s
+# `awk`) each cost about 1 s on a starved box. A kill there leaves `rpc` and a
+# nonce in `vdoorhdr`, with no `vhdr`. Counted 2026-12-09 on one box (coord
+# finding b82b43f6-ff1a-44fa-8009-3cef6177e651), as directories holding a
+# `vhdr` under each account's TMPDIR and /tmp, before they were removed by
+# hand: 221 of them across six accounts, dated 2026-10-30 to 2026-12-06. That
+# count missed the `vdoorhdr` shape, and one such directory, dated 2026-11-02,
+# was found and removed later the same day. No trap can fix that, because
+# nothing runs at a SIGKILL; the NEXT run can, so each run reaps the leftovers
+# of earlier runs in the parent of its own $TMPD.
+#
+# What is NOT reaped: the cascade stages its nonce in `hdr` (L1 over a
+# stdio-shim entry first in `l1stdiohdr`) and `observe` in `ohdr`/`odoorhdr`,
+# and neither writes `rpc`, so a SIGKILL in the middle of one of their probes
+# leaves a directory this signature never matches. Those modes delete their
+# header after each probe, so the window is that probe's own. A `call` or `tools` directory killed before either nonce file was
+# written holds no nonce, and is left alone too.
+#
+# A directory is removed only when ALL of these hold, and each test is written
+# so that a doubt KEEPS the directory:
+#   - its name is exactly `tmp.` plus 10 ASCII letters or digits: the default
+#     `mktemp -d` template, the only name this script creates;
+#   - it is not this run's own $TMPD;
+#   - it is a directory and not a symlink. `rm` would remove a link without
+#     following it, but the nonce files are named to `rm` FIRST (below), and
+#     those paths WOULD be followed into a target that is not ours to judge;
+#   - it is owned by the current user (`[ -O ]`): a shared /tmp holds other
+#     users' directories under the same template. On Git for Windows the
+#     default `noacl` mount probably makes `[ -O ]` true for every file
+#     (unmeasured; the suite's Windows row reads UNMEASURED), so there the
+#     protection against another user's directory is the per-user %TEMP% and
+#     its NTFS ACLs, not this test. On BSD and macOS `mktemp -d` names
+#     `tmp.` plus 8 characters, so the name test matches nothing and the
+#     sweep reaps nothing there: the safe direction;
+#   - it carries the verbs' signature: `rpc` and one of the two nonce files,
+#     `vhdr` or `vdoorhdr`, are listed in it,
+#     and every entry, dot-files included, is a regular file (not a symlink)
+#     whose name is ONE word of `names` below: the `$TMPD/<name>` files this
+#     script and its sourced call-tenant module write, plus `reapnow` and
+#     `reapref`. A name is matched as a substring of that space-separated
+#     list, so it must also be spelled only in the list's own alphabet; a name
+#     with a space in it could otherwise span two words. Another program's
+#     `mktemp -d` directory holds some other file, so it is left alone;
+#   - no file in it was modified within `age` seconds (24 h). This script has
+#     no hard upper bound on a run: CALL_TIMEOUT, PROBE_TIMEOUT, MINT_TIMEOUT
+#     and the cascade's PROBE_TOTAL_BUDGET are each env-overridable with no
+#     ceiling, and door resolution runs outside all of them (finding c368142e:
+#     a cascade on a starved box printed nothing for 30 minutes). A day is 48
+#     times that, so a running process does not leave every file in its $TMPD
+#     unchanged for a day. A host suspend, a VM pause or a forward clock
+#     correction longer than the bound CAN make a live run's $TMPD look stale,
+#     and a peer may then reap it under that run. The run then fails loudly
+#     rather than wrongly: its header or answer file is gone, so its curl
+#     fails, and it reports a typed verdict (CARRIED_ANSWER_UNREAD says
+#     verify by read).
+#
+# COST, bounded twice. On a starved Windows box a fork costs about 1 s and a
+# stat about 22 ms (see __resolve_fleet_script), so a directory COUNT does not
+# bound the time: one stale signature directory costs dozens of stats. So:
+#   - at most `max` directories are examined per run, starting at a random
+#     offset in the listing, so a TMPDIR crowded with other programs' `tmp.*`
+#     directories cannot hide this script's leftovers behind the same first
+#     hundred on every run;
+#   - and no further directory is STARTED once `budget_ms`
+#     ($COORD_REVIVE_REAP_BUDGET_MS, default 500) has passed since the sweep
+#     began, read from bash's own $EPOCHREALTIME. Every run examines at least
+#     one directory, which may be another program's, so a single run can reap
+#     nothing; the random offset moves the window, so leftovers are reached
+#     over successive runs. Whatever was judged stale before the budget ran
+#     out is still removed: a sweep cut short reaps what it found instead of
+#     leaving the next call to repeat the same work.
+# Every test is a bash builtin, and the first stat, `[ -f "$d/rpc" ]`, is a
+# cheap prefilter that rejects nearly every other program's directory at once
+# (the listing below is what decides). So a TMPDIR holding no signature
+# directory costs no fork. Bash has no builtin that reads an mtime, so `-nt`
+# needs a reference file: ONE `touch -t` makes it, and only once a directory
+# has passed every other test. Then ONE `rm` removes everything reaped.
+#
+# `touch -t [[CC]YY]MMDDhhmm[.SS]` is in POSIX touch
+# (https://pubs.opengroup.org/onlinepubs/9799919799/utilities/touch.html);
+# `-d @<epoch>` is a GNU extension. The timestamp comes from bash's own
+# `printf %()T`, so there is no `date` fork, and both sides read the same TZ. A
+# reference stamped with the CURRENT time would make every file look stale, so
+# the reference is proved old before it is used: `reapnow` is created by a
+# builtin redirection just BEFORE the touch, and the reference must exist and be
+# older than it. A touch that is absent, or that ignored `-t`, leaves no
+# reference or one at least as new as `reapnow`, and nothing is reaped. The
+# comparison is with a file made before the touch, never with $TMPD: creating
+# the reference updates $TMPD's mtime from a second clock read, which can land
+# one tick later and let a current-time reference pass for an old one. `reapnow`
+# and `reapref` are in `names` because they are written into $TMPD, and a later
+# kill of THIS run must still leave a directory the next run can reap. `reapnow`
+# is made by `printf`, not `:`: under POSIX mode a failed redirection on the
+# special builtin `:` ends the whole script.
+#
+# NEVER FAILS THE RUN, AND IS SILENT. Its caller sends stderr to /dev/null and
+# discards the status. It runs before any verdict exists, so it cannot change a
+# verdict line or an exit code. It writes nothing to stdout, and stdout is NOT
+# redirected at the call: a TERM that lands here runs cr_interrupted inside
+# whatever redirection is active, and the cascade's stdout VERDICT must still
+# reach the caller. Two caller-set shell options would break it, so either one
+# makes it return at once. `failglob` turns an unmatched glob into an error that
+# ends the whole SCRIPT (measured: bash 5.2 exits 1, not just this function).
+# `nocasematch` would let a `VHDR` pass for `vhdr`. A set GLOBIGNORE could
+# hide a foreign file from the listing, so that also returns at once.
+#
+# Every `*hdr` file of a reaped directory is named to `rm` BEFORE the
+# directories. A kill in the middle of the `rm` then leaves no nonce in a
+# directory that has lost the signature that would let a later run find it.
+# The cost of that order: those paths resolve through `$d` when `rm` runs, so a
+# `$d` swapped for a symlink after it was tested would have its target's `*hdr`
+# files removed. Only a process of the same user can make that swap here (or
+# another user, in a parent that is world-writable and not sticky).
+cr_reap_stale_staging() {
+  local age=86400 max=100 budget_ms=500
+  local names=" bid-body bid-hdr body bootbody booterr boothdr build-procs ctl-body ctl-err ctl-hdr ctrlbody ctrlerr dat-body dat-err dat-hdr drainhdr envref.err err hdr l1stdiohdr l1stdiowhy merr nact-src obody ocode odoorhdr ohdr reapnow reapref rpc rpcerr sessinfo vbody vcode vdoorerr vdoorhdr vdoorurl verr vhdr webbody weberr webhdr "
+  local alnum=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789
+  local word=abcdefghijklmnopqrstuvwxyz0123456789.-
+  local parent own n i start d base sfx e en saw ref="" now stamp t0 tn
+  local -a dirs=() ents=() reap=() nonces=()
+  shopt -q failglob && return 0
+  shopt -q nocasematch && return 0
+  [ -z "${GLOBIGNORE:-}" ] || return 0
+  # A $TMPD with no parent component names no directory to sweep.
+  case "${TMPD:-}" in ?*/?*) ;; *) return 0 ;; esac
+  case "${COORD_REVIVE_REAP_BUDGET_MS:-}" in
+    ''|*[!0-9]*) ;;
+    *) budget_ms=$(( 10#$COORD_REVIVE_REAP_BUDGET_MS )) ;;
+  esac
+  # Microseconds from $EPOCHREALTIME (bash 5); without it there is no budget
+  # to keep, so nothing is swept.
+  t0="${EPOCHREALTIME:-}"; t0="${t0/[.,]/}"
+  case "$t0" in ''|*[!0-9]*) return 0 ;; esac
+  parent="${TMPD%/*}"; own="${TMPD##*/}"
+  dirs=( "$parent"/tmp.?????????? )
+  n=${#dirs[@]}
+  [ "$n" -gt 0 ] || return 0
+  start=$(( (RANDOM * 32768 + RANDOM) % n ))
+  for (( i = 0; i < n && i < max; i++ )); do
+    if [ "$i" -gt 0 ]; then
+      tn="${EPOCHREALTIME:-}"; tn="${tn/[.,]/}"
+      case "$tn" in ''|*[!0-9]*) break ;; esac
+      [ $(( (10#$tn - 10#$t0) / 1000 )) -lt "$budget_ms" ] || break
+    fi
+    d="${dirs[$(( (start + i) % n ))]}"
+    base="${d##*/}"; sfx="${base#tmp.}"
+    # An unmatched glob stays literal; its `?`s fail this test.
+    [ "${#sfx}" -eq 10 ] || continue
+    case "$sfx" in *[!$alnum]*) continue ;; esac
+    [ "$base" != "$own" ] || continue
+    [ -f "$d/rpc" ] || continue
+    [ ! -L "$d" ] && [ -d "$d" ] && [ -O "$d" ] || continue
+    # The listing must NAME rpc and a nonce file: a directory that cannot be
+    # read lists nothing, and must not pass for one holding nothing foreign.
+    ents=(); saw=""
+    for e in "$d"/* "$d"/.[!.]* "$d"/..?*; do
+      en="${e##*/}"
+      case "$names" in
+        *" $en "*)
+          case "$en" in *[!$word]*) continue 2 ;; esac ;;
+        *) if [ -e "$e" ] || [ -L "$e" ]; then continue 2; fi
+           continue ;;  # an unmatched pattern, not an entry
+      esac
+      [ -f "$e" ] && [ ! -L "$e" ] || continue 2
+      case "$en" in rpc|vhdr|vdoorhdr) saw="$saw $en " ;; esac
+      ents+=( "$e" )
+    done
+    case "$saw" in *" rpc "*) ;; *) continue ;; esac
+    case "$saw" in *" vhdr "*|*" vdoorhdr "*) ;; *) continue ;; esac
+    if [ -z "$ref" ]; then
+      now="${EPOCHSECONDS:-}"
+      case "$now" in ''|*[!0-9]*) return 0 ;; esac
+      printf -v stamp '%(%Y%m%d%H%M.%S)T' "$(( now - age ))" || return 0
+      ref="$TMPD/reapref"
+      { printf '' > "$TMPD/reapnow"; } || return 0
+      command touch -t "$stamp" "$ref" || return 0
+      [ -f "$ref" ] && [ "$ref" -ot "$TMPD/reapnow" ] || return 0
+    fi
+    for e in "${ents[@]}"; do
+      [ "$e" -nt "$ref" ] && continue 2
+    done
+    for e in "${ents[@]}"; do
+      case "${e##*/}" in *hdr) nonces+=( "$e" ) ;; esac
+    done
+    reap+=( "$d" )
+  done
+  [ "${#reap[@]}" -gt 0 ] || return 0
+  command rm -rf -- "${nonces[@]}" "${reap[@]}"
+  return 0
+}
+
 # Named loudly: every probe stages its auth header here, so a silent failure
 # would surface later as AUTH_HEADER_STAGING_FAILED with an empty path — the
 # symptom without the cause.
@@ -1364,6 +1573,9 @@ TMPD="$(mktemp -d)" || { echo "$DOOR_SCRIPT_NAME: ERROR: mktemp -d failed — ca
 # starved box) after a COMPLETED verb would otherwise run cr_interrupted with
 # the last phase and print a false "not printed in full", exit 143.
 trap 'trap "" TERM INT HUP; rm -rf "$TMPD"' EXIT
+# AFTER the trap, so a signal during the reap still removes this run's $TMPD.
+# stderr only: see cr_reap_stale_staging for why stdout stays where it is.
+cr_reap_stale_staging 2>/dev/null || :
 
 FAILS=()
 DOORS_PROBED=0
@@ -1816,7 +2028,7 @@ note_refused_rung() {
 # web host (it is not a coord door and carries no coord call to declare).
 declared_rung_for_transport() {
   case "$1" in
-    loopback-proxy|loopback-proxy-minted) printf 'loopback_proxy' ;;
+    loopback-proxy|loopback-proxy-minted|loopback-stdio-credential) printf 'loopback_proxy' ;;
     https-acting-bearer|https-device-jwt*) printf 'remote_mcp' ;;
     https-bootstrap-agent-jwt) printf 'bootstrap_credential' ;;
   esac
@@ -2325,7 +2537,7 @@ axes_block() {
     printf '  %-3s %-22s %-32s %-30s %s%s\n' "$rung" "$host" "$prefix" "$cred" "$st" "${toks:+  [$toks]}"
     case "$st" in SKIPPED|UNPROBED) unprobed="${unprobed:+$unprobed,}$key" ;; esac
   done <<'AXES'
-L1|127.0.0.1 (loopback)|/coord-mcp|proxy-nonce (own .mcp.json)|L1-proxy-nonce
+L1|127.0.0.1 (loopback)|/coord-mcp|proxy-nonce (own .mcp.json/--credential)|L1-proxy-nonce
 L2|127.0.0.1 (loopback)|/coord-mcp|proxy-nonce (sibling .mcp.json)|L2-proxy-nonce
 L3|coord.qontinui.io|/mcp|acting-bearer ($COORD_AGENT_JWT)|L3-acting-bearer
 L4|coord.qontinui.io|/mcp|device-jwt (env, file, mints)|L4-device-jwt
@@ -2350,6 +2562,7 @@ live_exit() {
   local transport="$1" partial="${2:-}" v="${LIVE_VERDICT:-LIVE}"
   case "$transport" in
     loopback-proxy) if [ "$LIVE_FILE" = "$OWN" ]; then LIVE_RUNG=L1; else LIVE_RUNG=L2; fi ;;
+    loopback-stdio-credential) LIVE_RUNG=L1 ;;
     https-acting-bearer) LIVE_RUNG=L3 ;;
     https-device-jwt*|loopback-proxy-minted) LIVE_RUNG=L4 ;;
     https-bootstrap-agent-jwt) LIVE_RUNG=L5 ;;
@@ -2416,6 +2629,12 @@ live_exit() {
     PROXY_LIVE_E2E_UNVERIFIED*)
       echo "NOTE: only the PROXY was measured (tools/list). Whether coord answers behind it was NOT tested on this run, so re-issue your call and read the ANSWER rather than treating this verdict as end-to-end proof. Unset \$COORD_REVIVE_E2E to run the end-to-end probe." ;;
   esac
+  # door= names a STDIO .mcp.json on this transport, which holds NO nonce: a
+  # reader following the hand recipe ("that file's nonce") would find none and
+  # might reach for a sibling's. Name where it actually lives.
+  if [ "$transport" = "loopback-stdio-credential" ]; then
+    echo "NOTE: door= is a STDIO coord-mcp-shim entry - it carries no nonce. The key lives in its --credential file ($CFG_CRED_PATH), re-read on every request; coord-revive.sh call/tools read it for you. Do not borrow a sibling .mcp.json's nonce for a hand call."
+  fi
   if [ "$transport" = "https-web-device-jwt" ]; then
     echo "NOTE: this LIVE is the WEB host (api.qontinui.io, the qontinui-web backend), NOT a coord door: it carries /api/v1 (plan-library, memory) and cannot re-issue a coord MCP tool call or reach /coord/*. Every coord.qontinui.io row below reads as recorded - a lost COORD write is still presumed LOST until verified by read over a coord door or your native coord_* tools."
   else
@@ -2715,9 +2934,10 @@ usage: coord-revive.sh                          run the transport cascade (defau
                                                 sample was taken under this box's own load.
        coord-revive.sh [--tenant-ok <uuid>] tools
                                                 list the tools the nearest .mcp.json's nonce may call
-       coord-revive.sh [--tenant-ok <uuid>] call <tool> ['<json-object>']
+       coord-revive.sh [--tenant-ok <uuid>] call <tool> ['<json-object>' | -]
                                                 EXECUTE one coord MCP tool over that nonce - whatever
                                                 it is allowed, reads AND writes; verify a write by read.
+                                                ('-' reads the object from stdin, past the argv cap.)
                                                 Each prints `TENANT: acting ...; expected ...` first;
                                                 a WRITE (any tool not in lib/coord-read-only-tools.txt)
                                                 whose door acts in a tenant other than the session's
@@ -2894,9 +3114,9 @@ door_python() {
 # the walk up from $PWD reached; executing a file it names would run code from
 # an arbitrary cloned repo without the approval Claude Code shows before it
 # starts a project MCP server. A resolved shim that predates --print-door is
-# reported, never guessed around. STATED LIMIT: the skill's `_scripts/` render
-# does not carry coord-mcp-shim.py yet (check #64's roster), so a device with
-# no checkout reads STDIO_SHIM_PARSER_ABSENT here.
+# reported, never guessed around. The skill's `_scripts/` render carries the
+# shim too (check #64's roster), resolved last - a device with no checkout
+# reaches it once the runner bundle carries the render.
 stdio_door() {
   local out="$1" shim rc tried=""
   if ! door_python; then
@@ -3399,6 +3619,9 @@ if [ $# -gt 0 ]; then
     fi
   }
   V_POST_ATTEMPT=0; V_PREFLIGHT=""; V_BUDGET="$CALL_TIMEOUT"
+  # What a budget that runs out now leaves true of the call; the stdio retry
+  # below changes it, because a request has left this box by then.
+  V_UNSENT="the call was NOT sent"
   # ONE deadline for the census, the identity pre-flight(s) and the call POST
   # (lib/coord-revive-call-tenant.sh ct_deadline_start): COORD_REVIVE_CALL_TIMEOUT
   # bounds the verb's requests together, not each one.
@@ -3469,7 +3692,7 @@ if [ $# -gt 0 ]; then
       exit 7 ;;
     13)
       rm -f "$TMPD/vhdr" "$TMPD/vdoorhdr"
-      echo "coord-revive: $VERB -> CALL_BUDGET_EXHAUSTED (the COORD_REVIVE_CALL_TIMEOUT budget of ${CALL_TIMEOUT}s was spent before the identity pre-flight over $CFG_URL could run; NOTHING was sent - re-issue with a larger budget or once the door answers faster)" >&2
+      echo "coord-revive: $VERB -> CALL_BUDGET_EXHAUSTED (the COORD_REVIVE_CALL_TIMEOUT budget of ${CALL_TIMEOUT}s was spent before the identity pre-flight over $CFG_URL could run, so $V_UNSENT - re-issue with a larger budget)" >&2
       exit 1 ;;
     10)
       CFG_URL="$PX_URL"; CFG_KEY="$PX_KEY"; CFG_KEY_HEADER="$PX_KEY_HEADER"
@@ -3520,15 +3743,15 @@ if [ $# -gt 0 ]; then
     # gets here). What spent the budget is the
     # DOOR, so the verdict is the door's own (a TIMEOUT, exit 1) - "a
     # not-carried pre-flight gets the door's own verdict" - and the call was
-    # NOT sent. CALL_BUDGET_EXHAUSTED is kept for a budget spent before
-    # anything reached the door (the census).
+    # NOT sent. CALL_BUDGET_EXHAUSTED is for a budget that ran out without the
+    # door failing: before anything was sent, or while it answered late.
     rm -f "$TMPD/vhdr" "$TMPD/vdoorhdr"
     v_take_preflight_verdict
     break
   fi
   if [ "$V_BUDGET" = 0 ]; then
     rm -f "$TMPD/vhdr" "$TMPD/vdoorhdr"
-    echo "coord-revive: $VERB -> CALL_BUDGET_EXHAUSTED (the COORD_REVIVE_CALL_TIMEOUT budget of ${CALL_TIMEOUT}s was spent before the call over $CFG_URL could be sent (by the census, and by the identity pre-flight for a call that runs one); NOTHING was sent - re-issue with a larger budget or once the door answers faster)" >&2
+    echo "coord-revive: $VERB -> CALL_BUDGET_EXHAUSTED (the COORD_REVIVE_CALL_TIMEOUT budget of ${CALL_TIMEOUT}s was spent before the call over $CFG_URL could start, so $V_UNSENT - re-issue with a larger budget)" >&2
     exit 1
   fi
   CR_RPC_BUDGET="$V_BUDGET"
@@ -3555,6 +3778,7 @@ if [ $# -gt 0 ]; then
     case "$VCE:$VCODE" in
       0:401|6:*|7:*)
         echo "coord-revive: $VERB -> the stdio door $CFG_URL (credential $CFG_CRED_PATH) did NOT carry the call (curl exit $VCE, HTTP $VCODE: refused before dispatch or never connected) - retrying ONCE over the proxy-shaped entry in $PX_PATH; its outcome is the one reported below" >&2
+        V_UNSENT="the call was NOT carried: the stdio door did not carry it (curl exit $VCE, HTTP $VCODE) and the retry was not sent"
         CFG_URL="$PX_URL"; CFG_KEY="$PX_KEY"; CFG_KEY_HEADER="$PX_KEY_HEADER"
         OWN_CFG_PATH="$PX_PATH"; OWN_CFG_KIND=proxy; CFG_CRED_PATH=""; V_DOOR_HDRS=""
         cr_phase door_resolution
@@ -4678,6 +4902,60 @@ if [ -r "$OWN" ] && read_cfg "$OWN"; then
   seen_endpoint "$CFG_URL" "$CFG_KEY_HEADER" "$CFG_KEY" || :
   note_origin "$CFG_URL"
   probe_door "L1" "$OWN" "$CFG_URL" "$CFG_KEY_HEADER" "$CFG_KEY" && live_exit "loopback-proxy"
+elif [ -r "$OWN" ] && read_stdio_cfg "$OWN"; then
+  # A STDIO coord-mcp-shim entry - the shape the runner provisions. It names no
+  # url and no nonce; both live in its --credential file. Open it exactly as the
+  # `call` verb does (stdio_door: the shim's own --print-door parser, never the
+  # shim path the entry names), then probe the door it yields like any other.
+  # Until this arm existed L1 reported every runner-provisioned session's own
+  # door as un-probeable and the cascade walked on to a SIBLING's nonce at L2,
+  # while `call` rode this session's own credential - two answers to "which
+  # door is mine" from one script. Plan
+  # `2026-10-01-coord-revive-call-cannot-ride-a-stdio-shim-mcp-json` follow-up.
+  #
+  # probe_door replays ONE header pair, so the key is lifted out of the staged
+  # header file with the precedence read_cfg applies (Authorization wins, the
+  # legacy X-Coord-Mcp-Proxy-Key otherwise). The value stays in a variable,
+  # never argv - read_cfg holds a nonce the same way. KNOWN LIMIT: any other
+  # header the shim allowlists (X-Coord-Mcp-Principal, for an agent-principal
+  # credential) is NOT replayed here, while `call` sends the whole file - so for
+  # such a credential L1 measures the device principal, not the session's.
+  VERB="L1" OWN_CFG_PATH="$OWN"
+  if stdio_door "$TMPD/l1stdiohdr" 2> "$TMPD/l1stdiowhy"; then
+    L1_HNAME="Authorization"
+    L1_HVALUE="$(sed -n 's/^[Aa]uthorization:[[:space:]]*//p' "$TMPD/l1stdiohdr" | head -1 | tr -d '\r')"
+    if [ -z "$L1_HVALUE" ]; then
+      L1_HNAME="X-Coord-Mcp-Proxy-Key"
+      L1_HVALUE="$(sed -n 's/^[Xx]-[Cc]oord-[Mm]cp-[Pp]roxy-[Kk]ey:[[:space:]]*//p' "$TMPD/l1stdiohdr" | head -1 | tr -d '\r')"
+    fi
+    rm -f "$TMPD/l1stdiohdr"
+    if [ -n "$L1_HVALUE" ]; then
+      seen_door "$OWN"
+      seen_endpoint "$CFG_URL" "$L1_HNAME" "$L1_HVALUE" || :
+      note_origin "$CFG_URL"
+      PROBE_DOOR_TAG="[stdio-shim credential $CFG_CRED_PATH]"
+      probe_door "L1" "$OWN" "$CFG_URL" "$L1_HNAME" "$L1_HVALUE" && live_exit "loopback-stdio-credential"
+      PROBE_DOOR_TAG=""
+    else
+      L1WHY="STDIO_CREDENTIAL_UNUSABLE (the credential $CFG_CRED_PATH named by this stdio shim entry carries neither an Authorization nor an X-Coord-Mcp-Proxy-Key header - nothing was sent)"
+      echo "L1: $OWN -> $L1WHY" >&2
+      FAILS+=("L1 $OWN: $L1WHY")
+    fi
+    L1_HVALUE=""
+  else
+    # stdio_door's typed verdict (STDIO_SHIM_PARSER_ABSENT, STDIO_DOOR_NO_PYTHON,
+    # STDIO_SHIM_FAILED, STDIO_CREDENTIAL_UNUSABLE, AUTH_HEADER_STAGING_FAILED)
+    # LEADS the recorded reason, so the AXES row and the DEAD block's stdout
+    # list carry it rather than a generic "credential could not be opened" -
+    # three of those causes say nothing about the credential at all.
+    L1WHY="$(sed -n 's/^coord-revive: L1 -> //p' "$TMPD/l1stdiowhy" | head -1)"
+    cat "$TMPD/l1stdiowhy" >&2
+    [ -n "$L1WHY" ] || L1WHY="STDIO_DOOR_UNOPENED (stdio_door gave no typed reason)"
+    L1WHY="$L1WHY [stdio coord-mcp-shim entry; says nothing about your native coord_* tools]"
+    FAILS+=("L1 $OWN: $L1WHY")
+  fi
+  rm -f "$TMPD/l1stdiowhy"
+  VERB=""
 else
   L1WHY="$(cfg_shape "$OWN")"
   echo "L1: $OWN -> $L1WHY" >&2
@@ -4714,7 +4992,15 @@ resolve_root() {
   for anchor in "$PWD" "$HERE"; do
     gc="$(cd "$anchor" 2>/dev/null && git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || continue
     case "$gc" in ""|"."|"..") continue ;; esac
-    printf '%s' "$(dirname "$(dirname "$gc")")"
+    # The MAIN checkout is the workspace root itself when it holds
+    # the config checkout (a workspace root that is its own git repo);
+    # otherwise the root is its parent (plan
+    # 2026-11-02-gate-and-policy-loopback-sweeps-skip-a-stdio-shim-door, Phase 2).
+    # The test is the checkout's own .git, never the bare directory: a repo
+    # can TRACK a docs-only directory of that name, and a -d test resolved
+    # ROOT to that repo itself.
+    gc="$(dirname "$gc")"
+    if [ -e "$gc/qontinui-claude-config/.git" ]; then printf '%s' "$gc"; else printf '%s' "$(dirname "$gc")"; fi
     return
   done
   printf ''

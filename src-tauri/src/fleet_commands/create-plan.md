@@ -701,7 +701,8 @@ work-unit check. **That was wrong about the code**: re-verified on qontinui-coor
 and does the device-grain `owner == attester` compare **only when no
 declaration is sent** — a well-formed one authorizes an Attested transition
 without that compare, while still refusing `attester_unresolved` when the
-caller's token derives no actor key; `non_author_allows_identities` is called only from
+caller's token derives no actor key; the gate ladder (`non_author_verdict` since
+qontinui-coord#4928, formerly `non_author_allows_identities`) is called only from
 `gates.rs`. Fourteen plan status blocks now carry that invented ladder as fact.
 
 ⚠️ **Whether the coord instance serving YOU advertises that declaration is a
@@ -718,7 +719,7 @@ your session advertises, and verify by read — a zero exit is not evidence the
 write landed. The declaration is STORED on the unit, so one you did not earn is
 a false witness statement with your actor key beside it.
 
-⚠️ **Never re-allocate to get past `self_attestation_forbidden`** — a re-allocate no longer changes the verdict by itself (qontinui-coord#2561 — the refusal now says in its own words that the compare reads the device, not the agent id). A different hole — in GATE clearance, not this refusal: the `agent_non_author` ladder's caller-mintable session rung — is tracked by plan `2026-09-26-gate-ladder-session-rung-is-caller-mintable-so-tier-5-proves-a-session-not-an-actor`.
+⚠️ **Never re-allocate to get past `self_attestation_forbidden`** — a re-allocate no longer changes the verdict by itself (qontinui-coord#2561 — the refusal now says in its own words that the compare reads the device, not the agent id). A different hole — in GATE clearance, not this refusal: the `agent_non_author` ladder's caller-mintable session rung — was closed by qontinui-coord#4928 (plan `2026-09-26-gate-ladder-session-rung-is-caller-mintable-so-tier-5-proves-a-session-not-an-actor`): a differing session pair no longer admits, so minting one gets you nothing.
 The re-allocate prohibition is that refusal's alone: `attester_unresolved` wants a caller
 coord admits as an SoD actor, which is a credential remedy rather than a route
 around a control.

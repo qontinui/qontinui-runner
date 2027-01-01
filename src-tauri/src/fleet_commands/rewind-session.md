@@ -66,7 +66,15 @@ to stop one session. Instead:
    note in the report rather than reading the line as clean.
    `NET_UNRETIRED` (3) or `UNKNOWN` (2) never withhold the finish, and neither does an
    install that carries no such script; name the line (or the absence) in
-   the report so the open net is on the record. Plan
+   the report so the open net is on the record. Any other exit means the
+   retire did not complete. 64 is a malformed call (its message is on stderr,
+   with no verdict line to quote). 127 is "no such script" only when listing
+   the config checkout's `scripts/` directory shows it without that file;
+   otherwise it is a mistyped path. 1 is usually an unsubstituted `<…>`
+   placeholder, which the shell reads as a redirection, and a signal can stop
+   the script mid-run. Fix the cause and rerun it before the POST; if it still
+   does not complete, report `UNKNOWN (retire did not complete: exit <n>)` and
+   go ahead. Plan
    `2026-11-12-a-third-party-finish-still-fires-a-live-sessions-implement-ship-net`.
 
    Then `POST /sessions/<task_run_id>/finish` with `{"reason": "rewind-session:
@@ -74,6 +82,20 @@ to stop one session. Instead:
    process. It is the same path-addressed door `/finish-session` Part B Step 1
    uses, and its answer is read the same way: from the BODY, not the status
    line. A rebuilt runner then stops offering the failed session for resume.
+   On a runner build that carries plan
+   `2026-11-23-an-operator-finish-from-the-runner-ui-still-fires-the-finished-sessions-implement-ship-net`
+   the finish door also retires the failed session's implement→ship nets
+   itself, before the mark is written, and says so in the body's `nets`
+   object. Whether the running build carries it cannot be read from a body
+   you have not yet received, so the `retire-nets-for-finish.sh` run above
+   still comes first on every build. Read the object for the report: quote
+   `nets.verdict`, every `nets.unretired` entry and a non-null `nets.note`
+   (an unreadable claims list names its cause only there); a `nets.inert` entry whose
+   `why` reads `verdict=withdrawn: already retired` is the script's own withdraw seen again and
+   is harmless, but quote any other `nets.inert` entry, because it is a net
+   this door did not retire. A `200` body with no `nets` is a
+   runner build predating that plan (`absent`); `"verdict": null` beside
+   `nets.skipped` means the door did not try (`skipped (<nets.skipped>)`).
    Whether the runner told coord is decided by `changed` first, then by the
    field it points at; whether coord HAS the finish is decided only by coord's
    own read below the list. Do not infer either from `session.finishSynced`
@@ -338,7 +360,8 @@ Rewound session <task_run_id>:
   files restored: <N>
   files skipped (no snapshot): <M>
   failed session marked finished: yes | n/a (no lifecycle record)
-  implement→ship net: <retire-nets-for-finish.sh last line> | UNKNOWN (task_run_id may not be the harness id) | script absent
+  implement→ship net: <retire-nets-for-finish.sh last line> | UNKNOWN (task_run_id may not be the harness id) | UNKNOWN (retire did not complete: exit <n>) | script absent
+  finish-door nets: <nets.verdict> [unretired: …] [note: …] [inert, not already retired: …] | absent (pre-plan build) | skipped (<nets.skipped>) | n/a (no finish POST 200)
   coord: finished (<coord_session_id>) | NOT confirmed (<what work-status returned>) | UNKNOWN (<why>) | UNKNOWN (no finish POST 200, so no read)
   replay spawned: yes | no
   new session id: <taskRunId from the spawn response, or "—" if --no-replay>

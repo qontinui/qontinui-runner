@@ -41,6 +41,27 @@
 # COUNT); claiming is coord_alert_claim's, a separate tool. Unlisted, it read as
 # a write and its floor-claim-test case (i2) was refused unsent (exit 8).
 #
+# ADDED 2026-12-06 (plan 2026-12-06-devops-coord-revive-classes-coord-query-
+# session-load-as-a-write-so-step-1e-is-refused-every-scheduled-cycle), each
+# traced handler to core at qontinui-coord origin/main 77d95801 with no
+# INSERT / UPDATE / DELETE / ensure_* on the request path:
+#   coord_query_session_load -- dev-ops-steward Step 1e's read; unlisted, it was
+#     refused exit 8 TENANT_UNKNOWN on every scheduled cycle. Its phase67()
+#     doc (mcp/tools.rs:1933-1939) says "Tenant-scoped, SELECT-only"; the
+#     handler (tools.rs:3828-3841) calls session_runs::routes::session_load_view
+#     (routes.rs:1275-1298), which only reads.
+#   coord_list_credential_probe_specs -- handler tools.rs:33464 ->
+#     credential_probes::list_enabled_probe_specs (credential_probes.rs:358-383),
+#     one SELECT.
+#   coord_query_ci_runner_ledger -- mcp/ci_runner_ledger_tools.rs:111-149 ->
+#     resolve_tenant_repo_or_raw (pr_merge/pr_adoption.rs:582-590, a SELECT)
+#     and ledger_body (agent_ci_runner_ledger.rs:504-525, one .query); the
+#     file's writes are below its #[cfg(test)].
+#   coord_query_operator_input_summary -- handler tools.rs:5139 -> summary_core
+#     (operator_input_summary.rs:1081-1083); non-test code issues only .query.
+# Read as reads, a call over a door acting in another tenant answers about THAT
+# tenant, named on the stderr TENANT: line -- what --tenant-ok gave before.
+#
 # Checked and deliberately ABSENT although they read like reads:
 #   coord_agent_registry_effective -- its description says "records nothing",
 #     but the handler first runs agent_registry::ensure_spawn_kind_seeds, a
@@ -146,6 +167,7 @@ coord_explain_worktree
 coord_fleet_dispatch_roles
 coord_gate_inspect
 coord_gate_list
+coord_list_credential_probe_specs
 coord_list_dossiers
 coord_list_worktrees
 coord_memory_get
@@ -158,6 +180,7 @@ coord_pr_status
 coord_project_state
 coord_query_action_expectations
 coord_query_capability_holders
+coord_query_ci_runner_ledger
 coord_query_ci_state
 coord_query_client_telemetry_drift
 coord_query_computers
@@ -172,6 +195,7 @@ coord_query_launch_budget
 coord_query_merge_economics
 coord_query_metric
 coord_query_migration_state
+coord_query_operator_input_summary
 coord_query_outbound_budget
 coord_query_overlord_flow
 coord_query_overlord_passes
@@ -179,6 +203,7 @@ coord_query_release_state
 coord_query_restack_gate
 coord_query_scheduler_trace
 coord_query_schema_object
+coord_query_session_load
 coord_query_train_activity
 coord_query_train_health
 coord_query_twin_fidelity

@@ -59,8 +59,11 @@
 #   same_subject_on_main  a commit on the upstream with the identical subject,
 #                       committed no earlier than a day before the local
 #                       commit's author date. Catches rebase and ff lands.
-#   coord_land_stamp    coord's `merge_commit_sha` for the branch's PR, read from
-#                       GET /pr-merge/prs?include_merged=<hours> on a device JWT
+#   coord_land_stamp    coord's `merge_commit` for the branch's PR, read per PR
+#                       from the `coord_pr_status` card over POST /mcp on a
+#                       device JWT (one head_branch call when GitHub listed no
+#                       PR); GET /pr-merge/prs?include_merged=<hours> is only
+#                       the FALLBACK, when the card read answers without a card
 #                       — the door that sees fast-forward lands GitHub reports
 #                       as CLOSED, mergedAt null. Asked only when the other
 #                       doors did not already prove the land and a closed-
@@ -217,7 +220,7 @@
 #                     branch of that name; pass refs/remotes/origin/<b>). Every
 #                     read judges that one sha.
 #   --repo <o/n>      GitHub slug (default: parsed from `origin`).
-#   --coord-hours N   include_merged window (default: age of the oldest commit
+#   --coord-hours N   the FALLBACK listing's include_merged window (default: age of the oldest commit
 #                     + 48h, capped at $LAND_EVIDENCE_COORD_MAX_HOURS, 720).
 #   --json            one object: {"checkout","branch","ref","tip","upstream",
 #                     "repo","ahead_merge_commits" (null when uncounted),
@@ -1042,59 +1045,192 @@ elif [ "$GH_FAILED" = 0 ] && [ "$CLOSED_UNMERGED" = 0 ]; then
 elif ! resolve_python; then
   COORD_FAILED=1; probe coord failed "no Python 3 interpreter to parse the coord listing"
 else
-  if [ -n "$HOURS_OPT" ]; then hours="$HOURS_OPT"
-  else hours=$(( ( $(date +%s) - _oldest ) / 3600 + 48 )); [ "$hours" -lt 24 ] && hours=24; fi
-  clamped=0; [ "$hours" -gt "$MAX_HOURS" ] && { hours="$MAX_HOURS"; clamped=1; }
   src="$(stage_bearer)"
-  url="$COORD_URL/pr-merge/prs?include_merged=$hours"
-  coord_get() {
+  # The per-PR card read (plan 2026-12-18-land-evidence-coord-land-stamp-read-
+  # times-out-at-the-edge-so-class-2-cannot-prove-old-lands, finding 4dcf1372):
+  # coord's `coord_pr_status` over POST $COORD_URL/mcp, one call per PR number
+  # GitHub listed, or ONE head_branch call when GitHub listed none. It answers in
+  # well under a second for a PR of any age, where the include_merged listing
+  # below scans a window the size of the branch's age and, past ~8-10 days,
+  # times out at the edge (HTTP 524/000) -- measured 2026-12-18: 29 of 30
+  # sampled land_unknown trees of class-2 run b6d0c91a failed on it (coord
+  # finding 0aecb8a1). The listing stays as the FALLBACK, taken only when the
+  # card read answered without a card (a JSON-RPC error, the tool not allowed
+  # to this principal, owner_unproven, no card for that PR), and the fallback
+  # names why in the door's detail.
+  coord_req() { # url, [body file] -> $code, $crc, $TMP/coord.json, $TMP/coord.err
     : > "$TMP/coord.json"
-    local hdr=(); [ -r "$TMP/bearer.hdr" ] && hdr=(-H "@$(np "$TMP/bearer.hdr")")
-    code="$(run_to "$CURL" -sS -o "$(np "$TMP/coord.json")" -w '%{http_code}' --connect-timeout 10 -m "$NET_TIMEOUT" ${hdr[@]+"${hdr[@]}"} "$url" 2>"$TMP/coord.err")"; crc=$?
+    local hdr=() post=(); [ -n "${2:-}" ] && post=(-X POST -H 'Content-Type: application/json' \
+      -H 'Accept: application/json, text/event-stream' --data-binary "@$(np "$2")")
+    [ -r "$TMP/bearer.hdr" ] && hdr=(-H "@$(np "$TMP/bearer.hdr")")   # last -H: the bearer
+    code="$(run_to "$CURL" -sS -o "$(np "$TMP/coord.json")" -w '%{http_code}' --connect-timeout 10 -m "$NET_TIMEOUT" \
+           ${post[@]+"${post[@]}"} ${hdr[@]+"${hdr[@]}"} "$1" 2>"$TMP/coord.err")"; crc=$?
+    case "$1" in file://*) [ "$crc" -eq 0 ] && code=200 ;; esac
   }
-  if [ "$src" = none ]; then
-    _mn="$(cat "$TMP/mint.note" 2>/dev/null)"
-    COORD_FAILED=1; probe coord failed "no usable device JWT (env, ~/.qontinui/coord-device-jwt, bootstrap mint all missed${_mn:+; mint: $_mn})"
-  else
-    coord_get
+  # One authed read with the 401 re-stage: a rejected $COORD_DEVICE_JWT restarts
+  # the cascade one rung down (skip_env) and the read is made once more.
+  coord_read() { # url, [body file]
+    coord_req "$@"
     if [ "$code" = 401 ] && [ "$src" = env ]; then
-      src="$(stage_bearer 1)"; [ "$src" = none ] || coord_get
+      src="$(stage_bearer 1)"; [ "$src" = none ] || coord_req "$@"
     fi
-    case "$url" in file://*) [ "$crc" -eq 0 ] && code=200 ;; esac
-    if [ "$src" = none ]; then
+  }
+  no_bearer() {
+    _mn="$(cat "$TMP/mint.note" 2>/dev/null)"
+    COORD_FAILED=1
+    if [ "${1:-}" = 401 ]; then
       # The env token was rejected and nothing below it yielded a bearer: say
       # so, with the mint's outcome, rather than blaming the 401 on a
       # credential that was never sent.
-      _mn="$(cat "$TMP/mint.note" 2>/dev/null)"
-      COORD_FAILED=1; probe coord failed "coord answered HTTP 401 to \$COORD_DEVICE_JWT, and no usable device JWT stood below it (~/.qontinui/coord-device-jwt, bootstrap mint all missed${_mn:+; mint: $_mn})"
-    elif [ "$code" != 200 ]; then
-      COORD_FAILED=1; probe coord failed "GET /pr-merge/prs?include_merged=$hours answered HTTP ${code:-000} (credential: $src) $(head -1 "$TMP/coord.err" 2>/dev/null | cut -c1-120)"
+      probe coord failed "coord answered HTTP 401 to \$COORD_DEVICE_JWT, and no usable device JWT stood below it (~/.qontinui/coord-device-jwt, bootstrap mint all missed${_mn:+; mint: $_mn})"
     else
-      nums="${PR_NUM[*]+${PR_NUM[*]}}"
-      if "${PY[@]}" -c '
+      probe coord failed "no usable device JWT (env, ~/.qontinui/coord-device-jwt, bootstrap mint all missed${_mn:+; mint: $_mn})"
+    fi
+  }
+  # Attach every row of $TMP/coord.tsv (number, merge commit, close cause,
+  # pr_state, merged_at, land_stamp) and leave the count and summary in _k/_d.
+  attach_rows() {
+    _d=""; _k=0
+    while IFS=$'\x1f' read -r n mc cc ps ma ls; do
+      [ -n "$n" ] || continue; _k=$((_k + 1))
+      # An EARLIER head of this branch landed, not this one: the card nulls the
+      # commit, but the listing keeps serving it beside the label (coord's
+      # query_recently_merged_prs), so drop it here for both doors.
+      [ "$ls" = superseded_head ] && mc=""
+      _d="$_d #$n $ps${mc:+ merge_commit ${mc:0:12}}${cc:+ close_cause $cc}${ls:+ land_stamp $ls};"
+      # Landed, but coord named no commit to test: unread, never a clean NONE.
+      case "$ps/$ls" in merged/*|*/terminal|*/terminal_uncorroborated|*/current_head)
+        if [ -z "$mc" ]; then COORD_FAILED=1; _st=incomplete; _d="$_d (#$n landed, no merge commit served)"; fi ;;
+      esac
+      [ -n "$mc" ] || continue
+      attach_pr_candidate coord_land_stamp "$n" "$mc" "$(pr_base "$n")" "coord pr_state=$ps close_cause=${cc:-null} merged_at=$ma"
+    done < <(tr -d '\r' < "$TMP/coord.tsv" | tr '\t' '\037')   # Windows Python prints CRLF
+  }
+  if [ "$src" = none ]; then
+    no_bearer
+  else
+    _st=ok   # the probe status the rows support, across both attach_rows calls
+    fallback=""; fb_nums=""; carded=""; card_failed=""; : > "$TMP/coord.tsv"
+    if [ "${#PR_NUM[@]}" -gt 0 ]; then card_args=("${PR_NUM[@]}"); else card_args=(""); fi
+    for n in "${card_args[@]}"; do
+      if [ -n "$n" ]; then _what="#$n"; else _what="head $BRANCH"; fi
+      "${PY[@]}" -c '
 import json, sys
-repo, branch, nums = sys.argv[1], sys.argv[2], set(sys.argv[3].split())
+repo, branch, n = sys.argv[1], sys.argv[2], sys.argv[3]
+args = {"repo": repo, "number": int(n)} if n else {"repo": repo, "head_branch": branch}
+print(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                  "params": {"name": "coord_pr_status", "arguments": args}}))
+' "$SLUG" "$BRANCH" "$n" > "$TMP/mcp.req" 2>/dev/null || { card_failed="could not build the coord_pr_status request for $_what"; break; }
+      coord_read "$COORD_URL/mcp" "$TMP/mcp.req"
+      if [ "$src" = none ]; then no_bearer 401; card_failed=bearer; break; fi
+      if [ "$code" != 200 ]; then
+        card_failed="POST /mcp coord_pr_status for $_what answered HTTP ${code:-000} (credential: $src) $(head -1 "$TMP/coord.err" 2>/dev/null | cut -c1-120)"; break
+      fi
+      # Unwrap result.content[0].text; a card (or {cards:[...]}) becomes rows,
+      # anything else is a reason to fall back, printed on stdout (exit 4).
+      "${PY[@]}" -c '
+import json, sys
+n = sys.argv[1]   # the PR number asked for, "" for a head-branch read
+raw = sys.stdin.buffer.read().decode("utf-8", "replace")   # never the locale codec
+if raw.lstrip().startswith(("event:", "data:")):   # an SSE-framed answer
+    data = [l[5:] for l in raw.splitlines() if l.startswith("data:")]
+    raw = data[-1] if data else ""
+def bail(why):
+    print(" ".join(str(why).split())[:200].encode("ascii", "replace").decode()); sys.exit(4)
+try:
+    d = json.loads(raw)
+except ValueError:
+    bail("the /mcp answer did not parse as JSON-RPC")
+if not isinstance(d, dict): bail("the /mcp answer was not a JSON-RPC object")
+if d.get("error") is not None:
+    e = d["error"]
+    bail("JSON-RPC error %s" % ((e.get("message") or e.get("code")) if isinstance(e, dict) else e))
+r = d.get("result")   # envelope-ok: JSON-RPC envelope; an absent result fails the next read and falls back, never a default
+try:
+    text = r["content"][0]["text"]
+except (KeyError, IndexError, TypeError):
+    bail("the /mcp result carried no content[0].text")
+first = text.strip().splitlines()[0] if text.strip() else "empty tool answer"
+code = first.split(":", 1)[0]
+if ":" in first and code and code.islower() and code.replace("_", "").isalnum():
+    bail(code)                       # a typed refusal such as owner_unproven
+try:
+    c = json.loads(text)
+except ValueError:
+    bail(first)
+if not isinstance(c, dict) or (isinstance(r, dict) and r.get("isError")):
+    bail(c.get("error") if isinstance(c, dict) and c.get("error") else "the tool answered an error")
+if c.get("unservable"):
+    bail("unservable card(s) for the head branch: %s" % json.dumps(c["unservable"])[:120])
+cards = c["cards"] if isinstance(c.get("cards"), list) else [c]
+if n and [str(k.get("number")) for k in cards if isinstance(k, dict)] != [n]:
+    bail("the answer was not one card for PR #%s" % n)   # that PR is still unread
+rows = []
+for k in cards:
+    if not isinstance(k, dict) or k.get("number") is None:
+        bail("a card carried no PR number")
+    if "merge_commit" not in k: bail("a card carried no merge_commit field")
+    # merge_commit is null unless the land is THIS head (land_stamp terminal,
+    # terminal_uncorroborated or current_head); a superseded_head land is not
+    # proof this PR landed, so it is never a candidate.
+    rows.append("\t".join(str(v) if v is not None else "" for v in (
+        k.get("number"), k.get("merge_commit"), "n/a", k.get("pr_state"),
+        k.get("merged_at"), k.get("land_stamp"))))
+for row in rows: print(row)
+' "$n" < "$TMP/coord.json" > "$TMP/coord.one" 2>/dev/null
+      case $? in
+        0) cat "$TMP/coord.one" >> "$TMP/coord.tsv"; carded="$carded $n" ;;
+        # No card for THIS PR: the others are still read, and only the PRs
+        # without one go to the window -- a card already read keeps its proof.
+        4) fallback="${fallback:+$fallback; }coord_pr_status $_what: $(head -1 "$TMP/coord.one")"
+           fb_nums="$fb_nums $n" ;;
+        *) card_failed="the coord_pr_status answer for $_what could not be read"; break ;;
+      esac
+    done
+    # A card already read keeps its proof on EVERY arm, a failed later call
+    # included; COORD_FAILED still holds any verdict short of PROVEN at UNKNOWN.
+    if [ "$card_failed" = bearer ]; then attach_rows
+    elif [ -n "$card_failed" ]; then
+      attach_rows
+      _cards=""; [ "$_k" -gt 0 ] && _cards="coord_pr_status (credential: $src): $_k card(s) for $BRANCH:$_d "
+      COORD_FAILED=1; probe coord failed "$_cards$card_failed"
+    elif [ -z "$fallback" ]; then
+      attach_rows
+      probe coord "$_st" "coord_pr_status (credential: $src): $_k card(s) for $BRANCH:${_d:- none}"
+    else
+      attach_rows
+      _cards=""; [ "$_k" -gt 0 ] && _cards="coord_pr_status (credential: $src): $_k card(s) for $BRANCH:$_d "
+      # The window fallback: the only arm that needs a window, so the only arm
+      # that computes or clamps one.
+      if [ -n "$HOURS_OPT" ]; then hours="$HOURS_OPT"
+      else hours=$(( ( $(date +%s) - _oldest ) / 3600 + 48 )); [ "$hours" -lt 24 ] && hours=24; fi
+      clamped=0; [ "$hours" -gt "$MAX_HOURS" ] && { hours="$MAX_HOURS"; clamped=1; }
+      coord_read "$COORD_URL/pr-merge/prs?include_merged=$hours"
+      if [ "$src" = none ]; then no_bearer 401
+      elif [ "$code" != 200 ]; then
+        COORD_FAILED=1; probe coord failed "$_cards$fallback -> include_merged; GET /pr-merge/prs?include_merged=$hours answered HTTP ${code:-000} (credential: $src) $(head -1 "$TMP/coord.err" 2>/dev/null | cut -c1-120)"
+      else
+        if "${PY[@]}" -c '
+import json, sys
+repo, branch, nums, carded = sys.argv[1], sys.argv[2], set(sys.argv[3].split()), set(sys.argv[4].split())
 d = json.load(sys.stdin)
 rows = d.get("prs") if isinstance(d, dict) else d
 if not isinstance(rows, list): sys.exit(3)
 for r in rows:
     if not isinstance(r, dict) or r.get("repo") != repo: continue
+    if str(r.get("pr_number")) in carded: continue      # its card was already read
     if r.get("branch") != branch and str(r.get("pr_number")) not in nums: continue
-    print("\t".join(str(r.get(k) or "") for k in ("pr_number", "merge_commit_sha", "close_cause", "pr_state", "merged_at")))
-' "$SLUG" "$BRANCH" "$nums" < "$TMP/coord.json" > "$TMP/coord.tsv" 2>/dev/null; then
-        _d=""; _k=0
-        while IFS=$'\x1f' read -r n mc cc ps ma; do
-          [ -n "$n" ] || continue; _k=$((_k + 1)); _d="$_d #$n $ps${mc:+ merge_commit ${mc:0:12}}${cc:+ close_cause $cc};"
-          [ -n "$mc" ] || continue
-          attach_pr_candidate coord_land_stamp "$n" "$mc" "$(pr_base "$n")" "coord pr_state=$ps close_cause=${cc:-null} merged_at=$ma"
-        done < <(tr -d '\r' < "$TMP/coord.tsv" | tr '\t' '\037')   # Windows Python prints CRLF
-        if [ "$clamped" = 1 ]; then
-          COORD_FAILED=1; probe coord incomplete "include_merged window clamped to ${hours}h, younger than the oldest commit; $_k row(s):${_d:- none}"
+    print("\t".join(str(r.get(k) or "") for k in ("pr_number", "merge_commit_sha", "close_cause", "pr_state", "merged_at", "land_stamp")))
+' "$SLUG" "$BRANCH" "$fb_nums" "$carded" < "$TMP/coord.json" > "$TMP/coord.tsv" 2>/dev/null; then
+          attach_rows
+          if [ "$clamped" = 1 ]; then
+            COORD_FAILED=1; probe coord incomplete "$_cards$fallback -> include_merged; window clamped to ${hours}h, younger than the oldest commit; $_k row(s):${_d:- none}"
+          else
+            probe coord "$_st" "$_cards$fallback -> include_merged=${hours}h (credential: $src): $_k row(s) for $BRANCH:${_d:- none}"
+          fi
         else
-          probe coord ok "include_merged=${hours}h (credential: $src): $_k row(s) for $BRANCH:${_d:- none}"
+          COORD_FAILED=1; probe coord failed "$_cards$fallback -> include_merged; the coord listing did not parse as {prs:[...]}"
         fi
-      else
-        COORD_FAILED=1; probe coord failed "the coord listing did not parse as {prs:[...]}"
       fi
     fi
   fi

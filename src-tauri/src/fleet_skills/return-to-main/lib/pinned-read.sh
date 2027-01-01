@@ -537,6 +537,13 @@ pin_grep() {
   local root="${1-}" ref="${2-}" pathspec="${3-}" pattern="${4-}"
   shift 4 2>/dev/null || { echo "pinned-read: grep needs <ref> <pathspec> <pattern>" >&2; return "$PIN_RC_UNKNOWN"; }
   local sha n rc
+  # An empty pattern (an unset variable, or only line ends) matches nothing over
+  # stdin, and that would read as a VERIFIED "no match".
+  if [ -z "${pattern//[$'\r\n']/}" ]; then
+    _pin_emit "$ref" "$PIN_UNKNOWN" "$pathspec" "$PIN_STATE_UNKNOWN" "$PIN_UNKNOWN"
+    echo "pinned-read: refusing an empty pattern -- UNKNOWN, not 'no match'" >&2
+    return "$PIN_RC_UNKNOWN"
+  fi
   sha="$(pin_sha "$root" "$ref")" || {
     _pin_emit "$ref" "$PIN_UNKNOWN" "$pathspec" "$PIN_STATE_UNKNOWN" "$PIN_UNKNOWN"
     echo "pinned-read: could not resolve ref '$ref' in '$root' -- UNKNOWN, not MISSING" >&2
@@ -560,7 +567,9 @@ pin_grep() {
   fi
   _pin_emit "$ref" "$sha" "$pathspec" "$PIN_STATE_FOUND" "blob"
   rc=0
-  _pin_git "$root" grep "$@" -e "$pattern" "$sha" -- "$pathspec" || rc=$?
+  # The pattern goes over stdin: as an argument, Git Bash turns one that starts
+  # with a slash into a Windows path, and the search answers "no match".
+  _pin_git "$root" grep "$@" -f - "$sha" -- "$pathspec" <<<"$pattern" || rc=$?
   # git grep's own 0/1; anything past 1 means the search did not complete.
   [ "$rc" -gt 1 ] && rc="$PIN_RC_UNKNOWN"
   return "$rc"

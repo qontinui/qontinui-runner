@@ -310,7 +310,7 @@ WS="$SANDBOX/wsH10"; mkdir -p "$WS"; export STUB_DIR="$SANDBOX/stubH10"; mkdir -
 REF="$(mkrepo "$WS" h10)"; git -C "$WS/h10" remote set-url origin "/srv/git/h10.git"
 run "$WS"
 eq "H10 a non-GitHub origin -> exit 3" 3 "$RC"
-has "H11 ... UNKNOWN, saying why" "not a github.com owner/name" "$OUT"
+has "H11 ... UNKNOWN, saying why" "no github.com owner/name origin" "$OUT"
 
 # --- R: coord answers 401 to the local runner's token -------------------------------
 # (#1543 follow-up) The runner rung is asked first; a 401 at /coord/agent-gates
