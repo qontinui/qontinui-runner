@@ -228,8 +228,9 @@ enum EarlyExit {
 }
 
 /// The result of a pipeline that leaves early: the sums of the recorded agent
-/// traces, and the criteria that passed before it. A session stopped for cost
-/// is traced with 0 tokens and 0 cost, because `BudgetExceeded` carries neither.
+/// traces, and the criteria that passed before it. `BudgetExceeded` carries no
+/// tokens and no cost, so a session stopped for cost is traced with the tokens
+/// `query_iteration_tokens` reads, which is 0 when that read fails.
 fn early_exit_result(
     exit: EarlyExit,
     total_iterations: u32,
@@ -330,9 +331,9 @@ impl PipelineShared {
     }
 }
 
-/// Whether the run was stopped externally. Unlike
-/// `LoopController::is_task_stopped`, a run that is missing or cannot be read
-/// counts as not stopped here.
+/// Whether the run was stopped externally. A run that is missing or cannot be
+/// read counts as not stopped. `LoopController::is_task_stopped` treats a
+/// missing run differently.
 fn run_is_stopped(pg_db: &Arc<crate::database::pg::PgDb>, execution_id: &str) -> bool {
     let task_id = crate::step_executor::get_parent_task_id(execution_id);
     match read_task_run_blocking(pg_db, &task_id) {
