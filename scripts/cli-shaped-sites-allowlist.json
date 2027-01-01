@@ -1202,22 +1202,6 @@
       "reason": "account label of a Claude config dir"
     },
     {
-      "file": "src/components/terminal/sessionReopen.ts",
-      "item": "RESUME_LINE",
-      "pattern": "--resume",
-      "count": 1,
-      "class": "M",
-      "reason": "reads back the resume line the runner rendered for a Claude session; profile.resume argv"
-    },
-    {
-      "file": "src/components/terminal/sessionReopen.ts",
-      "item": "RESUME_LINE",
-      "pattern": "CLAUDE_CONFIG_DIR",
-      "count": 1,
-      "class": "M",
-      "reason": "reads back the resume line the runner rendered for a Claude session; profile config-dir variable"
-    },
-    {
       "file": "src/components/terminal/sessionStateDetector.ts",
       "item": "detectSessionState",
       "pattern": "bypassPermissions",
