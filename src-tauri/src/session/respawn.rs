@@ -63,7 +63,8 @@
 //!    (`<config-dir>/projects/<slug>/<sid>.jsonl`, plus its `<sid>/` directory of
 //!    subagent transcripts, best-effort). Local copy first — reusing
 //!    [`crate::terminal::session_carry::carry_for_respawn`] — then
-//!    coord's warm→cold `?stream=transcript` tier for the cross-machine case.
+//!    coord's `?stream=transcript` archive joined with its warm rows for the
+//!    cross-machine case.
 //!    Neither yielding bytes is a hard failure: `--resume` against a
 //!    non-existent transcript would start an EMPTY conversation wearing the
 //!    old session's id, which is exactly the fabricated-half this plan forbids.
@@ -94,7 +95,6 @@ use base64::Engine;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::coord_sync::drain_body;
 use super::handoff::HandoffError;
 use super::session_lifecycle_store::SessionLifecycleStore;
 use super::SessionRegistry;
@@ -806,14 +806,17 @@ fn local_config_dirs() -> Vec<String> {
     out
 }
 
-/// Fetch the session's transcript stream from coord — warm tier first, then
-/// cold — and write it into the target account's project dir.
+/// Fetch the session's transcript stream from coord and write it into the
+/// target account's project dir.
 ///
-/// This is the same `?stream=transcript` read the console's transcript pane
-/// uses. Warm→cold rather than cold-only because the warm rows are the cheap
-/// answer and a session archived to cold has an empty warm window; whichever
-/// answers first wins, and neither answering is [`RespawnError::NoTranscript`],
-/// never a silent fresh conversation.
+/// Both tiers are read and joined ([`join_tiers`]). Warm alone is not enough:
+/// coord sweeps a closed session's warm rows once they are archived, so a
+/// session that was revived afterwards has a short warm window beside a full
+/// archive. Cold alone is not enough either: an open session's archive can lag
+/// its warm rows, or not exist. No bytes in either tier is
+/// [`RespawnError::NoTranscript`], never a silent fresh conversation. A tier
+/// that could not be READ fails the respawn, because resuming from the other one
+/// alone could silently drop most of the conversation; the pending row replays.
 ///
 /// ⚠️ Coord gates `GET /sessions/:id/output` with the `TenantId` extractor
 /// (an operator bearer), not `FleetPrincipal`, so on a device-JWT-only runner
@@ -828,10 +831,18 @@ async fn materialize_transcript_from_coord(
     working_dir: &str,
     claude_session_id: &str,
 ) -> Result<bool, RespawnError> {
-    let mut bytes = fetch_transcript_tier(http, coord_url, source_session_id, "warm").await;
-    if bytes.is_empty() {
-        bytes = fetch_transcript_tier(http, coord_url, source_session_id, "cold").await;
-    }
+    let (warm, cold) = tokio::join!(
+        fetch_transcript_tier(http, coord_url, source_session_id, "warm"),
+        fetch_transcript_tier(http, coord_url, source_session_id, "cold"),
+    );
+    let (warm, cold) = (warm?, cold?);
+    let (warm_bytes, cold_bytes) = (warm.len(), cold.len());
+    // Off the async worker: the search is linear in bodies of many MiB.
+    let bytes = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+        join_tiers(cold, warm)
+    })
+    .await
+    .map_err(|e| RespawnError::Transcript(format!("transcript join did not complete: {e}")))?;
     if bytes.is_empty() {
         return Ok(false);
     }
@@ -849,21 +860,85 @@ async fn materialize_transcript_from_coord(
     tracing::info!(
         session = %claude_session_id,
         bytes = bytes.len(),
+        warm_bytes,
+        cold_bytes,
         target = %target.display(),
         "session respawn: transcript materialized from coord"
     );
     Ok(true)
 }
 
+/// How many leading warm bytes locate the warm window inside the archive. Long
+/// enough that an accidental match is not a concern: transcript lines carry ids.
+const TIER_ANCHOR_BYTES: usize = 64;
+
+/// The archive followed by whatever warm holds beyond it.
+///
+/// The warm window is always the later one: coord drops its oldest rows first
+/// and archives from it. So either one body contains the other, or the end of
+/// the archive is the start of the warm window, or there is a gap between them
+/// (rows evicted before they were archived, or none at all after a sweep).
+fn join_tiers(cold: Vec<u8>, warm: Vec<u8>) -> Vec<u8> {
+    if cold.is_empty() {
+        return warm;
+    }
+    if warm.is_empty() {
+        return cold;
+    }
+    // The archive starts inside the warm window: warm has all of it.
+    let anchor = &cold[..cold.len().min(TIER_ANCHOR_BYTES)];
+    if cold.len() <= warm.len()
+        && warm
+            .windows(anchor.len())
+            .enumerate()
+            .any(|(at, w)| w == anchor && warm[at..].starts_with(&cold))
+    {
+        return warm;
+    }
+    let anchor = &warm[..warm.len().min(TIER_ANCHOR_BYTES)];
+    let overlap = cold.windows(anchor.len()).enumerate().find_map(|(at, w)| {
+        let tail = &cold[at..];
+        (w == anchor && (tail.starts_with(&warm) || warm.starts_with(tail))).then_some(tail.len())
+    });
+    // An overlap shorter than the anchor counts only as whole lines, since a few
+    // bytes in the middle of a line can match by chance.
+    let overlap = overlap.or_else(|| {
+        (1..anchor.len()).rev().find(|&shared| {
+            let at = cold.len().checked_sub(shared);
+            at.is_some_and(|at| {
+                (at == 0 || cold[at - 1] == b'\n') && cold[at..] == anchor[..shared]
+            })
+        })
+    });
+    let mut out = cold;
+    match overlap {
+        Some(shared) => out.extend_from_slice(warm.get(shared..).unwrap_or_default()),
+        None => {
+            // Chunks split anywhere, so warm may continue the archive's last line.
+            // Only a new record after a cut line needs its own line.
+            if out.last() != Some(&b'\n') && warm.first() == Some(&b'{') {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(&warm);
+        }
+    }
+    out
+}
+
 /// One tier read of `GET /sessions/:id/output?stream=transcript&tier=<tier>`,
-/// chunks concatenated oldest→newest. Any failure logs and yields no bytes —
-/// the caller distinguishes "no bytes" from "resume anyway" by refusing.
+/// chunks concatenated oldest→newest. Empty bytes mean coord answered that the
+/// tier holds nothing, or that it has no cold tier at all; a read that did not
+/// answer is an error, never "nothing there".
 async fn fetch_transcript_tier(
     http: &reqwest::Client,
     coord_url: &str,
     session_id: Uuid,
     tier: &str,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, RespawnError> {
+    let failed = |what: String| {
+        tracing::warn!(tier, session = %session_id, "session respawn: transcript read {what}");
+        RespawnError::Transcript(format!("the {tier} tier read {what}"))
+    };
     let url = format!(
         "{}/sessions/{}/output?stream=transcript&tier={}&limit={}",
         coord_url.trim_end_matches('/'),
@@ -871,31 +946,23 @@ async fn fetch_transcript_tier(
         tier,
         TRANSCRIPT_WARM_LIMIT
     );
-    let resp = match crate::coord_http::coord_get(http, &url).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::debug!(error = %e, tier, "session respawn: transcript fetch failed");
-            return Vec::new();
+    let resp = crate::coord_http::coord_get(http, &url)
+        .send()
+        .await
+        .map_err(|e| failed(format!("failed: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        if tier == "cold" && body.contains("cold_tier_not_configured") {
+            return Ok(Vec::new());
         }
-    };
-    if !resp.status().is_success() {
-        tracing::debug!(
-            status = %resp.status(),
-            tier,
-            session = %session_id,
-            "session respawn: transcript fetch rejected"
-        );
-        drain_body(resp).await;
-        return Vec::new();
+        return Err(failed(format!("was rejected: {status}")));
     }
-    let body: serde_json::Value = match resp.json().await {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::debug!(error = %e, tier, "session respawn: transcript decode failed");
-            return Vec::new();
-        }
-    };
-    transcript_bytes_from_output_body(&body)
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| failed(format!("did not decode: {e}")))?;
+    Ok(transcript_bytes_from_output_body(&body))
 }
 
 /// Pure decode of coord's `GET /sessions/:id/output` envelope into raw stream
@@ -2671,6 +2738,168 @@ mod tests {
     }
 }
 
+/// Which tier's transcript a respawn resumes from.
+#[cfg(test)]
+mod transcript_tier_tests {
+    use super::*;
+    use base64::Engine as _;
+    use std::collections::HashMap;
+
+    /// A tier whose read answers 500.
+    const BROKEN: &str = "BROKEN";
+
+    /// A coord that answers each tier from `(warm, cold)`; `None` is the 503 an
+    /// unconfigured cold tier gives.
+    async fn serve(warm: Option<&'static str>, cold: Option<&'static str>) -> String {
+        use axum::extract::Query;
+        use axum::http::StatusCode;
+        let app = axum::Router::new().route(
+            "/sessions/{id}/output",
+            axum::routing::get(move |Query(q): Query<HashMap<String, String>>| async move {
+                let body = match q.get("tier").map(String::as_str) {
+                    Some("warm") => warm,
+                    Some("cold") => cold,
+                    other => panic!("unexpected tier {other:?}"),
+                };
+                match body {
+                    None => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(serde_json::json!({"error": "cold_tier_not_configured"})),
+                    ),
+                    Some(BROKEN) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({})),
+                    ),
+                    Some(text) => {
+                        let chunks: Vec<_> = (!text.is_empty())
+                            .then(|| {
+                                serde_json::json!({
+                                    "chunk_offset": 0,
+                                    "payload_b64":
+                                        base64::engine::general_purpose::STANDARD.encode(text),
+                                })
+                            })
+                            .into_iter()
+                            .collect();
+                        (
+                            StatusCode::OK,
+                            axum::Json(serde_json::json!({ "chunks": chunks })),
+                        )
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    /// The transcript file a respawn writes, or `None` when it found none.
+    async fn materialized(
+        warm: Option<&'static str>,
+        cold: Option<&'static str>,
+    ) -> Result<Option<String>, RespawnError> {
+        let _amb = crate::test_env::isolated_ambient();
+        let base = serve(warm, cold).await;
+        let dir = tempfile::tempdir().unwrap();
+        let config_dir = dir.path().to_str().unwrap();
+        let sid = "33333333-3333-4333-8333-333333333333";
+        let found = materialize_transcript_from_coord(
+            &qontinui_runner_lib::outbound_net::client(),
+            &base,
+            Uuid::new_v4(),
+            config_dir,
+            "/work/dir",
+            sid,
+        )
+        .await;
+        let path =
+            crate::terminal::transcript::session_transcript_path(dir.path(), "/work/dir", sid);
+        let text = std::fs::read_to_string(path).ok();
+        assert_eq!(matches!(found, Ok(true)), text.is_some());
+        found.map(|_| text)
+    }
+
+    async fn resumed(warm: Option<&'static str>, cold: Option<&'static str>) -> Option<String> {
+        materialized(warm, cold).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_revived_session_resumes_from_its_archive_not_its_short_warm_window() {
+        let got = resumed(Some("new\n"), Some("old\nolder\nnew\n")).await;
+        assert_eq!(got.as_deref(), Some("old\nolder\nnew\n"));
+    }
+
+    #[tokio::test]
+    async fn turns_the_archive_does_not_hold_yet_are_kept() {
+        let got = resumed(Some("newest\n"), Some("old\nolder\noldest\n")).await;
+        assert_eq!(got.as_deref(), Some("old\nolder\noldest\nnewest\n"));
+        // The two windows overlap: the shared lines are written once.
+        let got = resumed(Some("b\nc\nd\n"), Some("a\nb\nc\n")).await;
+        assert_eq!(got.as_deref(), Some("a\nb\nc\nd\n"));
+    }
+
+    #[test]
+    fn tiers_that_overlap_by_more_than_the_anchor_share_those_bytes_once() {
+        let line = |n: usize| format!("{{\"uuid\":\"{n:040}\"}}\n");
+        let lines = |r: std::ops::Range<usize>| r.map(line).collect::<String>().into_bytes();
+        // On a line boundary, and with both windows cut inside a line.
+        assert_eq!(join_tiers(lines(0..6), lines(3..9)), lines(0..9));
+        let all = lines(0..9);
+        let joined = join_tiers(all[..300].to_vec(), all[170..].to_vec());
+        assert_eq!(joined, all);
+    }
+
+    #[test]
+    fn warm_that_continues_the_archives_last_line_keeps_the_line_whole() {
+        let join = |cold: &str, warm: &str| {
+            String::from_utf8(join_tiers(cold.into(), warm.into())).unwrap()
+        };
+        assert_eq!(
+            join("{\"a\":1}\n{\"b\":", "22}\n"),
+            "{\"a\":1}\n{\"b\":22}\n"
+        );
+        // The byte the two sides happen to share is not an overlap.
+        assert_eq!(join("{\"b\":2", "2}\n"), "{\"b\":22}\n");
+        // A cut line followed by a new record does not swallow the record.
+        assert_eq!(
+            join("{\"a\":1}\n{\"b\":", "{\"c\":3}\n"),
+            "{\"a\":1}\n{\"b\":\n{\"c\":3}\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_swept_session_resumes_from_its_archive() {
+        let got = resumed(Some(""), Some("archived\n")).await;
+        assert_eq!(got.as_deref(), Some("archived\n"));
+    }
+
+    #[tokio::test]
+    async fn warm_is_used_when_it_holds_all_of_the_archive_or_there_is_none() {
+        let got = resumed(Some("one\ntwo\n"), Some("one\n")).await;
+        assert_eq!(got.as_deref(), Some("one\ntwo\n"));
+        let got = resumed(Some("one\n"), None).await;
+        assert_eq!(got.as_deref(), Some("one\n"));
+    }
+
+    #[tokio::test]
+    async fn no_tier_holding_anything_writes_nothing() {
+        assert_eq!(resumed(Some(""), None).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_tier_that_cannot_be_read_fails_the_respawn() {
+        for (warm, cold, tier) in [("new\n", BROKEN, "cold"), (BROKEN, "old\n", "warm")] {
+            let got = materialized(Some(warm), Some(cold)).await;
+            assert!(
+                matches!(&got, Err(RespawnError::Transcript(m)) if m.contains(tier)),
+                "{got:?}"
+            );
+        }
+    }
+}
+
 /// The transcript fetch reads a rejection's body to the end (lifecycle plan
 /// Phase 85) — fails if that drain is removed.
 #[cfg(test)]
@@ -2682,14 +2911,14 @@ mod drain_tests {
     async fn transcript_fetch_rejection_reads_the_body() {
         let _amb = crate::test_env::isolated_ambient();
         let probe = DrainProbe::spawn(500).await;
-        let bytes = fetch_transcript_tier(
+        let got = fetch_transcript_tier(
             &qontinui_runner_lib::outbound_net::client(),
             &probe.base,
             Uuid::new_v4(),
             "warm",
         )
         .await;
-        assert!(bytes.is_empty());
+        assert!(got.is_err());
         probe.assert_all_drained().await;
     }
 }
