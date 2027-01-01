@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 use crate::api_config::get_api_base_url;
 use crate::auth::AuthManager;
 use crate::database::pg::workflows::{content_differs, WebWorkflowApplied};
-use crate::database::pg::PgDb;
+use crate::database::pg::{parse_workflow_id, PgDb};
 use crate::str_utils::truncate_str;
 use crate::unified_workflows::{UnifiedWorkflow, FIELDS_WITHOUT_A_COLUMN};
 
@@ -53,6 +53,8 @@ pub enum SignIn {
 pub enum WebWorkflowError {
     SignedOut,
     CredentialUnreadable,
+    /// The id is not a workflow id, so nothing was asked.
+    InvalidId(String),
     /// No answer arrived.
     Network(String),
     /// Web answered with this HTTP status.
@@ -69,6 +71,7 @@ impl std::fmt::Display for WebWorkflowError {
         match self {
             Self::SignedOut => write!(f, "not signed in"),
             Self::CredentialUnreadable => write!(f, "the stored sign-in could not be read"),
+            Self::InvalidId(e) => f.write_str(e),
             Self::Network(e) => write!(f, "web could not be reached: {e}"),
             Self::Status { status, body } if body.is_empty() => {
                 write!(f, "web answered {status}")
@@ -191,8 +194,10 @@ impl WebBackendWorkflowClient {
         parse_web_workflow(self.fetch_json(id).await?).map_err(WebWorkflowError::Parse)
     }
 
-    /// Fetch a single workflow as web sends it.
+    /// Fetch a single workflow as web sends it. `id` can come from a request's
+    /// path: one with `../` in it would take the user's bearer to another route.
     async fn fetch_json(&self, id: &str) -> Result<Value, WebWorkflowError> {
+        let id = parse_workflow_id(id).map_err(WebWorkflowError::InvalidId)?;
         let body = self
             .send(reqwest::Method::GET, &format!("/{id}"), None)
             .await?;
@@ -1382,6 +1387,19 @@ mod tests {
         assert_eq!(local(&db, ID_A).await.generated_by_task_run_id, None);
         sync_with(&db, &client).await.unwrap();
         assert_eq!(local_ids(&db).await, [ID_A, ID_B]);
+    }
+
+    #[tokio::test]
+    async fn an_id_that_is_no_workflow_id_is_not_asked_of_web() {
+        let (db, web, client) = setup().await;
+        for id in ["../users/me", "", "not-an-id"] {
+            let answer = fetch_and_store_workflow(&db, &client, id).await;
+            assert!(
+                matches!(answer, Err(WebWorkflowError::InvalidId(_))),
+                "{id:?}: {answer:?}"
+            );
+        }
+        assert!(web.bearers.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
