@@ -936,7 +936,7 @@ fn masked(file: &str, src: &str, structure: Structure) -> Prepared {
 /// It lexes line and nested block comments, plain, byte and C strings with
 /// their escapes, raw strings with any number of `#`, and char literals as
 /// distinct from lifetimes and labels.
-fn blank_literals_and_comments(src: &str) -> String {
+pub(crate) fn blank_literals_and_comments(src: &str) -> String {
     let b = src.as_bytes();
     let at = |i: usize| b.get(i).copied().unwrap_or(0);
     let is_ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';

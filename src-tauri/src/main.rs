@@ -4748,7 +4748,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     let rt_handle = tauri::async_runtime::handle().inner().clone();
                     lifecycle_store.attach_close_observer(move |csid| {
                         if let Some(r) = reg.upgrade() {
-                            r.close_session(csid);
+                            r.close_session_of_record(csid);
                         }
                         mcp::session_compliance::finalize_on_close(csid, &store);
                         let report =
@@ -5135,6 +5135,10 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         ),
                     );
                     lifecycle_store.attach_run_record_emitter(run_record_emitter.clone());
+                    // Boot sweep: the ends a previous process wrote down with a
+                    // close and stopped before it could queue them, and those
+                    // this start owed before an emitter was attached.
+                    lifecycle_store.send_owed_ends();
                     ai_coord_registrar.attach_run_record_emitter(run_record_emitter.clone());
                     // Boot sweep: agentic runs the previous process left open
                     // ended when it stopped (`runner-stopped`, at their last
@@ -5278,8 +5282,14 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // freshness proof.
                         poll_lifecycle_store.snapshot_heartbeat();
                         // Run ledger: the agentic plane's liveness merge, on
-                        // the same tick (bounded by its own 30-min cadence).
-                        session::run_record_emitter::agentic_liveness_tick();
+                        // the same tick (bounded by its own 30-min cadence),
+                        // and the run ends the outbox refused. Both write files.
+                        let ends_store = poll_lifecycle_store.clone();
+                        let _ = spawn_blocking_tracked(move || {
+                            session::run_record_emitter::agentic_liveness_tick();
+                            ends_store.send_owed_ends();
+                        })
+                        .await;
 
                         // Session-identity reporter (plan
                         // 2026-10-19-session-lookup-by-name-shows-claude-account-in-web,

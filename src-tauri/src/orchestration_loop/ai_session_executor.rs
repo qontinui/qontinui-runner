@@ -830,8 +830,8 @@ pub async fn dispatch_subtask(
                 gate_consuming_device_id: None,
                 gate_bound_boot_ms: None,
                 pane_native_terminal: None,
-                // Run ledger: the worker's launch facts ride its record too, so
-                // a later confirmation (and the store's own run) carries them.
+                // The worker's launch facts ride its record too. Its run is the
+                // headless ledger's: a Structured record opens none.
                 spawn: Some(worker_spawn_facts()),
                 run: Default::default(),
                 gate_dispatched_at: None,
@@ -864,14 +864,11 @@ pub async fn dispatch_subtask(
                 &format!("orchestration worker {} (run {})", subtask.task_id, run_id),
                 subtask.repo.clone(),
                 Some(std::path::Path::new(&working_dir)),
-                // Run ledger facts (plan 2026-10-23-session-duration-…,
-                // Phase 4): orchestration-loop fan-out.
-                Some(worker_spawn_facts()),
             )
             .await;
-        // The worker went live before this registration opened its run, so an
-        // exit in between found no run to end.
-        crate::session::run_record_emitter::agentic_opened_after_launch(&worker_id, || {
+        // Run ledger (plan 2026-10-23-session-duration-…, Phase 4):
+        // orchestration-loop fan-out. The worker is live already.
+        registrar.open_launched_run(&worker_id, worker_spawn_facts(), || {
             live_sessions.holds_live_session(&worker_id)
         });
     } else {

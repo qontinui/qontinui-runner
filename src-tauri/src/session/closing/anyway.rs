@@ -14,6 +14,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::Utc;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 use tauri::AppHandle;
 use tokio::time::{sleep, Instant};
@@ -27,6 +28,7 @@ use super::{pass, state, tabs, Here};
 use crate::commands::terminal::record_close_for;
 use crate::mcp::remote_terminal::end_slots;
 use crate::session::in_flight::SessionInFlight;
+use crate::session::session_lifecycle_store::run_ends::{RunEndHold, TabEnd};
 use crate::session::session_lifecycle_store::{
     CloseOutcome, SessionLifecycleStore, TerminalSessionRecord, CLOSE_REASON_EXPLICIT,
 };
@@ -196,6 +198,10 @@ pub(crate) async fn end_by_order(
 }
 
 /// End the tab `id` with the session it belongs to, if it belongs to one.
+///
+/// Run it in a task of its own, as both its doors do. Dropped while it writes that
+/// the session was closed on purpose, it would give up the hold on the run's end
+/// before that write is through.
 async fn end_with_its_session(
     manager: &Arc<TerminalManager>,
     store: &Arc<SessionLifecycleStore>,
@@ -220,21 +226,26 @@ async fn end_with_its_session(
     if runs_another(&pane, session).await {
         return Answer::Refused(Refusal::SessionChanged);
     }
-    let before = session.and_then(|session| store.get(session));
+    let run = session.map(|session| RunHeld::of(manager, store, id, session, order));
     if order == Order::Anyway {
         // Before anything ends, as with the X: a runner that stops in between does
         // not bring the session back.
         if let Err(refusal) = write_on_purpose(manager, store, id, session).await {
+            if let Some(run) = run {
+                run.settle(None).await;
+            }
             return Answer::Refused(refusal);
         }
     }
     let answer = end_the_tab(manager, &pane, id, order).await;
-    if answer.tab_is_gone() {
+    let gone = answer.tab_is_gone().then(|| Utc::now().timestamp_millis());
+    if gone.is_some() {
         // `/exit` alone may be refused, so there it is written only now. And while
         // Claude Code still ran, something may have opened the record again.
         let _ = write_on_purpose(manager, store, id, session).await;
-    } else if order == Order::Anyway {
-        open_again(store, before).await;
+    }
+    if let Some(run) = run {
+        run.settle(gone).await;
     }
     answer
 }
@@ -255,15 +266,74 @@ async fn runs_another(pane: &TerminalSession, session: Option<&str>) -> bool {
     }
 }
 
-/// The tab did not go, so the next start has to bring its session back. `before`:
-/// its record before the end was written on it.
-async fn open_again(store: &Arc<SessionLifecycleStore>, before: Option<TerminalSessionRecord>) {
-    let Some(before) = before.filter(tabs::is_open) else {
-        return;
-    };
-    let store = store.clone();
-    if let Err(e) = spawn_blocking_tracked(move || store.record_open(before)).await {
-        warn!(error = %e, "closing: the record of a session that goes on was not opened again");
+/// The end of a session's run, held from before the order writes anything until it
+/// is known what became of the tab. So the run ends once, when it really ended,
+/// or not at all.
+struct RunHeld {
+    store: Arc<SessionLifecycleStore>,
+    manager: Arc<TerminalManager>,
+    id: String,
+    /// The session's record, where the order may close it before the tab is gone:
+    /// the next start has to bring the session back if the tab does not go.
+    before: Option<TerminalSessionRecord>,
+    /// `None` once it is settled.
+    hold: Option<RunEndHold>,
+}
+
+impl RunHeld {
+    fn of(
+        manager: &Arc<TerminalManager>,
+        store: &Arc<SessionLifecycleStore>,
+        id: &str,
+        session: &str,
+        order: Order,
+    ) -> Self {
+        let hold = store.hold_run_end(session, id);
+        let before = (order == Order::Anyway)
+            .then(|| store.get(&hold.session).filter(tabs::is_open))
+            .flatten();
+        RunHeld {
+            store: store.clone(),
+            manager: manager.clone(),
+            id: id.to_string(),
+            before,
+            hold: Some(hold),
+        }
+    }
+
+    /// `gone`: since when the tab is; `None` while it is there.
+    fn ending(&mut self, gone: Option<i64>) -> Option<impl FnOnce() + Send + 'static> {
+        let hold = self.hold.take()?;
+        let store = self.store.clone();
+        let tab = match gone {
+            Some(at) => TabEnd::Gone { at },
+            None => TabEnd::Stays {
+                reopen: self.before.take().map(Box::new),
+            },
+        };
+        Some(move || store.settle_run_end(hold, tab))
+    }
+
+    async fn settle(mut self, gone: Option<i64>) {
+        if let Some(end) = self.ending(gone) {
+            if let Err(e) = spawn_blocking_tracked(end).await {
+                warn!(error = %e, "closing: what became of a session's run was not written down");
+            }
+        }
+    }
+}
+
+/// The order was given up half-way. What became of the tab decides here, too; on a
+/// thread of its own, because that writes files.
+impl Drop for RunHeld {
+    fn drop(&mut self) {
+        if self.hold.is_none() {
+            return;
+        }
+        let gone = self.manager.get(&self.id).is_none();
+        if let Some(end) = self.ending(gone.then(|| Utc::now().timestamp_millis())) {
+            std::thread::spawn(end);
+        }
     }
 }
 

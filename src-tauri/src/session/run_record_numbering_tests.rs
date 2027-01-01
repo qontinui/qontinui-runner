@@ -10,7 +10,7 @@ use serde_json::json;
 
 use super::local_store::OutboxWriter;
 use super::run_record_emitter::tests::{bodies, emitter, events, rec, SID};
-use super::run_record_emitter::{AgenticRunLedger, RunRecordEmitter, SpawnFacts};
+use super::run_record_emitter::{AgenticLaunch, AgenticRunLedger, RunRecordEmitter, SpawnFacts};
 use super::run_seq_counter::RunSeqCounter;
 use super::session_lifecycle_store::{SessionLane, SessionLifecycleStore, TerminalSessionRecord};
 use crate::coord_drain_state::SpawnOrigin;
@@ -177,7 +177,9 @@ fn a_boot_raises_the_counter_by_the_rows_too() {
     let counter = Arc::new(RunSeqCounter::in_memory());
     let ledger = AgenticRunLedger::open(None, counter.clone());
     let _store = SessionLifecycleStore::open_with_counter(&rows, counter).unwrap();
-    let (_, next) = ledger.open_run(SID, 1, 1, None, None);
+    let next = ledger
+        .open_run(SID, 1, 1, AgenticLaunch::default(), |_| true)
+        .unwrap();
     assert_eq!(next.seq, 2);
 }
 
@@ -317,7 +319,13 @@ fn a_damaged_agentic_ledger_is_set_aside_and_the_numbers_go_on() {
     let ledger = AgenticRunLedger::open(Some(path.clone()), counter);
     assert!(ledger.get(SID).is_none());
     let now = Utc::now().timestamp_millis();
-    assert_eq!(ledger.open_run(SID, now, now, None, None).1.seq, 3);
+    assert_eq!(
+        ledger
+            .open_run(SID, now, now, AgenticLaunch::default(), |_| true)
+            .unwrap()
+            .seq,
+        3
+    );
 
     let aside = set_aside_in(dir.path());
     assert_eq!(aside.len(), 1);
@@ -334,6 +342,19 @@ fn a_ledger_that_cannot_be_written_keeps_counting() {
     std::fs::write(&file, "x").unwrap();
     let (ledger, _) = open_ledger(&file.join("nested.json"));
     let now = Utc::now().timestamp_millis();
-    assert_eq!(ledger.open_run(SID, now, now, None, None).1.seq, 1);
-    assert_eq!(ledger.open_run(SID, now, now, None, None).1.seq, 2);
+    assert_eq!(
+        ledger
+            .open_run(SID, now, now, AgenticLaunch::default(), |_| true)
+            .unwrap()
+            .seq,
+        1
+    );
+    ledger.close_run(SID, now, None, |_| true);
+    assert_eq!(
+        ledger
+            .open_run(SID, now, now, AgenticLaunch::default(), |_| true)
+            .unwrap()
+            .seq,
+        2
+    );
 }

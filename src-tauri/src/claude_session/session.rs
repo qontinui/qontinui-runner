@@ -1481,45 +1481,49 @@ impl ClaudeSession {
             // (`SessionManager::register` refused the attempt, and its CLI
             // exited here). A restart in place registers its successor after
             // this exit, so the run ends here and the successor opens the next
-            // one (`agentic_successor_registered`). A promotion to a worktree
-            // does not wait for this exit: its successor may register between
-            // the read and the end below, find the run still open and open
-            // none, so the holder is read again after the end. This session's
-            // own state is
-            // Closed by now, so it never counts as its own holder.
+            // one. A promotion to a worktree does not wait for this exit: see
+            // `end_run_of_exited`. This session's own state is Closed by now,
+            // so it never counts as its own holder.
             let holder_live = || {
                 use tauri::Manager;
                 app_handle_for_waiter
                     .try_state::<Arc<crate::claude_session::SessionManager>>()
                     .is_some_and(|sm| sm.holds_live_session(&session_id_for_waiter))
             };
-            if holder_live() {
+            let ended = end_run_of_exited(
+                holder_live,
+                || {
+                    crate::session::run_record_emitter::agentic_process_exited(
+                        &session_id_for_waiter,
+                    )
+                },
+                || {
+                    crate::session::run_record_emitter::agentic_successor_registered(
+                        &session_id_for_waiter,
+                        holder_live,
+                    )
+                },
+            );
+            if !ended {
                 info!(
                     "Session {} process exited; another live session holds its task run id, \
                      so the run stays open",
                     session_id_for_waiter
                 );
-            } else {
-                crate::session::run_record_emitter::agentic_process_exited(&session_id_for_waiter);
-                if holder_live() {
-                    crate::session::run_record_emitter::agentic_successor_registered(
-                        &session_id_for_waiter,
-                        holder_live,
-                    );
-                }
             }
 
             // Review notes sent into this worker are never confirmed from a
-            // transcript (worker transcripts are not tailed); with the process
-            // gone they can no longer arrive, so settle them `unknown` — unless
-            // a live session already holds the id (see above: the session
-            // a refused duplicate resume found). A restart in place registers
-            // its successor only later, so its notes settle here too.
-            // Fire-and-forget.
-            crate::mcp::session_review::settle_on_task_run_end(
-                app_handle_for_waiter.clone(),
-                session_id_for_waiter.clone(),
-            );
+            // transcript (worker transcripts are not tailed). When this thread
+            // is done, recovery included, settle them `unknown`, unless a live
+            // session holds the id by then: the successor of a restart that
+            // worked, or the session a refused duplicate resume found. Such a
+            // session can still be given them. Fire-and-forget.
+            let _settle_notes = AtEnd::new(|| {
+                crate::mcp::session_review::settle_on_task_run_end(
+                    app_handle_for_waiter.clone(),
+                    session_id_for_waiter.clone(),
+                )
+            });
 
             // Phase 1b — terminal coord agent_logs milestone + final flush.
             // No-op unless the emitter was built (gate ON). Done before any
@@ -2571,11 +2575,18 @@ impl ClaudeSession {
         // the dead instance is STILL what is registered — and only THEN send
         // the replay. The spawn above waits up to a minute for `initialize`;
         // an operator who closed the session in that time must neither find
-        // it resurrected nor have it run one more turn.
+        // it resurrected nor have it run one more turn. The dead process's
+        // exit ended the session's run; this one is the next, and it is open
+        // before its first turn.
         commit_restart(
             || {
                 sm.replace_if(session_id, new_session.clone(), |current| {
                     current.is_instance(dead_instance)
+                })
+            },
+            || {
+                crate::session::run_record_emitter::agentic_successor_registered(session_id, || {
+                    sm.holds_live_session(session_id)
                 })
             },
             || {
@@ -2589,11 +2600,6 @@ impl ClaudeSession {
                 let _ = new_session.close();
             },
         )?;
-
-        // The dead process's exit ended the session's run; this one is the next.
-        crate::session::run_record_emitter::agentic_successor_registered(session_id, || {
-            sm.holds_live_session(session_id)
-        });
 
         // The notice first, the state last: a client that takes output as an
         // answer in progress stays busy on any text that follows `ready`.
@@ -2794,17 +2800,55 @@ fn rotate_if_still_wanted<T>(
     }
 }
 
-/// The ordering of a restart's commit: `register` (the CAS) first; `replay`
-/// runs only when it succeeded, `abandon` (close the replacement) when it did
+/// A session's process exited: end its run through `end`, unless another live
+/// session holds the id. A successor that registered between that read and the
+/// end found the run still open and opened none, so the holder is read again
+/// after the end, and `successor` opens its run. Returns whether the run ended.
+fn end_run_of_exited(
+    holder_live: impl Fn() -> bool,
+    end: impl FnOnce(),
+    successor: impl FnOnce(),
+) -> bool {
+    if holder_live() {
+        return false;
+    }
+    end();
+    if holder_live() {
+        successor();
+    }
+    true
+}
+
+/// Runs its closure when it goes out of scope, a panic included.
+struct AtEnd<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> AtEnd<F> {
+    fn new(run: F) -> Self {
+        Self(Some(run))
+    }
+}
+
+impl<F: FnOnce()> Drop for AtEnd<F> {
+    fn drop(&mut self) {
+        if let Some(run) = self.0.take() {
+            run();
+        }
+    }
+}
+
+/// The ordering of a restart's commit: `register` (the CAS) first; `open_run`
+/// and then `replay` run only when it succeeded, `abandon` (close the replacement) when it did
 /// not. Replaying before the CAS let a session closed during the restart
 /// spawn run one more turn (review round 2, M2-residual).
 fn commit_restart(
     register: impl FnOnce() -> Result<(), String>,
+    open_run: impl FnOnce(),
     replay: impl FnOnce(),
     abandon: impl FnOnce(),
 ) -> Result<(), String> {
     match register() {
         Ok(()) => {
+            open_run();
             replay();
             Ok(())
         }
@@ -2969,6 +3013,7 @@ mod tests {
                 log.borrow_mut().push("cas");
                 Err("closed".into())
             },
+            || log.borrow_mut().push("open run"),
             || log.borrow_mut().push("replay"),
             || log.borrow_mut().push("abandon"),
         );
@@ -2985,11 +3030,93 @@ mod tests {
                 log.borrow_mut().push("cas");
                 Ok(())
             },
+            || log.borrow_mut().push("open run"),
             || log.borrow_mut().push("replay"),
             || log.borrow_mut().push("abandon"),
         )
         .unwrap();
-        assert_eq!(*log.borrow(), vec!["cas", "replay"]);
+        assert_eq!(*log.borrow(), vec!["cas", "open run", "replay"]);
+    }
+
+    /// What the waiter does with the run, by what its reads of the holder say.
+    #[test]
+    fn the_waiter_ends_the_run_unless_held_and_opens_a_late_successors() {
+        use std::cell::{Cell, RefCell};
+        for (reads, ended, did) in [
+            ([false, false], true, vec!["end"]),
+            ([true, true], false, vec![]),
+            ([false, true], true, vec!["end", "successor"]),
+        ] {
+            let log = RefCell::new(Vec::new());
+            let asked = Cell::new(0);
+            let answer = super::end_run_of_exited(
+                || reads[asked.replace(asked.get() + 1)],
+                || log.borrow_mut().push("end"),
+                || log.borrow_mut().push("successor"),
+            );
+            assert_eq!(answer, ended, "{reads:?}");
+            assert_eq!(*log.borrow(), did, "{reads:?}");
+        }
+    }
+
+    /// The calls that open a successor's run, and the two that settle a
+    /// worker's notes and order a restart, are where they are needed.
+    #[test]
+    fn the_waiter_and_the_promotion_open_the_successors_run() {
+        let code = |src: &'static str| -> String {
+            src.split("\nmod tests {")
+                .next()
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .flat_map(str::split_whitespace)
+                .collect()
+        };
+        let session = code(include_str!("session.rs"));
+        let waiter = session
+            .split_once("letended=end_run_of_exited(")
+            .expect("the waiter settles the run")
+            .1;
+        let recovery = waiter.find("failure_recovery::report_then(").unwrap();
+        let before_recovery = waiter.get(..recovery).unwrap();
+        for call in [
+            "agentic_process_exited(&session_id_for_waiter",
+            "agentic_successor_registered(&session_id_for_waiter,holder_live",
+            "let_settle_notes=AtEnd::new(||{crate::mcp::session_review::settle_on_task_run_end(",
+        ] {
+            assert!(before_recovery.contains(call), "the waiter: {call}");
+        }
+        let promotion = code(include_str!("../mcp/ai_session.rs"));
+        assert!(promotion.contains(
+            "agentic_successor_registered(session_id,||{session_manager.holds_live_session(session_id)"
+        ));
+    }
+
+    /// The notes of a worker that ended are settled once its recovery is over,
+    /// and by what that left behind.
+    #[test]
+    fn a_workers_notes_are_judged_after_its_recovery() {
+        use crate::mcp::session_review::task_run_end_settles;
+        use std::cell::{Cell, RefCell};
+        type Recovery = (&'static str, fn(&Cell<bool>), bool);
+        let recoveries: [Recovery; 5] = [
+            ("a restart that works", |live| live.set(true), false),
+            ("one that is declined or fails", |_| {}, true),
+            ("one whose successor dies too", |l| l.set(false), true),
+            ("a recovery that panics", |_| panic!("recovery"), true),
+            ("a deliberate close", |_| {}, true),
+        ];
+        for (name, recover, settles) in recoveries {
+            let live = Cell::new(false);
+            let settled = RefCell::new(Vec::new());
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _settle = super::AtEnd::new(|| {
+                    settled.borrow_mut().push(task_run_end_settles(live.get()));
+                });
+                recover(&live);
+            }));
+            assert_eq!(*settled.borrow(), vec![settles], "{name}");
+        }
     }
 
     #[test]
