@@ -809,7 +809,7 @@ async fn resolve_live_session(
 /// Everything short of that proof counts as running, because "exited" starts a
 /// second session: a look that failed, a tab without a local process, another
 /// program left in the tab, a tab so new that its `claude` may still be coming
-/// up, and a shell somebody typed in a moment ago.
+/// up, and a shell a person typed in a moment ago.
 async fn probe_agent_in_tab(
     tab: &crate::terminal::session::TerminalSession,
     rec: &LoopingAgentRecord,
@@ -831,7 +831,8 @@ async fn probe_agent_in_tab(
     let holds = pane_holds(pid).await;
     // Read after the look, which takes a while.
     let typed_lately = tab
-        .last_input_at_ms()
+        .persons_use()
+        .last_used()
         .is_some_and(|at| now_ms.saturating_sub(at) < SHELL_IN_USE_MS);
     match holds {
         Ok(PaneHolds::NoClaude { program: None }) if !typed_lately => TabProbe::Exited,
@@ -839,7 +840,7 @@ async fn probe_agent_in_tab(
     }
 }
 
-/// How long after the last input a bare shell still counts as in use.
+/// How long after a person's last input a bare shell still counts as in use.
 const SHELL_IN_USE_MS: i64 = 5 * 60 * 1000;
 
 /// Is the tab found exited at the start of the tick still so? The tick has
@@ -3944,7 +3945,7 @@ mod liveness_glue_tests {
     #[tokio::test]
     async fn a_tab_has_exited_only_when_a_look_past_the_grace_finds_a_bare_shell() {
         use crate::terminal::session::tests::{
-            bare_shell_pane, idle_claude_pane_with_child, input_was_at, shell_pane_with,
+            bare_shell_pane, idle_claude_pane_with_child, shell_pane_with,
         };
         let mut rec = record_on("term-x");
         let spawned = 1_000_000;
@@ -3977,10 +3978,30 @@ mod liveness_glue_tests {
             (past - SHELL_IN_USE_MS, TabProbe::Exited),
         ] {
             let pane = shell_pane_with(&[]);
-            input_was_at(&pane.session, typed);
+            pane.session.persons_use().used(typed);
             let now = probe_agent_in_tab(&pane.session, &rec, past).await;
             assert_eq!(now, read, "typed at {typed}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_exited_tab_is_looked_at_again_before_it_is_closed() {
+        use crate::terminal::session::tests::shell_pane_with;
+        let mut rec = record_on("term-x");
+        rec.runtime.last_spawn_at_ms = Some(1_000_000);
+        let tm = crate::terminal::TerminalManager::new();
+        assert!(has_still_exited(&tm, "term-x", &rec).await, "no such tab");
+
+        let empty = shell_pane_with(&[]);
+        tm.insert_for_test("term-x", empty.session.clone());
+        assert!(has_still_exited(&tm, "term-x", &rec).await);
+        let now = chrono::Utc::now().timestamp_millis();
+        empty.session.persons_use().used(now);
+        assert!(!has_still_exited(&tm, "term-x", &rec).await, "typed in");
+
+        let busy = shell_pane_with(&[(77, "vim")]);
+        tm.insert_for_test("term-x", busy.session.clone());
+        assert!(!has_still_exited(&tm, "term-x", &rec).await, "in use");
     }
 
     #[test]
