@@ -19,6 +19,12 @@ describe("the terminal page", () => {
   it("opens the same list from the line and from the session manager", () => {
     expect(source).toMatch(/onShowHere=\{\(\) => setShowFinishedOpen\(true\)\}/);
     expect(source).toMatch(/onShowFinishedOpen=\{\(\) => setShowFinishedOpen\(true\)\}/);
-    expect(source).toMatch(/\{showFinishedOpen && !somethingAsks && \(\s*<FinishedOpenDialog/);
+    expect(source).toMatch(/\{showFinishedOpen && \(\s*<FinishedOpenDialog/);
+  });
+
+  it("puts the list out of the way of a question, and away for a pane", () => {
+    expect(source).toContain("somethingAsks={somethingAsks}");
+    expect(source).toContain("<ResumeGateHost onLeaveForPane={endFinishedOpen} />");
+    expect(source).toMatch(/endFinishedOpen = [^;]*;\s*setShowFinishedOpen\(false\);/);
   });
 });

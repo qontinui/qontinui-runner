@@ -3,7 +3,7 @@
  * one, who ends that, and when it closes by itself.
  */
 
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState, type RefObject } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
 import { placeOf, returnFocusTo, type Place } from "@/lib/focusReturn";
@@ -21,7 +21,7 @@ import { closingList } from "./closingStore";
 import { FinishedOpenRow } from "./FinishedOpenRow";
 import { countOpen, openTabs, type OpenTab } from "./openTabs";
 import { clockTime, counted } from "./pageWords";
-import { afterTheOrder, pauseOrders, usePauseOrders } from "./pauseOrders";
+import { afterTheOrder, forgetWhatWasSaid, usePauseOrders } from "./pauseOrders";
 import { isPaused, pausedHere } from "./pauseWords";
 import { useReadState, type ReadState } from "./readStore";
 import { useMinuteClock } from "./useMinuteClock";
@@ -127,21 +127,42 @@ interface FinishedOpenDialogProps {
   /** The window's way to open a closed session again. */
   closed: ReopenDoor;
   onDismiss: () => void;
+  /** A question is on the screen. It lies under this list, so the list makes way. */
+  somethingAsks: boolean;
 }
 
-export function FinishedOpenDialog({
+/** Keeps who had the keyboard before the list while the list makes way for a question. */
+export function FinishedOpenDialog({ somethingAsks, ...list }: FinishedOpenDialogProps) {
+  const beforeRef = useRef<Place>([]);
+  const makesWayRef = useRef(somethingAsks);
+  useLayoutEffect(() => {
+    makesWayRef.current = somethingAsks;
+  });
+  return somethingAsks ? null : (
+    <FinishedOpenList {...list} beforeRef={beforeRef} makesWayRef={makesWayRef} />
+  );
+}
+
+interface FinishedOpenListProps extends Omit<FinishedOpenDialogProps, "somethingAsks"> {
+  /** Who had the keyboard before, to give it back. */
+  beforeRef: RefObject<Place>;
+  /** Read once the list is gone: the question has the keyboard then. */
+  makesWayRef: RefObject<boolean>;
+}
+
+function FinishedOpenList({
   pages,
   onGoToTab,
   closed,
   onDismiss,
-}: FinishedOpenDialogProps) {
+  beforeRef,
+  makesWayRef,
+}: FinishedOpenListProps) {
   const ordered = usePauseOrders();
   const read = afterTheOrder(useReadState(closingList), ordered);
   const orders = useCloseOrders();
   const now = useMinuteClock();
   const [asked, setAsked] = useState<ClosingRow | null>(null);
-  /** Who had the keyboard before, to give it back. */
-  const before = useRef<Place>([]);
   const { list: lines, done, onFocusCapture } = useFocusStaysInList();
 
   const list = read.kind === "read" ? read.value : null;
@@ -158,14 +179,13 @@ export function FinishedOpenDialog({
   if (asked !== null && !canBeAsked) setAsked(null);
 
   const dismiss = () => {
-    closeOrders.forgetSettled();
-    pauseOrders.forgetSaid();
+    forgetWhatWasSaid();
     onDismiss();
   };
 
   /** The tab takes the keyboard, not the one who had it before. */
   const leaveFor = (goThere: () => void) => {
-    before.current = [];
+    beforeRef.current = [];
     dismiss();
     goThere();
   };
@@ -177,11 +197,11 @@ export function FinishedOpenDialog({
         <Dialog.Content
           {...sessionOrgControlAttrs("finishedOpenList")}
           onOpenAutoFocus={() => {
-            before.current = placeOf(document.activeElement);
+            if (beforeRef.current.length === 0) beforeRef.current = placeOf(document.activeElement);
           }}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
-            returnFocusTo(before.current);
+            if (!makesWayRef.current) returnFocusTo(beforeRef.current);
           }}
           onEscapeKeyDown={(event) => {
             if (asked === null) return;

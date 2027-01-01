@@ -9,6 +9,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { describeThrown } from "@/lib/utils";
 import type { ReopenResult } from "../sessionReopen";
 import type { ClosedSession } from "../sessionOrgTypes";
+import { closeOrders } from "./closeOrders";
 import type { ClosingList } from "./closingList";
 import { closingList } from "./closingStore";
 import { DAY_MS } from "./pageWords";
@@ -118,6 +119,12 @@ export const pauseOrders = createPauseOrders({
   list: closingList,
   order: (seen) => invoke<Answer>("let_closing_go_on", { seen }),
 });
+
+/** What came of the orders given in the list, once the list is put away. */
+export function forgetWhatWasSaid(): void {
+  closeOrders.forgetSettled();
+  pauseOrders.forgetSaid();
+}
 
 export function usePauseOrders(): PauseOrders {
   return useSyncExternalStore(pauseOrders.subscribe, pauseOrders.all, pauseOrders.all);

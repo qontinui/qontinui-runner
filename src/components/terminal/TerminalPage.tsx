@@ -146,6 +146,7 @@ import { SessionCountBanner } from "./SessionCountBanner";
 import { closingList } from "./closing/closingStore";
 import { usePendingResourceBlock } from "@/lib/resourceGuard";
 import { FinishedOpenDialog } from "./closing/FinishedOpenDialog";
+import { forgetWhatWasSaid } from "./closing/pauseOrders";
 import { otherComputers } from "./closing/otherComputers";
 import { PileLine } from "./closing/PileLine";
 import { useReadWhileSeen } from "./closing/readStore";
@@ -1111,6 +1112,10 @@ function TerminalPageInner({
   // The questions a reopen can ask lie under a dialog, out of reach.
   const resourceBlock = usePendingResourceBlock();
   const somethingAsks = shellIntegration.resumeGatePrompt !== null || resourceBlock !== null;
+  const endFinishedOpen = () => {
+    forgetWhatWasSaid();
+    setShowFinishedOpen(false);
+  };
 
   // Resume a historical (Previous Sessions) record — through THE click gate
   // (`resumeClick` → `resumeGate.runClickResume` → `resumeInNewTab`), which
@@ -2221,10 +2226,11 @@ function TerminalPageInner({
           {/* The resume-live dialog (plan 2026-10-27, Phase 3): opened by the
             click gate when a Resume names a conversation a live process holds,
             or when liveness could not be read. */}
-          <ResumeGateHost />
+          <ResumeGateHost onLeaveForPane={endFinishedOpen} />
 
-          {showFinishedOpen && !somethingAsks && (
+          {showFinishedOpen && (
             <FinishedOpenDialog
+              somethingAsks={somethingAsks}
               pages={pages ?? []}
               onGoToTab={({ terminalId, page, name }) => {
                 if (goToPane({ terminalId, pageId: page }) === "revealed") return;
