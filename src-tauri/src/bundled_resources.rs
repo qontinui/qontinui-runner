@@ -172,6 +172,24 @@ fn exe_relative_checkout(exe: Option<&Path>, relative: &Path) -> Option<PathBuf>
         .find(|candidate| candidate.exists())
 }
 
+/// `<checkout>/<relative>` for the runner checkout the running executable sits
+/// in, e.g. a `python-bridge/` script. The checkout is found by walking up to a
+/// directory that holds `src-tauri/`, so the answer does not depend on how deep
+/// the exe is (`target/<profile>/`, `src-tauri/target/<profile>/`,
+/// `target/<profile>/runners/<pool>/`). `None` for an installed binary.
+pub fn checkout_file(relative: &Path) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    checkout_file_in(exe.as_deref(), relative)
+}
+
+/// Pure core of [`checkout_file`].
+fn checkout_file_in(exe: Option<&Path>, relative: &Path) -> Option<PathBuf> {
+    exe?.ancestors()
+        .filter(|dir| dir.join("src-tauri").is_dir())
+        .map(|dir| dir.join(relative))
+        .find(|candidate| candidate.exists())
+}
+
 /// The first candidate that exists on disk, in the order given.
 ///
 /// Pure: every candidate is injected, so a caller's rung ordering and the
@@ -1258,5 +1276,44 @@ mod tests {
         for probe in &probes {
             assert_ne!(probe.resolution.rung, Rung::Unknown);
         }
+    }
+}
+
+#[cfg(test)]
+mod checkout_file_tests {
+    use super::*;
+
+    #[test]
+    fn checkout_file_is_found_from_any_exe_depth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let relative = Path::new("python-bridge").join("x.py");
+        std::fs::create_dir_all(repo.join("src-tauri")).unwrap();
+        std::fs::create_dir_all(repo.join("python-bridge")).unwrap();
+        std::fs::write(repo.join(&relative), b"").unwrap();
+
+        for dir in [
+            "target/release-checked",
+            "src-tauri/target/debug",
+            "target/debug/runners/pool",
+        ] {
+            let exe = repo.join(dir).join("qontinui-runner");
+            assert_eq!(
+                checkout_file_in(Some(&exe), &relative),
+                Some(repo.join(&relative)),
+                "{dir}"
+            );
+        }
+    }
+
+    #[test]
+    fn checkout_file_ignores_a_directory_that_is_not_a_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let relative = Path::new("python-bridge").join("x.py");
+        std::fs::create_dir_all(tmp.path().join("python-bridge")).unwrap();
+        std::fs::write(tmp.path().join(&relative), b"").unwrap();
+
+        let exe = tmp.path().join("app").join("qontinui-runner");
+        assert_eq!(checkout_file_in(Some(&exe), &relative), None);
     }
 }

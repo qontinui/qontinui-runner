@@ -294,27 +294,13 @@ fn merge_with_correlation(command_name: &str, payload: &Value, mut response: Val
 /// `current_dir`-relative fallbacks.
 fn find_python_bridge_dir() -> Option<PathBuf> {
     let candidates = vec![
-        std::env::current_exe().ok().and_then(|p| {
-            // Walk up from `<runner>/src-tauri/target/{debug,release}/qontinui-runner.exe`
-            // to `<runner>/python-bridge/`.
-            p.parent()
-                .and_then(|p| p.parent())
-                .and_then(|p| p.parent())
-                .and_then(|p| p.parent())
-                .map(|p| p.join("python-bridge"))
-        }),
-        std::env::current_dir().ok().and_then(|p| {
-            if p.ends_with("debug") || p.ends_with("release") {
-                p.parent()
-                    .and_then(|p| p.parent())
-                    .and_then(|p| p.parent())
-                    .map(|p| p.join("python-bridge"))
-            } else if p.ends_with("src-tauri") {
-                p.parent().map(|p| p.join("python-bridge"))
-            } else {
-                Some(p.join("python-bridge"))
-            }
-        }),
+        crate::bundled_resources::checkout_file(std::path::Path::new("python-bridge")),
+        std::env::current_dir()
+            .ok()
+            .map(|p| p.join("python-bridge")),
+        std::env::current_dir()
+            .ok()
+            .map(|p| p.join("..").join("python-bridge")),
     ];
 
     candidates

@@ -528,14 +528,11 @@ fn build_vga_worker_command(
 /// Searches upward from the current exe and the current working directory.
 fn find_qontinui_dir() -> Option<PathBuf> {
     let candidates = [
-        // From the runner's exe: target/debug/qontinui-runner.exe → qontinui-root/qontinui
+        // From the runner's exe, at whatever depth its build dir puts it.
         std::env::current_exe().ok().and_then(|exe| {
-            exe.parent() // target/debug
-                .and_then(|p| p.parent()) // target
-                .and_then(|p| p.parent()) // src-tauri
-                .and_then(|p| p.parent()) // qontinui-runner
-                .and_then(|p| p.parent()) // qontinui-root
-                .map(|root| root.join("qontinui"))
+            exe.ancestors()
+                .map(|dir| dir.join("qontinui"))
+                .find(|dir| dir.join("pyproject.toml").exists())
         }),
         // From cwd: …/qontinui-root/<anywhere>
         std::env::current_dir().ok().and_then(|cwd| {
