@@ -30,6 +30,7 @@ workspace = true
 
 [dev-dependencies]
 # The runner's LIB (`qontinui_runner_lib`), for `arena_cap_holds`,
+# `claude_event_fixtures` (its hook-payload projection),
 # `qontinui_specs` (its embedded-Postgres test harness) and
 # `qontinui_pr_plan_phase_declaration`. Depending on a package's lib builds
 # none of its bins.
