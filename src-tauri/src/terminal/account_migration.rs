@@ -4027,6 +4027,7 @@ mod tests {
         let carried = CarriedContinuation {
             anchor_key: None,
             work_identity: None,
+            tenant: None,
             gate_id: Some(gate),
             consuming_device_id: Some(claimer),
             shell_hosted: false,
@@ -4040,6 +4041,7 @@ mod tests {
         let fresh = CarriedContinuation {
             anchor_key: None,
             work_identity: None,
+            tenant: None,
             gate_id: Some(gate),
             consuming_device_id: None,
             shell_hosted: false,
@@ -4052,6 +4054,7 @@ mod tests {
         let no_gate = CarriedContinuation {
             anchor_key: None,
             work_identity: None,
+            tenant: None,
             gate_id: None,
             consuming_device_id: Some(claimer),
             shell_hosted: false,
