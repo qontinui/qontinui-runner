@@ -7,7 +7,9 @@ use std::sync::Arc;
 use serde_json::json;
 
 use super::*;
-use crate::mcp::session_work_status::{degraded_fetch_for_test, fetch_from_body_for_test};
+use crate::mcp::session_work_status::{
+    degraded_fetch_for_test, fetch_from_body_for_test, fetch_of_ids_for_test,
+};
 use crate::session::local_store::OutboxWriter;
 use crate::session::session_lifecycle_store::test_open_record;
 use crate::session::SessionEventKind;
@@ -793,7 +795,7 @@ fn the_get_read_is_read_only_even_over_a_coord_null_row() {
 }
 
 // ---------------------------------------------------------------------------
-// Review round 2: the stored own row (F2), unsynced marks (F3), chunking
+// Review round 2: the stored own row (F2), unsynced marks (F3)
 // ---------------------------------------------------------------------------
 
 /// Null-status rows for every id, all answered by [`ROW`].
@@ -979,44 +981,6 @@ fn the_sweep_reoffers_an_unsynced_mark_only_over_a_null_row() {
     );
 }
 
-/// Ids are read in chunks at coord's per-request cap, so the 501st mark is
-/// observed like the first instead of reading as `no_coord_row`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_sweep_reads_ids_in_chunks_at_the_cap() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(SessionLifecycleStore::open(dir.path().join("lifecycle.json")).unwrap());
-    let n = MAX_IDS + 1;
-    for i in 0..n {
-        let id = format!("cap-{i:04}");
-        store.record_open(test_open_record(&id));
-        let at = store
-            .set_finished(&id, true, Some("done".into()))
-            .unwrap()
-            .record
-            .finished_at;
-        store.mark_finish_synced(&id, at);
-    }
-    let p = port(&store);
-    let chunks: Arc<std::sync::Mutex<Vec<usize>>> = Default::default();
-    let seen = chunks.clone();
-    let out = heal_sweep_with(&store, Some(&p), None, false, move |ids| {
-        let seen = seen.clone();
-        async move {
-            seen.lock().unwrap().push(ids.len());
-            // Coord answers only for the ids it was asked about.
-            null_rows(&ids)
-        }
-    })
-    .await;
-    assert_eq!(*chunks.lock().unwrap(), vec![MAX_IDS, 1]);
-    assert_eq!(out.len(), n);
-    assert!(
-        out.iter()
-            .all(|(_, o)| *o == HealOutcome::Resent { row: row() }),
-        "no id past the cap reads as no_coord_row"
-    );
-}
-
 // ---------------------------------------------------------------------------
 // Review round 3: the SENT row of a dropped unconfirmed finish; truncation
 // ---------------------------------------------------------------------------
@@ -1119,12 +1083,12 @@ async fn the_sweep_reoffers_a_dropped_finish_to_its_sent_row_after_a_restart() {
 fn an_id_missing_from_a_truncated_read_is_unreadable() {
     let (_d, store, at) = synced_store("trunc");
     let p = port(&store);
-    let fetch = fetch_from_body_for_test(
+    let fetch = fetch_of_ids_for_test(
+        &["trunc"],
         json!({"statuses": {}, "unknown": [], "invalid": [],
                "input_truncated": true, "sessionBridgeColumnPresent": true}),
-        1,
     );
-    assert!(fetch.input_truncated);
+    assert!(fetch.is_unread("trunc"));
     let out = apply_heal(&store, Some(&p), &store.all_records(), &fetch, at + 1_000);
     assert_eq!(out[0].1, HealOutcome::Left(HealSkip::CoordUnreadable));
     let whole = fetch_from_body_for_test(

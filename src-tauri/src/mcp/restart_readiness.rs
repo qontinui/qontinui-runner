@@ -584,10 +584,11 @@ pub struct RestartReadiness {
     pub drain: DrainInfo,
     pub census: CensusInfo,
     /// WHERE the work-axis evidence came from, and whether it was there at
-    /// all. `degraded: true` means the coord read failed and **every** live
-    /// process is counted as blocking — the pre-work-axis verdict — rather
-    /// than "coord said nothing is finished". The two are indistinguishable
-    /// from the counts alone, which is why this block exists.
+    /// all. `degraded: true` means the coord read failed for some sessions
+    /// (`source: "coord"`) or for all of them (`"unavailable"`), and **every**
+    /// live process it failed for is counted as blocking, rather than "coord
+    /// said nothing is finished". The two are indistinguishable from the
+    /// counts alone, which is why this block exists.
     pub session_status_source: SessionStatusSource,
     /// How many top-level terminal-hosted processes are wind-down `eligible`
     /// right now — the count of `windDown.eligibility == "eligible"` across
@@ -1364,7 +1365,12 @@ pub fn build_verdict(
         // a reader who sees `blocking == total` must be able to tell "coord
         // said nothing is finished" from "coord could not be asked".
         parts.push(format!(
-            "the coord work axis could NOT be read ({}), so every live process is counted as work in flight — fail-closed: absence is never \"finished\"",
+            "the coord work axis could NOT be read{} ({}), so every live process it was not read for is counted as work in flight — fail-closed: absence is never \"finished\"",
+            if status_source.source == "coord" {
+                " for every session"
+            } else {
+                ""
+            },
             if status_source.note.is_empty() {
                 "no cause reported".to_string()
             } else {
