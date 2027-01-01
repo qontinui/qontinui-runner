@@ -571,6 +571,13 @@ fn force_c_locale_messages(pg_config: &mut tokio_postgres::Config) {
 /// runner's PG circuit breaker ([`GuardedPool`]).
 pub struct PgDb {
     pool: GuardedPool,
+    /// When web last changed each workflow, as of the copy this process last
+    /// stored from web or sent to it. A web copy with another time holds a
+    /// change this process has not seen. Kept in memory: a workflow missing
+    /// here only means "not known", which the push treats as unseen.
+    web_times: std::sync::Mutex<
+        std::collections::HashMap<uuid::Uuid, chrono::DateTime<chrono::FixedOffset>>,
+    >,
     /// A test `PgDb`'s own harness database, held so it lives exactly as long
     /// as the `PgDb` and is dropped with it. After `pool`, so the pool and its
     /// connections go first.
@@ -604,6 +611,7 @@ impl PgDb {
     fn from_pool(pool: GuardedPool) -> Self {
         Self {
             pool,
+            web_times: Default::default(),
             #[cfg(test)]
             test_database: None,
         }

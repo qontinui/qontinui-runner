@@ -253,46 +253,15 @@ pub fn refetch_unified_workflow_steps(
 // Web Backend Sync Helpers
 // ============================================================================
 
-/// Push a workflow to the web backend (best-effort).
-/// On failure, marks the local workflow as sync_pending.
-async fn push_to_backend(workflow: crate::unified_workflows::UnifiedWorkflow) {
-    let client = crate::mcp::web_backend_workflows::WebBackendWorkflowClient::new();
-    match client.save_workflow(&workflow).await {
-        Ok(_) => {
-            info!("Synced workflow '{}' to web backend", workflow.name);
-        }
-        Err(e) => {
-            warn!(
-                "Failed to push workflow '{}' to backend (will sync later): {}",
-                workflow.name, e
-            );
-        }
-    }
-}
-
-/// Update a workflow on the web backend (best-effort).
-/// On failure, marks the local workflow as sync_pending.
-async fn update_on_backend(workflow: crate::unified_workflows::UnifiedWorkflow) {
-    let client = crate::mcp::web_backend_workflows::WebBackendWorkflowClient::new();
-    match client.update_workflow(&workflow.id, &workflow).await {
-        Ok(_) => {
-            info!("Synced workflow update '{}' to web backend", workflow.name);
-        }
-        Err(e) => {
-            warn!(
-                "Failed to push workflow update '{}' to backend (will sync later): {}",
-                workflow.name, e
-            );
-        }
-    }
-}
-
-/// Delete a workflow from the web backend (best-effort).
-async fn delete_from_backend(id: String) {
-    let client = crate::mcp::web_backend_workflows::WebBackendWorkflowClient::new();
-    if let Err(e) = client.delete_workflow(&id).await {
-        warn!("Failed to delete workflow '{}' from backend: {}", id, e);
-    }
+/// Send a workflow this handler just marked to web, without waiting. On failure
+/// the mark stays and the next startup sync sends it.
+fn spawn_push(state: &Arc<ApiState>, id: &str) {
+    tokio::spawn(
+        crate::mcp::web_backend_workflows::push_workflow_in_background(
+            state.app_state.pg_db.clone(),
+            id.to_string(),
+        ),
+    );
 }
 
 // ============================================================================
@@ -345,27 +314,16 @@ pub async fn get_unified_workflow(
 
     // Try fetching from web backend
     let client = crate::mcp::web_backend_workflows::WebBackendWorkflowClient::new();
-    match client.fetch_workflow(&id).await {
-        Ok(workflow) => {
-            info!(
-                "Fetched workflow '{}' from web backend, caching locally",
-                workflow.name
-            );
-            // Cache locally for future access
-            let create_req =
-                crate::unified_workflows::unified_workflow_to_create_request(&workflow);
-            if let Err(e) = state
-                .app_state
-                .pg_db
-                .create_unified_workflow_with_id(&workflow.id, &create_req)
-                .await
-            {
-                warn!("Failed to cache workflow locally: {}", e);
-            }
-            Ok(Json(ApiResponse::success(workflow)))
-        }
+    match crate::mcp::web_backend_workflows::fetch_and_store_workflow(
+        &state.app_state.pg_db,
+        &client,
+        &id,
+    )
+    .await
+    {
+        Ok(workflow) => Ok(Json(ApiResponse::success(workflow))),
         Err(e) => {
-            warn!("Workflow {} not found on backend either: {}", id, e);
+            warn!("Workflow {} could not be read from web either: {}", id, e);
             Err((
                 StatusCode::NOT_FOUND,
                 Json(api_error(format!("Unified workflow not found: {}", id))),
@@ -383,19 +341,14 @@ pub async fn create_unified_workflow(
     (StatusCode, Json<ApiResponse<()>>),
 > {
     info!("Creating unified workflow: {}", request.name);
-    match state
-        .app_state
-        .pg_db
-        .create_unified_workflow(&request)
-        .await
-    {
+    match state.app_state.pg_db.create_user_workflow(&request).await {
         Ok(created) => {
             info!(
                 "Created unified workflow: {} ({})",
                 created.name, created.id
             );
             // Push to web backend (best-effort, fire-and-forget)
-            tokio::spawn(push_to_backend(created.clone()));
+            spawn_push(&state, &created.id);
             Ok(Json(ApiResponse::success(created)))
         }
         Err(e) => {
@@ -480,7 +433,7 @@ pub async fn update_unified_workflow(
                 updated.name, updated.id
             );
             // Push update to web backend (best-effort, fire-and-forget)
-            tokio::spawn(update_on_backend(updated.clone()));
+            spawn_push(&state, &updated.id);
             Ok(Json(ApiResponse::success(updated)))
         }
         Err(e) if e.contains("not found") => Err((
@@ -507,66 +460,36 @@ pub async fn delete_unified_workflow(
 ) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
     info!("Deleting unified workflow: {}", id);
 
-    // Check if this workflow was generated by a task run (for feedback tracking)
-    let existing_for_del = state
-        .app_state
-        .pg_db
-        .get_unified_workflow(&id)
-        .await
-        .ok()
-        .flatten();
-    if let Some(existing) = existing_for_del {
-        if let Some(ref task_run_id) = existing.generated_by_task_run_id {
-            info!(
-                "Workflow '{}' (generated by task run '{}') is being deleted — \
-                 this is a post-generation feedback event indicating the user \
-                 rejected the generated workflow",
-                existing.name, task_run_id
-            );
+    let outcome = crate::mcp::web_backend_workflows::delete_workflow_detached(
+        state.app_state.pg_db.clone(),
+        id.clone(),
+    )
+    .await;
+    delete_answer(&id, outcome)
+}
 
-            // Record structured feedback via PG
-            let pg = state.app_state.pg_db.clone();
-            let wf_id = id.clone();
-            let trid = task_run_id.clone();
-            let cat = existing.category.clone();
-            let desc = existing.description.clone();
-            tokio::spawn(async move {
-                if let Err(e) = pg
-                    .record_generation_feedback(
-                        &wf_id,
-                        Some(&trid),
-                        "delete",
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        Some(&cat),
-                        Some(&desc),
-                    )
-                    .await
-                {
-                    tracing::warn!("Failed to record delete feedback: {}", e);
-                }
-            });
-        }
-    }
-
-    match state.app_state.pg_db.delete_unified_workflow(&id).await {
-        Ok(true) => {
-            // Delete from web backend (best-effort, fire-and-forget)
-            tokio::spawn(delete_from_backend(id.clone()));
-            Ok(Json(ApiResponse::success(serde_json::json!({
-                "deleted": true,
-                "id": id
-            }))))
-        }
-        Ok(false) => Err((
+/// The HTTP answer for the outcome of a delete.
+pub(crate) fn delete_answer(
+    id: &str,
+    outcome: Result<
+        crate::mcp::web_backend_workflows::DeleteOutcome,
+        crate::mcp::web_backend_workflows::DeleteError,
+    >,
+) -> Result<Json<ApiResponse<serde_json::Value>>, (StatusCode, Json<ApiResponse<()>>)> {
+    use crate::mcp::web_backend_workflows::{DeleteError, DeleteOutcome};
+    match outcome {
+        Ok(DeleteOutcome::Deleted) => Ok(Json(ApiResponse::success(serde_json::json!({
+            "deleted": true,
+            "id": id
+        })))),
+        Ok(DeleteOutcome::NotFound) => Err((
             StatusCode::NOT_FOUND,
             Json(api_error(format!("Unified workflow not found: {}", id))),
         )),
-        Err(e) => {
+        Err(DeleteError::Refused(reason)) => {
+            Err((StatusCode::BAD_GATEWAY, Json(api_error(reason))))
+        }
+        Err(DeleteError::Local(e)) => {
             error!("Failed to delete unified workflow: {}", e);
             Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -636,12 +559,12 @@ pub async fn duplicate_unified_workflow(
     match state
         .app_state
         .pg_db
-        .create_unified_workflow(&create_req)
+        .create_user_workflow(&create_req)
         .await
     {
         Ok(duplicated) => {
             info!("Duplicated unified workflow: {} -> {}", id, duplicated.id);
-            tokio::spawn(push_to_backend(duplicated.clone()));
+            spawn_push(&state, &duplicated.id);
             Ok(Json(ApiResponse::success(duplicated)))
         }
         Err(e) => {
@@ -710,130 +633,109 @@ pub async fn import_unified_workflow(
         "Importing unified workflow: {} (strategy: {})",
         request.workflow.name, request.conflict_strategy
     );
+    match store_imported_workflow(&state.app_state.pg_db, request).await {
+        Ok(result) => {
+            info!(
+                "Imported unified workflow: {} ({}) [overwritten: {}]",
+                result.workflow.name, result.workflow.id, result.overwritten
+            );
+            // Push imported workflow to web backend (best-effort, fire-and-forget)
+            spawn_push(&state, &result.workflow.id);
+            Ok(Json(ApiResponse::success(result)))
+        }
+        Err((status, reason)) => {
+            error!("Failed to import unified workflow: {}", reason);
+            Err((status, Json(api_error(reason))))
+        }
+    }
+}
 
+/// Store an imported workflow as the request's conflict strategy says, marked
+/// for sending to web.
+async fn store_imported_workflow(
+    db: &crate::database::pg::PgDb,
+    request: crate::unified_workflows::ImportWorkflowRequest,
+) -> Result<crate::unified_workflows::ImportWorkflowResult, (StatusCode, String)> {
+    use crate::database::pg::workflows::WorkflowRestored;
+
+    let failed = |e: String| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to import unified workflow: {}", e),
+        )
+    };
     let mut workflow = request.workflow;
     let original_id = workflow.id.clone();
-    let mut overwritten = false;
 
     // "keep"/"overwrite" both mean reuse this exact id — only possible if
     // it's actually a valid uuid (unified_workflows.id requires one, per
     // migration d7a3f1c8e024_realign_unified_workflows_to_model). No silent
     // substitution here (no compatibility shim for pre-migration ids):
     // reject clearly and point at the fix, rather than the "generate" arm's
-    // approach of just minting a fresh one silently. Checked once, before
-    // the match, since both arms need the identical validation.
+    // approach of just minting a fresh one silently.
     let strategy = request.conflict_strategy.as_str();
-    if matches!(strategy, "keep" | "overwrite") && uuid::Uuid::parse_str(&workflow.id).is_err() {
+    let keeps_id = matches!(strategy, "keep" | "overwrite");
+    if keeps_id && uuid::Uuid::parse_str(&workflow.id).is_err() {
         return Err((
             StatusCode::BAD_REQUEST,
-            Json(api_error(format!(
+            format!(
                 "Workflow id '{}' is not a valid uuid (unified_workflows.id requires one) — \
                  this is likely a pre-migration export; use conflict_strategy 'generate' \
                  instead of '{}', or provide a valid uuid.",
                 workflow.id, strategy
-            ))),
+            ),
         ));
     }
+    let exists = keeps_id
+        && db
+            .get_unified_workflow(&workflow.id)
+            .await
+            .map_err(failed)?
+            .is_some();
 
-    // Check if workflow with this ID already exists. A non-uuid id (e.g. a
-    // pre-migration export headed for the "generate" arm) just can't match
-    // anything, which `get_unified_workflow` already degrades to `Ok(None)`
-    // for.
-    let existing = state
-        .app_state
-        .pg_db
-        .get_unified_workflow(&workflow.id)
-        .await
-        .ok()
-        .flatten();
-
-    match strategy {
-        "keep" => {
-            // Try to use the original ID, fail if it exists
-            if existing.is_some() {
-                return Err((
-                    StatusCode::CONFLICT,
-                    Json(api_error(format!(
-                        "Workflow with ID '{}' already exists. Use 'generate' or 'overwrite' strategy.",
-                        workflow.id
-                    ))),
-                ));
-            }
+    if strategy == "overwrite" && exists {
+        // One transaction: a delete followed by an insert would let a sync
+        // store web's copy in between, and would drop the kept versions.
+        let written = db.overwrite_with_import(&workflow).await.map_err(failed)?;
+        if written != WorkflowRestored::Written {
+            return Err(failed(
+                "the workflow was edited at the same time".to_string(),
+            ));
         }
-        "overwrite" => {
-            // If exists, delete it first
-            if existing.is_some() {
-                if let Err(e) = state
-                    .app_state
-                    .pg_db
-                    .delete_unified_workflow(&workflow.id)
-                    .await
-                {
-                    error!("Failed to delete existing workflow for overwrite: {}", e);
-                    return Err((
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(api_error(format!(
-                            "Failed to delete existing workflow: {}",
-                            e
-                        ))),
-                    ));
-                }
-                overwritten = true;
-            }
-        }
-        _ => {
-            // Always generate a new ID
-            workflow.id = uuid::Uuid::new_v4().to_string();
-        }
+        let stored = db
+            .get_unified_workflow(&workflow.id)
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| failed("the workflow is gone".to_string()))?;
+        return Ok(crate::unified_workflows::ImportWorkflowResult {
+            workflow: stored,
+            overwritten: true,
+            original_id: None,
+        });
+    }
+    if exists {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "Workflow with ID '{}' already exists. Use 'generate' or 'overwrite' strategy.",
+                workflow.id
+            ),
+        ));
+    }
+    if !keeps_id {
+        workflow.id = uuid::Uuid::new_v4().to_string();
     }
 
-    // Update timestamps
-    let now = chrono::Utc::now().to_rfc3339();
-    workflow.updated_at = now.clone();
-    if request.conflict_strategy != "overwrite" || !overwritten {
-        workflow.created_at = now;
-    }
-
-    // Create the workflow using the existing create function logic
     let create_request = crate::unified_workflows::unified_workflow_to_create_request(&workflow);
-
-    // Use the database's create function but with our custom ID
-    match state
-        .app_state
-        .pg_db
-        .create_unified_workflow_with_id(&workflow.id, &create_request)
+    let created = db
+        .create_unified_workflow_with_id(&workflow.id, &create_request, true)
         .await
-    {
-        Ok(created) => {
-            info!(
-                "Imported unified workflow: {} ({}) [overwritten: {}]",
-                created.name, created.id, overwritten
-            );
-            // Push imported workflow to web backend (best-effort, fire-and-forget)
-            tokio::spawn(push_to_backend(created.clone()));
-            Ok(Json(ApiResponse::success(
-                crate::unified_workflows::ImportWorkflowResult {
-                    workflow: created,
-                    overwritten,
-                    original_id: if workflow.id != original_id {
-                        Some(original_id)
-                    } else {
-                        None
-                    },
-                },
-            )))
-        }
-        Err(e) => {
-            error!("Failed to import unified workflow: {}", e);
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(api_error(format!(
-                    "Failed to import unified workflow: {}",
-                    e
-                ))),
-            ))
-        }
-    }
+        .map_err(failed)?;
+    Ok(crate::unified_workflows::ImportWorkflowResult {
+        workflow: created,
+        overwritten: false,
+        original_id: (workflow.id != original_id).then_some(original_id),
+    })
 }
 
 /// Generate a unified workflow from natural language description using AI
@@ -2824,6 +2726,7 @@ async fn toggle_favorite_handler(
             };
             (status, Json(api_error(e)))
         })?;
+    spawn_push(&state, &id);
 
     Ok(Json(ApiResponse::success(serde_json::json!({
         "id": id,
@@ -3057,6 +2960,85 @@ pub fn routes() -> axum::Router<std::sync::Arc<crate::mcp::types::ApiState>> {
 mod tests {
 
     use super::RUNTIME_OVERRIDE_KEYS;
+
+    const IMPORT_ID: &str = "11111111-1111-4111-8111-111111111111";
+
+    fn import_request(
+        name: &str,
+        strategy: &str,
+    ) -> crate::unified_workflows::ImportWorkflowRequest {
+        serde_json::from_value(serde_json::json!({
+            "workflow": {
+                "id": IMPORT_ID, "name": name,
+                "modified_at": "2020-01-01T00:00:00+00:00",
+                "createdAt": "2020-01-01T00:00:00+00:00",
+            },
+            "conflict_strategy": strategy,
+        }))
+        .unwrap()
+    }
+
+    /// What a user makes or imports is marked for web, under every strategy.
+    #[tokio::test]
+    async fn what_a_user_makes_or_imports_is_marked_for_web() {
+        let db = crate::database::pg::PgDb::new_for_test().await;
+        let create = serde_json::from_value(serde_json::json!({"name": "made"})).unwrap();
+        let made = db.create_user_workflow(&create).await.unwrap();
+        assert!(db.get_pending_workflow(&made.id).await.unwrap().is_some());
+
+        let kept = super::store_imported_workflow(&db, import_request("one", "keep"))
+            .await
+            .unwrap();
+        assert_eq!(kept.workflow.id, IMPORT_ID);
+        assert!(db.get_pending_workflow(IMPORT_ID).await.unwrap().is_some());
+        let (status, _) = super::store_imported_workflow(&db, import_request("two", "keep"))
+            .await
+            .unwrap_err();
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+
+        let fresh = super::store_imported_workflow(&db, import_request("three", "generate"))
+            .await
+            .unwrap();
+        assert_eq!(fresh.original_id.as_deref(), Some(IMPORT_ID));
+        assert!(db
+            .get_pending_workflow(&fresh.workflow.id)
+            .await
+            .unwrap()
+            .is_some());
+
+        // Overwriting replaces the row in place, so its kept versions stay.
+        db.keep_overwritten_web_copy(IMPORT_ID, "{}").await.unwrap();
+        let over = super::store_imported_workflow(&db, import_request("four", "overwrite"))
+            .await
+            .unwrap();
+        assert!(over.overwritten);
+        let row = db.get_pending_workflow(IMPORT_ID).await.unwrap().unwrap();
+        assert_eq!(row.name, "four");
+        assert_eq!(db.get_workflow_versions(IMPORT_ID).await.unwrap().len(), 1);
+
+        // Over a row made from YAML: the YAML is what would still run.
+        db.upsert_workflow_from_yaml(IMPORT_ID, "four", "", "name: old", None)
+            .await
+            .unwrap();
+        let conn = db.pool().get().await.unwrap();
+        conn.batch_execute("UPDATE unified_workflows SET source_file_path = '/command.md'")
+            .await
+            .unwrap();
+        super::store_imported_workflow(&db, import_request("five", "overwrite"))
+            .await
+            .unwrap();
+        let row = db.get_pending_workflow(IMPORT_ID).await.unwrap().unwrap();
+        assert_eq!(row.name, "five");
+        let from_source = conn
+            .query(
+                "SELECT 1 FROM unified_workflows WHERE id = $1::text::uuid \
+                 AND (source_yaml IS NOT NULL OR source_file_path IS NOT NULL)",
+                &[&IMPORT_ID],
+            )
+            .await
+            .unwrap();
+        assert!(from_source.is_empty());
+    }
 
     /// The spec flywheel's execute starts its meta-workflow with this body.
     /// It must parse as the run request, and ask for a fresh execution: an

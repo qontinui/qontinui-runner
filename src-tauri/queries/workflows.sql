@@ -116,7 +116,7 @@ INSERT INTO unified_workflows (
     acceptance_criteria, constraint_overrides, ai_reviewed, workflow_architecture,
     strict_cwd, tool_tags, rollback_policy, enforce_token_budget,
     flow_control_json, phase_timeouts_json,
-    htn_enabled, htn_ui_bridge_url, htn_state_machine_path
+    htn_enabled, htn_ui_bridge_url, htn_state_machine_path, sync_pending
 ) VALUES (
     :id, :name, :description, :category, :tags, :setup_steps, :verification_steps,
     :agentic_steps, :completion_steps, :max_iterations, :timeout_seconds, :provider, :model,
@@ -129,8 +129,97 @@ INSERT INTO unified_workflows (
     :acceptance_criteria, :constraint_overrides, :ai_reviewed, :workflow_architecture,
     :strict_cwd, :tool_tags, :rollback_policy, :enforce_token_budget,
     :flow_control_json, :phase_timeouts_json,
-    :htn_enabled, :htn_ui_bridge_url, :htn_state_machine_path
+    :htn_enabled, :htn_ui_bridge_url, :htn_state_machine_path, :sync_pending
 )
+RETURNING id;
+
+--! upsert_unified_workflow_from_web (max_iterations?, description?, provider?, model?, timeout_seconds?, prompt_template?, generated_by_task_run_id?, dependency_graph?, cost_annotations?, quality_report?, acceptance_criteria?, workflow_architecture?, rollback_policy?, flow_control_json?, phase_timeouts_json?, htn_ui_bridge_url?, htn_state_machine_path?)
+-- One full row as the web backend (or a backup file) holds it. The id is kept,
+-- every column the web copy carries is written, and a task run this database
+-- does not hold is stored as NULL rather than refused by the foreign key.
+-- Never overwrites a row holding an edit that was not sent: such a row matches
+-- the conflict but not the WHERE, so nothing is returned.
+INSERT INTO unified_workflows (
+    id, name, description, category, tags, setup_steps, verification_steps,
+    agentic_steps, completion_steps, max_iterations, timeout_seconds, provider, model,
+    skip_ai_summary, log_source_selection,
+    context_ids, disabled_context_ids, auto_include_contexts, prompt_template,
+    log_watch_enabled, health_check_enabled, health_check_urls, preflight_check_enabled,
+    generated_by_task_run_id, enable_sweep, max_sweep_iterations,
+    stages, stop_on_failure, reflection_mode, model_overrides, approval_gate,
+    completion_prompts_first, dependency_graph, cost_annotations, quality_report,
+    acceptance_criteria, constraint_overrides, ai_reviewed, workflow_architecture,
+    strict_cwd, tool_tags, rollback_policy, enforce_token_budget,
+    flow_control_json, phase_timeouts_json,
+    htn_enabled, htn_ui_bridge_url, htn_state_machine_path,
+    is_favorite, created_at, updated_at, sync_pending
+) VALUES (
+    :id, :name, :description, :category, :tags, :setup_steps, :verification_steps,
+    :agentic_steps, :completion_steps, :max_iterations, :timeout_seconds, :provider, :model,
+    :skip_ai_summary, :log_source_selection,
+    :context_ids, :disabled_context_ids, :auto_include_contexts, :prompt_template,
+    :log_watch_enabled, :health_check_enabled, :health_check_urls, :preflight_check_enabled,
+    (SELECT id FROM task_runs WHERE id = :generated_by_task_run_id), :enable_sweep, :max_sweep_iterations,
+    :stages, :stop_on_failure, :reflection_mode, :model_overrides, :approval_gate,
+    :completion_prompts_first, :dependency_graph, :cost_annotations, :quality_report,
+    :acceptance_criteria, :constraint_overrides, :ai_reviewed, :workflow_architecture,
+    :strict_cwd, :tool_tags, :rollback_policy, :enforce_token_budget,
+    :flow_control_json, :phase_timeouts_json,
+    :htn_enabled, :htn_ui_bridge_url, :htn_state_machine_path,
+    :is_favorite, :created_at, :updated_at, false
+)
+ON CONFLICT (id) DO UPDATE SET
+    name = EXCLUDED.name,
+    description = EXCLUDED.description,
+    category = EXCLUDED.category,
+    tags = EXCLUDED.tags,
+    setup_steps = EXCLUDED.setup_steps,
+    verification_steps = EXCLUDED.verification_steps,
+    agentic_steps = EXCLUDED.agentic_steps,
+    completion_steps = EXCLUDED.completion_steps,
+    max_iterations = EXCLUDED.max_iterations,
+    timeout_seconds = EXCLUDED.timeout_seconds,
+    provider = EXCLUDED.provider,
+    model = EXCLUDED.model,
+    skip_ai_summary = EXCLUDED.skip_ai_summary,
+    log_source_selection = EXCLUDED.log_source_selection,
+    context_ids = EXCLUDED.context_ids,
+    disabled_context_ids = EXCLUDED.disabled_context_ids,
+    auto_include_contexts = EXCLUDED.auto_include_contexts,
+    prompt_template = EXCLUDED.prompt_template,
+    log_watch_enabled = EXCLUDED.log_watch_enabled,
+    health_check_enabled = EXCLUDED.health_check_enabled,
+    health_check_urls = EXCLUDED.health_check_urls,
+    preflight_check_enabled = EXCLUDED.preflight_check_enabled,
+    generated_by_task_run_id = COALESCE(EXCLUDED.generated_by_task_run_id, unified_workflows.generated_by_task_run_id),
+    enable_sweep = EXCLUDED.enable_sweep,
+    max_sweep_iterations = EXCLUDED.max_sweep_iterations,
+    stages = EXCLUDED.stages,
+    stop_on_failure = EXCLUDED.stop_on_failure,
+    reflection_mode = EXCLUDED.reflection_mode,
+    model_overrides = EXCLUDED.model_overrides,
+    approval_gate = EXCLUDED.approval_gate,
+    completion_prompts_first = EXCLUDED.completion_prompts_first,
+    dependency_graph = EXCLUDED.dependency_graph,
+    cost_annotations = EXCLUDED.cost_annotations,
+    quality_report = EXCLUDED.quality_report,
+    acceptance_criteria = EXCLUDED.acceptance_criteria,
+    constraint_overrides = EXCLUDED.constraint_overrides,
+    ai_reviewed = EXCLUDED.ai_reviewed,
+    workflow_architecture = EXCLUDED.workflow_architecture,
+    strict_cwd = EXCLUDED.strict_cwd,
+    tool_tags = EXCLUDED.tool_tags,
+    rollback_policy = EXCLUDED.rollback_policy,
+    enforce_token_budget = EXCLUDED.enforce_token_budget,
+    flow_control_json = EXCLUDED.flow_control_json,
+    phase_timeouts_json = EXCLUDED.phase_timeouts_json,
+    htn_enabled = EXCLUDED.htn_enabled,
+    htn_ui_bridge_url = EXCLUDED.htn_ui_bridge_url,
+    htn_state_machine_path = EXCLUDED.htn_state_machine_path,
+    is_favorite = EXCLUDED.is_favorite,
+    updated_at = EXCLUDED.updated_at,
+    sync_pending = EXCLUDED.sync_pending
+WHERE COALESCE(unified_workflows.sync_pending, false) = false
 RETURNING id;
 
 --! update_unified_workflow (max_iterations?, description?, provider?, model?, timeout_seconds?, prompt_template?, dependency_graph?, cost_annotations?, quality_report?, acceptance_criteria?, workflow_architecture?, rollback_policy?, flow_control_json?, phase_timeouts_json?, htn_ui_bridge_url?, htn_state_machine_path?)
@@ -181,7 +270,9 @@ UPDATE unified_workflows SET
     phase_timeouts_json = :phase_timeouts_json,
     htn_enabled = :htn_enabled,
     htn_ui_bridge_url = :htn_ui_bridge_url,
-    htn_state_machine_path = :htn_state_machine_path
+    htn_state_machine_path = :htn_state_machine_path,
+    -- A row generated from a file on this machine is never sent to web.
+    sync_pending = (source_file_path IS NULL AND source_yaml IS NULL)
 WHERE id = :id
 RETURNING id;
 
@@ -227,7 +318,8 @@ ORDER BY is_favorite DESC, updated_at DESC;
 
 --! toggle_favorite
 UPDATE unified_workflows
-SET is_favorite = NOT is_favorite, updated_at = NOW()
+SET is_favorite = NOT is_favorite, updated_at = NOW(),
+    sync_pending = (source_file_path IS NULL AND source_yaml IS NULL)
 WHERE id = :id
 RETURNING is_favorite;
 
@@ -265,11 +357,21 @@ SELECT id, name, COALESCE(description, '') as description, COALESCE(category, 'g
 FROM unified_workflows
 WHERE sync_pending = true;
 
---! clear_sync_pending
-UPDATE unified_workflows SET sync_pending = false WHERE id = :id;
+--! mark_workflow_pushed
+-- The second value covers a database shared with web, where web's write already
+-- moved updated_at. Any other value is an edit made while the push was in
+-- flight, which stays pending.
+UPDATE unified_workflows SET sync_pending = false, updated_at = :web_modified_at
+WHERE id = :id AND updated_at IN (:pushed_updated_at, :web_modified_at);
 
---! set_sync_pending
-UPDATE unified_workflows SET sync_pending = true, updated_at = NOW() WHERE id = :id;
+--! mark_workflow_pending
+-- updated_at is left alone: it says when the edit was made.
+UPDATE unified_workflows SET sync_pending = true WHERE id = :id;
+
+--! mark_workflow_restored
+UPDATE unified_workflows SET updated_at = NOW(),
+    sync_pending = (source_file_path IS NULL AND source_yaml IS NULL)
+WHERE id = :id;
 
 --! list_slash_command_sources
 SELECT id, name, COALESCE(source_file_path, '') as source_file_path FROM unified_workflows
