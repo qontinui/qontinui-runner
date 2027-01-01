@@ -1,0 +1,471 @@
+{
+ "schema": "lane-resolution-packet/1",
+ "signed": [
+  "code-reviewer subagent of session eab62602-6d9d-44c6-847b-7fa64e28f448 (fresh context)",
+  "code-reviewer"
+ ],
+ "repo": "qontinui/qontinui-runner",
+ "onto": "77cbf4e6ba314358335cac14a598aca153b0333c",
+ "head": "1586461edc2f7ed6e4c758a32ead4935f6b02dcf",
+ "released_head": "eb7f62eecf06071bde2191d166d00a8cfb4be53a",
+ "commits": [
+  {
+   "released": "5288cca915170c52c5eda97f6c4dd3576033ef7e",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "resolved": "6b24b26eda54ade5862b6ea04e14115fe40b2d75"
+  },
+  {
+   "released": "b26e7c081474ec5817205ae67598f032ebf57b5d",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "resolved": "264ceead5c49f2fd7d26a667613a9b02b96d8cf4"
+  },
+  {
+   "released": "f33f33c904c90b9ba754b1917ab757857b6f26a4",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "resolved": "5debda21021a4dde515ba91b798b1b3756394523"
+  },
+  {
+   "released": "855bc848991284dc84f160c3cc61a408be589828",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "resolved": "8b775dba748c794eca0fa992b768a54a80676621"
+  },
+  {
+   "released": "c858359d276b97931dc452a69a326cd8a468c718",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "resolved": "f631c7e3e139be89872a2fd3fdff4cfb6e32f921"
+  },
+  {
+   "released": "fe93a0bc4c389c5cc08aa66c460d3dc411abb8b1",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "resolved": "c953e6ea8dfd06520b4cfc12cafacc669f64241c"
+  },
+  {
+   "released": "e20a0c3beda3599e3b7aef33c21f2ae2a4322c01",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "resolved": "472188593cfe7a5ccf4bfd7c055f981bed4e348a"
+  },
+  {
+   "released": "ea40c2489f7490263d9da2f20234bcee24baa4d3",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "resolved": "f0539e48f61b899c601734097cd2942cb60aab4b"
+  },
+  {
+   "released": "eb7f62eecf06071bde2191d166d00a8cfb4be53a",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "resolved": "1586461edc2f7ed6e4c758a32ead4935f6b02dcf"
+  }
+ ],
+ "merges": [],
+ "tools_commit": "22db711be840305fee07228ca420a2639b056252",
+ "markers": [],
+ "generated": {},
+ "read_beside": {},
+ "not_regenerated": [],
+ "items": [
+  {
+   "id": "c8b4bd0dbc8a10ed",
+   "kind": "conflict",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/manager.rs",
+   "commit": "6b24b26eda54ade5862b6ea04e14115fe40b2d75",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/manager.rs::an_empty_table_holds_no_live_session, src-tauri/src/claude_session/manager.rs::a_poisoned_table_holds_no_live_session and src-tauri/src/claude_session/manager.rs::a_user_message_carries_the_waiting_context_once (the tests of both sides stand here word for word)"
+  },
+  {
+   "id": "1bdaaf66c7815265",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "6b24b26eda54ade5862b6ea04e14115fe40b2d75",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (up to commit 6 it stands in session.rs; read, not run: it asks for the texts of this match)"
+  },
+  {
+   "id": "81e9b227bddde278",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "6b24b26eda54ade5862b6ea04e14115fe40b2d75",
+   "state": "accepted",
+   "test": "none: a comment; that it is true now shows in src-tauri/src/mcp/backend_relay.rs, which passes `Some(relay_chat_context(..))` to the spawn where main passed `None`"
+  },
+  {
+   "id": "4e8f486ca31f97a1",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "6b24b26eda54ade5862b6ea04e14115fe40b2d75",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (asks about all three outcomes where their texts stand now; for an empty conversation it reads only that nothing is claimed as restored, not that none was found; the lines left here would only be an unused variable)"
+  },
+  {
+   "id": "57efe449f1682cc9",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "6b24b26eda54ade5862b6ea04e14115fe40b2d75",
+   "state": "accepted",
+   "test": "none: the closure needs a running app; the compiler refuses the move, because `restart_notice` borrows `delivery` further down"
+  },
+  {
+   "id": "6be7bdcba45faee0",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "6b24b26eda54ade5862b6ea04e14115fe40b2d75",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_announces_its_state_after_its_notice (looks for this call ahead of the state; the landed argument would not compile, its variable is gone)"
+  },
+  {
+   "id": "b5bc54db50dd40c8",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "6b24b26eda54ade5862b6ea04e14115fe40b2d75",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (the changed lines are the test; the landed assertions are all still there)"
+  },
+  {
+   "id": "d2ac0c4326f20bdc",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "6b24b26eda54ade5862b6ea04e14115fe40b2d75",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (these lines are the case; it fails when a waiting history is announced as restored)"
+  },
+  {
+   "id": "dbd33a539b3589b9",
+   "kind": "conflict",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "6b24b26eda54ade5862b6ea04e14115fe40b2d75",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_announces_its_state_after_its_notice (fails when the notice stands behind the state; a second one left here would go unnoticed)"
+  },
+  {
+   "id": "ea0db874b7171d59",
+   "kind": "conflict",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "264ceead5c49f2fd7d26a667613a9b02b96d8cf4",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one for the function; for the order the comment gives src-tauri/src/claude_session/session/tests.rs::a_result_arriving_during_the_interrupt_write_is_not_a_failure and src-tauri/src/claude_session/session/tests.rs::a_queued_message_is_sent_only_after_the_interrupt"
+  },
+  {
+   "id": "3bf007aac4b4b93a",
+   "kind": "conflict",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "264ceead5c49f2fd7d26a667613a9b02b96d8cf4",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one and src-tauri/src/claude_session/session/tests.rs::a_restart_announces_its_state_after_its_notice; the import is used by src-tauri/src/claude_session/session/tests.rs::a_queued_message_is_sent_only_after_the_interrupt, which does not compile without it"
+  },
+  {
+   "id": "5cea8f03a44b6d29",
+   "kind": "conflict",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/dispatcher.rs",
+   "commit": "5debda21021a4dde515ba91b798b1b3756394523",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::the_restart_asks_every_guard (at this commit it looks for the call of `turn_finished` in the source of `dispatch_line`); src-tauri/src/claude_session/dispatcher.rs::an_errored_turn_announces_ready_last covers the order inside `announce_outcome`, but no test notices when its call here is gone"
+  },
+  {
+   "id": "67d66b323e4751aa",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "5debda21021a4dde515ba91b798b1b3756394523",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (read, not run: its case of an unread message after a stop has a stored conversation and no turn, which is the arm this match adds)"
+  },
+  {
+   "id": "334a9a6093ef6bef",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "5debda21021a4dde515ba91b798b1b3756394523",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (fails when the sentence is gone, always there or turned round; the words \"not started on\" no test reads)"
+  },
+  {
+   "id": "c23b3dbfb1042653",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "5debda21021a4dde515ba91b798b1b3756394523",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (does not compile without the imports)"
+  },
+  {
+   "id": "ce90263019600e8c",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "5debda21021a4dde515ba91b798b1b3756394523",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (does not compile with the old argument)"
+  },
+  {
+   "id": "8ff232d4e85580fa",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "5debda21021a4dde515ba91b798b1b3756394523",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (does not compile with the old values)"
+  },
+  {
+   "id": "44ec18cf692037b4",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "5debda21021a4dde515ba91b798b1b3756394523",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (these lines are its assertions; each fails when the notice treats its conversation differently, the one for an empty conversation only when context is claimed)"
+  },
+  {
+   "id": "149a257da49bfddd",
+   "kind": "outside",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "5debda21021a4dde515ba91b798b1b3756394523",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (these lines are those cases: after a stop the text must say that both wait, without one that the context is restored)"
+  },
+  {
+   "id": "d72eb3cf81a87da6",
+   "kind": "conflict",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "5debda21021a4dde515ba91b798b1b3756394523",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::the_restart_asks_every_guard (reads from the source that the restart holds, takes and delivers in this order); src-tauri/src/claude_session/turn_start.rs::a_holders_turn_goes_before_what_arrives_meanwhile and src-tauri/src/claude_session/turn_start.rs::what_the_cli_never_read_is_undelivered cover what the calls do"
+  },
+  {
+   "id": "c0297161bc2cae50",
+   "kind": "conflict",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "5debda21021a4dde515ba91b798b1b3756394523",
+   "state": "accepted",
+   "test": "none: the field `with_next_message` is gone with this commit, so the lines would not compile"
+  },
+  {
+   "id": "6b975b3f8211bdcd",
+   "kind": "conflict",
+   "stem": "2026-12-26-structured-crash-resume-and-interrupt-race",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "5debda21021a4dde515ba91b798b1b3756394523",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_announces_its_state_after_its_notice (fails when the notice stands behind the state; a second one left here would go unnoticed)"
+  },
+  {
+   "id": "fbcc152900435e10",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/dispatcher.rs",
+   "commit": "8b775dba748c794eca0fa992b768a54a80676621",
+   "state": "accepted",
+   "test": "none: a closing brace; with it the file does not parse"
+  },
+  {
+   "id": "7ceb7920e6eebbc2",
+   "kind": "conflict",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/dispatcher.rs",
+   "commit": "8b775dba748c794eca0fa992b768a54a80676621",
+   "state": "accepted",
+   "test": "none: `dispatch_line` needs a running app and no test reads this closure; src-tauri/src/claude_session/dispatcher.rs::an_errored_turn_announces_ready_last covers the order inside `announce_outcome`, and src-tauri/src/claude_session/dispatcher.rs::an_interrupted_turns_end_releases_the_permission_broker covers what the release does"
+  },
+  {
+   "id": "5bf0704bf4dd2c09",
+   "kind": "conflict",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/dispatcher.rs",
+   "commit": "8b775dba748c794eca0fa992b768a54a80676621",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/dispatcher.rs::a_turn_started_while_the_last_one_ends_is_not_retired (the old call would not compile here, `turn_finished` takes the turn's number now); src-tauri/src/claude_session/dispatcher.rs::an_errored_turn_announces_ready_last covers the order inside `announce_outcome`, but no test notices when its call here is gone"
+  },
+  {
+   "id": "c4d229a0b89098be",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "8b775dba748c794eca0fa992b768a54a80676621",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (read, not run: `owed(true)` needs the first arm, `owed(false)` the guard `!delivery.replays_history()`, the bare case the text for an empty conversation)"
+  },
+  {
+   "id": "98e7b8d0858db306",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "8b775dba748c794eca0fa992b768a54a80676621",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (fails when the arm is gone or says another text; the arm of the commit before does not compile in this match)"
+  },
+  {
+   "id": "0555226d3e6cc715",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "8b775dba748c794eca0fa992b768a54a80676621",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (fails when the sentence is gone, always there or turned round; the old `is_some()` does not compile on a list)"
+  },
+  {
+   "id": "50208f71c0f05586",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "8b775dba748c794eca0fa992b768a54a80676621",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (reads the end of this sentence, so it fails when the sentence is gone; the words \"not finished\" themselves no test reads)"
+  },
+  {
+   "id": "dc9d0b828d648464",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "8b775dba748c794eca0fa992b768a54a80676621",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (does not compile without the import)"
+  },
+  {
+   "id": "4dddf6217a03eefc",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "8b775dba748c794eca0fa992b768a54a80676621",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (does not compile without the import)"
+  },
+  {
+   "id": "ffae66a214b67672",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "8b775dba748c794eca0fa992b768a54a80676621",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (does not compile without the fourth argument)"
+  },
+  {
+   "id": "c8243d51a54b2dc5",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "8b775dba748c794eca0fa992b768a54a80676621",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (the next three cases ask through this helper; without the parameter they do not compile)"
+  },
+  {
+   "id": "d60f5d67ce8ea93a",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "8b775dba748c794eca0fa992b768a54a80676621",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (does not compile without the fourth argument)"
+  },
+  {
+   "id": "0514ddbdd961fbe3",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "8b775dba748c794eca0fa992b768a54a80676621",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (does not compile with the old value; marked `NotStored` it would pass too, but the case would then ask about a history that waits)"
+  },
+  {
+   "id": "f12aefe6e6d71b49",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "8b775dba748c794eca0fa992b768a54a80676621",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (this is that case; its last assertion fails when a history that waits is announced as restored)"
+  },
+  {
+   "id": "ae89a3ab0572cfdf",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "8b775dba748c794eca0fa992b768a54a80676621",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (this is that case: nothing is unread in this restart and the only stored message is parked, so neither list of the delivery says that the history waits)"
+  },
+  {
+   "id": "ad67d596f9fd0869",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "8b775dba748c794eca0fa992b768a54a80676621",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (the first line is the unread message that is sent again; `owed(true)` and `owed(false)` are the unread replay with and without a stop)"
+  },
+  {
+   "id": "45e6a25c8c66e2eb",
+   "kind": "conflict",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "8b775dba748c794eca0fa992b768a54a80676621",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::the_restart_asks_every_guard (looks for this argument in the source) and src-tauri/src/claude_session/restored_conversation.rs::a_parked_message_goes_in_once_after_a_second_restart (what it is for)"
+  },
+  {
+   "id": "3c25c44ca7549fa4",
+   "kind": "conflict",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/runner_spawn_sites.txt",
+   "commit": "f631c7e3e139be89872a2fd3fdff4cfb6e32f921",
+   "state": "accepted",
+   "test": "src-tauri/src/runner_spawn_sites.rs::every_launching_site_states_its_run_facts and src-tauri/src/runner_spawn_sites.rs::every_spawn_site_is_listed_and_no_row_is_a_ghost (read, not run; a model of the lane's skip of test files over this head finds no row, in either inventory, for a skipped or an absent file)"
+  },
+  {
+   "id": "03c70f4a208c1f0b",
+   "kind": "conflict",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/session/failure_recovery.rs",
+   "commit": "f631c7e3e139be89872a2fd3fdff4cfb6e32f921",
+   "state": "accepted",
+   "test": "src-tauri/src/runner_spawn_sites.rs::every_launching_site_states_its_run_facts (fails when the moved resume stamps nothing or names another origin; it does not read the kind, and without the clock line alone the crate does not compile) and src-tauri/src/runner_spawn_sites.rs::every_spawn_site_is_listed_and_no_row_is_a_ghost (fails when the block also stays here); src-tauri/src/session/failure_recovery/tests.rs::a_waiting_crash_resume_yields_to_the_operator asks the moved rule about finished sessions"
+  },
+  {
+   "id": "d02e1e47190e5db3",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/session/failure_recovery/resume_in_place.rs",
+   "commit": "f631c7e3e139be89872a2fd3fdff4cfb6e32f921",
+   "state": "accepted",
+   "test": "none: the resume needs a running app and a real pane; the stamp below takes the value, so without these lines the crate does not compile"
+  },
+  {
+   "id": "7e0eb74fd97788f2",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/session/failure_recovery/resume_in_place.rs",
+   "commit": "f631c7e3e139be89872a2fd3fdff4cfb6e32f921",
+   "state": "accepted",
+   "test": "src-tauri/src/runner_spawn_sites.rs::every_launching_site_states_its_run_facts (fails when this file stamps nothing and when it names another origin; it does not read the kind)"
+  },
+  {
+   "id": "cb9f4aa3b8d99006",
+   "kind": "conflict",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/session.rs",
+   "commit": "472188593cfe7a5ccf4bfd7c055f981bed4e348a",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one and src-tauri/src/claude_session/session/tests.rs::a_restart_announces_its_state_after_its_notice (both stand in the new file; the 31 test names of session.rs before the move are the 26 and 5 of its two test files after it)"
+  },
+  {
+   "id": "df010d51e9b92def",
+   "kind": "outside",
+   "stem": "2026-12-26-crash-restart-replay-ordering-gaps",
+   "path": "src-tauri/src/claude_session/session/tests.rs",
+   "commit": "472188593cfe7a5ccf4bfd7c055f981bed4e348a",
+   "state": "accepted",
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one and src-tauri/src/claude_session/session/tests.rs::a_restart_announces_its_state_after_its_notice (read, not run: the second reads ../session.rs, which is where `restart_in_place` stands)"
+  }
+ ]
+}
