@@ -140,11 +140,11 @@
 # blindness this plan exists to end. That is made structural, not conventional,
 # by reusing Phase 6's locator verbatim (scripts/lib/installed-runner.ps1):
 # every candidate it builds sits directly under a 'Qontinui Runner' install directory, it refuses any path
-# under target\debug or target\release, and it has NO null-returning path -- on
+# under target\debug, release-checked or release, and it has NO null-returning path -- on
 # no match it THROWS, naming every path probed. This script adds nothing of its
 # own that could reach a build directory: $DevExe and $PublishedExe are resolved
 # by two separate functions that never see each other's inputs, and
-# Assert-DevRunnerExe requires the dev path to be UNDER target\{debug,release}
+# Assert-DevRunnerExe requires the dev path to be UNDER target\{debug,release-checked,release}
 # -- so the two sets are provably disjoint.
 #
 # Usage:
@@ -163,7 +163,7 @@
 # apart from version skew. See "PROVENANCE" in lib/parity-diff.ps1.
 
 param(
-    # The development build. Default: probe target/debug then target/release.
+    # The development build. Default: the newest of target/{debug,release-checked,release}.
     [string]$DevExe = $null,
     # Optional short-circuit for the installed exe (a directory, or the exe).
     [string]$InstallRoot = $null,
@@ -270,7 +270,7 @@ function Assert-DevRunnerExe {
     }
     if (-not (Test-ParityDevBuildPath -Path $Path)) {
         throw ("Refusing '$Path' as the development build: it does not live under a cargo " +
-               "build directory (target/debug or target/release). This leg must be the build " +
+               "build directory (target/debug, release-checked or release). This leg must be the build " +
                "made from THIS checkout, not an installed artifact.")
     }
 }
@@ -282,29 +282,32 @@ function Find-DevRunnerExe {
     if ($Explicit) {
         $candidates.Add($Explicit)
     } else {
-        # debug first: that is what ci.yml builds and what the dev leg of the
-        # behavioural axis (contract-smoke) runs against.
+        # The NEWEST existing one wins: CI builds only debug, while a local
+        # `pnpm run build:exe` writes release-checked beside a stale debug exe.
         # Built segment by segment so the separator is the host's: a literal
         # `target\debug\` is a FILE NAME containing backslashes on Linux.
         foreach ($base in @($RepoRoot, (Join-Path $RepoRoot 'src-tauri'))) {
-            foreach ($buildProfile in @('debug', 'release')) {
+            foreach ($buildProfile in @('debug', 'release-checked', 'release')) {
                 $candidates.Add((Join-Path (Join-Path (Join-Path $base 'target') $buildProfile) $DevExeName))
             }
         }
     }
 
-    foreach ($c in $candidates) {
-        if (Test-Path -LiteralPath $c -PathType Leaf) {
-            $resolved = (Resolve-Path -LiteralPath $c).Path
-            Assert-DevRunnerExe -Path $resolved
-            return $resolved
-        }
+    $newest = $candidates |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        ForEach-Object { Get-Item -LiteralPath $_ } |
+        Sort-Object -Property LastWriteTimeUtc -Descending |
+        Select-Object -First 1
+    if ($newest) {
+        $resolved = (Resolve-Path -LiteralPath $newest.FullName).Path
+        Assert-DevRunnerExe -Path $resolved
+        return $resolved
     }
 
     $lines = @("Could not locate the DEVELOPMENT runner exe ('$DevExeName'). Probed, in order:")
     foreach ($c in $candidates) { $lines += "  $c" }
     $lines += ""
-    $lines += "Build it first (cargo build) or pass -DevExe <path>."
+    $lines += "Build it first (cargo build, or pnpm run build:exe) or pass -DevExe <path>."
     throw ($lines -join [Environment]::NewLine)
 }
 

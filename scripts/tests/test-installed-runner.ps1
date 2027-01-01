@@ -66,6 +66,11 @@ try {
     $refused = ''
     try { $null = Find-InstalledRunnerExe -Platform windows -InstallRoot $dev } catch { $refused = $_.Exception.Message }
     Check ($refused -ne '' -and $refused.StartsWith('Refusing')) 'a -InstallRoot pointing at target/debug is refused' $refused
+    # An install-shaped parent must not get a primary build past the build-dir guard.
+    $checked = Join-Path (Join-Path (Join-Path (Join-Path $root 'target') 'release-checked') 'Qontinui Runner') 'qontinui-runner.exe'
+    $refused = ''
+    try { Assert-InstalledRunnerExe -Path $checked } catch { $refused = $_.Exception.Message }
+    Check ($refused.Contains('cargo build directory')) 'an exe under target/release-checked is refused' $refused
     $refused = ''
     try { Assert-InstalledRunnerExe -Path (Join-Path $root 'qontinui-runner.exe') } catch { $refused = $_.Exception.Message }
     Check ($refused.Contains("'Qontinui Runner'")) 'an exe outside a Qontinui Runner directory is refused' $refused

@@ -146,7 +146,7 @@
 //!     incident, [`super::reclaim`] INV-W4).
 //!   * **G-classify** — POSITIVELY a rebuildable cargo target: a cargo marker
 //!     (`CACHEDIR.TAG` OR `.rustc_info.json`, the enumerator gate) AND a
-//!     `debug`/`release` profile layout ([`looks_like_cargo_artifact`]). Never
+//!     [`PROFILE_DIR_NAMES`] profile layout ([`looks_like_cargo_artifact`]). Never
 //!     deletes by name alone — a mis-placed source dir that happened to sit under
 //!     a container never qualifies. Its refusal is
 //!     [`SkipReason::UnrecognizedLayout`], NOT "a build is in flight".
@@ -217,7 +217,7 @@
 //! It is not widened, and the property is structural rather than a rule someone
 //! must remember: a candidate exists only where [`is_target_root`] finds a cargo
 //! marker, and it keeps a verb only where [`looks_like_cargo_artifact`] also
-//! finds a `debug`/`release` profile layout. A worktree, a `notes/` dir, a
+//! finds a [`PROFILE_DIR_NAMES`] profile layout. A worktree, a `notes/` dir, a
 //! transcript, a scratch `.sql` file — none carries a `CACHEDIR.TAG` or a
 //! `.rustc_info.json`, so none is ever enumerated as a candidate at all. A test
 //! pins exactly this.
@@ -466,7 +466,7 @@ const WORKSPACE_MAX_WALK_DEPTH: u32 = 4;
 ///
 /// The candidate set did not move. The seven directories the raise newly
 /// reaches are `.ruff_cache` / `.mypy_cache` / `.pytest_cache` — they carry a
-/// `CACHEDIR.TAG` so they enumerate, and they carry no `debug`/`release` layout
+/// `CACHEDIR.TAG` so they enumerate, and they carry no [`PROFILE_DIR_NAMES`] layout
 /// so [`looks_like_cargo_artifact`] refuses them a verb
 /// (`skipped(unrecognized)` 1 → 8). The raise buys REACH for a layout this
 /// fleet produces, not bytes that were already there; anyone reading it as a
@@ -617,7 +617,7 @@ fn grace() -> Duration {
 // `has_cargo_marker`: true iff `dir` carries a co-authoritative cargo target
 // marker (`CACHEDIR.TAG` OR `.rustc_info.json`); the shared predicate's doc
 // comment says why either marker counts.
-use crate::cargo_target_marker::has_cargo_marker;
+use crate::cargo_target_marker::{has_cargo_marker, PROFILE_DIR_NAMES};
 
 /// A cargo target root is a non-junction dir carrying a cargo marker
 /// ([`has_cargo_marker`]). `symlink_metadata` (via `is_junction`) so we never
@@ -1144,8 +1144,9 @@ fn cargo_lock_held(target_root: &Path) -> LockState {
 }
 
 /// Deepest (newest) build-artifact mtime under `target_root`, probing the dirs
-/// where a live build writes: `debug/{deps,.fingerprint,incremental,build}` and
-/// their `release` twins, plus the root. Returns the elapsed time since that
+/// where a live build writes: `debug/{deps,.fingerprint,incremental,build}`,
+/// `release/{deps,.fingerprint}`, `release-checked/{deps,.fingerprint,build}`,
+/// each profile dir itself, and the root. Returns the elapsed time since that
 /// newest mtime. `None` if nothing is readable (caller treats `None` as active,
 /// fail-safe). Bounded (one `read_dir` per probe dir) — not a full recursive walk.
 ///
@@ -1165,6 +1166,10 @@ pub(super) fn newest_artifact_age(target_root: &Path) -> Option<Duration> {
         "release/deps",
         "release/.fingerprint",
         "release",
+        "release-checked/deps",
+        "release-checked/.fingerprint",
+        "release-checked/build",
+        "release-checked",
         ".",
     ];
     let mut newest: Option<std::time::SystemTime> = None;
@@ -1391,7 +1396,7 @@ pub enum SkipReason {
     /// window's arming decision is read from.
     LockStateUnknown,
     /// Not positively recognisable as a rebuildable cargo target — a cargo
-    /// marker but no `debug`/`release` profile layout. Never removed, and
+    /// marker but no [`PROFILE_DIR_NAMES`] profile layout. Never removed, and
     /// deliberately NOT reported as a build in flight.
     UnrecognizedLayout,
     /// The newest build-artifact mtime could not be read, so how long this root
@@ -1521,7 +1526,7 @@ impl SkipReason {
             }
             SkipReason::UnrecognizedLayout => {
                 "Not positively recognisable as a rebuildable cargo target: it carries a cargo \
-                 marker but no `debug`/`release` profile layout. Deletion here is contingent on a \
+                 marker but no `debug`/`release`/`release-checked` profile layout. Deletion here is contingent on a \
                  dir LOOKING like a built target, never on its name — so this is refused. Nothing \
                  here says a build is running."
             }
@@ -1890,7 +1895,7 @@ fn classify_path(path: &Path, opts: &ClassifyOptions) -> Result<(), SkipReason> 
     }
     // Positive artifact classification: a real cargo target root carries a
     // CACHEDIR.TAG (checked by the caller/enumerator) AND either a
-    // `.rustc_info.json` or a `debug`/`release` profile layout. Refuse to reap
+    // `.rustc_info.json` or a [`PROFILE_DIR_NAMES`] profile layout. Refuse to reap
     // anything that does not positively look like a rebuildable build dir —
     // never by name alone. Its own reason: reporting "a build is in flight" for
     // a dir with no profile layout is simply false.
@@ -1923,13 +1928,15 @@ fn classify(path: &Path, grace: Duration) -> Result<(), SkipReason> {
 /// Positive rebuildable-artifact check (defense in depth on top of the
 /// enumerator's marker gate): the dir must carry a cargo marker
 /// ([`has_cargo_marker`] — `CACHEDIR.TAG` OR `.rustc_info.json`) AND a
-/// `debug`/`release` profile subdir. This makes deletion contingent on the dir
+/// profile subdir named in [`PROFILE_DIR_NAMES`]. This makes deletion contingent on the dir
 /// *looking like* a built cargo target, never on its name — a mis-placed source
 /// dir, or a bare-marker dir with no built profiles, never qualifies. Verified
 /// against the real population: `_wt-target` (no marker) is rejected here and by
 /// the enumerator; a `CACHEDIR.TAG`-only dir with no profiles is rejected here.
 fn looks_like_cargo_artifact(path: &Path) -> bool {
-    let has_profile = path.join("debug").is_dir() || path.join("release").is_dir();
+    let has_profile = PROFILE_DIR_NAMES
+        .iter()
+        .any(|name| path.join(name).is_dir());
     has_cargo_marker(path) && has_profile
 }
 
@@ -3085,6 +3092,37 @@ mod tests {
     fn mk_target_root_no_tag(dir: &Path) {
         fs::create_dir_all(dir.join("debug/deps")).unwrap();
         fs::write(dir.join(".rustc_info.json"), b"{}").unwrap();
+    }
+
+    /// A target where only `pnpm run build:exe` ran holds `release-checked/` and
+    /// neither `debug/` nor `release/`.
+    #[test]
+    fn a_release_checked_only_target_is_a_cargo_artifact() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tgt = tmp.path().join("tgt");
+        fs::create_dir_all(tgt.join("release-checked/deps")).unwrap();
+        fs::write(tgt.join("CACHEDIR.TAG"), b"Signature: 8a477f597d28d172").unwrap();
+        assert!(looks_like_cargo_artifact(&tgt));
+    }
+
+    /// A fresh artifact under `release-checked/deps` keeps an otherwise old root
+    /// from reading as idle.
+    #[test]
+    fn newest_artifact_age_sees_a_release_checked_build() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tgt = tmp.path().join("tgt");
+        let deps = tgt.join("release-checked/deps");
+        fs::create_dir_all(&deps).unwrap();
+        fs::write(deps.join("libfoo.rlib"), b"x").unwrap();
+        let old = filetime::FileTime::from_system_time(
+            std::time::SystemTime::now() - Duration::from_secs(7 * 24 * 3600),
+        );
+        // Every entry the probes list is old except the one artifact.
+        filetime::set_file_mtime(&deps, old).unwrap();
+        filetime::set_file_mtime(tgt.join("release-checked"), old).unwrap();
+
+        let age = newest_artifact_age(&tgt).expect("readable root");
+        assert!(age < Duration::from_secs(3600), "got {age:?}");
     }
 
     #[test]
