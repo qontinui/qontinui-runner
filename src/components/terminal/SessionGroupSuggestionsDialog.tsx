@@ -16,9 +16,11 @@
  * without locating a button.
  */
 
+import * as Dialog from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
 import { UIBridgeComponentScope, useUIComponent, useUIElement } from "@qontinui/ui-bridge";
 
+import { useFocusReturn } from "@/lib/focusReturn";
 import { guardedHandler } from "@/lib/ui-bridge/guardedHandler";
 
 import { textArg } from "./commands";
@@ -75,6 +77,7 @@ export function SessionGroupSuggestionsDialog(props: SessionGroupSuggestionsDial
 }
 
 function DialogBody({ suggestions, onApply, onClose }: SessionGroupSuggestionsDialogProps) {
+  const focusReturn = useFocusReturn();
   const { ref: rootRef } = useUIElement({
     id: SESSION_GROUP_SUGGESTIONS_IDS.root,
     type: "generic",
@@ -162,61 +165,57 @@ function DialogBody({ suggestions, onApply, onClose }: SessionGroupSuggestionsDi
 
   return (
     <UIBridgeComponentScope componentId={SESSION_GROUP_SUGGESTIONS_COMPONENT_ID}>
-      <div className="fixed inset-0 z-50 flex items-center justify-center">
-        <div
-          className="absolute inset-0 bg-black/50"
-          onClick={onClose}
-          role="button"
-          tabIndex={-1}
-          aria-label="Close suggested groups"
-        />
-        <div
-          ref={rootRef}
-          data-ui-bridge-id={SESSION_GROUP_SUGGESTIONS_IDS.root}
-          data-suggestion-count={suggestions.length}
-          role="dialog"
-          aria-label="Suggested session groups"
-          onKeyDown={(e) => {
-            if (e.key === "Escape") onClose();
-          }}
-          className="relative w-full max-w-md mx-4 rounded-lg border border-[#2a2d3d] bg-[#13141f] shadow-xl overflow-hidden"
-        >
-          <div className="flex items-center justify-between px-3 py-2 border-b border-[#2a2d3d]">
-            <span className="text-xs font-semibold text-[#c0caf5]">Suggested groups</span>
-            <div className="flex items-center gap-1">
-              <button
-                ref={acceptAllRef}
-                data-ui-bridge-id={SESSION_GROUP_SUGGESTIONS_IDS.acceptAll}
-                disabled={suggestions.length === 0}
-                onClick={() => onApply(acceptAllOps(suggestions))}
-                className="px-2 py-0.5 rounded text-[10px] bg-brand-primary/15 text-brand-primary hover:bg-brand-primary/25 disabled:opacity-40"
-              >
-                Accept all
-              </button>
-              <button
-                ref={closeRef}
-                data-ui-bridge-id={SESSION_GROUP_SUGGESTIONS_IDS.close}
-                onClick={onClose}
-                aria-label="Close suggested groups"
-                className="p-1 rounded text-[#565f89] hover:text-[#c0caf5] hover:bg-[#2a2d3d]"
-              >
-                <X className="w-3 h-3" />
-              </button>
+      <Dialog.Root open onOpenChange={(next) => !next && onClose()}>
+        <div className="fixed inset-0 z-50 flex items-center justify-center">
+          <Dialog.Overlay className="absolute inset-0 bg-black/50" />
+          <Dialog.Content
+            {...focusReturn}
+            ref={rootRef}
+            data-ui-bridge-id={SESSION_GROUP_SUGGESTIONS_IDS.root}
+            data-suggestion-count={suggestions.length}
+            aria-modal="true"
+            aria-describedby={undefined}
+            className="focus:outline-none relative w-full max-w-md mx-4 rounded-lg border border-[#2a2d3d] bg-[#13141f] shadow-xl overflow-hidden"
+          >
+            <div className="flex items-center justify-between px-3 py-2 border-b border-[#2a2d3d]">
+              <Dialog.Title asChild>
+                <span className="text-xs font-semibold text-[#c0caf5]">Suggested groups</span>
+              </Dialog.Title>
+              <div className="flex items-center gap-1">
+                <button
+                  ref={acceptAllRef}
+                  data-ui-bridge-id={SESSION_GROUP_SUGGESTIONS_IDS.acceptAll}
+                  disabled={suggestions.length === 0}
+                  onClick={() => onApply(acceptAllOps(suggestions))}
+                  className="px-2 py-0.5 rounded text-[10px] bg-brand-primary/15 text-brand-primary hover:bg-brand-primary/25 disabled:opacity-40"
+                >
+                  Accept all
+                </button>
+                <button
+                  ref={closeRef}
+                  data-ui-bridge-id={SESSION_GROUP_SUGGESTIONS_IDS.close}
+                  onClick={onClose}
+                  aria-label="Close suggested groups"
+                  className="p-1 rounded text-[#565f89] hover:text-[#c0caf5] hover:bg-[#2a2d3d]"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
             </div>
-          </div>
-          {suggestions.length === 0 ? (
-            <p className="px-3 py-4 text-[11px] text-[#565f89]">
-              No two ungrouped sessions share a plan, pull request, branch or repo.
-            </p>
-          ) : (
-            <ul className="max-h-[60vh] overflow-y-auto divide-y divide-[#2a2d3d]">
-              {suggestions.map((s) => (
-                <SuggestionRow key={s.id} suggestion={s} onApply={onApply} />
-              ))}
-            </ul>
-          )}
+            {suggestions.length === 0 ? (
+              <p className="px-3 py-4 text-[11px] text-[#565f89]">
+                No two ungrouped sessions share a plan, pull request, branch or repo.
+              </p>
+            ) : (
+              <ul className="max-h-[60vh] overflow-y-auto divide-y divide-[#2a2d3d]">
+                {suggestions.map((s) => (
+                  <SuggestionRow key={s.id} suggestion={s} onApply={onApply} />
+                ))}
+              </ul>
+            )}
+          </Dialog.Content>
         </div>
-      </div>
+      </Dialog.Root>
     </UIBridgeComponentScope>
   );
 }

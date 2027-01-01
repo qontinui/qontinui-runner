@@ -9,6 +9,7 @@ import { useState, useEffect, useMemo, useCallback } from "react";
 import { LayoutDashboard, X } from "lucide-react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { cn } from "@/lib/utils";
+import { useFocusReturn } from "@/lib/focusReturn";
 import { Badge, ScrollArea } from "@/components/ui";
 import { PanelCard, PanelContent } from "./components/PanelCard";
 import { EmptyState } from "../shared";
@@ -26,6 +27,7 @@ export function CanvasWidget({
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const [maximizedPanelId, setMaximizedPanelId] = useState<string | null>(null);
   const [typeFilter, setTypeFilter] = useState<Set<string>>(new Set());
+  const focusReturn = useFocusReturn();
 
   // Auto-expand all panels when new ones arrive
   useEffect(() => {
@@ -233,19 +235,26 @@ export function CanvasWidget({
       <Dialog.Root open={!!maximizedPanel} onOpenChange={() => setMaximizedPanelId(null)}>
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-50 bg-black/50" />
-          <Dialog.Content className="fixed inset-4 z-50 bg-background border rounded-lg flex flex-col overflow-hidden">
+          <Dialog.Content
+            {...focusReturn}
+            aria-describedby={undefined}
+            className="fixed inset-4 z-50 bg-background border rounded-lg flex flex-col overflow-hidden"
+          >
             {maximizedPanel && (
               <>
                 <header className="flex items-center gap-3 px-4 py-3 border-b border-border bg-muted/10">
                   <Badge variant="muted" className="text-[10px] px-1.5 py-0 font-mono">
                     {maximizedPanel.component}
                   </Badge>
-                  <h2 className="text-sm font-semibold text-foreground flex-1 truncate">
-                    {maximizedPanel.title}
-                  </h2>
+                  <Dialog.Title asChild>
+                    <h2 className="text-sm font-semibold text-foreground flex-1 truncate">
+                      {maximizedPanel.title}
+                    </h2>
+                  </Dialog.Title>
                   <Dialog.Close asChild>
                     <button
                       type="button"
+                      aria-label="Close"
                       className="p-1.5 rounded text-muted-foreground hover:text-foreground hover:bg-muted/50 transition-colors"
                     >
                       <X className="h-4 w-4" />
