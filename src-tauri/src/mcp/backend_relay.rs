@@ -4577,13 +4577,24 @@ async fn handle_chat_message(api_state: &Arc<ApiState>, data: &Value) -> Option<
                 .await;
 
             match session.send_user_message(content) {
-                Ok(sent_immediately) => Some(serde_json::json!({
-                    "type": "chat_message_ack",
-                    "success": true,
-                    "queued": !sent_immediately,
-                    "task_run_id": task_run_id,
-                    "state": session.state().as_event_str()
-                })),
+                Ok(sent_immediately) => {
+                    // The ack reaches only the sender: announce the state to
+                    // every other client, as the desktop send does.
+                    let state = session.state();
+                    crate::commands::ai_session::emit_session_state(
+                        &api_state.app_handle,
+                        task_run_id,
+                        session.session_id(),
+                        state,
+                    );
+                    Some(serde_json::json!({
+                        "type": "chat_message_ack",
+                        "success": true,
+                        "queued": !sent_immediately,
+                        "task_run_id": task_run_id,
+                        "state": state.as_event_str()
+                    }))
+                }
                 Err(e) => Some(serde_json::json!({
                     "type": "chat_message_ack",
                     "success": false,

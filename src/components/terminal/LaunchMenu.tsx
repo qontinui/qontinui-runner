@@ -7,7 +7,6 @@ import type {
   AccountUsageInfo,
   AiStatus,
   ConflictReport,
-  FileLockInfo,
   FileRegistryInfoEntry,
   PredictedCollision,
 } from "./useSessionManager";
@@ -20,7 +19,6 @@ interface LaunchMenuProps {
   onCreateWithCommand: (count: number, command: string) => void;
   accountUsage: AccountUsageInfo[];
   launchCommands?: Record<string, string>;
-  fileLocks?: FileLockInfo[];
   /**
    * Active-tab working directory plumbed in by `TerminalTabBar`. The
    * probe sends this in its JSON body so the runner's
@@ -96,9 +94,7 @@ export interface HolderGroup {
   oldest_registered_at: number;
 }
 
-export function groupHoldingsByHolder(
-  holdings: readonly FileRegistryInfoEntry[],
-): HolderGroup[] {
+export function groupHoldingsByHolder(holdings: readonly FileRegistryInfoEntry[]): HolderGroup[] {
   const map = new Map<string, HolderGroup>();
   for (const h of holdings) {
     const existing = map.get(h.holder_task_run_id);
@@ -138,21 +134,6 @@ export function formatHoldingAge(nowMs: number, registeredAtMs: number): string 
   if (deltaMin < 60) return `${deltaMin}m`;
   const deltaHr = Math.floor(deltaMin / 60);
   return `${deltaHr}h`;
-}
-
-/**
- * Pre-probe fallback: summarize `fileLocks` (the legacy pre-probe data
- * source) into "X file(s) locked by Y, ..." parts. Kept exported so the
- * fallback render path stays testable independently of the probe.
- */
-export function summarizeFileLocksByHolder(locks: readonly FileLockInfo[]): string {
-  const byHolder = new Map<string, number>();
-  for (const lock of locks) {
-    byHolder.set(lock.holder_name, (byHolder.get(lock.holder_name) ?? 0) + 1);
-  }
-  return Array.from(byHolder.entries())
-    .map(([name, count]) => `${count} file${count > 1 ? "s" : ""} locked by ${name}`)
-    .join(", ");
 }
 
 // ── Confidence bucketing for predicted-collision badges ─────────────────────
@@ -413,7 +394,6 @@ export function LaunchMenu({
   onCreateWithCommand,
   accountUsage,
   launchCommands,
-  fileLocks,
   cwd,
   onJumpToHolder,
   resolveSessionName,
@@ -574,13 +554,6 @@ export function LaunchMenu({
     [liveHoldings],
   );
   const now = reportFetchedAt;
-  // Pre-probe fallback: render the legacy summary only if the probe
-  // hasn't resolved yet but we have lock data (avoids flicker on first
-  // open).
-  const showLegacyLockSummary =
-    holderGroups === null && fileLocks !== undefined && fileLocks.length > 0;
-  const legacyLockSummary = showLegacyLockSummary ? summarizeFileLocksByHolder(fileLocks!) : "";
-
   return (
     <div
       ref={menuRef}
@@ -633,14 +606,6 @@ export function LaunchMenu({
                   </span>
                 </div>
               ))}
-            </div>
-          )}
-
-          {/* Pre-probe fallback: brief one-liner before the first probe lands. */}
-          {showLegacyLockSummary && (
-            <div className="flex items-center gap-1.5 px-3 py-1 text-[10px] text-[#e0af68] bg-[#e0af68]/5 border-b border-[#2a2d3d]">
-              <Lock className="w-3 h-3 shrink-0" />
-              <span>{legacyLockSummary}</span>
             </div>
           )}
 
@@ -731,10 +696,7 @@ export function LaunchMenu({
                   no mapping is known (workflow runner, dormant
                   session, etc). */}
               {resolveSessionName && report.recent_editors.length > 0 && (
-                <div
-                  data-testid="recent-editors-list"
-                  className="mt-2 text-[10px] text-[#565f89]"
-                >
+                <div data-testid="recent-editors-list" className="mt-2 text-[10px] text-[#565f89]">
                   Recent editors:{" "}
                   {report.recent_editors.map((e, i) => {
                     const name = resolveSessionName(e.task_run_id);
@@ -773,16 +735,14 @@ export function LaunchMenu({
               the predicted-collisions panel above is empty (and thus
               hidden). Without this, the user might trust an empty
               probe result that's actually missing the AI half. */}
-          {report &&
-            report.ai_status !== "Ok" &&
-            report.predicted_collisions.length === 0 && (
-              <div
-                data-testid="ai-status-compact-line"
-                className="px-3 py-1 border-b border-[#2a2d3d]"
-              >
-                <AiStatusBadge status={report.ai_status} compact />
-              </div>
-            )}
+          {report && report.ai_status !== "Ok" && report.predicted_collisions.length === 0 && (
+            <div
+              data-testid="ai-status-compact-line"
+              className="px-3 py-1 border-b border-[#2a2d3d]"
+            >
+              <AiStatusBadge status={report.ai_status} compact />
+            </div>
+          )}
 
           {/* Best available - single */}
           {bestAccount && (

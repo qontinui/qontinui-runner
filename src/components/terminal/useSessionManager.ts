@@ -122,17 +122,8 @@ export interface AccountUsageInfo {
   expected_utilization?: number | null;
 }
 
-export interface FileLockInfo {
-  file_path: string;
-  holder_task_run_id: string;
-  holder_name: string;
-  acquired_at: number;
-}
-
 /**
- * One file currently held in `FileRegistryManager`. Distinct from
- * {@link FileLockInfo} above — different field names (`registered_at` vs
- * `acquired_at`) and includes `worktree_id`. Sourced from the
+ * One file currently held in `FileRegistryManager`. Sourced from the
  * `/file-registry/probe-conflicts` endpoint's `live_holdings` array.
  *
  * See `qontinui-runner/src-tauri/src/executor/file_registry.rs:412`
