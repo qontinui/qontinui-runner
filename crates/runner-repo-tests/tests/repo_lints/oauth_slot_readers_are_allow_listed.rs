@@ -26,6 +26,7 @@ const TOKENS: &[&str] = &[
     "get_oauth_id_token",
     "get_oauth_refresh_token",
     "cognito_bearer",
+    "cognito_bearer_from",
     "ensure_fresh_cognito_bearer",
     "refresh_cognito_bearer",
 ];
@@ -45,6 +46,10 @@ const ALLOWED: &[&str] = &[
     "mcp/sdk_client.rs",
     "mcp/relay_routable.rs",
     "mcp/ui_bridge/gated_flow.rs",
+    // The workflow sync presents the bearer to the web backend's workflow routes,
+    // which accept nothing else. It leaves the client only as that request's
+    // Authorization header: no return value or error text carries it.
+    "mcp/web_backend_workflows.rs",
 ];
 
 fn collect(dir: &Path, out: &mut Vec<PathBuf>) {

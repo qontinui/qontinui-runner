@@ -202,8 +202,12 @@ pub async fn suggest_workspace_sources_for_setup(workspace_path: String) -> Resu
 ///
 /// [`ensure_fresh_cognito_bearer`]: crate::mcp::device_jwt_refresher::ensure_fresh_cognito_bearer
 pub(crate) async fn cognito_bearer() -> Option<String> {
-    let auth_manager = crate::auth::AuthManager::new();
-    crate::mcp::device_jwt_refresher::ensure_fresh_cognito_bearer(&auth_manager)
+    cognito_bearer_from(&crate::auth::AuthManager::new()).await
+}
+
+/// [`cognito_bearer`] over a credential store the caller already holds.
+pub(crate) async fn cognito_bearer_from(auth_manager: &crate::auth::AuthManager) -> Option<String> {
+    crate::mcp::device_jwt_refresher::ensure_fresh_cognito_bearer(auth_manager)
         .await
         .filter(|t| !t.trim().is_empty())
         .or_else(|| {
