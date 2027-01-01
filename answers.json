@@ -1,151 +1,71 @@
 {
  "schema": "lane-resolution-answers/1",
- "reviewer": "code-reviewer subagent of session bd8d7667-b9d8-4dff-b029-1539194527c6",
- "arm": "code-reviewer",
+ "reviewer": "",
+ "arm": "",
  "answers": {
-  "9eff393d70bd6bda": {
-   "verdict": "accept",
-   "landed_needs": "Raise the SDK from 0.88 to 0.91 so the gated click, the uncapped change buffer and setFiles reach the runner.",
-   "lane_needs": "Raise the SDK to 0.94.0, the release the lane's relay and artifact changes are written against.",
-   "landed_kept": "yes",
-   "lane_kept": "yes",
-   "test": "none: the literal ^0.94.0 is asserted nowhere; src-tauri/src/commands/new_project_templates.rs::template_ui_bridge_pins_are_not_below_the_runners_own only holds the template at or above it"
+  "9aca7d660e8ce080": {
+   "verdict": "",
+   "landed_needs": "",
+   "lane_needs": "",
+   "landed_kept": "",
+   "lane_kept": "",
+   "test": ""
   },
-  "b9ef480ba05d5c1f": {
-   "verdict": "accept",
-   "landed_needs": "Point the verb-list comment at BUILT_IN_ACTION_VERBS in core/action-verbs.ts, at the SDK version in use.",
-   "lane_needs": "The same pointer, at 0.94.0 / 25f5bbf2, which is the commit that releases 0.94.0.",
-   "landed_kept": "yes",
-   "lane_kept": "yes",
-   "test": "none: a comment; the list below it is held by src-tauri/src/mcp/ui_bridge/elements.rs: is_builtin_action_tests::supported_action_names_are_the_sdk_verbs"
+  "63e4782b27fb2bf6": {
+   "verdict": "",
+   "landed_needs": "",
+   "lane_needs": "",
+   "landed_kept": "",
+   "lane_kept": "",
+   "test": ""
   },
-  "72b8375ec1181854": {
-   "verdict": "accept",
-   "landed_needs": "Advertise setFiles last in the verb list and say that it is a write verb in recovery_executor::WRITE_ACTIONS.",
-   "lane_needs": "Advertise setFiles in the same place and say what it does on a file input and on any other element.",
-   "landed_kept": "yes",
-   "lane_kept": "yes",
-   "test": "src-tauri/src/mcp/ui_bridge/elements.rs: is_builtin_action_tests::supported_action_names_are_the_sdk_verbs"
+  "f18e2a719d19c374": {
+   "verdict": "",
+   "landed_needs": "",
+   "lane_needs": "",
+   "landed_kept": "",
+   "lane_kept": "",
+   "test": ""
   },
-  "b639b91601cde2dd": {
-   "verdict": "accept",
-   "landed_needs": "Name the SDK source, commit and version that the expected verb literal was copied from.",
-   "lane_needs": "The same, at 0.94.0 / 25f5bbf2; the list in the installed 0.94.0 equals the literal.",
-   "landed_kept": "yes",
-   "lane_kept": "yes",
-   "test": "none: a comment; the literal below it is compared by src-tauri/src/mcp/ui_bridge/elements.rs: is_builtin_action_tests::supported_action_names_are_the_sdk_verbs"
+  "500dac460aab6e2c": {
+   "verdict": "",
+   "landed_needs": "",
+   "lane_needs": "",
+   "landed_kept": "",
+   "lane_kept": "",
+   "test": ""
   },
-  "64c74009ced3a0d0": {
-   "verdict": "accept",
-   "landed_needs": "get_element_history keeps the requested element's own rows past the cap (cappedEntryFor).",
-   "lane_needs": "Test that an element past the cut is still found in a buffered diff shaped as the SDK buffers it; the title now also names the landed keeping.",
-   "landed_kept": "yes",
-   "lane_kept": "yes",
-   "test": "src/hooks/changeTrackingHandler.test.ts: get_element_history finds and keeps an element past the cut"
+  "55aa583dfec6ca6c": {
+   "verdict": "",
+   "landed_needs": "",
+   "lane_needs": "",
+   "landed_kept": "",
+   "lane_kept": "",
+   "test": ""
   },
-  "02a59501694cbd4c": {
-   "verdict": "accept",
-   "landed_needs": "The history answer is the 20 shown rows plus the requested element's own row, so 21 here.",
-   "lane_needs": "Hold the length of the answered list for an element past the cut; its 20 cannot pass against the landed handler.",
-   "landed_kept": "yes",
-   "lane_kept": "yes",
-   "test": "src/hooks/changeTrackingHandler.test.ts: get_element_history finds and keeps an element past the cut"
+  "d6b643f6c27f9925": {
+   "verdict": "",
+   "landed_needs": "",
+   "lane_needs": "",
+   "landed_kept": "",
+   "lane_kept": "",
+   "test": ""
   },
-  "4c70135eaa03be55": {
-   "verdict": "accept",
-   "landed_needs": "Give the fixture diff all three change lists, because capDiff slices each of them.",
-   "lane_needs": "The same three empty lists, in another key order.",
-   "landed_kept": "yes",
-   "lane_kept": "yes",
-   "test": "src/hooks/changeTrackingHandler.test.ts: get_element_history returns BufferedChange entries that mention the element id"
+  "e7617e5365e614e5": {
+   "verdict": "",
+   "landed_needs": "",
+   "lane_needs": "",
+   "landed_kept": "",
+   "lane_kept": "",
+   "test": ""
   },
-  "2321bde71c24d03d": {
-   "verdict": "accept",
-   "landed_needs": "Import capDiff and SemanticDiff and name the cap of 20 with its reason.",
-   "lane_needs": "Import capDiff for the same cut; its own constant is also 20 and its reason is in the landed comment.",
-   "landed_kept": "yes",
-   "lane_kept": "yes",
-   "test": "src/hooks/changeTrackingHandler.test.ts: get_changes_since answers it cut, counted and summarized"
-  },
-  "9393631887a320da": {
-   "verdict": "accept",
-   "landed_needs": "Cap and summarize each answered entry, keep the requested element's rows past the cap, and type the summary options.",
-   "lane_needs": "Cap and summarize each answered entry and pass a route-change entry through; cappedEntry does exactly that.",
-   "landed_kept": "yes",
-   "lane_kept": "yes",
-   "test": "src/hooks/changeTrackingHandler.test.ts: get_element_history finds and keeps an element past the cut"
-  },
-  "81d206c9ee21b0bf": {
-   "verdict": "accept",
-   "landed_needs": "get_changes_since answers each entry capped and summarized.",
-   "lane_needs": "The same, through a helper with the same behaviour and the same cap.",
-   "landed_kept": "yes",
-   "lane_kept": "yes",
-   "test": "src/hooks/changeTrackingHandler.test.ts: get_changes_since answers it cut, counted and summarized"
-  },
-  "aa7ffbac7786de8a": {
-   "verdict": "accept",
-   "landed_needs": "Match on the uncapped lists, then cap but keep the requested element's rows.",
-   "lane_needs": "Match on the uncapped lists, then cut; the landed code does this and keeps more.",
-   "landed_kept": "yes",
-   "lane_kept": "yes",
-   "test": "src/hooks/changeTrackingHandler.test.ts: get_element_history finds and keeps an element past the cut"
-  },
-  "1da8d257339b49a7": {
-   "verdict": "accept",
-   "landed_needs": "Say that the clicker scrolls and then uses gatedPrimaryClick, which refuses a hidden, disabled or covered target; dropped are only the remark on the SDK's own doors and the words 'the gates and', both inside what gatedPrimaryClick does.",
-   "lane_needs": "Say the same in its own words: not rendered, disabled or covered, nothing dispatched, scroll first.",
-   "landed_kept": "yes",
-   "lane_kept": "yes",
-   "test": "none: a comment; the behaviour is held by src/hooks/ui-bridge-events/textActionRequests.dom.test.ts: answers why on both doors, clicking nothing"
-  },
-  "8dd346ad2bd617a1": {
-   "verdict": "accept",
-   "landed_needs": "Return the promise of the gated click so the primitive can await a refusal.",
-   "lane_needs": "The same, with the return type stated as the primitive's own clicker type.",
-   "landed_kept": "yes",
-   "lane_kept": "yes",
-   "test": "src/hooks/ui-bridge-events/textActionRequests.dom.test.ts: answers why on both doors, clicking nothing"
-  },
-  "04de31522ea44690": {
-   "verdict": "accept",
-   "landed_needs": "Make runClickByTextRequest async over the awaited primitive.",
-   "lane_needs": "The same, with the answer typed as the SDK's whole result, which also has actuation.",
-   "landed_kept": "yes",
-   "lane_kept": "yes",
-   "test": "none: a type only, checked by tsc; the await is held by src/hooks/ui-bridge-events/textActionRequests.dom.test.ts: clicks a plain element and echoes its text"
-  },
-  "956ae2f72485bd92": {
-   "verdict": "accept",
-   "landed_needs": "Make runClickBySelectorRequest async over the awaited primitive.",
-   "lane_needs": "The same, with the answer typed as the SDK's whole result, which also has actuation.",
-   "landed_kept": "yes",
-   "lane_kept": "yes",
-   "test": "none: a type only, checked by tsc; the await is held by src/hooks/ui-bridge-events/textActionRequests.dom.test.ts: clicks the indexed match for a valid index"
-  },
-  "30962f9a66aedd45": {
-   "verdict": "accept",
-   "landed_needs": "Say which SDK version serves these lists and that the file name records the first measured version.",
-   "lane_needs": "The same two statements, at 0.94.0 / 25f5bbf2.",
-   "landed_kept": "yes",
-   "lane_kept": "yes",
-   "test": "none: a _comment string; the lists are measured by src/lib/ui-bridge/autoRegisterVerbs.dom.test.tsx: serves the 0.46 text-input verbs, setValue and sendKeys among them"
-  },
-  "5efbf4401b398695": {
-   "verdict": "accept",
-   "landed_needs": "Delete the ErrorSnapshot types: nothing fills or reads them, and BrowserErrorReport.snapshots went with them.",
-   "lane_needs": "Correct recentActions in the same types to the SDK's shape; in the released tree only browserErrors.ts itself used them, so with the types gone there is nothing left to correct.",
-   "landed_kept": "yes",
-   "lane_kept": "yes",
-   "test": "none: types without a user; tsc would notice a remaining use and is clean at 592761fd7"
-  },
-  "182c8d48011b48a9": {
-   "verdict": "accept",
-   "landed_needs": "Hold the template's exact SDK pin at or above the runner's own, then 0.91.0.",
-   "lane_needs": "The same rule for the runner's new ^0.94.0.",
-   "landed_kept": "yes",
-   "lane_kept": "yes",
-   "test": "src-tauri/src/commands/new_project_templates.rs::template_ui_bridge_pins_are_not_below_the_runners_own"
+  "ba731645ba84b56a": {
+   "verdict": "",
+   "landed_needs": "",
+   "lane_needs": "",
+   "landed_kept": "",
+   "lane_kept": "",
+   "test": ""
   }
  }
 }

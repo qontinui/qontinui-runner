@@ -1,4 +1,0 @@
-lane-verify: commit=d5209d2f0a2743cf10d9705b87f38521185e2169 tree=0b2757155cf9f0dae9bcf75a774586c6f1ba0479 exit=0 clean_before=yes unchanged=yes untracked=0 start=2026-12-31T12:06:46Z end=2026-12-31T12:09:14Z cmd=6fa67cd234ee94832a417d695592614fb26ff868 command=pnpm exec vitest run --maxWorkers=6
-Tests  7872 passed (7872)
-lane-verify: commit=d5209d2f0a2743cf10d9705b87f38521185e2169 tree=0b2757155cf9f0dae9bcf75a774586c6f1ba0479 exit=0 clean_before=yes unchanged=yes untracked=0 start=2026-12-31T16:17:11Z end=2026-12-31T16:23:09Z cmd=281693bc3d9e362d7578bed2a375dd396fe628f9 command=bash /c/Users/jspin/AppData/Local/Temp/claude/s/118402360579/scratchpad/rr.sh
-test result: ok. 1453 passed; 0 failed; 0 ignored; 0 measured; 18335 filtered out; finished in 354.01s
