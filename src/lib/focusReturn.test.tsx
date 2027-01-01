@@ -56,6 +56,7 @@ const dialogs: Record<string, (dialog: Dialog) => ReactNode> = {
       {...dialog}
       onRunExploration={() => Promise.resolve(null)}
       isExploring={false}
+      lastResult={null}
     />
   ),
   ImageViewerModal: (dialog) => <ImageViewerModal {...dialog} imageData="" title="Image" />,
