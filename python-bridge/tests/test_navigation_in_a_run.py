@@ -55,7 +55,9 @@ def shop(*more: dict) -> dict:
 def test_a_transition_workflow_runs_to_its_end_inside_the_run(bridge):
     bridge.load(shop())
     answers = bridge.navigates("go", "way")
-    bridge.start(run_number="run-1")
+    # As the runner asks for it
+    params = {"workflow_id": "wf", "run_number": "run-1"}
+    bridge.executor.handle_command({"command": "start", "params": params})
 
     assert verdict(bridge.only_end()) == ("completed", True)
     assert answers == [{"success": True}]

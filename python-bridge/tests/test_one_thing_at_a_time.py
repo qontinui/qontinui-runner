@@ -6,6 +6,7 @@ until the library has returned from the last step, also after the end was announ
 
 from __future__ import annotations
 
+import json
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -182,14 +183,21 @@ def test_a_transition_of_the_run_itself_is_never_refused(bridge):
     assert answers == [{"success": True}]
 
 
-def test_a_refusal_of_a_start_names_no_run(bridge):
+def test_a_load_during_a_run_leaves_the_run_as_it_was(bridge, tmp_path):
     first = bridge.blocker("a")
     bridge.start()
     first.wait_entered()
-    bridge.start()
+    other = tmp_path / "other.json"
+    other.write_text(json.dumps(configuration(step("z", "Other"))), encoding="utf-8")
+
+    params = {"config_path": str(other)}
+    answer = bridge.executor.handle_command({"command": "load", "params": params})
+
+    assert answer == {"success": False, "error": "A run is already on."}
     first.release.set()
-    bridge.only_end()
-    assert len([m for m in bridge.wire.messages if label(m) == "execution_started"]) == 1
+    assert verdict(bridge.only_end()) == ("completed", True)
+    assert bridge.library.done == ["a", "b"]
+    assert len([m for m in bridge.wire.messages if label(m) == "config_loaded"]) == 1
 
 
 class AnyStep(dict):
