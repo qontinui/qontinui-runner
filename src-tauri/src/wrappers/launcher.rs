@@ -90,7 +90,7 @@ fn needs_refresh(source: &Path, target: &Path) -> io::Result<bool> {
 }
 
 /// Locate the bundled `wrappers_mcp` binary. Packaged installs drop it
-/// next to the runner exe; dev builds live under `target*/release/`.
+/// next to the runner exe; else the newest `target*/release{,-checked}/` build.
 fn find_bundled_launcher() -> Result<PathBuf, LauncherError> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
@@ -147,18 +147,20 @@ fn newest_target_release_match(workspace_root: &Path) -> io::Result<Option<PathB
         if !name_str.starts_with("target") {
             continue;
         }
-        let candidate = entry.path().join("release").join(LAUNCHER_BIN);
-        let meta = match fs::metadata(&candidate) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        match &best {
-            Some((best_mtime, _)) if *best_mtime >= mtime => {}
-            _ => best = Some((mtime, candidate)),
+        for profile in ["release", "release-checked"] {
+            let candidate = entry.path().join(profile).join(LAUNCHER_BIN);
+            let meta = match fs::metadata(&candidate) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            match &best {
+                Some((best_mtime, _)) if *best_mtime >= mtime => {}
+                _ => best = Some((mtime, candidate)),
+            }
         }
     }
     Ok(best.map(|(_, p)| p))
@@ -185,6 +187,18 @@ mod tests {
             base.join("qontinui-runner").join("bin")
         );
         assert_eq!(p.file_name().unwrap().to_string_lossy(), LAUNCHER_BIN);
+    }
+
+    #[test]
+    fn target_scan_finds_a_release_checked_build() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("target").join("release-checked");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(LAUNCHER_BIN), b"x").unwrap();
+        assert_eq!(
+            newest_target_release_match(root.path()).unwrap(),
+            Some(dir.join(LAUNCHER_BIN))
+        );
     }
 
     #[test]
