@@ -262,16 +262,29 @@ const CUSTODY_MAX_SLOT_SCAN: usize = 4 * CUSTODY_MAX_SLOTS;
 /// Ordering: `last_seen_epoch` descending (a slot with no epoch sorts after
 /// every slot with one), then `last_seen` descending, then `session_id`, so
 /// the output is deterministic. Truncated to [`CUSTODY_MAX_SLOTS`].
-pub fn read_custody_slots(worktree: &Path) -> Vec<CustodyRecord> {
-    let Some(git_dir) = git_dir_for(worktree) else {
-        return Vec::new();
+///
+/// `Err` says what could not be read: who works here is then UNKNOWN, never
+/// "nobody". A tree without a `.git` or without the folder has no slots.
+pub fn read_custody_slots(worktree: &Path) -> Result<Vec<CustodyRecord>, String> {
+    let cannot_read = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    let dot_git = worktree.join(".git");
+    match std::fs::metadata(&dot_git) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(cannot_read(&dot_git, e)),
+    }
+    let git_dir = git_dir_for(worktree)
+        .ok_or_else(|| format!("{}: names no git folder", dot_git.display()))?;
+    let slot_dir = git_dir.join(CUSTODY_SLOT_DIR);
+    let entries = match std::fs::read_dir(&slot_dir) {
+        Ok(entries) => entries.collect::<Result<Vec<_>, _>>(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => Err(e),
     };
-    let Ok(entries) = std::fs::read_dir(git_dir.join(CUSTODY_SLOT_DIR)) else {
-        return Vec::new();
-    };
+    let entries = entries.map_err(|e| cannot_read(&slot_dir, e))?;
 
     let mut candidates: Vec<(Option<std::time::SystemTime>, PathBuf)> = entries
-        .flatten()
+        .into_iter()
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
         .map(|p| {
@@ -295,7 +308,7 @@ pub fn read_custody_slots(worktree: &Path) -> Vec<CustodyRecord> {
             .then_with(|| a.session_id.cmp(&b.session_id))
     });
     slots.truncate(CUSTODY_MAX_SLOTS);
-    slots
+    Ok(slots)
 }
 
 // ---------------------------------------------------------------------------
@@ -2756,7 +2769,7 @@ mod tests {
             ("older.json", &slot("older", 1_000)),
             ("newer.json", &slot("newer", 2_000)),
         ]);
-        let got = read_custody_slots(tmp.path());
+        let got = read_custody_slots(tmp.path()).unwrap();
         let ids: Vec<_> = got.iter().map(|r| r.session_id.as_deref()).collect();
         assert_eq!(ids, vec![Some("newer"), Some("older")]);
         assert_eq!(got[0].wip_ref.as_deref(), Some("refs/wip/newer"));
@@ -2778,7 +2791,7 @@ mod tests {
                 .join("dir.json"),
         )
         .unwrap();
-        let got = read_custody_slots(tmp.path());
+        let got = read_custody_slots(tmp.path()).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].session_id.as_deref(), Some("good"));
     }
@@ -2787,10 +2800,34 @@ mod tests {
     fn no_slot_dir_is_empty() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir(tmp.path().join(".git")).unwrap();
-        assert!(read_custody_slots(tmp.path()).is_empty());
+        assert_eq!(read_custody_slots(tmp.path()).unwrap().len(), 0);
         // No `.git` at all is empty too, not a panic.
         let bare = tempfile::tempdir().unwrap();
-        assert!(read_custody_slots(bare.path()).is_empty());
+        assert_eq!(read_custody_slots(bare.path()).unwrap().len(), 0);
+        // A linked worktree whose place in the repository was pruned.
+        let pruned = tempfile::tempdir().unwrap();
+        let gone = pruned.path().join("gone");
+        std::fs::write(
+            pruned.path().join(".git"),
+            format!("gitdir: {}\n", gone.display()),
+        )
+        .unwrap();
+        assert_eq!(read_custody_slots(pruned.path()).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_slot_dir_that_cannot_be_read_is_unknown_not_empty() {
+        // A file in its place cannot be listed, on any platform.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join(".git")).unwrap();
+        std::fs::write(tmp.path().join(".git").join(CUSTODY_SLOT_DIR), "").unwrap();
+        let why = read_custody_slots(tmp.path()).unwrap_err();
+        assert!(why.contains(CUSTODY_SLOT_DIR), "{why}");
+
+        // Nor can anybody tell where the slots of this tree are.
+        let lost = tempfile::tempdir().unwrap();
+        std::fs::write(lost.path().join(".git"), "not a pointer\n").unwrap();
+        read_custody_slots(lost.path()).unwrap_err();
     }
 
     #[test]
@@ -2800,7 +2837,7 @@ mod tests {
         big.push_str(&format!(",\"pad\":\"{}\"}}", "x".repeat(70 * 1024)));
         assert!(serde_json::from_str::<CustodyRecord>(&big).is_ok());
         let tmp = primary_with_slots(&[("big.json", &big), ("small.json", &slot("small", 1))]);
-        let got = read_custody_slots(tmp.path());
+        let got = read_custody_slots(tmp.path()).unwrap();
         let ids: Vec<_> = got.iter().map(|r| r.session_id.as_deref()).collect();
         assert_eq!(ids, vec![Some("small")]);
     }
@@ -2818,7 +2855,7 @@ mod tests {
         let wt = tmp.path().join("wt-a");
         std::fs::create_dir(&wt).unwrap();
         std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
-        let got = read_custody_slots(&wt);
+        let got = read_custody_slots(&wt).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].session_id.as_deref(), Some("linked"));
     }
@@ -2844,7 +2881,7 @@ mod tests {
                 .set_modified(base + std::time::Duration::from_secs(i as u64))
                 .unwrap();
         }
-        let got = read_custody_slots(tmp.path());
+        let got = read_custody_slots(tmp.path()).unwrap();
         assert_eq!(got.len(), CUSTODY_MAX_SLOTS);
         let expected: Vec<String> = (0..CUSTODY_MAX_SLOTS)
             .map(|k| format!("s{:04}", total - 1 - k))
@@ -2867,7 +2904,7 @@ mod tests {
             .map(|(a, b)| (a.as_str(), b.as_str()))
             .collect();
         let tmp = primary_with_slots(&refs);
-        let got = read_custody_slots(tmp.path());
+        let got = read_custody_slots(tmp.path()).unwrap();
         assert_eq!(got.len(), CUSTODY_MAX_SLOTS);
         let top = CUSTODY_MAX_SLOTS as i64 + 4;
         assert_eq!(
