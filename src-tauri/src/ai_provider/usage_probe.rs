@@ -306,6 +306,7 @@ pub async fn probe_account_usage(config_dir: String, max_age: Duration) -> Accou
             config_dir,
             label,
             error: Some(crate::model_gateway::SUBSCRIPTION_OFF_REASON.to_string()),
+            weekly_unread: true,
             account_hash,
             usage_endpoint: Some(UsageEndpointInfo::bare(UsageEndpointState::Gateway)),
             ..Default::default()
@@ -388,6 +389,7 @@ async fn probe_account_usage_uncached(config_dir: String) -> AccountUsageInfo {
                 config_dir,
                 label,
                 utilization: 1.0,
+                weekly_unread: true,
                 error: Some(e),
                 usage_endpoint: Some(endpoint.info),
                 ..Default::default()
@@ -447,6 +449,7 @@ async fn probe_account_usage_uncached(config_dir: String) -> AccountUsageInfo {
             config_dir,
             label,
             utilization: 1.0,
+            weekly_unread: true,
             error: Some(format!("Network error: {}", e)),
             source: Some("probe".to_string()),
             usage_endpoint: Some(endpoint.info),
@@ -483,6 +486,7 @@ fn oauth_usage_row(
         config_dir,
         label,
         utilization: utilization_7d,
+        weekly_unread: weekly.is_none(),
         rate_limit_type: Some("seven_day".to_string()),
         resets_at: resets_at_7d,
         status: snap.blocking_severity.then(|| "blocked".to_string()),
@@ -524,9 +528,9 @@ pub(crate) fn header_probe_row(
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
 
     // Parse weekly (7-day) utilization from response headers
-    let utilization_7d = header("anthropic-ratelimit-unified-7d-utilization")
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(0.0);
+    let weekly_header =
+        header("anthropic-ratelimit-unified-7d-utilization").and_then(|v| v.parse::<f64>().ok());
+    let utilization_7d = weekly_header.unwrap_or(0.0);
     let status_7d = header("anthropic-ratelimit-unified-7d-status").map(|s| s.to_string());
     let resets_at_7d =
         header("anthropic-ratelimit-unified-7d-reset").and_then(|v| v.parse::<u64>().ok());
@@ -543,6 +547,7 @@ pub(crate) fn header_probe_row(
         config_dir,
         label,
         utilization: utilization_7d,
+        weekly_unread: weekly_header.is_none(),
         rate_limit_type: Some("seven_day".to_string()),
         resets_at: resets_at_7d,
         status: status_7d,
@@ -902,5 +907,25 @@ mod tests {
         USAGE_PROBE_CACHE.insert_aged(&key, seeded, Duration::from_secs(61));
         let polled = probe_account_usage(key.clone(), USAGE_PROBE_POLL_MAX_AGE).await;
         assert_ne!(polled.label, "seeded");
+    }
+
+    /// A response with no weekly header is unread, not 0 %.
+    #[test]
+    fn absent_weekly_header_is_unread_not_zero() {
+        let header = "anthropic-ratelimit-unified-7d-utilization";
+        assert!(row(&[], None).weekly_unread);
+        assert!(!row(&[(header, "0.0")], None).weekly_unread);
+    }
+
+    /// The OAuth path: a snapshot with no `seven_day` window is unread.
+    #[test]
+    fn oauth_snapshot_without_seven_day_is_unread() {
+        let unread = oauth_usage_row(
+            "/test/acct".to_string(),
+            "acct".to_string(),
+            Default::default(),
+            UsageEndpointInfo::bare(UsageEndpointState::ScopeRefused),
+        );
+        assert!(unread.weekly_unread);
     }
 }

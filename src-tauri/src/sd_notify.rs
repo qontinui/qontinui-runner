@@ -772,7 +772,8 @@ pub enum WatchdogDecision {
 
 /// Pure keepalive decision.
 ///
-/// `backend_wedged` is `health_monitor::backend_wedged()`; `monitor_fresh` is
+/// `backend_wedged` is `health_monitor::backend_wedged()`, or a boot past its
+/// grace whose `/livez` has never answered; `monitor_fresh` is
 /// whether the self-probe thread's heartbeat is within
 /// `WATCHDOG_MONITOR_STALL_SECS` (a stalled probe thread's `backend_wedged`
 /// is stale, so it counts as not healthy); `ci_builds` is
@@ -823,10 +824,10 @@ pub fn watchdog_message(
     match decision {
         WatchdogDecision::Keepalive(KeepaliveReason::Healthy) => Some("WATCHDOG=1".to_string()),
         WatchdogDecision::Keepalive(KeepaliveReason::HostingWork) => Some(format!(
-            "WATCHDOG=1\nSTATUS=wedged; restart withheld, runner hosts work: {reason}"
+            "WATCHDOG=1\nSTATUS=API not shown to be serving; restart withheld, runner hosts work: {reason}"
         )),
         WatchdogDecision::Keepalive(KeepaliveReason::ReadinessUnknown) => Some(format!(
-            "WATCHDOG=1\nSTATUS=wedged; restart withheld, readiness UNKNOWN: {reason}"
+            "WATCHDOG=1\nSTATUS=API not shown to be serving; restart withheld, readiness UNKNOWN: {reason}"
         )),
         WatchdogDecision::Withhold => None,
     }

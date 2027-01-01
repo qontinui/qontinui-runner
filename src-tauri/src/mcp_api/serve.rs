@@ -318,6 +318,10 @@ pub fn start_early_api_if_inherited() {
     let local_addr = listener.local_addr().ok();
     // An adopted `api` listener is on `api_addr(port)` by construction.
     offer_api_listener_for_handoff(&listener, port, port);
+    // This process holds the port from here on, so the wedge detector must not
+    // report a stalled boot as `never_bound`. `record_api_listener` records the
+    // same port again, with everything else, once the routes exist.
+    crate::mcp::types::set_bound_port(port);
     let slot: RouterSlot = Arc::new(std::sync::OnceLock::new());
     let served = serve_on_dedicated_runtime(listener, booting_gate(slot.clone()), port);
     info!(

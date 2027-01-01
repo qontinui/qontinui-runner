@@ -311,10 +311,10 @@ show_summary() {
     echo "  SAM3 support: $([ $NO_SAM3 -eq 1 ] && echo 'No' || echo 'Yes')"
     echo ""
     echo "  Next steps:"
-    echo "  1. Run 'npm run tauri build' to create the installer"
+    echo "  1. Run 'pnpm run tauri build' to create the installer"
     echo "  2. The installer will include the bundled Python executor"
     echo ""
-    echo "  For development, use 'npm run tauri dev' which falls back"
+    echo "  For development, use 'pnpm run tauri dev' which falls back"
     echo "  to Poetry-based Python when the bundled executor is not found."
     echo ""
 }

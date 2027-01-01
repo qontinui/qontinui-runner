@@ -93,7 +93,8 @@ read the class from the IR, from this table, or off the element's own
   (row menu `session-menu.close`, component `session-org` `close`),
   `close-group` (`group-menu.close-group`, `session-org` `close-group`),
   `close-confirm`, `force-close-confirm`, `bulk.close`,
-  `finished-open.close`, `finished-open.close-confirm`. Close always goes
+  `finished-open.close`, `finished-open.close-confirm`,
+  `org-reset.confirm`. Close always goes
   through the confirmation and `graceful_exit`, never a kill (D7); only a
   finished session that nothing holds is closed without one, and the runner
   judges it again first (`POST /terminals/{id}/graceful-exit`).
