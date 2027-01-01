@@ -1,71 +1,71 @@
 {
  "schema": "lane-resolution-answers/1",
- "reviewer": "",
- "arm": "",
+ "reviewer": "review-arm:0bb72675-9246-4720-b633-58a765ac4dec@f8409e749f50f4d8ddb0a9cb7c1d35fec94fb566",
+ "arm": "code-reviewer",
  "answers": {
   "9aca7d660e8ce080": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "ef181fd22 moves the template's design-kit from v0.1.1 to v0.4.1, the first kit that reads the three-state rule outcome ui-bridge has answered since 0.88.0.",
+   "lane_needs": "8a3a5fd49 raises the template's exact ui-bridge pin from 0.91.0 to 0.94.0, because the lane raises the runner's own pin to ^0.94.0 and the template may not sit below it.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/commands/new_project_templates/tests.rs::template_tool_and_kit_peer_pins_agree (rule 1 for the kit, rule 2 for ui-bridge); tests.rs::template_ui_bridge_pins_are_not_below_the_runners_own for the lane side"
   },
   "63e4782b27fb2bf6": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "ef181fd22 makes design/kit the tool CI proves the template with, so its exact ui-bridge pins must equal the template's (kit_chain_violations rule 2) and its lock must match them (rule 3).",
+   "lane_needs": "The lane raises the template to ui-bridge 0.94.0 (8a3a5fd49) and headless 0.9.2 (d5209d2f0); the lock's root dependencies have to follow the tool's package.json.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/commands/new_project_templates/tests.rs::template_tool_and_kit_peer_pins_agree (rule 3, stale lock)"
   },
   "f18e2a719d19c374": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "ef181fd22 makes design/kit the tool CI proves the template with, so its exact ui-bridge pins must equal the template's (kit_chain_violations rule 2) and its lock must match them (rule 3).",
+   "lane_needs": "The lane needs ui-bridge 0.94.0 installed wherever the template's pin is proven; version, URL and integrity equal the npm registry's and the lane's own pnpm-lock.yaml entry.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": ".github/workflows/ci.yml job design-guide, step 'Install design-kit': npm ci refuses a locked 0.91.0 against the 0.94.0 pin (seen in a dry run)"
   },
   "500dac460aab6e2c": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "ef181fd22 makes design/kit the tool CI proves the template with, so its exact ui-bridge pins must equal the template's (kit_chain_violations rule 2) and its lock must match them (rule 3). The lock must record the installed package's own peers.",
+   "lane_needs": "ui-bridge 0.94.0 peers headless at >=0.9.2 <1, which is the reason d5209d2f0 raises headless; the line equals the registry's metadata for 0.94.0.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "none: npm ci accepts the old range here too (tried in a dry run) and no Rust rule reads this entry; I compared it with the registry's peerDependencies of ui-bridge 0.94.0"
   },
   "55aa583dfec6ca6c": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "ef181fd22 makes design/kit the tool CI proves the template with, so its exact ui-bridge pins must equal the template's (kit_chain_violations rule 2) and its lock must match them (rule 3).",
+   "lane_needs": "d5209d2f0 raises headless from 0.7.0 to 0.9.2, which ui-bridge 0.94.0 requires; version, URL and integrity equal the npm registry's.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": ".github/workflows/ci.yml job design-guide, step 'Install design-kit': npm ci refuses a locked 0.7.0 against the 0.9.2 pin (seen in a dry run)"
   },
   "d6b643f6c27f9925": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "ef181fd22 makes design/kit the tool CI proves the template with, so its exact ui-bridge pins must equal the template's (kit_chain_violations rule 2) and its lock must match them (rule 3). Its wrapper 0.12.0 still needs ui-bridge-cli-args, which stays in the lock at 0.1.0 as the wrapper's own dependency.",
+   "lane_needs": "headless 0.9.2 depends on playwright alone, so the removed line follows from d5209d2f0's raise; the registry's metadata for 0.9.2 says the same.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "none: npm ci accepts the lock with the old dependency line too (tried in a dry run) and no Rust rule reads it; I compared it with the registry's dependencies of headless 0.9.2"
   },
   "e7617e5365e614e5": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "ef181fd22 makes design/kit the tool CI proves the template with, so its exact ui-bridge pins must equal the template's (kit_chain_violations rule 2) and its lock must match them (rule 3).",
+   "lane_needs": "headless 0.9.2 ships a second command, ui-bridge-density, so the added bin line follows from d5209d2f0's raise; the registry's metadata for 0.9.2 lists it.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "none: npm ci accepts the lock without the line too (tried in a dry run) and nothing in the repo runs that command from design/kit; I compared it with the registry's bin of headless 0.9.2"
   },
   "ba731645ba84b56a": {
-   "verdict": "",
-   "landed_needs": "",
-   "lane_needs": "",
-   "landed_kept": "",
-   "lane_kept": "",
-   "test": ""
+   "verdict": "accept",
+   "landed_needs": "ef181fd22 makes design/kit the tool CI proves the template with, so its exact ui-bridge pins must equal the template's (kit_chain_violations rule 2) and its lock must match them (rule 3).",
+   "lane_needs": "The lane raises the template to ui-bridge 0.94.0 and headless 0.9.2; with the tool left at 0.91.0 and 0.7.0 rule 2 would be red, and CI would prove a pair the scaffold does not install.",
+   "landed_kept": "yes",
+   "lane_kept": "yes",
+   "test": "src-tauri/src/commands/new_project_templates/tests.rs::template_tool_and_kit_peer_pins_agree (rule 2, ui-bridge pins)"
   }
  }
 }

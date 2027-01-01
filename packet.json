@@ -1,8 +1,8 @@
 {
  "schema": "lane-resolution-packet/1",
  "signed": [
-  "",
-  ""
+  "review-arm:0bb72675-9246-4720-b633-58a765ac4dec@f8409e749f50f4d8ddb0a9cb7c1d35fec94fb566",
+  "code-reviewer"
  ],
  "repo": "qontinui/qontinui-runner",
  "onto": "15ec7e014fafa577a8e488405be07ca62638df8c",

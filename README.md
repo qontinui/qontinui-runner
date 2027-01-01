@@ -21,11 +21,11 @@ Checks from qontinui-claude-config `5b49e475fd5a214d20598b4e48f1061004ed0272`.
 
 | # | Id | Kind | Plan | Place | Answer |
 |---|---|---|---|---|---|
-| [1](items/001-9aca7d660e8ce080.md) | `9aca7d660e8ce080` | conflict | `2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed` | `src-tauri/src/commands/new_project_templates/react-ui-bridge/package.json.tmpl`:15 | open: no answer |
-| [2](items/002-63e4782b27fb2bf6.md) | `63e4782b27fb2bf6` | outside | `2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed` | `design/kit/package-lock.json`:10 | open: no answer |
-| [3](items/003-f18e2a719d19c374.md) | `f18e2a719d19c374` | outside | `2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed` | `design/kit/package-lock.json`:97 | open: no answer |
-| [4](items/004-500dac460aab6e2c.md) | `500dac460aab6e2c` | outside | `2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed` | `design/kit/package-lock.json`:111 | open: no answer |
-| [5](items/005-55aa583dfec6ca6c.md) | `55aa583dfec6ca6c` | outside | `2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed` | `design/kit/package-lock.json`:150 | open: no answer |
-| [6](items/006-d6b643f6c27f9925.md) | `d6b643f6c27f9925` | outside | `2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed` | `design/kit/package-lock.json`:155 | open: no answer |
-| [7](items/007-e7617e5365e614e5.md) | `e7617e5365e614e5` | outside | `2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed` | `design/kit/package-lock.json`:158 | open: no answer |
-| [8](items/008-ba731645ba84b56a.md) | `ba731645ba84b56a` | outside | `2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed` | `design/kit/package.json`:7 | open: no answer |
+| [1](items/001-9aca7d660e8ce080.md) | `9aca7d660e8ce080` | conflict | `2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed` | `src-tauri/src/commands/new_project_templates/react-ui-bridge/package.json.tmpl`:15 | accepted |
+| [2](items/002-63e4782b27fb2bf6.md) | `63e4782b27fb2bf6` | outside | `2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed` | `design/kit/package-lock.json`:10 | accepted |
+| [3](items/003-f18e2a719d19c374.md) | `f18e2a719d19c374` | outside | `2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed` | `design/kit/package-lock.json`:97 | accepted |
+| [4](items/004-500dac460aab6e2c.md) | `500dac460aab6e2c` | outside | `2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed` | `design/kit/package-lock.json`:111 | accepted |
+| [5](items/005-55aa583dfec6ca6c.md) | `55aa583dfec6ca6c` | outside | `2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed` | `design/kit/package-lock.json`:150 | accepted |
+| [6](items/006-d6b643f6c27f9925.md) | `d6b643f6c27f9925` | outside | `2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed` | `design/kit/package-lock.json`:155 | accepted |
+| [7](items/007-e7617e5365e614e5.md) | `e7617e5365e614e5` | outside | `2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed` | `design/kit/package-lock.json`:158 | accepted |
+| [8](items/008-ba731645ba84b56a.md) | `ba731645ba84b56a` | outside | `2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed` | `design/kit/package.json`:7 | accepted |
