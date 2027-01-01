@@ -72,7 +72,7 @@ export function OrgUnavailableNotice({
             If a newer runner wrote this file, update the runner instead. If it could not be read
             just once, cancel and use Read again. Starting fresh renames the file to
             session-org.corrupt-*.json, not deleted, and empties groups, pins, tags, mutes, snoozes,
-            unread marks, saved views, dismissed suggestions and Recently closed.
+            unread marks, saved views and dismissed suggestions. Recently closed is kept.
           </p>
           <button
             {...sessionOrgControlAttrs("orgResetConfirm")}

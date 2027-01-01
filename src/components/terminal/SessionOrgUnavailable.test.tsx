@@ -47,7 +47,7 @@ describe("an unknown organization", () => {
     const second = notice(true);
     expect(second).toContain(marker("orgResetConfirm"));
     expect(second).toContain("not deleted");
-    expect(second).toContain("Recently closed");
+    expect(second).toContain("Recently closed is kept");
     expect(first).toContain(marker("orgRetry"));
   });
 
