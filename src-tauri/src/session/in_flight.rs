@@ -27,6 +27,10 @@ use super::session_lifecycle_store::PollAction;
 
 static IN_FLIGHT: LazyLock<Mutex<HashMap<String, &'static str>>> = LazyLock::new(Default::default);
 
+/// The holders that END a session instead of moving it.
+pub(crate) const FINISHED_CLOSE: &str = "finished-close";
+pub(crate) const PERSONS_ORDER: &str = "persons-order";
+
 /// RAII claim on one session id; released on drop, including on a panic or a
 /// cancelled future.
 #[derive(Debug)]
@@ -64,13 +68,15 @@ pub(crate) fn is_in_flight(id: &str) -> bool {
         .contains_key(id)
 }
 
-/// Every session id a respawn is moving right now, sorted.
-pub(crate) fn ids() -> Vec<String> {
+/// Every session id a respawn is moving right now, sorted. A tab being closed
+/// is not one; any other holder counts, so a new mover is never left out.
+pub(crate) fn respawning_ids() -> Vec<String> {
     let mut ids: Vec<String> = IN_FLIGHT
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .keys()
-        .cloned()
+        .iter()
+        .filter(|(_, holder)| ![FINISHED_CLOSE, PERSONS_ORDER].contains(*holder))
+        .map(|(id, _)| id.clone())
         .collect();
     ids.sort();
     ids
@@ -151,6 +157,21 @@ mod tests {
         drop(first);
         assert!(!is_in_flight(id));
         let _again = SessionInFlight::claim(id, "resume-door").expect("released");
+    }
+
+    #[test]
+    fn respawning_ids_names_the_movers_and_not_a_tab_being_closed() {
+        let _claims = [
+            ("in-flight-test-door", "resume-door"),
+            ("in-flight-test-new-mover", "a-new-mover"),
+            ("in-flight-test-finished", FINISHED_CLOSE),
+            ("in-flight-test-order", PERSONS_ORDER),
+        ]
+        .map(|(id, holder)| SessionInFlight::claim(id, holder).expect("free"));
+        let ids = respawning_ids();
+        let named = |id: &str| ids.iter().any(|i| i == id);
+        assert!(named("in-flight-test-door") && named("in-flight-test-new-mover"));
+        assert!(!named("in-flight-test-finished") && !named("in-flight-test-order"));
     }
 
     /// A row in the registry survives a poll whose pane is dead: the dead-pty
