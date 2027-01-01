@@ -110,9 +110,8 @@ pub const BACKGROUND_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// keychain costs a `degraded` answer rather than a stalled executor thread.
 pub const CREDENTIAL_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// How many sessions one request asks about. Coord answers a small question
-/// sooner, and one slow answer then costs these sessions only. Well below
-/// coord's own cap of 500 ids.
+/// How many sessions one request asks about, so that one slow answer costs these
+/// sessions only. Well below coord's own cap of 500 ids.
 const GROUP_SIZE: usize = 50;
 
 /// How many groups of one read are asked at the same time.

@@ -414,8 +414,8 @@ fn dir_records_cwd(dir: &Path, cwd: &str) -> bool {
 /// decoded back to its path, and a session may move to another folder after its
 /// start, so only a recorded path that encodes to this very name counts.
 ///
-/// A folder never changes the path it stands for, so an answer is kept and each
-/// folder is read once.
+/// A folder never changes the path it stands for, so a found path is kept. A
+/// folder without one is read again: its first record may still come.
 pub fn recorded_project_path(config_dir: &Path, folder: &str) -> Option<String> {
     static KNOWN: once_cell::sync::Lazy<Mutex<HashMap<PathBuf, String>>> =
         once_cell::sync::Lazy::new(Mutex::default);

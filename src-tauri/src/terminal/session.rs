@@ -7957,6 +7957,11 @@ pub(crate) mod tests {
         table_pane("test", Vec::new(), registry, config_dir, &processes)
     }
 
+    /// The last input of `session` was at `ms`.
+    pub(crate) fn input_was_at(session: &TerminalSession, ms: i64) {
+        session.last_input_wall_ms.store(ms, Ordering::Release);
+    }
+
     /// One live `claude`, ZERO children — see [`ScriptedPane`].
     pub(crate) fn live_claude_pane() -> ScriptedPane {
         scripted_pane(vec![CLAUDE_ID])

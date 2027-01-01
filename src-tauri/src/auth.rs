@@ -1912,6 +1912,23 @@ pub fn device_bearer() -> Option<String> {
     device_bearer_for(None)
 }
 
+/// The default sign-in as it is stored, for a caller that wants to know whether
+/// this device has one at all. A dead one is answered like in [`device_bearer`]
+/// by the default binding's own live credential; without that it is returned
+/// dead, so that it does not read as "not paired".
+pub fn default_sign_in() -> Option<String> {
+    default_sign_in_of(&AuthManager::new(), default_binding_tenant())
+}
+
+fn default_sign_in_of(am: &AuthManager, default_tenant: Option<Uuid>) -> Option<String> {
+    let stored = || am.get_access_token().ok();
+    let found = legacy_slot_bearer(am, default_tenant)
+        .ok()
+        .or_else(stored)?;
+    let found = found.trim();
+    (!found.is_empty()).then(|| found.to_string())
+}
+
 /// Tenant-selecting variant of [`device_bearer`] — the Phase 8b credential
 /// seam (plan `2026-07-02-session-scoped-multi-tenant-device-binding` §D4).
 ///
@@ -5525,10 +5542,18 @@ mod bearer_selection_tests {
             }
         }
 
+        let mgr = create_test_auth_manager("dead_default_sign_in");
+        mgr.store_tokens(&dead_jwt("default"), "").unwrap();
+        let sign_in = || default_sign_in_of(&mgr, Some(a));
+        assert_eq!(sign_in(), Some(dead_jwt("default")), "dead is not unpaired");
+        mgr.store_tenant_device_jwt(&a, &jwt_a).unwrap();
+        assert!(sign_in() == Some(jwt_a.clone()), "its own live credential");
+
         let signed_out = create_test_auth_manager("absent_default");
         signed_out.store_tenant_device_jwt(&a, &jwt_a).unwrap();
         let got = select_scoped_bearer(&signed_out, TenantScope::Device, Some(a), 2);
         assert!(got.is_none(), "an absent sign-in stays absent");
+        assert!(default_sign_in_of(&signed_out, Some(a)).is_none());
     }
 
     /// `Owned(t)` presents `t`'s slot, not the default's — on both a single-

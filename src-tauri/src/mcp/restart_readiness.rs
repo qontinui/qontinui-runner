@@ -1367,7 +1367,7 @@ pub fn build_verdict(
         parts.push(format!(
             "the coord work axis could NOT be read{} ({}), so every live process it was not read for is counted as work in flight — fail-closed: absence is never \"finished\"",
             if status_source.source == "coord" {
-                " for every session"
+                " for some of the sessions"
             } else {
                 ""
             },

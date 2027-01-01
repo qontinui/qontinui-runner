@@ -742,7 +742,7 @@ fn agent_posture(
 /// "Registered" alone used to mean live, so a tab whose `claude` had exited
 /// read [`Liveness::Live`] and the supervisor nudged into its dead PTY every
 /// tick for hours instead of respawning (coord finding `9089767f`). What the
-/// tab holds now decides ([`probe_tab`]).
+/// tab holds now decides ([`probe_agent_in_tab`]).
 #[allow(clippy::type_complexity)]
 async fn resolve_live_session(
     app: &tauri::AppHandle,
@@ -765,7 +765,7 @@ async fn resolve_live_session(
     let mut direct = TabProbe::Absent;
     if let Some(tid) = rec.runtime.terminal_id.as_deref() {
         if let Some(s) = tm.get(tid) {
-            direct = probe_tab(&s, rec, now_ms).await;
+            direct = probe_agent_in_tab(&s, rec, now_ms).await;
             match direct {
                 TabProbe::Running => live = Some((tid.to_string(), s)),
                 _ => exited = Some(tid.to_string()),
@@ -784,7 +784,7 @@ async fn resolve_live_session(
                 if lrec.state == "open" {
                     lifecycle_open = true;
                     if let Some(s) = tm.get(&lrec.terminal_id) {
-                        lifecycle_tab = probe_tab(&s, rec, now_ms).await;
+                        lifecycle_tab = probe_agent_in_tab(&s, rec, now_ms).await;
                         match lifecycle_tab {
                             TabProbe::Running => live = Some((lrec.terminal_id.clone(), s)),
                             _ => {
@@ -808,9 +808,9 @@ async fn resolve_live_session(
 ///
 /// Everything short of that proof counts as running, because "exited" starts a
 /// second session: a look that failed, a tab without a local process, another
-/// program left in the tab, and a tab so new that its `claude` may still be
-/// coming up.
-async fn probe_tab(
+/// program left in the tab, a tab so new that its `claude` may still be coming
+/// up, and a shell somebody typed in a moment ago.
+async fn probe_agent_in_tab(
     tab: &crate::terminal::session::TerminalSession,
     rec: &LoopingAgentRecord,
     now_ms: i64,
@@ -828,10 +828,33 @@ async fn probe_tab(
     let Some(pid) = tab.child_pid() else {
         return TabProbe::Running;
     };
-    match pane_holds(pid).await {
-        Ok(PaneHolds::NoClaude { program: None }) => TabProbe::Exited,
+    let holds = pane_holds(pid).await;
+    // Read after the look, which takes a while.
+    let typed_lately = tab
+        .last_input_at_ms()
+        .is_some_and(|at| now_ms.saturating_sub(at) < SHELL_IN_USE_MS);
+    match holds {
+        Ok(PaneHolds::NoClaude { program: None }) if !typed_lately => TabProbe::Exited,
         _ => TabProbe::Running,
     }
+}
+
+/// How long after the last input a bare shell still counts as in use.
+const SHELL_IN_USE_MS: i64 = 5 * 60 * 1000;
+
+/// Is the tab found exited at the start of the tick still so? The tick has
+/// waited for other work since, and closing the tab ends what was started in its
+/// shell meanwhile. A tab that is gone holds nothing.
+async fn has_still_exited(
+    tm: &crate::terminal::TerminalManager,
+    terminal_id: &str,
+    rec: &LoopingAgentRecord,
+) -> bool {
+    let Some(tab) = tm.get(terminal_id) else {
+        return true;
+    };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    probe_agent_in_tab(&tab, rec, now_ms).await == TabProbe::Exited
 }
 
 /// Which registered-but-exited tab, if any, the supervisor should close this
@@ -1055,19 +1078,22 @@ async fn supervise_one(
             exited_tab.as_deref(),
             app.try_state::<Arc<crate::terminal::TerminalManager>>(),
         ) {
-            info!(
-                agent = %rec.def.id,
-                terminal = %stale,
-                live = %tid,
-                "looping_agent_supervisor: closing the exited tab the re-attach abandoned"
-            );
-            if let Err(e) = tm.inner().close(stale) {
-                warn!(
+            let tm = tm.inner().clone();
+            if has_still_exited(&tm, stale, rec).await {
+                info!(
                     agent = %rec.def.id,
                     terminal = %stale,
-                    error = %e,
-                    "looping_agent_supervisor: closing the abandoned exited tab failed"
+                    live = %tid,
+                    "looping_agent_supervisor: closing the exited tab the re-attach abandoned"
                 );
+                if let Err(e) = tm.close(stale) {
+                    warn!(
+                        agent = %rec.def.id,
+                        terminal = %stale,
+                        error = %e,
+                        "looping_agent_supervisor: closing the abandoned exited tab failed"
+                    );
+                }
             }
         }
     }
@@ -1385,7 +1411,16 @@ async fn supervise_one(
             // tab behind it, then decide whether the exit was a broken spawn.
             if let Some(stale) = exited_tab.as_deref() {
                 if let Some(tm) = app.try_state::<Arc<crate::terminal::TerminalManager>>() {
-                    let tm = tm.inner();
+                    let tm = tm.inner().clone();
+                    if !has_still_exited(&tm, stale, rec).await {
+                        info!(
+                            agent = %rec.def.id,
+                            terminal = %stale,
+                            "looping_agent_supervisor: the exited agent's shell is in use by now — \
+                             leaving the tab alone this tick"
+                        );
+                        return;
+                    }
                     // The wall-clock exit instant: a FRESH `now` beside
                     // `elapsed()` — the tick's `now_ms` predates this fn's
                     // awaits and would skew the exit early.
@@ -3882,7 +3917,7 @@ mod liveness_glue_tests {
     #[tokio::test]
     async fn a_tab_has_exited_only_when_a_look_past_the_grace_finds_a_bare_shell() {
         use crate::terminal::session::tests::{
-            bare_shell_pane, idle_claude_pane_with_child, shell_pane_with,
+            bare_shell_pane, idle_claude_pane_with_child, input_was_at, shell_pane_with,
         };
         let mut rec = record_on("term-x");
         let spawned = 1_000_000;
@@ -3890,9 +3925,12 @@ mod liveness_glue_tests {
         rec.runtime.last_spawn_at_ms = Some(spawned);
 
         let bare = shell_pane_with(&[]);
-        assert_eq!(probe_tab(&bare.session, &rec, past).await, TabProbe::Exited);
         assert_eq!(
-            probe_tab(&bare.session, &rec, past - 1).await,
+            probe_agent_in_tab(&bare.session, &rec, past).await,
+            TabProbe::Exited
+        );
+        assert_eq!(
+            probe_agent_in_tab(&bare.session, &rec, past - 1).await,
             TabProbe::Running,
             "its claude may still be starting"
         );
@@ -3902,8 +3940,19 @@ mod liveness_glue_tests {
             // This fixture has no process table to look at.
             (bare_shell_pane(), "nobody could look"),
         ] {
-            let read = probe_tab(&pane.session, &rec, past).await;
+            let read = probe_agent_in_tab(&pane.session, &rec, past).await;
             assert_eq!(read, TabProbe::Running, "{holds}");
+        }
+        for (typed, read) in [
+            (past - 1, TabProbe::Running),
+            // After the look began.
+            (past + 1, TabProbe::Running),
+            (past - SHELL_IN_USE_MS, TabProbe::Exited),
+        ] {
+            let pane = shell_pane_with(&[]);
+            input_was_at(&pane.session, typed);
+            let now = probe_agent_in_tab(&pane.session, &rec, past).await;
+            assert_eq!(now, read, "typed at {typed}");
         }
     }
 

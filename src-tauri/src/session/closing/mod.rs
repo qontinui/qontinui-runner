@@ -135,9 +135,11 @@ pub(crate) async fn overview(app: &AppHandle) -> Option<Overview> {
         let finished_at = tab.record.finished_at?;
         Some((tab.claude_session_id(), finished_at))
     });
-    let closed = match state::with(|s| s.memory.pause.is_some()) {
-        true => recently_closed::read(&here).await,
-        false => None,
+    // Read once: the list is about this pause, not about one that began since.
+    let pause = state::with(|s| s.memory.pause.clone());
+    let closed = match pause {
+        Some(_) => recently_closed::read(&here).await,
+        None => None,
     };
     let at = now();
     let device = crate::fleet::load_device_file().map(|device| device.device_id);
@@ -150,8 +152,8 @@ pub(crate) async fn overview(app: &AppHandle) -> Option<Overview> {
         read_at: at,
         pass_at: s.last_pass,
         closing: Closing::of(
-            switch::switch(s.memory.pause.as_ref().map(memory::Pause::by)),
-            s.memory.pause.as_ref(),
+            switch::switch(pause.as_ref().map(memory::Pause::by)),
+            pause.as_ref(),
             s.memory.let_go_on.as_ref(),
             closed.as_ref(),
             at,

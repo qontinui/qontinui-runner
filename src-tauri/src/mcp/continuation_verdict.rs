@@ -626,12 +626,8 @@ pub(crate) fn coord_base() -> String {
 /// wind-down observer, the finish heal, transcript autobind) and the
 /// continuation-finish relay's device tick.
 pub(crate) fn coord_client_parts() -> Result<(String, String), String> {
-    let jwt = crate::auth::AuthManager::new()
-        .get_access_token()
-        .ok()
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
-        .ok_or_else(|| "no device JWT (unpaired)".to_string())?;
+    let jwt =
+        crate::auth::default_sign_in().ok_or_else(|| "no device JWT (unpaired)".to_string())?;
     Ok((coord_base(), jwt))
 }
 
