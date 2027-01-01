@@ -19,18 +19,38 @@ const { fake } = vi.hoisted(() => ({
       cmd: string,
       args?: { purpose?: string },
     ) => Promise<unknown>,
+    /** Whether coord allows autonomous spawns. While it does not, the restore set is withheld. */
+    allowed: true,
+    drainListeners: new Set<(event: { payload: unknown }) => void>(),
   },
 }));
 
+const drainState = () => ({
+  state: fake.allowed ? "clear" : "drained",
+  autonomousSpawnsAllowed: fake.allowed,
+  deferredCount: 0,
+});
+const withheld = () => (fake.allowed ? null : { reason: "drain" });
+/** Coord allows spawns again, and the runner tells the window. */
+function lift() {
+  fake.allowed = true;
+  for (const listener of fake.drainListeners) listener({ payload: drainState() });
+}
+
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: (cmd: string, args?: { purpose?: string }) => fake.invoke(cmd, args),
+  invoke: async (cmd: string, args?: { purpose?: string }) =>
+    cmd === "coord_drain_state_get" ? drainState() : fake.invoke(cmd, args),
   convertFileSrc: (s: string) => s,
   transformCallback: () => 0,
   isTauri: () => false,
   Channel: class {},
 }));
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: async () => () => {},
+  listen: async (event: string, listener: (event: { payload: unknown }) => void) => {
+    // Once for the whole file: the drain subscription outlives a mount.
+    if (event === "coord-drain-state-changed") fake.drainListeners.add(listener);
+    return () => {};
+  },
   once: async () => () => {},
   emit: async () => {},
   emitTo: async () => {},
@@ -205,16 +225,6 @@ async function until(what: string, ready: () => boolean): Promise<void> {
 }
 const settle = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Re-render the scope until `ready`. A render during an in-flight retry starts no other. */
-async function renderUntil(what: string, target: { current: Api | null }, ready: () => boolean) {
-  const deadline = Date.now() + ROOM.setup;
-  while (!ready()) {
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
-    target.current?.setTabs((p) => [...p]);
-    await settle(30);
-  }
-}
-
 const record = (n: number, zone: number) => ({
   claudeSessionId: `1111111${n}-1111-4111-8111-111111111111`,
   terminalId: `old-${zone}`,
@@ -234,6 +244,7 @@ function mount(): Api {
 }
 
 beforeEach(() => {
+  fake.allowed = true;
   reconnectRuns = 0;
   reconnectIndeterminate = false;
   spawnSources = [];
@@ -275,28 +286,29 @@ describe("a restored tab", () => {
 
 describe("restore runs and the trim hold", () => {
   it("does not re-run a deferred restore in a loop while the drain lasts", async () => {
+    fake.allowed = false;
     fake.invoke = async (cmd) => {
       await settle(5);
       if (cmd === "terminal_session_list_open") {
-        return { success: true, data: { sessions: [], deferredByDrain: { reason: "drain" } } };
+        return { success: true, data: { sessions: [], deferredByDrain: withheld() } };
       }
       return { success: true, data: { settled: true, held: [] } };
     };
     mount();
     await until("the first run", () => reconnectRuns >= 1);
     await settle(800);
-    // A publish or two can retry it once. An unbroken loop runs it dozens of times.
-    expect(reconnectRuns).toBeLessThanOrEqual(3);
+    expect(reconnectRuns).toBe(1);
   });
 
   it("gives a tab a zone that exists when the grid trimmed before the re-run", async () => {
-    let mode: "deferred" | "lifted" = "deferred";
+    fake.allowed = false;
     fake.invoke = async (cmd) => {
       await settle(5);
       if (cmd === "terminal_session_list_open") {
-        return mode === "deferred"
-          ? { success: true, data: { sessions: [], deferredByDrain: { reason: "drain" } } }
-          : { success: true, data: { sessions: [record(5, 5)], deferredByDrain: null } };
+        return {
+          success: true,
+          data: { sessions: fake.allowed ? [record(5, 5)] : [], deferredByDrain: withheld() },
+        };
       }
       return { success: true, data: { settled: true, held: [] } };
     };
@@ -309,9 +321,8 @@ describe("restore runs and the trim hold", () => {
     }
     api.current?.setTabs((p) => p.slice(0, 3));
     await until("the trim", () => api.current?.zone.layoutId === "quad");
-    mode = "lifted";
-    // Any scope render retries a deferred page, which is how the lift lands here.
-    await renderUntil("the restored tab", api, () => (api.current?.tabs.length ?? 0) === 4);
+    lift();
+    await until("the restored tab", () => (api.current?.tabs.length ?? 0) === 4);
     await settle(100);
     const zone = api.current?.zone;
     const zones = zone?.layout.zones.length ?? 0;
@@ -328,14 +339,14 @@ describe("restore runs and the trim hold", () => {
     tabs: number,
     closeOffScreen = 0,
   ) {
-    let mode: "deferred" | "lifted" = "deferred";
+    fake.allowed = false;
     let blocked = false;
     let release = NOOP;
     fake.invoke = async (cmd, args) => {
       await settle(5);
       if (cmd === "terminal_session_list_open" && args?.purpose === "restore") {
-        if (mode === "deferred") {
-          return { success: true, data: { sessions: [], deferredByDrain: { reason: "drain" } } };
+        if (!fake.allowed) {
+          return { success: true, data: { sessions: [], deferredByDrain: withheld() } };
         }
         if (!blocked) {
           blocked = true;
@@ -360,8 +371,8 @@ describe("restore runs and the trim hold", () => {
       await a.current?.createTerminal();
       await settle(20);
     }
-    mode = "lifted";
-    await renderUntil("the re-run's read", a, () => blocked);
+    lift();
+    await until("the re-run's read", () => blocked);
     active.current("B");
     await settle(100);
     if (closeOffScreen > 0) {
@@ -404,13 +415,11 @@ describe("restore runs and the trim hold", () => {
   }, 30_000);
 
   it("holds the trim after a deferred retry aborts, until a later run opens it", async () => {
-    let mode: "deferred" | "lifted" = "deferred";
+    fake.allowed = false;
     fake.invoke = async (cmd) => {
       await settle(5);
       if (cmd === "terminal_session_list_open") {
-        return mode === "deferred"
-          ? { success: true, data: { sessions: [], deferredByDrain: { reason: "drain" } } }
-          : { success: true, data: { sessions: [], deferredByDrain: null } };
+        return { success: true, data: { sessions: [], deferredByDrain: withheld() } };
       }
       return { success: true, data: { settled: true, held: [] } };
     };
@@ -423,19 +432,15 @@ describe("restore runs and the trim hold", () => {
     }
     reconnectIndeterminate = true;
     const before = reconnectRuns;
-    await renderUntil("the aborted retry", api, () => reconnectRuns > before);
+    lift();
+    await until("the aborted retry", () => reconnectRuns > before);
     await settle(50);
     api.current?.setTabs((p) => p.slice(0, 2));
     await settle(500);
     expect(api.current?.zone.layoutId).toBe("six-pack");
 
     reconnectIndeterminate = false;
-    mode = "lifted";
-    await renderUntil(
-      "the trim the hold deferred",
-      api,
-      () => api.current?.zone.layoutId !== "six-pack",
-    );
+    await until("the trim the hold deferred", () => api.current?.zone.layoutId !== "six-pack");
   }, 30_000);
 
   it("keeps the hold when an earlier run's drain timer fires during a later run", async () => {

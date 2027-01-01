@@ -1,0 +1,758 @@
+// @vitest-environment jsdom
+/**
+ * How often a page asks for its restore while it cannot have it: withheld by
+ * coord's drain or dispatch role, or broken off because the list of running
+ * terminals could not be read (coord finding 15993a82).
+ *
+ * The REAL `useTerminalManager`, `useZoneLayout`, `useZoneLabelsAndTags`,
+ * `useSessionPersistence` and `useTerminalInitialization`, wired the way the
+ * provider and the page wire them: every render of a page's scope hands the
+ * restore hook new objects, and the restore itself changes the tab list, which
+ * renders the scope.
+ *
+ * On a fake clock, so 14 s of retries and a 30 s poll cost nothing.
+ */
+
+import { act, memo, useEffect, useMemo, useReducer, useState } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+const { be } = vi.hoisted(() => ({
+  be: {
+    /** What coord allows right now, as the drain state reports it. */
+    allowed: false,
+    /** Withheld by the machine's dispatch role: the drain itself reads `clear`. */
+    byRole: false,
+    /** What the restore set answers, when it differs from `allowed`. */
+    listWithheld: null as boolean | null,
+    listUnreadable: false,
+    panes: [] as Array<{ id: string; pageId: string; title?: unknown }>,
+    /** The sessions a restore brings back once it is allowed. */
+    records: [] as Array<Record<string, unknown>>,
+    /** What was written to which pane. The mock's files hold their own names. */
+    written: [] as Array<{ pane: string; text: string }>,
+    /** A restore that is done removes the last window's files. */
+    filesRemoved: 0,
+    onClose: new Set<() => Promise<void>>(),
+    restoreReads: [] as number[],
+    stateReads: 0,
+    /** Restore runs begun: each one first asks which panes survived the last runner. */
+    runs: 0,
+    /** Set: the next restore read waits until it is called. */
+    holdRestoreRead: null as null | ((release: () => void) => void),
+    listeners: new Map<string, Set<(e: { payload: unknown }) => void>>(),
+  },
+}));
+
+const snapshot = () => ({
+  state: be.allowed || be.byRole ? "clear" : "drained",
+  agentLaneClosedByRole: be.byRole,
+  autonomousSpawnsAllowed: be.allowed,
+  deferredCount: 0,
+});
+/** Coord's state changed, and the runner tells the window. */
+function publishDrainState() {
+  for (const fn of be.listeners.get("coord-drain-state-changed") ?? []) fn({ payload: snapshot() });
+}
+
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+    const ok = (data: unknown) => ({ success: true, message: null, data });
+    // Real IPC takes a macrotask, and React commits between two calls.
+    await new Promise((r) => setTimeout(r, 5));
+    switch (cmd) {
+      case "terminal_list":
+        if (be.listUnreadable) throw new Error("terminal_list failed");
+        return ok({
+          terminals: be.panes.map((p, i) => ({
+            title: `Terminal ${i + 1}`,
+            ...p,
+            pid: i + 1,
+            isAlive: true,
+            exitCode: null,
+            createdAt: i + 1,
+          })),
+          sessionIdsByTerminal: {},
+          spawnNamesByTerminal: {},
+          heldRelaunchesByTerminal: {},
+        });
+      case "terminal_holder_sweep_status":
+        be.runs++;
+        return ok({ settled: true, held: [] });
+      case "terminal_holder_sweep_settled":
+        return ok({ settled: true });
+      case "terminal_session_list_open": {
+        if (args?.purpose !== "restore") return ok({ sessions: [], deferredByDrain: null });
+        be.restoreReads.push(Date.now());
+        const withheld = be.listWithheld ?? !be.allowed;
+        const hold = be.holdRestoreRead;
+        be.holdRestoreRead = null;
+        if (hold) await new Promise<void>((release) => hold(release));
+        return ok({
+          sessions: withheld ? [] : be.records,
+          deferredByDrain: withheld ? { reason: "drain" } : null,
+        });
+      }
+      case "terminal_create": {
+        const id = `new-${be.panes.length}`;
+        const pane = { id, pageId: String(args?.pageId), title: args?.title };
+        be.panes.push(pane);
+        return ok({ ...pane, pid: 1, isAlive: true, createdAt: 1 });
+      }
+      case "terminal_save_scrollback": {
+        const pane = be.panes.find((p) => p.id === args?.terminalId);
+        return ok({ path: `/now/${pane?.title ?? pane?.id}` });
+      }
+      case "terminal_get_saved_scrollback":
+        return ok({ data: btoa(String(args?.filePath)) });
+      case "terminal_cleanup_scrollback":
+        be.filesRemoved++;
+        return ok({});
+      case "coord_drain_state_get":
+        be.stateReads++;
+        return snapshot();
+      case "terminal_claude_session_list_live":
+        return ok({ sessions: [] });
+      default:
+        return ok({});
+    }
+  }),
+  convertFileSrc: (s: string) => s,
+  transformCallback: () => 0,
+  isTauri: () => false,
+  Channel: class {},
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (event: string, fn: (e: { payload: unknown }) => void) => {
+    const set = be.listeners.get(event) ?? new Set();
+    be.listeners.set(event, set.add(fn));
+    return () => set.delete(fn);
+  },
+  once: async () => () => {},
+  emit: async () => {},
+  emitTo: async () => {},
+}));
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({
+    label: "main",
+    onCloseRequested: async (fn: () => Promise<void>) => {
+      be.onClose.add(fn);
+      return () => be.onClose.delete(fn);
+    },
+    listen: async () => () => {},
+  }),
+  getAllWindows: async () => [],
+}));
+
+import { ToastProvider } from "@/contexts/ToastContext";
+import { instanceStorage } from "@/lib/instance-storage";
+import { useSessionPersistence, type SavedSessionLayout } from "./useSessionPersistence";
+import { useTerminalInitialization } from "./useTerminalInitialization";
+import { useTerminalManager } from "./useTerminalManager";
+import { useZoneLabelsAndTags } from "./useZoneLabelsAndTags";
+import { useZoneLayout } from "./useZoneLayout";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const NOOP = () => {};
+/** Every pane is on screen. */
+const REFS = {
+  current: {
+    get: (pane: string) => ({
+      current: { writeToDisplay: (text: string) => be.written.push({ pane, text }) },
+    }),
+  },
+};
+
+interface ScopeValue {
+  manager: ReturnType<typeof useTerminalManager>;
+  zone: ReturnType<typeof useZoneLayout>;
+  labels: ReturnType<typeof useZoneLabelsAndTags>;
+  persistence: ReturnType<typeof useSessionPersistence>;
+  rerender: () => void;
+}
+
+/** A page's scope: always mounted, and it publishes a new value at every render. */
+const Scope = memo(function Scope({
+  pageId,
+  publish,
+}: {
+  pageId: string;
+  publish: (pageId: string, value: ScopeValue) => void;
+}) {
+  const manager = useTerminalManager(pageId);
+  const tabIds = useMemo(() => manager.tabs.map((t) => t.id), [manager.tabs]);
+  const zone = useZoneLayout(tabIds, pageId, "main", undefined, undefined, manager.initialized);
+  const labels = useZoneLabelsAndTags(
+    zone.layoutId,
+    zone.assignments,
+    pageId,
+    zone.layoutSwitch,
+    tabIds,
+  );
+  const persistence = useSessionPersistence(pageId);
+  const [, rerender] = useReducer((n: number) => n + 1, 0);
+  useEffect(() => {
+    publish(pageId, { manager, zone, labels, persistence, rerender });
+  });
+  return null;
+});
+
+let pageRenders = 0;
+function Page({ pageId, value }: { pageId: string; value: ScopeValue }) {
+  useEffect(() => {
+    pageRenders++;
+  });
+  useTerminalInitialization({
+    pageId,
+    authenticated: true,
+    tabs: value.manager.tabs,
+    terminalRefs: REFS,
+    reconnectToExistingSessions: value.manager.reconnectToExistingSessions,
+    createTerminal: value.manager.createTerminal,
+    createPlanTab: value.manager.createPlanTab,
+    adoptWorkerTab: value.manager.adoptWorkerTab,
+    setInitialized: value.manager.setInitialized,
+    updateTab: value.manager.updateTab,
+    zoneLayout: value.zone,
+    labelsAndTags: value.labels,
+    sessionPersistence: value.persistence,
+    layoutState: {
+      layoutId: value.zone.gridView.layoutId,
+      assignments: value.zone.gridView.assignments,
+      zoneLabels: value.labels.zoneLabels,
+      zoneNotes: value.labels.zoneNotes,
+      pinnedZones: value.labels.pinnedZones,
+      focusedZone: value.zone.gridView.focusedZone,
+    },
+  } as never);
+  return null;
+}
+
+const A = "page-a";
+const B = "page-b";
+const layoutKey = (page: string) => `page:${page}:qontinui-terminal-session-layout`;
+const scopes = new Map<string, ScopeValue>();
+let select: (page: string) => void = NOOP;
+let remint: () => void = NOOP;
+
+/** Two pages, as the provider mounts them: one restore hook follows the selected one. */
+function Window() {
+  const [values, setValues] = useState<Record<string, ScopeValue>>({});
+  const [selected, setSelected] = useState(A);
+  const [generation, nextGeneration] = useReducer((n: number) => n + 1, 0);
+  const publish = useMemo(
+    () => (pageId: string, value: ScopeValue) => {
+      scopes.set(pageId, value);
+      setValues((prev) => ({ ...prev, [pageId]: value }));
+    },
+    [],
+  );
+  useEffect(() => {
+    select = setSelected;
+    remint = nextGeneration;
+  }, []);
+  return (
+    <>
+      <Scope key={generation} pageId={A} publish={publish} />
+      <Scope pageId={B} publish={publish} />
+      {values[selected] ? <Page pageId={selected} value={values[selected]} /> : null}
+    </>
+  );
+}
+
+let root: Root;
+
+/** Let `ms` of the fake clock pass, with React committing every 5 ms. */
+async function pass(ms: number): Promise<void> {
+  for (let t = 0; t < ms; t += 5) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5);
+    });
+  }
+}
+async function open(): Promise<void> {
+  root = createRoot(document.createElement("div"));
+  await act(async () => {
+    root.render(
+      <ToastProvider showToast={NOOP as never}>
+        <Window />
+      </ToastProvider>,
+    );
+  });
+  await pass(100);
+}
+async function selectPage(page: string): Promise<void> {
+  await act(async () => select(page));
+  await pass(100);
+}
+/** Render the page's scope `times` times, each with new objects for the restore hook. */
+async function render(page: string, times: number, every = 5): Promise<void> {
+  for (let i = 0; i < times; i++) {
+    await act(async () => scopes.get(page)?.rerender());
+    await pass(every);
+  }
+}
+async function publish(): Promise<void> {
+  await act(async () => publishDrainState());
+  await pass(100);
+}
+/** The window reads coord's state every 30 s: wait until the next time is far off. */
+async function justAfterAPoll(): Promise<void> {
+  const before = be.stateReads;
+  for (let t = 0; t < 31_000 && be.stateReads === before; t += 100) {
+    await vi.advanceTimersByTimeAsync(100);
+  }
+}
+async function closeWindow(): Promise<void> {
+  await act(async () => {
+    const saved = Promise.all([...be.onClose].map((fn) => fn()));
+    await vi.advanceTimersByTimeAsync(50);
+    await saved;
+  });
+}
+
+const sessionId = (n: number) => `1111111${n}-1111-4111-8111-111111111111`;
+/** Session `n` as the registry has it; the terminal it ran in is gone. */
+const record = (n: number, zoneIndex = n) => ({
+  claudeSessionId: sessionId(n),
+  title: `s${n}`,
+  terminalId: `gone-${n}`,
+  pageId: A,
+  zoneIndex,
+  workingDir: "/w",
+  provider: "claude",
+  state: "open",
+});
+const saved = () => instanceStorage.getJSON<SavedSessionLayout | null>(layoutKey(A), null);
+/** The page as the last window left it: session `n` in zone `n`, its output in a file. */
+function lastWindowHad(sessions: number[], unnamedInZone?: number): void {
+  const entry = (title: string, zoneIndex: number, claudeSessionId?: string) => ({
+    title,
+    zoneIndex,
+    claudeSessionId,
+    savedAt: Date.now(),
+    scrollbackPath: `/before/${title}`,
+  });
+  const entries = sessions.map((n) => entry(`s${n}`, n, sessionId(n)));
+  if (unnamedInZone !== undefined) entries.push(entry("unnamed", unnamedInZone));
+  const layout = { layoutId: "quad", focusedZone: 0, savedAt: Date.now(), sessions: entries };
+  instanceStorage.setJSON(layoutKey(A), layout satisfies SavedSessionLayout);
+}
+const nameOf = (claudeSessionId?: string) => (claudeSessionId ? `s${claudeSessionId[7]}` : "shell");
+/** The earlier output that each session's tab shows. */
+const shown = () =>
+  be.written.map(({ pane, text }) => {
+    const tab = scopes.get(A)?.manager.tabs.find((t) => t.id === pane);
+    return `${nameOf(tab?.claudeSessionId)}: ${text}`;
+  });
+/** The file that the saved layout names for each session. */
+const files = () =>
+  saved()?.sessions.map((s) => `${nameOf(s.claudeSessionId)}: ${s.scrollbackPath ?? "none"}`);
+
+// For the whole file: the drain subscription's poll is module-wide, and it is
+// set up once, on whichever clock the first mount finds.
+beforeAll(() => {
+  vi.useFakeTimers({
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
+  });
+});
+afterAll(() => {
+  vi.useRealTimers();
+});
+
+beforeEach(() => {
+  be.allowed = false;
+  be.byRole = false;
+  be.listWithheld = null;
+  be.listUnreadable = false;
+  be.panes = [{ id: "live", pageId: A }];
+  be.records = [];
+  be.written = [];
+  be.filesRemoved = 0;
+  be.restoreReads = [];
+  be.stateReads = 0;
+  be.runs = 0;
+  be.holdRestoreRead = null;
+  vi.spyOn(console, "warn").mockImplementation(NOOP);
+  vi.spyOn(console, "error").mockImplementation(NOOP);
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  // A page saves its layout once more as it goes, half a second later, and a restore
+  // that is under way goes on to its end.
+  await vi.advanceTimersByTimeAsync(5_000);
+  vi.restoreAllMocks();
+  scopes.clear();
+  localStorage.clear();
+  // The drain subscription is module-wide and outlives a mount.
+  for (const event of [...be.listeners.keys()]) {
+    if (event !== "coord-drain-state-changed") be.listeners.delete(event);
+  }
+});
+
+describe("a withheld restore", () => {
+  it("is asked for once, with a terminal running and whatever renders follow", async () => {
+    await open();
+    expect(scopes.get(A)?.manager.tabs.map((t) => t.id)).toEqual(["live"]);
+    expect(be.restoreReads).toHaveLength(1);
+    await pass(1_000);
+    await render(A, 50);
+    expect(be.restoreReads).toHaveLength(1);
+  });
+
+  it.each([
+    ["a drain", false],
+    ["a dispatch role", true],
+  ])("is asked for once more when %s lifts, however often that is reported", async (_, byRole) => {
+    be.byRole = byRole;
+    await open();
+    // News that is no lift changes nothing.
+    await publish();
+    await publish();
+    expect(be.restoreReads).toHaveLength(1);
+
+    be.allowed = true;
+    await publish();
+    expect(be.restoreReads).toHaveLength(2);
+    await publish();
+    await render(A, 20);
+    expect(be.restoreReads).toHaveLength(2);
+  });
+
+  it("is asked for again at every later lift", async () => {
+    await open();
+    for (const reads of [2, 3]) {
+      // The lift does not last: by the time the page asks, it is withheld again.
+      be.allowed = true;
+      be.listWithheld = true;
+      await publish();
+      expect(be.restoreReads).toHaveLength(reads);
+      be.allowed = false;
+      await publish();
+      await render(A, 10);
+      expect(be.restoreReads).toHaveLength(reads);
+    }
+  });
+
+  it("is not forgotten when the lift comes while the page is still asking", async () => {
+    let answer = NOOP;
+    be.holdRestoreRead = (release) => (answer = release);
+    await open();
+    expect(be.restoreReads).toHaveLength(1);
+    // Nothing is deferred yet, so this news finds nothing to do.
+    be.allowed = true;
+    await publish();
+    expect(be.restoreReads).toHaveLength(1);
+    // The answer that was under way says "withheld" all the same.
+    answer();
+    await pass(200);
+    expect(be.restoreReads).toHaveLength(2);
+  });
+
+  it("is not forgotten when a second lift comes while it is being asked for again", async () => {
+    await open();
+    let answer = NOOP;
+    be.holdRestoreRead = (release) => (answer = release);
+    be.listWithheld = true;
+    be.allowed = true;
+    await publish();
+    be.allowed = false;
+    await publish();
+    be.listWithheld = null;
+    be.allowed = true;
+    await publish();
+    expect(be.restoreReads).toHaveLength(2);
+    answer();
+    await pass(200);
+    expect(be.restoreReads).toHaveLength(3);
+  });
+
+  it("is asked for at the lift itself, not only at the next news", async () => {
+    await open();
+    await selectPage(B);
+    be.allowed = true;
+    await publish();
+    expect(be.restoreReads).toHaveLength(3);
+  });
+
+  it("brings the sessions back with their earlier output, however long it took", async () => {
+    lastWindowHad([0, 1]);
+    be.records = [record(0), record(1)];
+    await open();
+    await pass(1_000);
+    // The page has saved what it shows meanwhile: its one running terminal, which sits in
+    // the zone of a withheld session.
+    expect(saved()?.sessions.map((s) => s.zoneIndex)).toEqual([0]);
+    expect(files()).toEqual(["shell: none"]);
+    // A lift that does not last, and then the one that does.
+    be.listWithheld = true;
+    be.allowed = true;
+    await publish();
+    expect(be.restoreReads).toHaveLength(2);
+    be.listWithheld = null;
+    await publish();
+    await pass(6_000);
+    expect(be.panes).toHaveLength(3);
+    expect(shown()).toEqual(["s0: /before/s0", "s1: /before/s1"]);
+  });
+
+  it("gives each output to its own session, whoever has its zone by then", async () => {
+    lastWindowHad([1, 2, 3], 0);
+    await open();
+    await pass(1_000);
+    // Two sessions changed places, one was finished, and two others took the places of
+    // the finished one and of the terminal that named no session.
+    be.records = [record(1, 2), record(2, 1), record(4, 3), record(5, 0)];
+    be.allowed = true;
+    await publish();
+    await pass(8_000);
+    expect(be.panes).toHaveLength(5);
+    expect(shown()).toEqual(["s1: /before/s1", "s2: /before/s2"]);
+  });
+
+  it("does not go round when the drain state says it is allowed and the list says it is not", async () => {
+    be.allowed = true;
+    be.listWithheld = true;
+    await justAfterAPoll();
+    await open();
+    await pass(2_000);
+    // The page's own question, and one more because the drain state said so.
+    expect(be.restoreReads).toHaveLength(2);
+    // From there on only the 30 s poll asks again.
+    await pass(30_000);
+    expect(be.restoreReads).toHaveLength(3);
+  });
+
+  it("waits for its page to be selected, and is then asked for once", async () => {
+    await open();
+    await selectPage(B);
+    expect(be.restoreReads).toHaveLength(2);
+    // Going back and forth while it is withheld asks nothing.
+    await selectPage(A);
+    await selectPage(B);
+    await selectPage(A);
+    expect(be.restoreReads).toHaveLength(2);
+
+    be.allowed = true;
+    await publish();
+    await publish();
+    expect(be.restoreReads).toHaveLength(3);
+    await selectPage(B);
+    expect(be.restoreReads).toHaveLength(4);
+    await selectPage(A);
+    await selectPage(B);
+    await render(B, 20);
+    expect(be.restoreReads).toHaveLength(4);
+  });
+
+  it("makes the page render for a lift only when something was withheld", async () => {
+    be.allowed = true;
+    await open();
+    await pass(1_000);
+    const before = pageRenders;
+    await publish();
+    await publish();
+    expect(pageRenders).toBe(before);
+  });
+
+  it("leaves the selected tab alone", async () => {
+    be.panes = [
+      { id: "first", pageId: A },
+      { id: "last", pageId: A },
+    ];
+    await open();
+    await act(async () => scopes.get(A)?.manager.setActiveId("first"));
+    await render(A, 50);
+    expect(scopes.get(A)?.manager.activeId).toBe("first");
+  });
+});
+
+describe("a restore that was broken off because the running terminals could not be listed", () => {
+  it("is tried again after 2, 4 and 8 seconds and then every 30, not at every render", async () => {
+    be.listUnreadable = true;
+    const start = Date.now();
+    await open();
+    const tries = Array<number>(be.runs).fill(0);
+    while (Date.now() - start < 80_000) {
+      const before = be.runs;
+      await render(A, 1, 45);
+      if (be.runs > before) tries.push(Math.round((Date.now() - start) / 1_000));
+    }
+    expect(tries).toEqual([0, 2, 6, 14, 44, 74]);
+    expect(be.runs).toBe(6);
+    expect(be.restoreReads).toHaveLength(0);
+  });
+
+  it("goes on by itself when the list can be read again", async () => {
+    be.allowed = true;
+    be.listUnreadable = true;
+    await open();
+    expect(scopes.get(A)?.manager.tabs).toEqual([]);
+    be.listUnreadable = false;
+    await pass(2_500);
+    expect(scopes.get(A)?.manager.tabs.map((t) => t.id)).toEqual(["live"]);
+    expect(be.restoreReads).toHaveLength(1);
+    await pass(20_000);
+    expect(be.restoreReads).toHaveLength(1);
+  });
+
+  it("is tried again at once when its page is selected, also when it is only tried slowly", async () => {
+    be.listUnreadable = true;
+    await open();
+    await pass(20_000);
+    expect(be.runs).toBe(4);
+    await selectPage(B);
+    expect(be.runs).toBe(5);
+    await selectPage(A);
+    expect(be.runs).toBe(6);
+  });
+});
+
+describe("the saved layout", () => {
+  it.each([
+    ["at once", true],
+    ["after it was withheld", false],
+  ])(
+    "gives output that names no session to the one in its zone, restored %s",
+    async (_, allowed) => {
+      be.allowed = allowed;
+      be.panes = [];
+      lastWindowHad([], 1);
+      be.records = [record(1), record(2)];
+      await open();
+      await pass(1_000);
+      be.allowed = true;
+      await publish();
+      await pass(4_000);
+      expect(shown()).toEqual(["s1: /before/unnamed"]);
+    },
+  );
+
+  // In each case session 1 was finished since the last window, so the tabs no longer have
+  // the positions of the saved list.
+  describe("when the window closes", () => {
+    beforeEach(() => {
+      be.allowed = true;
+      lastWindowHad([1, 2, 3]);
+      be.records = [record(2), record(3)];
+    });
+
+    it("keeps the last window's files while the restore is not done", async () => {
+      await open();
+      await pass(1_000);
+      expect(be.panes).toHaveLength(3);
+      expect(be.filesRemoved).toBe(0);
+      await closeWindow();
+      expect(files()).toEqual(["s1: /before/s1", "s2: /before/s2", "s3: /before/s3"]);
+    });
+
+    it("names the file of what was opened while the restore was withheld, also right after the lift", async () => {
+      be.allowed = false;
+      await open();
+      await pass(1_000);
+      expect(files()).toEqual(["shell: none"]);
+      be.allowed = true;
+      await publish();
+      await closeWindow();
+      expect(be.filesRemoved).toBe(0);
+      expect(files()).toEqual(["shell: /now/live"]);
+    });
+
+    it("names each session's own file when the layout of this window is not saved yet", async () => {
+      be.panes = [];
+      await open();
+      while (be.filesRemoved === 0) await pass(5);
+      await pass(20);
+      await closeWindow();
+      expect(files()).toEqual(["s1: /before/s1", "s2: /now/s2", "s3: /now/s3"]);
+    });
+
+    it("does so when the save is refused, because it would name fewer sessions", async () => {
+      await open();
+      await pass(4_000);
+      await closeWindow();
+      expect(files()).toEqual(["s1: /before/s1", "s2: /now/s2", "s3: /now/s3"]);
+    });
+
+    it("names the file of every terminal once the layout is saved", async () => {
+      lastWindowHad([1, 2]);
+      await open();
+      await pass(4_000);
+      // A tab that lost its session's id is still that session's.
+      const manager = scopes.get(A)?.manager;
+      const s2 = manager?.tabs.find((t) => t.claudeSessionId === sessionId(2));
+      await act(async () => manager?.updateTab(s2?.id ?? "", { claudeSessionId: undefined }));
+      await pass(1_000);
+      await closeWindow();
+      expect(files()?.sort()).toEqual(["s2: /now/s2", "s3: /now/s3", "shell: /now/live"]);
+    });
+  });
+
+  it("is saved although the page renders every 100 ms", async () => {
+    be.allowed = true;
+    await open();
+    expect(be.restoreReads).toHaveLength(1);
+    await render(A, 20, 100);
+    expect(saved()?.sessions).toHaveLength(1);
+  });
+
+  it("is not saved before the page's restore is done", async () => {
+    be.allowed = true;
+    let answer = NOOP;
+    be.holdRestoreRead = (release) => (answer = release);
+    await open();
+    expect(scopes.get(A)?.manager.tabs).toHaveLength(1);
+    await pass(2_000);
+    expect(saved()).toBeNull();
+    answer();
+    await pass(1_000);
+    expect(saved()?.sessions).toHaveLength(1);
+  });
+
+  it("waits for the restore again when the page's id is given to a new page", async () => {
+    be.allowed = true;
+    await open();
+    await selectPage(B);
+    await pass(1_000);
+    const before = saved()?.savedAt ?? 0;
+    expect(before).toBeGreaterThan(0);
+
+    // The new page already shows its terminal when it is looked at first, and nothing
+    // else changes when its restore is done.
+    await act(async () => remint());
+    await pass(100);
+    expect(scopes.get(A)?.manager.tabs).toHaveLength(1);
+    let answer = NOOP;
+    be.holdRestoreRead = (release) => (answer = release);
+    await selectPage(A);
+    expect(be.restoreReads).toHaveLength(3);
+    await pass(2_000);
+    expect(saved()?.savedAt).toBe(before);
+    answer();
+    await pass(1_000);
+    expect(saved()?.savedAt).toBeGreaterThan(before);
+  });
+
+  it("is saved again while nothing changes, so that it never counts as a day old", async () => {
+    be.allowed = true;
+    const HOUR = 60 * 60 * 1_000;
+    await open();
+    await pass(1_000);
+    const first = saved()?.savedAt ?? 0;
+    expect(first).toBeGreaterThan(0);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(26 * HOUR);
+    });
+    expect(Date.now() - first).toBeGreaterThan(24 * HOUR);
+    expect(Date.now() - (saved()?.savedAt ?? 0)).toBeLessThan(2 * HOUR);
+  });
+
+  it("is handled by one object for as long as the page is the same", async () => {
+    await open();
+    const before = scopes.get(A)?.persistence;
+    await render(A, 3);
+    expect(scopes.get(A)?.persistence).toBe(before);
+    expect(scopes.get(B)?.persistence).not.toBe(before);
+  });
+});

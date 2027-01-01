@@ -61,7 +61,7 @@ export const ROLE_UNKNOWN_HEADING = "dispatch role unknown — autonomous spawns
  * RESTORABLE set, so a page whose only tabs are unrestored sessions shows no
  * tab at all for the drain's duration — a blank grid that reads as lost work
  * rather than as deferred work. The restore re-runs by itself when the drain
- * lifts (`autonomousResumeDetector` → `drainResumeEpoch`); this line is what
+ * lifts (`drainResumeEpoch` in `useTerminalInitialization`); this line is what
  * says so while the operator is looking at the gap.
  */
 export const RESTORE_NOTE =

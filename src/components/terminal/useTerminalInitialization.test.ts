@@ -29,6 +29,7 @@ import {
   RestoreRerunQueue,
   ABORT_RETRY_BASE_MS,
   ABORT_RETRY_LIMIT,
+  ABORT_RETRY_SLOW_MS,
   RerunTimers,
   beginRestoreRun,
   scheduleRestoreRerun,
@@ -2171,8 +2172,8 @@ describe("RestoreRerunQueue — an aborted restore keeps what it owes (review V1
   it("(b) a schedule after an abort is kept, and triggers a re-run", () => {
     const queue = new RestoreRerunQueue();
     queue.begin("page-2");
-    // Aborted with nothing owed: no re-run of its own.
-    expect(queue.finish("page-2", "aborted")).toBeNull();
+    // Aborted with nothing owed: the page itself is still to be restored.
+    expect(queue.finish("page-2", "aborted")).toBe(ABORT_RETRY_BASE_MS);
     // The page stays known: a later released session is kept, not ignored.
     expect(queue.schedule("page-2", ["sess-1"])).toBe(true);
     expect(queue.restoredOnce("page-2")).toBe(false);
@@ -2181,19 +2182,21 @@ describe("RestoreRerunQueue — an aborted restore keeps what it owes (review V1
     expect(queue.restoredOnce("page-2")).toBe(true);
   });
 
-  it("(c) consecutive aborts retry at most ABORT_RETRY_LIMIT times, with a doubling backoff", () => {
+  it("(c) consecutive aborts retry with a doubling backoff, and slowly after ABORT_RETRY_LIMIT of them", () => {
     const queue = new RestoreRerunQueue();
     queue.begin("page-2");
     queue.schedule("page-2", ["sess-1"]);
     const delays: Array<number | null> = [queue.finish("page-2", "aborted")];
     // Drive every retry the queue asks for; each one aborts too.
-    while (delays[delays.length - 1] !== null && delays.length < 50) {
+    while (delays[delays.length - 1] !== null && delays.length < ABORT_RETRY_LIMIT + 3) {
       queue.begin("page-2");
       delays.push(queue.finish("page-2", "aborted"));
     }
     expect(delays).toEqual([
       ...Array.from({ length: ABORT_RETRY_LIMIT }, (_, i) => ABORT_RETRY_BASE_MS * 2 ** i),
-      null,
+      ABORT_RETRY_SLOW_MS,
+      ABORT_RETRY_SLOW_MS,
+      ABORT_RETRY_SLOW_MS,
     ]);
     // The id is still owed: the next schedule (or activation) re-runs the
     // page, and a completed restore resets the streak.
@@ -2203,6 +2206,25 @@ describe("RestoreRerunQueue — an aborted restore keeps what it owes (review V1
     queue.schedule("page-2", ["sess-3"]);
     queue.begin("page-2");
     expect(queue.finish("page-2", "aborted")).toBe(ABORT_RETRY_BASE_MS);
+  });
+
+  it("(d) tells whether the page's last run was broken off, until another one begins or ends", () => {
+    const queue = new RestoreRerunQueue();
+    expect(queue.lastRunAborted("page-2")).toBe(false);
+    queue.begin("page-2");
+    queue.finish("page-2", "aborted");
+    expect(queue.lastRunAborted("page-2")).toBe(true);
+    expect(queue.lastRunAborted("page-3")).toBe(false);
+    queue.begin("page-2");
+    expect(queue.lastRunAborted("page-2")).toBe(false);
+    // Withheld by the drain: what it waits for now is the lift.
+    queue.finish("page-2", "deferred");
+    expect(queue.lastRunAborted("page-2")).toBe(false);
+    queue.begin("page-2");
+    queue.finish("page-2", "aborted");
+    queue.begin("page-2");
+    queue.finish("page-2", "restored");
+    expect(queue.lastRunAborted("page-2")).toBe(false);
   });
 });
 
@@ -2287,6 +2309,16 @@ describe("restore re-run wiring — the hook's timer, trigger and unmount (revie
     w.queue.finish("page-2", "restored");
     vi.advanceTimersByTime(60_000);
     expect(runs).toEqual([]);
+  });
+
+  it("an aborted run that owes no session is retried for its page", () => {
+    const { w, runs, begin } = wiring();
+    begin("page-2");
+    settleRestoreRun(w, "page-2", "aborted", false);
+    vi.advanceTimersByTime(ABORT_RETRY_BASE_MS - 1);
+    expect(runs).toEqual([]);
+    vi.advanceTimersByTime(1);
+    expect(runs).toEqual([{ pageId: "page-2", merge: false }]);
   });
 
   it("a run that ends after unmount schedules nothing (finding 2)", () => {

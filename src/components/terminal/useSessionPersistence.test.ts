@@ -6,10 +6,11 @@
  * `claudeSessionId` yet).
  *
  * `isDegradingSave` is pure (no storage / React), so we exercise it directly.
+ * So is `savedEntryFor`, which says whose a saved entry is.
  */
 
 import { describe, it, expect } from "vitest";
-import { isDegradingSave } from "./useSessionPersistence";
+import { isDegradingSave, savedEntryFor } from "./useSessionPersistence";
 import type { SavedSessionLayout, SavedSessionConfig } from "./useSessionPersistence";
 
 const NOW = 1_000_000_000_000;
@@ -104,5 +105,43 @@ describe("isDegradingSave — legitimate saves (should allow)", () => {
     );
     const incoming = layout([session(), session()]);
     expect(isDegradingSave(incoming, existing, NOW)).toBe(false);
+  });
+});
+
+describe("savedEntryFor", () => {
+  const find = (entries: SavedSessionConfig[], id: string | undefined, zone: number) =>
+    savedEntryFor(entries, id, zone)?.title;
+
+  it("finds the session's own entry, whatever zone it was in", () => {
+    const entries = [
+      session({ title: "b", claudeSessionId: "B", zoneIndex: 1 }),
+      session({ title: "a", claudeSessionId: "A", zoneIndex: 2 }),
+    ];
+    expect(find(entries, "A", 1)).toBe("a");
+    expect(find(entries, "B", -1)).toBe("b");
+  });
+
+  it("prefers the one in the session's zone when it has two", () => {
+    const entries = [
+      session({ title: "one", claudeSessionId: "A", zoneIndex: 1 }),
+      session({ title: "two", claudeSessionId: "A", zoneIndex: 2 }),
+      session({ title: "off the grid", claudeSessionId: "A", zoneIndex: -1 }),
+    ];
+    expect(find(entries, "A", 2)).toBe("two");
+    expect(find(entries, "A", -1)).toBe("off the grid");
+    expect(find(entries, "A", 3)).toBe("one");
+  });
+
+  it("takes an entry that names no session only for its zone", () => {
+    const entries = [
+      session({ title: "off the grid", zoneIndex: -1 }),
+      session({ title: "unnamed", zoneIndex: 1 }),
+      session({ title: "b", claudeSessionId: "B", zoneIndex: 2 }),
+    ];
+    expect(find(entries, "A", 1)).toBe("unnamed");
+    expect(find(entries, undefined, 1)).toBe("unnamed");
+    expect(find(entries, "A", 2)).toBeUndefined();
+    expect(find(entries, undefined, 2)).toBeUndefined();
+    expect(find(entries, "A", -1)).toBeUndefined();
   });
 });

@@ -1551,7 +1551,7 @@ export function useTerminalManager(
    *   whose previous terminal generation is still alive forks the live
    *   sessions (measured 2026-07-23: 22 of 80 live session ids had >1 live
    *   process). `useTerminalInitialization` aborts restore on `null` and
-   *   retries on the next activation.
+   *   retries it after a delay, or when the page is selected again.
    */
   const reconnectToExistingSessions = useCallback(async (): Promise<ReconnectResult | null> => {
     try {

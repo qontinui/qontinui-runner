@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import type { RemoteTabIdentity } from "./remoteTabs";
 import { invoke } from "@tauri-apps/api/core";
 import { instanceStorage } from "@/lib/instance-storage";
@@ -91,6 +91,8 @@ export interface SavedSessionLayout {
 const BASE_STORAGE_KEY = "qontinui-terminal-session-layout";
 const DEBOUNCE_MS = 500;
 const STALE_THRESHOLD_MS = 24 * 60 * 60 * 1000; // 24 hours
+/** How often an unchanged layout is saved again while its page is on screen, so that it does not read as stale. */
+export const LAYOUT_RESAVE_MS = 60 * 60 * 1000; // 1 hour
 
 function storageKey(pageId: string): string {
   return pageId === "default" ? BASE_STORAGE_KEY : `page:${pageId}:${BASE_STORAGE_KEY}`;
@@ -129,6 +131,24 @@ export function isDegradingSave(
   if (incomingClaude >= existingClaude) return false;
   const totalDropped = incoming.sessions.length < existing.sessions.length;
   return !totalDropped;
+}
+
+/**
+ * The saved entry of a session: its own, and the one in its zone if it has two. An entry
+ * that names no session belongs to the session in its zone; one that names another
+ * session never does, whichever zone it was in.
+ */
+export function savedEntryFor<T extends { zoneIndex: number; claudeSessionId?: string }>(
+  entries: readonly T[],
+  claudeSessionId: string | undefined,
+  zoneIndex: number,
+): T | undefined {
+  const own = claudeSessionId ? entries.filter((s) => s.claudeSessionId === claudeSessionId) : [];
+  return (
+    own.find((s) => s.zoneIndex === zoneIndex) ??
+    own[0] ??
+    entries.find((s) => !s.claudeSessionId && s.zoneIndex >= 0 && s.zoneIndex === zoneIndex)
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -302,19 +322,30 @@ export function useSessionPersistence(pageId: string = "default") {
 
   /**
    * Update the persisted layout with scrollback paths.
-   * Called after saveScrollbackBuffers to add file paths to the saved config.
+   * Called after saveScrollbackBuffers to add file paths to the saved config. By session,
+   * not by position: the stored layout can be older than the tabs.
    */
   const updateScrollbackPaths = useCallback(
-    (pathMap: Record<string, string>, tabIdToSessionIndex: Record<string, number>) => {
+    (
+      pathMap: Record<string, string>,
+      tabs: SaveSessionLayoutParams["tabs"],
+      assignments: SaveSessionLayoutParams["assignments"],
+      /** Leave the files that are already named: a running restore still reads them. */
+      keepNamed: boolean,
+    ) => {
       try {
         const layout = instanceStorage.getJSON<SavedSessionLayout | null>(key, null);
         if (!layout) return;
 
-        for (const [tabId, path] of Object.entries(pathMap)) {
-          const sessionIndex = tabIdToSessionIndex[tabId];
-          if (sessionIndex !== undefined && layout.sessions[sessionIndex]) {
-            layout.sessions[sessionIndex].scrollbackPath = path;
-          }
+        const zoneOf = new Map(Object.entries(assignments).map(([zone, id]) => [id, Number(zone)]));
+        for (const tab of tabs) {
+          const entry = savedEntryFor(
+            layout.sessions,
+            resolveSessionId(tab).claudeSessionId,
+            zoneOf.get(tab.id) ?? -1,
+          );
+          if (!entry || !pathMap[tab.id] || (keepNamed && entry.scrollbackPath)) continue;
+          entry.scrollbackPath = pathMap[tab.id];
         }
 
         instanceStorage.setJSON(key, layout);
@@ -339,12 +370,25 @@ export function useSessionPersistence(pageId: string = "default") {
     return Date.now() - layout.savedAt < STALE_THRESHOLD_MS;
   }, [getSavedLayout]);
 
-  return {
-    saveSessionLayout,
-    saveScrollbackBuffers,
-    updateScrollbackPaths,
-    getSavedLayout,
-    clearSavedLayout,
-    hasSavedLayout,
-  };
+  // One object per page, not one per render: the restore and auto-save effects
+  // depend on it, and a new one restarted the save's 500 ms timer at every render,
+  // so a page that renders more often than that never saved its layout.
+  return useMemo(
+    () => ({
+      saveSessionLayout,
+      saveScrollbackBuffers,
+      updateScrollbackPaths,
+      getSavedLayout,
+      clearSavedLayout,
+      hasSavedLayout,
+    }),
+    [
+      saveSessionLayout,
+      saveScrollbackBuffers,
+      updateScrollbackPaths,
+      getSavedLayout,
+      clearSavedLayout,
+      hasSavedLayout,
+    ],
+  );
 }

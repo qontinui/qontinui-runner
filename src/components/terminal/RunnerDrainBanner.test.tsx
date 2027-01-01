@@ -15,11 +15,7 @@ import {
   ROLE_UNKNOWN_HEADING,
   UNKNOWN_HEADING,
 } from "./RunnerDrainBanner";
-import {
-  autonomousResumeDetector,
-  isCoordDrainSnapshot,
-  type CoordDrainSnapshot,
-} from "@/hooks/useCoordDrainState";
+import { isCoordDrainSnapshot, type CoordDrainSnapshot } from "@/hooks/useCoordDrainState";
 
 function snap(over: Partial<CoordDrainSnapshot>): CoordDrainSnapshot {
   return {
@@ -253,54 +249,6 @@ describe("isCoordDrainSnapshot", () => {
       isCoordDrainSnapshot({ state: "paused", autonomousSpawnsAllowed: true, deferredCount: 0 }),
     ).toBe(false);
     expect(isCoordDrainSnapshot(null)).toBe(false);
-  });
-});
-
-describe("autonomousResumeDetector", () => {
-  it("seeds from the deferral, so an edge that happened before the first snapshot still fires", () => {
-    // Review N1: the drain lifted between the deferred call and this
-    // subscription, so the stream only ever shows `allowed`. Seeded from the
-    // stream alone, `last` would be `true` on the first snapshot and the
-    // deferred restore would never re-run.
-    let fired = 0;
-    const feed = autonomousResumeDetector(
-      () => {
-        fired += 1;
-      },
-      () => true,
-    );
-    feed(snap({ state: "clear" }));
-    expect(fired).toBe(1);
-    feed(snap({ state: "clear" }));
-    // Only the edge fires, not every allowing snapshot.
-    expect(fired).toBe(1);
-  });
-
-  it("does not fire on the first snapshot when nothing was deferred", () => {
-    let fired = 0;
-    const feed = autonomousResumeDetector(
-      () => {
-        fired += 1;
-      },
-      () => false,
-    );
-    feed(snap({ state: "clear" }));
-    expect(fired).toBe(0);
-  });
-
-  it("fires only on a transition from paused to allowed", () => {
-    let fired = 0;
-    const feed = autonomousResumeDetector(() => {
-      fired += 1;
-    });
-    feed(snap({ state: "clear" })); // first observation: no edge
-    feed(snap({ state: "drained", autonomousSpawnsAllowed: false }));
-    feed(snap({ state: "unknown", autonomousSpawnsAllowed: false }));
-    expect(fired).toBe(0);
-    feed(snap({ state: "clear" }));
-    expect(fired).toBe(1);
-    feed(snap({ state: "clear" }));
-    expect(fired).toBe(1);
   });
 });
 
