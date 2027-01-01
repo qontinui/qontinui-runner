@@ -1,3 +1,4 @@
 # lane ledger v1 lane=qontinui/qontinui-runner/auto-33
 # time	event	batch	stem	from	to	review_id	banner	tip	extra
 2027-01-01T23:11:22Z	open	1						15ec7e014fafa577a8e488405be07ca62638df8c	base=main
+2027-01-01T23:11:30Z	acquire	1	2026-12-09-coord-dispatch-placement-is-model-blind-so-spawns-land-on-capped-accounts					15ec7e014fafa577a8e488405be07ca62638df8c	session=9fbe8ae8-5fbe-4a20-b181-17879e2c9ea6 device=bcf4751a worktree=/data/qontinui/agent-worktrees/01a2d383-f25c-7563-a57b-04cea37a6d5e/qontinui-runner
