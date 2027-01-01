@@ -27,11 +27,16 @@
 //! ## Never a guessed green
 //!
 //! Each PR reads one of `green` | `pending` | `red` | `landed` | `closed` |
-//! `unknown`. Anything coord could not establish — no checks observed, a card
-//! whose `confidence` is not `fresh`, an explicit "required-check status
-//! unknown" blocker, coord unreachable, a refused call — is `unknown` with a
-//! reason, and the hover card shows both. `red` is not "code error" either:
-//! attribution (`finished-criteria`
+//! `unknown`. Anything coord could not establish — no CI check observed, a card
+//! whose `confidence` is not `fresh`, a required check coord names as having no
+//! check run, an explicit "required-check status unknown" blocker, required
+//! checks coord reads as not all satisfied, coord unreachable, a refused call —
+//! is `unknown` with a reason, and the hover card shows both. None of the three
+//! about required checks hides a check run that failed (`red`) or still runs
+//! (`pending`). A required commit status that failed has no check run, so it
+//! reads `unknown`. Coord compares the required checks with the head only where
+//! it can: a field it leaves `null` was not compared, and adds nothing here.
+//! `red` is not "code error" either: attribution (`finished-criteria`
 //! `a-red-check-is-not-automatically-a-code-error`) is not established here.
 //!
 //! Whether a finished session can close is not judged from this: that is
@@ -157,20 +162,14 @@ pub fn classify_card(pr: &PrRef, card: &Value, observed_at: i64) -> PrCiRead {
             )),
         );
     }
-    let blocker_unknown = card
-        .get("blockers")
-        .and_then(Value::as_array)
-        .is_some_and(|b| {
-            b.iter()
-                .filter_map(Value::as_str)
-                .any(|t| t.contains("required-check status unknown"))
-        });
-    if blocker_unknown {
-        return read("unknown", Some("required-check status unknown".to_string()));
-    }
     let Some(checks) = card.get("checks").and_then(Value::as_array) else {
         return read("unknown", Some("card carried no checks".to_string()));
     };
+    // Coord's own merge-gate row is advice about the PR, not a CI result.
+    let checks: Vec<&Value> = checks
+        .iter()
+        .filter(|c| c.get("source").and_then(Value::as_str) != Some("coord_gate"))
+        .collect();
     if checks.is_empty() {
         return read("unknown", Some("no checks observed".to_string()));
     }
@@ -197,6 +196,47 @@ pub fn classify_card(pr: &PrRef, card: &Value, observed_at: i64) -> PrCiRead {
     }
     if !running.is_empty() {
         return read("pending", Some(format!("running: {}", running.join(", "))));
+    }
+    // `checks` holds check runs only. From here on every one of them may have
+    // passed while a required context has none, so ask the card's own fields.
+    // A missing or `null` field says nothing; one of another type is unreadable.
+    let unreadable = |field: &str| read("unknown", Some(format!("unreadable {field}")));
+    let absent: Vec<&str> = match card.get("required_checks_absent") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(a)) => a.iter().map(|c| c.as_str().unwrap_or("?")).collect(),
+        Some(_) => return unreadable("required_checks_absent"),
+    };
+    if !absent.is_empty() {
+        // Not `red`: a passed legacy commit status is listed here too.
+        return read(
+            "unknown",
+            Some(format!(
+                "required checks without a check run: {}",
+                absent.join(", ")
+            )),
+        );
+    }
+    let required_status_unknown = match card.get("blockers") {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(b)) if b.iter().all(Value::is_string) => b
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|t| t.contains("required-check status unknown")),
+        Some(_) => return unreadable("blockers"),
+    };
+    if required_status_unknown {
+        return read("unknown", Some("required-check status unknown".to_string()));
+    }
+    match card.get("required_checks_satisfied") {
+        None | Some(Value::Null | Value::Bool(true)) => {}
+        // Not `red`: `false` also covers a context that is still pending.
+        Some(Value::Bool(false)) => {
+            return read(
+                "unknown",
+                Some("coord reads the required checks as not all satisfied".to_string()),
+            )
+        }
+        Some(_) => return unreadable("required_checks_satisfied"),
     }
     if !odd.is_empty() {
         return read(
@@ -566,6 +606,121 @@ mod tests {
     }
 
     #[test]
+    fn coords_own_gate_row_is_not_an_observed_check() {
+        let mut gate = check("Qontinui merge gate", "completed", Some("neutral"));
+        gate["source"] = json!("coord_gate");
+        let r = classify_card(&pr(), &open_card(vec![gate.clone()]), 1);
+        assert_eq!(r.state, "unknown");
+        assert_eq!(r.reason.as_deref(), Some("no checks observed"));
+        let ci = check("build", "completed", Some("success"));
+        let r = classify_card(&pr(), &open_card(vec![gate, ci]), 1);
+        assert_eq!(r.state, "green");
+    }
+
+    /// A card whose blockers say the required-check status is unknown.
+    fn unknown_status_card(checks: Vec<Value>) -> Value {
+        let mut card = open_card(checks);
+        card["blockers"] = json!(["required-check status unknown for this head"]);
+        card
+    }
+
+    #[test]
+    fn an_unknown_required_status_does_not_hide_a_failing_check() {
+        let card = unknown_status_card(vec![
+            check("build", "completed", Some("success")),
+            check("test", "completed", Some("failure")),
+        ]);
+        let r = classify_card(&pr(), &card, 1);
+        assert_eq!(r.state, "red");
+        assert_eq!(r.reason.as_deref(), Some("failing: test"));
+    }
+
+    #[test]
+    fn an_unknown_required_status_does_not_hide_a_running_check() {
+        let card = unknown_status_card(vec![
+            check("build", "completed", Some("success")),
+            check("test", "in_progress", None),
+        ]);
+        assert_eq!(classify_card(&pr(), &card, 1).state, "pending");
+    }
+
+    #[test]
+    fn an_unknown_required_status_over_passed_checks_is_unknown() {
+        let card = unknown_status_card(vec![check("build", "completed", Some("success"))]);
+        let r = classify_card(&pr(), &card, 1);
+        assert_eq!(r.state, "unknown");
+        assert_eq!(r.reason.as_deref(), Some("required-check status unknown"));
+    }
+
+    #[test]
+    fn an_absent_required_context_is_unknown_and_named() {
+        let mut card = open_card(vec![check("build", "completed", Some("success"))]);
+        card["required_checks_absent"] = json!(["ci/gate"]);
+        card["required_checks_satisfied"] = json!(false);
+        let r = classify_card(&pr(), &card, 1);
+        assert_eq!(r.state, "unknown");
+        let reason = r.reason.unwrap();
+        assert!(reason.contains("ci/gate"), "{reason}");
+
+        card["checks"] = json!([check("build", "completed", Some("failure"))]);
+        assert_eq!(classify_card(&pr(), &card, 1).state, "red");
+    }
+
+    #[test]
+    fn required_checks_read_as_not_satisfied_are_unknown_not_green() {
+        let mut card = open_card(vec![check("build", "completed", Some("success"))]);
+        card["required_checks_satisfied"] = json!(false);
+        card["required_checks_absent"] = Value::Null;
+        let r = classify_card(&pr(), &card, 1);
+        assert_eq!(r.state, "unknown");
+        let reason = r.reason.unwrap();
+        assert!(reason.contains("not all satisfied"), "{reason}");
+    }
+
+    #[test]
+    fn a_running_check_is_pending_beside_unmet_required_checks() {
+        for absent in [json!(["ci/gate"]), Value::Null] {
+            let mut card = open_card(vec![check("test", "in_progress", None)]);
+            card["required_checks_absent"] = absent;
+            card["required_checks_satisfied"] = json!(false);
+            assert_eq!(classify_card(&pr(), &card, 1).state, "pending", "{card}");
+        }
+    }
+
+    #[test]
+    fn a_field_of_another_type_is_unknown_not_green() {
+        for field in [
+            "blockers",
+            "required_checks_absent",
+            "required_checks_satisfied",
+        ] {
+            let mut card = open_card(vec![check("build", "completed", Some("success"))]);
+            card[field] = json!("no");
+            let r = classify_card(&pr(), &card, 1);
+            assert_eq!(r.state, "unknown", "{card}");
+            assert_eq!(r.reason, Some(format!("unreadable {field}")));
+        }
+        let mut card = open_card(vec![check("build", "completed", Some("success"))]);
+        card["blockers"] = json!([{ "text": "required-check status unknown" }]);
+        let r = classify_card(&pr(), &card, 1);
+        assert_eq!(r.reason.as_deref(), Some("unreadable blockers"));
+    }
+
+    #[test]
+    fn required_fields_that_say_nothing_leave_passed_checks_green() {
+        let card = open_card(vec![check("build", "completed", Some("success"))]);
+        assert_eq!(classify_card(&pr(), &card, 1).state, "green");
+        for absent in [json!([]), Value::Null] {
+            for satisfied in [json!(true), Value::Null] {
+                let mut card = card.clone();
+                card["required_checks_absent"] = absent.clone();
+                card["required_checks_satisfied"] = satisfied;
+                assert_eq!(classify_card(&pr(), &card, 1).state, "green", "{card}");
+            }
+        }
+    }
+
+    #[test]
     fn merged_and_closed_are_terminal() {
         assert_eq!(
             classify_card(&pr(), &json!({"pr_state": "merged"}), 1).state,
@@ -642,6 +797,52 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(5));
         hold.abort();
+    }
+
+    /// What the hover card's read returns when coord answers with `card`.
+    async fn read_from_a_coord_that_answers(card: Value) -> PrCiRead {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rpc = json!({"result": {"content": [{"type": "text", "text": card.to_string()}]}});
+        let body = rpc.to_string();
+        let coord = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            // The request body is one JSON object and ends the request.
+            while serde_json::from_slice::<Value>(
+                request
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map_or(&[][..], |i| &request[i + 4..]),
+            )
+            .is_err()
+            {
+                assert_ne!(sock.read_buf(&mut request).await.unwrap(), 0);
+            }
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(head.as_bytes()).await.unwrap();
+            sock.write_all(body.as_bytes()).await.unwrap();
+        });
+        let client = crate::coord_http::coord_client().expect("coord http client");
+        let url = format!("http://{addr}/mcp");
+        let Fetched { read, answered } = fetch_card(client, &url, TenantPin::Unpinned, &pr()).await;
+        assert!(answered, "{read:?}");
+        coord.await.unwrap();
+        read
+    }
+
+    #[tokio::test]
+    async fn pr_ci_state_an_answered_card_with_an_absent_required_check_is_not_green() {
+        let mut card = open_card(vec![check("build", "completed", Some("success"))]);
+        card["required_checks_absent"] = json!(["ci/gate"]);
+        let read = read_from_a_coord_that_answers(card).await;
+        assert_eq!(read.state, "unknown", "{read:?}");
+        let reason = read.reason.as_deref().unwrap_or("");
+        assert!(reason.contains("ci/gate"), "{read:?}");
     }
 
     fn prs(n: i64) -> Vec<PrRef> {
