@@ -81,6 +81,92 @@ pub struct CreateUnifiedWorkflowParams<
     pub htn_enabled: bool,
     pub htn_ui_bridge_url: Option<T29>,
     pub htn_state_machine_path: Option<T30>,
+    pub sync_pending: bool,
+}
+#[derive(Debug)]
+pub struct UpsertUnifiedWorkflowFromWebParams<
+    T1: crate::StringSql,
+    T2: crate::StringSql,
+    T3: crate::StringSql,
+    T4: crate::JsonSql,
+    T5: crate::JsonSql,
+    T6: crate::JsonSql,
+    T7: crate::JsonSql,
+    T8: crate::JsonSql,
+    T9: crate::StringSql,
+    T10: crate::StringSql,
+    T11: crate::JsonSql,
+    T12: crate::JsonSql,
+    T13: crate::JsonSql,
+    T14: crate::StringSql,
+    T15: crate::JsonSql,
+    T16: crate::StringSql,
+    T17: crate::JsonSql,
+    T18: crate::JsonSql,
+    T19: crate::StringSql,
+    T20: crate::StringSql,
+    T21: crate::StringSql,
+    T22: crate::StringSql,
+    T23: crate::JsonSql,
+    T24: crate::StringSql,
+    T25: crate::StringSql,
+    T26: crate::StringSql,
+    T27: crate::StringSql,
+    T28: crate::StringSql,
+    T29: crate::StringSql,
+    T30: crate::StringSql,
+> {
+    pub id: uuid::Uuid,
+    pub name: T1,
+    pub description: Option<T2>,
+    pub category: T3,
+    pub tags: T4,
+    pub setup_steps: T5,
+    pub verification_steps: T6,
+    pub agentic_steps: T7,
+    pub completion_steps: T8,
+    pub max_iterations: Option<i64>,
+    pub timeout_seconds: Option<i64>,
+    pub provider: Option<T9>,
+    pub model: Option<T10>,
+    pub skip_ai_summary: bool,
+    pub log_source_selection: T11,
+    pub context_ids: T12,
+    pub disabled_context_ids: T13,
+    pub auto_include_contexts: bool,
+    pub prompt_template: Option<T14>,
+    pub log_watch_enabled: bool,
+    pub health_check_enabled: bool,
+    pub health_check_urls: T15,
+    pub preflight_check_enabled: bool,
+    pub generated_by_task_run_id: Option<T16>,
+    pub enable_sweep: bool,
+    pub max_sweep_iterations: i64,
+    pub stages: T17,
+    pub stop_on_failure: bool,
+    pub reflection_mode: bool,
+    pub model_overrides: T18,
+    pub approval_gate: bool,
+    pub completion_prompts_first: bool,
+    pub dependency_graph: Option<T19>,
+    pub cost_annotations: Option<T20>,
+    pub quality_report: Option<T21>,
+    pub acceptance_criteria: Option<T22>,
+    pub constraint_overrides: T23,
+    pub ai_reviewed: bool,
+    pub workflow_architecture: Option<T24>,
+    pub strict_cwd: bool,
+    pub tool_tags: T25,
+    pub rollback_policy: Option<T26>,
+    pub enforce_token_budget: bool,
+    pub flow_control_json: Option<T27>,
+    pub phase_timeouts_json: Option<T28>,
+    pub htn_enabled: bool,
+    pub htn_ui_bridge_url: Option<T29>,
+    pub htn_state_machine_path: Option<T30>,
+    pub is_favorite: bool,
+    pub created_at: chrono::DateTime<chrono::FixedOffset>,
+    pub updated_at: chrono::DateTime<chrono::FixedOffset>,
 }
 #[derive(Debug)]
 pub struct UpdateUnifiedWorkflowParams<
@@ -161,6 +247,12 @@ pub struct UpdateUnifiedWorkflowParams<
     pub htn_ui_bridge_url: Option<T28>,
     pub htn_state_machine_path: Option<T29>,
     pub id: uuid::Uuid,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct MarkWorkflowPushedParams {
+    pub web_modified_at: chrono::DateTime<chrono::FixedOffset>,
+    pub id: uuid::Uuid,
+    pub pushed_updated_at: chrono::DateTime<chrono::FixedOffset>,
 }
 #[derive(Debug)]
 pub struct UpsertSlashCommandWorkflowParams<
@@ -2399,7 +2491,7 @@ impl GetUnifiedWorkflowByNameStmt {
 pub struct CreateUnifiedWorkflowStmt(&'static str, Option<tokio_postgres::Statement>);
 pub fn create_unified_workflow() -> CreateUnifiedWorkflowStmt {
     CreateUnifiedWorkflowStmt(
-        "INSERT INTO unified_workflows ( id, name, description, category, tags, setup_steps, verification_steps, agentic_steps, completion_steps, max_iterations, timeout_seconds, provider, model, skip_ai_summary, log_source_selection, context_ids, disabled_context_ids, auto_include_contexts, prompt_template, log_watch_enabled, health_check_enabled, health_check_urls, preflight_check_enabled, generated_by_task_run_id, enable_sweep, max_sweep_iterations, stages, stop_on_failure, reflection_mode, model_overrides, approval_gate, completion_prompts_first, dependency_graph, cost_annotations, quality_report, acceptance_criteria, constraint_overrides, ai_reviewed, workflow_architecture, strict_cwd, tool_tags, rollback_policy, enforce_token_budget, flow_control_json, phase_timeouts_json, htn_enabled, htn_ui_bridge_url, htn_state_machine_path ) VALUES ( $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48 ) RETURNING id",
+        "INSERT INTO unified_workflows ( id, name, description, category, tags, setup_steps, verification_steps, agentic_steps, completion_steps, max_iterations, timeout_seconds, provider, model, skip_ai_summary, log_source_selection, context_ids, disabled_context_ids, auto_include_contexts, prompt_template, log_watch_enabled, health_check_enabled, health_check_urls, preflight_check_enabled, generated_by_task_run_id, enable_sweep, max_sweep_iterations, stages, stop_on_failure, reflection_mode, model_overrides, approval_gate, completion_prompts_first, dependency_graph, cost_annotations, quality_report, acceptance_criteria, constraint_overrides, ai_reviewed, workflow_architecture, strict_cwd, tool_tags, rollback_policy, enforce_token_budget, flow_control_json, phase_timeouts_json, htn_enabled, htn_ui_bridge_url, htn_state_machine_path, sync_pending ) VALUES ( $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49 ) RETURNING id",
         None,
     )
 }
@@ -2497,7 +2589,8 @@ impl CreateUnifiedWorkflowStmt {
         htn_enabled: &'a bool,
         htn_ui_bridge_url: &'a Option<T29>,
         htn_state_machine_path: &'a Option<T30>,
-    ) -> UuidUuidQuery<'c, 'a, 's, C, uuid::Uuid, 48> {
+        sync_pending: &'a bool,
+    ) -> UuidUuidQuery<'c, 'a, 's, C, uuid::Uuid, 49> {
         UuidUuidQuery {
             client,
             params: [
@@ -2549,6 +2642,7 @@ impl CreateUnifiedWorkflowStmt {
                 htn_enabled,
                 htn_ui_bridge_url,
                 htn_state_machine_path,
+                sync_pending,
             ],
             query: self.0,
             cached: self.1.as_ref(),
@@ -2628,7 +2722,7 @@ impl<
         T29,
         T30,
     >,
-    UuidUuidQuery<'c, 'a, 's, C, uuid::Uuid, 48>,
+    UuidUuidQuery<'c, 'a, 's, C, uuid::Uuid, 49>,
     C,
 > for CreateUnifiedWorkflowStmt {
     fn params(
@@ -2666,7 +2760,7 @@ impl<
             T29,
             T30,
         >,
-    ) -> UuidUuidQuery<'c, 'a, 's, C, uuid::Uuid, 48> {
+    ) -> UuidUuidQuery<'c, 'a, 's, C, uuid::Uuid, 49> {
         self.bind(
             client,
             &params.id,
@@ -2717,13 +2811,347 @@ impl<
             &params.htn_enabled,
             &params.htn_ui_bridge_url,
             &params.htn_state_machine_path,
+            &params.sync_pending,
+        )
+    }
+}
+pub struct UpsertUnifiedWorkflowFromWebStmt(&'static str, Option<tokio_postgres::Statement>);
+pub fn upsert_unified_workflow_from_web() -> UpsertUnifiedWorkflowFromWebStmt {
+    UpsertUnifiedWorkflowFromWebStmt(
+        "INSERT INTO unified_workflows ( id, name, description, category, tags, setup_steps, verification_steps, agentic_steps, completion_steps, max_iterations, timeout_seconds, provider, model, skip_ai_summary, log_source_selection, context_ids, disabled_context_ids, auto_include_contexts, prompt_template, log_watch_enabled, health_check_enabled, health_check_urls, preflight_check_enabled, generated_by_task_run_id, enable_sweep, max_sweep_iterations, stages, stop_on_failure, reflection_mode, model_overrides, approval_gate, completion_prompts_first, dependency_graph, cost_annotations, quality_report, acceptance_criteria, constraint_overrides, ai_reviewed, workflow_architecture, strict_cwd, tool_tags, rollback_policy, enforce_token_budget, flow_control_json, phase_timeouts_json, htn_enabled, htn_ui_bridge_url, htn_state_machine_path, is_favorite, created_at, updated_at, sync_pending ) VALUES ( $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, (SELECT id FROM task_runs WHERE id = $24), $25, $26, $27, $28, $29, $30, $31, $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, false ) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description, category = EXCLUDED.category, tags = EXCLUDED.tags, setup_steps = EXCLUDED.setup_steps, verification_steps = EXCLUDED.verification_steps, agentic_steps = EXCLUDED.agentic_steps, completion_steps = EXCLUDED.completion_steps, max_iterations = EXCLUDED.max_iterations, timeout_seconds = EXCLUDED.timeout_seconds, provider = EXCLUDED.provider, model = EXCLUDED.model, skip_ai_summary = EXCLUDED.skip_ai_summary, log_source_selection = EXCLUDED.log_source_selection, context_ids = EXCLUDED.context_ids, disabled_context_ids = EXCLUDED.disabled_context_ids, auto_include_contexts = EXCLUDED.auto_include_contexts, prompt_template = EXCLUDED.prompt_template, log_watch_enabled = EXCLUDED.log_watch_enabled, health_check_enabled = EXCLUDED.health_check_enabled, health_check_urls = EXCLUDED.health_check_urls, preflight_check_enabled = EXCLUDED.preflight_check_enabled, generated_by_task_run_id = COALESCE(EXCLUDED.generated_by_task_run_id, unified_workflows.generated_by_task_run_id), enable_sweep = EXCLUDED.enable_sweep, max_sweep_iterations = EXCLUDED.max_sweep_iterations, stages = EXCLUDED.stages, stop_on_failure = EXCLUDED.stop_on_failure, reflection_mode = EXCLUDED.reflection_mode, model_overrides = EXCLUDED.model_overrides, approval_gate = EXCLUDED.approval_gate, completion_prompts_first = EXCLUDED.completion_prompts_first, dependency_graph = EXCLUDED.dependency_graph, cost_annotations = EXCLUDED.cost_annotations, quality_report = EXCLUDED.quality_report, acceptance_criteria = EXCLUDED.acceptance_criteria, constraint_overrides = EXCLUDED.constraint_overrides, ai_reviewed = EXCLUDED.ai_reviewed, workflow_architecture = EXCLUDED.workflow_architecture, strict_cwd = EXCLUDED.strict_cwd, tool_tags = EXCLUDED.tool_tags, rollback_policy = EXCLUDED.rollback_policy, enforce_token_budget = EXCLUDED.enforce_token_budget, flow_control_json = EXCLUDED.flow_control_json, phase_timeouts_json = EXCLUDED.phase_timeouts_json, htn_enabled = EXCLUDED.htn_enabled, htn_ui_bridge_url = EXCLUDED.htn_ui_bridge_url, htn_state_machine_path = EXCLUDED.htn_state_machine_path, is_favorite = EXCLUDED.is_favorite, updated_at = EXCLUDED.updated_at, sync_pending = EXCLUDED.sync_pending WHERE COALESCE(unified_workflows.sync_pending, false) = false RETURNING id",
+        None,
+    )
+}
+impl UpsertUnifiedWorkflowFromWebStmt {
+    pub async fn prepare<'a, C: GenericClient>(
+        mut self,
+        client: &'a C,
+    ) -> Result<Self, tokio_postgres::Error> {
+        self.1 = Some(client.prepare(self.0).await?);
+        Ok(self)
+    }
+    pub fn bind<
+        'c,
+        'a,
+        's,
+        C: GenericClient,
+        T1: crate::StringSql,
+        T2: crate::StringSql,
+        T3: crate::StringSql,
+        T4: crate::JsonSql,
+        T5: crate::JsonSql,
+        T6: crate::JsonSql,
+        T7: crate::JsonSql,
+        T8: crate::JsonSql,
+        T9: crate::StringSql,
+        T10: crate::StringSql,
+        T11: crate::JsonSql,
+        T12: crate::JsonSql,
+        T13: crate::JsonSql,
+        T14: crate::StringSql,
+        T15: crate::JsonSql,
+        T16: crate::StringSql,
+        T17: crate::JsonSql,
+        T18: crate::JsonSql,
+        T19: crate::StringSql,
+        T20: crate::StringSql,
+        T21: crate::StringSql,
+        T22: crate::StringSql,
+        T23: crate::JsonSql,
+        T24: crate::StringSql,
+        T25: crate::StringSql,
+        T26: crate::StringSql,
+        T27: crate::StringSql,
+        T28: crate::StringSql,
+        T29: crate::StringSql,
+        T30: crate::StringSql,
+    >(
+        &'s self,
+        client: &'c C,
+        id: &'a uuid::Uuid,
+        name: &'a T1,
+        description: &'a Option<T2>,
+        category: &'a T3,
+        tags: &'a T4,
+        setup_steps: &'a T5,
+        verification_steps: &'a T6,
+        agentic_steps: &'a T7,
+        completion_steps: &'a T8,
+        max_iterations: &'a Option<i64>,
+        timeout_seconds: &'a Option<i64>,
+        provider: &'a Option<T9>,
+        model: &'a Option<T10>,
+        skip_ai_summary: &'a bool,
+        log_source_selection: &'a T11,
+        context_ids: &'a T12,
+        disabled_context_ids: &'a T13,
+        auto_include_contexts: &'a bool,
+        prompt_template: &'a Option<T14>,
+        log_watch_enabled: &'a bool,
+        health_check_enabled: &'a bool,
+        health_check_urls: &'a T15,
+        preflight_check_enabled: &'a bool,
+        generated_by_task_run_id: &'a Option<T16>,
+        enable_sweep: &'a bool,
+        max_sweep_iterations: &'a i64,
+        stages: &'a T17,
+        stop_on_failure: &'a bool,
+        reflection_mode: &'a bool,
+        model_overrides: &'a T18,
+        approval_gate: &'a bool,
+        completion_prompts_first: &'a bool,
+        dependency_graph: &'a Option<T19>,
+        cost_annotations: &'a Option<T20>,
+        quality_report: &'a Option<T21>,
+        acceptance_criteria: &'a Option<T22>,
+        constraint_overrides: &'a T23,
+        ai_reviewed: &'a bool,
+        workflow_architecture: &'a Option<T24>,
+        strict_cwd: &'a bool,
+        tool_tags: &'a T25,
+        rollback_policy: &'a Option<T26>,
+        enforce_token_budget: &'a bool,
+        flow_control_json: &'a Option<T27>,
+        phase_timeouts_json: &'a Option<T28>,
+        htn_enabled: &'a bool,
+        htn_ui_bridge_url: &'a Option<T29>,
+        htn_state_machine_path: &'a Option<T30>,
+        is_favorite: &'a bool,
+        created_at: &'a chrono::DateTime<chrono::FixedOffset>,
+        updated_at: &'a chrono::DateTime<chrono::FixedOffset>,
+    ) -> UuidUuidQuery<'c, 'a, 's, C, uuid::Uuid, 51> {
+        UuidUuidQuery {
+            client,
+            params: [
+                id,
+                name,
+                description,
+                category,
+                tags,
+                setup_steps,
+                verification_steps,
+                agentic_steps,
+                completion_steps,
+                max_iterations,
+                timeout_seconds,
+                provider,
+                model,
+                skip_ai_summary,
+                log_source_selection,
+                context_ids,
+                disabled_context_ids,
+                auto_include_contexts,
+                prompt_template,
+                log_watch_enabled,
+                health_check_enabled,
+                health_check_urls,
+                preflight_check_enabled,
+                generated_by_task_run_id,
+                enable_sweep,
+                max_sweep_iterations,
+                stages,
+                stop_on_failure,
+                reflection_mode,
+                model_overrides,
+                approval_gate,
+                completion_prompts_first,
+                dependency_graph,
+                cost_annotations,
+                quality_report,
+                acceptance_criteria,
+                constraint_overrides,
+                ai_reviewed,
+                workflow_architecture,
+                strict_cwd,
+                tool_tags,
+                rollback_policy,
+                enforce_token_budget,
+                flow_control_json,
+                phase_timeouts_json,
+                htn_enabled,
+                htn_ui_bridge_url,
+                htn_state_machine_path,
+                is_favorite,
+                created_at,
+                updated_at,
+            ],
+            query: self.0,
+            cached: self.1.as_ref(),
+            extractor: |row| Ok(row.try_get(0)?),
+            mapper: |it| it,
+        }
+    }
+}
+impl<
+    'c,
+    'a,
+    's,
+    C: GenericClient,
+    T1: crate::StringSql,
+    T2: crate::StringSql,
+    T3: crate::StringSql,
+    T4: crate::JsonSql,
+    T5: crate::JsonSql,
+    T6: crate::JsonSql,
+    T7: crate::JsonSql,
+    T8: crate::JsonSql,
+    T9: crate::StringSql,
+    T10: crate::StringSql,
+    T11: crate::JsonSql,
+    T12: crate::JsonSql,
+    T13: crate::JsonSql,
+    T14: crate::StringSql,
+    T15: crate::JsonSql,
+    T16: crate::StringSql,
+    T17: crate::JsonSql,
+    T18: crate::JsonSql,
+    T19: crate::StringSql,
+    T20: crate::StringSql,
+    T21: crate::StringSql,
+    T22: crate::StringSql,
+    T23: crate::JsonSql,
+    T24: crate::StringSql,
+    T25: crate::StringSql,
+    T26: crate::StringSql,
+    T27: crate::StringSql,
+    T28: crate::StringSql,
+    T29: crate::StringSql,
+    T30: crate::StringSql,
+> crate::client::async_::Params<
+    'c,
+    'a,
+    's,
+    UpsertUnifiedWorkflowFromWebParams<
+        T1,
+        T2,
+        T3,
+        T4,
+        T5,
+        T6,
+        T7,
+        T8,
+        T9,
+        T10,
+        T11,
+        T12,
+        T13,
+        T14,
+        T15,
+        T16,
+        T17,
+        T18,
+        T19,
+        T20,
+        T21,
+        T22,
+        T23,
+        T24,
+        T25,
+        T26,
+        T27,
+        T28,
+        T29,
+        T30,
+    >,
+    UuidUuidQuery<'c, 'a, 's, C, uuid::Uuid, 51>,
+    C,
+> for UpsertUnifiedWorkflowFromWebStmt {
+    fn params(
+        &'s self,
+        client: &'c C,
+        params: &'a UpsertUnifiedWorkflowFromWebParams<
+            T1,
+            T2,
+            T3,
+            T4,
+            T5,
+            T6,
+            T7,
+            T8,
+            T9,
+            T10,
+            T11,
+            T12,
+            T13,
+            T14,
+            T15,
+            T16,
+            T17,
+            T18,
+            T19,
+            T20,
+            T21,
+            T22,
+            T23,
+            T24,
+            T25,
+            T26,
+            T27,
+            T28,
+            T29,
+            T30,
+        >,
+    ) -> UuidUuidQuery<'c, 'a, 's, C, uuid::Uuid, 51> {
+        self.bind(
+            client,
+            &params.id,
+            &params.name,
+            &params.description,
+            &params.category,
+            &params.tags,
+            &params.setup_steps,
+            &params.verification_steps,
+            &params.agentic_steps,
+            &params.completion_steps,
+            &params.max_iterations,
+            &params.timeout_seconds,
+            &params.provider,
+            &params.model,
+            &params.skip_ai_summary,
+            &params.log_source_selection,
+            &params.context_ids,
+            &params.disabled_context_ids,
+            &params.auto_include_contexts,
+            &params.prompt_template,
+            &params.log_watch_enabled,
+            &params.health_check_enabled,
+            &params.health_check_urls,
+            &params.preflight_check_enabled,
+            &params.generated_by_task_run_id,
+            &params.enable_sweep,
+            &params.max_sweep_iterations,
+            &params.stages,
+            &params.stop_on_failure,
+            &params.reflection_mode,
+            &params.model_overrides,
+            &params.approval_gate,
+            &params.completion_prompts_first,
+            &params.dependency_graph,
+            &params.cost_annotations,
+            &params.quality_report,
+            &params.acceptance_criteria,
+            &params.constraint_overrides,
+            &params.ai_reviewed,
+            &params.workflow_architecture,
+            &params.strict_cwd,
+            &params.tool_tags,
+            &params.rollback_policy,
+            &params.enforce_token_budget,
+            &params.flow_control_json,
+            &params.phase_timeouts_json,
+            &params.htn_enabled,
+            &params.htn_ui_bridge_url,
+            &params.htn_state_machine_path,
+            &params.is_favorite,
+            &params.created_at,
+            &params.updated_at,
         )
     }
 }
 pub struct UpdateUnifiedWorkflowStmt(&'static str, Option<tokio_postgres::Statement>);
 pub fn update_unified_workflow() -> UpdateUnifiedWorkflowStmt {
     UpdateUnifiedWorkflowStmt(
-        "UPDATE unified_workflows SET name = $1, description = $2, category = $3, tags = $4, setup_steps = $5, verification_steps = $6, agentic_steps = $7, completion_steps = $8, max_iterations = $9, timeout_seconds = $10, provider = $11, model = $12, skip_ai_summary = $13, updated_at = NOW(), log_source_selection = $14, prompt_template = $15, context_ids = $16, disabled_context_ids = $17, auto_include_contexts = $18, log_watch_enabled = $19, health_check_enabled = $20, health_check_urls = $21, preflight_check_enabled = $22, enable_sweep = $23, max_sweep_iterations = $24, stages = $25, stop_on_failure = $26, approval_gate = $27, reflection_mode = $28, model_overrides = $29, completion_prompts_first = $30, dependency_graph = $31, cost_annotations = $32, quality_report = $33, acceptance_criteria = $34, constraint_overrides = $35, ai_reviewed = $36, workflow_architecture = $37, strict_cwd = $38, tool_tags = $39, rollback_policy = $40, enforce_token_budget = $41, flow_control_json = $42, phase_timeouts_json = $43, htn_enabled = $44, htn_ui_bridge_url = $45, htn_state_machine_path = $46 WHERE id = $47 RETURNING id",
+        "UPDATE unified_workflows SET name = $1, description = $2, category = $3, tags = $4, setup_steps = $5, verification_steps = $6, agentic_steps = $7, completion_steps = $8, max_iterations = $9, timeout_seconds = $10, provider = $11, model = $12, skip_ai_summary = $13, updated_at = NOW(), log_source_selection = $14, prompt_template = $15, context_ids = $16, disabled_context_ids = $17, auto_include_contexts = $18, log_watch_enabled = $19, health_check_enabled = $20, health_check_urls = $21, preflight_check_enabled = $22, enable_sweep = $23, max_sweep_iterations = $24, stages = $25, stop_on_failure = $26, approval_gate = $27, reflection_mode = $28, model_overrides = $29, completion_prompts_first = $30, dependency_graph = $31, cost_annotations = $32, quality_report = $33, acceptance_criteria = $34, constraint_overrides = $35, ai_reviewed = $36, workflow_architecture = $37, strict_cwd = $38, tool_tags = $39, rollback_policy = $40, enforce_token_budget = $41, flow_control_json = $42, phase_timeouts_json = $43, htn_enabled = $44, htn_ui_bridge_url = $45, htn_state_machine_path = $46, sync_pending = (source_file_path IS NULL AND source_yaml IS NULL) WHERE id = $47 RETURNING id",
         None,
     )
 }
@@ -3156,7 +3584,7 @@ impl SearchUnifiedWorkflowsStmt {
 pub struct ToggleFavoriteStmt(&'static str, Option<tokio_postgres::Statement>);
 pub fn toggle_favorite() -> ToggleFavoriteStmt {
     ToggleFavoriteStmt(
-        "UPDATE unified_workflows SET is_favorite = NOT is_favorite, updated_at = NOW() WHERE id = $1 RETURNING is_favorite",
+        "UPDATE unified_workflows SET is_favorite = NOT is_favorite, updated_at = NOW(), sync_pending = (source_file_path IS NULL AND source_yaml IS NULL) WHERE id = $1 RETURNING is_favorite",
         None,
     )
 }
@@ -3268,14 +3696,70 @@ impl GetPendingSyncWorkflowsStmt {
         }
     }
 }
-pub struct ClearSyncPendingStmt(&'static str, Option<tokio_postgres::Statement>);
-pub fn clear_sync_pending() -> ClearSyncPendingStmt {
-    ClearSyncPendingStmt(
-        "UPDATE unified_workflows SET sync_pending = false WHERE id = $1",
+pub struct MarkWorkflowPushedStmt(&'static str, Option<tokio_postgres::Statement>);
+pub fn mark_workflow_pushed() -> MarkWorkflowPushedStmt {
+    MarkWorkflowPushedStmt(
+        "UPDATE unified_workflows SET sync_pending = false, updated_at = $1 WHERE id = $2 AND updated_at IN ($3, $1)",
         None,
     )
 }
-impl ClearSyncPendingStmt {
+impl MarkWorkflowPushedStmt {
+    pub async fn prepare<'a, C: GenericClient>(
+        mut self,
+        client: &'a C,
+    ) -> Result<Self, tokio_postgres::Error> {
+        self.1 = Some(client.prepare(self.0).await?);
+        Ok(self)
+    }
+    pub async fn bind<'c, 'a, 's, C: GenericClient>(
+        &'s self,
+        client: &'c C,
+        web_modified_at: &'a chrono::DateTime<chrono::FixedOffset>,
+        id: &'a uuid::Uuid,
+        pushed_updated_at: &'a chrono::DateTime<chrono::FixedOffset>,
+    ) -> Result<u64, tokio_postgres::Error> {
+        client.execute(self.0, &[web_modified_at, id, pushed_updated_at]).await
+    }
+}
+impl<
+    'a,
+    C: GenericClient + Send + Sync,
+> crate::client::async_::Params<
+    'a,
+    'a,
+    'a,
+    MarkWorkflowPushedParams,
+    std::pin::Pin<
+        Box<dyn futures::Future<Output = Result<u64, tokio_postgres::Error>> + Send + 'a>,
+    >,
+    C,
+> for MarkWorkflowPushedStmt {
+    fn params(
+        &'a self,
+        client: &'a C,
+        params: &'a MarkWorkflowPushedParams,
+    ) -> std::pin::Pin<
+        Box<dyn futures::Future<Output = Result<u64, tokio_postgres::Error>> + Send + 'a>,
+    > {
+        Box::pin(
+            self
+                .bind(
+                    client,
+                    &params.web_modified_at,
+                    &params.id,
+                    &params.pushed_updated_at,
+                ),
+        )
+    }
+}
+pub struct MarkWorkflowPendingStmt(&'static str, Option<tokio_postgres::Statement>);
+pub fn mark_workflow_pending() -> MarkWorkflowPendingStmt {
+    MarkWorkflowPendingStmt(
+        "UPDATE unified_workflows SET sync_pending = true WHERE id = $1",
+        None,
+    )
+}
+impl MarkWorkflowPendingStmt {
     pub async fn prepare<'a, C: GenericClient>(
         mut self,
         client: &'a C,
@@ -3291,14 +3775,14 @@ impl ClearSyncPendingStmt {
         client.execute(self.0, &[id]).await
     }
 }
-pub struct SetSyncPendingStmt(&'static str, Option<tokio_postgres::Statement>);
-pub fn set_sync_pending() -> SetSyncPendingStmt {
-    SetSyncPendingStmt(
-        "UPDATE unified_workflows SET sync_pending = true, updated_at = NOW() WHERE id = $1",
+pub struct MarkWorkflowRestoredStmt(&'static str, Option<tokio_postgres::Statement>);
+pub fn mark_workflow_restored() -> MarkWorkflowRestoredStmt {
+    MarkWorkflowRestoredStmt(
+        "UPDATE unified_workflows SET updated_at = NOW(), sync_pending = (source_file_path IS NULL AND source_yaml IS NULL) WHERE id = $1",
         None,
     )
 }
-impl SetSyncPendingStmt {
+impl MarkWorkflowRestoredStmt {
     pub async fn prepare<'a, C: GenericClient>(
         mut self,
         client: &'a C,

@@ -559,19 +559,39 @@ impl MutationRoot {
     /// Delete a unified workflow by ID.
     async fn delete_workflow(&self, ctx: &Context<'_>, id: String) -> Result<bool> {
         let state = ctx.data::<Arc<ApiState>>()?;
-        'pg: {
-            match state.app_state.pg_db.delete_unified_workflow(&id).await {
-                Ok(r) => break 'pg Ok(r),
-                Err(e) => tracing::warn!("PG delete_unified_workflow failed: {}", e),
-            }
-            return Err(Error::new("PG delete_unified_workflow failed"));
-        }
+        let client = crate::mcp::web_backend_workflows::WebBackendWorkflowClient::new();
+        delete_answer(
+            crate::mcp::web_backend_workflows::delete_workflow_everywhere(
+                &state.app_state.pg_db,
+                &client,
+                &id,
+            )
+            .await,
+        )
     }
 }
 
 // ==========================================================================
 // Helpers
 // ==========================================================================
+
+/// The GraphQL answer for the outcome of a workflow delete: `false` when there
+/// was nothing to delete, an error carrying the reason when it was refused.
+pub(crate) fn delete_answer(
+    outcome: std::result::Result<
+        crate::mcp::web_backend_workflows::DeleteOutcome,
+        crate::mcp::web_backend_workflows::DeleteError,
+    >,
+) -> Result<bool> {
+    use crate::mcp::web_backend_workflows::DeleteOutcome;
+    match outcome {
+        Ok(outcome) => Ok(outcome == DeleteOutcome::Deleted),
+        Err(e) => {
+            tracing::warn!("GraphQL delete_workflow failed: {}", e);
+            Err(Error::new(e.to_string()))
+        }
+    }
+}
 
 /// Delegate a command to the UI Bridge and wrap as ActionResult.
 async fn bridge_mutation(
