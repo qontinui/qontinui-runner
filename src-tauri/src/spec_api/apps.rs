@@ -304,9 +304,9 @@ mod tests {
     fn the_handlers_withhold_by_the_requests_own_headers() {
         let source = include_str!("apps.rs");
         let body_of = |signature: &str| {
-            let start = source.find(signature).expect(signature);
-            let rest = &source[start..];
-            &rest[..rest.find("\n}\n").expect("the end of the handler")]
+            let (_, rest) = source.split_once(signature).expect(signature);
+            let (body, _) = rest.split_once("\n}\n").expect("the end of the handler");
+            body
         };
 
         let list = body_of("pub async fn handle_list_apps(");
