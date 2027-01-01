@@ -1206,14 +1206,14 @@ static GLOBAL_STATE_TESTS: Mutex<()> = Mutex::new(());
 /// outside this module and back to never-started when dropped.
 #[cfg(test)]
 pub(crate) struct SweepStateForTest {
-    _serial: std::sync::MutexGuard<'static, ()>,
+    _serial: crate::test_env::TestLockGuard,
     marked: std::cell::RefCell<Vec<String>>,
 }
 
 #[cfg(test)]
 impl SweepStateForTest {
     pub(crate) fn never_started() -> Self {
-        let guard = GLOBAL_STATE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let guard = crate::test_env::hierarchy_lock(&GLOBAL_STATE_TESTS);
         set_phase(Phase::NotStarted);
         Self {
             _serial: guard,
@@ -1342,7 +1342,7 @@ mod tests {
     /// running one is waited for until it settles, and no longer than asked.
     #[test]
     fn pty_holder_boot_sweep_restore_waits_for_settle_and_no_longer() {
-        let _serial = GLOBAL_STATE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let _serial = crate::test_env::hierarchy_lock(&GLOBAL_STATE_TESTS);
         set_phase(Phase::NotStarted);
         assert!(wait_settled(Duration::from_secs(5)), "never started");
         set_phase(Phase::Running);
@@ -1479,7 +1479,7 @@ mod tests {
     /// `rebind_live_terminal_ids` loses `t-r2-building`.
     #[test]
     fn the_rebind_live_set_names_held_adopting_and_in_flight_panes() {
-        let _serial = GLOBAL_STATE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let _serial = crate::test_env::hierarchy_lock(&GLOBAL_STATE_TESTS);
         let manager = TerminalManager::new();
         manager.mark_in_flight_for_test("t-r2-building");
 
@@ -1517,7 +1517,7 @@ mod tests {
     /// can start on everything else before the sweep settles.
     #[test]
     fn pty_holder_boot_sweep_status_publishes_the_held_panes_before_the_settle() {
-        let _serial = GLOBAL_STATE_TESTS.lock().unwrap_or_else(|p| p.into_inner());
+        let _serial = crate::test_env::hierarchy_lock(&GLOBAL_STATE_TESTS);
         set_phase(Phase::Running);
         let t = Instant::now();
         assert_eq!(
