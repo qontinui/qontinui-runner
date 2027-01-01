@@ -17,3 +17,4 @@
 2027-01-01T00:00:09Z	gates	1							close_gate=d7b273d9-7add-45ce-b512-496935dc6f57 backstop_gate=480679b7-8ef7-4b77-9f56-95efc2e2ee18 pr_gate=none
 2027-01-01T10:37:51Z	closer	1							session=2f9154bc-446a-469a-968e-25342af8e52d device=bcf4751a worktree=/data/qontinui/agent-worktrees/01a2c1c6-2637-75b2-9f37-9b24fedc9aa2/qontinui-runner
 2027-01-01T10:38:26Z	closing	1							session=2f9154bc-446a-469a-968e-25342af8e52d turn=yes device=bcf4751a worktree=/data/qontinui/agent-worktrees/01a2c1c6-2637-75b2-9f37-9b24fedc9aa2/qontinui-runner
+2027-01-01T10:38:36Z	closing_end	1							session=2f9154bc-446a-469a-968e-25342af8e52d
