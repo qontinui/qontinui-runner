@@ -9,6 +9,8 @@ name to its handler method.
 
 from typing import Any, ClassVar
 
+from run_outcome import NAVIGATION
+
 from ._host import ExecutorHost
 from ._shared import IntegrationTestingService
 
@@ -85,7 +87,7 @@ class TestingCommands(ExecutorHost):
             return {"success": False, "error": "target_state is required"}
 
         return self._do_alone(
-            "navigation", lambda _: service.traverse_to_state(target_state, execute=execute)
+            NAVIGATION, lambda _: service.traverse_to_state(target_state, execute=execute)
         )
 
     def _handle_testing_get_active_states(self) -> dict[str, Any]:

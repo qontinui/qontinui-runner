@@ -21,6 +21,8 @@ from step_failure import StepFailure, current_step, fit, no_step
 
 DEFAULT_LIMIT_SECONDS = 600.0
 
+NAVIGATION = "navigation"  # The one kind of work outside a run that reads as running
+
 
 class _Over(Enum):
     """What came first and so decides how the run ended."""

@@ -7,6 +7,7 @@ answer there. A stand-in step does the same here (``Bridge.navigates``);
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from unittest.mock import MagicMock
@@ -19,6 +20,7 @@ from run_harness import (
     Wire,
     bridge_modules,
     configuration,
+    label,
     run_number,
     step,
     verdict,
@@ -115,6 +117,27 @@ def test_a_stop_during_a_transition_workflow_ends_the_run_once(bridge):
     assert bridge.library.done == ["a", "w1", "go"]
 
 
+def test_a_transition_workflow_has_time_to_return_after_a_stop(bridge, monkeypatch):
+    bridge.load(shop())
+    answers = bridge.navigates("go", "way")
+    first = bridge.blocker("w1")
+    waits = bridge.modules.executor.wait
+
+    def wait(asked: list, timeout: float):
+        if timeout == bridge.executor.stop_grace_seconds:
+            first.release.set()
+        return waits(asked, timeout=timeout)
+
+    monkeypatch.setattr(bridge.modules.executor, "wait", wait)
+    bridge.start()
+    first.wait_entered()
+
+    bridge.command("stop")
+
+    assert verdict(bridge.only_end()) == ("cancelled", False)
+    assert answers == [{"success": False}], "it returned by itself and was not given up"
+
+
 def test_a_transition_workflow_that_hangs_is_given_up_once_the_run_is_over(bridge):
     bridge.load(shop())
     answers = bridge.navigates("go", "way")
@@ -205,8 +228,10 @@ def test_a_workflow_that_is_given_up_is_closed_in_the_tree(bridge, monkeypatch):
 
     assert bridge.command("navigate_to_state", target_state_id="s2")["success"] is False
 
+    # The navigation fails too, and says so for itself.
+    text = bridge.modules.gui.GIVEN_UP
     for event in ("action_failed", "workflow_failed", "transition_failed"):
-        bridge.wire.wait_for(lambda m, e=event: m.get("event_type") == e, event)
+        bridge.wire.wait_for(lambda m, e=event: label(m) == e and text in json.dumps(m), event)
     assert bridge.executor.execution_tree.current.status == "failed", "the tree was not left"
     hangs.release.set()
 

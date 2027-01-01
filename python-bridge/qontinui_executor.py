@@ -80,6 +80,7 @@ from execution_tree import ExecutionNode, ExecutionTree  # noqa: E402
 from executor_core import ExecutorCore  # noqa: E402
 from run_outcome import (  # noqa: E402
     DEFAULT_LIMIT_SECONDS,
+    NAVIGATION,
     Run,
     Work,
     belonging_to,
@@ -147,9 +148,6 @@ if not QONTINUI_AVAILABLE:
         ),
         flush=True,
     )
-
-
-NAVIGATION = "navigation"
 
 
 class StateMemoryAdapter:
@@ -885,6 +883,7 @@ class QontinuiExecutor(
             with by_itself(work):
                 return do(work)
         finally:
+            work.request_stop()  # What the library left behind starts nothing more
             with self._run_lock:
                 self._alone = None
                 if self.gui_automation:
@@ -1107,17 +1106,16 @@ class QontinuiExecutor(
         self._pause_event.set()
 
     def stop_execution(self):
-        """Ask the run, or a navigation outside a run, to stop.
+        """Ask the run, or what is done outside a run, to stop.
 
         The run's own thread announces its end (``_run_workflow``).
         """
         with self._run_lock:
-            if not self.is_running:
+            on = self._run or self._alone
+            if on is None:
                 return
             self.event_manager.emit_log("info", "Stopping execution...")
-            on = self._run or self._alone
-            if on is not None:
-                on.request_stop()
+            on.request_stop()
             if self.gui_automation:
                 self.gui_automation.set_running(False)
             self._clear_pause()

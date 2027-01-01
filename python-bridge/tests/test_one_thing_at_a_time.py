@@ -216,6 +216,23 @@ def test_a_thread_of_the_librarys_own_counts_for_the_navigation_that_is_on(bridg
     why = refused(bridge.start())
     assert why == f"The last step of the previous navigation has not returned yet. {RESTART}"
 
+    hangs.release.set()
+    bridge.settle()
+    assert bridge.library.done == ["a"], "nothing can stop it any more, so it must not go on"
+
+
+def test_a_stop_reaches_a_single_action(bridge, monkeypatch):
+    clicks = Blocker()
+    monkeypatch.setattr(bridge.library, "steps", AnyStep(clicks))
+    action = in_background(lambda: act(bridge))
+    clicks.wait_entered()
+
+    bridge.command("stop")
+
+    assert bridge.executor._last_work.over
+    clicks.release.set()
+    action.join(PATIENCE_SECONDS)
+
 
 def test_a_transition_of_the_run_itself_is_never_refused(bridge):
     bridge.load(
