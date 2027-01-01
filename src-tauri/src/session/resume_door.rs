@@ -970,6 +970,7 @@ impl crate::terminal::respawn_liveness::RespawnEffects for DoorRespawn {
                 coord_lineage: Some(crate::commands::terminal::CoordSessionLineage {
                     parent_session_id: None,
                     claude_code_session_id: Some(cand.id.clone()),
+                    role: None,
                 }),
                 // Creates a new process: respect the spawn-time resource
                 // floor like every other autonomous spawn.

@@ -1375,6 +1375,7 @@ impl crate::terminal::respawn_liveness::RespawnEffects for ReceiverRespawn<'_> {
                 coord_lineage: Some(crate::commands::terminal::CoordSessionLineage {
                     parent_session_id: Some(self.source_session_id),
                     claude_code_session_id: Some(self.claude_session_id.to_string()),
+                    role: None,
                 }),
                 // NOT the migration's `true`. A respawn genuinely CREATES
                 // something (its source is already closed and gone), so it must

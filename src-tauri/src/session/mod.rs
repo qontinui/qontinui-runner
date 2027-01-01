@@ -690,6 +690,10 @@ struct SessionRecord {
     /// What this process knows about the tenant coord's row for this record
     /// carries — see [`RowTenant`]. Read by [`session_row_tenant`].
     row_tenant: RowTenant,
+    /// The coord `SessionRole` this session was spawned to fill, kept so a
+    /// re-posted `Started` row still carries it. `None` for an ordinary session
+    /// and for a RESUMED record (its coord row already has one, if any).
+    role: Option<&'static str>,
 }
 
 /// What this process knows about the tenant of a session's coord row, as
@@ -1592,6 +1596,7 @@ impl SessionRegistry {
             output_pipe,
             // A fresh `Started` row: this process authored its create body.
             row_tenant: RowTenant::Authored,
+            role: None,
         };
 
         // Outbox row first (durability before in-memory commit so a crash
@@ -1723,6 +1728,26 @@ impl SessionRegistry {
         claude_code_session_id_override: Option<String>,
         decided_tenant: Option<NewSessionTenant>,
     ) -> Result<Uuid, SessionError> {
+        self.register_external_with_role_decided(
+            intent,
+            parent_session_id,
+            claude_code_session_id_override,
+            decided_tenant,
+            None,
+        )
+    }
+
+    /// [`SessionRegistry::register_external_with_lineage_decided`] for a session
+    /// spawned to fill a specialised `role` (coord's `SessionRole` wire value),
+    /// which rides the `Started` payload onto `coord.sessions.role`.
+    pub fn register_external_with_role_decided(
+        self: &Arc<Self>,
+        intent: Intent,
+        parent_session_id: Option<Uuid>,
+        claude_code_session_id_override: Option<String>,
+        decided_tenant: Option<NewSessionTenant>,
+        role: Option<&'static str>,
+    ) -> Result<Uuid, SessionError> {
         let id = uuid_v7();
         let (_, record) = self.write_external_started(
             id,
@@ -1730,6 +1755,7 @@ impl SessionRegistry {
             parent_session_id,
             claude_code_session_id_override,
             decided_tenant,
+            role,
         )?;
         self.sessions
             .lock()
@@ -1778,6 +1804,7 @@ impl SessionRegistry {
                 "started_at": rec.started_at,
                 "parent_session_id": rec.parent_session_id,
                 "claude_code_session_id": rec.claude_code_session_id,
+                "role": rec.role,
             })
         };
         self.coord_sync
@@ -1900,6 +1927,7 @@ impl SessionRegistry {
                 // The remote create stays on the device default deliberately
                 // (`mcp/backend_relay.rs`): undecided.
                 None,
+                None,
             )
             .map_err(|e| coord_sync::CoordRegistrationFailure {
                 kind: "local",
@@ -1939,6 +1967,7 @@ impl SessionRegistry {
         parent_session_id: Option<Uuid>,
         claude_code_session_id_override: Option<String>,
         decided_tenant: Option<NewSessionTenant>,
+        role: Option<&'static str>,
     ) -> Result<(local_store::OutboxRecord, SessionRecord), SessionError> {
         intent.validate()?;
         let intent = stamp_session_tenant(intent, decided_tenant);
@@ -1968,6 +1997,7 @@ impl SessionRegistry {
             // A fresh `Started` row: this process authored its create body,
             // which carries this tenant. Not a coord confirmation.
             row_tenant: RowTenant::Authored,
+            role,
         };
 
         let mut payload = json!({
@@ -1980,6 +2010,7 @@ impl SessionRegistry {
             // so the plain mirror still posts no `parent_session_id` at all.
             "parent_session_id": parent_session_id,
             "claude_code_session_id": claude_code_session_id,
+            "role": role,
         });
         // A DECIDED "no tenant" (`Refused` / `Undetermined`) is stated on the
         // row as an explicit top-level `null`. `Intent::tenant_id` is skipped
@@ -2444,6 +2475,7 @@ impl SessionRegistry {
             // was FIRST registered; `intent.tenant_id` is today's resolution.
             // Only coord's probe answer can name the row's (passed in).
             row_tenant,
+            role: None,
         };
 
         // Emit a state_change → PATCH so the drain loop re-activates the row
@@ -3665,11 +3697,12 @@ mod tests {
     fn post_withheld_row_with_tenant_reposts_started_once_under_the_same_id() {
         let (reg, _fx) = make_registry();
         let id = reg
-            .register_external_with_lineage_decided(
+            .register_external_with_role_decided(
                 shell_intent(),
                 None,
                 Some("33333333-3333-4333-8333-333333333333".to_string()),
                 Some(NewSessionTenant::Undetermined),
+                Some("merge_shepherd"),
             )
             .unwrap();
         let started = |reg: &Arc<SessionRegistry>| -> Vec<serde_json::Value> {
@@ -3691,6 +3724,7 @@ mod tests {
             Some(&serde_json::Value::Null),
             "the withheld create names no tenant"
         );
+        assert_eq!(first[0]["role"], "merge_shepherd");
 
         let tenant = Uuid::parse_str("44444444-4444-4444-8444-444444444444").unwrap();
         assert!(reg.post_withheld_row_with_tenant(id, tenant).unwrap());
@@ -3706,6 +3740,10 @@ mod tests {
         assert_eq!(
             again["claude_code_session_id"],
             "33333333-3333-4333-8333-333333333333"
+        );
+        assert_eq!(
+            again["role"], "merge_shepherd",
+            "the re-post keeps the role"
         );
         assert_eq!(reg.describe(id).unwrap().intent.tenant_id, Some(tenant));
 

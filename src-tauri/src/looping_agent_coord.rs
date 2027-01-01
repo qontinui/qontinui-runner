@@ -30,9 +30,11 @@
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
-use qontinui_runner_lib::looping_agent::desired_state::CoordDesiredState;
+use qontinui_runner_lib::looping_agent::desired_state::{
+    parse_excluded_device_ids, CoordDesiredState,
+};
 use qontinui_runner_lib::looping_agent::holder::{by_resource_url, parse_by_resource_body};
 use qontinui_runner_lib::looping_agent::lease::{
     parse_acquire_body, parse_heartbeat_body, AcquireOutcome, HeartbeatOutcome, SlotHolder,
@@ -52,9 +54,12 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
 /// The cached desired state + when it was fetched.
 ///
 /// `rules: None` means "we do not currently know" — either we have never
-/// polled, or the last poll FAILED. Both collapse to the same fail-safe answer
-/// (the pure resolver falls back to the local registry posture), which is why
-/// they need not be distinguished: an unreachable coord is never permission.
+/// polled, or the last poll FAILED. Both mean the same thing: an unreachable
+/// coord is never permission to start anything (the pure resolver falls back to
+/// the local registry posture, and the lease takes no new slot to spawn into),
+/// and it is never evidence for giving up a slot already held either
+/// (`lease::stop_step`). A poll that SUCCEEDED and carries no rule is
+/// `Some` and stays distinct.
 #[derive(Debug, Clone, Default)]
 struct DesiredCache {
     rules: Option<Vec<CoordDesiredState>>,
@@ -96,7 +101,8 @@ fn http_client() -> Result<&'static reqwest::Client, String> {
 /// Return the tenant's desired-state rules, refreshing the cache when stale.
 ///
 /// `None` = unknown (never polled, or the last poll failed) → the pure resolver
-/// falls back to the local registry. Never returns a partial/guessed answer.
+/// falls back to the local registry, and the slot lease releases nothing on it.
+/// Never returns a partial/guessed answer.
 pub async fn desired_state_rules() -> Option<Vec<CoordDesiredState>> {
     let stale = {
         let guard = cache().read().ok()?;
@@ -111,6 +117,9 @@ pub async fn desired_state_rules() -> Option<Vec<CoordDesiredState>> {
         if let Ok(mut guard) = cache().write() {
             match fetched {
                 Ok(rules) => {
+                    if guard.rules.is_none() && guard.fetched_at.is_some() {
+                        info!("looping_agent_coord: desired-state rules are readable again");
+                    }
                     guard.rules = Some(rules);
                 }
                 Err(e) => {
@@ -118,8 +127,14 @@ pub async fn desired_state_rules() -> Option<Vec<CoordDesiredState>> {
                     // ARM. Keeping a last-good `armed=true` across an outage
                     // would let a runner spawn agents against a declaration the
                     // operator may have since revoked — and we cannot tell the
-                    // difference from here.
-                    debug!("looping_agent_coord: desired-state poll failed ({e}) — falling back to the local registry posture");
+                    // difference from here. Forgetting is safe for a slot we
+                    // already hold: the supervisor passes `None` on as an
+                    // UNREAD rule, and an unread rule releases nothing.
+                    if guard.rules.is_some() || guard.fetched_at.is_none() {
+                        warn!("looping_agent_coord: desired-state poll failed ({e}) — the rules are UNKNOWN until a poll succeeds: no new slot is taken to spawn into, and a held slot is kept");
+                    } else {
+                        debug!("looping_agent_coord: desired-state poll still failing ({e})");
+                    }
                     guard.rules = None;
                 }
             }
@@ -153,7 +168,13 @@ async fn fetch_desired_state() -> Result<Vec<CoordDesiredState>, String> {
         .and_then(|r| r.as_array())
         .ok_or_else(|| "response has no `rules` array".to_string())?;
 
-    Ok(rules
+    Ok(parse_rules(rules))
+}
+
+/// PURE: decode the wire rules. A rule with no `role` governs nothing and is
+/// dropped.
+fn parse_rules(rules: &[serde_json::Value]) -> Vec<CoordDesiredState> {
+    rules
         .iter()
         .filter_map(|r| {
             Some(CoordDesiredState {
@@ -162,9 +183,11 @@ async fn fetch_desired_state() -> Result<Vec<CoordDesiredState>, String> {
                 // disarmed) rather than dropping the rule silently.
                 count: r.get("count").and_then(|c| c.as_u64()).unwrap_or(0) as u32,
                 armed: r.get("armed").and_then(|a| a.as_bool()).unwrap_or(false),
+                // `null` or an undecodable list is UNKNOWN, never "nobody".
+                excluded_device_ids: parse_excluded_device_ids(r.get("excluded_device_ids")),
             })
         })
-        .collect())
+        .collect()
 }
 
 /// Drop the cached desired state — forces the next tick to re-poll. Used by the
@@ -390,6 +413,33 @@ pub async fn fetch_playbook(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_rules_keeps_an_undecodable_exclusion_list_unknown() {
+        let me = uuid::Uuid::from_u128(7);
+        let rules = parse_rules(&[
+            serde_json::json!({"role": "merge_shepherd", "count": 1, "armed": true,
+                "excluded_device_ids": [me.to_string()]}),
+            serde_json::json!({"role": "overlord", "count": 1, "armed": true,
+                "excluded_device_ids": null}),
+            serde_json::json!({"role": "merge_fixer"}),
+            serde_json::json!({"count": 1}),
+        ]);
+        let lists: Vec<_> = rules
+            .iter()
+            .map(|r| (r.role.as_str(), r.excluded_device_ids.clone()))
+            .collect();
+        assert_eq!(
+            lists,
+            vec![
+                ("merge_shepherd", Some(vec![me])),
+                ("overlord", None),
+                // A coord predating the field excludes nothing.
+                ("merge_fixer", Some(vec![])),
+            ]
+        );
+        assert!(!rules[2].armed && rules[2].count == 0);
+    }
 
     #[test]
     fn claim_body_uses_a_machine_scoped_owner_token() {

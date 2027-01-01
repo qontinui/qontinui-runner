@@ -3652,6 +3652,12 @@ pub(crate) struct CoordSessionLineage {
     /// and never an empty string, either of which would read downstream as a
     /// real, joinable id.
     pub claude_code_session_id: Option<String>,
+    /// The specialised role this session was spawned to fill, as coord's
+    /// `SessionRole` wire value (`merge_shepherd`). `None` for every ordinary
+    /// session. `&'static` on purpose: coord's enum refuses a create whose role
+    /// it does not know, so only a word compiled in beside the role table
+    /// (`looping_agent_supervisor::role_for_agent`) may be sent.
+    pub role: Option<&'static str>,
 }
 
 impl CoordSessionLineage {
@@ -3664,21 +3670,27 @@ impl CoordSessionLineage {
         Self {
             parent_session_id: None,
             claude_code_session_id: Some(pinned_session_id.to_string()),
+            role: None,
         }
+    }
+
+    /// The same lineage, for a session spawned to fill `role`.
+    pub(crate) fn with_role(self, role: Option<&'static str>) -> Self {
+        Self { role, ..self }
     }
 }
 
-/// The `(parent_session_id, claude_code_session_id_override)` pair a backend
+/// The `(parent_session_id, claude_code_session_id_override, role)` a backend
 /// spawn hands to
 /// [`crate::session::SessionRegistry::register_external_with_lineage`], read
 /// off its capture hint. No hint, or a hint with no lineage, is `(None,
-/// None)` — the registry then falls back to the runner's ambient id.
+/// None, None)` — the registry then falls back to the runner's ambient id.
 fn registration_lineage_args(
     capture_hint: Option<&SessionCaptureHint>,
-) -> (Option<uuid::Uuid>, Option<String>) {
+) -> (Option<uuid::Uuid>, Option<String>, Option<&'static str>) {
     match capture_hint.and_then(|h| h.coord_lineage.clone()) {
-        Some(l) => (l.parent_session_id, l.claude_code_session_id),
-        None => (None, None),
+        Some(l) => (l.parent_session_id, l.claude_code_session_id, l.role),
+        None => (None, None, None),
     }
 }
 
@@ -4020,15 +4032,16 @@ pub(crate) fn create_terminal_session_backend(
     };
 
     // Lineage, read BEFORE the hint is destructured below.
-    let (parent_session_id, claude_code_session_id_override) =
+    let (parent_session_id, claude_code_session_id_override, role) =
         registration_lineage_args(capture_hint.as_ref());
 
     let mut coord_session_id: Option<uuid::Uuid> = None;
-    match session_registry.register_external_with_lineage_decided(
+    match session_registry.register_external_with_role_decided(
         intent,
         parent_session_id,
         claude_code_session_id_override,
         tenant.decided,
+        role,
     ) {
         Ok(coord_id) => {
             coord_session_id = Some(coord_id);
@@ -5983,6 +5996,7 @@ mod tests {
         let lineage = CoordSessionLineage::for_pinned_session("pinned-1");
         assert_eq!(lineage.parent_session_id, None);
         assert_eq!(lineage.claude_code_session_id.as_deref(), Some("pinned-1"));
+        assert_eq!(lineage.role, None, "an ordinary spawn fills no role");
     }
 
     /// What reaches `register_external_with_lineage` from a hint: a pinned
@@ -6008,21 +6022,32 @@ mod tests {
         let pinned = hint(Some(CoordSessionLineage::for_pinned_session("pinned-1")));
         assert_eq!(
             registration_lineage_args(Some(&pinned)),
-            (None, Some("pinned-1".to_string()))
+            (None, Some("pinned-1".to_string()), None)
+        );
+        let shepherd = hint(Some(
+            CoordSessionLineage::for_pinned_session("pinned-1").with_role(Some("merge_shepherd")),
+        ));
+        assert_eq!(
+            registration_lineage_args(Some(&shepherd)),
+            (None, Some("pinned-1".to_string()), Some("merge_shepherd"))
         );
 
         let parent = uuid::Uuid::new_v4();
         let respawned = hint(Some(CoordSessionLineage {
             parent_session_id: Some(parent),
             claude_code_session_id: Some("resumed-1".to_string()),
+            role: None,
         }));
         assert_eq!(
             registration_lineage_args(Some(&respawned)),
-            (Some(parent), Some("resumed-1".to_string()))
+            (Some(parent), Some("resumed-1".to_string()), None)
         );
 
-        assert_eq!(registration_lineage_args(Some(&hint(None))), (None, None));
-        assert_eq!(registration_lineage_args(None), (None, None));
+        assert_eq!(
+            registration_lineage_args(Some(&hint(None))),
+            (None, None, None)
+        );
+        assert_eq!(registration_lineage_args(None), (None, None, None));
     }
 
     /// Phase 3 item 1 guardrail: a backend call arriving with

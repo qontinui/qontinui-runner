@@ -3147,7 +3147,7 @@ mod tenant_decision_source_pins {
             .find("terminal_manager.create(")
             .expect("the backend door spawns");
         let register = body
-            .find("register_external_with_lineage_decided(")
+            .find("register_external_with_role_decided(")
             .expect("the backend door registers under a decision");
         assert!(decide < spawn, "the decision is made before the spawn");
         assert!(spawn < register, "the spawn precedes the registration");

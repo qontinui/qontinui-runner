@@ -121,9 +121,9 @@ static SPAWN_FAILURES: Mutex<Option<HashMap<String, (u32, i64)>>> = Mutex::new(N
 /// grace a restarted runner gives its own tab.
 static HELD_SLOTS: Mutex<Option<HashMap<String, HeldSlot>>> = Mutex::new(None);
 
-/// When this supervisor last released an agent's slot because its tab was not
-/// alive past the orphan grace (`agent_id -> unix ms`). Drives the one-TTL
-/// cooldown in [`lease::acquire_permitted`]. In memory only: a restart forgets
+/// When this supervisor last retired an agent's tab or gave its slot up for want
+/// of a live one (`agent_id -> unix ms`). Drives the one-TTL cooldown in
+/// [`lease::acquire_permitted`]. In memory only: a restart forgets
 /// it, which costs at most one early re-acquire.
 static LAST_ORPHAN_RELEASE: Mutex<Option<HashMap<String, i64>>> = Mutex::new(None);
 
@@ -1049,6 +1049,27 @@ async fn supervise_one(
         }
     }
 
+    // D4: a separate input, never folded into `effective` — see
+    // `desired_state::device_exclusion`. An agent with no fleet role has no slot
+    // to be excluded from.
+    let exclusion = role_for_agent(&rec.def.playbook_ref).map_or(
+        desired_state::Exclusion::NotExcluded,
+        |role| {
+            let device_id = app
+                .try_state::<Arc<crate::session::SessionRegistry>>()
+                .map(|s| s.inner().machine_id());
+            desired_state::device_exclusion(coord_rules, role, device_id)
+        },
+    );
+    // D3: asked only when a slot would be for a tab this runner must spawn.
+    // `Proceed` otherwise, which also ends a logged CRITICAL episode.
+    let guard_verdict = if effective.running && !liveness.tab_alive() {
+        crate::resource_guard::standing_spawn_verdict()
+    } else {
+        crate::resource_guard::SpawnGate::Proceed
+    };
+    let guard_critical = guard_reads_critical(&rec.def.id, &guard_verdict);
+
     let spawn_grace_elapsed = policy::spawn_grace_elapsed(
         now_ms,
         rec.runtime.last_spawn_at_ms,
@@ -1082,12 +1103,15 @@ async fn supervise_one(
         now_ms,
         liveness,
         proven_alive: spawn_streak_clears(liveness, spawn_grace_elapsed),
-        spawn_able: authz_permits_spawn && drain.allows() && backoff_elapsed,
+        spawn_able: effective.running && authz_permits_spawn && drain.allows() && backoff_elapsed,
         spawn_grace_secs: rec.def.lifecycle_policy.spawn_grace_secs,
         source: effective.source,
         slots: effective.slots,
         lane,
         idle_past_grace,
+        rule_unread: coord_rules.is_none(),
+        exclusion,
+        guard_critical,
     };
     let lease_tick = reconcile_slot_lease(app, rec, &effective, &lease_obs).await;
     // D3: an authoritative all-`held` walk over our live tab means a live peer
@@ -1264,6 +1288,18 @@ async fn supervise_one(
     // by a live peer, no new cycle starts on this unslotted tab; once that has
     // held for the whole window, the tab is retired at an idle, past-grace tick.
     let action = lease::displacement_action(action, displaced, quiescent && spawn_grace_elapsed);
+    // D4 (plan `2026-10-28-merge-shepherd-slot-is-won-by-any-runner-regardless-of-role-or-load`):
+    // an excluded device hands over at its relaunch boundary.
+    let at_boundary = lease::at_relaunch_boundary(&input, quiescent);
+    let action = lease::exclusion_action(
+        action,
+        at_boundary,
+        exclusion,
+        effective.running,
+        lease_tick.unslotted,
+        live.is_some() && quiescent && spawn_grace_elapsed,
+    );
+    let excluded = exclusion == desired_state::Exclusion::Excluded;
     // D5 (plan `2026-11-18-merge-shepherd-subagents-and-cross-machine-anti-overlap`):
     // a known-closed lane + a held slot + an idle tab retires the tab and then
     // hands the slot over. Applied after everything else, so nothing turns it
@@ -1297,6 +1333,15 @@ async fn supervise_one(
                     lane = ?lease_obs.lane,
                     "looping_agent_supervisor: retiring an unslotted shepherd tab — this device's \
                      agent lane is closed and the tab is idle; it holds no slot to release"
+                );
+            } else if excluded {
+                warn!(
+                    agent = %rec.def.id,
+                    terminal = %tid,
+                    at_boundary,
+                    holds_slot = lease_tick.holds,
+                    "looping_agent_supervisor: coord's rule excludes this device — retiring the \
+                     idle tab, then releasing its slot if it holds one, with no respawn"
                 );
             } else {
                 warn!(
@@ -1334,12 +1379,18 @@ async fn supervise_one(
             });
             // A standby that later regains a tab starts with a clean window.
             clear_displacement(&rec.def.id);
+            // The closed tab's record may read `PendingRestore` for minutes:
+            // remember that we closed it, or a lane that reopens, a slot a peer
+            // frees or an unread rule would adopt a slot with nothing running.
+            set_last_orphan_release(&rec.def.id, now_ms);
             // D5: only now that the tab is closed is the slot released — never
             // before, or a peer could spawn while ours still ran. A failed close
             // returned above with the slot still held, so the hand-over is
             // retried on the next idle tick.
             if lease_tick.hand_over {
-                release_handed_over_slot(app, &rec.def.id).await;
+                release_tabless_slot(app, &rec.def.id, "its agent lane is closed").await;
+            } else if excluded {
+                release_tabless_slot(app, &rec.def.id, "coord's rule excludes this device").await;
             }
         }
         Action::Spawn(reason) => {
@@ -1421,7 +1472,9 @@ async fn supervise_one(
             let prompt =
                 spawn_prompt(&rec.def, reason != SpawnReason::FirstSpawn, assignment).await;
             let focus = reason == SpawnReason::FirstSpawn;
-            do_spawn(app, registry, &rec.def, prompt, focus, false).await;
+            let outcome = do_spawn(app, registry, &rec.def, prompt, focus, false).await;
+            // A `Spawn` is only ever decided with no tab alive.
+            release_slot_after_spawn(app, &rec.def.id, outcome, false, now_ms).await;
         }
         Action::Nudge => {
             let Some((tid, session)) = &live else { return };
@@ -1498,19 +1551,24 @@ async fn supervise_one(
                 "looping_agent_supervisor: relaunching fresh (kill + fresh --session-id + \
                  re-read journal)"
             );
+            // Until the close is known to have worked, the old tab counts as
+            // alive, and a slot is never released over a live tab.
+            let mut old_tab_alive = true;
             if let Some(tm) = app.try_state::<Arc<crate::terminal::TerminalManager>>() {
-                if let Err(e) = tm.inner().close(tid) {
-                    warn!(
+                match tm.inner().close(tid) {
+                    Ok(_) => old_tab_alive = false,
+                    Err(e) => warn!(
                         agent = %rec.def.id,
                         terminal = %tid,
                         error = %e,
                         "looping_agent_supervisor: closing old tab failed — proceeding to respawn"
-                    );
+                    ),
                 }
             }
             let assignment = slot_assignment(&rec.def.id, effective.slots);
             let prompt = spawn_prompt(&rec.def, true, assignment).await;
-            do_spawn(app, registry, &rec.def, prompt, false, true).await;
+            let outcome = do_spawn(app, registry, &rec.def, prompt, false, true).await;
+            release_slot_after_spawn(app, &rec.def.id, outcome, old_tab_alive, now_ms).await;
         }
     }
 }
@@ -1630,13 +1688,60 @@ fn retire_unslotted_tab(running: bool, tick: &lease::LeaseTick, obs: &lease::Lea
     running && lease::retire_unslotted_on_closed_lane(obs, tick.unslotted)
 }
 
-/// D5's second step: release the slot whose tab the Retire arm just closed.
-/// The memo is cleared first so no later path in this process heartbeats a
-/// slot we have given up. No orphan cooldown is set: what keeps this runner
-/// from re-taking the slot — even while the closed tab still reads
-/// `PendingRestore` — is [`lease::acquire_permitted`] refusing every walk on a
-/// known-closed lane, and that refusal lifts the moment the lane reopens.
-async fn release_handed_over_slot(app: &tauri::AppHandle, agent_id: &str) {
+/// Agents whose last guard reading was CRITICAL, so the deferral is logged when
+/// it starts rather than on every 5 s tick.
+static GUARD_CRITICAL_LOGGED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+/// Does this runner's own resource guard refuse a spawn right now (plan
+/// `2026-10-28-merge-shepherd-slot-is-won-by-any-runner-regardless-of-role-or-load`
+/// D3)? CRITICAL only. The plan keeps WARN claimable, although the unattended
+/// spawn gate defers at WARN too: such a holder waits out the gate inside the
+/// orphan grace, which bounds how long it keeps the slot empty. An UNKNOWN
+/// reading is already `Proceed`, because the guard fails open.
+fn guard_reads_critical(agent_id: &str, verdict: &crate::resource_guard::SpawnGate) -> bool {
+    let mut guard = GUARD_CRITICAL_LOGGED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let logged = guard.get_or_insert_with(Default::default);
+    let crate::resource_guard::SpawnGate::Critical(observation) = verdict else {
+        logged.remove(agent_id);
+        return false;
+    };
+    if logged.insert(agent_id.to_string()) {
+        warn!(
+            agent = %agent_id,
+            lane = %observation.lane,
+            observed = observation.observed,
+            limit = observation.limit,
+            "looping_agent_supervisor: this runner's resource guard reads CRITICAL and no tab is \
+             alive — not claiming a slot, and releasing one if held, until it clears"
+        );
+    }
+    true
+}
+
+/// D3: give the slot up when the spawn attempt showed this runner cannot fill
+/// it ([`lease::releases_after_spawn`]). The orphan cooldown follows, so a
+/// refusal that carries no backoff does not re-take the slot on the next tick.
+async fn release_slot_after_spawn(
+    app: &tauri::AppHandle,
+    agent_id: &str,
+    outcome: lease::SpawnOutcome,
+    tab_alive: bool,
+    now_ms: i64,
+) {
+    if lease::releases_after_spawn(outcome, tab_alive) {
+        set_last_orphan_release(agent_id, now_ms);
+        release_tabless_slot(app, agent_id, "this runner could not spawn its tab").await;
+    }
+}
+
+/// Release a held slot that has no live tab behind it: the Retire arm just
+/// closed the tab, or a spawn for it was refused. The memo is cleared first so
+/// no later path in this process heartbeats a slot we have given up. Both
+/// callers record the orphan release first, which is what keeps the closed tab's
+/// lingering record from taking the slot back ([`lease::acquire_refusal`]).
+async fn release_tabless_slot(app: &tauri::AppHandle, agent_id: &str, why: &str) {
     let Some(slot) = clear_held_slot(agent_id) else {
         return;
     };
@@ -1649,7 +1754,7 @@ async fn release_handed_over_slot(app: &tauri::AppHandle, agent_id: &str) {
         warn!(
             agent = %agent_id,
             resource_key = %slot.resource_key,
-            "looping_agent_supervisor: no machine id to release the handed-over slot — it \
+            "looping_agent_supervisor: no machine id to release the slot — it \
              lapses on its TTL instead"
         );
         return;
@@ -1657,8 +1762,9 @@ async fn release_handed_over_slot(app: &tauri::AppHandle, agent_id: &str) {
     info!(
         agent = %agent_id,
         resource_key = %slot.resource_key,
-        "looping_agent_supervisor: released the shepherd slot after retiring its idle tab on a \
-         closed lane — a runner on an open device may take it"
+        why,
+        "looping_agent_supervisor: releasing the slot — no tab backs it here, so another \
+         runner may take it"
     );
     crate::looping_agent_coord::release_slot(&slot.resource_key, &machine_id, agent_id).await;
 }
@@ -1714,6 +1820,8 @@ fn slot_assignment(agent_id: &str, slots: u32) -> Option<playbook::SlotAssignmen
 /// Lifecycle:
 /// * Not running (disarmed / locally stopped) + we hold a lease → RELEASE it,
 ///   so a peer can fill the slot immediately instead of waiting out the TTL.
+///   Not when coord's rules could not be read ([`lease::stop_step`]):
+///   the slot is then held like a running agent's, and nothing new is taken.
 /// * Running + we hold a lease → first [`lease::hold_decision`] (plan
 ///   `2026-11-05-looping-agent-slot-lease-tracks-tab-liveness`): a slot above
 ///   a coord-lowered count is released and the walk re-run; a slot whose tab
@@ -1767,7 +1875,8 @@ async fn reconcile_slot_lease(
     let claude_session_id = rec.runtime.claude_session_id.clone();
 
     // -- Clean stop: release what we hold. --
-    if !effective.running {
+    let stop = lease::stop_step(effective.running, obs.rule_unread, held.is_some());
+    if stop == lease::StopStep::Release {
         clear_last_orphan_release(agent_id);
         // A stopped agent observes no holder; the next Held logs at INFO again.
         forget_slot_holder(agent_id);
@@ -1780,6 +1889,10 @@ async fn reconcile_slot_lease(
             crate::looping_agent_coord::release_slot(&slot.resource_key, &machine_id, agent_id)
                 .await;
         }
+        return NOT_HELD;
+    }
+    if stop == lease::StopStep::Nothing {
+        clear_slot_holder_status(agent_id);
         return NOT_HELD;
     }
 
@@ -1800,24 +1913,27 @@ async fn reconcile_slot_lease(
                     anchor_age_ms = obs.now_ms.saturating_sub(slot.anchor_ms()),
                     liveness = ?obs.liveness,
                     "looping_agent_supervisor: releasing the slot lease — it no longer licenses \
-                     a live tab (TabNotAlive), is above coord's count (OutOfRange), or sits on a \
-                     closed agent lane with no tab to retire (LaneClosed)"
+                     a live tab (TabNotAlive), is above coord's count (OutOfRange), or has no \
+                     tab alive where none may start: a closed agent lane (LaneClosed), an \
+                     excluded device (Excluded), a critical resource guard (GuardCritical)"
                 );
                 clear_held_slot(agent_id);
                 crate::looping_agent_coord::release_slot(&slot.resource_key, &machine_id, agent_id)
                     .await;
                 match reason {
-                    lease::ReleaseReason::TabNotAlive => {
+                    lease::ReleaseReason::TabNotAlive | lease::ReleaseReason::GuardCritical => {
                         // Never walk on the tick we gave a slot up: we would
                         // take back the slot we just released. The cooldown
                         // keeps us out of the race for one TTL after this.
                         set_last_orphan_release(agent_id, obs.now_ms);
                         return NOT_HELD;
                     }
-                    // A closed lane: nothing here may use a slot, so no walk —
-                    // and no cooldown either, so the first tick after the lane
-                    // reopens may take one again.
-                    lease::ReleaseReason::LaneClosed => return NOT_HELD,
+                    // A closed lane or an excluded device: nothing here may
+                    // use a slot, so no walk — and no cooldown either, so the
+                    // first tick after that lifts may take one again.
+                    lease::ReleaseReason::LaneClosed | lease::ReleaseReason::Excluded => {
+                        return NOT_HELD
+                    }
                     // OutOfRange: a live tab may re-home onto a lower free slot.
                     lease::ReleaseReason::OutOfRange => {}
                 }
@@ -1882,17 +1998,12 @@ async fn reconcile_slot_lease(
     // A runner that cannot use a slot must not take one: it would starve the
     // rest of the fleet of a slot nothing fills.
     let last_orphan_release = last_orphan_release_for(agent_id);
-    if !lease::acquire_permitted(obs, last_orphan_release) {
-        let why = if lease::in_orphan_cooldown(obs.now_ms, last_orphan_release) {
-            "cooling down after releasing a slot for a dead tab"
-        } else {
-            "cannot spawn (agent-registry refusal, device drain, or spawn backoff)"
-        };
+    if let Some(why) = lease::acquire_refusal(obs, last_orphan_release) {
         clear_slot_holder_status(agent_id);
         debug!(
             agent = %agent_id,
             liveness = ?obs.liveness,
-            "looping_agent_supervisor: no live tab to adopt and {why} — not acquiring a slot lease"
+            "looping_agent_supervisor: not acquiring a slot lease — {why}"
         );
         return NOT_HELD;
     }
@@ -2163,8 +2274,8 @@ fn spawn_backoff_elapsed(agent_id: &str, now_ms: i64) -> bool {
 }
 
 /// Record a spawn failure: bump the streak and schedule the next attempt via
-/// the pure escalating backoff.
-fn note_spawn_failure(agent_id: &str, now_ms: i64) {
+/// the pure escalating backoff. Returns the streak.
+fn note_spawn_failure(agent_id: &str, now_ms: i64) -> u32 {
     let mut guard = SPAWN_FAILURES.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
     let failures = map
@@ -2177,6 +2288,7 @@ fn note_spawn_failure(agent_id: &str, now_ms: i64) {
         agent_id.to_string(),
         (failures, now_ms.saturating_add(delay_ms)),
     );
+    failures
 }
 
 /// Clear an agent's spawn-failure streak (a spawn proved itself: its tab is
@@ -2408,7 +2520,8 @@ fn hold_respawn_of_unstarted_launch(rec: &LoopingAgentRecord, now_ms: i64) -> bo
 /// records the fresh terminal + pinned claude-session ids and resets the
 /// cycle counter to 0 (the spawn's own cycle is counted at its first
 /// transcript turn, `observe_launch`); on failure, notes the failure for the
-/// escalating backoff.
+/// escalating backoff. The outcome tells the caller whether a slot held for
+/// this tab should be given up (D3).
 async fn do_spawn(
     app: &tauri::AppHandle,
     registry: &Arc<LoopingAgentRegistry>,
@@ -2416,7 +2529,7 @@ async fn do_spawn(
     prompt: String,
     focus: bool,
     is_relaunch: bool,
-) {
+) -> lease::SpawnOutcome {
     let now_ms = chrono::Utc::now().timestamp_millis();
 
     // Agent-registry backstop. `supervise_one` folds the decision into the
@@ -2441,7 +2554,7 @@ async fn do_spawn(
             "looping_agent_supervisor: spawn refused by the agent registry: {}",
             authz.reason().unwrap_or("no reason recorded")
         );
-        return;
+        return lease::SpawnOutcome::Deferred;
     }
     if let crate::agent_authorization::SpawnDecision::Warn { reason } = &authz {
         warn!(
@@ -2486,6 +2599,7 @@ async fn do_spawn(
                     crate::coord_drain_state::SpawnOrigin::LoopingAgent,
                 );
             }
+            lease::SpawnOutcome::Spawned
         }
         Err(e) if e.starts_with(crate::resource_guard::CRITICAL_REFUSAL_PREFIX) => {
             // The spawn-time resource guard refused (plan
@@ -2506,6 +2620,7 @@ async fn do_spawn(
                 "looping_agent_supervisor: spawn refused by the resource guard — \
                  retrying on the next tick, no backoff"
             );
+            lease::SpawnOutcome::Refused
         }
         Err(e) if crate::unattended_spawn_gate::is_machine_loaded_refusal(&e) => {
             // The unattended spawn gate deferred the spawn (the machine reads WARN
@@ -2519,6 +2634,7 @@ async fn do_spawn(
                 "looping_agent_supervisor: spawn deferred by the unattended spawn gate — \
                  retrying on the next tick, no backoff"
             );
+            lease::SpawnOutcome::Deferred
         }
         Err(e) if crate::claude_session::trust_gate::is_spawn_blocked_refusal(&e) => {
             // The trust gate refused: workspace trust for the agent's home dir
@@ -2546,6 +2662,7 @@ async fn do_spawn(
                      account or move the tenant's autonomy dial"
                 );
                 note_spawn_failure(&def.id, now_ms);
+                lease::SpawnOutcome::Refused
             } else {
                 warn!(
                     agent = %def.id,
@@ -2554,6 +2671,7 @@ async fn do_spawn(
                      because the tenant's autonomy dial could not be read — retrying on the \
                      next tick, no backoff"
                 );
+                lease::SpawnOutcome::Deferred
             }
         }
         Err(e) => {
@@ -2562,7 +2680,9 @@ async fn do_spawn(
                 error = %e,
                 "looping_agent_supervisor: spawn failed — backing off"
             );
-            note_spawn_failure(&def.id, now_ms);
+            lease::SpawnOutcome::Failed {
+                streak: note_spawn_failure(&def.id, now_ms),
+            }
         }
     }
 }
@@ -2785,7 +2905,8 @@ async fn spawn_looping_agent_terminal(
         // No coord parent; the row is keyed by the id this agent runs under so
         // its own `coord_report_status` resolves it.
         coord_lineage: Some(
-            crate::commands::terminal::CoordSessionLineage::for_pinned_session(&pinned_session_id),
+            crate::commands::terminal::CoordSessionLineage::for_pinned_session(&pinned_session_id)
+                .with_role(role_for_agent(&def.playbook_ref)),
         ),
         // From the SAME carrier the argv above was built from.
         policy_delivery,
@@ -2954,6 +3075,7 @@ mod overlord_posture_tests {
             role: role.to_string(),
             count,
             armed,
+            excluded_device_ids: Some(Vec::new()),
         }
     }
 
@@ -3661,6 +3783,9 @@ mod drain_rewrite_tests {
             slots: 1,
             lane: super::lane_obs(&role_closed),
             idle_past_grace,
+            rule_unread: false,
+            exclusion: qontinui_runner_lib::looping_agent::desired_state::Exclusion::NotExcluded,
+            guard_critical: false,
         };
         assert_eq!(
             hold_decision(0, 0, &obs(Liveness::Live, true)),
@@ -3723,6 +3848,9 @@ mod drain_rewrite_tests {
             slots: 1,
             lane,
             idle_past_grace,
+            rule_unread: false,
+            exclusion: qontinui_runner_lib::looping_agent::desired_state::Exclusion::NotExcluded,
+            guard_critical: false,
         }
     }
 
@@ -3744,6 +3872,51 @@ mod drain_rewrite_tests {
         for drain in [DrainGate::Allow, closed(DeferClass::Unknown)] {
             assert!(!super::closed_lane_fields(&drain, Some(grid(true)), true).1);
         }
+    }
+
+    /// The tick itself needs a live app, so the order the lease simulation
+    /// assumes of it is pinned on its source: a retire marks the closed tab
+    /// before it releases, and both spawn arms report how the spawn ended.
+    #[test]
+    fn the_tick_marks_a_closed_tab_before_it_releases_the_slot() {
+        let src = include_str!("looping_agent_supervisor.rs");
+        let arms = src.split_once("        Action::Retire => {").unwrap().1;
+        let (retire, rest) = arms
+            .split_once("        Action::Spawn(reason) => {")
+            .unwrap();
+        let (spawn, rest) = rest.split_once("        Action::Nudge => {").unwrap();
+        let relaunch = rest.split_once("\n}\n").unwrap().0;
+        let mark = retire.find("set_last_orphan_release(").unwrap();
+        assert!(retire.find("registry.update_runtime(").unwrap() < mark);
+        assert!(mark < retire.find("release_tabless_slot(").unwrap());
+        assert!(retire.contains("} else if excluded {"));
+        assert!(
+            spawn.contains("release_slot_after_spawn(app, &rec.def.id, outcome, false, now_ms)")
+        );
+        assert!(relaunch.contains(
+            "release_slot_after_spawn(app, &rec.def.id, outcome, old_tab_alive, now_ms)"
+        ));
+    }
+
+    /// D3: only CRITICAL keeps this runner from claiming a slot.
+    #[test]
+    fn only_a_critical_guard_reading_refuses_a_slot() {
+        use crate::resource_guard::{GateObservation, LaneMetric, SpawnGate};
+        let observation = || GateObservation {
+            lane: "host".into(),
+            metric: LaneMetric::FreeCommitBytes,
+            observed: 1,
+            limit: 2,
+        };
+        let reads = |v| super::guard_reads_critical("guard-reading-test", &v);
+        assert!(!reads(SpawnGate::Proceed));
+        assert!(!reads(SpawnGate::Warn(observation())));
+        assert!(reads(SpawnGate::Critical(observation())));
+        assert!(
+            reads(SpawnGate::Critical(observation())),
+            "and it stays so after the line is logged"
+        );
+        assert!(!reads(SpawnGate::Proceed), "until the load clears");
     }
 
     /// Round-2 A2: a disabled agent on a closed lane is left alone. The

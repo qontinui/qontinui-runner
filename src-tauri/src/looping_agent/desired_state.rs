@@ -29,6 +29,12 @@
 //! response, spawns agents nobody asked for). A local-registry actor still
 //! races for slot 0 only, so the fallback can never yield more than one
 //! shepherd per tenant.
+//!
+//! The fallback answers "should this runner WANT the agent", and it folds "no
+//! rule" and "could not read the rules" together. Two consumers must not: a
+//! HELD slot is never released BECAUSE the rule is unread (`lease::stop_step`;
+//! a dead tab or a closed lane still releases it), and an unread rule is an [`Exclusion::Unknown`], which takes
+//! no new slot for a tab that would have to be spawned.
 
 /// One coord-declared desired-state rule, as served by
 /// `GET /coord/agent-desired-state`.
@@ -42,6 +48,64 @@ pub struct CoordDesiredState {
     pub count: u32,
     /// The operator-held arming switch.
     pub armed: bool,
+    /// Devices that must not take one of this role's slots (plan
+    /// `2026-10-28-merge-shepherd-slot-is-won-by-any-runner-regardless-of-role-or-load`
+    /// D4). `None` is UNKNOWN — coord served `null` because the stored list
+    /// does not decode — and is never read as "excludes nothing". Judged by
+    /// [`device_exclusion`], never by [`resolve`]: zeroing the posture would
+    /// release a slot whose tab is still alive.
+    pub excluded_device_ids: Option<Vec<uuid::Uuid>>,
+}
+
+/// Is THIS device excluded from a role's slots?
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exclusion {
+    /// Coord's rules were read and do not exclude this device.
+    NotExcluded,
+    /// Coord's rule names this device.
+    Excluded,
+    /// The rules, the list, or this device's own id could not be read. It
+    /// releases nothing, and it is not permission to take a NEW slot for a tab
+    /// this runner would have to spawn.
+    Unknown,
+}
+
+/// Decode the wire value of `excluded_device_ids`. An ABSENT key is a coord
+/// that predates the field, which excludes nothing; `null`, a non-array or any
+/// undecodable entry is UNKNOWN for the whole list, because the entry that did
+/// not decode may be this device.
+pub fn parse_excluded_device_ids(value: Option<&serde_json::Value>) -> Option<Vec<uuid::Uuid>> {
+    let Some(value) = value else {
+        return Some(Vec::new());
+    };
+    value
+        .as_array()?
+        .iter()
+        .map(|id| uuid::Uuid::parse_str(id.as_str()?).ok())
+        .collect()
+}
+
+/// Judge this device against the tenant's rules for `role`. `rules` is `None`
+/// when the poll failed. A readable rule set with no rule for the role excludes
+/// nothing. A DISARMED rule's list still counts: it says where the role may not
+/// run, which stays true when the local registry is what wants it running.
+pub fn device_exclusion(
+    rules: Option<&[CoordDesiredState]>,
+    role: &str,
+    device_id: Option<uuid::Uuid>,
+) -> Exclusion {
+    let Some(rules) = rules else {
+        return Exclusion::Unknown;
+    };
+    let Some(rule) = rule_for_role(rules, role) else {
+        return Exclusion::NotExcluded;
+    };
+    match (rule.excluded_device_ids.as_deref(), device_id) {
+        (Some([]), _) => Exclusion::NotExcluded,
+        (Some(ids), Some(me)) if ids.contains(&me) => Exclusion::Excluded,
+        (Some(_), Some(_)) => Exclusion::NotExcluded,
+        (None, _) | (_, None) => Exclusion::Unknown,
+    }
 }
 
 /// Which input decided the effective posture. Carried purely so the supervisor
@@ -190,7 +254,79 @@ mod tests {
             role: role.to_string(),
             count,
             armed,
+            excluded_device_ids: Some(Vec::new()),
         }
+    }
+
+    #[test]
+    fn device_exclusion_covers_every_arm() {
+        let me = uuid::Uuid::from_u128(1);
+        let other = uuid::Uuid::from_u128(2);
+        let with = |ids: Option<Vec<uuid::Uuid>>, armed| {
+            vec![CoordDesiredState {
+                excluded_device_ids: ids,
+                ..coord("merge_shepherd", 1, armed)
+            }]
+        };
+        let judge =
+            |rules: &[CoordDesiredState], dev| device_exclusion(Some(rules), "merge_shepherd", dev);
+        for armed in [true, false] {
+            assert_eq!(
+                judge(&with(Some(vec![other, me]), armed), Some(me)),
+                Exclusion::Excluded
+            );
+        }
+        assert_eq!(
+            judge(&with(Some(vec![other]), true), Some(me)),
+            Exclusion::NotExcluded
+        );
+        assert_eq!(
+            judge(&with(Some(vec![]), true), None),
+            Exclusion::NotExcluded
+        );
+        // UNKNOWN: an undecodable list, no device id to compare, unread rules.
+        assert_eq!(judge(&with(None, true), Some(me)), Exclusion::Unknown);
+        assert_eq!(
+            judge(&with(Some(vec![other]), true), None),
+            Exclusion::Unknown
+        );
+        assert_eq!(
+            device_exclusion(None, "merge_shepherd", Some(me)),
+            Exclusion::Unknown
+        );
+        // Rules were read and none governs this role, whoever they exclude.
+        assert_eq!(
+            device_exclusion(Some(&with(Some(vec![me]), true)), "overlord", Some(me)),
+            Exclusion::NotExcluded
+        );
+    }
+
+    #[test]
+    fn an_undecodable_exclusion_list_is_unknown_and_an_absent_one_excludes_nothing() {
+        let me = uuid::Uuid::from_u128(1);
+        let parse = |v: serde_json::Value| parse_excluded_device_ids(Some(&v));
+        assert_eq!(parse_excluded_device_ids(None), Some(vec![]));
+        assert_eq!(parse(serde_json::json!([])), Some(vec![]));
+        assert_eq!(parse(serde_json::json!([me.to_string()])), Some(vec![me]));
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!("x"),
+            serde_json::json!([me.to_string(), "not-a-uuid"]),
+            serde_json::json!([me.to_string(), 7]),
+        ] {
+            assert_eq!(parse(bad.clone()), None, "{bad}");
+        }
+    }
+
+    /// An exclusion must never reach the posture: `running = false` is the
+    /// clean-stop release, and the excluded holder's tab is alive.
+    #[test]
+    fn an_exclusion_never_zeroes_the_posture() {
+        let rule = CoordDesiredState {
+            excluded_device_ids: Some(vec![uuid::Uuid::from_u128(1)]),
+            ..coord("merge_shepherd", 1, true)
+        };
+        assert!(resolve(false, false, Some(&rule)).running);
     }
 
     #[test]

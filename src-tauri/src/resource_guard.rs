@@ -3196,13 +3196,41 @@ static BACKGROUND_SETTINGS: Mutex<Option<(std::time::Instant, SessionGuardSettin
 /// Every shedding decision below takes the verdict as an argument precisely so a
 /// test can inject one.
 pub(crate) fn background_work_verdict() -> BackgroundWork {
+    let local = memoised_guard_settings();
+    if !local.enabled {
+        return BackgroundWork::Run;
+    }
+    let (lane, free_commit_bytes, _free_phys_bytes) =
+        crate::fleet::resource_sample::spawn_gate_reading();
+    let floors = effective_session_floors(&local, lane);
+    background_work_verdict_for(lane, free_commit_bytes, &floors)
+}
+
+/// What the spawn gate would say right now, for a caller that asks on a timer
+/// whether to take on work it would later have to spawn. The same lanes and
+/// limits as [`probe_for_spawn`], over the memoised settings (see
+/// [`BACKGROUND_SETTINGS_TTL`]) and without the shadowed-lane log. It admits
+/// nothing: the spawn itself still goes through the gate.
+pub(crate) fn standing_spawn_verdict() -> SpawnGate {
+    let local = memoised_guard_settings();
+    if !local.enabled {
+        return SpawnGate::Proceed;
+    }
+    composed_verdict(&lane_verdicts_given(
+        &local,
+        crate::fleet::resource_sample::spawn_gate_reading(),
+    ))
+}
+
+/// The guard settings behind [`BACKGROUND_SETTINGS_TTL`].
+fn memoised_guard_settings() -> SessionGuardSettings {
     let memoised = BACKGROUND_SETTINGS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .filter(|(read_at, _)| read_at.elapsed() < BACKGROUND_SETTINGS_TTL)
         .map(|(_, settings)| settings.clone());
-    let local = match memoised {
+    match memoised {
         Some(settings) => settings,
         None => {
             // The disk read happens OUTSIDE the lock, so a slow disk stalls only
@@ -3218,14 +3246,7 @@ pub(crate) fn background_work_verdict() -> BackgroundWork {
                 Some((std::time::Instant::now(), settings.clone()));
             settings
         }
-    };
-    if !local.enabled {
-        return BackgroundWork::Run;
     }
-    let (lane, free_commit_bytes, _free_phys_bytes) =
-        crate::fleet::resource_sample::spawn_gate_reading();
-    let floors = effective_session_floors(&local, lane);
-    background_work_verdict_for(lane, free_commit_bytes, &floors)
 }
 
 /// What one spender actually did on its last decision — the state the

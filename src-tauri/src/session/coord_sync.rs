@@ -4507,9 +4507,12 @@ fn rebuild_create_body(rec: &OutboxRecord) -> JsonValue {
         }
     }
     // Unfinished-resume Phase 1 — the account / config dir a later
-    // `claude --resume` must be pinned to. Optional on coord's
-    // `CreateSessionRequest` (`#[serde(default)]`); omitted when absent/null.
-    for key in ["account_label", "config_dir"] {
+    // `claude --resume` must be pinned to. And the specialised role the session
+    // fills (`merge_shepherd`): coord counts a role's live sessions by it, and
+    // read `live_sessions: 0` beside a running shepherd while nothing sent it.
+    // Each is optional on coord's `CreateSessionRequest` (`#[serde(default)]`);
+    // omitted when absent/null.
+    for key in ["account_label", "config_dir", "role"] {
         if let Some(v) = rec.payload.get(key) {
             if !v.is_null() {
                 body[key] = v.clone();
@@ -10679,12 +10682,14 @@ mod tests {
                 "kind": "terminal_claude",
                 "intent": { "kind": "terminal_claude", "purpose": "p" },
                 "account_label": ".claude-gmail",
-                "config_dir": "/home/u/.claude-gmail"
+                "config_dir": "/home/u/.claude-gmail",
+                "role": "merge_shepherd"
             }),
             recorded_at: Utc::now(),
             acked_at: None,
         };
         let body = rebuild_create_body(&with);
+        assert_eq!(body["role"], "merge_shepherd");
         assert_eq!(body["account_label"], ".claude-gmail");
         assert_eq!(body["config_dir"], "/home/u/.claude-gmail");
 
@@ -10693,11 +10698,13 @@ mod tests {
                 "id": Uuid::nil(),
                 "kind": "terminal_claude",
                 "intent": { "kind": "terminal_claude", "purpose": "p" },
-                "account_label": null
+                "account_label": null,
+                "role": null
             }),
             ..with
         };
         let body = rebuild_create_body(&without);
+        assert!(body.get("role").is_none());
         assert!(body.get("account_label").is_none());
         assert!(body.get("config_dir").is_none());
     }

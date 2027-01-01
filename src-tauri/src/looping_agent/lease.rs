@@ -69,7 +69,7 @@
 //! slot is acquired by exactly ONE surviving supervisor — one respawn, not a
 //! storm, because the atomic acquire admits exactly one winner.
 
-use super::desired_state::DesiredSource;
+use super::desired_state::{DesiredSource, Exclusion};
 use super::policy::{self, Action, Liveness};
 
 /// Coord `ClaimKind` used for slot leases (snake_case wire form).
@@ -185,8 +185,8 @@ const ORPHAN_GRACE_BACKOFF_STEPS: u32 = 3;
 /// existing policy fields rather than a new knob.
 ///
 /// A routine `DeathRespawn` never comes near it — the tab is respawned on the
-/// tick it dies and reads alive again within a tick — so only a holder that
-/// has failed to keep ANY tab alive for about five minutes loses the slot.
+/// tick it dies and reads alive again within a tick. This is the backstop: a
+/// refused spawn or [`MAX_HOLDER_SPAWN_FAILURES`] failed ones release sooner.
 pub fn orphan_grace_ms(spawn_grace_secs: u64) -> i64 {
     let backoffs: u64 = (1..=ORPHAN_GRACE_BACKOFF_STEPS)
         .map(policy::spawn_backoff_secs)
@@ -242,6 +242,19 @@ pub struct LeaseTickObs {
     /// [`LaneObs::Closed`] (the only lane that reads it), so it is `false` on
     /// every other lane and whenever there is no live tab to probe.
     pub idle_past_grace: bool,
+    /// Coord's desired-state rules could not be read this tick, so a posture
+    /// of "not running" is the local fallback and not coord's answer. See
+    /// [`stop_step`].
+    pub rule_unread: bool,
+    /// Whether coord's rule excludes this device from the role's slots (plan
+    /// `2026-10-28-merge-shepherd-slot-is-won-by-any-runner-regardless-of-role-or-load`
+    /// D4).
+    pub exclusion: Exclusion,
+    /// This runner's own resource guard reads CRITICAL, so it would refuse the
+    /// spawn a slot licenses (same plan, D3). Read only when there is no tab
+    /// alive: a tab that already runs here needs no headroom it does not have.
+    /// An UNKNOWN guard reading is `false` — the guard fails open.
+    pub guard_critical: bool,
 }
 
 /// Why a held slot is being given up.
@@ -256,6 +269,12 @@ pub enum ReleaseReason {
     /// runner on an open device should take it now rather than after the
     /// orphan grace (D5).
     LaneClosed,
+    /// Coord excludes this device and no tab is alive to retire: nothing will
+    /// run on this slot here (D4).
+    Excluded,
+    /// No tab is alive and this runner's resource guard is CRITICAL, so it
+    /// could not host the tab the slot licenses (D3).
+    GuardCritical,
 }
 
 /// What to do with a slot we hold, this tick.
@@ -286,7 +305,12 @@ pub enum HoldDecision {
 /// 3. A tab that is alive (`Live` or `PendingRestore`) keeps its slot: never
 ///    freed by an authz refusal, an unknown drain, a backoff or anything else
 ///    short of rule 2's known-closed lane.
-/// 4. Otherwise (`Dead`/`Exited`) the slot is kept while
+///    That includes an exclusion: the excluded holder hands over at its
+///    relaunch boundary ([`exclusion_action`]), never here.
+/// 4. With no tab alive, a slot this runner KNOWS it cannot fill is released at
+///    once: the device is excluded (`Excluded`), or its resource guard reads
+///    CRITICAL (`GuardCritical`). An unknown exclusion releases nothing.
+/// 5. Otherwise (`Dead`/`Exited`) the slot is kept while
 ///    `now - anchor < orphan_grace` and released (`TabNotAlive`) once the
 ///    grace has passed. A clock that runs backwards keeps.
 pub fn hold_decision(held_slot: u32, anchor_ms: i64, obs: &LeaseTickObs) -> HoldDecision {
@@ -306,11 +330,79 @@ pub fn hold_decision(held_slot: u32, anchor_ms: i64, obs: &LeaseTickObs) -> Hold
     if obs.liveness.tab_alive() {
         return HoldDecision::Keep;
     }
+    if obs.exclusion == Exclusion::Excluded {
+        return HoldDecision::Release(ReleaseReason::Excluded);
+    }
+    if obs.guard_critical {
+        return HoldDecision::Release(ReleaseReason::GuardCritical);
+    }
     if obs.now_ms.saturating_sub(anchor_ms) >= orphan_grace_ms(obs.spawn_grace_secs) {
         HoldDecision::Release(ReleaseReason::TabNotAlive)
     } else {
         HoldDecision::Keep
     }
+}
+
+/// What a tick does about a posture of "not running", before anything else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopStep {
+    /// Coord answered, and the posture that follows is OFF: release any held
+    /// slot, stop.
+    Release,
+    /// Not wanted, on an unread rule, and nothing is held: nothing to do.
+    Nothing,
+    /// Go on to the hold decision (and, when wanted, the walk).
+    GoOn,
+}
+
+/// **Does a posture of "not running" release a held slot?** Only when coord
+/// answered. When its rules could not be read, "not running" is merely the local
+/// registry's fallback, and acting on it handed the slot to a peer while this
+/// tab kept running, once per failed poll (coord finding `78fcde2d`). The slot
+/// is then held and heartbeaten; the posture still starts nothing, so an unread
+/// rule is never a licence to spawn. A local switch turned off DURING such an
+/// outage waits for coord's next answer too: it cannot be told from a row that
+/// was off all along under a coord rule.
+pub fn stop_step(running: bool, rule_unread: bool, holds: bool) -> StopStep {
+    match (running, rule_unread, holds) {
+        (true, _, _) | (false, true, true) => StopStep::GoOn,
+        (false, false, _) => StopStep::Release,
+        (false, true, false) => StopStep::Nothing,
+    }
+}
+
+/// Consecutive spawn failures after which a holder with no live tab gives its
+/// slot up: this runner has shown it cannot host the tab, and a peer might.
+/// Three attempts span about 90 s of backoff, well inside the orphan grace.
+/// It bounds spawns that return an error. A tab that starts and then exits at
+/// once is a death, and the orphan grace bounds that.
+pub const MAX_HOLDER_SPAWN_FAILURES: u32 = 3;
+
+/// How a spawn attempt ended, as far as the slot is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnOutcome {
+    Spawned,
+    /// The resource guard (CRITICAL) or the workspace-trust gate refused it.
+    Refused,
+    /// Nothing about this runner was established: the spawn gate deferred it,
+    /// the agent registry refused it before the attempt, or a refusal rested on
+    /// a coord read that failed. The orphan grace still bounds the hold.
+    Deferred,
+    /// Any other failure, with the consecutive-failure streak it brings.
+    Failed {
+        streak: u32,
+    },
+}
+
+/// **Does a holder release its slot after this spawn attempt?** (D3.) Never
+/// while a tab is alive, and never on an outcome that is not about this runner.
+pub fn releases_after_spawn(outcome: SpawnOutcome, tab_alive: bool) -> bool {
+    !tab_alive
+        && match outcome {
+            SpawnOutcome::Refused => true,
+            SpawnOutcome::Failed { streak } => streak >= MAX_HOLDER_SPAWN_FAILURES,
+            SpawnOutcome::Spawned | SpawnOutcome::Deferred => false,
+        }
 }
 
 /// Whether `now` is still inside the cooldown that follows an orphan release
@@ -330,19 +422,59 @@ pub fn in_orphan_cooldown(now_ms: i64, last_orphan_release_ms: Option<i64>) -> b
 ///   Nothing else walks there: no spawn can follow, and a just-closed tab
 ///   that still reads `PendingRestore` while its lifecycle record closes must
 ///   not re-take the slot it handed over. An `Unknown` lane is not closed.
-/// * A live (or restoring) tab may always adopt a free slot: adopting is not a
-///   spawn, so neither the agent registry nor the drain governs it.
+/// * A live (or restoring) tab may adopt a free slot, within the limits the
+///   points below set: adopting is not a spawn, so neither the agent registry
+///   nor the drain governs it.
 /// * Otherwise only a runner that could actually spawn may take a slot, and
 ///   not inside the cooldown after it released one for a dead tab. Without
 ///   that, a runner whose spawns keep failing — or are refused with no backoff
 ///   (the resource guard, an unread trust dial) — would re-take the slot it
 ///   just gave up on the next tick.
+/// * An EXCLUDED device (D4) walks only for a `Live` tab, for the closed lane's
+///   reason: a restarted holder whose tab is mid-turn must renew its own slot,
+///   or the TTL lapses and a peer spawns a second shepherd beside it. That tab
+///   then hands over at its relaunch boundary ([`exclusion_action`]), so the
+///   device never takes a slot for new work.
+/// * `PendingRestore` is a tab coming back only while this process has released
+///   no slot for a tab it lost. After such a release it is the closed tab's
+///   lifecycle record still draining (up to about 3 minutes): nothing runs, and
+///   adopting would take back the slot just given up.
+/// * A slot wanted for a tab that would have to be SPAWNED is refused while the
+///   resource guard reads CRITICAL (D3) and while the exclusion is UNKNOWN:
+///   an unread rule is not permission.
 pub fn acquire_permitted(obs: &LeaseTickObs, last_orphan_release_ms: Option<i64>) -> bool {
-    if obs.lane == LaneObs::Closed {
-        return obs.liveness == Liveness::Live;
+    acquire_refusal(obs, last_orphan_release_ms).is_none()
+}
+
+/// [`acquire_permitted`], naming the reason it refused.
+pub fn acquire_refusal(
+    obs: &LeaseTickObs,
+    last_orphan_release_ms: Option<i64>,
+) -> Option<&'static str> {
+    if obs.exclusion == Exclusion::Excluded && obs.liveness != Liveness::Live {
+        return Some("coord's rule excludes this device and no live tab is here to keep");
     }
-    obs.liveness.tab_alive()
-        || (obs.spawn_able && !in_orphan_cooldown(obs.now_ms, last_orphan_release_ms))
+    if obs.lane == LaneObs::Closed {
+        return (obs.liveness != Liveness::Live)
+            .then_some("the device's agent lane is closed and no live tab is here to keep");
+    }
+    if obs.liveness == Liveness::PendingRestore && last_orphan_release_ms.is_some() {
+        return Some("the closed tab's record is still open after its slot was released");
+    }
+    if obs.liveness.tab_alive() {
+        return None;
+    }
+    if in_orphan_cooldown(obs.now_ms, last_orphan_release_ms) {
+        return Some("cooling down after releasing a slot for a dead tab");
+    }
+    if obs.guard_critical {
+        return Some("the resource guard reads critical");
+    }
+    if obs.exclusion == Exclusion::Unknown {
+        return Some("whether coord excludes this device could not be read");
+    }
+    (!obs.spawn_able)
+        .then_some("cannot spawn (agent-registry refusal, device drain, or spawn backoff)")
 }
 
 /// What one tick's acquire walk established.
@@ -527,6 +659,53 @@ pub fn handover_action(action: Action, hand_over: bool) -> Action {
     }
 }
 
+/// Is this tab at a relaunch boundary (turn complete, and context-low or out of
+/// cycles)? The decision core's own answer, before the lease, drain and registry
+/// rewrites, because that is a fact about the tab and not about whether a
+/// relaunch is allowed. It is judged on `quiescent`, not on the nudge-safe
+/// `idle`: a tab parked on a dialog would otherwise keep an excluded device's
+/// slot until someone answered it.
+pub fn at_relaunch_boundary(input: &policy::TickInput, quiescent: bool) -> bool {
+    let decided = policy::decide(&policy::TickInput {
+        idle: quiescent,
+        ..*input
+    });
+    matches!(decided, Action::Relaunch(_))
+}
+
+/// D4's action rewrite for an EXCLUDED device; every other exclusion passes
+/// `gated` through.
+///
+/// * Relaunch boundary ([`at_relaunch_boundary`]) → `Retire`: the tab closes,
+///   the supervisor then releases the slot, and nothing respawns.
+/// * Live tab that coord AUTHORITATIVELY said holds no slot
+///   ([`LeaseTick::unslotted`]) → `Retire` at the first quiescent tick, without
+///   the displacement window: a peer runs the shepherd. An unanswered walk is
+///   not evidence and retires nothing.
+/// * `Spawn` → `None`.
+/// * Otherwise unchanged: a slotted tab keeps its nudges until its boundary.
+///
+/// A stopped agent (`running = false`) is never touched.
+pub fn exclusion_action(
+    gated: Action,
+    at_boundary: bool,
+    exclusion: Exclusion,
+    running: bool,
+    unslotted: bool,
+    live_and_quiescent: bool,
+) -> Action {
+    if exclusion != Exclusion::Excluded || !running {
+        return gated;
+    }
+    if at_boundary || (unslotted && live_and_quiescent) {
+        return Action::Retire;
+    }
+    match gated {
+        Action::Spawn(_) => Action::None,
+        other => other,
+    }
+}
+
 /// D5 for a tab that coord has AUTHORITATIVELY said holds no slot, on a
 /// known-closed lane ([`LeaseTick::unslotted`]: the agent is running, its slot
 /// key could be named, and coord answered that the slot is not ours). The
@@ -559,7 +738,8 @@ pub struct LeaseTick {
     /// machine id all resolved), and coord answered authoritatively that no
     /// slot is ours this tick (every candidate `held` by a peer, or our lease
     /// `stolen`/`not_held` at a hand-over). Only this feeds
-    /// [`retire_unslotted_on_closed_lane`].
+    /// [`retire_unslotted_on_closed_lane`] and [`exclusion_action`]'s
+    /// unslotted arm.
     pub unslotted: bool,
 }
 
@@ -1267,6 +1447,9 @@ mod tests {
             slots: 1,
             lane: LaneObs::Open,
             idle_past_grace: false,
+            rule_unread: false,
+            exclusion: Exclusion::NotExcluded,
+            guard_critical: false,
         }
     }
 
@@ -1541,7 +1724,12 @@ mod tests {
                 spawn_able: false,
                 ..obs(now, l)
             };
-            assert!(acquire_permitted(&o, Some(now)), "{l:?}");
+            assert!(acquire_permitted(&o, None), "{l:?}");
+            // After a release for a lost tab, a pending record is that tab's.
+            assert_eq!(
+                acquire_permitted(&o, Some(now - 10 * TTL_MS)),
+                l == Liveness::Live
+            );
         }
         for l in [Liveness::Dead, Liveness::Exited] {
             assert!(acquire_permitted(&obs(now, l), None));
@@ -1654,8 +1842,13 @@ mod tests {
     enum SpawnBehavior {
         /// The spawn succeeds and the tab stays up.
         Ok,
-        /// Every spawn fails (bad account, refused by a guard with a backoff).
+        /// Every spawn fails (bad account) and takes the backoff.
         Fails,
+        /// Every spawn is refused by the resource guard: no backoff.
+        Refused,
+        /// Every spawn is deferred (a loaded machine, an unread dial): no
+        /// backoff, and nothing established about this runner.
+        Deferred,
         /// The spawn succeeds, then the tab exits one tick later (the
         /// trust-dialog / 401 pattern) — an early exit takes the backoff.
         ExitsEarly,
@@ -1673,9 +1866,20 @@ mod tests {
         idle: bool,
         /// The device's agent lane (D5). `Open` in every pre-D5 simulation.
         lane: LaneObs,
+        /// The resolved posture, and whether coord's rules were unread.
+        running: bool,
+        rule_unread: bool,
+        exclusion: Exclusion,
+        /// This runner's resource guard reads CRITICAL (it refuses spawns).
+        guard_critical: bool,
+        /// The decision core reaches a relaunch boundary at the next idle tick.
+        context_low: bool,
         /// Closing the tab fails (the supervisor's `TerminalManager::close`
         /// error arm): the tab stays up and a hand-over keeps the slot.
         close_fails: bool,
+        /// A tab closed here reads `PendingRestore` until the test ends it: its
+        /// lifecycle record closes later than its process.
+        record_lingers: bool,
         failures: u32,
         next_spawn_at: i64,
         last_orphan_release: Option<i64>,
@@ -1697,7 +1901,13 @@ mod tests {
                 authz: true,
                 idle: true,
                 lane: LaneObs::Open,
+                running: true,
+                rule_unread: false,
+                exclusion: Exclusion::NotExcluded,
+                guard_critical: false,
+                context_low: false,
                 close_fails: false,
+                record_lingers: false,
                 failures: 0,
                 next_spawn_at: 0,
                 last_orphan_release: None,
@@ -1720,6 +1930,42 @@ mod tests {
         }
         fn live_tab(&self) -> bool {
             self.tab == Liveness::Live
+        }
+        /// What a tab reads as on the tick after this runner closed it.
+        fn closed_tab(&self) -> Liveness {
+            if self.record_lingers {
+                Liveness::PendingRestore
+            } else {
+                Liveness::Dead
+            }
+        }
+        /// The supervisor's `do_spawn` + `release_slot_after_spawn`.
+        fn spawn_tab(&mut self, coord: &mut SimCoord, now: i64, old_tab_alive: bool) {
+            let outcome = match self.spawn {
+                SpawnBehavior::Refused => SpawnOutcome::Refused,
+                SpawnBehavior::Deferred => SpawnOutcome::Deferred,
+                SpawnBehavior::Fails => {
+                    self.failures += 1;
+                    self.next_spawn_at =
+                        now + (policy::spawn_backoff_secs(self.failures) as i64) * 1000;
+                    SpawnOutcome::Failed {
+                        streak: self.failures,
+                    }
+                }
+                SpawnBehavior::Ok | SpawnBehavior::ExitsEarly => {
+                    self.tab = Liveness::Live;
+                    self.last_spawn_at = Some(now);
+                    self.spawns += 1;
+                    SpawnOutcome::Spawned
+                }
+            };
+            if releases_after_spawn(outcome, old_tab_alive) {
+                self.last_orphan_release = Some(now);
+                if let Some(h) = self.held.take() {
+                    coord.release(&h.resource_key, self.name);
+                    self.releases.push((now, ReleaseReason::TabNotAlive));
+                }
+            }
         }
     }
 
@@ -1764,7 +2010,7 @@ mod tests {
             liveness: r.tab,
             proven_alive: r.tab == Liveness::Live && grace_elapsed,
             // The drain gate allows only an open lane (an unknown one defers).
-            spawn_able: r.authz && backoff_elapsed && r.lane == LaneObs::Open,
+            spawn_able: r.running && r.authz && backoff_elapsed && r.lane == LaneObs::Open,
             spawn_grace_secs: GRACE_SECS,
             source,
             slots,
@@ -1774,7 +2020,19 @@ mod tests {
                 && r.tab == Liveness::Live
                 && r.idle
                 && grace_elapsed,
+            rule_unread: r.rule_unread,
+            exclusion: r.exclusion,
+            guard_critical: r.running && r.guard_critical && !r.tab.tab_alive(),
         };
+
+        // -- Clean stop, as the supervisor's first branch. --
+        let stop = stop_step(r.running, r.rule_unread, r.held.is_some());
+        if stop == StopStep::Release {
+            r.last_orphan_release = None;
+            if let Some(h) = r.held.take() {
+                coord.release(&h.resource_key, r.name);
+            }
+        }
 
         // -- Hold. --
         let mut holds = false;
@@ -1791,11 +2049,11 @@ mod tests {
                     r.releases.push((now, reason));
                     r.held = None;
                     match reason {
-                        ReleaseReason::TabNotAlive => {
+                        ReleaseReason::TabNotAlive | ReleaseReason::GuardCritical => {
                             r.last_orphan_release = Some(now);
                             may_walk = false; // never re-take the slot just given up
                         }
-                        ReleaseReason::LaneClosed => may_walk = false,
+                        ReleaseReason::LaneClosed | ReleaseReason::Excluded => may_walk = false,
                         ReleaseReason::OutOfRange => {}
                     }
                 }
@@ -1824,7 +2082,7 @@ mod tests {
 
         // -- Acquire walk. --
         let mut walk = WalkVerdict::NotWalked;
-        if may_walk && acquire_permitted(&o, r.last_orphan_release) {
+        if may_walk && stop == StopStep::GoOn && acquire_permitted(&o, r.last_orphan_release) {
             let mut outcomes = Vec::new();
             for slot in candidate_slots(slots, None) {
                 let outcome = coord.acquire(&key(slot), r.name, now);
@@ -1848,19 +2106,20 @@ mod tests {
         }
 
         // -- Displacement. --
-        r.displacement = next_displacement(r.displacement, walk, &o, true);
+        r.displacement = next_displacement(r.displacement, walk, &o, r.running);
         let displaced = displaced_verdict(r.displacement.as_ref(), now, GRACE_SECS);
 
         // -- Decide → gate. --
         let input = policy::TickInput {
-            enabled: true,
-            desired_running: true,
+            enabled: r.running,
+            desired_running: r.running,
             tab_alive: r.tab.tab_alive(),
             ever_spawned: true,
             spawn_backoff_elapsed: backoff_elapsed,
             spawn_grace_elapsed: grace_elapsed,
-            idle: r.idle,
-            context_low: false,
+            // Probed on a live tab only.
+            idle: r.live_tab() && r.idle,
+            context_low: r.live_tab() && r.context_low,
             cadence_elapsed: true,
             cycles_since_relaunch: 1,
             relaunch_every_cycles: 1_000,
@@ -1883,39 +2142,53 @@ mod tests {
             action
         };
         let action = displacement_action(action, displaced, r.idle && grace_elapsed);
+        let action = exclusion_action(
+            action,
+            at_relaunch_boundary(&input, r.live_tab() && r.idle),
+            r.exclusion,
+            r.running,
+            unslotted,
+            r.live_tab() && r.idle && grace_elapsed,
+        );
         let action = handover_action(
             action,
-            hand_over || retire_unslotted_on_closed_lane(&o, unslotted),
+            hand_over || (r.running && retire_unslotted_on_closed_lane(&o, unslotted)),
         );
 
         // -- Act. --
         match action {
-            Action::Spawn(_) => match r.spawn {
-                SpawnBehavior::Fails => {
-                    r.failures += 1;
-                    r.next_spawn_at = now + (policy::spawn_backoff_secs(r.failures) as i64) * 1000;
+            Action::Spawn(_) => r.spawn_tab(coord, now, false),
+            // Close, then respawn whether or not the close worked.
+            Action::Relaunch(_) => {
+                let old_tab_alive = r.close_fails;
+                if !old_tab_alive {
+                    r.tab = r.closed_tab();
                 }
-                SpawnBehavior::Ok | SpawnBehavior::ExitsEarly => {
-                    r.tab = Liveness::Live;
-                    r.last_spawn_at = Some(now);
-                    r.spawns += 1;
-                }
-            },
+                r.spawn_tab(coord, now, old_tab_alive);
+            }
             Action::Nudge => r.nudges += 1,
             Action::Retire if r.close_fails => {} // slot kept; retried next tick
             Action::Retire => {
-                r.tab = Liveness::Dead;
+                r.tab = r.closed_tab();
+                r.last_orphan_release = Some(now);
                 r.displacement = None;
                 r.retires += 1;
                 // D5: the slot is released only once the tab is closed.
-                if hand_over {
+                if hand_over || r.exclusion == Exclusion::Excluded {
                     if let Some(h) = r.held.take() {
                         coord.release(&h.resource_key, r.name);
-                        r.releases.push((now, ReleaseReason::LaneClosed));
+                        r.releases.push((
+                            now,
+                            if hand_over {
+                                ReleaseReason::LaneClosed
+                            } else {
+                                ReleaseReason::Excluded
+                            },
+                        ));
                     }
                 }
             }
-            Action::None | Action::Relaunch(_) => {}
+            Action::None => {}
         }
         SimTick {
             action,
@@ -1936,6 +2209,387 @@ mod tests {
     /// single slot is wanted, at every instant of a hand-over.
     fn live_tabs_anywhere(runners: &[&SimRunner]) -> usize {
         runners.iter().filter(|r| r.live_tab()).count()
+    }
+
+    // -- Where the slot may live (plan 2026-10-28-merge-shepherd-slot-…, D2-D4) --
+
+    /// The 2026-10 flap: coord's rule poll fails, the locally-disabled
+    /// holder falls back to "not running", and used to release the slot while
+    /// its tab ran on. An unknown releases nothing.
+    #[test]
+    fn an_unread_rule_releases_nothing_and_starts_nothing() {
+        let mut coord = SimCoord::new();
+        let mut r0 = SimRunner::new("r0", Liveness::Live, SpawnBehavior::Ok);
+        let mut r1 = SimRunner::new("r1", Liveness::Dead, SpawnBehavior::Ok);
+        sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, 0);
+        assert!(r0.held.is_some());
+        r0.running = false;
+        r0.rule_unread = true;
+        r0.exclusion = Exclusion::Unknown;
+        let nudges = r0.nudges;
+        // Far past both the lease TTL and the orphan grace.
+        for i in 1..=200 {
+            let now = i * TICK_MS;
+            sim_tick(&mut coord, &mut r0, 1, DesiredSource::LocalRegistry, now);
+            sim_tick(&mut coord, &mut r1, 1, DesiredSource::Coord, now);
+        }
+        assert!(r0.held.is_some(), "the slot is held and heartbeaten");
+        assert!(r0.releases.is_empty());
+        assert_eq!((r0.spawns, r0.nudges), (0, nudges), "and nothing starts");
+        assert_eq!(live_tabs_anywhere(&[&r0, &r1]), 1);
+        // Coord answers again, and its answer is OFF: now it is released.
+        r0.rule_unread = false;
+        r0.exclusion = Exclusion::NotExcluded;
+        sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, 201 * TICK_MS);
+        assert!(r0.held.is_none());
+    }
+
+    /// An unread rule on a KNOWN-closed lane: the lane is an answer, so the idle
+    /// tab is retired and the slot handed over; a busy one keeps both.
+    #[test]
+    fn an_unread_rule_still_hands_over_on_a_closed_lane() {
+        let mut coord = SimCoord::new();
+        let mut r0 = SimRunner::new("r0", Liveness::Live, SpawnBehavior::Ok);
+        sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, 0);
+        r0.running = false;
+        r0.rule_unread = true;
+        r0.exclusion = Exclusion::Unknown;
+        r0.lane = LaneObs::Closed;
+        r0.idle = false;
+        sim_tick(
+            &mut coord,
+            &mut r0,
+            1,
+            DesiredSource::LocalRegistry,
+            TICK_MS,
+        );
+        assert!(r0.held.is_some() && r0.live_tab());
+        r0.idle = true;
+        let now = 2 * TICK_MS;
+        let t = sim_tick(&mut coord, &mut r0, 1, DesiredSource::LocalRegistry, now);
+        assert_eq!(t.action, Action::Retire);
+        assert!(r0.held.is_none() && !r0.live_tab());
+    }
+
+    #[test]
+    fn a_read_stop_releases_and_an_unread_one_does_not() {
+        for holds in [true, false] {
+            assert_eq!(stop_step(false, false, holds), StopStep::Release);
+            for unread in [true, false] {
+                assert_eq!(stop_step(true, unread, holds), StopStep::GoOn);
+            }
+        }
+        assert_eq!(stop_step(false, true, true), StopStep::GoOn);
+        assert_eq!(stop_step(false, true, false), StopStep::Nothing);
+    }
+
+    /// An unread rule is an unknown exclusion, and an unknown exclusion is not
+    /// permission to take a slot for a tab that would have to be spawned.
+    #[test]
+    fn an_unknown_exclusion_keeps_a_hold_and_an_adoption_but_takes_no_slot_to_spawn() {
+        let o = |l| LeaseTickObs {
+            exclusion: Exclusion::Unknown,
+            ..obs(0, l)
+        };
+        assert!(!acquire_permitted(&o(Liveness::Dead), None));
+        assert!(acquire_permitted(&o(Liveness::Live), None));
+        for l in [Liveness::Live, Liveness::PendingRestore, Liveness::Dead] {
+            assert_eq!(hold_decision(0, 0, &o(l)), HoldDecision::Keep, "{l:?}");
+        }
+    }
+
+    #[test]
+    fn an_excluded_device_claims_only_to_keep_a_live_tab() {
+        for l in [
+            Liveness::Live,
+            Liveness::PendingRestore,
+            Liveness::Dead,
+            Liveness::Exited,
+        ] {
+            for lane in [LaneObs::Open, LaneObs::Closed, LaneObs::Unknown] {
+                let o = LeaseTickObs {
+                    exclusion: Exclusion::Excluded,
+                    lane,
+                    ..obs(0, l)
+                };
+                assert_eq!(
+                    acquire_permitted(&o, None),
+                    l == Liveness::Live,
+                    "{l:?} {lane:?}"
+                );
+            }
+        }
+        let mut coord = SimCoord::new();
+        let mut r0 = SimRunner::new("r0", Liveness::Dead, SpawnBehavior::Ok);
+        r0.exclusion = Exclusion::Excluded;
+        for i in 0..100 {
+            sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, i * TICK_MS);
+        }
+        assert!(r0.held.is_none() && r0.spawns == 0);
+    }
+
+    /// A holder that becomes excluded keeps its slot and its nudges, hands over
+    /// at its relaunch boundary, and the peer fills the slot with no overlap.
+    #[test]
+    fn an_excluded_holder_hands_over_at_its_relaunch_boundary() {
+        let mut coord = SimCoord::new();
+        let mut r0 = SimRunner::new("r0", Liveness::Live, SpawnBehavior::Ok);
+        let mut r1 = SimRunner::new("r1", Liveness::Dead, SpawnBehavior::Ok);
+        sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, 0);
+        r0.exclusion = Exclusion::Excluded;
+        for i in 1..=100 {
+            let now = i * TICK_MS;
+            let t = sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, now);
+            sim_tick(&mut coord, &mut r1, 1, DesiredSource::Coord, now);
+            assert_eq!(t.action, Action::Nudge, "idle alone is not the boundary");
+            assert!(r0.held.is_some() && r1.spawns == 0);
+        }
+        r0.context_low = true;
+        let now = 101 * TICK_MS;
+        let t = sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, now);
+        assert_eq!(t.action, Action::Retire);
+        assert_eq!(r0.releases, vec![(now, ReleaseReason::Excluded)]);
+        sim_tick(&mut coord, &mut r1, 1, DesiredSource::Coord, now);
+        assert_eq!((r1.spawns, r0.spawns), (1, 0));
+        for i in 102..200 {
+            let now = i * TICK_MS;
+            sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, now);
+            sim_tick(&mut coord, &mut r1, 1, DesiredSource::Coord, now);
+            assert_eq!(live_tabs_anywhere(&[&r0, &r1]), 1);
+        }
+        assert!(r0.held.is_none() && r0.spawns == 0, "and never comes back");
+    }
+
+    /// A close that fails keeps the slot, so no peer spawns beside the tab.
+    #[test]
+    fn an_excluded_holder_whose_close_fails_keeps_the_slot() {
+        let mut coord = SimCoord::new();
+        let mut r0 = SimRunner::new("r0", Liveness::Live, SpawnBehavior::Ok);
+        sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, 0);
+        r0.exclusion = Exclusion::Excluded;
+        r0.context_low = true;
+        r0.close_fails = true;
+        let t = sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, TICK_MS);
+        assert_eq!(t.action, Action::Retire);
+        assert!(r0.held.is_some() && r0.live_tab());
+        r0.close_fails = false;
+        let t = sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, 2 * TICK_MS);
+        assert_eq!(t.action, Action::Retire, "retried");
+        assert!(r0.held.is_none() && !r0.live_tab());
+    }
+
+    /// A busy excluded holder whose held-slot memo is gone — its runner
+    /// restarted, or its lease lapsed in a coord outage — renews its slot. If it
+    /// could not, the peer would spawn a second shepherd one TTL later.
+    #[test]
+    fn a_busy_excluded_holder_without_its_memo_renews_its_own_slot() {
+        for outage in [false, true] {
+            let mut coord = SimCoord::new();
+            coord.owners.insert(key(0), ("r0".into(), TTL_MS));
+            let mut r0 = SimRunner::new("r0", Liveness::Live, SpawnBehavior::Ok);
+            r0.exclusion = Exclusion::Excluded;
+            r0.idle = false;
+            let mut r1 = SimRunner::new("r1", Liveness::Dead, SpawnBehavior::Ok);
+            let mut now = 0;
+            if outage {
+                r0 = r0.holding(0, 0);
+                coord.outage = true;
+                while now <= 2 * TTL_MS {
+                    sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, now);
+                    sim_tick(&mut coord, &mut r1, 1, DesiredSource::Coord, now);
+                    now += TICK_MS;
+                }
+                coord.outage = false;
+            }
+            let end = now + 3 * TTL_MS;
+            while now < end {
+                sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, now);
+                sim_tick(&mut coord, &mut r1, 1, DesiredSource::Coord, now);
+                assert!(r0.held.is_some(), "outage={outage} t={now}");
+                assert_eq!(live_tabs_anywhere(&[&r0, &r1]), 1);
+                now += TICK_MS;
+            }
+            // Its boundary still hands over, and the peer takes the slot.
+            r0.idle = true;
+            r0.context_low = true;
+            let t = sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, now);
+            assert_eq!(t.action, Action::Retire);
+            sim_tick(&mut coord, &mut r1, 1, DesiredSource::Coord, now);
+            assert_eq!((r0.live_tab(), r1.spawns), (false, 1));
+        }
+    }
+
+    /// A relaunch closes the tab and its spawn is refused. The slot goes to a
+    /// peer, and the closed tab's lingering record never takes it back.
+    #[test]
+    fn a_refused_relaunch_releases_and_its_lingering_record_takes_nothing_back() {
+        let mut coord = SimCoord::new();
+        let mut r0 = SimRunner::new("r0", Liveness::Live, SpawnBehavior::Refused);
+        sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, 0);
+        r0.context_low = true;
+        r0.record_lingers = true;
+        let t = sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, TICK_MS);
+        assert!(matches!(t.action, Action::Relaunch(_)));
+        assert!(r0.held.is_none());
+        // Nobody else wants the slot, and the record outlives the cooldown.
+        for i in 2..=(TTL_MS / TICK_MS + 20) {
+            let t = sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, i * TICK_MS);
+            assert_eq!(t.walk, WalkVerdict::NotWalked, "i={i}");
+        }
+        // The same relaunch with a failed close releases nothing.
+        let mut coord = SimCoord::new();
+        let mut r0 = SimRunner::new("r0", Liveness::Live, SpawnBehavior::Refused);
+        sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, 0);
+        r0.context_low = true;
+        r0.close_fails = true;
+        sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, TICK_MS);
+        assert!(r0.held.is_some() && r0.live_tab());
+    }
+
+    /// An excluded device retires its tab, then the next rules poll fails: the
+    /// lingering record of the tab it closed must not re-adopt the slot.
+    #[test]
+    fn an_unread_rule_after_an_excluded_hand_over_takes_nothing_back() {
+        let mut coord = SimCoord::new();
+        let mut r0 = SimRunner::new("r0", Liveness::Live, SpawnBehavior::Ok);
+        sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, 0);
+        r0.exclusion = Exclusion::Excluded;
+        r0.context_low = true;
+        r0.record_lingers = true;
+        sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, TICK_MS);
+        assert!(r0.held.is_none());
+        r0.exclusion = Exclusion::Unknown;
+        r0.rule_unread = true;
+        for i in 2..60 {
+            sim_tick(
+                &mut coord,
+                &mut r0,
+                1,
+                DesiredSource::LocalRegistry,
+                i * TICK_MS,
+            );
+            assert!(r0.held.is_none() && r0.spawns == 0, "i={i}");
+        }
+    }
+
+    /// A holder whose respawns keep failing gives the slot up at the third
+    /// failure, well before the orphan grace, and a peer fills it.
+    #[test]
+    fn a_holder_whose_spawns_keep_failing_releases_before_the_grace() {
+        let mut coord = SimCoord::new();
+        coord.owners.insert(key(0), ("r0".into(), TTL_MS));
+        let mut r0 = SimRunner::new("r0", Liveness::Dead, SpawnBehavior::Fails).holding(0, 0);
+        let mut r1 = SimRunner::new("r1", Liveness::Dead, SpawnBehavior::Ok);
+        let mut now = 0;
+        while r0.releases.is_empty() && now < orphan_grace_ms(GRACE_SECS) {
+            sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, now);
+            sim_tick(&mut coord, &mut r1, 1, DesiredSource::Coord, now);
+            now += TICK_MS;
+        }
+        assert_eq!(r0.failures, MAX_HOLDER_SPAWN_FAILURES);
+        assert_eq!(r0.releases.len(), 1);
+        assert!(r1.live_tab() && r1.held.is_some());
+    }
+
+    /// An excluded device's live tab whose slot a peer holds is retired once its
+    /// turn is over, without the displacement window. A coord that does not
+    /// answer is not evidence and retires nothing.
+    #[test]
+    fn an_excluded_unslotted_tab_is_retired_at_idle_never_mid_run() {
+        let mut coord = SimCoord::new();
+        let mut r0 = SimRunner::new("r0", Liveness::Live, SpawnBehavior::Ok);
+        coord.owners.insert(key(0), ("peer".into(), 10 * TTL_MS));
+        r0.exclusion = Exclusion::Excluded;
+        r0.idle = false;
+        let t = sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, 0);
+        assert_eq!(t.action, Action::None);
+        r0.idle = true;
+        coord.outage = true;
+        sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, 0);
+        assert!(r0.live_tab());
+        coord.outage = false;
+        let t = sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, TICK_MS);
+        assert_eq!(t.action, Action::Retire);
+        // A stopped agent's tab is left alone.
+        assert_eq!(
+            exclusion_action(Action::None, true, Exclusion::Excluded, false, true, true),
+            Action::None
+        );
+    }
+
+    /// A tab parked on a dialog is quiescent but never nudge-safe idle. It is
+    /// still at its boundary, so an excluded device's slot is not pinned there.
+    #[test]
+    fn a_tab_parked_on_a_dialog_reaches_its_relaunch_boundary() {
+        let input = |context_low, grace| policy::TickInput {
+            enabled: true,
+            desired_running: true,
+            tab_alive: true,
+            ever_spawned: true,
+            spawn_backoff_elapsed: true,
+            spawn_grace_elapsed: grace,
+            idle: false,
+            context_low,
+            cadence_elapsed: true,
+            cycles_since_relaunch: 1,
+            relaunch_every_cycles: 1_000,
+        };
+        assert_eq!(policy::decide(&input(true, true)), Action::None);
+        assert!(at_relaunch_boundary(&input(true, true), true));
+        assert!(!at_relaunch_boundary(&input(true, true), false), "mid-turn");
+        assert!(!at_relaunch_boundary(&input(true, false), true), "booting");
+        assert!(
+            !at_relaunch_boundary(&input(false, true), true),
+            "mid-budget"
+        );
+    }
+
+    #[test]
+    fn a_critical_runner_never_claims_and_a_peer_takes_the_slot() {
+        let mut coord = SimCoord::new();
+        let mut r0 = SimRunner::new("r0", Liveness::Dead, SpawnBehavior::Ok);
+        let mut r1 = SimRunner::new("r1", Liveness::Dead, SpawnBehavior::Ok);
+        r0.guard_critical = true;
+        let t = sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, 0);
+        assert_eq!(t.walk, WalkVerdict::NotWalked);
+        sim_tick(&mut coord, &mut r1, 1, DesiredSource::Coord, 0);
+        assert_eq!((r0.spawns, r1.spawns), (0, 1));
+        // The load clearing is enough to claim again.
+        let mut alone = SimCoord::new();
+        r0.guard_critical = false;
+        sim_tick(&mut alone, &mut r0, 1, DesiredSource::Coord, TICK_MS);
+        assert_eq!(r0.spawns, 1);
+    }
+
+    #[test]
+    fn a_critical_holder_releases_only_with_no_live_tab() {
+        let o = |l| LeaseTickObs {
+            guard_critical: true,
+            ..obs(0, l)
+        };
+        for l in [Liveness::Dead, Liveness::Exited] {
+            assert_eq!(
+                hold_decision(0, 0, &o(l)),
+                HoldDecision::Release(ReleaseReason::GuardCritical)
+            );
+        }
+        for l in [Liveness::Live, Liveness::PendingRestore] {
+            assert_eq!(hold_decision(0, 0, &o(l)), HoldDecision::Keep);
+        }
+    }
+
+    #[test]
+    fn a_refused_holder_with_no_live_tab_releases() {
+        use SpawnOutcome::{Deferred, Failed, Refused, Spawned};
+        assert!(releases_after_spawn(Refused, false));
+        assert!(!releases_after_spawn(Refused, true), "its tab still runs");
+        let n = MAX_HOLDER_SPAWN_FAILURES;
+        assert!(!releases_after_spawn(Failed { streak: n - 1 }, false));
+        assert!(releases_after_spawn(Failed { streak: n }, false));
+        assert!(!releases_after_spawn(Failed { streak: n }, true));
+        for o in [Spawned, Deferred] {
+            assert!(!releases_after_spawn(o, false), "{o:?}");
+        }
     }
 
     /// D5: the holder's device is drained mid-run. Its busy tab keeps the
@@ -1976,6 +2630,13 @@ mod tests {
         let t0 = sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, now);
         assert_eq!(t0.walk, WalkVerdict::NotWalked);
         assert_eq!(coord.live_owner(&key(0), now), None);
+        // Nor when the lane reopens, or can no longer be read, meanwhile.
+        for lane in [LaneObs::Unknown, LaneObs::Open] {
+            r0.lane = lane;
+            let t0 = sim_tick(&mut coord, &mut r0, 1, DesiredSource::Coord, now);
+            assert_eq!(t0.walk, WalkVerdict::NotWalked, "{lane:?}");
+        }
+        r0.lane = LaneObs::Closed;
 
         let t1 = sim_tick(&mut coord, &mut r1, 1, DesiredSource::Coord, now);
         assert_eq!(t1.walk, WalkVerdict::Acquired { slot: 0 });
@@ -2093,14 +2754,14 @@ mod tests {
         assert_eq!(coord.live_owner(&key(1), 0), None);
     }
 
-    /// S1: the holder's tab died and every respawn fails. It keeps the slot
+    /// S1: the holder's tab died and every respawn is deferred. It keeps the slot
     /// through the grace, releases it at the grace, a peer fills it within a
     /// tick, and the releaser does not take it back.
     #[test]
     fn a_dead_tab_holder_releases_and_a_peer_fills_the_slot() {
         let mut coord = SimCoord::new();
         coord.owners.insert(key(0), ("r0".into(), TTL_MS));
-        let mut r0 = SimRunner::new("r0", Liveness::Dead, SpawnBehavior::Fails).holding(0, 0);
+        let mut r0 = SimRunner::new("r0", Liveness::Dead, SpawnBehavior::Deferred).holding(0, 0);
         let mut r1 = SimRunner::new("r1", Liveness::Dead, SpawnBehavior::Ok);
         let grace = orphan_grace_ms(GRACE_SECS);
 
@@ -2136,7 +2797,7 @@ mod tests {
     #[test]
     fn a_releaser_stays_out_of_the_race_for_one_ttl() {
         let mut coord = SimCoord::new();
-        let mut r0 = SimRunner::new("r0", Liveness::Dead, SpawnBehavior::Fails).holding(0, 0);
+        let mut r0 = SimRunner::new("r0", Liveness::Dead, SpawnBehavior::Deferred).holding(0, 0);
         coord.owners.insert(key(0), ("r0".into(), TTL_MS));
         // No backoff: a refusal that retries every tick.
         let grace = orphan_grace_ms(GRACE_SECS);
@@ -2638,14 +3299,14 @@ mod tests {
     }
 
     /// S7: the 2026-11-03 fleet — the holder's tab is dead and its spawns
-    /// fail; a peer runs a live unslotted tab. The peer is held quiet until the
+    /// are deferred; a peer runs a live unslotted tab. The peer is held quiet until the
     /// holder's grace passes, then ADOPTS the freed slot with its existing tab:
     /// no new spawn, no retire, nudges resume.
     #[test]
     fn the_2026_11_03_fleet_converges_without_a_new_spawn() {
         let mut coord = SimCoord::new();
         coord.owners.insert(key(0), ("r0".into(), TTL_MS));
-        let mut r0 = SimRunner::new("r0", Liveness::Dead, SpawnBehavior::Fails).holding(0, 0);
+        let mut r0 = SimRunner::new("r0", Liveness::Dead, SpawnBehavior::Deferred).holding(0, 0);
         let mut r1 = SimRunner::new("r1", Liveness::Live, SpawnBehavior::Ok);
         let grace = orphan_grace_ms(GRACE_SECS);
         let mut now = 0;
