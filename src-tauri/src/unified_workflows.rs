@@ -325,6 +325,19 @@ pub fn unified_workflow_to_create_request(w: &UnifiedWorkflow) -> CreateUnifiedW
     }
 }
 
+/// Canonical names of the [`UnifiedWorkflow`] fields `unified_workflows` has no
+/// column for. A row read back carries a constant there, so the value says
+/// nothing about the workflow and is never sent to web.
+pub const FIELDS_WITHOUT_A_COLUMN: [&str; 7] = [
+    "multiAgentMode",
+    "useWorktree",
+    "targetedErrorIds",
+    "maxFixAttempts",
+    "maxCiAutoResumes",
+    "securityProfile",
+    "autoCommitSubagents",
+];
+
 /// Request body for updating a unified workflow
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpdateUnifiedWorkflowRequest {

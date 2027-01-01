@@ -6,6 +6,7 @@
 //! - Getting a summary of what will be exported
 //! - Preview of what will be imported
 
+use crate::database::pg::workflows::WorkflowRestored;
 use crate::database::pg::{parse_workflow_id, PgDb};
 use crate::database::ImportResult;
 use serde::{Deserialize, Serialize};
@@ -523,118 +524,30 @@ pub async fn import_all_data_impl(
             // silent compatibility shim for this (project convention: prefer
             // a clear break over permanent cruft) — skip the item with an
             // actionable message; the rest of the batch still restores.
-            let id_uuid = match parse_workflow_id(id) {
-                Ok(u) => u,
-                Err(_) => {
-                    errors.push(format!(
-                        "Workflow {} ({}): pre-migration id, not restorable directly — \
-                         re-export from a current runner",
-                        id, name
-                    ));
-                    skipped += 1;
-                    continue;
-                }
-            };
+            if parse_workflow_id(id).is_err() {
+                errors.push(format!(
+                    "Workflow {} ({}): pre-migration id, not restorable directly — \
+                     re-export from a current runner",
+                    id, name
+                ));
+                skipped += 1;
+                continue;
+            }
 
-            let desc = item
-                .get("description")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let category = item
-                .get("category")
-                .and_then(|v| v.as_str())
-                .unwrap_or("general");
-            // These 5 columns are `jsonb` (migration
-            // `d7a3f1c8e024_realign_unified_workflows_to_model`): bind the
-            // parsed Value directly, not a stringified copy — tokio-postgres
-            // rejects a String bound against a jsonb parameter.
-            let tags = item
-                .get("tags")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([]));
-            let setup = item
-                .get("setup_steps")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([]));
-            let verif = item
-                .get("verification_steps")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([]));
-            let agentic = item
-                .get("agentic_steps")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([]));
-            let completion = item
-                .get("completion_steps")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([]));
-            let max_iters = item
-                .get("max_iterations")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(10);
-            // stages/model_overrides/constraint_overrides are jsonb with NO
-            // column DEFAULT (unlike tags/setup_steps/etc above) — omitting
-            // them here would leave a restored workflow with NULL where a
-            // freshly-created one gets '[]'/'{}'.
-            let stages = item
-                .get("stages")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!([]));
-            let model_ov = item
-                .get("model_overrides")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({}));
-            let constraint_ov = item
-                .get("constraint_overrides")
-                .cloned()
-                .unwrap_or_else(|| serde_json::json!({}));
-
-            let sql = if is_overwrite {
-                r#"INSERT INTO unified_workflows (id, name, description, category, tags, setup_steps, verification_steps, agentic_steps, completion_steps, max_iterations, stages, model_overrides, constraint_overrides)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-                   ON CONFLICT (id) DO UPDATE SET
-                     name = $2, description = $3, category = $4, tags = $5,
-                     setup_steps = $6, verification_steps = $7, agentic_steps = $8,
-                     completion_steps = $9, max_iterations = $10, stages = $11,
-                     model_overrides = $12, constraint_overrides = $13, updated_at = NOW()"#
-            } else {
-                r#"INSERT INTO unified_workflows (id, name, description, category, tags, setup_steps, verification_steps, agentic_steps, completion_steps, max_iterations, stages, model_overrides, constraint_overrides)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-                   ON CONFLICT (id) DO NOTHING"#
-            };
-
-            match pg_db.pool().get().await {
-                Ok(conn) => match conn
-                    .execute(
-                        sql,
-                        &[
-                            &id_uuid,
-                            &name,
-                            &desc,
-                            &category,
-                            &tags,
-                            &setup,
-                            &verif,
-                            &agentic,
-                            &completion,
-                            &max_iters,
-                            &stages,
-                            &model_ov,
-                            &constraint_ov,
-                        ],
-                    )
-                    .await
-                {
-                    Ok(n) => {
-                        if n > 0 {
-                            imported += 1;
-                        } else {
-                            skipped += 1;
-                        }
+            let mut value = item.clone();
+            crate::mcp::web_backend_workflows::normalize_workflow_json(&mut value);
+            let workflow: crate::unified_workflows::UnifiedWorkflow =
+                match serde_json::from_value(value) {
+                    Ok(workflow) => workflow,
+                    Err(e) => {
+                        errors.push(format!("Workflow {} ({}): {}", id, name, e));
+                        continue;
                     }
-                    Err(e) => errors.push(format!("Workflow {}: {}", id, e)),
-                },
-                Err(e) => errors.push(format!("PG pool: {}", e)),
+                };
+            match pg_db.restore_workflow(&workflow, is_overwrite).await {
+                Ok(WorkflowRestored::Written) => imported += 1,
+                Ok(WorkflowRestored::Skipped) => skipped += 1,
+                Err(e) => errors.push(format!("Workflow {}: {}", id, e)),
             }
         }
         total_imported += imported;
@@ -842,4 +755,106 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
             import_all_data,
         ])
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: &str = "11111111-1111-4111-8111-111111111111";
+    const MODIFIED: &str = "2026-01-02T03:04:05.678901+00:00";
+
+    fn backup_of(workflows: Vec<serde_json::Value>) -> ComprehensiveExport {
+        serde_json::from_value(serde_json::json!({
+            "manifest": {"version": "1", "created_at": "", "app_version": ""},
+            "summary": {}, "flows": [], "flow_executions": [], "checkpoints": [],
+            "learning_outcomes": [], "learning_patterns": [], "settings": [], "prompts": [],
+            "unified_workflows": workflows,
+            "verification_tests": [], "task_hooks": [], "scheduled_tasks": [],
+            "saved_api_requests": [], "configs": [],
+        }))
+        .unwrap()
+    }
+
+    async fn restore(db: &PgDb, workflows: Vec<serde_json::Value>, mode: &str) -> (usize, usize) {
+        let options = serde_json::from_value(serde_json::json!({"conflict_mode": mode})).unwrap();
+        let result = import_all_data_impl(db, backup_of(workflows), Some(options))
+            .await
+            .unwrap();
+        let workflows = &result.results["unified_workflows"];
+        assert_eq!(workflows.errors, Vec::<String>::new());
+        (workflows.imported, workflows.skipped)
+    }
+
+    /// What the export writes comes back whole, under both conflict modes.
+    #[tokio::test]
+    async fn backup_restore_keeps_steps_and_caps() {
+        let source = PgDb::new_for_test().await;
+        let request = serde_json::from_value(serde_json::json!({
+            "name": "exported",
+            "description": "d", "category": "c", "tags": ["t"],
+            "setup_steps": [{"type": "shell_command", "command": "echo one"}],
+            "verification_steps": [{"type": "check", "check_type": "lint"}],
+            "agentic_steps": [{"type": "prompt", "content": "go"}],
+            "completion_steps": [{"type": "shell_command", "command": "echo done"}],
+            "max_iterations": 3, "timeout_seconds": 60,
+            "provider": "claude", "model": "opus", "prompt_template": "p",
+            "stages": [{"id": "s", "name": "stage", "maxIterations": 2}],
+            "constraint_overrides": {"no-todo": false},
+            "stop_on_failure": true, "strict_cwd": true, "tool_tags": ["x"],
+        }))
+        .unwrap();
+        source
+            .create_unified_workflow_with_id(ID, &request, true)
+            .await
+            .unwrap();
+        source.toggle_favorite(ID).await.unwrap();
+        let mut exported = source.export_all_unified_workflows().await.unwrap();
+        exported[0]["modified_at"] = serde_json::json!(MODIFIED);
+        let content = |w: &crate::unified_workflows::UnifiedWorkflow| {
+            let mut v = serde_json::to_value(w).unwrap();
+            v.as_object_mut().unwrap().remove("modified_at");
+            v
+        };
+        let original = content(&source.get_unified_workflow(ID).await.unwrap().unwrap());
+        assert_eq!(original["maxIterations"], 3);
+        assert_eq!(original["setupSteps"][0]["command"], "echo one");
+
+        let db = PgDb::new_for_test().await;
+        assert_eq!(restore(&db, exported.clone(), "skip").await, (1, 0));
+        let restored = db.get_unified_workflow(ID).await.unwrap().unwrap();
+        assert_eq!(content(&restored), original);
+        assert_eq!(
+            chrono::DateTime::parse_from_rfc3339(&restored.updated_at).unwrap(),
+            chrono::DateTime::parse_from_rfc3339(MODIFIED).unwrap()
+        );
+        assert!(db.get_pending_workflow(ID).await.unwrap().is_none());
+
+        // Skip leaves a row that is already there; overwrite replaces it, an
+        // unsent edit included, and the result is itself an edit to send.
+        let rename = serde_json::from_value(serde_json::json!({"name": "edited since"})).unwrap();
+        db.update_unified_workflow(ID, &rename).await.unwrap();
+        assert_eq!(restore(&db, exported.clone(), "skip").await, (0, 1));
+        assert_eq!(
+            db.get_unified_workflow(ID).await.unwrap().unwrap().name,
+            "edited since"
+        );
+        assert_eq!(restore(&db, exported, "overwrite").await, (1, 0));
+        let overwritten = db.get_pending_workflow(ID).await.unwrap().unwrap();
+        assert_eq!(content(&overwritten), original);
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&overwritten.updated_at).unwrap()
+                > chrono::DateTime::parse_from_rfc3339(MODIFIED).unwrap()
+        );
+    }
+
+    /// A workflow without a cap has none after a restore, not a default of 10.
+    #[tokio::test]
+    async fn backup_restore_keeps_an_absent_cap_absent() {
+        let db = PgDb::new_for_test().await;
+        let item = serde_json::json!({"id": ID, "name": "n", "modified_at": MODIFIED});
+        assert_eq!(restore(&db, vec![item], "skip").await, (1, 0));
+        let restored = db.get_unified_workflow(ID).await.unwrap().unwrap();
+        assert_eq!(restored.max_iterations, None);
+    }
 }
