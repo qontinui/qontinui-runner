@@ -10,6 +10,7 @@ Single Responsibility: Handle GUI interaction and action execution
 - Handle accessibility-based targeting via AccessibilityCaptureService
 """
 
+import asyncio
 import contextlib
 import logging
 import time
@@ -18,9 +19,10 @@ from typing import Any
 
 from ai_prompt_executor import AIPromptExecutor
 from gemini_executor import GeminiExecutor
-from run_outcome import Run, current_run, note_problem
+from run_outcome import Run, current_run, current_work, note_problem
 from services.accessibility_capture_service import AccessibilityCaptureService
 from step_failure import Step, current_step, error_text, in_step, plain
+from step_threads import StepThreads
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +34,9 @@ try:
 except ImportError:
     QONTINUI_AVAILABLE = False
     logger.debug("Qontinui library not available")
+
+
+GIVEN_UP = "It took too long and was given up."
 
 
 def current_run_is_over() -> bool:
@@ -63,6 +68,7 @@ class GUIAutomation:
         images: dict,
         get_image_name_fn: Callable[[str], str | None],
         get_action_definition_fn: Callable[[str], Any],
+        step_threads: StepThreads,
         emit_named_event_fn: Callable[[str, dict], None] | None = None,
         no_action_executor_reason: str | None = None,
     ):
@@ -80,6 +86,7 @@ class GUIAutomation:
             images: Dictionary of loaded images
             get_image_name_fn: Function to get image name by ID
             get_action_definition_fn: Function to get action definition
+            step_threads: Threads the library's steps run on, kept when a configuration is loaded
             emit_named_event_fn: Function to emit the library executor's own events
             no_action_executor_reason: Why there is no action_executor, if there is none
         """
@@ -93,6 +100,7 @@ class GUIAutomation:
         self.images = images
         self.get_image_name = get_image_name_fn
         self.get_action_definition = get_action_definition_fn
+        self._step_threads = step_threads
         self.no_action_executor_reason = no_action_executor_reason
         # Whether workflows outside a run (a navigation) may go on. A run has its own say.
         self.is_running = False
@@ -176,8 +184,6 @@ class GUIAutomation:
             a11y_service = self._accessibility_service
             if a11y_service and a11y_service.is_connected():
                 try:
-                    import asyncio
-
                     # Capture a11y tree snapshot
                     loop = asyncio.get_event_loop()
                     if loop.is_running():
@@ -550,10 +556,10 @@ class GUIAutomation:
                                 step.note_error(fill_result.get("error"))
                 else:
                     # Normal action delegation to library
-                    success = await self.action_executor.execute_action(action)
+                    success = await self._carry_out_in_library(action)
             else:
                 # Normal action delegation to library
-                success = await self.action_executor.execute_action(action)
+                success = await self._carry_out_in_library(action)
 
             if action_type == "GO_TO_STATE" and not success:
                 state_names = config.get("stateNames", [])
@@ -612,6 +618,12 @@ class GUIAutomation:
             step.note_error(error_text(e))
             self.emit_log("error", f"Action failed with exception: {e}")
 
+        except asyncio.CancelledError:
+            success = False
+            if not current_run_is_over():
+                no_reason_given = GIVEN_UP
+            raise
+
         finally:
             if not success and current_run_is_over():
                 no_reason_given = no_reason_given or "The run ended before the step was done."
@@ -652,6 +664,12 @@ class GUIAutomation:
             self._emit_capture_for_action(action_type, success)
 
         return success
+
+    async def _carry_out_in_library(self, action: Any) -> bool:
+        """Have the library carry the step out, on a thread that is not the event loop's."""
+        return await self._step_threads.carry_out(
+            lambda: self.action_executor.execute_action(action), current_work()
+        )
 
     def _configurations_inside(self, config: Any) -> list[Any]:
         """A step's configuration, and those of the actions and workflows it names.
@@ -751,10 +769,11 @@ class GUIAutomation:
                     )
 
                     return success
-                except Exception as e:
+                except (Exception, asyncio.CancelledError) as e:
                     # End transition with failure
-                    self.execution_tree.end_transition(transition_id, success=False, error=str(e))
-                    self.emit_tree_event("transition_failed", trans_node, {"error": str(e)})
+                    why = GIVEN_UP if isinstance(e, asyncio.CancelledError) else str(e)
+                    self.execution_tree.end_transition(transition_id, success=False, error=why)
+                    self.emit_tree_event("transition_failed", trans_node, {"error": why})
                     raise
             else:
                 # No transition context - execute workflow normally
@@ -894,6 +913,11 @@ class GUIAutomation:
             self.execution_tree.end_workflow(actual_workflow_id, success=False, error=problem)
             self.emit_tree_event("workflow_failed", node, {"error": problem})
             success = False
+
+        except asyncio.CancelledError:
+            self.execution_tree.end_workflow(actual_workflow_id, success=False, error=GIVEN_UP)
+            self.emit_tree_event("workflow_failed", node, {"error": GIVEN_UP})
+            raise
 
         return success
 

@@ -18,6 +18,7 @@ import json
 import logging
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -284,6 +285,21 @@ class Bridge:
         self.library.steps[step_id] = blocker
         return blocker
 
+    def navigates(self, step_id: str, workflow_id: str) -> list[Message]:
+        """Have a step navigate as the library does: it calls the bridge, and waits.
+
+        Returns the answers the library got, filled in as they come.
+        """
+        answers: list[Message] = []
+
+        def through_a_transition() -> bool:
+            transition = {"transition_id": f"by-{step_id}", "transition_name": "Transition"}
+            answers.append(self.executor.execute_workflow(workflow_id, transition))
+            return bool(answers[-1]["success"])
+
+        self.library.steps[step_id] = through_a_transition
+        return answers
+
     def look(self, image: str, found: bool) -> None:
         """What the library reports when it has searched the screen for an image."""
         self.translator.on_match_attempted(
@@ -302,14 +318,26 @@ class Bridge:
         )
         return end["data"]
 
+    def wait_until(self, happened: Callable[[], bool], what: str) -> None:
+        """Wait for something the bridge sends no message about."""
+        deadline = time.monotonic() + PATIENCE_SECONDS
+        while not happened():
+            assert time.monotonic() < deadline, f"waited in vain for {what}"
+            time.sleep(0.005)
+
     def settle(self) -> None:
         """Wait until every run's threads have finished: nothing more can be announced."""
         for blocker in self._blockers:
             blocker.release.set()
-        loop_thread = self.executor._async_thread
-        for thread in set(threading.enumerate()) - self._threads_before - {loop_thread}:
+        # These two kinds stay: the loop's, and those that carry out one step after another.
+        step_threads = self.executor._step_threads
+        stay = {self.executor._async_thread, *step_threads.threads}
+        for thread in set(threading.enumerate()) - self._threads_before - stay:
+            if thread in step_threads.threads:
+                continue  # Made since
             thread.join(PATIENCE_SECONDS)
             assert not thread.is_alive(), f"{thread.name} did not finish"
+        self.wait_until(lambda: step_threads.all_free, "the last step to return")
 
     def only_end(self) -> Message:
         """The end of the one run there was, once nothing more can come."""

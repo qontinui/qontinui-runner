@@ -150,6 +150,8 @@ _normalize_sm_config
 _nothing_loaded
 _process_click_capture_internal
 _refusal
+_result_or_give_up
+_result_within
 _run_on_loop
 _run_workflow
 _send_candidates_to_web

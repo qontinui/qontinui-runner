@@ -27,7 +27,8 @@ import threading
 import time
 import traceback
 import uuid
-from concurrent.futures import Future
+from collections.abc import Callable, Coroutine
+from concurrent.futures import Future, wait
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -80,14 +81,17 @@ from executor_core import ExecutorCore  # noqa: E402
 from run_outcome import (  # noqa: E402
     DEFAULT_LIMIT_SECONDS,
     Run,
+    Work,
     belonging_to,
-    current_run,
-    outside_any_run,
+    by_itself,
+    current_work,
+    duration,
 )
 from services.ui_bridge_explorer_service import (  # noqa: E402  (lightweight, no ML stack)
     UIBridgeExplorerService,
 )
 from step_failure import current_step, error_text, plain  # noqa: E402
+from step_threads import StepThreads  # noqa: E402
 from training_export import TrainingExportCoordinator  # noqa: E402
 
 # isort: split
@@ -216,6 +220,10 @@ class QontinuiExecutor(
         self._load_error: str | None = None
         # What the step in progress gets to return in after a stop or the limit
         self.stop_grace_seconds = 10.0
+        # How long a workflow outside a run may take
+        self.workflow_limit_seconds = 600.0
+        # How long a single action may take
+        self.action_limit_seconds = 120.0
         self._is_paused = False
         self._pause_event = threading.Event()
         self._pause_event.set()  # Start in unpaused state (event is set = not waiting)
@@ -317,6 +325,8 @@ class QontinuiExecutor(
         # Runs in a background thread to allow run_coroutine_threadsafe()
         self._async_loop: Any = None
         self._async_thread: threading.Thread | None = None
+        # The library's steps block, so they run on threads of their own
+        self._step_threads = StepThreads()
 
         # EventTranslator for library callbacks (initialized if library available)
         if QONTINUI_AVAILABLE:
@@ -630,6 +640,7 @@ class QontinuiExecutor(
                 images=self.executor_core.images,
                 get_image_name_fn=self._get_image_name,
                 get_action_definition_fn=get_action_definition,
+                step_threads=self._step_threads,
                 emit_named_event_fn=self.event_manager.emit_named_event,
                 no_action_executor_reason=self.executor_core.action_executor_error,
             )
@@ -716,7 +727,9 @@ class QontinuiExecutor(
         """
         Execute a workflow.
 
-        This method is called by navigation system for transitions.
+        This method is called by navigation system for transitions, on the thread of the
+        step that navigates. It waits until the workflow is done: inside a run for as long
+        as the run is on, outside one for up to ``workflow_limit_seconds``.
 
         Args:
             workflow_id: ID of workflow to execute
@@ -731,14 +744,21 @@ class QontinuiExecutor(
         try:
             # Run async workflow in sync context. A thread that the library started on its
             # own does not say which run it belongs to; it can only be the one that is on.
-            future = self._run_on_loop(
-                current_run(default=self._run), workflow_id, transition_context
+            work = current_work(default=self._run)
+            workflow = self._run_on_loop(
+                work, lambda: self.gui_automation.execute_workflow(workflow_id, transition_context)
             )
-            success = future.result(timeout=600)  # 10 minute timeout for workflows
-            return {"success": success}
+            name = f"The workflow '{workflow_id}'"
+            if isinstance(work, Run):
+                while not work.over and not workflow.done():
+                    wait([workflow], timeout=0.5)
+                wait([workflow], timeout=self.stop_grace_seconds)
+                late = f"The run ended before the workflow '{workflow_id}' was done."
+                return {"success": self._result_or_give_up(workflow, late)}
+            return {"success": self._result_within(self.workflow_limit_seconds, workflow, name)}
         except Exception as e:
             self.event_manager.emit_log("error", f"Workflow execution failed: {e}")
-            return {"success": False, "error": str(e)}
+            return {"success": False, "error": error_text(e)}
 
     def start_execution(
         self,
@@ -923,7 +943,10 @@ class QontinuiExecutor(
         try:
             with belonging_to(run):
                 self._set_up(run)
-                run.work_done(succeeded=self._run_on_loop(run, run.workflow_id, None).result())
+                workflow = self._run_on_loop(
+                    run, lambda: self.gui_automation.execute_workflow(run.workflow_id)
+                )
+                run.work_done(succeeded=workflow.result())
         except Exception as e:
             self.event_manager.emit_log("error", f"Workflow execution error: {e}")
             self.event_manager.emit_log("debug", f"Traceback: {traceback.format_exc()}")
@@ -965,24 +988,39 @@ class QontinuiExecutor(
                 self.executor_core.state_executor.initialize()
 
     def _run_on_loop(
-        self, run: Run | None, workflow_id: str, transition_context: dict | None
+        self, work: Work | None, carry_out: Callable[[], Coroutine[Any, Any, bool]]
     ) -> "Future[bool]":
-        """Carry a workflow out on the async loop, as part of ``run``.
+        """Carry something out on the async loop, as a part of ``work``.
 
-        The run has not returned while the workflow is at work, also when nobody waits for
-        it any more.
+        ``work`` has not returned while this is at work, also when nobody waits for it
+        any more.
         """
         import asyncio
 
+        async def counted() -> bool:
+            if work is not None:
+                work.begin_work()
+            try:
+                return await carry_out()
+            finally:
+                if work is not None:
+                    work.end_work()
+
         loop = self._get_or_create_async_loop()
-        with belonging_to(run):
-            future = asyncio.run_coroutine_threadsafe(
-                self.gui_automation.execute_workflow(workflow_id, transition_context), loop
-            )
-        if run is not None:
-            run.begin_work()
-            future.add_done_callback(lambda _: run.end_work())
-        return future
+        with belonging_to(work):
+            return asyncio.run_coroutine_threadsafe(counted(), loop)
+
+    @classmethod
+    def _result_within(cls, seconds: float, asked: "Future[bool]", name: str) -> bool:
+        wait([asked], timeout=seconds)
+        return cls._result_or_give_up(asked, f"{name} was not done after {duration(seconds)}.")
+
+    @staticmethod
+    def _result_or_give_up(asked: "Future[bool]", too_late: str) -> bool:
+        """The result, or, if there is none yet, see to it that nothing more is started."""
+        if asked.cancel():
+            raise TimeoutError(too_late)
+        return asked.result()
 
     def _end_run(self, run: Run) -> None:
         """Announce the end of the run and let the next one start, in one go."""
@@ -1065,7 +1103,7 @@ class QontinuiExecutor(
 
         Not part of a run, also while one is on: its steps are not the run's.
         """
-        with outside_any_run():
+        with by_itself(Work("navigation")):
             return self._navigate_to_state(target_state_id)
 
     def _navigate_to_state(self, target_state_id: str) -> dict[str, Any]:
@@ -1252,19 +1290,19 @@ class QontinuiExecutor(
         }
 
         try:
-            import asyncio
-
             # Set monitor if provided
             if self.executor_core.state_executor and monitor_index is not None:
                 self.executor_core.state_executor.set_monitor(monitor_index)
 
             # Execute the action (async method called from sync context)
-            loop = self._get_or_create_async_loop()
-            with outside_any_run():
-                future = asyncio.run_coroutine_threadsafe(
-                    self.gui_automation.execute_action(action_data), loop
+            alone = Work("single action")
+            with by_itself(alone):
+                action = self._run_on_loop(
+                    alone, lambda: self.gui_automation.execute_action(action_data)
                 )
-            success = future.result(timeout=120)  # 2 minute timeout for single actions
+            success = self._result_within(
+                self.action_limit_seconds, action, f"{action_type} on {image_id}"
+            )
 
             self.event_manager.emit_log(
                 "info" if success else "warning",
@@ -1277,7 +1315,7 @@ class QontinuiExecutor(
                 "image_id": image_id,
             }
         except Exception as e:
-            error_msg = str(e)
+            error_msg = error_text(e)
             self.event_manager.emit_log(
                 "error",
                 f"[EXECUTE_ACTION] Error executing {action_type} on {image_id}: {error_msg}",

@@ -4,7 +4,7 @@ A ``Run`` collects what its end will say: whether a stop was asked for, whether 
 was reached, how many steps have ended and which failed first. ``outcome`` turns that into
 a status and a reason. Nothing here emits an event or carries out a step.
 
-Which run the running code belongs to travels in a context variable, because several
+What the running code belongs to travels in a context variable, because several
 threads take part: ``asyncio.run_coroutine_threadsafe`` and ``asyncio.to_thread`` both hand
 the caller's context on.
 """
@@ -35,7 +35,42 @@ class Outcome(NamedTuple):
     reason: str | None
 
 
-class Run:
+class Work:
+    """What was asked for by one command, and whether all of it has returned.
+
+    Whoever does a part of it in another thread or on the event loop counts itself in
+    (``begin_work``) and out (``end_work``). A future cannot say this: once cancelled it
+    is done, while the library is still inside the step.
+    """
+
+    def __init__(self, kind: str) -> None:
+        self.kind = kind  # As a sentence names it: "run", "navigation"
+        self.lock = threading.RLock()
+        self._at_work = 0  # threads and coroutines that have not returned yet
+        self._returned = threading.Event()
+        self._returned.set()
+
+    def begin_work(self) -> None:
+        with self.lock:
+            self._at_work += 1
+            self._returned.clear()
+
+    def end_work(self) -> None:
+        with self.lock:
+            self._at_work -= 1
+            if self._at_work == 0:
+                self._returned.set()
+
+    @property
+    def returned(self) -> bool:
+        """Nothing of it is still at work."""
+        return self._returned.is_set()
+
+    def wait_returned(self, seconds: float) -> None:
+        self._returned.wait(seconds)
+
+
+class Run(Work):
     """One run, shared by the threads that take part in it.
 
     ``lock`` also covers sending the event that ends a step and the event that ends the
@@ -49,12 +84,12 @@ class Run:
         limit_seconds: float = DEFAULT_LIMIT_SECONDS,
         initial_state_ids: list[str] | None = None,
     ) -> None:
+        super().__init__("run")
         self.number = number
         self.workflow_id = workflow_id
         self.limit_seconds = limit_seconds
         self.initial_state_ids = initial_state_ids
         self.started_at = time.time()
-        self.lock = threading.RLock()
         self.steps_ended = 0
         self.steps_carried_out = 0
         self.first_failure: StepFailure | None = None
@@ -63,9 +98,6 @@ class Run:
         self._deadline = time.monotonic() + limit_seconds
         self._over: _Over | None = None
         self._over_event = threading.Event()
-        self._at_work = 0  # threads and coroutines that have not returned yet
-        self._returned = threading.Event()
-        self._returned.set()
 
     # -- what ends it -------------------------------------------------------
 
@@ -101,27 +133,6 @@ class Run:
 
     def pause_between_steps(self, seconds: float) -> None:
         self._over_event.wait(seconds)
-
-    # -- what still works for it ----------------------------------------------
-
-    def begin_work(self) -> None:
-        with self.lock:
-            self._at_work += 1
-            self._returned.clear()
-
-    def end_work(self) -> None:
-        with self.lock:
-            self._at_work -= 1
-            if self._at_work == 0:
-                self._returned.set()
-
-    @property
-    def returned(self) -> bool:
-        """Nothing of the run is still at work."""
-        return self._returned.is_set()
-
-    def wait_returned(self, seconds: float) -> None:
-        self._returned.wait(seconds)
 
     # -- what it did ----------------------------------------------------------
 
@@ -193,29 +204,35 @@ class _Nowhere(Enum):
     UNSET = "unset"
 
 
-_run: ContextVar[Run | None | _Nowhere] = ContextVar("run", default=_Nowhere.UNSET)
+_work: ContextVar[Work | None | _Nowhere] = ContextVar("work", default=_Nowhere.UNSET)
+
+
+def current_work(default: Work | None = None) -> Work | None:
+    """What the running code is a part of; ``default`` where nothing says."""
+    work = _work.get()
+    return default if isinstance(work, _Nowhere) else work
 
 
 def current_run(default: Run | None = None) -> Run | None:
-    """The run the running code belongs to; ``default`` where nothing says."""
-    run = _run.get()
-    return default if isinstance(run, _Nowhere) else run
+    """The run the running code belongs to, if any; ``default`` where nothing says."""
+    work = current_work(default)
+    return work if isinstance(work, Run) else None
 
 
 @contextmanager
-def belonging_to(run: Run | None) -> Iterator[None]:
-    """Everything done here belongs to ``run``; to no run at all if it is ``None``."""
-    token = _run.set(run)
+def belonging_to(work: Work | None) -> Iterator[None]:
+    """Everything done here is a part of ``work``."""
+    token = _work.set(work)
     try:
         yield
     finally:
-        _run.reset(token)
+        _work.reset(token)
 
 
 @contextmanager
-def outside_any_run() -> Iterator[None]:
-    """For what the runner asks for on its own, also while a run is on."""
-    with belonging_to(None), no_step():
+def by_itself(work: Work) -> Iterator[None]:
+    """For what the runner asks for on its own: no part of a run, nor of a step."""
+    with belonging_to(work), no_step():
         yield
 
 
