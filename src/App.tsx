@@ -722,6 +722,11 @@ function AppContent() {
               backgroundActivities={backgroundActivities}
             />
 
+            {/* This machine's OS is degraded (kernel token / pool leak, slow process
+              creation) — shown after `osHealth.verdict = breach` has held 10 min.
+              In the layout flow, so it pushes the page down and covers nothing. */}
+            <OsHealthBanner showToast={showToast} />
+
             <div className="flex flex-1 overflow-hidden">
               <Sidebar
                 activeTab={activeTab}
@@ -960,9 +965,6 @@ function AppContent() {
             {/* The live "Start anyway" grant, if any — its countdown and Revoke.
               An override the operator cannot see is a surprise. */}
             <ResourceGuardGrantBanner />
-            {/* This machine's OS is degraded (kernel token / pool leak, slow process
-              creation) — shown after `osHealth.verdict = breach` has held 10 min. */}
-            <OsHealthBanner />
             {/* Surfaces incoming cross-machine session handoffs as toasts.
               Listens for `session-event` with kind=handoff_request — PR #258. */}
             <IncomingHandoffToastBridge />

@@ -19,6 +19,7 @@
 
 import { useEffect, useState } from "react";
 import { ShieldOff } from "lucide-react";
+import { belowOsHealthBanner } from "@/lib/belowOsHealthBanner";
 import { revokeResourceGuardGrant, useResourceGuardGrants } from "@/lib/resourceGuard";
 import { grantAnnouncement, grantBannerText } from "@/lib/resourceGuardCopy";
 
@@ -43,7 +44,10 @@ export function ResourceGuardGrantBanner() {
   if (grants.length === 0) return null;
 
   return (
-    <div className="fixed top-3 left-1/2 -translate-x-1/2 z-40 flex flex-col gap-2">
+    <div
+      className="fixed left-1/2 -translate-x-1/2 z-40 flex flex-col gap-2"
+      style={{ top: belowOsHealthBanner(12) }}
+    >
       {grants.map((grant) => (
         // The visible row is not a live region: its countdown changes every
         // second, and a polite region would read it aloud every second. The

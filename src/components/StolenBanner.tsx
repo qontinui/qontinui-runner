@@ -14,6 +14,7 @@
 
 import { useEffect, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { belowOsHealthBanner } from "@/lib/belowOsHealthBanner";
 
 interface StolenEvent {
   kind: string;
@@ -129,7 +130,7 @@ export function StolenBanner() {
 
 const containerStyle: React.CSSProperties = {
   position: "fixed",
-  top: 16,
+  top: belowOsHealthBanner(16),
   right: 16,
   zIndex: 9998,
   display: "flex",
