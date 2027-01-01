@@ -12,3 +12,4 @@
 2027-01-01T17:04:42Z	gates	1							close_gate=a0a07e2c-b5df-491f-b2a6-3904487f4b17 backstop_gate=10818dec-8b8d-4f39-8e12-a53e7a4b4ba8 pr_gate=none
 2027-01-01T23:13:34Z	gates	1							close_gate=18fb1267-cffb-49f0-9353-4d50bab828c7 backstop_gate=475067d8-e4fb-4958-8894-0e6c9abd4cb3 pr_gate=none
 2027-01-01T23:20:23Z	acquire	1	2026-12-31-two-readers-of-required-check-state-still-say-more-than-coord-knows					774d042a96cc7358de2c6cd94a4d7bf9b8be2f92	session=7d9f0155-c14a-44b1-8ae7-7f2a756730cf device=bcf4751a worktree=/data/qontinui/agent-worktrees/01a2d026-787e-7a91-8f58-42d80bc633d0/qontinui-runner
+2027-01-01T23:21:45Z	evict	1	2026-12-31-two-readers-of-required-check-state-still-say-more-than-coord-knows	774d042a96cc7358de2c6cd94a4d7bf9b8be2f92				774d042a96cc7358de2c6cd94a4d7bf9b8be2f92	ref= evicted_session=7d9f0155-c14a-44b1-8ae7-7f2a756730cf left_on=none device=bcf4751a worktree=/data/qontinui/agent-worktrees/01a2d026-787e-7a91-8f58-42d80bc633d0/qontinui-runner
