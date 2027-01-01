@@ -39,9 +39,9 @@
 //!     corresponding materialized script. **`permissions.allow` rides this same
 //!     carrier** (it pre-approves `mcp__coord-mcp`), which is why the file is
 //!     built structurally rather than by text surgery — see [`build_settings`].
-//!     The `Stop` key is registered ONLY when the continuation flag is armed
+//!     The `Stop` COMMAND is registered ONLY when the continuation flag is armed
 //!     (see [`StopHookRegistration`]); a dark session gets the `-nostop` file,
-//!     which has no `Stop` key at all, so Claude never spawns `bash` for it once
+//!     which has no `Stop` command, so Claude never spawns `bash` for it once
 //!     per assistant turn. The two variants use DISTINCT FILENAMES because the
 //!     hook dir is machine-global — see [`session_restore_dir`].
 //!
@@ -878,7 +878,7 @@ const HOOK_SCRIPT: &str = include_str!("../../resources/session-restore/claude_s
 /// The script is materialized UNCONDITIONALLY (so [`hook_files`] stays
 /// variant-independent), but its REGISTRATION in the delivered settings is
 /// gated on the flag — see [`StopHookRegistration`]. A dark session therefore
-/// gets no `Stop` key at all rather than a registered hook whose script exits
+/// gets no `Stop` command at all rather than a registered hook whose script exits
 /// immediately: the script-level early exit still cost one `bash` spawn per
 /// assistant turn, which is exactly what the gating removes.
 const STOP_HOOK_SCRIPT: &str = include_str!("../../resources/session-restore/claude_stop_hook.sh");
@@ -1112,14 +1112,15 @@ const PERMISSION_REQUEST_HOOK_SCRIPT_PLACEHOLDER: &str = "@@PERMISSION_REQUEST_H
 /// Whether the delivered settings registers the `Stop` continuation hook.
 ///
 /// The Stop-hook SCRIPT is always materialized; this decides only whether the
-/// settings file carries a `hooks.Stop` key. Claude Code spawns `bash` once per
+/// settings file carries the `hooks.Stop` command. Claude Code spawns `bash` once per
 /// assistant turn for every registered `Stop` hook — even one that exits
-/// immediately — so a dark session must not register it at all.
+/// immediately — so a dark session must not register it at all. The lifecycle
+/// http `Stop` hook spawns no `bash` and is in both variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StopHookRegistration {
-    /// The flag is armed (`observe`/`on`) — register `hooks.Stop`.
+    /// The flag is armed (`observe`/`on`) — register the `hooks.Stop` command.
     Registered,
-    /// The flag is dark (`off`, unset, empty or unknown) — omit `hooks.Stop`.
+    /// The flag is dark (`off`, unset, empty or unknown) — omit that command.
     Omitted,
 }
 
