@@ -27,8 +27,9 @@
 //!    repo's primary tree (resolved by `QONTINUI_ROOT/<repo>`).
 //! 3. Spawn `claude` CLI as a tokio child in the first worktree.
 //!    Pipe initial_prompt into stdin; capture stdout+stderr line-by-line.
-//! 4. Append each line to a per-agent log file AND POST to
-//!    `/agents/:agent_id/log` (Phase 5 endpoint).
+//! 4. Append each line to a per-agent log file and, while its tenant's egress
+//!    switches let it leave, POST it to `/agents/:agent_id/log` (Phase 5
+//!    endpoint).
 //! 5. Heartbeat the claim every 30s via `/claims/heartbeat`.
 //! 6. `spawn-complete` once the child has started; on subprocess exit, POST
 //!    `spawn-failed` (non-zero, stopped, blocked) or `spawn-exited` (clean
@@ -45,23 +46,22 @@
 //!
 //! - WS disconnects: reconnect with capped exponential backoff
 //!   (2s → 60s). The loop never panics; failures `warn!` and retry.
-//! - Coord unreachable on log/lifecycle POST: queue locally to a per-
-//!   agent file and flush on the next successful POST. The runner
-//!   doesn't block on coord ingest.
+//! - Coord gives a log line no answer, or a 5xx: the line waits in memory and
+//!   is offered again every 5s, and a last time as the run ends. A line coord
+//!   refuses (any 4xx, also a 404) is dropped and counted. The runner doesn't
+//!   block on coord ingest.
 //! - `claude` binary not on PATH: log + POST `spawn-failed` with a
 //!   clear reason; do not restart.
 //!
 //! ## Phase-5 coordination
 //!
-//! `/agents/:id/log` is owned by Wave 1 Agent D (Phase 5). If their
-//! endpoint isn't live yet, POSTs return 404 and the local queue grows
-//! until flush succeeds. The local file is the source of truth; coord
-//! ingest is the streaming surface.
+//! `/agents/:id/log` is owned by Wave 1 Agent D (Phase 5). The local file is
+//! the source of truth; coord ingest is the streaming surface.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14456,8 +14456,11 @@ async fn run_continuation_headless(
             crate::session::run_record_emitter::agentic_headless_start(
                 &run_key, run_facts, run_tenant,
             );
+            // No tenant: no agent token names one here, and `run_tenant` may be
+            // only the machine's default. The output stays in the local log.
             let exit = pump_subprocess(
                 agent_id,
+                None,
                 &mut child,
                 log_path.as_deref(),
                 Some(&preconditions),
@@ -15411,6 +15414,9 @@ async fn run_agent_subprocess(
     } else {
         crate::session::run_record_emitter::headless_run_tenant(&primary_wt).await
     };
+    // The tenant whose switches judge the agent's output: the one its own token
+    // names, as for its code mirror.
+    let output_tenant = crate::auth::jwt_tenant_claim(&credential.token);
 
     loop {
         // Stop requested during a restart back-off (or before the first spawn):
@@ -15565,6 +15571,7 @@ async fn run_agent_subprocess(
                     _ = stop.cancelled() => {}
                     e = pump_subprocess(
                         payload.agent_id,
+                        output_tenant,
                         &mut child,
                         log_path.as_deref(),
                         Some(&preconditions),
@@ -17168,9 +17175,53 @@ pub(crate) async fn spawn_claude_child(
     Ok((child, preconditions))
 }
 
+/// The output of one run of a headless agent on its way to coord, held by the
+/// run's pump, by the two tasks that read its streams, and by the flusher while
+/// it flushes. An operator's stop ends the pump first. The last holder logs how
+/// many lines coord refused.
+struct OutputForwarder {
+    agent_id: uuid::Uuid,
+    /// The tenant the agent works for. Its switches judge the output
+    /// ([`output_may_leave`]).
+    tenant: Option<uuid::Uuid>,
+    /// Lines that wait to be offered again.
+    queue: Mutex<VecDeque<LogLine>>,
+    /// How many lines coord refused.
+    refused: AtomicUsize,
+}
+
+impl OutputForwarder {
+    fn new(agent_id: uuid::Uuid, tenant: Option<uuid::Uuid>) -> Arc<Self> {
+        Arc::new(Self {
+            agent_id,
+            tenant,
+            queue: Mutex::default(),
+            refused: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl Drop for OutputForwarder {
+    fn drop(&mut self) {
+        let refused = self.refused.load(Ordering::Relaxed);
+        if refused > 0 {
+            warn!(
+                "agent_runtime: agent_id={}: coord refused {refused} line(s) of this run's output",
+                self.agent_id
+            );
+        }
+    }
+}
+
 /// Pump stdout + stderr to the per-agent log file AND POST each line to
 /// `/agents/:agent_id/log` (Phase 5 endpoint). Returns the child's exit
 /// code on clean exit; Err on pump failure.
+///
+/// The file gets every line as it came. A line is posted only while the
+/// switches of `tenant`, the one the agent works for, let it leave
+/// ([`output_may_leave`]), and after `redact_secrets`. With no tenant none is
+/// posted. How many lines coord refused is logged as the run ends
+/// ([`OutputForwarder`]).
 ///
 /// `preconditions` arms the **stall watch**: this is the one place a child's
 /// first output is observable, so it is where "produced no output within a
@@ -17179,10 +17230,17 @@ pub(crate) async fn spawn_claude_child(
 /// caller has no verdicts to attribute a stall to.
 async fn pump_subprocess(
     agent_id: uuid::Uuid,
+    tenant: Option<uuid::Uuid>,
     child: &mut Child,
     log_path: Option<&Path>,
     preconditions: Option<&SpawnPreconditions>,
 ) -> anyhow::Result<i64> {
+    if tenant.is_none() {
+        info!(
+            "agent_runtime: agent_id={agent_id}: no agent token names its tenant, so its output \
+             stays in the local log"
+        );
+    }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
@@ -17219,55 +17277,55 @@ async fn pump_subprocess(
             .map(|f| Arc::new(Mutex::new(f)))
     });
 
-    // Shared queue for log-forwarder retry on coord failure.
-    let queue: Arc<Mutex<VecDeque<LogLine>>> = Arc::new(Mutex::new(VecDeque::new()));
+    // Carries the queue for log-forwarder retry on coord failure.
+    let output = OutputForwarder::new(agent_id, tenant);
 
-    let q_out = queue.clone();
+    let fwd_out = output.clone();
     let f_out = log_file.clone();
     let seen_out = saw_output.clone();
     let out_task = tokio::spawn(async move {
         if let Some(stream) = stdout {
-            forward_stream("stdout", stream, agent_id, q_out, f_out, seen_out).await;
+            forward_stream("stdout", stream, fwd_out, f_out, seen_out).await;
         }
     });
 
-    let q_err = queue.clone();
+    let fwd_err = output.clone();
     let f_err = log_file.clone();
     let seen_err = saw_output.clone();
     let err_task = tokio::spawn(async move {
         if let Some(stream) = stderr {
-            forward_stream("stderr", stream, agent_id, q_err, f_err, seen_err).await;
+            forward_stream("stderr", stream, fwd_err, f_err, seen_err).await;
         }
     });
 
-    // Periodic flusher: every 5s, drain the queue to coord.
-    let q_flush = queue.clone();
-    let flush_task = tokio::spawn(async move {
+    // Periodic flusher: every 5s, drain the queue to coord. It does not keep
+    // the output alive, so it ends by itself after the run, also after a stop.
+    let fwd_flush = Arc::downgrade(&output);
+    tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            flush_log_queue(agent_id, &q_flush).await;
+            let Some(output) = fwd_flush.upgrade() else {
+                return;
+            };
+            flush_log_queue(&output).await;
         }
     });
 
     let status = child.wait().await?;
     let _ = out_task.await;
     let _ = err_task.await;
-    flush_task.abort();
     // The watch is a timer, not a supervisor: once the child is gone there is
     // nothing left to be stalled about, whether or not the window had expired.
     if let Some(t) = stall_task {
         t.abort();
     }
-    // One final flush after the child exits.
-    flush_log_queue(agent_id, &queue).await;
     Ok(status.code().map(|c| c as i64).unwrap_or(-1))
 }
 
 async fn forward_stream<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     stream_name: &'static str,
     reader: R,
-    agent_id: uuid::Uuid,
-    queue: Arc<Mutex<VecDeque<LogLine>>>,
+    output: Arc<OutputForwarder>,
     log_file: Option<Arc<Mutex<std::fs::File>>>,
     saw_output: Arc<AtomicBool>,
 ) {
@@ -17277,9 +17335,10 @@ async fn forward_stream<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
         // block, so a child that spoke is never reported silent because its log
         // forwarding was slow.
         saw_output.store(true, Ordering::Relaxed);
+        let masked = crate::session::redact::redact_secrets(line.as_bytes());
         let log = LogLine {
             stream: stream_name.to_string(),
-            line: line.clone(),
+            line: String::from_utf8_lossy(&masked).into_owned(),
             at: chrono::Utc::now(),
         };
         // Append to local log file (best-effort).
@@ -17289,20 +17348,23 @@ async fn forward_stream<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
             let _ = writeln!(&mut *guard, "[{stream_name}] {line}");
         }
         // Try-immediate POST to coord; on failure, enqueue.
-        if !post_log_line(agent_id, &log).await {
-            let mut q = queue.lock().await;
+        if !post_log_line(&output, &log).await {
+            let mut q = output.queue.lock().await;
             if q.len() >= LOG_FLUSH_QUEUE_CAP {
                 q.pop_front();
             }
             q.push_back(log);
         }
     }
+    // One final flush as the stream ends. The pump cannot make it: an
+    // operator's stop ends the pump first.
+    flush_log_queue(&output).await;
 }
 
-async fn flush_log_queue(agent_id: uuid::Uuid, queue: &Arc<Mutex<VecDeque<LogLine>>>) {
-    let mut q = queue.lock().await;
+async fn flush_log_queue(output: &OutputForwarder) {
+    let mut q = output.queue.lock().await;
     while let Some(log) = q.pop_front() {
-        if !post_log_line(agent_id, &log).await {
+        if !post_log_line(output, &log).await {
             // Put it back at the head and stop trying for this flush.
             q.push_front(log);
             return;
@@ -17310,22 +17372,49 @@ async fn flush_log_queue(agent_id: uuid::Uuid, queue: &Arc<Mutex<VecDeque<LogLin
     }
 }
 
-async fn post_log_line(agent_id: uuid::Uuid, line: &LogLine) -> bool {
+/// Whether the output of an agent that works for `tenant` may leave now. Two of
+/// that tenant's switches and the user's own toggle decide: the words are the
+/// agent's own, as in a transcript, and they go out live, as a terminal's do.
+/// With no tenant there is no switch to ask, and nothing leaves.
+fn output_may_leave(tenant: Option<uuid::Uuid>) -> bool {
+    use crate::egress::{self, Flow, SessionScope};
+    tenant.map(SessionScope::Tenant).is_some_and(|scope| {
+        egress::permit_or_count_session(Flow::TerminalStream, scope)
+            // The gate asks this switch too, but counts no refusal.
+            && egress::permit_or_count_session(Flow::TranscriptSync, scope)
+            && egress::transcript_sync_gate_session(scope).is_open()
+    })
+}
+
+/// Send one line to coord, if it may leave now. `true` when the line is
+/// settled: coord took it or refused it, or it may not leave. A refused line is
+/// counted and dropped, because offered again it would only be refused again.
+/// `false` when it is to be tried again: coord gave no answer, or a 5xx.
+async fn post_log_line(output: &OutputForwarder, line: &LogLine) -> bool {
+    if !output_may_leave(output.tenant) {
+        return true;
+    }
     let Some(base) = connected_coord_base() else {
         return false;
     };
-    let url = format!("{base}/agents/{agent_id}/log");
+    let url = format!("{base}/agents/{}/log", output.agent_id);
     let Some(client) = crate::coord_http::coord_client() else {
         return false;
     };
-    // coord-tenant-scope(session-noop): agent_id is the fn's first parameter, but coord's agent_logs::post_log takes NO auth extractor and resolves the tenant with resolve_tenant_from_agent_id (SELECT tenant_id FROM coord.agent_worktrees WHERE agent_id=$1). The bearer is never read, so no slot choice can move this row -- its correctness is entirely downstream of the /agents/allocate body, which Phase 5 now populates. Terminal.
+    // coord-tenant-scope(session-noop): agent_id sits in the path, and coord's agent_logs::post_log resolves the tenant from it with resolve_tenant_from_agent_id (SELECT tenant_id FROM coord.agent_worktrees WHERE agent_id=$1). It reads the bearer to record who wrote a line, not to choose the tenant, so no slot choice can move this row -- its correctness is entirely downstream of the /agents/allocate body, which Phase 5 now populates. Terminal.
     match crate::auth::attach_device_auth(client.post(&url))
         .timeout(Duration::from_secs(3))
         .json(line)
         .send()
         .await
     {
-        Ok(resp) => resp.status().is_success(),
+        Ok(resp) if resp.status().is_server_error() => false,
+        Ok(resp) => {
+            if !resp.status().is_success() {
+                output.refused.fetch_add(1, Ordering::Relaxed);
+            }
+            true
+        }
         Err(_) => false,
     }
 }
@@ -24260,7 +24349,7 @@ mod tests {
             c.spawn().unwrap()
         };
         let agent_id = uuid::Uuid::now_v7();
-        let exit = pump_subprocess(agent_id, &mut child, None, None)
+        let exit = pump_subprocess(agent_id, None, &mut child, None, None)
             .await
             .unwrap();
         assert_eq!(exit, 0);
@@ -24298,7 +24387,7 @@ mod tests {
 
         let tmp_s = tmp.to_string_lossy().into_owned();
         let pre = SpawnPreconditions::evaluate(&tmp_s, None, Some(tmp_s.as_str()), "test");
-        let exit = pump_subprocess(uuid::Uuid::now_v7(), &mut child, None, Some(&pre))
+        let exit = pump_subprocess(uuid::Uuid::now_v7(), None, &mut child, None, Some(&pre))
             .await
             .unwrap();
         assert_eq!(
@@ -32768,6 +32857,8 @@ mod gateway_spawn_refusal_tests {
 /// continuation's gateway refusal, driven end to end through the remover.
 #[cfg(test)]
 mod headless_refusal_tests;
+#[cfg(test)]
+mod output_egress_tests;
 #[cfg(test)]
 mod pre_claim_readiness_tests;
 

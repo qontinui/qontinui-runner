@@ -18,7 +18,8 @@
 //! The relay's AI-session channels ride `TerminalStream`, not `TranscriptSync`:
 //! they are a LIVE view of a session streamed to the web/mobile console (the
 //! same audience and transport as a terminal pane), not the durable transcript
-//! archive transcript sync writes to coord.
+//! archive transcript sync writes to coord. A headless agent's output needs both
+//! switches.
 //!
 //! Each flow is one coord fleet-policy domain with levels `on` | `off`, tenant
 //! band, ON by default (C4). The domain list is VENDORED here as
@@ -120,6 +121,10 @@
 //!   an `http_request` read of `/processes/{id}/output` (a process id names no
 //!   session), and the SOURCE side of remote attach (the terminal lives on
 //!   another device);
+//! - a headless agent's output (`agent_runtime::post_log_line`) needs both the
+//!   terminal-stream and the transcript switch, asked for each line in the
+//!   tenant the agent's own token names. An agent without a token, which is a
+//!   headless gate continuation, sends none;
 //! - the relay's `ui-error` / `recent-crash` forwards are telemetry,
 //!   device-wide, in the default scope;
 //! - telemetry, the update check and the skill mirror are device-wide and ask
@@ -137,7 +142,8 @@
 //! - terminal stream: `session::output_pipe::flush`, the drain, the relay's
 //!   `terminal_*` / `chat_get_output` handlers and its `terminal-output` /
 //!   `ai-output` / `session-state` forwards,
-//!   `mcp::remote_terminal::gate_remote_frame` and `RemoteAttachClient`;
+//!   `mcp::remote_terminal::gate_remote_frame`, `RemoteAttachClient` and
+//!   `agent_runtime::post_log_line`, which asks transcript sync too;
 //! - code mirror: `agent_pusher::push_one`, and the relay's `http_request`
 //!   reads of repo / worktree content (`/files/read`, `/files/browse`,
 //!   `/worktrees/diff`) in the tenant of the session working in that path's
@@ -2871,6 +2877,19 @@ mod tests {
                 "permit_or_count_for(crate::egress::Flow::CodeMirror, crate::auth::jwt_tenant_claim(token),"
             )),
             "the code mirror asks in the agent token's tenant"
+        );
+        let runtime = squash(include_str!("agent_runtime.rs"));
+        assert!(
+            runtime.contains(&squash(
+                "let output_tenant = crate::auth::jwt_tenant_claim(&credential.token);"
+            )) && runtime.contains(&squash("pump_subprocess(payload.agent_id, output_tenant,")),
+            "a dispatched agent's output is judged in its token's tenant"
+        );
+        assert!(
+            runtime.contains(&squash(
+                "pump_subprocess(agent_id, None, &mut child, log_path.as_deref(),"
+            )),
+            "a headless gate continuation has no token to name its tenant: its output stays here"
         );
     }
 
