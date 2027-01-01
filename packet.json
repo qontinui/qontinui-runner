@@ -1,7 +1,7 @@
 {
  "schema": "lane-resolution-packet/1",
  "signed": [
-  "code-reviewer subagent started by session c0cac16d-7d31-4635-8021-d712096d85c2",
+  "code-reviewer subagent of session eab62602-6d9d-44c6-847b-7fa64e28f448 (fresh context)",
   "code-reviewer"
  ],
  "repo": "qontinui/qontinui-runner",

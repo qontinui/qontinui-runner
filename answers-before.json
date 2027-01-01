@@ -1,6 +1,6 @@
 {
  "schema": "lane-resolution-answers/1",
- "reviewer": "code-reviewer subagent started by session c0cac16d-7d31-4635-8021-d712096d85c2",
+ "reviewer": "code-reviewer subagent of session eab62602-6d9d-44c6-847b-7fa64e28f448 (fresh context)",
  "arm": "code-reviewer",
  "answers": {
   "c8b4bd0dbc8a10ed": {
@@ -17,7 +17,7 @@
    "lane_needs": "The notice tells three outcomes apart: nothing was found, the conversation is with the new process, or it goes in with the operator's next message.",
    "landed_kept": "yes",
    "lane_kept": "yes",
-   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (up to commit 6 it stands in session.rs; none of the 18 combinations of conversation, cause and unsent messages makes the text of this commit claim falsely)"
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (up to commit 6 it stands in session.rs; read, not run: it asks for the texts of this match)"
   },
   "81e9b227bddde278": {
    "verdict": "accept",
@@ -41,7 +41,7 @@
    "lane_needs": "A history that no turn carries is put down for the operator's next message at the moment of the swap.",
    "landed_kept": "yes",
    "lane_kept": "yes",
-   "test": "none: the closure needs a running app; without the borrow the crate does not compile (E0382, `delivery` partly moved), which I confirmed on a small model of these lines"
+   "test": "none: the closure needs a running app; the compiler refuses the move, because `restart_notice` borrows `delivery` further down"
   },
   "6be7bdcba45faee0": {
    "verdict": "accept",
@@ -105,7 +105,7 @@
    "lane_needs": "The operator is told which of the three outcomes it was: nothing found, restored, or going in with the next message.",
    "landed_kept": "yes",
    "lane_kept": "yes",
-   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (fails with the notices that the earlier resolutions d6a34081d and 60cfd1984 have at this commit, and when an arm is gone or says another text, except that an empty conversation may promise the next message; in none of 1152 combinations at this commit does the notice contradict what was delivered)"
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (read, not run: its case of an unread message after a stop has a stored conversation and no turn, which is the arm this match adds)"
   },
   "334a9a6093ef6bef": {
    "verdict": "accept",
@@ -153,7 +153,7 @@
    "lane_needs": "After a stop a message the CLI never read waits for the next one, without a stop it is sent again, and the notice tells the two apart.",
    "landed_kept": "yes",
    "lane_kept": "yes",
-   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (these lines are those cases; the first assertion on `stopped` fails with the notices that the earlier resolutions d6a34081d and 60cfd1984 have at this commit, the line on `waiting` when the sentence on messages is always there)"
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (these lines are those cases: after a stop the text must say that both wait, without one that the context is restored)"
   },
   "d72eb3cf81a87da6": {
    "verdict": "accept",
@@ -209,7 +209,7 @@
    "lane_needs": "A replay the CLI never read is owed again, also when this restart resumes the CLI's session or finds nothing in the log, so the notice asks what waits and what is replayed.",
    "landed_kept": "yes",
    "lane_kept": "yes",
-   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (fails when the first arm or the guard `!delivery.replays_history()` is gone and when an empty conversation is announced as restored; no other test calls the notice; in none of 16128 combinations at this commit does the notice contradict what was delivered)"
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (read, not run: `owed(true)` needs the first arm, `owed(false)` the guard `!delivery.replays_history()`, the bare case the text for an empty conversation)"
   },
   "98e7b8d0858db306": {
    "verdict": "accept",
@@ -289,7 +289,7 @@
    "lane_needs": "The helper is told what is parked, which is nothing in this case.",
    "landed_kept": "yes",
    "lane_kept": "yes",
-   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (this is that case; its first assertion fails with the notices that the earlier resolutions d6a34081d and 60cfd1984 have at this commit)"
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (this is that case; its last assertion fails when a history that waits is announced as restored)"
   },
   "ae89a3ab0572cfdf": {
    "verdict": "accept",
@@ -297,7 +297,7 @@
    "lane_needs": "A parked message stays out of the next replay and goes in with the next message, so a restart can have nothing to give although the log is not empty.",
    "landed_kept": "yes",
    "lane_kept": "yes",
-   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (this is that case; only it notices a notice that looks at the waiting messages of this restart alone)"
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (this is that case: nothing is unread in this restart and the only stored message is parked, so neither list of the delivery says that the history waits)"
   },
   "ad67d596f9fd0869": {
    "verdict": "accept",
@@ -305,7 +305,7 @@
    "lane_needs": "What the dead CLI never read, a message or a replay, is sent again at once, and after a stop it waits for the operator's next message.",
    "landed_kept": "yes",
    "lane_kept": "yes",
-   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (the first line is the case of the unread message and does not compile without the fourth argument; `owed(true)` alone notices when the first arm of the notice is gone or stands behind the one for an empty conversation, `owed(false)` alone when the guard `!delivery.replays_history()` is gone)"
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one (the first line is the unread message that is sent again; `owed(true)` and `owed(false)` are the unread replay with and without a stop)"
   },
   "45e6a25c8c66e2eb": {
    "verdict": "accept",
@@ -321,7 +321,7 @@
    "lane_needs": "The crash resume and its helper live in resume_in_place.rs, so both rows name that file.",
    "landed_kept": "yes",
    "lane_kept": "yes",
-   "test": "src-tauri/src/runner_spawn_sites.rs::every_launching_site_states_its_run_facts and src-tauri/src/runner_spawn_sites.rs::every_spawn_site_is_listed_and_no_row_is_a_ghost (on altered copies both fail for the resume's row without its facts and for that row under the old file; the helper's row under the old file fails the second)"
+   "test": "src-tauri/src/runner_spawn_sites.rs::every_launching_site_states_its_run_facts and src-tauri/src/runner_spawn_sites.rs::every_spawn_site_is_listed_and_no_row_is_a_ghost (read, not run; a model of the lane's skip of test files over this head finds no row, in either inventory, for a skipped or an absent file)"
   },
   "03c70f4a208c1f0b": {
    "verdict": "accept",
@@ -353,7 +353,7 @@
    "lane_needs": "The session's tests move into files of their own, and session.rs only declares the two modules.",
    "landed_kept": "yes",
    "lane_kept": "yes",
-   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one and src-tauri/src/claude_session/session/tests.rs::a_restart_announces_its_state_after_its_notice (both stand in the new file; the 31 tests of session.rs are the same 31 after the move)"
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one and src-tauri/src/claude_session/session/tests.rs::a_restart_announces_its_state_after_its_notice (both stand in the new file; the 31 test names of session.rs before the move are the 26 and 5 of its two test files after it)"
   },
   "df010d51e9b92def": {
    "verdict": "accept",
@@ -361,7 +361,7 @@
    "lane_needs": "The tests live in session/tests.rs now, so the one that reads the source names it as ../session.rs.",
    "landed_kept": "yes",
    "lane_kept": "yes",
-   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one and src-tauri/src/claude_session/session/tests.rs::a_restart_announces_its_state_after_its_notice (both pass at this commit when built alone; apart from these 84 lines the new file equals the released one)"
+   "test": "src-tauri/src/claude_session/session/tests.rs::a_restart_claims_restored_context_only_when_it_replayed_one and src-tauri/src/claude_session/session/tests.rs::a_restart_announces_its_state_after_its_notice (read, not run: the second reads ../session.rs, which is where `restart_in_place` stands)"
   }
  }
 }
