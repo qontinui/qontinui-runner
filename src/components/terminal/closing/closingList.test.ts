@@ -268,7 +268,7 @@ describe("what ends with the tab", () => {
 describe("what the runner adds", () => {
   it("is shown, without why something could not be read", () => {
     const detail =
-      "still running: npm run dev; could not be read: coord's word on this session; 2 changed files exist only in D:/a";
+      "still running: npm run dev; could not be read: the fleet service's word on this session; 2 changed files exist only in D:/a";
     expect(moreAbout(aHeldRow({ detail }))).toBe(
       "Still running: npm run dev; 2 changed files exist only in D:/a",
     );
