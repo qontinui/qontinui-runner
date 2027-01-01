@@ -66,7 +66,15 @@ to stop one session. Instead:
    note in the report rather than reading the line as clean.
    `NET_UNRETIRED` (3) or `UNKNOWN` (2) never withhold the finish, and neither does an
    install that carries no such script; name the line (or the absence) in
-   the report so the open net is on the record. Plan
+   the report so the open net is on the record. Any other exit means the
+   retire did not complete. 64 is a malformed call (its message is on stderr,
+   with no verdict line to quote). 127 is "no such script" only when listing
+   the config checkout's `scripts/` directory shows it without that file;
+   otherwise it is a mistyped path. 1 is usually an unsubstituted `<…>`
+   placeholder, which the shell reads as a redirection, and a signal can stop
+   the script mid-run. Fix the cause and rerun it before the POST; if it still
+   does not complete, report `UNKNOWN (retire did not complete: exit <n>)` and
+   go ahead. Plan
    `2026-11-12-a-third-party-finish-still-fires-a-live-sessions-implement-ship-net`.
 
    Then `POST /sessions/<task_run_id>/finish` with `{"reason": "rewind-session:
@@ -352,7 +360,7 @@ Rewound session <task_run_id>:
   files restored: <N>
   files skipped (no snapshot): <M>
   failed session marked finished: yes | n/a (no lifecycle record)
-  implement→ship net: <retire-nets-for-finish.sh last line> | UNKNOWN (task_run_id may not be the harness id) | script absent
+  implement→ship net: <retire-nets-for-finish.sh last line> | UNKNOWN (task_run_id may not be the harness id) | UNKNOWN (retire did not complete: exit <n>) | script absent
   finish-door nets: <nets.verdict> [unretired: …] [note: …] [inert, not already retired: …] | absent (pre-plan build) | skipped (<nets.skipped>) | n/a (no finish POST 200)
   coord: finished (<coord_session_id>) | NOT confirmed (<what work-status returned>) | UNKNOWN (<why>) | UNKNOWN (no finish POST 200, so no read)
   replay spawned: yes | no

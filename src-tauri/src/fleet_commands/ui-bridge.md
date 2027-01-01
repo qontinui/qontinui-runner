@@ -373,7 +373,7 @@ curl -s -X POST $BASE/ai/design-audit -H "Content-Type: application/json"
 **What runDesignAudit checks:**
 - **Contrast ratios** � WCAG 2.1 luminance-based calculation: `(L1 + 0.05) / (L2 + 0.05)`
 - **Select option visibility** � detects dark-background selects missing `color-scheme: dark`
-- **Touch target sizes** � buttons/links smaller than 44x44px
+- **Touch target sizes** � buttons and links smaller than 44x44px (also checkboxes, radios and switches when the answer carries `heuristicCoverage`)
 - **Font sizes** � text smaller than 12px
 
 **Three severity levels for contrast checks:**
@@ -384,7 +384,13 @@ curl -s -X POST $BASE/ai/design-audit -H "Content-Type: application/json"
 | `info` | < 4.5:1 | Fails WCAG AA for normal text (<18px) � insufficient contrast |
 
 **Response format:**
-Each finding includes an `element` ID, `issue` description, `severity`, and a `fix` field with actionable instructions for resolving the problem.
+Each heuristic finding includes an `element` ID, `issue` description and `severity`, and most carry a `fix` field with actionable instructions for resolving the problem.
+
+**Read `mode` before reading the findings.** A current bridge answers with one of two report shapes (a runner or SDK server may wrap it under `data`):
+- `mode: "heuristic"` (no style guide in the request and none loaded): the checks above, listed in `issues`. `heuristicCoverage` has one row per check; a non-zero `notMeasured` means elements that check could not judge, so an empty `issues` is not a clean result for them.
+- `mode: "style-guide"` (a guide in the request body, else a loaded one): a style-guide audit, listed in `results`. It has no `issues` field, so do not read a missing `issues` as clean. Check `outcome`; `unknown` is not a pass.
+
+An answer with no `mode` is from an older bridge and can be either audit: read whichever of `results` or `issues` it carries.
 
 ```json
 {
