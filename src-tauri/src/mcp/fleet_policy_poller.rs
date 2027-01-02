@@ -1805,7 +1805,7 @@ pub(crate) struct FleetPolicyDial {
 /// observing changes the answer.
 ///
 /// Not atomic across the cache locks, and deliberately not made so: the poll
-/// loop writes them within microseconds of each other once per
+/// loop writes them one after another as each answer arrives, once per
 /// [`POLL_INTERVAL`], and taking a cross-cache lock here would put the config
 /// report on the spawn path's critical section to buy a guarantee no reader of
 /// the report can use.
