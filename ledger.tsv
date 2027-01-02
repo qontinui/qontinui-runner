@@ -17,3 +17,5 @@
 2027-01-02T02:51:08Z	guard	1						needs_the_lane.sh_of_origin/main	
 2027-01-02T03:11:04Z	drop	1	2026-12-25-cli-shaped-manifest-sites-remaining-after-the-profile-manifest						gate=2f424271-f342-417e-8ac5-c307e9835164
 2027-01-02T03:11:04Z	guard	1						needs_the_lane.sh_of_origin/main	
+2027-01-02T03:11:09Z	drop	1	2026-11-22-runner-terminal-pages-follow-ups						gate=4420758b-47e6-4563-aa68-071c210b56c8
+2027-01-02T03:11:09Z	guard	1						needs_the_lane.sh_of_origin/main	
