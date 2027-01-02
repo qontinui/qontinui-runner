@@ -64,6 +64,7 @@ interface TutorialContextValue {
 
   // Actions
   openTutorial: (tutorial: Tutorial, mode?: TutorialMode) => void;
+  restartTutorial: (tutorial: Tutorial, mode?: TutorialMode) => void;
   closeTutorial: () => void;
   nextStep: () => Promise<void>;
   previousStep: () => void;
@@ -294,10 +295,10 @@ export function TutorialProvider({ children, onNavigate }: TutorialProviderProps
   }, [currentTutorial, currentStepIndex, clearHighlight]);
 
   /**
-   * Open a tutorial
+   * Show a tutorial at a step, on the page it is about
    */
-  const openTutorial = useCallback(
-    (tutorial: Tutorial, mode?: TutorialMode) => {
+  const showTutorial = useCallback(
+    (tutorial: Tutorial, stepIndex: number, mode?: TutorialMode) => {
       log.debug("Opening tutorial:", tutorial.id, "mode:", mode || tutorial.mode);
 
       // Navigate to focus page if specified
@@ -310,38 +311,58 @@ export function TutorialProvider({ children, onNavigate }: TutorialProviderProps
       setCurrentMode(mode || tutorial.mode);
       setIsOpen(true);
       setValidationState(null);
-
-      // Check for existing progress
-      const existingProgress = persistedState.progressRecords[tutorial.id];
-      if (existingProgress) {
-        setCurrentStepIndex(existingProgress.currentStepIndex);
-      } else {
-        setCurrentStepIndex(0);
-        // Mark as in-progress
-        setPersistedState((prev) => ({
-          ...prev,
-          inProgressTutorials: prev.inProgressTutorials.includes(tutorial.id)
-            ? prev.inProgressTutorials
-            : [...prev.inProgressTutorials, tutorial.id],
-          progressRecords: {
-            ...prev.progressRecords,
-            [tutorial.id]: {
-              tutorialId: tutorial.id,
-              currentStepIndex: 0,
-              stepProgress: [],
-              startedAt: Date.now(),
-            },
-          },
-        }));
-      }
+      setCurrentStepIndex(stepIndex);
 
       // Highlight target element if step has a target
-      const initialStep = tutorial.steps[existingProgress?.currentStepIndex || 0];
-      if (initialStep?.targetElement) {
-        highlightElement(initialStep.targetElement.selector);
+      const step = tutorial.steps[stepIndex];
+      if (step?.targetElement) {
+        highlightElement(step.targetElement.selector);
+      } else {
+        clearHighlight();
       }
     },
-    [persistedState.progressRecords, highlightElement, onNavigate],
+    [highlightElement, clearHighlight, onNavigate],
+  );
+
+  /**
+   * Open a tutorial at its first step, replacing any saved progress.
+   * A tutorial that was completed stays marked as completed.
+   */
+  const restartTutorial = useCallback(
+    (tutorial: Tutorial, mode?: TutorialMode) => {
+      setPersistedState((prev) => ({
+        ...prev,
+        inProgressTutorials: prev.inProgressTutorials.includes(tutorial.id)
+          ? prev.inProgressTutorials
+          : [...prev.inProgressTutorials, tutorial.id],
+        progressRecords: {
+          ...prev.progressRecords,
+          [tutorial.id]: {
+            tutorialId: tutorial.id,
+            currentStepIndex: 0,
+            stepProgress: [],
+            startedAt: Date.now(),
+          },
+        },
+      }));
+      showTutorial(tutorial, 0, mode);
+    },
+    [showTutorial],
+  );
+
+  /**
+   * Open a tutorial where it was left, or at its first step
+   */
+  const openTutorial = useCallback(
+    (tutorial: Tutorial, mode?: TutorialMode) => {
+      const saved = persistedState.progressRecords[tutorial.id];
+      if (saved) {
+        showTutorial(tutorial, saved.currentStepIndex, mode);
+      } else {
+        restartTutorial(tutorial, mode);
+      }
+    },
+    [persistedState.progressRecords, showTutorial, restartTutorial],
   );
 
   /**
@@ -663,6 +684,7 @@ export function TutorialProvider({ children, onNavigate }: TutorialProviderProps
 
     // Actions
     openTutorial,
+    restartTutorial,
     closeTutorial,
     nextStep,
     previousStep,

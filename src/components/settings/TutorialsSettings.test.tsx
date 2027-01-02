@@ -4,7 +4,7 @@
  * tutorial, and a tutorial can be started from it, by a person and by the UI
  * Bridge. A tutorial about no page of its own stays on that panel.
  */
-import { act } from "react";
+import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -27,10 +27,9 @@ vi.mock("@qontinui/ui-bridge", async (original) => ({
   },
 }));
 
-import { resolveExternalTabId } from "@/components/app/tab-types";
 import { PAGE_TO_TAB } from "@/components/app/useAppNavigation";
 import { tutorials } from "@/components/tutorial/data";
-import { TutorialProvider, useActiveTutorial } from "@/contexts/TutorialContext";
+import { TutorialProvider, useActiveTutorial, useTutorial } from "@/contexts/TutorialContext";
 import { FeatureDisclosureProvider } from "@/contexts/FeatureDisclosureContext";
 import { Settings } from "./Settings";
 import { TUTORIALS_COMPONENT_ID } from "./TutorialsSettings";
@@ -41,13 +40,20 @@ let host: HTMLDivElement;
 let root: Root;
 const onNavigate = vi.fn();
 
+let context: ReturnType<typeof useTutorial>;
 function Running() {
+  const tutorial = useTutorial();
+  useEffect(() => {
+    context = tutorial;
+  });
   return <output>{useActiveTutorial().tutorial?.id}</output>;
 }
 const running = () => host.querySelector("output")!.textContent;
 
 const start = (id: string) =>
   host.querySelector<HTMLButtonElement>(`[data-ui-bridge-id="tutorials.start-${id}"]`);
+const restart = (id: string) =>
+  host.querySelector<HTMLButtonElement>(`[data-ui-bridge-id="tutorials.restart-${id}"]`);
 const action = (id: string) =>
   (registered.get(TUTORIALS_COMPONENT_ID) as Registration).actions!.find((a) => a.id === id)!;
 
@@ -96,6 +102,42 @@ describe("Settings → Tutorials", () => {
     expect(start("getting-started")!.textContent).toContain("Resume");
   });
 
+  it("resumes a tutorial at the step it was left on, and restarts it at the first", () => {
+    const leaveAtThirdStep = () => {
+      act(() => context.goToStep(2));
+      act(() => context.closeTutorial());
+      expect(running()).toBe("");
+    };
+    act(() => start("getting-started")!.click());
+    leaveAtThirdStep();
+
+    act(() => start("getting-started")!.click());
+    expect(running()).toBe("getting-started");
+    expect(context.currentStepIndex).toBe(2);
+    leaveAtThirdStep();
+
+    act(() => restart("getting-started")!.click());
+    expect(running()).toBe("getting-started");
+    expect(context.currentStepIndex).toBe(0);
+
+    // The saved step is gone too, not only the one on screen.
+    act(() => context.skipTutorial());
+    act(() => start("getting-started")!.click());
+    expect(context.currentStepIndex).toBe(0);
+  });
+
+  it("reviews a completed tutorial from its first step and keeps it completed", () => {
+    act(() => start("getting-started")!.click());
+    act(() => context.goToStep(context.currentTutorial!.steps.length - 1));
+    act(() => context.completeTutorial());
+    expect(start("getting-started")!.textContent).toContain("Review Again");
+
+    act(() => start("getting-started")!.click());
+    expect(running()).toBe("getting-started");
+    expect(context.currentStepIndex).toBe(0);
+    expect(context.isTutorialCompleted("getting-started")).toBe(true);
+  });
+
   it("starts a tutorial by its UI Bridge action, and refuses an unknown id", () => {
     act(() => void action("start-tutorial").handler({ tutorialId: "action-plan" }));
     expect(running()).toBe("action-plan");
@@ -109,13 +151,13 @@ describe("Settings → Tutorials", () => {
     const actionPlan = tutorials.find((t) => t.id === "action-plan")!;
     expect(actionPlan.focusPage).toBe("settings-tutorials");
     expect(PAGE_TO_TAB["settings-tutorials"]).toBe("settings-tutorials");
-    expect(resolveExternalTabId("settings-tutorials")).toBe("settings-tutorials");
   });
 
-  it("sends no tutorial to a page that is gone", () => {
+  // A tutorial opens its page through PAGE_TO_TAB alone; an id it lacks does nothing.
+  it("sends no tutorial to a page that is gone or that navigation does not know", () => {
     for (const { id, focusPage } of tutorials) {
       if (!focusPage) continue;
-      const tab = PAGE_TO_TAB[focusPage] ?? resolveExternalTabId(focusPage);
+      const tab = PAGE_TO_TAB[focusPage];
       expect(tab, `${id} -> ${focusPage}`).toBeTruthy();
       expect(tab, `${id} -> ${focusPage}`).not.toBe("terminal");
     }

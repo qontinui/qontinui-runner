@@ -53,9 +53,11 @@ export const PAGE_TO_TAB: Record<string, MainTabId> = {
   "api-surface": "api-surface",
   "development-intelligence": "development-intelligence",
   "project-explainer": "project-explainer",
+  "meta-optimizer": "meta-optimizer",
   // Build
   "unified-workflow-builder": "unified-workflow-builder",
   "step-builders": "step-builders",
+  "check-builder": "check-builder",
   library: "library",
   "state-machine": "state-machine",
   specs: "specs",

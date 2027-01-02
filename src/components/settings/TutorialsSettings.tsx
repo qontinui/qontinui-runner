@@ -20,7 +20,7 @@ export const TUTORIALS_COMPONENT_ID = "settings-tutorials";
 const TUTORIAL_ID_SCHEMA = { tutorialId: "string" } as const;
 
 export function TutorialsSettings() {
-  const { openTutorial, resetProgress } = useTutorial();
+  const { openTutorial, restartTutorial, resetProgress } = useTutorial();
   const { isCompleted, isInProgress } = useTutorialProgress();
 
   const featured = getFeaturedTutorials();
@@ -72,7 +72,7 @@ export function TutorialsSettings() {
       isInProgress={isInProgress(tutorial.id)}
       onStart={() => openTutorial(tutorial)}
       onResume={() => openTutorial(tutorial)}
-      onRestart={() => openTutorial(tutorial)}
+      onRestart={() => restartTutorial(tutorial)}
       featured={isFeatured}
     />
   );
