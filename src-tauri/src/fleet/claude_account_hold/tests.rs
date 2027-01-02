@@ -58,7 +58,7 @@ fn a_runner_needs_a_claude_account_only_when_nothing_else_can_run() {
         AiProvider::OpenAiCompatible,
     ] {
         let settings = AiSettings {
-            provider,
+            provider: provider.clone(),
             ..AiSettings::default()
         };
         assert!(
