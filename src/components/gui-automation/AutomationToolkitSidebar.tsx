@@ -29,6 +29,7 @@ import type { SavedMacro } from "../../types";
 import type { Config } from "../../contexts/ExecutionContext";
 import { getApiBase, tracedFetch } from "@/lib/runner-api";
 import { createLogger } from "@/lib/logger";
+import { goToState } from "./goToState";
 
 const logger = createLogger("AutomationToolkitSidebar");
 
@@ -230,23 +231,8 @@ export function AutomationToolkitSidebar({
 
     setRunningAction("go_to_state");
     try {
-      const response = await tracedFetch(`${getApiBase()}/go-to-state`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          target_state_ids: [selectedStateId],
-          target_state_names: [state.name],
-          // Omitted when nothing is selected, so every monitor is searched.
-          monitor_index: selectedMonitors[0],
-        }),
-      });
-
-      const result = await response.json();
-      if (result.success) {
-        log("success", `Navigation to "${state.name}" completed`);
-      } else {
-        throw new Error(result.error || "Navigation failed");
-      }
+      await goToState(state.name, selectedMonitors[0]);
+      log("success", `Navigation to "${state.name}" completed`);
     } catch (error) {
       log("error", `Failed to navigate: ${error}`);
     } finally {
