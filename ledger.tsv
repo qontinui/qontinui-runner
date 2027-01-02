@@ -15,3 +15,5 @@
 2027-01-02T02:50:49Z	guard	1						needs_the_lane.sh_of_origin/main	
 2027-01-02T02:51:08Z	drop	1	2026-11-22-runner-terminal-pages-follow-ups	ed1932d72b4ccb376245d5cf121283379a254ea5	385692fafe966f6c8253e37c6c6a32930865da6c				ref=lane-evict/2026-11-22-runner-terminal-pages-follow-ups/385692fa session=e9ac22f3-65db-4ef0-bb32-8423c8aefb80 conflicts_with=none reason=depends_on_dropped_plan_2026-12-25-cli-shaped-manifest-sites-remaining-after-the-profile-manifest_(named_in_its_dependents=);_rebuilt_after_it
 2027-01-02T02:51:08Z	guard	1						needs_the_lane.sh_of_origin/main	
+2027-01-02T03:11:04Z	drop	1	2026-12-25-cli-shaped-manifest-sites-remaining-after-the-profile-manifest						gate=2f424271-f342-417e-8ac5-c307e9835164
+2027-01-02T03:11:04Z	guard	1						needs_the_lane.sh_of_origin/main	
