@@ -6,6 +6,8 @@ interface EmptyTerminalPageProps {
   failure?: RestoreFailure;
   /** The page's restore has ended. Until then nobody knows whether the page is empty. */
   restored: boolean;
+  /** Coord's drain or dispatch role withholds the restore: the sessions are waiting. */
+  withheld: boolean;
 }
 
 function Key({ children }: { children: ReactNode }) {
@@ -16,7 +18,7 @@ function Key({ children }: { children: ReactNode }) {
   );
 }
 
-function text({ failure, restored }: EmptyTerminalPageProps): ReactNode {
+function text({ failure, restored, withheld }: EmptyTerminalPageProps): ReactNode {
   switch (failure?.what) {
     case "terminals-unlisted":
       return "Your running sessions could not be listed. This does not stop them. Trying again...";
@@ -30,6 +32,7 @@ function text({ failure, restored }: EmptyTerminalPageProps): ReactNode {
         </>
       );
   }
+  if (withheld) return "Saved session tabs are not restored for now — they wait, nothing is lost.";
   if (!restored) return "Loading terminals...";
   return (
     <>

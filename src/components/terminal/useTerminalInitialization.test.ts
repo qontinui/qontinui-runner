@@ -2249,7 +2249,7 @@ describe("restore re-run wiring — the hook's timer, trigger and unmount (revie
 
   /**
    * The hook's wiring with its effect replaced by a recorder: `trigger` is
-   * `triggerRerun`, and a "run" is `beginRestoreRun` … `settleRestoreRun`,
+   * `RestoreBook.rerun.trigger`, and a "run" is `beginRestoreRun` … `settleRestoreRun`,
    * exactly as the init effect calls them. `drainDeferred` is the hook's
    * `drainDeferredPages`, and a page in it re-runs merging.
    */
@@ -2341,6 +2341,15 @@ describe("restore re-run wiring — the hook's timer, trigger and unmount (revie
     expect(vi.getTimerCount()).toBe(0);
     vi.advanceTimersByTime(60_000);
     expect(runs).toEqual([]);
+  });
+
+  it("a run that ends after unmount still asks for the re-run it owes", () => {
+    const { w, runs, begin } = wiring();
+    begin("page-2");
+    scheduleRestoreRerun(w, "page-2", ["sess-1"]);
+    w.timers.setActive(false);
+    settleRestoreRun(w, "page-2", "restored", false);
+    expect(runs).toEqual([{ pageId: "page-2", merge: true }]);
   });
 
   it("unmount clears a pending retry; a re-mount re-arms scheduling", () => {

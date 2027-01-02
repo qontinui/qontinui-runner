@@ -34,6 +34,10 @@ const { be } = vi.hoisted(() => ({
     records: [] as Array<Record<string, unknown>>,
     /** Whether the new program of every pane asked for bracketed paste; null: unreadable. */
     pasteMode: null as boolean | null,
+    /** Nobody can say which sessions a process still runs. */
+    livenessUnknown: false,
+    /** No pane is mounted: the page is not on screen. */
+    offScreen: false,
     /** What was written to which pane. The mock's files hold their own names. */
     written: [] as Array<{ pane: string; text: string }>,
     /** A restore that is done removes the last window's files. */
@@ -138,6 +142,7 @@ vi.mock("@tauri-apps/api/core", () => ({
         be.stateReads++;
         return snapshot();
       case "terminal_claude_session_list_live":
+        if (be.livenessUnknown) throw new Error("registry locked");
         return ok({ sessions: [] });
       default:
         return ok({});
@@ -190,6 +195,7 @@ import served from "../../../src-tauri/tests/fixtures/cli_screens/served_profile
 import { instanceStorage } from "@/lib/instance-storage";
 import { setCliProfiles, type ServedCliProfile } from "./providerAdapter";
 import { RestoreBook } from "./restoreBook";
+import { showEarlierOutput } from "./earlierOutput";
 import { leaveSavedScreen } from "./savedScreen";
 import {
   CLOSING_MS,
@@ -206,12 +212,15 @@ import { useZoneLayout } from "./useZoneLayout";
 setCliProfiles(served as ServedCliProfile[]);
 
 const NOOP = () => {};
-/** Every pane is on screen. */
+const writeTo = (pane: string) => (text: string) => {
+  be.written.push({ pane, text });
+  return true;
+};
+/** Every pane is on screen, or none. */
 const REFS = {
   current: {
-    get: (pane: string) => ({
-      current: { writeToDisplay: (text: string) => be.written.push({ pane, text }) },
-    }),
+    get: (pane: string) =>
+      be.offScreen ? undefined : { current: { writeToDisplay: writeTo(pane) } },
   },
 };
 
@@ -382,10 +391,13 @@ async function closeWindow(): Promise<void> {
 /** The window is gone without another word, and a new one opens: no terminal survived. */
 async function startAgain(): Promise<void> {
   const stored = Object.entries({ ...localStorage });
+  const removed = [...be.removed];
   await act(async () => root.unmount());
   await vi.advanceTimersByTimeAsync(5_000);
+  // A window that is gone does nothing any more.
+  be.removed = new Set(removed);
   localStorage.clear();
-  for (const [key, value] of stored) localStorage.setItem(key, value);
+  for (const [name, value] of stored) localStorage.setItem(name, value);
   be.panes = [];
   be.written = [];
   await open();
@@ -427,8 +439,10 @@ const nameOf = (claudeSessionId?: string) => (claudeSessionId ? `s${claudeSessio
 const shown = (page = A) =>
   be.written.map(({ pane, text }) => {
     const tab = scopes.get(page)?.manager.tabs.find((t) => t.id === pane);
-    return `${nameOf(tab?.claudeSessionId)}: ${text.replace(leaveSavedScreen(true), "")}`;
+    return `${nameOf(tab?.claudeSessionId)}: ${text.split(leaveSavedScreen(true)).filter(Boolean).join(" ")}`;
   });
+/** The files with output that no pane has shown yet. */
+const waiting = (page = A) => saved(page)?.withheld?.map((s) => s.scrollbackPath) ?? [];
 /** The file that the saved layout names for each session. */
 const files = (page = A) =>
   saved(page)?.sessions.map((s) => `${nameOf(s.claudeSessionId)}: ${s.scrollbackPath ?? "none"}`);
@@ -457,6 +471,8 @@ beforeEach(() => {
   be.filesRemoved = 0;
   be.files.clear();
   be.removed.clear();
+  be.livenessUnknown = false;
+  be.offScreen = false;
   be.pasteMode = null;
   be.onClose.clear();
   be.closeListeners = 0;
@@ -743,6 +759,7 @@ describe("a restore that failed", () => {
   it("says so when anything else went wrong, and does not repeat it", async () => {
     be.allowed = true;
     be.homeBroken = true;
+    be.panes = [];
     await open();
     expect(failures.get(A)).toEqual({ what: "restore-failed", cause: "Error: no default home" });
     await pass(40_000);
@@ -754,6 +771,52 @@ describe("a restore that failed", () => {
     expect([...failures.keys()]).toEqual([A]);
   });
 
+  it("no longer says so once the page has had a terminal", async () => {
+    be.allowed = true;
+    be.homeBroken = true;
+    be.panes = [];
+    await open();
+    expect(failures.get(A)?.what).toBe("restore-failed");
+    let id: string | null = null;
+    await act(async () => {
+      const made = scopes.get(A)?.manager.createTerminal("mine");
+      await vi.advanceTimersByTimeAsync(50);
+      id = (await made) ?? null;
+    });
+    await act(async () => scopes.get(A)?.manager.closeTerminal(id ?? ""));
+    await pass(100);
+    expect(scopes.get(A)?.manager.tabs).toEqual([]);
+    expect(failures.size).toBe(0);
+  });
+
+  it("is forgotten when its page id is used again, before the new page is restored", async () => {
+    be.allowed = true;
+    be.sessionsUnreadable = true;
+    await open();
+    expect(failures.size).toBe(1);
+    be.sessionsUnreadable = false;
+    be.holdRestoreRead = NOOP;
+    await act(async () => remint());
+    await pass(100);
+    expect(be.restoreReads).toHaveLength(2);
+    expect(failures.size).toBe(0);
+  });
+
+  it("is not said of a new page with the same id", async () => {
+    be.allowed = true;
+    be.panes = [];
+    let answer = NOOP;
+    be.holdRestoreRead = (release) => (answer = release);
+    await open();
+    await act(async () => remint());
+    await pass(200);
+    expect(be.restoreReads).toHaveLength(2);
+    be.homeBroken = true;
+    answer();
+    await pass(200);
+    expect(failures.size).toBe(0);
+  });
+
   it("is no failure when it is only withheld", async () => {
     await open();
     expect(be.restoreReads).toHaveLength(1);
@@ -762,6 +825,21 @@ describe("a restore that failed", () => {
 });
 
 describe("the saved layout", () => {
+  it("is not touched when its page is left while the restore is broken off", async () => {
+    be.allowed = true;
+    be.sessionsUnreadable = true;
+    lastWindowHad([1, 2]);
+    be.records = [record(1), record(2)];
+    await open();
+    await selectPage(B);
+    await pass(1_000);
+    expect(files()).toEqual(["s1: /before/s1", "s2: /before/s2"]);
+    be.sessionsUnreadable = false;
+    await selectPage(A);
+    await pass(5_000);
+    expect(shown()).toEqual(["s1: /before/s1", "s2: /before/s2"]);
+  });
+
   it.each([
     ["at once", true],
     ["after it was withheld", false],
@@ -790,13 +868,18 @@ describe("the saved layout", () => {
       be.records = [record(2), record(3)];
     });
 
-    it("keeps the last window's files while the restore is not done", async () => {
+    it("keeps the last window's files beside the new ones while the restore is not done", async () => {
       await open();
       await pass(1_000);
       expect(be.panes).toHaveLength(3);
       expect(be.filesRemoved).toBe(0);
       await closeWindow();
-      expect(files()).toEqual(["s1: /before/s1", "s2: /before/s2", "s3: /before/s3"]);
+      expect(files()).toEqual(["s1: none", "s2: /now/s2", "s3: /now/s3", "shell: /now/live"]);
+      expect(waiting()).toEqual(["/before/s2", "/before/s3"]);
+      await startAgain();
+      await pass(6_000);
+      expect(shown()).toEqual(["s2: /before/s2 /now/s2", "s3: /before/s3 /now/s3"]);
+      expect(waiting()).toEqual([]);
     });
 
     it("names the file of what was opened while the restore was withheld, also right after the lift", async () => {
@@ -808,7 +891,7 @@ describe("the saved layout", () => {
       await publish();
       await closeWindow();
       expect(be.filesRemoved).toBe(0);
-      expect(files()).toEqual(["shell: /now/live"]);
+      expect(files()).toEqual(["shell: /now/live", "s2: /now/s2", "s3: /now/s3"]);
     });
 
     it("names each session's own file when the layout of this window is not saved yet", async () => {
@@ -818,13 +901,14 @@ describe("the saved layout", () => {
       await pass(20);
       await closeWindow();
       expect(files()).toEqual(["s2: /now/s2", "s3: /now/s3"]);
+      expect(waiting()).toEqual([]);
     });
 
     it("does so when the save is refused, because it would name fewer sessions", async () => {
       await open();
       await pass(4_000);
       await closeWindow();
-      expect(files()).toEqual(["s1: /before/s1", "s2: /now/s2", "s3: /now/s3"]);
+      expect(files()).toEqual(["s1: none", "s2: /now/s2", "s3: /now/s3", "shell: /now/live"]);
     });
 
     it("names the file of every terminal once the layout is saved", async () => {
@@ -839,6 +923,37 @@ describe("the saved layout", () => {
       await closeWindow();
       expect(files()?.sort()).toEqual(["s2: /now/s2", "s3: /now/s3", "shell: /now/live"]);
     });
+  });
+
+  it("keeps the earlier output when its session prints new one and the restore is broken off", async () => {
+    be.allowed = true;
+    be.sessionsUnreadable = true;
+    lastWindowHad([1]);
+    await open();
+    await act(async () =>
+      scopes.get(A)?.manager.updateTab("live", { claudeSessionId: sessionId(1) }),
+    );
+    await closeWindow();
+    expect(files()).toEqual(["s1: /now/live"]);
+    expect(waiting()).toEqual(["/before/s1"]);
+  });
+
+  it("does not give a session without output that of the terminal that took its zone", async () => {
+    lastWindowHad([0, 1]);
+    const before = saved();
+    delete before?.sessions[0].scrollbackPath;
+    instanceStorage.setJSON(layoutKey(A), before);
+    be.records = [record(0)];
+    await open();
+    await pass(1_000);
+    await closeWindow();
+    expect(files()).toEqual(["shell: /now/live"]);
+    be.allowed = true;
+    await startAgain();
+    await publish();
+    await pass(4_000);
+    expect(scopes.get(A)?.manager.tabs).toHaveLength(1);
+    expect(shown()).toEqual([]);
   });
 
   it("is saved although the page renders every 100 ms", async () => {
@@ -985,10 +1100,10 @@ describe("the closing window", () => {
     await pass(6_000);
     expect(shown()).toEqual(["s0: /before/s0", "s1: /before/s1"]);
     expect(be.filesRemoved).toBe(1);
-    expect(saved()?.withheld).toBeUndefined();
+    expect(waiting()).toEqual([]);
   });
 
-  it("gives a session that was resumed by hand meanwhile its newer output", async () => {
+  it("gives a session that was resumed by hand meanwhile its newer output as well", async () => {
     lastWindowHad([0, 1]);
     be.records = [record(0), record(1)];
     await open();
@@ -1001,7 +1116,7 @@ describe("the closing window", () => {
     await startAgain();
     await publish();
     await pass(6_000);
-    expect(shown()).toEqual(["s0: /before/s0", "s1: /now/live"]);
+    expect(shown()).toEqual(["s0: /before/s0", "s1: /before/s1 /now/live"]);
   });
 });
 
@@ -1059,6 +1174,24 @@ describe("a layout save that is pending when the window closes", () => {
     expect(named()).toEqual(names);
   });
 
+  it("gets a terminal that was opened before the window is asked to close again", async () => {
+    await closeWindow();
+    const names = all(title("one") ?? "");
+    await endOne();
+    be.panes.push({ id: "three", pageId: A, title: "third" });
+    await act(async () => {
+      for (const fn of be.listeners.get("terminal-created") ?? []) {
+        fn({ payload: { id: "three", title: "third", pid: 3, pageId: A } });
+      }
+    });
+    await pass(100);
+    expect(scopes.get(A)?.manager.tabs.map((t) => t.id)).toEqual(["two", "three"]);
+    await closeWindow();
+    expect(named()).toEqual([...names, "third: /now/third"]);
+    await closeWindow();
+    expect(named()).toHaveLength(3);
+  });
+
   it("is written later with the names when the window did not close after all", async () => {
     await closeWindow();
     await rename("later");
@@ -1097,6 +1230,74 @@ describe("the earlier output of a session", () => {
       expect(be.written.map((w) => w.text)).toEqual([`/before/s0${leaveSavedScreen(kept)}`]);
     },
   );
+
+  it("waits for its pane when the page was left before it could be written", async () => {
+    await open();
+    be.offScreen = true;
+    await selectPage(B);
+    await pass(4_000);
+    expect(be.written).toEqual([]);
+    expect([...be.removed]).toEqual([]);
+    expect(waiting()).toEqual(["/before/s0"]);
+
+    // The pane is mounted, goes before it has a screen, and is mounted again.
+    await selectPage(A);
+    const mount = (screen: boolean) =>
+      act(async () => {
+        const write = screen ? writeTo("new-0") : () => false;
+        // Two at once: the restore can be showing it at the same time.
+        const mounted = Promise.all([1, 2].map(() => showEarlierOutput("new-0", write)));
+        await vi.advanceTimersByTimeAsync(50);
+        await mounted;
+      });
+    await mount(false);
+    expect(waiting()).toEqual(["/before/s0"]);
+    await mount(true);
+    expect(shown()).toEqual(["s0: /before/s0"]);
+    expect(waiting()).toEqual([]);
+    expect([...be.removed]).toEqual(["/before/s0"]);
+  });
+
+  it("waits in the saved layout when the window closes before its page is seen", async () => {
+    await open();
+    be.offScreen = true;
+    await selectPage(B);
+    await pass(4_000);
+    be.offScreen = false;
+    await startAgain();
+    await pass(4_000);
+    expect(shown()).toEqual(["s0: /before/s0"]);
+  });
+
+  it.each([
+    ["at once", true],
+    ["after it was withheld", false],
+  ])("stays when its session is not brought back, restored %s", async (_, allowed) => {
+    be.allowed = allowed;
+    be.livenessUnknown = true;
+    lastWindowHad([1, 2]);
+    // Another session comes back, and only one of the two can have a pane again.
+    be.records = [record(0), { ...record(2), ...RESUMABLE }];
+    await open();
+    be.allowed = true;
+    await publish();
+    await pass(4_000);
+    expect(be.panes).toHaveLength(1);
+    expect(waiting()).toEqual(["/before/s2"]);
+    expect([...be.removed].sort()).toEqual(["/before/s0", "/before/s1"]);
+
+    be.livenessUnknown = false;
+    await startAgain();
+    await pass(4_000);
+    expect(shown()).toEqual(["s2: /before/s2"]);
+  });
+
+  it("is shown however old the layout is", async () => {
+    vi.setSystemTime(Date.now() + 48 * 60 * 60 * 1_000);
+    await open();
+    await pass(4_000);
+    expect(shown()).toEqual(["s0: /before/s0"]);
+  });
 
   it("is still there for a page that is selected after another one was restored", async () => {
     lastWindowHad([1], undefined, B);

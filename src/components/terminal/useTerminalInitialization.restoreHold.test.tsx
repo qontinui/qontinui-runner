@@ -83,15 +83,14 @@ const LAYOUT_STATE = {
 };
 const PERSISTENCE = {
   hasSavedLayout: () => false,
-  getSavedOutput: () => [],
-  keepWithheldOutput: NOOP,
-  dropWithheldOutput: NOOP,
-  getOutputFilesOfOtherPages: () => [],
+  keepEarlierOutput: () => [],
+  outputShown: NOOP,
+  getNamedOutputFiles: () => [],
   getSavedLayout: () => null,
   clearSavedLayout: NOOP,
   saveSessionLayout: NOOP,
   saveScrollbackBuffers: async () => ({}),
-  beginClosing: () => true,
+  beginClosing: () => ({ first: true, added: [] }),
   updateScrollbackPaths: NOOP,
 };
 
@@ -422,34 +421,45 @@ describe("restore runs and the trim hold", () => {
     ).toEqual([0, 1, 2, 3]);
   }, 30_000);
 
-  it("holds the trim after a deferred retry aborts, until a later run opens it", async () => {
-    fake.allowed = false;
-    fake.invoke = async (cmd) => {
-      await settle(5);
-      if (cmd === "terminal_session_list_open") {
-        return { success: true, data: { sessions: [], deferredByDrain: withheld() } };
+  it.each([
+    ["list the terminals", false],
+    ["read the saved sessions", true],
+  ])(
+    "holds the trim after a deferred retry could not %s, until a later run opens it",
+    async (_, unread) => {
+      fake.allowed = false;
+      let broken = false;
+      fake.invoke = async (cmd, args) => {
+        await settle(5);
+        if (cmd === "terminal_session_list_open") {
+          if (broken && args?.purpose === "restore") throw new Error("store locked");
+          return { success: true, data: { sessions: [], deferredByDrain: withheld() } };
+        }
+        return { success: true, data: { settled: true, held: [] } };
+      };
+      saveLayout("auto");
+      mount();
+      await until("the deferred run", () => reconnectRuns >= 1 && api.current !== null);
+      for (let i = 0; i < 3; i++) {
+        await api.current?.createTerminal();
+        await settle(20);
       }
-      return { success: true, data: { settled: true, held: [] } };
-    };
-    saveLayout("auto");
-    mount();
-    await until("the deferred run", () => reconnectRuns >= 1 && api.current !== null);
-    for (let i = 0; i < 3; i++) {
-      await api.current?.createTerminal();
-      await settle(20);
-    }
-    reconnectIndeterminate = true;
-    const before = reconnectRuns;
-    lift();
-    await until("the aborted retry", () => reconnectRuns > before);
-    await settle(50);
-    api.current?.setTabs((p) => p.slice(0, 2));
-    await settle(500);
-    expect(api.current?.zone.layoutId).toBe("six-pack");
+      reconnectIndeterminate = !unread;
+      broken = unread;
+      const before = reconnectRuns;
+      lift();
+      await until("the aborted retry", () => reconnectRuns > before);
+      await settle(50);
+      api.current?.setTabs((p) => p.slice(0, 2));
+      await settle(500);
+      expect(api.current?.zone.layoutId).toBe("six-pack");
 
-    reconnectIndeterminate = false;
-    await until("the trim the hold deferred", () => api.current?.zone.layoutId !== "six-pack");
-  }, 30_000);
+      reconnectIndeterminate = false;
+      broken = false;
+      await until("the trim the hold deferred", () => api.current?.zone.layoutId !== "six-pack");
+    },
+    30_000,
+  );
 
   it("keeps the hold when an earlier run's drain timer fires during a later run", async () => {
     let restoreReads = 0;

@@ -23,6 +23,7 @@ import { getTerminalDebug, recordPaintGrid } from "./terminalDebug";
 import { instanceStorage } from "@/lib/instance-storage";
 import { readClipboard, writeClipboard } from "@/lib/clipboard";
 import { consumeInputChunk } from "./consumeInputChunk";
+import { showEarlierOutput } from "./earlierOutput";
 import { preparePasteData } from "./preparePaste";
 import { claimPasteChord } from "./pasteChord";
 import { attachBridgeInputRegistration } from "./bridgeInputRegistration";
@@ -101,9 +102,10 @@ export interface TerminalInstanceHandle {
   writeToTerminal: (text: string, source: WriteSource) => Promise<TerminalWriteResult>;
   /**
    * Write raw output data directly to the terminal display without sending to the PTY.
-   * Used for replaying saved scrollback buffers on session restore.
+   * Used for replaying saved scrollback buffers on session restore. False when the
+   * display is not there yet.
    */
-  writeToDisplay: (data: string) => void;
+  writeToDisplay: (data: string) => boolean;
   /** Read up to `maxLines` lines from the terminal scrollback buffer. */
   getScrollback: (maxLines?: number) => string;
   /** Scroll the terminal viewport to the very bottom. */
@@ -491,6 +493,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       writeToTerminal: (text: string, source: WriteSource) => writePtyRef.current(text, source),
       writeToDisplay: (data: string) => {
         backendRef.current?.write(data);
+        return backendRef.current !== null;
       },
       // The IMPERATIVE handle, not the automation surface: every caller is
       // in-tree and `maxLines` is `number`-typed by tsc, so it needs no runtime
@@ -1332,6 +1335,13 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // fresh output accumulates. The ring is written at the backend's
         // default size; the bootstrap fit below reflows it to the real
         // viewport, same as the disk-based session-restore path.
+        // Above it goes what the session printed in its last terminal. That is scrolled
+        // out of the screen, whose rows are then this program's own.
+        await showEarlierOutput(terminalId, (earlier) => {
+          if (!disposed) backend.write(`${earlier}${"\r\n".repeat(backend.rows)}\x1b[H`);
+          return !disposed;
+        });
+        if (disposed) return;
         try {
           // The ring read resets the flow-control counters, and the chunks
           // counted after it are acked only if they reach this pane's

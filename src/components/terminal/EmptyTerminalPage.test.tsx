@@ -4,12 +4,13 @@ import { describe, expect, it } from "vitest";
 import { EmptyTerminalPage } from "./EmptyTerminalPage";
 import type { RestoreFailure } from "./restoreBook";
 
-function line(what: RestoreFailure["what"] | null, restored: boolean) {
+function line(what: RestoreFailure["what"] | null, restored: boolean, withheld = false) {
   const host = document.createElement("div");
   host.innerHTML = renderToStaticMarkup(
     <EmptyTerminalPage
       failure={what ? { what, cause: "ipc down" } : undefined}
       restored={restored}
+      withheld={withheld}
     />,
   );
   const el = host.querySelector('[data-ui-bridge-id="terminal-page-empty"]');
@@ -31,6 +32,13 @@ describe("a terminal page without panes", () => {
     for (const restored of [true, false]) {
       expect(line(what, restored)).toEqual({ text, title: "ipc down" });
     }
+  });
+
+  it("says that its sessions wait while the restore is withheld", () => {
+    expect(line(null, true, true).text).toBe(
+      "Saved session tabs are not restored for now — they wait, nothing is lost.",
+    );
+    expect(line("sessions-unread", false, true).text).toContain("could not be read");
   });
 
   it("says that it is empty only when its restore has ended without a failure", () => {

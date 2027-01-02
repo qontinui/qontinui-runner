@@ -161,15 +161,14 @@ const ZONES = {
 const LABELS = { setZoneLabel: NOOP, setZoneNote: NOOP, setPinnedZones: NOOP };
 const PERSISTENCE = {
   hasSavedLayout: () => false,
-  getSavedOutput: () => [],
-  keepWithheldOutput: NOOP,
-  dropWithheldOutput: NOOP,
-  getOutputFilesOfOtherPages: () => [],
+  keepEarlierOutput: () => [],
+  outputShown: NOOP,
+  getNamedOutputFiles: () => [],
   getSavedLayout: () => null,
   clearSavedLayout: NOOP,
   saveSessionLayout: NOOP,
   saveScrollbackBuffers: async () => ({}),
-  beginClosing: () => true,
+  beginClosing: () => ({ first: true, added: [] }),
   updateScrollbackPaths: NOOP,
 };
 

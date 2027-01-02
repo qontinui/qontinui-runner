@@ -85,8 +85,8 @@ export interface SavedSessionLayout {
   /** Session configs, one per zone */
   sessions: SavedSessionConfig[];
   /**
-   * The output of sessions whose restore is withheld. They have no tab, so `sessions`
-   * loses them at the next save.
+   * Earlier output that no pane has shown yet, oldest first. Its sessions may have no tab,
+   * so `sessions` loses them at the next save.
    */
   withheld?: SavedOutput[];
   /** When the layout was saved */
@@ -167,22 +167,11 @@ export function savedEntryFor<T extends { zoneIndex: number; claudeSessionId?: s
   );
 }
 
-/**
- * All earlier output that a layout names, one file per session: the newest. A layout that
- * is a day old counts only for the sessions whose restore was withheld.
- */
-export function savedOutputOf(layout: SavedSessionLayout | null, now: number): SavedOutput[] {
-  if (!layout) return [];
-  const sessions = now - layout.savedAt < STALE_THRESHOLD_MS ? layout.sessions : [];
-  const newer = new Set(sessions.filter((s) => s.scrollbackPath).map((s) => s.claudeSessionId));
-  const withheld = (layout.withheld ?? []).filter((s) => !newer.has(s.claudeSessionId));
-  const older = new Set(withheld.map((s) => s.claudeSessionId));
-  return [
-    ...withheld,
-    ...sessions.filter(
-      (s) => s.scrollbackPath || !s.claudeSessionId || !older.has(s.claudeSessionId),
-    ),
-  ];
+/** The files that a layout names. */
+function outputFilesOf(layout: SavedSessionLayout | null): string[] {
+  return [...(layout?.sessions ?? []), ...(layout?.withheld ?? [])].flatMap(
+    (s) => s.scrollbackPath ?? [],
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -208,6 +197,32 @@ export interface SaveSessionLayoutParams {
   focusedZone: number;
 }
 
+function sessionConfig(
+  tab: SaveSessionLayoutParams["tabs"][number],
+  zoneIndex: number,
+  { zoneLabels, zoneNotes, pinnedZones }: SaveSessionLayoutParams,
+  savedAt: number,
+  scrollbackPath: string | undefined,
+): SavedSessionConfig {
+  const sid = resolveSessionId(tab);
+  return {
+    title: tab.title,
+    workingDir: tab.workingDir,
+    zoneIndex,
+    label: zoneLabels[zoneIndex] || undefined,
+    notes: zoneNotes[zoneIndex] || undefined,
+    pinned: pinnedZones.has(zoneIndex) || undefined,
+    savedAt,
+    isClaudeSession: !!sid.claudeSessionId,
+    claudeSessionId: sid.claudeSessionId,
+    claudeConfigDir: sid.claudeConfigDir,
+    type: tab.type,
+    planFilePath: tab.planFilePath,
+    remote: tab.remote,
+    scrollbackPath,
+  };
+}
+
 export function useSessionPersistence(pageId: string = "default") {
   const key = storageKey(pageId);
   const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -215,6 +230,8 @@ export function useSessionPersistence(pageId: string = "default") {
   const pendingSave = useRef<(() => void) | null>(null);
   /** The window is closing: nothing is saved before this time. */
   const closingUntil = useRef(0);
+  /** The terminals that were there when it was asked to. */
+  const closingTabs = useRef(new Set<string>());
   /** The output files that this window has written, by terminal. */
   const writtenOutput = useRef<Record<string, string>>({});
 
@@ -235,8 +252,7 @@ export function useSessionPersistence(pageId: string = "default") {
 
       pendingSave.current = () => {
         pendingSave.current = null;
-        const { layoutId, tabs, assignments, zoneLabels, zoneNotes, pinnedZones, focusedZone } =
-          params;
+        const { layoutId, tabs, assignments, focusedZone } = params;
 
         const now = Date.now();
         const tabsById = new Map(tabs.map((t) => [t.id, t]));
@@ -250,42 +266,13 @@ export function useSessionPersistence(pageId: string = "default") {
           if (!tab) continue;
 
           assignedTabIds.add(tabId);
-          const sid = resolveSessionId(tab);
-          sessions.push({
-            title: tab.title,
-            workingDir: tab.workingDir,
-            zoneIndex,
-            label: zoneLabels[zoneIndex] || undefined,
-            notes: zoneNotes[zoneIndex] || undefined,
-            pinned: pinnedZones.has(zoneIndex) || undefined,
-            savedAt: now,
-            isClaudeSession: !!sid.claudeSessionId,
-            claudeSessionId: sid.claudeSessionId,
-            claudeConfigDir: sid.claudeConfigDir,
-            type: tab.type,
-            planFilePath: tab.planFilePath,
-            remote: tab.remote,
-            scrollbackPath: writtenOutput.current[tab.id],
-          });
+          sessions.push(sessionConfig(tab, zoneIndex, params, now, writtenOutput.current[tab.id]));
         }
 
         // Include unassigned tabs at the end with zoneIndex: -1
         for (const tab of tabs) {
           if (assignedTabIds.has(tab.id)) continue;
-          const sid = resolveSessionId(tab);
-          sessions.push({
-            title: tab.title,
-            workingDir: tab.workingDir,
-            zoneIndex: -1,
-            savedAt: now,
-            isClaudeSession: !!sid.claudeSessionId,
-            claudeSessionId: sid.claudeSessionId,
-            claudeConfigDir: sid.claudeConfigDir,
-            type: tab.type,
-            planFilePath: tab.planFilePath,
-            remote: tab.remote,
-            scrollbackPath: writtenOutput.current[tab.id],
-          });
+          sessions.push(sessionConfig(tab, -1, params, now, writtenOutput.current[tab.id]));
         }
 
         const layout: SavedSessionLayout = {
@@ -332,19 +319,25 @@ export function useSessionPersistence(pageId: string = "default") {
   /**
    * The window begins to close. A save that is due is made at once, so that the output of
    * every terminal finds its entry. After that the terminals end one by one, and a save
-   * would lose them and the names of their output. Returns false when it was closing
-   * already: then it has lost terminals, and what is due stays for later.
+   * would lose them and the names of their output. Asked again while it closes, what is due
+   * stays for later: it has lost terminals. `added` are the tabs that were not there before.
    */
-  const beginClosing = useCallback((): boolean => {
-    const now = Date.now();
-    const first = now >= closingUntil.current;
-    if (first) {
-      if (debounceTimer.current !== null) clearTimeout(debounceTimer.current);
-      pendingSave.current?.();
-    }
-    closingUntil.current = now + CLOSING_MS;
-    return first;
-  }, []);
+  const beginClosing = useCallback(
+    <T extends { id: string }>(tabs: readonly T[]): { first: boolean; added: T[] } => {
+      const now = Date.now();
+      const first = now >= closingUntil.current;
+      if (first) {
+        if (debounceTimer.current !== null) clearTimeout(debounceTimer.current);
+        pendingSave.current?.();
+        closingTabs.current.clear();
+      }
+      closingUntil.current = now + CLOSING_MS;
+      const added = tabs.filter((t) => !closingTabs.current.has(t.id));
+      for (const tab of added) closingTabs.current.add(tab.id);
+      return { first, added };
+    },
+    [],
+  );
 
   /**
    * Save scrollback buffers for all active terminals to disk.
@@ -386,34 +379,50 @@ export function useSessionPersistence(pageId: string = "default") {
   );
 
   /**
-   * Update the persisted layout with scrollback paths.
-   * Called after saveScrollbackBuffers to add file paths to the saved config. By session,
-   * not by position: the stored layout can be older than the tabs.
+   * Name the files that {@link saveScrollbackBuffers} wrote in the persisted layout. By
+   * session, not by position: the stored layout can be older than the tabs. A terminal that
+   * the layout does not know is added to it. A name that was there and that no pane has
+   * shown yet stays, among the withheld ones.
    */
   const updateScrollbackPaths = useCallback(
     (
       pathMap: Record<string, string>,
-      tabs: SaveSessionLayoutParams["tabs"],
-      assignments: SaveSessionLayoutParams["assignments"],
-      /** Leave the files that are already named: a running restore still reads them. */
-      keepNamed: boolean,
+      params: SaveSessionLayoutParams,
+      /** False: terminals have ended since the layout was saved, and others have their zones. */
+      zonesHold: boolean,
     ) => {
       Object.assign(writtenOutput.current, pathMap);
       try {
         const layout = instanceStorage.getJSON<SavedSessionLayout | null>(key, null);
-        if (!layout) return;
+        if (!layout || params.tabs.length === 0) return;
 
-        const zoneOf = new Map(Object.entries(assignments).map(([zone, id]) => [id, Number(zone)]));
-        for (const tab of tabs) {
-          const entry = savedEntryFor(
-            layout.sessions,
-            resolveSessionId(tab).claudeSessionId,
-            zoneOf.get(tab.id) ?? -1,
-          );
-          if (!entry || !pathMap[tab.id] || (keepNamed && entry.scrollbackPath)) continue;
-          entry.scrollbackPath = pathMap[tab.id];
+        const zoneOf = new Map(
+          Object.entries(params.assignments).map(([zone, id]) => [id, Number(zone)]),
+        );
+        const withheld = layout.withheld ?? [];
+        for (const tab of params.tabs) {
+          const zone = zoneOf.get(tab.id) ?? -1;
+          const path: string | undefined = pathMap[tab.id];
+          const { claudeSessionId } = resolveSessionId(tab);
+          const entry = savedEntryFor(layout.sessions, claudeSessionId, zonesHold ? zone : -1);
+          if (!entry) {
+            const taken = layout.sessions.some((s) => s.zoneIndex === zone);
+            layout.sessions.push(
+              sessionConfig(tab, taken ? -1 : zone, params, layout.savedAt, path),
+            );
+            continue;
+          }
+          const before = entry.scrollbackPath;
+          if (!path || path === before) continue;
+          if (before) {
+            // Nobody could say later whose it is, so it keeps its place.
+            if (!entry.claudeSessionId) continue;
+            const { zoneIndex, claudeSessionId } = entry;
+            withheld.push({ zoneIndex, claudeSessionId, scrollbackPath: before });
+          }
+          entry.scrollbackPath = path;
         }
-
+        layout.withheld = withheld;
         instanceStorage.setJSON(key, layout);
       } catch {
         // Best-effort
@@ -422,59 +431,85 @@ export function useSessionPersistence(pageId: string = "default") {
     [key],
   );
 
-  /** What the page's earlier terminals printed, as far as it was saved. */
-  const getSavedOutput = useCallback(
-    (): SavedOutput[] =>
-      savedOutputOf(instanceStorage.getJSON<SavedSessionLayout | null>(key, null), Date.now()),
+  /**
+   * Keep the names of the output that the last windows' terminals of `sessions` left until
+   * {@link outputShown}, through every save, in this window and the next. Returns them. The
+   * names of all other sessions are dropped.
+   *
+   * `null`: the restore is withheld, and nobody knows yet which sessions come back. Then it
+   * is all that name their session: other terminals may take the zones.
+   */
+  const keepEarlierOutput = useCallback(
+    (
+      sessions: ReadonlyArray<{ claudeSessionId: string; zoneIndex: number }> | null,
+    ): SavedOutput[] => {
+      const layout = instanceStorage.getJSON<SavedSessionLayout | null>(key, null);
+      if (!layout) return [];
+      const before = layout.withheld ?? [];
+      const withheld: SavedOutput[] = [];
+      for (const { claudeSessionId, zoneIndex } of sessions ?? [...before, ...layout.sessions]) {
+        if (!claudeSessionId) continue;
+        const own = [...before, ...layout.sessions].filter(
+          (s) => s.claudeSessionId === claudeSessionId,
+        );
+        const unnamed = savedEntryFor(layout.sessions, undefined, zoneIndex);
+        for (const { scrollbackPath } of own.length > 0 || !unnamed ? own : [unnamed]) {
+          // While it is withheld, a session without output is noted too: what its zone
+          // holds later is not its own.
+          if (!scrollbackPath && sessions) continue;
+          if (
+            !withheld.some(
+              (s) =>
+                s.scrollbackPath === scrollbackPath &&
+                (scrollbackPath || s.claudeSessionId === claudeSessionId),
+            )
+          ) {
+            withheld.push({ zoneIndex, claudeSessionId, scrollbackPath });
+          }
+        }
+      }
+      instanceStorage.setJSON(key, {
+        ...layout,
+        withheld,
+        sessions: layout.sessions.map((s) =>
+          !sessions && !s.claudeSessionId ? s : { ...s, scrollbackPath: undefined },
+        ),
+      });
+      return withheld;
+    },
+    [key],
+  );
+
+  /** A pane shows the output of these files. */
+  const outputShown = useCallback(
+    (files: readonly string[]) => {
+      const layout = instanceStorage.getJSON<SavedSessionLayout | null>(key, null);
+      if (!layout?.withheld) return;
+      const withheld = layout.withheld.filter((s) => !files.includes(s.scrollbackPath ?? ""));
+      instanceStorage.setJSON(key, { ...layout, withheld });
+    },
     [key],
   );
 
   /**
-   * The restore is withheld: keep what is known of the sessions' output through the saves
-   * that follow, in this window and the next. Only of those that name their session: other
-   * terminals may take the zones.
+   * The output files that any page's layout names, whichever window shows it. A page that
+   * was removed took its layout with it.
    */
-  const keepWithheldOutput = useCallback(() => {
-    const layout = instanceStorage.getJSON<SavedSessionLayout | null>(key, null);
-    if (!layout) return;
-    const withheld = savedOutputOf(layout, Date.now())
-      .filter((s) => s.claudeSessionId)
-      .map(({ zoneIndex, claudeSessionId, scrollbackPath }) => ({
-        zoneIndex,
-        claudeSessionId,
-        scrollbackPath,
-      }));
-    instanceStorage.setJSON(key, { ...layout, withheld });
-  }, [key]);
-
-  /** The restore is done. */
-  const dropWithheldOutput = useCallback(() => {
-    const layout = instanceStorage.getJSON<SavedSessionLayout | null>(key, null);
-    if (layout?.withheld) instanceStorage.setJSON(key, { ...layout, withheld: undefined });
-  }, [key]);
-
-  /**
-   * The output files that the other pages' layouts name, whichever window shows them. A page
-   * that was removed took its layout with it.
-   */
-  const getOutputFilesOfOtherPages = useCallback((): string[] => {
+  const getNamedOutputFiles = useCallback((): string[] => {
     const files: string[] = [];
     for (const [stored, value] of [
       ...instanceStorage.entriesByPrefix("page:"),
       ...instanceStorage.entriesByPrefix(BASE_STORAGE_KEY),
     ]) {
-      if (!stored.includes(BASE_STORAGE_KEY) || stored.startsWith(key)) continue;
+      if (!stored.includes(BASE_STORAGE_KEY)) continue;
       try {
-        const layout = JSON.parse(value) as SavedSessionLayout | null;
-        for (const s of [...(layout?.sessions ?? []), ...(layout?.withheld ?? [])]) {
-          if (s.scrollbackPath) files.push(s.scrollbackPath);
-        }
+        files.push(...outputFilesOf(JSON.parse(value) as SavedSessionLayout | null));
       } catch {
         // Not a layout that can be restored, so nothing will ask for its files.
       }
     }
     return files;
-  }, [key]);
+  }, []);
 
   const getSavedLayout = useCallback((): SavedSessionLayout | null => {
     return instanceStorage.getJSON<SavedSessionLayout | null>(key, null);
@@ -499,10 +534,9 @@ export function useSessionPersistence(pageId: string = "default") {
       beginClosing,
       saveScrollbackBuffers,
       updateScrollbackPaths,
-      getSavedOutput,
-      keepWithheldOutput,
-      dropWithheldOutput,
-      getOutputFilesOfOtherPages,
+      keepEarlierOutput,
+      outputShown,
+      getNamedOutputFiles,
       getSavedLayout,
       clearSavedLayout,
       hasSavedLayout,
@@ -512,10 +546,9 @@ export function useSessionPersistence(pageId: string = "default") {
       beginClosing,
       saveScrollbackBuffers,
       updateScrollbackPaths,
-      getSavedOutput,
-      keepWithheldOutput,
-      dropWithheldOutput,
-      getOutputFilesOfOtherPages,
+      keepEarlierOutput,
+      outputShown,
+      getNamedOutputFiles,
       getSavedLayout,
       clearSavedLayout,
       hasSavedLayout,

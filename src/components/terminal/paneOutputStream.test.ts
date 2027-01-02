@@ -600,6 +600,7 @@ describe("TerminalInstance routes every received byte through PaneOutputStream",
         "b.write(detail.bytes", // remote earlier-output history
         "b.write(ring.bytes", // remote earlier-output re-render from the local ring
         "backend.write(ring.bytes", // the mount ring replay
+        "backend.write(<literal>", // the session's output from its last terminal, above it
         "backend.write(<literal>", // process-exited notice
         // Empty writes, carrying only a callback behind xterm's parse queue:
         "b.write(new Uint8Array(0", // shellMarksSink: a lost-output clear

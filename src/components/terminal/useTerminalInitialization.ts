@@ -23,12 +23,7 @@ import type {
 } from "./useTerminalManager";
 import type { TerminalInstanceHandle } from "./TerminalInstance";
 import type { CommandResponse, TerminalSessionRecord } from "./types";
-import {
-  LAYOUT_RESAVE_MS,
-  savedEntryFor,
-  type SavedOutput,
-  type SaveSessionLayoutParams,
-} from "./useSessionPersistence";
+import { LAYOUT_RESAVE_MS, type useSessionPersistence } from "./useSessionPersistence";
 import { noteRecordedZone, recordedZoneLedgerFor, type SessionOpenArgs } from "./sessionRecordArgs";
 import { rememberSessionId } from "./lastKnownSessionIds";
 import { loadKnownPageIds, readPinnedPageId } from "./useTerminalPages";
@@ -36,6 +31,7 @@ import { getPageBindings, type PageBindings } from "@/lib/pageBindings";
 import { fetchLiveClaudeSessionIds, type LiveSessionIds } from "./liveClaudeSessions";
 import { runClaimedRestoreResume } from "./resumeGate";
 import { readBracketedPasteMode } from "./bracketedPasteById";
+import { keepOutputForPane, showEarlierOutput } from "./earlierOutput";
 import type { RestoreBook, RestoreFailure } from "./restoreBook";
 import { leaveSavedScreen } from "./savedScreen";
 import { createLogger } from "@/lib/logger";
@@ -572,6 +568,16 @@ export function beginRestoreRun(
   return w.queue.begin(pageId);
 }
 
+/** What a former terminal printed; "" when its file is gone. */
+async function readSavedOutput(filePath: string): Promise<string> {
+  const result = await invoke<CommandResponse>("terminal_get_saved_scrollback", { filePath });
+  const encoded = (result.data as { data?: string } | null)?.data;
+  if (!result.success || encoded === undefined) {
+    throw new Error(result.message ?? `no answer for ${filePath}`);
+  }
+  return new TextDecoder().decode(Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0)));
+}
+
 /** Merge `sessionIds` for a re-run of `pageId`, triggering it when no run is in flight. */
 export function scheduleRestoreRerun(
   w: RestoreRerunWiring,
@@ -591,7 +597,8 @@ export function scheduleRestoreRerun(
  * for ids scheduled meanwhile, or a backoff retry of an aborted one. The retry
  * re-reads the queue when it fires: when a run came first and restored the
  * page, nothing runs; merging is decided then, not at scheduling. Once
- * unmounted, nothing is scheduled.
+ * unmounted, no retry is scheduled: the next mount tries an aborted page again
+ * by itself. One re-run now is asked for all the same, and the next mount finds it.
  */
 export function settleRestoreRun(
   w: RestoreRerunWiring,
@@ -601,11 +608,12 @@ export function settleRestoreRun(
 ): void {
   if (outcome === "aborted" && wasMergingRun) w.markMerging(pageId);
   const after = w.queue.finish(pageId, outcome);
-  if (after === null || !w.timers.isActive) return;
+  if (after === null) return;
   if (after === 0) {
     w.trigger(pageId, true);
     return;
   }
+  if (!w.timers.isActive) return;
   w.timers.set(pageId, after, () => {
     if (!w.queue.owes(pageId) && !w.queue.lastRunAborted(pageId)) return;
     w.trigger(pageId, w.queue.restoredOnce(pageId));
@@ -1929,45 +1937,7 @@ interface UseTerminalInitializationParams {
     setZoneNote: (zoneIdx: number, note: string) => void;
     setPinnedZones: React.Dispatch<React.SetStateAction<Set<number>>>;
   };
-  sessionPersistence: {
-    saveSessionLayout: (params: SaveSessionLayoutParams) => void;
-    /** Save what is due, then nothing more until the window is gone. False: it was closing already. */
-    beginClosing: () => boolean;
-    saveScrollbackBuffers: (tabs: Array<{ id: string }>) => Promise<Record<string, string>>;
-    updateScrollbackPaths: (
-      pathMap: Record<string, string>,
-      tabs: SaveSessionLayoutParams["tabs"],
-      assignments: SaveSessionLayoutParams["assignments"],
-      keepNamed: boolean,
-    ) => void;
-    getSavedLayout: () => {
-      layoutId: string;
-      focusedZone: number;
-      sessions: Array<{
-        zoneIndex: number;
-        title: string;
-        workingDir?: string;
-        type?: "terminal" | "plan";
-        planFilePath?: string;
-        scrollbackPath?: string;
-        isClaudeSession?: boolean;
-        claudeSessionId?: string;
-        claudeConfigDir?: string;
-        label?: string;
-        notes?: string;
-        pinned?: boolean;
-      }>;
-    } | null;
-    /** What the page's earlier terminals printed, and the files it is in. */
-    getSavedOutput: () => SavedOutput[];
-    /** Keep the withheld sessions' output named until {@link dropWithheldOutput}. */
-    keepWithheldOutput: () => void;
-    dropWithheldOutput: () => void;
-    /** The files that the other pages still need. */
-    getOutputFilesOfOtherPages: () => string[];
-    clearSavedLayout: () => void;
-    hasSavedLayout: () => boolean;
-  };
+  sessionPersistence: ReturnType<typeof useSessionPersistence>;
   /** The grid as persisted: `useZoneLayout().gridView` plus the zone cosmetics. */
   layoutState: {
     layoutId: string;
@@ -2296,7 +2266,8 @@ export function useTerminalInitialization({
     // (or clear) the other page's pending restores.
     const pendingRestores: Array<{
       tabId: string;
-      scrollbackPath?: string;
+      /** What the session printed before, oldest first. */
+      outputFiles: string[];
       isClaudeSession?: boolean;
       claudeSessionId?: string;
       claudeConfigDir?: string;
@@ -2335,9 +2306,10 @@ export function useTerminalInitialization({
       let drainScheduled = false;
       // True when the reconnect result was INDETERMINATE (`null`) or the saved
       // sessions could not be read, and restore was aborted: `settleRestoreRun`
-      // retries it, and so does the page's next activation. The auto-save gate is left CLOSED so the retried restore
-      // still runs with saves suppressed (an open gate would let the debounced
-      // save clobber the cosmetic snapshot mid-retry).
+      // retries it, and so does the page's next activation. The auto-save gate
+      // is left CLOSED so the retried restore still runs with saves suppressed
+      // (an open gate would let the debounced save clobber the cosmetic
+      // snapshot mid-retry).
       let restoreAborted = false;
       // What an empty page says instead of "No terminals open".
       let failure: RestoreFailure | null = null;
@@ -2433,7 +2405,7 @@ export function useTerminalInitialization({
           if (isLiveRun()) {
             restoreBook.deferredRetryPages.add(initPageId);
             restoreBook.drainDeferredPages.add(initPageId);
-            sessionPersistence.keepWithheldOutput();
+            sessionPersistence.keepEarlierOutput(null);
             // A lift that was published while this run was in flight found
             // nothing to release. A run that a lift itself started looks only
             // when another one came meanwhile: if the two answers ever
@@ -2493,9 +2465,13 @@ export function useTerminalInitialization({
             });
           }
         }
-        const savedOutput = sessionPersistence.getSavedOutput();
-        const outputOf = ({ claudeSessionId, zoneIndex }: TerminalSessionRecord) =>
-          savedEntryFor(savedOutput, claudeSessionId, zoneIndex)?.scrollbackPath;
+        // The names stay until a pane shows the output, also of the sessions that this
+        // run does not bring back.
+        const earlierOutput = sessionPersistence.keepEarlierOutput(openRecords);
+        const outputOf = (rec: TerminalSessionRecord) =>
+          earlierOutput.flatMap((s) =>
+            s.claudeSessionId === rec.claudeSessionId ? (s.scrollbackPath ?? []) : [],
+          );
 
         const applyZoneCosmetics = (zoneIndex: number) => {
           if (zoneIndex < 0) return;
@@ -2797,7 +2773,7 @@ export function useTerminalInitialization({
             // (`isClaudeSession` gates the typing in the drain loop).
             pendingRestores.push({
               tabId,
-              scrollbackPath: outputOf(rec),
+              outputFiles: outputOf(rec),
               isClaudeSession: restoreAction === "auto-resume",
               claudeSessionId: rec.claudeSessionId,
               claudeConfigDir: typedDir,
@@ -2861,6 +2837,28 @@ export function useTerminalInitialization({
         //    the per-page gate flips in the drain's finally.
         if (pendingRestores.length > 0) {
           drainScheduled = true;
+          let drained = false;
+          const removeShownOutput = async () => {
+            try {
+              await invoke("terminal_cleanup_scrollback", {
+                keep: sessionPersistence.getNamedOutputFiles(),
+              });
+            } catch (err) {
+              console.warn("[TerminalPage] Failed to cleanup scrollback files:", err);
+            }
+          };
+          const showOutputOf =
+            ({ tabId, outputFiles }: (typeof pendingRestores)[number]) =>
+            async (write: (text: string) => boolean): Promise<boolean> => {
+              const texts = await Promise.all(outputFiles.map(readSavedOutput));
+              const paste = await readBracketedPasteMode(tabId).catch(() => true);
+              const text = texts.map((t) => t && t + leaveSavedScreen(paste)).join("");
+              if (text && !write(text)) return false;
+              sessionPersistence.outputShown(outputFiles);
+              // A pane that came after the drain: its files are the last ones left.
+              if (drained) await removeShownOutput();
+              return true;
+            };
           setTimeout(async () => {
             try {
               // The page's scope was replaced while this drain waited (a
@@ -2871,26 +2869,12 @@ export function useTerminalInitialization({
                 const ref = terminalRefs.current.get(restore.tabId);
                 const handle = ref?.current;
 
-                if (restore.scrollbackPath && handle) {
-                  try {
-                    const result = await invoke<CommandResponse>("terminal_get_saved_scrollback", {
-                      filePath: restore.scrollbackPath,
-                    });
-                    if (result.success && result.data) {
-                      const encoded = (result.data as { data: string }).data;
-                      if (encoded) {
-                        const raw = atob(encoded);
-                        const decoded = new TextDecoder().decode(
-                          Uint8Array.from(raw, (c) => c.charCodeAt(0)),
-                        );
-                        const paste = await readBracketedPasteMode(restore.tabId).catch(() => true);
-                        handle.writeToDisplay(decoded + leaveSavedScreen(paste));
-                      }
-                    }
-                  } catch (err) {
-                    console.warn(
-                      `[TerminalPage] Failed to restore scrollback for ${restore.tabId}:`,
-                      err,
+                if (restore.outputFiles.length > 0) {
+                  keepOutputForPane(restore.tabId, showOutputOf(restore));
+                  if (handle) {
+                    await showEarlierOutput(
+                      restore.tabId,
+                      (text) => handle.writeToDisplay(text) !== false,
                     );
                   }
                 }
@@ -2967,17 +2951,8 @@ export function useTerminalInitialization({
                 }
               }
 
-              // The new scope of a re-minted page still needs them.
-              if (isLiveRun()) {
-                sessionPersistence.dropWithheldOutput();
-                try {
-                  await invoke("terminal_cleanup_scrollback", {
-                    keep: sessionPersistence.getOutputFilesOfOtherPages(),
-                  });
-                } catch (err) {
-                  console.warn("[TerminalPage] Failed to cleanup scrollback files:", err);
-                }
-              }
+              drained = true;
+              await removeShownOutput();
 
               pendingRestores.length = 0;
             } finally {
@@ -2987,8 +2962,6 @@ export function useTerminalInitialization({
               restoreBook.publishPages();
             }
           }, 1500);
-        } else if (isLiveRun()) {
-          sessionPersistence.dropWithheldOutput();
         }
 
         // NOTE: deliberately do NOT clearSavedLayout(). The cosmetic snapshot
@@ -3136,6 +3109,15 @@ export function useTerminalInitialization({
     sessionPersistence,
   ]);
 
+  // "Could not be restored" explains an empty page. Once the page has had a tab, its
+  // emptiness is the operator's.
+  const restoreFailure = view.failures.get(pageId);
+  useEffect(() => {
+    if (tabs.length > 0 && restoreFailure?.what === "restore-failed") {
+      restoreBook.noteFailure(pageId, null);
+    }
+  }, [restoreFailure, tabs, pageId, restoreBook]);
+
   // Refs for unmount/close handlers that need latest values
   const tabsRef = useRef(tabs);
   useEffect(() => {
@@ -3147,9 +3129,11 @@ export function useTerminalInitialization({
   }, [layoutState]);
 
   // Immediate save on unmount (page switch) — the debounced auto-save may not
-  // have flushed, so we save synchronously to avoid losing state.
+  // have flushed, so we save synchronously to avoid losing state. Not while the
+  // page's restore is not done, for the same reason as above.
   useEffect(() => {
     return () => {
+      if (!completePages.has(pageId)) return;
       const ls = layoutStateRef.current;
       const currentTabs = tabsRef.current;
       if (currentTabs.length > 0) {
@@ -3164,7 +3148,7 @@ export function useTerminalInitialization({
         });
       }
     };
-  }, [sessionPersistence]);
+  }, [pageId, completePages, sessionPersistence]);
 
   // Save scrollback buffers to disk when the window is about to close.
   //
@@ -3178,23 +3162,19 @@ export function useTerminalInitialization({
   const handleWindowClose = useCallback(async () => {
     const terminalTabs = tabsRef.current.filter((t) => t.type !== "plan");
     if (terminalTabs.length === 0) return;
-    // Until the restore is done, the saved layout may still name the last window's files,
-    // and no terminal shows that output yet.
-    const restoring = !completePages.has(pageId);
 
     // As they are now: the terminals begin to end while their output is written.
-    const { assignments } = layoutStateRef.current;
-    const first = sessionPersistence.beginClosing();
+    const layout = layoutStateRef.current;
+    const { first, added } = sessionPersistence.beginClosing(terminalTabs);
     try {
       const pathMap = await sessionPersistence.saveScrollbackBuffers(terminalTabs);
-      // Asked again, the files are newer but their names are the same, and the terminals
-      // that are left may have moved to the zones of others.
-      if (first)
-        sessionPersistence.updateScrollbackPaths(pathMap, terminalTabs, assignments, restoring);
+      // Asked again, the files are newer but their names are the same: only what was
+      // opened in between is new.
+      sessionPersistence.updateScrollbackPaths(pathMap, { ...layout, tabs: added }, first);
     } catch (err) {
       console.warn("[TerminalPage] Failed to save scrollback on close:", err);
     }
-  }, [pageId, completePages, sessionPersistence]);
+  }, [sessionPersistence]);
 
   // One listener for the whole mount, which asks for the page on screen only when the
   // window closes. Registering takes a round trip, so a clean-up can come first: then the

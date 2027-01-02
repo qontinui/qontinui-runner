@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 /**
  * The restore as the operator meets it: the real Terminal page under the real providers,
- * mounted as `App.tsx` mounts them. Only the runner behind them and xterm are stand-ins.
+ * mounted as `App.tsx` mounts them. Stand-ins are the runner behind them, the component of
+ * a single terminal, and who is signed in with which tenant.
  */
 
 import { act, forwardRef, useImperativeHandle } from "react";
@@ -14,6 +15,7 @@ const LAYOUT = "qontinui-terminal-session-layout";
 const { be } = vi.hoisted(() => ({
   be: {
     sessionsUnreadable: false,
+    withheld: false,
     panes: [] as string[],
     records: [] as Array<Record<string, unknown>>,
     /** Every command that the page sent. */
@@ -54,7 +56,10 @@ vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
       case "terminal_session_list_open":
         if (args?.purpose !== "restore") return ok({ sessions: [], deferredByDrain: null });
         if (be.sessionsUnreadable) throw new Error("store locked");
-        return ok({ sessions: be.records, deferredByDrain: null });
+        return ok({
+          sessions: be.withheld ? [] : be.records,
+          deferredByDrain: be.withheld ? { reason: "drain" } : null,
+        });
       case "terminal_create":
         be.panes.push("new");
         return ok({ id: "new", title: "Terminal 1", pid: 1, isAlive: true, createdAt: 1 });
@@ -178,7 +183,8 @@ beforeEach(() => {
   vi.useFakeTimers({
     toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
   });
-  Object.assign(be, { sessionsUnreadable: false, panes: [], records: [], calls: [], shown: [] });
+  Object.assign(be, { sessionsUnreadable: false, withheld: false });
+  Object.assign(be, { panes: [], records: [], calls: [], shown: [] });
   be.onClose.clear();
   localStorage.clear();
   host = document.body.appendChild(document.createElement("div"));
@@ -196,6 +202,13 @@ describe("the Terminal page", () => {
     be.sessionsUnreadable = true;
     await show();
     expect(host.textContent).toContain("Your saved sessions could not be read. Trying again...");
+    expect(host.textContent).not.toContain("No terminals open");
+  });
+
+  it("says that its sessions wait while their restore is withheld", async () => {
+    be.withheld = true;
+    await show();
+    expect(host.textContent).toContain("Saved session tabs are not restored for now");
     expect(host.textContent).not.toContain("No terminals open");
   });
 
