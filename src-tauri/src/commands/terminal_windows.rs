@@ -1026,15 +1026,24 @@ mod tests {
     #[test]
     fn every_closed_window_is_announced_even_when_one_emit_fails() {
         let sent = std::cell::RefCell::new(Vec::new());
-        announce_windows_closed(&["term-1".to_string(), "term-2".to_string()], |event, payload| {
-            sent.borrow_mut().push((event.to_string(), payload));
-            Err(tauri::Error::WindowNotFound)
-        });
+        announce_windows_closed(
+            &["term-1".to_string(), "term-2".to_string()],
+            |event, payload| {
+                sent.borrow_mut().push((event.to_string(), payload));
+                Err(tauri::Error::WindowNotFound)
+            },
+        );
         assert_eq!(
             sent.into_inner(),
             vec![
-                ("window-closed".to_string(), serde_json::json!({ "label": "term-1" })),
-                ("window-closed".to_string(), serde_json::json!({ "label": "term-2" })),
+                (
+                    "window-closed".to_string(),
+                    serde_json::json!({ "label": "term-1" })
+                ),
+                (
+                    "window-closed".to_string(),
+                    serde_json::json!({ "label": "term-2" })
+                ),
             ]
         );
     }
