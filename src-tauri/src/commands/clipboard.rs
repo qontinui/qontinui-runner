@@ -196,10 +196,14 @@ pub async fn run_system_clipboard<T: Send + 'static>(
 /// terminal copy "often doesn't work". Routing through `arboard` on the
 /// native side writes to the OS clipboard directly with no focus
 /// requirement — via the shared instance, see [`SYSTEM_CLIPBOARD`].
+///
+/// This and [`clipboard_read_text`] are plain functions, because the clipboard's
+/// own command thread (`command_lane::CLIPBOARD`) keeps them in order and lets
+/// them wait. As `async` ones they would overtake each other, and a paste could
+/// bring what was copied before.
 #[tauri::command]
-pub async fn clipboard_write_text(text: String) -> Result<(), String> {
-    run_system_clipboard(move || with_system_clipboard(|clipboard| clipboard.set_text(&text)))
-        .await
+pub fn clipboard_write_text(text: String) -> Result<(), String> {
+    with_system_clipboard(|clipboard| clipboard.set_text(&text))
         .map_err(|e| format!("Clipboard write failed: {}", e))
 }
 
@@ -208,13 +212,9 @@ pub async fn clipboard_write_text(text: String) -> Result<(), String> {
 /// `navigator.clipboard.readText()` needs focus and a permission grant that
 /// the webview (WebView2, WebKitGTK) does not reliably give, so the terminal
 /// paste paths read through here first.
-///
-/// `async` + [`run_system_clipboard`]: it waits for the selection's owner, and a
-/// sync command would hold up what is typed meanwhile.
 #[tauri::command]
-pub async fn clipboard_read_text() -> Result<String, String> {
-    run_system_clipboard(system_clipboard_read_text)
-        .await
+pub fn clipboard_read_text() -> Result<String, String> {
+    system_clipboard_read_text()
         .map(|text| text.unwrap_or_default())
         .map_err(|e| format!("Clipboard read failed: {}", e))
 }

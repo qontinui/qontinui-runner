@@ -644,30 +644,35 @@ fn the_router_runs_no_command_itself() {
 }
 
 /// A name that matches no command would send that command to the other thread
-/// without a word, and an `async` command runs on neither: both lose the order
-/// of what is typed. The two of the clipboard have to be `async`, because they
-/// may wait for another program. The page keeps those in order
-/// (`src/lib/clipboard.ts`).
+/// without a word, and an `async` command runs on none of them: both lose the
+/// order of what is typed, copied and pasted.
 #[test]
-fn every_command_of_the_terminal_stream_is_a_plain_command() {
+fn every_command_whose_order_matters_is_a_plain_command() {
     let lanes = source("src/command_lane.rs");
-    let (_, stream) = lanes
-        .split_once("pub const TERMINAL_STREAM: &[&str] = &[")
-        .expect("the list of the terminal stream's commands");
-    let (stream, _) = stream.split_once("];").unwrap();
-    let stream: Vec<&str> = stream.split('"').skip(1).step_by(2).collect();
-    assert!(stream.contains(&"terminal_write"), "not read: {stream:?}");
+    for (list, one_of_them, file) in [
+        (
+            "TERMINAL_STREAM",
+            "terminal_write",
+            "src/commands/terminal.rs",
+        ),
+        (
+            "CLIPBOARD",
+            "clipboard_read_text",
+            "src/commands/clipboard.rs",
+        ),
+    ] {
+        let (_, commands) = lanes
+            .split_once(&format!("pub const {list}: &[&str] = &["))
+            .expect("the list of the thread's commands");
+        let (commands, _) = commands.split_once("];").unwrap();
+        let commands: Vec<&str> = commands.split('"').skip(1).step_by(2).collect();
+        assert!(commands.contains(&one_of_them), "not read: {commands:?}");
 
-    let terminals = source("src/commands/terminal.rs");
-    let clipboard = source("src/commands/clipboard.rs");
-    for command in stream {
-        let (commands, kind) = if command.starts_with("clipboard_") {
-            (&clipboard, "async fn")
-        } else {
-            (&terminals, "fn")
-        };
-        let declared = format!("#[tauri::command]\npub {kind} {command}(");
-        assert!(commands.contains(&declared), "not found: {declared}");
+        let code = source(file);
+        for command in commands {
+            let declared = format!("#[tauri::command]\npub fn {command}(");
+            assert!(code.contains(&declared), "not found: {declared}");
+        }
     }
 }
 
