@@ -26926,6 +26926,19 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_pre_claim_cli_deferral_returns_the_reserved_unit() {
+        use crate::coord_drain_state::{
+            drain_gate, note_heartbeat, reset_global_for_test, HeartbeatOutcome, SpawnOrigin,
+            GLOBAL_TEST_LOCK,
+        };
+        /// Puts the process-global drain gate back to its closed boot state,
+        /// even on panic.
+        struct CloseDrainGate;
+        impl Drop for CloseDrainGate {
+            fn drop(&mut self) {
+                reset_global_for_test();
+            }
+        }
+        let _drain_lock = GLOBAL_TEST_LOCK.blocking_lock();
         let _amb = crate::test_env::isolated_ambient();
         let tmp = tempfile::tempdir().expect("tempdir");
         let _bin_env = ClaudeBinEnv::prepend(&[]);
@@ -26963,17 +26976,39 @@ mod tests {
             crate::resource_guard::SpawnGate::Proceed
         );
 
+        // The drain gate boots closed and defers before the CLI is looked at,
+        // giving the unit back the same way. Open it, for this run only, as a
+        // runner that is no coord device does.
+        let close_drain_gate = CloseDrainGate;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .expect("runtime")
-            .block_on(run_gate_continuation_inner(
-                payload,
-                device_id,
-                ConsumeTarget::Gate(gate_id, 0),
-                Some(admission),
-            ))
+            .block_on(async {
+                note_heartbeat(HeartbeatOutcome::NotEnrolled {
+                    why: "test: no coord device",
+                })
+                .await;
+                let consume_target = ConsumeTarget::Gate(gate_id, 0);
+                assert!(
+                    crate::agent_authorization::authorize_spawn(
+                        None,
+                        crate::agent_authorization::SpawnPath::StandingContinuation,
+                        continuation_drain_admission_for(consume_target),
+                    )
+                    .await
+                    .allows_spawn(),
+                    "precondition: authorization must not be what defers this run"
+                );
+                run_gate_continuation_inner(payload, device_id, consume_target, Some(admission))
+                    .await
+            })
             .expect("a deferral is not an error");
+        assert!(
+            drain_gate(SpawnOrigin::GateContinuation).allows(),
+            "the drain gate must stay open for the run"
+        );
+        drop(close_drain_gate);
 
         assert_eq!(reserved_spawns_now(), 0, "the deferral gives the unit back");
         assert!(
