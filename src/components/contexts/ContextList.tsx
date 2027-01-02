@@ -18,6 +18,8 @@ import type {
   UpdateContextRequest,
 } from "../../types/context";
 import { createLogger } from "@/lib/logger";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { confirmAction } from "@/components/ui/confirmAction";
 
 const logger = createLogger("ContextList");
 
@@ -68,6 +70,7 @@ export function ContextList({ onLog }: ContextListProps) {
   });
   const [isSaving, setIsSaving] = useState(false);
   const [processingId, setProcessingId] = useState<string | null>(null);
+  const [deleteResult, setDeleteResult] = useState<ActionResult | null>(null);
 
   // Duplicate dialog state
   const [duplicateTarget, setDuplicateTarget] = useState<{
@@ -114,9 +117,17 @@ export function ContextList({ onLog }: ContextListProps) {
       return;
     }
 
-    if (!confirm(`Are you sure you want to delete "${context.name}"?`)) {
-      return;
-    }
+    setDeleteResult(null);
+    const ok = await confirmAction({
+      title: `Delete the context "${context.name}"?`,
+      message:
+        (context.scope === "project" ? "It is removed from the loaded config file. " : "") +
+        "New AI tasks no longer get it. Your other contexts stay. " +
+        (context.webSyncStatus === "synced" ? "Its copy in the web console stays. " : "") +
+        "This cannot be undone.",
+      confirmText: "Delete",
+    });
+    if (!ok) return;
 
     setProcessingId(context.id);
     const success = await deleteContext(context.scope, context.id);
@@ -124,6 +135,7 @@ export function ContextList({ onLog }: ContextListProps) {
 
     if (success) {
       log("success", `Deleted context: ${context.name}`);
+      setDeleteResult({ ok: true, text: `The context "${context.name}" is deleted.` });
     } else {
       log("error", `Failed to delete context: ${context.name}`);
     }
@@ -292,6 +304,8 @@ export function ContextList({ onLog }: ContextListProps) {
           <span className="text-sm">{error}</span>
         </div>
       )}
+
+      <ActionResultLine result={deleteResult} />
 
       {/* Filters */}
       <ContextFilters

@@ -23,6 +23,8 @@ import {
 import { listCredentials, setCredential, clearCredential } from "@/lib/wrappers/api";
 import type { CredentialEntry, WrapperManifest } from "@/lib/wrappers/types";
 import { describeThrown } from "@/lib/utils";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { confirmAction } from "@/components/ui/confirmAction";
 
 export interface SettingsTabProps {
   wrapperId: string;
@@ -39,6 +41,7 @@ export function SettingsTab({ wrapperId, manifest }: SettingsTabProps) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [editing, setEditing] = useState<ResolvedEntry | null>(null);
+  const [clearResult, setClearResult] = useState<ActionResult | null>(null);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -85,13 +88,26 @@ export function SettingsTab({ wrapperId, manifest }: SettingsTabProps) {
     return [...fromManifest, ...extras];
   }, [credentials, manifest.envVars]);
 
-  const handleClear = async (name: string) => {
-    if (!window.confirm(`Clear credential "${name}"?`)) return;
+  const handleClear = async ({ name, required }: ResolvedEntry) => {
+    setClearResult(null);
+    const wrapper = manifest.displayName;
+    const ok = await confirmAction({
+      title: `Clear the credential "${name}"?`,
+      message:
+        (required
+          ? `"${wrapper}" needs it and may not work until you enter a new one. `
+          : `"${wrapper}" goes on without it. `) +
+        "If it is running now, it keeps the old one until it is restarted. Qontinui cannot show you the old one. This cannot be undone.",
+      confirmText: "Clear",
+    });
+    if (!ok) return;
     try {
       await clearCredential(wrapperId, name);
+      setClearResult({ ok: true, text: `The credential "${name}" is cleared.` });
       await refresh();
     } catch (err) {
-      setError(describeThrown(err, "Failed to clear credential"));
+      const reason = describeThrown(err, "the runner gave no reason");
+      setClearResult({ ok: false, text: `The credential "${name}" was not cleared: ${reason}` });
     }
   };
 
@@ -122,6 +138,8 @@ export function SettingsTab({ wrapperId, manifest }: SettingsTabProps) {
           <p className="text-xs text-red-400 break-words flex-1 min-w-0">{error}</p>
         </div>
       )}
+
+      <ActionResultLine result={clearResult} />
 
       <div className="rounded-xl border border-border bg-card overflow-hidden">
         <div className="px-5 py-3 border-b border-border flex items-center justify-between">
@@ -191,7 +209,7 @@ export function SettingsTab({ wrapperId, manifest }: SettingsTabProps) {
                   </button>
                   {row.hasValue && (
                     <button
-                      onClick={() => handleClear(row.name)}
+                      onClick={() => handleClear(row)}
                       className="inline-flex items-center px-2 py-1 rounded-md text-muted-foreground hover:text-red-400 hover:bg-red-500/10 transition-colors"
                       title="Clear credential"
                       aria-label={`Clear ${row.name}`}

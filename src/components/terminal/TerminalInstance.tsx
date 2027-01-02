@@ -70,6 +70,7 @@ import {
   type TerminalOutputPayload,
 } from "./terminalEventDemux";
 import { declarePaneTier } from "./terminalVisibilityTiers";
+import { useShowToast } from "@/contexts/ToastContext";
 import { PaneVisibilityService, mountBootstrapPlan } from "./paneVisibilityService";
 import { setWebglSlotVisible } from "./backends/webglContextLru";
 import {
@@ -308,6 +309,11 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
     onShellIntegrationRef.current = onShellIntegration;
     const onTitleChangeRef = useRef(onTitleChange);
     onTitleChangeRef.current = onTitleChange;
+    const showToast = useShowToast();
+    const showToastRef = useRef(showToast);
+    useEffect(() => {
+      showToastRef.current = showToast;
+    }, [showToast]);
     // Phase 1 (pop-out windows): owner-gated stdin. Only the window that owns
     // this session forwards user input to the PTY; during a transient
     // double-mount (a tab moving between windows) this prevents double-SEND
@@ -1038,6 +1044,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           // Pane identity for the WebGL context LRU (A9) — at most 8 panes
           // hold a GL context, the rest render on Canvas.
           instanceKey: terminalId,
+          onProblem: (message) => showToastRef.current?.(message, "error"),
         });
         if (disposed) {
           backend.dispose();

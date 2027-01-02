@@ -5,6 +5,9 @@ import { CanvasAddon } from "@xterm/addon-canvas";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { SearchAddon } from "@xterm/addon-search";
 import "@xterm/xterm/css/xterm.css";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { describeThrown } from "@/lib/utils";
 
 import type {
   IDisposable,
@@ -18,6 +21,26 @@ import type {
 } from "./types";
 import { acquireWebglSlot, type WebglSlotHandle } from "./webglContextLru";
 import { readLocalScrollbackRing } from "./localScrollbackRing";
+
+/**
+ * Opens a link whose text can hide its target (OSC 8), after the user agrees.
+ * Without a handler xterm asks with `window.confirm`, which this app replaces
+ * with a function that does not wait, so the link opened before the answer.
+ */
+async function openHiddenLink(url: string, onProblem: (message: string) => void): Promise<void> {
+  const yes = await confirmAction({
+    title: "Open this link?",
+    message: `It leads to ${url}`,
+    confirmText: "Open link",
+    variant: "warning",
+  });
+  if (!yes) return;
+  try {
+    await openUrl(url);
+  } catch (err) {
+    onProblem(`The link was not opened: ${describeThrown(err, "the system gave no reason")}`);
+  }
+}
 
 /**
  * Match-highlight colors for find-in-terminal, aligned with the Tokyo Night
@@ -77,6 +100,13 @@ export class XtermBackend implements ITerminalBackend {
       // when xterm composites glyphs over a transparent background.
       allowTransparency: false,
       allowProposedApi: true,
+      linkHandler: {
+        activate: (_event, url) =>
+          void openHiddenLink(
+            url,
+            options.onProblem ?? ((message) => console.error(`[Terminal] ${message}`)),
+          ),
+      },
     });
 
     this.fitAddon = new FitAddon();

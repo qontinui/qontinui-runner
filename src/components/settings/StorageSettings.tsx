@@ -4,6 +4,10 @@ import { HardDrive, FolderOpen, Trash2, Trash, Loader2 } from "lucide-react";
 import { SectionHeader } from "./SectionHeader";
 import { getAccentColors } from "@/design-system";
 import type { StorageUsage, StoragePaths, LogFunction } from "./types";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { counted } from "@/lib/counted";
+import { describeThrown } from "@/lib/utils";
 
 interface TauriResult<T> {
   success: boolean;
@@ -26,6 +30,80 @@ interface StoragePathsData {
   auto_cleanup: boolean;
 }
 
+type StorageKind = "screenshots" | "videos";
+
+const NOUN: Record<StorageKind, string> = { screenshots: "screenshot", videos: "video" };
+
+/** What a deletion did (`Deletion` in `src-tauri/src/storage/mod.rs`). */
+interface Deletion {
+  deleted: number;
+  left: number;
+  problem: string | null;
+}
+
+/** `null` when the storage could not be read: unknown is not 0. */
+async function readUsage(): Promise<StorageUsage | null> {
+  try {
+    const { success, data, message } =
+      await invoke<TauriResult<StorageUsageData>>("get_local_storage_usage");
+    if (!success || !data) throw new Error(message ?? "no answer");
+    const usage: StorageUsage = {
+      screenshots: data.screenshots_mb,
+      videos: data.videos_mb,
+      screenshotCount: data.screenshot_count,
+      videoCount: data.video_count,
+    };
+    if (!Object.values(usage).every(Number.isFinite)) throw new Error("a number is missing");
+    return usage;
+  } catch (err) {
+    console.error("Failed to read the storage usage:", err);
+    return null;
+  }
+}
+
+/** How many are old enough to be deleted; `null` when that could not be read. */
+async function countOld(type: StorageKind, days: number): Promise<number | null> {
+  try {
+    const { data } = await invoke<TauriResult<{ count: number }>>("count_old_sessions", {
+      storageType: type,
+      olderThanDays: days,
+    });
+    return data && Number.isFinite(data.count) ? data.count : null;
+  } catch (err) {
+    console.error(`Failed to count old ${type}:`, err);
+    return null;
+  }
+}
+
+/** `12 screenshots and 3 videos`, without the kind there is none of. */
+function files(screenshots: number, videos: number): string {
+  return [
+    screenshots > 0 && counted(screenshots, "screenshot"),
+    videos > 0 && counted(videos, "video"),
+  ]
+    .filter(Boolean)
+    .join(" and ");
+}
+
+function megabytes(mb: number): string {
+  return mb < 1 ? "less than 1 MB" : `${Math.round(mb)} MB`;
+}
+
+/** The line after a deletion: what is gone, what is left, and why. */
+function describeDeletion(
+  screenshots: Deletion | undefined,
+  videos: Deletion | undefined,
+  reason: string | undefined,
+): string {
+  const gone = files(screenshots?.deleted ?? 0, videos?.deleted ?? 0);
+  const left = files(screenshots?.left ?? 0, videos?.left ?? 0);
+  const done = gone ? `${gone} deleted.` : "Nothing was deleted.";
+  if (!reason) return done;
+  return left
+    ? `${done} Still there: ${left}. Reason: ${reason}`
+    : `${done} Something could not be deleted. Reason: ${reason}`;
+}
+
 interface StorageSettingsProps {
   onLog: LogFunction;
 }
@@ -45,20 +123,16 @@ export function StorageSettings({ onLog }: StorageSettingsProps) {
     auto_cleanup: true,
   });
   const [storageLoading, setStorageLoading] = useState(false);
+  /** From the click until the deletion has ended, the question included. */
+  const [busy, setBusy] = useState(false);
+  const [outcome, setOutcome] = useState<ActionResult | null>(null);
 
   const loadStorageInfo = async () => {
     try {
       setStorageLoading(true);
 
-      const usageResult = await invoke<TauriResult<StorageUsageData>>("get_local_storage_usage");
-      if (usageResult && usageResult.success && usageResult.data) {
-        setStorageUsage({
-          screenshots: usageResult.data.screenshots_mb || 0,
-          videos: usageResult.data.videos_mb || 0,
-          screenshotCount: usageResult.data.screenshot_count || 0,
-          videoCount: usageResult.data.video_count || 0,
-        });
-      }
+      const usage = await readUsage();
+      if (usage) setStorageUsage(usage);
 
       const pathsResult = await invoke<TauriResult<StoragePathsData>>("get_storage_paths");
       if (pathsResult && pathsResult.success && pathsResult.data) {
@@ -87,44 +161,88 @@ export function StorageSettings({ onLog }: StorageSettingsProps) {
     };
   }, []);
 
-  const handleDeleteOldSessions = async (type: "screenshots" | "videos", days: number) => {
+  /** One line on the page, and the same line in the log. */
+  const report = (ok: boolean, message: string) => {
+    setOutcome({ ok, text: message });
+    onLog(ok ? "success" : "error", message);
+  };
+
+  const handleDeleteOldSessions = async (type: StorageKind, days: number) => {
+    setBusy(true);
+    setOutcome(null);
     try {
-      const result = await invoke<TauriResult<null>>("delete_old_sessions", {
+      const count = await countOld(type, days);
+      if (count === 0) {
+        report(true, `There are no ${type} older than ${days} days. Nothing to delete.`);
+        return;
+      }
+      const lost =
+        count === null
+          ? `All ${type} older than ${days} days are deleted.`
+          : `${counted(count, NOUN[type])} ${count === 1 ? "is" : "are"} deleted.`;
+      const yes = await confirmAction({
+        title: `Delete ${type} older than ${days} days?`,
+        message: `${lost} Newer ones stay. This cannot be undone.`,
+        confirmText: "Delete",
+      });
+      if (!yes) return;
+
+      const result = await invoke<TauriResult<Deletion>>("delete_old_sessions", {
         storageType: type,
         olderThanDays: days,
       });
-
-      if (result && result.success) {
-        onLog("success", `Deleted ${type} older than ${days} days`);
-        await loadStorageInfo();
-      } else {
-        onLog("error", `Failed to delete old sessions: ${result?.message || "Unknown error"}`);
-      }
+      report(
+        result.success,
+        type === "screenshots"
+          ? describeDeletion(result.data, undefined, result.message)
+          : describeDeletion(undefined, result.data, result.message),
+      );
+      await loadStorageInfo();
     } catch (err) {
       console.error("Failed to delete old sessions:", err);
-      onLog("error", `Failed to delete old sessions: ${err}`);
+      report(false, `The ${type} were not deleted: ${describeThrown(err, "unknown reason")}`);
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleClearAllStorage = async () => {
-    if (
-      !confirm("Are you sure you want to delete all screenshots and videos? This cannot be undone.")
-    ) {
-      return;
-    }
-
+    setBusy(true);
+    setOutcome(null);
     try {
-      const result = await invoke<TauriResult<null>>("clear_all_storage");
-
-      if (result && result.success) {
-        onLog("success", "All storage cleared successfully");
-        await loadStorageInfo();
-      } else {
-        onLog("error", `Failed to clear storage: ${result?.message || "Unknown error"}`);
+      // Read again: what the page shows may be from before the last run.
+      const usage = await readUsage();
+      if (usage && usage.screenshotCount + usage.videoCount === 0) {
+        report(true, "There are no screenshots or videos. Nothing to delete.");
+        return;
       }
+      const lost = usage
+        ? `${files(usage.screenshotCount, usage.videoCount)} (${megabytes(usage.screenshots + usage.videos)}) ${
+            usage.screenshotCount + usage.videoCount === 1 ? "is" : "are"
+          } deleted.`
+        : "All screenshots and videos that Qontinui saved on this computer are deleted.";
+      const yes = await confirmAction({
+        title: "Delete all screenshots and videos?",
+        message: `${lost} Your projects are not touched. This cannot be undone.`,
+        confirmText: "Delete all",
+      });
+      if (!yes) return;
+
+      const result =
+        await invoke<TauriResult<{ screenshots: Deletion; videos: Deletion }>>("clear_all_storage");
+      report(
+        result.success,
+        describeDeletion(result.data?.screenshots, result.data?.videos, result.message),
+      );
+      await loadStorageInfo();
     } catch (err) {
       console.error("Failed to clear storage:", err);
-      onLog("error", `Failed to clear storage: ${err}`);
+      report(
+        false,
+        `The screenshots and videos were not deleted: ${describeThrown(err, "unknown reason")}`,
+      );
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -280,9 +398,11 @@ export function StorageSettings({ onLog }: StorageSettingsProps) {
             >
               Storage Cleanup
             </div>
+            <ActionResultLine result={outcome} className="text-xs" />
             <div className="flex flex-wrap gap-2">
               <button
                 onClick={() => handleDeleteOldSessions("screenshots", 30)}
+                disabled={busy}
                 className={`px-2.5 py-1.5 ${getAccentColors("amber").bg} hover:bg-amber-500/20 ${getAccentColors("amber").text} rounded-md transition-colors flex items-center gap-1.5 text-xs`}
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -290,6 +410,7 @@ export function StorageSettings({ onLog }: StorageSettingsProps) {
               </button>
               <button
                 onClick={() => handleDeleteOldSessions("videos", 30)}
+                disabled={busy}
                 className={`px-2.5 py-1.5 ${getAccentColors("amber").bg} hover:bg-amber-500/20 ${getAccentColors("amber").text} rounded-md transition-colors flex items-center gap-1.5 text-xs`}
               >
                 <Trash2 className="w-3.5 h-3.5" />
@@ -297,6 +418,7 @@ export function StorageSettings({ onLog }: StorageSettingsProps) {
               </button>
               <button
                 onClick={handleClearAllStorage}
+                disabled={busy}
                 className={`px-2.5 py-1.5 ${getAccentColors("red").bg} hover:bg-red-500/20 ${getAccentColors("red").text} rounded-md transition-colors flex items-center gap-1.5 text-xs`}
               >
                 <Trash className="w-3.5 h-3.5" />

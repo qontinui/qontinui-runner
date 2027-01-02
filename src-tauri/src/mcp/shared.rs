@@ -403,30 +403,18 @@ pub(crate) fn spawn_python_script(
     cmd.spawn()
 }
 
-/// Save the current config back to the original file.
-/// This is used when project contexts are modified.
-pub(crate) fn save_current_config_to_file(
-    app_state: &std::sync::Arc<crate::AppState>,
-) -> Result<(), String> {
-    // Get the path to the current config file
+/// Write `config` to the file the current configuration was loaded from. The
+/// file is replaced in one step, so a write that fails leaves the old one whole.
+pub(crate) fn save_config_to_file(config: &crate::config::QontinuiConfig) -> Result<(), String> {
     let config_path = settings::get_last_config_path()
         .ok_or_else(|| "No config file path available. Load a configuration first.".to_string())?;
 
-    // Get the current config
-    let config_lock = app_state
-        .current_config
-        .lock()
-        .map_err(|e| format!("Failed to lock config: {}", e))?;
-
-    let config = config_lock
-        .as_ref()
-        .ok_or_else(|| "No configuration loaded".to_string())?;
-
-    // Serialize and save
     let json = serde_json::to_string_pretty(config)
         .map_err(|e| format!("Failed to serialize config: {}", e))?;
 
-    std::fs::write(&config_path, json)
+    // Through a link, so that the link stays and its target is replaced.
+    let target = std::fs::canonicalize(&config_path).unwrap_or_else(|_| config_path.clone().into());
+    crate::fs_atomic::atomic_write(&target, json.as_bytes())
         .map_err(|e| format!("Failed to write config file: {}", e))?;
 
     info!("Saved config with contexts to: {}", config_path);

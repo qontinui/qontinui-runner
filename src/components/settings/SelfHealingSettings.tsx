@@ -14,6 +14,9 @@ import {
   Server,
   Cloud,
 } from "lucide-react";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { describeThrown } from "@/lib/utils";
 import { SectionHeader } from "./SectionHeader";
 import { getAccentColors } from "@/design-system";
 import type {
@@ -72,6 +75,7 @@ export function SelfHealingSettings({ onLog }: SelfHealingSettingsProps) {
   // API key state
   const [apiKey, setApiKey] = useState("");
   const [hasApiKey, setHasApiKey] = useState(false);
+  const [keyResult, setKeyResult] = useState<ActionResult | null>(null);
   const [apiKeyVisible, setApiKeyVisible] = useState(false);
 
   const loadSettings = async () => {
@@ -191,17 +195,26 @@ export function SelfHealingSettings({ onLog }: SelfHealingSettingsProps) {
   };
 
   const deleteApiKey = async () => {
+    const provider = settings.api_provider;
+    const label = API_PROVIDER_OPTIONS.find((o) => o.value === provider)?.label ?? provider;
+    const ok = await confirmAction({
+      title: `Remove the API key for ${label}?`,
+      message:
+        "Self-healing with it may fail until you enter a new one. Qontinui cannot show you the old one. This cannot be undone.",
+      confirmText: "Remove",
+    });
+    if (!ok) return;
+    setKeyResult(null);
     try {
-      const result = await invoke<TauriResult<null>>("delete_self_healing_api_key", {
-        provider: settings.api_provider,
-      });
-
-      if (result?.success) {
-        setHasApiKey(false);
-        onLog("info", `API key deleted for ${settings.api_provider}`);
-      }
+      const result = await invoke<TauriResult<null>>("delete_self_healing_api_key", { provider });
+      if (!result?.success) throw new Error(result?.message || "the runner gave no reason");
+      setHasApiKey(false);
+      onLog("info", `API key deleted for ${provider}`);
+      setKeyResult({ ok: true, text: `The API key for ${label} is removed.` });
     } catch (err) {
-      onLog("error", `Failed to delete API key: ${err}`);
+      const reason = describeThrown(err, "the runner gave no reason");
+      onLog("error", `Failed to delete API key: ${reason}`);
+      setKeyResult({ ok: false, text: `The API key for ${label} was not removed: ${reason}` });
     }
   };
 
@@ -489,6 +502,7 @@ export function SelfHealingSettings({ onLog }: SelfHealingSettingsProps) {
                       <Key className="w-3 h-3" />
                       API Key
                     </label>
+                    <ActionResultLine result={keyResult} className="text-xs" />
                     {hasApiKey ? (
                       <div className="flex items-center gap-2">
                         <div

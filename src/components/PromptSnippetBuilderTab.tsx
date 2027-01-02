@@ -26,6 +26,9 @@ import { getAccentColors } from "@/design-system";
 import { BuilderToolbar, toolbarActions } from "./ui/BuilderToolbar";
 import { BatchDeleteDialog } from "./ui/BatchDeleteDialog";
 import { getApiBase, tracedFetch } from "@/lib/runner-api";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { describeThrown } from "@/lib/utils";
 
 interface PromptSnippetBuilderTabProps {
   onLog?: (level: string, message: string) => void;
@@ -45,6 +48,7 @@ export function PromptSnippetBuilderTab({
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedSnippet, setSelectedSnippet] = useState<PromptSnippet | null>(null);
   const [isCreating, setIsCreating] = useState(false);
+  const [deleteResult, setDeleteResult] = useState<ActionResult | null>(null);
 
   // Form state
   const [formName, setFormName] = useState("");
@@ -232,7 +236,19 @@ export function PromptSnippetBuilderTab({
   const handleDelete = async () => {
     if (!selectedSnippet) return;
 
-    if (!confirm(`Delete prompt snippet "${selectedSnippet.name}"?`)) return;
+    const { name } = selectedSnippet;
+    setDeleteResult(null);
+    const ok = await confirmAction({
+      title: `Delete the snippet "${name}"?`,
+      message:
+        "Text you already inserted from it stays, and so do your other snippets. This cannot be undone.",
+      confirmText: "Delete",
+    });
+    if (!ok) return;
+    const fail = (reason: string) => {
+      onLog?.("error", `Failed to delete prompt snippet: ${reason}`);
+      setDeleteResult({ ok: false, text: `The snippet "${name}" was not deleted: ${reason}` });
+    };
 
     try {
       const response = await tracedFetch(`${getApiBase()}/prompt-snippets/${selectedSnippet.id}`, {
@@ -241,15 +257,16 @@ export function PromptSnippetBuilderTab({
 
       const result = await response.json();
       if (result.success || response.ok) {
-        onLog?.("success", `Prompt snippet "${selectedSnippet.name}" deleted`);
+        onLog?.("success", `Prompt snippet "${name}" deleted`);
+        setDeleteResult({ ok: true, text: `The snippet "${name}" is deleted.` });
         setSelectedSnippet(null);
         setIsCreating(false);
         await fetchPromptSnippets();
       } else {
-        onLog?.("error", `Failed to delete prompt snippet: ${result.error || "Unknown error"}`);
+        fail(describeThrown(result.error, "the runner gave no reason"));
       }
     } catch (error) {
-      onLog?.("error", `Failed to delete prompt snippet: ${error}`);
+      fail(describeThrown(error, "the runner gave no reason"));
     }
   };
 
@@ -430,6 +447,7 @@ export function PromptSnippetBuilderTab({
 
       {/* Right Panel - Editor */}
       <div className="flex-1 flex flex-col bg-card/50">
+        <ActionResultLine result={deleteResult} className="px-4 pt-4" />
         {!selectedSnippet && !isCreating ? (
           <div className="flex-1 flex items-center justify-center">
             <div className="text-center text-muted-foreground">

@@ -22,6 +22,9 @@ import {
   History,
 } from "lucide-react";
 import { PromptVersionHistory } from "../prompt-versions";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { describeThrown } from "@/lib/utils";
 import {
   DEFAULT_UNIFIED_PROMPT_TEMPLATE,
   TEMPLATE_VARIABLES,
@@ -66,6 +69,7 @@ export function PromptTemplateEditor({
 
   // Success message
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [resetFailure, setResetFailure] = useState<ActionResult | null>(null);
 
   // Track if there are unsaved changes
   const [hasChanges, setHasChanges] = useState(false);
@@ -121,7 +125,7 @@ export function PromptTemplateEditor({
   }, [activeScope, editorContent, onWorkflowTemplateChange]);
 
   // Reset template
-  const handleReset = useCallback(() => {
+  const handleReset = useCallback(async () => {
     if (activeScope === "workflow") {
       // Reset workflow to use global
       onWorkflowTemplateChange(null);
@@ -129,7 +133,23 @@ export function PromptTemplateEditor({
       setSuccessMessage("Workflow template reset to global!");
     } else {
       // Reset global to default
-      resetGlobalPromptTemplate();
+      if (isUsingGlobalCustomTemplate()) {
+        const ok = await confirmAction({
+          title: "Reset the global template?",
+          message:
+            "Your own global template is replaced by the default one, for every workflow without a template of its own. This cannot be undone.",
+          confirmText: "Reset",
+        });
+        if (!ok) return;
+      }
+      setResetFailure(null);
+      try {
+        resetGlobalPromptTemplate();
+      } catch (err) {
+        const reason = describeThrown(err, "the store gave no reason");
+        setResetFailure({ ok: false, text: `The global template was not reset: ${reason}` });
+        return;
+      }
       setEditorContent(DEFAULT_UNIFIED_PROMPT_TEMPLATE);
       setSuccessMessage("Global template reset to default!");
     }
@@ -289,6 +309,8 @@ export function PromptTemplateEditor({
               {successMessage}
             </div>
           )}
+
+          <ActionResultLine result={resetFailure} />
 
           {/* Actions */}
           <div className="flex items-center justify-between gap-2">

@@ -5,6 +5,7 @@ import { COORD_DRAIN_STATE_EVENT } from "@/hooks/useCoordDrainState";
 import { instanceStorage } from "@/lib/instance-storage";
 import { getPageBindings, subscribePageBindings } from "@/lib/pageBindings";
 import { getPerfCaps, getPerfCapsLoadState, loadPerfCaps } from "@/lib/perfCaps";
+import { closePageTerminals } from "./pageTerminals";
 import { DEFAULT_PAGE_NAME, nextAutoPageName, renameRefusal, uniquePageName } from "./pageNaming";
 import { MAIN_WINDOW_LABEL, readWindowLabel } from "@/lib/windowLabel";
 import {
@@ -1115,6 +1116,11 @@ export function useTerminalPages() {
     [setActivePageId, updatePages],
   );
 
+  /**
+   * Closes the page's terminals, then drops the page and what was saved on it.
+   * Throws, and keeps the page, when its terminals cannot be listed or one of
+   * them does not close.
+   */
   const removePage = useCallback(
     async (id: string) => {
       // Mark closed BEFORE any await so a reconcile fired by the first
@@ -1124,28 +1130,16 @@ export function useTerminalPages() {
       if (id !== "default" && allPagesRef.current.length > 1) {
         closedPageIdsRef.current.add(id);
       }
-      // Close all PTYs belonging to this page
       try {
-        const result = await invoke<{
-          success: boolean;
-          data?: { terminals: Array<{ id: string; pageId?: string; page_id?: string }> };
-        }>("terminal_list");
-        if (result.success && result.data) {
-          // TerminalInfo is `#[serde(rename_all = "camelCase")]`, so the wire
-          // field is `pageId` (the `page_id` fallback is defensive only).
-          const pageTerminals = result.data.terminals.filter(
-            (t) => (t.pageId || t.page_id || "default") === id,
-          );
-          for (const t of pageTerminals) {
-            invoke("terminal_close", { terminalId: t.id }).catch(() => {});
-          }
-        }
-      } catch {
-        // Best effort
+        await closePageTerminals(id);
+      } catch (err) {
+        // The page stays, with what was saved on it; the caller says why.
+        closedPageIdsRef.current.delete(id);
+        throw err;
       }
 
-      // Clean up namespaced instanceStorage keys
-      if (id !== "default") {
+      // Clean up namespaced instanceStorage keys, unless the page stays.
+      if (id !== "default" && allPagesRef.current.length > 1) {
         const prefix = `page:${id}:`;
         instanceStorage.removeByPrefix(prefix);
       }

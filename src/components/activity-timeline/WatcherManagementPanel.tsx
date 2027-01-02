@@ -11,6 +11,9 @@ import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useUIComponent, useUIElement } from "@qontinui/ui-bridge";
 import { Eye, Plus, Trash2, ToggleLeft, ToggleRight, Clock, X } from "lucide-react";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { describeThrown } from "@/lib/utils";
 
 interface Watcher {
   id: string;
@@ -58,6 +61,7 @@ export function WatcherManagementPanel() {
   const [form, setForm] = useState<WatcherFormData>({ ...DEFAULT_FORM });
   const [_editingId, setEditingId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [deleteResult, setDeleteResult] = useState<ActionResult | null>(null);
 
   const loadWatchers = useCallback(async () => {
     try {
@@ -116,12 +120,22 @@ export function WatcherManagementPanel() {
     }
   };
 
-  const handleDelete = async (id: string) => {
+  const handleDelete = async ({ id, name }: Watcher) => {
+    const ok = await confirmAction({
+      title: `Delete the watcher "${name}"?`,
+      message:
+        "Its query, its prompt, its schedule and its last result are deleted. The activity timeline stays. This cannot be undone.",
+      confirmText: "Delete",
+    });
+    if (!ok) return;
+    setDeleteResult(null);
     try {
       await invoke("delete_watcher", { id });
+      setDeleteResult({ ok: true, text: `The watcher "${name}" is deleted.` });
       await loadWatchers();
     } catch (err) {
-      console.error("Failed to delete watcher:", err);
+      const reason = describeThrown(err, "the runner gave no reason");
+      setDeleteResult({ ok: false, text: `The watcher "${name}" was not deleted: ${reason}` });
     }
   };
 
@@ -266,6 +280,8 @@ export function WatcherManagementPanel() {
           {showForm ? "Cancel" : "New Watcher"}
         </button>
       </div>
+
+      <ActionResultLine result={deleteResult} />
 
       {/* Create/Edit Form */}
       {showForm && (
@@ -438,7 +454,7 @@ function WatcherCard({
 }: {
   watcher: Watcher;
   onToggle: (id: string, enabled: boolean) => void;
-  onDelete: (id: string) => void;
+  onDelete: (watcher: Watcher) => void;
   formatTime: (iso: string | null) => string;
 }) {
   const { ref: toggleRef } = useUIElement({
@@ -490,7 +506,7 @@ function WatcherCard({
           </span>
           <button
             ref={deleteRef}
-            onClick={() => onDelete(w.id)}
+            onClick={() => onDelete(w)}
             className="text-muted-foreground hover:text-destructive"
             title="Delete"
           >

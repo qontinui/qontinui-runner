@@ -35,6 +35,7 @@ import { AiGeneratePanel } from "./AiGeneratePanel";
 import { StageSelector } from "./StageSelector";
 import { ConstraintsPanel } from "./constraints";
 import { BatchDeleteDialog, ConfirmDialog } from "../ui";
+import { ActionResultLine } from "../ui/ActionResultLine";
 import { getApiBase, tracedFetch } from "@/lib/runner-api";
 import { CompositionBuilderDialog } from "./CompositionBuilderDialog";
 import { SkillExportDialog } from "./SkillExportDialog";
@@ -323,6 +324,18 @@ function WorkflowBuilderContent({
         {execState.executionSuccess && !execState.isExecuting && (
           <div className="px-4 py-2 bg-green-500/20 border-b border-green-500/30 text-green-400 text-sm">
             {execState.executionSuccess}
+          </div>
+        )}
+        {wfLib.workflowDeleteResult && (
+          <div className="px-4 py-2 border-b border-border flex items-center justify-between gap-2">
+            <ActionResultLine result={wfLib.workflowDeleteResult} className="flex-1" />
+            <button
+              onClick={() => wfLib.setWorkflowDeleteResult(null)}
+              className="text-muted-foreground hover:text-foreground p-1"
+              title="Dismiss"
+            >
+              &#10005;
+            </button>
           </div>
         )}
         {wfLib.skillTransferNotice && (

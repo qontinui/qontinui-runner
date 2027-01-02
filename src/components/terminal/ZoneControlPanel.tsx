@@ -15,6 +15,8 @@ import React, { useMemo, useState, useCallback, useRef, useEffect } from "react"
 import type { TerminalTab } from "./useTerminalManager";
 import { instanceStorage } from "@/lib/instance-storage";
 import { useTerminalSession, useZoneMetadata, useUIStateCx } from "./contexts";
+import { useShowToast } from "@/contexts/ToastContext";
+import { confirmAction } from "@/components/ui/confirmAction";
 import { useHotField } from "./useTerminalHotStore";
 import { personActsNow } from "./spawnSource";
 import { SpawnTenantPicker } from "./SpawnTenantPicker";
@@ -131,12 +133,12 @@ function loadWorkspaces(pageId: string = "default"): SavedWorkspace[] {
   return parsed as SavedWorkspace[];
 }
 
-function saveWorkspacesToStorage(workspaces: SavedWorkspace[], pageId: string = "default"): void {
-  try {
-    instanceStorage.setJSON(workspacesStorageKey(pageId), workspaces);
-  } catch {
-    // storage full or unavailable — silently ignore
-  }
+/** `false` when the store refused it (full or unavailable). */
+function saveWorkspacesToStorage(
+  workspaces: SavedWorkspace[],
+  pageId: string = "default",
+): boolean {
+  return instanceStorage.setJSON(workspacesStorageKey(pageId), workspaces);
 }
 
 function formatDate(ts: number): string {
@@ -881,17 +883,30 @@ export const ZoneControlPanel = React.memo(function ZoneControlPanel({
     [zoneCount, assignments, tabs, zoneLabels, zoneNotes, pinnedZones, layoutId, pageId],
   );
 
-  const handleDeleteWorkspace = useCallback(
-    (index: number) => {
-      setWorkspaces((prev) => {
-        const next = [...prev];
-        next.splice(index, 1);
-        saveWorkspacesToStorage(next, pageId);
-        return next;
-      });
-    },
-    [pageId],
-  );
+  const showToast = useShowToast();
+  const handleDeleteWorkspace = async (index: number) => {
+    const gone = workspaces[index];
+    if (!gone) return;
+    const ok = await confirmAction({
+      title: `Delete the workspace "${gone.name}"?`,
+      message:
+        "Its saved layout, zone names, notes and pins are deleted. Open terminals stay as they are. This cannot be undone.",
+      confirmText: "Delete",
+    });
+    if (!ok) return;
+    const next = loadWorkspaces(pageId).filter(
+      (w) => !(w.name === gone.name && w.savedAt === gone.savedAt),
+    );
+    if (!saveWorkspacesToStorage(next, pageId)) {
+      showToast?.(
+        `The workspace "${gone.name}" was not deleted: the change could not be saved.`,
+        "error",
+      );
+      return;
+    }
+    setWorkspaces(next);
+    showToast?.(`The workspace "${gone.name}" is deleted.`, "success");
+  };
 
   const handleLoadWorkspace = useCallback(
     (workspace: SavedWorkspace) => {
@@ -1246,7 +1261,7 @@ export const ZoneControlPanel = React.memo(function ZoneControlPanel({
         workspaces={workspaces}
         onSave={handleSaveWorkspace}
         onLoad={handleLoadWorkspace}
-        onDelete={handleDeleteWorkspace}
+        onDelete={(index) => void handleDeleteWorkspace(index)}
       />
 
       {/* Footer */}

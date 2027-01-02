@@ -16,6 +16,9 @@ import { listen } from "@tauri-apps/api/event";
 import { Monitor, Plus, Trash2, Play, Square, ChevronDown, ChevronRight, Info } from "lucide-react";
 import { SectionHeader } from "./SectionHeader";
 import { getApiPort, runnerBaseForPort } from "@/lib/runner-api";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { describeThrown } from "@/lib/utils";
 import { spawnWithResourceGuard } from "@/lib/resourceGuard";
 import type { LogFunction } from "./types";
 import { HandoffPanel } from "@/components/session/HandoffPanel";
@@ -819,6 +822,7 @@ function TempPlacementsSection({ monitors, onLog }: TempPlacementsSectionProps) 
 
 export function RunnerInstancesSettings({ onLog }: RunnerInstancesSettingsProps) {
   const [instances, setInstances] = useState<InstanceStatus[]>([]);
+  const [deleteResult, setDeleteResult] = useState<ActionResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [actionInProgress, setActionInProgress] = useState<string | null>(null);
   const [monitors, setMonitors] = useState<MonitorEntry[]>([]);
@@ -966,12 +970,27 @@ export function RunnerInstancesSettings({ onLog }: RunnerInstancesSettingsProps)
   };
 
   const handleDelete = async (instance: InstanceStatus) => {
+    const ok = await confirmAction({
+      title: `Delete the instance "${instance.name}"?`,
+      message:
+        "Its name, its port and its window placement are removed from the settings. Nothing else on your disk is deleted. You can add it again here.",
+      confirmText: "Delete",
+      variant: "warning",
+    });
+    if (!ok) return;
+    setDeleteResult(null);
     try {
       await invoke("delete_runner_instance", { id: instance.id });
       onLog("success", `Instance '${instance.name}' deleted`);
+      setDeleteResult({ ok: true, text: `The instance "${instance.name}" is deleted.` });
       await loadInstances();
     } catch (err) {
-      onLog("error", `${err}`);
+      const reason = describeThrown(err, "the runner gave no reason");
+      onLog("error", reason);
+      setDeleteResult({
+        ok: false,
+        text: `The instance "${instance.name}" was not deleted: ${reason}`,
+      });
     }
   };
 
@@ -1087,6 +1106,8 @@ export function RunnerInstancesSettings({ onLog }: RunnerInstancesSettingsProps)
       {/* Temp runner placements (supervisor-consumed list, distinct from
           per-named-instance placements below) */}
       <TempPlacementsSection monitors={monitors} onLog={onLog} />
+
+      <ActionResultLine result={deleteResult} className="text-xs" />
 
       {/* Instance list */}
       <div className="space-y-2">

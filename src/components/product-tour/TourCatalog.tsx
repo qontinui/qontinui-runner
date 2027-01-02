@@ -26,6 +26,8 @@ import { exportTour } from "@/lib/product-tour/tour-exporter";
 import { instanceStorage } from "@/lib/instance-storage";
 import { TourCard } from "./TourCard";
 import { TourPlayer } from "./TourPlayer";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
 import { describeThrown } from "@/lib/utils";
 
 // =============================================================================
@@ -36,8 +38,9 @@ function loadSavedTours(): ProductTour[] {
   return instanceStorage.getJSON<ProductTour[]>(PRODUCT_TOURS_STORAGE_KEY, []);
 }
 
-function saveTours(tours: ProductTour[]): void {
-  instanceStorage.setJSON(PRODUCT_TOURS_STORAGE_KEY, tours);
+/** `false` when the store refused it. */
+function saveTours(tours: ProductTour[]): boolean {
+  return instanceStorage.setJSON(PRODUCT_TOURS_STORAGE_KEY, tours);
 }
 
 // =============================================================================
@@ -62,6 +65,7 @@ export function TourCatalog() {
 
   // Catalog
   const [savedTours, setSavedTours] = useState<ProductTour[]>([]);
+  const [removeResult, setRemoveResult] = useState<ActionResult | null>(null);
 
   // Player
   const [activeTour, setActiveTour] = useState<ProductTour | null>(null);
@@ -155,10 +159,24 @@ export function TourCatalog() {
   // -------------------------------------------------------------------------
   // Delete
   // -------------------------------------------------------------------------
-  const handleDelete = useCallback((tourId: string) => {
-    const updated = loadSavedTours().filter((t) => t.id !== tourId);
-    saveTours(updated);
+  const handleDelete = useCallback(async (tour: ProductTour) => {
+    const ok = await confirmAction({
+      title: `Remove the tour "${tour.title}"?`,
+      message:
+        "It is deleted from your saved tours. Files you exported stay. This cannot be undone; you can export it first.",
+      confirmText: "Remove",
+    });
+    if (!ok) return;
+    const updated = loadSavedTours().filter((t) => t.id !== tour.id);
+    if (!saveTours(updated)) {
+      setRemoveResult({
+        ok: false,
+        text: `The tour "${tour.title}" was not removed: the change could not be saved.`,
+      });
+      return;
+    }
     setSavedTours(updated);
+    setRemoveResult({ ok: true, text: `The tour "${tour.title}" is removed.` });
   }, []);
 
   // -------------------------------------------------------------------------
@@ -198,6 +216,7 @@ export function TourCatalog() {
       </div>
 
       <div className="flex-1 overflow-y-auto p-4 space-y-6">
+        <ActionResultLine result={removeResult} />
         {/* ---- GENERATION SECTION ---- */}
         <div className="space-y-4">
           <h3 className="text-sm font-medium">Generate New Tours</h3>
@@ -349,7 +368,7 @@ export function TourCatalog() {
                       <div key={tour.id} className="relative group">
                         <TourCard tour={tour} onLaunch={setActiveTour} onExport={handleExport} />
                         <button
-                          onClick={() => handleDelete(tour.id)}
+                          onClick={() => handleDelete(tour)}
                           className="absolute top-2 right-2 text-xs text-muted-foreground hover:text-red-400 opacity-0 group-hover:opacity-100 transition-opacity"
                         >
                           Remove

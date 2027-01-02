@@ -7,6 +7,9 @@
 
 import { useState, useEffect, useMemo, useCallback } from "react";
 import { getApiBase, tracedFetch } from "@/lib/runner-api";
+import { confirmAction } from "@/components/ui/confirmAction";
+import type { ActionResult } from "@/components/ui/ActionResultLine";
+import { describeThrown } from "@/lib/utils";
 
 // =============================================================================
 // Types
@@ -35,6 +38,7 @@ export interface SavedPrompt {
 export function useGenerateData() {
   // Saved prompts (generation category)
   const [savedPrompts, setSavedPrompts] = useState<SavedPrompt[]>([]);
+  const [templateResult, setTemplateResult] = useState<ActionResult | null>(null);
 
   // Saved contexts
   const [savedContexts, setSavedContexts] = useState<SavedContext[]>([]);
@@ -143,15 +147,31 @@ export function useGenerateData() {
   }, []);
 
   // Delete a saved template prompt
-  const handleDeleteSavedTemplate = useCallback(async (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    try {
-      await tracedFetch(`${getApiBase()}/prompts/${id}`, { method: "DELETE" });
-      setSavedPrompts((prev) => prev.filter((p) => p.id !== id));
-    } catch {
-      // Failed to delete
-    }
-  }, []);
+  const handleDeleteSavedTemplate = useCallback(
+    async ({ id, name }: SavedPrompt, e: React.MouseEvent) => {
+      e.stopPropagation();
+      const ok = await confirmAction({
+        title: `Delete the template "${name}"?`,
+        message: "Text you already inserted from it stays. This cannot be undone.",
+        confirmText: "Delete",
+      });
+      if (!ok) return;
+      setTemplateResult(null);
+      try {
+        const resp = await tracedFetch(`${getApiBase()}/prompts/${id}`, { method: "DELETE" });
+        if (!resp.ok) {
+          const body = await resp.json().catch(() => null);
+          throw new Error(body?.error || `HTTP ${resp.status}`);
+        }
+        setSavedPrompts((prev) => prev.filter((p) => p.id !== id));
+        setTemplateResult({ ok: true, text: `The template "${name}" is deleted.` });
+      } catch (err) {
+        const reason = describeThrown(err, "the runner gave no reason");
+        setTemplateResult({ ok: false, text: `The template "${name}" was not deleted: ${reason}` });
+      }
+    },
+    [],
+  );
 
   // Refresh contexts from the API (e.g., after importing a file)
   const refreshContexts = useCallback(async () => {
@@ -172,6 +192,7 @@ export function useGenerateData() {
     contextsByScope,
     handleSaveAsTemplate,
     handleDeleteSavedTemplate,
+    templateResult,
     refreshContexts,
   };
 }

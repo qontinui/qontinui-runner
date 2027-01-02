@@ -81,7 +81,7 @@ export interface UseTriggersReturn {
   loadStatus: () => Promise<void>;
   createTrigger: (request: CreateTriggerRequest) => Promise<WorkflowTrigger | null>;
   updateTrigger: (id: string, request: UpdateTriggerRequest) => Promise<WorkflowTrigger | null>;
-  deleteTrigger: (id: string) => Promise<boolean>;
+  deleteTrigger: (id: string, name: string) => Promise<boolean>;
   setEnabled: (id: string, enabled: boolean) => Promise<boolean>;
   testTrigger: (id: string) => Promise<Record<string, unknown> | null>;
   loadHistory: (id: string, filters?: HistoryFilters) => Promise<void>;
@@ -191,7 +191,7 @@ export function useTriggers(autoRefreshMs = 30000): UseTriggersReturn {
   );
 
   const deleteTrigger = useCallback(
-    async (id: string): Promise<boolean> => {
+    async (id: string, name: string): Promise<boolean> => {
       setOpLoading(`delete-${id}`, true);
       const { error: err } = await apiRequest<unknown>(`/triggers/${id}`, {
         method: "DELETE",
@@ -199,7 +199,7 @@ export function useTriggers(autoRefreshMs = 30000): UseTriggersReturn {
       setOpLoading(`delete-${id}`, false);
       // Success has `data: null` (`ApiResponse::success(())`), so only `err` can tell.
       if (err === null) {
-        addToast("success", "Trigger deleted");
+        addToast("success", `Trigger "${name}" deleted`);
         await loadTriggers();
         if (selectedTrigger?.id === id) {
           setSelectedTrigger(null);
@@ -207,7 +207,13 @@ export function useTriggers(autoRefreshMs = 30000): UseTriggersReturn {
         }
         return true;
       }
-      addToast("error", `Failed to delete trigger: ${err}`);
+      // The runner stops watching before it deletes, so a failure can leave a
+      // trigger that is listed as enabled and never fires.
+      addToast(
+        "error",
+        `The trigger "${name}" was not deleted: ${err}. It may no longer fire until you turn it off and on again.`,
+        true,
+      );
       return false;
     },
     [loadTriggers, selectedTrigger, addToast, setOpLoading],

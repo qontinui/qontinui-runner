@@ -107,8 +107,10 @@ const AI_OUTPUT_LOG_QUEUE_CAP: usize = 8192;
 enum AiLogMsg {
     /// Append this pre-serialized JSONL line (no trailing newline).
     Line(String),
-    /// Close + delete the file and start a fresh one on the next line.
-    Clear,
+    /// Close + delete the file and start a fresh one on the next line. The
+    /// worker answers on the enclosed channel once it did, or with the reason
+    /// it could not.
+    Clear(std::sync::mpsc::SyncSender<Result<(), String>>),
     /// Barrier: every line queued before this one has been written and synced.
     /// The worker acknowledges on the enclosed channel. Used by
     /// [`flush_ai_output_log`] at process exit.
@@ -246,25 +248,24 @@ impl AiOutputSink {
         }
     }
 
-    fn clear(&mut self) {
-        self.file = None;
+    /// Delete both generations. The next line starts a fresh file.
+    fn clear(&mut self) -> Result<(), String> {
+        self.file = None; // drop the handle first (Windows delete needs it closed)
         self.written = 0;
-        if self.path.exists() {
-            match fs::remove_file(&self.path) {
-                Ok(()) => info!("Cleared AI output log"),
-                Err(e) => error!("Failed to clear AI output log: {}", e),
-            }
-        }
-        let _ = fs::remove_file(self.sidecar());
+        clear_ai_output_files_at(&self.path)?;
+        info!("Cleared AI output log");
+        Ok(())
     }
 }
 
-fn ai_output_log_worker(rx: std::sync::mpsc::Receiver<AiLogMsg>) {
-    let mut sink = AiOutputSink::new(get_ai_output_log_path());
+fn ai_output_log_worker(path: PathBuf, rx: std::sync::mpsc::Receiver<AiLogMsg>) {
+    let mut sink = AiOutputSink::new(path);
     while let Ok(msg) = rx.recv() {
         match msg {
             AiLogMsg::Line(line) => sink.write_line(&line),
-            AiLogMsg::Clear => sink.clear(),
+            AiLogMsg::Clear(ack) => {
+                let _ = ack.send(sink.clear());
+            }
             AiLogMsg::Flush(ack) => {
                 sink.sync();
                 // The receiver is gone when the waiter timed out — the flush
@@ -295,41 +296,55 @@ pub fn flush_ai_output_log() {
     let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let deadline = std::time::Instant::now() + AI_OUTPUT_LOG_FLUSH_TIMEOUT;
 
-    // A blocking `send` would be bounded by the worker draining the queue —
-    // which is the very thing being waited on — so a wedged worker would hang
-    // shutdown forever. Retry `try_send` inside the same deadline instead: a
-    // full queue during a burst clears in milliseconds, a dead worker does not.
-    let mut pending = AiLogMsg::Flush(ack_tx);
-    loop {
-        match tx.try_send(pending) {
-            Ok(()) => break,
-            Err(std::sync::mpsc::TrySendError::Full(msg))
-                if std::time::Instant::now() < deadline =>
-            {
-                pending = msg;
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            Err(e) => {
-                warn!(
-                    "Could not queue AI output log flush ({}) — queued lines may be lost",
-                    e
-                );
-                return;
-            }
-        }
+    if let Err(e) = queue_until(tx, AiLogMsg::Flush(ack_tx), deadline) {
+        warn!(
+            "Could not queue AI output log flush ({}) — queued lines may be lost",
+            e
+        );
+        return;
     }
 
-    // Always give the worker a real window even if queueing ate the budget.
-    let remaining = deadline
-        .saturating_duration_since(std::time::Instant::now())
-        .max(std::time::Duration::from_millis(200));
-    match ack_rx.recv_timeout(remaining) {
+    match ack_rx.recv_timeout(ack_window(deadline)) {
         Ok(()) => info!("AI output log flushed"),
         Err(e) => warn!(
             "AI output log did not flush within {:?} ({}) — queued lines may be lost",
             AI_OUTPUT_LOG_FLUSH_TIMEOUT, e
         ),
     }
+}
+
+/// Queue `msg`, waiting for room until `deadline`.
+///
+/// A blocking `send` would be bounded by the worker draining the queue — which
+/// is the very thing being waited on — so a wedged worker would hang the caller
+/// (shutdown, for a flush) forever. Retry `try_send` inside the deadline
+/// instead: a full queue during a burst clears in milliseconds, a dead worker
+/// does not.
+fn queue_until(
+    tx: &std::sync::mpsc::SyncSender<AiLogMsg>,
+    msg: AiLogMsg,
+    deadline: std::time::Instant,
+) -> Result<(), std::sync::mpsc::TrySendError<AiLogMsg>> {
+    let mut pending = msg;
+    loop {
+        match tx.try_send(pending) {
+            Err(std::sync::mpsc::TrySendError::Full(msg))
+                if std::time::Instant::now() < deadline =>
+            {
+                pending = msg;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            settled => return settled,
+        }
+    }
+}
+
+/// What is left until `deadline`, but always a real window for the worker, even
+/// if queueing ate the budget.
+fn ack_window(deadline: std::time::Instant) -> std::time::Duration {
+    deadline
+        .saturating_duration_since(std::time::Instant::now())
+        .max(std::time::Duration::from_millis(200))
 }
 
 /// The writer queue, spawning the background thread on first use.
@@ -345,7 +360,7 @@ fn ai_output_log_tx() -> Option<&'static std::sync::mpsc::SyncSender<AiLogMsg>> 
     let (tx, rx) = std::sync::mpsc::sync_channel::<AiLogMsg>(AI_OUTPUT_LOG_QUEUE_CAP);
     match std::thread::Builder::new()
         .name("ai-output-log".to_string())
-        .spawn(move || ai_output_log_worker(rx))
+        .spawn(move || ai_output_log_worker(get_ai_output_log_path(), rx))
     {
         Ok(_) => {
             // A racing initializer may have won; either sender is equivalent
@@ -524,26 +539,49 @@ pub fn append_ai_output_log(entry: AiOutputEntry) -> CommandResponse {
 /// Routed through the same writer queue as appends so it is ordered against
 /// them and so the writer — the only holder of the file handle — is the one
 /// that closes and deletes it.
+///
+/// Answers once the files are deleted, with the reason when they are not.
 #[tauri::command]
-pub fn clear_ai_output_log() -> CommandResponse {
-    let fallback_needed = match ai_output_log_tx() {
-        Some(tx) => tx.send(AiLogMsg::Clear).is_err(),
-        None => true,
-    };
-    if fallback_needed {
-        if let Err(message) = clear_ai_output_files_at(&get_ai_output_log_path()) {
-            return CommandResponse {
-                success: false,
-                message: Some(message),
-                data: None,
-            };
+pub async fn clear_ai_output_log() -> Result<CommandResponse, String> {
+    spawn_blocking_tracked(|| {
+        let cleared = ai_output_log_tx()
+            .and_then(clear_through_worker)
+            // No writer: nobody else holds the file, so delete it here.
+            .unwrap_or_else(|| clear_ai_output_files_at(&get_ai_output_log_path()));
+        CommandResponse {
+            success: cleared.is_ok(),
+            message: Some(match cleared {
+                Ok(()) => "AI output log cleared".to_string(),
+                Err(reason) => reason,
+            }),
+            data: None,
+        }
+    })
+    .await
+    .map_err(|e| format!("AI output log task panicked: {e}"))
+}
+
+/// Have the writer thread delete the log, and wait for its answer. `None` when
+/// the writer is gone, so nothing was asked of it or it died before answering.
+fn clear_through_worker(tx: &std::sync::mpsc::SyncSender<AiLogMsg>) -> Option<Result<(), String>> {
+    use std::sync::mpsc::{RecvTimeoutError, TrySendError};
+    let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+    let deadline = std::time::Instant::now() + AI_OUTPUT_LOG_FLUSH_TIMEOUT;
+    match queue_until(tx, AiLogMsg::Clear(ack_tx), deadline) {
+        Ok(()) => {}
+        Err(TrySendError::Disconnected(_)) => return None,
+        Err(TrySendError::Full(_)) => {
+            return Some(Err(
+                "the log writer is too busy to clear the log".to_string()
+            ))
         }
     }
-
-    CommandResponse {
-        success: true,
-        message: Some("AI output log cleared".to_string()),
-        data: None,
+    match ack_rx.recv_timeout(ack_window(deadline)) {
+        Ok(cleared) => Some(cleared),
+        Err(RecvTimeoutError::Disconnected) => None,
+        Err(RecvTimeoutError::Timeout) => Some(Err(
+            "the log writer did not answer in time; it may still clear the log".to_string(),
+        )),
     }
 }
 
@@ -1222,7 +1260,7 @@ mod ai_output_sink_tests {
         let sidecar = sink.sidecar();
         assert!(sidecar.exists());
 
-        sink.clear();
+        sink.clear().expect("clear");
         assert!(!path.exists());
         assert!(!sidecar.exists());
 
@@ -1329,18 +1367,7 @@ mod ai_output_sink_tests {
         let (tx, rx) = std::sync::mpsc::sync_channel::<AiLogMsg>(AI_OUTPUT_LOG_QUEUE_CAP);
         let worker_path = path.clone();
         let worker = std::thread::spawn(move || {
-            // Same loop body as `ai_output_log_worker`, against a temp path.
-            let mut sink = AiOutputSink::new(worker_path);
-            while let Ok(msg) = rx.recv() {
-                match msg {
-                    AiLogMsg::Line(line) => sink.write_line(&line),
-                    AiLogMsg::Clear => sink.clear(),
-                    AiLogMsg::Flush(ack) => {
-                        sink.sync();
-                        let _ = ack.send(());
-                    }
-                }
-            }
+            ai_output_log_worker(worker_path, rx);
         });
 
         for i in 0..500 {
@@ -1362,5 +1389,62 @@ mod ai_output_sink_tests {
 
         drop(tx);
         worker.join().expect("worker exits when the sender drops");
+    }
+
+    /// The answer comes from the worker after it deleted both generations, in
+    /// order with the lines queued before the clear.
+    #[test]
+    fn clear_answers_only_after_the_worker_deleted_the_log() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ai-output.jsonl");
+        std::fs::write(rotation_sidecar_path(&path), "older\n").expect("sidecar");
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<AiLogMsg>(AI_OUTPUT_LOG_QUEUE_CAP);
+        let worker_path = path.clone();
+        let worker = std::thread::spawn(move || ai_output_log_worker(worker_path, rx));
+        for i in 0..500 {
+            tx.send(AiLogMsg::Line(format!("line-{}", i)))
+                .expect("queue");
+        }
+
+        assert_eq!(clear_through_worker(&tx), Some(Ok(())));
+        assert!(rotated_log_read_set(&path).is_empty());
+
+        drop(tx);
+        worker.join().expect("worker exits when the sender drops");
+    }
+
+    /// A log that could not be deleted is not answered as cleared. A directory
+    /// in the file's place refuses `remove_file` on every platform.
+    #[test]
+    fn clear_answers_with_the_reason_when_the_log_stays() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("ai-output.jsonl");
+        std::fs::create_dir(&path).expect("directory in the file's place");
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<AiLogMsg>(AI_OUTPUT_LOG_QUEUE_CAP);
+        let worker_path = path.clone();
+        let worker = std::thread::spawn(move || ai_output_log_worker(worker_path, rx));
+
+        let answer = clear_through_worker(&tx).expect("the worker is alive");
+        assert!(
+            answer
+                .as_ref()
+                .is_err_and(|e| e.starts_with("Failed to clear log")),
+            "{answer:?}"
+        );
+        assert!(path.exists());
+
+        drop(tx);
+        worker.join().expect("worker exits when the sender drops");
+    }
+
+    /// A writer that is gone answers nothing, so the command deletes the files
+    /// itself instead of reporting a clear nobody did.
+    #[test]
+    fn clear_reports_a_dead_worker_as_no_answer() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<AiLogMsg>(1);
+        drop(rx);
+        assert_eq!(clear_through_worker(&tx), None);
     }
 }

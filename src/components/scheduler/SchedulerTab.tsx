@@ -21,6 +21,8 @@ import { SchedulerSettings } from "./SchedulerSettings";
 import { SchedulerStats } from "./SchedulerStats";
 import { AiScheduleBuilder } from "./AiScheduleBuilder";
 import type { ScheduledTask, CreateScheduledTaskRequest } from "../../types/scheduler";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { confirmAction } from "@/components/ui/confirmAction";
 
 type SchedulerSubTab = "tasks" | "history" | "settings";
 
@@ -68,6 +70,7 @@ export function SchedulerTab({ className = "" }: SchedulerTabProps) {
   const [isCreating, setIsCreating] = useState(false);
   const [isAiBuilding, setIsAiBuilding] = useState(false);
   const [editingTask, setEditingTask] = useState<ScheduledTask | null>(null);
+  const [deleteResult, setDeleteResult] = useState<ActionResult | null>(null);
   const [prefillRequest, setPrefillRequest] = useState<CreateScheduledTaskRequest | null>(null);
 
   const {
@@ -122,8 +125,22 @@ export function SchedulerTab({ className = "" }: SchedulerTabProps) {
   };
 
   const handleDeleteTask = async (task: ScheduledTask) => {
-    if (window.confirm(`Delete scheduled task "${task.name}"?`)) {
-      await deleteTask(task.id);
+    setDeleteResult(null);
+    // The runner creates a task that the web console manages again when it is
+    // gone (`recurring_agent_reconciler`). The field is newer than our types.
+    const managed = Boolean((task as { managed?: unknown }).managed);
+    const ok = await confirmAction({
+      title: `Delete the task "${task.name}"?`,
+      message:
+        (managed
+          ? "The web console manages this task: as long as it is turned on there, it is created here again within about a minute. Turn it off there to stop it. "
+          : "It will not run again. ") +
+        "The record of its past runs is deleted too. If it is running now, that run goes on to its end. This cannot be undone.",
+      confirmText: "Delete",
+    });
+    // A failure is shown by the error block above the list.
+    if (ok && (await deleteTask(task.id))) {
+      setDeleteResult({ ok: true, text: `The task "${task.name}" is deleted.` });
     }
   };
 
@@ -199,6 +216,8 @@ export function SchedulerTab({ className = "" }: SchedulerTabProps) {
           {error}
         </div>
       )}
+
+      <ActionResultLine result={deleteResult} className="mx-4 mt-4" />
 
       {/* Statistics dashboard - hidden when creating/editing a task */}
       {!isFormOpen && <SchedulerStats tasks={tasks} taskHistory={taskHistory} status={status} />}

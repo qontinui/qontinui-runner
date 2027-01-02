@@ -26,6 +26,8 @@ import {
   AlertTriangle,
 } from "lucide-react";
 import { describeThrown } from "@/lib/utils";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { counted } from "@/lib/counted";
 
 // ============================================================================
 // Types (mirror Rust structs)
@@ -48,6 +50,45 @@ interface ReplayPoint {
   passed_checks: number;
   failed_checks: number;
   timestamp: string;
+}
+
+/** What a rollback would do now (`RollbackPreview` in `compensation.rs`). */
+interface RollbackPreview {
+  folder: string;
+  current_commit: string;
+  target_commit: string;
+  changed_files: number;
+  overwritten_files: number;
+  commits_after: number;
+  losses_digest: string;
+}
+
+/** What is lost, what stays, and where the way back is. */
+function describeRollback(preview: RollbackPreview): string {
+  const { folder, changed_files, overwritten_files, commits_after } = preview;
+  const from = preview.current_commit.substring(0, 8);
+  const to = preview.target_commit.substring(0, 8);
+  const sentences = [
+    from === to
+      ? `${folder} stays at commit ${to}.`
+      : `${folder} goes from commit ${from} to ${to}.`,
+  ];
+  if (changed_files > 0) {
+    sentences.push(
+      `Changes to ${counted(changed_files, "file")} that are not committed are lost for good, yours and the agent's.`,
+    );
+  }
+  sentences.push(
+    overwritten_files > 0
+      ? `${counted(overwritten_files, "new file")} that git does not track ${overwritten_files === 1 ? "is" : "are"} overwritten for good; the others stay.`
+      : "New files that git does not track stay.",
+  );
+  if (commits_after > 0) {
+    sentences.push(
+      `${counted(commits_after, "commit")} ${commits_after === 1 ? "leaves" : "leave"} the branch; git still has ${commits_after === 1 ? "it" : "them"}.`,
+    );
+  }
+  return sentences.join(" ");
 }
 
 // ============================================================================
@@ -293,20 +334,34 @@ export function DurableExecutionTab({ taskRunId }: DurableExecutionTabProps) {
   const isLoading = diffsLoading || pointsLoading;
 
   const handleRollback = async (iteration: number) => {
-    if (
-      !confirm(
-        `Rollback to iteration ${iteration}? This will reset the working directory to the git state at that iteration.`,
-      )
-    ) {
-      return;
-    }
-
     setRollingBack(true);
     setRollbackResult(null);
     try {
+      const preview = await invoke<RollbackPreview>("preview_rollback", {
+        executionId: taskRunId,
+        targetIteration: iteration,
+      });
+      const losses = preview.changed_files + preview.overwritten_files;
+      if (losses === 0 && preview.current_commit === preview.target_commit) {
+        setRollbackResult({
+          success: true,
+          message: `${preview.folder} is already at iteration ${iteration}. There is nothing to roll back.`,
+        });
+        return;
+      }
+      const yes = await confirmAction({
+        title: `Roll back to iteration ${iteration}?`,
+        message: describeRollback(preview),
+        confirmText: "Roll back",
+        // Without losses, git brings the commits back.
+        variant: losses > 0 ? "danger" : "warning",
+      });
+      if (!yes) return;
+      // The command refuses when this is no longer what would happen.
       const result = await invoke<string>("rollback_workflow_to_iteration", {
         executionId: taskRunId,
         targetIteration: iteration,
+        shown: preview,
       });
       setRollbackResult({ success: true, message: result });
     } catch (err) {
@@ -376,6 +431,7 @@ export function DurableExecutionTab({ taskRunId }: DurableExecutionTabProps) {
       {/* Rollback result banner */}
       {rollbackResult && (
         <div
+          role="status"
           className={`flex items-center gap-2 p-3 rounded-lg text-sm ${
             rollbackResult.success
               ? "bg-green-500/10 text-green-400 border border-green-500/20"
@@ -387,7 +443,7 @@ export function DurableExecutionTab({ taskRunId }: DurableExecutionTabProps) {
           ) : (
             <AlertTriangle className="w-4 h-4 shrink-0" />
           )}
-          {rollbackResult.message}
+          <span className="min-w-0 break-words">{rollbackResult.message}</span>
         </div>
       )}
 

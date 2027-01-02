@@ -69,6 +69,8 @@ import {
 } from "../../lib/ui-bridge/selectorGenerator";
 import { createLogger } from "@/lib/logger";
 import { describeThrown } from "@/lib/utils";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { confirmAction } from "@/components/ui/confirmAction";
 
 const logger = createLogger("ElementDescriptionPanel");
 
@@ -316,6 +318,7 @@ export function ElementDescriptionPanel({
   const [bulkProgress, setBulkProgress] = useState<{ current: number; total: number } | null>(null);
   const [aiAvailable, setAiAvailable] = useState(false);
   const [aiError, setAiError] = useState<string | null>(null);
+  const [clearResult, setClearResult] = useState<ActionResult | null>(null);
   const [expandedSections, setExpandedSections] = useState<Set<string>>(
     new Set(["page-summary", "selected-element"]),
   );
@@ -846,11 +849,28 @@ export function ElementDescriptionPanel({
   }, [pageContext]);
 
   // Clear descriptions for current page
-  const handleClearPage = useCallback(() => {
+  const handleClearPage = useCallback(async () => {
     if (!pageContext?.url) return;
 
-    if (window.confirm("Clear all descriptions for this page?")) {
+    const page = pageContext.title || pageContext.url;
+    setClearResult(null);
+    const ok = await confirmAction({
+      title: `Delete the descriptions of "${page}"?`,
+      message:
+        "The saved descriptions of this page are deleted, those written by AI too. Automatic ones are made again. Descriptions of other pages stay. This cannot be undone; Export saves a copy first.",
+      confirmText: "Delete",
+    });
+    if (ok) {
       ElementDescriptionService.clearPage(pageContext.url);
+      // The service does not report a failed write, so read it back.
+      if (ElementDescriptionService.loadDescriptions(pageContext.url).size > 0) {
+        setClearResult({
+          ok: false,
+          text: `The descriptions of "${page}" were not deleted: the change could not be saved.`,
+        });
+        return;
+      }
+      setClearResult({ ok: true, text: `The descriptions of "${page}" are deleted.` });
       setDescriptions(new Map());
       loadedPageRef.current = null;
 
@@ -1575,6 +1595,7 @@ export function ElementDescriptionPanel({
                   <Trash2 className="w-3.5 h-3.5" />
                 </Button>
               </div>
+              <ActionResultLine result={clearResult} className="text-xs" />
             </div>
           )}
         </div>

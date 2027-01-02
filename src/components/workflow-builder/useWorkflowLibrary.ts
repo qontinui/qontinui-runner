@@ -5,9 +5,27 @@ import { registerRunnableUserSkills } from "./runnableUserSkills";
 import { getApiBase, tracedFetch } from "@/lib/runner-api";
 import { instanceStorage } from "@/lib/instance-storage";
 import { createLogger } from "@/lib/logger";
+import { counted } from "@/lib/counted";
 import { describeThrown } from "@/lib/utils";
+import type { ActionResult } from "@/components/ui/ActionResultLine";
 
 const log = createLogger("WorkflowBuilder");
+
+/** Deletes one workflow. `null` when it is gone, else why it is not. */
+async function deleteWorkflow(id: string): Promise<string | null> {
+  try {
+    const response = await tracedFetch(`${getApiBase()}/unified-workflows/${id}`, {
+      method: "DELETE",
+    });
+    // 404: it was already gone.
+    if (response.ok || response.status === 404) return null;
+    const body = (await response.json().catch(() => null)) as { error?: string } | null;
+    return body?.error || `the runner answered ${response.status}`;
+  } catch (error) {
+    log.error("Failed to delete a workflow:", error);
+    return describeThrown(error, "the runner gave no reason");
+  }
+}
 
 export function useWorkflowLibrary(
   currentWorkflowId: string | undefined,
@@ -24,6 +42,7 @@ export function useWorkflowLibrary(
   const [selectedWorkflowIds, setSelectedWorkflowIds] = useState<Set<string>>(new Set());
   const [showBatchDeleteDialog, setShowBatchDeleteDialog] = useState(false);
   const [isDeletingWorkflows, setIsDeletingWorkflows] = useState(false);
+  const [workflowDeleteResult, setWorkflowDeleteResult] = useState<ActionResult | null>(null);
 
   const [isExportingWorkflow, setIsExportingWorkflow] = useState(false);
   const [workflowImportError, setWorkflowImportError] = useState<string | null>(null);
@@ -150,24 +169,35 @@ export function useWorkflowLibrary(
     if (selectedWorkflowIds.size === 0) return;
 
     setIsDeletingWorkflows(true);
-    try {
-      const deletePromises = Array.from(selectedWorkflowIds).map((id) =>
-        tracedFetch(`${getApiBase()}/unified-workflows/${id}`, { method: "DELETE" }),
-      );
-      await Promise.all(deletePromises);
-      await fetchWorkflows();
+    setWorkflowDeleteResult(null);
+    const ids = Array.from(selectedWorkflowIds);
+    const refusals = await Promise.all(ids.map(deleteWorkflow));
+    const left = ids.filter((_, i) => refusals[i] !== null);
+    await fetchWorkflows();
 
-      if (currentWorkflowId && selectedWorkflowIds.has(currentWorkflowId)) {
-        resetToNew();
-      }
-
-      exitWorkflowSelectionMode();
-      setShowBatchDeleteDialog(false);
-    } catch (error) {
-      console.error("Failed to delete workflows:", error);
-    } finally {
-      setIsDeletingWorkflows(false);
+    if (
+      currentWorkflowId &&
+      selectedWorkflowIds.has(currentWorkflowId) &&
+      !left.includes(currentWorkflowId)
+    ) {
+      resetToNew();
     }
+
+    setShowBatchDeleteDialog(false);
+    setIsDeletingWorkflows(false);
+    const gone = `${counted(ids.length - left.length, "workflow")} deleted.`;
+    if (left.length === 0) {
+      exitWorkflowSelectionMode();
+      setWorkflowDeleteResult({ ok: true, text: gone });
+      return;
+    }
+    setSelectedWorkflowIds(new Set(left));
+    const reason = refusals.find((r) => r !== null);
+    const kept = `${counted(left.length, "workflow")} ${left.length === 1 ? "was" : "were"} not deleted and ${left.length === 1 ? "stays" : "stay"} selected: ${reason}`;
+    setWorkflowDeleteResult({
+      ok: false,
+      text: left.length === ids.length ? kept : `${gone} ${kept}`,
+    });
   }, [
     selectedWorkflowIds,
     fetchWorkflows,
@@ -424,6 +454,8 @@ export function useWorkflowLibrary(
     showBatchDeleteDialog,
     setShowBatchDeleteDialog,
     isDeletingWorkflows,
+    workflowDeleteResult,
+    setWorkflowDeleteResult,
     isExportingWorkflow,
     workflowImportError,
     setWorkflowImportError,

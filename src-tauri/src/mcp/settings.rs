@@ -908,6 +908,8 @@ async fn cleanup_storage(
             crate::safe_lock::safe_lock_or_recover(&app_state.local_storage, "local_storage");
         storage
             .delete_old_sessions(&req.storage_type, req.older_than_days)
+            .map_err(|e| e.to_string())
+            .and_then(|deletion| deletion.problem.map_or(Ok(()), Err))
             .map_err(|e| format!("Failed to cleanup storage: {}", e))
     })
     .await
@@ -936,9 +938,10 @@ async fn clear_all_storage(
     let result = spawn_blocking_tracked(move || {
         let storage =
             crate::safe_lock::safe_lock_or_recover(&app_state.local_storage, "local_storage");
-        storage
-            .clear_all_storage()
-            .map_err(|e| format!("Failed to clear all storage: {}", e))
+        match storage.clear_all_storage().problem() {
+            None => Ok(()),
+            Some(e) => Err(format!("Failed to clear all storage: {}", e)),
+        }
     })
     .await
     .map_err(|e| {

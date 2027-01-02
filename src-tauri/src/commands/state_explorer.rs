@@ -3,6 +3,11 @@
 //! This module provides Tauri commands for the state explorer that
 //! enables AI-driven exploration of application states.
 
+use serde::Serialize;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use tauri::plugin::{Builder as PluginBuilder, TauriPlugin};
 use tauri::Runtime;
 use tauri::State;
@@ -338,56 +343,108 @@ pub async fn get_exploration_analysis_prompt(run_id: String) -> Result<CommandRe
     })
 }
 
+/// The old reports in `reports_dir`, by run: each is saved twice, as
+/// `exploration-report-<run>.json` and `.md`. Nothing else in the folder is a
+/// report, and nothing else may be deleted with them.
+fn old_reports(
+    reports_dir: &Path,
+    older_than_days: u32,
+) -> std::io::Result<BTreeMap<OsString, Vec<PathBuf>>> {
+    let cutoff = SystemTime::now() - Duration::from_secs(u64::from(older_than_days) * 24 * 60 * 60);
+    let mut reports: BTreeMap<OsString, Vec<PathBuf>> = BTreeMap::new();
+    for entry in std::fs::read_dir(reports_dir)? {
+        let path = entry?.path();
+        let is_report = path
+            .extension()
+            .is_some_and(|ext| ext == "json" || ext == "md")
+            && path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("exploration-report-"));
+        let is_old = std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|modified| modified < cutoff);
+        if let (true, true, Some(run)) = (is_report, is_old, path.file_stem()) {
+            reports.entry(run.to_os_string()).or_default().push(path);
+        }
+    }
+    Ok(reports)
+}
+
+/// What [`clear_exploration_history`] did, counted in reports.
+#[derive(Debug, Default, PartialEq, Serialize)]
+struct ClearedReports {
+    removed: usize,
+    left: usize,
+    /// The first reason why a report is left.
+    problem: Option<String>,
+}
+
+fn clear_old_reports(reports_dir: &Path, older_than_days: u32) -> std::io::Result<ClearedReports> {
+    let mut cleared = ClearedReports::default();
+    for files in old_reports(reports_dir, older_than_days)?.into_values() {
+        let mut gone = true;
+        for path in files {
+            if let Err(e) = std::fs::remove_file(&path) {
+                error!("Failed to delete {}: {}", path.display(), e);
+                gone = false;
+                cleared
+                    .problem
+                    .get_or_insert_with(|| format!("{}: {}", path.display(), e));
+            }
+        }
+        if gone {
+            cleared.removed += 1;
+        } else {
+            cleared.left += 1;
+        }
+    }
+    Ok(cleared)
+}
+
+/// Count the reports that [`clear_exploration_history`] would delete.
+///
+/// Read-only. The page names this number in its question before it deletes.
+#[tauri::command]
+pub async fn count_old_exploration_reports(
+    older_than_days: u32,
+) -> Result<CommandResponse, String> {
+    let count = old_reports(&crate::paths::get_state_explorer_dir(), older_than_days)
+        .map_err(|e| format!("The exploration reports could not be read: {}", e))?
+        .len();
+    Ok(CommandResponse {
+        success: true,
+        message: None,
+        data: Some(serde_json::json!({ "count": count })),
+    })
+}
+
 /// Clear exploration history
 ///
-/// Removes all exploration reports older than the specified number of days.
+/// Removes the exploration reports older than the specified number of days.
+/// The screenshots they point to stay.
 ///
 /// # Arguments
 /// * `older_than_days` - Remove reports older than this many days (default: 30)
 ///
 /// # Returns
-/// * `Ok(CommandResponse)` - Number of reports removed
+/// * `Ok(CommandResponse)` - Number of reports removed and left; `success` is
+///   false when one is left
 #[tauri::command]
 pub async fn clear_exploration_history(
     older_than_days: Option<u32>,
 ) -> Result<CommandResponse, String> {
-    let days = older_than_days.unwrap_or(30);
-    let cutoff = chrono::Utc::now() - chrono::Duration::days(days as i64);
+    let cleared = clear_old_reports(
+        &crate::paths::get_state_explorer_dir(),
+        older_than_days.unwrap_or(30),
+    )
+    .map_err(|e| format!("The exploration reports could not be read: {}", e))?;
 
-    let reports_dir = crate::paths::get_state_explorer_dir();
-
-    if !reports_dir.exists() {
-        return Ok(CommandResponse {
-            success: true,
-            message: Some("No exploration history to clear".to_string()),
-            data: Some(serde_json::json!({ "removed": 0 })),
-        });
-    }
-
-    let mut removed = 0;
-
-    if let Ok(entries) = std::fs::read_dir(&reports_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-
-            // Check file modification time
-            if let Ok(metadata) = std::fs::metadata(&path) {
-                if let Ok(modified) = metadata.modified() {
-                    let modified_time: chrono::DateTime<chrono::Utc> = modified.into();
-                    if modified_time < cutoff && std::fs::remove_file(&path).is_ok() {
-                        removed += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    info!("Removed {} old exploration reports", removed);
+    info!("Cleared old exploration reports: {:?}", cleared);
 
     Ok(CommandResponse {
-        success: true,
-        message: Some(format!("Removed {} exploration reports", removed)),
-        data: Some(serde_json::json!({ "removed": removed })),
+        success: cleared.problem.is_none(),
+        message: cleared.problem.clone(),
+        data: Some(serde_json::to_value(&cleared).map_err(|e| e.to_string())?),
     })
 }
 
@@ -401,7 +458,53 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
             get_exploration_history,
             get_exploration_report,
             get_exploration_analysis_prompt,
+            count_old_exploration_reports,
             clear_exploration_history,
         ])
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_reports_are_counted_once_and_nothing_else_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = SystemTime::now() - Duration::from_secs(40 * 24 * 60 * 60);
+        for (name, is_old) in [
+            ("exploration-report-a.json", true),
+            ("exploration-report-a.md", true),
+            ("exploration-report-b.json", true),
+            ("exploration-report-new.json", false),
+            ("notes.json", true),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "{}").unwrap();
+            if is_old {
+                filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(old)).unwrap();
+            }
+        }
+
+        assert_eq!(old_reports(dir.path(), 30).unwrap().len(), 2);
+        let cleared = clear_old_reports(dir.path(), 30).unwrap();
+        assert_eq!((cleared.removed, cleared.left), (2, 0));
+        assert_eq!(old_reports(dir.path(), 30).unwrap().len(), 0);
+
+        let mut kept: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["exploration-report-new.json", "notes.json"]);
+    }
+
+    /// A folder that cannot be read is not a folder without old reports.
+    #[test]
+    fn an_unreadable_folder_is_an_error_and_not_a_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("gone");
+        assert!(old_reports(&missing, 30).is_err());
+        assert!(clear_old_reports(&missing, 30).is_err());
+    }
 }

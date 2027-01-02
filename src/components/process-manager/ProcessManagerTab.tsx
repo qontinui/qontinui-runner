@@ -3,7 +3,7 @@ import { useUIComponent, useUIElement } from "@qontinui/ui-bridge";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { cn } from "../../lib/utils";
+import { cn, describeThrown } from "../../lib/utils";
 import {
   Play,
   Square,
@@ -27,6 +27,8 @@ import { ProcessConfigEditor } from "./ProcessConfigEditor";
 import { ScanProjectsModal } from "./ScanProjectsModal";
 import { AiFixPanel } from "./AiFixPanel";
 import { useAiSession } from "../../hooks/useAiSession";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { confirmAction } from "@/components/ui/confirmAction";
 
 interface ProcessStatus {
   id: string;
@@ -103,6 +105,7 @@ interface RunnerIdentity {
 
 export function ProcessManagerTab() {
   const [processes, setProcesses] = useState<ProcessStatus[]>([]);
+  const [deleteResult, setDeleteResult] = useState<ActionResult | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [showEditor, setShowEditor] = useState(false);
   const [editConfig, setEditConfig] = useState<ProcessConfig | undefined>();
@@ -334,16 +337,36 @@ export function ProcessManagerTab() {
   const handleDelete = useCallback(
     async (id: string, e: React.MouseEvent) => {
       e.stopPropagation();
-      if (!confirm("Delete this process configuration?")) return;
+      const name = processes.find((p) => p.id === id)?.name ?? id;
+      setDeleteResult(null);
+      const ok = await confirmAction({
+        title: `Delete the process "${name}"?`,
+        message:
+          "Its command, its settings and the output shown here are removed from Qontinui. Your files stay. " +
+          "If it has been started in the meantime, nothing is deleted: stop it first. This cannot be undone.",
+        confirmText: "Delete",
+      });
+      if (!ok) return;
       try {
         await invoke("delete_process_config", { id });
         setProcesses((prev) => prev.filter((p) => p.id !== id));
         if (selectedId === id) setSelectedId(null);
+        setDeleteResult({ ok: true, text: `The process "${name}" is deleted.` });
       } catch (err) {
         console.error("Failed to delete:", err);
+        const reason = describeThrown(err, "the runner gave no reason");
+        // The runner takes it off the list first and deletes its settings second.
+        const left = await invoke<ProcessStatus[]>("get_managed_processes").catch(() => null);
+        const unlisted = left !== null && !left.some((p) => p.id === id);
+        setDeleteResult({
+          ok: false,
+          text: unlisted
+            ? `The process "${name}" is off this list, but its settings are still saved and it comes back when Qontinui restarts: ${reason}`
+            : `The process "${name}" was not deleted: ${reason}`,
+        });
       }
     },
-    [selectedId],
+    [processes, selectedId],
   );
 
   const handleRebuildAndRestart = useCallback(
@@ -676,6 +699,8 @@ Be concise and actionable.`;
           </span>
         </div>
       )}
+
+      <ActionResultLine result={deleteResult} className="px-4 py-2 text-xs" />
 
       {/* Config Editor (shown when adding/editing) */}
       {showEditor && (

@@ -55,6 +55,8 @@ import type {
   PageComponent,
   PageGenerationOptions,
 } from "./types";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
 import { describeThrown } from "@/lib/utils";
 
 // Manual-entry sentinel. Using Symbol-like sentinel strings in <option value>
@@ -990,13 +992,25 @@ function EditProjectsModal({
   onClose: () => void;
 }) {
   const [removing, setRemoving] = useState<string | null>(null);
+  const [result, setResult] = useState<ActionResult | null>(null);
 
-  const handleRemove = async (id: string) => {
+  const handleRemove = async ({ id, name }: SavedProject) => {
+    const ok = await confirmAction({
+      title: `Remove the project "${name}"?`,
+      message:
+        "It is removed from your saved projects. Its folder and its files stay. You can add it again.",
+      confirmText: "Remove",
+      variant: "warning",
+    });
+    if (!ok) return;
     setRemoving(id);
+    setResult(null);
     try {
       await onRemove(id);
+      setResult({ ok: true, text: `The project "${name}" is removed.` });
     } catch (err) {
-      console.warn("[ProjectCoordinator] Remove failed:", err);
+      const reason = describeThrown(err, "the runner gave no reason");
+      setResult({ ok: false, text: `The project "${name}" was not removed: ${reason}` });
     } finally {
       setRemoving(null);
     }
@@ -1022,6 +1036,7 @@ function EditProjectsModal({
             <X className="w-4 h-4" />
           </button>
         </div>
+        <ActionResultLine result={result} className="mb-2 text-xs" />
         {projects.length === 0 ? (
           <p className="text-xs text-muted-foreground">No saved projects yet.</p>
         ) : (
@@ -1037,7 +1052,7 @@ function EditProjectsModal({
                 </div>
                 <button
                   type="button"
-                  onClick={() => void handleRemove(p.id)}
+                  onClick={() => void handleRemove(p)}
                   disabled={removing === p.id}
                   className="px-2 py-1 text-xs rounded bg-red-500/10 text-red-400 border border-red-500/20
                              hover:bg-red-500/20 disabled:opacity-50 transition-colors"

@@ -250,6 +250,8 @@ function withhold(id: string, reason: "still-hosted" | "liveness-unknown", annou
 }
 
 let root: Root;
+/** Every timer a test started. */
+const timers = new Set<ReturnType<typeof setTimeout>>();
 async function until(what: string, ready: () => boolean): Promise<void> {
   const deadline = Date.now() + 15_000;
   while (!ready()) {
@@ -294,6 +296,12 @@ async function mountLive() {
 
 describe("two PTY holders lost together", () => {
   beforeEach(() => {
+    const start = globalThis.setTimeout;
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((...args: Parameters<typeof start>) => {
+      const timer = start(...args);
+      timers.add(timer);
+      return timer;
+    }) as typeof setTimeout);
     be.panes = [pane("a", 1), pane("b", 2), pane("c", 3)];
     be.held = {};
     be.records = [record(SID.a, "a", 0), record(SID.b, "b", 1), record(SID.c, "c", 2)];
@@ -308,6 +316,10 @@ describe("two PTY holders lost together", () => {
   });
   afterEach(async () => {
     await act(async () => root.unmount());
+    // A restore's drain outlives its unmount, by design: it would go on in the
+    // next test, or set state once this file's `window` is gone.
+    timers.forEach(clearTimeout);
+    timers.clear();
     vi.restoreAllMocks();
     // The drain subscription is module-wide and outlives a mount.
     for (const event of [...be.listeners.keys()]) {

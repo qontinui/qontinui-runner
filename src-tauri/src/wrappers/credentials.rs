@@ -164,7 +164,28 @@ impl CredentialStore {
     /// for service" API portably. If the user previously stored a value
     /// for a now-removed env var, it will linger — that's an expected
     /// keyring backend limitation, called out in the install docs.
-    pub fn clear_for_wrapper(wrapper_id: &str, env_var_names: &[String]) {
+    ///
+    /// Returns the names whose value may still be stored: the delete failed
+    /// and the keyring does not say that there is no value. A name outside the
+    /// current shape is returned by its length, as it is logged.
+    pub fn clear_for_wrapper(wrapper_id: &str, env_var_names: &[String]) -> Vec<String> {
+        Self::clear_with(
+            wrapper_id,
+            env_var_names,
+            |name| Self::delete(wrapper_id, name),
+            |name| matches!(Self::get(wrapper_id, name), Ok(None)),
+        )
+    }
+
+    /// [`Self::clear_for_wrapper`] over the given keyring calls, so a test can
+    /// refuse a delete without an OS keyring.
+    fn clear_with(
+        wrapper_id: &str,
+        env_var_names: &[String],
+        delete: impl Fn(&str) -> Result<(), CredentialError>,
+        proven_absent: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
+        let mut still_stored = Vec::new();
         for name in env_var_names {
             // A name valid under neither rule can hold no stored value — no
             // build's `set` accepted it — so it is skipped. A legacy name is
@@ -178,13 +199,17 @@ impl CredentialStore {
                 );
                 continue;
             }
-            if let Err(e) = Self::delete(wrapper_id, name) {
+            if let Err(e) = delete(name) {
                 warn!(
                     "wrappers.credentials: delete {} for wrapper '{}' failed: {}",
                     label, wrapper_id, e
                 );
+                if !proven_absent(name) {
+                    still_stored.push(label);
+                }
             }
         }
+        still_stored
     }
 }
 
@@ -249,9 +274,30 @@ mod tests {
     fn uninstall_never_logs_an_invalid_env_var_name() {
         let secret = concat!("sk-", "live-0123456789");
         let logs = super::super::capture_logs(|| {
-            CredentialStore::clear_for_wrapper("w", &[secret.to_string()]);
+            let left = CredentialStore::clear_for_wrapper("w", &[secret.to_string()]);
+            assert!(left.is_empty(), "no build could store it: {left:?}");
         });
         assert!(!logs.contains(secret), "{logs}");
         assert!(logs.contains("skipped an invalid env var name"), "{logs}");
+    }
+
+    /// Uninstall names every credential it could not clear, and only those: a
+    /// name the keyring holds nothing for is not reported, and a legacy name
+    /// is reported by its length.
+    #[test]
+    fn uninstall_returns_the_names_it_could_not_clear() {
+        let names: Vec<String> = ["CLEARED", "KEPT", "NEVER_SET", "1LEAD"]
+            .map(String::from)
+            .to_vec();
+        let left = CredentialStore::clear_with(
+            "w",
+            &names,
+            |name| match name {
+                "CLEARED" => Ok(()),
+                _ => Err(keyring::Error::NoStorageAccess("locked".into()).into()),
+            },
+            |name| name == "NEVER_SET",
+        );
+        assert_eq!(left, ["KEPT", "<rejected, len=5>"]);
     }
 }

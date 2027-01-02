@@ -249,6 +249,50 @@ pub async fn list_context_tags(
     Ok(Json(ApiResponse::success(tags)))
 }
 
+/// Why the project contexts were not changed.
+#[derive(Debug, PartialEq)]
+enum ProjectContextError {
+    /// `change` refused, for example because there is no such context.
+    NotChanged(String),
+    NotSaved(String),
+}
+
+/// Apply `change` to the project contexts of `config` and of the file `save`
+/// writes. `config` changes only after the file did: a failed save leaves both
+/// as they were, instead of a change here that is undone by the next load.
+fn change_project_contexts(
+    config: &mut crate::config::QontinuiConfig,
+    change: impl FnOnce(&mut Vec<serde_json::Value>) -> Result<(), String>,
+    save: impl FnOnce(&crate::config::QontinuiConfig) -> Result<(), String>,
+) -> Result<(), ProjectContextError> {
+    let mut next = config.clone();
+    change(&mut next.contexts).map_err(ProjectContextError::NotChanged)?;
+    save(&next).map_err(ProjectContextError::NotSaved)?;
+    *config = next;
+    Ok(())
+}
+
+/// The answer for a failed [`change_project_contexts`]: a refused change with
+/// `refused` as its status and lead, an unsaved one as "not `done`".
+fn project_context_failure(
+    error: ProjectContextError,
+    refused: (StatusCode, &str),
+    done: &str,
+) -> (StatusCode, Json<ApiResponse<()>>) {
+    match error {
+        ProjectContextError::NotChanged(e) => {
+            (refused.0, Json(api_error(format!("{}: {}", refused.1, e))))
+        }
+        ProjectContextError::NotSaved(e) => {
+            warn!("Project context not {}: {}", done, e);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(api_error(format!("The context was not {}: {}", done, e))),
+            )
+        }
+    }
+}
+
 /// POST /contexts/{scope} - Create a new context
 pub async fn create_context_handler(
     State(state): State<Arc<ApiState>>,
@@ -285,25 +329,24 @@ pub async fn create_context_handler(
                 );
 
                 // Add to config
-                context::add_project_context_to_config(&mut config.contexts, ctx.clone()).map_err(
-                    |e| {
+                change_project_contexts(
+                    config,
+                    |contexts| context::add_project_context_to_config(contexts, ctx.clone()),
+                    crate::mcp::shared::save_config_to_file,
+                )
+                .map_err(|e| {
+                    project_context_failure(
+                        e,
                         (
                             StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(api_error(format!("Failed to add context to config: {}", e))),
-                        )
-                    },
-                )?;
+                            "Failed to add context to config",
+                        ),
+                        "created",
+                    )
+                })?;
 
                 ctx
             }; // config_lock dropped here
-
-            // Save the config to the file
-            if let Err(e) = crate::mcp::shared::save_current_config_to_file(&state.app_state) {
-                warn!(
-                    "Failed to save config after creating project context: {}",
-                    e
-                );
-            }
 
             // Mark as pending sync to qontinui-web
             if let Err(e) =
@@ -401,27 +444,26 @@ pub async fn update_context_handler(
                 };
 
                 // Update in config
-                context::update_project_context_in_config(
-                    &mut config.contexts,
-                    updated_ctx.clone(),
+                change_project_contexts(
+                    config,
+                    |contexts| {
+                        context::update_project_context_in_config(contexts, updated_ctx.clone())
+                    },
+                    crate::mcp::shared::save_config_to_file,
                 )
                 .map_err(|e| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(api_error(format!("Failed to update context: {}", e))),
+                    project_context_failure(
+                        e,
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Failed to update context",
+                        ),
+                        "updated",
                     )
                 })?;
 
                 updated_ctx
             }; // config_lock dropped here
-
-            // Save the config to the file
-            if let Err(e) = crate::mcp::shared::save_current_config_to_file(&state.app_state) {
-                warn!(
-                    "Failed to save config after updating project context: {}",
-                    e
-                );
-            }
 
             let library = context::load_user_context_library();
             Ok(Json(ApiResponse::success(context_to_with_metadata(
@@ -473,40 +515,30 @@ pub async fn delete_context_handler(
     match scope.as_str() {
         "project" => {
             // Project contexts are stored in the loaded config
-            {
-                let mut config_lock = state.app_state.current_config.lock().map_err(|e| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(api_error(format!("Failed to lock config: {}", e))),
-                    )
-                })?;
+            let mut config_lock = state.app_state.current_config.lock().map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(api_error(format!("Failed to lock config: {}", e))),
+                )
+            })?;
 
-                let config = config_lock.as_mut().ok_or_else(|| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        Json(api_error(
-                            "No project loaded. Please load a project configuration first.",
-                        )),
-                    )
-                })?;
+            let config = config_lock.as_mut().ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(api_error(
+                        "No project loaded. Please load a project configuration first.",
+                    )),
+                )
+            })?;
 
-                context::delete_project_context_from_config(&mut config.contexts, &id).map_err(
-                    |e| {
-                        (
-                            StatusCode::NOT_FOUND,
-                            Json(api_error(format!("Context not found: {}", e))),
-                        )
-                    },
-                )?;
-            } // config_lock dropped here
-
-            // Save the config to the file
-            if let Err(e) = crate::mcp::shared::save_current_config_to_file(&state.app_state) {
-                warn!(
-                    "Failed to save config after deleting project context: {}",
-                    e
-                );
-            }
+            change_project_contexts(
+                config,
+                |contexts| context::delete_project_context_from_config(contexts, &id),
+                crate::mcp::shared::save_config_to_file,
+            )
+            .map_err(|e| {
+                project_context_failure(e, (StatusCode::NOT_FOUND, "Context not found"), "deleted")
+            })?;
 
             Ok(Json(ApiResponse::success(())))
         }
@@ -594,25 +626,24 @@ pub async fn duplicate_context_handler(
                 source.auto_include.clone(),
             );
 
-            context::add_project_context_to_config(&mut config.contexts, ctx.clone()).map_err(
-                |e| {
+            change_project_contexts(
+                config,
+                |contexts| context::add_project_context_to_config(contexts, ctx.clone()),
+                crate::mcp::shared::save_config_to_file,
+            )
+            .map_err(|e| {
+                project_context_failure(
+                    e,
                     (
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(api_error(format!("Failed to add context to config: {}", e))),
-                    )
-                },
-            )?;
+                        "Failed to add context to config",
+                    ),
+                    "duplicated",
+                )
+            })?;
 
             ctx
         }; // config_lock dropped here
-
-        // Save the config to the file
-        if let Err(e) = crate::mcp::shared::save_current_config_to_file(&state.app_state) {
-            warn!(
-                "Failed to save config after duplicating to project context: {}",
-                e
-            );
-        }
 
         Ok(Json(ApiResponse::success(context_to_with_metadata(
             ctx,
@@ -958,4 +989,125 @@ pub fn routes() -> axum::Router<std::sync::Arc<crate::mcp::types::ApiState>> {
         )
         .route("/contexts/{id}/approve-sync", post(approve_context_sync))
         .route("/contexts/{id}/dismiss-sync", post(dismiss_context_sync))
+}
+
+#[cfg(test)]
+mod project_context_tests {
+    use super::*;
+
+    fn config() -> crate::config::QontinuiConfig {
+        serde_json::from_value(serde_json::json!({
+            "version": "1.0",
+            "metadata": { "name": "p" },
+            "images": [], "workflows": [], "states": [], "transitions": [],
+            "settings": null,
+            "contexts": [{ "id": "a" }, { "id": "b" }],
+        }))
+        .expect("a minimal config")
+    }
+
+    fn ids(config: &crate::config::QontinuiConfig) -> Vec<&str> {
+        config
+            .contexts
+            .iter()
+            .filter_map(|c| c["id"].as_str())
+            .collect()
+    }
+
+    type Change = Box<dyn FnOnce(&mut Vec<serde_json::Value>) -> Result<(), String>>;
+
+    fn delete(id: &'static str) -> Change {
+        Box::new(move |contexts| context::delete_project_context_from_config(contexts, id))
+    }
+
+    fn named(id: &str) -> context::Context {
+        let mut ctx =
+            context::create_project_context("New".into(), "text".into(), None, vec![], None);
+        ctx.id = id.into();
+        ctx
+    }
+
+    #[test]
+    fn a_deleted_project_context_is_gone_from_the_file_and_from_memory() {
+        let mut config = config();
+        let mut saved = Vec::new();
+        change_project_contexts(&mut config, delete("a"), |next| {
+            saved = ids(next).into_iter().map(String::from).collect();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(saved, ["b"]);
+        assert_eq!(ids(&config), ["b"]);
+    }
+
+    /// The file still has it, so memory must too, and the caller hears why.
+    #[test]
+    fn a_failed_save_keeps_the_project_context_and_is_an_error() {
+        let mut config = config();
+        let err = change_project_contexts(&mut config, delete("a"), |_| Err("disk full".into()));
+        assert_eq!(err, Err(ProjectContextError::NotSaved("disk full".into())));
+        assert_eq!(ids(&config), ["a", "b"]);
+    }
+
+    #[test]
+    fn an_unknown_project_context_is_not_found_and_nothing_is_saved() {
+        let mut config = config();
+        let err = change_project_contexts(&mut config, delete("zz"), |_| panic!("nothing to save"));
+        assert!(matches!(err, Err(ProjectContextError::NotChanged(_))));
+    }
+
+    #[test]
+    fn a_created_and_an_updated_project_context_reach_the_file_and_memory() {
+        let mut config = config();
+        let mut saved = Vec::new();
+        change_project_contexts(
+            &mut config,
+            |contexts| {
+                context::add_project_context_to_config(contexts, named("c"))?;
+                context::update_project_context_in_config(contexts, named("a"))
+            },
+            |next| {
+                saved = next.contexts.clone();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(ids(&config), ["a", "b", "c"]);
+        assert_eq!(config.contexts[0]["name"], "New");
+        assert_eq!(saved, config.contexts);
+    }
+
+    #[test]
+    fn a_failed_save_undoes_a_created_and_an_updated_project_context() {
+        let add: Change =
+            Box::new(|contexts| context::add_project_context_to_config(contexts, named("c")));
+        let update: Change =
+            Box::new(|contexts| context::update_project_context_in_config(contexts, named("a")));
+        for change in [add, update] {
+            let mut config = config();
+            let err = change_project_contexts(&mut config, change, |_| Err("disk full".into()));
+            assert_eq!(err, Err(ProjectContextError::NotSaved("disk full".into())));
+            assert_eq!(config.contexts, self::config().contexts);
+        }
+    }
+
+    #[test]
+    fn an_unsaved_change_is_a_server_error_and_a_refused_one_keeps_its_status() {
+        let refused = (StatusCode::NOT_FOUND, "Context not found");
+        let (status, body) = project_context_failure(
+            ProjectContextError::NotSaved("disk full".into()),
+            refused,
+            "created",
+        );
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let body = serde_json::to_value(&body.0).unwrap();
+        assert_eq!(body["success"], false);
+        assert_eq!(body["error"], "The context was not created: disk full");
+        let (status, _) = project_context_failure(
+            ProjectContextError::NotChanged("zz".into()),
+            refused,
+            "deleted",
+        );
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
 }

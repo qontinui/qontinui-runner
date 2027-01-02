@@ -29,8 +29,8 @@ export interface TaskRunControls {
   pause: (id: string) => Promise<boolean>;
   /** Unpause a paused task. */
   unpause: (id: string) => Promise<boolean>;
-  /** Delete a task run. */
-  remove: (id: string) => Promise<boolean>;
+  /** Delete a task run. Rejects with the reason when it was not deleted. */
+  remove: (id: string) => Promise<void>;
   /** Whether any mutation is currently in flight. */
   loading: boolean;
 }
@@ -81,14 +81,9 @@ export function useTaskRunControls(): TaskRunControls {
   );
 
   const remove = useCallback(
-    async (id: string): Promise<boolean> => {
-      try {
-        const { data } = await deleteMutation({ variables: { id } });
-        return data?.deleteTaskRun ?? false;
-      } catch (e) {
-        console.error("[useTaskRunControls] Delete failed:", e);
-        return false;
-      }
+    async (id: string): Promise<void> => {
+      const { data } = await deleteMutation({ variables: { id } });
+      if (!data?.deleteTaskRun) throw new Error("the runner did not find it");
     },
     [deleteMutation],
   );

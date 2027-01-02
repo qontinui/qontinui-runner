@@ -40,6 +40,9 @@ import { createLogger } from "@/lib/logger";
 
 const logger = createLogger("HistoryTab");
 import { FixedVirtualList } from "./ui";
+import { ActionResultLine, type ActionResult } from "./ui/ActionResultLine";
+import { confirmAction } from "./ui/confirmAction";
+import { counted } from "@/lib/counted";
 import { PatternIndicator } from "./history/PatternIndicator";
 import { describeThrown } from "@/lib/utils";
 
@@ -91,6 +94,36 @@ interface UnifiedRun {
   taskType?: string;
 }
 
+/** A run that has not ended: the "active" view lists these. */
+const isActiveRun = (run: UnifiedRun) => run.status === "running" || run.status === "paused";
+
+/** `"A"`, `"A" and "B"`, `"A", "B" and 3 more`. */
+function nameRuns(runs: UnifiedRun[]): string {
+  const [first, second] = runs.map((run) => `"${run.name}"`);
+  if (runs.length === 1) return first;
+  if (runs.length === 2) return `${first} and ${second}`;
+  return `${first}, ${second} and ${runs.length - 2} more`;
+}
+
+/** What is lost and what stays. Only database rows go; nothing on the disk does. */
+function describeRunDeletion(runs: UnifiedRun[]): string {
+  const one = runs.length === 1;
+  const active = runs.filter(isActiveRun).length;
+  const sentences = [
+    `${one ? "Its" : `${nameRuns(runs)}. Their`} output, events, findings and results are deleted too.`,
+    "Files on your disk stay, saved screenshots included.",
+  ];
+  if (active > 0) {
+    const which = one ? "It" : active === runs.length ? "They" : `${active} of them`;
+    const singular = one || active === 1;
+    sentences.push(
+      `${which} ${singular ? "has" : "have"} not ended yet, and deleting does not stop ${singular ? "it" : "them"}.`,
+    );
+  }
+  sentences.push("This cannot be undone.");
+  return sentences.join(" ");
+}
+
 /**
  * Mode selector for the unified runs/history view.
  *
@@ -140,6 +173,7 @@ export function HistoryTab({ onNavigateToRun, onNavigateToAi, mode = "history" }
   // Selection for deletion
   const [selectedRuns, setSelectedRuns] = useState<Set<string>>(new Set());
   const [isDeleting, setIsDeleting] = useState(false);
+  const [deleteOutcome, setDeleteOutcome] = useState<ActionResult | null>(null);
 
   // Persist filter preferences
   useEffect(() => {
@@ -254,7 +288,7 @@ export function HistoryTab({ onNavigateToRun, onNavigateToAi, mode = "history" }
       // Mode filter — partitions runs by terminal-vs-active. A run with
       // `success === undefined && status !== "running"` (rare interim state)
       // is treated as terminal so it doesn't disappear from both views.
-      const isActive = run.status === "running" || run.status === "paused";
+      const isActive = isActiveRun(run);
       if (mode === "active" && !isActive) return false;
       if (mode === "history" && isActive) return false;
 
@@ -332,22 +366,54 @@ export function HistoryTab({ onNavigateToRun, onNavigateToAi, mode = "history" }
 
   // Handle delete selected
   const handleDeleteSelected = async () => {
-    if (selectedRuns.size === 0) return;
+    const runs = unifiedRuns.filter((run) => selectedRuns.has(run.id));
+    setDeleteOutcome(null);
+    if (runs.length === 0) {
+      setSelectedRuns(new Set());
+      setDeleteOutcome({
+        ok: true,
+        text: "The selected runs are no longer in the list. Nothing to delete.",
+      });
+      return;
+    }
 
     setIsDeleting(true);
     try {
-      for (const id of selectedRuns) {
-        const run = unifiedRuns.find((r) => r.id === id);
-        if (run?.type === "gui") {
-          await invoke("delete_run", { runId: id });
-        } else {
-          await invoke("delete_ai_session", { sessionId: id });
+      const yes = await confirmAction({
+        title:
+          runs.length === 1 ? `Delete the run "${runs[0].name}"?` : `Delete ${runs.length} runs?`,
+        message: describeRunDeletion(runs),
+        confirmText: "Delete",
+      });
+      if (!yes) return;
+
+      const kept: UnifiedRun[] = [];
+      let reason = "";
+      for (const run of runs) {
+        try {
+          // The command resolves with `success: false` when it deleted nothing.
+          // `delete_run` does not exist. No "gui" run reaches the list today, so
+          // whoever repairs the list must add the command too.
+          const answer = await (run.type === "gui"
+            ? invoke<TieredInfoResponse<boolean>>("delete_run", { runId: run.id })
+            : invoke<TieredInfoResponse<boolean>>("delete_ai_session", { sessionId: run.id }));
+          if (!answer.success) throw new Error(answer.error);
+        } catch (err) {
+          logger.error(`Failed to delete run ${run.id}:`, err);
+          kept.push(run);
+          reason ||= describeThrown(err, "unknown reason");
         }
       }
-      setSelectedRuns(new Set());
+      setSelectedRuns(new Set(kept.map((run) => run.id)));
       await handleRefresh();
-    } catch (err) {
-      console.error("Failed to delete runs:", err);
+      setDeleteOutcome(
+        kept.length === 0
+          ? { ok: true, text: `${counted(runs.length, "run")} deleted.` }
+          : {
+              ok: false,
+              text: `${runs.length - kept.length} of ${counted(runs.length, "run")} deleted. Not deleted: ${nameRuns(kept)}. Reason: ${reason}`,
+            },
+      );
     } finally {
       setIsDeleting(false);
     }
@@ -405,6 +471,9 @@ export function HistoryTab({ onNavigateToRun, onNavigateToAi, mode = "history" }
           )}
         </div>
       </div>
+
+      {/* What the last deletion did */}
+      <ActionResultLine result={deleteOutcome} />
 
       {/* Filters */}
       <div className="flex items-center gap-4 flex-wrap">

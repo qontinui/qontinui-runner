@@ -5,6 +5,9 @@ import { guardedHandler } from "@/lib/ui-bridge/guardedHandler";
 import { textArg } from "@/components/terminal/commands/parse";
 import { listen } from "@tauri-apps/api/event";
 import { Bot, Check, X, Play, Video, MessageSquare } from "lucide-react";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { describeThrown } from "@/lib/utils";
 import { SectionHeader } from "./SectionHeader";
 import { getAccentColors, getStatusColors } from "@/design-system";
 import { TutorialTrigger } from "../tutorial";
@@ -73,6 +76,7 @@ export function AiSettings({ onLog }: AiSettingsProps) {
   const [loaded, setLoaded] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [keyResult, setKeyResult] = useState<ActionResult | null>(null);
 
   const [claudeKey, claudeKeyDispatch] = useReducer(apiKeyReducer, INITIAL_API_KEY_STATE);
   const [geminiKey, geminiKeyDispatch] = useReducer(apiKeyReducer, INITIAL_API_KEY_STATE);
@@ -395,6 +399,15 @@ export function AiSettings({ onLog }: AiSettingsProps) {
   };
 
   const deleteClaudeApiKey = async () => {
+    const ok = await confirmAction({
+      title: "Delete the Claude API key?",
+      message:
+        "Work that uses it may fail until you enter a new one. Qontinui cannot show you the old one. This cannot be undone.",
+      confirmText: "Delete",
+    });
+    if (!ok) return;
+    setError(null);
+    setKeyResult(null);
     try {
       const result = await invoke<TauriResult<null>>("delete_ai_api_key_command", {
         provider: "claude_api",
@@ -402,6 +415,7 @@ export function AiSettings({ onLog }: AiSettingsProps) {
 
       if (result && result.success) {
         claudeKeyDispatch({ type: "SET_HAS_KEY", value: false });
+        setKeyResult({ ok: true, text: "The Claude API key is deleted." });
         onLog("info", "API key deleted");
       } else {
         const errorMsg = result?.message || "Unknown error";
@@ -410,7 +424,9 @@ export function AiSettings({ onLog }: AiSettingsProps) {
       }
     } catch (err) {
       console.error("Failed to delete API key:", err);
-      setError(`Failed to delete API key: ${err}`);
+      setError(
+        `The Claude API key was not deleted: ${describeThrown(err, "the runner gave no reason")}`,
+      );
       onLog("error", `Failed to delete API key: ${err}`);
     }
   };
@@ -448,6 +464,15 @@ export function AiSettings({ onLog }: AiSettingsProps) {
   };
 
   const deleteGeminiApiKey = async () => {
+    const ok = await confirmAction({
+      title: "Delete the Gemini API key?",
+      message:
+        "Work that uses it may fail until you enter a new one. Qontinui cannot show you the old one. This cannot be undone.",
+      confirmText: "Delete",
+    });
+    if (!ok) return;
+    setError(null);
+    setKeyResult(null);
     try {
       const result = await invoke<TauriResult<null>>("delete_ai_api_key_command", {
         provider: "gemini_api",
@@ -455,6 +480,7 @@ export function AiSettings({ onLog }: AiSettingsProps) {
 
       if (result && result.success) {
         geminiKeyDispatch({ type: "SET_HAS_KEY", value: false });
+        setKeyResult({ ok: true, text: "The Gemini API key is deleted." });
         onLog("info", "Gemini API key deleted");
       } else {
         const errorMsg = result?.message || "Unknown error";
@@ -463,7 +489,9 @@ export function AiSettings({ onLog }: AiSettingsProps) {
       }
     } catch (err) {
       console.error("Failed to delete Gemini API key:", err);
-      setError(`Failed to delete Gemini API key: ${err}`);
+      setError(
+        `The Gemini API key was not deleted: ${describeThrown(err, "the runner gave no reason")}`,
+      );
       onLog("error", `Failed to delete Gemini API key: ${err}`);
     }
   };
@@ -578,6 +606,8 @@ export function AiSettings({ onLog }: AiSettingsProps) {
           </span>
         </div>
       )}
+
+      <ActionResultLine result={keyResult} className="text-xs" />
 
       {/* Circuit Breaker Status */}
       <ProviderHealthStatus />

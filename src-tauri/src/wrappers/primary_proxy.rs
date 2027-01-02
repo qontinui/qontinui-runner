@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use super::clients::{AiClientId, ClientInfo};
 use super::dispatch::DispatchResponse;
-use super::install::{InstallRequest, InstallResponse};
+use super::install::{InstallRequest, InstallResponse, UninstallReport};
 use super::manager::WrapperStatus;
 use super::registry::Wrapper;
 use crate::mcp::types::{api_error, ApiResponse as McpApiResponse};
@@ -331,12 +331,13 @@ pub async fn update_wrapper(
     parse_response::<InstallResponse>(resp).await
 }
 
-/// Proxy: `DELETE /wrappers/{id}`. Returns the literal success string
-/// (`"uninstalled"`) so the secondary handler can pass it through as
-/// `&'static str`.
-pub async fn uninstall_wrapper(id: &str) -> Result<String, ProxyError> {
+/// Proxy: `DELETE /wrappers/{id}`. A primary from before [`UninstallReport`]
+/// answers the string `"uninstalled"`: that is a success without a report,
+/// never a failed uninstall.
+pub async fn uninstall_wrapper(id: &str) -> Result<UninstallReport, ProxyError> {
     let url = format!("{}/wrappers/{}", base_url(), id);
-    delete_json::<String>(&url).await
+    let data = delete_json::<serde_json::Value>(&url).await?;
+    Ok(serde_json::from_value(data).unwrap_or_default())
 }
 
 /// Deserialize-only mirror of `routes::StartedResponse` so the secondary

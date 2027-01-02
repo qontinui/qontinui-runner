@@ -20,6 +20,9 @@ import {
 } from "lucide-react";
 import { useObservationSearch, type ObservationSearchResult } from "@/hooks/useObservationMemory";
 import { getApiBase, tracedFetch } from "@/lib/runner-api";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { describeThrown } from "@/lib/utils";
 import { getAccentColors, getStatusColors } from "@/design-system";
 
 // ============================================================================
@@ -76,6 +79,7 @@ export function ObservationBrowser({ projectId }: { projectId?: string | null })
   const [createContent, setCreateContent] = useState("");
   const [createType, setCreateType] = useState("learning");
   const [createLoading, setCreateLoading] = useState(false);
+  const [deleteResult, setDeleteResult] = useState<ActionResult | null>(null);
 
   const { results, loading: searchLoading, search } = useObservationSearch();
 
@@ -174,23 +178,38 @@ export function ObservationBrowser({ projectId }: { projectId?: string | null })
 
   // Delete observation
   const handleDelete = useCallback(
-    async (id: number) => {
+    async ({ id, title }: ObservationSearchResult) => {
+      const ok = await confirmAction({
+        title: `Delete the observation "${title}"?`,
+        message:
+          "AI tasks no longer get it as memory. Your other observations stay. This cannot be undone.",
+        confirmText: "Delete",
+      });
+      if (!ok) return;
+      setDeleteResult(null);
       try {
         const response = await tracedFetch(`${getApiBase()}/observations/${id}`, {
           method: "DELETE",
         });
-        if (response.ok) {
-          // Re-search to refresh
-          if (searchQuery.trim()) {
-            search(searchQuery, projectId ?? undefined);
-          }
-          if (expandedId === id) {
-            setExpandedId(null);
-            setFullObservation(null);
-          }
+        if (!response.ok) {
+          const body = await response.json().catch(() => null);
+          throw new Error(body?.error || `HTTP ${response.status}`);
         }
-      } catch {
-        // Ignore
+        setDeleteResult({ ok: true, text: `The observation "${title}" is deleted.` });
+        // Re-search to refresh
+        if (searchQuery.trim()) {
+          search(searchQuery, projectId ?? undefined);
+        }
+        if (expandedId === id) {
+          setExpandedId(null);
+          setFullObservation(null);
+        }
+      } catch (err) {
+        const reason = describeThrown(err, "the runner gave no reason");
+        setDeleteResult({
+          ok: false,
+          text: `The observation "${title}" was not deleted: ${reason}`,
+        });
       }
     },
     [searchQuery, projectId, search, expandedId],
@@ -347,6 +366,8 @@ export function ObservationBrowser({ projectId }: { projectId?: string | null })
         </button>
       </div>
 
+      <ActionResultLine result={deleteResult} className="px-4 py-2" />
+
       {/* Results */}
       <div className="flex-1 overflow-y-auto">
         {results.length === 0 && !searchLoading && (
@@ -369,7 +390,7 @@ export function ObservationBrowser({ projectId }: { projectId?: string | null })
             fullObservation={expandedId === obs.id ? fullObservation : null}
             fullLoading={expandedId === obs.id && fullLoading}
             onExpand={() => handleExpand(obs.id)}
-            onDelete={() => handleDelete(obs.id)}
+            onDelete={() => handleDelete(obs)}
           />
         ))}
       </div>

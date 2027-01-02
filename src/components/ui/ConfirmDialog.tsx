@@ -128,9 +128,11 @@ export function ConfirmDialog({
         <div
           className={`flex items-center justify-between px-6 py-4 border-b border-zinc-700 ${styles.headerBg}`}
         >
-          <div className="flex items-center gap-2">
-            <Icon className={`w-5 h-5 ${styles.iconColor}`} />
-            <h3 className={`text-lg font-semibold ${styles.titleColor}`}>{title}</h3>
+          <div className="flex min-w-0 items-center gap-2">
+            <Icon className={`shrink-0 w-5 h-5 ${styles.iconColor}`} />
+            <h3 className={`min-w-0 break-words text-lg font-semibold ${styles.titleColor}`}>
+              {title}
+            </h3>
           </div>
           <button
             onClick={onClose}
@@ -143,7 +145,7 @@ export function ConfirmDialog({
 
         {/* Content */}
         <div className="p-6 space-y-3">
-          <p className="text-zinc-300">{message}</p>
+          <p className="break-words text-zinc-300">{message}</p>
           {description && <p className="text-sm text-zinc-400">{description}</p>}
           {children}
         </div>

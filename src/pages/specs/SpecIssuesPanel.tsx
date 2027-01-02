@@ -17,6 +17,9 @@ import {
   ChevronDown,
 } from "lucide-react";
 import { useKnownIssues } from "@/hooks/useKnownIssues";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { describeThrown } from "@/lib/utils";
+import { askDeleteIssue } from "./askDeleteIssue";
 import type {
   KnownIssue,
   CreateKnownIssueRequest,
@@ -43,7 +46,7 @@ function IssueCard({
 }: {
   issue: KnownIssue;
   onResolve: (id: string) => void;
-  onDelete: (id: string) => void;
+  onDelete: (issue: KnownIssue) => void;
 }) {
   const isGlobal = issue.scope_type === "global";
 
@@ -63,7 +66,7 @@ function IssueCard({
             <CheckCircle2 className="w-3.5 h-3.5" />
           </button>
           <button
-            onClick={() => onDelete(issue.id)}
+            onClick={() => onDelete(issue)}
             className="p-1 rounded hover:bg-red-500/20 text-muted-foreground hover:text-red-400 transition-colors"
             title="Delete issue"
           >
@@ -274,6 +277,7 @@ export function SpecIssuesPanel({ specId, pageUrl, onViewAllIssues }: SpecIssues
   const { issues, isLoading, error, loadIssuesForSpec, createIssue, resolveIssue, deleteIssue } =
     useKnownIssues();
   const [showForm, setShowForm] = useState(false);
+  const [deleteResult, setDeleteResult] = useState<ActionResult | null>(null);
 
   useEffect(() => {
     loadIssuesForSpec(specId, pageUrl);
@@ -297,8 +301,19 @@ export function SpecIssuesPanel({ specId, pageUrl, onViewAllIssues }: SpecIssues
   );
 
   const handleDelete = useCallback(
-    async (id: string) => {
-      await deleteIssue(id);
+    async (issue: KnownIssue) => {
+      if (!(await askDeleteIssue(issue))) return;
+      setDeleteResult(null);
+      try {
+        await deleteIssue(issue.id);
+        setDeleteResult({ ok: true, text: `The issue "${issue.title}" is deleted.` });
+      } catch (err) {
+        const reason = describeThrown(err, "the runner gave no reason");
+        setDeleteResult({
+          ok: false,
+          text: `The issue "${issue.title}" was not deleted: ${reason}`,
+        });
+      }
     },
     [deleteIssue],
   );
@@ -331,6 +346,7 @@ export function SpecIssuesPanel({ specId, pageUrl, onViewAllIssues }: SpecIssues
       </div>
 
       {error && <p className="text-xs text-red-400">{error}</p>}
+      <ActionResultLine result={deleteResult} className="text-xs" />
 
       {/* Create form */}
       {showForm && (

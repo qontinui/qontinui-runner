@@ -4,7 +4,7 @@
  * Displays history of past exploration runs with summary information.
  */
 
-import { useCallback } from "react";
+import { useCallback, useState } from "react";
 import {
   History,
   CheckCircle,
@@ -20,8 +20,15 @@ import { getStatusColors } from "@/design-system";
 import { useStateExplorer } from "../../hooks/useStateExplorer";
 import type { ExplorationHistoryItem } from "../../types/state-explorer";
 import { createLogger } from "@/lib/logger";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { counted } from "@/lib/counted";
+import { describeThrown } from "@/lib/utils";
 
 const logger = createLogger("ExplorationHistory");
+
+/** "Clear Old" deletes reports older than this. */
+const OLD_DAYS = 30;
 
 interface ExplorationHistoryProps {
   /** Callback when a run is selected */
@@ -29,16 +36,56 @@ interface ExplorationHistoryProps {
 }
 
 export function ExplorationHistory({ onSelectRun }: ExplorationHistoryProps) {
-  const { history, historyLoading, refreshHistory, clearHistory, error } = useStateExplorer();
+  const { history, historyLoading, refreshHistory, countOldReports, clearHistory, error } =
+    useStateExplorer();
+
+  const [clearing, setClearing] = useState(false);
+  const [outcome, setOutcome] = useState<ActionResult | null>(null);
 
   const handleClearHistory = useCallback(async () => {
-    if (window.confirm("Clear exploration reports older than 30 days?")) {
-      const removed = await clearHistory(30);
-      if (removed > 0) {
-        logger.info(`Removed ${removed} old exploration reports`);
+    setClearing(true);
+    setOutcome(null);
+    try {
+      // The list shows the newest 50 reports, so it cannot say how many are old.
+      const count = await countOldReports(OLD_DAYS);
+      if (count === 0) {
+        setOutcome({
+          ok: true,
+          text: `There are no reports older than ${OLD_DAYS} days. Nothing to delete.`,
+        });
+        return;
       }
+      const lost =
+        count === null
+          ? `All reports older than ${OLD_DAYS} days are deleted.`
+          : `${counted(count, "report")} ${count === 1 ? "is" : "are"} deleted.`;
+      const yes = await confirmAction({
+        title: `Delete reports older than ${OLD_DAYS} days?`,
+        message: `${lost} Newer ones stay, and so do all screenshots. This cannot be undone.`,
+        confirmText: "Delete",
+      });
+      if (!yes) return;
+
+      const { removed, left, problem } = await clearHistory(OLD_DAYS);
+      const done = `${counted(removed, "report")} deleted.`;
+      setOutcome(
+        left > 0
+          ? {
+              ok: false,
+              text: `${done} Still there: ${counted(left, "report")}. Reason: ${problem ?? "unknown"}`,
+            }
+          : { ok: true, text: done },
+      );
+    } catch (err) {
+      logger.error("Failed to delete old reports:", err);
+      setOutcome({
+        ok: false,
+        text: `The reports were not deleted: ${describeThrown(err, "unknown reason")}`,
+      });
+    } finally {
+      setClearing(false);
     }
-  }, [clearHistory]);
+  }, [countOldReports, clearHistory]);
 
   const formatDate = (dateStr?: string) => {
     if (!dateStr) return "Unknown";
@@ -111,7 +158,7 @@ export function ExplorationHistory({ onSelectRun }: ExplorationHistoryProps) {
           <div className="flex items-center gap-2">
             <button
               onClick={handleClearHistory}
-              disabled={historyLoading || history.length === 0}
+              disabled={clearing || historyLoading || history.length === 0}
               className="flex items-center gap-1.5 px-2.5 py-1.5 text-sm text-muted-foreground hover:text-foreground disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
               title="Clear old reports"
             >
@@ -130,6 +177,9 @@ export function ExplorationHistory({ onSelectRun }: ExplorationHistoryProps) {
           </div>
         </div>
       </div>
+
+      {/* What the last "Clear Old" did */}
+      <ActionResultLine result={outcome} className="mx-4 mt-4" />
 
       {/* Error Display */}
       {error && (

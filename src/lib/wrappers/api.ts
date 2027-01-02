@@ -120,12 +120,22 @@ export async function updateWrapper(id: string): Promise<InstalledWrapper> {
   return unwrapEnvelope<InstalledWrapper>(res, `POST /wrappers/${id}/update`);
 }
 
-/** Uninstall a wrapper. */
-export async function uninstallWrapper(id: string): Promise<void> {
+/** What an uninstall left behind (Rust `UninstallReport`). */
+export interface UninstallReport {
+  /** Credentials that could not be deleted and may still be stored. */
+  credentialsLeft: string[];
+  /** Why the wrapper could not be stopped, when it could not. */
+  stopError: string | null;
+}
+
+/** Uninstall a wrapper. Resolves when it is gone, with what it left behind. */
+export async function uninstallWrapper(id: string): Promise<UninstallReport> {
   const res = await fetch(`${getApiBase()}/wrappers/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
   await ensureOk(res, `DELETE /wrappers/${id}`);
+  const left = await unwrapEnvelope<Partial<UninstallReport> | null>(res, `DELETE /wrappers/${id}`);
+  return { credentialsLeft: left?.credentialsLeft ?? [], stopError: left?.stopError ?? null };
 }
 
 /** Start the wrapper subprocess. */

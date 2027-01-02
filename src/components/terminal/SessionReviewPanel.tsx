@@ -33,6 +33,7 @@ import {
   X,
 } from "lucide-react";
 import { cn, describeThrown } from "@/lib/utils";
+import { confirmAction } from "@/components/ui/confirmAction";
 import { FileChangesPanel, type HunkReview, type NoteDraftTarget } from "./FileChangesView";
 import { REVIEW_PANEL_GEOMETRY } from "./promptsPanelLayout";
 import { ORPHAN_LABEL } from "./sessionReview";
@@ -317,6 +318,14 @@ export function ReviewNotesList({ handle }: { handle: SessionReviewHandle }) {
   const pending = pendingNotes(review);
   const sent = sentNotes(review);
   const { patchNote } = handle;
+  const discard = async (note: ReviewNoteRow) => {
+    const ok = await confirmAction({
+      title: `Discard the draft "${note.body}"?`,
+      message: "The note is not sent and no longer shown. This cannot be undone.",
+      confirmText: "Discard",
+    });
+    if (ok) act(note.id, "discard");
+  };
   const act = (noteId: string, type: "attach" | "discard") => {
     setError(null);
     patchNote(noteId, { type }).catch((err: unknown) =>
@@ -355,7 +364,7 @@ export function ReviewNotesList({ handle }: { handle: SessionReviewHandle }) {
                     </button>
                     <button
                       type="button"
-                      onClick={() => act(note.id, "discard")}
+                      onClick={() => void discard(note)}
                       className="rounded px-1 text-zinc-500 hover:text-red-300"
                       data-ui-bridge-id={`terminal.review-note-discard.${note.id}`}
                     >

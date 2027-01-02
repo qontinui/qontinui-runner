@@ -63,8 +63,9 @@ export function useUnpauseTaskRunGql() {
 export function useDeleteTaskRunGql() {
   return useMutation<{ deleteTaskRun: boolean }, { id: string }>(DELETE_TASK_RUN_MUTATION, {
     refetchQueries: [{ query: TASK_RUNS_QUERY, variables: { limit: 50 } }],
-    update(cache, _result, { variables }) {
-      if (variables?.id) {
+    update(cache, { data }, { variables }) {
+      // `false`: the runner did not delete it, so it stays in the cache too.
+      if (data?.deleteTaskRun && variables?.id) {
         const cacheId = cache.identify({ __typename: "GqlTaskRun", id: variables.id });
         if (cacheId) {
           cache.evict({ id: cacheId });

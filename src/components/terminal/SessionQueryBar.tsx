@@ -25,6 +25,7 @@ import {
 } from "@qontinui/ui-bridge";
 
 import { guardedHandler } from "@/lib/ui-bridge/guardedHandler";
+import { confirmAction } from "@/components/ui/confirmAction";
 
 import { textArg } from "./commands";
 import type { SavedView, SessionGroup } from "./sessionOrgTypes";
@@ -505,7 +506,14 @@ function SavedViews({
           view={v}
           active={savedViewActive(query, v)}
           onApply={() => onApply(v)}
-          onDelete={() => onDeleteView(v.name)}
+          onDelete={async () => {
+            const ok = await confirmAction({
+              title: `Delete the view "${v.name}"?`,
+              message: `Its filter, ${v.query}, is no longer saved. The sessions it shows stay. This cannot be undone.`,
+              confirmText: "Delete",
+            });
+            if (ok) onDeleteView(v.name);
+          }}
         />
       ))}
       {naming ? (

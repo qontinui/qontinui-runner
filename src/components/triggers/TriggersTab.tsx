@@ -8,6 +8,7 @@ import type {
   CreateTriggerRequest,
   UpdateTriggerRequest,
 } from "../../types/triggers";
+import { confirmAction } from "@/components/ui/confirmAction";
 
 type SubTab = "list" | "history";
 
@@ -170,9 +171,18 @@ export function TriggersTab({ className = "" }: TriggersTabProps) {
   };
 
   const handleDelete = async (id: string) => {
-    if (confirm("Delete this trigger? This action cannot be undone.")) {
-      await deleteTrigger(id);
-    }
+    const trigger = triggers.find((t) => t.id === id);
+    const name = trigger?.name ?? id;
+    const ok = await confirmAction({
+      title: `Delete the trigger "${name}"?`,
+      message:
+        (trigger?.workflow_id
+          ? "The workflow and its past runs stay, but this trigger no longer starts it. "
+          : "It no longer starts anything. ") +
+        "A run it has already started goes on. The list of when it fired can no longer be opened. This cannot be undone.",
+      confirmText: "Delete",
+    });
+    if (ok) await deleteTrigger(id, name);
   };
 
   const handleTest = async (id: string) => {

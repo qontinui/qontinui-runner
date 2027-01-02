@@ -593,11 +593,18 @@ pub fn get_model_gateway() -> Result<CommandResponse, String> {
 
 /// Save the model gateway declaration. An empty `base_url` clears it. An
 /// invalid declaration is refused with the reason and nothing is written.
+/// `data.marker_error` says why the marker was not updated after the save.
 #[tauri::command]
 pub fn save_model_gateway(
     gateway: crate::model_gateway::ModelGatewaySettings,
 ) -> Result<CommandResponse, String> {
-    let stored = settings::save_model_gateway(gateway)?;
+    let settings::SavedModelGateway {
+        stored,
+        marker_error,
+    } = settings::save_model_gateway(gateway)?;
+    if let Some(e) = &marker_error {
+        warn!("Saved model gateway, but its marker was not updated: {}", e);
+    }
     info!(
         "Saved model gateway: declared={} headers={} helper={}",
         stored.is_declared(),
@@ -607,7 +614,7 @@ pub fn save_model_gateway(
     Ok(CommandResponse {
         success: true,
         message: Some("Saved model gateway".to_string()),
-        data: Some(serde_json::json!({ "gateway": stored })),
+        data: Some(serde_json::json!({ "gateway": stored, "marker_error": marker_error })),
     })
 }
 

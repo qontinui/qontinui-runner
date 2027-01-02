@@ -24,6 +24,8 @@ import {
   Check,
 } from "lucide-react";
 import { describeThrown } from "@/lib/utils";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { confirmAction } from "@/components/ui/confirmAction";
 
 // ============================================================================
 // Types
@@ -654,6 +656,7 @@ export function ImageQualityTestsPage() {
   const [manifest, setManifest] = useState<Manifest | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [deleteResult, setDeleteResult] = useState<ActionResult | null>(null);
 
   const loadManifest = useCallback(async () => {
     try {
@@ -690,18 +693,30 @@ export function ImageQualityTestsPage() {
 
   const handleDelete = useCallback(
     async (file: string) => {
-      if (!confirm(`Delete test image "${file}"?`)) return;
+      setDeleteResult(null);
+      const ok = await confirmAction({
+        title: `Delete the image "${file}"?`,
+        message:
+          "Its file and its entry in the list, with the description and the expected values, are deleted. The other images stay. This cannot be undone.",
+        confirmText: "Delete",
+      });
+      if (!ok) return;
       try {
         const resp = await tracedFetch(`${getApiBase()}/image-quality-tests/image/${file}`, {
           method: "DELETE",
         });
         if (!resp.ok) {
-          const data = await resp.json();
-          throw new Error(data.error || `HTTP ${resp.status}`);
+          const data = await resp.json().catch(() => null);
+          throw new Error(data?.error || `HTTP ${resp.status}`);
         }
+        setDeleteResult({ ok: true, text: `The image "${file}" is deleted.` });
         loadManifest();
       } catch (err) {
-        alert(`Delete failed: ${describeThrown(err, "Unknown error")}`);
+        // The runner deletes the file first and its entry second.
+        setDeleteResult({
+          ok: false,
+          text: `The image "${file}" was not deleted, or only in part: ${describeThrown(err, "no reason given")}. If it is still listed without a picture, only its entry is left.`,
+        });
       }
     },
     [loadManifest],
@@ -772,6 +787,8 @@ export function ImageQualityTestsPage() {
       <div className="flex-1 overflow-y-auto p-6 space-y-6">
         {/* Upload panel */}
         <UploadPanel onUploadComplete={loadManifest} />
+
+        <ActionResultLine result={deleteResult} />
 
         {/* Error state */}
         {error && (

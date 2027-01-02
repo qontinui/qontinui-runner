@@ -383,24 +383,37 @@ pub async fn update(
     install(registry, &existing.package_name, version).await
 }
 
+/// What an uninstall left behind. Empty when everything is gone.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UninstallReport {
+    /// Credentials that could not be deleted and may still be in the keyring.
+    pub credentials_left: Vec<String>,
+    /// Why the subprocess could not be stopped, when it could not.
+    pub stop_error: Option<String>,
+}
+
 /// Uninstall a wrapper. Stops the subprocess, removes the install
-/// directory, clears credentials, and drops the cache entry.
+/// directory, clears credentials, and drops the cache entry. A credential or
+/// a stop that failed does not hold the uninstall up; the report names it.
 pub async fn uninstall(
     registry: &Arc<WrapperRegistry>,
     manager: &Arc<WrapperManager>,
     wrapper_id: &str,
-) -> Result<(), InstallError> {
+) -> Result<UninstallReport, InstallError> {
+    let mut report = UninstallReport::default();
     let existing = registry.get(wrapper_id).await;
     if let Err(e) = manager.stop(wrapper_id).await {
         warn!(
             "wrappers.install: stop('{}') during uninstall failed: {}",
             wrapper_id, e
         );
+        report.stop_error = Some(e);
     }
 
     if let Some(w) = &existing {
         let env_names: Vec<String> = w.manifest.env_vars.iter().map(|e| e.name.clone()).collect();
-        CredentialStore::clear_for_wrapper(wrapper_id, &env_names);
+        report.credentials_left = CredentialStore::clear_for_wrapper(wrapper_id, &env_names);
     }
 
     let dir = registry.root().join(wrapper_id);
@@ -409,7 +422,7 @@ pub async fn uninstall(
     }
     registry.remove(wrapper_id).await;
     info!("wrappers.install: '{}' uninstalled", wrapper_id);
-    Ok(())
+    Ok(report)
 }
 
 /// Lightweight package-spec sanity check — guards against shell-meta

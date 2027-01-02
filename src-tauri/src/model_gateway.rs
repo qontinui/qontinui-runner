@@ -2064,6 +2064,25 @@ mod wiring_tests {
         assert_eq!(state(), GatewayState::NotDeclared);
     }
 
+    /// A marker that cannot be updated does not turn a stored declaration into
+    /// a failed save: both outcomes are reported, and a clear whose marker
+    /// stays reads UNKNOWN.
+    #[test]
+    fn a_marker_that_cannot_be_updated_is_reported_beside_the_stored_declaration() {
+        let _amb = crate::test_env::isolated_ambient();
+        // A directory in the marker's place refuses both the write and the delete.
+        std::fs::create_dir_all(gateway_dir().unwrap().join(MARKER_FILE)).unwrap();
+
+        let saved = crate::settings::save_model_gateway(helper_gateway()).unwrap();
+        assert!(saved.marker_error.is_some());
+        assert!(matches!(state(), GatewayState::Declared(_)));
+
+        let cleared = crate::settings::save_model_gateway(Default::default()).unwrap();
+        assert!(cleared.marker_error.is_some());
+        assert!(!cleared.stored.is_declared());
+        assert!(matches!(state(), GatewayState::Unknown(_)), "{:?}", state());
+    }
+
     /// The typed-resume renderer refuses while the gateway is unresolved.
     #[test]
     fn build_ai_resume_command_refuses_an_unresolved_gateway() {

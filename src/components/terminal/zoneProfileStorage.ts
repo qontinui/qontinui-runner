@@ -15,6 +15,7 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
+import { describeThrown } from "@/lib/utils";
 
 /**
  * The provider every {@link ZoneSessionInfo} belongs to. A zone profile's
@@ -67,25 +68,35 @@ export function activeProfileSettingKey(pageId: string): string {
   return pageId === "default" ? "zone-active-profile" : `zone-active-profile:${pageId}`;
 }
 
+/** The saved profiles. Throws when they cannot be read. */
+export async function readProfiles(pageId: string): Promise<Record<string, ZoneProfile>> {
+  const result = await invoke<Record<string, ZoneProfile> | null>("setting_get", {
+    key: profileSettingKey(pageId),
+  });
+  return result ?? {};
+}
+
 export async function loadProfilesFromDb(pageId: string): Promise<Record<string, ZoneProfile>> {
   try {
-    const result = await invoke<Record<string, ZoneProfile> | null>("setting_get", {
-      key: profileSettingKey(pageId),
-    });
-    return result ?? {};
+    return await readProfiles(pageId);
   } catch {
     return {};
   }
 }
 
-export async function saveProfilesToDb(profiles: Record<string, ZoneProfile>, pageId: string) {
+/** `null` when they are saved, else why they are not. */
+export async function saveProfilesToDb(
+  profiles: Record<string, ZoneProfile>,
+  pageId: string,
+): Promise<string | null> {
   try {
     await invoke("setting_set", {
       key: profileSettingKey(pageId),
       value: profiles,
     });
-  } catch {
-    /* ignore save failures */
+    return null;
+  } catch (err) {
+    return describeThrown(err, "the runner gave no reason");
   }
 }
 

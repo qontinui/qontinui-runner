@@ -94,14 +94,6 @@ export default function EvaluationDashboard() {
     });
   };
 
-  const handleDeleteItem = (itemId: string) => {
-    deleteItem.mutate(itemId, {
-      onError: (err) => {
-        window.alert(`Failed to delete item: ${describeThrown(err, "unknown error")}`);
-      },
-    });
-  };
-
   const handleCreateExperiment = (name: string, description?: string, promptVariantId?: string) => {
     if (!selectedDatasetId) return;
     createExperiment.mutate(
@@ -267,7 +259,7 @@ export default function EvaluationDashboard() {
                 isLoading={itemsLoading}
                 onAddItems={(req) => addItems.mutateAsync(req)}
                 isAdding={addItems.isPending}
-                onDeleteItem={handleDeleteItem}
+                onDeleteItem={(itemId) => deleteItem.mutateAsync(itemId)}
                 isDeletingItem={deleteItem.isPending}
               />
             ) : (

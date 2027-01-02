@@ -12,15 +12,20 @@ import { act, startTransition } from "react";
 import { flushSync } from "react-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-vi.mock("@tauri-apps/api/window", async () =>
-  (await import("@/lib/__test-helpers__/tauri-window-bus")).tauriWindowModule);
+vi.mock(
+  "@tauri-apps/api/window",
+  async () => (await import("@/lib/__test-helpers__/tauri-window-bus")).tauriWindowModule,
+);
 vi.mock("@tauri-apps/api/core", () => ({
   // Every backend read fails: reconcile is best-effort and adds nothing.
   invoke: vi.fn(() => Promise.reject(new Error("no backend in test"))),
 }));
-vi.mock("@tauri-apps/api/event", async () =>
-  (await import("@/lib/__test-helpers__/tauri-window-bus")).tauriEventModule);
+vi.mock(
+  "@tauri-apps/api/event",
+  async () => (await import("@/lib/__test-helpers__/tauri-window-bus")).tauriEventModule,
+);
 
+import { invoke } from "@tauri-apps/api/core";
 import { bus, dispatch, resetBus } from "@/lib/__test-helpers__/tauri-window-bus";
 import {
   failWritesTo,
@@ -64,7 +69,11 @@ const ids = (pages: TerminalPageConfig[]) => pages.map((p) => p.id);
 const savedEvents = () => bus.emitted.filter((e) => e.event === TERMINAL_PAGES_SAVED_EVENT);
 
 /** Mount the hook as window `label`, optionally pinned to a page (`?page=<id>`). */
-function mountWindow(label: string, pinnedPage?: string, strict = false): Promise<MountedWindow<Hook>> {
+function mountWindow(
+  label: string,
+  pinnedPage?: string,
+  strict = false,
+): Promise<MountedWindow<Hook>> {
   return mountHookWindow(useTerminalPages, label, { pinnedPage, strict });
 }
 
@@ -179,6 +188,10 @@ describe("a write in one window reaches the others", () => {
     expect(main.hook().activePageId).toBe("p2");
     const pop = await mountWindow("term-2");
 
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === "terminal_list") return { success: true, data: { terminals: [] } };
+      throw new Error("no backend in test");
+    });
     await act(async () => {
       await pop.hook().removePage("p2");
     });
@@ -814,7 +827,7 @@ describe("the delayed final re-read after the retry budget", () => {
     expect(vi.getTimerCount()).toBe(1);
     const renders = main.renders();
     main.unmount();
-        expect(vi.getTimerCount()).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
     instanceStorage.setJSON(PAGES_STORAGE_KEY, THEIRS);
     act(() => void vi.advanceTimersByTime(2 * ROSTER_RESYNC_FINAL_REREAD_MS));
     vi.useRealTimers();

@@ -7583,10 +7583,12 @@ pub fn get_model_gateway() -> crate::model_gateway::ModelGatewaySettings {
 }
 
 /// Validate, normalize and persist the model gateway declaration. An invalid
-/// declaration is refused and nothing is written. Returns what was stored.
+/// declaration is refused and nothing is written. An `Err` means that nothing
+/// was stored; a marker that could not be updated after the store is reported
+/// beside what was stored.
 pub fn save_model_gateway(
     value: crate::model_gateway::ModelGatewaySettings,
-) -> Result<crate::model_gateway::ModelGatewaySettings, String> {
+) -> Result<SavedModelGateway, String> {
     let normalized = value.normalized();
     normalized.validate()?;
     let stored = normalized.clone();
@@ -7594,8 +7596,19 @@ pub fn save_model_gateway(
     // The sticky marker (written for a gateway, deleted for an explicit clear)
     // is what lets a later settings reset read as UNKNOWN rather than "no
     // gateway" — see `model_gateway` "Fail closed".
-    crate::model_gateway::record_saved_declaration(&stored)?;
-    Ok(stored)
+    let marker_error = crate::model_gateway::record_saved_declaration(&stored).err();
+    Ok(SavedModelGateway {
+        stored,
+        marker_error,
+    })
+}
+
+/// What [`save_model_gateway`] stored.
+#[derive(Debug)]
+pub struct SavedModelGateway {
+    pub stored: crate::model_gateway::ModelGatewaySettings,
+    /// Why the sticky marker does not match `stored`, when it does not.
+    pub marker_error: Option<String>,
 }
 
 /// Get the session permission posture. See [`Settings::claude_session_permission`].

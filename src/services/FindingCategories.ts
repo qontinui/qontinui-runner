@@ -166,8 +166,8 @@ function getCategoryStore(): CategoryStore {
 /**
  * Save the category store to localStorage
  */
-function saveCategoryStore(store: CategoryStore): void {
-  instanceStorage.setJSON(CATEGORY_STORE_KEY, store);
+function saveCategoryStore(store: CategoryStore): boolean {
+  return instanceStorage.setJSON(CATEGORY_STORE_KEY, store);
 }
 
 /**
@@ -277,7 +277,7 @@ export function deleteCustomCategory(id: string): void {
   store.customCategories = store.customCategories.filter((c) => c.id !== id);
   store.categoryOrder = store.categoryOrder.filter((cid) => cid !== id);
   store.hiddenCategories = store.hiddenCategories.filter((cid) => cid !== id);
-  saveCategoryStore(store);
+  if (!saveCategoryStore(store)) throw new Error("the change could not be saved");
 }
 
 /**

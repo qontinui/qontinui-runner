@@ -19,11 +19,30 @@ import {
   stopWrapper,
   updateWrapper,
   uninstallWrapper,
+  type UninstallReport,
 } from "@/lib/wrappers/api";
 import type { InstalledWrapper, WrapperStatus } from "@/lib/wrappers/types";
 import { wrapperStatusFromInfo } from "@/lib/wrappers/status";
 import { WrapperCard } from "@/components/wrappers/WrapperCard";
 import { describeThrown } from "@/lib/utils";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { confirmAction } from "@/components/ui/confirmAction";
+
+/** What the page says after an uninstall, with everything it left behind. */
+function describeUninstall(label: string, left: UninstallReport): ActionResult {
+  const problems: string[] = [];
+  if (left.credentialsLeft.length > 0) {
+    problems.push(
+      `These credentials could not be deleted and may still be stored: ${left.credentialsLeft.join(", ")}.`,
+    );
+  }
+  if (left.stopError) {
+    problems.push(`It could not be stopped and may still be running: ${left.stopError}`);
+  }
+  return problems.length === 0
+    ? { ok: true, text: `"${label}" is uninstalled.` }
+    : { ok: false, text: `"${label}" is uninstalled, but not completely. ${problems.join(" ")}` };
+}
 
 export interface InstalledTabProps {
   onOpenWrapper: (id: string) => void;
@@ -42,6 +61,7 @@ export function InstalledTab({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<Record<string, boolean>>({});
+  const [uninstallResult, setUninstallResult] = useState<ActionResult | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -149,18 +169,28 @@ export function InstalledTab({
       const w = wrappers.find((x) => x.id === id);
       const label = w?.manifest?.displayName ?? id;
       if (
-        !window.confirm(
-          `Uninstall "${label}"? This removes the wrapper but keeps your stored credentials.`,
-        )
+        !(await confirmAction({
+          title: `Uninstall "${label}"?`,
+          message:
+            "If it is running, it is stopped. Its stored credentials are deleted too. You can install it again, and then you have to enter them again.",
+          confirmText: "Uninstall",
+          variant: "warning",
+        }))
       ) {
         return;
       }
+      setUninstallResult(null);
       setBusyFor(id, true);
       try {
-        await uninstallWrapper(id);
+        setUninstallResult(describeUninstall(label, await uninstallWrapper(id)));
         await loadWrappers();
       } catch (err) {
-        setError(describeThrown(err, "Failed to uninstall wrapper"));
+        // The runner stops it and clears its credentials before it removes it.
+        const reason = describeThrown(err, "the runner gave no reason");
+        setUninstallResult({
+          ok: false,
+          text: `"${label}" was not uninstalled: ${reason}. It may be stopped, and its stored credentials may be deleted already.`,
+        });
       } finally {
         setBusyFor(id, false);
       }
@@ -190,6 +220,7 @@ export function InstalledTab({
       <div className="rounded-xl border border-red-500/40 bg-red-500/5 p-5 flex items-start gap-3">
         <AlertTriangle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
         <div className="flex-1 min-w-0">
+          <ActionResultLine result={uninstallResult} className="mb-2" />
           <p className="text-sm font-medium text-red-400">Failed to load installed wrappers</p>
           <p className="mt-1 text-xs text-muted-foreground break-words">{error}</p>
           <button
@@ -211,6 +242,7 @@ export function InstalledTab({
   if (sorted.length === 0) {
     return (
       <div className="rounded-xl border border-dashed border-border bg-card/40 p-10 flex flex-col items-center text-center gap-3">
+        <ActionResultLine result={uninstallResult} />
         <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-cyan-500/30 bg-cyan-500/10">
           <Package className="w-5 h-5 text-cyan-400" />
         </div>
@@ -227,6 +259,7 @@ export function InstalledTab({
 
   return (
     <div className="grid gap-4 grid-cols-1 md:grid-cols-2">
+      <ActionResultLine result={uninstallResult} className="md:col-span-2" />
       {sorted.map((wrapper) => (
         <WrapperCard
           key={wrapper.id}

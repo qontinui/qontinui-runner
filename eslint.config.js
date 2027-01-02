@@ -187,6 +187,23 @@ const FINDINGS_BOUNDARY_DYNAMIC_IMPORT_SELECTORS = [
   "ImportExpression[source.value=/VerificationService/]",
 ].map((selector) => ({ selector, message: FINDINGS_BOUNDARY_MESSAGE }));
 
+const CONFIRM_MESSAGE =
+  "`confirm()` returns a promise in this app, so the action runs before the user answers. " +
+  "Use `await confirmAction(...)` from `@/components/ui/confirmAction`.";
+/**
+ * `confirmAction` without `await` is the same fault again: `if (!confirmAction(...))`
+ * tests a promise. Production files only, because a test opens a question without
+ * waiting for its answer. Every production block that sets `no-restricted-syntax`
+ * spreads this list, because flat config REPLACES the rule's options (pinned by
+ * src/lib/eslintConfig.confirmAction.test.ts).
+ */
+const UNAWAITED_CONFIRM_SELECTORS = [
+  "CallExpression[callee.name='confirmAction']:not(AwaitExpression > CallExpression)",
+].map((selector) => ({
+  selector,
+  message: "Without `await` the action runs before the user answers: `await confirmAction(...)`.",
+}));
+
 export default [
   js.configs.recommended,
   {
@@ -295,6 +312,7 @@ export default [
         "error",
         ...CATCH_SITE_DISCARD_SELECTORS,
         ...CATCH_SITE_CAST_SELECTORS,
+        ...UNAWAITED_CONFIRM_SELECTORS,
       ],
     },
   },
@@ -319,6 +337,7 @@ export default [
         ...TERMINAL_POPULATION_NAME_SELECTORS,
         ...CATCH_SITE_DISCARD_SELECTORS,
         ...CATCH_SITE_CAST_SELECTORS,
+        ...UNAWAITED_CONFIRM_SELECTORS,
       ],
     },
   },
@@ -329,6 +348,20 @@ export default [
         "error",
         ...TERMINAL_POPULATION_NAME_SELECTORS,
         ...CATCH_SITE_DISCARD_SELECTORS,
+      ],
+    },
+  },
+  {
+    // `tauri-plugin-dialog` replaces `window.confirm` with an ASYNC function, so
+    // `if (!confirm(...)) return;` acts before the user has answered. 18 places
+    // did, one of them a `git reset --hard`.
+    files: ["src/**/*.{ts,tsx}"],
+    rules: {
+      "no-restricted-globals": ["error", { name: "confirm", message: CONFIRM_MESSAGE }],
+      "no-restricted-properties": [
+        "error",
+        { object: "window", property: "confirm", message: CONFIRM_MESSAGE },
+        { object: "globalThis", property: "confirm", message: CONFIRM_MESSAGE },
       ],
     },
   },
@@ -359,6 +392,7 @@ export default [
         ...FINDINGS_BOUNDARY_DYNAMIC_IMPORT_SELECTORS,
         ...CATCH_SITE_DISCARD_SELECTORS,
         ...CATCH_SITE_CAST_SELECTORS,
+        ...UNAWAITED_CONFIRM_SELECTORS,
       ],
     },
   },
@@ -375,6 +409,7 @@ export default [
         ...TERMINAL_POPULATION_NAME_SELECTORS,
         ...CATCH_SITE_DISCARD_SELECTORS,
         ...CATCH_SITE_CAST_SELECTORS,
+        ...UNAWAITED_CONFIRM_SELECTORS,
       ],
     },
   },

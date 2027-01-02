@@ -745,7 +745,12 @@ impl WrapperManager {
         // just signalled and dropped.
         let ready_timeout = ready_timeout_for(&wrapper.manifest.transport);
         if let Err(e) = wait_for_port(port, ready_timeout, runtime.child.as_mut()).await {
-            terminate_runtime(wrapper_id, runtime).await;
+            if let Err(e) = terminate_runtime(wrapper_id, &mut runtime).await {
+                warn!(
+                    "wrappers: ending '{}' after a failed start: {}",
+                    wrapper_id, e
+                );
+            }
             // Give the drain tasks a moment to take the last lines a dying
             // process wrote before it closed its pipes.
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -795,20 +800,36 @@ impl WrapperManager {
                 None => return ExistingRecord::Absent,
             }
         };
-        if let Some(runtime) = removed {
-            terminate_runtime(wrapper_id, runtime).await;
+        if let Some(mut runtime) = removed {
+            if let Err(e) = terminate_runtime(wrapper_id, &mut runtime).await {
+                warn!("wrappers: retiring '{}': {}", wrapper_id, e);
+            }
         }
         ExistingRecord::Retired
     }
 
     /// Stop a running wrapper. SIGTERM first, then force-kill after
     /// `STOP_GRACE` if the child hasn't exited.
+    ///
+    /// `Ok` means its process is proven gone, or that there was none. On `Err`
+    /// the record stays, as `Degraded`, so the wrapper still shows as alive
+    /// and can be stopped again.
     pub async fn stop(&self, wrapper_id: &str) -> Result<(), String> {
         let removed = self.runtimes.write().await.remove(wrapper_id);
-        if let Some(runtime) = removed {
-            terminate_runtime(wrapper_id, runtime).await;
+        let Some(mut runtime) = removed else {
+            return Ok(());
+        };
+        let stopped = terminate_runtime(wrapper_id, &mut runtime).await;
+        if stopped.is_err() {
+            runtime.state = WrapperState::Degraded;
+            // Unless a spawn has put a new process in its place meanwhile.
+            self.runtimes
+                .write()
+                .await
+                .entry(wrapper_id.to_string())
+                .or_insert(runtime);
         }
-        Ok(())
+        stopped
     }
 
     /// Status snapshot for one wrapper. Returns `Stopped` if the wrapper
@@ -1162,14 +1183,15 @@ enum ExistingRecord {
 /// Kill and reap a runtime record's child that has ALREADY been removed from
 /// the map (so no lock is held while waiting). SIGTERM-equivalent first, then
 /// force-kill after `STOP_GRACE` if the child hasn't exited.
-async fn terminate_runtime(wrapper_id: &str, mut runtime: WrapperRuntime) {
+///
+/// `Ok` once the child is reaped (or there was none), else why that is not
+/// proven; the record then keeps its child for another try. The descendants
+/// are signalled too, but what they do with it is not waited for.
+async fn terminate_runtime(wrapper_id: &str, runtime: &mut WrapperRuntime) -> Result<(), String> {
     let tree = runtime.tree.take();
-    let mut child = match runtime.child.take() {
-        Some(c) => c,
-        None => {
-            drop(tree);
-            return;
-        }
+    let Some(child) = runtime.child.as_mut() else {
+        drop(tree);
+        return Ok(());
     };
 
     // Playwright launches Chromium DETACHED on Unix (its own session and
@@ -1223,10 +1245,11 @@ async fn terminate_runtime(wrapper_id: &str, mut runtime: WrapperRuntime) {
                 (t, _) => drop(t),
             }
         }
-        reap(wrapper_id, &mut child).await;
+        let reaped = reap(wrapper_id, child).await;
         for d in descendants {
             d.kill_if_same();
         }
+        reaped
     }
     #[cfg(not(unix))]
     {
@@ -1239,22 +1262,29 @@ async fn terminate_runtime(wrapper_id: &str, mut runtime: WrapperRuntime) {
             );
         }
         drop(tree);
-        reap(wrapper_id, &mut child).await;
+        reap(wrapper_id, child).await
     }
 }
 
 /// Reap the wrapper's `node`, force-killing it if it is still running after
-/// STOP_GRACE.
-async fn reap(wrapper_id: &str, child: &mut Child) {
-    match tokio::time::timeout(STOP_GRACE, child.wait()).await {
-        Ok(Ok(status)) => debug!("wrappers: '{}' exited with {}", wrapper_id, status),
-        Ok(Err(e)) => warn!("wrappers: wait('{}') failed: {}", wrapper_id, e),
-        Err(_) => {
-            // Bounded too: a kill whose wait never returns must not hold the
-            // caller (and its pre-dispatch budget) open.
-            let _ = tokio::time::timeout(STOP_GRACE, child.kill()).await;
+/// STOP_GRACE. `Ok` only when it is reaped, which proves it gone.
+async fn reap(wrapper_id: &str, child: &mut Child) -> Result<(), String> {
+    let unproven = match tokio::time::timeout(STOP_GRACE, child.wait()).await {
+        Ok(Ok(status)) => {
+            debug!("wrappers: '{}' exited with {}", wrapper_id, status);
+            return Ok(());
         }
-    }
+        Ok(Err(e)) => format!("whether its process ended could not be read: {e}"),
+        // Bounded too: a kill whose wait never returns must not hold the
+        // caller (and its pre-dispatch budget) open.
+        Err(_) => match tokio::time::timeout(STOP_GRACE, child.kill()).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => format!("its process could not be ended: {e}"),
+            Err(_) => format!("its process had not ended {STOP_GRACE:?} after it was killed"),
+        },
+    };
+    warn!("wrappers: '{}': {}", wrapper_id, unproven);
+    Err(unproven)
 }
 
 /// Wait up to `grace` for `pid` to exit, WITHOUT reaping it (`WNOWAIT`), so a
@@ -1652,7 +1682,7 @@ mod tests {
         // grace plus its own bounded kill.
         let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         let started = Instant::now();
-        reap("w", &mut child).await;
+        assert_eq!(reap("w", &mut child).await, Ok(()));
         let took = started.elapsed();
         assert!(took >= STOP_GRACE, "it waited the grace first ({took:?})");
         assert!(took < STOP_GRACE * 2 + Duration::from_secs(1), "{took:?}");
@@ -1971,7 +2001,7 @@ mod tests {
         assert!(alive(member), "precondition: the group still has a member");
 
         let now = Instant::now();
-        let runtime = WrapperRuntime {
+        let mut runtime = WrapperRuntime {
             id: "w".to_string(),
             port: 1,
             pid: None,
@@ -1983,7 +2013,7 @@ mod tests {
             consecutive_failures: 0,
             state: WrapperState::Running,
         };
-        terminate_runtime("w", runtime).await;
+        assert_eq!(terminate_runtime("w", &mut runtime).await, Ok(()));
         let survived = alive(member);
         // SAFETY: clean up the test's own sleep.
         unsafe { libc::kill(member as i32, libc::SIGKILL) };
@@ -2214,6 +2244,40 @@ mod tests {
         assert_eq!(status.state, WrapperState::Degraded);
         assert_eq!(status.port, Some(41234));
         manager.stop("w").await.unwrap();
+        assert_eq!(manager.status("w").await.state, WrapperState::Stopped);
+    }
+
+    /// A process that cannot be proven gone is not reported as stopped, and its
+    /// record stays, so the wrapper still shows as alive. The child is reaped
+    /// behind the manager's back: waiting for it then fails, and a failed wait
+    /// proves nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_answers_err_and_keeps_the_record_when_the_end_is_not_proven() {
+        let (manager, _tmp) = manager_with(WrapperState::Running).await;
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = i32::try_from(child.id().unwrap()).unwrap();
+        // SAFETY: signals and reaps the sleep this test just started.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+            assert_eq!(libc::waitpid(pid, std::ptr::null_mut(), 0), pid);
+        }
+        manager.runtimes.write().await.get_mut("w").unwrap().child = Some(child);
+
+        let reason = manager.stop("w").await.unwrap_err();
+        assert!(reason.contains("could not be read"), "{reason}");
+        assert_eq!(manager.status("w").await.state, WrapperState::Degraded);
+    }
+
+    /// The other side: a live process that ends is `Ok`, and its record goes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_answers_ok_once_the_process_is_reaped() {
+        let (manager, _tmp) = manager_with(WrapperState::Running).await;
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        manager.runtimes.write().await.get_mut("w").unwrap().child = Some(child);
+
+        assert_eq!(manager.stop("w").await, Ok(()));
         assert_eq!(manager.status("w").await.state, WrapperState::Stopped);
     }
 

@@ -160,6 +160,33 @@ fn get_local_storage_usage_impl(state: &StorageCompartment) -> Result<CommandRes
     })
 }
 
+/// Count the screenshots or videos that [`delete_old_sessions`] would delete.
+///
+/// Read-only. The page names this number in its question before it deletes.
+#[tauri::command]
+pub fn count_old_sessions(
+    storage_type: String,
+    older_than_days: u32,
+    state: State<StorageCompartment>,
+) -> Result<CommandResponse, String> {
+    count_old_sessions_impl(&storage_type, older_than_days, &state).map_err(String::from)
+}
+
+fn count_old_sessions_impl(
+    storage_type: &str,
+    older_than_days: u32,
+    state: &StorageCompartment,
+) -> Result<CommandResponse, AppError> {
+    let storage =
+        crate::safe_lock::safe_lock_or_recover(state.local_storage().as_ref(), "local_storage");
+    let count = storage.count_old_sessions(storage_type, older_than_days)?;
+    Ok(CommandResponse {
+        success: true,
+        message: None,
+        data: Some(serde_json::json!({ "count": count })),
+    })
+}
+
 /// Delete old sessions from local storage.
 ///
 /// Removes session directories older than the specified number of days.
@@ -170,8 +197,9 @@ fn get_local_storage_usage_impl(state: &StorageCompartment) -> Result<CommandRes
 /// * `state` - Application state containing the local storage service
 ///
 /// # Returns
-/// * `Ok(CommandResponse)` - Success message
-/// * `Err(String)` - Error if deletion fails
+/// * `Ok(CommandResponse)` - What was deleted and what is left; `success` is
+///   false when something is left
+/// * `Err(String)` - Error if the storage cannot be read
 #[tauri::command]
 pub fn delete_old_sessions(
     storage_type: String,
@@ -193,17 +221,12 @@ fn delete_old_sessions_impl(
 
     let storage =
         crate::safe_lock::safe_lock_or_recover(state.local_storage().as_ref(), "local_storage");
-    storage.delete_old_sessions(&storage_type, older_than_days)?;
-
-    info!("Old sessions deleted successfully");
+    let deletion = storage.delete_old_sessions(&storage_type, older_than_days)?;
 
     Ok(CommandResponse {
-        success: true,
-        message: Some(format!(
-            "Deleted {} sessions older than {} days",
-            storage_type, older_than_days
-        )),
-        data: None,
+        success: deletion.problem.is_none(),
+        message: deletion.problem.clone(),
+        data: Some(serde_json::to_value(&deletion)?),
     })
 }
 
@@ -215,8 +238,9 @@ fn delete_old_sessions_impl(
 /// * `state` - Application state containing the local storage service
 ///
 /// # Returns
-/// * `Ok(CommandResponse)` - Success message
-/// * `Err(String)` - Error if clear operation fails
+/// * `Ok(CommandResponse)` - What was deleted and what is left; `success` is
+///   false when something is left
+/// * `Err(String)` - Error if the answer cannot be built
 #[tauri::command]
 pub fn clear_all_storage(state: State<StorageCompartment>) -> Result<CommandResponse, String> {
     clear_all_storage_impl(&state).map_err(String::from)
@@ -227,14 +251,12 @@ fn clear_all_storage_impl(state: &StorageCompartment) -> Result<CommandResponse,
 
     let storage =
         crate::safe_lock::safe_lock_or_recover(state.local_storage().as_ref(), "local_storage");
-    storage.clear_all_storage()?;
-
-    info!("All storage cleared successfully");
+    let cleared = storage.clear_all_storage();
 
     Ok(CommandResponse {
-        success: true,
-        message: Some("All storage cleared successfully".to_string()),
-        data: None,
+        success: cleared.problem().is_none(),
+        message: cleared.problem().map(str::to_string),
+        data: Some(serde_json::to_value(&cleared)?),
     })
 }
 
@@ -396,6 +418,7 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
             save_screenshot_to_disk,
             save_video_to_disk,
             get_local_storage_usage,
+            count_old_sessions,
             delete_old_sessions,
             clear_all_storage,
             get_storage_paths,

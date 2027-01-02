@@ -58,6 +58,8 @@ import {
   getPerfCapsLoadState,
   type PerfCapsLoadState,
 } from "@/lib/perfCaps";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { confirmAction } from "@/components/ui/confirmAction";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -405,6 +407,7 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
   const [tokenEdited, setTokenEdited] = useState(false);
 
   const [saving, setSaving] = useState(false);
+  const [saveResult, setSaveResult] = useState<ActionResult | null>(null);
   const [urlError, setUrlError] = useState<string | null>(null);
   const [webBaseUrlError, setWebBaseUrlError] = useState<string | null>(null);
   const [testState, setTestState] = useState<TestConnectionUIState>({ state: "idle" });
@@ -831,19 +834,10 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
     setWebBaseUrlError(value.trim() ? validateBackendUrl(value) : null);
   };
 
-  const handleEnabledToggle = () => {
-    // When turning OFF an enabled+connected integration, confirm.
-    if (formEnabled && status?.enabled) {
-      const ok = window.confirm(
-        "Disable web integration?\n\n" +
-          "This runner will stop heartbeating to qontinui-web and will no " +
-          "longer be dispatchable from the web UI. In-flight workflows are " +
-          "not interrupted. You can re-enable this at any time.",
-      );
-      if (!ok) return;
-    }
-    setFormEnabled((prev) => !prev);
-  };
+  // Nothing is disconnected until Save, so Save asks.
+  const handleEnabledToggle = () => setFormEnabled((prev) => !prev);
+
+  const wasEnabled = status?.enabled;
 
   const handleTestConnection = useCallback(async () => {
     const urlValidation = validateBackendUrl(formBackendUrl);
@@ -895,7 +889,21 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
         return;
       }
     }
+    const disconnecting = Boolean(wasEnabled) && !formEnabled;
+    if (
+      disconnecting &&
+      !(await confirmAction({
+        title: "Disconnect this computer from the web console?",
+        message:
+          "The web console can no longer reach this computer or send it work over this connection. Work that is already running goes on. You can connect it again here at any time.",
+        confirmText: "Disconnect",
+        variant: "warning",
+      }))
+    ) {
+      return;
+    }
     setSaving(true);
+    setSaveResult(null);
     try {
       await invoke<void>("save_web_integration_settings", {
         enabled: formEnabled,
@@ -906,6 +914,12 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
         runnerToken: tokenEdited ? formToken : "",
       });
       onLog("success", "Web integration settings saved");
+      setSaveResult({
+        ok: true,
+        text: disconnecting
+          ? "This computer is disconnected from the web console."
+          : "The settings are saved.",
+      });
 
       // Promote the runner to Tier 2 (qontinui_account) once a usable
       // integration config exists. Persisting a runner token alone leaves
@@ -952,6 +966,11 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
           await refreshStatus();
         } catch (tierErr) {
           onLog("error", `Saved, but tier promotion failed: ${tierErr}`);
+          const reason = describeThrown(tierErr, "the runner gave no reason");
+          setSaveResult({
+            ok: false,
+            text: `The settings are saved, but this computer may not connect: ${reason}`,
+          });
         }
       }
 
@@ -959,6 +978,8 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
       if (next) applyStatusToForm(next);
     } catch (err) {
       onLog("error", `Failed to save web integration settings: ${err}`);
+      const reason = describeThrown(err, "the runner gave no reason");
+      setSaveResult({ ok: false, text: `The settings were not saved: ${reason}` });
     } finally {
       setSaving(false);
     }
@@ -968,6 +989,7 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
     formEnabled,
     formToken,
     tokenEdited,
+    wasEnabled,
     onLog,
     refreshStatus,
     applyStatusToForm,
@@ -999,7 +1021,8 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
         return;
       }
       await invoke<void>("save_web_integration_settings", {
-        enabled: formEnabled,
+        // A retry must not save a switch that was turned off but not saved yet.
+        enabled: wasEnabled ?? formEnabled,
         backendUrl: formBackendUrl.trim(),
         runnerToken: tokenEdited ? formToken : "",
       });
@@ -1009,7 +1032,7 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
       setTestState({ state: "error", error: String(err) });
       onLog("error", `Retry failed: ${err}`);
     }
-  }, [formBackendUrl, formEnabled, formToken, tokenEdited, onLog, refreshStatus]);
+  }, [formBackendUrl, formEnabled, wasEnabled, formToken, tokenEdited, onLog, refreshStatus]);
 
   /**
    * Redeem a 6-char one-time pair code minted from the dashboard.
@@ -1299,7 +1322,7 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
             <div className="text-sm font-medium">Enabled</div>
             <div className="text-xs text-muted-foreground">
               When enabled, the runner self-registers with qontinui-web and heartbeats every 30s.
-              Disabling stops heartbeats immediately; in-flight workflows are not interrupted.
+              Disabling ends this connection; in-flight workflows are not interrupted.
             </div>
           </div>
           <button
@@ -1754,6 +1777,8 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
           </div>
         </div>
       </details>
+
+      <ActionResultLine result={saveResult} />
 
       {/* Save — appears whenever there are unsaved changes (the Enabled toggle
           or any Advanced field). Kept outside the Advanced disclosure so a

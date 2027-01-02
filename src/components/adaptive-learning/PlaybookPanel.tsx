@@ -5,9 +5,12 @@
  * interactive status controls, expandable detail panels, and auto-refresh.
  */
 
-import { useState, useEffect, useCallback, useRef, useReducer } from "react";
+import { useState, useEffect, useCallback, useReducer } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { describeThrown } from "@/lib/utils";
 
 interface PlaybookEntry {
   id: string;
@@ -61,6 +64,7 @@ export function PlaybookPanel() {
   const [domainFilter, setDomainFilter] = useState<string>("");
   const [statusFilter, setStatusFilter] = useState<string>("active");
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [deleteResult, setDeleteResult] = useState<ActionResult | null>(null);
 
   const loadEntries = useCallback(async () => {
     setLoading(true);
@@ -122,7 +126,7 @@ export function PlaybookPanel() {
   const handleStatusChange = useCallback(
     async (id: string, newStatus: string) => {
       try {
-        await invoke("update_playbook_entry_status", { id, new_status: newStatus });
+        await invoke("update_playbook_entry_status", { id, newStatus });
         await loadEntries();
       } catch (err) {
         console.error(`Failed to update status to ${newStatus}:`, err);
@@ -132,16 +136,28 @@ export function PlaybookPanel() {
   );
 
   const handleDelete = useCallback(
-    async (id: string) => {
+    async (entry: PlaybookEntry) => {
+      const name = entry.lesson.length > 60 ? `${entry.lesson.slice(0, 60)}…` : entry.lesson;
+      const keep = entry.status === "active" ? " To keep it without using it, retire it." : "";
+      const ok = await confirmAction({
+        title: `Delete the lesson "${name}"?`,
+        message: `The lesson and its record of how often it helped are deleted. The run it came from stays. This cannot be undone.${keep}`,
+        confirmText: "Delete",
+      });
+      if (!ok) return;
+      setDeleteResult(null);
       try {
-        await invoke("delete_playbook_entry", { id });
-        if (expandedId === id) setExpandedId(null);
-        await loadEntries();
+        await invoke("delete_playbook_entry", { id: entry.id });
       } catch (err) {
-        console.error("Failed to delete playbook entry:", err);
+        const reason = describeThrown(err, "the runner gave no reason");
+        setDeleteResult({ ok: false, text: `The lesson "${name}" was not deleted: ${reason}` });
+        return;
       }
+      setDeleteResult({ ok: true, text: `The lesson "${name}" is deleted.` });
+      setExpandedId((prev) => (prev === entry.id ? null : prev));
+      await loadEntries();
     },
-    [loadEntries, expandedId],
+    [loadEntries],
   );
 
   const handleToggleExpand = useCallback((id: string) => {
@@ -217,6 +233,8 @@ export function PlaybookPanel() {
         </div>
       </div>
 
+      <ActionResultLine result={deleteResult} className="mb-4" />
+
       {loading ? (
         <div style={{ textAlign: "center", padding: "32px", color: "#9ca3af" }}>Loading...</div>
       ) : entries.length === 0 ? (
@@ -271,7 +289,7 @@ interface LessonGroupProps {
   expandedId: string | null;
   onToggleExpand: (id: string) => void;
   onStatusChange: (id: string, newStatus: string) => Promise<void>;
-  onDelete: (id: string) => Promise<void>;
+  onDelete: (entry: PlaybookEntry) => Promise<void>;
 }
 
 function LessonGroup({
@@ -317,7 +335,7 @@ interface LessonRowProps {
   isExpanded: boolean;
   onToggleExpand: (id: string) => void;
   onStatusChange: (id: string, newStatus: string) => Promise<void>;
-  onDelete: (id: string) => Promise<void>;
+  onDelete: (entry: PlaybookEntry) => Promise<void>;
 }
 
 type DetailState = {
@@ -353,8 +371,6 @@ function LessonRow({
 }: LessonRowProps) {
   const [detailState, dispatchDetail] = useReducer(detailReducer, { detail: null, loading: false });
   const { detail, loading: detailLoading } = detailState;
-  const [confirmingDelete, setConfirmingDelete] = useState(false);
-  const confirmTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const prefix = entry.positive ? "DO" : "DON'T";
   const prefixColor = entry.positive ? "#22c55e" : "#ef4444";
@@ -387,23 +403,9 @@ function LessonRow({
     };
   }, [isExpanded, entry.id]);
 
-  // Clear delete confirmation timeout on unmount
-  useEffect(() => {
-    return () => {
-      if (confirmTimeoutRef.current) clearTimeout(confirmTimeoutRef.current);
-    };
-  }, []);
-
   const handleDeleteClick = (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (confirmingDelete) {
-      setConfirmingDelete(false);
-      if (confirmTimeoutRef.current) clearTimeout(confirmTimeoutRef.current);
-      onDelete(entry.id);
-    } else {
-      setConfirmingDelete(true);
-      confirmTimeoutRef.current = setTimeout(() => setConfirmingDelete(false), 3000);
-    }
+    void onDelete(entry);
   };
 
   const handleStatusClick = (e: React.MouseEvent, newStatus: string) => {
@@ -494,15 +496,10 @@ function LessonRow({
           )}
           <button
             onClick={handleDeleteClick}
-            style={{
-              ...actionButtonStyle,
-              borderColor: confirmingDelete ? "#991b1b" : "#374151",
-              color: confirmingDelete ? "#fca5a5" : "#9ca3af",
-              background: confirmingDelete ? "#450a0a" : "#1f2937",
-            }}
-            title={confirmingDelete ? "Click again to confirm deletion" : "Delete this lesson"}
+            style={{ ...actionButtonStyle, color: "#9ca3af" }}
+            title="Delete this lesson"
           >
-            {confirmingDelete ? "Confirm?" : "Delete"}
+            Delete
           </button>
         </div>
       </div>

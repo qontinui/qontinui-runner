@@ -39,7 +39,10 @@ import {
   type IssueStatusFilter,
   type LoadedIssueFilters,
 } from "./issueHeaderStats";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { counted } from "@/lib/counted";
 import { describeThrown } from "@/lib/utils";
+import { askDeleteIssue } from "./askDeleteIssue";
 
 type StatusFilter = IssueStatusFilter;
 
@@ -579,9 +582,14 @@ export function GlobalIssuesPanel() {
   );
 
   const handleDelete = useCallback(
-    async (id: string) => {
+    async (issue: KnownIssue) => {
+      if (!(await askDeleteIssue(issue))) return;
+      const { id, title } = issue;
+      setError(null);
+      setSuccessMessage(null);
       try {
         await invoke<boolean>("delete_known_issue", { id });
+        setSuccessMessage(`The issue "${title}" is deleted.`);
         setSelectedIds((prev) => {
           const next = new Set(prev);
           next.delete(id);
@@ -589,7 +597,8 @@ export function GlobalIssuesPanel() {
         });
         await loadIssues();
       } catch (err) {
-        setError(describeThrown(err, "Failed to delete known issue"));
+        const reason = describeThrown(err, "the runner gave no reason");
+        setError(`The issue "${title}" was not deleted: ${reason}`);
       }
     },
     [loadIssues],
@@ -608,15 +617,35 @@ export function GlobalIssuesPanel() {
   }, [selectedIds, loadIssues]);
 
   const handleBulkDelete = useCallback(async () => {
-    for (const id of selectedIds) {
+    const ids = [...selectedIds];
+    const ok = await confirmAction({
+      title: `Delete ${counted(ids.length, "issue")}?`,
+      message:
+        "All selected issues are deleted, those the filter hides now too. To keep a solved one on record, resolve it instead. This cannot be undone.",
+      confirmText: "Delete",
+    });
+    if (!ok) return;
+    setError(null);
+    setSuccessMessage(null);
+    const kept: string[] = [];
+    let reason = "";
+    for (const id of ids) {
       try {
         await invoke<boolean>("delete_known_issue", { id });
-      } catch {
-        // continue with others
+      } catch (err) {
+        kept.push(id);
+        reason ||= describeThrown(err, "the runner gave no reason");
       }
     }
-    setSelectedIds(new Set());
+    setSelectedIds(new Set(kept));
+    if (kept.length < ids.length) {
+      setSuccessMessage(`${counted(ids.length - kept.length, "issue")} deleted.`);
+    }
+    // Loading the list again clears the error line, so the failure comes after it.
     await loadIssues();
+    if (kept.length > 0) {
+      setError(`${counted(kept.length, "issue")} not deleted and still selected: ${reason}`);
+    }
   }, [selectedIds, loadIssues]);
 
   const toggleSelect = useCallback((id: string) => {
@@ -921,7 +950,7 @@ export function GlobalIssuesPanel() {
               selected={selectedIds.has(issue.id)}
               onToggleSelect={() => toggleSelect(issue.id)}
               onResolve={() => handleResolve(issue.id)}
-              onDelete={() => handleDelete(issue.id)}
+              onDelete={() => handleDelete(issue)}
             />
           ))}
         </div>

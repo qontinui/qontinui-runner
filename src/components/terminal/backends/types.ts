@@ -98,6 +98,8 @@ export interface TerminalBackendOptions {
    * out of the cap; ignored by backends with no WebGL (ghostty is Canvas 2D).
    */
   instanceKey?: string;
+  /** Shows the user why something they asked of this pane did not happen. */
+  onProblem?: (message: string) => void;
 }
 
 // ---------------------------------------------------------------------------

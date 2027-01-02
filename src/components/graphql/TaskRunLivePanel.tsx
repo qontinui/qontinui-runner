@@ -11,7 +11,7 @@
  *   <TaskRunLivePanel taskRunId="abc-123" />
  */
 
-import { useMemo, type ReactElement } from "react";
+import { useMemo, useState, type ReactElement } from "react";
 import { useTaskRunLive, useTaskRunControls } from "@/hooks/graphql";
 import {
   Loader2,
@@ -25,7 +25,9 @@ import {
   ArrowUp,
 } from "lucide-react";
 import { List, useListRef, type RowComponentProps } from "react-window";
-import { cn } from "@/lib/utils";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { cn, describeThrown } from "@/lib/utils";
 import { RunErrorSummary } from "../error-monitor/RunErrorSummary";
 
 const OUTPUT_LINE_HEIGHT = 18;
@@ -109,6 +111,36 @@ export function TaskRunLivePanel({ taskRunId, className, compact = false }: Task
   }, [outputContent]);
 
   const controls = useTaskRunControls();
+  const [lastDelete, setLastDelete] = useState<(ActionResult & { runId: string }) | null>(null);
+  // The panel stays mounted when another run is selected.
+  const deleteResult = lastDelete?.runId === taskRunId ? lastDelete : null;
+
+  const handleDelete = async (name: string) => {
+    const ok = await confirmAction({
+      title: `Delete the run "${name}"?`,
+      message:
+        "Its output, events, findings and results are deleted too. Files on your disk stay, saved screenshots included. This cannot be undone.",
+      confirmText: "Delete",
+    });
+    if (!ok) return;
+    setLastDelete(null);
+    try {
+      await controls.remove(taskRunId);
+      setLastDelete({ runId: taskRunId, ok: true, text: `The run "${name}" is deleted.` });
+    } catch (err) {
+      const reason = describeThrown(err, "the runner gave no reason");
+      setLastDelete({
+        runId: taskRunId,
+        ok: false,
+        text: `The run "${name}" was not deleted: ${reason}`,
+      });
+    }
+  };
+
+  // First: a deleted run leaves the cache, and with it every branch below.
+  if (deleteResult?.ok) {
+    return <ActionResultLine result={deleteResult} className={cn("p-4 text-xs", className)} />;
+  }
 
   if (loading && !taskRun) {
     return (
@@ -173,7 +205,7 @@ export function TaskRunLivePanel({ taskRunId, className, compact = false }: Task
           )}
           {isTerminal && (
             <button
-              onClick={() => controls.remove(taskRunId)}
+              onClick={() => void handleDelete(taskRun.taskName)}
               disabled={controls.loading}
               className="p-1 rounded hover:bg-muted text-muted-foreground hover:text-red-400"
               title="Delete"
@@ -183,6 +215,8 @@ export function TaskRunLivePanel({ taskRunId, className, compact = false }: Task
           )}
         </div>
       </div>
+
+      <ActionResultLine result={deleteResult} className="text-xs" />
 
       {/* Metadata */}
       <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-xs text-muted-foreground">

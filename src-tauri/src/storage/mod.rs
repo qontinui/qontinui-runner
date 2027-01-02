@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
@@ -38,6 +39,99 @@ pub struct StorageUsage {
     pub videos_mb: f64,
     pub screenshot_count: usize,
     pub video_count: usize,
+}
+
+/// `fs::remove_file`, or in a test one that fails for a chosen file: a file that
+/// nobody can delete, root included, cannot be made on every machine.
+type RemoveFile<'a> = &'a dyn Fn(&Path) -> std::io::Result<()>;
+
+/// `LocalStorage::newest_file`, or in a test one that cannot read a chosen folder.
+type NewestFile<'a> = &'a dyn Fn(&Path) -> std::io::Result<Option<SystemTime>>;
+
+/// The entries that are old enough to be deleted.
+#[derive(Default)]
+struct OldSessions {
+    paths: Vec<PathBuf>,
+    /// Entries whose age could not be read. They are not deleted.
+    unreadable: Vec<(PathBuf, std::io::Error)>,
+}
+
+/// What a deletion did, file by file, so that the page can say what is left.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Deletion {
+    /// Files that are gone.
+    pub deleted: usize,
+    /// Files that could not be deleted.
+    pub left: usize,
+    /// The first reason why something could not be deleted.
+    pub problem: Option<String>,
+}
+
+impl Deletion {
+    fn failed(&mut self, path: &Path, error: &std::io::Error) {
+        warn!("Failed to delete {:?}: {}", path, error);
+        self.problem
+            .get_or_insert_with(|| format!("{}: {}", path.display(), error));
+    }
+
+    /// Delete a file, or a folder with all it contains. Goes on after a failure.
+    /// A link is deleted, not followed.
+    fn delete(&mut self, path: &Path, remove_file: RemoveFile) {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == ErrorKind::NotFound => return,
+            Err(e) => return self.failed(path, &e),
+        };
+        if metadata.is_dir() {
+            self.delete_contents(path, remove_file);
+            match fs::remove_dir(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => self.failed(path, &e),
+            }
+            return;
+        }
+        match remove_file(path) {
+            Ok(()) => self.deleted += 1,
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => {
+                self.left += 1;
+                self.failed(path, &e);
+            }
+        }
+    }
+
+    /// Delete what a folder contains, and keep the folder.
+    fn delete_contents(&mut self, folder: &Path, remove_file: RemoveFile) {
+        let entries = match fs::read_dir(folder) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return,
+            Err(e) => return self.failed(folder, &e),
+        };
+        for entry in entries {
+            match entry {
+                Ok(entry) => self.delete(&entry.path(), remove_file),
+                Err(e) => self.failed(folder, &e),
+            }
+        }
+    }
+}
+
+/// What [`LocalStorage::clear_all_storage`] did.
+#[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClearedStorage {
+    pub screenshots: Deletion,
+    pub videos: Deletion,
+}
+
+impl ClearedStorage {
+    /// Why something is left, or `None` when everything is gone.
+    pub fn problem(&self) -> Option<&str> {
+        self.screenshots
+            .problem
+            .as_deref()
+            .or(self.videos.problem.as_deref())
+    }
 }
 
 pub struct LocalStorage {
@@ -150,109 +244,156 @@ impl LocalStorage {
         })
     }
 
-    /// Delete sessions older than specified days
-    pub fn delete_old_sessions(&self, storage_type: &str, older_than_days: u32) -> Result<()> {
-        let base_path = match storage_type {
-            "screenshots" => &self.config.screenshot_path,
-            "videos" => &self.config.video_path,
+    /// The entries [`delete_old_sessions`](Self::delete_old_sessions) deletes:
+    /// session folders of screenshots, or video files, last changed before the
+    /// cutoff. A folder is as old as its newest file: its own time moves when one
+    /// file in it is deleted, and would hide the rest from a second try.
+    /// One selection for the count and the deletion, so that the number the user
+    /// is asked about is the number that goes.
+    fn old_sessions(
+        &self,
+        storage_type: &str,
+        older_than_days: u32,
+        newest_file: NewestFile,
+    ) -> Result<OldSessions> {
+        let (base_path, folders) = match storage_type {
+            "screenshots" => (&self.config.screenshot_path, true),
+            "videos" => (&self.config.video_path, false),
             _ => return Err(anyhow::anyhow!("Invalid storage type: {}", storage_type)),
         };
-
+        if !base_path.exists() {
+            return Ok(OldSessions::default());
+        }
         let cutoff_time = SystemTime::now()
             - std::time::Duration::from_secs(older_than_days as u64 * 24 * 60 * 60);
 
-        let mut deleted_count = 0;
-        let mut deleted_size = 0u64;
-
-        if base_path.exists() {
-            if storage_type == "screenshots" {
-                // For screenshots, delete session directories
-                for entry in fs::read_dir(base_path)? {
-                    let entry = entry?;
-                    let path = entry.path();
-
-                    if path.is_dir() {
-                        if let Ok(metadata) = fs::metadata(&path) {
-                            if let Ok(modified) = metadata.modified() {
-                                if modified < cutoff_time {
-                                    let size = self.calculate_directory_size(&path)?.0;
-                                    if let Err(e) = fs::remove_dir_all(&path) {
-                                        warn!("Failed to delete directory {:?}: {}", path, e);
-                                    } else {
-                                        deleted_count += 1;
-                                        deleted_size += size;
-                                        info!("Deleted old session: {:?}", path);
-                                    }
-                                }
-                            }
-                        }
-                    }
+        let mut old = OldSessions::default();
+        for entry in fs::read_dir(base_path)? {
+            let entry = entry?;
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) => {
+                    old.unreadable.push((entry.path(), e));
+                    continue;
                 }
+            };
+            let right_kind = if folders {
+                metadata.is_dir()
             } else {
-                // For videos, delete individual files
-                for entry in fs::read_dir(base_path)? {
-                    let entry = entry?;
-                    let path = entry.path();
-
-                    if path.is_file() {
-                        if let Ok(metadata) = fs::metadata(&path) {
-                            if let Ok(modified) = metadata.modified() {
-                                if modified < cutoff_time {
-                                    let size = metadata.len();
-                                    if let Err(e) = fs::remove_file(&path) {
-                                        warn!("Failed to delete file {:?}: {}", path, e);
-                                    } else {
-                                        deleted_count += 1;
-                                        deleted_size += size;
-                                        info!("Deleted old video: {:?}", path);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                metadata.is_file()
+            };
+            if !right_kind {
+                continue;
+            }
+            let last_changed = if folders {
+                newest_file(&entry.path())
+                    .and_then(|newest| newest.map_or_else(|| metadata.modified(), Ok))
+            } else {
+                metadata.modified()
+            };
+            match last_changed {
+                Ok(changed) if changed < cutoff_time => old.paths.push(entry.path()),
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => old.unreadable.push((entry.path(), e)),
             }
         }
-
-        info!(
-            "Cleanup complete: deleted {} items, freed {:.2} MB",
-            deleted_count,
-            deleted_size as f64 / (1024.0 * 1024.0)
-        );
-
-        Ok(())
+        Ok(old)
     }
 
-    /// Clear all storage
-    pub fn clear_all_storage(&self) -> Result<()> {
-        let mut total_deleted = 0u64;
-
-        // Clear screenshots
-        if self.config.screenshot_path.exists() {
-            let size = self
-                .calculate_directory_size(&self.config.screenshot_path)?
-                .0;
-            fs::remove_dir_all(&self.config.screenshot_path)?;
-            fs::create_dir_all(&self.config.screenshot_path)?;
-            total_deleted += size;
-            info!("Cleared screenshots directory");
+    /// When the newest file under `folder` was changed; `None` without files.
+    fn newest_file(folder: &Path) -> std::io::Result<Option<SystemTime>> {
+        let mut newest = None;
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            let metadata = entry.metadata()?;
+            let changed = if metadata.is_dir() {
+                Self::newest_file(&entry.path())?
+            } else {
+                Some(metadata.modified()?)
+            };
+            newest = newest.max(changed);
         }
+        Ok(newest)
+    }
 
-        // Clear videos
-        if self.config.video_path.exists() {
-            let size = self.calculate_directory_size(&self.config.video_path)?.0;
-            fs::remove_dir_all(&self.config.video_path)?;
-            fs::create_dir_all(&self.config.video_path)?;
-            total_deleted += size;
-            info!("Cleared videos directory");
+    /// How many screenshots or videos
+    /// [`delete_old_sessions`](Self::delete_old_sessions) would delete now. An
+    /// error when one of them could not be read: the number would be too small.
+    pub fn count_old_sessions(&self, storage_type: &str, older_than_days: u32) -> Result<usize> {
+        self.count_old_sessions_with(storage_type, older_than_days, &Self::newest_file)
+    }
+
+    fn count_old_sessions_with(
+        &self,
+        storage_type: &str,
+        older_than_days: u32,
+        newest_file: NewestFile,
+    ) -> Result<usize> {
+        let old = self.old_sessions(storage_type, older_than_days, newest_file)?;
+        if let Some((path, e)) = old.unreadable.first() {
+            return Err(anyhow::anyhow!("{}: {}", path.display(), e));
         }
+        if storage_type == "videos" {
+            return Ok(old.paths.len());
+        }
+        let mut count = 0;
+        for folder in &old.paths {
+            count += self.calculate_directory_size(folder)?.1;
+        }
+        Ok(count)
+    }
 
+    /// Delete sessions older than specified days
+    pub fn delete_old_sessions(
+        &self,
+        storage_type: &str,
+        older_than_days: u32,
+    ) -> Result<Deletion> {
+        self.delete_old_sessions_with(storage_type, older_than_days, &Self::newest_file, &|path| {
+            fs::remove_file(path)
+        })
+    }
+
+    fn delete_old_sessions_with(
+        &self,
+        storage_type: &str,
+        older_than_days: u32,
+        newest_file: NewestFile,
+        remove_file: RemoveFile,
+    ) -> Result<Deletion> {
+        let mut deletion = Deletion::default();
+        let old = self.old_sessions(storage_type, older_than_days, newest_file)?;
+        for path in &old.paths {
+            deletion.delete(path, remove_file);
+        }
+        for (path, e) in &old.unreadable {
+            deletion.failed(path, e);
+        }
         info!(
-            "Cleared all storage: freed {:.2} MB",
-            total_deleted as f64 / (1024.0 * 1024.0)
+            "Deleted {} {} older than {} days, {} left",
+            deletion.deleted, storage_type, older_than_days, deletion.left
         );
+        Ok(deletion)
+    }
 
-        Ok(())
+    /// Clear all storage. A screenshot that cannot be deleted does not keep the
+    /// videos from being deleted.
+    pub fn clear_all_storage(&self) -> ClearedStorage {
+        self.clear_all_storage_with(&|path| fs::remove_file(path))
+    }
+
+    fn clear_all_storage_with(&self, remove_file: RemoveFile) -> ClearedStorage {
+        let mut cleared = ClearedStorage::default();
+        cleared
+            .screenshots
+            .delete_contents(&self.config.screenshot_path, remove_file);
+        cleared
+            .videos
+            .delete_contents(&self.config.video_path, remove_file);
+        info!("Cleared all storage: {:?}", cleared);
+        cleared
     }
 
     /// Calculate directory size and file count (recursive)
@@ -396,5 +537,143 @@ mod tests {
         let usage = storage.get_storage_usage().unwrap();
         assert!(usage.screenshots_mb >= 1.0);
         assert_eq!(usage.screenshot_count, 1);
+    }
+
+    fn storage_in(temp_dir: &TempDir) -> LocalStorage {
+        LocalStorage::new(StorageConfig {
+            screenshot_path: temp_dir.path().join("screenshots"),
+            video_path: temp_dir.path().join("videos"),
+            max_screenshot_mb: 100,
+            max_video_mb: 100,
+            auto_cleanup: false,
+        })
+        .unwrap()
+    }
+
+    fn make_old(path: &Path) {
+        let forty_days_ago = SystemTime::now() - std::time::Duration::from_secs(40 * 24 * 60 * 60);
+        filetime::set_file_mtime(path, filetime::FileTime::from_system_time(forty_days_ago))
+            .unwrap();
+    }
+
+    /// The question names this number, so it must be the number that goes.
+    #[test]
+    fn count_old_sessions_is_what_delete_old_sessions_deletes() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = storage_in(&temp_dir);
+        for (session, shot) in [("old", "a"), ("old", "b"), ("new", "c")] {
+            storage.save_screenshot(session, shot, b"x").unwrap();
+        }
+        let old_video = storage.save_video("old", b"x").unwrap();
+        storage.save_video("new", b"x").unwrap();
+        for shot in ["a.png", "b.png"] {
+            make_old(&storage.config.screenshot_path.join("old").join(shot));
+        }
+        make_old(&old_video);
+
+        assert_eq!(storage.count_old_sessions("screenshots", 30).unwrap(), 2);
+        assert_eq!(storage.count_old_sessions("videos", 30).unwrap(), 1);
+        // Counting deletes nothing.
+        let usage = storage.get_storage_usage().unwrap();
+        assert_eq!((usage.screenshot_count, usage.video_count), (3, 2));
+
+        let screenshots = storage.delete_old_sessions("screenshots", 30).unwrap();
+        let videos = storage.delete_old_sessions("videos", 30).unwrap();
+        assert_eq!((screenshots.deleted, screenshots.left), (2, 0));
+        assert_eq!((videos.deleted, videos.left), (1, 0));
+        let usage = storage.get_storage_usage().unwrap();
+        assert_eq!((usage.screenshot_count, usage.video_count), (1, 1));
+        assert!(storage.count_old_sessions("projects", 30).is_err());
+    }
+
+    #[test]
+    fn clear_all_storage_counts_what_it_deleted_and_keeps_the_folders() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = storage_in(&temp_dir);
+        storage.save_screenshot("s", "a", b"x").unwrap();
+        storage.save_screenshot("s", "b", b"x").unwrap();
+        storage.save_video("s", b"x").unwrap();
+        let beside = temp_dir.path().join("notes.txt");
+        fs::write(&beside, "mine").unwrap();
+
+        let cleared = storage.clear_all_storage();
+        assert_eq!(cleared.screenshots.deleted, 2);
+        assert_eq!(cleared.videos.deleted, 1);
+        assert_eq!(cleared.problem(), None);
+        assert!(storage.config.screenshot_path.is_dir());
+        assert!(beside.exists());
+    }
+
+    /// Deletes like `fs::remove_file`, but `a.png` is in use.
+    fn a_is_in_use(path: &Path) -> std::io::Result<()> {
+        if path.ends_with("a.png") {
+            return Err(std::io::Error::other("in use"));
+        }
+        fs::remove_file(path)
+    }
+
+    #[test]
+    fn a_deletion_that_fails_says_what_is_left_and_goes_on() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = storage_in(&temp_dir);
+        storage.save_screenshot("s", "a", b"x").unwrap();
+        storage.save_screenshot("s", "b", b"x").unwrap();
+        storage.save_video("s", b"x").unwrap();
+
+        let cleared = storage.clear_all_storage_with(&a_is_in_use);
+        assert_eq!(
+            (cleared.screenshots.deleted, cleared.screenshots.left),
+            (1, 1)
+        );
+        assert_eq!(cleared.videos.deleted, 1);
+        assert!(cleared.problem().unwrap().contains("a.png: in use"));
+        assert!(storage.config.screenshot_path.join("s/a.png").exists());
+    }
+
+    /// "There is nothing to delete" would be false.
+    #[test]
+    fn a_folder_that_cannot_be_read_is_not_passed_over_in_silence() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = storage_in(&temp_dir);
+        for session in ["locked", "open"] {
+            make_old(&storage.save_screenshot(session, "a", b"x").unwrap());
+        }
+        let locked_is_unreadable = |folder: &Path| {
+            if folder.ends_with("locked") {
+                return Err(std::io::Error::other("no access"));
+            }
+            LocalStorage::newest_file(folder)
+        };
+
+        let count = storage.count_old_sessions_with("screenshots", 30, &locked_is_unreadable);
+        assert!(count.unwrap_err().to_string().contains("locked: no access"));
+        let deletion = storage
+            .delete_old_sessions_with("screenshots", 30, &locked_is_unreadable, &|path| {
+                fs::remove_file(path)
+            })
+            .unwrap();
+        assert_eq!(deletion.deleted, 1);
+        assert!(deletion.problem.unwrap().contains("locked: no access"));
+        assert!(storage.config.screenshot_path.join("locked/a.png").exists());
+    }
+
+    /// Deleting `b` gives the folder a new time. `a` is as old as before.
+    #[test]
+    fn a_second_try_finds_what_the_first_one_left() {
+        let temp_dir = TempDir::new().unwrap();
+        let storage = storage_in(&temp_dir);
+        for shot in ["a", "b"] {
+            let path = storage.save_screenshot("old", shot, b"x").unwrap();
+            make_old(&path);
+        }
+
+        let first = storage
+            .delete_old_sessions_with("screenshots", 30, &LocalStorage::newest_file, &a_is_in_use)
+            .unwrap();
+        assert_eq!((first.deleted, first.left), (1, 1));
+        assert_eq!(storage.count_old_sessions("screenshots", 30).unwrap(), 1);
+        let second = storage.delete_old_sessions("screenshots", 30).unwrap();
+        assert_eq!((second.deleted, second.left), (1, 0));
+        assert!(!storage.config.screenshot_path.join("old").exists());
     }
 }

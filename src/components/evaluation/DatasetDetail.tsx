@@ -12,6 +12,8 @@ import { Button } from "@/components/ui/Button";
 import type { EvaluationDataset } from "@/hooks/useEvaluationDatasets";
 import type { EvaluationDatasetItem, AddItemsRequest } from "@/hooks/useEvaluationDatasets";
 import { describeThrown } from "@/lib/utils";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { confirmAction } from "@/components/ui/confirmAction";
 
 interface DatasetDetailProps {
   dataset: EvaluationDataset;
@@ -19,7 +21,7 @@ interface DatasetDetailProps {
   isLoading: boolean;
   onAddItems: (req: AddItemsRequest) => Promise<unknown>;
   isAdding: boolean;
-  onDeleteItem?: (itemId: string) => void;
+  onDeleteItem?: (itemId: string) => Promise<unknown>;
   isDeletingItem?: boolean;
 }
 
@@ -120,6 +122,7 @@ export function DatasetDetail({
   const [showAddForm, setShowAddForm] = useState(false);
   const [jsonInput, setJsonInput] = useState("");
   const [parseError, setParseError] = useState<string | null>(null);
+  const [deleteResult, setDeleteResult] = useState<ActionResult | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const handleExportJson = () => {
@@ -222,10 +225,27 @@ export function DatasetDetail({
     }
   };
 
-  const handleDeleteItem = (itemId: string) => {
+  const handleDeleteItem = async (item: EvaluationDatasetItem) => {
     if (!onDeleteItem) return;
-    if (!window.confirm("Are you sure you want to delete this item?")) return;
-    onDeleteItem(itemId);
+    const input = item.input.replace(/\s+/g, " ").trim();
+    const name = input.length > 60 ? `${input.slice(0, 60)}…` : input || item.id;
+    const ok = await confirmAction({
+      title: `Delete the item "${name}" of "${dataset.name}"?`,
+      message:
+        "Its results in past experiments are deleted too. The other items stay. This cannot be undone.",
+      confirmText: "Delete",
+    });
+    if (!ok) return;
+    try {
+      await onDeleteItem(item.id);
+      setDeleteResult({ ok: true, text: `The item "${name}" of "${dataset.name}" is deleted.` });
+    } catch (err) {
+      const reason = describeThrown(err, "no reason given");
+      setDeleteResult({
+        ok: false,
+        text: `The item "${name}" of "${dataset.name}" was not deleted: ${reason}`,
+      });
+    }
   };
 
   return (
@@ -313,6 +333,8 @@ export function DatasetDetail({
         </div>
       )}
 
+      <ActionResultLine result={deleteResult} className="px-4 py-2 text-xs" />
+
       {/* Items table */}
       <div className="flex-1 overflow-auto">
         {isLoading ? (
@@ -350,7 +372,7 @@ export function DatasetDetail({
                     <td className="px-2 py-2 align-top">
                       <button
                         className="p-1 rounded hover:bg-destructive/10 text-muted-foreground hover:text-destructive transition-colors disabled:opacity-50"
-                        onClick={() => handleDeleteItem(item.id)}
+                        onClick={() => handleDeleteItem(item)}
                         disabled={isDeletingItem}
                         title="Delete item"
                       >

@@ -21,6 +21,13 @@ interface CommandResponse<T = unknown> {
   data?: T;
 }
 
+/** What a deletion did (`ClearedReports` in `commands/state_explorer.rs`). */
+export interface ClearedReports {
+  removed: number;
+  left: number;
+  problem: string | null;
+}
+
 export interface UseStateExplorerReturn {
   /** Available exploration strategies */
   strategies: ExplorationStrategy[];
@@ -58,8 +65,10 @@ export interface UseStateExplorerReturn {
   /** Get AI analysis prompt for a report */
   getAnalysisPrompt: (runId: string) => Promise<string | null>;
 
-  /** Clear exploration history */
-  clearHistory: (olderThanDays?: number) => Promise<number>;
+  /** How many reports `clearHistory` would delete; `null` when that could not be read. */
+  countOldReports: (olderThanDays: number) => Promise<number | null>;
+  /** Delete old reports. Rejects when the command did not run. */
+  clearHistory: (olderThanDays: number) => Promise<ClearedReports>;
 
   /** Current error message */
   error: string | null;
@@ -240,24 +249,28 @@ export function useStateExplorer(): UseStateExplorerReturn {
     }
   }, []);
 
+  const countOldReports = useCallback(async (olderThanDays: number): Promise<number | null> => {
+    try {
+      const { data } = await invoke<CommandResponse<{ count: number }>>(
+        "count_old_exploration_reports",
+        { olderThanDays },
+      );
+      return data && Number.isFinite(data.count) ? data.count : null;
+    } catch (err) {
+      console.error("[useStateExplorer] Failed to count old reports:", err);
+      return null;
+    }
+  }, []);
+
   // Clear history
   const clearHistory = useCallback(
-    async (olderThanDays?: number): Promise<number> => {
-      try {
-        const response = await invoke<CommandResponse<{ removed: number }>>(
-          "clear_exploration_history",
-          { olderThanDays },
-        );
-        if (response.success && response.data) {
-          await refreshHistory();
-          return response.data.removed;
-        }
-        return 0;
-      } catch (err) {
-        console.error("[useStateExplorer] Failed to clear history:", err);
-        setError(`Failed to clear history: ${err}`);
-        return 0;
-      }
+    async (olderThanDays: number): Promise<ClearedReports> => {
+      const response = await invoke<CommandResponse<ClearedReports>>("clear_exploration_history", {
+        olderThanDays,
+      });
+      if (!response.data) throw new Error(response.message || "no answer");
+      await refreshHistory();
+      return response.data;
     },
     [refreshHistory],
   );
@@ -278,6 +291,7 @@ export function useStateExplorer(): UseStateExplorerReturn {
     startExploration,
     explorationRunning,
     getAnalysisPrompt,
+    countOldReports,
     clearHistory,
     error,
     clearError,

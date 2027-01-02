@@ -55,6 +55,7 @@ import type { StateProvenance, StateProvenanceMeta } from "@/lib/compile-state-m
 import { ToastContainer } from "@/components/ToastContainer";
 import { StateExplorationResultsViewer } from "@/components/state-explorer/StateExplorationResultsViewer";
 import { createRunnerDataAdapter } from "@/lib/workflow-builder/runner-data-adapter";
+import { confirmAction } from "@/components/ui/confirmAction";
 import { describeThrown } from "@/lib/utils";
 
 // Singleton adapter reused across introspection fetches.
@@ -446,10 +447,26 @@ export function UIBridgeStateMachinePage() {
 
   const handleDeleteTransition = useCallback(
     async (id: string) => {
-      await smDeleteTransition(id);
-      setSelectedTransitionId(null);
+      const name = sm.activeConfig?.transitions.find((t) => t.id === id)?.name;
+      const which = name ? `the transition "${name}"` : "this transition";
+      const ok = await confirmAction({
+        title: `Delete ${which}?`,
+        message: "Its actions are deleted. The states stay. This cannot be undone.",
+        confirmText: "Delete",
+      });
+      if (!ok) return;
+      try {
+        await smDeleteTransition(id);
+        setSelectedTransitionId(null);
+        showToast(name ? `The transition "${name}" is deleted.` : "Transition deleted.", "success");
+      } catch (err) {
+        showToast(
+          `Transition not deleted: ${describeThrown(err, "the runner gave no reason")}`,
+          "error",
+        );
+      }
     },
-    [smDeleteTransition],
+    [smDeleteTransition, sm.activeConfig, showToast],
   );
 
   // State update for drag-and-drop

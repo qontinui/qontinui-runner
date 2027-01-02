@@ -49,6 +49,9 @@ import { getApiBase, tracedFetch } from "@/lib/runner-api";
 import { instanceStorage } from "@/lib/instance-storage";
 import { createLogger } from "@/lib/logger";
 import { describeThrown } from "@/lib/utils";
+import { counted } from "@/lib/counted";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
 
 const logger = createLogger("AiTab");
 
@@ -150,6 +153,7 @@ export function AiTab({
 
   // Run management (for deletion)
   const [isManagingRuns, setIsManagingRuns] = useState(false);
+  const [deleteResult, setDeleteResult] = useState<ActionResult | null>(null);
   const [selectedForDeletion, setSelectedForDeletion] = useState<Set<string>>(new Set());
   const [deleteBeforeDate, setDeleteBeforeDate] = useState<string>("");
   const [isDeleting, setIsDeleting] = useState(false);
@@ -661,8 +665,21 @@ export function AiTab({
   // Delete selected sessions
   const handleDeleteRuns = useCallback(async () => {
     if (selectedForDeletion.size === 0) return;
+    const runs = counted(selectedForDeletion.size, "run");
+    const others = loops.length - selectedForDeletion.size;
+    const ok = await confirmAction({
+      title: others > 0 ? "Clear the whole AI output log?" : `Delete ${runs}?`,
+      message: `${
+        others > 0
+          ? `One log holds the output of all runs, so the output of the ${counted(others, "other run")} is deleted too, with the checkpoints of the ${counted(selectedForDeletion.size, "selected run")}.`
+          : "Output and checkpoints are deleted."
+      } This cannot be undone.`,
+      confirmText: others > 0 ? "Clear the log" : "Delete",
+    });
+    if (!ok) return;
 
     setIsDeleting(true);
+    setDeleteResult(null);
 
     try {
       const sessionIds = Array.from(selectedForDeletion);
@@ -674,20 +691,24 @@ export function AiTab({
       }>("delete_session_checkpoints", { sessionIds });
 
       if (!checkpointResult.success) {
-        console.warn("Failed to delete some checkpoints:", checkpointResult.message);
+        throw new Error(checkpointResult.message);
       } else {
         logger.debug(`Deleted ${checkpointResult.data?.deleted_count ?? 0} checkpoint files`);
       }
 
-      if (selectedForDeletion.size === loops.length) {
-        await invoke("clear_ai_output_log");
-        onClearAiOutput();
-      } else {
-        await invoke("clear_ai_output_log");
-        onClearAiOutput();
-      }
-    } catch (error) {
-      console.error("Failed to delete sessions:", error);
+      const cleared = await invoke<{ success: boolean; message?: string }>("clear_ai_output_log");
+      if (!cleared.success) throw new Error(cleared.message);
+      onClearAiOutput();
+      setDeleteResult({
+        ok: true,
+        text: others > 0 ? "The AI output log is cleared." : `${runs} deleted.`,
+      });
+    } catch (err) {
+      const reason = describeThrown(err, "the runner gave no reason");
+      setDeleteResult({
+        ok: false,
+        text: `The AI output may not be completely deleted: ${reason}. Some checkpoints may be deleted already.`,
+      });
     } finally {
       setSelectedForDeletion(new Set());
       setDeleteBeforeDate("");
@@ -987,6 +1008,8 @@ export function AiTab({
           </div>
         )}
       </div>
+
+      <ActionResultLine result={deleteResult} className="shrink-0 px-4 pt-2" />
 
       {/* Session Dropdown + Stats Row */}
       <div className="shrink-0 px-4 py-2 border-b border-border bg-muted/20">

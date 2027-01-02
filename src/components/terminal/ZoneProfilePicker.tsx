@@ -7,6 +7,7 @@ import { useUIComponent, UIBridgeComponentScope } from "@qontinui/ui-bridge";
 // without duplicating this component's load/save logic.
 import {
   loadProfilesFromDb,
+  readProfiles,
   saveProfilesToDb,
   loadActiveProfileFromDb,
   saveActiveProfileToDb,
@@ -17,6 +18,9 @@ import {
 } from "./zoneProfileStorage";
 import { guardedHandler } from "@/lib/ui-bridge/guardedHandler";
 import { useLiveRef } from "./useLiveRef";
+import { useShowToast } from "@/contexts/ToastContext";
+import { describeThrown } from "@/lib/utils";
+import { confirmAction } from "@/components/ui/confirmAction";
 import { textArg } from "./commands";
 import {
   DELETE_PROFILE_SIGNATURE,
@@ -154,11 +158,10 @@ export function ZoneProfilePicker({
 
   const profileNames = Object.keys(profiles);
 
-  const handleSave = useCallback(() => {
-    const name = saveName.trim();
-    if (!name) return;
-    if (profileNames.length >= MAX_PROFILES && !profiles[name]) return;
+  const showToast = useShowToast();
 
+  /** The page's configuration as it is now. */
+  const currentProfile = (): ZoneProfile => {
     // Capture Claude session IDs from current zone assignments
     const sessions: ZoneSessionInfo[] = [];
     if (zoneAssignments && tabs) {
@@ -174,8 +177,7 @@ export function ZoneProfilePicker({
         }
       }
     }
-
-    const profile: ZoneProfile = {
+    return {
       layoutId: currentLayoutId,
       labels: { ...zoneLabels },
       notes: { ...zoneNotes },
@@ -183,26 +185,62 @@ export function ZoneProfilePicker({
       autoApprovePatterns: [...autoApprovePatterns],
       sessions: sessions.length > 0 ? sessions : undefined,
     };
-    const updated = { ...profiles, [name]: profile };
+  };
+
+  /**
+   * Stores the current configuration under `name`, beside the profiles saved
+   * by now: another window may have saved some since this one loaded them.
+   * `null` when it is saved, else why it is not.
+   */
+  const storeProfile = async (name: string): Promise<string | null> => {
+    let saved: Record<string, ZoneProfile>;
+    try {
+      saved = await readProfiles(pageId);
+    } catch (err) {
+      return describeThrown(err, "the runner gave no reason");
+    }
+    if (Object.keys(saved).length >= MAX_PROFILES && !saved[name]) {
+      return `there are already ${MAX_PROFILES} profiles, the most a page can have`;
+    }
+    const updated = { ...saved, [name]: currentProfile() };
+    const refused = await saveProfilesToDb(updated, pageId);
+    if (refused !== null) return refused;
     setProfiles(updated);
-    saveProfilesToDb(updated, pageId);
     setActiveProfileName(name);
-    saveActiveProfileToDb(name, pageId);
+    void saveActiveProfileToDb(name, pageId);
+    return null;
+  };
+
+  /** The button's save: asks before it replaces a profile, and says what came of it. */
+  const handleSave = async () => {
+    const name = saveName.trim();
+    if (!name) return;
+    let taken: boolean;
+    try {
+      taken = name in (await readProfiles(pageId));
+    } catch (err) {
+      const reason = describeThrown(err, "the runner gave no reason");
+      showToast?.(`The profile "${name}" was not saved: ${reason}`, "error");
+      return;
+    }
+    if (taken) {
+      const ok = await confirmAction({
+        title: `Overwrite the profile "${name}"?`,
+        message:
+          "Its saved layout, zone names, notes, pins, auto-approve patterns and list of sessions are replaced by those of this page now. This cannot be undone.",
+        confirmText: "Overwrite",
+      });
+      if (!ok) return;
+    }
+    const refused = await storeProfile(name);
+    if (refused !== null) {
+      showToast?.(`The profile "${name}" was not saved: ${refused}`, "error");
+      return;
+    }
+    showToast?.(`The profile "${name}" is ${taken ? "overwritten" : "saved"}.`, "success");
     setShowSaveInput(false);
     setSaveName("");
-  }, [
-    saveName,
-    profileNames.length,
-    profiles,
-    zoneAssignments,
-    tabs,
-    currentLayoutId,
-    zoneLabels,
-    zoneNotes,
-    pinnedZones,
-    autoApprovePatterns,
-    pageId,
-  ]);
+  };
 
   // Returns the apply so the `load-profile` action can await it: the profile's
   // terminal spawns must land before the effect verifier's post-snapshot.
@@ -220,19 +258,42 @@ export function ZoneProfilePicker({
     [profiles, onLoadProfile, pageId],
   );
 
+  /** Deletes the profile. `null` when it is gone, else why it is not. */
   const handleDelete = useCallback(
-    (name: string) => {
-      const updated = { ...profiles };
+    async (name: string): Promise<string | null> => {
+      // As they are now: another window may have saved some since.
+      let updated: Record<string, ZoneProfile>;
+      try {
+        updated = { ...(await readProfiles(pageId)) };
+      } catch (err) {
+        return describeThrown(err, "the runner gave no reason");
+      }
       delete updated[name];
+      const refused = await saveProfilesToDb(updated, pageId);
+      if (refused !== null) return refused;
       setProfiles(updated);
-      saveProfilesToDb(updated, pageId);
       if (activeProfileName === name) {
         setActiveProfileName(null);
-        saveActiveProfileToDb(null, pageId);
+        void saveActiveProfileToDb(null, pageId);
       }
+      return null;
     },
-    [profiles, activeProfileName, pageId],
+    [activeProfileName, pageId],
   );
+
+  /** The button's delete: asks first, and says what came of it. */
+  const askAndDelete = async (name: string) => {
+    const ok = await confirmAction({
+      title: `Delete the profile "${name}"?`,
+      message:
+        "Its layout, zone names, notes, pins, auto-approve patterns and list of sessions are deleted. Open terminals stay as they are. This cannot be undone.",
+      confirmText: "Delete",
+    });
+    if (!ok) return;
+    const refused = await handleDelete(name);
+    if (refused === null) showToast?.(`The profile "${name}" is deleted.`, "success");
+    else showToast?.(`The profile "${name}" was not deleted: ${refused}`, "error");
+  };
 
   // ── UI Bridge registration ──────────────────────────────────────────────
   // Registered here (always in the tree from TerminalPage) so agents can
@@ -302,40 +363,11 @@ export function ZoneProfilePicker({
         // saved map, and was then handed to React as a child: two `setting_set`
         // writes landed and the tree crashed to the error boundary with
         // minified React error #31. Binding refuses it with zero writes.
-        handler: guardedHandler("save-profile", PROFILE_NAME_SCHEMA, (args) => {
+        handler: guardedHandler("save-profile", PROFILE_NAME_SCHEMA, async (args) => {
           const name = textArg(args, "name");
           if (!name) throw new Error("save-profile requires { name: string }");
-          if (profileNames.length >= MAX_PROFILES && !profiles[name]) {
-            throw new Error(`Cannot save: maximum of ${MAX_PROFILES} profiles reached`);
-          }
-          // Capture Claude session IDs from current zone assignments
-          const sessions: ZoneSessionInfo[] = [];
-          if (zoneAssignments && tabs) {
-            const tabsById = new Map(tabs.map((t) => [t.id, t]));
-            for (const [zoneIdxStr, tabId] of Object.entries(zoneAssignments)) {
-              const tab = tabsById.get(tabId);
-              if (tab?.claudeSessionId) {
-                sessions.push({
-                  zoneIndex: Number(zoneIdxStr),
-                  claudeSessionId: tab.claudeSessionId,
-                  claudeConfigDir: tab.claudeConfigDir,
-                });
-              }
-            }
-          }
-          const profile: ZoneProfile = {
-            layoutId: currentLayoutId,
-            labels: { ...zoneLabels },
-            notes: { ...zoneNotes },
-            pins: [...pinnedZones],
-            autoApprovePatterns: [...autoApprovePatterns],
-            sessions: sessions.length > 0 ? sessions : undefined,
-          };
-          const updated = { ...profiles, [name]: profile };
-          setProfiles(updated);
-          saveProfilesToDb(updated, pageId);
-          setActiveProfileName(name);
-          saveActiveProfileToDb(name, pageId);
+          const refused = await storeProfile(name);
+          if (refused !== null) throw new Error(`Cannot save: ${refused}`);
         }),
       },
       {
@@ -348,11 +380,12 @@ export function ZoneProfilePicker({
         effect: "destructive",
         signature: DELETE_PROFILE_SIGNATURE,
         // Same stringify-into-the-message defect as `load-profile`.
-        handler: guardedHandler("delete-profile", PROFILE_NAME_SCHEMA, (args) => {
+        handler: guardedHandler("delete-profile", PROFILE_NAME_SCHEMA, async (args) => {
           const name = textArg(args, "name");
           if (!name) throw new Error("delete-profile requires { name: string }");
           if (!profiles[name]) throw new Error(`Profile not found: "${name}"`);
-          handleDelete(name);
+          const refused = await handleDelete(name);
+          if (refused !== null) throw new Error(`Profile not deleted: ${refused}`);
         }),
       },
       {
@@ -414,7 +447,7 @@ export function ZoneProfilePicker({
                     onChange={(e) => setSaveName(e.target.value)}
                     onKeyDown={(e) => {
                       e.stopPropagation();
-                      if (e.key === "Enter") handleSave();
+                      if (e.key === "Enter") void handleSave();
                       if (e.key === "Escape") {
                         setShowSaveInput(false);
                         setSaveName("");
@@ -426,7 +459,7 @@ export function ZoneProfilePicker({
                   />
                   <button
                     id="zone-profile-save-btn"
-                    onClick={handleSave}
+                    onClick={() => void handleSave()}
                     disabled={!saveName.trim()}
                     className="p-0.5 rounded text-[#9ece6a] hover:bg-[#9ece6a]/10 disabled:opacity-30 disabled:cursor-not-allowed transition-colors"
                     title="Save profile"
@@ -486,7 +519,7 @@ export function ZoneProfilePicker({
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
-                          handleDelete(name);
+                          void askAndDelete(name);
                         }}
                         className="p-0.5 rounded text-[#565f89] hover:text-[#f7768e] hover:bg-[#f7768e]/10 opacity-0 group-hover:opacity-100 transition-all shrink-0"
                         title="Delete profile"

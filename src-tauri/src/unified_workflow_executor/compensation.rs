@@ -4,14 +4,17 @@
 //! opt-in git-based rollback when workflows fail. It records commit hashes
 //! after each agentic iteration and can revert to a known-good state on failure.
 
-use std::collections::HashMap;
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
 use crate::database::pg::PgDb;
 use crate::str_utils::truncate_str;
+use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 use super::types::{
     CompensationAction, CompensationResult, CompensationType, IterationCommit, IterationDiff,
@@ -406,6 +409,95 @@ impl CompensationManager {
         Ok(commit.commit_hash.clone())
     }
 
+    /// What [`rollback_to_iteration`](Self::rollback_to_iteration) would do in
+    /// `working_dir` now, or the reason why it cannot. Read-only: the page asks
+    /// its question with this answer.
+    pub async fn preview_rollback(
+        &self,
+        execution_id: &str,
+        target_iteration: u32,
+        working_dir: &Path,
+    ) -> Result<RollbackPreview, String> {
+        let folder = working_dir.display().to_string();
+        if !working_dir.is_dir() {
+            return Err(format!(
+                "The folder of this run, {folder}, is no longer there."
+            ));
+        }
+        // Git walks up to the next repository. A leftover folder inside the
+        // user's project would then reset the project itself.
+        if git_answer(working_dir, &["rev-parse", "--show-cdup"])
+            .await
+            .as_deref()
+            != Ok("")
+        {
+            return Err(format!(
+                "The folder of this run, {folder}, is not a git repository of its own."
+            ));
+        }
+        let target_commit = self
+            .get_iteration_commits(execution_id)?
+            .into_iter()
+            .find(|c| c.iteration == target_iteration)
+            .map(|c| c.commit_hash)
+            .ok_or_else(|| {
+                format!("No commit was recorded for iteration {target_iteration}, so there is nothing to go back to.")
+            })?;
+        let target_spec = format!("{target_commit}^{{commit}}");
+        if git_answer(working_dir, &["cat-file", "-e", &target_spec])
+            .await
+            .is_err()
+        {
+            return Err(format!(
+                "The commit recorded for iteration {target_iteration}, {}, is not in {folder}.",
+                truncate_str(&target_commit, 8)
+            ));
+        }
+        let unreadable = |e: String| format!("The state of {folder} could not be read: {e}");
+        let current_commit = git_answer(working_dir, &["rev-parse", "HEAD"])
+            .await
+            .map_err(unreadable)?;
+        let hidden = hidden_edits(working_dir).await.map_err(unreadable)?;
+        if hidden > 0 {
+            return Err(format!(
+                "{hidden} {} in {folder} that git was told to overlook (`git update-index --assume-unchanged`), and a rollback could destroy the changes. Undo that with `--no-assume-unchanged`, then press Rollback again.",
+                if hidden == 1 { "file is changed" } else { "files are changed" }
+            ));
+        }
+        // `git_reset` leaves the files of a submodule alone.
+        let changed_files = git_answer(
+            working_dir,
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=no",
+                "--ignore-submodules=all",
+            ],
+        )
+        .await
+        .map_err(unreadable)?
+        .lines()
+        .count();
+        let (overwritten_files, losses_digest) = losses(working_dir, &target_commit)
+            .await
+            .map_err(unreadable)?;
+        let range = format!("{target_commit}..HEAD");
+        let commits_after = git_answer(working_dir, &["rev-list", "--count", &range])
+            .await
+            .and_then(|n| n.parse::<usize>().map_err(|e| format!("{n:?}: {e}")))
+            .map_err(unreadable)?;
+
+        Ok(RollbackPreview {
+            folder,
+            current_commit,
+            target_commit,
+            changed_files,
+            overwritten_files,
+            commits_after,
+            losses_digest,
+        })
+    }
+
     /// Reset git to a specific commit. Uses `git reset --hard` in worktree mode
     /// (safe since worktrees are isolated).
     #[expect(
@@ -414,7 +506,9 @@ impl CompensationManager {
     )]
     async fn git_reset(&self, working_dir: &Path, commit: &str) -> Result<(), String> {
         let output = crate::process_helpers::tokio_no_window("git")
-            .args(["reset", "--hard", commit])
+            // Else the user's git settings could make this reset the submodules
+            // too, which `preview_rollback` does not count.
+            .args(["-c", "submodule.recurse=false", "reset", "--hard", commit])
             .current_dir(working_dir)
             .output()
             .await
@@ -431,6 +525,274 @@ impl CompensationManager {
             Err(format!("git reset --hard failed: {}", stderr.trim()))
         }
     }
+}
+
+/// What a rollback would do. Read by the question in `DurableExecutionTab.tsx`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RollbackPreview {
+    /// The folder that is reset.
+    pub folder: String,
+    /// The commit the folder is at now (full hash).
+    pub current_commit: String,
+    /// The commit recorded for the iteration.
+    pub target_commit: String,
+    /// Tracked files with changes that are not committed: lost for good.
+    pub changed_files: usize,
+    /// Files git does not track that are in the way of a file of the target
+    /// commit: `git reset --hard` replaces them without a word.
+    pub overwritten_files: usize,
+    /// Commits that leave the branch. Git keeps them.
+    pub commits_after: usize,
+    /// A hash of the content behind `changed_files` and `overwritten_files`.
+    pub losses_digest: String,
+}
+
+/// Run git in `dir` and return its output, or what it complained about.
+async fn git_bytes<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<Vec<u8>, String> {
+    let output = crate::process_helpers::tokio_no_window("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .await
+        .map_err(|e| format!("Failed to run git: {e}"))?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+/// [`git_bytes`] as trimmed text.
+async fn git_answer(dir: &Path, args: &[&str]) -> Result<String, String> {
+    let output = git_bytes(dir, args).await?;
+    Ok(String::from_utf8_lossy(&output).trim().to_string())
+}
+
+/// An entry of `git ls-files -s -z`, `<mode> <hash> <stage>\t<path>`, or of
+/// `git ls-tree -r -z`, `<mode> <type> <hash>\t<path>`.
+struct GitEntry<'a> {
+    mode: &'a [u8],
+    /// The hash in the first list, the type in the second.
+    second: &'a [u8],
+    path: PathBuf,
+}
+
+impl GitEntry<'_> {
+    /// A submodule: git keeps no content for it in this repository.
+    fn is_submodule(&self) -> bool {
+        self.mode == b"160000"
+    }
+}
+
+fn git_entries(output: &[u8]) -> impl Iterator<Item = GitEntry<'_>> {
+    nul_separated(output).filter_map(|entry| {
+        let tab = entry.iter().position(|b| *b == b'\t')?;
+        let (meta, path) = entry.split_at(tab);
+        let mut meta = meta.split(|b| *b == b' ');
+        Some(GitEntry {
+            mode: meta.next()?,
+            second: meta.next()?,
+            path: git_path(path.strip_prefix(b"\t")?),
+        })
+    })
+}
+
+/// How many files marked `assume-unchanged` are changed. `git status` and
+/// `git diff` are silent about them, and `git reset --hard` destroys the changes.
+///
+/// Files marked only `skip-worktree` need no such care: git keeps them, or
+/// refuses the whole reset when the target commit has another version.
+async fn hidden_edits(dir: &Path) -> Result<usize, String> {
+    // `<flag> <path>`; the flag is in lower case for `assume-unchanged`.
+    let flags = git_bytes(dir, &["ls-files", "-v", "-z"]).await?;
+    let marked: HashSet<PathBuf> = nul_separated(&flags)
+        .filter(|entry| entry.first().is_some_and(u8::is_ascii_lowercase))
+        .filter_map(|entry| entry.get(2..).map(git_path))
+        .collect();
+    if marked.is_empty() {
+        return Ok(0);
+    }
+    let index = git_bytes(dir, &["ls-files", "-s", "-z"]).await?;
+    let mut changed = 0;
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
+    for entry in git_entries(&index) {
+        if entry.is_submodule() || !marked.contains(&entry.path) {
+            continue;
+        }
+        match kind_on_disk(&dir.join(&entry.path)).map_err(|e| e.to_string())? {
+            // A deleted file comes back. Nothing is lost.
+            None => {}
+            Some(kind) if kind.is_file() => {
+                let hash = String::from_utf8_lossy(entry.second).to_string();
+                files.push((entry.path, hash));
+            }
+            // A link or a folder: `hash-object` cannot tell, so assume the worst.
+            Some(_) => changed += 1,
+        }
+    }
+    // In portions, because a command line has a limit.
+    for portion in files.chunks(100) {
+        let mut args = vec![OsStr::new("hash-object"), OsStr::new("--")];
+        args.extend(portion.iter().map(|(path, _)| path.as_os_str()));
+        let hashes = git_bytes(dir, &args).await?;
+        let hashes = String::from_utf8_lossy(&hashes);
+        let same = hashes
+            .lines()
+            .zip(portion)
+            .filter(|(now, (_, in_index))| now.trim() == in_index)
+            .count();
+        changed += portion.len() - same;
+    }
+    Ok(changed)
+}
+
+/// What `git reset --hard <target>` in `dir` would destroy: how many files that
+/// git does not track, and a digest of them and of all uncommitted changes.
+async fn losses(dir: &Path, target: &str) -> Result<(usize, String), String> {
+    const DIFF: [&str; 6] = [
+        "diff",
+        "--binary",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=all",
+    ];
+    let mut digest = Sha256::new();
+    // The index too: a staged version can differ from the file on the disk.
+    for args in [["--cached", "HEAD"].as_slice(), ["HEAD"].as_slice()] {
+        let diff = git_bytes(dir, &[DIFF.as_slice(), args].concat()).await?;
+        digest.update(diff.len().to_le_bytes());
+        digest.update(diff);
+    }
+    let tree = git_bytes(dir, &["ls-tree", "-r", "-z", target]).await?;
+    let index = git_bytes(dir, &["ls-files", "-s", "-z"]).await?;
+    let dir = dir.to_path_buf();
+    spawn_blocking_tracked(move || -> Result<(usize, String), String> {
+        // A file in the place of a submodule is not in git.
+        let tracked: HashSet<PathBuf> = git_entries(&index)
+            .filter(|entry| !entry.is_submodule())
+            .map(|entry| entry.path)
+            .collect();
+        let in_the_way =
+            untracked_in_the_way(&dir, git_entries(&tree), &tracked).map_err(|e| e.to_string())?;
+        for path in &in_the_way {
+            hash_file(&dir, path, &mut digest).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        Ok((in_the_way.len(), hex::encode(digest.finalize())))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn nul_separated(output: &[u8]) -> impl Iterator<Item = &[u8]> {
+    output.split(|b| *b == 0).filter(|entry| !entry.is_empty())
+}
+
+#[cfg(unix)]
+fn git_path(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn git_path(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).as_ref())
+}
+
+/// The files of `dir` that git does not track (ignored ones included) and that
+/// stand where the target commit has a file or a folder.
+fn untracked_in_the_way<'a>(
+    dir: &Path,
+    target: impl Iterator<Item = GitEntry<'a>>,
+    tracked: &HashSet<PathBuf>,
+) -> std::io::Result<BTreeSet<PathBuf>> {
+    let mut found = BTreeSet::new();
+    // Folders of the target that are folders on the disk (true) or not (false).
+    let mut folders: HashMap<PathBuf, bool> = HashMap::new();
+    for entry in target {
+        let is_submodule = entry.is_submodule();
+        let path = entry.path;
+        let mut parents: Vec<&Path> = path
+            .ancestors()
+            .skip(1)
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        parents.reverse();
+        let mut reachable = true;
+        for parent in parents {
+            if let Some(is_folder) = folders.get(parent) {
+                reachable = *is_folder;
+            } else {
+                let kind = kind_on_disk(&dir.join(parent))?;
+                reachable = kind.is_some_and(|k| k.is_dir());
+                // A file, or a link, where the target has a folder.
+                if kind.is_some() && !reachable && !tracked.contains(parent) {
+                    found.insert(parent.to_path_buf());
+                }
+                folders.insert(parent.to_path_buf(), reachable);
+            }
+            if !reachable {
+                break;
+            }
+        }
+        if !reachable {
+            continue;
+        }
+        match kind_on_disk(&dir.join(&path))? {
+            None => {}
+            // A reset keeps what is in the folder of a submodule.
+            Some(kind) if kind.is_dir() && is_submodule => {}
+            // A folder where the target has a file: all it contains goes.
+            Some(kind) if kind.is_dir() => collect_untracked(dir, &path, tracked, &mut found)?,
+            Some(_) if !tracked.contains(&path) => {
+                found.insert(path);
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(found)
+}
+
+/// What is at `path` itself (a link is a link), or `None` when nothing is.
+fn kind_on_disk(path: &Path) -> std::io::Result<Option<std::fs::FileType>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata.file_type())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn collect_untracked(
+    dir: &Path,
+    folder: &Path,
+    tracked: &HashSet<PathBuf>,
+    found: &mut BTreeSet<PathBuf>,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir.join(folder))? {
+        let entry = entry?;
+        let path = folder.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            collect_untracked(dir, &path, tracked, found)?;
+        } else if !tracked.contains(&path) {
+            found.insert(path);
+        }
+    }
+    Ok(())
+}
+
+/// Add the name and the content of a file (for a link, where it points).
+fn hash_file(dir: &Path, path: &Path, digest: &mut Sha256) -> std::io::Result<()> {
+    let mut content = Sha256::new();
+    let full = dir.join(path);
+    let kind = std::fs::symlink_metadata(&full)?.file_type();
+    if kind.is_symlink() {
+        content.update(std::fs::read_link(&full)?.as_os_str().as_encoded_bytes());
+    } else if kind.is_file() {
+        std::io::copy(&mut std::fs::File::open(&full)?, &mut content)?;
+    }
+    digest.update(Sha256::digest(path.as_os_str().as_encoded_bytes()));
+    digest.update(content.finalize());
+    Ok(())
 }
 
 /// Capture a structured diff for the current iteration.

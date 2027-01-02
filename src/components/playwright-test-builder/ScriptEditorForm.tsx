@@ -1,4 +1,4 @@
-import type { Dispatch, RefObject } from "react";
+import { useState, type Dispatch, type RefObject } from "react";
 import {
   TestTube,
   Plus,
@@ -22,6 +22,8 @@ import { getAccentColors, getStatusColors } from "@/design-system";
 import type { FormState, FormAction, ScriptViewMode, PlaywrightScript, DisplayMode } from "./types";
 import { getApiBase, tracedFetch } from "@/lib/runner-api";
 import type { LogLevel } from "./types";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { describeThrown } from "@/lib/utils";
 
 interface VisualContextSettings {
   includeScreenshot: boolean;
@@ -626,7 +628,7 @@ function CodeView({
   );
 }
 
-function DisplayModeSelect({
+export function DisplayModeSelect({
   form,
   dispatch,
   onLog,
@@ -635,6 +637,7 @@ function DisplayModeSelect({
   dispatch: Dispatch<FormAction>;
   onLog: (level: LogLevel, message: string) => void;
 }) {
+  const [launchResult, setLaunchResult] = useState<ActionResult | null>(null);
   return (
     <div>
       <label htmlFor="script-display-mode" className="block text-sm font-medium mb-1">
@@ -664,10 +667,9 @@ function DisplayModeSelect({
                 <div className="bg-popover border border-border rounded-lg shadow-lg p-3 text-xs">
                   <p className="font-medium mb-2">How to start Chrome with debugging:</p>
                   <ol className="list-decimal list-inside space-y-1 text-muted-foreground">
-                    <li>Close all Chrome windows first</li>
-                    <li>Click the button below to restart Chrome with debugging, or:</li>
+                    <li>Click the button below: it opens a separate Chrome window, or:</li>
                     <li>
-                      Create a shortcut with target:{" "}
+                      Close all Chrome windows, then use a shortcut with target:{" "}
                       <code className="bg-muted px-1 rounded">
                         chrome --remote-debugging-port=9222
                       </code>
@@ -680,35 +682,37 @@ function DisplayModeSelect({
           <button
             type="button"
             onClick={async () => {
-              if (
-                !confirm(
-                  "This will close all Chrome windows and relaunch with debugging enabled. Continue?",
-                )
-              ) {
-                return;
-              }
+              const fail = (reason: string) => {
+                onLog("error", `Failed to launch Chrome: ${reason}`);
+                setLaunchResult({ ok: false, text: `Chrome was not opened: ${reason}` });
+              };
+              setLaunchResult(null);
               try {
-                onLog("info", "Closing Chrome and relaunching with debug port...");
+                onLog("info", "Opening Chrome with debug port...");
                 const response = await tracedFetch(`${getApiBase()}/launch-debug-chrome`, {
                   method: "POST",
                 });
                 const result = await response.json();
                 if (result.success) {
-                  onLog(
-                    "success",
-                    "Chrome launched with debugging enabled. Navigate to your test page, then run the test.",
-                  );
+                  const text =
+                    "Chrome launched with debugging enabled. Navigate to your test page, then run the test.";
+                  onLog("success", text);
+                  setLaunchResult({ ok: true, text });
                 } else {
-                  onLog("error", `Failed to launch Chrome: ${result.error}`);
+                  fail(describeThrown(result.error, "the runner gave no reason"));
                 }
               } catch (error) {
-                onLog("error", `Failed to launch Chrome: ${error}`);
+                fail(describeThrown(error, "the runner gave no reason"));
               }
             }}
             className={`text-xs px-2 py-1 ${getAccentColors("amber").bg} ${getAccentColors("amber").text} rounded hover:opacity-80 transition-colors`}
           >
-            Restart Chrome with Debug Port
+            Open Chrome with Debug Port
           </button>
+          <span className="ml-2 text-xs text-muted-foreground">
+            Your open Chrome windows stay as they are.
+          </span>
+          <ActionResultLine result={launchResult} className="text-xs" />
         </div>
       )}
     </div>

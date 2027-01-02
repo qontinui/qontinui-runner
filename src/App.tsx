@@ -138,6 +138,8 @@ import {
 import type { LogSubTab } from "./components/app";
 
 import "./index.css";
+import { ConfirmActionHost } from "./components/ui/confirmAction";
+import { closePageAfterAsking } from "./components/terminal/closePageAfterAsking";
 
 /** Hoisted so the registration and its guarded handler read one declaration. */
 const GO_TO_STEP_SCHEMA = { step: "number (0-6)" } as const;
@@ -780,7 +782,13 @@ function AppContent() {
                       activePageId={terminalPages.activePageId}
                       onSelectPage={terminalPages.setActivePageId}
                       onAddPage={terminalPages.addPage}
-                      onRemovePage={terminalPages.removePage}
+                      onRemovePage={(id) => {
+                        const page = terminalPages.visiblePages.find((p) => p.id === id);
+                        if (!page) return;
+                        void closePageAfterAsking(page, terminalPages.removePage, (failure) =>
+                          showToast(failure, "error"),
+                        );
+                      }}
                       onRenamePage={terminalPages.renamePage}
                       onReorderPage={terminalPages.reorderPage}
                       onReorganize={() => setShowReorganize(true)}
@@ -986,6 +994,7 @@ function AppContent() {
               Renders nothing until `renderer-memory-watchdog` fires.
             */}
             <RendererMemoryWatchdogNotices showToast={showToast} />
+            <ConfirmActionHost />
           </div>
         </div>
         {/*

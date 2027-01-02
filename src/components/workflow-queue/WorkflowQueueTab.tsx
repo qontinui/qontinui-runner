@@ -15,6 +15,7 @@ import { SlashCommandArgsDialog } from "./SlashCommandArgsDialog";
 import type { WorkflowWithStats, QueuedWorkflow, WorkflowStats } from "./types";
 import type { UnifiedWorkflow } from "../../types/unified-workflow";
 import { getTotalStepCount } from "../../types/unified-workflow";
+import { confirmAction } from "@/components/ui/confirmAction";
 import { getApiBase, tracedFetch } from "@/lib/runner-api";
 import { invokeOperatorDoor } from "@/lib/operatorDoors";
 
@@ -236,9 +237,18 @@ export function WorkflowQueueTab({ onNavigateToActive, onLog }: WorkflowQueueTab
     });
   }, []);
 
-  const clearQueue = useCallback(() => {
-    setQueue([]);
-  }, []);
+  const clearQueue = async () => {
+    const ok = await confirmAction({
+      title: "Clear the queue?",
+      message:
+        queue.length === 1
+          ? "Its workflow is removed from the queue. It stays in the library, where you can add it again."
+          : `Its ${queue.length} workflows are removed from the queue, and their order is lost. They stay in the library, where you can add them again.`,
+      variant: "warning",
+      confirmText: "Clear",
+    });
+    if (ok) setQueue([]);
+  };
 
   // Sync slash commands from disk
   const syncCommands = useCallback(async () => {
@@ -464,7 +474,7 @@ export function WorkflowQueueTab({ onNavigateToActive, onLog }: WorkflowQueueTab
           </div>
 
           <button
-            onClick={clearQueue}
+            onClick={() => void clearQueue()}
             disabled={queue.length === 0 || isExecuting}
             className="btn-secondary flex items-center gap-2"
           >

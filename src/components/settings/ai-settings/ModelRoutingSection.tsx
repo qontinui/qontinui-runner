@@ -2,6 +2,9 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Network, ShieldCheck } from "lucide-react";
 import type { LogFunction, TauriResult } from "./types";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { describeThrown } from "@/lib/utils";
 
 /** Mirrors `model_gateway::ModelGatewaySettings` (settings.json `model_gateway`). */
 export interface ModelGatewaySettings {
@@ -151,6 +154,7 @@ export function ModelRoutingSection({ onLog }: { onLog: LogFunction }) {
   const [marker, setMarker] = useState<GatewayMarker | null>(null);
   const [gatewayError, setGatewayError] = useState<string | null>(null);
   const [savingGateway, setSavingGateway] = useState(false);
+  const [gatewayResult, setGatewayResult] = useState<ActionResult | null>(null);
 
   const [allowListMode, setAllowListMode] = useState(false);
   const [tools, setTools] = useState("");
@@ -192,6 +196,7 @@ export function ModelRoutingSection({ onLog }: { onLog: LogFunction }) {
   const saveGateway = async () => {
     setSavingGateway(true);
     setGatewayError(null);
+    setGatewayResult(null);
     try {
       const parsed = parseHeaderLines(headers);
       if (parsed.malformed.length > 0) {
@@ -199,12 +204,17 @@ export function ModelRoutingSection({ onLog }: { onLog: LogFunction }) {
           `header line(s) not in "Name: Value" form: ${parsed.malformed.join(" | ")}`,
         );
       }
+      const address = loadedGateway.base_url || marker?.base_url;
       if (
         needsClearConfirmation(gatewayState, baseUrl) &&
-        !window.confirm(
-          "Clear the model gateway? Model calls will go to your Claude subscription again." +
-            (marker?.path ? ` The last-known-gateway marker at ${marker.path} is removed.` : ""),
-        )
+        !(await confirmAction({
+          title: "Stop using the model gateway?",
+          message:
+            `Its address${address ? `, ${address},` : ""} is removed, and models are called without it again. ` +
+            "Its other settings stay saved and are not used. You can enter the address again here.",
+          confirmText: "Stop using it",
+          variant: "warning",
+        }))
       ) {
         return;
       }
@@ -212,12 +222,26 @@ export function ModelRoutingSection({ onLog }: { onLog: LogFunction }) {
         { baseUrl, headers: parsed.headers, helper, networkAuth },
         loadedGateway,
       );
-      await invoke("save_model_gateway", { gateway });
-      onLog("success", baseUrl.trim() ? "Model gateway saved" : "Model gateway cleared");
+      // It rejects when nothing was stored. A marker that could not be updated
+      // after the store comes back beside the stored gateway.
+      const saved = await invoke<TauriResult<{ marker_error?: string | null }>>(
+        "save_model_gateway",
+        { gateway },
+      );
+      const cleared = !baseUrl.trim();
+      const markerError = saved?.data?.marker_error;
+      const done = cleared ? "The model gateway is no longer used" : "Model gateway saved";
+      const text = !markerError
+        ? `${done}.`
+        : cleared
+          ? `The gateway's address is removed, but the runner's own record of it could not be deleted: ${markerError}. Model calls are refused as long as that record is there.`
+          : `Model gateway saved and in use, but the runner's own record of it could not be updated: ${markerError}`;
+      onLog(markerError ? "warning" : "success", text);
+      setGatewayResult({ ok: !markerError, text });
       await load();
     } catch (err) {
-      const msg = String(err);
-      setGatewayError(msg);
+      const msg = describeThrown(err, "the runner gave no reason");
+      setGatewayError(`Model gateway not saved: ${msg}`);
       onLog("error", `Model gateway not saved: ${msg}`);
     } finally {
       setSavingGateway(false);
@@ -322,6 +346,7 @@ export function ModelRoutingSection({ onLog }: { onLog: LogFunction }) {
           </p>
         )}
         {gatewayError && <p className="text-xs text-destructive">{gatewayError}</p>}
+        <ActionResultLine result={gatewayResult} className="text-xs" />
         <button
           type="button"
           onClick={() => void saveGateway()}

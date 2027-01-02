@@ -50,6 +50,7 @@ import {
   type AppListResponse,
   type RegisteredApp,
 } from "./appFreshnessHelpers";
+import { confirmAction } from "@/components/ui/confirmAction";
 import { describeThrown } from "@/lib/utils";
 
 /** Cap on a quoted error body, matching `DevLoopSettings`. */
@@ -187,6 +188,13 @@ export function AppFreshnessSettings({ onLog }: AppFreshnessSettingsProps) {
    */
   const clearStoredCommands = useCallback(
     async (app: RegisteredApp) => {
+      const ok = await confirmAction({
+        title: `Clear the stored commands of "${app.appId}"?`,
+        message:
+          "The build and start commands shown here are deleted. To switch back later, you have to enter them again. This cannot be undone.",
+        confirmText: "Clear",
+      });
+      if (!ok) return;
       await save(app, {
         updateStrategy: formOf(app).updateStrategy,
         buildCommand: "",

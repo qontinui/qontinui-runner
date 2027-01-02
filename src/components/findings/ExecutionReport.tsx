@@ -35,6 +35,7 @@ import type { SearchEventResult, SearchEventSourceTable } from "../../hooks";
 import { useApiFindings } from "../../hooks/useApiFindings";
 import { useRunSelectionOptional } from "../../contexts/RunSelectionContext";
 import { getApiBase, tracedFetch } from "@/lib/runner-api";
+import { confirmAction } from "@/components/ui/confirmAction";
 
 /** Auto-fixable category IDs */
 const AUTO_FIXABLE_CATEGORIES = ["code_bug", "security", "test_issue", "documentation"];
@@ -128,7 +129,8 @@ export function ExecutionReport({
         event.type === "finding_detected" ||
         event.type === "finding_updated" ||
         event.type === "finding_resolved" ||
-        event.type === "finding_removed"
+        event.type === "finding_removed" ||
+        event.type === "findings_cleared"
       ) {
         setLiveFindings(findingsTracker.getAllFindings());
       }
@@ -209,9 +211,7 @@ export function ExecutionReport({
 
   // Use report findings if available, then live (in-memory) findings, then
   // API-backed cross-run findings as a final fallback.
-  const findings =
-    report?.findings ??
-    (liveFindings.length > 0 ? liveFindings : apiFindings);
+  const findings = report?.findings ?? (liveFindings.length > 0 ? liveFindings : apiFindings);
 
   // ---------------------------------------------------------------------------
   // Full-text search (Tauri `search_events` command)
@@ -490,8 +490,14 @@ Work through ALL findings systematically. Fix each one and report your resolutio
   }, [autoFixableFindings, triggerAnalyzeAll]);
 
   // Handle clear all findings
-  const handleClearAll = useCallback(() => {
-    findingsTracker.clearAll();
+  const handleClearAll = useCallback(async () => {
+    const ok = await confirmAction({
+      title: "Clear all findings?",
+      message:
+        "The findings of every run are removed from this list, not only those shown now. Findings stored with their runs stay, and may then be shown here instead. This cannot be undone.",
+      confirmText: "Clear",
+    });
+    if (ok) findingsTracker.clearAll();
   }, []);
 
   const statusInfo = report ? statusLabels[report.status] : null;

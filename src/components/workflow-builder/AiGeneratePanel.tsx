@@ -54,6 +54,7 @@ import { useGenerateData, type SavedPrompt } from "./useGenerateData";
 import { useAdvancedOptions, PROVIDERS } from "./useAdvancedOptions";
 import { useTemplatePopover } from "./useTemplatePopover";
 import { instanceStorage } from "@/lib/instance-storage";
+import { ActionResultLine } from "@/components/ui/ActionResultLine";
 import { useDiscoveredSpecs } from "@/lib/ui-bridge/use-discovered-specs";
 import {
   buildSpecWorkflow,
@@ -146,6 +147,7 @@ export function AiGeneratePanel({
     contextsByScope,
     handleSaveAsTemplate,
     handleDeleteSavedTemplate,
+    templateResult,
     refreshContexts,
   } = useGenerateData();
 
@@ -762,7 +764,7 @@ export function AiGeneratePanel({
                                     </div>
                                     <button
                                       className="shrink-0 p-0.5 rounded hover:bg-red-500/20 text-zinc-500 hover:text-red-400 opacity-0 group-hover:opacity-100 transition-opacity"
-                                      onClick={(e) => handleDeleteSavedTemplate(prompt.id, e)}
+                                      onClick={(e) => handleDeleteSavedTemplate(prompt, e)}
                                       title="Delete template"
                                     >
                                       <X className="w-3 h-3" />
@@ -1447,6 +1449,8 @@ export function AiGeneratePanel({
           </div>
         </div>
       </div>
+
+      <ActionResultLine result={templateResult} className="shrink-0 mx-6 mb-2" />
 
       {/* Error Banner */}
       {error && (

@@ -43,7 +43,9 @@ use super::clients::{self, AiClientId, ClientError, ClientInfo};
 use super::credentials::CredentialStore;
 use super::dispatch::dispatch_handler;
 use super::events;
-use super::install::{install, uninstall, update, InstallError, InstallRequest, InstallResponse};
+use super::install::{
+    install, uninstall, update, InstallError, InstallRequest, InstallResponse, UninstallReport,
+};
 use super::manager::WrapperStatus;
 use super::primary_proxy::{self, into_http as proxy_error_to_http};
 use super::registry::Wrapper;
@@ -231,16 +233,16 @@ async fn update_wrapper(
 async fn uninstall_wrapper(
     State(state): State<Arc<ApiState>>,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<ApiResponse<&'static str>>, (StatusCode, Json<ApiResponse<()>>)> {
+) -> Result<Json<ApiResponse<UninstallReport>>, (StatusCode, Json<ApiResponse<()>>)> {
     if primary_proxy::is_secondary() {
-        let _ = primary_proxy::uninstall_wrapper(&id)
+        let report = primary_proxy::uninstall_wrapper(&id)
             .await
             .map_err(proxy_error_to_http)?;
-        return Ok(Json(ApiResponse::success("uninstalled")));
+        return Ok(Json(ApiResponse::success(report)));
     }
     let ws = require_wrapper_state(&state)?;
     match uninstall(&ws.registry, &ws.manager, &id).await {
-        Ok(()) => Ok(Json(ApiResponse::success("uninstalled"))),
+        Ok(report) => Ok(Json(ApiResponse::success(report))),
         Err(e) => Err(install_error_to_http(e)),
     }
 }

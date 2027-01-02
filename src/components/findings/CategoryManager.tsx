@@ -50,6 +50,9 @@ import {
   getCategoryColorClasses,
 } from "../../services/FindingCategories";
 import { createLogger } from "@/lib/logger";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { describeThrown } from "@/lib/utils";
 
 const logger = createLogger("CategoryManager");
 
@@ -107,6 +110,7 @@ export function CategoryManager({ onLog }: CategoryManagerProps) {
   // Category list state
   const [categories, setCategories] = useState<FindingCategory[]>([]);
   const [hiddenCategories, setHiddenCategories] = useState<Set<string>>(new Set());
+  const [result, setResult] = useState<ActionResult | null>(null);
 
   // Editing state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -129,9 +133,7 @@ export function CategoryManager({ onLog }: CategoryManagerProps) {
       "qontinui_finding_categories",
       null,
     );
-    if (parsed) {
-      setHiddenCategories(new Set(parsed.hiddenCategories || []));
-    }
+    setHiddenCategories(new Set(parsed?.hiddenCategories || []));
   }, []);
 
   // Load categories on mount
@@ -219,11 +221,13 @@ export function CategoryManager({ onLog }: CategoryManagerProps) {
   );
 
   const handleDelete = useCallback(
-    (id: string, name: string) => {
+    async (id: string, name: string) => {
       if (
-        !confirm(
-          `Delete category "${name}"? Findings using this category will become uncategorized.`,
-        )
+        !(await confirmAction({
+          title: `Delete the category "${name}"?`,
+          message: `Its findings stay, but they show only its ID, "${id}", without its name, color and icon. Your other categories stay. This cannot be undone.`,
+          confirmText: "Delete",
+        }))
       ) {
         return;
       }
@@ -231,9 +235,12 @@ export function CategoryManager({ onLog }: CategoryManagerProps) {
       try {
         deleteCustomCategory(id);
         log("success", `Deleted category: ${name}`);
+        setResult({ ok: true, text: `The category "${name}" is deleted.` });
         loadCategories();
       } catch (error) {
-        log("error", `Failed to delete category: ${error}`);
+        const reason = describeThrown(error, "no reason given");
+        log("error", `Failed to delete category: ${reason}`);
+        setResult({ ok: false, text: `The category "${name}" was not deleted: ${reason}` });
       }
     },
     [log, loadCategories],
@@ -273,18 +280,34 @@ export function CategoryManager({ onLog }: CategoryManagerProps) {
     [categories, loadCategories],
   );
 
-  const handleResetToDefaults = useCallback(() => {
+  const handleResetToDefaults = useCallback(async () => {
+    const own = categories.filter((c) => !c.isBuiltIn).length;
+    const lost =
+      own === 0
+        ? "You have no categories of your own. "
+        : own === 1
+          ? "Your own category is deleted; its findings stay and show only its ID. "
+          : `Your ${own} own categories are deleted; their findings stay and show only the ID. `;
     if (
-      !confirm(
-        "Reset all categories to defaults? This will remove custom categories and restore default order.",
-      )
+      !(await confirmAction({
+        title: "Reset all categories?",
+        message: `${lost}The built-in categories stay, in their original order, and hidden ones are shown again. This cannot be undone.`,
+        confirmText: "Reset",
+      }))
     ) {
       return;
     }
-    resetCategories();
-    log("success", "Categories reset to defaults");
-    loadCategories();
-  }, [log, loadCategories]);
+    try {
+      resetCategories();
+      log("success", "Categories reset to defaults");
+      setResult({ ok: true, text: "The categories are reset." });
+      loadCategories();
+    } catch (error) {
+      const reason = describeThrown(error, "no reason given");
+      log("error", `Failed to reset categories: ${reason}`);
+      setResult({ ok: false, text: `The categories were not reset: ${reason}` });
+    }
+  }, [categories, log, loadCategories]);
 
   const startEditing = useCallback((category: FindingCategory) => {
     setFormName(category.name);
@@ -328,6 +351,8 @@ export function CategoryManager({ onLog }: CategoryManagerProps) {
           </button>
         </div>
       </div>
+
+      <ActionResultLine result={result} className="mb-4" />
 
       {/* Create Form */}
       {isCreating && (

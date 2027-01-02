@@ -4,6 +4,9 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
+import { describeThrown } from "@/lib/utils";
 
 interface EvalAssertion {
   type: string;
@@ -42,6 +45,7 @@ export function EvalSpecsTab() {
   const [targetAgent, setTargetAgent] = useState<string>("all");
   const [expanded, setExpanded] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
+  const [deleteResult, setDeleteResult] = useState<ActionResult | null>(null);
 
   const agentOptions = Array.from(
     new Set(specs.map((s) => s.target_agent).filter(Boolean) as string[]),
@@ -88,12 +92,25 @@ export function EvalSpecsTab() {
   }, [targetAgent, load]);
 
   const handleDelete = useCallback(
-    async (specId: string) => {
+    async (spec: EvalSpec) => {
+      const ok = await confirmAction({
+        title: `Delete the eval spec "${spec.name}"?`,
+        message:
+          "Its test cases and thresholds are deleted. Results it already gave stay. This cannot be undone.",
+        confirmText: "Delete",
+      });
+      if (!ok) return;
+      setDeleteResult(null);
       try {
-        await invoke("delete_eval_spec", { specId });
+        await invoke("delete_eval_spec", { specId: spec.id });
+        setDeleteResult({ ok: true, text: `The eval spec "${spec.name}" is deleted.` });
         await load();
-      } catch (e) {
-        console.error("Failed to delete eval spec:", e);
+      } catch (err) {
+        const reason = describeThrown(err, "the runner gave no reason");
+        setDeleteResult({
+          ok: false,
+          text: `The eval spec "${spec.name}" was not deleted: ${reason}`,
+        });
       }
     },
     [load],
@@ -145,6 +162,8 @@ export function EvalSpecsTab() {
         <span className="text-xs text-zinc-500 ml-auto">{specs.length} specs</span>
       </div>
 
+      <ActionResultLine result={deleteResult} />
+
       {loading ? (
         <div className="text-zinc-500 text-sm">Loading...</div>
       ) : specs.length === 0 ? (
@@ -185,7 +204,7 @@ export function EvalSpecsTab() {
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
-                    handleDelete(spec.id);
+                    void handleDelete(spec);
                   }}
                   className="px-3 py-1 text-xs bg-red-800 text-red-200 rounded hover:bg-red-700"
                 >

@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef, Fragment } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { cn } from "../../lib/utils";
+import { cn, describeThrown } from "../../lib/utils";
 import {
   Play,
   Square,
@@ -16,6 +16,8 @@ import {
 } from "lucide-react";
 import { MultiLoopPanel } from "./MultiLoopPanel";
 import { runnerBaseForPort } from "@/lib/runner-api";
+import { confirmAction } from "@/components/ui/confirmAction";
+import { ActionResultLine, type ActionResult } from "@/components/ui/ActionResultLine";
 
 // --- Types matching the Rust backend ---
 
@@ -207,6 +209,7 @@ export function OrchestrationLoopPanel() {
   const [status, setStatus] = useState<OrchestrationLoopStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [configResult, setConfigResult] = useState<ActionResult | null>(null);
 
   // Saved configs library
   const [savedConfigs, setSavedConfigs] = useState<SavedOlConfig[]>([]);
@@ -452,24 +455,50 @@ export function OrchestrationLoopPanel() {
     }
   };
 
-  const handleDeleteConfig = async (id: string) => {
+  const handleDeleteConfig = async (config: SavedOlConfig) => {
+    const ok = await confirmAction({
+      title: `Delete the configuration "${config.name}"?`,
+      message:
+        "Its saved settings are deleted. Your other configurations stay. This cannot be undone.",
+      confirmText: "Delete",
+    });
+    if (!ok) return;
+    setConfigResult(null);
     try {
-      await invoke("ol_delete_config", { id });
+      await invoke("ol_delete_config", { id: config.id });
+      setConfigResult({ ok: true, text: `The configuration "${config.name}" is deleted.` });
       loadSavedConfigs();
-    } catch (e) {
-      setError(String(e));
+    } catch (err) {
+      const reason = describeThrown(err, "the runner gave no reason");
+      setConfigResult({
+        ok: false,
+        text: `The configuration "${config.name}" was not deleted: ${reason}`,
+      });
     }
   };
 
   const handleOverwrite = async (config: SavedOlConfig) => {
+    const ok = await confirmAction({
+      title: `Overwrite the configuration "${config.name}"?`,
+      message:
+        "Its saved settings are replaced by the ones in the form now. This cannot be undone.",
+      confirmText: "Overwrite",
+    });
+    if (!ok) return;
+    setConfigResult(null);
     try {
       await invoke("ol_update_config", {
         id: config.id,
         request: { name: null, description: null, is_favorite: null, config_json: getFormState() },
       });
+      setConfigResult({ ok: true, text: `The configuration "${config.name}" is overwritten.` });
       loadSavedConfigs();
-    } catch (e) {
-      setError(String(e));
+    } catch (err) {
+      const reason = describeThrown(err, "the runner gave no reason");
+      setConfigResult({
+        ok: false,
+        text: `The configuration "${config.name}" was not overwritten: ${reason}`,
+      });
     }
   };
 
@@ -739,6 +768,7 @@ export function OrchestrationLoopPanel() {
                     {savedConfigs.length} configs
                   </span>
                 </div>
+                <ActionResultLine result={configResult} className="px-3 py-1.5 text-xs" />
                 {savedConfigs.length === 0 ? (
                   <div className="px-3 py-3 text-xs text-muted-foreground text-center">
                     No saved configurations yet
@@ -783,7 +813,7 @@ export function OrchestrationLoopPanel() {
                           <Save className="w-3 h-3" />
                         </button>
                         <button
-                          onClick={() => handleDeleteConfig(cfg.id)}
+                          onClick={() => handleDeleteConfig(cfg)}
                           className="shrink-0 opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-red-400"
                           title="Delete"
                         >
