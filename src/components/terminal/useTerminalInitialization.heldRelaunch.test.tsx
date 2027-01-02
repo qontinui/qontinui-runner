@@ -128,6 +128,7 @@ vi.mock("@tauri-apps/api/window", () => ({
 }));
 
 import { ToastProvider } from "@/contexts/ToastContext";
+import { RestoreBook } from "./restoreBook";
 import { useTerminalInitialization } from "./useTerminalInitialization";
 import { useTerminalManager } from "./useTerminalManager";
 import served from "../../../src-tauri/tests/fixtures/cli_screens/served_profiles.json";
@@ -163,6 +164,7 @@ const PERSISTENCE = {
   getSavedOutput: () => [],
   keepWithheldOutput: NOOP,
   dropWithheldOutput: NOOP,
+  getOutputFilesOfOtherPages: () => [],
   getSavedLayout: () => null,
   clearSavedLayout: NOOP,
   saveSessionLayout: NOOP,
@@ -184,7 +186,9 @@ function Page() {
   const first = useTerminalManager(PAGE);
   const second = useTerminalManager(OTHER_PAGE);
   const m = active === PAGE ? first : second;
+  const [restoreBook] = useState(() => new RestoreBook());
   const init = useTerminalInitialization({
+    restoreBook,
     pageId: active,
     authenticated: true,
     tabs: m.tabs,

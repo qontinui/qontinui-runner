@@ -1,4 +1,4 @@
-import { useEffect, useRef, useCallback, useState } from "react";
+import { useEffect, useRef, useCallback, useSyncExternalStore } from "react";
 import { refreshCoordDrainState, subscribeCoordDrainState } from "@/hooks/useCoordDrainState";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -35,6 +35,9 @@ import { loadKnownPageIds, readPinnedPageId } from "./useTerminalPages";
 import { getPageBindings, type PageBindings } from "@/lib/pageBindings";
 import { fetchLiveClaudeSessionIds, type LiveSessionIds } from "./liveClaudeSessions";
 import { runClaimedRestoreResume } from "./resumeGate";
+import { readBracketedPasteMode } from "./bracketedPasteById";
+import type { RestoreBook } from "./restoreBook";
+import { leaveSavedScreen } from "./savedScreen";
 import { createLogger } from "@/lib/logger";
 import type { SpawnSource } from "./spawnSource";
 import {
@@ -554,7 +557,7 @@ export class RerunTimers {
 export interface RestoreRerunWiring {
   queue: RestoreRerunQueue;
   timers: RerunTimers;
-  /** Put `pageId` into the hook's `drainDeferredPages`: its next run MERGES. */
+  /** Put `pageId` into the book's `drainDeferredPages`: its next run MERGES. */
   markMerging: (pageId: string) => void;
   /** Re-run `pageId`'s restore; `merge` marks it a merging re-run. */
   trigger: (pageId: string, merge: boolean) => void;
@@ -1846,6 +1849,8 @@ export function isWorkerRecord(rec: Pick<TerminalSessionRecord, "taskRunId">): b
 }
 
 interface UseTerminalInitializationParams {
+  /** What this window knows of its pages' restores (`useRestoreBook`). */
+  restoreBook: RestoreBook;
   /** Which terminal page this restore runs for ("default" when unset). */
   pageId: string;
   /**
@@ -1949,6 +1954,8 @@ interface UseTerminalInitializationParams {
     /** Keep the withheld sessions' output named until {@link dropWithheldOutput}. */
     keepWithheldOutput: () => void;
     dropWithheldOutput: () => void;
+    /** The files that the other pages still need. */
+    getOutputFilesOfOtherPages: () => string[];
     clearSavedLayout: () => void;
     hasSavedLayout: () => boolean;
   };
@@ -1964,6 +1971,7 @@ interface UseTerminalInitializationParams {
 }
 
 export function useTerminalInitialization({
+  restoreBook,
   pageId,
   authenticated,
   tabs,
@@ -2018,23 +2026,11 @@ export function useTerminalInitialization({
   }, []);
 
   // Init / restore guards are keyed by pageId and the page's scope mount, NOT
-  // per hook mount. The single TerminalPage instance persists across
-  // terminal-page switches (no remount), so the convergence backstop
-  // (reconnect + durable-record restore + resume-drain) runs exactly ONCE per
-  // page scope — the first time it becomes active — and again only when the
-  // page's scope is remounted (see `claimInitForPage`).
-  const didInitPages = useRef<Map<string, unknown>>(new Map());
-  // The page scope each page's newest run was claimed for. Unlike
-  // `didInitPages`, a release (drain lift, re-activation, re-run trigger) never
-  // deletes it, so it always names the LIVE scope: a run whose scope is no
-  // longer this one is stale (its scope unmounted and the page id was
-  // re-minted) and must not touch the page's restore state.
-  const liveScopes = useRef<Map<string, unknown>>(new Map());
-
-  // Orphan-record adoption is claimed by the FIRST page to restore after
-  // mount (one adopter per boot — two pages both adopting would double-restore
-  // the same orphan). See `recordBelongsToRestore`.
-  const didClaimOrphanAdoption = useRef(false);
+  // per hook mount, and live in `restoreBook`: opening a new page mounts this
+  // hook again. So the convergence backstop (reconnect + durable-record restore +
+  // resume-drain) runs exactly ONCE per page scope — the first time it becomes
+  // active — and again only when the page's scope is remounted (see
+  // `claimInitForPage`) or its claim was given back.
 
   // Gate for the debounced auto-save effect. The restore path recreates
   // plain shells and only *asynchronously* types `claude --resume <id>` /
@@ -2049,65 +2045,34 @@ export function useTerminalInitialization({
   //
   // Keyed per pageId (Phase 3): each page's restore drains independently, and
   // auto-save runs in the single page instance for whichever page is active.
-  const restoreCompletePages = useRef<Set<string>>(new Set());
+  const view = useSyncExternalStore(restoreBook.subscribe, restoreBook.getView);
+  const { completePages, rerun } = restoreBook;
 
   // Restore candidates NOT resumed because their account is unknown
-  // (`needs-account`), keyed by `claudeSessionId` so a page's re-run never
-  // lists one twice. Returned from the hook for the "Since restart" panel to
-  // offer an account chooser. See `applyNeedsAccountNote` for what happens to
-  // the registry row on each path.
-  const [needsAccountRecords, setNeedsAccountRecords] = useState<NeedsAccountRecord[]>([]);
+  // (`needs-account`) go to `view.needsAccount`, keyed by `claudeSessionId` so a
+  // page's re-run never lists one twice, for the "Since restart" panel to offer
+  // an account chooser. See `applyNeedsAccountNote` for what happens to the
+  // registry row on each path.
   const noteNeedsAccount = useCallback(
     (entry: NeedsAccountRecord, opts: { mark: boolean }) =>
-      applyNeedsAccountNote(entry, opts, { setRecords: setNeedsAccountRecords, invoke }),
-    [],
+      applyNeedsAccountNote(entry, opts, { setRecords: restoreBook.setNeedsAccount, invoke }),
+    [restoreBook],
   );
 
   // Coord device drain (plan `2026-09-13-drained-runner-never-reaches-idle`,
-  // Phase 3). A page whose restore the drain deferred KEEPS its claim in
-  // `didInitPages` until coord allows autonomous spawns again; the subscription
-  // below then releases it and bumps `drainResumeEpoch`, on which the init
-  // effect depends. The claim must not go back any earlier: the effect also
-  // depends on objects that are new at every render of the page's scope, so
-  // without a claim each render asked for the withheld restore again (coord
-  // finding 15993a82 measured it on a drained machine).
+  // Phase 3). A page whose restore the drain deferred KEEPS its claim until coord
+  // allows autonomous spawns again; the subscription below then releases it and
+  // bumps `view.epoch`, on which the init effect depends. The claim must not go
+  // back any earlier: the effect also depends on objects that are new at every
+  // render of the page's scope, so without a claim each render asked for the
+  // withheld restore again (coord finding 15993a82 measured it on a drained
+  // machine).
   //
   // The re-run is LAZY and PER PAGE: only the page this hook currently serves
   // (the active page) re-runs on the epoch bump. Every other deferred page had
   // its claim released too, so it restores the next time it becomes active —
   // nothing is lost, it simply waits for the operator to look.
-  //
-  // Pages whose restore the drain deferred, so their re-run merges into the
-  // tabs that exist by then instead of re-laying the page out.
-  const drainDeferredPages = useRef<Set<string>>(new Set());
-  // Pages whose last run was deferred by the drain: the ones whose claim the
-  // lift releases. Their next run does not close the trim hold until it knows it
-  // is not deferred again.
-  const deferredRetryPages = useRef<Set<string>>(new Set());
-  // How many snapshots have allowed autonomous spawns: a run compares it to see
-  // whether one came while it was asking.
-  const allowedSnapshots = useRef(0);
-  // Each page's newest restore run. A re-run can start before an earlier run's
-  // drain timer fires, and that timer must not release the hold the newer run
-  // still needs.
-  const newestRestoreRun = useRef<Map<string, number>>(new Map());
 
-  // The two page sets above, PUBLISHED as state for the "Since restart" strip
-  // (plan `2026-10-04-runner-session-roster-restore-picker`, Phase 4): it
-  // speaks only once every page holding a prior-ledger row has settled, which
-  // is this per-page completion — never the boot census latch, which runs
-  // before any restore. A new Set identity is published only when a page's
-  // status actually moves.
-  const [publishedCompletePages, setPublishedCompletePages] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-  const [publishedDeferredPages, setPublishedDeferredPages] = useState<ReadonlySet<string>>(
-    () => new Set(),
-  );
-  const publishRestorePages = useCallback(() => {
-    setPublishedCompletePages(new Set(restoreCompletePages.current));
-    setPublishedDeferredPages(new Set(drainDeferredPages.current));
-  }, []);
   // Live tabs, for the re-run's "already open" check (the init effect does not
   // re-run on every tab change, so it cannot close over `tabs`).
   const liveTabsRef = useRef(tabs);
@@ -2120,29 +2085,6 @@ export function useTerminalInitialization({
     liveTabsRef.current = tabs;
     pruneReleasedTerminalIds(releasedTerminalIds.current, tabs);
   }, [tabs]);
-  const [drainResumeEpoch, setDrainResumeEpoch] = useState(0);
-  // Sessions a restore refused as "live" BEFORE the PTY-holder boot sweep
-  // settled, which the sweep's settle then showed to be resumable (see
-  // `recheckRefusedAfterSweep`), per page, and the page runs in flight. A
-  // re-run triggered for them (the same epoch bump as a drain re-run)
-  // restores exactly these records — one run per page at a time.
-  // Sessions a run is creating a tab for right now.
-  const coldResumeGuard = useRef(new ColdResumeGuard());
-  // Re-run `forPage`'s restore: merging into its live tabs (`merge`, like a
-  // drain re-run), or — retrying an aborted first restore — as that restore.
-  const triggerRerun = useCallback((forPage: string, merge = true) => {
-    if (merge) drainDeferredPages.current.add(forPage);
-    didInitPages.current.delete(forPage);
-    setDrainResumeEpoch((n) => n + 1);
-  }, []);
-  // The re-run queue, an aborted restore's backoff retries (review V1) and
-  // how they trigger a re-run. Stable for the hook's lifetime.
-  const [rerun] = useState<RestoreRerunWiring>(() => ({
-    queue: new RestoreRerunQueue(),
-    timers: new RerunTimers(),
-    markMerging: (forPage) => drainDeferredPages.current.add(forPage),
-    trigger: triggerRerun,
-  }));
   // Active while mounted (re-armed on a StrictMode re-mount); unmounting
   // clears the timers and stops a run that ends later from scheduling one.
   useEffect(() => {
@@ -2179,13 +2121,12 @@ export function useTerminalInitialization({
     },
     [updateTab],
   );
-  // Released sessions whose relaunch is scheduled → the dead pane it
-  // replaces. The re-run closes the pane once the replacement tab exists, or
-  // banners it when it declines (review r2, N3).
-  const deadPaneFor = useRef<Map<string, string>>(new Map());
-  const rememberDeadPane = useCallback((sessionId: string, terminalId: string) => {
-    deadPaneFor.current.set(sessionId, terminalId);
-  }, []);
+  const rememberDeadPane = useCallback(
+    (sessionId: string, terminalId: string) => {
+      restoreBook.deadPaneFor.set(sessionId, terminalId);
+    },
+    [restoreBook],
+  );
   const relaunchReleased = useCallback(
     (payload: HolderSessionReleased, withheldReason?: RelaunchWithheldReason) => {
       releasedTerminalIds.current.add(payload.terminalId);
@@ -2252,71 +2193,63 @@ export function useTerminalInitialization({
   );
   // The lift, by LEVEL and not by change: whatever snapshot says that autonomous
   // spawns are allowed releases the deferred pages, so a lift that came between
-  // the deferral and this page's knowledge of it still counts. A page leaves
-  // `deferredRetryPages` when its next run begins and its claim is released only
-  // once, so each deferral leads to one re-run, however many snapshots follow.
+  // the deferral and this page's knowledge of it still counts.
   useEffect(
     () =>
       subscribeCoordDrainState((snapshot) => {
-        if (!snapshot.autonomousSpawnsAllowed) return;
-        allowedSnapshots.current++;
-        let released = false;
-        for (const page of deferredRetryPages.current) {
-          released = didInitPages.current.delete(page) || released;
-        }
-        if (released) setDrainResumeEpoch((n) => n + 1);
+        if (snapshot.autonomousSpawnsAllowed) restoreBook.noteSpawnsAllowed();
       }),
-    [],
+    [restoreBook],
   );
 
   // Selecting a page whose restore was broken off asks again at once, ahead of its
   // own retry. Above the restore effect, which then finds no claim.
   useEffect(() => {
-    if (rerun.queue.lastRunAborted(pageId)) didInitPages.current.delete(pageId);
-  }, [pageId, rerun]);
+    if (rerun.queue.lastRunAborted(pageId)) restoreBook.claims.delete(pageId);
+  }, [pageId, restoreBook, rerun]);
 
   useEffect(() => {
-    const priorScope = liveScopes.current.get(pageId);
-    if (!claimInitForPage(didInitPages.current, pageId, setInitialized)) return;
+    const priorScope = restoreBook.liveScopes.get(pageId);
+    if (!claimInitForPage(restoreBook.claims, pageId, setInitialized)) return;
     const initPageId = pageId;
     const runScope = setInitialized;
     const isReusedId = priorScope !== undefined && priorScope !== runScope;
     if (isReusedId) {
       // A reused page id with a NEW scope (see `claimInitForPage`): what the
       // dead scope left keyed by this page id must not leak into the new
-      // scope's first restore. Left in place, `restoreCompletePages` would
+      // scope's first restore. Left in place, `completePages` would
       // open its auto-save gate before its tabs are bound, a pending recheck
       // would narrow it to a recheck-only run, and a drain deferral would turn
       // it into a merging retry.
-      restoreCompletePages.current.delete(initPageId);
-      drainDeferredPages.current.delete(initPageId);
-      deferredRetryPages.current.delete(initPageId);
+      completePages.delete(initPageId);
+      restoreBook.drainDeferredPages.delete(initPageId);
+      restoreBook.deferredRetryPages.delete(initPageId);
       rerun.timers.cancel(initPageId);
       rerun.queue.forget(initPageId);
     }
-    liveScopes.current.set(initPageId, runScope);
-    const isLiveRun = () => liveScopes.current.get(initPageId) === runScope;
+    restoreBook.liveScopes.set(initPageId, runScope);
+    const isLiveRun = () => restoreBook.liveScopes.get(initPageId) === runScope;
     // A re-run after a drain deferral merges with what the operator opened
     // meanwhile (see `drainDeferredPages`). Its auto-save gate is closed for the
     // duration of the restore, exactly like a first restore, and reopened by the
     // same finally / drain timer.
-    const isDrainRerun = drainDeferredPages.current.delete(initPageId);
-    if (isDrainRerun) restoreCompletePages.current.delete(initPageId);
+    const isDrainRerun = restoreBook.drainDeferredPages.delete(initPageId);
+    if (isDrainRerun) completePages.delete(initPageId);
     // The page's auto-trim waits for this run exactly as auto-save does: both
     // are released together by `openRestoreGate`. The setter is the page's
     // own (captured with this run), so a drain timer firing after a page
     // switch still releases the right page.
     const setRestoreSettled = zoneLayout.setRestoreSettled;
-    const retryingDeferral = deferredRetryPages.current.delete(initPageId);
-    const allowedBefore = allowedSnapshots.current;
+    const retryingDeferral = restoreBook.deferredRetryPages.delete(initPageId);
+    const allowedBefore = restoreBook.allowedSnapshots;
     if (!retryingDeferral) setRestoreSettled(false);
-    const thisRun = (newestRestoreRun.current.get(initPageId) ?? 0) + 1;
-    newestRestoreRun.current.set(initPageId, thisRun);
+    const thisRun = (restoreBook.newestRun.get(initPageId) ?? 0) + 1;
+    restoreBook.newestRun.set(initPageId, thisRun);
     const openRestoreGate = () => {
       // A stale run must not mark the page complete under its new scope.
       if (!isLiveRun()) return;
-      restoreCompletePages.current.add(initPageId);
-      if (newestRestoreRun.current.get(initPageId) === thisRun) setRestoreSettled(true);
+      completePages.add(initPageId);
+      if (restoreBook.newestRun.get(initPageId) === thisRun) setRestoreSettled(true);
     };
     // What a merging run may place into: its own page's grid as it is now. The
     // captured `zoneLayout` is the page's own, so this holds through a page
@@ -2383,8 +2316,8 @@ export function useTerminalInitialization({
     }, INIT_WATCHDOG_MS);
 
     (async () => {
-      // A drain re-run, or a reused page id, moved this page out of both sets above.
-      if (isDrainRerun || isReusedId) publishRestorePages();
+      // A drain re-run, or a reused page id, moved this page out of both published sets.
+      if (isDrainRerun || isReusedId) restoreBook.publishPages();
       // True once a deferred resume/scrollback drain timer is scheduled. When
       // set, that timer owns flipping the per-page restore-complete gate (after
       // it issues the resume commands); the `finally` below only opens the gate
@@ -2442,10 +2375,10 @@ export function useTerminalInitialization({
         const heldRelaunches = splitHeldRelaunches(
           reconnectDecision.held,
           recheckOnly,
-          deadPaneFor.current,
+          restoreBook.deadPaneFor,
         );
         for (const [sessionId, terminalId] of heldRelaunches.replace) {
-          deadPaneFor.current.set(sessionId, terminalId);
+          restoreBook.deadPaneFor.set(sessionId, terminalId);
         }
         if (!recheckOnly) toRelaunch = new Set(heldRelaunches.replace.keys());
         // Dead panes that neither show their session nor keep their zone. The
@@ -2459,8 +2392,7 @@ export function useTerminalInitialization({
         //    which Claude sessions exist and their zones. The localStorage
         //    snapshot is demoted to cosmetics only (layout / labels / notes /
         //    pins / focusedZone / scrollback) — matched by zoneIndex.
-        const adoptOrphans = !didClaimOrphanAdoption.current;
-        didClaimOrphanAdoption.current = true;
+        const adoptOrphans = restoreBook.claimOrphans();
         const restoreSet = await fetchRestoreSet(pageId, {
           knownPageIds: loadKnownPageIds(),
           adoptOrphans,
@@ -2473,22 +2405,22 @@ export function useTerminalInitialization({
           // auto-save gate is OPENED (by the finally below): a drain can last
           // hours, and terminals the operator opens meanwhile must persist. The
           // page keeps its claim until the lift releases it (see
-          // `drainResumeEpoch`); its next run then merges instead of re-laying
+          // `view.epoch`); its next run then merges instead of re-laying
           // the page out.
           restoreDeferred = true;
           if (isLiveRun()) {
-            deferredRetryPages.current.add(initPageId);
-            drainDeferredPages.current.add(initPageId);
+            restoreBook.deferredRetryPages.add(initPageId);
+            restoreBook.drainDeferredPages.add(initPageId);
             sessionPersistence.keepWithheldOutput();
             // A lift that was published while this run was in flight found
             // nothing to release. A run that a lift itself started looks only
             // when another one came meanwhile: if the two answers ever
             // disagreed, this would otherwise go round without a pause.
-            if (!retryingDeferral || allowedSnapshots.current !== allowedBefore) {
+            if (!retryingDeferral || restoreBook.allowedSnapshots !== allowedBefore) {
               void refreshCoordDrainState();
             }
           }
-          if (adoptOrphans) didClaimOrphanAdoption.current = false;
+          if (adoptOrphans) restoreBook.releaseOrphans();
           console.warn(
             `[TerminalPage] restore for page "${initPageId}" deferred by the coord device ` +
               `drain or dispatch role: ${restoreSet.deferredByDrain} — it re-runs when ` +
@@ -2705,7 +2637,7 @@ export function useTerminalInitialization({
           // counts the records still ahead, this one included — an upper bound,
           // since reconnected and live records ahead will be skipped.
           // Another run in flight is already creating this session's tab.
-          if (!coldResumeGuard.current.tryClaim(rec.claudeSessionId)) continue;
+          if (!restoreBook.coldResumes.tryClaim(rec.claudeSessionId)) continue;
           coldClaims.push(rec.claudeSessionId);
           const tabName = restoreTabName(rec);
           const tabId = await createTerminal(tabName, rec.workingDir, undefined, {
@@ -2771,9 +2703,9 @@ export function useTerminalInitialization({
           rememberSessionId(tabId, rec.claudeSessionId, typedDir);
           // A lost holder's dead pane is closed only NOW, once its replacement
           // exists and holds its zone (review r2, N3).
-          const deadPane = deadPaneFor.current.get(rec.claudeSessionId);
+          const deadPane = restoreBook.deadPaneFor.get(rec.claudeSessionId);
           if (deadPane !== undefined && deadPane !== tabId && replacesDeadPane(restoreAction)) {
-            deadPaneFor.current.delete(rec.claudeSessionId);
+            restoreBook.deadPaneFor.delete(rec.claudeSessionId);
             deadPaneActions.current.closeDeadPane(deadPane);
           }
 
@@ -2929,7 +2861,8 @@ export function useTerminalInitialization({
                         const decoded = new TextDecoder().decode(
                           Uint8Array.from(raw, (c) => c.charCodeAt(0)),
                         );
-                        handle.writeToDisplay(decoded);
+                        const paste = await readBracketedPasteMode(restore.tabId).catch(() => true);
+                        handle.writeToDisplay(decoded + leaveSavedScreen(paste));
                       }
                     }
                   } catch (err) {
@@ -3016,7 +2949,9 @@ export function useTerminalInitialization({
               if (isLiveRun()) {
                 sessionPersistence.dropWithheldOutput();
                 try {
-                  await invoke("terminal_cleanup_scrollback");
+                  await invoke("terminal_cleanup_scrollback", {
+                    keep: sessionPersistence.getOutputFilesOfOtherPages(),
+                  });
                 } catch (err) {
                   console.warn("[TerminalPage] Failed to cleanup scrollback files:", err);
                 }
@@ -3027,7 +2962,7 @@ export function useTerminalInitialization({
               // Restored tabs now carry their claudeSessionId / scrollback —
               // safe to let the debounced auto-save persist this page's layout.
               openRestoreGate();
-              publishRestorePages();
+              restoreBook.publishPages();
             }
           }, 1500);
         } else if (isLiveRun()) {
@@ -3060,7 +2995,7 @@ export function useTerminalInitialization({
           openRestoreGate();
         }
         // Publishes the deferral too (set before the early return above).
-        publishRestorePages();
+        restoreBook.publishPages();
         // ALWAYS leave the loading state, even if restore threw. `initialized`
         // gates the whole page behind a "Loading terminals..." spinner, and the
         // once-per-pageId guard above has already consumed `initPageId` — so a
@@ -3077,7 +3012,7 @@ export function useTerminalInitialization({
           declineLeftoverDeadPanes(
             toRelaunch,
             createdThisRun,
-            deadPaneFor.current,
+            restoreBook.deadPaneFor,
             initPageId,
             deadPaneActions.current.markWithheld,
           );
@@ -3101,7 +3036,7 @@ export function useTerminalInitialization({
             if (isLiveRun()) scheduleRecheckRerun(initPageId, resumable);
           });
         }
-        for (const id of coldClaims) coldResumeGuard.current.release(id);
+        for (const id of coldClaims) restoreBook.coldResumes.release(id);
         // Re-runs scheduled while this run was in flight: one, now — or,
         // after an abort, one after a delay.
         // A stale run's queue state was forgotten when the page's new scope
@@ -3118,7 +3053,9 @@ export function useTerminalInitialization({
     })();
   }, [
     pageId,
-    drainResumeEpoch,
+    view.epoch,
+    restoreBook,
+    completePages,
     scheduleRecheckRerun,
     rerun,
     reconnectToExistingSessions,
@@ -3132,11 +3069,10 @@ export function useTerminalInitialization({
     updateTab,
     terminalRefs,
     noteNeedsAccount,
-    publishRestorePages,
   ]);
 
   // Auto-save session layout for persistence across app restarts
-  const restoreComplete = publishedCompletePages.has(pageId);
+  const restoreComplete = view.completePages.has(pageId);
   useEffect(() => {
     if (tabs.length === 0) return;
     // Suppress auto-save until THIS page's restore has fully completed.
@@ -3145,7 +3081,7 @@ export function useTerminalInitialization({
     // layout. The gate's opening runs this effect again (`restoreComplete`), so
     // a page where nothing changes after its restore is saved too. The ref is
     // ahead of it when a run has just closed the gate.
-    if (!restoreComplete || !restoreCompletePages.current.has(pageId)) return;
+    if (!restoreComplete || !completePages.has(pageId)) return;
     const save = () =>
       sessionPersistence.saveSessionLayout({
         layoutId: layoutState.layoutId,
@@ -3163,6 +3099,7 @@ export function useTerminalInitialization({
     return () => clearInterval(again);
   }, [
     restoreComplete,
+    completePages,
     pageId,
     tabs,
     layoutState.assignments,
@@ -3218,7 +3155,7 @@ export function useTerminalInitialization({
     if (terminalTabs.length === 0) return;
     // Until the restore is done, the saved layout may still name the last window's files,
     // and no terminal shows that output yet.
-    const restoring = !restoreCompletePages.current.has(pageId);
+    const restoring = !completePages.has(pageId);
 
     try {
       const pathMap = await sessionPersistence.saveScrollbackBuffers(terminalTabs);
@@ -3227,7 +3164,7 @@ export function useTerminalInitialization({
     } catch (err) {
       console.warn("[TerminalPage] Failed to save scrollback on close:", err);
     }
-  }, [pageId, sessionPersistence]);
+  }, [pageId, completePages, sessionPersistence]);
 
   // One listener for the whole mount, which asks for the page on screen only when the
   // window closes. Registering takes a round trip, so a clean-up can come first: then the
@@ -3257,16 +3194,16 @@ export function useTerminalInitialization({
      * (`needs-account`), each with why. The record is left in the registry;
      * resume it under an operator-chosen account.
      */
-    needsAccountRecords,
+    needsAccountRecords: view.needsAccount,
     /**
      * Pages whose boot restore has fully drained (resume commands issued). A
      * page restores lazily, the first time it is opened. A drain-DEFERRED page
      * is in here too (its auto-save gate opened) — read it together with
      * {@link restoreDeferredPages}.
      */
-    restoreCompletePages: publishedCompletePages,
+    restoreCompletePages: view.completePages,
     /** Pages whose restore the coord device drain deferred; they re-run when it lifts. */
-    restoreDeferredPages: publishedDeferredPages,
+    restoreDeferredPages: view.deferredPages,
     /** Show why a lost holder's session was not relaunched (plan 2026-09-12, Phase 6). */
     resumeWithheld,
   };

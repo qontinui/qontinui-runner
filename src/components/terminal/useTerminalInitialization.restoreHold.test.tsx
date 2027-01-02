@@ -67,6 +67,7 @@ vi.mock("@tauri-apps/api/window", () => ({
 import { instanceStorage } from "@/lib/instance-storage";
 import { useZoneLayout, zoneLayoutStorageKey } from "./useZoneLayout";
 import { useZoneLabelsAndTags } from "./useZoneLabelsAndTags";
+import { RestoreBook } from "./restoreBook";
 import { useTerminalInitialization } from "./useTerminalInitialization";
 
 const PAGE = "hold-test";
@@ -85,6 +86,7 @@ const PERSISTENCE = {
   getSavedOutput: () => [],
   keepWithheldOutput: NOOP,
   dropWithheldOutput: NOOP,
+  getOutputFilesOfOtherPages: () => [],
   getSavedLayout: () => null,
   clearSavedLayout: NOOP,
   saveSessionLayout: NOOP,
@@ -118,7 +120,9 @@ const reconnect = async () => {
 };
 
 function Page({ value, pageId = PAGE }: { value: ScopeValue; pageId?: string }) {
+  const [restoreBook] = useState(() => new RestoreBook());
   useTerminalInitialization({
+    restoreBook,
     pageId,
     authenticated: true,
     tabs: value.tabs,

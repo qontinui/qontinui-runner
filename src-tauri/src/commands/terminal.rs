@@ -1619,12 +1619,15 @@ pub fn terminal_get_saved_scrollback(file_path: String) -> Result<CommandRespons
     })
 }
 
-/// Delete all saved scrollback files from disk.
+/// Delete the saved scrollback files that no page needs any more.
 ///
-/// Called after successful session restore to clean up stale scrollback data.
+/// Called when a page's sessions are back with their output. `keep` names the files that
+/// the other pages still wait for. A file that this runner has written itself is for its
+/// next start and stays as well, named by a page or not yet.
 #[tauri::command]
 pub fn terminal_cleanup_scrollback(
     app_handle: tauri::AppHandle,
+    keep: Vec<String>,
 ) -> Result<CommandResponse, String> {
     let scrollback_dir = qontinui_runner_lib::instance_env::runner_app_data_dir()
         .ok_or_else(|| {
@@ -1642,33 +1645,58 @@ pub fn terminal_cleanup_scrollback(
         });
     }
 
-    let mut deleted = 0u32;
-    match std::fs::read_dir(&scrollback_dir) {
-        Ok(entries) => {
-            for entry in entries.flatten() {
-                if let Err(e) = std::fs::remove_file(entry.path()) {
-                    warn!(
-                        path = %entry.path().display(),
-                        error = %e,
-                        "Failed to delete scrollback file"
-                    );
-                } else {
-                    deleted += 1;
-                }
-            }
-        }
-        Err(e) => {
-            warn!(error = %e, "Failed to read scrollback directory");
-        }
-    }
-
-    info!(deleted = deleted, "Cleaned up terminal scrollback files");
+    let boot = std::time::UNIX_EPOCH
+        + std::time::Duration::from_millis(
+            crate::session::session_ledger::process_boot_ms().max(0) as u64,
+        );
+    let deleted = remove_saved_scrollback(&scrollback_dir, &keep, boot);
+    info!(deleted, "Cleaned up terminal scrollback files");
 
     Ok(CommandResponse {
         success: true,
         message: None,
         data: Some(serde_json::json!({ "deleted": deleted })),
     })
+}
+
+/// Delete what was written to `dir` before `boot`, except the files named in `keep`. They
+/// are compared by file name: each one is called after its terminal.
+fn remove_saved_scrollback(
+    dir: &std::path::Path,
+    keep: &[String],
+    boot: std::time::SystemTime,
+) -> u32 {
+    let keep: std::collections::HashSet<_> = keep
+        .iter()
+        .filter_map(|path| std::path::Path::new(path).file_name())
+        .collect();
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            warn!(error = %e, "Failed to read scrollback directory");
+            return 0;
+        }
+    };
+    let mut deleted = 0;
+    for entry in entries.flatten() {
+        // A file whose age cannot be read may be a new one.
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|written| written < boot);
+        if !old || keep.contains(entry.file_name().as_os_str()) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => deleted += 1,
+            Err(e) => warn!(
+                path = %entry.path().display(),
+                error = %e,
+                "Failed to delete scrollback file"
+            ),
+        }
+    }
+    deleted
 }
 
 /// Collect session metadata across terminal pages for AI analysis.
@@ -5957,6 +5985,36 @@ mod tests {
             !offered.iter().any(|id| id == "disk-only-sess"),
             "a registry-absent transcript on disk must never become a restore candidate"
         );
+    }
+
+    /// One page is restored. The output of another page's sessions stays, and so does what
+    /// this runner has saved for its own next start.
+    #[test]
+    fn cleaning_up_saved_scrollback_leaves_what_is_still_needed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let boot = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let save = |name: &str, written: std::time::SystemTime| {
+            let file = std::fs::File::create(dir.path().join(name)).expect("file");
+            file.set_modified(written).expect("mtime");
+        };
+        let before = boot - std::time::Duration::from_secs(60);
+        save("restored.bin", before);
+        save("finished.bin", before);
+        save("other-page.bin", before);
+        save(
+            "closed-just-now.bin",
+            boot + std::time::Duration::from_secs(1),
+        );
+
+        let keep = [dir.path().join("other-page.bin").display().to_string()];
+        assert_eq!(remove_saved_scrollback(dir.path(), &keep, boot), 2);
+
+        let mut left: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("dir")
+            .map(|e| e.expect("entry").file_name().into_string().expect("name"))
+            .collect();
+        left.sort();
+        assert_eq!(left, ["closed-just-now.bin", "other-page.bin"]);
     }
 
     /// With NO probe attached every read is UNKNOWN, so a standalone store can

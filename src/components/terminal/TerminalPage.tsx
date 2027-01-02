@@ -101,6 +101,7 @@ import { useZoneViewFacts } from "./useZoneViewFacts";
 import { useLiveRef } from "./useLiveRef";
 import { useWindowAssignments } from "./contexts/WindowAssignmentsContext";
 import { useTerminalInitialization, runVerifiedResume } from "./useTerminalInitialization";
+import { useRestoreBook } from "./restoreBook";
 import { SessionFailureBanner } from "./SessionFailureBanner";
 import { RelaunchWithheldNote } from "./RelaunchWithheldNote";
 import { RestoreTerminalOnlyNote } from "./RestoreTerminalOnlyNote";
@@ -1149,6 +1150,7 @@ function TerminalPageInner({
 
   const { needsAccountRecords, restoreCompletePages, restoreDeferredPages, resumeWithheld } =
     useTerminalInitialization({
+      restoreBook: useRestoreBook(),
       pageId,
       authenticated: authStatus?.authenticated,
       tabs,

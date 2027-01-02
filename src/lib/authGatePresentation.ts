@@ -5,7 +5,7 @@
  * The failure mode this encodes against: the gate surfaces used to render as
  * early returns ABOVE `<TerminalPage>`, so ANY auth state change (including a
  * transient probe blip) unmounted the whole terminal tree. The restore guard
- * (`didInitPages`, a useRef inside `useTerminalInitialization`) died with the
+ * (`claims` in `RestoreBook`, held by `TerminalSessionProvider`) died with the
  * tree, letting the next mount re-run restore and type `claude --resume` over
  * still-alive sessions. #849/#850 stopped the known transient flips; this
  * makes EVERY trigger structurally harmless:
