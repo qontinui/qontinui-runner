@@ -18,14 +18,15 @@ export interface WindowClockReading {
 }
 
 /**
- * A command that has not been answered for this long is sent once more, so that
- * a single lost answer does not read as a page without answers for ever.
+ * While no answer comes, the command is sent again this often, so that lost
+ * answers do not read as a page without answers for ever.
  */
 const ASK_AGAIN_MS = 60_000;
 
 interface Wait {
   since: number;
-  askedAgain: boolean;
+  /** When it was last asked. */
+  askedAt: number;
 }
 
 /** The open questions. An answer counts only for the object it was asked with. */
@@ -44,7 +45,8 @@ function askForFrame(): void {
     return;
   }
   if (frame) return;
-  const asked: Wait = { since: performance.now(), askedAgain: false };
+  const now = performance.now();
+  const asked: Wait = { since: now, askedAt: now };
   frame = asked;
   // The first callback runs before its frame is painted, the second after.
   requestAnimationFrame(() =>
@@ -56,9 +58,9 @@ function askForFrame(): void {
 
 function askForAnswer(): void {
   const now = performance.now();
-  if (answer && (answer.askedAgain || now - answer.since <= ASK_AGAIN_MS)) return;
-  const asked: Wait = answer ?? { since: now, askedAgain: false };
-  asked.askedAgain = answer !== null;
+  if (answer && now - answer.askedAt <= ASK_AGAIN_MS) return;
+  const asked: Wait = answer ?? { since: now, askedAt: now };
+  asked.askedAt = now;
   answer = asked;
   const answered = () => {
     if (answer === asked) answer = null;

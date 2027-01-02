@@ -99,7 +99,7 @@ describe("the wait for a frame", () => {
 });
 
 describe("the wait for an answer", () => {
-  it("grows while the command is not answered, and asks once more after a minute", async () => {
+  it("grows while the command is not answered, and asks again every minute", async () => {
     invoke.mockReturnValue(new Promise(() => {}));
     await openPage();
     await tick(20);
@@ -108,8 +108,20 @@ describe("the wait for an answer", () => {
     await tick();
     expect(invoke).toHaveBeenCalledTimes(2);
     await tick(60);
-    expect(invoke).toHaveBeenCalledTimes(2);
+    expect(invoke).toHaveBeenCalledTimes(4);
     expect(sent("answerWaitMs").at(-1)).toBe("243000");
+  });
+
+  it("ends although two answers were lost", async () => {
+    invoke
+      .mockReturnValueOnce(new Promise(() => {}))
+      .mockReturnValueOnce(new Promise(() => {}))
+      .mockResolvedValue(null);
+    await openPage();
+    await tick(42);
+    expect(sent("answerWaitMs").at(-1)).toBe("126000");
+    await tick();
+    expect(sent("answerWaitMs").at(-1)).toBe("0");
   });
 
   it.each([0, 1])("ends with an answer to either question (%i)", async (which) => {
