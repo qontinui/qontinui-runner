@@ -35,8 +35,7 @@ const SHOP: SavedProject = {
 
 function usePagesWithActivation() {
   const pages = useTerminalPages();
-  useProjectPageActivation(pages);
-  return pages;
+  return { ...pages, ...useProjectPageActivation(pages) };
 }
 
 async function activate(project: SavedProject) {
@@ -104,6 +103,9 @@ describe("opening a project", () => {
     await activate({ ...SHOP, terminalPageId: pageId });
     expect(invoke).toHaveBeenCalledWith("focus_runner_window", { label: "term-2" });
     expect(win.hook().activePageId).toBe(other);
+    expect(win.hook().openedElsewhere()).toBe(true);
+    await activate({ ...SHOP, id: "p-blog", path: "D:/work/blog" });
+    expect(win.hook().openedElsewhere()).toBe(false);
   });
 
   it("leaves the window alone when another window opened the project", async () => {

@@ -12,27 +12,19 @@
  * session names) — exactly what served policy `ux-priorities`
  * `no-widget-may-hide-identifying-text` forbids.
  *
- * `AdvisoryStackProvider` mounts ONE `position: fixed` container near the
- * app root; `AdvisorySlot` portals a banner's content into it from wherever
+ * `AdvisoryStackProvider` mounts ONE container in the app shell's `<main>`; `AdvisorySlot` portals a banner's content into it from wherever
  * that banner actually lives in the tree, so its users stay unaware of each
- * other while never sharing a corner unstacked. `fixed` rather than
- * `absolute`: the slots live in different positioned ancestors, and a
- * viewport anchor is the only one all of them agree on regardless of which
- * container they render from.
+ * other while never sharing a corner unstacked.
  *
  * A sixth banner, `DeconflictAdvisoryBanner`, joined as a #1683 follow-up —
  * it wasn't one of the five c91550f0 originally named, but it shares the
  * same top-right corner and the same failure mode, so it gets the same
  * guarantee.
  *
- * The container anchors at `top-20`, not `top-2`: unlike the `absolute`
- * positioning it replaced (which was relative to `App.tsx`'s `<main>`, itself
- * already offset below the always-rendered `StatusIndicator` bar), `fixed`
- * anchors to the viewport directly, so `top-2` would sit the stack inside —
- * not below — that bar. `StatusIndicator.tsx`'s own fixed error overlay in
- * the same corner already established `top-20` as this app's clearance
- * value for a viewport-anchored top-right element; this stack reuses it
- * rather than inventing a second one.
+ * It is `absolute` in `<main>`, not `fixed`: `<main>` begins below the status
+ * bar and the centred banners (`app/BannerStack`), so the stack moves down with
+ * it and never lies over either. `top-9` clears the terminal page tabs, the
+ * first row inside.
  *
  * `AdvisorySlot` degrades to an in-place render when no provider is mounted
  * above it (an isolated component test rendering a banner directly, with no
@@ -70,7 +62,7 @@ export function AdvisoryStackProvider({ children }: { children: ReactNode }) {
           setNode(el);
         }}
         data-ui-bridge-id="terminal.advisory-stack"
-        className="fixed top-20 right-2 z-30 flex flex-col items-end gap-2 pointer-events-none"
+        className="absolute top-9 right-2 z-30 flex flex-col items-end gap-2 pointer-events-none"
       />
     </AdvisoryStackContext.Provider>
   );

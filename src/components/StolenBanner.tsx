@@ -15,6 +15,8 @@
 import { useEffect, useState } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+import { AdvisorySlot } from "@/components/terminal/AdvisoryStack";
+
 interface StolenEvent {
   kind: string;
   resourceKey: string;
@@ -60,59 +62,61 @@ export function StolenBanner() {
   if (notices.length === 0) return null;
 
   return (
-    <div role="region" aria-label="Stolen claim notifications" style={containerStyle}>
-      {notices.map((n) => (
-        <div key={n.id} role="status" aria-live="polite" style={bannerStyle}>
-          <div style={{ flex: 1 }}>
-            <p style={titleStyle}>{n.lapsed ? "Claim lapsed" : "Claim stolen"}</p>
-            <p style={messageStyle}>
-              Your claim{" "}
-              <code style={codeStyle}>
-                {n.kind}:{n.resourceKey}
-              </code>{" "}
-              {n.lapsed ? (
-                "expired and is no longer held — nobody else has taken it"
-              ) : (
-                <>
-                  was revoked
-                  {n.currentHolder ? (
-                    <>
-                      {" "}
-                      by machine <code style={codeStyle}>{n.currentHolder.slice(0, 8)}</code>
-                    </>
-                  ) : null}
-                </>
-              )}
-              . Agent <code style={codeStyle}>{n.agentId.slice(0, 8)}</code> has been notified.
-            </p>
+    <AdvisorySlot>
+      <div role="region" aria-label="Stolen claim notifications" style={containerStyle}>
+        {notices.map((n) => (
+          <div key={n.id} role="status" aria-live="polite" style={bannerStyle}>
+            <div style={{ flex: 1 }}>
+              <p style={titleStyle}>{n.lapsed ? "Claim lapsed" : "Claim stolen"}</p>
+              <p style={messageStyle}>
+                Your claim{" "}
+                <code style={codeStyle}>
+                  {n.kind}:{n.resourceKey}
+                </code>{" "}
+                {n.lapsed ? (
+                  "expired and is no longer held — nobody else has taken it"
+                ) : (
+                  <>
+                    was revoked
+                    {n.currentHolder ? (
+                      <>
+                        {" "}
+                        by machine <code style={codeStyle}>{n.currentHolder.slice(0, 8)}</code>
+                      </>
+                    ) : null}
+                  </>
+                )}
+                . Agent <code style={codeStyle}>{n.agentId.slice(0, 8)}</code> has been notified.
+              </p>
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              <a
+                href="#/admin/agent-claims"
+                style={linkStyle}
+                onClick={(e) => {
+                  // Phase 5 wires this to the actual dashboard route. For
+                  // now: navigate via window.location.hash so the link
+                  // doesn't 404 in a standard router setup. If the user's
+                  // router doesn't have the route yet, this is harmless.
+                  e.preventDefault();
+                  window.location.hash = "#/admin/agent-claims";
+                }}
+              >
+                Open audit log
+              </a>
+              <button
+                type="button"
+                onClick={() => dismiss(n.id)}
+                style={dismissBtn}
+                aria-label="Dismiss"
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <a
-              href="#/admin/agent-claims"
-              style={linkStyle}
-              onClick={(e) => {
-                // Phase 5 wires this to the actual dashboard route. For
-                // now: navigate via window.location.hash so the link
-                // doesn't 404 in a standard router setup. If the user's
-                // router doesn't have the route yet, this is harmless.
-                e.preventDefault();
-                window.location.hash = "#/admin/agent-claims";
-              }}
-            >
-              Open audit log
-            </a>
-            <button
-              type="button"
-              onClick={() => dismiss(n.id)}
-              style={dismissBtn}
-              aria-label="Dismiss"
-            >
-              Dismiss
-            </button>
-          </div>
-        </div>
-      ))}
-    </div>
+        ))}
+      </div>
+    </AdvisorySlot>
   );
 }
 
@@ -122,10 +126,6 @@ export function StolenBanner() {
 // ─────────────────────────────────────────────────────────────────────────
 
 const containerStyle: React.CSSProperties = {
-  position: "fixed",
-  top: 56, // under the status bar
-  right: 16,
-  zIndex: 9998,
   display: "flex",
   flexDirection: "column",
   gap: 8,

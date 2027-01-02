@@ -12,6 +12,15 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+/** What each item registers with the UI Bridge, by id. */
+const bridged = vi.hoisted(() => new Map<string, () => void>());
+vi.mock("@qontinui/navigation", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  useNavigationItem: (item: { id: string }, onActivate: () => void) => {
+    bridged.set(item.id, onActivate);
+  },
+}));
+
 import { TAB_LIST, type MainTabId } from "@/components/app/tab-types";
 import { isSettingsTabId } from "@/components/settings/settings-tabs";
 import { buildMoreGroups } from "./navModel";
@@ -33,7 +42,7 @@ globalThis.ResizeObserver ??= class {
 
 let host: HTMLDivElement;
 let root: Root;
-const onTabChange = vi.fn<(tab: MainTabId) => void>();
+const onTabChange = vi.fn<NavigationSwitchViewProps["onTabChange"]>();
 const onProductModeChange = vi.fn();
 
 const DEFAULT_GROUPS = buildMoreGroups({ advanced: false, productMode: "ai" }, null);
@@ -104,7 +113,21 @@ describe("the two buttons", () => {
     expect(byId("nav:settings")!.textContent).toBe("Settings");
     act(() => byId("nav:terminal")!.click());
     act(() => byId("nav:settings")!.click());
-    expect(onTabChange.mock.calls).toEqual([["terminal"], ["settings"]]);
+    expect(onTabChange.mock.calls).toEqual([
+      ["terminal", "operator"],
+      ["settings", "operator"],
+    ]);
+  });
+
+  it("tell a registered UI Bridge action from the operator", () => {
+    render({ activeTab: "projects", moreGroups: DEFAULT_GROUPS });
+    openMore();
+    for (const id of ["terminal", "settings", "help"]) act(() => bridged.get(id)!());
+    expect(onTabChange.mock.calls).toEqual([
+      ["terminal", "automation"],
+      ["settings", "automation"],
+      ["help", "automation"],
+    ]);
   });
 
   it("leave an open Settings panel where it is", () => {
@@ -186,7 +209,7 @@ describe("the More button", () => {
     render({ moreGroups: DEFAULT_GROUPS });
     openMore();
     act(() => byId("nav:help")!.click());
-    expect(onTabChange.mock.calls).toEqual([["help"]]);
+    expect(onTabChange.mock.calls).toEqual([["help", "operator"]]);
     expect(document.querySelector('[role="menu"]')).toBeNull();
   });
 
@@ -212,17 +235,20 @@ describe("the More button", () => {
 });
 
 describe("selectTab", () => {
+  const onSelected = vi.fn<(tab: MainTabId) => void>();
+  beforeEach(() => onSelected.mockReset());
+
   it("refuses an id no tab answers to, and says so", () => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
-    selectTab("memory", onTabChange);
-    expect(onTabChange).not.toHaveBeenCalled();
+    selectTab("memory", onSelected);
+    expect(onSelected).not.toHaveBeenCalled();
     expect(error.mock.calls[0][0]).toContain('"memory"');
   });
 
   it("follows a legacy alias, and says so", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    selectTab("run-plan", onTabChange);
-    expect(onTabChange).toHaveBeenCalledWith("terminal");
+    selectTab("run-plan", onSelected);
+    expect(onSelected).toHaveBeenCalledWith("terminal");
     expect(warn).toHaveBeenCalledOnce();
   });
 });

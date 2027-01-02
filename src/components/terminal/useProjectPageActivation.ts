@@ -112,7 +112,8 @@ export interface ProjectPageActivationDeps {
 export function useProjectPageActivation({
   activePageId,
   ensureProjectPage,
-}: ProjectPageActivationDeps): void {
+}: ProjectPageActivationDeps): { openedElsewhere: () => boolean } {
+  const elsewhereRef = useRef(false);
   // `projectId → pageId` resolved during THIS session. See
   // `planProjectActivation` for why the in-memory hint is not enough.
   const sessionBindings = useRef<Map<string, string>>(new Map());
@@ -153,6 +154,7 @@ export function useProjectPageActivation({
       defaultWorkingDir: plan.projectRoot,
     });
     sessionBindings.current.set(plan.projectId, pageId);
+    elsewhereRef.current = detachedWindow !== null;
 
     if (shouldPersistBinding(plan, pageId)) {
       // Fire-and-forget: the binding is an optimization (it keeps the project
@@ -208,4 +210,8 @@ export function useProjectPageActivation({
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setPendingProfile(null);
   }, [activePageId, pendingProfile]);
+
+  /** Whether the last project opened has its page in another window. */
+  const openedElsewhere = useCallback(() => elsewhereRef.current, []);
+  return { openedElsewhere };
 }

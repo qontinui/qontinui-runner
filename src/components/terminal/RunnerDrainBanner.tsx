@@ -215,7 +215,7 @@ export function RunnerDrainBanner() {
   }
   return (
     <div
-      className="absolute top-2 left-1/2 -translate-x-1/2 z-30 w-max min-w-[min(440px,95%)] max-w-[95%] shadow-lg"
+      className="shrink-0 self-center my-2 w-max min-w-[min(440px,95%)] max-w-[95%] shadow-lg"
       data-ui-bridge-id="terminal.runner-drain-banner"
       data-drain-state={drainState}
     >

@@ -94,7 +94,7 @@ export function OsHealthBanner() {
   if (!bannerVisible || !payload) return null;
   return (
     <div
-      className="fixed top-14 left-1/2 -translate-x-1/2 z-40 w-[560px] max-w-[92%] shadow-lg"
+      className="w-[560px] max-w-full shadow-lg"
       data-ui-bridge-id="app.os-health-banner"
       data-os-health-verdict={payload.verdict}
     >

@@ -1,3 +1,4 @@
+export { AppShell } from "./AppShell";
 export { NavigationProvider, useNavigation } from "./NavigationContext";
 export { RunnerPageContext } from "./RunnerPageContext";
 export { TabContent } from "./TabContent";

@@ -458,14 +458,15 @@ export function useAppNavigation(): UseAppNavigationReturn {
       | Record<string, unknown>
       | undefined;
     if (g) {
-      g.navigateHandler = (url: string) => {
+      // Returns whether the window navigated: `false` for a path that names no
+      // tab, and in a window bound to one terminal page.
+      g.navigateHandler = (url: string): boolean => {
         // Strip leading slash and any query/hash
         const raw = url.startsWith("/") ? url.slice(1) : url;
         const path = raw.split(/[?#]/)[0];
         const tabId = PAGE_TO_TAB[path];
         if (tabId) {
-          navigateAndPersist(tabId);
-          return;
+          return navigateAndPersist(tabId);
         }
         // Fall back: the path may itself be a tab id (or a legacy alias for
         // one). Resolve it — never cast. An unknown path (e.g. "page-zzz")
@@ -474,9 +475,9 @@ export function useAppNavigation(): UseAppNavigationReturn {
         const direct = resolveExternalTabId(path);
         if (!direct) {
           console.warn(`[useAppNavigation] navigateHandler: no tab for path "${url}" — ignoring`);
-          return;
+          return false;
         }
-        navigateAndPersist(direct);
+        return navigateAndPersist(direct);
       };
     }
     return () => {

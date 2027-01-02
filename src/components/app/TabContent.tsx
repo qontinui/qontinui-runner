@@ -152,9 +152,7 @@ const ProjectExplainerPage = lazy(() =>
     default: m.ProjectExplainerPage,
   })),
 );
-const ProjectsPage = lazy(() =>
-  import("../projects").then((m) => ({ default: m.ProjectsPage })),
-);
+const ProjectsPage = lazy(() => import("../projects").then((m) => ({ default: m.ProjectsPage })));
 
 /** Register the active page with UI Bridge for AI discoverability */
 function PageRegistration({
@@ -320,6 +318,8 @@ function LogsPanel({
 export interface TabContentProps {
   activeTab: MainTabId;
   setActiveTab: (tab: MainTabId) => void;
+  /** Show the Terminal on the project the operator just opened. */
+  onProjectOpened: () => void;
   /**
    * Only the identity-stable log ACTIONS are threaded through. The reactive
    * slices (`logs`, `imageLogs`, `aiOutputLogs`, their counts and the level
@@ -357,6 +357,7 @@ export interface TabContentProps {
 export function TabContent({
   activeTab,
   setActiveTab,
+  onProjectOpened,
   addLog,
   uiState,
   modalState,
@@ -466,7 +467,7 @@ export function TabContent({
             description="What you're building, and what state each project is in"
           />
           <Suspense fallback={<LazyFallback />}>
-            <ProjectsPage onNavigateToTerminal={() => setActiveTab("terminal")} />
+            <ProjectsPage onNavigateToTerminal={onProjectOpened} />
           </Suspense>
         </div>
       );

@@ -31,8 +31,8 @@
  *
  * Styling reuses the vocabulary already in `components/app/AppToasts.tsx` and
  * the canary-rollback banner in `App.tsx` (`rounded-lg border shadow-lg bg-card`
- * + `destructive` / `muted-foreground` tokens, `z-toast` from `index.css`'s
- * layer scale) rather than introducing a surface of its own. It sits top-centre
+ * + `destructive` / `muted-foreground` tokens) rather than introducing a
+ * surface of its own. It sits in the top-centre banner stack (`BannerStack`)
  * because the bottom-right corner is already the ordinary toast stack
  * (`ToastContainer`, `AppToasts`, the canary alerts) and neither of these two
  * notices should queue behind a routine one.
@@ -84,7 +84,7 @@ export function RendererMemoryWatchdogNotices({ showToast }: RendererMemoryWatch
 
   return (
     <div
-      className="fixed top-14 left-1/2 -translate-x-1/2 z-toast flex flex-col gap-2 w-full max-w-xl px-4 pointer-events-none"
+      className="flex flex-col gap-2 w-full max-w-xl"
       data-ui-bridge-id="renderer-watchdog.notices"
     >
       {/* §6 Q3 — persistent, non-dismissible, and above the countdown because
@@ -93,7 +93,7 @@ export function RendererMemoryWatchdogNotices({ showToast }: RendererMemoryWatch
         <div
           role="alert"
           aria-live="assertive"
-          className="pointer-events-auto flex items-start gap-3 rounded-lg border border-destructive/60 bg-card p-4 shadow-lg"
+          className="flex items-start gap-3 rounded-lg border border-destructive/60 bg-card p-4 shadow-lg"
           data-ui-bridge-id="renderer-watchdog.storm-banner"
         >
           <AlertTriangle className="size-4 shrink-0 mt-0.5 text-destructive" aria-hidden="true" />
@@ -117,7 +117,7 @@ export function RendererMemoryWatchdogNotices({ showToast }: RendererMemoryWatch
         <div
           role="status"
           aria-live="polite"
-          className="pointer-events-auto flex items-start gap-3 rounded-lg border border-yellow-500/60 bg-card p-4 shadow-lg"
+          className="flex items-start gap-3 rounded-lg border border-yellow-500/60 bg-card p-4 shadow-lg"
           data-ui-bridge-id="renderer-watchdog.reload-countdown"
         >
           <RefreshCw

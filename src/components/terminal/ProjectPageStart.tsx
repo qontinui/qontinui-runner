@@ -13,6 +13,13 @@ const BUTTON_CLASS =
   "text-[#c0caf5] hover:bg-[#2a2d3d] disabled:opacity-50 transition-colors " +
   "outline-hidden focus-visible:ring-2 focus-visible:ring-[#7aa2f7]";
 
+const OPEN_TERMINAL_ID = "terminal.project-open-terminal";
+
+/** Put the keyboard on the first button, when `page` shows this. */
+export function focusProjectPageStart(page: HTMLElement | null): void {
+  page?.querySelector<HTMLElement>(`[data-ui-bridge-id="${OPEN_TERMINAL_ID}"]`)?.focus();
+}
+
 /** What a project's terminal page shows while it holds no terminal. */
 export function ProjectPageStart({ folder, onOpenTerminal, onStartClaude }: ProjectPageStartProps) {
   const [starting, setStarting] = useState(false);
@@ -35,7 +42,7 @@ export function ProjectPageStart({ folder, onOpenTerminal, onStartClaude }: Proj
       <div className="flex items-center gap-2">
         <button
           type="button"
-          data-ui-bridge-id="terminal.project-open-terminal"
+          data-ui-bridge-id={OPEN_TERMINAL_ID}
           disabled={starting}
           onClick={() => start(onOpenTerminal)}
           className={BUTTON_CLASS}

@@ -597,11 +597,6 @@ export function WebIntegrationAuthBanner() {
         role="alert"
         aria-live="assertive"
         style={{
-          position: "fixed",
-          top: 56, // under the status bar
-          left: "50%",
-          transform: "translateX(-50%)",
-          zIndex: 9999,
           display: "flex",
           alignItems: "center",
           gap: 12,
@@ -756,11 +751,6 @@ export function WebIntegrationAuthBanner() {
         role="status"
         aria-live="polite"
         style={{
-          position: "fixed",
-          top: 56, // under the status bar
-          left: "50%",
-          transform: "translateX(-50%)",
-          zIndex: 9999,
           display: "flex",
           alignItems: "center",
           gap: 12,
@@ -834,11 +824,6 @@ export function WebIntegrationAuthBanner() {
         aria-live="polite"
         data-testid="recovery-warning-banner"
         style={{
-          position: "fixed",
-          top: 56, // under the status bar
-          left: "50%",
-          transform: "translateX(-50%)",
-          zIndex: 9999,
           display: "flex",
           alignItems: "center",
           gap: 12,
@@ -934,11 +919,6 @@ export function WebIntegrationAuthBanner() {
       role="status"
       aria-live="polite"
       style={{
-        position: "fixed",
-        top: 56, // under the status bar
-        left: "50%",
-        transform: "translateX(-50%)",
-        zIndex: 9999,
         display: "flex",
         alignItems: "center",
         gap: 12,

@@ -105,7 +105,7 @@ import { RelaunchWithheldNote } from "./RelaunchWithheldNote";
 import { RestoreTerminalOnlyNote } from "./RestoreTerminalOnlyNote";
 import { dismissSessionFailure, useSessionFailures } from "./useSessionFailures";
 import { structuredLaunchCwd } from "./providerLaunchModel";
-import { ProjectPageStart } from "./ProjectPageStart";
+import { focusProjectPageStart, ProjectPageStart } from "./ProjectPageStart";
 import { RemoteRestoreBanner } from "./RemoteRestoreBanner";
 import { useZoneActions } from "./useZoneActions";
 import { writeWhenReady as writeWhenReadyHelper } from "./writeWhenReady";
@@ -145,6 +145,7 @@ import { useApplyZoneProfile } from "./useApplyZoneProfile";
 import { useZoneProfileRestore } from "./useZoneProfileRestore";
 import { useHotField } from "./useTerminalHotStore";
 import { memberOf } from "./useSessionOrg";
+import { useTerminalFocusRequest } from "./terminalFocusRequest";
 
 const logger = createLogger("TerminalPage");
 
@@ -1084,6 +1085,13 @@ function TerminalPageInner({
   const { handleRestartInZone } = transitionEffects;
 
   const { workflowGen, sessionManager, shellIntegration } = session;
+
+  useTerminalFocusRequest(initialized, () => {
+    const tabId = zoneLayout.shownTabId ?? zoneLayout.focusedTabId;
+    if (tabId) zoneLayout.requestReveal(tabId);
+    // A project's page with no terminal yet offers to open one.
+    else if (tabs.length === 0) focusProjectPageStart(pageRootRef.current);
+  });
 
   // Resume a historical (Previous Sessions) record — through THE click gate
   // (`resumeClick` → `resumeGate.runClickResume` → `resumeInNewTab`), which

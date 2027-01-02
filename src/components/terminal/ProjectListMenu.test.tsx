@@ -199,8 +199,10 @@ describe("opening a project", () => {
       terminalPageId: "page-9",
       zoneProfile: "duo",
     });
-    expect(onShowTerminal).toHaveBeenCalledTimes(1);
+    expect(onShowTerminal.mock.calls).toEqual([["operator"]]);
     expect(menu()).toBeNull();
+    // The Terminal hands the keyboard on from here; the arrow must not take it back.
+    expect(document.activeElement).not.toBe(arrow());
   });
 });
 
@@ -319,7 +321,7 @@ describe("adding a folder", () => {
     ]);
     expect(calls("scan_workspace_for_setup")).toEqual([]);
     expect(getActiveProjectHint()).toMatchObject({ id: "minted", path: "D:/work/api" });
-    expect(onShowTerminal).toHaveBeenCalledTimes(1);
+    expect(onShowTerminal.mock.calls).toEqual([["operator"]]);
     expect(note()).toBe("");
   });
 
@@ -380,7 +382,7 @@ describe("the UI Bridge component", () => {
       path: "D:/work/late",
     });
     expect(getActiveProjectHint()).toMatchObject({ id: "p-late" });
-    expect(onShowTerminal).toHaveBeenCalledTimes(1);
+    expect(onShowTerminal.mock.calls).toEqual([["automation"]]);
   });
 
   it("refuses an id that is not in the list, for open and for remove", async () => {

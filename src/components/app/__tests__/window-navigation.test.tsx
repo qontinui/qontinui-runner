@@ -1,10 +1,9 @@
 // @vitest-environment jsdom
 /**
- * Navigation as each kind of window has it: the real `useAppNavigation`,
- * `useSettingsChord`, `useFocusReturn` and `NavigationSwitch`, wired as
- * `App.tsx` wires them, with the Tauri event bus mocked.
+ * Navigation as each kind of window has it: the real `useAppNavigation` and
+ * `AppShell`, which `App.tsx` mounts too, with the Tauri event bus mocked.
  */
-import { act, useEffect, useRef } from "react";
+import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -26,57 +25,89 @@ vi.mock("@/hooks", () => ({
   useRenderPerformance: () => ({ ProfilerWrapper: ({ children }: never) => children }),
 }));
 
-import { NavigationSwitch } from "@/components/navigation";
+// The doctor badge polls the backend; it is not what these tests are about.
+vi.mock("@/components/doctor", () => ({ DoctorHealthBadge: () => null }));
+
+import { AdvisorySlot } from "@/components/terminal/AdvisoryStack";
+import {
+  requestTerminalFocus,
+  useTerminalFocusRequest,
+} from "@/components/terminal/terminalFocusRequest";
 import { instanceStorage } from "@/lib/instance-storage";
-import { readActiveTab } from "../active-tab";
+import { readActiveTab, whenTabShown } from "../active-tab";
+import { AppShell } from "../AppShell";
 import { NavigationProvider, useNavigation } from "../NavigationContext";
 import { ACTIVE_TAB_STORAGE_KEY } from "../tab-types";
 import { useAppNavigation } from "../useAppNavigation";
-import { useFocusReturn } from "../useFocusReturn";
-import { useSettingsChord } from "../useSettingsChord";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+// jsdom has no layout: an element shows unless something around it is `hidden`.
+HTMLElement.prototype.checkVisibility = function () {
+  return this.isConnected && !this.closest(".hidden");
+};
 
 let nav: ReturnType<typeof useAppNavigation>;
 let navigate: (page: string) => void;
 let host: HTMLDivElement;
 let root: Root;
 
-function Shell({ chordEnabled = true }: { chordEnabled?: boolean }) {
+/** Stands in for the terminal page: pane 1 is in its focused zone. */
+function Panes({ loaded }: { loaded: boolean }) {
+  useTerminalFocusRequest(loaded, () => document.getElementById("pane-1")?.focus());
+  return (
+    <>
+      <textarea id="pane-1" />
+      <textarea id="pane-2" />
+    </>
+  );
+}
+
+interface ShellState {
+  covered?: boolean;
+  /** The screen that replaces the whole app while the tier is unreadable. */
+  replaced?: boolean;
+  loaded?: boolean;
+}
+
+function Shell({ covered = false, replaced = false, loaded = true }: ShellState) {
   const appNavigation = useAppNavigation();
   const navigation = useNavigation();
   useEffect(() => {
     nav = appNavigation;
     navigate = navigation.navigate;
   });
-  const { activeTab, setActiveTab, isPagePinned } = appNavigation;
-  useSettingsChord({ activeTab, setActiveTab, enabled: chordEnabled && !isPagePinned });
-  const terminal = useRef<HTMLDivElement>(null);
-  useFocusReturn(terminal, activeTab === "terminal");
+  if (replaced) return <p>unavailable</p>;
   return (
-    <>
-      {!isPagePinned && (
-        <NavigationSwitch activeTab={activeTab} onTabChange={setActiveTab} needsOperatorCount={0} />
-      )}
-      <div ref={terminal} className={activeTab === "terminal" ? "" : "hidden"}>
-        <textarea id="pane-1" />
-        <textarea id="pane-2" />
-      </div>
-    </>
+    <AppShell
+      navigation={appNavigation}
+      covered={covered}
+      status={{ pythonStatus: "running", executionActive: false }}
+      banners={<p id="banner">banner</p>}
+      advisories={
+        <AdvisorySlot>
+          <p id="advisory">advisory</p>
+        </AdvisorySlot>
+      }
+      page={<input id="page-input" />}
+      terminal={<Panes loaded={loaded} />}
+    />
   );
 }
 
-async function openWindow(search: string, stored: string | null, chordEnabled = true) {
-  window.history.replaceState({}, "", `/index.html${search}`);
-  if (stored !== null) instanceStorage.setItem(ACTIVE_TAB_STORAGE_KEY, stored);
-  (window as unknown as Record<string, unknown>).__UI_BRIDGE__ = {};
-  await act(async () =>
+const show = (state: ShellState = {}) =>
+  act(async () =>
     root.render(
       <NavigationProvider>
-        <Shell chordEnabled={chordEnabled} />
+        <Shell {...state} />
       </NavigationProvider>,
     ),
   );
+
+async function openWindow(search: string, stored: string | null, state: ShellState = {}) {
+  window.history.replaceState({}, "", `/index.html${search}`);
+  if (stored !== null) instanceStorage.setItem(ACTIVE_TAB_STORAGE_KEY, stored);
+  (window as unknown as Record<string, unknown>).__UI_BRIDGE__ = {};
+  await show(state);
 }
 
 /** Press Ctrl+, on `target`; returns the event, to ask whether it was taken. */
@@ -153,6 +184,15 @@ describe("a window bound to one terminal page", () => {
     expect(stored()).toBe("specs");
   });
 
+  it("says that it did not navigate", async () => {
+    await openWindow(PINNED, null);
+    const { navigateHandler } = (
+      window as unknown as { __UI_BRIDGE__: { navigateHandler: (u: string) => boolean } }
+    ).__UI_BRIDGE__;
+    expect(navigateHandler("/help")).toBe(false);
+    expect(navigateHandler("/no-such-page")).toBe(false);
+  });
+
   it("leaves Ctrl+, alone", async () => {
     await openWindow(PINNED, null);
     expect(pressSettingsChord().defaultPrevented).toBe(false);
@@ -162,6 +202,18 @@ describe("a window bound to one terminal page", () => {
 });
 
 describe("a window bound to no page", () => {
+  it("says whether it navigated", async () => {
+    await openWindow("", "terminal");
+    const { navigateHandler } = (
+      window as unknown as { __UI_BRIDGE__: { navigateHandler: (u: string) => boolean } }
+    ).__UI_BRIDGE__;
+    let results: boolean[] = [];
+    act(() => {
+      results = [navigateHandler("/no-such-page"), navigateHandler("/help")];
+    });
+    expect(results).toEqual([false, true]);
+  });
+
   it.each(Object.keys(EVENT_DOORS))("changes its tab by %s", async (door) => {
     await openWindow("", "terminal");
     act(EVENT_DOORS[door]);
@@ -217,7 +269,7 @@ describe("Ctrl+,", () => {
   });
 
   it("does nothing behind a full-screen gate", async () => {
-    await openWindow("", "terminal", false);
+    await openWindow("", "terminal", { covered: true });
     pressSettingsChord();
     expect(nav.activeTab).toBe("terminal");
   });
@@ -244,15 +296,99 @@ describe("coming back to the Terminal", () => {
     expect(document.activeElement).toBe(pane(2));
   });
 
-  it("takes focus from nowhere when no terminal had it, or its pane is gone", async () => {
+  it.each([
+    ["no terminal had it", () => {}],
+    ["its pane is gone", () => pane(2).remove()],
+    ["its pane is hidden", () => pane(2).classList.add("hidden")],
+  ])("gives it to the focused zone when %s", async (_case, lose) => {
     await openWindow("", "terminal");
+    if (_case !== "no terminal had it") pane(2).focus();
     pressSettingsChord();
+    lose();
     pressSettingsChord();
+    expect(document.activeElement).toBe(pane(1));
+  });
+
+  it.each(["setActiveTab", "activate-tab event"])(
+    "leaves the keyboard alone when no operator switched (%s)",
+    async (door) => {
+      await openWindow("", "terminal");
+      pane(2).focus();
+      pressSettingsChord();
+      if (door === "setActiveTab") act(() => nav.setActiveTab("terminal"));
+      else
+        act(() =>
+          tauri
+            .get("ui-bridge:activate-tab")!
+            .forEach((h) => h({ payload: { tab_id: "terminal" } })),
+        );
+      expect(nav.activeTab).toBe("terminal");
+      expect(document.activeElement).toBe(document.body);
+    },
+  );
+
+  it("still does after the whole app was replaced and came back", async () => {
+    await openWindow("", "terminal");
+    await show({ replaced: true });
+    await show();
+    pane(2).focus();
+    pressSettingsChord();
+    expect(document.activeElement).not.toBe(pane(2));
+    pressSettingsChord();
+    expect(document.activeElement).toBe(pane(2));
+  });
+});
+
+describe("a request for the terminal's keyboard", () => {
+  it("waits for the page to load", async () => {
+    await openWindow("", "terminal", { loaded: false });
+    act(() => requestTerminalFocus());
     expect(document.activeElement).toBe(document.body);
-    pane(1).focus();
-    pressSettingsChord();
-    pane(1).remove();
-    pressSettingsChord();
+    await show({ loaded: true });
+    expect(document.activeElement).toBe(pane(1));
+  });
+
+  it("is dropped when the operator went elsewhere before the page loaded", async () => {
+    await openWindow("", "terminal", { loaded: false });
+    act(() => requestTerminalFocus());
+    const input = document.getElementById("page-input")!;
+    input.focus();
+    await show({ loaded: true });
+    expect(document.activeElement).toBe(input);
+
+    await show({ loaded: false });
+    input.blur();
+    act(() => requestTerminalFocus());
+    act(() => nav.setActiveTab("help"));
+    await show({ loaded: true });
+    act(() => nav.setActiveTab("terminal"));
     expect(document.activeElement).toBe(document.body);
+  });
+});
+
+describe("the shell around the page", () => {
+  it("puts banners in the flow between the status bar and the page, advisories in the page", async () => {
+    await openWindow("", "terminal");
+    const main = host.querySelector("main")!;
+    const stack = document.getElementById("banner")!.parentElement!;
+    expect(stack.dataset.uiBridgeId).toBe("app.banner-stack");
+    expect(stack.className).not.toMatch(/fixed|absolute/);
+    const follows = (a: Element, b: Element) =>
+      (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+    expect(follows(switchButton("terminal")!, stack)).toBe(true);
+    expect(follows(stack, main)).toBe(true);
+    const advisories = document.getElementById("advisory")!.closest("[data-ui-bridge-id]")!;
+    expect(advisories.getAttribute("data-ui-bridge-id")).toBe("terminal.advisory-stack");
+    expect(main.contains(advisories)).toBe(true);
+    // Anchored to the page, so that a banner above pushes it down too.
+    expect(advisories.className).toMatch(/(^| )absolute /);
+  });
+
+  it("says when a tab is on screen", async () => {
+    await openWindow("", "terminal");
+    expect(await whenTabShown("terminal", 0)).toBe(true);
+    expect(await whenTabShown("help", 0)).toBe(false);
+    act(() => nav.setActiveTab("help"));
+    expect(await whenTabShown("help", 0)).toBe(true);
   });
 });

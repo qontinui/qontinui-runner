@@ -16,6 +16,7 @@ import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS } from "@/components/ui/menuStyles"
 import { readSavedProjects, useSavedProjects, type SavedProject } from "@/hooks/useSavedProjects";
 import { guardedHandler } from "@/lib/ui-bridge/guardedHandler";
 import { describeThrown } from "@/lib/utils";
+import type { TabChangeSource } from "@/components/navigation";
 import { activateSavedProject } from "./activeProject";
 import { addProjectFolder, folderName } from "./addProjectFolder";
 import { textArg } from "./commands";
@@ -42,14 +43,21 @@ async function savedProjectById(id: string): Promise<SavedProject> {
 }
 
 export interface ProjectListMenuProps {
-  /** Show the Terminal. A project can also be opened from another page, through the UI Bridge. */
-  onShowTerminal: () => void;
+  /**
+   * Show the Terminal, where the project's page now is. An agent can open a
+   * project too, also from another page; only the operator gets the keyboard
+   * put into it.
+   */
+  onShowTerminal: (source: TabChangeSource) => void;
 }
 
 export function ProjectListMenu({ onShowTerminal }: ProjectListMenuProps) {
   const { projects, loading, error, refresh, removeProject } = useSavedProjects();
   const arrowRef = useRef<HTMLButtonElement>(null);
   const [note, setNote] = useState<Note | null>(null);
+
+  // The menu is closing because a project was opened from it.
+  const openedRef = useRef(false);
 
   // The project the person asked to remove. The question opens once the menu has
   // closed, so that the two never hold the keyboard focus at the same time.
@@ -64,14 +72,14 @@ export function ProjectListMenu({ onShowTerminal }: ProjectListMenuProps) {
     return () => clearTimeout(timer);
   }, [note]);
 
-  const openProject = (project: SavedProject) => {
+  const openProject = (project: SavedProject, source: TabChangeSource) => {
     activateSavedProject(project);
-    onShowTerminal();
+    onShowTerminal(source);
   };
 
-  const addFolder = async (path: string) => {
+  const addFolder = async (path: string, source: TabChangeSource) => {
     const { project, alreadyListed } = await addProjectFolder(path);
-    openProject(project);
+    openProject(project, source);
     setNote(alreadyListed ? { text: `“${project.name}” was already in the list.` } : null);
     void refresh();
     return { projectId: project.id, alreadyListed };
@@ -89,7 +97,7 @@ export function ProjectListMenu({ onShowTerminal }: ProjectListMenuProps) {
     }
     if (!path) return;
     try {
-      await addFolder(path);
+      await addFolder(path, "operator");
     } catch (err) {
       const why = describeThrown(err, "unknown error");
       setNote({ text: `“${folderName(path)}” was not added: ${why}`, failed: true });
@@ -128,7 +136,7 @@ export function ProjectListMenu({ onShowTerminal }: ProjectListMenuProps) {
         effect: "write",
         handler: guardedHandler("open", PROJECT_ID_SCHEMA, async (args) => {
           const project = await savedProjectById(textArg(args, "projectId"));
-          openProject(project);
+          openProject(project, "automation");
           return { projectId: project.id, path: project.path };
         }),
       },
@@ -159,7 +167,7 @@ export function ProjectListMenu({ onShowTerminal }: ProjectListMenuProps) {
         effect: "write",
         handler: guardedHandler("add-folder", ADD_FOLDER_SCHEMA, async (args) => {
           const path = textArg(args, "path");
-          if (path) return addFolder(path);
+          if (path) return addFolder(path, "automation");
           void chooseFolder();
           return { picker: "opened" };
         }),
@@ -206,6 +214,12 @@ export function ProjectListMenu({ onShowTerminal }: ProjectListMenuProps) {
             aria-describedby={state ? "terminal-projects-state" : undefined}
             className={`${MENU_CONTENT_CLASS} w-[360px]`}
             onCloseAutoFocus={(e) => {
+              if (openedRef.current) {
+                // The keyboard goes to the project's page, not back to the arrow.
+                openedRef.current = false;
+                e.preventDefault();
+                return;
+              }
               const next = askNextRef.current;
               if (!next) return;
               askNextRef.current = null;
@@ -246,7 +260,10 @@ export function ProjectListMenu({ onShowTerminal }: ProjectListMenuProps) {
                   data-ui-bridge-id={`terminal.project-open-${project.id}`}
                   textValue={project.name}
                   title={project.path}
-                  onSelect={() => openProject(project)}
+                  onSelect={() => {
+                    openedRef.current = true;
+                    openProject(project, "operator");
+                  }}
                   className={`${MENU_ITEM_CLASS} flex-1 min-w-0`}
                 >
                   <Folder className="w-4 h-4 shrink-0" aria-hidden="true" />

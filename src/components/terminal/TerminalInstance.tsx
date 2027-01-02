@@ -277,6 +277,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       instanceStorage.getItem("terminal-gpu-acceleration") === "dom" ? "dom" : "auto";
     const containerRef = useRef<HTMLDivElement>(null);
     const backendRef = useRef<ITerminalBackend | null>(null);
+    const focusOnOpenRef = useRef(false);
     const bytesReceivedRef = useRef(0);
     // Stable refs for callbacks to avoid effect re-runs
     const onExitRef = useRef(onExit);
@@ -483,7 +484,8 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         backendRef.current?.scrollToBottom();
       },
       focus: () => {
-        backendRef.current?.focus();
+        if (backendRef.current) backendRef.current.focus();
+        else focusOnOpenRef.current = true;
       },
     }));
 
@@ -995,6 +997,13 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
 
         // Open terminal in container
         backend.open(container);
+
+        // A focus asked for before the terminal existed, unless the operator
+        // has gone somewhere else since.
+        if (focusOnOpenRef.current) {
+          focusOnOpenRef.current = false;
+          if (document.activeElement === document.body) backend.focus();
+        }
 
         // Style viewport scrollbar to match the runner's dark theme
         const viewport = backend.getViewportElement();

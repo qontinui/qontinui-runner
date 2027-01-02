@@ -1,17 +1,29 @@
-import { useEffect, useLayoutEffect, useRef, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, type RefObject } from "react";
+import {
+  cancelTerminalFocus,
+  requestTerminalFocus,
+} from "@/components/terminal/terminalFocusRequest";
+import { isSurfaceVisible } from "@/lib/surfaceVisible";
 
 /**
- * Give a surface that is hidden rather than unmounted its keyboard focus back
- * when it is shown again.
+ * Give the Terminal its keyboard focus back when an operator returns to it.
  *
  * The Terminal stays mounted behind the other pages, so its page, panes and
  * selection survive a visit to Settings by themselves. Focus does not: the
  * browser drops it from an element that stops being displayed. This remembers
  * the element inside `containerRef` that last had it.
+ *
+ * Returns `returnOnShow`, to call with a switch the OPERATOR makes. Any other
+ * switch leaves the focus where it is: a page an event opened must not take the
+ * keys the operator is typing into a live session.
  */
-export function useFocusReturn(containerRef: RefObject<HTMLElement | null>, visible: boolean) {
+export function useFocusReturn(
+  containerRef: RefObject<HTMLElement | null>,
+  visible: boolean,
+): () => void {
   const lastFocusedRef = useRef<HTMLElement | null>(null);
   const wasVisibleRef = useRef(visible);
+  const returnWantedRef = useRef(false);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -30,12 +42,22 @@ export function useFocusReturn(containerRef: RefObject<HTMLElement | null>, visi
     wasVisibleRef.current = visible;
     const el = lastFocusedRef.current;
     if (!visible) {
+      cancelTerminalFocus();
       // Let go at once; the browser would only do it at its next frame, and a
       // key pressed until then would still reach the hidden terminal.
       if (wasVisible && el !== null && el === document.activeElement) el.blur();
       return;
     }
-    // A pane closed while it was hidden has no element to return to.
-    if (!wasVisible && el?.isConnected) el.focus({ preventScroll: true });
+    const returnWanted = returnWantedRef.current;
+    returnWantedRef.current = false;
+    if (wasVisible || !returnWanted) return;
+    // A pane closed or hidden meanwhile has nothing to return to; the page's
+    // focused zone takes its place.
+    if (el && isSurfaceVisible(el)) el.focus({ preventScroll: true });
+    else requestTerminalFocus();
   }, [visible]);
+
+  return useCallback(() => {
+    if (!wasVisibleRef.current) returnWantedRef.current = true;
+  }, []);
 }

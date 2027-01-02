@@ -26,6 +26,14 @@ const BUTTON_CLASS =
   "flex shrink-0 items-center gap-1.5 px-2.5 py-1 rounded-md text-sm font-medium whitespace-nowrap " +
   "transition-colors outline-hidden focus-visible:ring-2 focus-visible:ring-primary";
 
+/**
+ * Who changed the tab: the operator at the screen, or an agent through a
+ * registered UI Bridge action. Only the first may move the keyboard focus.
+ */
+export type TabChangeSource = "operator" | "automation";
+
+type SelectHandler = (source: TabChangeSource) => void;
+
 function stateClass(isCurrent: boolean): string {
   return isCurrent
     ? "bg-primary/15 text-primary"
@@ -68,7 +76,7 @@ interface SwitchButtonProps {
   description: string;
   icon: LucideIcon;
   isCurrent: boolean;
-  onSelect: () => void;
+  onSelect: SelectHandler;
   children?: React.ReactNode;
 }
 
@@ -82,7 +90,7 @@ function SwitchButton({
   children,
 }: SwitchButtonProps) {
   const item = useMemo(() => ({ id, label, description }), [id, label, description]);
-  useNavigationItem(item, onSelect);
+  useNavigationItem(item, () => onSelect("automation"));
 
   return (
     <button
@@ -95,7 +103,7 @@ function SwitchButton({
       data-ui-bridge-persist="true"
       aria-current={isCurrent ? "page" : undefined}
       title={description}
-      onClick={onSelect}
+      onClick={() => onSelect("operator")}
       className={`${BUTTON_CLASS} ${stateClass(isCurrent)}`}
     >
       <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
@@ -130,9 +138,9 @@ function MoreMenuItem({
 }: {
   item: MoreItem;
   isCurrent: boolean;
-  onSelect: () => void;
+  onSelect: SelectHandler;
 }) {
-  useNavigationItem(item, onSelect);
+  useNavigationItem(item, () => onSelect("automation"));
 
   return (
     <DropdownMenu.Item
@@ -140,7 +148,7 @@ function MoreMenuItem({
       data-ui-bridge-id={`nav:${item.id}`}
       aria-current={isCurrent ? "page" : undefined}
       title={item.description}
-      onSelect={onSelect}
+      onSelect={() => onSelect("operator")}
       className={`${MENU_ITEM_CLASS} ${item.parentId ? "pl-9" : ""} ${isCurrent ? "text-primary" : "text-foreground"}`}
     >
       <NavIcon name={item.icon} />
@@ -163,7 +171,7 @@ const PRODUCT_MODES: readonly { mode: ProductMode; label: string; icon: LucideIc
 interface MoreMenuProps {
   groups: readonly MoreGroup[];
   activeTab: MainTabId;
-  onSelectId: (id: string) => void;
+  onSelectId: (id: string, source: TabChangeSource) => void;
   productMode: ProductMode;
   onProductModeChange: (mode: ProductMode) => void;
   canSwitchMode: boolean;
@@ -239,7 +247,7 @@ function MoreMenu({
                   key={item.id}
                   item={item}
                   isCurrent={item.id === activeTab}
-                  onSelect={() => onSelectId(item.target)}
+                  onSelect={(source) => onSelectId(item.target, source)}
                 />
               ))}
             </DropdownMenu.Group>
@@ -252,7 +260,7 @@ function MoreMenu({
 
 export interface NavigationSwitchViewProps {
   activeTab: MainTabId;
-  onTabChange: (tab: MainTabId) => void;
+  onTabChange: (tab: MainTabId, source: TabChangeSource) => void;
   /** Sessions that need the operator; `null` while that is unknown. */
   needsOperatorCount: number | null;
   moreGroups: readonly MoreGroup[];
@@ -272,6 +280,8 @@ export function NavigationSwitchView({
   canSwitchMode,
 }: NavigationSwitchViewProps) {
   const isSettings = isSettingsTabId(activeTab);
+  const select = (id: string, source: TabChangeSource) =>
+    selectTab(id, (tab) => onTabChange(tab, source));
 
   return (
     <nav
@@ -285,7 +295,7 @@ export function NavigationSwitchView({
         description="Your terminals and the sessions running in them"
         icon={Terminal}
         isCurrent={activeTab === "terminal"}
-        onSelect={() => selectTab("terminal", onTabChange)}
+        onSelect={(source) => select("terminal", source)}
       >
         <NeedsOperatorBadge count={needsOperatorCount} />
       </SwitchButton>
@@ -296,8 +306,8 @@ export function NavigationSwitchView({
         icon={Settings}
         isCurrent={isSettings}
         // Already there: stay on the open panel instead of going to the first.
-        onSelect={() => {
-          if (!isSettings) selectTab("settings", onTabChange);
+        onSelect={(source) => {
+          if (!isSettings) select("settings", source);
         }}
       />
       {/* The mode switch lives in this menu, so it keeps the button alive even
@@ -306,7 +316,7 @@ export function NavigationSwitchView({
         <MoreMenu
           groups={moreGroups}
           activeTab={activeTab}
-          onSelectId={(id) => selectTab(id, onTabChange)}
+          onSelectId={select}
           productMode={productMode}
           onProductModeChange={onProductModeChange}
           canSwitchMode={canSwitchMode}

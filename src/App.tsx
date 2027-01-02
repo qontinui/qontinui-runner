@@ -70,7 +70,6 @@ import { IncomingHandoffToastBridge } from "./components/session/IncomingHandoff
 import { WebIntegrationAuthBanner } from "./components/WebIntegrationAuthBanner";
 import { BindingGapAskBanner } from "./components/BindingGapAskBanner";
 import { ApprovalDialog } from "./components/dag-workflow-editor";
-import StatusIndicator from "./components/StatusIndicator";
 import ActionDetailModal from "./components/ActionDetailModal";
 import ImageDetailModal from "./components/ImageDetailModal";
 import { LoginScreen } from "./components/LoginScreen";
@@ -81,7 +80,7 @@ import { resolveAuthGate } from "./lib/authGate";
 import { setAuthOverlay, useAuthOverlay } from "./lib/authOverlayStore";
 import { resolveAuthGatePresentation } from "./lib/authGatePresentation";
 import { LogSourcePicker } from "./components/LogSourcePicker";
-import { NavigationSwitch } from "./components/navigation";
+import type { TabChangeSource } from "./components/navigation";
 import { TerminalPage } from "./components/terminal";
 import { ProjectListMenu } from "./components/terminal/ProjectListMenu";
 import { TerminalPageTabBar } from "./components/terminal/TerminalPageTabBar";
@@ -90,7 +89,7 @@ import {
   shouldServePageRoster,
 } from "./components/terminal/TerminalPagesBridge";
 import { SessionRecoveryBanner } from "./components/terminal/SessionRecoveryBanner";
-import { AdvisoryStackProvider } from "./components/terminal/AdvisoryStack";
+import { requestTerminalFocus } from "./components/terminal/terminalFocusRequest";
 import { RunnerDrainBanner } from "./components/terminal/RunnerDrainBanner";
 import { useProjectPageActivation } from "./components/terminal/useProjectPageActivation";
 import { useTerminalPages } from "./components/terminal/useTerminalPages";
@@ -123,13 +122,12 @@ import { getGlobalRegistry, useUIComponent } from "@qontinui/ui-bridge";
 import { instanceStorage } from "@/lib/instance-storage";
 import { readActiveTab } from "@/components/app/active-tab";
 import { TAB_LIST } from "@/components/app/tab-types";
-import { useFocusReturn } from "@/components/app/useFocusReturn";
-import { useSettingsChord } from "@/components/app/useSettingsChord";
 import { toTabCanonical } from "@/hooks/ui-bridge-events/utils";
 import { acquireSingletonListener } from "@/hooks/ui-bridge-events/singleton-listener";
 import { guardedHandler } from "@/lib/ui-bridge/guardedHandler";
 
 import {
+  AppShell,
   NavigationProvider,
   useNavigation,
   RunnerPageContext,
@@ -291,18 +289,17 @@ function AppContent() {
   const lastRunWorkflowName = lastRun?.workflow_name ?? lastRun?.task_name ?? null;
   const lastRunWorkflowId = lastRun?.workflow_name ?? null;
 
+  const navigation = useAppNavigation();
   const {
     activeTab,
     setActiveTab,
-    isPagePinned,
-    needsOperatorCount,
     setNeedsOperatorCount,
     staleTaskMessage,
     setStaleTaskMessage,
     errorMonitorScope,
     clearErrorMonitorScope,
     ProfilerWrapper,
-  } = useAppNavigation();
+  } = navigation;
 
   // The wizard's Finish button: the wizard has opened the chosen project, or
   // says in `notice` why it could not. Either way the Terminal comes next.
@@ -312,6 +309,7 @@ function AppContent() {
       setSetupNotice(notice);
       setActiveTab("terminal");
       await completeWizard();
+      requestTerminalFocus();
     },
     [completeWizard, setActiveTab],
   );
@@ -325,10 +323,21 @@ function AppContent() {
   // zone profile. Mounted HERE because the page roster lives in `terminalPages`,
   // and because the Terminal tree stays mounted (hidden) on every tab, so an
   // activation from any surface lands.
-  useProjectPageActivation({
+  const { openedElsewhere } = useProjectPageActivation({
     activePageId: terminalPages.activePageId,
     ensureProjectPage: terminalPages.ensureProjectPage,
   });
+  // A project was just opened: show the Terminal and, when the operator did it,
+  // put the keyboard in the project's page. A page in a pop-out window has the
+  // keyboard there.
+  const showOpenedProject = useCallback(
+    (source: TabChangeSource) => {
+      setActiveTab("terminal");
+      if (source === "operator" && !openedElsewhere()) requestTerminalFocus();
+    },
+    [openedElsewhere, setActiveTab],
+  );
+  const handleProjectOpened = useCallback(() => showOpenedProject("operator"), [showOpenedProject]);
   const { popOutPage } = useTerminalWindowActions();
   const [showReorganize, setShowReorganize] = useState(false);
 
@@ -489,8 +498,9 @@ function AppContent() {
   // `emit_to`) right after creating a docked continuation (or when a duplicate-
   // anchor dispatch is folded onto a live tab). This App-level listener owns
   // the MAIN-VIEW switch (`setActiveTab("terminal")`) — the only setter that
-  // brings the Terminal panel on-screen, and reachable only here. The
-  // complementary TAB SELECTION (`setActiveId(terminal_id)`) is driven inside
+  // brings the Terminal panel on-screen, and reachable only here. It moves no
+  // keyboard focus: an agent's terminal came up, and the operator may be typing.
+  // The complementary TAB SELECTION (`setActiveId(terminal_id)`) is driven inside
   // the per-page `useTerminalManager` (it owns `activeId`) on the
   // `terminal-created` event it already receives — so the two setters each stay
   // at the level that owns them, no cross-level prop threading.
@@ -649,17 +659,6 @@ function AppContent() {
     return () => setAuthOverlay(null);
   }, [authOverlay]);
 
-  useSettingsChord({
-    activeTab,
-    setActiveTab,
-    enabled: !isPagePinned && !wizardOpen && presentation.mode === "none",
-  });
-
-  // The Terminal is hidden, not unmounted, behind the other pages; this hands
-  // its keyboard focus back when it is shown again.
-  const terminalSurfaceRef = useRef<HTMLDivElement | null>(null);
-  useFocusReturn(terminalSurfaceRef, activeTab === "terminal");
-
   // An open Radix modal sets document.body's pointer-events to "none" and
   // traps focus inside its own (now invisible, z<20000) content — both defeat
   // the overlay seal. Radix dismissable layers listen for Escape at the
@@ -726,138 +725,128 @@ function AppContent() {
             showLogSourcePicker={showLogSourcePicker}
             executionActive={execution.executionActive}
           />
-          {/*
-          Top-of-app banner that surfaces "this runner needs to be authorized
-          with qontinui-web" for fresh installs. Mounted inside UIBridgeProvider
-          (via App > UIBridgeProvider > AppContent) so its useUIElement
-          registrations land on the live registry. Since P2 (auth-gate
-          overlay) it mounts with the tree even while auth is unresolved or
-          signed out — its fixed z-9999 banners stay hidden on those surfaces
-          because the opaque z-20000 auth overlay covers them and the tree is
-          inert. The wizard remains an early return, so it still never renders
-          on the first-run wizard screen. Its mount effects are local Tauri
-          IPC reads only (`get_web_integration_status`, `device_jwt_present`),
-          safe pre-auth.
-        */}
-          <WebIntegrationAuthBanner />
           <BindingGapAskBanner />
-          <div className="h-screen w-screen bg-background grid-dots flex flex-col overflow-hidden min-w-[1200px] min-h-[700px]">
-            <StatusIndicator
-              // A window bound to one terminal page has nowhere else to go.
-              navigation={
-                isPagePinned ? null : (
-                  <NavigationSwitch
-                    activeTab={activeTab}
-                    onTabChange={setActiveTab}
-                    needsOperatorCount={needsOperatorCount}
-                  />
-                )
-              }
-              pythonStatus={execution.pythonStatus}
-              executionActive={execution.executionActive}
-              backgroundActivities={backgroundActivities}
-            />
-
-            {setupNotice && !wizardOpen && (
-              <div className="shrink-0 px-3 py-2">
-                <SetupNotice notice={setupNotice} onDismiss={() => setSetupNotice(null)} />
-              </div>
-            )}
-
-            <div className="flex flex-1 overflow-hidden">
-              <main className="flex-1 overflow-hidden relative">
+          <AppShell
+            navigation={navigation}
+            covered={wizardOpen || presentation.mode !== "none"}
+            status={{
+              pythonStatus: execution.pythonStatus,
+              executionActive: execution.executionActive,
+              backgroundActivities,
+            }}
+            // Mounted with the tree even while auth is unresolved or signed out:
+            // the opaque auth overlay covers them and the tree is inert.
+            banners={
+              <>
+                {/* "This runner needs to be authorized with qontinui-web", for
+                    fresh installs. Inside UIBridgeProvider, so its
+                    registrations land on the live registry. Its mount effects
+                    are local Tauri IPC reads only, safe pre-auth. */}
+                <WebIntegrationAuthBanner />
+                {/* The live "Start anyway" grant, if any — its countdown and
+                    Revoke. An override the operator cannot see is a surprise. */}
+                <ResourceGuardGrantBanner />
+                {/* This machine's OS is degraded (kernel token / pool leak, slow
+                    process creation) — shown after `osHealth.verdict = breach`
+                    has held 10 min. */}
+                <OsHealthBanner />
+                {/* The renderer-memory self-watchdog's two surfaces: the
+                    pre-reload countdown (announced, not cancellable) and the
+                    persistent "restart recommended" banner. Renders nothing
+                    until `renderer-memory-watchdog` fires. */}
+                <RendererMemoryWatchdogNotices showToast={showToast} />
+              </>
+            }
+            notice={
+              setupNotice && !wizardOpen ? (
+                <div className="shrink-0 px-3 py-2">
+                  <SetupNotice notice={setupNotice} onDismiss={() => setSetupNotice(null)} />
+                </div>
+              ) : null
+            }
+            // Post-acquire stolen-claim notices (plan
+            // 2026-05-18-agent-spawn-coordination Phase 3), from a Tauri event.
+            advisories={<StolenBanner />}
+            page={
+              <TabContent
+                activeTab={activeTab}
+                setActiveTab={setActiveTab}
+                onProjectOpened={handleProjectOpened}
+                addLog={addLog}
+                uiState={uiState}
+                modalState={modalState}
+                actionLogViewData={actionLogViewData}
+                actionLogLoading={actionLogLoading}
+                actionLogError={actionLogError}
+                refreshActionLog={refreshActionLog}
+                activeLogSubTab={activeLogSubTab}
+                setActiveLogSubTab={setActiveLogSubTab}
+                editWorkflowId={editWorkflowId}
+                setEditWorkflowId={setEditWorkflowId}
+                globalLogSourceSettings={globalLogSources.settings}
+                projectSelection={projectSelection}
+                projectLogs={projectLogs}
+                lastRun={lastRun}
+                lastRunWorkflowId={lastRunWorkflowId}
+                lastRunWorkflowName={lastRunWorkflowName}
+                isRunningLastWorkflow={isRunningLastWorkflow}
+                handleRunLastWorkflow={handleRunLastWorkflow}
+                handleGoToRecap={handleGoToRecap}
+                handleCopyLogs={handleCopyLogs}
+                clearActionLogs={clearActionLogs}
+                clearAllLogs={clearAllLogs}
+                errorMonitorScope={errorMonitorScope}
+                clearErrorMonitorScope={clearErrorMonitorScope}
+              />
+            }
+            terminal={
+              <>
+                <TerminalPageTabBar
+                  pages={terminalPages.visiblePages}
+                  activePageId={terminalPages.activePageId}
+                  onSelectPage={terminalPages.setActivePageId}
+                  onAddPage={terminalPages.addPage}
+                  projectMenu={<ProjectListMenu onShowTerminal={showOpenedProject} />}
+                  onRemovePage={terminalPages.removePage}
+                  onRenamePage={terminalPages.renamePage}
+                  onReorderPage={terminalPages.reorderPage}
+                  onReorganize={() => setShowReorganize(true)}
+                  onCloseEmptyPages={terminalPages.closeEmptyPages}
+                  emptyPageCount={terminalPages.emptyPageCount}
+                  pruneNotice={terminalPages.pruneNotice}
+                  onUndoPrune={terminalPages.undoPrune}
+                  isPinned={terminalPages.isPinned}
+                  onPopOut={() => {
+                    // Open a new pop-out OS window (same process) that hosts its
+                    // own terminal tabs — the visible counterpart to the
+                    // `open-terminal-window` UI Bridge action. New terminals
+                    // created in that window belong to it (window_assignments).
+                    void invoke("open_terminal_window", { placement: null }).catch((err) =>
+                      console.error("Failed to open pop-out window:", err),
+                    );
+                  }}
+                  onPopOutPage={(pageId) => {
+                    // Detach the whole page (all its terminals + zone layout)
+                    // into its own bound pop-out window.
+                    void popOutPage(pageId).catch((err) =>
+                      console.error("Failed to pop out page:", err),
+                    );
+                  }}
+                />
                 {/*
-                  Single owner of the top-right advisory corner (finding
-                  c91550f0, post-merge follow-up to #1633): mounts one
-                  `position: fixed` stack that `SessionRecoveryBanner` below
-                  and the terminal-page banners (`MidSessionToast`,
-                  `HoldingLockBanner`, `WaitingLockBanner`,
-                  `SessionFailureBanner`, and — as of the #1683 follow-up —
-                  `DeconflictAdvisoryBanner`) portal into via `AdvisorySlot`,
-                  so none of them can render superimposed on another.
-                */}
-                <AdvisoryStackProvider>
-                  <TabContent
-                    activeTab={activeTab}
-                    setActiveTab={setActiveTab}
-                    addLog={addLog}
-                    uiState={uiState}
-                    modalState={modalState}
-                    actionLogViewData={actionLogViewData}
-                    actionLogLoading={actionLogLoading}
-                    actionLogError={actionLogError}
-                    refreshActionLog={refreshActionLog}
-                    activeLogSubTab={activeLogSubTab}
-                    setActiveLogSubTab={setActiveLogSubTab}
-                    editWorkflowId={editWorkflowId}
-                    setEditWorkflowId={setEditWorkflowId}
-                    globalLogSourceSettings={globalLogSources.settings}
-                    projectSelection={projectSelection}
-                    projectLogs={projectLogs}
-                    lastRun={lastRun}
-                    lastRunWorkflowId={lastRunWorkflowId}
-                    lastRunWorkflowName={lastRunWorkflowName}
-                    isRunningLastWorkflow={isRunningLastWorkflow}
-                    handleRunLastWorkflow={handleRunLastWorkflow}
-                    handleGoToRecap={handleGoToRecap}
-                    handleCopyLogs={handleCopyLogs}
-                    clearActionLogs={clearActionLogs}
-                    clearAllLogs={clearAllLogs}
-                    errorMonitorScope={errorMonitorScope}
-                    clearErrorMonitorScope={clearErrorMonitorScope}
-                  />
-                  <div
-                    ref={terminalSurfaceRef}
-                    className={`absolute inset-0 flex flex-col ${activeTab === "terminal" ? "" : "hidden"}`}
-                  >
-                    <TerminalPageTabBar
-                      pages={terminalPages.visiblePages}
-                      activePageId={terminalPages.activePageId}
-                      onSelectPage={terminalPages.setActivePageId}
-                      onAddPage={terminalPages.addPage}
-                      projectMenu={
-                        <ProjectListMenu onShowTerminal={() => setActiveTab("terminal")} />
-                      }
-                      onRemovePage={terminalPages.removePage}
-                      onRenamePage={terminalPages.renamePage}
-                      onReorderPage={terminalPages.reorderPage}
-                      onReorganize={() => setShowReorganize(true)}
-                      onCloseEmptyPages={terminalPages.closeEmptyPages}
-                      emptyPageCount={terminalPages.emptyPageCount}
-                      pruneNotice={terminalPages.pruneNotice}
-                      onUndoPrune={terminalPages.undoPrune}
-                      isPinned={terminalPages.isPinned}
-                      onPopOut={() => {
-                        // Open a new pop-out OS window (same process) that hosts its
-                        // own terminal tabs — the visible counterpart to the
-                        // `open-terminal-window` UI Bridge action. New terminals
-                        // created in that window belong to it (window_assignments).
-                        void invoke("open_terminal_window", { placement: null }).catch((err) =>
-                          console.error("Failed to open pop-out window:", err),
-                        );
-                      }}
-                      onPopOutPage={(pageId) => {
-                        // Detach the whole page (all its terminals + zone layout)
-                        // into its own bound pop-out window.
-                        void popOutPage(pageId).catch((err) =>
-                          console.error("Failed to pop out page:", err),
-                        );
-                      }}
-                    />
-                    {/*
                   `list-pages` UI Bridge read over the FULL persisted page roster
                   (pop-out pages and the empty default included). Main window
                   only: a pop-out knows one page and must not serve that as the
                   roster under the same component id.
                 */}
-                    {servePageRoster && (
-                      <TerminalPagesBridge
-                        allPages={terminalPages.allPages}
-                        boundPages={terminalPages.boundPages}
-                        activePageId={terminalPages.activePageId}
-                      />
-                    )}
-                    {/*
+                {servePageRoster && (
+                  <TerminalPagesBridge
+                    allPages={terminalPages.allPages}
+                    boundPages={terminalPages.boundPages}
+                    activePageId={terminalPages.activePageId}
+                  />
+                )}
+                {/*
                   Phase 4 — startup session-recovery banner. Subscribes to the
                   one-shot `session-recovery-summary` event emitted after
                   auto-reattach; renders a prominent (crash) or quiet (planned)
@@ -866,24 +855,24 @@ function AppContent() {
                   report. Composes with the session-visibility surfaces rather
                   than owning any session state.
                 */}
-                    <SessionRecoveryBanner />
-                    {/*
+                <SessionRecoveryBanner />
+                {/*
                   Coord device drain notice (plan
                   `2026-09-13-drained-runner-never-reaches-idle`, Phase 3): while
                   coord has drained this runner — or its drain state is unknown —
                   autonomous spawns are deferred and this says so, with the
                   deferred-work count. Operator actions still run.
                 */}
-                    <RunnerDrainBanner />
-                    {showReorganize && (
-                      <ReorganizeDialog
-                        pages={terminalPages.pages}
-                        onClose={() => setShowReorganize(false)}
-                        onApply={handleReorganize}
-                      />
-                    )}
-                    <div className="flex-1 min-h-0">
-                      {/*
+                <RunnerDrainBanner />
+                {showReorganize && (
+                  <ReorganizeDialog
+                    pages={terminalPages.pages}
+                    onClose={() => setShowReorganize(false)}
+                    onApply={handleReorganize}
+                  />
+                )}
+                <div className="flex-1 min-h-0">
+                  {/*
                     Phase 3 (mount-hydration lift): the terminal session state
                     provider is lifted ABOVE TerminalPage and made page-scoped
                     INSIDE the provider (one always-mounted PageSessionScope per
@@ -902,31 +891,29 @@ function AppContent() {
                     TerminalPage (== session.pageId) so the page's render logic
                     is untouched; the `key={activePageId}` remount is gone.
                   */}
-                      <ToastProvider showToast={showToast}>
-                        <WindowAssignmentsProvider>
-                          <TerminalSessionProvider
-                            onNeedsOperatorCount={setNeedsOperatorCount}
-                            pages={terminalPages.pages}
-                            activePageId={terminalPages.activePageId}
+                  <ToastProvider showToast={showToast}>
+                    <WindowAssignmentsProvider>
+                      <TerminalSessionProvider
+                        pages={terminalPages.pages}
+                        activePageId={terminalPages.activePageId}
+                        onNavigateToBuilder={navigateToBuilder}
+                        onNavigateToActive={navigateToActive}
+                        onNeedsOperatorCount={setNeedsOperatorCount}
+                      >
+                        <TerminalPageProvider value={terminalPages.activePageId}>
+                          <TerminalPage
                             onNavigateToBuilder={navigateToBuilder}
                             onNavigateToActive={navigateToActive}
-                          >
-                            <TerminalPageProvider value={terminalPages.activePageId}>
-                              <TerminalPage
-                                onNavigateToBuilder={navigateToBuilder}
-                                onNavigateToActive={navigateToActive}
-                                pages={terminalPages.visiblePages}
-                              />
-                            </TerminalPageProvider>
-                          </TerminalSessionProvider>
-                        </WindowAssignmentsProvider>
-                      </ToastProvider>
-                    </div>
-                  </div>
-                </AdvisoryStackProvider>
-              </main>
-            </div>
-
+                            pages={terminalPages.visiblePages}
+                          />
+                        </TerminalPageProvider>
+                      </TerminalSessionProvider>
+                    </WindowAssignmentsProvider>
+                  </ToastProvider>
+                </div>
+              </>
+            }
+          >
             <ActionDetailModal
               action={modalState.selectedAction}
               isOpen={modalState.isActionModalOpen}
@@ -995,12 +982,6 @@ function AppContent() {
               refusal. Prop-less and rendered once — it subscribes to
               `lib/resourceGuard`'s queue, which any spawn surface can fill. */}
             <ResourceGuardDialog />
-            {/* The live "Start anyway" grant, if any — its countdown and Revoke.
-              An override the operator cannot see is a surprise. */}
-            <ResourceGuardGrantBanner />
-            {/* This machine's OS is degraded (kernel token / pool leak, slow process
-              creation) — shown after `osHealth.verdict = breach` has held 10 min. */}
-            <OsHealthBanner />
             {/* Surfaces incoming cross-machine session handoffs as toasts.
               Listens for `session-event` with kind=handoff_request — PR #258. */}
             <IncomingHandoffToastBridge />
@@ -1010,21 +991,11 @@ function AppContent() {
             <GlobalKnowledgeBrowser />
             {/*
             Plan 2026-05-18-agent-spawn-coordination Phase 3 — spawn-time
-            claim-conflict modal + post-acquire stolen-claim banner.
-            Both listen for runner-side Tauri events; they render nothing
-            until those events fire.
+            claim-conflict modal. Listens for a runner-side Tauri event and
+            renders nothing until it fires.
           */}
             <ConflictModal />
-            <StolenBanner />
-            {/*
-              Plan 2026-06-09-runner-renderer-memory-watchdog-and-twin-slo
-              Phase 1 — the two surfaces the renderer-memory self-watchdog owes
-              its operator: §6 Q2's pre-reload countdown (announced, not
-              cancellable) and §6 Q3's persistent "restart recommended" banner.
-              Renders nothing until `renderer-memory-watchdog` fires.
-            */}
-            <RendererMemoryWatchdogNotices showToast={showToast} />
-          </div>
+          </AppShell>
         </div>
         {/*
           P2 (auth-gate overlay): the gate surfaces render ABOVE the mounted
@@ -1037,10 +1008,10 @@ function AppContent() {
             events, and the app tree behind it is `inert` (see the wrapper
             above), so nothing underneath is clickable or focusable.
           - ABOVE EVERYTHING: z-[20000] clears every z-index in the app — the
-            highest elsewhere are the tutorial scale (10001–10002) and the
-            fixed 9999 banners (e.g. WebIntegrationAuthBanner, which mounts
-            with the tree now but stays covered on the loading/login surfaces,
-            preserving its "never shown while signed out" behavior).
+            highest elsewhere is the tutorial scale (10001–10002). The banners
+            mount with the tree (WebIntegrationAuthBanner) and stay covered on
+            the loading/login surfaces, preserving its "never shown while
+            signed out" behavior.
         */}
         {/*
           First-run setup wizard — a STABLE position in the returned tree, so
