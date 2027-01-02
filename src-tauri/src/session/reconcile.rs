@@ -85,6 +85,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::process_capture::process_tree::ProcessSnapshot;
 use crate::session::claude_activity::{read_provider_rows, ProviderAnchor, ProviderRowValidity};
@@ -1084,24 +1085,59 @@ impl PrescannedTranscriptIndex {
     where
         F: FnOnce() -> Self + Send + 'static,
     {
-        Self::spawn_scan_bounded(scan, Self::PRESCAN_TIMEOUT).await
+        /// Set while a prescan runs, one that was given up included.
+        static RUNNING: AtomicBool = AtomicBool::new(false);
+        Self::spawn_scan_bounded(&RUNNING, scan, Self::PRESCAN_TIMEOUT).await
     }
 
-    /// [`Self::spawn_scan`] with the bound injected, so a test drives the REAL
-    /// code path without waiting out the production 30s.
-    async fn spawn_scan_bounded<F>(scan: F, timeout: std::time::Duration) -> Self
+    /// [`Self::spawn_scan`] with the bound and the running flag injected, so a
+    /// test drives the REAL code path without waiting out the production 30s and
+    /// without holding up another test's scan.
+    ///
+    /// One scan at a time: while an earlier one still runs, this pass gets the
+    /// empty snapshot at once. Giving up on a scan does not end it, and the first
+    /// walk after a start reads every transcript of the project. Each later pass
+    /// used to start one more beside it, over the same files: on a workspace with
+    /// 22 GB of transcripts that took an idle runner to 5 to 7 cores (node4,
+    /// 2027-01-02). The running scan fills the transcript cache, so the first pass
+    /// after it is quick.
+    async fn spawn_scan_bounded<F>(
+        running: &'static AtomicBool,
+        scan: F,
+        timeout: std::time::Duration,
+    ) -> Self
     where
         F: FnOnce() -> Self + Send + 'static,
     {
+        /// Clears the flag when the scan ends, by a panic too.
+        struct Ended(&'static AtomicBool);
+        impl Drop for Ended {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        if running.swap(true, Ordering::AcqRel) {
+            // At `warn`, once per pass, as the scan that is given up below: a scan
+            // that never returns keeps this off until the runner restarts.
+            tracing::warn!(
+                "session reconcile: an earlier transcript prescan still runs \
+                 — this pass binds and prunes nothing by transcript"
+            );
+            return Self::default();
+        }
+        let ended = Ended(running);
         let bound = crate::off_runtime::deadline(timeout);
-        let task = spawn_blocking_tracked(scan);
+        let task = spawn_blocking_tracked(move || {
+            let _ended = ended;
+            scan()
+        });
         tokio::select! {
             joined = task => match joined {
                 Ok(idx) => idx,
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
-                        "session reconcile: transcript prescan task failed — this pass binds and prunes nothing"
+                        "session reconcile: transcript prescan task failed — this pass binds and prunes nothing by transcript"
                     );
                     Self::default()
                 }
@@ -1110,7 +1146,7 @@ impl PrescannedTranscriptIndex {
                 tracing::warn!(
                     timeout_secs = timeout.as_secs(),
                     "session reconcile: the transcript prescan did not finish within its bound \
-                     (blocking pool exhausted?) — this pass binds and prunes nothing. The bound \
+                     (blocking pool exhausted?) — this pass binds and prunes nothing by transcript. The bound \
                      is measured on a dedicated OS thread, so it fires even when every tokio \
                      worker is parked."
                 );
@@ -1804,6 +1840,17 @@ pub fn claude_anchor_terminals(live: &[LivePty], look: &PaneLook) -> HashMap<u32
         .collect()
 }
 
+/// The project dirs whose transcripts this pass can need: those of the unbound
+/// panes with a claude in them. [`run_reconcile`] leaves a plain shell alone
+/// before it asks for candidates, so a shell's dir is not read for nothing.
+fn dirs_to_scan(unbound: &[&LivePty]) -> Vec<String> {
+    unbound
+        .iter()
+        .filter(|pty| pty.ai_pid.is_some())
+        .map(|pty| pty.working_dir.clone())
+        .collect()
+}
+
 /// Run ONE reconcile/bind pass against an ALREADY-TAKEN process snapshot: resolve
 /// the claude anchors, issue the TARGETED cmdline query for the unbound
 /// terminals' anchor pids only, build the disk transcript index, run the graded
@@ -1881,7 +1928,7 @@ pub async fn run_reconcile_pass(
     // `SESSION_CACHE` mutex for the length of the walk. Prescan it on the
     // blocking pool instead and hand `run_reconcile` a pure in-memory index,
     // so this pass can no longer park a worker no matter how slow the disk is.
-    let scan_dirs: Vec<String> = unbound.iter().map(|pty| pty.working_dir.clone()).collect();
+    let scan_dirs = dirs_to_scan(&unbound);
     let probes: Vec<(String, Option<String>)> = store
         .open_records()
         .into_iter()
@@ -2181,7 +2228,9 @@ mod tests {
         let (gave_up_tx, gave_up_rx) = std::sync::mpsc::channel::<usize>();
 
         rt.spawn(async move {
+            static RUNNING: AtomicBool = AtomicBool::new(false);
             let idx = PrescannedTranscriptIndex::spawn_scan_bounded(
+                &RUNNING,
                 move || {
                     let _ = release_rx.recv(); // a walk that never returns
                     PrescannedTranscriptIndex::default()
@@ -2209,6 +2258,102 @@ mod tests {
         );
 
         let _ = release_tx.send(());
+    }
+
+    /// A scan that was given up still runs. The next pass must not start another
+    /// one over the same files; once the scan has ended, or panicked, a pass scans
+    /// again.
+    ///
+    /// Neuter check: drop the `running.swap` return in `spawn_scan_bounded` and
+    /// the count of started scans is 2 where 1 is expected.
+    #[test]
+    fn a_pass_starts_no_second_prescan_beside_one_that_was_given_up() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+        static RUNNING: AtomicBool = AtomicBool::new(false);
+        static STARTED: AtomicUsize = AtomicUsize::new(0);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let pass = |scan: Box<dyn FnOnce() + Send>, bound: Duration| {
+            rt.block_on(PrescannedTranscriptIndex::spawn_scan_bounded(
+                &RUNNING,
+                move || {
+                    STARTED.fetch_add(1, Ordering::SeqCst);
+                    scan();
+                    PrescannedTranscriptIndex::default()
+                },
+                bound,
+            ))
+        };
+        let scan_has_ended = || {
+            let t0 = std::time::Instant::now();
+            while RUNNING.load(Ordering::SeqCst) {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(20),
+                    "the flag stayed set"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Released by the sender going away too, so a failed assertion below does
+        // not leave the runtime's drop waiting for this scan.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let inside = entered.clone();
+        let first = std::thread::scope(|s| {
+            let first = s.spawn(|| {
+                pass(
+                    Box::new(move || {
+                        inside.wait();
+                        let _ = released.recv();
+                    }),
+                    Duration::from_millis(50),
+                )
+            });
+            entered.wait();
+            first.join().expect("first pass")
+        });
+        assert!(first.probed.is_empty(), "the first pass gave up");
+
+        let second = pass(Box::new(|| {}), Duration::from_secs(20));
+        assert_eq!(
+            STARTED.load(Ordering::SeqCst),
+            1,
+            "a second scan was started beside the one that still runs"
+        );
+        assert!(
+            second.transcript_exists("anything", Some("C:/wd")),
+            "a pass without a scan must not report sessions as missing"
+        );
+
+        drop(release);
+        scan_has_ended();
+        pass(
+            Box::new(|| panic!("a scan that panics")),
+            Duration::from_secs(20),
+        );
+        scan_has_ended();
+        pass(Box::new(|| {}), Duration::from_secs(20));
+        assert_eq!(
+            STARTED.load(Ordering::SeqCst),
+            3,
+            "a later pass scans again"
+        );
+    }
+
+    /// A plain shell is never bound to a transcript, so its dir is not read.
+    ///
+    /// Neuter check: drop the `ai_pid` filter in `dirs_to_scan`.
+    #[test]
+    fn a_plain_shell_causes_no_transcript_scan() {
+        let shell = pty("shell", Some(10), "/shell-dir");
+        let claude = pty_anchored("claude", 11, 1_000, "/claude-dir");
+        assert_eq!(dirs_to_scan(&[&shell, &claude]), ["/claude-dir"]);
+        assert!(dirs_to_scan(&[&shell]).is_empty());
     }
 
     /// Absent evidence must read as UNKNOWN, not as "no transcript" — the
