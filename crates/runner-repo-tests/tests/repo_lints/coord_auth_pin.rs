@@ -1301,8 +1301,9 @@ fn every_defaulting_call_site_declares_its_tenant_scope() {
         "every scanned defaulting call site should have been classified"
     );
     assert_eq!(
-        sites, 47,
-        "expected 47 defaulting call sites (+1 over 46: commands/tenant.rs get_tenant_slugs, the device-scoped tenant-binding read behind /spawn-ai tenant names). Earlier history: 46 — the Phase-2 census's 52 at ebbd3c70 minus the 12 \
+        sites, 48,
+        "expected 48 defaulting call sites (+1 over 47: crew/limit_event.rs, the device-scoped usage-limit event of plan \
+         2026-12-09-coord-dispatch-placement-is-model-blind-so-spawns-land-on-capped-accounts Phase 4; +1 over 46: commands/tenant.rs get_tenant_slugs, the device-scoped tenant-binding read behind /spawn-ai tenant names). Earlier history: 46 — the Phase-2 census's 52 at ebbd3c70 minus the 12 \
          session-scoped ones Phase 5 moved onto the tenant-STATING seam (52 - 12 = 40), plus 1 \
          new work-owed defaulting call site (mcp/plan_library.rs's upstream_get_raw, the \
          body-export forward, which shares upstream_get's qontinui-web base and its \
