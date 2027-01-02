@@ -16,6 +16,14 @@ pub fn truncate_str(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// The last `max_bytes` bytes of `s` at most, starting on a UTF-8 character
+/// boundary. Returns the full string unchanged when it already fits.
+pub fn tail_str(s: &str, max_bytes: usize) -> &str {
+    (s.len().saturating_sub(max_bytes)..=s.len())
+        .find_map(|start| s.get(start..))
+        .unwrap_or("")
+}
+
 /// Safely truncate a string to at most `max_bytes` bytes on a UTF-8 character
 /// boundary, appending a `...` marker only when the string was actually
 /// shortened.  Returns an owned `String` since the marker has to be appended.
@@ -31,6 +39,18 @@ pub fn truncate_str_ellipsis(s: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tail_keeps_the_end_and_never_cuts_a_character() {
+        assert_eq!(tail_str("hello", 10), "hello");
+        assert_eq!(tail_str("hello", 5), "hello");
+        assert_eq!(tail_str("hello", 2), "lo");
+        assert_eq!(tail_str("hello", 0), "");
+        // "é" is two bytes: a one- or two-byte tail of "éa" must drop it.
+        assert_eq!(tail_str("éa", 2), "a");
+        assert_eq!(tail_str("éa", 3), "éa");
+        assert_eq!(tail_str("é", 1), "");
+    }
 
     #[test]
     fn ascii_within_limit() {

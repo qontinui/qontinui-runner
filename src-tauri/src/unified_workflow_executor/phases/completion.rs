@@ -2,11 +2,13 @@ use std::sync::Arc;
 use tracing::{info, instrument, warn};
 
 use crate::config_storage::ConfigStorage;
+use crate::database::pg::PgDb;
 use crate::executor::{prompt_builder, timeout_helper, ExecutionOutcome, IntoOutcome};
 use crate::step_executor::{ExecutionStepConfig, StepExecutionResult, StepExecutor};
 use crate::step_metadata::{StepDetails, StepMetadata};
 use crate::step_registry::{StepEventKind, StepEventLogger};
 use crate::step_types::StepType;
+use crate::str_utils::tail_str;
 use crate::unified_ai_session::{AiSessionConfig, UnifiedAiSessionExecutor};
 use crate::workflow_state::{CheckpointManager, StepCheckpoint};
 use crate::AppState;
@@ -831,8 +833,12 @@ impl CompletionExecutor {
 
                     // Inject prior phase output context so the completion AI knows what happened
                     if !completion_prompt.is_empty() {
-                        let prior_context =
-                            self.build_prior_phase_context(execution_id, iterations_run);
+                        let prior_context = build_prior_phase_context(
+                            &self.app_state.pg_db,
+                            execution_id,
+                            iterations_run,
+                        )
+                        .await;
                         if !prior_context.is_empty() {
                             completion_prompt =
                                 format!("{}\n\n---\n\n{}", prior_context, completion_prompt);
@@ -970,192 +976,239 @@ impl CompletionExecutor {
         };
         result.into_outcome(duration_ms)
     }
+}
 
-    /// Build context from prior phases (setup, verification, agentic) to give the
-    /// completion AI knowledge of what happened during the workflow execution.
-    ///
-    /// This reads the accumulated output_log, verification results, and findings
-    /// from the database and formats them as context that gets prepended to the
-    /// completion prompt.
-    #[expect(
-        clippy::string_slice,
-        reason = "legacy str byte slice — migrate to str::get / char_indices / str_utils::truncate_str; plan 2026-09-14-runner-str-byte-slice-class-has-no-lint-gate"
-    )]
-    fn build_prior_phase_context(&self, execution_id: &str, iterations_run: u32) -> String {
-        let mut sections = Vec::new();
+/// Build context from prior phases (setup, verification, agentic) to give the
+/// completion AI knowledge of what happened during the workflow execution.
+///
+/// This reads the accumulated output_log, verification results, and findings
+/// from the database and formats them as context that gets prepended to the
+/// completion prompt.
+async fn build_prior_phase_context(
+    pg_db: &PgDb,
+    execution_id: &str,
+    iterations_run: u32,
+) -> String {
+    let mut sections = Vec::new();
 
-        sections.push("## Prior Workflow Execution Context\n".to_string());
-        sections.push(format!(
-            "This workflow ran {} verification-agentic iteration(s) before reaching the completion phase.\n\
-             Below is the accumulated output from all prior phases.\n",
-            iterations_run
-        ));
+    sections.push("## Prior Workflow Execution Context\n".to_string());
+    sections.push(format!(
+        "This workflow ran {} verification-agentic iteration(s) before reaching the completion phase.\n\
+         Below is the accumulated output from all prior phases.\n",
+        iterations_run
+    ));
 
-        // Fetch and include verification test results from step checkpoints
-        // This is especially important when verification passes on the first try
-        // (no agentic phase runs, so output_log would be empty)
-        // Verification checkpoint reading removed — all persistence now via PgDb.
-        sections.push(
-            "### Verification Test Results\n\nNo verification checkpoints recorded.\n".to_string(),
-        );
+    // Fetch and include verification test results from step checkpoints
+    // This is especially important when verification passes on the first try
+    // (no agentic phase runs, so output_log would be empty)
+    // Verification checkpoint reading removed — all persistence now via PgDb.
+    sections.push(
+        "### Verification Test Results\n\nNo verification checkpoints recorded.\n".to_string(),
+    );
 
-        // Fetch and include accumulated output_log (from agentic phases)
-        // PG-primary via block_on since build_prior_phase_context is sync
-        let output_result: Result<String, String> =
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let pg = self.app_state.pg_db.clone();
-                let id = execution_id.to_string();
-                let pg_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    handle.block_on(async move { pg.get_task_output(&id).await })
-                }));
-                match pg_res {
-                    Ok(r) => r,
-                    Err(_) => Err("block_on panicked".to_string()),
-                }
+    // Fetch and include accumulated output_log (from agentic phases)
+    match pg_db.get_task_output(execution_id).await {
+        Ok(output) if !output.is_empty() => {
+            let cleaned = crate::summary_generator::strip_output_markers(&output);
+            // Keep the last 50 KB to avoid overwhelming the AI
+            let max_bytes = 50_000;
+            let truncated = if cleaned.len() > max_bytes {
+                format!(
+                    "...[earlier output truncated]...\n{}",
+                    tail_str(&cleaned, max_bytes)
+                )
             } else {
-                Err("No tokio runtime available".to_string())
+                cleaned
             };
-        match output_result {
-            Ok(output) if !output.is_empty() => {
-                let cleaned = crate::summary_generator::strip_output_markers(&output);
-                // Truncate to last 50k chars to avoid overwhelming the AI
-                let max_chars = 50_000;
-                let truncated = if cleaned.len() > max_chars {
-                    let start = cleaned.len() - max_chars;
-                    format!("...[earlier output truncated]...\n{}", &cleaned[start..])
+            sections.push(format!(
+                "### AI Session Output ({} chars)\n\n{}\n",
+                truncated.len(),
+                truncated
+            ));
+        }
+        Ok(_) => {
+            // Don't add "no output" message if we already have verification results
+            // This is expected when verification passes on the first try
+        }
+        Err(e) => {
+            warn!("Failed to read prior output for completion context: {}", e);
+        }
+    }
+
+    // Fetch and include findings from PostgreSQL
+    match pg_db.get_findings_for_task(execution_id).await {
+        Ok(findings) if !findings.is_empty() => {
+            let findings_section = crate::summary_generator::format_findings_for_summary(&findings);
+            sections.push(findings_section);
+        }
+        Ok(_) => {} // No findings, skip section
+        Err(e) => {
+            warn!("Failed to read findings for completion context: {}", e);
+        }
+    }
+
+    // Include unresolved errors so the completion AI can report on them.
+    // This runs BEFORE the loop_controller marks completion, so workflow-scoped
+    // errors are still visible here.
+    match pg_db.get_unresolved_errors(None, 20).await {
+        Ok(errors) if !errors.is_empty() => {
+            let mut workflow_errors = Vec::new();
+            let mut pre_existing_errors = Vec::new();
+
+            for e in &errors {
+                let is_workflow_scoped = e["task_run_id"]
+                    .as_str()
+                    .is_some_and(|id| id == execution_id);
+                if is_workflow_scoped {
+                    workflow_errors.push(e);
                 } else {
-                    cleaned
-                };
-                sections.push(format!(
-                    "### AI Session Output ({} chars)\n\n{}\n",
-                    truncated.len(),
-                    truncated
+                    pre_existing_errors.push(e);
+                }
+            }
+
+            let mut lines = vec!["### Unresolved Errors (Error Monitor)\n".to_string()];
+
+            if !workflow_errors.is_empty() {
+                lines.push(format!(
+                    "**Errors from this workflow run ({}):**",
+                    workflow_errors.len()
                 ));
+                for e in &workflow_errors {
+                    let severity = e["severity"].as_str().unwrap_or("error");
+                    let message = e["message"].as_str().unwrap_or("");
+                    lines.push(format!(
+                        "- [{}] {}",
+                        severity,
+                        message.chars().take(200).collect::<String>()
+                    ));
+                }
+                lines.push(String::new());
             }
-            Ok(_) => {
-                // Don't add "no output" message if we already have verification results
-                // This is expected when verification passes on the first try
-            }
-            Err(e) => {
-                warn!("Failed to read prior output for completion context: {}", e);
-            }
-        }
 
-        // Fetch and include findings from PostgreSQL
-        let findings_result = if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let pg = self.app_state.pg_db.clone();
-            let id = execution_id.to_string();
-            let pg_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                handle.block_on(async move { pg.get_findings_for_task(&id).await })
-            }));
-            match pg_res {
-                Ok(r) => r,
-                Err(_) => Err("block_on panicked".to_string()),
+            if !pre_existing_errors.is_empty() {
+                lines.push(format!(
+                    "**Pre-existing errors ({}):**",
+                    pre_existing_errors.len()
+                ));
+                for e in pre_existing_errors.iter().take(10) {
+                    let severity = e["severity"].as_str().unwrap_or("error");
+                    let message = e["message"].as_str().unwrap_or("");
+                    lines.push(format!(
+                        "- [{}] {}",
+                        severity,
+                        message.chars().take(200).collect::<String>()
+                    ));
+                }
+                if pre_existing_errors.len() > 10 {
+                    lines.push(format!("... and {} more", pre_existing_errors.len() - 10));
+                }
+                lines.push(String::new());
             }
-        } else {
-            Err("No tokio runtime available".to_string())
+
+            lines.push(
+                "Include any relevant errors in your completion summary. \
+                 Workflow-scoped errors will be auto-resolved if the workflow succeeded."
+                    .to_string(),
+            );
+
+            sections.push(lines.join("\n"));
+        }
+        Ok(_) => {} // No unresolved errors
+        Err(e) => {
+            warn!(
+                "Failed to read unresolved errors for completion context: {}",
+                e
+            );
+        }
+    }
+
+    sections.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error_monitor::types::{ErrorEvent, ErrorSeverity};
+    use crate::findings::{FindingCategory, FindingSeverity, ParsedFinding};
+
+    async fn create_run(pg: &PgDb, id: &str) {
+        let run = crate::database::CreateTaskRunInput::new(id, "prior-context").with_prompt("work");
+        pg.create_task_run(&run).await.expect("create task run");
+    }
+
+    /// The completion prompt is built inside the run's own task and carries
+    /// what every earlier phase left behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prior_context_carries_output_findings_and_errors() {
+        let pg = PgDb::new_for_test().await;
+        create_run(&pg, "run-1").await;
+        pg.append_task_output("run-1", "the agent wrote a parser")
+            .await
+            .expect("append output");
+        pg.insert_parsed_finding(
+            "run-1",
+            1,
+            &ParsedFinding {
+                category: FindingCategory::CodeBug,
+                severity: FindingSeverity::High,
+                needs_input: false,
+                is_resolved: false,
+                title: "Parser drops the last token".to_string(),
+                description: "off by one".to_string(),
+                file: None,
+                line: None,
+                resolution: None,
+                question: None,
+                options: None,
+            },
+        )
+        .await
+        .expect("insert finding");
+        let error = ErrorEvent {
+            log_source_name: "backend".to_string(),
+            severity: ErrorSeverity::Error,
+            error_type: None,
+            error_code: None,
+            message: "connection refused".to_string(),
+            stack_trace: None,
+            location: None,
+            context_lines: None,
+            raw_entry: "connection refused".to_string(),
+            log_timestamp: None,
+            trace_id: None,
         };
-        match findings_result {
-            Ok(findings) if !findings.is_empty() => {
-                let findings_section =
-                    crate::summary_generator::format_findings_for_summary(&findings);
-                sections.push(findings_section);
-            }
-            Ok(_) => {} // No findings, skip section
-            Err(e) => {
-                warn!("Failed to read findings for completion context: {}", e);
-            }
-        }
+        pg.upsert_error_events(&[error], Some("run-1"))
+            .await
+            .expect("insert error");
 
-        // Include unresolved errors so the completion AI can report on them.
-        // This runs BEFORE the loop_controller marks completion, so workflow-scoped
-        // errors are still visible here.
-        // PG-primary via block_on since build_prior_phase_context is sync
-        let errors_result: Result<Vec<serde_json::Value>, String> =
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let pg = self.app_state.pg_db.clone();
-                let pg_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    handle.block_on(async move { pg.get_unresolved_errors(None, 20).await })
-                }));
-                match pg_res {
-                    Ok(r) => r,
-                    Err(_) => Err("block_on panicked".to_string()),
-                }
-            } else {
-                Err("No tokio runtime available".to_string())
-            };
-        match errors_result {
-            Ok(errors) if !errors.is_empty() => {
-                let mut workflow_errors = Vec::new();
-                let mut pre_existing_errors = Vec::new();
+        let context = tokio::spawn(async move { build_prior_phase_context(&pg, "run-1", 2).await })
+            .await
+            .expect("building the context must not panic inside a task");
 
-                for e in &errors {
-                    let is_workflow_scoped = e["task_run_id"]
-                        .as_str()
-                        .is_some_and(|id| id == execution_id);
-                    if is_workflow_scoped {
-                        workflow_errors.push(e);
-                    } else {
-                        pre_existing_errors.push(e);
-                    }
-                }
+        assert!(context.contains("the agent wrote a parser"), "{context}");
+        assert!(context.contains("Parser drops the last token"), "{context}");
+        assert!(
+            context.contains("**Errors from this workflow run (1):**"),
+            "{context}"
+        );
+        assert!(context.contains("connection refused"), "{context}");
+    }
 
-                let mut lines = vec!["### Unresolved Errors (Error Monitor)\n".to_string()];
+    /// Output past the limit keeps its end, also when the cut falls inside a
+    /// character.
+    #[tokio::test]
+    async fn long_output_is_cut_on_a_character_boundary() {
+        let pg = PgDb::new_for_test().await;
+        create_run(&pg, "run-1").await;
+        let output = format!("{}X", "é".repeat(30_000));
+        pg.append_task_output("run-1", &output)
+            .await
+            .expect("append output");
 
-                if !workflow_errors.is_empty() {
-                    lines.push(format!(
-                        "**Errors from this workflow run ({}):**",
-                        workflow_errors.len()
-                    ));
-                    for e in &workflow_errors {
-                        let severity = e["severity"].as_str().unwrap_or("error");
-                        let message = e["message"].as_str().unwrap_or("");
-                        lines.push(format!(
-                            "- [{}] {}",
-                            severity,
-                            message.chars().take(200).collect::<String>()
-                        ));
-                    }
-                    lines.push(String::new());
-                }
+        let context = build_prior_phase_context(&pg, "run-1", 1).await;
 
-                if !pre_existing_errors.is_empty() {
-                    lines.push(format!(
-                        "**Pre-existing errors ({}):**",
-                        pre_existing_errors.len()
-                    ));
-                    for e in pre_existing_errors.iter().take(10) {
-                        let severity = e["severity"].as_str().unwrap_or("error");
-                        let message = e["message"].as_str().unwrap_or("");
-                        lines.push(format!(
-                            "- [{}] {}",
-                            severity,
-                            message.chars().take(200).collect::<String>()
-                        ));
-                    }
-                    if pre_existing_errors.len() > 10 {
-                        lines.push(format!("... and {} more", pre_existing_errors.len() - 10));
-                    }
-                    lines.push(String::new());
-                }
-
-                lines.push(
-                    "Include any relevant errors in your completion summary. \
-                     Workflow-scoped errors will be auto-resolved if the workflow succeeded."
-                        .to_string(),
-                );
-
-                sections.push(lines.join("\n"));
-            }
-            Ok(_) => {} // No unresolved errors
-            Err(e) => {
-                warn!(
-                    "Failed to read unresolved errors for completion context: {}",
-                    e
-                );
-            }
-        }
-
-        sections.join("\n")
+        assert!(context.contains("...[earlier output truncated]..."));
+        assert!(context.contains("ééX"));
+        assert!(!context.contains(&"é".repeat(25_000)));
     }
 }

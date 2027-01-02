@@ -459,11 +459,19 @@ pub fn launch_optimizer_manual(
     launch_optimizer_internal(deps, optimizer_type, "manual")
 }
 
-fn launch_optimizer_internal(
-    deps: &MetaOptimizerDeps,
+/// The rows that announce an optimizer run, and the ids they were given.
+struct OptimizerRun {
+    task_run_id: String,
+    task_name: String,
+    optimizer_run_id: String,
+}
+
+/// Create the task run and the optimizer-run record.
+fn create_optimizer_task(
+    pg_db: &std::sync::Arc<crate::database::pg::PgDb>,
     optimizer_type: OptimizerType,
     trigger_type: &str,
-) -> Result<String, String> {
+) -> Result<OptimizerRun, String> {
     // Create task run for this optimizer
     let task_run_id = uuid::Uuid::new_v4().to_string();
     let task_name = format!("Meta-Optimizer: {}", optimizer_type.display_name());
@@ -481,23 +489,34 @@ fn launch_optimizer_internal(
         .with_is_meta_optimizer(true);
 
     // Create task run via PG
-    {
-        let pg = deps.app_state.pg_db.clone();
-        let input_clone = input.clone();
-        let handle =
-            tokio::runtime::Handle::try_current().map_err(|_| "No tokio runtime".to_string())?;
-        handle
-            .block_on(async move { pg.create_task_run(&input_clone).await })
-            .map_err(|e| format!("Failed to create task run: {}", e))?;
-    }
+    tokio::task::block_in_place(|| Handle::current().block_on(pg_db.create_task_run(&input)))
+        .map_err(|e| format!("Failed to create task run: {}", e))?;
 
     // Create optimizer run record
     let optimizer_run_id = super::recommendations::create_optimizer_run(
-        &deps.app_state.pg_db,
+        pg_db,
         optimizer_type.as_str(),
         trigger_type,
         Some(&task_run_id),
     )?;
+
+    Ok(OptimizerRun {
+        task_run_id,
+        task_name,
+        optimizer_run_id,
+    })
+}
+
+fn launch_optimizer_internal(
+    deps: &MetaOptimizerDeps,
+    optimizer_type: OptimizerType,
+    trigger_type: &str,
+) -> Result<String, String> {
+    let OptimizerRun {
+        task_run_id,
+        task_name,
+        optimizer_run_id,
+    } = create_optimizer_task(&deps.app_state.pg_db, optimizer_type, trigger_type)?;
 
     info!(
         "Launching {} (task_run: {}, optimizer_run: {})",
@@ -759,4 +778,37 @@ pub fn check_and_launch_optimizers_with_pg(
     }
     super::recommendations::auto_evaluate_with_agentic_scores(pg_db);
     Ok(launched)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::pg::PgDb;
+
+    /// A failed run in developer mode launches an optimizer from its own task,
+    /// where a bare `Handle::block_on` panics.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_optimizer_task_is_created_from_inside_a_task() {
+        let pg = PgDb::new_for_test().await;
+
+        let task_pg = pg.clone();
+        let run = tokio::spawn(async move {
+            create_optimizer_task(&task_pg, OptimizerType::Architecture, "threshold")
+        })
+        .await
+        .expect("creating the optimizer task must not panic inside a task")
+        .expect("create optimizer task");
+
+        let task_run = pg
+            .get_task_run(&run.task_run_id)
+            .await
+            .expect("read task run")
+            .expect("the task run exists");
+        assert_eq!(task_run.task_name, run.task_name);
+        let optimizer_runs = pg
+            .count_optimizer_runs_by_type(OptimizerType::Architecture.as_str())
+            .await
+            .expect("count optimizer runs");
+        assert_eq!(optimizer_runs, 1);
+    }
 }
