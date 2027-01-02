@@ -23,6 +23,7 @@ import {
   cargoAuditArgs,
   exitForError,
   firstPublished,
+  applyGraceStart,
   graceEndsAt,
   ignoreMismatch,
   main,
@@ -97,8 +98,11 @@ function harness({ files, reports, ignores = IGNORES, base = "BASE", head = "HEA
       const a = typeof r === "function" ? r({ fetch, n: calls.length }) : r.fetch || r.nofetch ? r[fetch ? "fetch" : "nofetch"] : r;
       return a;
     },
-    // Every advisory "published" long before its date, so grace_start is the date.
-    published: (ids) => new Map(ids.map((id) => [id, "2000-01-01T00:00:00Z"])),
+    // Every advisory published on its own `date`, so grace_start is the date.
+    published: (ids) => {
+      const text = JSON.stringify([...reports.values()]).replaceAll("\\", "");
+      return new Map(ids.map((id) => [id, `${text.match(new RegExp(`"id":"${id}".*?"date":"([0-9-]{10})"`))[1]}T00:00:00Z`]));
+    },
     log: () => {},
   };
   return { deps, calls };
@@ -200,6 +204,13 @@ test("the grace rule is the pnpm gate's: same constants, and the same end for a 
   for (const date of ["2026-11-29", "2026-02-28", "2024-02-29", "2023-11-22"]) {
     assert.equal(graceEndsAt({ date }), pnpmGate.graceEndsAt({ created: `${date}T00:00:00Z`, updated: null }), date);
   }
+  // created = publication, updated = `date`, on both sides of the cap.
+  const created = "2027-01-01T06:30:00.000Z";
+  for (const date of ["2026-12-20", "2027-01-01", "2027-01-04", "2027-01-09", "2036-01-01"]) {
+    const f = { advisoryId: "RUSTSEC-2026-0700", date };
+    applyGraceStart(new Map([["k", f]]), () => new Map([[f.advisoryId, created]]));
+    assert.equal(graceEndsAt(f), pnpmGate.graceEndsAt({ created, updated: `${date}T00:00:00Z` }), date);
+  }
 });
 
 // ------------------------------------------- grace clock: publication, not `date`
@@ -225,8 +236,37 @@ test("an advisory first published more than 7 days ago fails the absolute arm", 
 test("grace_start is max(date, publication): a commit dated before the advisory date does not shorten the grace", () => {
   const rep = report({ vulns: [V("RUSTSEC-2026-0700", "foo", daysAgo(3))] });
   const h = harness({ files: { BASE: { "Cargo.lock": LOCK_A }, HEAD: { "Cargo.lock": LOCK_A } }, reports: new Map([[LOCK_A, answer(rep)]]) });
-  const r = runGate({ ...h.deps, published: () => new Map([["RUSTSEC-2026-0700", daysAgoIso(30)]]) });
+  const r = runGate({ ...h.deps, published: () => new Map([["RUSTSEC-2026-0700", daysAgoIso(8)]]) });
   assert.equal(r.exitCode, EXIT.pass, r.lines.join("\n"));
+});
+
+test("a late `date` never holds the grace past 14 days after publication, and an ended grace never reopens", () => {
+  const PUB = Date.UTC(2027, 0, 1);
+  const at = (date, day) => {
+    const rep = report({ vulns: [V("RUSTSEC-2026-0700", "foo", date)] });
+    const h = harness({ files: { BASE: { "Cargo.lock": LOCK_A }, HEAD: { "Cargo.lock": LOCK_A } }, reports: new Map([[LOCK_A, answer(rep)]]) });
+    return runGate({ ...h.deps, published: () => new Map([["RUSTSEC-2026-0700", new Date(PUB).toISOString()]]), now: new Date(PUB + day * DAY) }).exitCode;
+  };
+  for (const [date, end] of [["2026-12-20", 7], ["2027-01-01", 7], ["2027-01-04", 10], ["2027-01-08", 14], ["2027-03-01", 14], ["2036-01-01", 14]]) {
+    for (const day of [0, 1, 6, 8, 9, 11, 13, 15, 30, 57, 58, 59, 62, 66, 400]) {
+      assert.equal(at(date, day), day <= end ? EXIT.pass : EXIT.absolute, `dated ${date}, ${day} days after publication`);
+    }
+  }
+});
+
+test("with no usable publication time, a clock more than a day in the future grants no grace and says so", () => {
+  const exit = (date, published) => {
+    const rep = report({ vulns: [V("RUSTSEC-2026-0700", "foo", date)] });
+    const h = harness({ files: { BASE: { "Cargo.lock": LOCK_A }, HEAD: { "Cargo.lock": LOCK_A } }, reports: new Map([[LOCK_A, answer(rep)]]) });
+    return runGate({ ...h.deps, published });
+  };
+  const unread = () => new Map();
+  for (const r of [exit(daysAgo(-3650), unread), exit(daysAgo(-3), unread), exit(daysAgo(3), () => new Map([["RUSTSEC-2026-0700", daysAgoIso(-3)]]))]) {
+    assert.equal(r.exitCode, EXIT.absolute, r.lines.join("\n"));
+    assert.match(r.annotations[0], /has no grace: its clock starts in the future/);
+  }
+  // Within a day is clock skew or a time zone, not a typo.
+  assert.equal(exit(daysAgo(-1), unread).exitCode, EXIT.pass);
 });
 
 test("an unreadable DB history falls back to `date` with a warning naming the advisory, and does not fail closed", () => {

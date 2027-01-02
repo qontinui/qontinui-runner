@@ -4176,8 +4176,8 @@ jobs:
         # advisory first PUBLISHED more than 7 days ago fails (publication =
         # max(its `date`, the DB commit that added it), since RustSec's `date`
         # is often days to weeks before publication; an unreadable DB history
-        # falls back to `date` with a warning); one inside the 7 days only
-        # warns, so an advisory published overnight no longer reds every
+        # falls back to `date` with a warning; the grace never outlasts 14
+        # days after publication); one inside the 7 days only warns, so an advisory published overnight no longer reds every
         # candidate and main with no Cargo.lock change (#2501, #3359). The
         # daily advisory census and /advisory-steward deliver the fix inside
         # that week. Warnings (unmaintained, unsound, yanked) are not judged,

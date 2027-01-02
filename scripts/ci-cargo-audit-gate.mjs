@@ -25,11 +25,15 @@
  *       adding the file), the clock starts from `date` and a `::warning::`
  *       names the advisory: degraded to the stricter clock, not failed
  *       closed, since a dead history read would otherwise red every run.
- *       The pnpm gate's rule is then applied with created = updated =
- *       grace_start:
+ *       The pnpm gate's rule is then applied with created = publication and
+ *       updated = `date` (created = updated = `date` when publication is
+ *       unread); a test pins that the two gates agree:
  *         grace end = min(max(created, updated) + 7d, created + 14d)
- *       which is grace_start + 7d; GRACE_CAP_DAYS is kept so the two gates
- *       state one rule (a test pins that they agree). Inside the grace the
+ *       The cap bounds a mistyped late `date`: whatever it says, the grace
+ *       ends 14 days after publication. With no usable publication time and a
+ *       clock more than a day in the future, it fails until that clock is
+ *       within a day, then gets the usual 7 days: without a publication time
+ *       it cannot be told from a new advisory. Inside the grace the
  *       advisory prints a `::warning::` and the run passes: an advisory
  *       published overnight no longer reds every candidate and main with an
  *       unchanged Cargo.lock (16 candidate runs in one episode, 2026-11-29/30,
@@ -248,11 +252,20 @@ function graceStart(f) {
 /**
  * When a finding's grace window ends, in epoch ms: the pnpm gate's
  * min(max(created, updated) + GRACE_DAYS, created + GRACE_CAP_DAYS) with
- * created = updated = grace_start.
+ * created = publication (else `date`) and max(created, updated) = grace_start.
+ * It reads no current time, so with a publication time a grace that has ended
+ * cannot reopen.
  */
 export function graceEndsAt(f) {
-  const d = graceStart(f);
-  return Math.min(d + GRACE_DAYS * DAY_MS, d + GRACE_CAP_DAYS * DAY_MS);
+  const start = graceStart(f);
+  const created = f.publishedAt ? Date.parse(f.publishedAt) : start;
+  return Math.min(start + GRACE_DAYS * DAY_MS, created + GRACE_CAP_DAYS * DAY_MS);
+}
+
+/** True when nothing at or before `now` (give or take a day) can have started the clock. */
+function clockUnstarted(f, now) {
+  const created = f.publishedAt ? Date.parse(f.publishedAt) : graceStart(f);
+  return created > now.getTime() + DAY_MS;
 }
 
 /** Days since grace_start at `now`. */
@@ -294,11 +307,11 @@ export function applyGraceStart(findings, published) {
   return findings;
 }
 
-/** Pure: the ABSOLUTE arm — `failing` past the grace window, `inGrace` inside it. */
+/** Pure: the ABSOLUTE arm — `failing` past the grace window (or with no clock to grant one), `inGrace` inside it. */
 export function absoluteArm(head, now) {
   const failing = [];
   const inGrace = [];
-  for (const f of [...head.values()].sort(byId)) (now.getTime() <= graceEndsAt(f) ? inGrace : failing).push(f);
+  for (const f of [...head.values()].sort(byId)) (now.getTime() <= graceEndsAt(f) && !clockUnstarted(f, now) ? inGrace : failing).push(f);
   return { failing, inGrace, fired: failing.length > 0 };
 }
 
@@ -334,7 +347,7 @@ export function decide({ diff, absolute, head, now, ignores, diffSkippedWhy }) {
   lines.push(`  in the ${GRACE_DAYS}-day grace window (warning only): ${absolute.inGrace.length}`, ...table(absolute.inGrace, now));
   for (const f of absolute.failing) {
     const pub = f.publishedAt ? `, published ${f.publishedAt.slice(0, 10)}` : "";
-    annotations.push(`::error title=${TITLE} (absolute arm)::${f.advisoryId} in ${f.crate} ${f.versions.join(", ")} (dated ${f.date}${pub}) is past its ${GRACE_DAYS}-day grace window: ${f.title}`);
+    annotations.push(`::error title=${TITLE} (absolute arm)::${f.advisoryId} in ${f.crate} ${f.versions.join(", ")} (dated ${f.date}${pub}) ${clockUnstarted(f, now) ? "has no grace: its clock starts in the future (a mistyped date, or this machine's clock is slow)" : `is past its ${GRACE_DAYS}-day grace window`}: ${f.title}`);
   }
   for (const f of absolute.inGrace) {
     const left = Math.max(0, Math.ceil((graceEndsAt(f) - now.getTime()) / DAY_MS));
