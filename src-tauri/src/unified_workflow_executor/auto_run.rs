@@ -12,7 +12,9 @@ use tauri::Manager;
 use tracing::info;
 
 use crate::config_storage::ConfigStorage;
-use crate::unified_workflows::UnifiedWorkflowExt;
+use crate::database::pg::PgDb;
+use crate::unified_workflows::{UnifiedWorkflow, UnifiedWorkflowExt};
+use crate::workflow::dag_schema::DagWorkflowDef;
 use crate::AppState;
 
 use super::types::LoopConfig;
@@ -25,19 +27,25 @@ pub struct AutoRunDeps {
     pub pid_tracker: Arc<std::sync::Mutex<Vec<u32>>>,
 }
 
-/// Launch the generated workflow after a meta-workflow ("Generate & Run") completes.
-///
-/// Reads `result_data.generated_workflow_id` from the meta-workflow's task run,
-/// loads the generated workflow, creates a new task run, and spawns it.
-///
-/// This is a synchronous function (like `launch_reflection`) to avoid recursive
-/// async type cycles.
-pub fn launch_generated_workflow(
-    deps: AutoRunDeps,
-    meta_task_run_id: &str,
-) -> Result<String, String> {
+/// What to start for a generated workflow. Its task run already exists.
+enum LaunchPlan {
+    /// The workflow was authored as a DAG: run it with the DAG driver.
+    Dag {
+        execution_id: String,
+        dag_def: Box<DagWorkflowDef>,
+    },
+    /// Every other workflow: run it with the iteration loop.
+    Loop {
+        execution_id: String,
+        workflow: Box<UnifiedWorkflow>,
+        loop_config: Box<LoopConfig>,
+    },
+}
+
+/// The id of the workflow a meta-workflow's task run generated, read from its
+/// `result_data`.
+fn prepare_generated(pg_db: &Arc<PgDb>, meta_task_run_id: &str) -> Result<String, String> {
     // 1. Get the meta-workflow's task run to read result_data
-    let pg_db = &deps.app_state.pg_db;
     let task_run = {
         let pg = pg_db.clone();
         let id = meta_task_run_id.to_string();
@@ -61,32 +69,16 @@ pub fn launch_generated_workflow(
     let generated_workflow_id = result_json
         .get("generated_workflow_id")
         .and_then(|v| v.as_str())
-        .ok_or("No generated_workflow_id in result_data")?
-        .to_string();
-
-    launch_workflow_by_id(deps, &generated_workflow_id, Some(meta_task_run_id))
+        .ok_or("No generated_workflow_id in result_data")?;
+    Ok(generated_workflow_id.to_string())
 }
 
-/// Launch a generated workflow by ID, optionally linked to a parent task run.
-///
-/// Loads the workflow from PG, builds a `LoopConfig`, and dispatches it via
-/// Restate (if enabled) or the legacy executor. Returns the execution ID of
-/// the spawned workflow.
-///
-/// This helper is called from `launch_generated_workflow` (meta-workflow flow)
-/// and from the server-mode HTTP dispatch endpoint.
-pub fn launch_workflow_by_id(
-    deps: AutoRunDeps,
+/// Create the task run for a stored workflow and say how to start it.
+fn prepare_by_id(
+    pg_db: &Arc<PgDb>,
     generated_workflow_id: &str,
     parent_task_run_id: Option<&str>,
-) -> Result<String, String> {
-    let pg_db = &deps.app_state.pg_db;
-
-    info!(
-        "Auto-running generated workflow {} (parent={:?})",
-        generated_workflow_id, parent_task_run_id
-    );
-
+) -> Result<LaunchPlan, String> {
     // 2b. Check for DAG workflow routing
     {
         let pg = pg_db.clone();
@@ -122,42 +114,10 @@ pub fn launch_workflow_by_id(
                 .block_on(async move { pg_create.create_task_run(&input_clone).await })
                 .map_err(|e| format!("Failed to create task run: {}", e))?;
 
-            let dag_deps = crate::workflow::dag_driver::DagDriverDeps {
-                app_state: deps.app_state.clone(),
-                config_storage: deps.config_storage.clone(),
-                app_handle: Some(deps.app_handle.clone()),
-                execution_id: execution_id.clone(),
-                task_run_id: Some(execution_id.clone()),
-            };
-
-            let exec_id = execution_id.clone();
-            let pg_spawn = pg_db.clone();
-            tokio::spawn(async move {
-                let start = std::time::Instant::now();
-                let result =
-                    crate::workflow::dag_driver::execute_dag_workflow(dag_def, dag_deps).await;
-                let duration = start.elapsed().as_millis() as u64;
-                let status = match &result {
-                    Ok(r) if r.success => "completed",
-                    Ok(_) => "failed",
-                    Err(_) => "failed",
-                };
-                let _ = pg_spawn.update_task_run_status(&exec_id, status).await;
-                if let Ok(ref r) = result {
-                    if let Ok(metrics_json) = serde_json::to_string(&r.node_metrics) {
-                        let _ = pg_spawn
-                            .set_task_run_result_data(
-                                &exec_id,
-                                &serde_json::json!({ "dag_node_metrics": metrics_json })
-                                    .to_string(),
-                            )
-                            .await;
-                    }
-                }
-                tracing::info!(execution_id = %exec_id, ?duration, ?status, "DAG workflow finished");
+            return Ok(LaunchPlan::Dag {
+                execution_id,
+                dag_def: Box::new(dag_def),
             });
-
-            return Ok(execution_id);
         }
     }
 
@@ -283,6 +243,101 @@ pub fn launch_workflow_by_id(
         max_fix_attempts: workflow.max_fix_attempts,
         max_ci_auto_resumes: workflow.max_ci_auto_resumes,
         htn_config: crate::planning_bridge::HtnConfig::default(),
+    };
+
+    Ok(LaunchPlan::Loop {
+        execution_id,
+        workflow: Box::new(workflow),
+        loop_config: Box::new(loop_config),
+    })
+}
+
+/// Launch the generated workflow after a meta-workflow ("Generate & Run") completes.
+///
+/// Reads `result_data.generated_workflow_id` from the meta-workflow's task run,
+/// loads the generated workflow, creates a new task run, and spawns it.
+///
+/// This is a synchronous function (like `launch_reflection`) to avoid recursive
+/// async type cycles.
+pub fn launch_generated_workflow(
+    deps: AutoRunDeps,
+    meta_task_run_id: &str,
+) -> Result<String, String> {
+    let generated_workflow_id = prepare_generated(&deps.app_state.pg_db, meta_task_run_id)?;
+    launch_workflow_by_id(deps, &generated_workflow_id, Some(meta_task_run_id))
+}
+
+/// Launch a generated workflow by ID, optionally linked to a parent task run.
+///
+/// Loads the workflow from PG, builds a `LoopConfig`, and dispatches it via
+/// Restate (if enabled) or the legacy executor. Returns the execution ID of
+/// the spawned workflow.
+///
+/// This helper is called from `launch_generated_workflow` (meta-workflow flow)
+/// and from the server-mode HTTP dispatch endpoint.
+pub fn launch_workflow_by_id(
+    deps: AutoRunDeps,
+    generated_workflow_id: &str,
+    parent_task_run_id: Option<&str>,
+) -> Result<String, String> {
+    info!(
+        "Auto-running generated workflow {} (parent={:?})",
+        generated_workflow_id, parent_task_run_id
+    );
+
+    let plan = prepare_by_id(
+        &deps.app_state.pg_db,
+        generated_workflow_id,
+        parent_task_run_id,
+    )?;
+
+    let (execution_id, workflow, loop_config) = match plan {
+        LaunchPlan::Dag {
+            execution_id,
+            dag_def,
+        } => {
+            let dag_deps = crate::workflow::dag_driver::DagDriverDeps {
+                app_state: deps.app_state.clone(),
+                config_storage: deps.config_storage.clone(),
+                app_handle: Some(deps.app_handle.clone()),
+                execution_id: execution_id.clone(),
+                task_run_id: Some(execution_id.clone()),
+            };
+
+            let exec_id = execution_id.clone();
+            let pg_spawn = deps.app_state.pg_db.clone();
+            tokio::spawn(async move {
+                let start = std::time::Instant::now();
+                let result =
+                    crate::workflow::dag_driver::execute_dag_workflow(*dag_def, dag_deps).await;
+                let duration = start.elapsed().as_millis() as u64;
+                let status = match &result {
+                    Ok(r) if r.success => "completed",
+                    Ok(_) => "failed",
+                    Err(_) => "failed",
+                };
+                let _ = pg_spawn.update_task_run_status(&exec_id, status).await;
+                if let Ok(ref r) = result {
+                    if let Ok(metrics_json) = serde_json::to_string(&r.node_metrics) {
+                        let _ = pg_spawn
+                            .set_task_run_result_data(
+                                &exec_id,
+                                &serde_json::json!({ "dag_node_metrics": metrics_json })
+                                    .to_string(),
+                            )
+                            .await;
+                    }
+                }
+                tracing::info!(execution_id = %exec_id, ?duration, ?status, "DAG workflow finished");
+            });
+
+            return Ok(execution_id);
+        }
+        LaunchPlan::Loop {
+            execution_id,
+            workflow,
+            loop_config,
+        } => (execution_id, workflow, *loop_config),
     };
 
     // 6. Spawn the workflow
