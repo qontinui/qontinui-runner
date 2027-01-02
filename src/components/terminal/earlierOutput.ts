@@ -1,7 +1,7 @@
 /**
  * What sessions printed in their last terminals and no pane has shown yet, by the terminal
- * that now continues each. The restore leaves it here before the terminal's pane is mounted,
- * and the pane shows it above its own output, at once or when its page comes on screen.
+ * that now continues each. The restore leaves it here, and the terminal's pane shows it
+ * above its own output, at once or when its page comes on screen.
  */
 
 /** Hands the text to `write`, which says whether a screen took it. True when none is owed any more. */
@@ -9,18 +9,62 @@ type ShowOutput = (write: (text: string) => boolean) => Promise<boolean>;
 
 const waiting = new Map<string, ShowOutput>();
 
-/** How long a pane, and the sessions after it, wait for a runner that does not answer. */
+/** Terminals that restores are creating now, whose ids are not known yet. */
+const creating = new Set<{
+  pageId: string;
+  /** The terminals that the page had before. */
+  known: ReadonlySet<string>;
+  ended: Promise<unknown>;
+}>();
+
+/** How long a pane waits for a runner that does not answer. */
 export const EARLIER_OUTPUT_WAIT_MS = 5_000;
 
 export function keepOutputForPane(terminalId: string, show: ShowOutput): void {
   waiting.set(terminalId, show);
 }
 
+/**
+ * Run `create`, which creates a terminal of the page and keeps its output for its pane. The
+ * runner announces a terminal before it answers, so the pane can be there first: until
+ * `create` has ended, a pane that is new on the page waits before it writes anything.
+ */
+export async function createWithOutput<T>(
+  pageId: string,
+  known: ReadonlySet<string>,
+  create: () => Promise<T>,
+): Promise<T> {
+  const ended = create();
+  const entry = { pageId, known, ended: ended.catch(() => {}) };
+  creating.add(entry);
+  try {
+    return await ended;
+  } finally {
+    creating.delete(entry);
+  }
+}
+
+/** True when `work` ended within the time a pane waits. */
+async function inTime(work: Promise<unknown>): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), EARLIER_OUTPUT_WAIT_MS);
+  });
+  const ended = await Promise.race([work.then(() => true), late]);
+  clearTimeout(timer);
+  return ended;
+}
+
 /** Show what waits for this terminal, if anything does. What no screen took goes on waiting. */
 export async function showEarlierOutput(
   terminalId: string,
+  pageId: string,
   write: (text: string) => boolean,
 ): Promise<void> {
+  const mayBeIts = [...creating].filter((c) => c.pageId === pageId && !c.known.has(terminalId));
+  if (!waiting.has(terminalId) && mayBeIts.length > 0) {
+    await inTime(Promise.all(mayBeIts.map((c) => c.ended)));
+  }
   const show = waiting.get(terminalId);
   if (!show) return;
   let late = false;
@@ -37,13 +81,5 @@ export async function showEarlierOutput(
       console.warn(`[Terminal ${terminalId}] could not show the session's earlier output:`, err);
     }
   };
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const waited = new Promise<void>((resolve) => {
-    timer = setTimeout(() => {
-      late = true;
-      resolve();
-    }, EARLIER_OUTPUT_WAIT_MS);
-  });
-  await Promise.race([run(), waited]);
-  clearTimeout(timer);
+  late = !(await inTime(run()));
 }

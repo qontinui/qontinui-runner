@@ -30,6 +30,8 @@ const { be } = vi.hoisted(() => ({
     /** The restore fails in the middle, after everything was read. */
     homeBroken: false,
     panes: [] as Array<{ id: string; pageId: string; title?: unknown }>,
+    /** Terminals created so far in all tests: no id comes twice. */
+    created: 0,
     /** The sessions a restore brings back once it is allowed. */
     records: [] as Array<Record<string, unknown>>,
     /** Whether the new program of every pane asked for bracketed paste; null: unreadable. */
@@ -117,10 +119,14 @@ vi.mock("@tauri-apps/api/core", () => ({
         });
       }
       case "terminal_create": {
-        const id = `new-${be.panes.length}`;
+        const id = `new-${be.created++}`;
         const pane = { id, pageId: String(args?.pageId), title: args?.title };
         be.panes.push(pane);
-        return ok({ ...pane, pid: 1, isAlive: true, createdAt: 1 });
+        // The runner announces it before it answers.
+        const info = { ...pane, pid: 1, isAlive: true, createdAt: 1 };
+        for (const fn of be.listeners.get("terminal-created") ?? []) fn({ payload: info });
+        await new Promise((r) => setTimeout(r, 20));
+        return ok(info);
       }
       case "terminal_save_scrollback": {
         const pane = be.panes.find((p) => p.id === args?.terminalId);
@@ -221,8 +227,8 @@ const writeTo = (pane: string) => (text: string) => {
 };
 const REFS = { current: new Map() };
 /** A pane that is mounted shows what waits for it, as `TerminalInstance` does. */
-function Pane({ id }: { id: string }) {
-  useEffect(() => void showEarlierOutput(id, writeTo(id)), [id]);
+function Pane({ id, pageId }: { id: string; pageId: string }) {
+  useEffect(() => void showEarlierOutput(id, pageId, writeTo(id)), [id, pageId]);
   return null;
 }
 
@@ -299,7 +305,9 @@ function Page({
     pageRenders++;
     failures = init.restoreFailures;
   });
-  return be.offScreen ? null : value.manager.tabs.map((t) => <Pane key={t.id} id={t.id} />);
+  return be.offScreen
+    ? null
+    : value.manager.tabs.map((t) => <Pane key={t.id} id={t.id} pageId={pageId} />);
 }
 
 const A = "page-a";
@@ -1280,9 +1288,9 @@ describe("the earlier output of a session", () => {
     await selectPage(A);
     const mount = (screen: boolean) =>
       act(async () => {
-        const write = screen ? writeTo("new-0") : () => false;
+        const write = screen ? writeTo(be.panes[0].id) : () => false;
         // Two at once, as when a pane is mounted again before the first has read it.
-        const mounted = Promise.all([1, 2].map(() => showEarlierOutput("new-0", write)));
+        const mounted = Promise.all([1, 2].map(() => showEarlierOutput(be.panes[0].id, A, write)));
         await vi.advanceTimersByTimeAsync(50);
         await mounted;
       });
@@ -1352,7 +1360,9 @@ describe("the earlier output of a session", () => {
     await pass(4_000);
     let shownNow = false;
     await act(async () => {
-      void showEarlierOutput("new-0", writeTo("new-0")).then(() => (shownNow = true));
+      void showEarlierOutput(be.panes[0].id, A, writeTo(be.panes[0].id)).then(
+        () => (shownNow = true),
+      );
       await vi.advanceTimersByTimeAsync(50);
     });
     expect(shownNow).toBe(true);

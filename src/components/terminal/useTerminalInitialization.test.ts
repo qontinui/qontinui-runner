@@ -1551,7 +1551,7 @@ describe("noteRestoreCreatedPane (review r13 A1)", () => {
 
   it("the boot restore awaits the note right after creating the tab, before the restore-pending marker (review r14 A4)", () => {
     const source = readFileSync(join(__dirname, "useTerminalInitialization.ts"), "utf8");
-    const created = source.indexOf("const tabId = await createTerminal(tabName, rec.workingDir");
+    const created = source.indexOf("createTerminal(tabName, rec.workingDir");
     expect(created).toBeGreaterThan(0);
     const loop = source.slice(created);
     const noted = loop.indexOf(
@@ -1757,14 +1757,19 @@ describe("fetchRestoreSet — coord device drain", () => {
   });
 
   it("says whether the deferred page has sessions to bring back", async () => {
-    const waits = async (pages?: string[]) => {
+    const waits = async (pages?: string[], opts?: Parameters<typeof fetchRestoreSet>[1]) => {
       const data = { sessions: [], deferredByDrain: { reason: "x", pages } };
       mockInvoke.mockResolvedValueOnce({ success: true, data });
-      return (await fetchRestoreSet("default")).recordsWait;
+      return (await fetchRestoreSet("default", opts)).recordsWait;
     };
     expect(await waits(["default", "p2"])).toBe(true);
     expect(await waits(["p2"])).toBe(false);
     expect(await waits()).toBe(false);
+    // Those of a page that is gone wait for the page that may adopt them.
+    const adopts = { knownPageIds: ["default", "p2"], adoptOrphans: true };
+    expect(await waits(["p2"], adopts)).toBe(false);
+    expect(await waits(["gone"], adopts)).toBe(true);
+    expect(await waits(["gone"], { ...adopts, adoptOrphans: false })).toBe(false);
   });
 
   it("falls back to a generic reason when the marker carries none", async () => {

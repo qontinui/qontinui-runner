@@ -1302,6 +1302,11 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           }),
         );
 
+        const hasLayout = () => {
+          const cc = containerRef.current;
+          return !!cc && cc.clientWidth > 0 && cc.clientHeight > 0;
+        };
+
         // Layer 2 bootstrap (live-first):
         //   1. The live `terminal-output` listener was attached at the very
         //      top of this effect, BEFORE createTerminalBackend. Bytes that
@@ -1325,10 +1330,12 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // fresh output accumulates. The ring is written at the backend's
         // default size; the bootstrap fit below reflows it to the real
         // viewport, same as the disk-based session-restore path.
-        // Above it goes what the session printed in its last terminal. That is scrolled
-        // out of the screen, whose rows are then this program's own.
-        await showEarlierOutput(terminalId, (earlier) => {
+        // Above it goes what the session printed in its last terminal. A pane with a box
+        // takes its size first: where lines wrap decides which rows a redraw covers. The
+        // text is scrolled out of the screen, whose rows are then this program's own.
+        await showEarlierOutput(terminalId, pageId, (earlier) => {
           if (disposed) return false;
+          if (hasLayout()) backend.fit();
           // From the last row: the old program may have left rows below its cursor.
           const { rows } = backend;
           backend.write(`${earlier}\x1b[${rows};1H${"\r\n".repeat(rows)}\x1b[H`);
@@ -1385,10 +1392,6 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // ~10x5 from a 0x0 box and the subsequent terminal_resize
         // SIGWINCHes Claude into a 10x5 redraw — the Rust grid is then
         // destructively resized and stays at 10x5 forever.
-        const hasLayout = () => {
-          const cc = containerRef.current;
-          return !!cc && cc.clientWidth > 0 && cc.clientHeight > 0;
-        };
         const waitForLayout = async (): Promise<boolean> => {
           const c = containerRef.current;
           if (!c) return false;

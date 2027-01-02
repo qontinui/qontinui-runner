@@ -2,9 +2,8 @@
 /**
  * The restore as the operator meets it: the real Terminal page under the real providers,
  * mounted as `App.tsx` mounts them. Stand-ins are the runner behind them, who is signed in
- * with which tenant, and the component of a single terminal. The tests of the
- * earlier output have the real one, on
- * an xterm that is not drawn.
+ * with which tenant, and the component of a single terminal. The tests of the earlier output
+ * have the real one, on an xterm that is not drawn.
  */
 
 import { act, forwardRef, useImperativeHandle, type ComponentProps } from "react";
@@ -19,6 +18,10 @@ const { be } = vi.hoisted(() => ({
   be: {
     sessionsUnreadable: false,
     withheld: false,
+    /** Terminals created so far in all tests: no id comes twice. */
+    created: 0,
+    /** How long after its `terminal-created` a new terminal is answered. */
+    answersAfter: 5,
     /** The panes are real ones. */
     realPanes: false,
     term: null as unknown as Terminal,
@@ -32,6 +35,18 @@ const { be } = vi.hoisted(() => ({
     listeners: new Map<string, Set<(e: { payload: unknown }) => void>>(),
   },
 }));
+
+function tell(event: string, payload: unknown): void {
+  for (const fn of be.listeners.get(event) ?? []) fn({ payload });
+}
+/** Coord allows the restore. Whether the runner then does is `be.withheld`. */
+async function allow(): Promise<void> {
+  const state = { state: "clear", agentLaneClosedByRole: false, deferredCount: 0 };
+  await act(async () =>
+    tell("coord-drain-state-changed", { ...state, autonomousSpawnsAllowed: true }),
+  );
+  await pass(200);
+}
 
 vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -68,9 +83,15 @@ vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
             ? { reason: "drain", pages: be.records.map((r) => r.pageId) }
             : null,
         });
-      case "terminal_create":
-        be.panes.push("new");
-        return ok({ id: "new", title: "Terminal 1", pid: 1, isAlive: true, createdAt: 1 });
+      case "terminal_create": {
+        const id = `new-${be.created++}`;
+        be.panes.push(id);
+        const info = { id, title: "Terminal 1", pid: 1, isAlive: true, createdAt: 1 };
+        // The runner announces it before it answers.
+        tell("terminal-created", { ...info, pageId: args?.pageId ?? "default" });
+        await new Promise((r) => setTimeout(r, be.answersAfter));
+        return ok(info);
+      }
       case "terminal_save_scrollback":
         return ok({ path: `/now/${args?.terminalId}` });
       case "terminal_get_saved_scrollback":
@@ -263,6 +284,7 @@ beforeEach(() => {
     toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
   });
   Object.assign(be, { sessionsUnreadable: false, withheld: false, realPanes: false });
+  be.answersAfter = 5;
   Object.assign(be, { panes: [], records: [], calls: [], shown: [] });
   be.onClose.clear();
   localStorage.clear();
@@ -297,6 +319,18 @@ describe("the Terminal page", () => {
     // A new page has none that could wait.
     await show(["default", "page-2"], "page-2");
     expect(host.textContent).toContain("No terminals open. Press Ctrl+Shift+T");
+  });
+
+  it("no longer says that its sessions wait when the next answer names none", async () => {
+    be.withheld = true;
+    lastWindowHadASession();
+    localStorage.clear();
+    await show();
+    expect(host.textContent).toContain("Saved session tabs are not restored for now");
+    be.records = [];
+    await allow();
+    expect(restores()).toBe(2);
+    expect(host.textContent).toContain("No terminals open");
   });
 
   it("does not restore a page again when another page is opened", async () => {
@@ -357,13 +391,31 @@ describe("the Terminal page", () => {
     expectEarlierOutputAboveTheScreen();
   });
 
+  /** The page is on screen, and the restore comes later. */
+  async function restoreAgain(answersAfter: number): Promise<void> {
+    be.realPanes = true;
+    be.withheld = true;
+    be.answersAfter = answersAfter;
+    lastWindowHadASession();
+    await show();
+    be.withheld = false;
+    await allow();
+    await pass(8_000);
+    expect(be.panes).toHaveLength(1);
+    expectEarlierOutputAboveTheScreen();
+  }
+
+  it.each([0, 100])("shows it in a pane that is there %s ms before its id is known", restoreAgain);
+
+  it("shows it in a pane that is there seconds before its id is known", () => restoreAgain(3_000));
+
   it("shows the earlier output above the screen of a pane that is mounted after the restore", async () => {
     be.realPanes = true;
     lastWindowHadASession();
     await show(["default", "page-2"], "default", 10);
     await show(["default", "page-2"], "page-2");
     await pass(4_000);
-    expect(be.panes).toEqual(["new"]);
+    expect(be.panes).toHaveLength(1);
     expect(be.calls).not.toContain("terminal_get_saved_scrollback");
 
     await show(["default", "page-2"]);

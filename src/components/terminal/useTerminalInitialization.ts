@@ -31,7 +31,7 @@ import { getPageBindings, type PageBindings } from "@/lib/pageBindings";
 import { fetchLiveClaudeSessionIds, type LiveSessionIds } from "./liveClaudeSessions";
 import { runClaimedRestoreResume } from "./resumeGate";
 import { readBracketedPasteMode } from "./bracketedPasteById";
-import { keepOutputForPane } from "./earlierOutput";
+import { createWithOutput, keepOutputForPane } from "./earlierOutput";
 import type { RestoreBook, RestoreFailure } from "./restoreBook";
 import { leaveSavedScreen } from "./savedScreen";
 import { createLogger } from "@/lib/logger";
@@ -674,7 +674,12 @@ export async function fetchRestoreSet(
         typeof reason === "string" && reason.length > 0
           ? reason
           : "deferred by the coord device drain",
-      recordsWait: Array.isArray(pages) && pages.includes(pageId),
+      recordsWait:
+        Array.isArray(pages) &&
+        pages.some(
+          (page) =>
+            page === pageId || (opts?.adoptOrphans && !opts.knownPageIds?.includes(String(page))),
+        ),
       unread: null,
     };
   }
@@ -2667,17 +2672,26 @@ export function useTerminalInitialization({
           if (!restoreBook.coldResumes.tryClaim(rec.claudeSessionId)) continue;
           coldClaims.push(rec.claudeSessionId);
           const tabName = restoreTabName(rec);
-          const tabId = await createTerminal(tabName, rec.workingDir, undefined, {
-            label: "session restore",
-            queued: openRecords.length - recIndex,
-            startedByPerson: false,
-          });
+          const create = () =>
+            createTerminal(tabName, rec.workingDir, undefined, {
+              label: "session restore",
+              queued: openRecords.length - recIndex,
+              startedByPerson: false,
+            });
+          const outputFiles = restoreAction === "skip-invalid" ? [] : outputOf(rec);
+          const tabId =
+            outputFiles.length === 0
+              ? await create()
+              : await createWithOutput(
+                  pageId,
+                  new Set(liveTabsRef.current.map((t) => t.id)),
+                  async () => {
+                    const id = await create();
+                    if (id) keepOutputForPane(id, showOutputOf(id, outputFiles));
+                    return id;
+                  },
+                );
           if (!tabId) continue;
-          // Before its pane is mounted: a pane shows it above its own output, and nowhere else.
-          const outputFiles = outputOf(rec);
-          if (restoreAction !== "skip-invalid" && outputFiles.length > 0) {
-            keepOutputForPane(tabId, showOutputOf(tabId, outputFiles));
-          }
           // Only a tab that will type a resume replaces a dead pane (review
           // r3, R2); any other leaves it for the restore-declined banner.
           if (replacesDeadPane(restoreAction)) createdThisRun.add(rec.claudeSessionId);
