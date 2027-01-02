@@ -33,9 +33,11 @@ const SHOP: SavedProject = {
   manifest: "package.json",
 };
 
+const onWindowNotRaised = vi.fn();
+
 function usePagesWithActivation() {
   const pages = useTerminalPages();
-  return { ...pages, ...useProjectPageActivation(pages) };
+  return { ...pages, ...useProjectPageActivation({ ...pages, onWindowNotRaised }) };
 }
 
 async function activate(project: SavedProject) {
@@ -52,6 +54,7 @@ beforeEach(() => {
   setPageBindings({});
   resetBus();
   invoke.mockReset();
+  onWindowNotRaised.mockReset();
   invoke.mockImplementation((cmd: string) =>
     cmd === "set_project_terminal_page" || cmd === "focus_runner_window"
       ? Promise.resolve(null)
@@ -106,6 +109,39 @@ describe("opening a project", () => {
     expect(win.hook().openedElsewhere()).toBe(true);
     await activate({ ...SHOP, id: "p-blog", path: "D:/work/blog" });
     expect(win.hook().openedElsewhere()).toBe(false);
+  });
+
+  describe("whose window cannot be brought forward", () => {
+    /** SHOP's page is detached into `term-2`, and raising that fails with `why`. */
+    async function openDetached(why: string) {
+      const win = await mountHookWindow(usePagesWithActivation, "main");
+      await activate(SHOP);
+      const pageId = win.hook().activePageId;
+      act(() => win.hook().addPage("other"));
+      const other = win.hook().activePageId;
+      act(() => setPageBinding(pageId, "term-2"));
+      await settle();
+      const answer = invoke.getMockImplementation()!;
+      invoke.mockImplementation((cmd: string) =>
+        cmd === "focus_runner_window" ? Promise.reject(why) : answer(cmd),
+      );
+      await activate({ ...SHOP, terminalPageId: pageId });
+      return { win, pageId, other };
+    }
+
+    it("opens the page here when that window is gone", async () => {
+      const { win, pageId } = await openDetached("window not found: term-2");
+      expect(win.hook().activePageId).toBe(pageId);
+      expect(win.hook().visiblePages.map((p) => p.id)).toContain(pageId);
+      expect(win.hook().openedElsewhere()).toBe(false);
+      expect(onWindowNotRaised).not.toHaveBeenCalled();
+    });
+
+    it("says so when that window is still there", async () => {
+      const { win, other } = await openDetached("Failed to focus window term-2: denied");
+      expect(win.hook().activePageId).toBe(other);
+      expect(onWindowNotRaised.mock.calls).toEqual([[expect.stringContaining("“shop”")]]);
+    });
   });
 
   it("leaves the window alone when another window opened the project", async () => {

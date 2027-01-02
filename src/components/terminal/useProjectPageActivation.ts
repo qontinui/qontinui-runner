@@ -26,6 +26,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 import { createLogger } from "@/lib/logger";
 import { subscribeActiveProject, type ActiveProjectHint } from "./activeProject";
+import { setPageBinding } from "@/lib/pageBindings";
 import { cancelZoneProfileRestore, requestZoneProfileRestore } from "./useZoneProfileRestore";
 import { describeThrown } from "@/lib/utils";
 
@@ -107,11 +108,17 @@ export interface ProjectPageActivationDeps {
     projectName: string;
     defaultWorkingDir?: string | null;
   }) => { pageId: string; created: boolean; detachedWindow: string | null };
+  /** Tell the person that the project's window could not be brought forward. */
+  onWindowNotRaised: (message: string) => void;
 }
+
+/** `focus_runner_window`'s refusal when no window has the label. */
+const WINDOW_GONE = "window not found";
 
 export function useProjectPageActivation({
   activePageId,
   ensureProjectPage,
+  onWindowNotRaised,
 }: ProjectPageActivationDeps): { openedElsewhere: () => boolean } {
   const elsewhereRef = useRef(false);
   // `projectId → pageId` resolved during THIS session. See
@@ -131,11 +138,17 @@ export function useProjectPageActivation({
   // reading it through a ref keeps the subscription registered exactly once,
   // so an activation can never be dropped during a re-subscribe window.
   const latestEnsure = useRef(ensureProjectPage);
+  const latestNotRaised = useRef(onWindowNotRaised);
   useEffect(() => {
     latestEnsure.current = ensureProjectPage;
-  }, [ensureProjectPage]);
+    latestNotRaised.current = onWindowNotRaised;
+  }, [ensureProjectPage, onWindowNotRaised]);
+
+  // Counts activations, so an answer that arrives after the next one is dropped.
+  const activationRef = useRef(0);
 
   const activate = useCallback((hint: ActiveProjectHint | null) => {
+    const activation = ++activationRef.current;
     const plan = planProjectActivation(hint, sessionBindings.current);
     if (!plan) {
       // Deactivation (or a hint with no id): nothing to bind, and any queued
@@ -148,11 +161,13 @@ export function useProjectPageActivation({
     // Steps 1 + 2 in one call: resolve (creating on a dangling/absent id) the
     // project's page, write the project root as its `defaultWorkingDir`, and
     // make it active. Never throws — an activation must not be failable.
-    const { pageId, detachedWindow } = latestEnsure.current({
-      boundPageId: plan.boundPageId,
-      projectName: plan.projectName,
-      defaultWorkingDir: plan.projectRoot,
-    });
+    const showPage = (boundPageId: string | undefined) =>
+      latestEnsure.current({
+        boundPageId,
+        projectName: plan.projectName,
+        defaultWorkingDir: plan.projectRoot,
+      });
+    const { pageId, detachedWindow } = showPage(plan.boundPageId);
     sessionBindings.current.set(plan.projectId, pageId);
     elsewhereRef.current = detachedWindow !== null;
 
@@ -169,27 +184,41 @@ export function useProjectPageActivation({
       });
     }
 
+    // Step 3 — armed here, fired by the effect below once `activePageId` has
+    // caught up.
+    const armProfile = () => {
+      if (plan.zoneProfile) {
+        setPendingProfile({ pageId, profileName: plan.zoneProfile });
+      } else {
+        cancelZoneProfileRestore();
+        setPendingProfile(null);
+      }
+    };
+
     if (detachedWindow) {
       // The page lives in a pop-out, which owns its layout: go there instead.
       cancelZoneProfileRestore();
       setPendingProfile(null);
       void invoke("focus_runner_window", { label: detachedWindow }).catch((err) => {
-        log.warn(
-          "Could not bring the project's window to the front",
-          `${detachedWindow}: ${describeThrown(err, "focus failed")}`,
-        );
+        const why = describeThrown(err, "focus failed");
+        log.warn("Could not bring the project's window to the front", `${detachedWindow}: ${why}`);
+        if (activation !== activationRef.current) return;
+        if (why.includes(WINDOW_GONE)) {
+          // The link outlived its window: the page is no longer detached, so
+          // open it here.
+          setPageBinding(pageId, null);
+          elsewhereRef.current = showPage(pageId).detachedWindow !== null;
+          armProfile();
+        } else {
+          latestNotRaised.current(
+            `“${plan.projectName}” is open in another window, which could not be brought to the front: ${why}`,
+          );
+        }
       });
       return;
     }
 
-    // Step 3 — armed here, fired by the effect below once `activePageId` has
-    // caught up.
-    if (plan.zoneProfile) {
-      setPendingProfile({ pageId, profileName: plan.zoneProfile });
-    } else {
-      cancelZoneProfileRestore();
-      setPendingProfile(null);
-    }
+    armProfile();
   }, []);
 
   // Only the window the project was opened in turns to its page. If every window

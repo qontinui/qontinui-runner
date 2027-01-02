@@ -5,7 +5,7 @@
  */
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -16,7 +16,10 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ open: (...args: unknown[]) => open
 
 import { getActiveProjectHint } from "@/components/terminal/activeProject";
 import type { SavedProject } from "@/hooks/useSavedProjects";
+import { useTerminalFocusRequest } from "@/components/terminal/terminalFocusRequest";
+import { SetupNotice } from "./SetupNotice";
 import { SetupWizard } from "./SetupWizard";
+import { useSetupFinish } from "./useSetupFinish";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -183,19 +186,75 @@ describe("finishing the setup", () => {
   });
 });
 
-describe("the host (App.tsx)", () => {
-  const app = readFileSync(resolve(__dirname, "../../App.tsx"), "utf8");
+describe("after the setup", () => {
+  const completeSetup = vi.fn(async () => {});
+  const showTerminal = vi.fn();
+  const focusAsked = vi.fn();
 
-  it("gives Finish its own path, which shows the Terminal and keeps the notice", () => {
-    expect(app).toContain("onFinish={finishWizard}");
-    const body = app.slice(app.indexOf("const finishWizard ="));
-    const finishWizard = body.slice(0, body.indexOf("[completeWizard, setActiveTab]"));
-    expect(finishWizard).toContain("setSetupNotice(notice)");
-    expect(finishWizard).toContain('setActiveTab("terminal")');
-    expect(finishWizard).toContain("completeWizard()");
+  /** What App does with the wizard: closed once done, and its notice shown after. */
+  function HostApp() {
+    const [step, setStep] = useState(PROJECTS_STEP);
+    const [open, setOpen] = useState(true);
+    const {
+      notice: left,
+      dismissNotice,
+      finish: finishWizard,
+    } = useSetupFinish({
+      completeSetup: async () => {
+        await completeSetup();
+        setOpen(false);
+      },
+      showTerminal,
+    });
+    useTerminalFocusRequest(!open, focusAsked);
+    if (open)
+      return <SetupWizard currentStep={step} onStepChange={setStep} onFinish={finishWizard} />;
+    return left ? <SetupNotice notice={left} onDismiss={dismissNotice} /> : null;
+  }
+
+  /** Walk the real steps: everything after Projects is skipped. */
+  async function walkToTheEnd() {
+    for (let i = 0; i < 20 && !finishButton(); i++) await click(button("Skip"));
+    await click(finishButton()!);
+  }
+  const finishButton = () =>
+    host.querySelector<HTMLElement>('[data-testid="claude-config-finish"]');
+
+  beforeEach(async () => {
+    completeSetup.mockClear();
+    showTerminal.mockClear();
+    focusAsked.mockClear();
+    act(() => root.render(<HostApp />));
+    await flush();
   });
 
-  it("the UI Bridge `complete` action takes the path that opens no project", () => {
+  it("shows the Terminal, closes the wizard and hands over the keyboard", async () => {
+    await select();
+    await click(button("Continue"));
+    await walkToTheEnd();
+    expect(showTerminal).toHaveBeenCalledTimes(1);
+    expect(completeSetup).toHaveBeenCalledTimes(1);
+    expect(focusAsked).toHaveBeenCalledTimes(1);
+    expect(getActiveProjectHint()).toMatchObject({ id: "id-api" });
+    expect(notice()).toBeNull();
+  });
+
+  it("still says why no project was opened, until that is dismissed", async () => {
+    await select();
+    await click(button("Continue"));
+    saved = [];
+    await walkToTheEnd();
+    expect(showTerminal).toHaveBeenCalledTimes(1);
+    expect(notice()).toContain("“api” is not in the saved projects");
+    await click(host.querySelector<HTMLElement>('[aria-label="Dismiss notice"]')!);
+    expect(notice()).toBeNull();
+  });
+});
+
+describe("the UI Bridge `complete` action (App.tsx)", () => {
+  const app = readFileSync(resolve(__dirname, "../../App.tsx"), "utf8");
+
+  it("takes the path that opens no project", () => {
     const from = app.indexOf('id: "complete"');
     const complete = app.slice(from, app.indexOf('id: "go-to-step"', from));
     expect(complete).toContain("await completeWizard()");

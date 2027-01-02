@@ -74,7 +74,12 @@ import ActionDetailModal from "./components/ActionDetailModal";
 import ImageDetailModal from "./components/ImageDetailModal";
 import { LoginScreen } from "./components/LoginScreen";
 import { TierUnavailableScreen } from "./components/TierUnavailableScreen";
-import { SetupNotice, SetupWizard, SETUP_WIZARD_STEPS } from "./components/setup-wizard";
+import {
+  SetupNotice,
+  SetupWizard,
+  SETUP_WIZARD_STEPS,
+  useSetupFinish,
+} from "./components/setup-wizard";
 import { registerOpenableView } from "./lib/openable-views";
 import { resolveAuthGate } from "./lib/authGate";
 import { setAuthOverlay, useAuthOverlay } from "./lib/authOverlayStore";
@@ -301,19 +306,16 @@ function AppContent() {
     ProfilerWrapper,
   } = navigation;
 
-  // The wizard's Finish button: the wizard has opened the chosen project, or
-  // says in `notice` why it could not. Either way the Terminal comes next.
-  const [setupNotice, setSetupNotice] = useState<string | null>(null);
-  const finishWizard = useCallback(
-    async (notice: string | null) => {
-      setSetupNotice(notice);
-      setActiveTab("terminal");
-      await completeWizard();
-      requestTerminalFocus();
-    },
-    [completeWizard, setActiveTab],
-  );
+  const {
+    notice: setupNotice,
+    dismissNotice: dismissSetupNotice,
+    finish: finishWizard,
+  } = useSetupFinish({
+    completeSetup: completeWizard,
+    showTerminal: useCallback(() => setActiveTab("terminal"), [setActiveTab]),
+  });
 
+  const { toasts, showToast, dismissToast } = useToast();
   const terminalPages = useTerminalPages();
   // Main window only, decided once: both inputs are fixed for the window's
   // lifetime (same `useState` initializer pattern as WindowAssignmentsProvider).
@@ -326,6 +328,7 @@ function AppContent() {
   const { openedElsewhere } = useProjectPageActivation({
     activePageId: terminalPages.activePageId,
     ensureProjectPage: terminalPages.ensureProjectPage,
+    onWindowNotRaised: useCallback((message: string) => showToast(message, "error"), [showToast]),
   });
   // A project was just opened: show the Terminal and, when the operator did it,
   // put the keyboard in the project's page. A page in a pop-out window has the
@@ -393,7 +396,6 @@ function AppContent() {
   const projectLogs = useProjectLogs();
   const globalLogSources = useGlobalLogSources();
   const { alerts: canaryAlerts, dismissAlert: dismissCanaryAlert } = useCanaryAlerts();
-  const { toasts, showToast, dismissToast } = useToast();
   useErrorNotifications(showToast);
   useAccountMigrationNotifications(showToast);
   // Spawn-time resource gate — WARN notices (and overridden CRITICAL spawns)
@@ -760,7 +762,7 @@ function AppContent() {
             notice={
               setupNotice && !wizardOpen ? (
                 <div className="shrink-0 px-3 py-2">
-                  <SetupNotice notice={setupNotice} onDismiss={() => setSetupNotice(null)} />
+                  <SetupNotice notice={setupNotice} onDismiss={dismissSetupNotice} />
                 </div>
               ) : null
             }
