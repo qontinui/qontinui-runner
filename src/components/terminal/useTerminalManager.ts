@@ -23,6 +23,7 @@ import {
 } from "./hiddenWorkerReducer";
 import type { TerminalCloseOutcome } from "./sessionClose";
 import { personBehind, type SpawnSource } from "./spawnSource";
+import { createdWithoutOutput } from "./earlierOutput";
 import { getTerminalHotStore, type TerminalHotStore } from "./terminalHotStore";
 import {
   EMPTY_PENDING_CLOSE_STATE,
@@ -1902,6 +1903,7 @@ export function useTerminalManager(
         if (!result.success || !result.data) return null;
 
         const info = result.data as unknown as TerminalInfo;
+        if (!spawnSource?.hasOutput) createdWithoutOutput(info.id);
         const tab: TerminalTab = {
           id: info.id,
           title: info.title,

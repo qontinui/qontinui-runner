@@ -2672,13 +2672,14 @@ export function useTerminalInitialization({
           if (!restoreBook.coldResumes.tryClaim(rec.claudeSessionId)) continue;
           coldClaims.push(rec.claudeSessionId);
           const tabName = restoreTabName(rec);
+          const outputFiles = restoreAction === "skip-invalid" ? [] : outputOf(rec);
           const create = () =>
             createTerminal(tabName, rec.workingDir, undefined, {
               label: "session restore",
               queued: openRecords.length - recIndex,
               startedByPerson: false,
+              hasOutput: outputFiles.length > 0,
             });
-          const outputFiles = restoreAction === "skip-invalid" ? [] : outputOf(rec);
           const tabId =
             outputFiles.length === 0
               ? await create()

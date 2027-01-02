@@ -9,13 +9,20 @@ type ShowOutput = (write: (text: string) => boolean) => Promise<boolean>;
 
 const waiting = new Map<string, ShowOutput>();
 
-/** Terminals that restores are creating now, whose ids are not known yet. */
-const creating = new Set<{
+/** A terminal that a restore is creating now, whose id is not known yet. */
+interface Creation {
   pageId: string;
-  /** The terminals that the page had before. */
-  known: ReadonlySet<string>;
+  /**
+   * The terminals that do not wait for it: those the page had, those others created, and
+   * those whose pane has waited for it in full.
+   */
+  known: Set<string>;
   ended: Promise<unknown>;
-}>();
+}
+const creating = new Set<Creation>();
+
+/** The panes that wait for one of those, by their terminals. */
+const held = new Map<string, Set<() => void>>();
 
 /** How long a pane waits for a runner that does not answer. */
 export const EARLIER_OUTPUT_WAIT_MS = 5_000;
@@ -35,13 +42,37 @@ export async function createWithOutput<T>(
   create: () => Promise<T>,
 ): Promise<T> {
   const ended = create();
-  const entry = { pageId, known, ended: ended.catch(() => {}) };
+  const entry: Creation = { pageId, known: new Set(known), ended: ended.catch(() => {}) };
   creating.add(entry);
   try {
     return await ended;
   } finally {
     creating.delete(entry);
   }
+}
+
+/**
+ * Something else than a restore has created this terminal: its pane need not wait for the
+ * ones that restores are creating.
+ */
+export function createdWithoutOutput(terminalId: string): void {
+  for (const c of creating) c.known.add(terminalId);
+  for (const letGo of held.get(terminalId) ?? []) letGo();
+}
+
+/** Resolves when none of `creations` can turn out to be this terminal's, or after the wait. */
+async function waitForId(terminalId: string, creations: Array<Creation>): Promise<void> {
+  let letGo = () => {};
+  const notIts = new Promise<void>((resolve) => (letGo = resolve));
+  const panes = held.get(terminalId) ?? new Set();
+  held.set(terminalId, panes.add(letGo));
+  const answered = Promise.all(creations.map((c) => c.ended));
+  if (!(await inTime(Promise.race([answered, notIts])))) {
+    // This pane does not wait for these again: they may never be answered.
+    for (const c of creations) c.known.add(terminalId);
+  }
+  panes.delete(letGo);
+  if (panes.size === 0) held.delete(terminalId);
 }
 
 /** True when `work` ended within the time a pane waits. */
@@ -63,7 +94,7 @@ export async function showEarlierOutput(
 ): Promise<void> {
   const mayBeIts = [...creating].filter((c) => c.pageId === pageId && !c.known.has(terminalId));
   if (!waiting.has(terminalId) && mayBeIts.length > 0) {
-    await inTime(Promise.all(mayBeIts.map((c) => c.ended)));
+    await waitForId(terminalId, mayBeIts);
   }
   const show = waiting.get(terminalId);
   if (!show) return;

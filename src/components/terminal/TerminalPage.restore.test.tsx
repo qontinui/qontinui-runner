@@ -371,6 +371,8 @@ describe("the Terminal page", () => {
     expect(after).toContain("\x1b[?1049l");
   });
 
+  const firstLine = (term: Terminal) => term.buffer.active.getLine(0)?.translateToString(true);
+
   /** The one line of the last terminal, and under it this pane's own screen. */
   function expectEarlierOutputAboveTheScreen(): void {
     const buffer = be.term.buffer.active;
@@ -408,6 +410,33 @@ describe("the Terminal page", () => {
   it.each([0, 100])("shows it in a pane that is there %s ms before its id is known", restoreAgain);
 
   it("shows it in a pane that is there seconds before its id is known", () => restoreAgain(3_000));
+
+  it("does not hold back a terminal that is opened while a restore is not answered", async () => {
+    be.realPanes = true;
+    be.withheld = true;
+    be.answersAfter = 20_000;
+    lastWindowHadASession();
+    await show();
+    be.withheld = false;
+    await allow();
+    await pass(1_000);
+    expect(be.panes).toHaveLength(1);
+    const restored = be.term;
+    be.answersAfter = 100;
+    // Shortcuts are for a page that is visible, which nothing is in jsdom.
+    const visible = vi.spyOn(HTMLElement.prototype, "offsetParent", "get");
+    visible.mockReturnValue(document.body);
+    await act(async () => {
+      const keys = { key: "T", code: "KeyT", ctrlKey: true, shiftKey: true, bubbles: true };
+      document.body.dispatchEvent(new KeyboardEvent("keydown", keys));
+    });
+    visible.mockRestore();
+    await pass(1_000);
+    expect(be.panes).toHaveLength(2);
+    expect(be.term).not.toBe(restored);
+    expect(firstLine(be.term)).toBe("$ new");
+    expect(firstLine(restored)).toBe("");
+  });
 
   it("shows the earlier output above the screen of a pane that is mounted after the restore", async () => {
     be.realPanes = true;

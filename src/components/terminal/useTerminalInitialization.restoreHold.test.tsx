@@ -288,7 +288,8 @@ describe("a restored tab", () => {
         : { success: true, data: { settled: true, held: [] } };
     mount();
     await until("the restored tab", () => spawnSources.length > 0);
-    expect(spawnSources).toEqual([{ label: "session restore", queued: 1, startedByPerson: false }]);
+    const source = { label: "session restore", queued: 1, startedByPerson: false };
+    expect(spawnSources).toEqual([{ ...source, hasOutput: false }]);
   });
 });
 

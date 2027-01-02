@@ -199,12 +199,17 @@ vi.mock("./defaultConfigHome", async (importOriginal) => {
   };
 });
 
+vi.mock("./earlierOutput", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./earlierOutput")>();
+  return { ...real, createdWithoutOutput: vi.fn(real.createdWithoutOutput) };
+});
+
 import { ToastProvider } from "@/contexts/ToastContext";
 import served from "../../../src-tauri/tests/fixtures/cli_screens/served_profiles.json";
 import { instanceStorage } from "@/lib/instance-storage";
 import { setCliProfiles, type ServedCliProfile } from "./providerAdapter";
 import { RestoreBook } from "./restoreBook";
-import { showEarlierOutput } from "./earlierOutput";
+import { createdWithoutOutput, showEarlierOutput } from "./earlierOutput";
 import { leaveSavedScreen } from "./savedScreen";
 import {
   CLOSING_MS,
@@ -1350,6 +1355,16 @@ describe("the earlier output of a session", () => {
     await pass(4_000);
     expect(shown()).toEqual(["s0: /now/3 /now/4 /now/5"]);
     expect(waiting()).toEqual([]);
+  });
+
+  it("is never said to be missing for a terminal that it is kept for", async () => {
+    be.records.push(record(1));
+    const withoutOutput = vi.mocked(createdWithoutOutput);
+    withoutOutput.mockClear();
+    await open();
+    await pass(4_000);
+    expect(be.panes).toHaveLength(2);
+    expect(withoutOutput.mock.calls).toEqual([[be.panes[1].id]]);
   });
 
   it("does not wait for the clean-up of the files", async () => {

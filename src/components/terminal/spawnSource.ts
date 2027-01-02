@@ -15,6 +15,8 @@ export interface SpawnSource extends Partial<ResourceGuardSource> {
    * itself. Absent: `createTerminal` looks for itself.
    */
   startedByPerson?: boolean | null;
+  /** The caller has earlier output for the terminal's pane, which waits for it. */
+  hasOutput?: boolean;
 }
 
 /**
