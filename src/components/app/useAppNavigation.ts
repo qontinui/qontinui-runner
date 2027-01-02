@@ -207,12 +207,23 @@ export function useAppNavigation(): UseAppNavigationReturn {
   // `page.pathname` is frozen at whatever the webview loaded with; consumers
   // should read `page.route.pattern` / `page.route.id` instead. See
   // `ui_bridge_core.md` (Choosing a wait/nav/batch primitive) for the rationale.
+  //
+  // This is the app's ONLY `useRouteAwareness` call. The tracker keeps one
+  // route and the last effect wins, so a second caller would race this one.
+  //
+  // `pattern` is the bare tab id ("terminal", no leading slash): that is what
+  // `/control/wait-for-route` globs match against. `patternSource: "router"`
+  // asserts it came from this app's own routing (the tab table), not a URL; the
+  // journey ledger stores a pattern only under that assertion. `activeTab` is
+  // always a `MainTabId` (`resolveExternalTabId` refuses anything else), a fixed
+  // identifier and never user input, so the assertion is honest.
+  //
   // `id` is not in the `RouteInfo` TS interface but the tracker stores the
   // object verbatim and emits it in `page.route`, so the extra field round-trips
-  // to consumers reading `page.route.id`.
-  useRouteAwareness({ pattern: activeTab, id: activeTab } as Parameters<
-    typeof useRouteAwareness
-  >[0]);
+  // to consumers reading `page.route.id`. Hence the variable: an inline literal
+  // would fail the excess-property check.
+  const tabRoute = { pattern: activeTab, patternSource: "router" as const, id: activeTab };
+  useRouteAwareness(tabRoute);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
     // Honor a persisted explicit choice first. Otherwise default-collapse on

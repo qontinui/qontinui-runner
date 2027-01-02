@@ -913,7 +913,7 @@
     },
     {
       "id": "ui-bridge-page-context",
-      "description": "usePageContext is handled by RunnerPageContext in App.tsx (not in UIBridgeHooks). UIBridgeHooks covers route awareness, state machine, keyboard shortcuts, and annotations only — never duplicate page context.",
+      "description": "usePageContext is handled by RunnerPageContext in App.tsx (not in UIBridgeHooks). Route awareness is the one useRouteAwareness call in useAppNavigation. UIBridgeHooks covers state machine, keyboard shortcuts, and annotations only — never duplicate page context or route awareness.",
       "category": "convention"
     }
   ],

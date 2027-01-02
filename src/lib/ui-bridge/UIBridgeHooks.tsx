@@ -6,13 +6,14 @@
  * hooks can talk to the bridge context.
  *
  * NOTE: usePageContext is already called by <RunnerPageContext> in App.tsx,
- * so we do NOT duplicate it here. This file covers route awareness,
+ * so we do NOT duplicate it here. Route awareness is not here either:
+ * `useAppNavigation` holds the app's ONE `useRouteAwareness` call (the tracker
+ * keeps a single route, so a second call only races it). This file covers
  * state-machine, keyboard shortcuts, and annotations only.
  */
 
 import { useMemo } from "react";
 import {
-  useRouteAwareness,
   useUIState,
   useUITransition,
   useUIStateGroup,
@@ -121,33 +122,9 @@ export function UIBridgeHooks({
   tutorialOpen = false,
   workflowSaveDialogOpen = false,
 }: UIBridgeHooksProps) {
-  // -------------------------------------------------------------------------
-  // 0. Route Awareness (tab-based navigation — no React Router)
-  // -------------------------------------------------------------------------
-
   // Keep the runner's vision OCR read-cache fresh on event/poll-driven
   // re-renders (not just control actions). See useVisionCacheInvalidation.
   useVisionCacheInvalidation();
-
-  const routeInfo = useMemo(() => {
-    // Derive section from TAB_GROUPS
-    let section: string | undefined;
-    for (const [group, tabs] of Object.entries(TAB_GROUPS)) {
-      if (tabs.includes(activeTab) || (group === "system" && activeTab.startsWith("settings"))) {
-        section = group;
-        break;
-      }
-    }
-
-    return {
-      pattern: `/${activeTab}`,
-      params: {} as Record<string, string>,
-      queryParams: {} as Record<string, string>,
-      routeStack: section ? [`/${section}`, `/${activeTab}`] : [`/${activeTab}`],
-    };
-  }, [activeTab]);
-
-  useRouteAwareness(routeInfo);
 
   // -------------------------------------------------------------------------
   // 1. UI States
