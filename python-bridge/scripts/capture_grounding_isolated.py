@@ -619,6 +619,24 @@ def _ensure_capture_host_connected(
     sys.exit(1)
 
 
+def _stored_arrivals(endpoint: str, wait_s: float = 60.0) -> dict[int, int]:
+    """Return the arrival time of each sample index the server store holds.
+
+    Retries, because a dev server compiles the route on its first request.
+    """
+    deadline = time.time() + wait_s
+    while True:
+        try:
+            resp = requests.get(endpoint, timeout=30)
+            resp.raise_for_status()
+            return {e["sampleIndex"]: e["receivedAt"] for e in resp.json()["entries"]}
+        except Exception as exc:
+            if time.time() >= deadline:
+                logger.error("cannot read the capture store at %s: %s", endpoint, exc)
+                sys.exit(1)
+            time.sleep(1.0)
+
+
 def run_capture_host(
     ui_bridge_url: str,
     output_dir: Path,
@@ -647,6 +665,20 @@ def run_capture_host(
     # Ensure the browser is on the capture-host page with a healthy SDK.
     _ensure_capture_host_connected(client, ui_bridge_url)
     time.sleep(1.0)  # let React hydrate, register ui-bridge elements
+
+    # The server keeps results from earlier runs under the same sample indexes.
+    # Note their arrival times, so that only a result of this run counts.
+    base_origin = ui_bridge_url.split("/api/ui-bridge")[0]
+    bbox_store = f"{base_origin}/api/grounding-isolated/bbox"
+    screenshot_store = f"{base_origin}/api/grounding-isolated/screenshot"
+    stale_bboxes = _stored_arrivals(bbox_store)
+    stale_shots = _stored_arrivals(screenshot_store)
+    # The host page keeps the last bbox it echoed until it is reloaded.
+    stale_echoes = {
+        (el.get("state") or {}).get("value") or el.get("value")
+        for el in client.get_control_snapshot().get("elements", [])
+        if el.get("id") in ("capture-last-echo", "capture-last-bbox")
+    }
 
     samples = draw_samples(num_samples, seed)
     total_written = 0
@@ -677,8 +709,7 @@ def run_capture_host(
             #   2) Echo-input via UI Bridge snapshot (capture-last-bbox /
             #      capture-last-echo). Works when the host tab is focused.
             bbox: dict | None = None
-            base_origin = ui_bridge_url.split("/api/ui-bridge")[0]
-            bbox_endpoint = f"{base_origin}/api/grounding-isolated/bbox?sampleIndex={idx}"
+            bbox_endpoint = f"{bbox_store}?sampleIndex={idx}"
             deadline = time.time() + 6.0
             while time.time() < deadline:
                 # Channel 1: server-side signal (works regardless of focus).
@@ -688,6 +719,7 @@ def run_capture_host(
                     if (
                         payload.get("found")
                         and (b := payload.get("bbox"))
+                        and b.get("receivedAt") != stale_bboxes.get(idx)
                         and int(b.get("width", 0)) > 0
                         and int(b.get("height", 0)) > 0
                     ):
@@ -705,7 +737,7 @@ def run_capture_host(
                         ):
                             continue
                         raw = (el.get("state") or {}).get("value") or el.get("value") or ""
-                        if raw:
+                        if raw and raw not in stale_echoes:
                             try:
                                 candidate = json.loads(raw)
                             except Exception:
@@ -728,12 +760,17 @@ def run_capture_host(
             # when the server doesn't have a rendered PNG ready.
             png_bytes = None
             screen_w = screen_h = 0
-            screenshot_endpoint = (
-                f"{base_origin}/api/grounding-isolated/screenshot?sampleIndex={idx}"
-            )
+            screenshot_endpoint = f"{screenshot_store}?sampleIndex={idx}"
             shot_deadline = time.time() + 4.0
             while time.time() < shot_deadline:
                 try:
+                    listing = requests.get(screenshot_store, timeout=3).json()
+                    if not any(
+                        e["sampleIndex"] == idx and e["receivedAt"] != stale_shots.get(idx)
+                        for e in listing["entries"]
+                    ):
+                        time.sleep(0.2)
+                        continue
                     resp = requests.get(screenshot_endpoint, timeout=3)
                     if resp.status_code == 200 and resp.content:
                         png_bytes = resp.content
