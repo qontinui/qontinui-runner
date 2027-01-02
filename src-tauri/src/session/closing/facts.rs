@@ -405,6 +405,7 @@ mod tests {
             record: record.map_err(String::from).map(|status| RegistryRecord {
                 status: status.into(),
                 session_id: Some("s".into()),
+                status_updated_at_ms: None,
             }),
             further: further.to_vec(),
             helpers: vec![9],
