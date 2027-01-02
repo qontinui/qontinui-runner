@@ -164,6 +164,8 @@ vi.mock("./backends", () => ({
   },
 }));
 
+// Loaded before the first test: no timer of a test waits for a load.
+import "@xterm/xterm";
 import { ToastProvider } from "@/contexts/ToastContext";
 import { TerminalSessionProvider } from "./contexts";
 import { WindowAssignmentsProvider } from "./contexts/WindowAssignmentsContext";
