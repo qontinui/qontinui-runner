@@ -18,7 +18,9 @@
 //! `window-closed` and the close-driven `session-assignment-changed` events are
 //! emitted from the central `on_window_event` `CloseRequested` handler in
 //! `main.rs` (so they fire for BOTH the OS close button AND a programmatic
-//! [`close_terminal_window`]); see [`handle_window_close`].
+//! [`close_terminal_window`]); see [`handle_window_close`]. The sweep of empty
+//! pop-outs destroys its windows without that handler running, so it emits
+//! `window-closed` itself ([`sweep_empty_pop_out_windows`]).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -37,6 +39,21 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Emit one `window-closed` `{ label }` per label. Every window re-reads the
+/// registry on it: owners, page bindings and which windows are open.
+///
+/// `emit` is the app's own, as a parameter so that a test needs no window.
+fn announce_windows_closed(
+    labels: &[String],
+    emit: impl Fn(&str, serde_json::Value) -> tauri::Result<()>,
+) {
+    for label in labels {
+        if let Err(e) = emit("window-closed", serde_json::json!({ "label": label })) {
+            tracing::warn!(window = %label, error = %e, "failed to emit window-closed");
+        }
+    }
 }
 
 /// Set once the app is shutting down (main window closed, or `ExitRequested`).
@@ -391,7 +408,8 @@ pub fn restore_pop_out_windows(
 /// forces the teardown synchronously. `destroy()` fires NO events (tauri
 /// 2.12.5 `src/webview/webview_window.rs:2348`: "does not emit any events"),
 /// so the central `CloseRequested` handler does NOT run on this path — which
-/// is why the records are pruned explicitly below rather than left to it.
+/// is why the records are pruned explicitly below rather than left to it, and
+/// why `window-closed` is emitted here for every label swept.
 /// Returns the labels closed/pruned. Never touches `"main"`.
 ///
 /// Note this sweep deliberately skips PAGE-BOUND pop-outs, so it is not a
@@ -460,7 +478,9 @@ pub fn sweep_empty_pop_out_windows(
     // having been in pop_out_records by the time prune ran) — de-dup by set.
     let mut set: std::collections::BTreeSet<String> = swept.into_iter().collect();
     set.extend(pruned);
-    set.into_iter().collect()
+    let closed: Vec<String> = set.into_iter().collect();
+    announce_windows_closed(&closed, |event, payload| app.emit(event, payload));
+    closed
 }
 
 /// Operator-initiated "close empty terminal windows" affordance (P2). Reuses
@@ -822,9 +842,9 @@ pub fn handle_window_close(app: &tauri::AppHandle, label: &str) -> bool {
         }
     }
 
-    if let Err(e) = app.emit("window-closed", &serde_json::json!({ "label": label })) {
-        tracing::warn!(error = %e, "handle_window_close: failed to emit window-closed");
-    }
+    announce_windows_closed(&[label.to_string()], |event, payload| {
+        app.emit(event, payload)
+    });
 
     // Force the window down. The record is gone as of `close_window` above, so
     // anything less than destruction leaves the two views of this pop-out
@@ -999,6 +1019,24 @@ mod tests {
     ) -> WindowRecord {
         let label = wa.reserve_popout_label();
         wa.create_reserved_window(label, title, geometry, bound_page, now_ms)
+    }
+
+    /// The sweep's `destroy()` fires no events, so without this every other
+    /// window kept a swept window's label, binding and last reported count.
+    #[test]
+    fn every_closed_window_is_announced_even_when_one_emit_fails() {
+        let sent = std::cell::RefCell::new(Vec::new());
+        announce_windows_closed(&["term-1".to_string(), "term-2".to_string()], |event, payload| {
+            sent.borrow_mut().push((event.to_string(), payload));
+            Err(tauri::Error::WindowNotFound)
+        });
+        assert_eq!(
+            sent.into_inner(),
+            vec![
+                ("window-closed".to_string(), serde_json::json!({ "label": "term-1" })),
+                ("window-closed".to_string(), serde_json::json!({ "label": "term-2" })),
+            ]
+        );
     }
 
     #[test]
