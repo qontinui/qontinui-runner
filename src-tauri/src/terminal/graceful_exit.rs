@@ -1309,6 +1309,7 @@ async fn session_records_of(
             )
         },
         claude_activity::proc_start_ticks,
+        || std::thread::sleep(TORN_RECORD_PAUSE),
         REGISTRY_READ_TIMEOUT,
         &REGISTRY_READS_IN_FLIGHT,
     )
@@ -1320,15 +1321,19 @@ const TORN_RECORD_PAUSE: Duration = Duration::from_millis(100);
 
 /// [`session_records_of`] with every input injected. `config_dirs` is resolved
 /// INSIDE the blocking read, because finding the dirs reads the filesystem too.
-async fn session_records_with<D>(
+/// `before_reread` runs once, between the first read and the second, and only
+/// when a record did not parse.
+async fn session_records_with<D, P>(
     claudes: Vec<ProcIdentity>,
     config_dirs: D,
     proc_start: fn(u32) -> Option<String>,
+    before_reread: P,
     timeout: Duration,
     in_flight: &'static AtomicUsize,
 ) -> Result<HashMap<u32, RecordReading>, String>
 where
     D: FnOnce(&[u32]) -> Vec<PathBuf> + Send + 'static,
+    P: FnOnce() + Send + 'static,
 {
     if claudes.is_empty() {
         return Ok(HashMap::new());
@@ -1361,7 +1366,7 @@ where
             .filter(|live| readings.by_pid.get(&live.pid) == Some(&RecordReading::Unparseable))
             .collect();
         if !torn.is_empty() {
-            std::thread::sleep(TORN_RECORD_PAUSE);
+            before_reread();
             readings.by_pid.extend(read(&torn).by_pid);
         }
         readings.by_pid
@@ -1739,6 +1744,7 @@ impl PaneLook {
                 claudes,
                 move |_| config_dirs,
                 scripted.proc_start,
+                || std::thread::sleep(TORN_RECORD_PAUSE),
                 REGISTRY_READ_TIMEOUT,
                 &REGISTRY_READS_IN_FLIGHT,
             )
@@ -3833,21 +3839,19 @@ mod tests {
         let dir = config_dir(root.path(), ".claude-one", &[(OWN, "{ half".to_string())]);
         let path = dir.join("sessions").join(format!("{OWN}.json"));
         let whole = session_record(OWN, 20, "s", "idle").1;
-        // The writer ends its write while the reader pauses.
-        let writer = std::thread::spawn(move || {
-            std::thread::sleep(TORN_RECORD_PAUSE / 2);
-            std::fs::write(path, whole).unwrap();
-        });
         let records = session_records_with(
             vec![id(OWN, 20)],
             move |_: &[u32]| vec![dir],
             no_kernel,
+            // The writer ends its write while the reader pauses. Written from
+            // the pause itself: a writer on its own clock can miss the pause
+            // on a loaded machine.
+            move || std::fs::write(path, whole).unwrap(),
             REGISTRY_READ_TIMEOUT,
             &IN_FLIGHT,
         )
         .await
         .unwrap();
-        writer.join().unwrap();
         assert!(
             matches!(records[&OWN], RecordReading::Parsed(_)),
             "{records:?}"
