@@ -72,6 +72,39 @@ pub struct Cursor {
     pub visible: bool,
 }
 
+/// What saving the cursor keeps: its place and the colours, not whether it is
+/// visible. The default is what restoring gives when nothing was saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SavedCursor {
+    row: u16,
+    col: u16,
+    fg: u32,
+    bg: u32,
+    attrs: u16,
+}
+
+impl Default for SavedCursor {
+    fn default() -> Self {
+        Self {
+            row: 0,
+            col: 0,
+            fg: COLOR_DEFAULT,
+            bg: COLOR_DEFAULT,
+            attrs: 0,
+        }
+    }
+}
+
+/// The normal screen while a full-screen program shows the alternate one.
+struct HiddenScreen {
+    cells: Vec<Cell>,
+    /// The cursor's row at the switch. A resize keeps this row.
+    row: u16,
+    saved: Option<SavedCursor>,
+    scroll_top: u16,
+    scroll_bottom: u16,
+}
+
 // ---- Size history --------------------------------------------------------
 
 /// A size of the grid, and the place in the output from which it applied.
@@ -90,9 +123,10 @@ const MAX_SIZE_CHANGES: usize = 32;
 pub struct Grid {
     cols: u16,
     rows: u16,
+    /// The screen that is shown. So are the saved cursor and the scroll region.
     cells: Vec<Cell>,
     cursor: Cursor,
-    saved_cursor: Option<Cursor>,
+    saved: Option<SavedCursor>,
     scroll_top: u16,
     scroll_bottom: u16,
     title: Option<String>,
@@ -100,21 +134,19 @@ pub struct Grid {
     cur_fg: u32,
     cur_bg: u32,
     cur_attrs: u16,
-    /// DEC private mode flags we observe but the grid itself does not gate
-    /// cell mutation on. `sync_output` (DEC 2026) is read by the session
-    /// reader thread via [`Grid::sync_output`] to coalesce a multi-read frame
-    /// into one emit; `alt_screen` (DEC 1049) is surfaced in the snapshot for
-    /// the bootstrap-paint guard.
+    /// A DEC private mode flag we observe but the grid itself does not gate
+    /// cell mutation on: DEC 2026, read by the session reader thread via
+    /// [`Grid::sync_output`] to coalesce a multi-read frame into one emit.
     sync_output: bool,
     /// When the currently-open DEC 2026 block opened (`None` while closed).
     /// A block open longer than [`SYNC_OUTPUT_TIMEOUT`] is treated as closed:
     /// see [`Grid::sync_output`].
     sync_output_opened_at: Option<Instant>,
-    alt_screen: bool,
+    /// The normal screen while the alternate one is shown, `None` otherwise.
+    normal: Option<Box<HiddenScreen>>,
     /// Where in the output the alternate screen was entered: the last
     /// [`Self::stream_end`] before the switch, so the switch itself is never
-    /// before it. `None` on the normal screen. Modes 47 and 1047 count too, as
-    /// in `crates/pty-holder/src/modes.rs`.
+    /// before it. `None` on the normal screen.
     alt_since: Option<u64>,
     /// The sizes this grid has had, oldest first, never empty. A pane replays
     /// the output at the sizes it was written for.
@@ -243,7 +275,7 @@ impl Grid {
                 col: 0,
                 visible: true,
             },
-            saved_cursor: None,
+            saved: None,
             scroll_top: 0,
             scroll_bottom: rows - 1,
             title: None,
@@ -252,7 +284,7 @@ impl Grid {
             cur_attrs: 0,
             sync_output: false,
             sync_output_opened_at: None,
-            alt_screen: false,
+            normal: None,
             alt_since: None,
             sizes: vec![SizeChange {
                 offset: 0,
@@ -384,27 +416,31 @@ impl Grid {
         if cols == self.cols && rows == self.rows {
             return;
         }
-        let mut new_cells = vec![Cell::default(); cols as usize * rows as usize];
-        let copy_rows = self.rows.min(rows);
-        let copy_cols = self.cols.min(cols);
-        for r in 0..copy_rows {
-            for c in 0..copy_cols {
-                let src = (r as usize) * (self.cols as usize) + c as usize;
-                let dst = (r as usize) * (cols as usize) + c as usize;
-                new_cells[dst] = self.cells[src];
-            }
+        let from = (self.cols, self.rows);
+        let to = (cols, rows);
+        resize_screen(
+            &mut self.cells,
+            &mut self.cursor.row,
+            &mut self.saved,
+            from,
+            to,
+        );
+        if let Some(normal) = &mut self.normal {
+            resize_screen(
+                &mut normal.cells,
+                &mut normal.row,
+                &mut normal.saved,
+                from,
+                to,
+            );
+            normal.scroll_top = 0;
+            normal.scroll_bottom = rows - 1;
         }
-        self.cells = new_cells;
         self.cols = cols;
         self.rows = rows;
         self.scroll_top = 0;
         self.scroll_bottom = rows - 1;
-        if self.cursor.row >= rows {
-            self.cursor.row = rows - 1;
-        }
-        if self.cursor.col >= cols {
-            self.cursor.col = cols - 1;
-        }
+        self.cursor.col = self.cursor.col.min(cols - 1);
         self.note_size();
         self.dirty = true;
     }
@@ -432,13 +468,74 @@ impl Grid {
         self.sizes[later.saturating_sub(1)..].to_vec()
     }
 
-    /// The program switched to the alternate screen, or back from it.
-    fn note_screen(&mut self, alternate: bool) {
-        self.alt_since = match (alternate, self.alt_since) {
-            (true, None) => Some(self.stream_end),
-            (true, since) => since,
-            (false, _) => None,
+    /// Show the alternate screen, blank. The cursor and the colours stay.
+    fn enter_alternate(&mut self) {
+        if self.normal.is_some() {
+            return;
+        }
+        let blank = vec![Cell::default(); self.cells.len()];
+        self.normal = Some(Box::new(HiddenScreen {
+            cells: std::mem::replace(&mut self.cells, blank),
+            row: self.cursor.row,
+            saved: self.saved.take(),
+            scroll_top: self.scroll_top,
+            scroll_bottom: self.scroll_bottom,
+        }));
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows - 1;
+        self.alt_since = Some(self.stream_end);
+        self.dirty = true;
+    }
+
+    /// Show the normal screen again. The cursor and the colours stay.
+    fn leave_alternate(&mut self) {
+        let Some(normal) = self.normal.take() else {
+            return;
         };
+        self.cells = normal.cells;
+        self.saved = normal.saved;
+        self.scroll_top = normal.scroll_top;
+        self.scroll_bottom = normal.scroll_bottom;
+        self.alt_since = None;
+        self.dirty = true;
+    }
+
+    fn save_cursor(&mut self) {
+        self.saved = Some(SavedCursor {
+            row: self.cursor.row,
+            col: self.cursor.col,
+            fg: self.cur_fg,
+            bg: self.cur_bg,
+            attrs: self.cur_attrs,
+        });
+    }
+
+    fn restore_cursor(&mut self) {
+        let saved = self.saved.unwrap_or_default();
+        self.cursor.row = saved.row.min(self.rows - 1);
+        self.cursor.col = saved.col.min(self.cols - 1);
+        self.cur_fg = saved.fg;
+        self.cur_bg = saved.bg;
+        self.cur_attrs = saved.attrs;
+    }
+
+    /// `ESC c`: everything a program can have changed is as it was at first.
+    fn reset(&mut self) {
+        self.leave_alternate();
+        self.clear();
+        self.cursor.visible = true;
+        self.saved = None;
+        self.scroll_top = 0;
+        self.scroll_bottom = self.rows - 1;
+        self.reset_pen();
+        self.bracketed_paste = false;
+        self.close_sync_output();
+    }
+
+    /// Behind the last column the cursor waits for the next character, which
+    /// then goes to the next row. What moves the cursor first takes it back.
+    fn cursor_in_row(&mut self) {
+        self.cursor.col = self.cursor.col.min(self.cols - 1);
     }
 
     pub fn clear(&mut self) {
@@ -500,7 +597,7 @@ impl Grid {
             rows: self.rows,
             cursor: self.cursor,
             title: self.title.clone(),
-            alt_screen: self.alt_screen,
+            alt_screen: self.normal.is_some(),
             alt_since: self.alt_since,
             stream_offset: self.stream_boundary.resumable().then_some(self.stream_end),
             cells: self.cells.clone(),
@@ -588,6 +685,25 @@ impl Grid {
         self.dirty = true;
     }
 
+    /// Move the cells from the cursor to the end of its row by `n` columns, to
+    /// the right for `insert` and else to the left, and blank what gets free.
+    fn shift_cells(&mut self, n: u16, insert: bool) {
+        self.cursor_in_row();
+        let start = self.idx(self.cursor.row, self.cursor.col);
+        let end = self.idx(self.cursor.row, 0) + self.cols as usize;
+        let n = (n as usize).min(end - start);
+        let row = &mut self.cells[start..end];
+        if insert {
+            row.rotate_right(n);
+            row[..n].fill(Cell::default());
+        } else {
+            row.rotate_left(n);
+            let kept = row.len() - n;
+            row[kept..].fill(Cell::default());
+        }
+        self.dirty = true;
+    }
+
     fn scroll_up(&mut self, n: u16) {
         let top = self.scroll_top as usize;
         let bottom = self.scroll_bottom as usize;
@@ -615,12 +731,12 @@ impl Grid {
     }
 
     fn newline(&mut self) {
-        if self.cursor.row >= self.scroll_bottom {
+        if self.cursor.row == self.scroll_bottom {
             self.scroll_up(1);
-            self.cursor.row = self.scroll_bottom;
-        } else {
+        } else if self.cursor.row + 1 < self.rows {
             self.cursor.row += 1;
         }
+        self.cursor_in_row();
     }
 
     fn print_char(&mut self, ch: char) {
@@ -767,6 +883,31 @@ impl Grid {
         self.cur_fg = COLOR_DEFAULT;
         self.cur_bg = COLOR_DEFAULT;
         self.cur_attrs = 0;
+    }
+}
+
+/// Bring one screen from size `from` to size `to` (columns, rows). Columns are
+/// cut or padded. Of fewer rows, those below the cursor's go first and then
+/// those at the top, so the cursor's row stays.
+fn resize_screen(
+    cells: &mut Vec<Cell>,
+    cursor_row: &mut u16,
+    saved: &mut Option<SavedCursor>,
+    from: (u16, u16),
+    to: (u16, u16),
+) {
+    let gone = (*cursor_row + 1).saturating_sub(to.1);
+    let mut resized = vec![Cell::default(); to.0 as usize * to.1 as usize];
+    let width = from.0.min(to.0) as usize;
+    let old = cells.chunks(from.0 as usize).skip(gone as usize);
+    for (new, old) in resized.chunks_mut(to.0 as usize).zip(old) {
+        new[..width].copy_from_slice(&old[..width]);
+    }
+    *cells = resized;
+    *cursor_row -= gone;
+    if let Some(saved) = saved {
+        saved.row = saved.row.saturating_sub(gone);
+        saved.col = saved.col.min(to.0 - 1);
     }
 }
 
@@ -925,11 +1066,10 @@ pub struct GridSnapshot {
     pub cursor: Cursor,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// True when the grid is currently on the alternate screen (DEC `?1049h`).
-    /// The grid is single-buffer (no save/swap), so a snapshot taken while
-    /// this is true holds alt-screen content; the frontend bootstrap paint
-    /// hard-skips in that case rather than overlay alt content onto a fresh
-    /// xterm. See `paintGrid.ts` / `TerminalInstance.tsx`.
+    /// True when the alternate screen is shown (DEC modes 47, 1047, 1049).
+    /// `cells` are then that screen's; the frontend bootstrap paint hard-skips
+    /// them rather than overlay them onto the normal screen of a fresh xterm.
+    /// See `paintGrid.ts` / `TerminalInstance.tsx`.
     pub alt_screen: bool,
     /// Where in the output the alternate screen was entered; absent on the
     /// normal screen. A pane that has the output from there on knows the whole
@@ -1226,21 +1366,29 @@ impl<'a> Perform for GridPerformer<'a> {
             b'\n' => self.grid.newline(),
             b'\r' => self.grid.cursor.col = 0,
             b'\x08' => {
+                self.grid.cursor_in_row();
                 if self.grid.cursor.col > 0 {
                     self.grid.cursor.col -= 1;
                 }
             }
             b'\t' => {
                 let cols = self.grid.cols;
-                let next = ((self.grid.cursor.col / 8) + 1) * 8;
-                self.grid.cursor.col = next.min(cols.saturating_sub(1));
+                if self.grid.cursor.col < cols {
+                    let next = ((self.grid.cursor.col / 8) + 1) * 8;
+                    self.grid.cursor.col = next.min(cols.saturating_sub(1));
+                }
             }
             _ => {}
         }
     }
 
     fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
-        let private = intermediates.first() == Some(&b'?');
+        // A marker makes another sequence of it: Claude Code sends `CSI ? u`,
+        // which restores no cursor, and vi `CSI > 4 m`, which underlines nothing.
+        let private = intermediates == b"?";
+        if !(intermediates.is_empty() || private && matches!(action, 'h' | 'l' | 'J' | 'K')) {
+            return;
+        }
         match action {
             'H' | 'f' => {
                 let row = first_param(params, 1).saturating_sub(1);
@@ -1255,20 +1403,39 @@ impl<'a> Perform for GridPerformer<'a> {
                 self.grid.cursor.col = col.min(self.grid.cols.saturating_sub(1));
             }
             'A' => {
+                self.grid.cursor_in_row();
                 let n = first_param(params, 1);
-                self.grid.cursor.row = self.grid.cursor.row.saturating_sub(n);
+                let row = self.grid.cursor.row;
+                let top = if row < self.grid.scroll_top {
+                    0
+                } else {
+                    self.grid.scroll_top
+                };
+                self.grid.cursor.row = row.saturating_sub(n).max(top);
             }
             'B' => {
+                self.grid.cursor_in_row();
                 let n = first_param(params, 1);
-                self.grid.cursor.row =
-                    (self.grid.cursor.row + n).min(self.grid.rows.saturating_sub(1));
+                let row = self.grid.cursor.row;
+                let bottom = if row > self.grid.scroll_bottom {
+                    self.grid.rows - 1
+                } else {
+                    self.grid.scroll_bottom
+                };
+                self.grid.cursor.row = row.saturating_add(n).min(bottom);
             }
             'C' => {
+                self.grid.cursor_in_row();
                 let n = first_param(params, 1);
-                self.grid.cursor.col =
-                    (self.grid.cursor.col + n).min(self.grid.cols.saturating_sub(1));
+                self.grid.cursor.col = self
+                    .grid
+                    .cursor
+                    .col
+                    .saturating_add(n)
+                    .min(self.grid.cols.saturating_sub(1));
             }
             'D' => {
+                self.grid.cursor_in_row();
                 let n = first_param(params, 1);
                 self.grid.cursor.col = self.grid.cursor.col.saturating_sub(n);
             }
@@ -1284,6 +1451,7 @@ impl<'a> Perform for GridPerformer<'a> {
             }
             // VPA — cursor to an absolute row (1-based), column kept.
             'd' => {
+                self.grid.cursor_in_row();
                 let row = first_param(params, 1).saturating_sub(1);
                 self.grid.cursor.row = row.min(self.grid.rows.saturating_sub(1));
             }
@@ -1309,7 +1477,8 @@ impl<'a> Perform for GridPerformer<'a> {
                         }
                         self.grid.clear_row_range(row, 0, col + 1);
                     }
-                    2 | 3 => {
+                    // 3 clears the history, which the grid does not keep.
+                    2 => {
                         for r in 0..rows {
                             self.grid.clear_row_range(r, 0, cols);
                         }
@@ -1328,6 +1497,15 @@ impl<'a> Perform for GridPerformer<'a> {
                     2 => self.grid.clear_row_range(row, 0, cols),
                     _ => {}
                 }
+            }
+            // ICH, DCH and ECH: bash sends them when a line is edited in its middle.
+            '@' => self.grid.shift_cells(first_param(params, 1), true),
+            'P' => self.grid.shift_cells(first_param(params, 1), false),
+            'X' => {
+                self.grid.cursor_in_row();
+                let Cursor { row, col, .. } = self.grid.cursor;
+                let end = col.saturating_add(first_param(params, 1));
+                self.grid.clear_row_range(row, col, end);
             }
             'm' => self.grid.handle_sgr(params),
             'r' => {
@@ -1351,10 +1529,11 @@ impl<'a> Perform for GridPerformer<'a> {
                 for p in params.iter().flatten() {
                     match *p {
                         25 => self.grid.cursor.visible = true,
-                        47 | 1047 => self.grid.note_screen(true),
+                        47 | 1047 => self.grid.enter_alternate(),
+                        1048 => self.grid.save_cursor(),
                         1049 => {
-                            self.grid.note_screen(true);
-                            self.grid.alt_screen = true;
+                            self.grid.save_cursor();
+                            self.grid.enter_alternate();
                         }
                         2004 => self.grid.bracketed_paste = true,
                         2026 => self.grid.open_sync_output(),
@@ -1366,10 +1545,11 @@ impl<'a> Perform for GridPerformer<'a> {
                 for p in params.iter().flatten() {
                     match *p {
                         25 => self.grid.cursor.visible = false,
-                        47 | 1047 => self.grid.note_screen(false),
+                        47 | 1047 => self.grid.leave_alternate(),
+                        1048 => self.grid.restore_cursor(),
                         1049 => {
-                            self.grid.note_screen(false);
-                            self.grid.alt_screen = false;
+                            self.grid.leave_alternate();
+                            self.grid.restore_cursor();
                         }
                         2004 => self.grid.bracketed_paste = false,
                         2026 => self.grid.close_sync_output(),
@@ -1377,12 +1557,8 @@ impl<'a> Perform for GridPerformer<'a> {
                     }
                 }
             }
-            's' => self.grid.saved_cursor = Some(self.grid.cursor),
-            'u' => {
-                if let Some(c) = self.grid.saved_cursor {
-                    self.grid.cursor = c;
-                }
-            }
+            's' => self.grid.save_cursor(),
+            'u' => self.grid.restore_cursor(),
             _ => {}
         }
     }
@@ -1401,15 +1577,14 @@ impl<'a> Perform for GridPerformer<'a> {
         }
     }
 
-    fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, byte: u8) {
-        // ESC 7 / ESC 8 — DECSC / DECRC save/restore cursor.
+    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, byte: u8) {
+        if !intermediates.is_empty() {
+            return;
+        }
         match byte {
-            b'7' => self.grid.saved_cursor = Some(self.grid.cursor),
-            b'8' => {
-                if let Some(c) = self.grid.saved_cursor {
-                    self.grid.cursor = c;
-                }
-            }
+            b'7' => self.grid.save_cursor(),
+            b'8' => self.grid.restore_cursor(),
+            b'c' => self.grid.reset(),
             _ => {}
         }
     }
@@ -1543,6 +1718,219 @@ mod tests {
     fn feed(grid: &mut Grid, bytes: &[u8]) {
         let mut parser = vte::Parser::new();
         grid.feed(&mut parser, bytes);
+    }
+
+    /// The grid's rows up to the last one with text, and its cursor.
+    fn shown(grid: &Grid) -> (Vec<String>, (u16, u16)) {
+        let mut rows = grid.lines();
+        while rows.last().is_some_and(String::is_empty) {
+            rows.pop();
+        }
+        (rows, (grid.cursor.row, grid.cursor.col))
+    }
+
+    fn rows(text: &str) -> Vec<String> {
+        text.split('|').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn the_shells_screen_is_back_after_a_full_screen_program() {
+        let mut grid = Grid::new(120, 40);
+        feed(
+            &mut grid,
+            b"1\r\n2\r\n3\r\n\x1b[31m\x1b[?1049h\x1b[2;30r\x1b[0m\x1b[H",
+        );
+        for n in 1..=39 {
+            feed(&mut grid, format!("page {n}\r\n").as_bytes());
+        }
+        assert!(grid.snapshot().alt_screen);
+        feed(&mut grid, b"\x1b[?1049l");
+        let snapshot = grid.snapshot();
+        assert!(!snapshot.alt_screen);
+        assert_eq!(shown(&grid), (rows("1|2|3"), (3, 0)));
+        feed(&mut grid, b"back\r\n$ ");
+        assert_eq!(shown(&grid), (rows("1|2|3|back|$"), (4, 2)));
+        // The colour the program had changed is back, and the region is full.
+        assert_eq!(grid.cells[3 * 120].fg, ansi_color_16(1, false));
+        assert_eq!((grid.scroll_top, grid.scroll_bottom), (0, 39));
+    }
+
+    /// What each of the modes 47, 1047, 1048 and 1049 does when it is set, set
+    /// again and reset, and when it is reset without having been set.
+    #[test]
+    fn the_modes_of_the_alternate_screen() {
+        // Row 1 of the screen after each step, whether it is the alternate one,
+        // the cursor, and whether the pen is red.
+        type Step = (&'static str, bool, (u16, u16), bool);
+        let steps = |mode: u16| -> Vec<Step> {
+            let mut grid = Grid::new(20, 5);
+            let mut steps = Vec::new();
+            let mut step = |bytes: String| {
+                feed(&mut grid, bytes.as_bytes());
+                let row = match grid.row_text(0).as_str() {
+                    "shell" => "shell",
+                    "full" => "full",
+                    "" => "",
+                    other => panic!("{other}"),
+                };
+                let red = grid.cur_fg == ansi_color_16(1, false);
+                let at = (grid.cursor.row, grid.cursor.col);
+                steps.push((row, grid.normal.is_some(), at, red));
+            };
+            step(format!("shell\x1b[3;4H\x1b[31m\x1b[?{mode}h"));
+            step("\x1b[0m\x1b[Hfull\x1b[5;6H".to_string());
+            step(format!("\x1b[?{mode}h"));
+            step(format!("\x1b[?{mode}l"));
+            step(format!("\x1b[2;2H\x1b[?{mode}l"));
+            steps
+        };
+        for mode in [47, 1047] {
+            assert_eq!(
+                steps(mode),
+                [
+                    ("", true, (2, 3), true),
+                    ("full", true, (4, 5), false),
+                    ("full", true, (4, 5), false),
+                    ("shell", false, (4, 5), false),
+                    ("shell", false, (1, 1), false),
+                ],
+                "{mode}"
+            );
+        }
+        assert_eq!(
+            steps(1049),
+            [
+                ("", true, (2, 3), true),
+                ("full", true, (4, 5), false),
+                ("full", true, (4, 5), false),
+                ("shell", false, (2, 3), true),
+                ("shell", false, (2, 3), true),
+            ]
+        );
+        // 1048 stays on the one screen and only saves and restores the cursor.
+        let mut grid = Grid::new(20, 5);
+        feed(
+            &mut grid,
+            b"\x1b[3;4H\x1b[31m\x1b[?1048h\x1b[0m\x1b[H\x1b[?1048l",
+        );
+        assert_eq!(shown(&grid), (vec![], (2, 3)));
+        assert_eq!(grid.cur_fg, ansi_color_16(1, false));
+        // Nothing was saved: the top left corner and the default colours.
+        let mut grid = Grid::new(20, 5);
+        feed(&mut grid, b"\x1b[3;4H\x1b[31m\x1b[?1049l");
+        assert_eq!(shown(&grid), (vec![], (0, 0)));
+        assert_eq!(grid.cur_fg, COLOR_DEFAULT);
+    }
+
+    #[test]
+    fn a_smaller_screen_keeps_the_rows_up_to_the_cursor() {
+        let full = |last: &str| {
+            let lines: Vec<String> = (1..40).map(|n| format!("line {n}")).collect();
+            format!("{}\r\n{last}", lines.join("\r\n"))
+        };
+        // The prompt is in the last row.
+        let mut grid = Grid::new(80, 40);
+        feed(&mut grid, full("$ ").as_bytes());
+        let mut hidden = Grid::new(80, 40);
+        feed(&mut hidden, full("$ \x1b[?1049h\x1b[Hpage").as_bytes());
+        for grid in [&mut grid, &mut hidden] {
+            grid.resize(80, 30);
+        }
+        assert_eq!(shown(&hidden), (rows("page"), (0, 4)));
+        feed(&mut hidden, b"\x1b[?1049l");
+        for grid in [&grid, &hidden] {
+            let (lines, cursor) = shown(grid);
+            assert_eq!((lines.len(), cursor), (30, (29, 2)));
+            assert_eq!(
+                (&*lines[0], &*lines[28], &*lines[29]),
+                ("line 11", "line 39", "$")
+            );
+        }
+        // It is near the top: what stands below it goes.
+        let mut grid = Grid::new(80, 40);
+        feed(&mut grid, full("end\x1b[5;3H").as_bytes());
+        grid.resize(80, 30);
+        let (lines, cursor) = shown(&grid);
+        assert_eq!(
+            (&*lines[0], &*lines[29], cursor),
+            ("line 1", "line 30", (4, 2))
+        );
+    }
+
+    #[test]
+    fn a_full_reset_ends_a_full_screen_program_that_was_killed() {
+        let mut grid = Grid::new(20, 5);
+        feed(
+            &mut grid,
+            b"shell\x1b[?1049h\x1b[2;4r\x1b[31m\x1b[?25l\x1b[?2004hfull\x1b7\x1bc",
+        );
+        let snapshot = grid.snapshot();
+        assert_eq!((snapshot.alt_screen, snapshot.alt_since), (false, None));
+        assert_eq!(shown(&grid), (vec![], (0, 0)));
+        assert!(snapshot.cursor.visible && !grid.bracketed_paste());
+        feed(&mut grid, b"\x1b[3;3H\x1b8a\n\n\n\n\nb");
+        assert_eq!(shown(&grid).0, rows("|||| b"));
+        assert_eq!(grid.cells[4 * 20 + 1].fg, COLOR_DEFAULT);
+    }
+
+    #[test]
+    fn a_marker_makes_another_sequence() {
+        let mut grid = Grid::new(20, 5);
+        feed(&mut grid, b"one\x1b7\r\ntwo");
+        for other in [
+            "\x1b[?u",
+            "\x1b[<u",
+            "\x1b[>1u",
+            "\x1b[?s",
+            "\x1b[>4m",
+            "\x1b[?2;3r",
+            "\x1b#8",
+        ] {
+            feed(&mut grid, other.as_bytes());
+            assert_eq!(shown(&grid), (rows("one|two"), (1, 3)), "{other:?}");
+            assert_eq!(grid.cur_attrs, 0, "{other:?}");
+            assert_eq!((grid.scroll_top, grid.scroll_bottom), (0, 4), "{other:?}");
+        }
+        // The history is no part of the screen.
+        feed(&mut grid, b"\x1b[3J");
+        assert_eq!(shown(&grid), (rows("one|two"), (1, 3)));
+    }
+
+    /// What bash sends when a line is edited in its middle.
+    #[test]
+    fn a_line_edited_in_its_middle() {
+        let mut grid = Grid::new(20, 3);
+        feed(&mut grid, b"$ echo abcd\x08\x08\x08\x1b[1P");
+        assert_eq!(shown(&grid), (rows("$ echo acd"), (0, 8)));
+        feed(&mut grid, b"\x1b[2@XY");
+        assert_eq!(shown(&grid), (rows("$ echo aXYcd"), (0, 10)));
+        feed(&mut grid, b"\x1b[1X");
+        assert_eq!(shown(&grid), (rows("$ echo aXY d"), (0, 10)));
+        // No further than the row's end.
+        feed(&mut grid, b"\x1b[99@");
+        assert_eq!(shown(&grid), (rows("$ echo aXY"), (0, 10)));
+        feed(&mut grid, b"\x1b[1;4H\x1b[99P\x1b[1G\x1b[99X");
+        assert_eq!(shown(&grid), (vec![], (0, 0)));
+    }
+
+    /// Behind the last column the cursor still counts as in it.
+    #[test]
+    fn the_cursor_behind_the_last_column() {
+        for (bytes, row, cursor) in [
+            (&b"\x08X"[..], "abXd", (0, 3)),
+            (b"\x1b[2DX", "aXcd", (0, 2)),
+            (b"\nX", "abcd", (1, 4)),
+            (b"X", "abcd", (1, 1)),
+        ] {
+            let mut grid = Grid::new(4, 3);
+            feed(&mut grid, b"abcd");
+            feed(&mut grid, bytes);
+            assert_eq!(
+                (&*grid.row_text(0), shown(&grid).1),
+                (row, cursor),
+                "{bytes:?}"
+            );
+        }
     }
 
     #[test]
