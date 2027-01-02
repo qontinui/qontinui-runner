@@ -1072,10 +1072,11 @@ pub async fn submit_prompt_handler(
     // return rather than recomputing them here also stops this route from
     // running the neutralizer over the same untrusted body twice.
     let payload = session
-        .submit_prompt(
-            &request.message,
+        .submit_prompt_async(
+            request.message,
             crate::terminal::session::PtyWriteCaller::HttpSubmitPrompt,
         )
+        .await
         .map_err(|e| {
             error!("HTTP: Failed to submit prompt to terminal {}: {}", id, e);
             (

@@ -1425,7 +1425,13 @@ async fn supervise_one(
         }
         Action::Nudge => {
             let Some((tid, session)) = &live else { return };
-            match submit_nudge(session, &playbook::nudge_prompt(&rec.def.journal_path)) {
+            let session = Arc::clone(session);
+            let prompt = playbook::nudge_prompt(&rec.def.journal_path);
+            // Blocking: the text may have to wait for what was typed before it.
+            let nudged = tokio::task::spawn_blocking(move || submit_nudge(&session, &prompt))
+                .await
+                .unwrap_or_else(|e| Err(NudgeError::Submit(e.to_string())));
+            match nudged {
                 Ok(()) => {
                     // The hold, if any, is over: the next one is news again.
                     if let Some(holds) = LAST_NUDGE_HOLD

@@ -2157,10 +2157,11 @@ pub(crate) async fn prompt_when_idle(
                 return IdlePromptOutcome::TerminalGone;
             };
             // `submit_prompt` reports the neutralized body (fee48d4c).
-            match session.submit_prompt(
-                prompt,
-                crate::terminal::session::PtyWriteCaller::AccountMigration,
-            ) {
+            let caller = crate::terminal::session::PtyWriteCaller::AccountMigration;
+            match session
+                .submit_prompt_async(prompt.to_string(), caller)
+                .await
+            {
                 Ok(_) => {
                     info!(terminal_id, label, "prompt-when-idle submitted");
                     // Anything the pane renders after a RUNNER submission is

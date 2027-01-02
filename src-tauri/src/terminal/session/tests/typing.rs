@@ -154,6 +154,31 @@ fn a_prompt_does_not_wait_for_ever_behind_typed_text() {
     session.close_kill_only();
 }
 
+/// This runtime has one worker, so it stands still if the prompt waits there.
+#[tokio::test]
+async fn a_waiting_prompt_does_not_hold_up_async_code() {
+    let input = Input::default();
+    let session = terminal(&input);
+    session
+        .type_input(b"typed", PtyWriteCaller::TauriTerminalWrite)
+        .expect("accepted");
+    let pasted_into = Arc::clone(&session);
+    let prompt =
+        tokio::spawn(pasted_into.submit_prompt_async("go on".to_string(), PtyWriteCaller::Test));
+    let started = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(started.elapsed() < TYPED_BEFORE_PROMPT / 2);
+    assert!(!prompt.is_finished(), "it still waits");
+    input.read();
+    prompt.await.unwrap().expect("submitted");
+    let text = input.text();
+    assert!(
+        text.starts_with("typed") && text.ends_with('\r'),
+        "{text:?}"
+    );
+    session.close_kill_only();
+}
+
 #[test]
 fn a_full_terminal_refuses_more_and_says_so_to_a_probe() {
     let input = Input::default();

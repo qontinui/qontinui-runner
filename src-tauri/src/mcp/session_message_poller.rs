@@ -2683,10 +2683,11 @@ async fn deliver_once(
                 .map(|()| DeliveredArm::Sdk)
             }
             Inject::Terminal(term) => term
-                .submit_prompt(
-                    &framed,
+                .submit_prompt_async(
+                    framed,
                     crate::terminal::session::PtyWriteCaller::SessionMessagePoller,
                 )
+                .await
                 .map(|_payload| DeliveredArm::Terminal),
         };
         let arm = match injected {

@@ -4874,10 +4874,7 @@ impl TerminalSession {
         // sequence BEFORE the submit byte arrives. Without this, the
         // bracketed-paste handler consumes the trailing CR as paste-tail
         // and never submits — see [`POST_PASTE_DELAY`] doc for the §6 E2E
-        // reproduction. Sync sleep is acceptable here; callers
-        // (`claude_session/worker_message.rs::send_message_to_worker`) tolerate ~150ms
-        // blocking on the multi-threaded tokio runtime. Move to
-        // `tokio::task::spawn_blocking` if this ever goes hot-path.
+        // reproduction. Async callers go through [`Self::submit_prompt_async`].
         std::thread::sleep(POST_PASTE_DELAY);
 
         // Phase 2: bare CR (Enter) as a separate read cycle. Re-acquires
@@ -4904,6 +4901,19 @@ impl TerminalSession {
         // Both halves are on the wire, so this describes a write that really
         // happened rather than one that was merely predicted.
         Ok(submit_payload_of(&report))
+    }
+
+    /// [`Self::submit_prompt`] for async code. That one waits for text typed
+    /// before it, which a program can leave unread for seconds, and no worker of
+    /// the runtime may stand still that long.
+    pub async fn submit_prompt_async(
+        self: Arc<Self>,
+        message: String,
+        caller: PtyWriteCaller,
+    ) -> Result<SubmitPayload, String> {
+        tokio::task::spawn_blocking(move || self.submit_prompt(&message, caller))
+            .await
+            .map_err(|e| format!("{PROMPT_PARTIALLY_WRITTEN}: the write broke off: {e}"))?
     }
 
     /// Put `message` into a Claude-style prompt WITHOUT submitting it: the

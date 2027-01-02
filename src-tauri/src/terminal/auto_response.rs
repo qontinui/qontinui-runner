@@ -554,12 +554,13 @@ mod scheduler {
             );
             return false;
         }
-        if let Err(e) = session.submit_prompt(
-            prompt,
-            crate::terminal::session::PtyWriteCaller::AutoResponse {
-                rule_id: rid.to_string(),
-            },
-        ) {
+        let caller = crate::terminal::session::PtyWriteCaller::AutoResponse {
+            rule_id: rid.to_string(),
+        };
+        if let Err(e) = session
+            .submit_prompt_async(prompt.to_string(), caller)
+            .await
+        {
             warn!(
                 terminal_id = %tid,
                 error = %e,
