@@ -37,6 +37,7 @@ import { compileStateMachineFromSpecs } from "@/lib/compile-state-machine";
 import { persistCompiledStateMachine } from "@/lib/persist-compiled-state-machine";
 import { persistQuarantinedCompilation } from "@/lib/persist-quarantined-compilation";
 import { resolveExternalTabId } from "@/components/app/tab-types";
+import { whenTabShown } from "@/components/app/active-tab";
 import { PAGE_TO_TAB } from "@/components/app/useAppNavigation";
 import type { SpecConfig } from "@/lib/spec-prompt-builder";
 
@@ -157,7 +158,7 @@ interface StateMachineAPI {
   navigateTo: (id: string) => Promise<unknown>;
 }
 
-function buildEngineAdapter(engine: AutomationEngine): StateMachineAPI {
+export function buildEngineAdapter(engine: AutomationEngine): StateMachineAPI {
   const allDefs = () => engine.stateMachine.getAllStateDefinitions();
   const allTransitions = () => engine.stateMachine.getTransitionDefinitions();
 
@@ -256,11 +257,19 @@ function buildEngineAdapter(engine: AutomationEngine): StateMachineAPI {
       // are behind its More menu — so there is no nav item to click for most.
       if (!resolved && targetStateId.startsWith("page-")) {
         const slug = targetStateId.slice(5); // e.g. "error-monitor"
+        const tab = PAGE_TO_TAB[slug] ?? resolveExternalTabId(slug);
         const navigateHandler = (
-          getUIBridgeGlobal() as { navigateHandler?: (url: string) => void } | undefined
+          getUIBridgeGlobal() as { navigateHandler?: (url: string) => boolean } | undefined
         )?.navigateHandler;
-        if (navigateHandler && (PAGE_TO_TAB[slug] || resolveExternalTabId(slug))) {
-          navigateHandler(slug);
+        if (navigateHandler && tab) {
+          if (!navigateHandler(slug)) {
+            throw new Error(
+              `Not navigated to ${targetStateId}: this window is bound to a terminal page and shows nothing else`,
+            );
+          }
+          if (!(await whenTabShown(tab))) {
+            throw new Error(`Navigated to ${targetStateId}, but the page did not appear`);
+          }
           return {
             navigatedTo: targetStateId,
             path: [],
@@ -312,11 +321,11 @@ function registerNavigationOnlyStub(): void {
       // own input shape so callers can pass either form.
       const stripped = slug.startsWith("page-") ? slug.slice(5) : slug;
       const normalized = (stripped.startsWith("/") ? stripped.slice(1) : stripped).split(/[?#]/)[0];
-      if (PAGE_TO_TAB[normalized]) {
-        const handler = (bridge as { navigateHandler?: (url: string) => void }).navigateHandler;
+      const tab = PAGE_TO_TAB[normalized];
+      if (tab) {
+        const handler = (bridge as { navigateHandler?: (url: string) => boolean }).navigateHandler;
         if (typeof handler === "function") {
-          handler(normalized);
-          return true;
+          return handler(normalized) && (await whenTabShown(tab));
         }
         // navigateHandler not yet registered — warn so silent no-op is audible.
         console.warn(
