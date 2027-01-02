@@ -65,7 +65,16 @@ interface PaneNoticeProps {
   belowFindBar: boolean;
 }
 
-export function PaneNotice({
+/** The box stands in a region that is always there: a screen reader tells what comes into it. */
+export function PaneNotice(props: PaneNoticeProps) {
+  return (
+    <div role="status">
+      <PaneNoticeBox {...props} />
+    </div>
+  );
+}
+
+function PaneNoticeBox({
   terminalId,
   visible,
   facts,
@@ -114,7 +123,6 @@ export function PaneNotice({
 
   const place = {
     "data-ui-bridge-id": `terminal.pane-notice.${terminalId}`,
-    role: "status",
     // Keeps the keyboard with the terminal.
     onMouseDown: (e: React.MouseEvent) => e.preventDefault(),
   };
@@ -151,12 +159,14 @@ export function PaneNotice({
       {mayReload && (
         <button
           type="button"
-          disabled={reloading}
+          // Not `disabled`: that can take the focus away.
+          aria-disabled={reloading || undefined}
           onClick={() => {
+            if (reloading) return;
             setReloadedFrom(trouble);
             onReload();
           }}
-          className="rounded bg-[#7dcfff]/10 px-1.5 py-0.5 text-[#7dcfff] transition-colors hover:bg-[#7dcfff]/20 disabled:opacity-60"
+          className="rounded bg-[#7dcfff]/10 px-1.5 py-0.5 text-[#7dcfff] transition-colors hover:bg-[#7dcfff]/20 aria-disabled:opacity-60"
         >
           {reloading ? "Reloading..." : "Reload this view"}
         </button>

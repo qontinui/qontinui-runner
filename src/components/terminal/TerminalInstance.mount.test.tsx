@@ -628,7 +628,9 @@ describe("a pane without its text", () => {
     return [
       shown.querySelector("span")?.textContent ?? shown.textContent,
       ...[...shown.querySelectorAll("button")].map(
-        (b) => (b.textContent || b.getAttribute("aria-label")) + (b.disabled ? " (off)" : ""),
+        (b) =>
+          (b.textContent || b.getAttribute("aria-label")) +
+          (b.ariaDisabled === "true" ? " (off)" : ""),
       ),
     ];
   };
@@ -704,8 +706,15 @@ describe("a pane without its text", () => {
     await pass(10);
     expect(says()).toEqual([`Reloading did not help. ${DISPLAY}`, "Reload this view"]);
     pane.displayError = null;
+    notice()?.querySelector("button")?.focus();
     await press("Reload this view");
     expect(says()).toEqual([DISPLAY, "Reloading... (off)"]);
+    // It keeps the keyboard, and does nothing more.
+    expect(document.activeElement?.textContent).toBe("Reloading...");
+    expect((document.activeElement as HTMLButtonElement).disabled).toBe(false);
+    const built = pane.backend;
+    await press("Reloading...");
+    expect(pane.backend).toBe(built);
     await pass(200);
     expect(says()).toBeNull();
     expect(filled(shown.term)).toEqual(lines(0, 3));
@@ -736,11 +745,14 @@ describe("a pane without its text", () => {
     const { show } = await mount(host, { visible: false });
     await pass(60_000);
     expect(says()).toBeNull();
+    const region = document.querySelector('[role="status"]');
+    expect(region?.textContent).toBe("");
     await show(true);
     await pass(4_900);
     expect(says()).toBeNull();
     await pass(200);
     expect(says()).toEqual([SLOW]);
+    expect(region?.textContent, "a screen reader hears it").toBe(SLOW);
     await pass(56_000);
     expect(says()).toEqual([`${SLOW} Since 14:03.`, "Reload this view"]);
     await press("Reload this view");
