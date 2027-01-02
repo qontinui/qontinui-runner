@@ -43,12 +43,16 @@ export const CRITICAL_REFUSAL_PREFIX = "resource_guard:critical:";
  * the dialog must not guess — guessing "memory" is exactly how a thread-lane
  * refusal on a box with hundreds of GB free came to be titled "Low memory".
  */
-export type ResourceGuardMetric = "free_commit_bytes" | "thread_count" | "unknown";
+export type ResourceGuardMetric = "free_commit_bytes" | "thread_count" | "cpu_pressure" | "unknown";
 
 /** A lane this webview can name — every {@link ResourceGuardMetric} but `"unknown"`. */
 export type KnownResourceGuardMetric = Exclude<ResourceGuardMetric, "unknown">;
 
-const KNOWN_METRICS: readonly KnownResourceGuardMetric[] = ["free_commit_bytes", "thread_count"];
+const KNOWN_METRICS: readonly KnownResourceGuardMetric[] = [
+  "free_commit_bytes",
+  "thread_count",
+  "cpu_pressure",
+];
 
 /** A recognised CRITICAL refusal, split into its lane and its operator-facing text. */
 export interface ResourceGuardRefusal {

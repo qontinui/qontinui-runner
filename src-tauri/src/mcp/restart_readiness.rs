@@ -2522,7 +2522,9 @@ mod tests {
         };
         use std::sync::Arc;
 
-        let gate = Arc::new(GateState::new());
+        let gate = Arc::new(GateState::new(
+            crate::resource_guard::cpu_lane::test_support::quiet(),
+        ));
         // A respawn deferred earlier for load: remembered, not waiting.
         let respawn = admit_or_defer_with(
             SpawnOrigin::Respawn,

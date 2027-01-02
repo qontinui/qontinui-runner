@@ -691,7 +691,7 @@ pub(crate) struct AcpArm {
 /// bad end is recorded as `work_unreported`, which is what it is.
 pub(crate) async fn run_continuation_acp(
     arm: AcpArm,
-    reservation: AnchorReservation,
+    mut reservation: AnchorReservation,
     ctx: Option<crate::agent_worktree::isolated_edit::IsolatedEditContext>,
 ) -> anyhow::Result<HeadlessExit> {
     let AcpArm {
@@ -761,6 +761,9 @@ pub(crate) async fn run_continuation_acp(
         Ok(s) => s,
         Err(e) => {
             let started = !matches!(e.kind, AcpErrorKind::Spawn);
+            if started {
+                reservation.spend_cpu_permit();
+            }
             fail_before_session!(e.to_string(), started)
         }
     };

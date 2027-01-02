@@ -123,7 +123,12 @@ pub(crate) fn launch_headroom(
             .tripped()
             .is_some()
     };
-    let headroom = (0..=cap).find(|&k| trips(k)).unwrap_or(cap);
+    // The processor lane admits no count, only its hold's one free permit: `0`
+    // while a launch would be refused, `1` while the permit is free.
+    let headroom = (0..=cap)
+        .find(|&k| trips(k))
+        .unwrap_or(cap)
+        .min(readings.cpu.launch_slots().unwrap_or(cap));
     let unreadable = readings.free_commit_bytes.is_none() || readings.threads.graded.is_none();
     let verdict = if unreadable {
         LaunchVerdict::Unreadable
@@ -181,6 +186,40 @@ mod tests {
     };
     use crate::settings::SessionGuardSettings;
 
+    use crate::resource_guard::cpu_lane::test_support::{holding, quiet};
+
+    /// A processor hold publishes `0` while a launch would be refused and `1`
+    /// while its permit is free, whatever room memory and threads have.
+    #[test]
+    fn a_processor_hold_publishes_its_permit() {
+        let now = tokio::time::Instant::now() + std::time::Duration::from_secs(100_000);
+        let roomy = |held_secs| {
+            let mut l = lanes(Some(u64::MAX / 2), Some(1), 100_000, 200_000);
+            l.cpu = holding(now, std::time::Duration::from_secs(held_secs)).reading(now);
+            AdmissionReading {
+                lanes: Some(l),
+                cost: cost(1, 1),
+            }
+        };
+        for (held_secs, headroom) in [(30, 0), (599, 0), (600, 1), (20_000, 1)] {
+            let reading = roomy(held_secs);
+            for reserved in [0_usize, 3] {
+                let capacity = from_reading(&reading, reserved);
+                let refused = crate::agent_runtime::launch_admission(&reading, reserved).0;
+                assert_eq!(capacity.headroom, Some(headroom), "held {held_secs} s");
+                assert_eq!(refused.is_err(), headroom == 0, "held {held_secs} s");
+                assert_eq!(
+                    capacity.verdict == LaunchVerdict::Proceed,
+                    headroom == 1,
+                    "held {held_secs} s"
+                );
+                if let Err(reason) = refused {
+                    assert_eq!(reason, "deferred_load:cpu_pressure:warn:4000_over_2000");
+                }
+            }
+        }
+    }
+
     const WARN_FLOOR: u64 = 3_000;
     const CRITICAL_FLOOR: u64 = 1_000;
 
@@ -209,6 +248,7 @@ mod tests {
                 critical_ceiling: critical,
                 verdict: evaluate_threads(graded, true, ceilings),
             },
+            cpu: quiet().reading(tokio::time::Instant::now()),
         }
     }
 

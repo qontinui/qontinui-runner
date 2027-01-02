@@ -5182,10 +5182,19 @@ fn evaluate_continuation_guard_releasing(
     // as the projected headroom allows read `Proceed`. The projection is pure
     // arithmetic over the reading taken above — no OS read and no log write
     // under the lock (the shadowed-lane line is written after it is released).
-    let (verdict, pending, shadowed) = {
+    let (verdict, pending, shadowed, cpu_permit) = {
         let mut registry = lock_recover(continuation_sessions(), "continuation_sessions");
         let pending = registry.reserved_spawns;
         let (projected, shadowed) = reading.projected(pending);
+        // While the processor lane holds, an admission also takes that hold's
+        // one free permit, under this same lock.
+        let (projected, cpu_permit) = match projected.tripped() {
+            Some(_) => (projected, None),
+            None => match reading.take_cpu_permit() {
+                Ok(permit) => (projected, permit),
+                Err(held) => (held, None),
+            },
+        };
         let verdict = match projected.tripped() {
             Some((severity, observation)) => ContinuationGuard::LoadPressure {
                 severity,
@@ -5196,7 +5205,7 @@ fn evaluate_continuation_guard_releasing(
         if verdict == ContinuationGuard::Proceed {
             registry.reserved_spawns += 1;
         }
-        (verdict, pending, shadowed)
+        (verdict, pending, shadowed, cpu_permit)
     };
     crate::resource_guard::note_admission_shadowed_lane(shadowed.as_ref());
     // A load deferral leaves the row pending for re-delivery; the re-delivery
@@ -5233,6 +5242,7 @@ fn evaluate_continuation_guard_releasing(
     // The count was taken above; the permit now owns giving it back.
     let mut reservation = reservation;
     reservation.counted = true;
+    reservation.cpu_permit = cpu_permit;
     (verdict, reservation)
 }
 
@@ -5303,6 +5313,14 @@ fn admit_launch(
         let mut registry = lock_recover(continuation_sessions(), "continuation_sessions");
         let pending = registry.reserved_spawns;
         let (decision, shadowed) = launch_admission(&reading, pending);
+        // A launch's permit is not carried and never refunded: nothing behind
+        // this door asks the processor lane again, and the unit below settles
+        // the same way whether its agent started or not, so a launch that
+        // failed costs its two minutes.
+        let decision = decision.and_then(|()| match reading.take_cpu_permit() {
+            Ok(_charged) => Ok(()),
+            Err(held) => launch_deferral_reason(&held).map_or(Ok(()), Err),
+        });
         if decision.is_ok() {
             registry.reserved_spawns += 1;
         }
@@ -5590,6 +5608,7 @@ fn spawn_admission_json(
             "deferStamp": null,
             "memory": null,
             "threads": null,
+            "cpu": null,
             "liveContinuations": live_continuations,
             "reservedSpawns": reserved_spawns,
             "countCap": "retired",
@@ -5626,6 +5645,9 @@ fn spawn_admission_json(
             "criticalCeiling": lanes.threads.critical_ceiling,
             "verdict": verdict_word(&lanes.threads.verdict),
         },
+        // `state` is `clear`, `holding`, `unknown` (no complete reading in the
+        // last 90 s: holds nothing) or `not_supported` (no pressure sensor).
+        "cpu": lanes.cpu.health_json(),
         // Registered continuation sessions (P3's population) — reported, never
         // an admission input since the count cap was retired.
         "liveContinuations": live_continuations,
@@ -5782,6 +5804,11 @@ pub(crate) struct AnchorReservation {
     /// [`evaluate_continuation_guard`] on `Proceed`, in the critical section
     /// that increments the count.
     counted: bool,
+    /// The processor lane's permit this admission took, if that lane was
+    /// holding. The unattended spawn gate reads it so the start is charged once.
+    /// Given back when the reservation drops with nothing started
+    /// ([`Self::release`] and [`Self::handed_to_registry`] keep it spent).
+    cpu_permit: Option<crate::resource_guard::cpu_lane::CpuPermit>,
 }
 
 impl AnchorReservation {
@@ -5790,6 +5817,7 @@ impl AnchorReservation {
         Self {
             held: None,
             counted: false,
+            cpu_permit: None,
         }
     }
 
@@ -5799,6 +5827,7 @@ impl AnchorReservation {
         Self {
             held: None,
             counted: true,
+            cpu_permit: None,
         }
     }
 
@@ -5811,13 +5840,21 @@ impl AnchorReservation {
         Self {
             held: Some((slot, token)),
             counted: false,
+            cpu_permit: None,
         }
     }
 
     /// Release now: the headless child is running and nothing will register
     /// this anchor, so the guard must stop reporting it as taken.
-    fn release(self) {
+    fn release(mut self) {
+        self.spend_cpu_permit();
         drop(self);
+    }
+
+    /// A process started on the permit: it stays charged however that process
+    /// ends, so a `claude` that dies at once cannot free the next start early.
+    fn spend_cpu_permit(&mut self) {
+        self.cpu_permit = None;
     }
 
     /// Hand the anchor over to the registry: insert the LIVE entry for
@@ -5835,6 +5872,7 @@ impl AnchorReservation {
         // is a no-op: one removal, not two.
         let held = self.held.take();
         let counted = std::mem::take(&mut self.counted);
+        self.spend_cpu_permit();
         let anchor_key = held.as_ref().map(|(slot, _)| slot.anchor.clone());
         let work_identity = held
             .as_ref()
@@ -5866,6 +5904,9 @@ impl AnchorReservation {
 
 impl Drop for AnchorReservation {
     fn drop(&mut self) {
+        if let Some(permit) = self.cpu_permit.take() {
+            permit.refund();
+        }
         if std::mem::take(&mut self.counted) {
             // One acquisition for both halves; `release_anchor_reservation`
             // would lock a second time, so the anchor is settled here directly.
@@ -8686,6 +8727,12 @@ pub(crate) fn load_pressure_stamp_reason(
         crate::resource_guard::LaneMetric::FreeCommitBytes => {
             commit_pressure_stamp_reason(severity, observation)
         }
+        // `cpu_pressure:warn:3420_over_2000`, in hundredths of a percent of PSI
+        // `cpu some avg10` — the whole numbers the observation carries.
+        crate::resource_guard::LaneMetric::CpuPressure => format!(
+            "cpu_pressure:{severity}:{}_over_{}",
+            observation.observed, observation.limit
+        ),
     }
 }
 
@@ -9888,7 +9935,13 @@ async fn run_gate_continuation_inner(
     // own (`probe_for_spawn`) and the CLI verdict is the seam's own predicate
     // over the exact string the spawn will exec (plan
     // `2026-09-30-a-gate-continuation-is-claimed-before-the-resource-guard-and-the-claude-cli-check`).
-    let resource = crate::resource_guard::probe_for_spawn();
+    // A continuation that took the processor lane's permit at the guard above is
+    // past that lane's hold; any other meets it here as it meets the rest.
+    let resource = if reservation.cpu_permit.is_some() {
+        crate::resource_guard::probe_for_spawn().without_cpu_lane()
+    } else {
+        crate::resource_guard::probe_for_spawn()
+    };
     let decision = match claim_if_spawn_ready(
         consume_target,
         &claude_bin,
@@ -10666,7 +10719,7 @@ async fn run_continuation_terminal(
     // The anchor reservation the guard left behind. Every early `Err` below
     // drops it, which releases the anchor; the `Ok` arm hands it to the
     // registry once the live entry exists.
-    reservation: AnchorReservation,
+    mut reservation: AnchorReservation,
     // The Claude session id to pin on the FIRST start attempt, minted by the
     // caller before the worktree allocate so the allocation is bound to it (see
     // `run_gate_continuation_inner`). A never-started retry pins a fresh id
@@ -10842,6 +10895,9 @@ async fn run_continuation_terminal(
     // once.
     let mut ctx = ctx;
     let mut attempt: u32 = 1;
+    // The processor-lane permit this continuation runs on, charged once for
+    // every attempt whichever of the guard and the spawn gate took it.
+    let mut carries_cpu_permit = reservation.cpu_permit.is_some();
     // coord's launch decision, validated and logged once for every attempt
     // below. The model binds into `LaunchSpec.model`, the effort into
     // `LaunchSpec.effort`.
@@ -11064,8 +11120,10 @@ async fn run_continuation_terminal(
                 .map(|d| format!("dispatch:{d}"))
                 .or_else(|| payload.gate_id.map(|g| format!("gate:{g}")))
                 .unwrap_or_else(|| pinned_session_id.clone()),
+            carries_cpu_permit,
         )
         .await;
+        carries_cpu_permit |= unattended_slot.took_cpu_permit();
 
         // This launch's preconditions, for a `spawn_stalled` report should the
         // start window end on a live PTY with no transcript. Taken BEFORE the
@@ -11143,7 +11201,10 @@ async fn run_continuation_terminal(
         placement.release();
 
         let (terminal_id, coord_session_id) = match result {
-            Ok(created) => created,
+            Ok(created) => {
+                reservation.spend_cpu_permit();
+                created
+            }
             Err(e) => {
                 // The seam's typed cause (resource guard / unlaunchable
                 // program), kept for step 4's D5 decision before the failure
@@ -13646,6 +13707,7 @@ async fn run_condition_check_terminal(
         crate::coord_drain_state::SpawnOrigin::CoordDispatch,
         "condition-check terminal",
         &format!("condition_run:{}", payload.run_id),
+        false,
     )
     .await;
 
@@ -27336,6 +27398,8 @@ mod tests {
                         ceilings,
                     ),
                 },
+                cpu: crate::resource_guard::cpu_lane::test_support::quiet()
+                    .reading(tokio::time::Instant::now()),
             }),
             cost: TEST_SPAWN_COST,
         }
@@ -27345,6 +27409,64 @@ mod tests {
     /// reading every dedup-lane test passes (the old `calm` verdict).
     fn calm_reading() -> crate::resource_guard::AdmissionReading {
         reading_with(None, None)
+    }
+
+    /// A reading whose processor lane has held for `held_secs`.
+    fn processor_reading(
+        lane: &'static crate::resource_guard::cpu_lane::CpuLane,
+    ) -> crate::resource_guard::AdmissionReading {
+        let mut reading = calm_reading();
+        if let Some(lanes) = reading.lanes.as_mut() {
+            lanes.cpu = lane.reading(tokio::time::Instant::now());
+        }
+        reading
+    }
+
+    /// The continuation guard and the launch door share the processor lane's one
+    /// permit: whichever asks first takes it, the other defers, and a
+    /// continuation that started nothing gives it back.
+    #[test]
+    fn the_guard_and_the_launch_door_share_one_processor_permit() {
+        use crate::resource_guard::cpu_lane::test_support::holding;
+        let _g = CONT_GUARD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        clear_continuation_registry();
+        let now = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        let young = holding(now, std::time::Duration::from_secs(60));
+        let (verdict, _none) =
+            evaluate_continuation_guard(None, None, &|_| true, &|| processor_reading(young));
+        assert!(
+            matches!(&verdict, ContinuationGuard::LoadPressure { observation, .. }
+                if observation.metric == crate::resource_guard::LaneMetric::CpuPressure),
+            "{verdict:?}"
+        );
+
+        let old = holding(now, std::time::Duration::from_secs(900));
+        let (verdict, reservation) =
+            evaluate_continuation_guard(None, None, &|_| true, &|| processor_reading(old));
+        assert_eq!(verdict, ContinuationGuard::Proceed);
+        assert!(
+            reservation.cpu_permit.is_some(),
+            "carried to the spawn gate"
+        );
+        let refused = admit_launch(&|_| true, &|| processor_reading(old));
+        assert_eq!(
+            refused.err().as_deref(),
+            Some("deferred_load:cpu_pressure:warn:4000_over_2000")
+        );
+        drop(reservation);
+        let (_, mut reservation) =
+            evaluate_continuation_guard(None, None, &|_| true, &|| processor_reading(old));
+        assert!(reservation.cpu_permit.is_some(), "the drop gave it back");
+        // A process that started and died at once: the permit stays spent.
+        reservation.spend_cpu_permit();
+        drop(reservation);
+        assert!(admit_launch(&|_| true, &|| processor_reading(old)).is_err());
+        let old = holding(now, std::time::Duration::from_secs(900));
+        assert!(admit_launch(&|_| true, &|| processor_reading(old)).is_ok());
+        let (verdict, _none) =
+            evaluate_continuation_guard(None, None, &|_| true, &|| processor_reading(old));
+        assert_ne!(verdict, ContinuationGuard::Proceed);
+        clear_continuation_registry();
     }
 
     /// A thread-lane reading only (memory UNKNOWN).
@@ -32037,6 +32159,8 @@ mod tests {
                 critical_ceiling: 400,
                 verdict: threads,
             },
+            cpu: crate::resource_guard::cpu_lane::test_support::quiet()
+                .reading(tokio::time::Instant::now()),
         };
 
         // Memory tripped, threads calm: the composed verdict and the stamp are

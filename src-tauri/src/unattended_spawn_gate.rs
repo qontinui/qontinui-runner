@@ -147,7 +147,8 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::coord_drain_state::{next_release_slot, SpawnOrigin};
-use crate::resource_guard::SpawnGate;
+use crate::resource_guard::cpu_lane::{self, CpuAdmission, CpuLane, CpuPermit};
+use crate::resource_guard::{GateObservation, LaneMetric, SpawnGate};
 
 /// Minimum spacing between two unattended PTY spawns. 12x the thread reading's
 /// memo TTL; 46 spawns pace over ~2.3 min instead of 17-60 s.
@@ -251,6 +252,8 @@ pub(crate) enum HoldWhy {
     /// Another unattended spawn was released less than one spacing ago, or an
     /// earlier waiter is still queued.
     Pace,
+    /// The processor lane holds and has no permit free yet.
+    Cpu,
 }
 
 impl HoldWhy {
@@ -260,6 +263,7 @@ impl HoldWhy {
             HoldWhy::Warn => "warn",
             HoldWhy::Critical => "critical",
             HoldWhy::Pace => "pace",
+            HoldWhy::Cpu => "cpu",
         }
     }
 }
@@ -275,6 +279,9 @@ pub(crate) enum ReleaseWhy {
     /// It was never held for load (or holding is switched off); at most it
     /// waited for its pace slot.
     Pace,
+    /// The processor lane holds, and this spawn took its free permit
+    /// ([`crate::resource_guard::cpu_lane`]).
+    CpuPermit,
 }
 
 impl ReleaseWhy {
@@ -284,6 +291,7 @@ impl ReleaseWhy {
             ReleaseWhy::Clear => "clear",
             ReleaseWhy::HoldDeadline => "hold_deadline",
             ReleaseWhy::Pace => "pace",
+            ReleaseWhy::CpuPermit => "cpu_permit",
         }
     }
 }
@@ -545,6 +553,8 @@ struct Step {
     step: GateStep,
     now: Instant,
     last_slot: Option<Instant>,
+    /// The processor-lane permit this release took, if it took one.
+    permit: Option<CpuPermit>,
 }
 
 /// The gate's state and counters. One process-global instance serves the
@@ -553,13 +563,17 @@ struct Step {
 pub(crate) struct GateState {
     inner: Mutex<Inner>,
     stats: GateStats,
+    /// The processor lane this gate takes its permits from. Locked only while
+    /// `inner` is held, or alone; never the other way round.
+    cpu: &'static CpuLane,
 }
 
 impl GateState {
-    pub(crate) const fn new() -> Self {
+    pub(crate) const fn new(cpu: &'static CpuLane) -> Self {
         Self {
             inner: Mutex::new(Inner::new()),
             stats: GateStats::new(),
+            cpu,
         }
     }
 
@@ -640,21 +654,55 @@ impl GateState {
     /// instant. A WARN/CRITICAL reading folds the episode into the spawn's own
     /// clocks ([`Holds::fold`]); a release claims the slot and takes `ticket` out
     /// of the queue.
+    ///
+    /// The processor lane is asked LAST and for itself, never through `verdict`:
+    /// its hold keeps its own clock and its own permit, so it neither starts nor
+    /// shortens a memory or thread episode, and that episode's deadline does not
+    /// release a burst onto a computer with no processor free. A spawn that took
+    /// its permit at an earlier guard `carries_permit` and is not charged again.
+    ///
+    /// Waiters in [`admit`] sleep until the next permit and so usually take it;
+    /// a door that asks once and defers gets one only when nothing is queued.
+    /// The guard defers new continuations during a hold, so that queue drains.
     fn step(
         &self,
         verdict: &SpawnGate,
         ticket: Option<u64>,
         holds: &mut Holds,
+        carries_permit: bool,
         cfg: &GateConfig,
     ) -> Step {
+        let verdict = &verdict.clone().without_cpu_lane();
         let mut inner = self.lock();
         let now = Instant::now();
         if let Some(episode) = inner.observe(now, verdict, cfg) {
             holds.fold(&episode, verdict);
         }
-        let ahead = inner.ahead_of(ticket);
+        // A carrier passes the queue: every spawn in it may be waiting for the
+        // next permit, and this one already has its own. Load holds and the
+        // spacing still apply to it.
+        let ahead = if carries_permit {
+            inner.committing
+        } else {
+            inner.ahead_of(ticket)
+        };
         let last_slot = inner.last_release;
-        let step = decide_in_queue(now, last_slot, verdict, holds.clock(verdict), ahead, cfg);
+        let mut step = decide_in_queue(now, last_slot, verdict, holds.clock(verdict), ahead, cfg);
+        let mut permit = None;
+        // A zero deadline switches every load hold off, this one included.
+        if matches!(step, GateStep::Release(_)) && !carries_permit && !cfg.hold_deadline.is_zero() {
+            match self.cpu.take(now) {
+                Ok(None) => {}
+                Ok(Some(taken)) => {
+                    permit = Some(taken);
+                    step = GateStep::Release(ReleaseWhy::CpuPermit);
+                }
+                Err(next) => {
+                    let recheck = now.checked_add(cfg.recheck).unwrap_or(now);
+                    step = GateStep::Hold(HoldWhy::Cpu, recheck.min(next));
+                }
+            }
+        }
         if let GateStep::Release(_) = step {
             inner.last_release = Some(now);
             if let Some(t) = ticket {
@@ -665,12 +713,17 @@ impl GateState {
             step,
             now,
             last_slot,
+            permit,
         }
     }
 
     /// Give back a slot a request door claimed and never used, unless another
     /// release has already moved the cursor past it.
-    fn refund(&self, prev: Option<Instant>, claimed_at: Instant) {
+    /// The processor-lane permit taken with it, if any, goes back too.
+    fn refund(&self, prev: Option<Instant>, claimed_at: Instant, permit: Option<CpuPermit>) {
+        if let Some(permit) = permit {
+            permit.refund();
+        }
         let mut inner = self.lock();
         if inner.last_release == Some(claimed_at) {
             inner.last_release = prev;
@@ -707,16 +760,19 @@ impl GateState {
                 "pace": n(&s.released_pace),
                 "clear": n(&s.released_clear),
                 "holdDeadline": n(&s.released_hold_deadline),
+                "cpuPermit": n(&s.released_cpu_permit),
             },
             "refusedTotal": {
                 "warn": n(&s.refused_warn),
                 "critical": n(&s.refused_critical),
                 "pace": n(&s.refused_pace),
+                "cpu": n(&s.refused_cpu),
             },
             "deferredTotal": {
                 "warn": n(&s.deferred_warn),
                 "critical": n(&s.deferred_critical),
                 "pace": n(&s.deferred_pace),
+                "cpu": n(&s.deferred_cpu),
             },
             "ranThroughDrainTotal": n(&s.ran_through_drain),
             "refundedTotal": n(&s.refunded),
@@ -731,12 +787,15 @@ pub(crate) struct GateStats {
     released_pace: AtomicU64,
     released_clear: AtomicU64,
     released_hold_deadline: AtomicU64,
+    released_cpu_permit: AtomicU64,
     refused_warn: AtomicU64,
     refused_critical: AtomicU64,
     refused_pace: AtomicU64,
+    refused_cpu: AtomicU64,
     deferred_warn: AtomicU64,
     deferred_critical: AtomicU64,
     deferred_pace: AtomicU64,
+    deferred_cpu: AtomicU64,
     /// Spawns [`admit`] released while the drain read deferring.
     ran_through_drain: AtomicU64,
     refunded: AtomicU64,
@@ -749,12 +808,15 @@ impl GateStats {
             released_pace: AtomicU64::new(0),
             released_clear: AtomicU64::new(0),
             released_hold_deadline: AtomicU64::new(0),
+            released_cpu_permit: AtomicU64::new(0),
             refused_warn: AtomicU64::new(0),
             refused_critical: AtomicU64::new(0),
             refused_pace: AtomicU64::new(0),
+            refused_cpu: AtomicU64::new(0),
             deferred_warn: AtomicU64::new(0),
             deferred_critical: AtomicU64::new(0),
             deferred_pace: AtomicU64::new(0),
+            deferred_cpu: AtomicU64::new(0),
             ran_through_drain: AtomicU64::new(0),
             refunded: AtomicU64::new(0),
         }
@@ -766,6 +828,7 @@ impl GateStats {
             (_, ReleaseWhy::Pace) => &self.released_pace,
             (_, ReleaseWhy::Clear) => &self.released_clear,
             (_, ReleaseWhy::HoldDeadline) => &self.released_hold_deadline,
+            (_, ReleaseWhy::CpuPermit) => &self.released_cpu_permit,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -775,6 +838,7 @@ impl GateStats {
             HoldWhy::Warn => &self.refused_warn,
             HoldWhy::Critical => &self.refused_critical,
             HoldWhy::Pace => &self.refused_pace,
+            HoldWhy::Cpu => &self.refused_cpu,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -784,6 +848,7 @@ impl GateStats {
             HoldWhy::Warn => &self.deferred_warn,
             HoldWhy::Critical => &self.deferred_critical,
             HoldWhy::Pace => &self.deferred_pace,
+            HoldWhy::Cpu => &self.deferred_cpu,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -802,7 +867,7 @@ impl Drop for Queued<'_> {
     }
 }
 
-static STATE: GateState = GateState::new();
+static STATE: GateState = GateState::new(cpu_lane::live());
 
 /// The shared probe verdict and when it was taken (see [`PROBE_MEMO_TTL`]).
 static PROBE_MEMO: Mutex<Option<(Instant, SpawnGate)>> = Mutex::new(None);
@@ -871,6 +936,15 @@ fn drain_reason(origin: SpawnOrigin) -> Option<String> {
 // Logging
 // ---------------------------------------------------------------------------
 
+/// The reading behind a hold of kind `why`. The processor lane holds after the
+/// verdict was read and whatever that verdict says, so a memory or thread
+/// reading is never given as the reason for its hold.
+fn hold_reading(why: HoldWhy, verdict: &SpawnGate) -> Option<(&'static str, &GateObservation)> {
+    let (severity, obs) = verdict.tripped()?;
+    let from_cpu = obs.metric == LaneMetric::CpuPressure;
+    (from_cpu == (why == HoldWhy::Cpu)).then_some((severity, obs))
+}
+
 /// `lane observed limit` for a holding line: the tripped lane's reading, or for
 /// a pace hold the time since the last release against the spacing.
 fn hold_fields(
@@ -880,10 +954,11 @@ fn hold_fields(
     last_slot: Option<Instant>,
     cfg: &GateConfig,
 ) -> (String, u64, u64) {
-    match (why, verdict.tripped()) {
-        (HoldWhy::Warn | HoldWhy::Critical, Some((_, obs))) => {
+    match (why, hold_reading(why, verdict)) {
+        (HoldWhy::Warn | HoldWhy::Critical | HoldWhy::Cpu, Some((_, obs))) => {
             (obs.lane.clone(), obs.observed, obs.limit)
         }
+        (HoldWhy::Cpu, None) => (cpu_lane::LANE_NAME.to_string(), 0, 0),
         _ => {
             let since = last_slot.map_or(Duration::ZERO, |l| now.saturating_duration_since(l));
             (
@@ -957,11 +1032,21 @@ pub(crate) enum Admitted {
 /// seam's ladder still runs at the PTY create; a site whose create then fails
 /// (that ladder's CRITICAL refusal after a `hold_deadline` release, or any
 /// other failure that opened no PTY) calls [`Released::refund`].
-pub(crate) async fn admit(origin: SpawnOrigin, what: &str, work_key: &str) -> Released<'static> {
+///
+/// `carries_cpu_permit` is true for a spawn whose own admission (the
+/// continuation guard) already took the processor lane's permit: that lane does
+/// not hold it a second time.
+pub(crate) async fn admit(
+    origin: SpawnOrigin,
+    what: &str,
+    work_key: &str,
+    carries_cpu_permit: bool,
+) -> Released<'static> {
     admit_released(
         origin,
         what,
         work_key,
+        carries_cpu_permit,
         &GateConfig::from_env(),
         memoized_probe,
         || drain_reason(origin),
@@ -982,16 +1067,18 @@ pub(crate) async fn admit_with(
     drain: impl FnMut() -> Option<String>,
     state: &GateState,
 ) -> Admitted {
-    admit_released(origin, what, work_key, cfg, probe, drain, state)
+    admit_released(origin, what, work_key, false, cfg, probe, drain, state)
         .await
         .0
 }
 
 /// [`admit_with`], also handing back the release.
+#[allow(clippy::too_many_arguments)]
 async fn admit_released<'a>(
     origin: SpawnOrigin,
     what: &str,
     work_key: &str,
+    carries_cpu_permit: bool,
     cfg: &GateConfig,
     mut probe: impl FnMut() -> SpawnGate,
     mut drain: impl FnMut() -> Option<String>,
@@ -1010,7 +1097,13 @@ async fn admit_released<'a>(
     let mut waited = false;
     loop {
         let verdict = probe();
-        let out = state.step(&verdict, Some(queued.ticket), &mut holds, cfg);
+        let out = state.step(
+            &verdict,
+            Some(queued.ticket),
+            &mut holds,
+            carries_cpu_permit,
+            cfg,
+        );
         match out.step {
             GateStep::Release(why) => {
                 state.stats.note_release(waited, why);
@@ -1040,6 +1133,7 @@ async fn admit_released<'a>(
                         state,
                         prev: out.last_slot,
                         at: out.now,
+                        permit: out.permit,
                     }),
                 };
                 return (admitted, released);
@@ -1082,8 +1176,13 @@ impl MachineLoaded {
     ) -> Self {
         let retry_after_ms =
             u64::try_from(at.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX);
-        let cause = match (why, verdict.tripped()) {
-            (HoldWhy::Warn | HoldWhy::Critical, Some((severity, obs))) => obs.clause(severity),
+        let cause = match (why, hold_reading(why, verdict)) {
+            (HoldWhy::Warn | HoldWhy::Critical | HoldWhy::Cpu, Some((severity, obs))) => {
+                obs.clause(severity)
+            }
+            // A memory or thread reading took the verdict, or the hold began
+            // after it was read.
+            (HoldWhy::Cpu, None) => "this computer's processors are fully used".to_string(),
             _ => format!(
                 "autonomous spawns are paced one per {} ms and others are queued ahead",
                 cfg.spacing.as_millis()
@@ -1148,6 +1247,7 @@ struct Claim<'a> {
     at: Instant,
     why: ReleaseWhy,
     spacing: Duration,
+    permit: Option<CpuPermit>,
 }
 
 impl RequestSlot<'_> {
@@ -1243,7 +1343,7 @@ impl Drop for Committing<'_> {
 impl Drop for RequestSlot<'_> {
     fn drop(&mut self) {
         if let Some(claim) = self.claim.take() {
-            claim.state.refund(claim.prev, claim.at);
+            claim.state.refund(claim.prev, claim.at, claim.permit);
             claim.state.stats.refunded.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1290,7 +1390,7 @@ pub(crate) fn check_request_with<'a>(
         return Ok(RequestSlot::unclaimed());
     }
     let mut holds = Holds::default();
-    let out = state.step(verdict, None, &mut holds, cfg);
+    let out = state.step(verdict, None, &mut holds, false, cfg);
     match out.step {
         GateStep::Release(why) => {
             if why == ReleaseWhy::HoldDeadline {
@@ -1303,6 +1403,7 @@ pub(crate) fn check_request_with<'a>(
                     at: out.now,
                     why,
                     spacing: cfg.spacing,
+                    permit: out.permit,
                 }),
             })
         }
@@ -1373,6 +1474,7 @@ struct ReleasedClaim<'a> {
     state: &'a GateState,
     prev: Option<Instant>,
     at: Instant,
+    permit: Option<CpuPermit>,
 }
 
 impl Released<'_> {
@@ -1380,11 +1482,17 @@ impl Released<'_> {
         Self { claim: None }
     }
 
+    /// Whether this release spent a processor-lane permit. A caller that starts
+    /// the same work again on a retry carries it, so the work is charged once.
+    pub(crate) fn took_cpu_permit(&self) -> bool {
+        self.claim.as_ref().is_some_and(|c| c.permit.is_some())
+    }
+
     /// No PTY opened: give the slot back, unless another release has already
     /// moved the cursor past it.
     pub(crate) fn refund(self) {
         if let Some(claim) = self.claim {
-            claim.state.refund(claim.prev, claim.at);
+            claim.state.refund(claim.prev, claim.at, claim.permit);
             claim.state.stats.refunded.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1410,7 +1518,7 @@ pub(crate) async fn admit_or_defer_with<'a>(
     let mut waited = false;
     loop {
         let verdict = probe();
-        let out = state.step(&verdict, Some(queued.ticket), &mut holds, cfg);
+        let out = state.step(&verdict, Some(queued.ticket), &mut holds, false, cfg);
         match out.step {
             GateStep::Release(why) => {
                 state.forget(work_key);
@@ -1429,6 +1537,7 @@ pub(crate) async fn admit_or_defer_with<'a>(
                         state,
                         prev: out.last_slot,
                         at: out.now,
+                        permit: out.permit,
                     }),
                 });
             }
@@ -1493,16 +1602,22 @@ pub(crate) fn load_precheck_with(
         return Ok(());
     }
     let (step, now) = {
+        let lanes = &verdict.clone().without_cpu_lane();
         let mut inner = state.lock();
         let now = Instant::now();
         let mut holds = Holds::default();
-        if let Some(episode) = inner.observe(now, verdict, cfg) {
-            holds.fold(&episode, verdict);
+        if let Some(episode) = inner.observe(now, lanes, cfg) {
+            holds.fold(&episode, lanes);
         }
-        (
-            decide_in_queue(now, None, verdict, holds.clock(verdict), 0, cfg),
-            now,
-        )
+        let step = decide_in_queue(now, None, lanes, holds.clock(lanes), 0, cfg);
+        // Asked, never taken: the gate before the PTY takes the permit.
+        match (step, state.cpu.admission(now)) {
+            (GateStep::Release(_), CpuAdmission::Wait(next)) if !cfg.hold_deadline.is_zero() => {
+                let recheck = now.checked_add(cfg.recheck).unwrap_or(now);
+                (GateStep::Hold(HoldWhy::Cpu, recheck.min(next)), now)
+            }
+            (step, _) => (step, now),
+        }
     };
     match step {
         GateStep::Hold(why, at) if why != HoldWhy::Pace => {
@@ -1523,11 +1638,247 @@ pub(crate) fn load_precheck_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::resource_guard::{GateObservation, LaneMetric, CRITICAL_REFUSAL_PREFIX};
+    use crate::resource_guard::CRITICAL_REFUSAL_PREFIX;
     use std::sync::atomic::AtomicU32;
     use std::sync::Arc;
 
     const S: Duration = Duration::from_secs(1);
+
+    use crate::resource_guard::cpu_lane::test_support::{holding, quiet as quiet_lane};
+
+    /// Put the paused clock well past the host's boot, which no `Instant` may
+    /// precede on Windows, before a test dates a hold in the past.
+    const HOUR: Duration = Duration::from_secs(3_600);
+
+    /// The composed verdict while only the processor lane holds.
+    fn cpu_warn(lane: &'static CpuLane) -> SpawnGate {
+        let verdict = lane.reading(Instant::now()).verdict;
+        assert!(matches!(&verdict, SpawnGate::Warn(o) if o.metric == LaneMetric::CpuPressure));
+        verdict
+    }
+
+    /// Keep `lane` tripping every 30 s for as long as the test's clock runs.
+    fn keep_busy(lane: &'static CpuLane) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                lane.observe(Instant::now(), Some(40.0), Some(960));
+                tokio::time::sleep(30 * S).await;
+            }
+        })
+    }
+
+    /// The instants, in whole seconds from now, at which `n` unattended spawns
+    /// queued together open their PTYs on a computer whose processor hold is
+    /// already `held_for` old and never ends.
+    async fn starts_under_a_hold(n: usize, held_for: Duration, memory_too: bool) -> Vec<u64> {
+        tokio::time::advance(HOUR).await;
+        let lane = holding(Instant::now(), held_for);
+        let busy = keep_busy(lane);
+        let state: &'static GateState = Box::leak(Box::new(GateState::new(lane)));
+        let t0 = Instant::now();
+        let tasks: Vec<_> = (0..n)
+            .map(|i| {
+                tokio::spawn(async move {
+                    admit_with(
+                        SpawnOrigin::GateContinuation,
+                        "t",
+                        &format!("k{i}"),
+                        &GateConfig::DEFAULT,
+                        || {
+                            if memory_too {
+                                SpawnGate::Warn(threads(300, 256))
+                            } else {
+                                cpu_warn(lane)
+                            }
+                        },
+                        || None,
+                        state,
+                    )
+                    .await;
+                    Instant::now().saturating_duration_since(t0).as_secs()
+                })
+            })
+            .collect();
+        let mut out = Vec::new();
+        for task in tasks {
+            out.push(task.await.unwrap());
+        }
+        busy.abort();
+        out.sort_unstable();
+        out
+    }
+
+    /// The six-hour nawa shape: nothing for the hold's first ten minutes, then
+    /// one unattended start per two minutes, never a burst at the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_processor_hold_lets_one_waiter_go_every_two_minutes() {
+        let starts = starts_under_a_hold(4, 30 * S, false).await;
+        assert_eq!(starts.len(), 4);
+        assert!((570..=576).contains(&starts[0]), "{starts:?}");
+        for pair in starts.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!((120..=126).contains(&gap), "{starts:?}");
+        }
+    }
+
+    /// A memory or thread hold past its own deadline releases one spawn per
+    /// three seconds. With the processor held too, that is still one per two
+    /// minutes.
+    #[tokio::test(start_paused = true)]
+    async fn another_lanes_deadline_does_not_release_a_burst_onto_a_full_processor() {
+        let starts = starts_under_a_hold(3, 30 * S, true).await;
+        for pair in starts.windows(2) {
+            assert!(pair[1] - pair[0] >= 120, "{starts:?}");
+        }
+    }
+
+    /// A processor hold is not a memory or thread episode: the first thread WARN
+    /// after an hour of it starts a clock of its own.
+    #[tokio::test(start_paused = true)]
+    async fn a_processor_hold_does_not_start_another_lanes_clock() {
+        tokio::time::advance(HOUR).await;
+        let lane = holding(Instant::now(), 30 * S);
+        let state = GateState::new(lane);
+        let cfg = GateConfig::DEFAULT;
+        let origin = SpawnOrigin::GateContinuation;
+        for _ in 0..20 {
+            lane.observe(Instant::now(), Some(40.0), Some(960));
+            let _ = check_request_with(origin, "t", "k", &cpu_warn(lane), &cfg, &state);
+            tokio::time::advance(30 * S).await;
+        }
+        let refused = check_request_with(
+            origin,
+            "t",
+            "k",
+            &SpawnGate::Warn(threads(300, 256)),
+            &cfg,
+            &state,
+        );
+        assert_eq!(refused.err().map(|l| l.why), Some(HoldWhy::Warn));
+    }
+
+    /// The permit a start took at the continuation guard is the one it starts
+    /// on: the gate neither holds it again nor charges a second one.
+    #[tokio::test(start_paused = true)]
+    async fn a_carried_permit_is_charged_once() {
+        tokio::time::advance(HOUR).await;
+        let lane = holding(Instant::now(), 900 * S);
+        let state = GateState::new(lane);
+        let _carried = lane.take(Instant::now()).unwrap().expect("free");
+        let admit = |carries| {
+            admit_released(
+                SpawnOrigin::GateContinuation,
+                "t",
+                "k",
+                carries,
+                &GateConfig::DEFAULT,
+                || cpu_warn(lane),
+                || None,
+                &state,
+            )
+        };
+        assert!(matches!(admit(true).await.0, Admitted::Immediate));
+        let second = tokio::time::timeout(60 * S, admit(false)).await;
+        assert!(
+            second.is_err(),
+            "no permit is free for a start carrying none"
+        );
+    }
+
+    /// Waiters queued first hold no permit, so a start that carries one does not
+    /// wait for theirs.
+    #[tokio::test(start_paused = true)]
+    async fn a_carrier_passes_waiters_that_have_no_permit() {
+        tokio::time::advance(HOUR).await;
+        let lane = holding(Instant::now(), 30 * S);
+        let busy = keep_busy(lane);
+        let state: &'static GateState = Box::leak(Box::new(GateState::new(lane)));
+        let start = move |key: &'static str, carries: bool| {
+            admit_released(
+                SpawnOrigin::GateContinuation,
+                "t",
+                key,
+                carries,
+                &GateConfig::DEFAULT,
+                move || cpu_warn(lane),
+                || None,
+                state,
+            )
+        };
+        let waiter = tokio::spawn(async move { start("waiting", false).await.0 });
+        tokio::time::sleep(5 * S).await;
+        assert!(!waiter.is_finished(), "held by the processor lane");
+        let carried = tokio::time::timeout(5 * S, start("carrier", true)).await;
+        assert!(carried.is_ok(), "queued behind a waiter with no permit");
+        assert!(!waiter.is_finished());
+        waiter.abort();
+        busy.abort();
+    }
+
+    /// A memory or thread reading is never the reason given for a processor hold.
+    #[test]
+    fn a_processor_hold_names_the_processor() {
+        let refused = MachineLoaded::new(
+            HoldWhy::Cpu,
+            Instant::now(),
+            Instant::now(),
+            &SpawnGate::Warn(threads(300, 256)),
+            "t",
+            &GateConfig::DEFAULT,
+        );
+        assert!(
+            refused.reason.contains("processors are fully used"),
+            "{}",
+            refused.reason
+        );
+        assert!(!refused.reason.contains("thread"), "{}", refused.reason);
+    }
+
+    /// A door that refuses after its claim gives the permit back with the slot.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_request_slot_returns_its_permit() {
+        tokio::time::advance(HOUR).await;
+        let lane = holding(Instant::now(), 900 * S);
+        let state = GateState::new(lane);
+        let origin = SpawnOrigin::GateContinuation;
+        let cfg = GateConfig::DEFAULT;
+        let ask = || check_request_with(origin, "t", "k", &cpu_warn(lane), &cfg, &state);
+        let slot = ask().expect("the permit is free");
+        assert!(matches!(
+            lane.admission(Instant::now()),
+            CpuAdmission::Wait(_)
+        ));
+        drop(slot);
+        assert_eq!(lane.admission(Instant::now()), CpuAdmission::PermitFree);
+        ask().expect("free again").commit().await;
+        let refused = ask().err().expect("charged now");
+        tokio::time::advance(3 * S).await;
+        assert!(matches!(refused.why, HoldWhy::Pace | HoldWhy::Cpu));
+        let refused = ask().err().expect("still charged");
+        assert_eq!(refused.why, HoldWhy::Cpu);
+        assert!(
+            refused.reason.contains("free processor"),
+            "{}",
+            refused.reason
+        );
+        assert!(load_precheck_with(origin, "t", "k", &cpu_warn(lane), &cfg, &state).is_err());
+    }
+
+    /// An operator's start is never held: the lane is a notice to them.
+    #[tokio::test(start_paused = true)]
+    async fn an_operators_start_passes_a_processor_hold() {
+        tokio::time::advance(HOUR).await;
+        let lane = holding(Instant::now(), 30 * S);
+        let state = GateState::new(lane);
+        let verdict = cpu_warn(lane);
+        let origin = SpawnOrigin::OperatorTerminal;
+        assert!(
+            check_request_with(origin, "t", "k", &verdict, &GateConfig::DEFAULT, &state).is_ok()
+        );
+        assert!(
+            crate::resource_guard::admit_verdict(verdict, "terminal session", false, None).is_ok()
+        );
+    }
 
     fn threads(observed: u64, limit: u64) -> GateObservation {
         GateObservation {
@@ -1621,7 +1972,7 @@ mod tests {
                 SpawnGate::Proceed
             }
         };
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let out = admit_with(
             SpawnOrigin::GateContinuation,
             "gate-continuation terminal",
@@ -1668,7 +2019,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn an_admit_under_a_standing_warn_releases_within_one_recheck_of_the_deadline() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let out = admit_with(
             SpawnOrigin::GateContinuation,
             "gate-continuation terminal",
@@ -1697,7 +2048,7 @@ mod tests {
     /// passed the deadline is released at once (paced).
     #[tokio::test(start_paused = true)]
     async fn a_spawn_joining_a_standing_episode_waits_only_for_the_episode_deadline() {
-        let state = Arc::new(GateState::new());
+        let state = Arc::new(GateState::new(quiet_lane()));
         let t0 = Instant::now();
         let first = admit_under_warn_at(state.clone(), t0, "claim:pr:a");
         let second =
@@ -1760,7 +2111,7 @@ mod tests {
 
     #[test]
     fn an_episode_unobserved_for_a_whole_deadline_starts_again() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let t0 = Instant::now();
         let mut inner = state.lock();
         let since = |e: Option<Episode>| e.map(|e| e.since);
@@ -1785,7 +2136,7 @@ mod tests {
     /// the deadline, not ten minutes after the dip.
     #[tokio::test(start_paused = true)]
     async fn a_dip_to_proceed_never_lengthens_a_hold_already_under_way() {
-        let state = Arc::new(GateState::new());
+        let state = Arc::new(GateState::new(quiet_lane()));
         let t0 = Instant::now();
         let waiter = admit_under_warn_at(state.clone(), t0, "claim:pr:dip");
         // Between two of the waiter's 5 s rechecks, so the dip is the last reading.
@@ -1826,7 +2177,7 @@ mod tests {
     /// can burn it.
     #[tokio::test(start_paused = true)]
     async fn critical_after_a_long_warn_is_held_on_its_own_clock() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let t0 = Instant::now();
         // A WARN episode, observed at t0 and kept alive (re-read inside every
         // deadline-long gap) past its deadline.
@@ -1878,7 +2229,7 @@ mod tests {
     /// clock, not released at once on the first spike's long-passed deadline.
     #[tokio::test(start_paused = true)]
     async fn a_spike_that_fell_back_to_warn_leaves_no_critical_clock_behind() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let t0 = Instant::now();
         let read = |verdict: SpawnGate| {
             drop(check_request_with(
@@ -1970,7 +2321,7 @@ mod tests {
             &cfg(),
             critical,
             no_drain,
-            &GateState::new(),
+            &GateState::new(quiet_lane()),
         )
         .await;
         let Admitted::AfterHold { why, held } = out else {
@@ -1997,7 +2348,7 @@ mod tests {
                     critical()
                 },
                 no_drain,
-                &GateState::new(),
+                &GateState::new(quiet_lane()),
             )
             .await;
             assert_eq!(out, Admitted::Operator, "{origin}");
@@ -2023,7 +2374,7 @@ mod tests {
             &cfg(),
             warn,
             no_drain,
-            &GateState::new(),
+            &GateState::new(quiet_lane()),
         )
         .await;
         assert!(
@@ -2036,7 +2387,7 @@ mod tests {
             ),
             "Unknown is autonomous (fail closed) and must hold: {out:?}"
         );
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let refused = check_request_with(
             SpawnOrigin::Unknown,
             "HTTP terminal",
@@ -2058,7 +2409,7 @@ mod tests {
     /// grid, spanning >= 54 s (18 gaps x 3 s), in the order they asked.
     #[tokio::test(start_paused = true)]
     async fn the_2026_10_27_burst_of_19_in_17_seconds_is_paced_three_seconds_apart() {
-        let state = Arc::new(GateState::new());
+        let state = Arc::new(GateState::new(quiet_lane()));
         let t0 = Instant::now();
         let mut tasks = Vec::new();
         for i in 0..19u64 {
@@ -2142,7 +2493,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_zero_deadline_turns_holding_off_and_counts_no_deadline_release() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let off = GateConfig {
             hold_deadline: Duration::ZERO,
             ..cfg()
@@ -2174,7 +2525,7 @@ mod tests {
     /// the drain lifted.
     #[tokio::test(start_paused = true)]
     async fn under_an_armed_drain_a_held_claimed_continuation_is_released_not_held() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let probes = AtomicU32::new(0);
         let out = tokio::time::timeout(
             Duration::from_secs(3_600),
@@ -2216,7 +2567,7 @@ mod tests {
     /// when the load clears — deferring it would strand the run.
     #[tokio::test(start_paused = true)]
     async fn under_an_armed_drain_a_held_condition_check_is_released_not_deferred() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let probes = AtomicU32::new(0);
         let out = tokio::time::timeout(
             Duration::from_secs(3_600),
@@ -2255,7 +2606,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_same_work_key_admitted_twice_is_paced_twice() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let t0 = Instant::now();
         for _ in 0..2 {
             let _ = admit_with(
@@ -2286,7 +2637,7 @@ mod tests {
     /// too (W8) — a human-facing door is not locked out by a standing WARN.
     #[tokio::test(start_paused = true)]
     async fn a_request_door_under_warn_refuses_machine_loaded_until_the_episode_deadline() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let refused = check_request_with(
             SpawnOrigin::Unknown,
             "HTTP terminal",
@@ -2326,7 +2677,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_request_door_never_jumps_a_queued_waiter() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let waiter = state.enqueue();
         let refused = check_request_with(
             SpawnOrigin::Unknown,
@@ -2356,7 +2707,7 @@ mod tests {
     /// grant) drops its slot, and the drop refunds it; a committed slot stays.
     #[tokio::test(start_paused = true)]
     async fn a_dropped_request_slot_is_refunded_and_a_committed_one_is_kept() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let t0 = Instant::now();
         let slot = check_request_with(
             SpawnOrigin::Unknown,
@@ -2394,7 +2745,7 @@ mod tests {
     async fn committing_a_request_slot_paces_the_pty_that_actually_opens() {
         // Overtaken: claim at t0, a queued waiter releases at t0+3, the door's
         // worktree add finishes at t0+3.1 — its PTY must wait to t0+6.
-        let state = Arc::new(GateState::new());
+        let state = Arc::new(GateState::new(quiet_lane()));
         let t0 = Instant::now();
         let slot = check_request_with(
             SpawnOrigin::Unknown,
@@ -2429,7 +2780,7 @@ mod tests {
 
         // Not overtaken: no wait, and the cursor still moves to the PTY's opening
         // (t1+3.1, not the claim at t1), so the next spawn is paced from there.
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let t1 = Instant::now();
         let slot = check_request_with(
             SpawnOrigin::Unknown,
@@ -2454,7 +2805,7 @@ mod tests {
     /// commit is counted ahead of the queue while it waits, and the head yields.
     #[tokio::test(start_paused = true)]
     async fn a_committing_door_and_the_next_queued_waiter_open_a_spacing_apart() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let t0 = Instant::now();
         let slot = check_request_with(
             SpawnOrigin::Unknown,
@@ -2531,7 +2882,7 @@ mod tests {
             )
             .expect("admitted")
         }
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let t0 = Instant::now();
         let x = claim(&state);
         tokio::time::advance(3 * S).await;
@@ -2565,7 +2916,7 @@ mod tests {
     /// the queue forever.
     #[tokio::test(start_paused = true)]
     async fn a_cancelled_commit_stops_counting_ahead_of_the_queue() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let slot = check_request_with(
             SpawnOrigin::Unknown,
             "HTTP terminal",
@@ -2606,7 +2957,7 @@ mod tests {
     /// each waits inline for its slot instead of deferring to the next tick.
     #[tokio::test(start_paused = true)]
     async fn pending_respawns_drain_at_one_per_spacing_within_one_pass() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let t0 = Instant::now();
         for i in 0..3 {
             let key = format!("respawn:{i}");
@@ -2630,7 +2981,7 @@ mod tests {
     /// a waiter that queued after it, while a brand-new key still waits behind.
     #[tokio::test(start_paused = true)]
     async fn a_deferred_key_keeps_its_place_in_the_queue() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let deferred = admit_or_defer_with(
             SpawnOrigin::Respawn,
             "respawned session",
@@ -2689,7 +3040,7 @@ mod tests {
     /// ahead of every waiter that queued after it.
     #[tokio::test(start_paused = true)]
     async fn a_kept_ticket_with_one_spacing_wins_its_turn_against_releasing_waiters() {
-        let state = Arc::new(GateState::new());
+        let state = Arc::new(GateState::new(quiet_lane()));
         let key = "looping_agent:merge-shepherd";
         // The agent deferred under WARN: its ticket (the lowest) is kept.
         let first = admit_or_defer_with(
@@ -2766,7 +3117,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn remembered_deferrals_are_evicted_by_age_and_counted_honestly() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         for key in ["respawn:warn", "respawn:pace"] {
             let verdict = if key.ends_with("warn") {
                 warn()
@@ -2808,7 +3159,7 @@ mod tests {
     /// fresh clock, by a later unrelated episode.
     #[tokio::test(start_paused = true)]
     async fn a_remembered_key_is_not_exempt_from_a_later_episode() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let t0 = Instant::now();
         let key = "respawn:stale";
         let read = |verdict: SpawnGate| {
@@ -2868,7 +3219,7 @@ mod tests {
 
         // With no live episode at the retry (one nobody observed for a whole
         // deadline), the kept clocks are not carried into the next one either.
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let t1 = Instant::now();
         assert!(admit_or_defer_with(
             SpawnOrigin::Respawn,
@@ -2908,7 +3259,7 @@ mod tests {
     /// budget) gives the slot back; a release that is kept stays.
     #[tokio::test(start_paused = true)]
     async fn a_released_slot_refunded_before_the_pty_frees_the_next_spawn() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let t0 = Instant::now();
         let released = admit_or_defer_with(
             SpawnOrigin::Respawn,
@@ -2941,7 +3292,7 @@ mod tests {
 
         // `admit`'s release too: a continuation whose create failed (the seam's
         // CRITICAL refusal after a `hold_deadline` release) gives its slot back.
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let (_, released) = admit_released(
             SpawnOrigin::GateContinuation,
             "gate-continuation terminal",
@@ -2960,7 +3311,7 @@ mod tests {
 
     #[test]
     fn the_load_precheck_defers_under_load_without_claiming_anything() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let loaded = load_precheck_with(
             SpawnOrigin::Respawn,
             "respawned session",
@@ -2994,7 +3345,7 @@ mod tests {
 
     #[test]
     fn a_machine_loaded_refusal_is_recognisable_by_its_prefix() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         let loaded =
             check_request_with(SpawnOrigin::Unknown, "x", "k", &critical(), &cfg(), &state)
                 .err()
@@ -3007,7 +3358,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn the_health_block_names_every_counter() {
-        let state = GateState::new();
+        let state = GateState::new(quiet_lane());
         state.stats.note_release(false, ReleaseWhy::Pace);
         state.stats.note_release(true, ReleaseWhy::Pace);
         state.stats.note_refusal(HoldWhy::Critical);

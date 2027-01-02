@@ -2655,6 +2655,10 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // on coord WS and supervises the resulting `claude` CLI
                 // child processes. No-op when no profile is configured.
                 agent_runtime::spawn_runtime();
+                // The spawn guard's processor lane samples on its own timer, in
+                // every runner instance (plan `2026-11-04-no-machine-budget-…`
+                // Phase 1a).
+                resource_guard::cpu_lane::start_sampler();
                 // Runner-as-CI-node executor (plan 2026-07-15-runner-as-ci-
                 // node-migration, Phase 2). Subscribes (on its own WS
                 // connection, isolated from the agent-spawn subscriber) to

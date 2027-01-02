@@ -1240,6 +1240,15 @@ fn read_cpu_times() -> Option<CpuTimes> {
     parse_proc_stat_cpu(&std::fs::read_to_string("/proc/stat").ok()?)
 }
 
+/// Host CPU busy permille since the caller's own previous reading in `slot`;
+/// `None` on its first call, or when the counters could not be read. The spawn
+/// guard's processor lane keeps its own slot, so its window and this sampler's
+/// never cut each other short.
+#[cfg(target_os = "linux")]
+pub(crate) fn cpu_busy_since(slot: &mut Option<CpuTimes>) -> Option<i32> {
+    advance_cpu_busy(slot, read_cpu_times()?)
+}
+
 /// Host CPU busy permille since the previous call; `None` on the first call.
 fn sample_cpu_busy_permille() -> Option<i32> {
     static PREV: std::sync::Mutex<Option<CpuTimes>> = std::sync::Mutex::new(None);

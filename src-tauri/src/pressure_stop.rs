@@ -170,10 +170,15 @@ impl StopLane {
         }
     }
 
-    pub(crate) fn from_metric(metric: LaneMetric) -> Self {
+    /// `None` for the processor lane: coord's ingest knows these two lanes and
+    /// refuses any other, so a processor hold is not posted until coord learns
+    /// the lane (plan `2026-11-04-no-machine-budget-spans-every-spawn-path-and-nothing-sheds-load-from-running-sessions`,
+    /// Phase 4).
+    pub(crate) fn from_metric(metric: LaneMetric) -> Option<Self> {
         match metric {
-            LaneMetric::FreeCommitBytes => StopLane::MemoryFreeCommit,
-            LaneMetric::ThreadCount => StopLane::ThreadPressure,
+            LaneMetric::FreeCommitBytes => Some(StopLane::MemoryFreeCommit),
+            LaneMetric::ThreadCount => Some(StopLane::ThreadPressure),
+            LaneMetric::CpuPressure => None,
         }
     }
 }
@@ -273,7 +278,7 @@ fn guard_lane_token(lane: &str) -> Option<&'static str> {
 impl StopReading {
     pub(crate) fn from_observation(observation: &GateObservation) -> Option<Self> {
         Some(StopReading {
-            lane: StopLane::from_metric(observation.metric),
+            lane: StopLane::from_metric(observation.metric)?,
             guard_lane: guard_lane_token(&observation.lane)?,
             observed: Some(observation.observed),
             limit: Some(observation.limit),

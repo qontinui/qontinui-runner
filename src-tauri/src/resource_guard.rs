@@ -1002,6 +1002,8 @@ pub(crate) fn machine_thread_shift(baseline: Option<usize>) -> usize {
 /// `412` formats as `0.00 GiB` perfectly happily. Carrying the metric with the
 /// numbers is what lets one message template serve both lanes with no per-lane
 /// branching at any call site.
+///
+/// The processor metric belongs to [`cpu_lane`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LaneMetric {
     /// Free commit bytes — LOWER is worse; the limit is a FLOOR.
@@ -1009,7 +1011,12 @@ pub(crate) enum LaneMetric {
     /// The runner process's OS thread count — HIGHER is worse; the limit is a
     /// CEILING.
     ThreadCount,
+    /// PSI `cpu some avg10` in hundredths of a percent, read while the cores
+    /// are busy — HIGHER is worse; the limit is a CEILING. WARN only.
+    CpuPressure,
 }
+
+pub(crate) mod cpu_lane;
 
 impl LaneMetric {
     /// Stable machine name for the event payload
@@ -1021,6 +1028,7 @@ impl LaneMetric {
         match self {
             LaneMetric::FreeCommitBytes => "free_commit_bytes",
             LaneMetric::ThreadCount => "thread_count",
+            LaneMetric::CpuPressure => "cpu_pressure",
         }
     }
 
@@ -1032,6 +1040,7 @@ impl LaneMetric {
         match self {
             LaneMetric::FreeCommitBytes => "Low memory",
             LaneMetric::ThreadCount => "High thread count",
+            LaneMetric::CpuPressure => "Processor fully used",
         }
     }
 
@@ -1040,6 +1049,7 @@ impl LaneMetric {
         match self {
             LaneMetric::FreeCommitBytes => format_gib(value),
             LaneMetric::ThreadCount => format!("{value} threads"),
+            LaneMetric::CpuPressure => format_hundredths_percent(value),
         }
     }
 
@@ -1053,6 +1063,7 @@ impl LaneMetric {
         match self {
             LaneMetric::FreeCommitBytes => format_gib(limit),
             LaneMetric::ThreadCount => format!("{limit}-thread"),
+            LaneMetric::CpuPressure => format_hundredths_percent(limit),
         }
     }
 
@@ -1060,7 +1071,7 @@ impl LaneMetric {
     fn limit_noun(self) -> &'static str {
         match self {
             LaneMetric::FreeCommitBytes => "floor",
-            LaneMetric::ThreadCount => "ceiling",
+            LaneMetric::ThreadCount | LaneMetric::CpuPressure => "ceiling",
         }
     }
 
@@ -1078,6 +1089,10 @@ impl LaneMetric {
                 "Let some running sessions finish (or close a few) and try again, or start anyway \
                  to override."
             }
+            LaneMetric::CpuPressure => {
+                "Let a build or some running sessions finish and try again, or start anyway to \
+                 override."
+            }
         }
     }
 }
@@ -1089,7 +1104,8 @@ impl LaneMetric {
 /// and because the name is what the fleet-limit cache is keyed by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GateObservation {
-    /// [`Lane::as_str`] — `"host"`, `"wsl"` or `"threads"`. Never a literal.
+    /// [`Lane::as_str`] — `"host"`, `"wsl"` or `"threads"` — or
+    /// [`cpu_lane::LANE_NAME`]. Never a literal.
     pub(crate) lane: String,
     pub(crate) metric: LaneMetric,
     /// What was measured, in the metric's own unit — or, for an unattended
@@ -1136,6 +1152,12 @@ impl GateObservation {
             LaneMetric::ThreadCount => format!(
                 "the runner process is carrying {}, above the {limit} {severity} {noun}",
                 self.observed_display(),
+            ),
+            LaneMetric::CpuPressure => format!(
+                "programs on this computer waited for a free processor {} of the time while its \
+                 processors were more than {}% busy, at or above the {limit} {severity} {noun}",
+                self.observed_display(),
+                f64::from(cpu_lane::CPU_BUSY_TRIP_PERMILLE) / 10.0,
             ),
         }
     }
@@ -1199,6 +1221,18 @@ impl SpawnGate {
             SpawnGate::Proceed => None,
             SpawnGate::Warn(observation) => Some(("warn", observation)),
             SpawnGate::Critical(observation) => Some(("critical", observation)),
+        }
+    }
+
+    /// This composed verdict as the memory and thread lanes alone give it.
+    ///
+    /// Exact, not an approximation: [`compose_all_lanes`] reports the processor
+    /// lane only when neither other lane tripped. Read by the unattended doors,
+    /// which ask the processor lane for a permit themselves.
+    pub(crate) fn without_cpu_lane(self) -> SpawnGate {
+        match self.tripped() {
+            Some((_, o)) if o.metric == LaneMetric::CpuPressure => SpawnGate::Proceed,
+            _ => self,
         }
     }
 }
@@ -2211,6 +2245,8 @@ fn note_ladder_coercion(lane: &str, coercion: Option<LadderCoercion>) {
              tenant's fleet-policy row: setting only the critical ceiling leaves the warn ceiling \
              on the hardcoded default."
         ),
+        // The processor lane's limits are constants and it has no critical one.
+        LaneMetric::CpuPressure => {}
     }
 }
 
@@ -2245,6 +2281,19 @@ fn compose_lanes(memory: SpawnGate, threads: SpawnGate) -> (SpawnGate, Option<Sp
     } else {
         (memory, shadowed(threads))
     }
+}
+
+/// [`compose_lanes`] with the processor lane beneath the other two: it is never
+/// heavier than WARN and it loses every tie, so a verdict that names it says the
+/// memory and thread lanes both read clear. PURE.
+fn compose_all_lanes(
+    memory: SpawnGate,
+    threads: SpawnGate,
+    cpu: SpawnGate,
+) -> (SpawnGate, Option<SpawnGate>) {
+    let (reported, shadowed) = compose_lanes(memory, threads);
+    let (reported, cpu_shadowed) = compose_lanes(reported, cpu);
+    (reported, shadowed.or(cpu_shadowed))
 }
 
 /// The most idle-pool threads [`graded_thread_reading`] will ever subtract.
@@ -2445,7 +2494,7 @@ pub(crate) struct ThreadLane {
     pub(crate) verdict: SpawnGate,
 }
 
-/// Both lanes' readings and verdicts, taken ONCE — see [`lane_verdicts`].
+/// Every lane's reading and verdict, taken ONCE — see [`lane_verdicts`].
 #[derive(Debug, Clone)]
 pub(crate) struct LaneVerdicts {
     /// The memory lane the reading came from ([`Lane::as_str`]).
@@ -2461,6 +2510,8 @@ pub(crate) struct LaneVerdicts {
     pub(crate) memory: SpawnGate,
     /// The thread lane's graded reading, ceilings and verdict.
     pub(crate) threads: ThreadLane,
+    /// The processor lane's reading, hold and permit ([`cpu_lane`]).
+    pub(crate) cpu: cpu_lane::CpuLaneReading,
 }
 
 /// Both lanes' readings and verdicts, read ONCE — the one place the live
@@ -2524,13 +2575,20 @@ fn lane_verdicts_given(
         critical_free_commit_bytes: floors.critical_free_commit_bytes,
         memory,
         threads,
+        cpu: cpu_lane::live().reading(tokio::time::Instant::now()),
     }
 }
 
-/// The composed (heavier-lane) verdict of a [`LaneVerdicts`], without the
-/// shadowed-lane log [`probe_for_spawn`] writes. For a report, not a gate.
+/// The composed (heavier-lane) verdict of a [`LaneVerdicts`] for an UNATTENDED
+/// start, without the shadowed-lane log [`probe_for_spawn`] writes. For a
+/// report, not a gate.
 pub(crate) fn composed_verdict(lanes: &LaneVerdicts) -> SpawnGate {
-    compose_lanes(lanes.memory.clone(), lanes.threads.verdict.clone()).0
+    compose_all_lanes(
+        lanes.memory.clone(),
+        lanes.threads.verdict.clone(),
+        lanes.cpu.unattended_verdict(),
+    )
+    .0
 }
 
 // =============================================================================
@@ -2610,6 +2668,18 @@ impl AdmissionReading {
     pub(crate) fn projected(&self, pending: usize) -> (SpawnGate, Option<SpawnGate>) {
         projected_lanes(self.lanes.as_ref(), pending, self.cost)
     }
+
+    /// The processor lane's part of an admission [`Self::projected`] let
+    /// through: take the hold's permit when there is a hold. `Err` is the WARN
+    /// to refuse with, when another start took the permit after this reading.
+    /// Call it under the lock that records the admission, and only once the
+    /// projection has admitted, so a permit is never taken by a refused start.
+    /// A disabled guard has no lanes and needs none.
+    pub(crate) fn take_cpu_permit(&self) -> Result<Option<cpu_lane::CpuPermit>, SpawnGate> {
+        self.lanes
+            .as_ref()
+            .map_or(Ok(None), |lanes| lanes.cpu.take_permit())
+    }
 }
 
 /// The shadowed (lane, severity) unattended admission last logged — its own
@@ -2657,7 +2727,11 @@ fn projected_lanes(
         return (SpawnGate::Proceed, None);
     };
     if pending == 0 {
-        return compose_lanes(lanes.memory.clone(), lanes.threads.verdict.clone());
+        return compose_all_lanes(
+            lanes.memory.clone(),
+            lanes.threads.verdict.clone(),
+            lanes.cpu.unattended_verdict(),
+        );
     }
     let pending_bytes = cost.commit_bytes.saturating_mul(pending as u64);
     let memory = match lanes.free_commit_bytes {
@@ -2680,7 +2754,9 @@ fn projected_lanes(
         ),
         None => lanes.threads.verdict.clone(),
     };
-    compose_lanes(memory, threads)
+    // Nothing to project: one start is not a share of the processor this lane
+    // could subtract. Its permit is what bounds a burst.
+    compose_all_lanes(memory, threads, lanes.cpu.unattended_verdict())
 }
 
 /// [`evaluate`]'s comparison over explicit floors, for a caller that holds the
@@ -2743,7 +2819,8 @@ pub(crate) fn probe_for_spawn() -> SpawnGate {
     let Some(lanes) = lane_verdicts() else {
         return SpawnGate::Proceed;
     };
-    let (reported, shadowed) = compose_lanes(lanes.memory, lanes.threads.verdict);
+    let (reported, shadowed) =
+        compose_all_lanes(lanes.memory, lanes.threads.verdict, lanes.cpu.verdict);
     note_shadowed_lane(shadowed.as_ref(), &LAST_SHADOWED_LANE);
     reported
 }
@@ -2801,6 +2878,11 @@ fn note_shadowed_lane(
 /// misreport the configured value.
 fn format_gib(bytes: u64) -> String {
     format!("{:.2} GiB", bytes as f64 / GIB)
+}
+
+/// Hundredths of a percent as `"34.20%"`.
+fn format_hundredths_percent(value: u64) -> String {
+    format!("{}.{:02}%", value / 100, value % 100)
 }
 
 /// The refusal text a CRITICAL verdict returns, prefixed for machine matching.
@@ -3827,7 +3909,11 @@ mod tests {
     #[test]
     fn the_lane_headlines_match_the_shared_fixture() {
         let fixture = wire_fixture();
-        for metric in [LaneMetric::FreeCommitBytes, LaneMetric::ThreadCount] {
+        for metric in [
+            LaneMetric::FreeCommitBytes,
+            LaneMetric::ThreadCount,
+            LaneMetric::CpuPressure,
+        ] {
             assert_eq!(
                 fixture["headlines"][metric.wire_name()],
                 metric.headline(),
@@ -6365,6 +6451,7 @@ mod tests {
                 critical_ceiling: ceilings.critical,
                 verdict: evaluate_threads(graded, true, ceilings),
             },
+            cpu: cpu_lane::test_support::quiet().reading(tokio::time::Instant::now()),
         }
     }
 

@@ -34,12 +34,13 @@ interface ResourceGuardNotice {
   /** `"warn"` — spawned past the warn limit. `"override"` — spawned past the
    *  critical limit because the caller overrode the refusal. */
   severity: string;
-  /** `"host"` | `"wsl"` | `"threads"` — `resource_sample::Lane::as_str`. */
+  /** `"host"` | `"wsl"` | `"threads"` — `resource_sample::Lane::as_str` — or `"cpu"`. */
   lane: string;
   /**
    * Which quantity {@link observed} and {@link limit} are in, and therefore
    * which way is bad: `"free_commit_bytes"` (a FLOOR — the reading is below the
-   * limit) or `"thread_count"` (a CEILING — the reading is above it).
+   * limit), `"thread_count"` or `"cpu_pressure"` (CEILINGS — the reading is
+   * above it; the second in hundredths of a percent).
    *
    * The gate reads two sensors that disagree about direction, so the payload
    * cannot use direction-carrying names. There is deliberately no legacy

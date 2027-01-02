@@ -2087,3 +2087,17 @@ mod fake_coord {
         assert!(paths.iter().all(|p| *p == route), "{paths:?}");
     }
 }
+
+/// coord's ingest knows the memory and thread lanes only, so a processor hold
+/// records nothing until coord learns the lane.
+#[test]
+fn a_processor_hold_is_not_posted() {
+    assert_eq!(StopLane::from_metric(LaneMetric::CpuPressure), None);
+    assert!(StopReading::from_observation(&GateObservation {
+        lane: crate::resource_guard::cpu_lane::LANE_NAME.to_string(),
+        metric: LaneMetric::CpuPressure,
+        observed: 4_000,
+        limit: 2_000,
+    })
+    .is_none());
+}

@@ -30,6 +30,7 @@ import {
 export const RESOURCE_GUARD_HEADLINES: Record<ResourceGuardMetric, string> = {
   free_commit_bytes: "Low memory",
   thread_count: "High thread count",
+  cpu_pressure: "Processor fully used",
   unknown: "Resource limit reached",
 };
 
@@ -37,6 +38,7 @@ export const RESOURCE_GUARD_HEADLINES: Record<ResourceGuardMetric, string> = {
 const LANE_NOUN: Record<KnownResourceGuardMetric, string> = {
   free_commit_bytes: "memory",
   thread_count: "thread count",
+  cpu_pressure: "processor use",
 };
 
 /** The OS families whose consequence text differs. */
@@ -83,6 +85,13 @@ function consequence(metric: ResourceGuardMetric, os: GuardOs): string {
         "Every session holds runner threads. Past this ceiling the runner's blocking pool can " +
         "run dry and the whole runner stop responding — that is the failure this guard exists " +
         "to prevent. Letting sessions finish or closing idle terminals first is usually enough."
+      );
+    // The runner only ever warns on this lane today, so no dialog shows it; the
+    // text is here so a refusal naming it would still be explained.
+    case "cpu_pressure":
+      return (
+        "Every processor on this computer is busy and programs are waiting for one. Starting " +
+        "anyway makes every running session slower. Letting a build finish first is usually enough."
       );
     case "unknown":
       return (
