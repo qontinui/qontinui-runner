@@ -53,6 +53,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::off_runtime::on_own_thread;
 use crate::window_placement::WindowPlacement;
+use crate::window_thread::{self, WindowThread};
 
 // ─────────────────────────── tuning constants ────────────────────────────
 
@@ -1540,7 +1541,8 @@ fn surface_incident_to_user(
 pub enum RecoveryOutcome {
     /// Nothing was attempted, and that is correct. `why` is a stable reason
     /// string (server mode, no window was ever built, a run already in flight,
-    /// or a failure class WebView2 handles itself).
+    /// a failure class WebView2 handles itself, or a window thread that is
+    /// silent, so that no rung could run).
     Skipped { why: &'static str },
     /// The main webview was reloaded in place.
     ///
@@ -1742,6 +1744,127 @@ const fn exhaustion_notice_rearms(exhausted: bool, main_window_owed: bool) -> bo
     !exhausted && !main_window_owed
 }
 
+/// The silence a recovery for `reason` must wait for: its question's number and
+/// how long it has lasted. `None`: go on.
+///
+/// Every rung needs the window thread, so while that thread is silent a
+/// recovery can only hang, with the window frozen or already gone. The heartbeat
+/// asks again every 15 s, so the wait needs no end of its own. Only a proven
+/// silence counts: an unknown answer goes on, as it did before there was one.
+///
+/// Only [`RecoveryReason::HeartbeatStale`]: that reason comes back by itself. A
+/// process failure is reported once, and a person who asks gets a run.
+fn silence_to_wait_for(
+    reason: RecoveryReason,
+    thread: WindowThread,
+) -> Option<(u64, std::time::Duration)> {
+    match (reason, thread) {
+        (RecoveryReason::HeartbeatStale, WindowThread::Silent { question, lasting }) => {
+            Some((question, lasting))
+        }
+        _ => None,
+    }
+}
+
+/// Whether somebody must be told of a silence. Until then it is a wait like any
+/// other, and with its window still there the health monitor tells of it.
+///
+/// A window that is owed is no window for that monitor's wedge flag, and a
+/// recovery waits, or is not even asked for while the old page still pongs.
+/// Without this nobody would ever be told. `first` is asked last, because it
+/// latches.
+fn owed_silence_is_due(
+    owed: bool,
+    lasting: std::time::Duration,
+    first: impl FnOnce() -> bool,
+) -> bool {
+    owed && lasting >= std::time::Duration::from_millis(RECOVERY_WEDGE_AFTER_MS) && first()
+}
+
+/// One look of the health monitor, right after it asked the window thread: tell
+/// of a long silence while the window is owed, and of its end. Not from a
+/// recovery, because nobody may ask for one.
+///
+/// Not while a recovery runs: [`report_recovery_wedge`] tells of one that hangs.
+pub fn watch_owed_window() {
+    if RECOVERY_LATCH.in_flight_age_ms(latch_now_ms()).is_some() {
+        return;
+    }
+    if let Some(lasting) = window_thread::told_silence_over() {
+        report_owed_silence_over(lasting);
+    }
+    let Some(app) = crate::tauri_app_handle::current() else {
+        return;
+    };
+    if let WindowThread::Silent { question, lasting } = window_thread::now() {
+        let first = || window_thread::tell_once(question);
+        if owed_silence_is_due(main_window_owed(), lasting, first) {
+            report_owed_silence(&app, lasting);
+        }
+    }
+}
+
+/// Tell of a silence while the window is owed: in the incident log, and with one
+/// notification. No dialog, for the reason in [`report_recovery_wedge`].
+fn report_owed_silence(app: &tauri::AppHandle, lasting: std::time::Duration) {
+    let secs = lasting.as_secs();
+    // The log line last, as in `WedgeDetector::dispatch`: a stuck log writer must
+    // not take the other two with it.
+    crate::health_monitor::append_wedge_incident(
+        "owed_window_waits",
+        &format!(
+            "the main window is owed and cannot be rebuilt: the window thread has been silent \
+             for {secs}s. The window may be frozen or missing. The runner tries to rebuild it \
+             after the thread answers"
+        ),
+    );
+    notify(
+        app,
+        "Qontinui Runner — window stuck; don't end the runner yet",
+        &format!(
+            "Your sessions and the API are still running; ending the runner process ends every \
+             session in flight. The window may be frozen or missing: the window system has not \
+             answered for {secs} s. Once it does, the runner tries to rebuild the window. If the \
+             window is back, ignore this."
+        ),
+    );
+    error!(
+        silent_secs = secs,
+        "UI recovery: the main window is owed, and the window thread has been silent all along. \
+         A rebuild can be tried only after it answers"
+    );
+}
+
+/// The end of a silence that [`report_owed_silence`] told of.
+fn report_owed_silence_over(lasting: std::time::Duration) {
+    let secs = lasting.as_secs();
+    crate::health_monitor::append_wedge_incident(
+        "owed_window_wait_over",
+        &format!("the window thread is no longer silent, after {secs}s"),
+    );
+    info!(
+        silent_secs = secs,
+        "UI recovery: the window thread is no longer silent"
+    );
+}
+
+/// Why a run ended right before the rebuild.
+fn not_rebuilt_detail(lasting: std::time::Duration, owed: bool) -> String {
+    let old = if owed {
+        "an earlier run had already queued the destroy of the old one, so a window is still owed"
+    } else {
+        "the old one was left alone"
+    };
+    format!(
+        "the window thread has been silent for {} ms, so the window was not rebuilt; {old}",
+        lasting.as_millis()
+    )
+}
+
+/// The silence that was last logged, by its question's number: one line for
+/// each, not one for every heartbeat in it.
+static WAIT_LOGGED_FOR: AtomicU64 = AtomicU64::new(0);
+
 /// How busy the machine is, for the line that a recovery starts.
 fn machine_load() -> String {
     // Of the whole machine, like the load: `available_parallelism` may be less.
@@ -1832,6 +1955,23 @@ async fn run_ui_recovery(app: &tauri::AppHandle, reason: RecoveryReason) -> Reco
     }
     let _guard = InProgressGuard;
 
+    // ── Before the attempt counter: a run that waits uses up no attempt.
+    //    This only reads a stored answer, so the latch is free again at once.
+    if let Some((question, lasting)) = silence_to_wait_for(reason, window_thread::now()) {
+        if WAIT_LOGGED_FOR.swap(question, Ordering::SeqCst) != question {
+            warn!(
+                reason = reason.as_str(),
+                silent_ms = lasting.as_millis() as u64,
+                machine = %machine_load(),
+                "UI recovery waits: the window thread is silent, so no step of it could run. \
+                 No attempt is used; the next heartbeat asks again"
+            );
+        }
+        return RecoveryOutcome::Skipped {
+            why: "window_thread_silent",
+        };
+    }
+
     let decision = {
         let mut guard = match LOOP_GUARD.lock() {
             Ok(g) => g,
@@ -1890,7 +2030,7 @@ async fn run_ui_recovery(app: &tauri::AppHandle, reason: RecoveryReason) -> Reco
         reason = reason.as_str(),
         attempt,
         action = ?action,
-        window_thread = %crate::window_thread::describe(),
+        window_thread = %window_thread::describe(),
         machine = %machine_load(),
         "UI recovery starting"
     );
@@ -1938,6 +2078,17 @@ async fn run_ui_recovery(app: &tauri::AppHandle, reason: RecoveryReason) -> Reco
                 escalated_from_reload = Some(escalation);
             }
         }
+    }
+
+    // ── Once more, because up to two minutes of backoff and reload watch lie
+    //    between the first look and here. This run queues no destroy.
+    if let Some((_, lasting)) = silence_to_wait_for(reason, window_thread::now()) {
+        let detail = not_rebuilt_detail(lasting, main_window_owed());
+        error!(detail = %detail, "UI recovery: stopped before the recreate");
+        return RecoveryOutcome::Failed {
+            detail,
+            escalated_from_reload,
+        };
     }
 
     // ── Rung 2: recreate.
@@ -4646,6 +4797,117 @@ mod tests {
         let heartbeat = include_str!("heartbeat.rs");
         assert_eq!(heartbeat.matches("heartbeat_wants_recovery(").count(), 1);
         assert!(heartbeat.contains("let recover = wants_recovery && "));
+    }
+
+    /// Only a proven silence makes a recovery wait, and only the one that the
+    /// heartbeat asks for again by itself.
+    #[test]
+    fn a_heartbeat_recovery_waits_for_a_silent_window_thread_only() {
+        let lasting = window_thread::ANSWER_LIMIT;
+        let silent = WindowThread::Silent {
+            question: 7,
+            lasting,
+        };
+        let stale = RecoveryReason::HeartbeatStale;
+        assert_eq!(silence_to_wait_for(stale, silent), Some((7, lasting)));
+        for goes_on in [WindowThread::Answers, WindowThread::Unknown] {
+            assert_eq!(silence_to_wait_for(stale, goes_on), None, "{goes_on:?}");
+        }
+        for reason in [
+            RecoveryReason::Manual,
+            RecoveryReason::RendererMemoryPressure,
+            RecoveryReason::ProcessFailed(ProcessFailureKind::RenderExited),
+        ] {
+            assert_eq!(silence_to_wait_for(reason, silent), None, "{reason:?}");
+        }
+    }
+
+    /// Somebody is told when the window is owed and the silence has outlasted a
+    /// whole recovery. What latches is asked only then, or an early look would use
+    /// up the one notification.
+    #[test]
+    fn a_long_silence_with_the_window_owed_is_told() {
+        let long = std::time::Duration::from_millis(RECOVERY_WEDGE_AFTER_MS);
+        let short = long - std::time::Duration::from_millis(1);
+        assert!(owed_silence_is_due(true, long, || true));
+        assert!(!owed_silence_is_due(true, long, || false), "told before");
+        for (owed, lasting) in [(true, short), (false, long)] {
+            let early = || -> bool { panic!("used up the latch: {owed} {lasting:?}") };
+            assert!(!owed_silence_is_due(owed, lasting, early));
+        }
+    }
+
+    /// The look itself needs an `AppHandle`, so its order is pinned in source: not
+    /// beside a run, the end before the next silence, and no latch without a
+    /// handle to tell with. That the monitor calls it is pinned in
+    /// `health_monitor`.
+    #[test]
+    fn the_monitors_look_at_an_owed_window_leaves_a_run_alone() {
+        use crate::spawn_off_worker::test_support::fn_body;
+        let body = fn_body(SOURCE, "watch_owed_window").expect("fn watch_owed_window");
+        let order = [
+            "RECOVERY_LATCH.in_flight_age_ms(",
+            "report_owed_silence_over(",
+            "tauri_app_handle::current()",
+            "window_thread::tell_once(",
+            "report_owed_silence(&app",
+        ]
+        .map(|needle| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("gone: {needle}"))
+        });
+        assert!(order.is_sorted(), "{order:?}");
+    }
+
+    #[test]
+    fn a_run_that_did_not_rebuild_says_what_became_of_the_old_window() {
+        let lasting = std::time::Duration::from_secs(4);
+        let kept = not_rebuilt_detail(lasting, false);
+        assert!(
+            kept.contains("4000 ms") && kept.contains("left alone"),
+            "{kept}"
+        );
+        let owed = not_rebuilt_detail(lasting, true);
+        assert!(
+            owed.contains("4000 ms") && owed.contains("still owed"),
+            "{owed}"
+        );
+        assert!(!owed.contains("left alone"), "{owed}");
+    }
+
+    /// Where the two looks stand, pinned in source because a run needs an
+    /// `AppHandle`. The first: inside the latch and before the counter, so that
+    /// waiting costs no attempt. The second: after the reload and before the
+    /// recreate, which is what records the owed window.
+    #[test]
+    fn the_wait_is_decided_before_the_counter_and_again_before_the_recreate() {
+        use crate::spawn_off_worker::test_support::fn_body;
+        let body = fn_body(SOURCE, "run_ui_recovery").expect("fn run_ui_recovery");
+        let at = |needle: &str| {
+            assert_eq!(body.matches(needle).count(), 1, "{needle}");
+            body.find(needle).expect("counted")
+        };
+        let looks: Vec<usize> = body
+            .match_indices("silence_to_wait_for(reason, window_thread::now())")
+            .map(|(i, _)| i)
+            .collect();
+        let [first, second] = looks[..] else {
+            panic!("two looks, not {}", looks.len());
+        };
+        let skipped = at("window_thread_silent");
+        let counter = at("guard.decide(now_ms())");
+        assert!(at("RECOVERY_LATCH.try_take(") < first);
+        assert!(
+            first < skipped && skipped < counter,
+            "waiting costs an attempt"
+        );
+
+        let failed = at("not_rebuilt_detail(");
+        let recreate = at("recreate_main_window(app)");
+        assert!(at("run_reload_rung(") < second);
+        assert!(second < failed && failed < recreate, "rebuilt regardless");
+        assert!(!body.contains("MAIN_WINDOW_OWED"));
+        assert!(!body.contains("retire_main_window"));
     }
 
     #[test]

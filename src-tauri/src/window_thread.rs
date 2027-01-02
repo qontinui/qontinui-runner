@@ -14,8 +14,8 @@
 //! it is not stuck. For the person at the window it is the same.
 //!
 //! Asking waits, so it is for threads that may wait
-//! (`health_monitor::ui_thread_pumping`). [`describe`] only reads what is
-//! stored.
+//! (`health_monitor::ui_thread_pumping`). [`now`] and [`describe`] only read
+//! what is stored, for a caller that must decide at once.
 //!
 //! Elsewhere nobody asks, and the stored answer stays [`WindowThread::Unknown`]:
 //! Windows has its own probe (`SendMessageTimeoutW`), macOS has none.
@@ -69,6 +69,9 @@ struct State {
     open: Option<Question>,
     /// The last answer. `None` before the first, and after a question was lost.
     answered_at: Option<Instant>,
+    /// The question whose silence somebody was told of, and its length once it
+    /// was closed.
+    told: Option<(u64, Option<Duration>)>,
 }
 
 impl State {
@@ -109,9 +112,14 @@ impl Job {
 impl Drop for Job {
     fn drop(&mut self) {
         let mut state = self.line.lock();
-        if state.is_open(self.number).is_some() {
+        if let Some(question) = state.is_open(self.number) {
             state.open = None;
             state.answered_at = self.ran.then(Instant::now);
+            if let Some((told, over)) = &mut state.told {
+                if *told == question.number {
+                    *over = Some(question.asked_at.elapsed());
+                }
+            }
             self.line.closed.notify_all();
         }
     }
@@ -125,6 +133,7 @@ impl Line {
                 asked: 0,
                 open: None,
                 answered_at: None,
+                told: None,
             }),
             closed: Condvar::new(),
         }
@@ -138,6 +147,23 @@ impl Line {
     fn judge(&self, state: &State) -> WindowThread {
         let open = state.open.map(|q| (q.number, q.asked_at.elapsed()));
         judge(state.answered_at.is_some(), open, self.limit)
+    }
+
+    fn tell_once(&self, question: u64) -> bool {
+        let mut state = self.lock();
+        let first = state.told.is_none_or(|(told, _)| told != question);
+        if !first || state.is_open(question).is_none() {
+            return false;
+        }
+        state.told = Some((question, None));
+        true
+    }
+
+    fn told_silence_over(&self) -> Option<Duration> {
+        let mut state = self.lock();
+        let over = state.told?.1?;
+        state.told = None;
+        Some(over)
     }
 
     /// Ask, or join the open question, and wait for what is left of its time.
@@ -210,8 +236,23 @@ pub fn has_answered() -> bool {
     LINE.lock().answered_at.is_some()
 }
 
-/// What is known right now, in words for a log line. Takes no time and asks
-/// nobody.
+/// What is known right now. Takes no time and asks nobody.
+pub fn now() -> WindowThread {
+    LINE.judge(&LINE.lock())
+}
+
+/// Whether the caller is the first to tell somebody of the silence of this
+/// question. False too when it is over by now.
+pub fn tell_once(question: u64) -> bool {
+    LINE.tell_once(question)
+}
+
+/// The length of the silence that [`tell_once`] was about, once, when it is over.
+pub fn told_silence_over() -> Option<Duration> {
+    LINE.told_silence_over()
+}
+
+/// [`now`], in words for a log line.
 pub fn describe() -> String {
     let (verdict, open, answered) = {
         let state = LINE.lock();
@@ -361,6 +402,25 @@ mod tests {
         assert_eq!(line.ask(false, drop), WindowThread::Unknown);
         assert!(line.lock().open.is_none());
         assert_eq!(line.ask(false, Job::run), WindowThread::Answers);
+    }
+
+    /// Told once per silence, however often somebody looks, and once more when it
+    /// is over.
+    #[test]
+    fn a_silence_is_told_once_and_so_is_its_end() {
+        let (line, job) = asked(LONG * 2);
+        assert!(line.tell_once(2));
+        for _ in 0..3 {
+            assert!(!line.tell_once(2), "told again");
+            assert_eq!(line.told_silence_over(), None, "it lasts");
+        }
+        job.run();
+        // The next question does not hide the end of the last one.
+        assert_eq!(line.ask(false, Job::run), WindowThread::Answers);
+        let over = line.told_silence_over().expect("it is over");
+        assert!(over >= LONG * 2, "{over:?}");
+        assert_eq!(line.told_silence_over(), None, "told again");
+        assert!(!line.tell_once(2), "told of a silence that is over");
     }
 
     #[test]

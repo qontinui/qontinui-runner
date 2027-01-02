@@ -1253,7 +1253,8 @@ fn wedge_detail(kind: WedgeKind, unresponsive_for_secs: u64) -> String {
 /// **The single writer for that file — with one deliberate exception.** Every
 /// rung with an incident worth surviving the process goes through here: the
 /// backend and UI-thread wedge detectors in this module, `webview_recovery`'s
-/// latched-recovery report (`recovery_wedged`), and `coord_outside_observer`'s
+/// latched-recovery report (`recovery_wedged`) and its report of an owed window
+/// that cannot be rebuilt (`owed_window_waits`), and `coord_outside_observer`'s
 /// four coord-liveness classes (`coord_unreachable`, `coord_worker_dead`,
 /// `coord_no_leader`, `coord_liveness_unknown` — plan
 /// `2026-09-12-merge-train-alerts-page-a-reader-and-act-on-nothing`
@@ -1289,7 +1290,8 @@ fn wedge_detail(kind: WedgeKind, unresponsive_for_secs: u64) -> String {
 ///
 /// `reason` is the stable, greppable token (`backend_wedged`,
 /// `ui_thread_wedged`, `command_thread_wedged`, the `_recovered` of each,
-/// `recovery_wedged`, `coord_unreachable`,
+/// `recovery_wedged`, `owed_window_waits`, `owed_window_wait_over`,
+/// `coord_unreachable`,
 /// `coord_worker_dead`, `coord_no_leader`, `coord_liveness_unknown`; plus,
 /// through `alloc_breadcrumb`'s own handle, the exhaustion tokens listed
 /// above);
@@ -2376,6 +2378,7 @@ pub fn start_health_monitor() {
                 }
                 None => ui_wedge.observe_unknown_at(probe_started),
             }
+            crate::webview_recovery::watch_owed_window();
 
             look_at_commands(&mut command_wedge, command_lane::started(), probe_started);
         }
@@ -4125,6 +4128,23 @@ mod tests {
             !body.contains("WedgeDetector::default()"),
             "the production probe loop is back on `default()`, which defers the capture \
              thread's creation into the incident itself"
+        );
+    }
+
+    /// Only this loop looks at an owed window for certain: a recovery is not asked
+    /// for while the old page still pongs. It looks right after the question to
+    /// the window thread.
+    #[test]
+    fn the_probe_loop_looks_at_an_owed_window_after_it_asked() {
+        use crate::spawn_off_worker::test_support::fn_body;
+        let src = include_str!("health_monitor.rs");
+        let body = fn_body(src, "start_health_monitor").expect("fn start_health_monitor");
+        let asked = body.find("match ui_thread_pumping()").expect("asks");
+        let looked = body.find("webview_recovery::watch_owed_window();");
+        let metrics = body.find("collect_metrics()").expect("metrics loop");
+        assert!(
+            looked.is_some_and(|looked| asked < looked && looked < metrics),
+            "nobody is told of an owed window while its page still pongs"
         );
     }
 
