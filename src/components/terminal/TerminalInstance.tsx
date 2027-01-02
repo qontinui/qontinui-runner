@@ -1658,10 +1658,12 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
 
         // ── Filling the pane ──
         //   1. Replay the runner's ring of past output, at the sizes it was
-        //      written for. If it takes too long, the pane goes on with what it
-        //      hears, without a picture, and `fillLate` starts over when it comes. What a pane parsed before is not answered again
+        //      written for: anything shown above it has to be written at the
+        //      first of them. What a pane parsed before is not answered again
         //      (`answers`). Live chunks that arrived meanwhile were buffered by
-        //      `stream` and follow right behind it.
+        //      `stream` and follow right behind it. If the ring takes too long,
+        //      the pane goes on with what it hears, without a picture, and
+        //      `fillLate` starts over when it comes.
         //   2. Hold live chunks, fetch the grid, and write what its picture
         //      shows and the pane still lacks. Paint the picture only if the
         //      pane's terminal cannot know it: the ring had lost its beginning.
