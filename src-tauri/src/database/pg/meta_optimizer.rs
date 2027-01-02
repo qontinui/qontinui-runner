@@ -12,6 +12,16 @@ use tracing::info;
 /// outcome_status, iteration, cost_usd)`. The cost is `None` when unknown.
 pub type PromptSampleRow = (String, String, String, f64, String, i64, Option<f64>);
 
+/// Joins a run `tr` to its latest outcome `lo`. Nothing makes
+/// `learning_outcomes.task_id` unique, and a plain join would repeat every usage
+/// row of a run once per outcome.
+const LATEST_OUTCOME_JOIN: &str = "LEFT JOIN LATERAL ( \
+     SELECT o.composite_agentic_score, o.status, o.created_at \
+       FROM learning_outcomes o \
+      WHERE o.task_id = tr.id \
+      ORDER BY o.created_at DESC, o.id DESC \
+      LIMIT 1) lo ON true";
+
 /// The meta-optimizer bridge's read of `project.comparison_runs`.
 ///
 /// Kept as a named constant so a test can look at it. Two rules make that test
@@ -2765,14 +2775,19 @@ impl PgDb {
             // A run with no priced row sums to NULL, which `AVG` leaves out:
             // it counts as unknown, not as free. NULL overall when no run has a
             // known cost. `SUM` over bigint is numeric and stays so through
-            // `AVG`, which `f64` refuses, hence the cast.
+            // `AVG`, which `f64` refuses, hence the cast. The runs are made
+            // distinct before the join: a run may have several outcomes, and
+            // each would count its usage again.
             r#"SELECT (AVG(run_microusd) / 10000.0)::double precision FROM (
-                   SELECT lo.task_id, SUM({ROW_COST_MICROUSD_SQL}) as run_microusd
-                   FROM learning_outcomes lo
-                   JOIN task_runs tr ON lo.task_id = tr.id
-                   LEFT JOIN phase_token_usage ptu ON ptu.task_run_id = lo.task_id
-                   WHERE lo.created_at > $1::text::timestamptz{}
-                   GROUP BY lo.task_id
+                   SELECT SUM({ROW_COST_MICROUSD_SQL}) as run_microusd
+                   FROM (
+                       SELECT DISTINCT lo.task_id
+                       FROM learning_outcomes lo
+                       JOIN task_runs tr ON lo.task_id = tr.id
+                       WHERE lo.created_at > $1::text::timestamptz{}
+                   ) runs
+                   JOIN phase_token_usage ptu ON ptu.task_run_id = runs.task_id
+                   GROUP BY runs.task_id
                ) sub"#,
             category_filter
         );
@@ -3299,7 +3314,7 @@ impl PgDb {
                    ({ROW_COST_MICROUSD_SQL})::float8 / 1000000.0 AS cost_usd
                FROM phase_token_usage ptu
                INNER JOIN task_runs tr ON tr.id = ptu.task_run_id
-               LEFT JOIN learning_outcomes lo ON lo.task_id = tr.id
+               {LATEST_OUTCOME_JOIN}
                WHERE tr.status IN ('complete', 'failed')
                  AND COALESCE(tr.is_meta_optimizer, false) = false
                  AND COALESCE(tr.is_fixer, false) = false
@@ -3366,7 +3381,7 @@ impl PgDb {
                    ({ROW_COST_MICROUSD_SQL})::float8 / 1000000.0
                FROM phase_token_usage ptu
                INNER JOIN task_runs tr ON tr.id = ptu.task_run_id
-               LEFT JOIN learning_outcomes lo ON lo.task_id = tr.id
+               {LATEST_OUTCOME_JOIN}
                WHERE ptu.phase = $1
                  AND tr.status IN ('complete', 'failed')
                  AND COALESCE(tr.is_meta_optimizer, false) = false
@@ -3428,7 +3443,7 @@ impl PgDb {
                    ({ROW_COST_MICROUSD_SQL})::float8 / 1000000.0
                FROM phase_token_usage ptu
                INNER JOIN task_runs tr ON tr.id = ptu.task_run_id
-               LEFT JOIN learning_outcomes lo ON lo.task_id = tr.id
+               {LATEST_OUTCOME_JOIN}
                WHERE ptu.phase = $1
                  AND tr.status IN ('complete', 'failed')
                  AND COALESCE(tr.is_meta_optimizer, false) = false
@@ -4906,5 +4921,52 @@ mod tests {
             .expect("evidence");
         assert!(failures.is_empty());
         assert_eq!(costs(successes), expected);
+    }
+
+    /// An earlier outcome of the "mixed" run, which scored differently.
+    async fn add_second_outcome(pg: &PgDb) {
+        let conn = pg.pool().get().await.expect("PG pool");
+        conn.execute(
+            "INSERT INTO learning_outcomes \
+                 (id, task_id, status, composite_agentic_score, created_at) \
+             VALUES ('mixed-earlier', 'mixed', 'failure', 0.9, NOW() - INTERVAL '1 hour')",
+            &[],
+        )
+        .await
+        .expect("insert second outcome");
+    }
+
+    #[tokio::test]
+    async fn meta_optimizer_second_outcome_of_a_run_does_not_double_its_cost() {
+        let pg = PgDb::new_for_test().await;
+        seed_costs(&pg).await;
+        add_second_outcome(&pg).await;
+        let captured = pg
+            .pg_capture_snapshot("periodic", None, 7, "")
+            .await
+            .expect("capture");
+        let metrics: crate::meta_optimizer::snapshots::SnapshotMetrics =
+            serde_json::from_str(&captured.metrics_json).expect("metrics json");
+        let avg = metrics.avg_cost_cents.expect("one run of known cost");
+        assert!((avg - 8.68).abs() < 1e-9, "{avg}");
+    }
+
+    /// Seven usage rows stay seven samples, scored by the latest outcome.
+    #[tokio::test]
+    async fn meta_optimizer_second_outcome_of_a_run_does_not_repeat_its_samples() {
+        let pg = PgDb::new_for_test().await;
+        seed_costs(&pg).await;
+        add_second_outcome(&pg).await;
+
+        let samples = pg.extract_prompt_samples(50).await.expect("samples");
+        assert_eq!(samples.len(), 7);
+        assert!(samples.iter().all(|s| s.3 == 0.1 && s.4 == "success"));
+
+        let (failures, successes) = pg
+            .collect_evidence_samples("agentic", "", 50, 50)
+            .await
+            .expect("evidence");
+        assert_eq!(failures.len(), 7);
+        assert!(successes.is_empty(), "the 0.9 outcome is not the latest");
     }
 }

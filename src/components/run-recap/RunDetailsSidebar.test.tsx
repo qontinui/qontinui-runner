@@ -73,6 +73,7 @@ describe("RunDetailsSidebar cost", () => {
   it("is unknown, not zero, when no call has a known cost", async () => {
     const text = await render({ cost_usd: null, unpriced_calls: 1 });
     expect(text).toContain("Costunknown");
+    expect(text).not.toContain(LIST_PRICE_EQUIVALENT);
     expect(text).not.toContain("$");
   });
 

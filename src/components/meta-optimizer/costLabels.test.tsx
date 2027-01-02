@@ -332,6 +332,33 @@ describe("cost labels outside cost-control", () => {
     expect(text).not.toContain("$0.00B");
   });
 
+  it.each([
+    [-0.42, "\u2193 -$0.0042"],
+    [-0.001, "\u2193 >-$0.0001"],
+    [125, "\u2191 $1.25"],
+    [0, "--"],
+  ])("ProgressTab shows a cost delta of %s cents in dollars", async (cost_delta, shown) => {
+    const metrics = {
+      success_rate: 1,
+      avg_duration_secs: 1,
+      avg_iterations: 1,
+      avg_cost_cents: 200,
+      total_runs: 1,
+      successful_runs: 1,
+      failed_runs: 0,
+      partial_runs: 0,
+    };
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    responses.get_meta_optimizer_progress = {
+      baseline: metrics,
+      current: metrics,
+      delta: { success_rate_delta: 0, duration_delta: 0, iterations_delta: 0, cost_delta },
+      snapshots: [],
+      applied_recommendations_count: 0,
+    };
+    expect(await mount(ProgressTab, {})).toContain(`$2.00Baseline: $2.00${shown}`);
+  });
+
   it("RecommendationsTab labels an applied recommendation's cost delta", async () => {
     responses.get_meta_optimizer_recommendations = [
       {

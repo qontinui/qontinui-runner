@@ -123,7 +123,9 @@ export function RunDetailsSidebar({
               {usage.phases.length > 0 && (
                 <DetailRow
                   label="Cost"
-                  value={`${formatCostWithUnpriced(usage.totals.cost_usd, usage.totals.unpriced_calls)} (${LIST_PRICE_EQUIVALENT})`}
+                  value={`${formatCostWithUnpriced(usage.totals.cost_usd, usage.totals.unpriced_calls)}${
+                    usage.totals.cost_usd === null ? "" : ` (${LIST_PRICE_EQUIVALENT})`
+                  }`}
                   wrap
                 />
               )}

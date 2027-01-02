@@ -31,6 +31,7 @@ interface MetricsDelta {
   success_rate_delta: number;
   duration_delta: number;
   iterations_delta: number;
+  /** In cents, like `avg_cost_cents`. */
   cost_delta: number | null;
 }
 
@@ -90,14 +91,23 @@ function formatAvgCost(metrics: SnapshotMetrics): string {
   return formatCostUsd(known ? metrics.avg_cost_cents! / 100 : null);
 }
 
+/** The change in average cost in USD, or `null` when either side is unknown. */
+function avgCostDeltaUsd({ baseline, current, delta }: ProgressSummary): number | null {
+  if (!baseline?.total_runs || !current?.total_runs || delta?.cost_delta == null) return null;
+  return delta.cost_delta / 100;
+}
+
 function DeltaIndicator({
   delta,
   higherIsBetter,
+  isCost = false,
 }: {
   delta: number | null;
   higherIsBetter: boolean;
+  /** The delta is in USD. Costs are small, so only a zero one reads as none. */
+  isCost?: boolean;
 }) {
-  if (delta == null || Math.abs(delta) < 0.001) {
+  if (delta == null || Math.abs(delta) < (isCost ? 1e-9 : 0.001)) {
     return <span className="text-zinc-500 text-xs">--</span>;
   }
 
@@ -108,7 +118,7 @@ function DeltaIndicator({
 
   return (
     <span className={`text-xs font-medium ${color}`}>
-      {arrow} {Math.abs(delta).toFixed(2)}
+      {arrow} {isCost ? formatCostUsd(delta) : Math.abs(delta).toFixed(2)}
     </span>
   );
 }
@@ -119,6 +129,7 @@ function MetricCard({
   current,
   delta,
   higherIsBetter,
+  isCost,
 }: {
   label: string;
   baseline: string;
@@ -126,6 +137,7 @@ function MetricCard({
   /** `null` when either side is unknown, so there is nothing to compare. */
   delta: number | null;
   higherIsBetter: boolean;
+  isCost?: boolean;
 }) {
   return (
     <div className="bg-zinc-800 rounded-lg p-4 border border-zinc-700">
@@ -137,7 +149,7 @@ function MetricCard({
             Baseline: <span className="text-zinc-400">{baseline}</span>
           </div>
         </div>
-        <DeltaIndicator delta={delta} higherIsBetter={higherIsBetter} />
+        <DeltaIndicator delta={delta} higherIsBetter={higherIsBetter} isCost={isCost} />
       </div>
     </div>
   );
@@ -301,12 +313,9 @@ export function ProgressTab() {
             label={`Avg Cost (${LIST_PRICE_EQUIVALENT})`}
             baseline={formatAvgCost(summary.baseline!)}
             current={formatAvgCost(summary.current!)}
-            delta={
-              summary.baseline!.total_runs > 0 && summary.current!.total_runs > 0
-                ? summary.delta.cost_delta
-                : null
-            }
+            delta={avgCostDeltaUsd(summary)}
             higherIsBetter={false}
+            isCost
           />
         </div>
       )}
