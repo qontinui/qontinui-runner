@@ -229,6 +229,42 @@ class TestEventTranslatorPathIntegration:
         assert event_data["screenshot_path"] == "/absolute/path/screenshots/test-0001.png"
         assert event_data["template_path"] == "/absolute/path/debug/test-0001.png"
 
+    @pytest.mark.parametrize(
+        ("screen_fields", "expected"),
+        [
+            ({"screenshot_size": (1920, 1080)}, (1920, 1080)),
+            ({"screenshot_dimensions": {"width": 1280, "height": 720}}, (1280, 720)),
+            # The library leaves the field out when it searched without a screenshot.
+            ({}, (0, 0)),
+        ],
+        ids=["library_event", "old_field_name", "no_screenshot"],
+    )
+    def test_match_attempted_reports_the_screen_size(
+        self, mock_collector, mock_emitter, screen_fields, expected
+    ):
+        """The emitted event and the collector's record both name the searched screen's size."""
+        translator = EventTranslator(emitter=mock_emitter, collector=mock_collector)
+
+        translator.on_match_attempted(
+            match_attempted(
+                {
+                    "image_id": "button.png",
+                    "template_size": (100, 50),
+                    "threshold": 0.8,
+                    "confidence": 0.95,
+                    "found": True,
+                    "location": {"x": 500, "y": 300, "width": 100, "height": 50},
+                    **screen_fields,
+                }
+            )
+        )
+
+        width, height = expected
+        _, event_data = mock_emitter.call_args[0]
+        assert event_data["screenshot_size"] == f"{width}, {height}"
+        summary = mock_collector.record_match_result.call_args.kwargs["match_summary"]
+        assert summary["screenshot_size"] == {"width": width, "height": height}
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

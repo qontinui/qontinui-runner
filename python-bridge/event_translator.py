@@ -186,7 +186,8 @@ class EventTranslator:
                   Expected data fields:
                   - image_id: ID of the image being matched
                   - template_dimensions: dict with 'width' and 'height'
-                  - screenshot_dimensions: dict with 'width' and 'height'
+                  - screenshot_size: (width, height) of the searched screen
+                    (older events: screenshot_dimensions, a dict)
                   - similarity_threshold: threshold used (0.0-1.0)
                   - best_match_confidence: confidence of best match (0.0-1.0)
                   - threshold_passed: boolean indicating if match was successful
@@ -217,8 +218,8 @@ class EventTranslator:
             data = event.data
 
             # Handle both old and new format
-            # NEW format (from real_find_implementation.py): threshold, confidence, found, location, template_size
-            # OLD format: similarity_threshold, best_match_confidence, threshold_passed, best_match_location, template_dimensions
+            # NEW format (from real_find_implementation.py): threshold, confidence, found, location, template_size, screenshot_size
+            # OLD format: similarity_threshold, best_match_confidence, threshold_passed, best_match_location, template_dimensions, screenshot_dimensions
 
             # Get template and screenshot dimensions
             template_size = data.get("template_size", (0, 0))
@@ -227,7 +228,12 @@ class EventTranslator:
             else:
                 template_dims = data.get("template_dimensions", {})
 
-            screenshot_dims = data.get("screenshot_dimensions", {})
+            # The library omits screenshot_size when it searched without a screenshot
+            screenshot_size = data.get("screenshot_size")
+            if isinstance(screenshot_size, tuple):
+                screenshot_dims = {"width": screenshot_size[0], "height": screenshot_size[1]}
+            else:
+                screenshot_dims = data.get("screenshot_dimensions", {})
 
             # Get match location (NEW format uses dict with x,y,width,height, OLD uses best_match_location dict)
             location_data = data.get("location")
