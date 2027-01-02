@@ -1677,6 +1677,7 @@ pub(crate) mod tests {
     fn writer_ships_input_frames() {
         let sink = Arc::new(RecordingSink::default());
         let pane = pane(&sink, AttachedRing::default());
+        assert!(!pane.writer_can_block(), "its typist hears of a failure");
         let mut w = pane.writer().expect("writer");
         w.write_all(b"ls -la\r").unwrap();
         w.flush().unwrap();

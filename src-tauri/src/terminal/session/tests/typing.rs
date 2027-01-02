@@ -134,6 +134,26 @@ fn a_prompt_stands_behind_the_text_typed_before_it() {
     session.close_kill_only();
 }
 
+/// A prompt behind text that no program reads is refused, and none of it is
+/// written later.
+#[test]
+fn a_prompt_does_not_wait_for_ever_behind_typed_text() {
+    let input = Input::default();
+    let session = terminal(&input);
+    session
+        .type_input(b"typed", PtyWriteCaller::TauriTerminalWrite)
+        .expect("accepted");
+    let pasted_into = Arc::clone(&session);
+    without_waiting("the prompt", move || {
+        pasted_into.insert_prompt("prompt", PtyWriteCaller::Test)
+    })
+    .expect_err("the typed text still waits");
+    input.read();
+    assert!(session.flush_typed(SOON));
+    assert_eq!(input.text(), "typed");
+    session.close_kill_only();
+}
+
 #[test]
 fn a_full_terminal_refuses_more_and_says_so_to_a_probe() {
     let input = Input::default();
