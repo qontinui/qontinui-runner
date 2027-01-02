@@ -53,6 +53,10 @@
 //! it.
 
 use std::io::{Read, Write};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -343,6 +347,8 @@ impl OpenedPty {
             #[cfg(windows)]
             root,
             input_ended: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            open: Mutex::default(),
             master: Mutex::new(Some(pair.master)),
             child: Mutex::new(Some(child)),
         })
@@ -453,6 +459,9 @@ pub struct LocalPty {
     root: Option<qontinui_runner_win32::process_tree::OwnedProcess>,
     /// Nobody reads the pane's input any more ([`end_input`]).
     input_ended: Arc<AtomicBool>,
+    /// Kept while the pane is open: dropping them ends its [`PtyOutput`]s.
+    #[cfg(target_os = "linux")]
+    open: Mutex<Vec<UnixStream>>,
     /// `None` once [`PaneIo::release`] has dropped the OS handle.
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     /// `None` once the waiter thread has taken it via [`PaneIo::wait`].
@@ -506,6 +515,41 @@ impl Write for PtyInput {
     }
 }
 
+/// The pane's output. Its reader has a descriptor of its own for the terminal, and
+/// a program in the background can keep the other side open without a word. On
+/// Linux a read would then outlast the closed pane, so it also waits for the close.
+#[cfg(target_os = "linux")]
+struct PtyOutput {
+    reader: Box<dyn Read + Send>,
+    terminal: OwnedFd,
+    /// Hangs up when the pane is closed.
+    closed: UnixStream,
+}
+
+#[cfg(target_os = "linux")]
+impl Read for PtyOutput {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut fds = [self.terminal.as_raw_fd(), self.closed.as_raw_fd()].map(|fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        // SAFETY: both descriptors are open while `self` is borrowed, and `fds`
+        // is as long as the call is told.
+        while unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) } < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        // What the terminal still has comes before the close.
+        if fds[0].revents == 0 {
+            return Ok(0);
+        }
+        self.reader.read(buf)
+    }
+}
+
 /// Nobody reads the input of the pane behind `master` any more: end a write that
 /// is blocked on it, and refuse the next. Linux keeps such a write blocked even
 /// when the program is gone, until the input is emptied from the program's side.
@@ -534,12 +578,30 @@ impl PaneIo for LocalPty {
             .master
             .lock()
             .map_err(|e| format!("Master lock poisoned: {}", e))?;
-        match master.as_ref() {
-            Some(m) => m
-                .try_clone_reader()
-                .map_err(|e| format!("Failed to clone PTY reader: {}", e)),
-            None => Err("PTY master already released".to_string()),
+        let Some(m) = master.as_ref() else {
+            return Err("PTY master already released".to_string());
+        };
+        let reader = m
+            .try_clone_reader()
+            .map_err(|e| format!("Failed to clone PTY reader: {}", e))?;
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = m.as_raw_fd() {
+            // SAFETY: `fd` stays open while `master` is locked.
+            let terminal = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned();
+            let (terminal, (open, closed)) = terminal
+                .and_then(|t| Ok((t, UnixStream::pair()?)))
+                .map_err(|e| format!("Failed to clone PTY reader: {}", e))?;
+            self.open
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(open);
+            return Ok(Box::new(PtyOutput {
+                reader,
+                terminal,
+                closed,
+            }));
         }
+        Ok(reader)
     }
 
     fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
@@ -691,13 +753,16 @@ impl PaneIo for LocalPty {
     }
 
     fn release(&self, budget: Duration) -> Result<(), String> {
-        // Dropping the master closes the OS pipe and unblocks a reader thread
-        // stuck in a blocking `read()`. Bounded: a lock held by a thread
+        // On Windows, dropping the master closes the OS pipe and ends a blocked
+        // `read()`. On Linux the reader has its own descriptor, and dropping
+        // `open` ends it. Bounded: a lock held by a thread
         // blocked on a full PTY must not park a shutdown past its slice.
         match crate::safe_lock::lock_with_deadline(&self.master, "terminal master pty", budget) {
             Some(mut master) => {
                 end_input(&self.input_ended, master.as_deref());
                 drop(master.take());
+                #[cfg(target_os = "linux")]
+                self.open.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 Ok(())
             }
             None => Err(format!(
@@ -748,6 +813,8 @@ impl PaneIo for InertPaneIo {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    #[cfg(target_os = "linux")]
+    use std::sync::mpsc::RecvTimeoutError;
 
     /// A scripted, in-memory [`PaneIo`]: output is a fixed byte script, input
     /// lands in a shared buffer, and every control call is recorded. Proves
@@ -1015,6 +1082,54 @@ mod tests {
                     .is_err(),
                 "{by}: the rest was never read"
             );
+        }
+    }
+
+    /// A program in the background keeps the terminal of a closed pane open and
+    /// says nothing. The read of that pane ends all the same, behind what was
+    /// written before the close.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_blocked_read_ends_with_its_terminal() {
+        for blocked in [true, false] {
+            let mut cmd = CommandBuilder::new("sh");
+            cmd.arg("-c");
+            // The background program ignores the hangup, as `nohup` makes it do.
+            cmd.arg("trap '' HUP; sleep 30 & printf 'P%sE' $!");
+            cmd.cwd(std::env::temp_dir());
+            let pane = LocalPty::open("blocked-read", 80, 24)
+                .expect("openpty")
+                .spawn(ScrubbedCommand::seal(cmd))
+                .expect("spawn");
+            let mut reader = pane.reader().expect("reader");
+            pane.wait().expect("wait");
+            let (sent, parts) = std::sync::mpsc::channel();
+            let read = move || {
+                let mut buf = [0u8; 64];
+                while let Ok(n @ 1..) = reader.read(&mut buf) {
+                    let _ = sent.send(buf[..n].to_vec());
+                }
+            };
+            let close = || pane.release(Duration::from_secs(1)).expect("release");
+            if !blocked {
+                close();
+            }
+            std::thread::spawn(read);
+            let mut output = Vec::new();
+            while !output.ends_with(b"E") {
+                output.extend(parts.recv_timeout(Duration::from_secs(10)).expect("output"));
+            }
+            if blocked {
+                let open = parts.recv_timeout(Duration::from_millis(300));
+                assert_eq!(open, Err(RecvTimeoutError::Timeout), "nothing blocks");
+                close();
+            }
+            let closed = parts.recv_timeout(Duration::from_secs(5));
+            // Whatever came of it, leave no program behind.
+            let pid = String::from_utf8_lossy(&output[1..output.len() - 1]).parse();
+            // SAFETY: our own background program, alive for 30 s.
+            unsafe { libc::kill(pid.expect("pid"), libc::SIGKILL) };
+            assert_eq!(closed, Err(RecvTimeoutError::Disconnected), "{blocked}");
         }
     }
 
