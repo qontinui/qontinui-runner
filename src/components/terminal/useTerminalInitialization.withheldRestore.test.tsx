@@ -26,6 +26,9 @@ const { be } = vi.hoisted(() => ({
     /** What the restore set answers, when it differs from `allowed`. */
     listWithheld: null as boolean | null,
     listUnreadable: false,
+    sessionsUnreadable: false,
+    /** The restore fails in the middle, after everything was read. */
+    homeBroken: false,
     panes: [] as Array<{ id: string; pageId: string; title?: unknown }>,
     /** The sessions a restore brings back once it is allowed. */
     records: [] as Array<Record<string, unknown>>,
@@ -95,6 +98,7 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "terminal_session_list_open": {
         if (args?.purpose !== "restore") return ok({ sessions: [], deferredByDrain: null });
         be.restoreReads.push(Date.now());
+        if (be.sessionsUnreadable) throw new Error("store locked");
         const withheld = be.listWithheld ?? !be.allowed;
         const hold = be.holdRestoreRead;
         be.holdRestoreRead = null;
@@ -165,8 +169,21 @@ vi.mock("@tauri-apps/api/window", () => ({
   getAllWindows: async () => [],
 }));
 
+vi.mock("./defaultConfigHome", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./defaultConfigHome")>();
+  return {
+    ...real,
+    loadDefaultConfigHome: async () => {
+      if (be.homeBroken) throw new Error("no default home");
+      return real.loadDefaultConfigHome();
+    },
+  };
+});
+
 import { ToastProvider } from "@/contexts/ToastContext";
+import served from "../../../src-tauri/tests/fixtures/cli_screens/served_profiles.json";
 import { instanceStorage } from "@/lib/instance-storage";
+import { setCliProfiles, type ServedCliProfile } from "./providerAdapter";
 import { RestoreBook } from "./restoreBook";
 import { leaveSavedScreen } from "./savedScreen";
 import { useSessionPersistence, type SavedSessionLayout } from "./useSessionPersistence";
@@ -176,6 +193,8 @@ import { useZoneLabelsAndTags } from "./useZoneLabelsAndTags";
 import { useZoneLayout } from "./useZoneLayout";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+setCliProfiles(served as ServedCliProfile[]);
 
 const NOOP = () => {};
 /** Every pane is on screen. */
@@ -222,6 +241,7 @@ const Scope = memo(function Scope({
 });
 
 let pageRenders = 0;
+let failures: ReturnType<typeof useTerminalInitialization>["restoreFailures"] = new Map();
 function Page({
   pageId,
   value,
@@ -231,10 +251,7 @@ function Page({
   value: ScopeValue;
   restoreBook: RestoreBook;
 }) {
-  useEffect(() => {
-    pageRenders++;
-  });
-  useTerminalInitialization({
+  const init = useTerminalInitialization({
     restoreBook,
     pageId,
     authenticated: true,
@@ -258,6 +275,10 @@ function Page({
       focusedZone: value.zone.gridView.focusedZone,
     },
   } as never);
+  useEffect(() => {
+    pageRenders++;
+    failures = init.restoreFailures;
+  });
   return null;
 }
 
@@ -373,6 +394,8 @@ const record = (n: number, zoneIndex = n, pageId = A) => ({
   provider: "claude",
   state: "open",
 });
+/** A conversation is known to be there, and whose it is. */
+const RESUMABLE = { origin: "authoritative", confirmedAt: 1, configDir: "/account" };
 const saved = (page = A) =>
   instanceStorage.getJSON<SavedSessionLayout | null>(layoutKey(page), null);
 /** The page as the last window left it: session `n` in zone `n`, its output in a file. */
@@ -417,6 +440,8 @@ beforeEach(() => {
   be.byRole = false;
   be.listWithheld = null;
   be.listUnreadable = false;
+  be.sessionsUnreadable = false;
+  be.homeBroken = false;
   be.panes = [{ id: "live", pageId: A }];
   be.records = [];
   be.written = [];
@@ -664,6 +689,65 @@ describe("a restore that was broken off because the running terminals could not 
     expect(be.runs).toBe(5);
     await selectPage(A);
     expect(be.runs).toBe(6);
+  });
+});
+
+describe("a restore that failed", () => {
+  it("says that the running terminals could not be listed, until they can", async () => {
+    be.allowed = true;
+    be.listUnreadable = true;
+    await open();
+    expect(failures.get(A)?.what).toBe("terminals-unlisted");
+    await pass(2_500);
+    expect(failures.get(A)?.what).toBe("terminals-unlisted");
+    be.listUnreadable = false;
+    await pass(4_500);
+    expect(failures.size).toBe(0);
+  });
+
+  it("says that the saved sessions could not be read, and asks for them again", async () => {
+    be.allowed = true;
+    be.sessionsUnreadable = true;
+    // Its page is gone, so the first page that reads the list takes it over.
+    be.records = [{ ...record(1, 1, "gone"), ...RESUMABLE }];
+    const start = Date.now();
+    await open();
+    expect(failures.get(A)).toEqual({ what: "sessions-unread", cause: "Error: store locked" });
+    await pass(50_000);
+    const tries = be.restoreReads.map((at) => Math.round((at - start) / 1_000));
+    expect(tries).toEqual([0, 2, 6, 14, 44]);
+    expect(scopes.get(A)?.manager.tabs.map((t) => t.id)).toEqual(["live"]);
+
+    be.sessionsUnreadable = false;
+    await pass(30_000);
+    expect(failures.size).toBe(0);
+    expect(be.restoreReads).toHaveLength(6);
+    expect(scopes.get(A)?.manager.tabs.map((t) => t.claudeSessionId)).toEqual([
+      undefined,
+      sessionId(1),
+    ]);
+    await pass(40_000);
+    expect(be.restoreReads).toHaveLength(6);
+  });
+
+  it("says so when anything else went wrong, and does not repeat it", async () => {
+    be.allowed = true;
+    be.homeBroken = true;
+    await open();
+    expect(failures.get(A)).toEqual({ what: "restore-failed", cause: "Error: no default home" });
+    await pass(40_000);
+    expect(be.runs).toBe(1);
+    expect(failures.get(A)?.what).toBe("restore-failed");
+    // It is about this page only.
+    be.homeBroken = false;
+    await selectPage(B);
+    expect([...failures.keys()]).toEqual([A]);
+  });
+
+  it("is no failure when it is only withheld", async () => {
+    await open();
+    expect(be.restoreReads).toHaveLength(1);
+    expect(failures.size).toBe(0);
   });
 });
 

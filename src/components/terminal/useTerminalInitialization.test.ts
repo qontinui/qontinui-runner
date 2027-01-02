@@ -1777,7 +1777,18 @@ describe("fetchRestoreSet — coord device drain", () => {
 
     mockInvoke.mockResolvedValueOnce({ success: true, data: { sessions: [] } });
     const empty = await fetchRestoreSet("default");
-    expect(empty).toEqual({ records: [], deferredByDrain: null });
+    expect(empty).toEqual({ records: [], deferredByDrain: null, unread: null });
+  });
+
+  it("tells a set that could not be read from an empty one", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const unread = async () => (await fetchRestoreSet("default")).unread;
+    mockInvoke.mockRejectedValueOnce(new Error("ipc down"));
+    expect(await unread()).toBe("Error: ipc down");
+    mockInvoke.mockResolvedValueOnce({ success: false, message: "store locked", data: null });
+    expect(await unread()).toBe("store locked");
+    mockInvoke.mockResolvedValueOnce({ success: true, message: null, data: {} });
+    expect(await unread()).toBe("the answer held no list of sessions");
   });
 
   it("keeps fetchOpenRecords' contract: a deferral yields no records", async () => {
