@@ -143,8 +143,23 @@ describe("buildHookGenPrompt — framework dispatch normalization", () => {
       "route-awareness",
     ]);
     expect(prompt).not.toContain("@qontinui/ui-bridge-native");
-    // Existing Next.js guidance should still be present.
-    expect(prompt).toContain("next/navigation");
+  });
+
+  it.each(["nextjs", "next_js", "next.js", "Next.js", "next"])(
+    "%s selects the Next.js guidance itself",
+    (framework) => {
+      const prompt = buildHookGenPrompt({ framework, project_path: "/x" }, ["route-awareness"]);
+      // The guidance section, not the output example further down.
+      const guidance = prompt.slice(0, prompt.indexOf("## UI Bridge Hook API Reference"));
+      expect(guidance).toContain("### Next.js Integration");
+      expect(guidance).toContain("#### App Router recipe");
+      expect(guidance).toContain("#### Pages Router recipe");
+    },
+  );
+
+  it.each(["react", "vue"])("%s does not select the Next.js guidance", (framework) => {
+    const prompt = buildHookGenPrompt({ framework, project_path: "/x" }, ALL_CATEGORIES);
+    expect(prompt).not.toContain("### Next.js Integration");
   });
 });
 
@@ -173,8 +188,6 @@ describe("buildHookGenPrompt — RN smoke test reads coherently", () => {
  * verbatim into the journey ledger.
  */
 describe("buildHookGenPrompt — route patterns never come from the pathname", () => {
-  // The framework keys the selector actually dispatches on (`nextjs` /
-  // `next_js` for NEXTJS_GUIDANCE — "next.js" selects nothing).
   const frameworks = ["nextjs", "react", "expo_router"];
 
   for (const framework of frameworks) {
@@ -197,7 +210,7 @@ describe("buildHookGenPrompt — route patterns never come from the pathname", (
     const prompt = buildHookGenPrompt({ framework: "nextjs", project_path: "/x" }, [
       "route-awareness",
     ]);
-    expect(prompt).toContain("### Next.js App Router Integration");
+    expect(prompt).toContain("#### App Router recipe");
     expect(prompt).toContain("routePatternFromParams(pathname, params, { matched: true })");
     expect(prompt).toContain("useRouteUnmatchedSignal()");
     expect(prompt).toContain("<RouteUnmatchedContext.Provider value={unmatched}>");
@@ -753,6 +766,7 @@ const PATHNAME_SOURCES = new Set([
   "location",
   "href",
   "currentUrl",
+  "asPath",
 ]);
 
 function pathnameLeaks(fence: string): string[] {
@@ -772,7 +786,18 @@ function pathnameLeaks(fence: string): string[] {
   };
   collect(sf);
 
+  // The one `pathname` that is not the URL: `useRouter().pathname` of next/router
+  // is the page's file route. `next/navigation`'s router has no such field.
+  const importsNextRouter =
+    /import\s*\{[^}]*\buseRouter\b[^}]*\}\s*from\s*['"]next\/router['"]/.test(fence);
+  const isPagesRouterTemplate = (node: ts.Node): boolean => {
+    if (!importsNextRouter || !ts.isPropertyAccessExpression(node)) return false;
+    if (node.name.text !== "pathname" || !ts.isIdentifier(node.expression)) return false;
+    return locals.get(node.expression.text)?.getText(sf) === "useRouter()";
+  };
+
   const fromPathname = (node: ts.Node, seen: ReadonlySet<string>): boolean => {
+    if (isPagesRouterTemplate(node)) return false;
     if (ts.isCallExpression(node) && node.expression.getText(sf) === "routePatternFromParams") {
       return false;
     }
@@ -858,6 +883,10 @@ describe("buildHookGenPrompt — no prompt teaches a pathname-derived pattern or
     "usePageContext({ name: pathname, section: 'unknown' });",
     "usePageContext({ name: pathname.slice(1) || 'Home' });",
     "usePageContext({ name: 'X', breadcrumb: pathname.split('/') });",
+    "const router = useRouter(); f({ pattern: router.pathname });",
+    "import { useRouter } from 'next/navigation'; const router = useRouter(); f({ pattern: router.pathname });",
+    "import { useRouter } from 'next/router'; const router = useRouter(); f({ pattern: router.asPath });",
+    "import { useRouter } from 'next/router'; const router = useRouter(); f({ pattern: location.pathname });",
   ])("the gate catches %s", (code) => {
     expect(pathnameLeaks(code)).not.toEqual([]);
   });
@@ -868,6 +897,13 @@ describe("buildHookGenPrompt — no prompt teaches a pathname-derived pattern or
         `const pathname = usePathname();
          f({ pattern: routePatternFromParams(pathname, params, { matched: true }) });
          if (pathname === '/') g({ name: 'Home', section: 'main' });`,
+      ),
+    ).toEqual([]);
+    expect(
+      pathnameLeaks(
+        `import { useRouter } from 'next/router';
+         const router = useRouter();
+         f({ pattern: router.pathname });`,
       ),
     ).toEqual([]);
   });
@@ -917,5 +953,145 @@ describe("buildHookGenPrompt — web prompts teach only what the locked SDK expo
     expect(prompt).toContain("**`src/lib/ui-bridge/RouteAwareness.tsx`**");
     const example = prompt.slice(prompt.indexOf("## Output Format"));
     expect(example).not.toMatch(/^\s+useRouteAwareness,$/m);
+  });
+});
+
+/** The tsx fences of a prompt whose first line names `file`. */
+function fencesFor(prompt: string, file: string): string[] {
+  return (prompt.match(/```tsx\n[\s\S]*?```/g) ?? []).filter((f) =>
+    f.split("\n")[1].includes(file),
+  );
+}
+
+/**
+ * Detection reports every `next` dependency as `next_js`, whichever router the
+ * app uses, so the prompt must carry both recipes and the rule for choosing.
+ */
+describe("buildHookGenPrompt — Next.js teaches both routers", () => {
+  const prompt = buildHookGenPrompt({ framework: "next_js", project_path: "/x" }, [
+    "route-awareness",
+  ]);
+
+  it("the Pages Router recipe takes the template from next/router", () => {
+    const [recipe, ...rest] = fencesFor(prompt, "PagesRouteAwareness.tsx");
+    expect(rest).toEqual([]);
+    expect(recipe).toContain("import { useRouter } from 'next/router';");
+    expect(recipe).not.toContain("next/navigation");
+    expect(recipe).not.toMatch(/asPath|router\.query|useParams|usePathname/);
+    expect(recipe).toContain("const ERROR_PAGES = ['/404', '/500', '/_error'];");
+    expect(recipe).toContain("ERROR_PAGES.includes(router.pathname) ? null : router.pathname");
+    expect(recipe).toContain("patternSource: 'router'");
+    expect(recipe).toContain("{ unmatched }");
+  });
+
+  it("pages/404.tsx raises the signal and does not call the hook", () => {
+    const [notFound] = fencesFor(prompt, "pages/404.tsx");
+    expect(notFound).toContain("useMarkRouteUnmatched();");
+    expect(notFound).not.toMatch(/^\s*useRouteAwareness\(/m);
+  });
+
+  it("says how to choose, and what to do when both routers hold pages", () => {
+    expect(prompt).toContain("**Choose the recipe by where the page files live.**");
+    expect(prompt).toMatch(/If BOTH hold pages, output\s+both/);
+  });
+
+  it("says to omit the App Router pattern where a rewrite changes the path", () => {
+    expect(prompt).toMatch(
+      /`rewrites\(\)`[\s\S]{0,120}`middleware\.ts`[\s\S]{0,260}omit `pattern` and\s+`patternSource`/,
+    );
+  });
+});
+
+/** A hook call or import the prompt's own text teaches (the existing code is cut off). */
+function teachesRouteHook(prompt: string): boolean {
+  return (prompt.split("### Existing Code:")[0].match(/```[\s\S]*?```/g) ?? []).some((f) =>
+    f.replace(/\/\/[^\n]*/g, "").includes("useRouteAwareness"),
+  );
+}
+
+describe("buildHookRegenPrompt — the route hook never stays in UIBridgeHooks", () => {
+  const existing = "useRouteAwareness({ pattern: pathname });";
+
+  for (const framework of ["next_js", "react", "vue", "expo_router", "react_native"]) {
+    const analysis = { framework, project_path: "/x" };
+
+    it(`${framework}: without the category, removes the call and teaches no route code`, () => {
+      const regen = buildHookRegenPrompt(analysis, ["state-machine"], existing);
+      expect(regen).toContain(
+        "**Remove every `useRouteAwareness` call and its import from UIBridgeHooks.tsx**",
+      );
+      expect(regen).toContain("category is NOT selected: output no route file");
+      expect(regen).not.toContain("category IS selected");
+      expect(teachesRouteHook(regen)).toBe(false);
+      expect(regen).not.toContain("### useRouteAwareness(");
+      expect(regen).not.toContain("RouteAwareness.tsx");
+    });
+
+    it(`${framework}: with the category, removes the call and moves it to its own file`, () => {
+      const regen = buildHookRegenPrompt(analysis, ["route-awareness"], existing);
+      expect(regen).toContain(
+        "**Remove every `useRouteAwareness` call and its import from UIBridgeHooks.tsx**",
+      );
+      expect(regen).toContain("category IS selected: output the route file");
+      expect(regen).not.toContain("category is NOT selected");
+      // A framework with no recipe (vue) still gets the API reference entry.
+      expect(regen).toContain("### useRouteAwareness(info: RouteInfo");
+      expect(regen).toContain("src/lib/ui-bridge/RouteAwareness.tsx");
+    });
+  }
+});
+
+describe("buildHookGenPrompt — one home for the route hook", () => {
+  it.each(EVERY_FRAMEWORK)("%s: the UIBridgeHooks example does not hold it", (framework) => {
+    const prompt = buildHookGenPrompt({ framework, project_path: "/x" }, ALL_CATEGORIES);
+    const examples = fencesFor(prompt, "UIBridgeHooks.tsx");
+    expect(examples).toHaveLength(1);
+    expect(examples[0]).not.toMatch(/useRouteAwareness|expoRouterPattern/);
+    expect(prompt).toContain("- Never `useRouteAwareness()`");
+  });
+
+  it.each(["expo_router", "react_native"])("%s: names one file per router", (framework) => {
+    const prompt = buildHookGenPrompt({ framework, project_path: "/x" }, ["route-awareness"]);
+    const homes = (prompt.match(/```tsx\n[\s\S]*?```/g) ?? [])
+      .filter((f) => /^\s*useRouteAwareness\(/m.test(f))
+      .map((f) => f.split("\n")[1].match(/src\/\S+\.tsx/)?.[0]);
+    expect([...new Set(homes)].sort()).toEqual([
+      "src/lib/ui-bridge/Navigation.tsx",
+      "src/lib/ui-bridge/RouteAwareness.tsx",
+    ]);
+  });
+});
+
+describe("buildHookGenPrompt — the web output example follows the framework", () => {
+  const example = (framework: string): string =>
+    fencesFor(
+      buildHookGenPrompt({ framework, project_path: "/x" }, ALL_CATEGORIES),
+      "UIBridgeHooks.tsx",
+    )[0];
+
+  it("nextjs imports next/navigation, as a client component", () => {
+    expect(example("nextjs")).toContain("from 'next/navigation';");
+    expect(example("nextjs")).toContain("'use client';");
+  });
+
+  it("react imports react-router-dom", () => {
+    expect(example("react")).toContain("from 'react-router-dom';");
+  });
+
+  it.each(["react", "vue", "unknown"])("%s: nothing from Next.js anywhere", (framework) => {
+    expect(example(framework)).not.toMatch(/from 'next\/|'use client'/);
+    const prompt = buildHookGenPrompt({ framework, project_path: "/x" }, ALL_CATEGORIES);
+    expect(prompt).not.toMatch(/from 'next\//);
+  });
+});
+
+describe("buildHookGenPrompt — the PromptsScreen example imports what it uses", () => {
+  it("imports router from expo-router", () => {
+    const prompt = buildHookGenPrompt(EXPO_ANALYSIS, ["components"]);
+    const screen = (prompt.match(/```tsx\n[\s\S]*?```/g) ?? []).find((f) =>
+      f.includes("function PromptsScreen"),
+    );
+    expect(screen).toContain("router.push(");
+    expect(screen).toContain("import { router } from 'expo-router';");
   });
 });

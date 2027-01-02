@@ -88,18 +88,53 @@ transformed.
 `;
 
 /**
- * The hook API reference of a React Native prompt: ONLY what
- * `@qontinui/ui-bridge-native` exports (0.21.0, ui-bridge 4ac70d6d
- * `packages/ui-bridge-native/src/index.ts`), with the native types —
- * `useRouteAwareness`'s `unmatched` is a plain boolean there
- * (`src/react/useRouteAwareness.ts`), not the web `RouteUnmatchedSignal`.
+ * The `useRouteAwareness` entry of each API reference. Shown only when the
+ * route-awareness category is selected: a prompt that does not ask for the hook
+ * must not teach it, or a session patches an old call in place.
  */
-const RN_HOOK_API_REFERENCE = `
-## UI Bridge Native API Reference (\`@qontinui/ui-bridge-native\`)
+const WEB_ROUTE_API_REFERENCE = `
+### useRouteAwareness(info: RouteInfo, options?: { unmatched?: RouteUnmatchedSignal | null }): void
+Provides framework-router integration for the navigation tracker.
 
-Import every hook and component below from \`@qontinui/ui-bridge-native\`, and
-only from there. It does NOT export \`useUIState\`, \`useUITransition\`, \`useUIStateGroup\`, \`useKeyboardShortcuts\`, \`useUndoRedo\`, \`useUIAnnotation\`, \`usePageContext\`, \`routePatternFromParams\`, \`useRouteUnmatchedSignal\`, \`useMarkRouteUnmatched\` or \`RouteUnmatchedContext\` — those are web APIs.
+\`\`\`typescript
+interface RouteInfo {
+  pattern?: string | null;       // Route PATTERN (e.g., "/tasks/[id]"), never the URL path
+  patternSource?: 'router';      // Asserts \`pattern\` came from the router
+  params?: Record<string, string>;  // Extracted route parameters
+  queryParams?: Record<string, string>;  // Query parameters
+  routeStack?: string[];         // One cumulative route TEMPLATE per depth; omit it on the web
+}
+\`\`\`
 
+**\`pattern\` is never the pathname.** A concrete path such as \`/search/<what the
+user typed>\` carries user input, and the runner's journey ledger stores
+\`pattern\` ONLY when \`patternSource: 'router'\` asserts it came from the router.
+Derive it with \`routePatternFromParams(pathname, params, { matched })\` from
+\`@qontinui/ui-bridge/react\`: it puts every param value back in its \`[name]\`
+slot and returns \`null\` when the route is unmatched (\`matched: false\`, e.g. a
+404) or a value cannot be substituted. Pass the router's params RAW — never
+pre-join a catch-all array. The helper, \`patternSource\` and the not-found
+signal below first shipped in \`@qontinui/ui-bridge\` 0.28.0. If the installed
+version is older, upgrade it; if you cannot, OMIT \`pattern\` (and
+\`patternSource\`) entirely. Never fall back to the pathname.
+
+**\`routeStack\` holds templates, never paths.** No web helper derives one, so
+leave it out: a stack built from the pathname, or from each match's
+\`pathname\`, leaks the same user input \`pattern\` must not carry.
+
+**A 404 needs the not-found signal.** On a 404 the router's params are \`{}\`,
+so \`routePatternFromParams(pathname, {}, { matched: true })\` returns the
+CONCRETE path. A layout cannot know it is rendering a 404, so the SDK's
+provider-owned signal does it: the layout creates
+\`const unmatched = useRouteUnmatchedSignal()\`, provides it through
+\`<RouteUnmatchedContext.Provider value={unmatched}>\`, and passes it to its ONE
+call, \`useRouteAwareness(info, { unmatched })\`; the not-found boundary calls
+\`useMarkRouteUnmatched()\` and never calls \`useRouteAwareness\` itself. While
+it is mounted the hook reports \`pattern: null\`.
+
+`;
+
+const RN_ROUTE_API_REFERENCE = `
 ### useRouteAwareness(info: RouteInfo, options?: { unmatched?: boolean }): void
 Reports the router's route TEMPLATE as the snapshot's \`page.route\`. Cleared
 when the component unmounts; a no-op outside \`UIBridgeNativeProvider\`.
@@ -120,7 +155,23 @@ Derive \`pattern\` with \`expoRouterPattern(useSegments())\` (Expo Router) or
 leak a concrete path. Pass \`{ unmatched: isExpoRouterUnmatched(segments) }\`:
 while it is true the hook reports \`pattern: null\` and drops \`params\`.
 
-### useUIElement(options): { ref, onLayout, bridgeProps, registered, getState, getIdentifier, ... }
+`;
+
+/**
+ * The hook API reference of a React Native prompt: ONLY what
+ * `@qontinui/ui-bridge-native` exports (0.21.0, ui-bridge 4ac70d6d
+ * `packages/ui-bridge-native/src/index.ts`), with the native types —
+ * `useRouteAwareness`'s `unmatched` is a plain boolean there
+ * (`src/react/useRouteAwareness.ts`), not the web `RouteUnmatchedSignal`.
+ */
+const rnHookApiReferenceWith = (ROUTE_API_SLOT: string): string =>
+  `
+## UI Bridge Native API Reference (\`@qontinui/ui-bridge-native\`)
+
+Import every hook and component below from \`@qontinui/ui-bridge-native\`, and
+only from there. It does NOT export \`useUIState\`, \`useUITransition\`, \`useUIStateGroup\`, \`useKeyboardShortcuts\`, \`useUndoRedo\`, \`useUIAnnotation\`, \`usePageContext\`, \`routePatternFromParams\`, \`useRouteUnmatchedSignal\`, \`useMarkRouteUnmatched\` or \`RouteUnmatchedContext\` — those are web APIs.
+
+${ROUTE_API_SLOT}### useUIElement(options): { ref, onLayout, bridgeProps, registered, getState, getIdentifier, ... }
 Registers one interactive element. Spread \`bridgeProps\` onto the host
 component together with \`ref\` and \`onLayout\`. The options type is a union
 over \`type\`: for \`'button'\` and \`'pressable'\`, \`handlers.onPress\` is
@@ -207,56 +258,20 @@ interface DeclaredUndoState {
 `.trim();
 
 /** The hook API reference for a web (`false`) or React Native (`true`) prompt. */
-function hookApiReference(isRN: boolean): string {
+function hookApiReference(isRN: boolean, withRoute: boolean): string {
   return isRN
-    ? RN_HOOK_API_REFERENCE
-    : hookApiReferenceWith(PAGE_CONTEXT_API_REFERENCE.trimStart());
+    ? rnHookApiReferenceWith(withRoute ? RN_ROUTE_API_REFERENCE.trimStart() : "")
+    : hookApiReferenceWith(
+        withRoute ? WEB_ROUTE_API_REFERENCE.trimStart() : "",
+        PAGE_CONTEXT_API_REFERENCE.trimStart(),
+      );
 }
 
-const hookApiReferenceWith = (PAGE_CONTEXT_API_SLOT: string): string =>
+const hookApiReferenceWith = (ROUTE_API_SLOT: string, PAGE_CONTEXT_API_SLOT: string): string =>
   `
 ## UI Bridge Hook API Reference
 
-### useRouteAwareness(info: RouteInfo, options?: { unmatched?: RouteUnmatchedSignal | null }): void
-Provides framework-router integration for the navigation tracker.
-
-\`\`\`typescript
-interface RouteInfo {
-  pattern?: string | null;       // Route PATTERN (e.g., "/tasks/[id]"), never the URL path
-  patternSource?: 'router';      // Asserts \`pattern\` came from the router
-  params?: Record<string, string>;  // Extracted route parameters
-  queryParams?: Record<string, string>;  // Query parameters
-  routeStack?: string[];         // One cumulative route TEMPLATE per depth; omit it on the web
-}
-\`\`\`
-
-**\`pattern\` is never the pathname.** A concrete path such as \`/search/<what the
-user typed>\` carries user input, and the runner's journey ledger stores
-\`pattern\` ONLY when \`patternSource: 'router'\` asserts it came from the router.
-Derive it with \`routePatternFromParams(pathname, params, { matched })\` from
-\`@qontinui/ui-bridge/react\`: it puts every param value back in its \`[name]\`
-slot and returns \`null\` when the route is unmatched (\`matched: false\`, e.g. a
-404) or a value cannot be substituted. Pass the router's params RAW — never
-pre-join a catch-all array. The helper, \`patternSource\` and the not-found
-signal below first shipped in \`@qontinui/ui-bridge\` 0.28.0. If the installed
-version is older, upgrade it; if you cannot, OMIT \`pattern\` (and
-\`patternSource\`) entirely. Never fall back to the pathname.
-
-**\`routeStack\` holds templates, never paths.** No web helper derives one, so
-leave it out: a stack built from the pathname, or from each match's
-\`pathname\`, leaks the same user input \`pattern\` must not carry.
-
-**A 404 needs the not-found signal.** On a 404 the router's params are \`{}\`,
-so \`routePatternFromParams(pathname, {}, { matched: true })\` returns the
-CONCRETE path. A layout cannot know it is rendering a 404, so the SDK's
-provider-owned signal does it: the layout creates
-\`const unmatched = useRouteUnmatchedSignal()\`, provides it through
-\`<RouteUnmatchedContext.Provider value={unmatched}>\`, and passes it to its ONE
-call, \`useRouteAwareness(info, { unmatched })\`; the not-found boundary calls
-\`useMarkRouteUnmatched()\` and never calls \`useRouteAwareness\` itself. While
-it is mounted the hook reports \`pattern: null\`.
-
-${PAGE_CONTEXT_API_SLOT}### useUIState(options: UseUIStateOptions): UseUIStateReturn
+${ROUTE_API_SLOT}${PAGE_CONTEXT_API_SLOT}### useUIState(options: UseUIStateOptions): UseUIStateReturn
 Registers a UI state with UI Bridge for state management.
 
 \`\`\`typescript
@@ -393,11 +408,32 @@ interface IntentParam {
 // Framework-specific guidance
 // =============================================================================
 
-const NEXTJS_GUIDANCE = `
-### Next.js App Router Integration
+/**
+ * The Next.js route recipes, one per router. Project detection reports
+ * `next_js` for both, so the prompt carries both and says how to choose.
+ *
+ * Read from next 16.5.3: the App Router's `usePathname()` is the browser URL
+ * (`client/components/app-router.js`) while `useParams()` comes from the matched
+ * tree, hence `routePatternFromParams` and the rewrite rule. The Pages Router's
+ * `router.pathname` is the page's FILE route: `__NEXT_DATA__.page` on load
+ * (`client/index.js`), then `resolveDynamicRoute` / `resolveRewrites`, and a URL
+ * no page matches is a full page load, never a state
+ * (`shared/lib/router/router.js`). On a 404 it reads `/404` or `/_error`, but
+ * after a client transition to a `notFound: true` page it keeps that page's
+ * route, which is why `pages/404.tsx` must still raise the signal.
+ */
+const NEXTJS_ROUTE_AWARENESS = `
+**Choose the recipe by where the page files live.** Page files under \`app/\` or
+\`src/app/\`: the App Router recipe. Page files under \`pages/\` or \`src/pages/\`
+(other than \`pages/api/\`): the Pages Router recipe. If BOTH hold pages, output
+both, each for its own router and mounted only there. The two are never on screen
+together, because moving between the routers is a full page load. An unmatched URL
+then renders \`app/not-found.tsx\`, but mark \`pages/404.tsx\` too: a page that
+returns \`notFound: true\` can still render it.
 
-For route awareness, mount ONE component in the root layout, and mark the
-not-found page:
+#### App Router recipe
+
+Mount ONE component in the root layout, and mark the not-found page:
 \`\`\`tsx
 // src/lib/ui-bridge/RouteAwareness.tsx — mounted once, in the root layout
 'use client';
@@ -453,7 +489,77 @@ Without \`not-found.tsx\` marking the signal, a 404 reports its concrete path
 as a router pattern. Never write \`pattern: pathname\` — the pathname is user
 input, not a pattern.
 
-For page context, map each known route to a FIXED semantic name:
+**Rewrites: omit the pattern.** If \`rewrites()\` in \`next.config\`, or a rewrite in
+\`middleware.ts\` / \`proxy.ts\`, maps one page URL onto another page, then
+\`usePathname()\` is the URL in the browser while \`useParams()\` belongs to the
+destination route. They cannot be combined, so omit \`pattern\` and
+\`patternSource\` from this call. Rewrites of API or external URLs do not matter.
+
+#### Pages Router recipe
+
+Do NOT use \`next/navigation\` here: under \`pages/\` its \`useParams()\` is
+\`null\` until the router is ready, so a first report would carry the concrete
+path. Use \`useRouter\` from \`next/router\`. Despite its name, its
+\`router.pathname\` is not the URL: it is the page's file route
+(\`/search/[term]\`), on the first render and after a rewrite too. Never use
+\`router.asPath\` or \`router.query\`, which hold the values the user typed.
+
+\`\`\`tsx
+// src/lib/ui-bridge/PagesRouteAwareness.tsx — mounted once, in pages/_app.tsx
+import { useRouter } from 'next/router';
+import {
+  RouteUnmatchedContext,
+  useRouteAwareness,
+  useRouteUnmatchedSignal,
+} from '@qontinui/ui-bridge/react';
+
+// What router.pathname reads on Next's own error pages: no route of the app.
+const ERROR_PAGES = ['/404', '/500', '/_error'];
+
+export function PagesRouteAwareness({ children }: { children: React.ReactNode }) {
+  const router = useRouter();
+  const unmatched = useRouteUnmatchedSignal();
+
+  useRouteAwareness(
+    {
+      // Already the template: no routePatternFromParams here.
+      pattern: ERROR_PAGES.includes(router.pathname) ? null : router.pathname,
+      patternSource: 'router',
+    },
+    { unmatched },
+  );
+
+  return (
+    <RouteUnmatchedContext.Provider value={unmatched}>{children}</RouteUnmatchedContext.Provider>
+  );
+}
+\`\`\`
+
+\`\`\`tsx
+// pages/404.tsx — REQUIRED. Do NOT call useRouteAwareness here.
+import { useMarkRouteUnmatched } from '@qontinui/ui-bridge/react';
+
+export default function NotFoundPage() {
+  useMarkRouteUnmatched();
+  return <p>Not found</p>;
+}
+\`\`\`
+
+In \`pages/_app.tsx\`, render \`<PagesRouteAwareness>\` inside the UIBridgeProvider,
+around \`<Component {...pageProps} />\`, and change nothing else. If the app already
+has a \`pages/404.tsx\`, keep its content and add only the \`useMarkRouteUnmatched()\`
+call: after a client transition to a page that returns \`notFound: true\`, the
+router still reads that page's route, so only the signal reports the 404. If the
+app has no \`pages/404.tsx\` but renders its 404s from a custom \`pages/_error.tsx\`,
+do not add one; there, when \`statusCode\` is 404, render a small component that
+calls \`useMarkRouteUnmatched()\`.
+`.trim();
+
+const nextjsGuidance = (withRoute: boolean): string =>
+  `
+### Next.js Integration
+
+${withRoute ? `${NEXTJS_ROUTE_AWARENESS}\n\n#### Page context and placement\n\n` : ""}For page context, map each known route to a FIXED semantic name:
 \`\`\`tsx
 const pathname = usePathname();
 
@@ -469,16 +575,18 @@ const pageInfo = useMemo(() => {
 usePageContext(pageInfo);
 \`\`\`
 
-**Important:** The UIBridgeHooks component must be a \`'use client'\` component placed inside the UIBridgeProvider in the root layout. It renders \`null\`, so it cannot provide the not-found signal: \`useRouteAwareness\` is called ONLY in \`RouteAwareness\`, never in UIBridgeHooks too.
+\`usePathname()\` works under both routers, but under \`pages/\` it is \`null\` until
+the path of a dynamic page is known: return the \`'Unknown'\` entry for \`null\`.
+
+**Important:** The UIBridgeHooks component must be a \`'use client'\` component placed inside the UIBridgeProvider, in the root layout (App Router) or in \`pages/_app.tsx\` (Pages Router). It renders \`null\`, so it cannot provide the not-found signal: it must never call \`useRouteAwareness\`.
 `.trim();
 
-const REACT_ROUTER_GUIDANCE = `
-### React Router Integration
-
+const REACT_ROUTER_ROUTE_AWARENESS = `
 For route awareness, host the hook in a layout route's element (so
 \`useParams()\` returns the matched route's params) and give the router a
 \`path="*"\` route:
 \`\`\`tsx
+// src/lib/ui-bridge/RouteAwareness.tsx — the element of ONE pathless layout route around all others
 import { useLocation, useParams, Outlet } from 'react-router-dom';
 import {
   RouteUnmatchedContext,
@@ -488,7 +596,7 @@ import {
   useRouteUnmatchedSignal,
 } from '@qontinui/ui-bridge/react';
 
-function AppLayout() {
+export function RouteAwareness() {
   const location = useLocation();
   const params = useParams();
   const unmatched = useRouteUnmatchedSignal();
@@ -510,7 +618,7 @@ function AppLayout() {
 }
 
 // The element of the REQUIRED \`path="*"\` route, below the provider.
-function NoMatch() {
+export function NoMatch() {
   useMarkRouteUnmatched();
   return <p>Not found</p>;
 }
@@ -528,8 +636,13 @@ Never write \`pattern: location.pathname\`, a match's \`pathname\`, or a
 \`routeStack\` mapped from them — all are the URL the user is on, not a pattern.
 Call \`useRouteAwareness\` ONLY in the layout: UIBridgeHooks renders \`null\` and
 cannot provide the signal, so it must not call the hook too.
+`.trim();
 
-For page context, map each known route to a FIXED semantic name:
+const reactRouterGuidance = (withRoute: boolean): string =>
+  `
+### React Router Integration
+
+${withRoute ? `${REACT_ROUTER_ROUTE_AWARENESS}\n\n` : ""}For page context, map each known route to a FIXED semantic name:
 \`\`\`tsx
 const location = useLocation();
 
@@ -556,7 +669,8 @@ usePageContext(pageInfo);
  */
 const EXPO_ROUTE_AWARENESS = `
 \`\`\`tsx
-// app/_layout.tsx — mount <RouteAwareness /> once, inside UIBridgeNativeProvider
+// src/lib/ui-bridge/RouteAwareness.tsx — render <RouteAwareness /> once in
+// app/_layout.tsx, inside UIBridgeNativeProvider
 import { useSegments } from 'expo-router';
 import {
   expoRouterPattern,
@@ -565,7 +679,7 @@ import {
   useRouteAwareness,
 } from '@qontinui/ui-bridge-native';
 
-function RouteAwareness() {
+export function RouteAwareness() {
   const segments = useSegments(); // the FILE route: ["runner", "[id]"], never "42"
   useRouteAwareness(
     {
@@ -601,7 +715,8 @@ hand-building a pattern or importing it from elsewhere.
  */
 const REACT_NAVIGATION_ROUTE_AWARENESS = `
 \`\`\`tsx
-// Replaces the app's NavigationContainer; render it inside UIBridgeNativeProvider
+// src/lib/ui-bridge/Navigation.tsx — replaces the app's NavigationContainer;
+// render it inside UIBridgeNativeProvider
 import { useState } from 'react';
 import type { ReactNode } from 'react';
 import { NavigationContainer, useNavigationContainerRef } from '@react-navigation/native';
@@ -654,16 +769,8 @@ identity. Generate no page-context call, and import nothing from
 \`@qontinui/ui-bridge/react\` (the DOM barrel).
 `.trim();
 
-const RN_EXPO_GUIDANCE = `
-### React Native + Expo Router Integration
-
-This is a React Native / Expo Router project. **DOM APIs are not available** —
-no \`document\`, no \`window.addEventListener\`, no \`getBoundingClientRect\`.
-Element measurement is asynchronous via \`measureInWindow\`. The native SDK
-(\`@qontinui/ui-bridge-native\`) handles measurement for you through the
-\`bridgeProps\` object returned by \`useUIElement\`; the integrator just spreads
-it onto the host component along with \`ref\` and \`onLayout\`.
-
+/** Both native route recipes, each with the ONE file its hook lives in. */
+const RN_ROUTE_AWARENESS = `
 For route awareness, use the app's own native router (NOT \`react-router-dom\`,
 NOT \`next/navigation\`). Use exactly ONE of the two recipes below.
 
@@ -674,8 +781,20 @@ ${EXPO_ROUTE_AWARENESS}
 **React Navigation without Expo Router** (the app renders a \`NavigationContainer\`):
 
 ${REACT_NAVIGATION_ROUTE_AWARENESS}
+`.trim();
 
-${RN_NO_PAGE_CONTEXT}
+const rnExpoGuidance = (withRoute: boolean): string =>
+  `
+### React Native + Expo Router Integration
+
+This is a React Native / Expo Router project. **DOM APIs are not available** —
+no \`document\`, no \`window.addEventListener\`, no \`getBoundingClientRect\`.
+Element measurement is asynchronous via \`measureInWindow\`. The native SDK
+(\`@qontinui/ui-bridge-native\`) handles measurement for you through the
+\`bridgeProps\` object returned by \`useUIElement\`; the integrator just spreads
+it onto the host component along with \`ref\` and \`onLayout\`.
+
+${withRoute ? `${RN_ROUTE_AWARENESS}\n\n` : ""}${RN_NO_PAGE_CONTEXT}
 
 **Modal-presentation \`Stack.Screen\`s are still pages** — their route template
 identifies them, exactly as for normal screens.
@@ -702,7 +821,7 @@ Look for:
 - Query parameter usage
 - The app's not-found handling (\`not-found.tsx\`, a \`path="*"\` route, an \`errorElement\`)
 
-Generate: A single \`useRouteAwareness(info, { unmatched })\` call in a component that wraps the routed content, with \`pattern\` from \`routePatternFromParams(pathname, params, { matched: true })\`, \`patternSource: 'router'\`, and \`unmatched\` from \`useRouteUnmatchedSignal()\`; and a \`useMarkRouteUnmatched()\` call in the not-found component. Never report the pathname itself as \`pattern\` or in \`routeStack\`.
+Generate: A single \`useRouteAwareness(info, { unmatched })\` call in a component that wraps the routed content, with \`pattern\` from \`routePatternFromParams(pathname, params, { matched: true })\`, \`patternSource: 'router'\`, and \`unmatched\` from \`useRouteUnmatchedSignal()\`; and a \`useMarkRouteUnmatched()\` call in the not-found component. Where the integration section above has a recipe for this app's router, follow that recipe instead. Never report the pathname itself as \`pattern\` or in \`routeStack\`.
 `.trim(),
 
   "page-context": `
@@ -856,9 +975,9 @@ Look for:
 - \`<Stack.Screen>\` and \`<Tabs.Screen>\` declarations
 - Existing usage of \`usePathname\`, \`useSegments\`, \`useLocalSearchParams\`
 
-Generate: A single \`useRouteAwareness()\` call in a top-level component
-(typically \`app/_layout.tsx\`, inside \`UIBridgeNativeProvider\`) that
-provides the full route info from \`expo-router\` hooks.
+Generate: A single \`useRouteAwareness()\` call, in
+\`src/lib/ui-bridge/RouteAwareness.tsx\`, rendered once in \`app/_layout.tsx\`
+inside \`UIBridgeNativeProvider\`. UIBridgeHooks must not call the hook too.
 
 ${EXPO_ROUTE_AWARENESS}
 
@@ -1031,6 +1150,7 @@ drive the screen with one HTTP call instead of fighting per-button IDs.
 
 \`\`\`tsx
 import { useState } from 'react';
+import { router } from 'expo-router'; // React Navigation: use the app's navigation ref
 import { useUIComponent } from '@qontinui/ui-bridge-native';
 
 function PromptsScreen() {
@@ -1151,7 +1271,37 @@ declares for that peer.
 // Output format instructions
 // =============================================================================
 
-const OUTPUT_FORMAT = `
+/** The web frameworks whose router the prompt knows. */
+type WebRouter = "nextjs" | "react-router" | "other";
+
+/** The output example's first lines: only what this framework actually has. */
+const WEB_EXAMPLE_IMPORTS: Record<WebRouter, string> = {
+  nextjs: `'use client';
+
+import { useMemo } from 'react';
+import { usePathname } from 'next/navigation';`,
+  "react-router": `import { useMemo } from 'react';
+import { useLocation } from 'react-router-dom';`,
+  other: `import { useMemo } from 'react';
+// Import the current-route hook of the router this app uses, if it has one.`,
+};
+
+const WEB_ROUTE_FILES: Record<WebRouter, string> = {
+  nextjs:
+    "**`src/lib/ui-bridge/RouteAwareness.tsx`** (App Router) and/or **`src/lib/ui-bridge/PagesRouteAwareness.tsx`** (Pages Router) — the ONE component per router that calls `useRouteAwareness()`. Also output that router's not-found file (`app/not-found.tsx`, `pages/404.tsx`), with its `useMarkRouteUnmatched()` call.",
+  "react-router":
+    '**`src/lib/ui-bridge/RouteAwareness.tsx`** — the layout route element, the ONE component that calls `useRouteAwareness()` and provides `RouteUnmatchedContext`. Also output the `path="*"` element, with its `useMarkRouteUnmatched()` call.',
+  other:
+    "**`src/lib/ui-bridge/RouteAwareness.tsx`** — the ONE component that calls `useRouteAwareness()`. It wraps the routed content, because it provides `RouteUnmatchedContext` to the not-found component. Also output the not-found file, with its `useMarkRouteUnmatched()` call.",
+};
+
+/** Number the file rules, so an omitted one leaves no gap. */
+function numbered(items: string[]): string {
+  return items.map((item, i) => `${i + 1}. ${item}`).join("\n\n");
+}
+
+const outputFormat = (router: WebRouter, withRoute: boolean): string =>
+  `
 ## Output Format
 
 **CRITICAL: Do NOT use file-writing tools (Write, Edit, etc.) to create or modify files.
@@ -1163,10 +1313,7 @@ Output each generated file as a fenced code block with \`// FILE: <relative-path
 Example:
 \`\`\`tsx
 // FILE: src/lib/ui-bridge/UIBridgeHooks.tsx
-'use client';
-
-import { useMemo } from 'react';
-import { usePathname } from 'next/navigation';
+${WEB_EXAMPLE_IMPORTS[router]}
 import {
   usePageContext,
   useUIState,
@@ -1194,24 +1341,25 @@ output as text in the format above.
 
 ### File Structure Rules
 
-1. **\`src/lib/ui-bridge/UIBridgeHooks.tsx\`** — Single \`'use client'\` component containing all global hooks:
+${numbered([
+  `**\`src/lib/ui-bridge/UIBridgeHooks.tsx\`** — Single ${router === "nextjs" ? "`'use client'` " : ""}component containing all global hooks:
    - \`usePageContext()\` with a FIXED name/section per known route, \`'Unknown'\` for the rest
    - \`useUIState()\` calls for each detected UI state
    - \`useUITransition()\` calls connecting states
    - \`useUIStateGroup()\` for tab groups and related state sets
    - \`useKeyboardShortcuts()\` with discovered shortcuts
    - \`useUndoRedo()\` wired to the app's state management (if applicable)
-   - Renders \`null\` — placed inside the UIBridgeProvider tree
-
-2. **\`src/lib/ui-bridge/RouteAwareness.tsx\`** — (only if the route-awareness category is selected) the ONE component that calls \`useRouteAwareness()\`. It wraps the routed content, because it provides \`RouteUnmatchedContext\` to the not-found component. Also output the not-found file, with its \`useMarkRouteUnmatched()\` call.
-
-3. **\`src/lib/ui-bridge/intents.ts\`** — Intent definitions (only if intents category selected)
-
-4. Per-component files only when \`useUIComponent()\` or \`useUIAnnotation()\` must be colocated with a specific component.
+   - Never \`useRouteAwareness()\`
+   - Renders \`null\` — placed inside the UIBridgeProvider tree`,
+  ...(withRoute ? [WEB_ROUTE_FILES[router]] : []),
+  "**`src/lib/ui-bridge/intents.ts`** — Intent definitions (only if intents category selected)",
+  "Per-component files only when `useUIComponent()` or `useUIAnnotation()` must be colocated with a specific component.",
+])}
 `.trim();
 
 /** The output format for a React Native / Expo prompt: native imports, no page context. */
-const RN_OUTPUT_FORMAT = `
+const rnOutputFormat = (withRoute: boolean): string =>
+  `
 ## Output Format
 
 **CRITICAL: Do NOT use file-writing tools (Write, Edit, etc.) to create or modify files.
@@ -1223,13 +1371,7 @@ Output each generated file as a fenced code block with \`// FILE: <relative-path
 Example:
 \`\`\`tsx
 // FILE: src/lib/ui-bridge/UIBridgeHooks.tsx
-import { useSegments } from 'expo-router';
-import {
-  expoRouterPattern,
-  expoRouterRouteStack,
-  isExpoRouterUnmatched,
-  useRouteAwareness,
-} from '@qontinui/ui-bridge-native';
+import { useUIComponent } from '@qontinui/ui-bridge-native';
 
 export function UIBridgeHooks() {
   // ... hook calls here
@@ -1253,13 +1395,18 @@ output as text in the format above.
 
 ### File Structure Rules
 
-1. **\`src/lib/ui-bridge/UIBridgeHooks.tsx\`** — Single component containing the global hooks:
-   - \`useRouteAwareness()\` with the Expo Router helpers (the route template is the screen's identity; there is no page context on React Native). In a React Navigation app the hook lives in the \`Navigation\` component that renders \`NavigationContainer\` instead, and not here too
-   - Renders \`null\` — placed inside the UIBridgeNativeProvider tree
-
-2. **\`src/lib/ui-bridge/intents.ts\`** — Intent definitions (only if intents category selected)
-
-3. Per-component files only where \`useUIElement()\` or \`useUIComponent()\` must be colocated with a specific component.
+${numbered([
+  `**\`src/lib/ui-bridge/UIBridgeHooks.tsx\`** — Single component containing the app-wide \`useUIComponent()\` calls and undo declaration, if there are any:
+   - Never \`useRouteAwareness()\`
+   - Renders \`null\` — placed inside the UIBridgeNativeProvider tree`,
+  ...(withRoute
+    ? [
+        "**`src/lib/ui-bridge/RouteAwareness.tsx`** (Expo Router) or **`src/lib/ui-bridge/Navigation.tsx`** (React Navigation) — the ONE component that calls `useRouteAwareness()`. The route template is the screen's identity; there is no page context on React Native.",
+      ]
+    : []),
+  "**`src/lib/ui-bridge/intents.ts`** — Intent definitions (only if intents category selected)",
+  "Per-component files only where `useUIElement()` or `useUIComponent()` must be colocated with a specific component.",
+])}
 
 **Import only what \`@qontinui/ui-bridge-native\` exports.** It does NOT export
 \`useUIState\`, \`useUITransition\`, \`useUIStateGroup\`, \`useKeyboardShortcuts\`,
@@ -1404,6 +1551,16 @@ export interface ProjectAnalysisForHooks {
 }
 
 /**
+ * The router family of a web framework key. Separators and case are ignored,
+ * so `next_js` (what detection sends), `nextjs` and `next.js` all match.
+ */
+function webRouter(framework: string): WebRouter {
+  const normalized = framework.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (normalized === "nextjs" || normalized === "next") return "nextjs";
+  return normalized === "react" ? "react-router" : "other";
+}
+
+/**
  * Build the AI prompt for generating UI Bridge hooks from scratch.
  */
 export function buildHookGenPrompt(
@@ -1412,6 +1569,8 @@ export function buildHookGenPrompt(
 ): string {
   const lines: string[] = [];
   const isRN = isReactNativeFramework(analysis.framework);
+  const withRoute = categories.includes("route-awareness");
+  const router = webRouter(analysis.framework);
 
   lines.push("# UI Bridge Hook Generation");
   lines.push("");
@@ -1438,18 +1597,18 @@ export function buildHookGenPrompt(
   // RN / Expo Router gets a dedicated branch with native imports and
   // measurement guidance; web frameworks fall through to the existing
   // Next.js / React Router blocks.
-  const fw = analysis.framework.toLowerCase();
+  // The route recipes are included only with the route-awareness category.
   if (isRN) {
-    lines.push(RN_EXPO_GUIDANCE);
-  } else if (fw === "nextjs" || fw === "next_js") {
-    lines.push(NEXTJS_GUIDANCE);
-  } else if (fw === "react") {
-    lines.push(REACT_ROUTER_GUIDANCE);
+    lines.push(rnExpoGuidance(withRoute));
+  } else if (router === "nextjs") {
+    lines.push(nextjsGuidance(withRoute));
+  } else if (router === "react-router") {
+    lines.push(reactRouterGuidance(withRoute));
   }
   lines.push("");
 
   // Hook API reference
-  lines.push(hookApiReference(isRN));
+  lines.push(hookApiReference(isRN, withRoute));
   lines.push("");
 
   // Category-specific instructions (only for selected categories).
@@ -1464,7 +1623,7 @@ export function buildHookGenPrompt(
   }
 
   // Output format
-  lines.push(isRN ? RN_OUTPUT_FORMAT : OUTPUT_FORMAT);
+  lines.push(isRN ? rnOutputFormat(withRoute) : outputFormat(router, withRoute));
   lines.push("");
 
   // Quality rules
@@ -1502,12 +1661,24 @@ generation. The system will apply the changes for you.**
 3. **NEVER reduce detail** — if an existing hook has detailed configuration, your replacement must be at least as detailed
 4. **Preserve working code** — if something works correctly, don't change it unnecessarily
 5. **Add hooks for new features** — if new routes, modals, or components have been added, include them
-6. **Replace every value taken from the pathname** — this rule overrides rules 3 and 4. A route \`pattern\`,
-   a \`routeStack\` entry or a page name built from the concrete URL path leaks user input, even when it
-   "works". Replace it with the router-derived form this prompt teaches, or remove it.
+6. **Replace every value taken from the pathname** — this rule overrides rules 3 and 4. A page name, section
+   or breadcrumb built from the concrete URL path leaks user input, even when it "works". Replace it with a
+   FIXED name per known route and \`'Unknown'\` for the rest, or remove it.
+7. **Remove every \`useRouteAwareness\` call and its import from UIBridgeHooks.tsx** — whatever it passes, and
+   even if it looks correct. This rule overrides rules 3 and 4. Never patch the call in place:
+   ${
+     isReactNativeFramework(analysis.framework)
+       ? "the hook has its own file, and a second call only races it."
+       : "UIBridgeHooks renders `null`, so it cannot provide the not-found signal, and without it a 404 reports its concrete path."
+   }
+   ${
+     categories.includes("route-awareness")
+       ? "The Route Awareness category IS selected: output the route file and the not-found handling its recipe above names, in this same response."
+       : "The Route Awareness category is NOT selected: output no route file and no not-found file, and leave any that already exist as they are. If you removed a call, say in your response that regenerating with the Route Awareness category restores route reporting."
+   }
 ${
   isReactNativeFramework(analysis.framework)
-    ? `7. **Remove every page-context hook from the existing code** — its import and every call.
+    ? `8. **Remove every page-context hook from the existing code** — its import and every call.
    \`@qontinui/ui-bridge-native\` does NOT export \`usePageContext\`, and a native snapshot
    carries route info only, so it never belongs in a React Native app. Remove every
    import from the DOM barrel \`@qontinui/ui-bridge/react\` too.
