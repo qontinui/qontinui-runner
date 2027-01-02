@@ -13366,7 +13366,7 @@ mod drain_tests {
         let probe = DrainProbe::spawn_with(
             200,
             vec![Fixed {
-                path: "/coord/work-units/wu-drain/register-gate".into(),
+                path: "/coord/work-units/wu-bootstrap/register-gate".into(),
                 status: 404,
                 body: r#"{"error":"work_unit_not_found"}"#,
             }],
@@ -13374,7 +13374,7 @@ mod drain_tests {
         .await;
         let (coord, _dir) = coord_at(&probe.base);
         let payload = json!({
-            "work_unit_slug": "wu-drain",
+            "work_unit_slug": "wu-bootstrap",
             "predicate": {"kind": "manual"},
             "work_unit_upsert": {"title": "t"},
         });
@@ -13410,7 +13410,7 @@ mod drain_tests {
         let app = axum::Router::new()
             .route("/coord/work-units/upsert", post(move || give(upsert)))
             .route(
-                "/coord/work-units/wu-drain/register-gate",
+                "/coord/work-units/wu-bootstrap/register-gate",
                 post(move || {
                     let first = registrations.fetch_add(1, Ordering::SeqCst) == 0;
                     async move {
@@ -13430,7 +13430,7 @@ mod drain_tests {
         });
         let (coord, _dir) = coord_at(&base);
         let payload = json!({
-            "work_unit_slug": "wu-drain",
+            "work_unit_slug": "wu-bootstrap",
             "predicate": {"kind": "manual"},
             "work_unit_upsert": {"title": "t"},
         });
