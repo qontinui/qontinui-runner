@@ -8,10 +8,9 @@
  * "advanced" disclosure. Landing there again would both miss the goal and
  * strand the user on a page their navigation no longer lists.
  *
- * That asymmetry cuts both ways, and it is why moving the default from
- * `terminal` to `projects` is safe: a fresh install has nothing persisted and
- * gets Projects, while an existing one keeps whatever it had — `terminal`
- * included, since it is still a visible nav item and so resolves to itself.
+ * The same holds for `projects`, the landing tab until the Terminal took its
+ * place: nearly every install has it stored, so it is migrated to `terminal`.
+ * Any other stored tab still reopens.
  *
  * These tests pin the rule that closes it, and — just as importantly — its
  * limits: a page that is simply not a navigation item must NOT be bounced, or the
@@ -49,20 +48,14 @@ describe("resolveLandingTab", () => {
     expect(resolveLandingTab("a-tab-that-never-existed", NEITHER)).toBe(DEFAULT_TAB_ID);
   });
 
-  it("lands a fresh install on Projects but leaves an existing one on its tab", () => {
-    // The two halves of the DEFAULT_TAB_ID change, pinned against the literal
-    // ids rather than the constant — a test written in terms of
-    // `DEFAULT_TAB_ID` alone passes no matter what the constant is set to, and
-    // would not have caught the change flipping the wrong way.
-    //
-    // Nothing persisted (or nothing recognisable) -> Projects.
-    expect(resolveLandingTab(null, NEITHER)).toBe("projects");
-    expect(resolveLandingTab("a-tab-that-never-existed", NEITHER)).toBe("projects");
+  it("lands a fresh install and a stored `projects` on the Terminal, and keeps other tabs", () => {
+    // Pinned against the literal ids rather than the constant: a test written in
+    // terms of `DEFAULT_TAB_ID` alone passes no matter what it is set to.
+    expect(resolveLandingTab(null, NEITHER)).toBe("terminal");
+    expect(resolveLandingTab("a-tab-that-never-existed", NEITHER)).toBe("terminal");
 
-    // Every install that has ever opened a tab has one persisted, and
-    // `terminal` is still a visible nav item in every disclosure state, so it
-    // resolves to itself and the landing tab does NOT move underneath anyone.
     for (const ctx of [NEITHER, ADVANCED, VISUAL]) {
+      expect(resolveLandingTab("projects", ctx)).toBe("terminal");
       expect(resolveLandingTab("terminal", ctx)).toBe("terminal");
       expect(resolveLandingTab("settings", ctx)).toBe("settings");
     }

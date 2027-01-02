@@ -93,12 +93,11 @@ describe("R1: every MainTabId has a renderer", () => {
 });
 
 describe("the landing tab", () => {
-  it("is Projects", () => {
-    // A cold start answers "what am I building and what state is it in" before
-    // it asks the user for a directory. It must also not land on the Home
-    // prompt page, which composes a verification-agentic loop workflow and
-    // lives behind the "advanced" disclosure.
-    expect(DEFAULT_TAB_ID).toBe("projects");
+  it("is the Terminal", () => {
+    // Where the work happens; the setup leaves it open in the chosen project. It
+    // must not be the Home prompt page, which composes a verification-agentic
+    // loop workflow and lives behind the "advanced" disclosure.
+    expect(DEFAULT_TAB_ID).toBe("terminal");
     expect(isValidTabId(DEFAULT_TAB_ID)).toBe(true);
   });
 
@@ -115,11 +114,8 @@ describe("the landing tab", () => {
     // switch uses — distinguishes the two by returning null only for genuinely
     // unknown ids.
     //
-    // No live alias currently targets the landing tab (`run-plan` -> `terminal`
-    // did while `terminal` was the default; that coincidence lapsed when the
-    // default became `projects`). So assert the property directly rather than
-    // through whichever alias happens to collide: a real alias resolves to its
-    // own target, and only an unknown id is null.
+    // `run-plan` -> `terminal` is such an alias: it resolves to its own target,
+    // and only an unknown id is null.
     expect(migrateTabId("run-plan")).toBe("terminal");
     expect(resolveExternalTabId("run-plan")).toBe("terminal");
     expect(resolveExternalTabId(DEFAULT_TAB_ID)).toBe(DEFAULT_TAB_ID);

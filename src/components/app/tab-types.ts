@@ -217,34 +217,22 @@ const VALID_TAB_IDS: MainTabId[] = [
  * The tab the runner opens on when nothing else decides it: a cold start with
  * no persisted `activeTab`, or a persisted value that no longer names a page.
  *
- * Projects, not the Terminal. This SUPERSEDES the previous Terminal-first
- * argument, which was right about the Home prompt (it composes a
- * verification-agentic LOOP WORKFLOW and lives behind the "Show advanced
- * automation features" disclosure, so landing a fresh install there would
- * strand the user on a page their own navigation does not list) but wrong about
- * what a first-run user is ready for. The Terminal is still where the work
- * happens — most sessions are Claude Code / shell sessions run from it — but it
- * opens on a directory the user has to already know. Projects answers the prior
- * question: what am I building, and what state is each one in. That is the
- * question someone has before they have a path, so it is what a cold start
- * should show.
+ * The Terminal: that is where the work happens, and the setup leaves it open in
+ * the first project chosen there, so a new user does not have to know a folder
+ * to start. Without a project it opens on an empty page, with the saved projects
+ * behind the arrow beside "+".
  *
- * Changing this constant is safe for existing installs, and that is a property
- * of `resolveLandingTab` (`landing-tab.ts:102`) rather than a hope:
- * `DEFAULT_TAB_ID` is consulted ONLY when nothing is persisted or the persisted
- * tab is unreachable — the fallthroughs are `landing-tab.ts:113`/`:119` for a
- * gated-or-invisible nav id, and the two in `migrateTabId` below (its `!stored`
- * guard and its final return) for an absent/unknown stored value. Every install
- * that has ever opened a tab has one persisted, and `terminal` stays reachable
- * and visible, so it keeps resolving to itself. Only a fresh install lands on
- * Projects.
+ * Changing this constant leaves existing installs on the tab they stored:
+ * `resolveLandingTab` consults it only when nothing is stored, when the stored
+ * value names no page, or when the page is hidden by the current disclosures.
+ * A stored `projects` is moved here by `LEGACY_TAB_MIGRATIONS` below.
  *
  * Every fallback in the app routes through this constant rather than
  * hard-coding a tab id, so the landing page is one edit — the previous spread
  * of literal `?? "prompt-home"` defaults across App.tsx, the UI Bridge event
  * hooks and the navigation is exactly how a default drifts out of sync.
  */
-export const DEFAULT_TAB_ID: MainTabId = "projects";
+export const DEFAULT_TAB_ID: MainTabId = "terminal";
 
 /**
  * Human-readable labels for every `MainTabId`. Authoritative source for the
@@ -506,6 +494,8 @@ const LEGACY_TAB_MIGRATIONS: Record<string, MainTabId> = {
   "live-page-generator": "unified-workflow-builder",
   "spec-discovery": "unified-workflow-builder",
   "page-sweep": "unified-workflow-builder",
+  // The app used to open on Projects, so nearly every install has it stored.
+  projects: "terminal",
   "run-plan": "terminal",
   logs: "run-recap",
   "run-dashboard": "run-recap",
