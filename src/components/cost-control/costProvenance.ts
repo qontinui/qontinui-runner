@@ -83,3 +83,15 @@ export function describeCostFigure(p: CostProvenance | undefined | null): string
   const provenance = describeCostProvenance(p);
   return provenance ? `${LIST_PRICE_EQUIVALENT} · ${provenance}` : LIST_PRICE_EQUIVALENT;
 }
+
+/** The provenance of a figure, or a chart, made of several groups of rows. */
+export function sumCostProvenance(groups: { cost_provenance: CostProvenance }[]): CostProvenance {
+  return groups.reduce<CostProvenance>(
+    (sum, { cost_provenance: p }) => ({
+      reported_rows: sum.reported_rows + p.reported_rows,
+      estimated_rows: sum.estimated_rows + p.estimated_rows,
+      unknown_rows: sum.unknown_rows + p.unknown_rows,
+    }),
+    { reported_rows: 0, estimated_rows: 0, unknown_rows: 0 },
+  );
+}

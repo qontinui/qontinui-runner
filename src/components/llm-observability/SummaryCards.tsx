@@ -9,15 +9,11 @@ import { DollarSign, Hash, Phone, TrendingUp } from "lucide-react";
 import { useUIElement } from "@qontinui/ui-bridge";
 import { MetricCard } from "../performance-dashboard/MetricCard";
 import type { TokenUsageSummary } from "./types";
-import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
+import { describeUnpricedCalls, formatCostUsd } from "@/lib/cost-format";
+import { describeCostFigure } from "../cost-control/costProvenance";
 
 interface SummaryCardsProps {
   summary: TokenUsageSummary;
-}
-
-/** Format cents as dollars: $X.XX */
-function formatCost(cents: number): string {
-  return `$${(cents / 100).toFixed(2)}`;
 }
 
 /** Format large token counts with K/M suffixes */
@@ -32,6 +28,15 @@ function formatTokenCount(count: number): string {
 }
 
 export function SummaryCards({ summary }: SummaryCardsProps) {
+  const costLabel = describeCostFigure(summary.cost_provenance);
+  const totalCostSubtitle = [
+    describeUnpricedCalls(summary.unpriced_calls),
+    "recorded calls",
+    costLabel,
+    `${summary.unique_providers} provider${summary.unique_providers !== 1 ? "s" : ""}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const totalTokens = summary.total_input_tokens + summary.total_output_tokens;
 
   const { ref: totalCostRef } = useUIElement({
@@ -60,8 +65,8 @@ export function SummaryCards({ summary }: SummaryCardsProps) {
       <div ref={totalCostRef}>
         <MetricCard
           title="Total Cost"
-          value={formatCost(summary.total_cost_cents)}
-          subtitle={`${LIST_PRICE_EQUIVALENT} · ${summary.unique_providers} provider${summary.unique_providers !== 1 ? "s" : ""}`}
+          value={formatCostUsd(summary.total_cost_usd)}
+          subtitle={totalCostSubtitle}
           icon={DollarSign}
         />
       </div>
@@ -84,11 +89,11 @@ export function SummaryCards({ summary }: SummaryCardsProps) {
       <div ref={avgCostPerCallRef}>
         <MetricCard
           title="Avg Cost/Call"
-          value={formatCost(summary.avg_cost_per_call_cents)}
+          value={formatCostUsd(summary.avg_cost_per_call_usd)}
           subtitle={
             summary.avg_duration_ms != null
-              ? `${LIST_PRICE_EQUIVALENT} · ~${Math.round(summary.avg_duration_ms)}ms avg`
-              : LIST_PRICE_EQUIVALENT
+              ? `${costLabel} · ~${Math.round(summary.avg_duration_ms)}ms avg`
+              : costLabel
           }
           icon={TrendingUp}
         />

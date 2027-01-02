@@ -7,7 +7,7 @@
  */
 
 import type { ReactElement } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 
 vi.mock("@qontinui/ui-bridge", async (original) => ({
@@ -17,39 +17,34 @@ vi.mock("@qontinui/ui-bridge", async (original) => ({
 }));
 
 const tokens = { total_input_tokens: 10, total_output_tokens: 5, call_count: 1 };
-const cost = { ...tokens, total_cost_cents: 125 };
-
-const queryRow = {
-  task_run_id: "run-1",
-  target_page_url: "/p",
-  total_cost_cents: 125,
-  avg_cost_per_call_cents: 125,
-  cost_per_interaction_cents: 125,
-  successful_interactions: 1,
-  call_count: 1,
+const allReported = { reported_rows: 1, estimated_rows: 0, unknown_rows: 0 };
+const cost = {
+  ...tokens,
+  total_cost_usd: 1.25,
+  unpriced_calls: 0,
+  cost_provenance: allReported,
 };
-vi.mock("@tanstack/react-query", async (original) => ({
-  ...(await original<object>()),
-  useQuery: () => ({ data: [queryRow], isLoading: false }),
-}));
-vi.mock("../../hooks/useCostTrends", () => ({
-  useCostTrends: () => ({
-    data: [
-      {
-        date: "2026-01-01",
-        cost: 1.25,
-        calls: 1,
-        inputTokens: 1,
-        outputTokens: 1,
-        movingAvg: null,
-      },
-    ],
-    stats: { totalSpend: 1.25, avgDailyCost: 1.25, trendDirection: "flat" },
+/** No call of known cost. */
+const unpriced = {
+  ...tokens,
+  total_cost_usd: null,
+  unpriced_calls: 1,
+  cost_provenance: { ...allReported, reported_rows: 0, unknown_rows: 1 },
+};
+/** Four calls of $0.0042 and one of unknown cost. */
+const partly = { ...cost, call_count: 5, total_cost_usd: 0.0168, unpriced_calls: 1 };
+
+const trendRows = vi.fn<() => DailyCostRow[]>();
+vi.mock("../../hooks/useCostTrends", async (original) => {
+  const { buildCostTrends } = await original<typeof import("../../hooks/useCostTrends")>();
+  const useCostTrends = () => ({
+    ...buildCostTrends(trendRows()),
     loading: false,
     error: null,
     refetch: () => {},
-  }),
-}));
+  });
+  return { useCostTrends };
+});
 vi.mock("@/hooks/usePromptVersions", () => ({
   usePromptVersion: () => ({
     data: {
@@ -75,21 +70,20 @@ import { CostByModelChart } from "./CostByModelChart";
 import { CostByPhaseChart } from "./CostByPhaseChart";
 import { CostByTargetAppChart } from "./CostByTargetAppChart";
 import { CostOverTimeChart } from "./CostOverTimeChart";
-import { CostPerInteractionChart } from "./CostPerInteractionChart";
 import { CostTrendChart } from "./CostTrendChart";
-import { PageComplexityTable } from "./PageComplexityTable";
 import { SummaryCards } from "./SummaryCards";
 import { TaskRunCostTable } from "./TaskRunCostTable";
+import { sortTaskRuns } from "./taskRunSort";
+import type { DailyCostRow, TaskRunCostRow } from "./types";
 
 const noop = () => {};
 
 const summary = {
-  ...tokens,
-  total_cost_cents: 125,
+  ...cost,
   total_calls: 1,
   unique_models: 1,
   unique_providers: 1,
-  avg_cost_per_call_cents: 125,
+  avg_cost_per_call_usd: 1.25,
   avg_duration_ms: null,
 };
 
@@ -146,8 +140,6 @@ const surfaces: [string, ReactElement, number, string | null][] = [
   ],
   ["CostOverTimeChart", <CostOverTimeChart data={[{ ...cost, date: "2026-01-01" }]} />, 1, null],
   ["CostTrendChart", <CostTrendChart />, 1, "$1.25"],
-  ["CostPerInteractionChart", <CostPerInteractionChart />, 1, null],
-  ["PageComplexityTable", <PageComplexityTable />, 1, "$1.25"],
   [
     "TaskRunCostTable",
     <TaskRunCostTable data={[{ ...cost, task_run_id: "run-1", started_at: "2026-01-01" }]} />,
@@ -214,6 +206,8 @@ const surfaces: [string, ReactElement, number, string | null][] = [
   ["ProjectCard", projectCard(1.25), 1, "$1.25"],
 ];
 
+beforeEach(() => trendRows.mockReturnValue([{ ...cost, date: "2026-01-01" }]));
+
 describe("AI cost surfaces are labelled", () => {
   it.each(surfaces)("%s", (_name, element, count, figure) => {
     const html = renderToStaticMarkup(element);
@@ -225,5 +219,60 @@ describe("AI cost surfaces are labelled", () => {
     const html = renderToStaticMarkup(projectCard(undefined));
     expect(html).not.toContain("$");
     expect(html).not.toContain(LIST_PRICE_EQUIVALENT);
+  });
+});
+
+describe("LLM observability says what is not known", () => {
+  const text = (element: ReactElement) => renderToStaticMarkup(element).replace(/<[^>]+>/g, "|");
+
+  it("SummaryCards: an unknown total is not zero", () => {
+    const html = text(
+      <SummaryCards summary={{ ...summary, ...unpriced, avg_cost_per_call_usd: null }} />,
+    );
+    expect(html.split("|unknown|")).toHaveLength(3);
+    expect(html).toContain("|1 call of unknown cost · recorded calls · ");
+    expect(html).toContain("provenance unknown");
+    expect(html).not.toContain("$");
+  });
+
+  it("SummaryCards: a sub-cent total is not zero, and says what it leaves out", () => {
+    const html = text(
+      <SummaryCards
+        summary={{ ...summary, ...partly, total_calls: 5, avg_cost_per_call_usd: 0.0042 }}
+      />,
+    );
+    expect(html).toContain("|$0.02|");
+    expect(html).toContain("|$0.0042|");
+    expect(html).toContain("|1 call of unknown cost · recorded calls · ");
+    expect(html).toContain(`${LIST_PRICE_EQUIVALENT} · reported`);
+  });
+
+  it("TaskRunCostTable: shows unknown costs and sorts them last in both directions", () => {
+    const rows: TaskRunCostRow[] = [
+      { ...unpriced, task_run_id: "unknown-run", started_at: "2026-01-01" },
+      { ...partly, task_run_id: "partly-run", started_at: "2026-01-01" },
+      { ...cost, task_run_id: "dear-run", started_at: "2026-01-01" },
+    ];
+    const html = text(<TaskRunCostTable data={rows} />);
+    expect(html).toContain("|unknown|");
+    expect(html).toContain("|$0.02, 1 call of unknown cost|");
+    expect(html.match(/(unknown|partly|dear)-run/g)).toEqual([
+      "dear-run",
+      "partly-run",
+      "unknown-run",
+    ]);
+    expect(sortTaskRuns(rows, "cost", "asc").map((r) => r.task_run_id)).toEqual([
+      "partly-run",
+      "dear-run",
+      "unknown-run",
+    ]);
+  });
+
+  it("CostTrendChart: unknown stats, then a partly priced total", () => {
+    trendRows.mockReturnValue([{ ...unpriced, date: "2026-01-01" }]);
+    expect(text(<CostTrendChart />).match(/unknown/g)?.length).toBeGreaterThanOrEqual(3);
+    expect(text(<CostTrendChart />)).not.toContain("$");
+    trendRows.mockReturnValue([{ ...partly, date: "2026-01-01" }]);
+    expect(text(<CostTrendChart />)).toContain("$0.02, 1 call of unknown cost");
   });
 });

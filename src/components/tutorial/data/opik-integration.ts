@@ -103,7 +103,7 @@ These metrics update based on the selected time range and can be filtered by mod
 - Hover over any data point to see the exact cost and call count for that day
 
 This helps you catch cost regressions early — for example, if a prompt change doubles token usage.`,
-      details: `The chart data comes from the \`CostTrendResponse\` schema, which includes an array of \`{ date, cost, calls }\` objects. The frontend \`useCostTrends\` hook fetches this from \`/llm-analytics/cost-trends\` with start/end date parameters. The 7-day moving average is calculated client-side for responsive filtering.`,
+      details: `The frontend \`useCostTrends\` hook fetches the last 30 days from the runner's \`/analytics/token-usage/daily\` endpoint. The 7-day moving average is calculated client-side over the days of known cost.`,
       tips: ["A sudden spike in the trend line often indicates a prompt regression or retry loop"],
       targetElement: {
         selector: '[data-tutorial-id="llm-cost-trend-chart"]',

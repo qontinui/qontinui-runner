@@ -17,6 +17,7 @@ import { CircuitBreakerStatus } from "./CircuitBreakerStatus";
 import { AnomalyFeed } from "./AnomalyFeed";
 import { BudgetWarningBanner } from "./BudgetWarningBanner";
 import { CostRecommendations } from "./CostRecommendations";
+import { formatCostUsd } from "@/lib/cost-format";
 import { LIST_PRICE_EQUIVALENT, describeCostFigure } from "./costProvenance";
 
 /** Source id → label used in the error banner. */
@@ -24,12 +25,6 @@ const SOURCE_LABELS: Record<string, string> = {
   "cost-dashboard": "Cost dashboard",
   budget: "Active budget",
 };
-
-/** Format USD: $X.XXXX for small, $X.XX for larger */
-function formatCost(usd: number): string {
-  if (usd < 0.01) return `$${usd.toFixed(4)}`;
-  return `$${usd.toFixed(2)}`;
-}
 
 /** Format token counts with K/M suffixes */
 function formatTokenCount(count: number): string {
@@ -161,7 +156,7 @@ export default function CostControlPanel() {
       <div data-tutorial-id="cc-summary-cards" className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <MetricCard
           title="Total Cost"
-          value={dashboard ? formatCost(dashboard.total_cost_usd) : "$0.00"}
+          value={formatCostUsd(dashboard?.total_cost_usd)}
           subtitle={totalCostSubtitle}
           icon={DollarSign}
         />
@@ -178,7 +173,7 @@ export default function CostControlPanel() {
         />
         <MetricCard
           title="Cache Savings"
-          value={dashboard ? formatCost(dashboard.cache_savings_usd) : "$0.00"}
+          value={formatCostUsd(dashboard?.cache_savings_usd)}
           subtitle={`Estimated savings · ${LIST_PRICE_EQUIVALENT}`}
           variant="success"
         />

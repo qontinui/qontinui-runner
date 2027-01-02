@@ -221,7 +221,7 @@ export default function LlmObservabilityDashboard() {
           </div>
         </div>
 
-        {/* Cost Trend (fetches its own data from the web backend) */}
+        {/* Cost Trend (fetches its own 30 days from the runner's HTTP API) */}
         <div ref={costTrendRef}>
           <CostTrendChart />
         </div>

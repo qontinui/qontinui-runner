@@ -6,6 +6,7 @@
  */
 
 import type { ActiveBudgetStatus } from "./types";
+import { formatCostUsd } from "@/lib/cost-format";
 import { LIST_PRICE_EQUIVALENT } from "./costProvenance";
 
 interface BudgetGaugeProps {
@@ -24,11 +25,6 @@ function getStrokeColor(fraction: number): string {
   if (used >= 0.8) return "#ef4444";
   if (used >= 0.6) return "#eab308";
   return "#22c55e";
-}
-
-function formatCost(usd: number): string {
-  if (usd < 0.01) return `$${usd.toFixed(4)}`;
-  return `$${usd.toFixed(2)}`;
 }
 
 export function BudgetGauge({ budget }: BudgetGaugeProps) {
@@ -74,7 +70,7 @@ export function BudgetGauge({ budget }: BudgetGaugeProps) {
       </div>
       <div className="text-center">
         <p className="text-sm font-medium">
-          {formatCost(budget.total_cost_usd)} / {formatCost(budget.max_cost_usd)}
+          {formatCostUsd(budget.total_cost_usd)} / {formatCostUsd(budget.max_cost_usd)}
         </p>
         <p className="text-[10px] text-muted-foreground">{LIST_PRICE_EQUIVALENT}</p>
         <p className="text-xs text-muted-foreground">

@@ -7,7 +7,8 @@
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from "recharts";
 import { Globe } from "lucide-react";
 import type { TargetAppCostRow } from "./types";
-import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
+import { formatCostUsd, formatCostWithUnpriced } from "@/lib/cost-format";
+import { describeCostFigure, sumCostProvenance } from "../cost-control/costProvenance";
 
 interface CostByTargetAppChartProps {
   data: TargetAppCostRow[];
@@ -15,7 +16,9 @@ interface CostByTargetAppChartProps {
 
 interface ChartData {
   app: string;
-  cost: number;
+  /** `null` when unknown, which draws no mark. */
+  cost: number | null;
+  unpricedCalls: number;
   calls: number;
   inputTokens: number;
   outputTokens: number;
@@ -35,7 +38,7 @@ function CustomTooltip({
       <div className="bg-popover border border-border rounded-lg p-3 shadow-lg">
         <p className="font-semibold text-sm">{d.app}</p>
         <div className="text-xs text-muted-foreground mt-1 space-y-1">
-          <p>Cost: ${d.cost.toFixed(2)}</p>
+          <p>Cost: {formatCostWithUnpriced(d.cost, d.unpricedCalls)}</p>
           <p>Calls: {d.calls.toLocaleString()}</p>
           <p>Input tokens: {d.inputTokens.toLocaleString()}</p>
           <p>Output tokens: {d.outputTokens.toLocaleString()}</p>
@@ -51,13 +54,14 @@ export function CostByTargetAppChart({ data }: CostByTargetAppChartProps) {
   const chartData: ChartData[] = data
     .map((row) => ({
       app: row.target_app,
-      cost: row.total_cost_cents / 100,
+      cost: row.total_cost_usd,
+      unpricedCalls: row.unpriced_calls,
       calls: row.call_count,
       inputTokens: row.total_input_tokens,
       outputTokens: row.total_output_tokens,
       avgDuration: row.avg_duration_ms ?? null,
     }))
-    .sort((a, b) => b.cost - a.cost);
+    .sort((a, b) => (b.cost ?? -1) - (a.cost ?? -1));
 
   if (chartData.length === 0) {
     return (
@@ -83,7 +87,9 @@ export function CostByTargetAppChart({ data }: CostByTargetAppChartProps) {
         Cost by Target App
       </h3>
 
-      <p className="text-xs text-muted-foreground mb-2">Costs: {LIST_PRICE_EQUIVALENT}</p>
+      <p className="text-xs text-muted-foreground mb-2">
+        Costs: {describeCostFigure(sumCostProvenance(data))}
+      </p>
 
       <div className="h-64">
         <ResponsiveContainer width="100%" height="100%">
@@ -91,7 +97,7 @@ export function CostByTargetAppChart({ data }: CostByTargetAppChartProps) {
             <XAxis
               type="number"
               tick={{ fontSize: 11, fill: "hsl(var(--muted-foreground))" }}
-              tickFormatter={(value) => `$${value.toFixed(2)}`}
+              tickFormatter={(value: number) => formatCostUsd(value)}
             />
             <YAxis
               type="category"

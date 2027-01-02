@@ -6,15 +6,14 @@
 
 import { useState, useMemo } from "react";
 import { ListChecks, ArrowUpDown } from "lucide-react";
+import { sortTaskRuns, type SortDir, type SortField } from "./taskRunSort";
 import type { TaskRunCostRow } from "./types";
-import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
+import { formatCostWithUnpriced } from "@/lib/cost-format";
+import { describeCostFigure, sumCostProvenance } from "../cost-control/costProvenance";
 
 interface TaskRunCostTableProps {
   data: TaskRunCostRow[];
 }
-
-type SortField = "cost" | "calls" | "started_at";
-type SortDir = "asc" | "desc";
 
 const SortButton = ({
   field,
@@ -36,11 +35,6 @@ const SortButton = ({
     {sortField === field && <ArrowUpDown className="w-3 h-3" />}
   </button>
 );
-
-/** Format cents as dollars */
-function formatCost(cents: number): string {
-  return `$${(cents / 100).toFixed(2)}`;
-}
 
 /** Format token counts compactly */
 function formatTokens(count: number): string {
@@ -74,23 +68,10 @@ export function TaskRunCostTable({ data }: TaskRunCostTableProps) {
   const [sortField, setSortField] = useState<SortField>("cost");
   const [sortDir, setSortDir] = useState<SortDir>("desc");
 
-  const sortedData = useMemo(() => {
-    return [...data].sort((a, b) => {
-      let cmp = 0;
-      switch (sortField) {
-        case "cost":
-          cmp = a.total_cost_cents - b.total_cost_cents;
-          break;
-        case "calls":
-          cmp = a.call_count - b.call_count;
-          break;
-        case "started_at":
-          cmp = a.started_at.localeCompare(b.started_at);
-          break;
-      }
-      return sortDir === "asc" ? cmp : -cmp;
-    });
-  }, [data, sortField, sortDir]);
+  const sortedData = useMemo(
+    () => sortTaskRuns(data, sortField, sortDir),
+    [data, sortField, sortDir],
+  );
 
   const handleSort = (field: SortField) => {
     if (sortField === field) {
@@ -126,7 +107,9 @@ export function TaskRunCostTable({ data }: TaskRunCostTableProps) {
         </span>
       </h3>
 
-      <p className="text-xs text-muted-foreground mb-2">Costs: {LIST_PRICE_EQUIVALENT}</p>
+      <p className="text-xs text-muted-foreground mb-2">
+        Costs: {describeCostFigure(sumCostProvenance(data))}
+      </p>
 
       <div className="overflow-x-auto">
         <table className="w-full text-sm">
@@ -159,7 +142,9 @@ export function TaskRunCostTable({ data }: TaskRunCostTableProps) {
                     {truncateId(row.task_run_id)}
                   </span>
                 </td>
-                <td className="py-2 text-right font-medium">{formatCost(row.total_cost_cents)}</td>
+                <td className="py-2 text-right font-medium">
+                  {formatCostWithUnpriced(row.total_cost_usd, row.unpriced_calls)}
+                </td>
                 <td className="py-2 text-right text-muted-foreground">
                   {formatTokens(row.total_input_tokens)}
                 </td>

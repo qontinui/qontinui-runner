@@ -6,6 +6,7 @@
 
 import { List } from "lucide-react";
 import type { CostUpdateEvent } from "./types";
+import { formatCostUsd } from "@/lib/cost-format";
 import { LIST_PRICE_EQUIVALENT } from "./costProvenance";
 
 interface CostFeedTableProps {
@@ -18,11 +19,6 @@ function formatTime(timestamp: number): string {
   } catch {
     return String(timestamp);
   }
-}
-
-function formatCost(usd: number): string {
-  if (usd < 0.01) return `$${usd.toFixed(4)}`;
-  return `$${usd.toFixed(2)}`;
 }
 
 function formatTokenCount(count: string | number): string {
@@ -93,9 +89,11 @@ export function CostFeedTable({ events }: CostFeedTableProps) {
                   <td className="py-1.5 px-2 text-right text-muted-foreground">
                     {formatTokenCount(evt.input_tokens)}/{formatTokenCount(evt.output_tokens)}
                   </td>
-                  <td className="py-1.5 px-2 text-right font-mono">{formatCost(evt.cost_usd)}</td>
                   <td className="py-1.5 px-2 text-right font-mono">
-                    {formatCost(evt.cumulative_cost_usd)}
+                    {formatCostUsd(evt.cost_usd)}
+                  </td>
+                  <td className="py-1.5 px-2 text-right font-mono">
+                    {formatCostUsd(evt.cumulative_cost_usd)}
                   </td>
                   <td className="py-1.5 px-2 text-right text-muted-foreground">
                     {formatCacheRate(evt.cache_hit_rate)}
