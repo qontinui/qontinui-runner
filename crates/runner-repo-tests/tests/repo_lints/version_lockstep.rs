@@ -40,6 +40,14 @@
 //! Sibling workspace members (`crates/*`, `src-tauri/clorinde`) carry their own
 //! independent versions and are intentionally out of scope — only the shipped
 //! app's version is in lockstep.
+//!
+//! # The updater's version binding
+//!
+//! `the_updater_requires_a_signed_version` pins one more line of
+//! `tauri.conf.json`: `plugins.updater.requireSignedVersion` must be `true`.
+//! With it absent or `false` the updater accepts a signature that names no
+//! version, so an old signed installer can be announced as a newer release.
+//! `updater_version_binding.rs` tests the behaviour; this names the line.
 
 use crate::common;
 
@@ -160,4 +168,45 @@ fn the_four_version_sites_agree() {
         );
         panic!("{report}");
     }
+}
+
+/// Whether a parsed `tauri.conf.json` makes the updater refuse a signature
+/// that names no version. The plugin's default is `false`, so absent counts as
+/// off.
+fn requires_signed_version(tauri_conf: &serde_json::Value) -> bool {
+    tauri_conf
+        .pointer("/plugins/updater/requireSignedVersion")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+}
+
+#[test]
+fn the_updater_requires_a_signed_version() {
+    let path = repo_root().join("src-tauri").join("tauri.conf.json");
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let conf: serde_json::Value =
+        serde_json::from_str(&text).unwrap_or_else(|e| panic!("parse {}: {e}", path.display()));
+    assert!(
+        requires_signed_version(&conf),
+        "{} must set plugins.updater.requireSignedVersion to true. Without it the updater \
+         accepts a signature that names no version, so anyone who can publish a release can \
+         roll installed runners back to an older signed installer.",
+        path.display()
+    );
+}
+
+#[test]
+fn an_absent_or_false_signed_version_requirement_is_caught() {
+    for off in [
+        serde_json::json!({"plugins": {"updater": {"pubkey": "k"}}}),
+        serde_json::json!({"plugins": {"updater": {"requireSignedVersion": false}}}),
+        serde_json::json!({"plugins": {"updater": {"requireSignedVersion": "true"}}}),
+        serde_json::json!({}),
+    ] {
+        assert!(!requires_signed_version(&off), "read as on: {off}");
+    }
+    assert!(requires_signed_version(
+        &serde_json::json!({"plugins": {"updater": {"requireSignedVersion": true}}})
+    ));
 }

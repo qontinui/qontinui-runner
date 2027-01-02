@@ -172,11 +172,57 @@ async fn check_for_updates_inner(
 /// * `app_handle` - Tauri application handle for updater access
 ///
 /// # Returns
-/// * `Ok(CommandResponse)` - Success message (note: app will restart on success)
+/// * `Ok(CommandResponse)` - Success message (note: app will restart on success),
+///   or `success: false` with `status: "unverified"` when the update's signature
+///   is invalid or does not name its announced version and nothing was installed
 /// * `Err(String)` - Error if update installation fails
 #[tauri::command]
 pub async fn install_update(app_handle: AppHandle) -> Result<CommandResponse, String> {
     run_update_op(UpdateOp::Install, || install_update_inner(app_handle)).await
+}
+
+/// Why the updater refused a downloaded update: its signature is not valid for
+/// the shipped key, or it does not name the version the update endpoint
+/// announced (`requireSignedVersion` in `tauri.conf.json`). `None` for any
+/// other failure.
+///
+/// Only `install_update` can meet these: the plugin verifies after the
+/// download, and `check_for_updates` downloads nothing.
+fn unverified_update_reason(error: &tauri_plugin_updater::Error) -> Option<&'static str> {
+    use tauri_plugin_updater::Error;
+    match error {
+        Error::SignedVersionMismatch { .. } => Some("signed_version_mismatch"),
+        Error::MissingSignedVersion => Some("missing_signed_version"),
+        // `Base64` and `SignatureUtf8`: a signature that does not even decode.
+        Error::Minisign(_) | Error::Base64(_) | Error::SignatureUtf8(_) => {
+            Some("invalid_signature")
+        }
+        _ => None,
+    }
+}
+
+/// The answer to a failed download or install. A refused signature is a typed
+/// response with `status: "unverified"`, which the frontend
+/// (`src/lib/updateVerification.ts`) explains with a link; anything else stays
+/// an error string. `version` is the version that was downloaded.
+fn install_failure(
+    error: &tauri_plugin_updater::Error,
+    version: &str,
+) -> Result<CommandResponse, String> {
+    error!("Failed to install update: {}", error);
+    match unverified_update_reason(error) {
+        Some(reason) => Ok(CommandResponse {
+            success: false,
+            message: Some("This update could not be verified and was not installed".to_string()),
+            data: Some(serde_json::json!({
+                "installed": false,
+                "status": "unverified",
+                "reason": reason,
+                "version": version,
+            })),
+        }),
+        None => Err(format!("Failed to install update: {}", error)),
+    }
 }
 
 async fn install_update_inner(
@@ -211,10 +257,7 @@ async fn install_update_inner(
                                 })),
                             })
                         }
-                        Err(e) => {
-                            error!("Failed to install update: {}", e);
-                            Err(format!("Failed to install update: {}", e))
-                        }
+                        Err(e) => install_failure(&e, &update.version),
                     }
                 }
                 Ok(None) => {
@@ -375,5 +418,67 @@ pub(crate) mod egress_tests {
         assert!(
             src.contains("run_update_op(UpdateOp::Install, || install_update_inner(app_handle))")
         );
+    }
+}
+
+#[cfg(test)]
+mod install_failure_tests {
+    use super::*;
+    use tauri_plugin_updater::Error;
+
+    #[test]
+    fn a_refused_signature_is_a_typed_refusal() {
+        for (error, reason) in [
+            (
+                Error::SignedVersionMismatch {
+                    signed: "1.0.0".to_string(),
+                    announced: "9.9.9".to_string(),
+                },
+                "signed_version_mismatch",
+            ),
+            (Error::MissingSignedVersion, "missing_signed_version"),
+            (
+                Error::Minisign(minisign_verify::Error::InvalidSignature),
+                "invalid_signature",
+            ),
+            (
+                Error::Minisign(minisign_verify::Error::UnexpectedKeyId),
+                "invalid_signature",
+            ),
+            (
+                Error::SignatureUtf8("not a signature".to_string()),
+                "invalid_signature",
+            ),
+        ] {
+            let resp =
+                install_failure(&error, "9.9.9").expect("a refusal is typed, not an error string");
+            assert!(!resp.success);
+            assert_eq!(
+                resp.message.as_deref(),
+                Some("This update could not be verified and was not installed")
+            );
+            let data = resp.data.unwrap();
+            assert_eq!(data["installed"], false);
+            assert_eq!(data["status"], "unverified");
+            assert_eq!(data["reason"], reason);
+            assert_eq!(data["version"], "9.9.9");
+        }
+    }
+
+    #[test]
+    fn any_other_failure_keeps_its_own_text() {
+        let err = install_failure(&Error::Network("503".to_string()), "9.9.9").unwrap_err();
+        assert_eq!(err, "Failed to install update: `503`");
+    }
+
+    /// `install_update_inner`'s updater arm is compiled only without debug
+    /// assertions, so no debug test can run it.
+    #[test]
+    fn the_install_path_uses_the_classifier() {
+        let src = include_str!("system_ops.rs")
+            .split_once("mod install_failure_tests")
+            .unwrap()
+            .0;
+        assert!(src.contains("Err(e) => install_failure(&e, &update.version),"));
     }
 }

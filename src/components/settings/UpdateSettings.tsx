@@ -1,10 +1,16 @@
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Download, RefreshCw, CheckCircle, AlertCircle, Info } from "lucide-react";
+import { Download, RefreshCw, CheckCircle, AlertCircle, ExternalLink, Info } from "lucide-react";
 import { SectionHeader } from "./SectionHeader";
 import { getStatusColors } from "@/design-system";
 import type { LogFunction, UpdateInfo, UpdateStatus } from "./types";
 import { describeThrown } from "@/lib/utils";
+import {
+  isUpdateUnverified,
+  openUpdateUnverifiedHelp,
+  rememberRefusedUpdate,
+  UPDATE_UNVERIFIED_MESSAGE,
+} from "@/lib/updateVerification";
 import { isUpdateEgressOff, UPDATE_EGRESS_OFF_MESSAGE } from "./egressPrivacyHelpers";
 
 interface UpdateSettingsProps {
@@ -15,11 +21,13 @@ export function UpdateSettings({ onLog }: UpdateSettingsProps) {
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [status, setStatus] = useState<UpdateStatus>("idle");
   const [error, setError] = useState<string | null>(null);
+  const [unverified, setUnverified] = useState(false);
   const [lastChecked, setLastChecked] = useState<Date | null>(null);
 
   const checkForUpdates = async () => {
     setStatus("checking");
     setError(null);
+    setUnverified(false);
 
     try {
       const result = (await invoke("check_for_updates")) as {
@@ -67,6 +75,7 @@ export function UpdateSettings({ onLog }: UpdateSettingsProps) {
 
     setStatus("installing");
     setError(null);
+    setUnverified(false);
 
     try {
       onLog("info", "Downloading and installing update...");
@@ -79,6 +88,12 @@ export function UpdateSettings({ onLog }: UpdateSettingsProps) {
       if (isUpdateEgressOff(result.data)) {
         onLog("info", UPDATE_EGRESS_OFF_MESSAGE);
         setStatus("idle");
+      } else if (isUpdateUnverified(result.data)) {
+        rememberRefusedUpdate(result.data);
+        setError(UPDATE_UNVERIFIED_MESSAGE);
+        setUnverified(true);
+        setStatus("error");
+        onLog("error", UPDATE_UNVERIFIED_MESSAGE);
       } else if (result.success && result.data?.installed) {
         onLog("success", "Update installed. The application will restart.");
       } else if (result.data?.development) {
@@ -313,6 +328,15 @@ export function UpdateSettings({ onLog }: UpdateSettingsProps) {
             >
               {error}
             </div>
+            {unverified && (
+              <button
+                type="button"
+                onClick={() => void openUpdateUnverifiedHelp()}
+                className="mt-1 flex items-center gap-1 text-xs text-primary hover:underline"
+              >
+                What this means and what to do <ExternalLink className="w-3 h-3" />
+              </button>
+            )}
           </div>
         </div>
       )}
