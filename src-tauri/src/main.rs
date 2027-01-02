@@ -4458,15 +4458,15 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // transcript blocks into the SAME session outbox the drain
                 // loop reads. Gated on Settings.coord_sync_enabled (default
                 // on since plan 2026-09-22-transcript-sync-default-on-with-
-                // tenant-and-user-controls) inside `emit`; the AI-output
-                // persist sites reach it via Tauri state.
+                // tenant-and-user-controls) by the tailer below, which owns
+                // the few writer threads; the AI-output persist sites reach it
+                // through that one's `emit_block`.
                 let transcript_emitter =
                     std::sync::Arc::new(session::transcript_emitter::TranscriptEmitter::new(
                         registrar_outbox,
                         machine_id,
                         ai_coord_registrar.clone(),
                     ));
-                app.manage(transcript_emitter.clone());
 
                 // Session repository Phase 2 (plan 2026-08-26-claude-code-
                 // session-repository-in-qontinui-web) — the INTERACTIVE half

@@ -2861,9 +2861,15 @@ mod tests {
         let emitter = squash(include_str!("session/transcript_emitter.rs"));
         assert!(
             emitter.contains(&squash(
-                "transcript_sync_gate_session(crate::egress::SessionScope::from_lookup(self.registrar.recorded_tenant(session_key),))"
+                "transcript_sync_gate_session(crate::egress::SessionScope::from_lookup(to.tenant,))"
             )),
             "the emitter asks in the session's recorded tenant"
+        );
+        assert!(
+            tailer.contains(&squash(
+                "self.write_block(session_key, text, TranscriptEmitter::sync_open)"
+            )),
+            "a block the runner made passes through that gate"
         );
         let pusher = squash(include_str!("agent_pusher/mod.rs"));
         assert!(

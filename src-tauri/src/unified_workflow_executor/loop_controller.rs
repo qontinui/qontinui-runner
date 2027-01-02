@@ -1554,13 +1554,15 @@ impl LoopController {
                         // Coord session sync (opt-in, plan 2026-07-09):
                         // mirror the agentic iteration block (header +
                         // output) into the session outbox as a
-                        // transcript-stream chunk. Gated inside `emit`;
-                        // best-effort — can never fail the run.
-                        if let Some(emitter) = tauri::Manager::try_state::<
-                            Arc<crate::session::transcript_emitter::TranscriptEmitter>,
+                        // transcript-stream chunk. Gated inside `emit_block`.
+                        // An error never fails the run, but the run waits here
+                        // until the block is written.
+                        let tailer = tauri::Manager::try_state::<
+                            Arc<crate::session::session_transcript_tailer::SessionTranscriptTailer>,
                         >(&self.app_handle)
-                        {
-                            emitter.emit(&config.execution_id, &output_text);
+                        .map(|t| t.inner().clone());
+                        if let Some(tailer) = tailer {
+                            tailer.emit_block(&config.execution_id, output_text).await;
                         }
                     }
 
@@ -3394,12 +3396,14 @@ impl LoopController {
                     .await;
                 // Coord session sync (opt-in, plan 2026-07-09): mirror the
                 // completion-sweep block into the session outbox as a
-                // transcript-stream chunk. Gated inside `emit`; best-effort.
-                if let Some(emitter) = tauri::Manager::try_state::<
-                    Arc<crate::session::transcript_emitter::TranscriptEmitter>,
+                // transcript-stream chunk. Gated inside `emit_block`. An error
+                // never fails the run, but the run waits for the write.
+                let tailer = tauri::Manager::try_state::<
+                    Arc<crate::session::session_transcript_tailer::SessionTranscriptTailer>,
                 >(&self.app_handle)
-                {
-                    emitter.emit(&config.execution_id, &output_text);
+                .map(|t| t.inner().clone());
+                if let Some(tailer) = tailer {
+                    tailer.emit_block(&config.execution_id, output_text).await;
                 }
             }
 

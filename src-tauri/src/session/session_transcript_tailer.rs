@@ -7,7 +7,7 @@
 //! over every Claude Code JSONL under every discovered config dir, and already
 //! reads each append line-by-line off a byte cursor. This module is the second
 //! consumer of that same read: it takes the bytes the watcher just consumed and
-//! hands them to [`TranscriptEmitter::emit`] under the pane's
+//! hands them to [`TranscriptEmitter::emit_to`] under the pane's
 //! `claude_code_session_id`, so an operator's interactive tab reaches coord's
 //! `stream='transcript'` lane the same way a workflow run already does.
 //!
@@ -1447,8 +1447,7 @@ impl SessionTranscriptTailer {
     }
 
     /// [`Self::on_appended`] with Gate 1 supplied, so tests can drive both
-    /// arms without touching the machine's real `settings.json` (the same
-    /// split, for the same reason, as `TranscriptEmitter::emit_inner`).
+    /// arms without touching the machine's real `settings.json`.
     pub(crate) fn on_appended_gated(
         &self,
         session_key: &str,
@@ -1858,6 +1857,48 @@ impl SessionTranscriptTailer {
         self.waiting
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Queue one transcript block the RUNNER made for its own session (a workflow
+    /// phase's output), if [`TranscriptEmitter::sync_open`]. Through the same few
+    /// writers, off the async workers. The block is written when this returns, so a
+    /// caller's blocks stay in order and a close after it finds them queued; a
+    /// caller that is dropped while it waits, and then closes the session, does not
+    /// lose the block.
+    pub(crate) async fn emit_block(self: &Arc<Self>, session_key: &str, text: String) {
+        self.write_block(session_key, text, TranscriptEmitter::sync_open)
+            .await;
+    }
+
+    async fn write_block(
+        self: &Arc<Self>,
+        session_key: &str,
+        text: String,
+        sync_open: impl Fn(CoordTarget) -> bool + Send + 'static,
+    ) {
+        let Some(to) = self.emitter.target_for(session_key) else {
+            return;
+        };
+        // Before the wait: a block made while sync is off is not sent, also when
+        // sync is turned on meanwhile.
+        if !sync_open(to) {
+            return;
+        }
+        let (t, key) = (self.clone(), session_key.to_string());
+        let write = move |t: &Self| {
+            // And after it: sync may have been turned off.
+            if sync_open(to) {
+                t.emitter.emit_to(&key, to, &text);
+            }
+        };
+        let written = tokio::spawn(async move { t.on_writer(write).await }).await;
+        if let Ok(Err(e)) | Err(e) = written {
+            tracing::warn!(
+                session_key,
+                error = %e,
+                "session_transcript_tailer: a transcript block was not written"
+            );
+        }
     }
 
     /// Whether a write would meet a busy log, and so wait for another session's
@@ -4675,6 +4716,69 @@ mod tests {
         append(&path, l2);
         t.hand_batch(&csid, emit_of(&path, l1.len(), l2));
         assert_eq!(delivered(&outbox, coord), format!("{l1}{l2}"));
+    }
+
+    /// A block the runner made itself waits for a writer without a thread, is
+    /// written when the call returns, and is written too when the caller went away
+    /// meanwhile. Faults: a write that is not waited for (a close right after it
+    /// would find nothing queued); one that ends with its caller.
+    #[tokio::test]
+    async fn a_block_is_written_when_the_call_returns_or_its_caller_left() {
+        let dir = tempdir().unwrap();
+        let (t, registrar, outbox) = tailer(dir.path());
+        let key = Uuid::new_v4().to_string();
+        let coord = sniff_register(&registrar, &key);
+        let write = |text: &'static str| {
+            let (t, key) = (t.clone(), key.clone());
+            tokio::spawn(async move { t.write_block(&key, text.to_string(), |_| true).await })
+        };
+        let held = t.hold_writers();
+        let gone = write("a");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!gone.is_finished(), "returned before the block was written");
+        gone.abort();
+        assert!(gone.await.unwrap_err().is_cancelled());
+        drop(held);
+        write("b").await.unwrap();
+        assert_eq!(delivered(&outbox, coord), "ab");
+    }
+
+    /// A block is sent only if sync is on when it is made AND when its turn comes.
+    /// Faults: sync asked after the wait only, which sends a block made while it
+    /// was off; asked before it only, which sends one after it was turned off.
+    #[tokio::test]
+    async fn a_block_waits_only_with_sync_on_and_is_sent_only_with_sync_on() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempdir().unwrap();
+        let (t, registrar, outbox) = tailer(dir.path());
+        let key = Uuid::new_v4().to_string();
+        let coord = sniff_register(&registrar, &key);
+        for on_when_made in [false, true] {
+            let sync = Arc::new(AtomicBool::new(on_when_made));
+            let asked = Arc::new(tokio::sync::Notify::new());
+            let held = t.hold_writers();
+            let block = {
+                let (t, key) = (t.clone(), key.clone());
+                let (sync, asked) = (sync.clone(), asked.clone());
+                tokio::spawn(async move {
+                    let open = move |_| {
+                        asked.notify_one();
+                        sync.load(Ordering::SeqCst)
+                    };
+                    t.write_block(&key, "private".to_string(), open).await
+                })
+            };
+            let asked_at_once = tokio::time::timeout(Duration::from_secs(30), asked.notified())
+                .await
+                .is_ok();
+            sync.store(!on_when_made, Ordering::SeqCst);
+            drop(held);
+            block.await.unwrap();
+            assert_eq!(delivered(&outbox, coord), "", "{on_when_made}");
+            assert!(asked_at_once, "asked before the wait");
+            // The permit goes back a moment after the write.
+            assert!(eventually(|| t.writers.available_permits() == TRANSCRIPT_WRITERS).await);
+        }
     }
 
     /// Both binds (the watcher's own and `POST /sessions/transcript-bind`) go

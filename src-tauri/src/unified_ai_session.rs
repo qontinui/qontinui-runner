@@ -1052,14 +1052,17 @@ impl UnifiedAiSessionExecutor {
                     }
                     // Coord session sync (opt-in, plan 2026-07-09): mirror
                     // the same transcript block into the session outbox as a
-                    // transcript-stream chunk. Gated inside `emit` on
-                    // Settings.coord_sync_enabled; best-effort — can never
-                    // fail the run.
-                    if let Some(emitter) = tauri::Manager::try_state::<
-                        std::sync::Arc<crate::session::transcript_emitter::TranscriptEmitter>,
+                    // transcript-stream chunk. Gated inside `emit_block` on
+                    // Settings.coord_sync_enabled. An error never fails the run,
+                    // but the run waits here until the block is written.
+                    let tailer = tauri::Manager::try_state::<
+                        std::sync::Arc<
+                            crate::session::session_transcript_tailer::SessionTranscriptTailer,
+                        >,
                     >(&self.app_handle)
-                    {
-                        emitter.emit(&task_run_id, &formatted);
+                    .map(|t| t.inner().clone());
+                    if let Some(tailer) = tailer {
+                        tailer.emit_block(&task_run_id, formatted).await;
                     }
                 }
 

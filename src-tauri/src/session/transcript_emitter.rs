@@ -6,7 +6,7 @@
 //!
 //! The live AI-output persist sites (`unified_ai_session.rs` for
 //! setup/completion, the loop_controller for the agentic phase + completion
-//! sweep) hand each persisted transcript block to [`TranscriptEmitter::emit`].
+//! sweep) hand each persisted transcript block to the tailer's `emit_block`.
 //! When the gates pass, the block is redacted and appended to the SAME
 //! local-first JSONL outbox the session lifecycle events ride
 //! ([`super::local_store::OutboxWriter`]), as a
@@ -37,10 +37,9 @@
 //!    written: the tenant's `egress_transcript_sync` fleet-policy switch
 //!    (plan `2026-10-10-spec-front-end-phase-9-generic-boundary` Phase 6,
 //!    which retired the `coord.tenant_policies.transcript_sync_enabled`
-//!    column into that domain). [`Self::emit`] reads
-//!    [`crate::egress::transcript_sync_permitted`], which is gate 1 AND this
-//!    switch, so with either off no outbox entry is created. The outbox drain
-//!    (`coord_sync::push_record`) re-checks the same verdict and ACKs-and-drops
+//!    column into that domain). [`TranscriptEmitter::sync_open`] reads gate 1
+//!    AND this switch, so with either off no outbox entry is created. The outbox
+//!    drain (`coord_sync::push_record`) re-checks the same verdict and ACKs-and-drops
 //!    a chunk queued before a flip to `off`, so a backlog never leaves after
 //!    the switch closes. Coord still refuses on ingest (and enforces its
 //!    warm/cold quotas) as a second line, never as the switch.
@@ -76,7 +75,7 @@
 //! ## Chunking
 //!
 //! Coord rejects bodies over ~1 MiB; a single agentic iteration can exceed
-//! that. `emit_inner` therefore splits the redacted payload into
+//! that. `emit_to` therefore splits the redacted payload into
 //! [`MAX_CHUNK_BYTES`]-sized chunks, each advancing `chunk_offset`, all
 //! allocated inside one offsets-lock critical section so a concurrent emit
 //! for the same session can't interleave.
@@ -538,30 +537,15 @@ impl TranscriptEmitter {
         &self.offsets
     }
 
-    /// Emit one transcript block for `session_key`. Gates 1 and 2 (the user's
-    /// `Settings.coord_sync_enabled` and the tenant's `egress_transcript_sync`,
-    /// via [`crate::egress::transcript_sync_permitted`]) are checked first —
-    /// when either is off, this returns before any allocation or I/O and
-    /// nothing leaves the machine.
-    /// Never fails the caller: all errors are logged and swallowed.
-    ///
-    /// **The parameter is the `claude_session_id`, for BOTH planes.** The
-    /// pinned plane's `task_run_id` *is* its `claude_session_id` (the runner
-    /// pins them), and the interactive plane passes the sniffed
-    /// `claude_code_session_id` directly — see
-    /// [`AiCoordRegistrar::session_id_for`], whose own doc records that the
-    /// old `task_run_id` parameter name "described one caller, not the key".
-    pub fn emit(&self, session_key: &str, text: &str) {
-        // Asked in the tenant the registrar recorded for this session — the
-        // strictest bound tenant when it recorded none.
-        if !crate::egress::transcript_sync_gate_session(crate::egress::SessionScope::from_lookup(
-            self.registrar.recorded_tenant(session_key),
+    /// Gates 1 and 2 (the user's `Settings.coord_sync_enabled` and the tenant's
+    /// `egress_transcript_sync`), asked now for text that goes to `to`: in the
+    /// tenant the registrar recorded for that session — the strictest bound tenant
+    /// when it recorded none.
+    pub(crate) fn sync_open(to: CoordTarget) -> bool {
+        crate::egress::transcript_sync_gate_session(crate::egress::SessionScope::from_lookup(
+            to.tenant,
         ))
         .is_open()
-        {
-            return;
-        }
-        self.emit_inner(session_key, text);
     }
 
     /// Path of the tailer's durable FILE-mark sidecar for this emitter's
@@ -587,23 +571,22 @@ impl TranscriptEmitter {
         self.outbox.path().with_file_name(format!("{stem}-{name}"))
     }
 
-    /// Gate-2/3 + append path, split from [`Self::emit`] so tests can drive
-    /// it without touching the machine's real `settings.json`.
+    /// The coord session text of `session_key` goes to now, if there is one.
     ///
-    /// **Gates 1 and 2 (`crate::egress::transcript_sync_permitted`) are NOT checked here.** It is
-    /// the caller's obligation, and skipping it means transcript bytes leave
-    /// the machine without consent. Every other caller goes through
-    /// [`Self::emit`].
-    ///
-    /// Returns how many chunks were durably queued: see [`Self::emit_to`]; `0`
-    /// also without a coord binding.
-    pub(crate) fn emit_inner(&self, session_key: &str, text: &str) -> usize {
+    /// **The parameter is the `claude_session_id`, for BOTH planes.** The
+    /// pinned plane's `task_run_id` *is* its `claude_session_id` (the runner
+    /// pins them), and the interactive plane passes the sniffed
+    /// `claude_code_session_id` directly — see
+    /// [`AiCoordRegistrar::session_id_for`], whose own doc records that the
+    /// old `task_run_id` parameter name "described one caller, not the key".
+    pub(crate) fn target_for(&self, session_key: &str) -> Option<CoordTarget> {
         // Linkage: claude_session_id → coord session UUID via the registrar's
         // R4 index. No binding → skip silently (one debug line per session).
         // Coverage against the live pane set is the tailer's job, not this
         // one's: `session_transcript_tailer` counts these skips so a pane the
         // resume-sniffer never bound is visible rather than merely quiet.
-        let Some(to) = self.registrar.target_for(session_key) else {
+        let to = self.registrar.target_for(session_key);
+        if to.is_none() {
             let mut skipped = self
                 .skipped_runs
                 .lock()
@@ -614,18 +597,25 @@ impl TranscriptEmitter {
                     "transcript_emitter: no coord session for session key — skipping coord sync"
                 );
             }
-            return 0;
-        };
-        self.emit_to(session_key, to, text)
+        }
+        to
     }
 
-    /// [`Self::emit_inner`] for a caller that knows the coord session already. It
+    /// [`Self::emit_to`] the session's coord session of now.
+    #[cfg(test)]
+    fn emit_inner(&self, session_key: &str, text: &str) -> usize {
+        self.target_for(session_key)
+            .map_or(0, |to| self.emit_to(session_key, to, text))
+    }
+
+    /// Redact (gate 3) and queue `text` for the coord session `to`. That session
     /// may be closed by now: coord stores a chunk that comes after the close.
     ///
-    /// Gates 1 and 2 are NOT checked here either. `pub(crate)` for
-    /// [`super::session_transcript_tailer`], which must know the gate's value
-    /// anyway to report coverage and so checks it itself rather than paying the
-    /// settings read twice per append.
+    /// **Gates 1 and 2 ([`Self::sync_open`]) are NOT checked here.** It is the
+    /// caller's obligation, and skipping it means transcript bytes leave the
+    /// machine without consent. `pub(crate)` for exactly one production caller —
+    /// [`super::session_transcript_tailer`], which asks when the text is made, and
+    /// must know the answer anyway to report coverage.
     ///
     /// Returns how many chunks were durably queued: `0` means nothing reached
     /// the outbox (empty text, or a clean outbox failure). The tailer's file mark

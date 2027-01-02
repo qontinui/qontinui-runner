@@ -1767,7 +1767,7 @@ async fn settle_batch(
     // Deliberately AFTER the workflow re-check above: a workflow session
     // discovered post-creation returns without ever handing bytes to the
     // tailer, so the runner's own workflow transcripts keep exactly one
-    // emitter (the executor's `TranscriptEmitter::emit` call sites) rather
+    // emitter (the executor's `emit_block` call sites) rather
     // than gaining a second, differently-chunked one here.
     //
     // The session id is the JSONL stem — the pane's
