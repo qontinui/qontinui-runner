@@ -23,6 +23,7 @@ const refs = {
 const TABS = [{ id: "t1", title: "build", exitCode: 0 }];
 const ZONES = { 2: "t1" };
 const TERMINALS = new Map();
+const VERDICTS = {};
 
 function Probe({ state }: { state: SessionState }) {
   useStateTransitionEffects({
@@ -31,6 +32,7 @@ function Probe({ state }: { state: SessionState }) {
     tabs: TABS,
     assignments: ZONES,
     getLastOutputLines: () => [],
+    agentVerdicts: VERDICTS,
     terminalRefs: TERMINALS,
     stateEntryTimeRef: refs.entered,
     stateTimeAccumRef: refs.spent,
