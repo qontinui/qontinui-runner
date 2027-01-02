@@ -77,6 +77,22 @@ export function ProjectListMenu({ onShowTerminal }: ProjectListMenuProps) {
     onShowTerminal(source);
   };
 
+  /**
+   * A row was picked. The project is read again: it can have been removed or
+   * bound to a page, in another window, since the list was read.
+   */
+  const openRow = async ({ id, name }: SavedProject) => {
+    try {
+      const project = (await readSavedProjects()).find((p) => p.id === id);
+      if (project) return openProject(project, "operator");
+      setNote({ text: `“${name}” is no longer in the list.`, failed: true });
+    } catch (err) {
+      const why = describeThrown(err, "unknown error");
+      setNote({ text: `“${name}” could not be opened: ${why}`, failed: true });
+    }
+    arrowRef.current?.focus();
+  };
+
   const addFolder = async (path: string, source: TabChangeSource) => {
     const { project, alreadyListed } = await addProjectFolder(path);
     openProject(project, source);
@@ -262,7 +278,7 @@ export function ProjectListMenu({ onShowTerminal }: ProjectListMenuProps) {
                   title={project.path}
                   onSelect={() => {
                     openedRef.current = true;
-                    openProject(project, "operator");
+                    void openRow(project);
                   }}
                   className={`${MENU_ITEM_CLASS} flex-1 min-w-0`}
                 >

@@ -72,8 +72,11 @@ export interface UseSavedProjectsResult {
 
 /** The persisted list as it is now. Throws when it cannot be read. */
 export async function readSavedProjects(): Promise<SavedProject[]> {
-  const result = await invoke<SavedProject[]>("list_saved_projects");
-  return Array.isArray(result) ? result : [];
+  const result = await invoke<unknown>("list_saved_projects");
+  // An answer that is no list says nothing about the projects, least of all that
+  // there are none.
+  if (!Array.isArray(result)) throw new Error("the runner did not answer with a list");
+  return result as SavedProject[];
 }
 
 /** The saved project for a folder, whichever way its path is spelled. */

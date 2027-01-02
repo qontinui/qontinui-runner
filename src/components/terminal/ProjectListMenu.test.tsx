@@ -176,6 +176,15 @@ describe("what the list says", () => {
     expect(byId("terminal.project-open-p-shop")).not.toBeNull();
   });
 
+  it("that it could not be read when the answer is no list", async () => {
+    invoke.mockResolvedValue(null);
+    await mount();
+    await openMenu();
+    const state = menu()!.querySelector('[role="status"]')!;
+    expect(state.textContent).toContain("could not be read");
+    expect(state.textContent).not.toContain("No projects yet");
+  });
+
   it("each project with its folder, read again every time it opens", async () => {
     await mount();
     await openMenu();
@@ -203,6 +212,36 @@ describe("opening a project", () => {
     expect(menu()).toBeNull();
     // The Terminal hands the keyboard on from here; the arrow must not take it back.
     expect(document.activeElement).not.toBe(arrow());
+  });
+});
+
+describe("a row that is out of date", () => {
+  it("makes no page for a project removed since the list was read", async () => {
+    await mount();
+    await openMenu();
+    stored = [BLOG];
+    await click(byId("terminal.project-open-p-shop")!);
+    expect(getActiveProjectHint()).toBeNull();
+    expect(onShowTerminal).not.toHaveBeenCalled();
+    expect(note()).toContain("“shop” is no longer in the list");
+    expect(document.activeElement).toBe(arrow());
+  });
+
+  it("opens the record as it is now", async () => {
+    await mount();
+    await openMenu();
+    stored = [{ ...SHOP, terminalPageId: "page-new" }, BLOG];
+    await click(byId("terminal.project-open-p-shop")!);
+    expect(getActiveProjectHint()).toMatchObject({ id: "p-shop", terminalPageId: "page-new" });
+  });
+
+  it("says why when the list cannot be read", async () => {
+    await mount();
+    await openMenu();
+    failing.list_saved_projects = "locked";
+    await click(byId("terminal.project-open-p-shop")!);
+    expect(getActiveProjectHint()).toBeNull();
+    expect(note()).toContain("“shop” could not be opened: locked");
   });
 });
 
