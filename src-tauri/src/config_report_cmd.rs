@@ -1304,9 +1304,9 @@ pub(crate) fn coord_prompt_documents_reading(
 ///
 /// # The freshness asymmetry, reported rather than smoothed over
 ///
-/// Five caches sit behind one poll loop and they do not agree about what they
-/// can tell you. The session-briefing cache carries `fetched_at` +
-/// `provenance` per document, so this row prints them. The other four are a
+/// The reported caches sit behind one poll loop and they do not agree about what
+/// they can tell you. The session-briefing cache carries `fetched_at` +
+/// `provenance` per document, so this row prints them. The others are a
 /// bare `RwLock<T>` holding a value and nothing else, so their last-refresh
 /// time is genuinely unavailable — and the row says `UNKNOWN` for it rather
 /// than substituting `captured_at`. Substituting would make every dial look

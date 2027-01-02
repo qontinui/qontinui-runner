@@ -21,7 +21,7 @@
 //!  "controls":{"min_free_bytes_sessions_host":3221225472, "...":null}}
 //! ```
 //!
-//! This module owns FOUR process-global caches and one supervised background
+//! This module owns several process-global caches and one supervised background
 //! loop that refreshes all of them every [`POLL_INTERVAL`]:
 //!
 //! 1. The `effective_level`, read SYNCHRONOUSLY (no app state, no async) by
@@ -1712,11 +1712,11 @@ pub(crate) struct BriefingDial {
 ///
 /// # The freshness asymmetry this type exists to make visible
 ///
-/// Four process-global caches sit behind ONE poll loop, and they do NOT agree
-/// about what they can tell you:
+/// The process-global caches reported here sit behind ONE poll loop, and they do
+/// NOT agree about what they can tell you:
 ///
-/// - Caches 1-3 and 8 (interception mode, session floors, plan-capture level,
-///   command-safety rewrite level) are a
+/// - Caches 1-3, 5 and 8 (interception mode, session floors, plan-capture level,
+///   account-selection mode, command-safety rewrite level) are a
 ///   bare `RwLock<T>`. They hold a VALUE and nothing else — no stamp, no
 ///   generation counter. So "when did this last change?" is genuinely
 ///   unanswerable from here, and [`caches_expose_refresh_time`](Self::caches_expose_refresh_time)
@@ -1800,11 +1800,11 @@ pub(crate) struct FleetPolicyDial {
 
 /// Snapshot every cache this poller owns, WITHOUT polling.
 ///
-/// Lock-only and side-effect-free, exactly like the four production readers —
+/// Lock-only and side-effect-free, exactly like the production readers —
 /// a config report must never be what makes a dial move, or the act of
 /// observing changes the answer.
 ///
-/// Not atomic across the four locks, and deliberately not made so: the poll
+/// Not atomic across the cache locks, and deliberately not made so: the poll
 /// loop writes them within microseconds of each other once per
 /// [`POLL_INTERVAL`], and taking a cross-cache lock here would put the config
 /// report on the spawn path's critical section to buy a guarantee no reader of
