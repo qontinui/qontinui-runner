@@ -54,7 +54,7 @@ The Verification <-> Agentic loop is where the magic happens!`,
       content: `This is the Workflow Builder where you create AI-driven workflows.
 
 The left panel shows your saved workflows. The right panel is the workflow editor with phases.`,
-      action: "Navigate to Workflows in the sidebar if not already there",
+      action: "Open Workflows from the More menu in the status bar if not already there",
       targetElement: {
         selector: "workflow-builder-nav",
         highlightType: "spotlight",

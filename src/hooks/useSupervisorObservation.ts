@@ -117,8 +117,8 @@ export async function fetchSupervisorObservation(
 }
 
 // ---------------------------------------------------------------------------
-// One shared poller. The sidebar, the Settings sub-nav and the panel itself
-// all read this; each mounting its own interval would triple the runner-side
+// One shared poller. The Settings sub-nav and the panel itself both
+// read this; each mounting its own interval would double the runner-side
 // probes for one answer. The interval runs while at least one subscriber is
 // mounted and stops when the last one leaves.
 // ---------------------------------------------------------------------------
@@ -188,7 +188,7 @@ export function useSupervisorObservation(): SupervisorObservationState {
 
 /**
  * Nav gating: `true` only for an OBSERVED supervisor. Snapshots a primitive,
- * so the sidebar and sub-nav re-render only when the verdict flips, not on
+ * so the sub-nav re-renders only when the verdict flips, not on
  * every poll (each poll publishes a fresh object with a new `probed_at`).
  */
 export function useSupervisorObserved(): boolean {

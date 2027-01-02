@@ -122,7 +122,7 @@ These appear alongside the existing stats (total duration, span count, error cou
     {
       id: "ai-session-drilldown",
       title: "AI Session Drill-Down",
-      content: `Click on any span named **\`qontinui.ai.session\`** in the waterfall. The **Span Detail Panel** (right sidebar) now shows three new sections:
+      content: `Click on any span named **\`qontinui.ai.session\`** in the waterfall. The **Span Detail Panel** (on the right) now shows three new sections:
 
 **Token Usage** — A grid showing input/output token counts and estimated cost, with color-coded backgrounds (blue for input, green for output).
 

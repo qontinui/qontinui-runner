@@ -604,7 +604,7 @@ async function navigateToTarget(
     }
   }
 
-  // Fallback: dispatch the same `ui-bridge-set-tab` event the sidebar uses.
+  // Fallback: dispatch the `ui-bridge-set-tab` event that switches tabs.
   // Works without a compiled state machine (essential on fresh runners).
   if (!isValidTabId(tabId)) {
     return {

@@ -45,7 +45,7 @@ export default function LlmObservabilityDashboard() {
   // --- UI Bridge registrations ---
   // Page marker — surfaces in currentRouteOnly snapshots when the
   // LLM Analytics tab is active so callers can see this page exists
-  // beyond the sidebar buttons.
+  // beyond its navigation entry.
   useUIComponent({
     id: "page:llm-analytics",
     name: "LLM Analytics page",

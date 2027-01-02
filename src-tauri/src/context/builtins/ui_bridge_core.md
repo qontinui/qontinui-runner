@@ -183,7 +183,7 @@ If not using the Python client:
 
 `/ui-bridge/ai/find` request body: `{ query: string, minConfidence?: number, includeHidden?: bool, context?: object, confidenceThreshold?: number }`.
 
-- `includeHidden` (bool, optional, **default true**): match elements regardless of visibility — preserves historical front-end behaviour (the registry contains hidden elements like collapsed-sidebar children). Pass `false` to opt into the visibility filter.
+- `includeHidden` (bool, optional, **default true**): match elements regardless of visibility — preserves historical front-end behaviour (the registry contains hidden elements like the children of a collapsed panel). Pass `false` to opt into the visibility filter.
 
 `/ui-bridge/control/find` and `/ui-bridge/control/discover` take the **same** filter set (the SDK's `FindRequest`; `DiscoveryRequest` is a deprecated alias of it), and the runner now forwards it whole on both routes. Beyond the common filters (`types`, `element_type`, `text`, `exact_text`, `role`, `label`, `selector`, `root`, `interactiveOnly`, `includeHidden`, `limit`) that means `testId`, `contentRole`, `includeContent`, `contentOnly`, `skipSettle`, `settleTimeout` and the media filters (`includeMedia`, `mediaOnly`, `mediaType`, `brokenOnly`, `missingAltOnly`, `srcPattern`, `oversizeThreshold`) reach the SDK on **either** route. Both `interactive_only`/`interactiveOnly` and `include_hidden`/`includeHidden` spellings are accepted.
 
@@ -216,8 +216,8 @@ Prefer these primitives over `sleep N && re-discover`; they all already exist. E
 
 - `POST /ui-bridge/control/activate-tab/{tab_id}` — fire-and-forget Tauri event; fastest path when you just need the tab switched and don't need a signal back.
 - `POST /ui-bridge/control/page/set-tab` — body `{ tab }`. Dispatches a `CustomEvent("ui-bridge-set-tab", …)` and reads back page ids so you get a verification signal in the response. Works even when the SDK is unresponsive. `pageId` is the FIRST `[data-page-id]` in the document — always the outer page wrapper, never a sub-view. `activePageId` is the deepest VISIBLE `[data-page-id]` inside that page wrapper — the sub-view you actually landed on; hidden means unmounted or `display:none` (zero rect), and it equals `pageId` when the page publishes no nested id (Settings sub-tabs carry none). `pageIdChain` lists the page ids along its ancestor path, outer → inner, consecutive duplicates collapsed. Assert on `activePageId` when you need the sub-view.
-- `window.__UI_BRIDGE__.stateMachine.navigateTo("page-<slug>")` via `POST /ui-bridge/control/page/evaluate` — runs the compiled sidebar transition. Use when you need the state-machine side effects (active-state updates, etc.).
-- Avoid clicking sidebar buttons via `POST /ui-bridge/control/element/<id>/action` for navigation — the click handler fires but may not route through the state-machine transition. Use one of the three above instead.
+- `window.__UI_BRIDGE__.stateMachine.navigateTo("page-<slug>")` via `POST /ui-bridge/control/page/evaluate` — switches to the tab `<slug>` names through the app's own navigation handler.
+- Prefer the three above to clicking navigation buttons via `POST /ui-bridge/control/element/<id>/action`: only `nav:terminal` and `nav:settings` are always on screen, every other page is an item of the `nav:more` menu and exists only while that menu is open. A pop-out window bound to one terminal page has no navigation and ignores tab changes.
 
 **`page.pathname` vs `page.route.pattern`:** on the runner, `page.pathname` reflects the webview's HTML-history path and stays at the initial value across tab switches — tab navigation is React-state-only, not `history.pushState`. Prefer `page.route.pattern` and `page.route.id` for "what tab is active?" checks; both are wired to the active `MainTabId` via `useRouteAwareness`.
 

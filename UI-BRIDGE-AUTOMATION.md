@@ -145,7 +145,7 @@ register commands — it only dispatches invocations through the frontend.
 
 ## `POST /ui-bridge/control/activate-tab/{tab_id}`
 
-Switches the runner's main tab (left sidebar nav) to `tab_id` by
+Switches the runner's main tab (the page shown under the status bar) to `tab_id` by
 emitting a native Tauri event `ui-bridge:activate-tab` with payload
 `{ tab_id }`. The frontend's `useAppNavigation` hook subscribes and
 calls `setActiveTab(tab_id)`.

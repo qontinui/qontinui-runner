@@ -288,7 +288,7 @@ The API is localhost-only (same as REST), so CORS is permissive. Security comes 
 The playground provides:
 - **Query editor** with syntax highlighting and autocomplete
 - **Results panel** showing JSON responses
-- **Schema explorer** (Docs sidebar) with all types and their fields
+- **Schema explorer** (Docs panel) with all types and their fields
 - **Subscription testing** — run subscriptions and see live events
 - **History** of previous queries
 

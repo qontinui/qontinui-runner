@@ -346,7 +346,7 @@ All panels are backed by **13 MCP endpoints** under \`/ui-bridge/analytics/*\` a
         scrollIntoView: true,
       },
       tips: [
-        "Navigate to OBSERVE → Automation Health in the sidebar",
+        "Open Automation Health under INSIGHTS in the More menu (shown with advanced automation features on)",
         "The time range selector (24h/7d/30d) filters all panels",
         "A declining health score means automation quality is degrading",
       ],

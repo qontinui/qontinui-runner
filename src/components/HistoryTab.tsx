@@ -101,7 +101,7 @@ interface UnifiedRun {
  *    status filter is hidden because by definition nothing in this view has
  *    a terminal status yet.
  *
- * Wired so the sidebar's `runs` tab renders `mode="active"` and `history` tab
+ * Wired so the `runs` tab renders `mode="active"` and `history` tab
  * renders `mode="history"`. Without this, both tabs rendered identical
  * "Run > History" content byte-for-byte (page-health iter-1 finding 2026-05-24).
  */

@@ -1,5 +1,5 @@
 /**
- * WrappersLibraryPage — top-level page behind the "Wrappers" sidebar entry.
+ * WrappersLibraryPage — top-level page behind the "Wrappers" navigation entry.
  *
  * Renders one of two views:
  *   - The library (default): header + Installed/Browse tabs.

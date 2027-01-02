@@ -442,7 +442,7 @@ pub const UI_BRIDGE_COMMANDS: &[ProxyableCommand] = &[
     ProxyableCommand {
         name: "set_project_pinned",
         dispatch: Dispatch::Frontend,
-        description: "Pin or unpin a saved project. Pinned projects sort first in the grid and earn a sidebar row. Returns the value actually stored, so a caller can reconcile an optimistic toggle against the persisted truth. Errors when no saved project has that id.",
+        description: "Pin or unpin a saved project. Pinned projects sort first in the grid. Returns the value actually stored, so a caller can reconcile an optimistic toggle against the persisted truth. Errors when no saved project has that id.",
         args_schema: r#"{"type":"object","required":["id","pinned"],"properties":{"id":{"type":"string"},"pinned":{"type":"boolean"}}}"#,
         response_schema: r#"{"type":"boolean"}"#,
         // Required args + it mutates the registry.

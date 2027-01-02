@@ -108,7 +108,7 @@ Events use dotted naming (\`workflow.completed\`) with glob matching (\`workflow
       title: "The Event History Page",
       content: `Open the **Event History** page to see the orchestration system in action.
 
-In the sidebar, look for **Event History** under the Schedule section (near Triggers and Scheduled Tasks).
+Open the **More** menu in the status bar and choose **Event History** under CONFIGURE. It is listed in development builds once **Show advanced automation features** is on in Settings → General.
 
 This page shows:
 - **Queue status** — pending/running counts, max concurrent, durable indicator
@@ -117,11 +117,11 @@ This page shows:
 - **Active subscriptions** — which event patterns are being listened to
 
 Everything auto-refreshes every 5 seconds.`,
-      action: "Click Event History in the sidebar",
+      action: "Choose Event History in the More menu",
       targetElement: {
-        selector: '[data-tutorial-id="sidebar"]',
+        selector: "navigation-switch",
         highlightType: "border",
-        position: "right",
+        position: "bottom",
         allowInteraction: true,
       },
       estimatedDuration: 1,

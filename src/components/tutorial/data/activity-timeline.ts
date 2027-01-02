@@ -180,7 +180,7 @@ This is the **"if you see X, do Y"** pattern inspired by screenpipe's pipe syste
     {
       id: "watchers-page",
       title: "The Watchers Management Page",
-      content: `The Watchers page (accessible from the sidebar under **Observe**) lets you create, enable/disable, and delete watchers.
+      content: `The Watchers page (under **AUTOMATE** in the **More** menu of the status bar) lets you create, enable/disable, and delete watchers.
 
 Each watcher card shows its **name**, **FTS query** (in monospace), **lookback window** (with clock icon), **last run time**, and any **filters** configured. The toggle switches between enabled (green) and disabled (gray).`,
       estimatedDuration: 1,

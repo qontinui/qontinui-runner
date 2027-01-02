@@ -1014,7 +1014,7 @@ export function panelOpenVerdict({ panel, trigger }) {
 
 /** The terminal page's tab list: laid out exactly when the terminal page is shown. */
 export const TERMINAL_PAGE_MARKER_ID = "terminal-page-tab-list";
-/** The sidebar item that navigates to the terminal page. */
+/** The status-bar button that navigates to the terminal page. */
 export const TERMINAL_NAV_ID = "nav:terminal";
 
 // ===========================================================================

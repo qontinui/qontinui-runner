@@ -490,16 +490,16 @@
     {
       "id": "navigation",
       "name": "Tab-Based Navigation",
-      "description": "Sidebar navigation managed by MainTabId state variable (not React Router). Sidebar renders groups from shared qontinui-navigation package (RUN, OBSERVE, BUILD, CONFIGURE, SCHEDULE, SYSTEM). Clicking items calls setActiveTab(), which triggers renderTabContent() switch. Tab state persisted per-instance in localStorage. Tab migration maps 30+ legacy IDs to current ones. Sidebar supports collapse (auto-collapse when terminal active), flyout panels for items with children (Runs, Settings), and keyboard navigation.",
+      "description": "Navigation managed by a MainTabId state variable (not React Router). A Terminal / Settings switch at the left end of the status bar is always shown, except in a pop-out window bound to one terminal page; a third button, More, lists the pages the feature disclosures reveal, in the groups of the shared qontinui-navigation package. Clicking calls setActiveTab(), which triggers the renderTabContent() switch. Ctrl+, opens Settings and returns from it. Tab state persisted per-instance in localStorage. Tab migration maps 30+ legacy IDs to current ones.",
       "status": "active",
       "priority": "core",
-      "entryPoints": ["src/App.tsx", "src/components/navigation/Sidebar.tsx"],
+      "entryPoints": ["src/App.tsx", "src/components/navigation/NavigationSwitch.tsx"],
       "techUsed": ["React", "qontinui-navigation"]
     },
     {
       "id": "ui-bridge-hooks",
       "name": "UI Bridge Hook Registration",
-      "description": "UIBridgeHooks component registers the app's state machine with UI Bridge: sidebar states, modal states (5 blocking modals), execution states, 6 navigation section states, 18+ per-tab states, 20+ transitions, and 90+ keyboard shortcuts across 7 scopes. RenderLogWrapper captures DOM snapshots. AutoRegisterProvider auto-discovers interactive elements in dev mode. RunnerPageContext provides semantic page context per tab.",
+      "description": "UIBridgeHooks component registers the app's state machine with UI Bridge: modal states (5 blocking modals), execution states, 6 navigation section states, 18+ per-tab states, 20+ transitions, and 90+ keyboard shortcuts across 7 scopes. RenderLogWrapper captures DOM snapshots. AutoRegisterProvider auto-discovers interactive elements in dev mode. RunnerPageContext provides semantic page context per tab.",
       "status": "active",
       "priority": "important",
       "entryPoints": ["src/lib/ui-bridge/UIBridgeHooks.tsx", "src/lib/ui-bridge/intents.ts"],
@@ -510,7 +510,7 @@
     {
       "id": "tab-based-navigation",
       "name": "Tab-Based Navigation (No Router)",
-      "description": "Navigation uses a MainTabId state variable and a switch statement in renderTabContent() instead of React Router. Tab IDs are defined as a TypeScript union type. Sidebar groups from the shared qontinui-navigation package drive the UI. Tab state persists per-instance in localStorage with a migration system for legacy IDs.",
+      "description": "Navigation uses a MainTabId state variable and a switch statement in renderTabContent() instead of React Router. Tab IDs are defined as a TypeScript union type. Groups from the shared qontinui-navigation package drive the More menu. Tab state persists per-instance in localStorage with a migration system for legacy IDs.",
       "category": "routing",
       "usedBy": ["navigation", "ui-bridge-hooks"]
     },

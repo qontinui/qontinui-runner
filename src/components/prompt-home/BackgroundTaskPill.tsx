@@ -105,7 +105,7 @@ const BORDER_TONE_CLASSES: Record<Tone, string> = {
 };
 
 /**
- * Dispatch the same `ui-bridge-set-tab` window event the sidebar/state-machine
+ * Dispatch the same `ui-bridge-set-tab` window event the other in-app
  * navigation paths use. `useAppNavigation` registers a direct listener that
  * sets `activeTab` synchronously, so the tab swap happens in-process without
  * a Tauri round-trip.
@@ -180,19 +180,14 @@ function SinglePill({ task, onDismiss }: SinglePillProps) {
     terminalToastFiredRef.current = true;
 
     const tone: ToastState["tone"] = isSuccess ? "success" : "error";
-    const message = isSuccess
-      ? `✓ ${meta.label} ready`
-      : `✕ ${meta.label} failed`;
+    const message = isSuccess ? `✓ ${meta.label} ready` : `✕ ${meta.label} failed`;
     setToast({ tone, message });
 
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToast(null), TOAST_VISIBLE_MS);
 
     if (autoClearTimerRef.current) clearTimeout(autoClearTimerRef.current);
-    autoClearTimerRef.current = setTimeout(
-      () => onDismiss(task.id),
-      TERMINAL_AUTO_CLEAR_MS,
-    );
+    autoClearTimerRef.current = setTimeout(() => onDismiss(task.id), TERMINAL_AUTO_CLEAR_MS);
   }, [activePhase, meta, onDismiss, task.id]);
 
   // Cancel pending timers on unmount (dismiss / tab-shutdown).

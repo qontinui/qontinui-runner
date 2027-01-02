@@ -258,7 +258,7 @@ The **Experiences** tab shows recent run summaries with outcome badges, domain/c
 
 The system starts learning from the very first workflow run. After 3+ runs per context, the bandit activates. After 20+ runs, drift detectors have enough baseline data to detect shifts. After 30+ runs, P90 strategy extraction becomes meaningful.
 
-To monitor: open the **Online Learning** tab in the sidebar under DEV.`,
+To monitor: open **Online Learning** under DEV in the **More** menu of the status bar.`,
       estimatedDuration: 1,
       resources: [
         {

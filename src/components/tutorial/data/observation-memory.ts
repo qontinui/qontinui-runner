@@ -57,7 +57,7 @@ The system is inspired by [Engram](https://github.com/Gentleman-Programming/engr
     {
       id: "memory-tab-overview",
       title: "The Memory Tab",
-      content: `The **Memory** tab in the sidebar's OBSERVE group is the primary interface for browsing observations. It shows:
+      content: `The **Memory** page, under REVIEW in the **More** menu of the status bar, is the primary interface for browsing observations. It shows:
 
 - **Stats badges** at the top — counts by observation type, auto-loaded on page open
 - **Search bar** — full-text search with PostgreSQL tsvector ranking

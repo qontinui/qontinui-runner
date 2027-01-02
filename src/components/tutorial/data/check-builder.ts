@@ -54,15 +54,15 @@ Formatters support **auto-fix** to automatically correct issues!`,
     {
       id: "navigate-builder",
       title: "Open the Check Builder",
-      content: `Navigate to the Check Builder in the sidebar.
+      content: `Open the Check Builder from the **More** menu in the status bar. It is listed once **Show advanced automation features** is on in Settings → General.
 
-Go to **BUILD** > **Builders** > **Check Builder**
+Go to **More** > **BUILD** > **Builders** > **Check Builder**
 
 The Check Builder has three panels:
 - Left: Your saved checks
 - Center: Check configuration
 - Right: Properties and settings`,
-      action: "Navigate to Check Builder in the sidebar",
+      action: "Open the Check Builder from the More menu",
       targetElement: {
         selector: "check-builder-nav",
         highlightType: "spotlight",

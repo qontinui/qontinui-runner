@@ -19,7 +19,7 @@ export const gettingStartedTutorial: Tutorial = {
   tags: ["basics", "introduction", "navigation"],
   learningObjectives: [
     "Configure an AI provider to power your workflows",
-    "Understand the sidebar navigation and main sections",
+    "Move between the Terminal and Settings",
     "Build and run your first agentic workflow",
   ],
   steps: [
@@ -42,7 +42,7 @@ Let's get you set up!`,
       title: "Configure Your AI Provider",
       content: `First, set up an AI provider so the runner can work with AI agents.
 
-Go to **Settings > AI Providers** in the sidebar.
+Click **Settings** at the left end of the status bar, then open **AI Providers**.
 
 **Recommended:** Select **Claude Code CLI** if you have a Claude Code subscription — it's the easiest option with no per-token cost.
 
@@ -54,38 +54,36 @@ After configuring, click **Test Connection** to verify everything works.`,
         "API keys are stored securely in your OS keychain",
       ],
       targetElement: {
-        selector: "sidebar",
+        selector: "navigation-switch",
         highlightType: "spotlight",
-        position: "right",
+        position: "bottom",
       },
       estimatedDuration: 1,
     },
     {
-      id: "sidebar-navigation",
-      title: "Navigate with the Sidebar",
-      content: `The sidebar on the left is your main navigation hub:
+      id: "navigation",
+      title: "Terminal, Settings and More",
+      content: `Two buttons at the left end of the status bar are always there:
 
-**RUN** — Dashboard and execution controls
-**OBSERVE** — Logs, screenshots, and test results
-**BUILD** — Workflow builder, test builder, and script tools
-**OTHER** — Settings, help, and additional tools
+**Terminal** — your terminals and the sessions running in them. A number on it counts the sessions that need you.
+**Settings** — accounts, AI providers and how the runner behaves
 
-Click any icon to switch between sections.`,
+A third button, **More**, lists the other pages in their groups.`,
       tips: [
-        "The sidebar collapses to icons only to save space",
-        "Hover over icons to see tooltips with section names",
+        "Ctrl+, opens Settings, and pressed again returns to the page you came from",
+        "Show advanced automation features, in Settings → General, adds the workflow pages to More",
       ],
       targetElement: {
-        selector: "sidebar",
+        selector: "navigation-switch",
         highlightType: "spotlight",
-        position: "right",
+        position: "bottom",
       },
       estimatedDuration: 1,
     },
     {
       id: "build-workflow",
       title: "Build a Workflow",
-      content: `Open the **Workflow Builder** from the BUILD section of the sidebar.
+      content: `Open the **Workflow Builder** from the BUILD group of the **More** menu. It is listed once **Show advanced automation features** is on in Settings → General.
 
 A workflow defines what the AI should do. It has four phases:
 • **Setup** — One-time preparation steps (run once)
@@ -94,7 +92,7 @@ A workflow defines what the AI should do. It has four phases:
 • **Completion** — Final steps after success
 
 Click a phase button to add your first step.`,
-      action: "Open the Workflow Builder in the sidebar",
+      action: "Open the Workflow Builder from the More menu",
       targetElement: {
         selector: "execute-tab",
         highlightType: "border",

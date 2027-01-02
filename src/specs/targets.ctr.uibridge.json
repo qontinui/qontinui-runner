@@ -6882,7 +6882,7 @@
         }
       ],
       "metadata": {
-        "description": "The sidebar navigation contains the Specs menu item"
+        "description": "The navigation's More menu contains the Specs item"
       },
       "version": 1
     },

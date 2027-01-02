@@ -2,7 +2,7 @@
   "version": "1.0",
   "id": "settings-general",
   "name": "GeneralSettings",
-  "description": "General settings tab within the runner Settings panel. Displays application-level preferences for startup behavior plus the runner's two optional feature disclosures. Contains 'Application' (Auto-load Last Configuration on Startup, Launch on System Startup) and 'Optional Feature Sets' (Show advanced automation features, Show visual GUI automation), and — only while the advanced disclosure is on — 'Workflow Builder' (Include AI Summary in New Workflows). All settings are boolean toggle switches. The startup and workflow toggles persist via Tauri IPC with optimistic updates and rollback on failure; the two disclosure toggles persist to localStorage and are read reactively by the Sidebar and the Settings sub-nav. The Launch on System Startup toggle is backed by the OS autostart mechanism (Windows Registry Run key, macOS LaunchAgent, Linux .desktop) and reconciles against the actual OS state after each toggle.",
+  "description": "General settings tab within the runner Settings panel. Displays application-level preferences for startup behavior plus the runner's two optional feature disclosures. Contains 'Application' (Auto-load Last Configuration on Startup, Launch on System Startup) and 'Optional Feature Sets' (Show advanced automation features, Show visual GUI automation), and — only while the advanced disclosure is on — 'Workflow Builder' (Include AI Summary in New Workflows). All settings are boolean toggle switches. The startup and workflow toggles persist via Tauri IPC with optimistic updates and rollback on failure; the two disclosure toggles persist to localStorage and are read reactively by the navigation switch and the Settings sub-nav. The Launch on System Startup toggle is backed by the OS autostart mechanism (Windows Registry Run key, macOS LaunchAgent, Linux .desktop) and reconciles against the actual OS state after each toggle.",
   "metadata": {
     "tags": [
       "settings",
@@ -161,7 +161,7 @@
     {
       "id": "gen-feature-disclosure-section",
       "name": "Optional Feature Sets Section",
-      "description": "The 'Optional Feature Sets' card carries the two disclosure toggles that decide how much of the runner is on screen: 'Show advanced automation features' (the verification-agentic loop workflow — Home prompt, Active dashboard, builders, and their settings panels) and 'Show visual GUI automation' (adds the AI Dev / Visual switcher to the sidebar and reveals the image-matching and device panels). Both default OFF and are always rendered.",
+      "description": "The 'Optional Feature Sets' card carries the two disclosure toggles that decide how much of the runner is on screen: 'Show advanced automation features' (the verification-agentic loop workflow — Home prompt, Active dashboard, builders, and their settings panels) and 'Show visual GUI automation' (adds the AI Dev / Visual switcher to the More menu and reveals the image-matching and device panels). Both default OFF and are always rendered.",
       "assertions": [
         {
           "id": "gen-feature-disclosure-elem-0",

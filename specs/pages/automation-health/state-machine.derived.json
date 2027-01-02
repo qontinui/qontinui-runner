@@ -140,7 +140,7 @@
                                               "enabled":  true
                                           }
                                       ],
-                       "description":  "The dashboard is accessible via the \u0027Automation Health\u0027 item in the INSIGHTS sidebar group, alongside Reflection and other analysis views. As of the 2026-06 lean IA it is demoted behind the 'Show advanced automation features' toggle (Settings → General) and is not in the default sidebar. The sidebar item shows an Activity icon with green accent (#10B981).",
+                       "description":  "The dashboard is accessible via the \u0027Automation Health\u0027 item in the INSIGHTS group of the status bar's More menu, alongside Reflection and other analysis views. As of the 2026-06 lean IA it is demoted behind the 'Show advanced automation features' toggle (Settings → General) and is not listed by default. The menu item shows an Activity icon with green accent (#10B981).",
                        "provenance":  {
                                           "source":  "migrated"
                                       }

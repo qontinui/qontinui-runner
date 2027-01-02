@@ -832,7 +832,7 @@ pub async fn autoconfigure_project(
 
 /// Pin or unpin a project (plan §5.1 card extras).
 ///
-/// A pinned project sorts first in the grid and earns a sidebar row. Returns
+/// A pinned project sorts first in the grid. Returns
 /// the value actually stored so the caller can reconcile its optimistic toggle
 /// against the persisted truth rather than assuming its own write won.
 #[tauri::command]

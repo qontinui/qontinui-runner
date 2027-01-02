@@ -10,7 +10,7 @@ BASE_URL = "http://127.0.0.1:9876"
 
 ### Navigation API
 
-**DO NOT click sidebar elements for navigation.** Use the dedicated navigation API:
+**DO NOT click navigation elements to change pages.** Use the dedicated navigation API:
 
 ```python
 def navigate_to_page(page: str, select_run: int = None) -> dict:
@@ -163,7 +163,7 @@ assert "complete" in status_text.lower(), f"Expected complete, got: {status_text
 
 ### Common Mistakes to Avoid
 
-1. **DON'T** click sidebar items for navigation - use `POST /navigate`
+1. **DON'T** click navigation items to change pages - use `POST /navigate`
 2. **DON'T** assume elements are returned as a dict - they're an array, convert first
 3. **DON'T** search for text in element IDs - use `state.text_content`
 4. **DON'T** forget to wait after navigation/clicks - UI needs time to update

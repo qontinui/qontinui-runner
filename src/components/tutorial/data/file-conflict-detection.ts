@@ -98,7 +98,7 @@ Click it to expand and see each file with the sessions holding it:
     {
       id: "session-card-indicator",
       title: "Per-Session Conflict Icons",
-      content: `Each **SessionCard** in the sidebar shows a small warning icon when that session has files overlapping with other sessions.
+      content: `Each **SessionCard** in the Session Manager shows a small warning icon when that session has files overlapping with other sessions.
 
 The indicator appears as a **FileWarning icon** in amber with a numeric count badge — for example, **"2"** means that session shares 2 files with other active sessions.
 

@@ -96,7 +96,7 @@ export interface ProjectCardProps {
   onDismissOpen?: (projectId: string) => void;
   /** Show the project's detail view (§5.2). */
   onShowDetail?: (projectId: string) => void;
-  /** Pin/unpin — pinned projects sort first and earn a sidebar row (§5.1). */
+  /** Pin/unpin — pinned projects sort first (§5.1). */
   onTogglePin?: (project: SavedProject) => void;
   /**
    * Launch an agent on this project's failure, with the observed error text

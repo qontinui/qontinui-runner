@@ -83,7 +83,7 @@ Each qualifying fix becomes a skill with \`source='auto'\` and \`approval_status
 - **Approved** — Reviewed and accepted. Will be injected into future worker prompts.
 - **Rejected** — Reviewed and declined. Hidden from injection, retained for audit.
 
-The **Skills page** (sidebar > OBSERVE > Skills) shows all auto-extracted skills with filter tabs for each status. You can approve, reject, or reset skills with one click.`,
+The **Skills page** (More > DEV > Skills) shows all auto-extracted skills with filter tabs for each status. You can approve, reject, or reset skills with one click.`,
       estimatedDuration: 1,
       tips: [
         "The self-repair system can also revert approved skills back to pending — see the Self-Repair step",
@@ -280,7 +280,7 @@ The system is designed to compound knowledge over time without model fine-tuning
       estimatedDuration: 1,
       tips: [
         "Check GET /graph/skill-metrics to see how your skill system is performing",
-        "The Skills page in the sidebar shows all pending skills awaiting your review",
+        "The Skills page, under DEV in the More menu, shows all pending skills awaiting your review",
       ],
     },
   ],

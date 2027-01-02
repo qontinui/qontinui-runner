@@ -129,7 +129,7 @@ This is more reliable because it uses the OS's own mechanism — it can't "miss"
     {
       id: "explorer-ui",
       title: "The Accessibility Explorer UI",
-      content: `The **Accessibility Explorer** panel (in the sidebar under Dev) lets you inspect live accessibility trees.
+      content: `The **Accessibility Explorer** panel (under DEV in the status bar's **More** menu) lets you inspect live accessibility trees.
 
 **How it works:**
 1. Enter a window title (e.g., "Notepad") in the target field
