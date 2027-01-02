@@ -125,11 +125,15 @@ fn link_target(path: &Path) -> io::Result<PathBuf> {
 const MAX_LINKS: usize = 40;
 
 /// The file that a temp file with this name was for, when it is a name that
-/// [`unique_temp`] makes.
+/// [`unique_temp`] makes. Its last number is a time in nanoseconds, which has
+/// far more digits than a date or a number that a person gives a copy.
 fn temp_is_for(name: &str) -> Option<&str> {
     let mut parts = name.rsplitn(5, '.');
     let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-    for _ in ["nanos", "seq", "pid"] {
+    parts
+        .next()
+        .filter(|nanos| number(nanos) && nanos.len() >= 16)?;
+    for _ in ["seq", "pid"] {
         parts.next().filter(|part| number(part))?;
     }
     parts.next().filter(|tag| ["tmp", "new"].contains(tag))?;
@@ -150,8 +154,10 @@ pub fn sweep_temp_files(dir: &Path, min_age: Duration) -> usize {
         let Ok(target) = link_target(&entry.path()) else {
             continue;
         };
-        if let (Some(dir), Some(name)) = (target.parent(), target.file_name()) {
-            swept += sweep_temps_of(dir, name.to_str(), min_age);
+        // No temp file is made for a name that is not UTF-8.
+        let name = target.file_name().and_then(|name| name.to_str());
+        if let (Some(dir), Some(name)) = (target.parent(), name) {
+            swept += sweep_temps_of(dir, Some(name), min_age);
         }
     }
     swept
@@ -567,6 +573,8 @@ mod tests {
             "profiles.json.tmp.12.3.4x",
             "profiles.json.bak.12.3.4",
             "backup.2026.12.31",
+            "profiles.json.new.2026.12.31",
+            "profiles.json.tmp.2026.12.20261231235959",
         ] {
             stay.push(put(dir.path().join(name), 2 * HOUR));
         }
@@ -590,6 +598,20 @@ mod tests {
         }
         assert_eq!(sweep_temp_files(dir.path(), Duration::ZERO), 1);
         assert!(!of_it.exists() && of_another.exists());
+    }
+
+    /// Its own name cannot be matched, and the others beside it are not its.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_sweep_passes_a_link_to_a_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let (dir, kept) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let original = kept.path().join(std::ffi::OsStr::from_bytes(b"\xff.json"));
+        std::os::unix::fs::symlink(&original, dir.path().join("settings.json")).unwrap();
+        let of_another = unique_temp(&kept.path().join("other.json"), "tmp").unwrap();
+        fs::write(&of_another, b"").unwrap();
+        assert_eq!(sweep_temp_files(dir.path(), Duration::ZERO), 0);
+        assert!(of_another.exists());
     }
 
     /// The ONLY test that is evidence for the Windows rename retry.
