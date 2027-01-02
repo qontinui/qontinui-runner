@@ -1727,6 +1727,8 @@ struct Waiter {
     grid: Arc<Mutex<Grid>>,
     /// When the pane's child started (its lifetime is the exit's evidence).
     started: Instant,
+    /// Ends when the page has heard of the terminal ([`TerminalSession::take_unannounced`]).
+    announced: std::sync::mpsc::Receiver<()>,
 }
 
 /// What [`Waiter::settled`] concluded.
@@ -1818,6 +1820,11 @@ impl Waiter {
         }
 
         info!(terminal_id = %self.id, exit_code = ?code, "Terminal process exited");
+
+        // A program can end while its terminal is still being opened. Nobody
+        // hears of the end before the page has heard of the terminal: it would
+        // not know the id, and then show a running terminal for good.
+        let _ = self.announced.recv();
 
         // Tier 2 (plan Phase 6, D11): the pane ended because its PTY HOLDER
         // was lost — not because its child exited, a close killed it, or the
@@ -1956,6 +1963,9 @@ pub struct TerminalSession {
     reader_join: Mutex<Option<thread::JoinHandle<()>>>,
     /// Handle to the waiter thread (for join on cleanup).
     waiter_join: Mutex<Option<thread::JoinHandle<()>>>,
+    /// Held until the page has heard of this terminal; the waiter tells nobody
+    /// of the exit before. See [`Self::take_unannounced`].
+    unannounced: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     /// Bytes received by the frontend (for flow control).
     bytes_sent: Arc<AtomicU64>,
     bytes_acked: Arc<AtomicU64>,
@@ -3090,6 +3100,7 @@ impl TerminalSession {
         // Retain a clone for the session struct (input-line warn hook)
         // before the original handle is moved into the waiter thread.
         let session_app_handle = app_handle.clone();
+        let (unannounced, announced) = std::sync::mpsc::channel();
         let waiter = Waiter {
             id: id.clone(),
             title: title.clone(),
@@ -3104,6 +3115,7 @@ impl TerminalSession {
             pane_cli,
             grid: grid.clone(),
             started: Instant::now(),
+            announced,
         };
         let waiter_effects = TauriWaiterEffects { app: app_handle };
         let waiter_handle = thread::Builder::new()
@@ -3137,6 +3149,7 @@ impl TerminalSession {
             exit_code,
             reader_join: Mutex::new(Some(reader_handle)),
             waiter_join: Mutex::new(Some(waiter_handle)),
+            unannounced: Mutex::new(Some(unannounced)),
             bytes_sent,
             bytes_acked,
             parsed_through: AtomicU64::new(0),
@@ -5721,6 +5734,14 @@ impl TerminalSession {
         self.title.clone()
     }
 
+    /// For whoever tells the page of this terminal: once what this returns is
+    /// dropped, its exit can be told too, and one that has happened already is
+    /// told then.
+    pub(super) fn take_unannounced(&self) -> Option<std::sync::mpsc::Sender<()>> {
+        let mut unannounced = self.unannounced.lock().unwrap_or_else(|e| e.into_inner());
+        unannounced.take()
+    }
+
     /// R1 — install the on-exit hook the waiter thread fires the instant
     /// the PTY process exits. `terminal_create` wires this (alongside
     /// [`Self::set_coord_session_id`]) to close the coord session mirror
@@ -6627,7 +6648,25 @@ impl TerminalSession {
             pane_cli: Default::default(),
             grid: self.grid.clone(),
             started: Instant::now(),
+            announced: std::sync::mpsc::channel().1,
         }
+    }
+
+    /// Test seam: the waiter thread of a terminal that is just being opened, as
+    /// `spawn_with_io` starts it. It ends when its effects have run.
+    pub(crate) fn start_waiter_for_test(
+        &self,
+        effects: impl WaiterEffects + 'static,
+    ) -> thread::JoinHandle<()> {
+        let (unannounced, announced) = std::sync::mpsc::channel();
+        *self.unannounced.lock().unwrap() = Some(unannounced);
+        let waiter = Waiter {
+            announced,
+            ..self.waiter()
+        };
+        thread::spawn(move || {
+            waiter.run(&effects);
+        })
     }
 
     /// Test seam: a handoff close with `sink` in place of the Tauri sink.
@@ -6832,6 +6871,8 @@ fn join_with_timeout(
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
+        // One that was never opened: `close` waits for the waiter.
+        drop(self.take_unannounced());
         if self.is_alive.load(Ordering::Relaxed) {
             self.close();
         }
@@ -7467,6 +7508,7 @@ pub(crate) mod tests {
             exit_snapshot: Arc::new(Mutex::new(None)),
             reader_join: Mutex::new(None),
             waiter_join: Mutex::new(None),
+            unannounced: Mutex::new(None),
             bytes_sent: Arc::new(AtomicU64::new(0)),
             bytes_acked: Arc::new(AtomicU64::new(0)),
             parsed_through: AtomicU64::new(0),
