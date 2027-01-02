@@ -5,6 +5,7 @@ import {
   serializeRegisteredElement,
 } from "@qontinui/ui-bridge";
 import type { SerializedElement, SerializedComponent } from "./types";
+import { askWindow, readWindowClock, type WindowClockReading } from "./windowClock";
 
 /**
  * Send a response to the Rust backend via HTTP fallback.
@@ -89,11 +90,16 @@ function mintDocumentNonce(): string {
  * window's label; a pop-out's pong is recorded per window for diagnostics
  * and never keeps a dead main window reading alive (plan
  * 2026-09-19-runner-render-process-crash-recovery-is-a-no-op-and-popout-pongs-mask-it).
+ *
+ * It also carries what a pong itself does not prove: how long this page has been
+ * waiting for a frame and for the answer of a command ({@link readWindowClock}).
  */
 export function pongUrl(port: number | string, source: PongSource, windowLabel: string): string {
+  const { frameWaitMs, answerWaitMs, hidden } = readWindowClock();
   return (
     `${runnerBaseForPort(port)}/ui-bridge/pong?source=${source}` +
-    `&label=${encodeURIComponent(windowLabel)}&doc=${encodeURIComponent(DOCUMENT_NONCE)}`
+    `&label=${encodeURIComponent(windowLabel)}&doc=${encodeURIComponent(DOCUMENT_NONCE)}` +
+    `&frameWaitMs=${frameWaitMs}&answerWaitMs=${answerWaitMs}&hidden=${hidden}`
   );
 }
 
@@ -103,14 +109,19 @@ export function pongUrl(port: number | string, source: PongSource, windowLabel: 
  * process-wide Rust listener that cannot otherwise tell which window emitted
  * it — and this document's nonce for the same reason again: one window's
  * pongs before and after a reload are otherwise distinguishable only by their
- * timestamps.
+ * timestamps. It carries the two waits as {@link pongUrl} does.
  */
 export function pongEventPayload(windowLabel: string): {
   timestamp: number;
   label: string;
   doc: string;
-} {
-  return { timestamp: Date.now(), label: windowLabel, doc: DOCUMENT_NONCE };
+} & WindowClockReading {
+  return {
+    timestamp: Date.now(),
+    label: windowLabel,
+    doc: DOCUMENT_NONCE,
+    ...readWindowClock(),
+  };
 }
 
 /**
@@ -149,6 +160,20 @@ export async function httpSendPong(source: PongSource, windowLabel: string): Pro
  * 3 s ping cadence, so a hung leg is abandoned before the next ping arrives.
  */
 export const PONG_HTTP_TIMEOUT_MS = 2_000;
+
+/**
+ * Send a pong now and every 3 s without being asked, and ask the window its two
+ * questions before each ({@link askWindow}). Returns what stops it.
+ */
+export function startSafetyNetPongs(windowLabel: () => string): () => void {
+  const pong = () => {
+    askWindow();
+    void httpSendPong("safety-net", windowLabel());
+  };
+  const timer = setInterval(pong, 3_000);
+  pong();
+  return () => clearInterval(timer);
+}
 
 /** `promise`, or `fallback` once `ms` elapse without it settling. */
 function settleWithin<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {

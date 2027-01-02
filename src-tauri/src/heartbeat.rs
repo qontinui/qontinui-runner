@@ -192,6 +192,10 @@ pub(crate) struct HeartbeatUiThread {
     /// The command that has been running longest, and for how long. `null` = none.
     running_command: Option<String>,
     running_command_ms: Option<u64>,
+    /// `window_paint_state`, `window_frame_wait_ms`, `window_answer_wait_ms`:
+    /// whether the main window paints and its commands are answered.
+    #[serde(flatten)]
+    window_paint: crate::window_paint::HeartbeatWindowPaint,
 }
 
 /// Relay state on the heartbeat wire (RT6 of plan
@@ -293,6 +297,7 @@ impl HeartbeatUiThread {
             commands_wedged: crate::ui_error::command_thread_wedged_now(),
             running_command_ms: running.as_ref().map(|running| running.running_ms),
             running_command: running.map(|running| running.command),
+            window_paint: crate::window_paint::now().into(),
         }
     }
 }
@@ -1048,6 +1053,9 @@ mod tests {
             "commands_wedged",
             "running_command",
             "running_command_ms",
+            "window_paint_state",
+            "window_frame_wait_ms",
+            "window_answer_wait_ms",
         ] {
             assert!(ui_thread.contains_key(key), "missing key {key}");
         }

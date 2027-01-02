@@ -87,6 +87,7 @@ macro_rules! ipc_group {
 const GROUPS: &[GroupEntry] = &[
     crate::commands::meta_optimizer::IPC_GROUP,
     crate::commands::terminal_pages::IPC_GROUP,
+    crate::window_paint::IPC_GROUP,
 ];
 
 /// Name -> owning group's handler, built once on first use.

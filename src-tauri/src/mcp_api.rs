@@ -2943,6 +2943,11 @@ async fn health(
         "ui_error": ui_error_json.clone(),
         "recent_crash": recent_crash_json.clone(),
     });
+    // Whether the main window paints and whether its page's commands are answered
+    // (`window_paint.rs`). No other field reads it. Set here because the literal
+    // above is only a few keys short of the crate's `recursion_limit`.
+    data["windowPaint"] =
+        serde_json::to_value(crate::window_paint::now()).unwrap_or(serde_json::Value::Null);
 
     // Debug builds only: routes caught shipping a non-JSON error body, i.e.
     // handlers that bypassed the canonical envelope. `count` is 0 on a healthy
@@ -13091,6 +13096,7 @@ pub fn create_router(
                 sender.document.as_deref(),
                 true,
             );
+            crate::window_paint::record(sender.label.as_deref(), sender.clock);
             // Unblock requests waiting for frontend readiness — main only.
             if main_window {
                 ready.notify_waiters();

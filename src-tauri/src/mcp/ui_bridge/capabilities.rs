@@ -1092,12 +1092,28 @@ pub struct PongQuery {
     /// The sending document's nonce. Absent ⇒ an unidentified document, which
     /// is never read as a NEW one.
     pub doc: Option<String>,
+    /// How long the page has been waiting for a frame and for an answer, and
+    /// whether it is on screen (`crate::window_paint`). Read as text: a number
+    /// that cannot be parsed must not refuse the pong.
+    #[serde(rename = "frameWaitMs")]
+    pub frame_wait_ms: Option<String>,
+    #[serde(rename = "answerWaitMs")]
+    pub answer_wait_ms: Option<String>,
+    pub hidden: Option<String>,
 }
 
 impl PongQuery {
     /// Whether this pong proves the native event loop delivered something.
     fn is_event_provenance(&self) -> bool {
         self.source.as_deref() == Some("event")
+    }
+
+    fn clock(&self) -> Option<crate::window_paint::WindowClock> {
+        crate::window_paint::WindowClock::parse(
+            self.frame_wait_ms.as_deref(),
+            self.answer_wait_ms.as_deref(),
+            self.hidden.as_deref(),
+        )
     }
 }
 
@@ -1122,6 +1138,7 @@ pub async fn ui_bridge_pong_handler(
         query.doc.as_deref(),
         event_provenance,
     );
+    crate::window_paint::record(query.label.as_deref(), query.clock());
     // Unblock requests waiting for frontend readiness — but only on MAIN
     // evidence: UI Bridge requests are served by the main window, so a
     // pop-out mounting must not open the gate.
@@ -1788,6 +1805,22 @@ mod pong_provenance_tests {
         axum::extract::Query::<PongQuery>::try_from_uri(&uri)
             .expect("query parses")
             .0
+    }
+
+    #[test]
+    fn a_pong_carries_the_pages_two_clocks() {
+        let clock = |query: &str| parse(query).clock();
+        assert_eq!(
+            clock("source=event&label=main&frameWaitMs=3000&answerWaitMs=6000&hidden=false"),
+            Some(crate::window_paint::WindowClock {
+                frame_wait_ms: 3_000,
+                answer_wait_ms: 6_000,
+                hidden: false,
+            })
+        );
+        assert_eq!(clock("source=event&label=main"), None);
+        // Still a pong: `parse` would have panicked.
+        assert_eq!(clock("frameWaitMs=soon&answerWaitMs=0&hidden=false"), None);
     }
 
     #[test]

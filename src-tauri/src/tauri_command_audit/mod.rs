@@ -40,6 +40,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// pagination. Oldest entries are dropped on overflow.
 const MAX_ENTRIES: usize = 100;
 
+/// The page sends this one every 3 s by itself. Recorded, it would push all
+/// others out of the ring within minutes, and it attests nothing.
+const NOT_RECORDED: &str = "window_answer_probe";
+
 /// A single command-fire observation. Serialised verbatim into the
 /// `/ui-bridge/control/tauri-command-history` response array.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -77,6 +81,9 @@ impl CommandAuditRing {
     /// test in another module never wedges the production IPC dispatch
     /// closure.
     pub fn record_in(&self, command: &str) {
+        if command == NOT_RECORDED {
+            return;
+        }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -170,6 +177,19 @@ mod tests {
             results[MAX_ENTRIES - 1].command,
             format!("cmd_{}", MAX_ENTRIES + 49)
         );
+    }
+
+    #[test]
+    fn the_pages_own_probe_does_not_push_the_others_out() {
+        assert!(crate::window_paint::IPC_NAMES.contains(&NOT_RECORDED));
+        let ring = CommandAuditRing::new();
+        ring.record_in("cmd_a");
+        for _ in 0..MAX_ENTRIES {
+            ring.record_in(NOT_RECORDED);
+        }
+        let results = ring.query_in(None, None);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].command, "cmd_a");
     }
 
     #[test]
