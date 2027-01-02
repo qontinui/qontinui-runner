@@ -208,10 +208,23 @@ mod linux {
             .count()
     }
 
+    /// The process table, read on a thread of its own: the recreate waits for
+    /// it, and the blocking pool may be full just then.
+    async fn fresh_process_table() -> Option<crate::process_capture::process_tree::ProcessSnapshot>
+    {
+        crate::off_runtime::on_own_thread(
+            "reading the process table",
+            crate::process_capture::process_table::snapshot_fresh_blocking,
+        )
+        .await
+        .map_err(|e| warn!("UI recovery: {e}"))
+        .ok()
+    }
+
     /// Record what exists before the main window is destroyed. `None` when the
     /// process table could not be read: with no record, nothing is reaped.
     pub async fn before_recreate(app: &tauri::AppHandle) -> Option<BeforeRecreate> {
-        let snapshot = crate::process_capture::process_table::snapshot_fresh().await;
+        let snapshot = fresh_process_table().await?;
         Some(BeforeRecreate {
             renderers: renderers(std::process::id(), &snapshot)?,
             other_webviews: other_webviews(app),
@@ -248,8 +261,10 @@ mod linux {
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(REAP_GRACE).await;
-            let snapshot = crate::process_capture::process_table::snapshot_fresh().await;
-            let Some(now) = renderers(std::process::id(), &snapshot) else {
+            let now = fresh_process_table()
+                .await
+                .and_then(|snapshot| renderers(std::process::id(), &snapshot));
+            let Some(now) = now else {
                 warn!("UI recovery: the process table is unreadable, leftover renderers UNKNOWN");
                 return;
             };
@@ -301,6 +316,21 @@ fn parse_start_ticks(stat: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The blocking pool may be full just when the UI needs recovering, so no
+    /// read here may queue in it.
+    #[test]
+    fn the_process_table_is_read_off_the_blocking_pool() {
+        let production = include_str!("renderer_process.rs")
+            .split("\nmod tests {")
+            .next()
+            .expect("source");
+        assert_eq!(production.matches("fresh_process_table()").count(), 3);
+        assert_eq!(production.matches("on_own_thread(").count(), 1);
+        for pooled in ["snapshot_fresh()", "snapshot()", "spawn_blocking"] {
+            assert!(!production.contains(pooled), "{pooled} uses the pool");
+        }
+    }
 
     const RUNNER: u32 = 100;
 

@@ -51,8 +51,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use tracing::{debug, error, info, warn};
 
+use crate::off_runtime::on_own_thread;
 use crate::window_placement::WindowPlacement;
-use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 // ─────────────────────────── tuning constants ────────────────────────────
 
@@ -335,7 +335,8 @@ static MAIN_WINDOW_SPEC: OnceLock<MainWindowSpec> = OnceLock::new();
 ///
 /// ⚠ **Do not run this on a tokio worker** — see
 /// [`verify_window_has_a_webview`]'s threading note. The two callers are the
-/// setup closure (main thread, inline dispatch) and a `spawn_blocking` task.
+/// setup closure (main thread, inline dispatch) and a thread of its own
+/// ([`on_own_thread`]).
 pub fn build_main_window(
     app: &tauri::AppHandle,
     spec: &MainWindowSpec,
@@ -598,7 +599,7 @@ pub(crate) fn apply_main_window_env_options<'a, R: tauri::Runtime, M: tauri::Man
 /// `build()` itself (`Context::create_window`'s `rx.recv()`, above). Callers
 /// must therefore run the build-and-probe on
 /// the **main thread** (where `send_user_message` dispatches inline) or on a
-/// **blocking** thread (`tauri::async_runtime::spawn_blocking`) — never
+/// **blocking** thread (the recreate uses [`on_own_thread`]) — never
 /// directly on a tokio worker, where a cold-profile WebView2 environment
 /// creation (seconds) or a wedged event loop (unbounded) would starve the async
 /// runtime.
@@ -2699,7 +2700,7 @@ async fn recreate_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     let _swap = SwapGuard;
     RECREATES.fetch_add(1, Ordering::SeqCst);
 
-    // On a blocking thread, untimed, for the same reason as the rebuild below:
+    // On a thread of its own, untimed, for the same reason as the rebuild below:
     // the placement reads wait on the event loop for as long as it is stalled.
     let mut spec = base_spec.clone();
     #[cfg(target_os = "linux")]
@@ -2709,9 +2710,10 @@ async fn recreate_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     let CapturedPlacement {
         placement,
         unscaled_size,
-    } = spawn_blocking_tracked(move || retire_main_window(&app_for_retire, label, &boot_placement))
-        .await
-        .map_err(|e| format!("retiring the old main window panicked: {e}"))?;
+    } = on_own_thread("retiring the old main window", move || {
+        retire_main_window(&app_for_retire, label, &boot_placement)
+    })
+    .await?;
     spec.placement = placement;
 
     // The cached main-window HWND now names a destroyed window. Forget it, or
@@ -2734,7 +2736,7 @@ async fn recreate_main_window(app: &tauri::AppHandle) -> Result<(), String> {
         tokio::time::sleep(std::time::Duration::from_millis(LABEL_RELEASE_POLL_MS)).await;
     }
 
-    // Why `spawn_blocking`. Off the main thread BOTH halves of
+    // Why a thread of its own. Off the main thread BOTH halves of
     // `build_main_window` block on an untimed `rx.recv()` until the event loop
     // answers: since tauri 2.12, `build()` itself (`Context::create_window`
     // sends `Message::CreateWindow` with a reply channel, tauri-runtime-wry
@@ -2742,7 +2744,8 @@ async fn recreate_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     // `verify_window_has_a_webview` probe, a `Message::Window` getter
     // (`src/lib.rs:196-210`). Either takes seconds while WebView2 builds a cold
     // profile under `webview2_com::wait_with_pump`, and is unbounded if the
-    // loop is wedged. That must cost a blocking thread, never a tokio worker.
+    // loop is wedged. That must never cost a tokio worker. Nor may it queue in
+    // the blocking pool, which may be full just then: see `on_own_thread`.
     //
     // UNVERIFIED (needs the coordinator's live kill test on a temp runner):
     // whether a WebView2 user-data directory (`spec.data_dir`, set for
@@ -2791,9 +2794,10 @@ async fn recreate_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     // no `force` past the single flight; the escape hatch for a wedged loop
     // remains the separately-shipped force-close door.
     let app_for_build = app.clone();
-    let built = spawn_blocking_tracked(move || build_main_window(&app_for_build, &spec))
-        .await
-        .map_err(|e| format!("recreate task panicked: {e}"))?;
+    let built = on_own_thread("rebuilding the main window", move || {
+        build_main_window(&app_for_build, &spec)
+    })
+    .await?;
 
     // `build_main_window` already folds its post-build webview probe into this
     // `Err`, so reaching the `Ok` arm means the rebuilt window HAS a webview —
@@ -2831,7 +2835,7 @@ async fn recreate_main_window(app: &tauri::AppHandle) -> Result<(), String> {
     //
     // Deliberately via `main_hwnd()`'s own sweep rather than `win.hwnd()`:
     // this is NOT the UI thread (we are back on an async task after
-    // `spawn_blocking`), so `Window::hwnd()` here would be the unbounded
+    // `on_own_thread`), so `Window::hwnd()` here would be the unbounded
     // event-loop getter — `getter!` → `rx.recv()` with no timeout — which is
     // exactly what this whole module is not allowed to do off the main thread.
     // The sweep reads only the window table (no `SendMessage`), memoizes what
@@ -4627,9 +4631,15 @@ mod tests {
 
         let recreate = fn_body(SOURCE, "recreate_main_window").expect("fn recreate_main_window");
         assert_eq!(
-            calls_inside_and_outside(&recreate, "spawn_blocking_tracked", "retire_main_window"),
+            calls_inside_and_outside(&recreate, "on_own_thread", "retire_main_window"),
             (1, 0)
         );
+        assert_eq!(
+            calls_inside_and_outside(&recreate, "on_own_thread", "build_main_window"),
+            (1, 0)
+        );
+        // The blocking pool may be full just when the UI needs recovering.
+        assert!(!recreate.contains("spawn_blocking"));
         assert!(!recreate.contains(".destroy()"));
         let rebuilt = recreate.find("built?").expect("rebuild result");
         let settle = recreate.find("MAIN_WINDOW_OWED.settle()").expect("settle");

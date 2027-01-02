@@ -712,6 +712,17 @@ pub(crate) fn snapshot_blocking() -> ProcessSnapshot {
     }
 }
 
+/// [`snapshot_fresh`] for a synchronous caller, which must not be an async
+/// worker. Like [`snapshot_blocking`], it has no fallback: a failed walk answers
+/// stale.
+#[cfg(target_os = "linux")]
+pub(crate) fn snapshot_fresh_blocking() -> ProcessSnapshot {
+    match provider().lead_or_join(Duration::ZERO, walk_in_process) {
+        Ok(snap) => snap,
+        Err(flight) => flight.settle(None),
+    }
+}
+
 /// Run a caller-owned fallback (`f`) in the provider's fallback slot from a
 /// synchronous context.
 pub(crate) fn run_fallback_blocking<T>(

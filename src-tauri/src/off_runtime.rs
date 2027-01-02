@@ -121,9 +121,78 @@ pub fn deadline(after: Duration) -> OffRuntimeDeadline {
     }
 }
 
+/// Run blocking `work` on an OS thread of its own and await the result.
+///
+/// For the steps that bring a sick runner back. `spawn_blocking` keeps them off
+/// the async workers, but it queues them behind everything else in the blocking
+/// pool, and a runner that needs recovering is often one whose pool is full: on
+/// 2027-01-02, 508 transcript writers waiting for one lock held all 512 threads,
+/// and a UI recovery stayed queued for over five minutes with no window.
+///
+/// Only for rare, single-flight work. Nothing bounds the number of threads.
+/// `what` names the work in the error: the thread could not start, or `work`
+/// panicked.
+pub async fn on_own_thread<R: Send + 'static>(
+    what: &str,
+    work: impl FnOnce() -> R + Send + 'static,
+) -> Result<R, String> {
+    let (done_tx, done_rx) = oneshot::channel::<R>();
+    std::thread::Builder::new()
+        .name("off-runtime-job".to_string())
+        .spawn(move || {
+            // The waiter may be gone; the work is done either way.
+            let _ = done_tx.send(work());
+        })
+        .map_err(|e| format!("{what}: no thread could be started: {e}"))?;
+    done_rx.await.map_err(|_| format!("{what} panicked"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With every blocking thread of the runtime taken, `spawn_blocking` cannot
+    /// run, and this must. The pool job is checked first, so a pool that was not
+    /// really full cannot pass the test.
+    #[test]
+    fn work_on_its_own_thread_runs_while_the_blocking_pool_is_full() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let (free_tx, free_rx) = channel::<()>();
+            let (taken_tx, taken_rx) = oneshot::channel::<()>();
+            let holder = tokio::task::spawn_blocking(move || {
+                let _ = taken_tx.send(());
+                let _ = free_rx.recv();
+            });
+            taken_rx.await.expect("the pool's only thread is taken");
+            let queued = tokio::task::spawn_blocking(|| ());
+
+            let got = tokio::time::timeout(Duration::from_secs(30), on_own_thread("probe", || 7))
+                .await
+                .expect("it waited for the full pool");
+            assert_eq!(got, Ok(7));
+            assert!(!queued.is_finished(), "the pool was not full");
+
+            drop(free_tx);
+            holder.await.expect("holder");
+            queued.await.expect("queued");
+        });
+    }
+
+    #[test]
+    fn a_panic_on_its_own_thread_is_an_error_that_names_the_work() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let got: Result<(), String> = rt.block_on(on_own_thread("the probe", || {
+            panic!("expected by this test")
+        }));
+        assert_eq!(got, Err("the probe panicked".to_string()));
+    }
     use std::future::Future;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Condvar, Mutex as StdMutex};
