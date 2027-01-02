@@ -44,7 +44,7 @@ export interface MacroStep {
   // Go to state configuration
   /** Target state IDs (one or more) - navigates to any of these */
   target_state_ids?: string[];
-  /** Target state names (for display) */
+  /** Target state names - what a navigation looks the state up by */
   target_state_names?: string[];
 
   // Timing configuration
