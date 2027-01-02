@@ -4772,6 +4772,30 @@ mod close_door_tests {
         );
     }
 
+    /// A full blocking pool never runs the probe. Nobody has asked the window
+    /// thread then, so the answer is UNKNOWN, neither silent nor pumping.
+    #[test]
+    fn a_full_blocking_pool_reads_as_unknown() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let (free, until_free) = std::sync::mpsc::channel::<()>();
+            let holder = tokio::task::spawn_blocking(move || {
+                let _ = until_free.recv();
+            });
+            let limit = std::time::Duration::from_secs(30);
+            let verdict = tokio::time::timeout(limit, super::event_loop_verdict())
+                .await
+                .expect("the verdict waits for the full pool");
+            assert_eq!(verdict, EventLoopVerdict::Unknown("probe_timed_out"));
+            drop(free);
+            holder.await.expect("holder");
+        });
+    }
+
     /// FINDING 6 — both readers of the wedge latch use the SAME guard.
     ///
     /// This route read `health_monitor::ui_thread_wedged()` raw while every

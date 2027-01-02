@@ -1536,12 +1536,126 @@ enum IncidentChannels {
 }
 
 /// Post an OS notification. It goes to the OS off the main thread, so it works
-/// while that thread is blocked. A server-mode runner has no desktop for it.
+/// while that thread is blocked, and on Linux also while the blocking pool is
+/// full. A server-mode runner has no desktop for it.
 pub fn notify(app: &tauri::AppHandle, title: &str, body: &str) {
-    use tauri_plugin_notification::NotificationExt;
     if is_server_mode() {
         return;
     }
+    #[cfg(target_os = "linux")]
+    if notify_past_the_pool(app, title, body) {
+        return;
+    }
+    notify_through_plugin(app, title, body);
+}
+
+/// How long the session bus may take for a notice before the log says so.
+#[cfg(target_os = "linux")]
+const NOTICE_ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Post from a thread of its own. On Linux the plugin posts through
+/// `spawn_blocking`, and a pool that is full (see [`on_own_thread`]) would keep
+/// the notice that the window is stuck until it is not. `false`: no thread could
+/// be started.
+///
+/// A notice can appear twice in one narrow case: the server took it, and the
+/// connection or the server ended before the reply. Nobody can tell that from a
+/// notice that was lost.
+#[cfg(target_os = "linux")]
+fn notify_past_the_pool(app: &tauri::AppHandle, title: &str, body: &str) -> bool {
+    let (app, title, body) = (app.clone(), title.to_string(), body.to_string());
+    let posting = std::thread::Builder::new()
+        .name("notification".to_string())
+        .spawn(move || {
+            let _posting = warn_if_unanswered();
+            let mut posted = post_to_session_bus(&title, &body, false);
+            if posted.as_ref().is_err_and(worth_a_fresh_connection) {
+                posted = post_to_session_bus(&title, &body, true);
+            }
+            if let Err(e) = posted {
+                warn!(error = %e, "UI incident: the session bus took no notification; trying the plugin");
+                notify_through_plugin(&app, &title, &body);
+            }
+        });
+    if let Err(e) = &posting {
+        warn!(error = %e, "UI incident: no thread to post the notification; trying the plugin");
+    }
+    posting.is_ok()
+}
+
+/// Whether the notice may get through on another connection. Not when somebody
+/// answered with an error: that connection works, and the answer would be the
+/// same.
+#[cfg(target_os = "linux")]
+fn worth_a_fresh_connection(error: &zbus::Error) -> bool {
+    !matches!(error, zbus::Error::MethodError(..))
+}
+
+/// Logs once if the returned end still lives after [`NOTICE_ANSWER_LIMIT`]. Only
+/// logs: the server may have the notice, and the plugin would post it again.
+#[cfg(target_os = "linux")]
+fn warn_if_unanswered() -> std::sync::mpsc::Sender<()> {
+    use std::sync::mpsc::{channel, RecvTimeoutError};
+    let (posting, done) = channel();
+    let watching = std::thread::Builder::new()
+        .name("notification-watch".to_string())
+        .spawn(move || {
+            if done.recv_timeout(NOTICE_ANSWER_LIMIT) == Err(RecvTimeoutError::Timeout) {
+                warn!(
+                    "UI incident: the session bus has not answered for {} s; the notification \
+                     may not have been shown",
+                    NOTICE_ANSWER_LIMIT.as_secs()
+                );
+            }
+        });
+    if let Err(e) = watching {
+        warn!(error = %e, "UI incident: no thread to watch the notification");
+    }
+    posting
+}
+
+/// The one call of the Desktop Notifications Specification, with the name and
+/// the icon the plugin uses. Blocks until the server has answered. `fresh`: the
+/// connection we have is broken, so open another.
+#[cfg(target_os = "linux")]
+fn post_to_session_bus(title: &str, body: &str, fresh: bool) -> zbus::Result<()> {
+    use zbus::blocking::Connection;
+    // Kept open: some servers take a notification back when its sender leaves.
+    static BUS: Mutex<Option<Connection>> = Mutex::new(None);
+    // Locked to read or change the slot only, never while the bus is asked.
+    let slot = || BUS.lock().unwrap_or_else(|p| p.into_inner());
+    if fresh {
+        let broken = slot().take();
+        drop(broken);
+    }
+    let known = slot().clone();
+    let bus = match known {
+        Some(bus) => bus,
+        None => {
+            let bus = Connection::session()?;
+            // Of two threads that got here, the first one's is kept.
+            slot().get_or_insert(bus).clone()
+        }
+    };
+    let exe = std::env::current_exe().ok();
+    let name = exe
+        .as_deref()
+        .and_then(|path| path.file_name()?.to_str())
+        .unwrap_or("qontinui-runner");
+    let actions: [&str; 0] = [];
+    let hints = std::collections::HashMap::<&str, zbus::zvariant::Value<'_>>::new();
+    bus.call_method(
+        Some("org.freedesktop.Notifications"),
+        "/org/freedesktop/Notifications",
+        Some("org.freedesktop.Notifications"),
+        "Notify",
+        &(name, 0u32, name, title, body, &actions[..], hints, -1i32),
+    )?;
+    Ok(())
+}
+
+fn notify_through_plugin(app: &tauri::AppHandle, title: &str, body: &str) {
+    use tauri_plugin_notification::NotificationExt;
     if let Err(e) = app.notification().builder().title(title).body(body).show() {
         warn!(error = %e, "UI incident: could not post the notification");
     }
@@ -4960,6 +5074,64 @@ mod tests {
                 .unwrap_or_else(|| panic!("gone: {needle}"))
         });
         assert!(order.is_sorted(), "{order:?}");
+    }
+
+    /// The pool can be full just when there is something to tell. Pinned in
+    /// source: a post needs a session bus.
+    #[test]
+    fn a_notice_does_not_wait_for_the_blocking_pool() {
+        use crate::spawn_off_worker::test_support::fn_body;
+        let body = |name| fn_body(SOURCE, name).unwrap_or_else(|| panic!("fn {name} is gone"));
+        let notify = body("notify");
+        let own = notify.find("notify_past_the_pool(").expect("own thread");
+        let plugin = notify.find("notify_through_plugin(").expect("plugin");
+        assert!(own < plugin, "the plugin posts through the pool");
+        let posting = body("notify_past_the_pool");
+        assert!(posting.contains("std::thread::Builder::new()"));
+        let again = posting
+            .find("post_to_session_bus(&title, &body, true)")
+            .expect("one more try, on a fresh connection");
+        let fallback = posting.find("notify_through_plugin(").expect("fallback");
+        assert!(again < fallback, "a broken connection goes to the plugin");
+        assert!(
+            body("post_to_session_bus").contains(".take()"),
+            "a broken connection stays"
+        );
+        for name in [
+            "notify",
+            "notify_past_the_pool",
+            "warn_if_unanswered",
+            "post_to_session_bus",
+            "watch_owed_window",
+            "report_owed_silence",
+            "report_owed_silence_over",
+            "run_ui_recovery",
+        ] {
+            assert!(!body(name).contains("spawn_blocking"), "{name}");
+        }
+    }
+
+    /// A connection that broke is replaced, or every later notice would go to
+    /// the plugin and its pool. One that brought an answer is not.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_broken_bus_connection_is_replaced_and_a_refusal_is_final() {
+        let broken = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        assert!(worth_a_fresh_connection(&zbus::Error::from(broken)));
+
+        let call = zbus::Message::method("/a", "Notify").and_then(|m| m.build(&()));
+        let refusal = zbus::Message::method_error(
+            &call.expect("call"),
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+        )
+        .and_then(|m| m.build(&("no server",)))
+        .expect("refusal");
+        let refused = zbus::Error::from(refusal);
+        assert!(
+            matches!(refused, zbus::Error::MethodError(..)),
+            "{refused:?}"
+        );
+        assert!(!worth_a_fresh_connection(&refused));
     }
 
     #[test]
