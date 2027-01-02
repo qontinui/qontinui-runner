@@ -1389,18 +1389,25 @@ pub fn terminal_grid_diff(
     })
 }
 
-/// Acknowledge bytes received by the frontend (flow control).
+/// Acknowledge bytes received by the frontend (flow control), and take note of
+/// the place in the output up to which its pane has parsed it.
 #[tauri::command]
 pub fn terminal_ack(
     terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
     terminal_id: String,
     bytes_acked: u64,
+    parsed_through: Option<u64>,
 ) -> Result<CommandResponse, String> {
     let session = terminal_manager
         .get(&terminal_id)
         .ok_or_else(|| format!("Terminal not found: {}", terminal_id))?;
 
-    session.ack(bytes_acked);
+    if let Some(offset) = parsed_through {
+        session.note_parsed(offset);
+    }
+    if bytes_acked > 0 {
+        session.ack(bytes_acked);
+    }
 
     Ok(CommandResponse {
         success: true,
@@ -1505,7 +1512,9 @@ pub fn terminal_flow_reset(
 /// (`terminal_get_grid` only restores the visible rows×cols screen), then
 /// uses `endOffset` to dedup against offset-stamped live `terminal-output`
 /// chunks. `sizes` names the terminal sizes those bytes were written for
-/// ([`TerminalSession::sizes_since`](crate::terminal::session::TerminalSession::sizes_since)).
+/// ([`TerminalSession::sizes_since`](crate::terminal::session::TerminalSession::sizes_since)),
+/// and `parsedThrough` the place up to which a pane has parsed them before
+/// ([`TerminalSession::note_parsed`](crate::terminal::session::TerminalSession::note_parsed)).
 #[tauri::command]
 pub fn terminal_get_scrollback(
     terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
@@ -1539,6 +1548,7 @@ fn scrollback_answer(session: &crate::terminal::session::TerminalSession) -> ser
         "startOffset": start_offset,
         "endOffset": end_offset,
         "sizes": session.sizes_since(start_offset),
+        "parsedThrough": session.parsed_through(),
     })
 }
 
@@ -4792,6 +4802,7 @@ mod scrollback_answer_tests {
                     { "offset": 0, "cols": 80, "rows": 24 },
                     { "offset": 7, "cols": 120, "rows": 40 },
                 ],
+                "parsedThrough": 0,
             })
         );
         // The answer of `terminal_get_grid`.
@@ -4800,6 +4811,17 @@ mod scrollback_answer_tests {
         session.print_for_test(b"\x1b[?1049l");
         let grid = serde_json::to_value(session.grid_snapshot(false).unwrap()).unwrap();
         assert_eq!(grid.get("alt_since"), None);
+    }
+
+    #[test]
+    fn the_answer_says_how_far_a_pane_has_parsed_the_output() {
+        let session = make_test_session(Arc::new(Mutex::new(Vec::new())));
+        session.print_for_test(b"\x1b[c$ ");
+        // An older report changes nothing, nor does one past the end.
+        for (reported, parsed) in [(3, 3), (1, 3), (99, 5)] {
+            session.note_parsed(reported);
+            assert_eq!(scrollback_answer(&session)["parsedThrough"], parsed);
+        }
     }
 }
 

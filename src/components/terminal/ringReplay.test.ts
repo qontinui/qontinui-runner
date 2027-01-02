@@ -11,9 +11,9 @@ function slowBackend() {
     log,
     parse,
     resize: (cols: number, rows: number) => void log.push(`${cols}x${rows}`),
-    write: (data: Uint8Array | string, onRendered?: () => void) => {
-      log.push(new TextDecoder().decode(data as Uint8Array));
-      parse.push(() => onRendered?.());
+    write: (bytes: Uint8Array, from: number) => {
+      log.push(`${new TextDecoder().decode(bytes)} at ${from}`);
+      return new Promise<void>((resolve) => parse.push(resolve));
     },
   };
 }
@@ -37,39 +37,40 @@ describe("replayRing", () => {
         [106, 60, 20],
       ]),
       () => false,
+      b.write,
     );
     await settle();
-    expect(b.log).toEqual(["80x24", "abc"]);
+    expect(b.log).toEqual(["80x24", "abc at 100"]);
     b.parse[0]();
     await settle();
-    expect(b.log).toEqual(["80x24", "abc", "90x30", "def"]);
+    expect(b.log).toEqual(["80x24", "abc at 100", "90x30", "def at 103"]);
     b.parse[1]();
     await settle();
-    expect(b.log).toEqual(["80x24", "abc", "90x30", "def", "60x20", "gh"]);
+    expect(b.log).toEqual(["80x24", "abc at 100", "90x30", "def at 103", "60x20", "gh at 106"]);
     b.parse[2]();
     await done;
   });
 
   it("writes a ring whose oldest sizes are forgotten, or that names none", async () => {
     for (const [sizes, log] of [
-      [[[102, 90, 30]], ["ab", "90x30", "cd"]],
-      [undefined, ["abcd"]],
+      [[[102, 90, 30]], ["ab at 100", "90x30", "cd at 102"]],
+      [undefined, ["abcd at 100"]],
       // A change behind the last byte is the size that what follows has.
       [
         [
           [0, 80, 24],
           [109, 90, 30],
         ],
-        ["80x24", "abcd", "90x30"],
+        ["80x24", "abcd at 100", "90x30"],
       ],
     ] as [[number, number, number][] | undefined, string[]][]) {
       const b = slowBackend();
-      const write = b.write;
-      b.write = (data, onRendered) => {
-        write(data);
-        onRendered?.();
-      };
-      await replayRing(b, ring("abcd", 100, sizes), () => false);
+      await replayRing(
+        b,
+        ring("abcd", 100, sizes),
+        () => false,
+        async (bytes, from) => void b.write(bytes, from),
+      );
       expect(b.log).toEqual(log);
     }
   });
@@ -84,11 +85,12 @@ describe("replayRing", () => {
         [2, 90, 30],
       ]),
       () => gone,
+      b.write,
     );
     await settle();
     gone = true;
     b.parse[0]();
     await done;
-    expect(b.log).toEqual(["80x24", "ab"]);
+    expect(b.log).toEqual(["80x24", "ab at 0"]);
   });
 });

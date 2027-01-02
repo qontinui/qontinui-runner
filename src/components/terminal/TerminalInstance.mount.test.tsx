@@ -25,6 +25,8 @@ const { pane } = vi.hoisted(() => ({
   pane: {
     invoke: (_cmd: string, _args?: Record<string, unknown>): unknown => null,
     backend: null as unknown,
+    /** This window has the terminal. */
+    owned: true,
     onOutput: null as ((payload: { data: string; offset: number }) => void) | null,
     onExit: null as ((payload: { exitCode: number }) => void) | null,
   },
@@ -36,7 +38,7 @@ vi.mock("@tauri-apps/api/core", () => ({
 vi.mock("./backends", () => ({ createTerminalBackend: async () => pane.backend }));
 vi.mock("./backends/webglContextLru", () => ({ setWebglSlotVisible: () => {} }));
 vi.mock("./contexts/WindowAssignmentsContext", () => ({
-  useWindowAssignments: () => ({ isOwned: () => true }),
+  useWindowAssignments: () => ({ isOwned: () => pane.owned }),
 }));
 vi.mock("./terminalVisibilityTiers", () => ({
   declarePaneTier: () => ({ update: () => {}, release: () => {} }),
@@ -109,11 +111,17 @@ class Runner {
   printed = Buffer.alloc(0);
   answered = false;
   ringReads = 0;
+  /** What the pane wrote to the program. */
+  received = "";
+  /** The place up to which a pane has parsed the output. */
+  parsedThrough = 0;
+  /** Changes how the pane's terminal parses. */
+  whenParsing: (term: Terminal) => void = () => {};
   /** Shows or hides the pane. */
   show = async (_visible: boolean) => {};
 
   constructor(
-    private readonly around: Around,
+    readonly around: Around,
     { cols, rows }: Size = { cols: COLS, rows: ROWS },
   ) {
     this.screen = new Terminal({ cols, rows, scrollback: 5_000, allowProposedApi: true });
@@ -157,6 +165,12 @@ class Runner {
     if (cmd === "terminal_resize") {
       this.resize(args.cols as number, args.rows as number);
     }
+    if (cmd === "terminal_write") {
+      this.received += Buffer.from(args.data as string, "base64").toString();
+    }
+    if (cmd === "terminal_ack") {
+      this.parsedThrough = Math.max(this.parsedThrough, (args.parsedThrough as number) ?? 0);
+    }
     if (cmd !== "terminal_get_grid") return null;
     const first = await this.print(this.around.before);
     const data = this.snapshot();
@@ -179,13 +193,13 @@ class Runner {
   /** The ring as it is now. What the program prints right behind it comes as output. */
   async ring() {
     this.ringReads++;
-    const { ringStart: startOffset, printed } = this;
+    const { ringStart: startOffset, printed, parsedThrough } = this;
     const sizes = [...this.sizes];
     const { behindRing = "" } = this.around;
     this.around.behindRing = "";
     (await this.print(behindRing))();
     const bytes = new Uint8Array(printed.subarray(startOffset));
-    return { bytes, startOffset, endOffset: printed.length, sizes };
+    return { bytes, startOffset, endOffset: printed.length, sizes, parsedThrough };
   }
 
   deliver(event: () => void) {
@@ -222,6 +236,7 @@ class Runner {
 /** The pane's terminal: a real xterm, at xterm's own size until the pane sets it. */
 function backendFor(host: Runner, box: Size) {
   const term = new Terminal({ scrollback: 5_000, allowProposedApi: true });
+  host.whenParsing(term);
   /** The output the pane was given, in order. */
   const output: Uint8Array[] = [];
   /** What the pane adds itself: the paint, notices. */
@@ -236,7 +251,7 @@ function backendFor(host: Runner, box: Size) {
       else output.push(data);
       term.write(data, onRendered);
     },
-    onData: () => nothing,
+    onData: (listener: (data: string) => void) => term.onData(listener),
     onBinary: () => nothing,
     onSelectionChange: () => nothing,
     onSearchResults: () => nothing,
@@ -558,6 +573,65 @@ async function openPane(host: Runner, box: Size, { shownLater = false } = {}) {
   await write(term, "");
   return { term, added };
 }
+
+describe("what a program asked its terminal", () => {
+  const QUESTION = "\x1b[c";
+  const ANSWER = "\x1b[?1;2c";
+  const box = { cols: COLS, rows: ROWS };
+
+  it("is answered once, however often its pane is mounted", async () => {
+    const host = new Runner(nothing);
+    await host.print(`$ ask\r\n${QUESTION}`);
+    for (let mount = 0; mount < 3; mount++) {
+      await openPane(host, box);
+      expect(host.received).toBe(ANSWER);
+      await act(async () => root.render(null));
+    }
+    // The program asks again while no pane shows it.
+    await host.print(QUESTION);
+    await openPane(host, box);
+    expect(host.received).toBe(ANSWER + ANSWER);
+  });
+
+  it("is answered when it asks while its pane is mounted", async () => {
+    for (const around of [{ behindRing: QUESTION }, { before: QUESTION }, { after: QUESTION }]) {
+      const host = new Runner({ ...nothing, ...around });
+      await host.print("$ ask\r\n");
+      await openPane(host, box);
+      expect(host.received).toBe(ANSWER);
+      await act(async () => root.render(null));
+      host.around.before = host.around.after = "";
+      await openPane(host, box);
+      expect(host.received).toBe(ANSWER);
+      await act(async () => root.render(null));
+    }
+  });
+
+  it("is answered only by the window that has the terminal", async () => {
+    const host = new Runner(nothing);
+    await host.print(QUESTION);
+    pane.owned = false;
+    await openPane(host, box);
+    expect(host.received).toBe("");
+    await act(async () => root.render(null));
+    pane.owned = true;
+    await openPane(host, box);
+    expect(host.received).toBe(ANSWER);
+  });
+
+  it("does not keep a key from the program that is pressed during the replay", async () => {
+    const host = new Runner(nothing);
+    await host.print(`${QUESTION}\x1b]777;\x07${QUESTION}$ `);
+    host.parsedThrough = host.printed.length;
+    host.whenParsing = (term) =>
+      term.parser.registerOscHandler(777, () => {
+        term.input("y");
+        return true;
+      });
+    await openPane(host, box);
+    expect(host.received).toBe("y");
+  });
+});
 
 describe("a pane shows what a terminal shows that was open all along", () => {
   const wide = (n: number) => `row ${n} `.padEnd(150, "=");
