@@ -162,6 +162,8 @@ async fn a_change_before_the_click_is_not_taken_for_its_slow_route_change() {
     };
     app.after_snapshot.insert(1, with("Saving"));
     app.after_snapshot.insert(2, with("Saved"));
+    app.page("elsewhere", page_node("elsewhere"), vec![]);
+    app.current = Some("elsewhere".into());
     app.transition_delay = ACTION_SETTLE + CHANGE_POLL;
     run(&mut app, &request(home(), 60, 5, 60)).await;
     let clicks: Vec<_> = app
