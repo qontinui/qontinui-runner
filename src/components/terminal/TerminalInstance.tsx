@@ -62,7 +62,8 @@ import { RenderAckAccumulator, ACK_FLOOR_INTERVAL_MS } from "./flowControl";
 import { AckedWriteQueue } from "./ackedWriteQueue";
 import { PaneOutputStream, decodeOutputPayload } from "./paneOutputStream";
 import { RingResync } from "./ringResync";
-import { replayRing, writeParsed } from "./ringReplay";
+import { allParsed, replayRing } from "./ringReplay";
+import { TerminalAnswers } from "./terminalAnswers";
 import { useWindowAssignments } from "./contexts/WindowAssignmentsContext";
 import {
   registerTerminalOutputHandler,
@@ -490,13 +491,17 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
     const writePtyRef = useRef(writePty);
     writePtyRef.current = writePty;
 
+    /** This mount's answers to what a program asks the terminal. */
+    const answersRef = useRef<TerminalAnswers | null>(null);
+
     // Expose selection, write, and scrollback API to parent components
     useImperativeHandle(ref, () => ({
       getSelection: () => backendRef.current?.getSelection() ?? "",
       hasSelection: () => backendRef.current?.hasSelection() ?? false,
       writeToTerminal: (text: string, source: WriteSource) => writePtyRef.current(text, source),
       writeToDisplay: (data: string) => {
-        backendRef.current?.write(data);
+        const backend = backendRef.current;
+        if (backend) answersRef.current?.writeOld(backend, data);
       },
       // The IMPERATIVE handle, not the automation surface: every caller is
       // in-tree and `maxLines` is `number`-typed by tsc, so it needs no runtime
@@ -581,9 +586,25 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       // outrun xterm's ~50MB input buffer (which silently drops overflow)
       // before backpressure engages.
       const renderAck = new RenderAckAccumulator();
+      // Another window's pane, which may not write to the program, answers
+      // nothing, so what it has parsed does not count.
+      const ackParsed = (bytesAcked: number) =>
+        invoke("terminal_ack", {
+          terminalId,
+          bytesAcked,
+          parsedThrough: isOwnedRef.current ? answers.parsedThrough : undefined,
+        });
+      /** Tell the runner at once; an ack that is due later would bring it too. */
+      const reportParsed = () => {
+        ackParsed(0).catch((e) => {
+          console.warn(`[Terminal ${terminalId}] terminal_ack (parsed) failed:`, e);
+        });
+      };
+      const answers = new TerminalAnswers(reportParsed);
+      answersRef.current = answers;
       const sendAck = (bytes: number) => {
         if (bytes <= 0) return;
-        invoke("terminal_ack", { terminalId, bytesAcked: bytes }).catch((e) => {
+        ackParsed(bytes).catch((e) => {
           // The runner still counts these bytes as unacked, and nothing will
           // ack them again: above the Low watermark that can keep a paused
           // gate shut. A resync's ring read resets the counters (and replays
@@ -666,7 +687,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
               // queue still owns the write and its ack.
               write: (coalesced, onRendered) => {
                 const writeStart = transportClockStart();
-                b.write(coalesced, () => {
+                answers.writeNew(b, coalesced, stream.writtenThrough, () => {
                   noteWriteRendered(writeStart, coalesced.length);
                   onRendered();
                 });
@@ -742,8 +763,15 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           const b = backendRef.current;
           return b
             ? {
-                readScrollbackRing: () => b.readScrollbackRing(terminalId),
-                write: (data) => b.write(data),
+                readScrollbackRing: async () => {
+                  const ring = await b.readScrollbackRing(terminalId);
+                  answers.parsedBefore(ring?.parsedThrough);
+                  return ring;
+                },
+                write: (data, from) =>
+                  typeof data === "string" || from === undefined
+                    ? b.write(data)
+                    : answers.writeOutput(b, data, from),
               }
             : null;
         },
@@ -1012,8 +1040,9 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
             return;
           }
           b.reset();
-          b.write(detail.bytes);
-          b.write(ring.bytes);
+          answers.writeOld(b, detail.bytes);
+          answers.parsedBefore(ring.parsedThrough);
+          answers.writeOutput(b, ring.bytes, ring.startOffset);
           noteRingReplay(ring.bytes.length, ring.bytes.length);
           stream.reanchor(ring.endOffset, ring.startOffset);
           detail.report?.({ rendered: true, bytes: detail.bytes.length });
@@ -1293,6 +1322,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // so vitest tests don't pull in xterm.js's canvas addon).
         disposables.push(
           backend.onData((data) => {
+            if (answers.drops(data)) return;
             const result = consumeInputChunk(
               data,
               inputAccumulatorRef.current,
@@ -1338,7 +1368,8 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
 
         // ── Filling the pane ──
         //   1. Replay the runner's ring of past output, at the sizes it was
-        //      written for. Live chunks that arrived meanwhile were buffered by
+        //      written for. What a pane parsed before is not answered again
+        //      (`answers`). Live chunks that arrived meanwhile were buffered by
         //      `stream` and follow right behind it.
         //   2. Hold live chunks, fetch the grid, and write what its picture
         //      shows and the pane still lacks. Paint the picture only if the
@@ -1363,8 +1394,16 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           const ring = await backend.readScrollbackRing(terminalId);
           if (disposed) return;
           if (ring) {
-            await replayRing(backend, ring, () => disposed);
+            answers.parsedBefore(ring.parsedThrough);
+            await replayRing(
+              backend,
+              ring,
+              () => disposed,
+              (bytes, from) =>
+                new Promise((resolve) => answers.writeOutput(backend, bytes, from, resolve)),
+            );
             if (disposed) return;
+            reportParsed();
             if (ring.bytes.length > 0) {
               noteRingReplay(ring.bytes.length, ring.bytes.length);
             }
@@ -1497,7 +1536,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
               !disposed &&
               (backend.cols !== shown.cols || backend.rows !== shown.rows)
             ) {
-              await writeParsed(backend);
+              await allParsed(backend);
               if (!disposed) backend.resize(shown.cols, shown.rows);
             }
             // What the snapshot shows of the output goes in FIRST, so the paint
@@ -1562,7 +1601,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // program to redraw, and its output follows live.
         if (bootstrapPlan.resize) {
           flushCoalesced();
-          await writeParsed(backend);
+          await allParsed(backend);
           if (disposed) return;
           try {
             backend.fit();
@@ -1635,6 +1674,8 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // bytes reach the (about-to-be-disposed) backend rather than being
         // dropped. Harmless if nothing is staged.
         if (flushScheduled) flushCoalesced();
+        reportParsed();
+        if (answersRef.current === answers) answersRef.current = null;
         // This mount no longer parses the pane's output. The next mount
         // re-derives the marks from its ring replay (replay mode, above).
         shellMarks.unmounted();

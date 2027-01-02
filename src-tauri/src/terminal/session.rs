@@ -1960,6 +1960,9 @@ pub struct TerminalSession {
     /// Bytes received by the frontend (for flow control).
     bytes_sent: Arc<AtomicU64>,
     bytes_acked: Arc<AtomicU64>,
+    /// The place in the output up to which a pane has parsed it, and so has
+    /// answered what the program asked the terminal. See [`Self::note_parsed`].
+    parsed_through: AtomicU64,
     /// True when the reader skipped at least one webview emission while the
     /// [`EmissionGate`] was paused and no resume-marker has been sent yet.
     /// Read + cleared by [`Self::ack`]: once acks bring the gap back under
@@ -3137,6 +3140,7 @@ impl TerminalSession {
             waiter_join: Mutex::new(Some(waiter_handle)),
             bytes_sent,
             bytes_acked,
+            parsed_through: AtomicU64::new(0),
             emission_skipped,
             visibility,
             background_hold,
@@ -5072,6 +5076,21 @@ impl TerminalSession {
             self.wire_flow.set_gate_paused(false);
             self.emit_resume_marker_if_skipped();
         }
+    }
+
+    /// A pane has parsed the output up to `offset`. Every pane parses the old
+    /// output again when it is mounted, and its terminal would answer each
+    /// question in it again, into whatever program reads now. It asks here how
+    /// much of it was answered before; a page forgets that when it is loaded.
+    pub fn note_parsed(&self, offset: u64) {
+        let produced = self.total_bytes_produced.load(Ordering::Relaxed);
+        self.parsed_through
+            .fetch_max(offset.min(produced), Ordering::Relaxed);
+    }
+
+    /// The place [`Self::note_parsed`] has reached.
+    pub fn parsed_through(&self) -> u64 {
+        self.parsed_through.load(Ordering::Relaxed)
     }
 
     /// Emit the zero-length resume marker if the webview is known to be missing
@@ -7451,6 +7470,7 @@ pub(crate) mod tests {
             waiter_join: Mutex::new(None),
             bytes_sent: Arc::new(AtomicU64::new(0)),
             bytes_acked: Arc::new(AtomicU64::new(0)),
+            parsed_through: AtomicU64::new(0),
             emission_skipped: Arc::new(AtomicBool::new(false)),
             visibility: Arc::new(VisibilityState::new()),
             background_hold: Arc::new(Mutex::new(BackgroundHold::new(Instant::now()))),

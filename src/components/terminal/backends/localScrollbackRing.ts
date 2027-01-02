@@ -34,7 +34,13 @@ export const LOCAL_SCROLLBACK_RING_COMMAND = "terminal_get_scrollback";
  */
 interface LocalScrollbackResponse {
   success?: boolean;
-  data?: { data?: string; startOffset: number; endOffset: number; sizes?: RingSize[] } | null;
+  data?: {
+    data?: string;
+    startOffset: number;
+    endOffset: number;
+    sizes?: RingSize[];
+    parsedThrough?: number;
+  } | null;
 }
 
 /** The IPC call, injectable for tests. Defaults to Tauri's `invoke`. */
@@ -72,5 +78,6 @@ export async function readLocalScrollbackRing(
     startOffset: data.startOffset,
     endOffset: data.endOffset,
     sizes: data.sizes,
+    parsedThrough: data.parsedThrough,
   };
 }

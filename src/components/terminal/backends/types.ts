@@ -148,6 +148,11 @@ export interface ScrollbackRingWindow {
    * place in the stream: the sizes the bytes were written for.
    */
   sizes?: RingSize[];
+  /**
+   * The place up to which a pane has parsed this output before, and so has
+   * answered what the program asked its terminal. See `terminalAnswers.ts`.
+   */
+  parsedThrough?: number;
 }
 
 /** A terminal size, and the stream offset from which it applied. */

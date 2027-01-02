@@ -8,27 +8,26 @@
 
 import type { ITerminalBackend, ScrollbackRingWindow } from "./backends";
 
-type ReplayBackend = Pick<ITerminalBackend, "resize" | "write">;
-
-/** Write `bytes`; resolves once they, and all that was written before, are parsed. */
-export function writeParsed(
-  backend: Pick<ITerminalBackend, "write">,
-  bytes: Uint8Array = new Uint8Array(0),
-): Promise<void> {
-  return new Promise((resolve) => backend.write(bytes, resolve));
+/** Resolves once all that was written is parsed. */
+export function allParsed(backend: Pick<ITerminalBackend, "write">): Promise<void> {
+  return new Promise((resolve) => backend.write(new Uint8Array(0), resolve));
 }
 
-/** Resolves once the whole ring is parsed, or `isCancelled` says to stop. */
+/**
+ * Resolves once the whole ring is parsed, or `isCancelled` says to stop.
+ * `write` writes output that starts at `from`, and resolves once it is parsed.
+ */
 export async function replayRing(
-  backend: ReplayBackend,
+  backend: Pick<ITerminalBackend, "resize">,
   ring: ScrollbackRingWindow,
   isCancelled: () => boolean,
+  write: (bytes: Uint8Array, from: number) => Promise<void>,
 ): Promise<void> {
   const { bytes, startOffset, endOffset, sizes = [] } = ring;
   let at = startOffset;
   const writeThrough = async (end: number) => {
     if (end <= at || isCancelled()) return;
-    await writeParsed(backend, bytes.subarray(at - startOffset, end - startOffset));
+    await write(bytes.subarray(at - startOffset, end - startOffset), at);
     at = end;
   };
   for (const { offset, cols, rows } of sizes) {

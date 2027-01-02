@@ -47,7 +47,8 @@ export const RESYNC_MAX_ATTEMPTS = 5;
 export interface ResyncBackend {
   /** Read the ring. Resets the runner's flow-control counters. */
   readScrollbackRing(): Promise<ScrollbackRingWindow | null>;
-  write(data: Uint8Array | string): void;
+  /** Write a notice, or output with the place `from` where it starts. */
+  write(data: Uint8Array | string, from?: number): void;
 }
 
 /** What a resync needs from its pane, injected so tests can drive it. */
@@ -144,7 +145,7 @@ export class RingResync {
     // Direct write (not the coalesce queue): any pre-gap staged chunks
     // flushed in an earlier microtask, and the held post-gap chunks drain
     // AFTER this, so stream order holds.
-    if (slice.length > 0) b.write(slice);
+    if (slice.length > 0) b.write(slice, ring.startOffset + from);
     stream.applyResyncRing(end);
   }
 

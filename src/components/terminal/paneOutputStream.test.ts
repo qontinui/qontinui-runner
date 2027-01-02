@@ -788,7 +788,9 @@ describe("TerminalInstance routes every received byte through PaneOutputStream",
     // Every `.write(` in the component, as `receiver.write(first argument`.
     // A live chunk written here would bypass the acked queue, which is the
     // defect class, so a new call site has to be added here on purpose.
-    const sites = [...code.matchAll(/([\w$.?]+?)\.write\(\s*([^,)]*)/g)]
+    // `answers` writes what it is given to the backend (`terminalAnswers.ts`).
+    const direct = code.replace(/answers(?:Ref\.current\?)?\.write\w+\(\s*(\w+),/g, "$1.write(");
+    const sites = [...direct.matchAll(/([\w$.?]+?)\.write\(\s*([^,)]*)/g)]
       .map((m) => {
         const arg = /^["'`]/.test(m[2]) ? "<literal>" : m[2].trim();
         return `${m[1]}.write(${arg}`;
@@ -797,9 +799,11 @@ describe("TerminalInstance routes every received byte through PaneOutputStream",
     expect(sites).toEqual(
       [
         "backendRef.current?.write(<literal>", // input refused: the process exited
-        "backendRef.current?.write(data", // writeToDisplay: a parent's text, never PTY output
+        "backend.write(data", // writeToDisplay: a parent's text, never PTY output
         "b.write(coalesced", // flushCoalesced: the acked queue's own write
-        "b.write(data", // the resync's backend adapter (ringResync.ts)
+        "b.write(data", // the resync's backend adapter (ringResync.ts): a notice
+        "b.write(data", // the same: a part of the ring
+        "backend.write(bytes", // the mount's ring replay
         "b.write(detail.bytes", // remote earlier-output history
         "b.write(ring.bytes", // remote earlier-output re-render from the local ring
         "backend.write(<literal>", // process-exited notice
