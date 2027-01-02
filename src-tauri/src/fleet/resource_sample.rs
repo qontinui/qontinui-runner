@@ -278,8 +278,10 @@ pub(crate) struct ResourceSample {
     pub(crate) mem_total_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) mem_available_bytes: Option<u64>,
-    /// Windows commit limit / free commit. `None` off Windows, where the
-    /// concept does not exist.
+    /// Windows commit limit / free commit. Off Windows the pair is `MemTotal` /
+    /// `MemAvailable`: [`memory_status`] writes the one physical reading into
+    /// both slots there. The Linux kernel's own `CommitLimit` is on `/health`
+    /// `machineCapability` ([`super::machine_capability`]), not on this wire.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) commit_total_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -563,6 +565,15 @@ pub(crate) struct ResourceSample {
     /// publishes `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) slice_source: Option<String>,
+    /// The top commit consumers on this host (plan
+    /// `2026-11-05-devops-a-host-commit-climb-to-99-7-percent-names-no-consumer-and-reads-ok-two-minutes-out`,
+    /// D1): ≤ 5 processes by private bytes, plus `scanned` / `unreadable` /
+    /// `attributed_private_bytes` so a list that misses the real consumer does
+    /// not read like one that names it. Host lane only. `None` — the key is
+    /// omitted, UNKNOWN — when the process table could not be enumerated or the
+    /// OS has no reader; never an empty list pretending zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) top_consumers: Option<crate::fleet::top_consumers::TopConsumers>,
     /// The DYNAMIC per-GPU axes — an array of `{index, util_pct,
     /// mem_used_bytes, power_w, temp_c}`, or the string `"not_supported"` on a
     /// host with no NVIDIA tooling ([`crate::fleet::gpu_sample`]; plan
@@ -828,6 +839,7 @@ impl ResourceSample {
             cgroup_slices: None,
             psi: None,
             slice_source: None,
+            top_consumers: None,
             gpu: None,
             os_health: crate::os_health::OsHealthSampleFields::default(),
             workloads: None,
@@ -1067,16 +1079,18 @@ pub(crate) fn available_phys_bytes() -> Option<u64> {
 /// extra syscalls — which is the whole reason Phase 1 of plan
 /// `2026-08-08-memory-floors-watch-commit-and-physical` is behaviour-neutral.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct MemoryStatus {
-    /// `ullTotalPageFile` — the commit limit.
-    commit_total: u64,
+pub(super) struct MemoryStatus {
+    /// `ullTotalPageFile` — the commit limit. Off Windows this is `MemTotal`,
+    /// NOT the kernel's `CommitLimit`: it is the total paired with
+    /// [`Self::commit_available`], which is what a ratio needs.
+    pub(super) commit_total: u64,
     /// `ullAvailPageFile` — free commit. Plan §A3's converged number.
-    commit_available: u64,
+    pub(super) commit_available: u64,
     /// `ullTotalPhys` — installed physical RAM visible to the OS.
-    phys_total: u64,
+    pub(super) phys_total: u64,
     /// `ullAvailPhys` — "Available" physical (free + zero + standby), NOT the
     /// `FreeAndZeroPageList` "Free" counter. See [`available_phys_bytes`].
-    phys_available: u64,
+    pub(super) phys_available: u64,
 }
 
 /// Both memory pairs in bytes, from ONE OS call. `None` when the call fails —
@@ -1088,9 +1102,9 @@ struct MemoryStatus {
 /// and may not call the OS or allocate — can report the last reading this
 /// runner took (plan
 /// `2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated`
-/// Phase 0). Zero extra syscalls: it records what the spawn gate and the
-/// publisher were reading anyway.
-fn memory_status() -> Option<MemoryStatus> {
+/// Phase 0). Zero extra syscalls: it records what the spawn gate, the publisher
+/// and `/health` ([`super::machine_capability::probe`]) were reading anyway.
+pub(super) fn memory_status() -> Option<MemoryStatus> {
     let m = read_memory_status()?;
     qontinui_runner_lib::util::resource_exhaustion::note_memory_reading(m.into());
     Some(m)
@@ -1393,7 +1407,10 @@ fn collect_host_lane() -> ResourceSample {
     // admission admits against: with the capacity model (plan 2026-11-05
     // Phase 7) an unset capacity follows the box's load, so busy can briefly
     // read above total after the model lowers it.
-    let ci = crate::settings::get_ci_node_settings();
+    //
+    // One settings load serves this block and the commit-ladder shadow below.
+    let settings = crate::settings::load_settings();
+    let ci = &settings.ci_node;
     let (running, queued) = crate::ci_node::admission::occupancy();
     if ci.enabled {
         s.build_slots_total =
@@ -1402,6 +1419,18 @@ fn collect_host_lane() -> ResourceSample {
     s.build_slots_busy = Some(running.min(i32::MAX as usize) as i32);
     s.build_queue_depth = Some(queued.min(i32::MAX as usize) as i32);
     s.ci_jobs_running = Some(running.min(i32::MAX as usize) as i32);
+
+    // Judge the reading this sample publishes against the shipped memory ladder
+    // and the two machine-scaled candidates, and count where they differ (plan
+    // `2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated`,
+    // Phase 2). SHADOW: it changes no verdict and adds nothing to the wire. It
+    // sits here because this loop already holds every input and is off every
+    // spawn path; it adds two short locks and no reading.
+    crate::resource_guard::commit_ladder::note_sample(
+        memory.map(|m| m.commit_total),
+        memory.map(|m| m.commit_available),
+        &settings.session_guard,
+    );
 
     // The spawn-pressure pair (plan
     // `2026-08-30-load-aware-spawn-admission-control`, Phase 3b). Pure
@@ -1543,6 +1572,15 @@ fn collect_host_lane() -> ResourceSample {
     // CPU diff window; the census logs its own duration against its ≤ 50 ms
     // p95 budget.
     s.workloads = workload_census::host_workloads();
+
+    // Top commit consumers (plan
+    // `2026-11-05-devops-a-host-commit-climb-to-99-7-percent-names-no-consumer-and-reads-ok-two-minutes-out`,
+    // D1). Host lane only, for the socket census's reason: the `wsl` lane is a
+    // different process table. A ToolHelp snapshot plus one `OpenProcess` per
+    // process on Windows, a `/proc` walk on Linux — and NO child process:
+    // a host near commit exhaustion cannot be relied on to spawn one
+    // (`0xc0000142`), which is exactly when this reading matters.
+    s.top_consumers = crate::fleet::top_consumers::collect();
 
     s
 }
@@ -3198,6 +3236,22 @@ mod tests {
         assert!(host.mem_available_bytes.is_some());
     }
 
+    /// Every host sample is judged by the shadow memory ladder, and `/health`
+    /// serves the count. Enters through the sampler, so removing its call reds
+    /// this. Other tests in this process sample too, so the count only has to
+    /// have moved.
+    #[test]
+    fn a_host_sample_reaches_the_shadow_ladder_counts() {
+        let judged = || {
+            let json = crate::resource_guard::commit_ladder::health_json(None);
+            let counts = &json["countsSinceBoot"];
+            counts["samples"].as_u64().unwrap() + counts["unreadable"].as_u64().unwrap()
+        };
+        let before = judged();
+        let _ = collect_host_lane();
+        assert!(judged() > before);
+    }
+
     #[test]
     fn meminfo_parses_totals_and_derives_swap_used() {
         let text = "\
@@ -4724,6 +4778,68 @@ MemAvailable:   15335424 kB
         let body = &prod[start..];
         let end = body.find("\n}\n").map(|i| i + 3).unwrap_or(body.len());
         &body[..end]
+    }
+
+    /// `top_consumers: None` must OMIT the key (UNKNOWN), never serialize it as
+    /// `null` or as an empty object; `Some` must serialize it.
+    #[test]
+    fn top_consumers_none_omits_the_key_and_some_publishes_it() {
+        let mut s = ResourceSample::empty(Lane::Host, None);
+        let v = serde_json::to_value(&s).unwrap();
+        assert!(
+            v.as_object().unwrap().get("top_consumers").is_none(),
+            "None must omit the key entirely: {v}"
+        );
+        s.top_consumers = crate::fleet::top_consumers::finish(Some((vec![], 2, 2)), 5);
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["top_consumers"]["scanned"], 2);
+        assert_eq!(v["top_consumers"]["entries"], serde_json::json!([]));
+    }
+
+    /// The production source of `fleet::top_consumers`, test module split off
+    /// for the same reason as [`collect_host_lane_src`].
+    fn top_consumers_prod_src() -> &'static str {
+        const SRC: &str = include_str!("top_consumers.rs");
+        SRC.split_once("\n#[cfg(test)]")
+            .map(|(a, _)| a)
+            .unwrap_or(SRC)
+    }
+
+    /// **The top-consumers reading never spawns a child** (plan
+    /// `2026-11-05-devops-a-host-commit-climb-to-99-7-percent-names-no-consumer-and-reads-ok-two-minutes-out`,
+    /// D1). It matters most on a host near commit exhaustion, which is exactly
+    /// the host that cannot be relied on to spawn one (`0xc0000142`) — so a
+    /// `tasklist` / `ps` fork here would fail precisely when the reading is
+    /// needed. Structural: refuses `Command::` and `spawn(` in the host-lane
+    /// body and in the whole reader module, and pins that the host lane
+    /// actually calls the reader.
+    #[test]
+    fn the_top_consumers_reading_spawns_no_child_process() {
+        let host = collect_host_lane_src();
+        assert!(
+            host.contains("top_consumers::collect()"),
+            "collect_host_lane must publish top_consumers"
+        );
+        for (what, src) in [
+            ("collect_host_lane", host),
+            ("fleet::top_consumers", top_consumers_prod_src()),
+        ] {
+            for needle in ["Command::", "Command::new", "spawn("] {
+                assert!(
+                    !src.contains(needle),
+                    "{what} must not contain `{needle}` — the commit-consumer \
+                     reading is a ToolHelp snapshot / /proc walk, never a child process"
+                );
+            }
+        }
+        // And it never reads a command line: argv carries secrets.
+        let reader = top_consumers_prod_src();
+        for needle in ["/cmdline", "/environ", "GetCommandLine", "PEB"] {
+            assert!(
+                !reader.contains(needle),
+                "fleet::top_consumers must not read `{needle}` — name is the image name only"
+            );
+        }
     }
 
     /// The spawn gate must NOT have grown either reading.

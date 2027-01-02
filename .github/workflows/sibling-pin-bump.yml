@@ -61,7 +61,7 @@ name: sibling pin bump
 #     un-editable.
 #
 # Self-inclusion in the `paths:` filter is mandatory, not decorative:
-# `crates/runner-repo-tests/tests/workflow_paths_self_inclusion.rs` enforces it, and a
+# `crates/runner-repo-tests/tests/repo_lints/workflow_paths_self_inclusion.rs` enforces it, and a
 # paths-filtered gate that omits its own path does not run on the PR that edits
 # it — a check that passes because it never ran.
 #
@@ -117,7 +117,7 @@ on:
     paths:
       - ".github/sibling-pins.conf"
       # Self-inclusion — see TRIGGER POSTURE above. Enforced by
-      # crates/runner-repo-tests/tests/workflow_paths_self_inclusion.rs.
+      # crates/runner-repo-tests/tests/repo_lints/workflow_paths_self_inclusion.rs.
       - ".github/workflows/sibling-pin-bump.yml"
       # The bump-PR step's stubbed-gh test and the shared draft->ready script
       # it calls: an edit to either re-runs that test here.
@@ -426,12 +426,12 @@ jobs:
           # train for 5h+ on 2026-08-20. The scan cannot notice, because it
           # iterates this file: the entry it would have checked is simply gone.
           #
-          # ci-integrity.yml does not cover this. Its trigger does not name the
-          # manifest, so a PR touching ONLY the manifest never fires it — and there is no GATING list to add it
-          # to either. ci-integrity's scope is its own trigger minus an empty
+          # ci-integrity.yml does not cover this. Its scope filter does not name the
+          # manifest, so a PR touching ONLY the manifest passes it — and there is no GATING list to add it
+          # to either. ci-integrity's scope is that filter minus an empty
           # NON_GATING list, so membership is decided by the path, not by an
           # allowlist anyone maintains — bringing this manifest in would mean
-          # widening that trigger AND its changed-file filter, not adding a line
+          # widening its changed-file filter, not adding a line
           # to a list. Which is the right outcome here anyway: the bump PR edits
           # this manifest EVERY DAY by design.
           #

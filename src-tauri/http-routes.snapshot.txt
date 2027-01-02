@@ -432,6 +432,7 @@ GET /session-repository/unfinished unfinished_handler
 GET /session-repository/{id} detail_handler
 GET /session-repository/{id}/export export_handler
 GET /session-repository/{id}/turns turns_handler
+GET /sessions/closing closing
 GET /sessions/compliance-coverage compliance_coverage
 GET /sessions/history list_history
 GET /sessions/idle-status idle_status
@@ -439,6 +440,7 @@ GET /sessions/policy-context-stats policy_context_stats
 GET /sessions/transcript-coverage transcript_coverage
 GET /sessions/tree-resets list_tree_resets
 GET /sessions/{id} get_session
+GET /sessions/{id}/finish-check finish_check
 GET /sessions/{id}/latest-review get_latest_review_for_session
 GET /sessions/{id}/permission-requests get_permission_requests
 GET /sessions/{id}/policy-context policy_context
@@ -901,6 +903,7 @@ MERGE canvas::routes
 MERGE capabilities::routes
 MERGE cascade::routes
 MERGE checks::routes
+MERGE closing_door::routes
 MERGE cloud_snapshot::routes
 MERGE code_graph_api::routes
 MERGE code_semantics::routes
@@ -931,7 +934,6 @@ MERGE extraction::routes
 MERGE file_browser::routes
 MERGE file_registry::routes
 MERGE findings_api::routes
-MERGE finished_close_door::routes
 MERGE fleet_capacity_api::routes
 MERGE followups::router
 MERGE forms::routes
@@ -1087,6 +1089,7 @@ POST /api-surface/snapshot handle_save_snapshot
 POST /api/v1/streaming/focus post_focus
 POST /api/v1/streaming/pair post_pair
 POST /apps handle_register_app
+POST /apps/{app_id}/journey/explore post_explore
 POST /apps/{app_id}/journey/observe post_observe
 POST /apps/{app_id}/spec/author post_author
 POST /apps/{app_id}/spec/derive post_derive
@@ -1303,6 +1306,7 @@ POST /scheduler/reconcile-now reconcile_now
 POST /scheduler/tasks create_scheduled_task
 POST /scheduler/tasks/{id}/run run_task_now
 POST /session-recap/analyze analyze_handler
+POST /sessions/closing/unpause unpause
 POST /sessions/spawn spawn_session
 POST /sessions/transcript-bind transcript_bind
 POST /sessions/{id}/context-low context_low
@@ -1377,7 +1381,7 @@ POST /task-runs/{id}/unpause unpause_task_run
 POST /terminal/session-org apply_session_org_handler
 POST /terminals create_terminal_detached
 POST /terminals/transport-stats reset_transport_stats_handler
-POST /terminals/{id}/graceful-exit finished_close_graceful_exit_handler
+POST /terminals/{id}/graceful-exit close_tab
 POST /terminals/{id}/move move_terminal_handler
 POST /terminals/{id}/resize resize_terminal_handler
 POST /terminals/{id}/submit-prompt submit_prompt_handler
@@ -1562,12 +1566,14 @@ POST /ui-bridge/control/with-diff ui_bridge_with_diff_handler
 POST /ui-bridge/control/workflow/{id}/run ui_bridge_run_workflow_handler
 POST /ui-bridge/debug/highlight/{id} ui_bridge_highlight_element_handler
 POST /ui-bridge/design/audit ui_bridge_design_audit_handler
+POST /ui-bridge/design/compare ui_bridge_design_compare_handler
 POST /ui-bridge/design/element/{id}/state-styles ui_bridge_design_state_styles_handler
 POST /ui-bridge/design/evaluate ui_bridge_design_evaluate_handler
 POST /ui-bridge/design/evaluate/baseline ui_bridge_design_evaluate_baseline_handler
 POST /ui-bridge/design/evaluate/diff ui_bridge_design_evaluate_diff_handler
 POST /ui-bridge/design/responsive ui_bridge_design_responsive_handler
 POST /ui-bridge/design/snapshot ui_bridge_design_snapshot_handler
+POST /ui-bridge/design/style-fingerprint ui_bridge_design_style_fingerprint_handler
 POST /ui-bridge/design/style-guide/infer ui_bridge_design_infer_style_guide_handler
 POST /ui-bridge/design/style-guide/load ui_bridge_design_load_style_guide_handler
 POST /ui-bridge/design/tokens/drift ui_bridge_design_tokens_drift_handler
@@ -1689,12 +1695,14 @@ POST /ui-bridge/sdk/control/wait-for-targets handle_wait_for_targets
 POST /ui-bridge/sdk/control/workflow/{id}/run handle_workflow_run
 POST /ui-bridge/sdk/debug/highlight/{id} handle_debug_highlight
 POST /ui-bridge/sdk/design/audit handle_design_audit
+POST /ui-bridge/sdk/design/compare handle_design_compare
 POST /ui-bridge/sdk/design/element/{id}/state-styles handle_design_element_state_styles
 POST /ui-bridge/sdk/design/evaluate handle_evaluate_quality
 POST /ui-bridge/sdk/design/evaluate/baseline handle_save_baseline
 POST /ui-bridge/sdk/design/evaluate/diff handle_diff_baseline
 POST /ui-bridge/sdk/design/responsive handle_design_responsive
 POST /ui-bridge/sdk/design/snapshot handle_design_snapshot
+POST /ui-bridge/sdk/design/style-fingerprint handle_design_style_fingerprint
 POST /ui-bridge/sdk/design/style-guide/infer handle_design_infer_style_guide
 POST /ui-bridge/sdk/design/style-guide/load handle_design_load_style_guide
 POST /ui-bridge/sdk/design/tokens/drift handle_design_tokens_drift

@@ -31,7 +31,7 @@
  *
  * ## Wiring API (for the Session Manager)
  *
- * - `useSessionOrg()` → `{ view, apply, refresh, importLegacyKeys }`.
+ * - `useSessionOrg()` → `{ view, apply, refresh, readClosed, importLegacyKeys }`.
  * - `sessionKeyFor(claudeSessionId, pane)` (re-exported) builds member keys.
  * - `memberOf(view, key)` reads one session's organization.
  * - `importLegacyKeys()` runs the one-time `session-manager-pinned` /
@@ -45,10 +45,12 @@ import { listen } from "@tauri-apps/api/event";
 
 import { describeThrown } from "@/lib/utils";
 
+import { withOlderClosed } from "./olderClosed";
 import { applyOpsOptimistic } from "./sessionOrgOptimistic";
 import { runSessionOrgImport, type SessionOrgImportOutcome } from "./sessionOrgImport";
 import {
   SESSION_ORG_CHANGED_EVENT,
+  type ClosedSession,
   type MemberOrg,
   type SessionOrg,
   type SessionOrgApplyResponse,
@@ -81,14 +83,15 @@ export type SessionOrgView =
 
 /** The three doors this module needs — injectable for tests. */
 export interface SessionOrgTransport {
-  get(): Promise<SessionOrgSnapshot>;
+  /** With `closed`, the answer carries that many of the newest closed sessions. */
+  get(closed?: number): Promise<SessionOrgSnapshot>;
   apply(ops: SessionOrgOp[]): Promise<SessionOrgApplyResponse>;
   /** Subscribe to change events; resolves to the unsubscribe function. */
   subscribe(onChange: (snapshot: SessionOrgSnapshot) => void): Promise<() => void>;
 }
 
 export const tauriSessionOrgTransport: SessionOrgTransport = {
-  get: () => invoke<SessionOrgSnapshot>("session_org_get"),
+  get: (closed) => invoke<SessionOrgSnapshot>("session_org_get", { closed }),
   apply: (ops) => invoke<SessionOrgApplyResponse>("session_org_apply", { ops }),
   subscribe: (onChange) =>
     listen<SessionOrgSnapshot>(SESSION_ORG_CHANGED_EVENT, (event) => onChange(event.payload)),
@@ -107,6 +110,11 @@ export interface SessionOrgClient {
   /** Stop when the last holder releases. */
   release(): void;
   refresh(): Promise<void>;
+  /**
+   * Reads the newest `most` closed sessions, of which the view otherwise has
+   * only the first few, and keeps them in it. Rejects when that failed.
+   */
+  readClosed(most: number): Promise<readonly ClosedSession[]>;
   /**
    * Apply `ops`. Resolves to the runner's per-op results (with any
    * `createGroup` id filled in), or rejects when the runner could not be
@@ -212,12 +220,18 @@ export function createSessionOrgClient(
     for (const l of listeners) l();
   }
 
-  /** Accept `incoming` unless it is older than what we already hold. */
+  /**
+   * Accept `incoming` unless it is older than what we already hold. Its closed
+   * sessions are good in either case.
+   */
   function accept(incoming: SessionOrgSnapshot): void {
-    const held = confirmed?.org?.revision;
-    const next = incoming.org?.revision;
-    if (held !== undefined && next !== undefined && next < held) return;
-    confirmed = incoming;
+    const held = confirmed;
+    if (held?.org && incoming.org && incoming.org.revision < held.org.revision) {
+      confirmed = withOlderClosed(held, incoming);
+      if (confirmed === held) return;
+    } else {
+      confirmed = withOlderClosed(incoming, held);
+    }
     loadError = null;
     recompute();
   }
@@ -233,6 +247,19 @@ export function createSessionOrgClient(
         recompute();
       }
     }
+  }
+
+  async function readClosed(most: number): Promise<readonly ClosedSession[]> {
+    const answer = await within(
+      transport.get(most),
+      answerMs,
+      () => new Error(`no answer from session_org_get within ${formatMs(answerMs)}`),
+    );
+    if (answer.org === null) {
+      throw new Error(answer.reason ?? "the runner reported the organization as unknown");
+    }
+    accept(answer);
+    return answer.org.recentlyClosed;
   }
 
   async function startListening(): Promise<void> {
@@ -361,6 +388,7 @@ export function createSessionOrgClient(
       }
     },
     refresh,
+    readClosed,
     apply,
     importLegacyKeys() {
       importRun ??= runSessionOrgImport({ apply });
@@ -386,6 +414,7 @@ export interface UseSessionOrgResult {
   view: SessionOrgView;
   apply: SessionOrgClient["apply"];
   refresh: SessionOrgClient["refresh"];
+  readClosed: SessionOrgClient["readClosed"];
   importLegacyKeys: SessionOrgClient["importLegacyKeys"];
 }
 
@@ -401,6 +430,7 @@ export function useSessionOrg(
     view,
     apply: client.apply,
     refresh: client.refresh,
+    readClosed: client.readClosed,
     importLegacyKeys: client.importLegacyKeys,
   };
 }

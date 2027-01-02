@@ -3299,6 +3299,31 @@ fn apply_drain_to_claim_with_role(
     }
 }
 
+/// The run-ledger spawn facts of a delivered continuation (plan
+/// `2026-10-23-session-duration-by-work-type-and-per-device-session-load`,
+/// Phase 4), for BOTH presentations. A work-unit dispatch carries
+/// `dispatch_id`; a gate continuation does not — the discrimination
+/// [`continuation_drain_admission`] makes. `gate_id` only when it names a real
+/// gate ([`reportable_gate_id`]); the skill is the launch prompt's leading slash
+/// command, name only (coord enriches the rest from the gate row).
+fn continuation_run_facts(
+    payload: &GateContinuationPayload,
+    agent_id: uuid::Uuid,
+) -> crate::session::run_record_emitter::SpawnFacts {
+    use crate::coord_drain_state::SpawnOrigin;
+    let origin = if payload.dispatch_id.is_some() {
+        SpawnOrigin::UnitContinuation
+    } else {
+        SpawnOrigin::GateContinuation
+    };
+    crate::session::run_record_emitter::SpawnFacts::new(origin)
+        .gate_id(reportable_gate_id(payload).map(|g| g.to_string()))
+        .agent_id(Some(agent_id.to_string()))
+        .skill(crate::session::run_record_emitter::skill_of_prompt(
+            &payload.initial_prompt,
+        ))
+}
+
 /// The drain admission for a delivered continuation: a work-unit dispatch when
 /// it carries a `dispatch_id`, otherwise a gate continuation, keyed by its id.
 fn continuation_drain_admission(
@@ -4616,10 +4641,10 @@ impl ContinuationRegistry {
     /// **A finished session holds no anchor.** The dedup exists so one piece
     /// of work is not run by two sessions at once. A session that has marked
     /// itself `finished` (`POST /sessions/{id}/finish`, the `/finish-session`
-    /// door) has said its work is over; its pane can still be open for hours
-    /// — the finished-close wind-down refuses while the pane has tool-shell
-    /// children — and keyed on pane liveness alone it kept refusing the very
-    /// continuation it re-armed for itself (dossier
+    /// door) has said its work is over; its pane can still be open for hours,
+    /// for as long as something it started still runs, and keyed on pane
+    /// liveness alone it kept refusing the very continuation it re-armed for
+    /// itself (dossier
     /// `continuation-anchor-dedup-drops-distinct-work`; the measured case is
     /// gate 3bc561ef's `/stack-prod-apply` re-run, deferred against the idle
     /// pane of the session that registered it).
@@ -6991,14 +7016,12 @@ async fn dispatch_gate_continuation(
         // without this stamp coord sees a pending row with a null reason — the
         // shape that stranded 51 continuations for two days.
         if let Some(gate_id) = payload.gate_id {
-            if should_post_deferred_stamp(gate_id, std::time::Instant::now()) {
-                post_continuation_deferred(
-                    gate_id,
-                    device_id,
-                    authorization_deferral_stamp_reason(&authz),
-                )
-                .await;
-            }
+            post_deferred_stamp_rate_limited(
+                gate_id,
+                device_id,
+                authorization_deferral_stamp_reason(&authz),
+            )
+            .await;
         }
         return DispatchOutcome::Denied;
     }
@@ -7610,7 +7633,8 @@ fn pass_order_line(device_id: uuid::Uuid, rows: &[PassRow]) -> String {
 /// How long a trigger waits for the pass it asked for, and how long the
 /// backstop waits before it treats a replay that has made NO progress as
 /// wedged. A pass can legitimately run for minutes: the first pass after boot,
-/// and the first each hour, stamps a deferral (a 5 s-bounded POST) on every row
+/// and the first each hour (each [`CONTINUATION_DEFERRED_STAMP_RETRY`] while
+/// coord answers no stamp), stamps a deferral (a 5 s-bounded POST) on every row
 /// the registry or a drain refuses, and a backlog runs to hundreds of rows. But
 /// it steps at least once per pull (bounded at [`PENDING_LIST_FETCH_TIMEOUT`])
 /// and once per row, so a replay with no step in ten fetch bounds is stuck.
@@ -8481,33 +8505,122 @@ async fn post_spawn_outcome_via(
 /// load stall would post ~576 stamps per gate.
 const CONTINUATION_DEFERRED_STAMP_INTERVAL: Duration = Duration::from_secs(3600);
 
-/// Per-gate last-posted times for the deferred stamp (in-process rate limit).
-fn deferred_stamp_last_post(
+/// How long an attempt coord did NOT answer holds the gate's slot. Long enough
+/// that a failing stamp route costs each refused row one 5 s-bounded POST per
+/// two backstop re-lists rather than one per pass; short enough that a stamp
+/// lost to an outage is re-sent within minutes instead of the hour.
+const CONTINUATION_DEFERRED_STAMP_RETRY: Duration = Duration::from_secs(600);
+
+/// Per-gate instant until which another deferred stamp is suppressed
+/// (in-process rate limit).
+fn deferred_stamp_suppressed_until(
 ) -> &'static std::sync::Mutex<std::collections::HashMap<uuid::Uuid, std::time::Instant>> {
-    static LAST: std::sync::OnceLock<
+    static UNTIL: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<uuid::Uuid, std::time::Instant>>,
     > = std::sync::OnceLock::new();
-    LAST.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    UNTIL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 /// Decide-and-record: should a deferred stamp be posted for `gate_id` at
 /// `now`? `true` at most once per [`CONTINUATION_DEFERRED_STAMP_INTERVAL`] per
-/// gate (and records `now` as the last post when it says `true`). Takes `now`
-/// as a parameter so the rate-limit window is unit-testable.
+/// gate. A `true` takes the slot PROVISIONALLY for the whole interval;
+/// [`shorten_deferred_stamp_hold`] cuts that hold when coord never answered.
+/// Takes `now` as a parameter so the rate-limit window is unit-testable.
 fn should_post_deferred_stamp(gate_id: uuid::Uuid, now: std::time::Instant) -> bool {
-    let mut map = lock_recover(deferred_stamp_last_post(), "deferred_stamp_last_post");
-    if let Some(last) = map.get(&gate_id) {
-        if now.saturating_duration_since(*last) < CONTINUATION_DEFERRED_STAMP_INTERVAL {
-            return false;
+    let mut map = lock_recover(
+        deferred_stamp_suppressed_until(),
+        "deferred_stamp_suppressed_until",
+    );
+    if map.get(&gate_id).is_some_and(|until| now < *until) {
+        return false;
+    }
+    // Opportunistic bound: an elapsed entry can never suppress again — drop
+    // them once the map is large so it can't grow unboundedly.
+    if map.len() > 1024 {
+        map.retain(|_, until| now < *until);
+    }
+    map.insert(gate_id, now + CONTINUATION_DEFERRED_STAMP_INTERVAL);
+    true
+}
+
+/// What a `continuation-deferred` stamp POST achieved — the three answers the
+/// hourly rate limit treats differently.
+#[must_use = "an unanswered stamp must give up its hourly slot"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeferredStampPost {
+    /// coord recorded the stamp (2xx).
+    Posted,
+    /// coord answered and refused (any 4xx, including the 404 of a coord that
+    /// has not deployed the route). Re-posting within the hour would get the
+    /// same answer, so it holds the hour like a success.
+    Rejected,
+    /// No answer worth counting: a transport error, a 5xx, a redirect, any
+    /// other status, or no coord base / client to send with. The slot is held
+    /// only for [`CONTINUATION_DEFERRED_STAMP_RETRY`].
+    ///
+    /// coord MAY still have recorded it (a timeout or a 504 after the write),
+    /// so a re-post can count one deferral twice. That is accepted: a missing
+    /// reason hides a stuck row, while the retry interval bounds the extra.
+    Unreached,
+}
+
+/// PURE: classify a deferred-stamp POST's HTTP status (`None` = the request got
+/// no response at all).
+fn classify_deferred_stamp_status(status: Option<u16>) -> DeferredStampPost {
+    match status {
+        Some(s) if (200..300).contains(&s) => DeferredStampPost::Posted,
+        Some(s) if (400..500).contains(&s) => DeferredStampPost::Rejected,
+        _ => DeferredStampPost::Unreached,
+    }
+}
+
+/// Cut the PROVISIONAL hold [`should_post_deferred_stamp`] took at `claimed_at`
+/// to [`CONTINUATION_DEFERRED_STAMP_RETRY`] — only if it is still that hold (a
+/// later attempt owns the entry otherwise).
+///
+/// Plan `2026-11-04-gate-continuation-defers-unclaimed-on-unlaunchable-claude-cli-and-unsent-claim`
+/// D3: a stamp lost to a coord outage used to hold the full hour anyway, so
+/// coord saw a pending row with no reason for up to an hour.
+fn shorten_deferred_stamp_hold(gate_id: uuid::Uuid, claimed_at: std::time::Instant) {
+    let mut map = lock_recover(
+        deferred_stamp_suppressed_until(),
+        "deferred_stamp_suppressed_until",
+    );
+    if let Some(until) = map.get_mut(&gate_id) {
+        if *until == claimed_at + CONTINUATION_DEFERRED_STAMP_INTERVAL {
+            *until = claimed_at + CONTINUATION_DEFERRED_STAMP_RETRY;
         }
     }
-    // Opportunistic bound: entries older than the window can never suppress
-    // again — drop them once the map is large so it can't grow unboundedly.
-    if map.len() > 1024 {
-        map.retain(|_, t| now.saturating_duration_since(*t) < CONTINUATION_DEFERRED_STAMP_INTERVAL);
+}
+
+/// The rate-limited deferred stamp, the ONE place both halves meet: record
+/// provisionally ([`should_post_deferred_stamp`] — recording before the POST
+/// keeps concurrent deferrals for one gate from all posting at once), post, and
+/// settle the record by what the POST achieved. An attempt coord ANSWERED holds
+/// the hour; a [`DeferredStampPost::Unreached`] one holds only
+/// [`CONTINUATION_DEFERRED_STAMP_RETRY`].
+async fn post_deferred_stamp_rate_limited(
+    gate_id: uuid::Uuid,
+    device_id: uuid::Uuid,
+    reason: String,
+) {
+    let now = std::time::Instant::now();
+    stamp_within_window(gate_id, now, || {
+        post_continuation_deferred(gate_id, device_id, reason)
+    })
+    .await;
+}
+
+/// The body of [`post_deferred_stamp_rate_limited`] with the clock and the POST
+/// injected, so a test drives the real record / post / settle sequence.
+async fn stamp_within_window<F, Fut>(gate_id: uuid::Uuid, now: std::time::Instant, post: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = DeferredStampPost>,
+{
+    if should_post_deferred_stamp(gate_id, now) && post().await == DeferredStampPost::Unreached {
+        shorten_deferred_stamp_hold(gate_id, now);
     }
-    map.insert(gate_id, now);
-    true
 }
 
 /// Wire body for `POST /coord/gates/{gate_id}/continuation-deferred`.
@@ -8805,16 +8918,23 @@ fn spawn_authorization_stamp_reason(label: &str) -> String {
 /// rows that were merely deferred. The stamp leaves the gate's continuation
 /// lifecycle untouched (still pending, still re-deliverable) — it only gives
 /// coord an honest, queryable "a runner saw this and deferred it" signal.
-/// Rate-limited per gate via [`should_post_deferred_stamp`] (once per hour).
+/// Rate-limited per gate via [`post_deferred_stamp_rate_limited`] (once per
+/// hour, for an attempt coord answered).
 /// **Best-effort, but loud on loss**: a non-2xx or transport error is one
 /// `warn!` and we move on. A lost stamp is not cosmetic — coord's deferral
 /// escalation reads these stamps, so a silently failing post makes a stuck row
 /// look like one that was deferred once and is quietly waiting (plan
 /// `2026-10-09-a-re-listed-gate-continuation-is-silently-dropped-and-a-deferral-streak-has-no-clock`
-/// Phase 2). The success path stays `debug!`.
-async fn post_continuation_deferred(gate_id: uuid::Uuid, device_id: uuid::Uuid, reason: String) {
+/// Phase 2). The success path stays `debug!`. Returns what the attempt achieved
+/// ([`DeferredStampPost`]), so an attempt coord never answered does not hold
+/// the hour.
+async fn post_continuation_deferred(
+    gate_id: uuid::Uuid,
+    device_id: uuid::Uuid,
+    reason: String,
+) -> DeferredStampPost {
     let Some(base) = connected_coord_base() else {
-        return;
+        return classify_deferred_stamp_status(None);
     };
     let url = format!("{base}/coord/gates/{gate_id}/continuation-deferred");
     let Some(client) = crate::coord_http::coord_client() else {
@@ -8822,7 +8942,7 @@ async fn post_continuation_deferred(gate_id: uuid::Uuid, device_id: uuid::Uuid, 
             "agent_runtime: continuation-deferred: no shared coord client \
              gate_id={gate_id} — the deferral stamp did NOT land (continuing)"
         );
-        return;
+        return classify_deferred_stamp_status(None);
     };
     let body = ContinuationDeferredBody { device_id, reason };
     // coord-tenant-scope(device): ContinuationDeferredBody{device_id, reason} (:2529); same unauthenticated device-keyed posture, no tenant column.
@@ -8837,6 +8957,7 @@ async fn post_continuation_deferred(gate_id: uuid::Uuid, device_id: uuid::Uuid, 
                 "agent_runtime: continuation-deferred posted gate_id={gate_id} reason={}",
                 body.reason
             );
+            classify_deferred_stamp_status(Some(resp.status().as_u16()))
         }
         Ok(resp) => {
             warn!(
@@ -8845,12 +8966,16 @@ async fn post_continuation_deferred(gate_id: uuid::Uuid, device_id: uuid::Uuid, 
                 resp.status(),
                 body.reason
             );
+            classify_deferred_stamp_status(Some(resp.status().as_u16()))
         }
-        Err(e) => warn!(
-            "agent_runtime: continuation-deferred POST gate_id={gate_id} failed — the \
-             deferral stamp did NOT land (reason={}; continuing): {e:#}",
-            body.reason
-        ),
+        Err(e) => {
+            warn!(
+                "agent_runtime: continuation-deferred POST gate_id={gate_id} failed — the \
+                 deferral stamp did NOT land (reason={}; continuing): {e:#}",
+                body.reason
+            );
+            classify_deferred_stamp_status(None)
+        }
     }
 }
 
@@ -8944,7 +9069,7 @@ fn first_line(msg: &str) -> String {
 /// it polluted the agent-lifecycle channel with fake spawn failures for rows
 /// that were merely deferred. The honest signal is the NON-CONSUMING
 /// `continuation-deferred` stamp, rate-limited hourly per gate
-/// ([`should_post_deferred_stamp`]); without it coord sees a pending row with a
+/// ([`post_deferred_stamp_rate_limited`]); without it coord sees a pending row with a
 /// null reason, which is the exact shape that stranded 51 continuations for two
 /// days. The route is best-effort — it may 404 against an older coord.
 ///
@@ -8972,9 +9097,7 @@ async fn defer_continuation_unclaimed(
     reason: String,
 ) {
     if let ConsumeTarget::Gate(gate_id, _) = consume_target {
-        if should_post_deferred_stamp(gate_id, std::time::Instant::now()) {
-            post_continuation_deferred(gate_id, device_id, reason).await;
-        }
+        post_deferred_stamp_rate_limited(gate_id, device_id, reason).await;
     }
     release_local_dispatch_claim(consume_target);
 }
@@ -9218,7 +9341,8 @@ where
 /// A spawn-seam refusal an unattended continuation may RETRY, carried through
 /// `anyhow` beside the seam's unchanged message and found with `downcast_ref`
 /// — never by grepping the detail string, which is a wire value coord's
-/// re-drive classifier reads and is not reworded.
+/// re-drive classifier reads. It is not reworded; [`failed_spawn_detail`] may
+/// put coord's retry head in front of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SpawnRefusal {
     /// `admit_spawn`'s CRITICAL refusal at the PTY seam.
@@ -9299,8 +9423,8 @@ impl SpawnRefusal {
 /// A spawn error carrying the seam's text and, when there is one, its typed
 /// [`SpawnRefusal`]. Its `Display` is the text ALONE and it has no `source`,
 /// so `{e}` and `{e:#}` both print exactly what the untyped error printed —
-/// the `spawn_failed` detail, the scheduler's failure record and every log
-/// line are unchanged. The refusal is read with `downcast_ref::<SeamError>`.
+/// the scheduler's failure record and every log line are unchanged (the posted
+/// `spawn_failed` detail is [`failed_spawn_detail`]'s). The refusal is read with `downcast_ref::<SeamError>`.
 #[derive(Debug)]
 struct SeamError {
     message: String,
@@ -9395,6 +9519,33 @@ fn failed_spawn_disposition(
     }
 }
 
+/// PURE: the `spawn_failed` detail for a failed gate-continuation spawn.
+///
+/// A missing or non-executable `claude` leads with
+/// `claude_cli_unavailable:<enoent|eacces>: `, the head coord's
+/// `classify_spawn_failure` (qontinui-coord `continuation_spawn_retry.rs`)
+/// re-drives. The seam's own text is matched there only in portable-pty's unix
+/// wording, so a Windows `CreateProcessW` failure read as deterministic and was
+/// never retried. First, because coord keeps a detail's first 200 characters.
+/// Any other fault stays untagged: coord's contract reserves the head for
+/// transient kinds, and a tagged deterministic one would be retried in vain.
+fn failed_spawn_detail(error: &anyhow::Error) -> String {
+    use crate::terminal::pane_io::ExecFault;
+    let text = error.to_string();
+    match spawn_refusal_of(error) {
+        Some(SpawnRefusal::ClaudeCliUnlaunchable {
+            fault: fault @ (ExecFault::NotFound | ExecFault::PermissionDenied),
+            ..
+        }) if !text.starts_with(crate::claude_cli_spawn::CLI_UNAVAILABLE_HEAD) => {
+            format!(
+                "{}: {text}",
+                claude_cli_unavailable_stamp_reason(CliFault::Exec(*fault))
+            )
+        }
+        _ => text,
+    }
+}
+
 /// Step 4 for a gate continuation whose spawn FAILED: decide
 /// ([`failed_spawn_disposition`]) and act, through the injected posters.
 ///
@@ -9439,7 +9590,7 @@ where
             defer_unclaimed(stamp.clone()).await;
         }
         FailedSpawnDisposition::PostSpawnFailed => {
-            post_spawn_failed(first_line(&error.to_string())).await;
+            post_spawn_failed(first_line(&failed_spawn_detail(error))).await;
         }
     }
     disposition
@@ -10081,6 +10232,7 @@ async fn run_gate_continuation_inner(
                         pinned_session_id,
                         ctx,
                         &payload.launch,
+                        continuation_run_facts(&payload, agent_id),
                     )
                     .await
                 }
@@ -10960,6 +11112,10 @@ async fn run_continuation_terminal(
         )
         .with_add_dirs(&add_dirs);
 
+        // Run ledger (plan 2026-10-23-session-duration-by-work-type-and-per-
+        // device-session-load, Phase 4): the instant before the terminal
+        // exists, so the facts land only on the record THIS spawn opens.
+        let spawn_since = crate::session::run_record_emitter::spawn_clock_ms();
         // The create is SYNCHRONOUS (ConPTY open, `CreateProcess`, coord row
         // registration). One was measured at 38 s on 2026-10-27. So it runs on the
         // blocking pool instead of holding an async worker for that whole time
@@ -11048,6 +11204,15 @@ async fn run_continuation_terminal(
                 return Err(pty_spawn_error(message, seam_cause, &claude_bin));
             }
         };
+
+        // Run ledger: WHY this session exists, stamped on the record the
+        // spawn opened.
+        crate::session::run_record_emitter::stamp_spawn_facts(
+            &app,
+            &terminal_id,
+            continuation_run_facts(payload, agent_id),
+            spawn_since,
+        );
 
         // Withhold the verdict until the session has demonstrably started (its
         // pinned transcript exists), has outlived the start window, or has died
@@ -13523,6 +13688,8 @@ async fn run_condition_check_terminal(
     )
     .await;
 
+    // Run ledger (plan 2026-10-23-session-duration-…, Phase 4).
+    let spawn_since = crate::session::run_record_emitter::spawn_clock_ms();
     // Synchronous create, run on the blocking pool for the same reason as the
     // gate-continuation site above (plan
     // 2026-10-28-runner-spawn-bursts-overwhelm-the-box-beyond-the-continuation-cap, D2).
@@ -13567,6 +13734,16 @@ async fn run_condition_check_terminal(
                 "agent_runtime: condition-check terminal session created terminal_id={terminal_id} \
                  coord_session={coord_session_id:?} run_id={}",
                 payload.run_id
+            );
+            // Run ledger: a coord-dispatched condition check.
+            crate::session::run_record_emitter::stamp_spawn_facts(
+                &app,
+                &terminal_id,
+                crate::session::run_record_emitter::SpawnFacts::new(
+                    crate::coord_drain_state::SpawnOrigin::CoordDispatch,
+                )
+                .spawn_kind("condition_check"),
+                spawn_since,
             );
             // Surface it: switch the main view to the Terminal panel + select the
             // tab (scoped to the MAIN window, same as the gate path).
@@ -14190,6 +14367,10 @@ async fn run_continuation_headless(
     // resolves its own payload's) and rendered as `--model` / `--effort` by
     // [`headless_agent_args`].
     launch: &LaunchFrame,
+    // The run ledger's spawn facts ([`continuation_run_facts`]). A headless
+    // child has no lifecycle record, so its run rides the agentic plane:
+    // started once the child exists, ended when it exits.
+    run_facts: crate::session::run_record_emitter::SpawnFacts,
 ) -> anyhow::Result<HeadlessExit> {
     let log_path = agent_log_path(agent_id);
     // No account pick here: `spawn_claude_child` takes this spawn's own pick.
@@ -14241,6 +14422,9 @@ async fn run_continuation_headless(
         &launch,
         pinned_session_args(pinned_session_id),
     );
+    // Resolved before the spawn: the lookup can take seconds, and a live child
+    // needs its output drained from the start.
+    let run_tenant = crate::session::run_record_emitter::headless_run_tenant(workdir).await;
     match spawn_claude_child(
         workdir,
         initial_prompt,
@@ -14267,6 +14451,11 @@ async fn run_continuation_headless(
                 crate::session::tracking_health::register_headless_claude_pid(p);
             }
             report_spawn_complete(agent_id, pid, Some("gate continuation"), None).await;
+            // Run ledger: the pinned session runs from here to its exit.
+            let run_key = pinned_session_id.to_string();
+            crate::session::run_record_emitter::agentic_headless_start(
+                &run_key, run_facts, run_tenant,
+            );
             let exit = pump_subprocess(
                 agent_id,
                 &mut child,
@@ -14274,6 +14463,7 @@ async fn run_continuation_headless(
                 Some(&preconditions),
             )
             .await;
+            crate::session::run_record_emitter::agentic_process_exited(&run_key);
             if let Some(p) = health_pid {
                 crate::session::tracking_health::unregister_headless_claude_pid(p);
             }
@@ -15211,6 +15401,17 @@ async fn run_agent_subprocess(
         &format!("coord agent spawn agent={}", payload.agent_id),
     );
 
+    // The tenant the worktree is owned by, as the registrar would resolve it:
+    // the run rows present that tenant's credential. Resolved before any spawn,
+    // because the lookup can take seconds and a live child needs its output
+    // drained and its stop honoured from the start. An ACP spawn opens no run
+    // here, and a launch already stopped spawns nothing.
+    let run_tenant = if acp_agent.is_some() || stop.is_cancelled() {
+        None
+    } else {
+        crate::session::run_record_emitter::headless_run_tenant(&primary_wt).await
+    };
+
     loop {
         // Stop requested during a restart back-off (or before the first spawn):
         // bail without (re)spawning.
@@ -15334,6 +15535,27 @@ async fn run_agent_subprocess(
                         payload.agent_id
                     );
                 }
+                // Run ledger (plan 2026-10-23-session-duration-by-work-type-
+                // and-per-device-session-load, Phase 4): each attempt is its own
+                // pinned session — a headless child with no lifecycle record,
+                // so its run rides the agentic ledger from here to its exit.
+                let run_key = session_pins.current().map(|id| id.to_string());
+                if let Some(key) = run_key.as_deref() {
+                    crate::session::run_record_emitter::agentic_headless_start(
+                        key,
+                        crate::session::run_record_emitter::SpawnFacts::new(
+                            crate::coord_drain_state::SpawnOrigin::CoordDispatch,
+                        )
+                        .agent_id(Some(payload.agent_id.to_string()))
+                        .spawn_kind("agent_spawn")
+                        .skill(
+                            crate::session::run_record_emitter::skill_of_prompt(
+                                &payload.initial_prompt,
+                            ),
+                        ),
+                        run_tenant.clone(),
+                    );
+                }
                 // Race the subprocess pump against an operator stop. On stop we
                 // let the pump future drop (releasing &mut child), then kill the
                 // child and break WITHOUT restarting.
@@ -15349,6 +15571,9 @@ async fn run_agent_subprocess(
                     ) => {
                         pump_exit = Some(e);
                     }
+                }
+                if let Some(key) = run_key.as_deref() {
+                    crate::session::run_record_emitter::agentic_process_exited(key);
                 }
                 let exit = match pump_exit {
                     Some(e) => e,
@@ -15622,32 +15847,19 @@ async fn add_planned_worktrees(
             );
             continue;
         }
-        ensure_parent_commit(&repo_root, &wt.repo, &wt.parent_sha).await;
-        let out = crate::process_helpers::tokio_no_window("git")
-            .args([
-                "-C",
-                repo_root
-                    .to_str()
-                    .ok_or_else(|| anyhow::anyhow!("repo_root not UTF-8"))?,
-                "worktree",
-                "add",
-                wt_path
-                    .to_str()
-                    .ok_or_else(|| anyhow::anyhow!("worktree path not UTF-8"))?,
-                "-b",
-                &wt.branch,
-                &wt.parent_sha,
-            ])
-            .output()
-            .await?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(anyhow::anyhow!(
-                "git worktree add failed for {}: {}",
-                wt.repo,
-                err.trim()
-            ));
-        }
+        // Coord chose `parent_sha` from GitHub; this checkout may never have
+        // fetched it, and `worktree add` would then refuse with `invalid
+        // reference`. Fetch it first (or fail naming the sha, the remote and
+        // each fetch's outcome), then add — both under one hold of the
+        // checkout's materialise lock, off the async workers.
+        crate::agent_worktree::parent_commit::add_worktree_serialized(
+            &repo_root,
+            &wt.parent_sha,
+            &wt.branch,
+            wt_path,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("worktree add for {}: {e}", wt.repo))?;
         info!(
             "agent_runtime: materialized worktree {} at {}",
             wt.repo, wt.worktree_path
@@ -15661,78 +15873,6 @@ async fn add_planned_worktrees(
         });
     }
     Ok(())
-}
-
-/// How long [`ensure_parent_commit`] waits for its one `git fetch` before
-/// giving up and letting `git worktree add` report the absent commit.
-const PARENT_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// Make sure the coord-served `parent_sha` is a commit in `repo_root` before
-/// `git worktree add` cuts a branch from it, fetching it ONCE from `origin`
-/// when it is absent.
-///
-/// coord serves the parent from its own mirror of the repo's default branch,
-/// which is routinely ahead of a box's primary checkout: nothing else on the
-/// launch path fetches, so a checkout that has not been pulled since that
-/// commit landed refused every launch with `fatal: invalid reference: <sha>`
-/// (coord finding `5ee03a46`: seven of seven admission-stall responders on one
-/// device, and `pending_launches.rs` records the same refusal as 12 of 21
-/// launch failures in an earlier census). The allocate path and the sibling
-/// store already fetch an absent commit this way (`ensure_stacked_parent`,
-/// `sibling_store::ensure_commit`); this is the launch path's twin.
-///
-/// Best effort by contract: a failed or timed-out fetch is logged and the
-/// caller's `git worktree add` then fails with git's own message, exactly as
-/// before, so this can only turn a failure into a success, never the reverse.
-/// The fetch names the sha alone (no refspec), so it creates no branch or tag
-/// (it does rewrite `FETCH_HEAD`). A sha that is not hex is never handed to
-/// git as an argument. On a timeout only `git` itself is killed; a transport
-/// child it started ends with its connection.
-async fn ensure_parent_commit(repo_root: &Path, repo: &str, parent_sha: &str) {
-    let Some(root) = repo_root.to_str() else {
-        return;
-    };
-    if parent_sha.is_empty() || !parent_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return;
-    }
-    let probe = format!("{parent_sha}^{{commit}}");
-    let present = |out: std::io::Result<std::process::Output>| {
-        out.map(|o| o.status.success()).unwrap_or(false)
-    };
-    let has_commit = present(
-        crate::process_helpers::tokio_no_window("git")
-            .args(["-C", root, "cat-file", "-e", &probe])
-            .output()
-            .await,
-    );
-    if has_commit {
-        return;
-    }
-    info!(
-        "agent_runtime: parent {parent_sha} of {repo} is absent from {}; fetching it from origin \
-         before the worktree add",
-        repo_root.display()
-    );
-    let mut fetch = crate::process_helpers::tokio_no_window("git");
-    fetch
-        .args(["-C", root, "fetch", "--no-tags", "origin", parent_sha])
-        .kill_on_drop(true);
-    match tokio::time::timeout(PARENT_FETCH_TIMEOUT, fetch.output()).await {
-        Ok(Ok(out)) if out.status.success() => {
-            info!("agent_runtime: fetched parent {parent_sha} of {repo}");
-        }
-        Ok(Ok(out)) => warn!(
-            "agent_runtime: fetch of parent {parent_sha} of {repo} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ),
-        Ok(Err(e)) => {
-            warn!("agent_runtime: fetch of parent {parent_sha} of {repo} did not run: {e}")
-        }
-        Err(_) => warn!(
-            "agent_runtime: fetch of parent {parent_sha} of {repo} timed out after {}s",
-            PARENT_FETCH_TIMEOUT.as_secs()
-        ),
-    }
 }
 
 /// Provision the named-subagent definitions (`.claude/agents/*.md`) into a
@@ -17325,6 +17465,11 @@ impl SpawnSessionPins {
         let id = uuid::Uuid::new_v4();
         self.current = Some(id);
         pinned_session_args(id)
+    }
+
+    /// The current attempt's pinned id, if an attempt was minted.
+    fn current(&self) -> Option<uuid::Uuid> {
+        self.current
     }
 
     /// The current attempt's id, the first time a spawn succeeds; `None` after.
@@ -25138,6 +25283,9 @@ mod tests {
             pinned,
             None,
             &LaunchFrame::default(),
+            crate::session::run_record_emitter::SpawnFacts::new(
+                crate::coord_drain_state::SpawnOrigin::GateContinuation,
+            ),
         )
         .await;
         assert!(
@@ -26431,9 +26579,12 @@ mod tests {
             "a replayed frame of the SAME attempt must not re-claim after already_consumed \
              — the attempt is sealed, not released"
         );
-        // Documentation, not a falsifier: attempt+1 claims under the plain
-        // monotone rule whatever attempt K holds. The assertions that can fail
-        // are the Sealed check above and `!skip_leaves_row_pending` below.
+        // The re-drive half of the contract above: coord redelivers the row at
+        // attempt+1, which the plain monotone rule (a WS frame, so no poll-row
+        // pin) claims afresh over the seal. This assertion fails if a seal
+        // ever starts to pin higher attempts too. The Sealed check above fails
+        // if a seal stops pinning the SAME attempt, and
+        // `!skip_leaves_row_pending` fails if a consumed row stays pending.
         assert!(
             claim_gate_dispatch_attempt(funnel_consumed, K + 1),
             "a coord re-drive (attempt+1) claims afresh over the seal"
@@ -32620,6 +32771,11 @@ mod headless_refusal_tests;
 #[cfg(test)]
 mod pre_claim_readiness_tests;
 
+/// Plan `2026-11-04-gate-continuation-defers-unclaimed-on-unlaunchable-claude-cli-and-unsent-claim`
+/// D3: a stamp POST coord never answered does not hold the hourly slot.
+#[cfg(test)]
+mod deferred_stamp_window_tests;
+
 /// Plan `2026-11-26-runner-provisioned-subagent-definitions-dirty-every-tree-they-are-written-into`
 /// Phase 1: the subagent-definitions pass excludes what it writes from
 /// `git status`, in a file of its own so an arming proof can isolate it.
@@ -32915,8 +33071,9 @@ mod unspawned_door_tests {
     /// A coord-served parent that landed upstream AFTER the box's checkout was
     /// last fetched is fetched once and the worktree is cut from it, instead of
     /// `git worktree add` refusing with `invalid reference` (coord finding
-    /// `5ee03a46`). MUTATION: drop the `ensure_parent_commit` call and the add
-    /// fails with `fatal: invalid reference`.
+    /// `5ee03a46`). MUTATION: drop the `ensure_parent_commit` call in
+    /// `parent_commit::add_worktree_serialized` and the add fails with
+    /// `fatal: invalid reference`.
     #[tokio::test]
     async fn a_parent_absent_from_the_checkout_is_fetched_before_the_add() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -32973,6 +33130,170 @@ mod unspawned_door_tests {
             fresh.join("LATER.md").exists(),
             "cut from the fetched parent"
         );
+    }
+
+    /// The measured 2026-11 defect on the coord-dispatched launch path: coord's
+    /// `parent_sha` is origin's NEW default-branch head, which the source
+    /// checkout has never fetched. Driven through `materialize_worktrees` —
+    /// the function `run_launch` calls — with a coord launch payload, so the
+    /// checkout is resolved by the production resolver. Kills the mutant that
+    /// skips `ensure_parent_commit` in `add_worktree_serialized` (and the
+    /// pre-fix launch path): the add then fails with
+    /// `fatal: invalid reference: <sha>`.
+    #[tokio::test]
+    async fn a_launch_fetches_a_parent_the_checkout_has_never_seen() {
+        let _amb = crate::test_env::isolated_ambient();
+        let ws = crate::workspace_paths::runner_workspace_root()
+            .into_root()
+            .expect("the isolated ambient workspace root");
+        let origin = ws.join("origin.git");
+        let pusher = ws.join("pusher");
+        let canonical = ws.join("canon");
+        git(
+            &ws,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                origin.to_str().unwrap(),
+            ],
+        );
+        git(
+            &ws,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                pusher.to_str().unwrap(),
+            ],
+        );
+        git(&pusher, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        // No newline: a box with `core.autocrlf` checks out CRLF.
+        std::fs::write(pusher.join("README.md"), "one").unwrap();
+        git(&pusher, &["add", "README.md"]);
+        git(&pusher, &["commit", "-q", "-m", "one"]);
+        git(&pusher, &["push", "-q", "origin", "main"]);
+        git(
+            &ws,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                canonical.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(pusher.join("README.md"), "two").unwrap();
+        git(&pusher, &["commit", "-q", "-am", "two"]);
+        git(&pusher, &["push", "-q", "origin", "main"]);
+        let sha = git(&pusher, &["rev-parse", "HEAD"]);
+        let unfetched = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&canonical)
+            .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+            .status()
+            .expect("git runs");
+        assert!(
+            !unfetched.success(),
+            "precondition: the checkout lacks {sha}"
+        );
+        assert_eq!(
+            crate::agent_worktree::canonical_paths::worktree_source_checkout("canon").ok(),
+            Some(canonical.clone()),
+            "the resolver finds the repo placed under the isolated root"
+        );
+
+        let agent = uuid::Uuid::new_v4();
+        let fresh = ws.join("wt").join(agent.to_string()).join("canon");
+        let payload: LaunchPayload = serde_json::from_value(serde_json::json!({
+            "agent_id": agent,
+            "target_device_id": uuid::Uuid::new_v4(),
+            "worktrees": [{
+                "repo": "canon",
+                "branch": "agent/fresh",
+                "parent_sha": sha,
+                "worktree_path": fresh.to_string_lossy(),
+                "status": "allocated",
+            }],
+            "initial_prompt": "p",
+            "claim_token": "t",
+        }))
+        .expect("a launch payload");
+
+        let mut added = Vec::new();
+        materialize_worktrees(&payload, &mut added)
+            .await
+            .expect("materialized after fetching the parent");
+
+        assert_eq!(added.len(), 1, "{added:?}");
+        assert_eq!(added[0].worktree_path, fresh);
+        assert_eq!(added[0].parent_sha, sha);
+        assert_eq!(git(&fresh, &["rev-parse", "HEAD"]), sha);
+        assert_eq!(
+            std::fs::read_to_string(fresh.join("README.md")).unwrap(),
+            "two"
+        );
+    }
+
+    /// A parent no ref on origin reaches: the launch fails with the typed
+    /// reason naming the sha — not git's bare `invalid reference`. Kills the
+    /// mutant that maps the miss to a generic error.
+    #[tokio::test]
+    async fn a_launch_with_an_unfetchable_parent_names_the_sha() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let origin = tmp.path().join("origin.git");
+        let canonical = tmp.path().join("canon");
+        git(
+            tmp.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                origin.to_str().unwrap(),
+            ],
+        );
+        git(
+            tmp.path(),
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                canonical.to_str().unwrap(),
+            ],
+        );
+        git(&canonical, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+        std::fs::write(canonical.join("README.md"), "one\n").unwrap();
+        git(&canonical, &["add", "README.md"]);
+        git(&canonical, &["commit", "-q", "-m", "one"]);
+        git(&canonical, &["push", "-q", "origin", "main"]);
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+
+        let row = AllocatedWorktree {
+            repo: "canon".to_string(),
+            branch: "agent/fresh".to_string(),
+            parent_sha: sha.to_string(),
+            worktree_path: tmp.path().join("wt").to_string_lossy().into_owned(),
+            status: "allocated".to_string(),
+            push_ref: None,
+            parent_sha_provenance: Default::default(),
+        };
+        let mut added = Vec::new();
+        let err = add_planned_worktrees(vec![(&row, canonical.clone())], &mut added)
+            .await
+            .expect_err("an unfetchable parent refuses");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.starts_with(&format!(
+                "worktree add for canon: git worktree add not attempted: parent commit {sha} is not present in "
+            )),
+            "{msg}"
+        );
+        assert!(msg.contains("could not be fetched from origin ("), "{msg}");
+        assert!(added.is_empty());
+        assert!(!tmp.path().join("wt").exists());
     }
 }
 

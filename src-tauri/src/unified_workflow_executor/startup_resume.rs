@@ -32,7 +32,7 @@ pub struct WorkflowResult {
     pub step_results: Vec<crate::step_executor::StepExecutionResult>,
     /// Total duration in milliseconds
     pub duration_ms: u64,
-    /// Loop result (if the loop ran)
+    /// Loop result (if the loop ran, or a stage stopped for cost before it)
     pub loop_result: Option<LoopResult>,
     /// Worktree info (if workflow ran in a worktree)
     pub worktree_path: Option<String>,

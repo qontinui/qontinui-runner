@@ -1511,6 +1511,7 @@ async fn build_template_cluster(
     defaults: &BundledDefaults,
 ) -> Result<(), String> {
     let data_dir = template_dir.join(DATA_DIR);
+    super::use_own_unpacking()?;
     let mut installer = PostgreSQL::new(cluster_settings(
         template_dir.join(INSTALL_DIR),
         false,

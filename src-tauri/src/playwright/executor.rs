@@ -7,13 +7,15 @@ use super::parser::{
     parse_playwright_json,
 };
 use super::results::{PlaywrightResult, StructuredTestOutput, WorkflowStatus};
-use super::script_storage::{
-    get_results_dir, get_script, load_script_library, save_script_library,
-};
+use super::script_storage::{get_script, new_run_results_dir, save_last_result};
 use super::types::DisplayMode;
 use crate::executor::file_logger::{FileLogger, PlaywrightLogParams};
 use crate::settings;
+use crate::str_utils::truncate_str_ellipsis;
+use crate::terminal::strip_ansi;
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -134,6 +136,42 @@ fn extract_test_body(script: &str) -> String {
     )
 }
 
+/// The `testDir` of `playwright.config.ts`: Playwright runs no script outside it.
+const USER_SCRIPTS_DIR: &str = "playwright-user-scripts";
+
+/// What a flow script's run may take on top of the time limit of its tests, for
+/// Playwright's own start and report. It also needs some 15 seconds to close
+/// a page that hangs.
+const OWN_TIME: Duration = Duration::from_secs(30);
+
+/// How long a flow script's run may take to wind down once its time is up,
+/// before it is killed.
+const WIND_DOWN: Duration = Duration::from_secs(15);
+
+/// The folder whose `node_modules` holds `@playwright/test`: the nearest one
+/// above this executable. A script must lie below that folder, because Node
+/// looks for the package from the script's own location.
+pub fn find_playwright_dir() -> Result<PathBuf, String> {
+    let exe =
+        std::env::current_exe().map_err(|e| format!("Failed to get executable path: {}", e))?;
+    playwright_dir_above(&exe)
+}
+
+fn playwright_dir_above(exe: &Path) -> Result<PathBuf, String> {
+    exe.ancestors()
+        .skip(1)
+        .find(|dir| dir.join("node_modules/@playwright/test").exists())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            format!(
+                "Could not find @playwright/test: no folder above {} has it in node_modules. \
+                 An installed runner carries no Node packages, so this works only in a runner \
+                 started from a source checkout, after `pnpm install`.",
+                exe.display()
+            )
+        })
+}
+
 /// Execute a Playwright script and return the result
 pub fn run_script(
     id: &str,
@@ -141,44 +179,11 @@ pub fn run_script(
 ) -> Result<PlaywrightResult, String> {
     let script = get_script(id).ok_or_else(|| format!("Script not found: {}", id))?;
 
-    // Find the qontinui-runner directory (where Playwright is installed in node_modules)
-    // Test files MUST be placed in this directory for Node.js to find @playwright/test
-    let exe_path =
-        std::env::current_exe().map_err(|e| format!("Failed to get executable path: {}", e))?;
-
-    info!("Executable path: {}", exe_path.display());
-
-    // Walk up to find node_modules/@playwright directory
-    let mut runner_dir = exe_path
-        .parent()
-        .map(|p| p.to_path_buf())
-        .ok_or_else(|| "Failed to get executable directory".to_string())?;
-
-    for _ in 0..10 {
-        if runner_dir.join("node_modules").join("@playwright").exists() {
-            info!("Found node_modules at: {}", runner_dir.display());
-            break;
-        }
-        if let Some(parent) = runner_dir.parent() {
-            runner_dir = parent.to_path_buf();
-        } else {
-            break;
-        }
-    }
-
-    // Verify we found @playwright/test
-    if !runner_dir.join("node_modules").join("@playwright").exists() {
-        return Err(format!(
-            "Could not find @playwright/test in node_modules. \
-             Make sure @playwright/test is installed in qontinui-runner. \
-             Searched from: {}",
-            exe_path.display()
-        ));
-    }
+    let runner_dir = find_playwright_dir()?;
 
     // Create a user-scripts subdirectory in the runner directory for test files
     // This ensures Node.js can find @playwright/test from the test file's location
-    let user_scripts_dir = runner_dir.join("playwright-user-scripts");
+    let user_scripts_dir = runner_dir.join(USER_SCRIPTS_DIR);
     fs::create_dir_all(&user_scripts_dir)
         .map_err(|e| format!("Failed to create user scripts directory: {}", e))?;
 
@@ -205,9 +210,7 @@ pub fn run_script(
     fs::write(&script_file, &content).map_err(|e| format!("Failed to write script file: {}", e))?;
 
     // Prepare output directory for this run
-    let results_dir = get_results_dir()?;
-    let run_id = Uuid::new_v4().to_string();
-    let output_dir = results_dir.join(&run_id);
+    let output_dir = new_run_results_dir()?;
     fs::create_dir_all(&output_dir)
         .map_err(|e| format!("Failed to create output directory: {}", e))?;
 
@@ -413,10 +416,8 @@ pub fn run_script(
     };
 
     // Save result to script's last_result
-    let mut library = load_script_library();
-    if let Some(s) = library.scripts.iter_mut().find(|s| s.id == id) {
-        s.last_result = Some(result.clone());
-        let _ = save_script_library(&library);
+    if let Err(e) = save_last_result(id, &result) {
+        warn!("Failed to save the result of script {id}: {e}");
     }
 
     // Clean up temp file
@@ -496,41 +497,12 @@ pub fn run_script_inline(
     target_url: Option<&str>,
     script_name: &str,
 ) -> Result<PlaywrightResult, String> {
-    // Find the qontinui-runner directory (where Playwright is installed in node_modules)
-    let exe_path =
-        std::env::current_exe().map_err(|e| format!("Failed to get executable path: {}", e))?;
+    let runner_dir = find_playwright_dir()?;
 
     info!("Running inline Playwright script: {}", script_name);
 
-    // Walk up to find node_modules/@playwright directory
-    let mut runner_dir = exe_path
-        .parent()
-        .map(|p| p.to_path_buf())
-        .ok_or_else(|| "Failed to get executable directory".to_string())?;
-
-    for _ in 0..10 {
-        if runner_dir.join("node_modules").join("@playwright").exists() {
-            break;
-        }
-        if let Some(parent) = runner_dir.parent() {
-            runner_dir = parent.to_path_buf();
-        } else {
-            break;
-        }
-    }
-
-    // Verify we found @playwright/test
-    if !runner_dir.join("node_modules").join("@playwright").exists() {
-        return Err(format!(
-            "Could not find @playwright/test in node_modules. \
-             Make sure @playwright/test is installed in qontinui-runner. \
-             Searched from: {}",
-            exe_path.display()
-        ));
-    }
-
     // Create a user-scripts subdirectory for test files
-    let user_scripts_dir = runner_dir.join("playwright-user-scripts");
+    let user_scripts_dir = runner_dir.join(USER_SCRIPTS_DIR);
     fs::create_dir_all(&user_scripts_dir)
         .map_err(|e| format!("Failed to create user scripts directory: {}", e))?;
 
@@ -554,9 +526,7 @@ pub fn run_script_inline(
         .map_err(|e| format!("Failed to write script file: {}", e))?;
 
     // Prepare output directory for this run
-    let results_dir = get_results_dir()?;
-    let run_id = Uuid::new_v4().to_string();
-    let output_dir = results_dir.join(&run_id);
+    let output_dir = new_run_results_dir()?;
     fs::create_dir_all(&output_dir)
         .map_err(|e| format!("Failed to create output directory: {}", e))?;
 
@@ -743,9 +713,261 @@ pub fn run_script_inline(
     Ok(result)
 }
 
+/// How the run of a flow's `playwright_test` step ended.
+#[derive(Debug)]
+pub struct FlowScriptRun {
+    pub exit_code: Option<i32>,
+    /// Playwright's JSON report, unless it failed before it could write one.
+    pub report: Option<String>,
+    pub stdout: String,
+    pub stderr: String,
+    /// Why the run failed, if it did.
+    pub error: Option<String>,
+}
+
+/// Run the script of a flow's `playwright_test` step once, in `browser`
+/// (`chromium`, `firefox` or `webkit`). Its tests may take `time_limit`.
+pub fn run_flow_script(
+    content: &str,
+    browser: &str,
+    time_limit: Duration,
+) -> Result<FlowScriptRun, String> {
+    // Playwright creates it.
+    let results = new_run_results_dir()?;
+    run_flow_script_in(
+        &find_playwright_dir()?,
+        &results,
+        content,
+        browser,
+        time_limit,
+        OWN_TIME,
+    )
+}
+
+fn run_flow_script_in(
+    playwright_dir: &Path,
+    results: &Path,
+    content: &str,
+    browser: &str,
+    time_limit: Duration,
+    own_time: Duration,
+) -> Result<FlowScriptRun, String> {
+    let scripts_dir = playwright_dir.join(USER_SCRIPTS_DIR);
+    fs::create_dir_all(&scripts_dir)
+        .map_err(|e| format!("Failed to create user scripts directory: {}", e))?;
+    // Playwright keeps what it compiles, with the text of the script, for the
+    // next run. No other run has a script of this name.
+    let compiled = tempfile::tempdir()
+        .map_err(|e| format!("Failed to create a folder for the compiled script: {}", e))?;
+    let script_name = format!("flow-{}.spec.ts", Uuid::new_v4());
+    let script_file = scripts_dir.join(&script_name);
+    fs::write(&script_file, content).map_err(|e| format!("Failed to write script file: {}", e))?;
+    // Not read from stdout, where the script's own output would mix with it.
+    let report_file = results.join("report.json");
+
+    // `node` and not `npx`, which on Windows is a batch file that cannot be
+    // started directly. `--browser` and not `--project`: the config defines no
+    // projects. No retry, which would repeat what the script did before it
+    // failed. No new snapshots, which would stay in the scripts directory under
+    // a name that is never used again.
+    //
+    // The test's own limit comes first, because then the report says what the
+    // test was waiting for.
+    let run_limit = time_limit + own_time;
+    let mut cmd = crate::process_helpers::no_window("node");
+    cmd.arg(playwright_dir.join("node_modules/@playwright/test/cli.js"))
+        .args(["test", &script_name, "--reporter=json"])
+        .args(["--retries=0", "--update-snapshots=none"])
+        .arg(format!("--browser={}", browser))
+        .arg(format!("--output={}", results.display()))
+        .arg(format!("--timeout={}", time_limit.as_millis()))
+        .arg(format!("--global-timeout={}", run_limit.as_millis()))
+        .env("PLAYWRIGHT_JSON_OUTPUT_FILE", &report_file)
+        .env("PWTEST_CACHE_DIR", compiled.path())
+        .current_dir(playwright_dir);
+
+    // The whole tree: Playwright ends an overlong run itself, but a script that
+    // is stuck in its own code, such as an endless loop, lives on with its
+    // browser. On Linux and macOS, a runner that ends during the run leaves such
+    // a script behind, unless systemd then ends its whole service.
+    let run = crate::process_helpers::output_with_timeout_whole_tree(
+        cmd,
+        run_limit + WIND_DOWN,
+        "playwright_test step",
+    );
+    let _ = fs::remove_file(&script_file);
+    let output = run.map_err(|e| format!("Node.js: {}", e))?;
+
+    let report = fs::read_to_string(&report_file).ok();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    // A script can end Playwright with exit code 0 before its tests have run.
+    let error = (!output.status.success() || report.is_none()).then(|| {
+        let why = report
+            .as_deref()
+            .and_then(|report| parse_playwright_json(report).4)
+            .unwrap_or_else(|| {
+                let unreported = report.as_ref().map_or(" without a report", |_| "");
+                let stderr = strip_ansi(&stderr);
+                format!("Playwright ended{unreported} ({}). {stderr}", output.status)
+            });
+        let mut why = truncate_str_ellipsis(why.trim_end(), 2000);
+        if results.exists() {
+            why.push_str(&format!("\nFiles of this run: {}", results.display()));
+        }
+        why
+    });
+    Ok(FlowScriptRun {
+        exit_code: output.status.code(),
+        report,
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr,
+        error,
+    })
+}
+
+/// This checkout, for a test that runs Node with its packages, and the sandbox
+/// that such a test holds until Node has ended (`session::npm_claude_fixture`
+/// says why). Where that is not possible the test is skipped, except in CI.
+/// There, only the nightly `census` job does not install the packages first.
+#[cfg(test)]
+pub fn checkout_with_playwright() -> Option<(PathBuf, crate::test_env::IsolatedAmbient)> {
+    let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?;
+    let packages = checkout.join("node_modules/@playwright/test").exists();
+    // The `node` of a version manager can need the user's home, and the sandbox
+    // has an empty one.
+    let sandbox = crate::test_env::isolated_ambient();
+    let mut node = crate::process_helpers::no_window("node");
+    node.arg("--version");
+    let node = crate::process_helpers::output_with_timeout(node, Duration::from_secs(60))
+        .is_ok_and(|node| node.status.success());
+    if packages && node {
+        return Some((checkout.to_path_buf(), sandbox));
+    }
+    let missing = format!(
+        "in {}: @playwright/test is there: {packages}, node runs: {node}",
+        checkout.display()
+    );
+    let census = std::env::var("GITHUB_JOB").as_deref() == Ok("census");
+    assert!(census || std::env::var_os("CI").is_none(), "{missing}");
+    eprintln!("SKIP: {missing}");
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Far longer than anything here takes, even on a loaded machine.
+    const LONG: Duration = Duration::from_secs(120);
+
+    /// Run one flow script for real. These scripts use no `page`, so they need
+    /// no browser.
+    fn run_flow(test: &str, time_limit: Duration) -> Option<FlowScriptRun> {
+        let (checkout, _sandbox) = checkout_with_playwright()?;
+        let dir = tempfile::tempdir().unwrap();
+        let results = dir.path().join("results");
+        let script = format!("import {{ test, expect }} from '@playwright/test';\n{test}");
+        let run = run_flow_script_in(&checkout, &results, &script, "chromium", time_limit, LONG);
+        Some(run.unwrap())
+    }
+
+    #[test]
+    fn a_flow_script_runs() {
+        let Some(run) = run_flow("test('t', () => {});", LONG) else {
+            return;
+        };
+        assert_eq!(run.error, None);
+        assert_eq!(parse_playwright_json(&run.report.unwrap()).0, 1);
+    }
+
+    #[test]
+    fn a_failed_flow_script_says_why_whatever_it_prints() {
+        let Some(run) = run_flow(
+            "console.log('{');
+             test.describe('d', () => { test('t', () => expect(1, 'one is two').toBe(2)); });",
+            LONG,
+        ) else {
+            return;
+        };
+        let why = run.error.unwrap();
+        assert!(why.contains("one is two"), "{why}");
+        assert!(why.contains("Files of this run"), "{why}");
+        let attempts = run.report.unwrap().matches("\"retry\":").count();
+        assert_eq!(attempts, 1);
+    }
+
+    /// Also with exit code 0, and there are no files to name then.
+    #[test]
+    fn a_flow_script_that_ends_playwright_has_failed() {
+        for code in [0, 5] {
+            let Some(run) = run_flow(&format!("process.exit({code});"), LONG) else {
+                return;
+            };
+            assert_eq!(run.exit_code, Some(code));
+            let why = run.error.unwrap();
+            assert!(why.contains("ended without a report"), "{why}");
+            assert!(!why.contains("Files of this run"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_flow_script_ends_when_its_time_is_up() {
+        let script = "test('t', () => new Promise(() => {}));";
+        let Some(run) = run_flow(script, Duration::from_secs(1)) else {
+            return;
+        };
+        let why = run.error.unwrap();
+        assert!(why.contains("Test timeout of 1000ms exceeded"), "{why}");
+    }
+
+    /// Such as a test that is stuck in an endless loop, and its browser.
+    #[test]
+    fn what_a_flow_script_leaves_running_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("written-again-and-again");
+        let script = format!(
+            "import {{ spawn }} from 'child_process';
+             import {{ existsSync }} from 'fs';
+             test('t', async () => {{
+               const file = {};
+               const write = `require('fs').writeFileSync(${{JSON.stringify(file)}}, '')`;
+               spawn(process.execPath, ['-e', `setInterval(() => ${{write}}, 20)`], {{ stdio: 'ignore' }});
+               while (!existsSync(file)) await new Promise((r) => setTimeout(r, 20));
+             }});",
+            serde_json::json!(file)
+        );
+        let Some(run) = run_flow(&script, LONG) else {
+            return;
+        };
+        assert_eq!(run.error, None);
+        fs::remove_file(&file).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!file.exists(), "the process that writes it still runs");
+    }
+
+    #[test]
+    #[ignore = "requires Playwright's Chromium in $PLAYWRIGHT_BROWSERS_PATH; run manually"]
+    fn a_flow_script_drives_a_real_browser() {
+        let run = run_flow(
+            "test('t', async ({ page }) => {
+               await page.goto('data:text/html,<h1>hello</h1>');
+               await expect(page.locator('h1')).toHaveText('hello');
+             });",
+            LONG,
+        );
+        assert_eq!(run.unwrap().error, None);
+    }
+
+    #[test]
+    fn playwright_is_found_above_the_executable() {
+        let checkout = tempfile::tempdir().unwrap();
+        fs::create_dir_all(checkout.path().join("node_modules/@playwright/test")).unwrap();
+        let exe = checkout.path().join("target/debug/qontinui-runner");
+        assert_eq!(playwright_dir_above(&exe).unwrap(), checkout.path());
+
+        let why = playwright_dir_above(Path::new("/no-such-place/qontinui-runner")).unwrap_err();
+        assert!(why.contains("An installed runner carries no Node packages"));
+    }
 
     #[test]
     fn test_extract_test_body_simple() {

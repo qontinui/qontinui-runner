@@ -2066,6 +2066,13 @@ Then:
    Stop-mode cancel is class C, and a 409 from the door is a successful guard,
    never something to retry.
    **Adopting a foreign branch (route-around) — the only shape it may take.**
+   Allocate the adoption's worktree with
+   `--intake-exempt "shepherd — supersedes <owner/repo>#<N>"`: coord admits a
+   successor to a backlogged repo only with its supersession declared, and the
+   run then parks that predecessor in the turn the successor opens
+   [policy: git-operations/park-the-predecessor-while-its-successor-is-in-flight].
+   A run that will not park it declares no class. Any other worktree this command
+   allocates repairs an open PR on its own branch: `--intake-exempt "fixer — repairs <owner/repo>#<N>"`.
    **First, read what the implementer left you.** A diff shows what changed,
    never what must NOT change. The implementing session's handoff record
    (`handoff-arm/1` — plan
@@ -2587,4 +2594,18 @@ an admin-merge happened — produces a plan so the defect class dies:
   reachable only on an operator-run pass. Distinguish it from
   `operator-escalated`, which is the closed-list `/ask-operator` question — a
   hand-off asks the operator to *act on a finished diagnosis*, not to answer
-  one.
+  one. **Neither state is reachable for an `escalate-path-matched` PR whose
+  card lists only `agent:` hits.** That PR ends `fixed-and-gated` (this run
+  submitted the evidence: 4d's `escalate-path-matched` note) or `blocked-legitimate`
+  with the evidence refusal quoted. Never tell the operator to merge, approve or
+  review it [policy: decision_record escalate-path-clearance-is-agent-work].
+  On 2026-12-21 qontinui-stack#156, a green one-line change the operator had
+  asked for, sat seven hours on agent-only hits and was then handed to the
+  operator to merge by hand.
+  **A qontinui-stack PR that changes `local/prod/` is not done at land** either:
+  no CI deploy reaches the production host. When this run finds one with no
+  open `pr_merged` gate carrying a `stack-prod-apply` continuation, it
+  registers that gate (`/stack-prod-apply`'s "When it is owed" table picks
+  `--service`) and reads it back, rather than telling the operator to run
+  `install.sh`. qontinui-stack#156 and #157 (a credential-leak fix to the
+  edge's log filter) were both left for a manual root step on 2026-12-21.

@@ -64,7 +64,7 @@
 //! bulk request per invocation of a human-triggered endpoint is cheap enough
 //! that the trade is not worth taking.
 //!
-//! ## Two credentials: the device census, and one session's tenant
+//! ## Two credentials: the device census, and a session's own tenant
 //!
 //! The bulk reads ([`fetch`], [`resolve_coord_row`]) are a DEVICE census —
 //! every terminal-hosted session on this box at once — and present the
@@ -75,7 +75,8 @@
 //! Under the default credential, a session homed in another tenant answered
 //! `unknown`, so the continuation arm never fired for it. On a multi-bound
 //! device the census still reads those sessions as `unknown`; that is a
-//! separate gap, recorded on the plan.
+//! separate gap, recorded on the plan. A caller that needs their rows asks a
+//! second time, under their own tenant's credential ([`fetch_rows_for`]).
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -142,6 +143,15 @@ struct WireRow {
     /// never sends it, so absence is UNKNOWN, never a value.
     #[serde(default)]
     started_at: Option<String>,
+    /// Whether a question of this session to the operator is still open
+    /// (plan `2026-12-23-finished-sessions-close-themselves`, Phase 2). Kept as
+    /// raw JSON so that a shape this build does not know costs only this
+    /// field, never the row. A coord predating it sends none.
+    #[serde(default)]
+    open_operator_question: Option<serde_json::Value>,
+    /// What messages wait for this session (same plan and phase).
+    #[serde(default)]
+    waiting_messages: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -223,9 +233,83 @@ pub struct StatusFetch {
     pub resolved: usize,
 }
 
+/// Whether the session has asked the operator something that nobody has
+/// answered and that no gate would carry on. `Unread` also stands for a coord
+/// that does not serve the field: absent is never "none".
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum OperatorQuestion {
+    None,
+    Open {
+        question_id: String,
+        /// RFC 3339, verbatim.
+        asked_at: Option<String>,
+    },
+    #[default]
+    Unread,
+}
+
+impl OperatorQuestion {
+    fn from_wire(field: Option<&serde_json::Value>) -> Self {
+        let text = |key: &str| {
+            field
+                .and_then(|f| f.get(key))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        match text("state").as_deref() {
+            Some("none") => Self::None,
+            // An open question without its id is still an open question.
+            Some("open") => Self::Open {
+                question_id: text("question_id").unwrap_or_default(),
+                asked_at: text("asked_at"),
+            },
+            _ => Self::Unread,
+        }
+    }
+}
+
+/// The messages that wait for the session in coord. `Unread` also stands for a
+/// coord that does not serve the field.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum WaitingMessages {
+    Read {
+        count: u64,
+        /// The oldest few.
+        message_ids: Vec<String>,
+    },
+    #[default]
+    Unread,
+}
+
+impl WaitingMessages {
+    fn from_wire(field: Option<&serde_json::Value>) -> Self {
+        let read = field
+            .filter(|f| f.get("state").and_then(serde_json::Value::as_str) == Some("read"))
+            .and_then(|f| Some((f, f.get("count")?.as_u64()?)));
+        match read {
+            Some((f, count)) => Self::Read {
+                count,
+                message_ids: f
+                    .get("message_ids")
+                    .and_then(serde_json::Value::as_array)
+                    .map(|ids| {
+                        ids.iter()
+                            .filter_map(serde_json::Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
+            None => Self::Unread,
+        }
+    }
+}
+
 /// One work-status row as coord served it — the status kept raw so a `null`
 /// (an unset axis) is told apart from an absent row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ObservedRow {
     /// `None` = coord's row exists and its work axis is unset.
     pub session_status: Option<String>,
@@ -243,6 +327,10 @@ pub struct ObservedRow {
     pub started_at: Option<String>,
     /// [`Self::started_at`] as unix millis; `None` when absent or unparseable.
     pub started_at_ms: Option<i64>,
+    /// See [`OperatorQuestion`].
+    pub open_operator_question: OperatorQuestion,
+    /// See [`WaitingMessages`].
+    pub waiting_messages: WaitingMessages,
 }
 
 impl StatusFetch {
@@ -448,6 +536,10 @@ fn rows_from_body(body: &WireResponse) -> HashMap<String, ObservedRow> {
                         .map(str::to_string),
                     started_at,
                     started_at_ms,
+                    open_operator_question: OperatorQuestion::from_wire(
+                        row.open_operator_question.as_ref(),
+                    ),
+                    waiting_messages: WaitingMessages::from_wire(row.waiting_messages.as_ref()),
                 },
             )
         })
@@ -993,6 +1085,41 @@ pub async fn fetch_one_for(csid: &str, target: PolicyTarget) -> OneStatus {
     }
 }
 
+/// Coord's rows for sessions of ONE tenant, under that tenant's credential. An
+/// id coord has no row for is absent from the answer; an id that is not a UUID
+/// is never sent. `Err` when coord could not be read at all.
+pub async fn fetch_rows_for(
+    ids: &[String],
+    tenant: uuid::Uuid,
+) -> Result<HashMap<String, ObservedRow>, String> {
+    let ids: Vec<String> = ids
+        .iter()
+        .filter_map(|id| uuid::Uuid::parse_str(id.trim()).ok())
+        .map(|id| id.to_string())
+        .collect();
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    if ids.len() > MAX_IDS {
+        return Err(format!(
+            "coord work-status: {} ids are more than one request may carry ({MAX_IDS})",
+            ids.len()
+        ));
+    }
+    let client =
+        shared_client().map_err(|e| format!("coord work-status: client build failed ({e})"))?;
+    let target = PolicyTarget {
+        scope: crate::auth::TenantScope::Owned(tenant),
+        tenant: Some(tenant),
+    };
+    let request = tenant_request(&client, &ids.join(","), target).await?;
+    let body = execute_wire(&client, request, "").await?;
+    if !body.session_bridge_column_present {
+        return Err("coord reported sessionBridgeColumnPresent: false".to_string());
+    }
+    Ok(rows_from_body(&body))
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -1021,8 +1148,11 @@ mod tests {
     ];
     /// The `WorkStatusRow` keys coord sends on every row.
     const ROW_KEYS_ALWAYS: &[&str] = &["session_status", "since", "coord_session_id", "state"];
-    /// The `WorkStatusRow` key coord omits when unset.
-    const ROW_KEYS_OPTIONAL: &[&str] = &["started_at"];
+    /// The `WorkStatusRow` keys coord omits when unset, and the two a coord
+    /// serves only since plan `2026-12-23-finished-sessions-close-themselves`,
+    /// Phase 2.
+    const ROW_KEYS_OPTIONAL: &[&str] =
+        &["started_at", "open_operator_question", "waiting_messages"];
 
     /// Decode a fixture after checking its KEYS against the snapshot above.
     /// Every response key and every always-sent row key must be present, and
@@ -1111,6 +1241,68 @@ mod tests {
             one_status_from_body(&no_bridge, "a"),
             OneStatus::Unresolved(_)
         ));
+    }
+
+    /// The two facts the closer needs beside the status. Absent, null, a word
+    /// this build does not know and a body without its count all read as
+    /// unread, never as "none"; and none of them costs the row its status.
+    #[test]
+    fn what_coord_does_not_say_about_questions_and_messages_is_unread() {
+        let mut asked = row(1, json!("finished"), json!("2026-12-24T01:00:00Z"));
+        asked["open_operator_question"] = json!({
+            "state": "open", "question_id": ROW, "asked_at": "2026-12-23T01:00:00Z"
+        });
+        asked["waiting_messages"] =
+            json!({"state": "read", "count": 7, "message_ids": ["m1", "m2"]});
+        let mut none = row(2, json!("finished"), json!("2026-12-24T01:00:00Z"));
+        none["open_operator_question"] = json!({"state": "none"});
+        none["waiting_messages"] = json!({"state": "read", "count": 0, "message_ids": []});
+        let mut unread = row(3, json!("finished"), json!("2026-12-24T01:00:00Z"));
+        unread["open_operator_question"] = json!({"state": "unread"});
+        unread["waiting_messages"] = json!({"state": "unread"});
+        let mut strange = row(4, json!("finished"), json!("2026-12-24T01:00:00Z"));
+        strange["open_operator_question"] = json!({"state": "parked"});
+        strange["waiting_messages"] = json!({"state": "read"});
+        let older = row(5, json!("finished"), json!("2026-12-24T01:00:00Z"));
+        let rows = rows_from_body(&body(json!({
+            "statuses": {
+                "asked": asked, "none": none, "unread": unread,
+                "strange": strange, "older": older
+            },
+            "unknown": [], "invalid": [], "accepted": 5,
+            "input_truncated": false, "sessionBridgeColumnPresent": true
+        })));
+        assert_eq!(
+            rows["asked"].open_operator_question,
+            OperatorQuestion::Open {
+                question_id: ROW.into(),
+                asked_at: Some("2026-12-23T01:00:00Z".into()),
+            }
+        );
+        assert_eq!(
+            rows["asked"].waiting_messages,
+            WaitingMessages::Read {
+                count: 7,
+                message_ids: vec!["m1".into(), "m2".into()],
+            }
+        );
+        assert_eq!(rows["none"].open_operator_question, OperatorQuestion::None);
+        assert_eq!(
+            rows["none"].waiting_messages,
+            WaitingMessages::Read {
+                count: 0,
+                message_ids: vec![],
+            }
+        );
+        for id in ["unread", "strange", "older"] {
+            assert_eq!(
+                rows[id].open_operator_question,
+                OperatorQuestion::Unread,
+                "{id}"
+            );
+            assert_eq!(rows[id].waiting_messages, WaitingMessages::Unread, "{id}");
+            assert_eq!(rows[id].session_status.as_deref(), Some("finished"), "{id}");
+        }
     }
 
     /// Decode with NO contract check. Only for a fixture that sends, on

@@ -34,12 +34,14 @@
 //!   `hold` cap on every verdict; no Continue of any rule and no queued message;
 //!   one operator notice at the hold's start, then at most once per 24 h and only
 //!   when it newly owes something.
+//! - **D20 closes nothing.** A finished session that owes nothing is left alone.
+//!   Whether its tab closes is [`crate::closing::decide`]'s question.
 
 use crate::guard::{self, GuardReport};
 use crate::model::{
     digest_of, item_set_hash, Action, Budgets, Cap, ClosedListItem, Consumer, ContinuationOutcome,
-    ContinueCap, ContinueMsg, Decision, Detection, DetectionKind, Dials, Guard, HostCaps, Lane,
-    LanePlan, Notice, ObserveWhy, OperatorTask, Reason, ResumeCap, ResumeVia, RuleId, WorkItemView,
+    ContinueCap, ContinueMsg, Decision, Detection, DetectionKind, Dials, HostCaps, Lane, LanePlan,
+    Notice, ObserveWhy, OperatorTask, Reason, ResumeCap, ResumeVia, RuleId, WorkItemView,
     FN_VERSION,
 };
 use crate::mutation::{mutated, Mutation};
@@ -48,7 +50,7 @@ use crate::state::{
     AccountId, Activity, AutoContinue, CloseDoor, CronKind, Custody, CustodyAxis, Declared, Dur,
     ExitFacts, Hosting, Input, ItemFacts, Mode, NextMoveKind, OwnedAxis, PaneKind, Parked, Phase,
     Principal, SelfCont, SelfConts, SessionState, Stopped, Timestamp, Tri, TypedExit, Unk, Writer,
-    CLOSE_ACK_TIMEOUT, CLOSE_BACKOFF, OVERDUE, T_MIG, UNKNOWN_REPORT_AFTER,
+    CLOSE_ACK_TIMEOUT, OVERDUE, T_MIG, UNKNOWN_REPORT_AFTER,
 };
 
 /// `MIGRATION_CAP`: account migrations per session per 24 h
@@ -346,11 +348,10 @@ fn finish(ctx: &Ctx, d: Dec, phase: &Phase) -> Decision {
 // ---------------------------------------------------------------------------
 
 /// Phase 8: a Close was issued and its acknowledgement is pending, inside
-/// [`CLOSE_ACK_TIMEOUT`]. The inbox is frozen and NO second Close is emitted
-/// (S6: no blind retry). Past the timeout the session is no longer `Closing`:
-/// `decide` treats it as Stopped again, reports `close_unconfirmed` ONCE as a
-/// rider ([`unconfirmed_rider`]) and refuses a new Close until the backoff ends
-/// ([`close_backoff_until`]); a turn opening clears the fact outright (§3.5).
+/// [`CLOSE_ACK_TIMEOUT`]. The inbox is frozen: no Continue goes into a tab that
+/// is being closed. Past the timeout the session is no longer `Closing`:
+/// `decide` treats it as Stopped again and reports `close_unconfirmed` ONCE as a
+/// rider ([`unconfirmed_rider`]); a turn opening clears the fact outright (§3.5).
 fn closing(_ctx: &Ctx) -> Dec {
     observe(RuleId::D20, ObserveWhy::CloseInFlight)
 }
@@ -358,18 +359,6 @@ fn closing(_ctx: &Ctx) -> Dec {
 /// The close in flight, if it is still inside its ack window.
 fn close_in_flight(s: &SessionState, now: Timestamp) -> bool {
     s.closing.is_some_and(|t| now.since(t) <= CLOSE_ACK_TIMEOUT)
-}
-
-/// When a new Close is next allowed: after an unconfirmed one, its timeout plus
-/// the backoff; or the recorded `close_backoff_until` once the fold saw it.
-fn close_backoff_until(s: &SessionState) -> Option<Timestamp> {
-    let stale = s
-        .closing
-        .map(|t| t.plus(CLOSE_ACK_TIMEOUT).plus(CLOSE_BACKOFF));
-    match (stale, s.close_backoff_until) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (a, b) => a.or(b),
-    }
 }
 
 /// `close_unconfirmed`, reported once per issued close: an ack timeout takes
@@ -963,7 +952,7 @@ fn stopped(ctx: &Ctx, st: &Stopped) -> Dec {
         }
         Stopped::FinishedUnverified => finished_unverified(ctx),
         Stopped::FinishedPinned => finished_pinned(ctx),
-        Stopped::Finished => d20(ctx),
+        Stopped::Finished => observe(RuleId::D20, ObserveWhy::NothingOwed),
     }
 }
 
@@ -1181,43 +1170,6 @@ fn finished_pinned(ctx: &Ctx) -> Dec {
             DetectionKind::FinishedButPinned,
             format!("{shells} stray wait loop(s) can never end; never closed while one runs (G3)"),
         )
-    }
-}
-
-fn d20(ctx: &Ctx) -> Dec {
-    let r = &ctx.report;
-    if let Some(until) = close_backoff_until(ctx.s) {
-        if ctx.now < until {
-            return observe(RuleId::D20, ObserveWhy::Backoff { until });
-        }
-    }
-    if let Some(a) = guard::close_action(r, ctx.now) {
-        return Dec::new(RuleId::D20, Consumer::Gating, a);
-    }
-    if r.cleared_but_for_grace() {
-        let until = r.grace_until.unwrap_or(ctx.now);
-        return observe(RuleId::D20, ObserveWhy::GraceRunning { until });
-    }
-    let first: Option<&Guard> = r.first_not_true();
-    let note = first.map_or_else(
-        || "no conjunct".to_string(),
-        |g| format!("{:?}: {}", g.id, g.note),
-    );
-    let persisted = ctx
-        .s
-        .ledger
-        .unknown_since
-        .get("close_not_cleared")
-        .is_some_and(|t| ctx.now.since(*t) >= UNKNOWN_REPORT_AFTER);
-    if persisted {
-        report(
-            RuleId::D20,
-            Consumer::Gating,
-            DetectionKind::CloseNotCleared,
-            note,
-        )
-    } else {
-        observe(RuleId::D20, ObserveWhy::Gated(note))
     }
 }
 

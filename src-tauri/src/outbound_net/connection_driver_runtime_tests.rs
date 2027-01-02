@@ -21,7 +21,7 @@
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 /// A loopback HTTP/1.1 server on plain threads (no tokio, so no runtime under
@@ -70,12 +70,12 @@ fn settled_accepts(accepts: &AtomicUsize) -> usize {
     accepts.load(Ordering::SeqCst)
 }
 
-/// A 2-worker test runtime built as a LOCAL, so the disallowed `Runtime` type
+/// A 1-worker test runtime built as a LOCAL, so the disallowed `Runtime` type
 /// is never named (clippy.toml `disallowed-types`; `expect_ratchet.rs`).
 macro_rules! runtime {
     ($name:expr) => {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(1)
             .thread_name($name)
             .enable_all()
             .build()
@@ -83,17 +83,33 @@ macro_rules! runtime {
     };
 }
 
-/// Park every worker of a 2-worker runtime; returns once both are parked.
-fn park_both_workers(rt: &tokio::runtime::Handle, for_: Duration) {
-    let barrier = Arc::new(Barrier::new(3));
-    for _ in 0..2 {
-        let b = barrier.clone();
-        rt.spawn(async move {
-            b.wait();
-            std::thread::sleep(for_);
-        });
-    }
-    barrier.wait();
+/// Wait until the only worker of a 1-worker runtime has run what was queued on
+/// it. A request returns as soon as its body is read, but the connection goes
+/// back to the pool a moment later, in a task on a runtime's own worker. On a
+/// loaded host the next request can win that race and open a second connection,
+/// which the accept counts below then report as a fixture error. Three round
+/// trips, because the hand-back takes more than one task turn.
+macro_rules! let_the_worker_catch_up {
+    ($rt:expr) => {
+        for _ in 0..3 {
+            $rt.block_on(async { tokio::spawn(async {}).await })
+                .expect("worker round trip");
+        }
+    };
+}
+
+/// Park the only worker of a 1-worker runtime; returns once it is parked.
+/// One worker, not two: with two, tokio may strand the second parker in a
+/// queue with no worker woken to run it.
+fn park_the_worker(rt: &tokio::runtime::Handle, for_: Duration) {
+    let (parked_tx, parked_rx) = mpsc::channel::<()>();
+    rt.spawn(async move {
+        let _ = parked_tx.send(());
+        std::thread::sleep(for_);
+    });
+    parked_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the only worker must pick up the parking task");
 }
 
 async fn get(client: &reqwest::Client, url: &str) -> Result<String, String> {
@@ -108,8 +124,22 @@ async fn get(client: &reqwest::Client, url: &str) -> Result<String, String> {
     }
 }
 
-#[test]
-fn a_pooled_connection_is_driven_by_the_runtime_that_opened_it() {
+/// How many times to rebuild the fixture when a request did not reuse the
+/// pooled connection.
+const FIXTURE_ATTEMPTS: usize = 5;
+
+/// One run of the experiment on fresh runtimes, client and server. `Err` means
+/// the FIXTURE did not hold — a request went out on a new connection, so its
+/// outcome says nothing about the hypothesis — and never that a request's
+/// outcome was wrong: every such assertion panics here.
+///
+/// Reuse is not guaranteed by awaiting the previous body. hyper-util returns a
+/// connection to the pool from a task it spawns on the runtime that polled the
+/// request (`legacy/client.rs`, `on_idle`), so on a loaded host the next
+/// request can start before the connection is back and open its own.
+/// `let_the_worker_catch_up!` and `settled_accepts` make that unlikely between
+/// steps; the caller retries what is left.
+fn stalled_opener_experiment() -> Result<(), String> {
     let (url, accepts) = keep_alive_server();
     // Control (ii) gets its OWN server, so `accepts` counts only the shared
     // client's connections.
@@ -123,19 +153,26 @@ fn a_pooled_connection_is_driven_by_the_runtime_that_opened_it() {
 
     // Open the connection from A, read the body so it returns to the pool.
     assert_eq!(rt_a.block_on(get(&shared, &url)), Ok("ok".into()));
+    let_the_worker_catch_up!(rt_a);
+    settled_accepts(&accepts);
     // Control (i): from B on the pooled connection, A healthy.
     assert_eq!(
         rt_b.block_on(get(&shared, &url)),
         Ok("ok".into()),
         "control (i): a request from B on A's pooled connection succeeds while A is healthy"
     );
-    assert_eq!(
-        settled_accepts(&accepts),
-        1,
-        "fixture error — the second request did not reuse A's pooled connection"
-    );
+    let_the_worker_catch_up!(rt_a);
+    let_the_worker_catch_up!(rt_b);
+    let after_control = settled_accepts(&accepts);
+    if after_control != 1 {
+        rt_a.shutdown_background();
+        rt_b.shutdown_background();
+        return Err(format!(
+            "the second request did not reuse A's pooled connection ({after_control} accepted)"
+        ));
+    }
 
-    park_both_workers(rt_a.handle(), Duration::from_secs(6));
+    park_the_worker(rt_a.handle(), Duration::from_secs(6));
 
     // Control (ii): a client used only from B is unaffected by A.
     let b_only = super::os_dns::client_builder().build().expect("client");
@@ -147,14 +184,17 @@ fn a_pooled_connection_is_driven_by_the_runtime_that_opened_it() {
 
     // The hypothesis: the shared client's pooled connection is driven by A.
     let shared_from_b = rt_b.block_on(get(&shared, &url));
+    let after_hypothesis = settled_accepts(&accepts);
+    rt_a.shutdown_background();
+    rt_b.shutdown_background();
     // Checked FIRST, so a request that went out on a new connection reads as
     // a fixture error rather than as a refuted hypothesis.
-    assert_eq!(
-        settled_accepts(&accepts),
-        1,
-        "fixture error — the request from B opened a NEW connection instead of using A's \
-         pooled one, so its outcome says nothing about the hypothesis"
-    );
+    if after_hypothesis != 1 {
+        return Err(format!(
+            "the request from B opened a NEW connection instead of using A's pooled one \
+             ({after_hypothesis} accepted)"
+        ));
+    }
     assert_eq!(
         shared_from_b,
         Err("timed out after 2s".into()),
@@ -162,7 +202,17 @@ fn a_pooled_connection_is_driven_by_the_runtime_that_opened_it() {
          must stall — if this now succeeds, D4's premise (the connection driver lives \
          on the opener's runtime) has changed and the net-rt routing can be revisited"
     );
+    Ok(())
+}
 
-    rt_a.shutdown_background();
-    rt_b.shutdown_background();
+#[test]
+fn a_pooled_connection_is_driven_by_the_runtime_that_opened_it() {
+    let mut fixture_errors = Vec::new();
+    for _ in 0..FIXTURE_ATTEMPTS {
+        match stalled_opener_experiment() {
+            Ok(()) => return,
+            Err(e) => fixture_errors.push(e),
+        }
+    }
+    panic!("fixture error — no attempt kept to one pooled connection: {fixture_errors:#?}");
 }

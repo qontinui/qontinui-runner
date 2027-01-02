@@ -2,19 +2,18 @@
 //!
 //! Plan `2026-10-23-finished-sessions-stay-busy-behind-background-wait-loops-that-can-never-exit`,
 //! Phase 4: the runner's half of the rule `scripts/close-finished-sessions.py`
-//! (qontinui-claude-config) applies, ported so the wind-down and the operator
-//! closer agree about the same process table. `until ! pgrep -f X` reads the
-//! loop's OWN `bash -c` command line, which holds `X`, so it never ends (measured
-//! 2026-10-23: 15 such loops on one box, 31-48 h old, one holding a finished
-//! session busy for ever). The others poll a file nothing writes any more, or a
-//! pid that is gone or was reused.
+//! (qontinui-claude-config) applies, ported so the runner's census and that script
+//! agree about the same process table. The runner only judges a loop; it ends none.
+//! `until ! pgrep -f X` reads the loop's OWN `bash -c` command line, which holds
+//! `X`, so it never ends (measured 2026-10-23: 15 such loops on one box, 31-48 h
+//! old, one holding a finished session busy for ever). The others poll a file
+//! nothing writes any more, or a pid that is gone or was reused.
 //!
 //! A shell is STRAY only when every part of its loop condition is proven frozen
 //! and the condition still says "loop". **Anything this cannot read is work.**
 //!
 //! The classifier is the Python's, function for function: same names, same order,
-//! and every row of that script's `stray_selftest` table is a test below. (Its
-//! unreadable-table case in `end_strays_selftest` has no twin here.) The
+//! and every row of that script's `stray_selftest` table is a test below. The
 //! deliberate differences are below. Each errs toward work unless it says otherwise:
 //!
 //! - **No own-tree exclusion.** The Python screener is a short-lived `python3`, so
@@ -34,8 +33,8 @@
 //! - **Reads are bounded and single-flight.** A loop can name any path, and a stat
 //!   on a dead mount never returns; a screener that hangs is a nuisance, a runner
 //!   route that hangs is an outage. Past the budget a shell reads as work. So on a
-//!   box too loaded to walk its table inside the budget, a held session stays
-//!   open, and the operator's closer still reaches it.
+//!   box too loaded to walk its table inside the budget, a session held by such a
+//!   loop reads as busy until a later census.
 //! - **Files are read last**, after their mtime and holders: a polled log that is
 //!   still changing costs a stat, and is not re-read in full on every pass.
 //! - **Smaller dialect edges:** a name is ASCII; a `kill -0` pid that does not fit
@@ -45,7 +44,7 @@
 //!
 //! **What "frozen" cannot prove.** A writer this user cannot see (another uid's, a
 //! container's) does not show as a holder of a polled file. That risk is the
-//! plan's and the closer's alike, and it is bounded by the idle floor. Both refuse
+//! plan's and the script's alike, and it is bounded by the idle floor. Both refuse
 //! the sharper case: a loop waiting for a file to be REMOVED, since nothing holds a
 //! lock file open and its mtime predicts nothing.
 //!
@@ -73,36 +72,16 @@ pub const IDLE_MIN: u64 = 15;
 /// every Stop turn under a 2 s client timeout, and this path runs only for a
 /// finished session one of whose children really is a wait loop.
 const CENSUS_BUDGET: Duration = Duration::from_millis(1500);
-/// How long a close may wait to learn which strays it owes.
-const RECORD_BUDGET: Duration = Duration::from_secs(5);
-/// How long the graceful-exit child gate may wait to re-prove the strays a close
-/// recorded. The same order as [`RECORD_BUDGET`]: one table walk per stray.
-const REPROVE_BUDGET: Duration = Duration::from_secs(5);
-/// How long a close may spend ending them: SIGTERM, 5 s, SIGKILL, 2 s, per stray.
-const END_BUDGET_PER_STRAY: Duration = Duration::from_secs(10);
-const END_BUDGET_MAX: Duration = Duration::from_secs(60);
 
 /// Why a loop is not judged stray while one of its children has exited and is not
 /// yet reaped: such a child reads with an EMPTY argv, so the sample landed between
-/// two of the loop's own steps and says nothing about the loop. One sample is not a
-/// verdict on it: the close's record and its re-check both read again.
-pub const BETWEEN_STEPS: &str = "runs a child with no command line (exited, not yet reaped)";
-/// How many fresh tables a re-check reads past [`BETWEEN_STEPS`], and how far apart.
-/// A reap is milliseconds behind an exit; a loop still there after this is refused.
-const BETWEEN_STEPS_RESAMPLES: u32 = 10;
-const BETWEEN_STEPS_GAP: Duration = Duration::from_millis(30);
+/// two of the loop's own steps and says nothing about the loop. The next census
+/// reads it again.
+const BETWEEN_STEPS: &str = "runs a child with no command line (exited, not yet reaped)";
 
 /// A blocking read cannot be cancelled, so a stuck one must not be joined by
-/// another. One flag per path: a poll of the census must not cost a close its record.
+/// another.
 static CENSUS_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-/// Separate from [`END_IN_FLIGHT`]: an end still running past its budget must not
-/// cost the NEXT close its record, or that close's strays outlive it unrecorded.
-static RECORD_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-static END_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-/// Separate from [`RECORD_IN_FLIGHT`]: the child gate re-proves on the same pass
-/// as the record, so sharing its flag would make the gate wait on, or refuse
-/// behind, its own close's record.
-static REPROVE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 /// After a census that did not answer inside [`CENSUS_BUDGET`], skip it until this
 /// unix second: on a box too loaded to walk `/proc` in time, paying the budget on
 /// every `/restart-readiness` poll would push each answer past the client timeout.
@@ -1905,28 +1884,13 @@ fn body_only_waits(c: &Cmd) -> bool {
 
 // ── the live /proc half ────────────────────────────────────────────────────────
 
-/// A stray recorded before its pane closes: only these, still stray and unchanged,
-/// are ever signalled afterwards.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordedStray {
-    pub pid: u32,
-    /// Clock ticks since boot, so a reused pid cannot read as the same process.
-    pub start: i64,
-    pub argv: Vec<String>,
-    pub class: String,
-}
-
 #[cfg(target_os = "linux")]
 mod live {
-    use super::wait_loop;
-    use super::{
-        exe_base, BETWEEN_STEPS, BETWEEN_STEPS_GAP, BETWEEN_STEPS_RESAMPLES, PROBES, SNAPSHOT,
-    };
-    use super::{stray_verdict, subtree, Facts, FileStat, ProcTable, RecordedStray, FILE_MAX};
+    use super::{stray_verdict, wait_loop, Facts, FileStat, ProcTable, FILE_MAX};
     use std::cell::OnceCell;
     use std::collections::{HashMap, HashSet};
     use std::os::unix::fs::MetadataExt;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     /// `/proc/<pid>/stat`'s fields after the command name, so index 0 is field 3
     /// (state): ppid is `[1]`, pgid `[2]`, start time in clock ticks `[19]`.
@@ -2090,276 +2054,6 @@ mod live {
         }
     }
 
-    fn is_tool_shell(argv: &[String]) -> bool {
-        argv.iter().any(|a| a.contains(SNAPSHOT))
-    }
-
-    /// The tool shells in the subtree of `claudes` that are proven strays right now.
-    pub(super) fn record(claudes: &[u32], idle_min: u64) -> Vec<RecordedStray> {
-        let Some(table) = read_table() else {
-            return Vec::new();
-        };
-        let mut shells: Vec<(u32, Vec<String>)> = Vec::new();
-        for &claude in claudes {
-            for pid in subtree(&table, claude) {
-                if let Some((_, argv)) = table.get(&pid).filter(|(_, a)| is_tool_shell(a)) {
-                    shells.push((pid, argv.clone()));
-                }
-            }
-        }
-        let mut out = Vec::new();
-        let mut table = table;
-        // One set of facts for every pass: the holder walk is the costly read, and a
-        // record past its budget records nothing, so every stray would outlive the
-        // pane. A deadline well inside that budget bounds the resampling too.
-        let facts = LiveFacts::new();
-        let deadline = Instant::now() + super::RECORD_BUDGET / 2;
-        // A shell sampled between two of its loop's steps (see [`BETWEEN_STEPS`]) is
-        // judged again on a fresh table, bounded: a stray left out here is never
-        // ended, because the close ends only what it recorded.
-        for pass in 0..=BETWEEN_STEPS_RESAMPLES {
-            let mut under: Option<HashSet<u32>> = None;
-            if pass > 0 {
-                if Instant::now() >= deadline {
-                    break;
-                }
-                std::thread::sleep(BETWEEN_STEPS_GAP);
-                let Some(fresh) = read_table() else {
-                    break;
-                };
-                table = fresh;
-                // Still under one of the claudes: a reused pid elsewhere is not ours.
-                under = Some(claudes.iter().flat_map(|&c| subtree(&table, c)).collect());
-            }
-            let mut between = Vec::new();
-            for (pid, argv) in shells {
-                if table.get(&pid).map(|(_, a)| a) != Some(&argv)
-                    || under.as_ref().is_some_and(|u| !u.contains(&pid))
-                {
-                    continue;
-                }
-                let verdict = stray_verdict(&table, pid, &facts, idle_min);
-                if verdict.why == BETWEEN_STEPS {
-                    between.push((pid, argv));
-                } else if let (true, Some(class), Some(start)) =
-                    (verdict.stray, verdict.class, proc_start(pid))
-                {
-                    out.push(RecordedStray {
-                        pid,
-                        start,
-                        argv,
-                        class,
-                    });
-                }
-            }
-            if between.is_empty() {
-                break;
-            }
-            shells = between;
-        }
-        out
-    }
-
-    /// Whether `pid` is still the recorded process: same start time and argv (a
-    /// reused pid or a zombie is not).
-    fn stray_now(stray: &RecordedStray) -> bool {
-        read_argv(stray.pid).as_ref() == Some(&stray.argv)
-            && proc_start(stray.pid) == Some(stray.start)
-    }
-
-    /// Why `stray` may NOT be signalled, if so: it must be
-    /// the recorded process AND, on a fresh process table, still a stray of the same
-    /// class. A loop whose condition flipped moves on to its post-loop commands in
-    /// the same process, with the same argv and start time, so identity alone would
-    /// not tell that work from the loop.
-    pub(super) fn still_stray(stray: &RecordedStray, idle_min: u64) -> Result<(), String> {
-        if !stray_now(stray) {
-            return Err("gone".to_string());
-        }
-        let judge = || {
-            let table = read_table().filter(|t| t.contains_key(&stray.pid))?;
-            Some(stray_verdict(
-                &table,
-                stray.pid,
-                &LiveFacts::new(),
-                idle_min,
-            ))
-        };
-        let Some(mut verdict) = judge() else {
-            return Err("process table unreadable at re-check".to_string());
-        };
-        // A loop forks its probe and its sleep every pass, and a sample that lands
-        // while one has exited unreaped is not a verdict on the loop: read again,
-        // bounded, rather than leave a real stray running past its pane's close.
-        for _ in 0..BETWEEN_STEPS_RESAMPLES {
-            if verdict.why != BETWEEN_STEPS {
-                break;
-            }
-            std::thread::sleep(BETWEEN_STEPS_GAP);
-            if !stray_now(stray) {
-                return Err("gone".to_string());
-            }
-            let Some(next) = judge() else {
-                return Err("process table unreadable at re-check".to_string());
-            };
-            verdict = next;
-        }
-        if !verdict.stray || verdict.class.as_deref() != Some(stray.class.as_str()) {
-            let why: String = verdict.why.chars().take(80).collect();
-            return Err(format!("no longer a {} stray ({why})", stray.class));
-        }
-        Ok(())
-    }
-
-    /// Whether every member of the stray's process group is the stray itself, a fork
-    /// of it, or one of its own sleeps and probes, so that signalling the group ends
-    /// nothing but the loop.
-    fn group_is_the_loop(table: &ProcTable, stray: &RecordedStray) -> bool {
-        let mine: HashSet<u32> = subtree(table, stray.pid).into_iter().collect();
-        let group = stray.pid.to_string();
-        table.iter().all(|(&p, (_, argv))| {
-            let in_group = proc_stat(p).is_some_and(|f| f.get(2) == Some(&group));
-            if !in_group {
-                return true;
-            }
-            mine.contains(&p)
-                && (p == stray.pid
-                    || *argv == stray.argv
-                    || argv.first().is_some_and(|head| {
-                        let base = exe_base(head);
-                        matches!(base.as_str(), "sleep" | "ps" | "cat" | "tail" | "head")
-                            || PROBES.contains(&base.as_str())
-                    }))
-        })
-    }
-
-    /// Send `sig` to the stray only while it is still the recorded process: through
-    /// a pidfd where the kernel has one, so a pid reused after the check cannot be hit.
-    ///
-    /// `Err(Some(e))` carries the error of the syscall that failed, read right after
-    /// it and before any `/proc` re-check could overwrite errno. `Err(None)` means
-    /// nothing was sent because the stray is no longer the recorded process.
-    fn signal_pid(stray: &RecordedStray, sig: libc::c_int) -> Result<(), Option<std::io::Error>> {
-        let Ok(pid) = libc::pid_t::try_from(stray.pid) else {
-            return Err(None);
-        };
-        // SAFETY: pidfd_open takes two integers and touches no caller memory.
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-        if fd < 0 {
-            let open_err = std::io::Error::last_os_error();
-            if open_err.raw_os_error() != Some(libc::ENOSYS) {
-                return Err(Some(open_err));
-            }
-            if !stray_now(stray) {
-                return Err(None);
-            }
-            // SAFETY: kill takes two integers and touches no caller memory.
-            if unsafe { libc::kill(pid, sig) } != 0 {
-                return Err(Some(std::io::Error::last_os_error()));
-            }
-            return Ok(());
-        }
-        let result = if !stray_now(stray) {
-            Err(None)
-        } else if
-        // SAFETY: a pidfd this function owns, a signal number, a null siginfo
-        // (which the syscall documents as "as if by kill") and zero flags.
-        unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                fd,
-                sig,
-                std::ptr::null::<libc::siginfo_t>(),
-                0,
-            )
-        } != 0
-        {
-            Err(Some(std::io::Error::last_os_error()))
-        } else {
-            Ok(())
-        };
-        // SAFETY: closes the fd opened above, exactly once.
-        unsafe { libc::close(fd as libc::c_int) };
-        result
-    }
-
-    /// One log line per stray that outlived its pane. Each is ended only while it
-    /// is still the recorded process AND still a stray of its recorded class on a
-    /// fresh process table, checked again before every signal: SIGTERM, then SIGKILL
-    /// after `wait`. The signal goes to its process group only when that group holds
-    /// nothing but the loop and its own sleeps and probes, else to the pid alone.
-    pub(super) fn end(recorded: &[RecordedStray], idle_min: u64, wait: Duration) -> Vec<String> {
-        let mut lines = Vec::new();
-        let mut gone = 0usize;
-        for stray in recorded {
-            if !stray_now(stray) {
-                gone += 1;
-                continue;
-            }
-            let (mut why, mut sent) = ("still alive after SIGKILL".to_string(), false);
-            for (sig, grace) in [
-                (libc::SIGTERM, wait),
-                (libc::SIGKILL, Duration::from_secs(2)),
-            ] {
-                // The walk first: it is the slow part, and whatever it took, the
-                // re-check and the signal below then sit next to each other.
-                let group_ok = read_table().is_some_and(|t| group_is_the_loop(&t, stray));
-                if let Err(refusal) = still_stray(stray, idle_min) {
-                    if refusal != "gone" {
-                        why = refusal;
-                    }
-                    break;
-                }
-                let Ok(pid) = libc::pid_t::try_from(stray.pid) else {
-                    break;
-                };
-                // SAFETY: getpgid takes an integer and touches no caller memory.
-                let leads_group = unsafe { libc::getpgid(pid) } == pid;
-                if group_ok && leads_group {
-                    if !stray_now(stray) {
-                        break;
-                    }
-                    // A group id is not reused while its group exists.
-                    // SAFETY: killpg takes two integers and touches no caller memory.
-                    if unsafe { libc::killpg(pid, sig) } != 0 {
-                        why = std::io::Error::last_os_error().to_string();
-                        break;
-                    }
-                } else if let Err(failed) = signal_pid(stray, sig) {
-                    // Only a stray still present makes a failed signal worth naming.
-                    if let Some(e) = failed.filter(|_| stray_now(stray)) {
-                        why = e.to_string();
-                    }
-                    break;
-                }
-                sent = true;
-                let deadline = Instant::now() + grace;
-                while Instant::now() < deadline && stray_now(stray) {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                if !stray_now(stray) {
-                    break;
-                }
-            }
-            if !stray_now(stray) && !sent {
-                gone += 1; // it went by itself before anything was sent
-                continue;
-            }
-            lines.push(if stray_now(stray) {
-                format!(
-                    "stray pid {} outlived the pane close; could not end: {why}",
-                    stray.pid
-                )
-            } else {
-                format!("stray pid {} outlived the pane close; ended", stray.pid)
-            });
-        }
-        if gone > 0 {
-            lines.insert(0, format!("{gone} stray wait loop(s) gone with the pane"));
-        }
-        lines
-    }
-
     pub(super) fn verdicts(candidates: &[(u32, u32)], idle_min: u64) -> HashSet<u32> {
         // A finished session with a real child is ordinary and pays for its own
         // argv alone. Only a shell that really runs a wait loop costs a table walk.
@@ -2397,9 +2091,9 @@ mod live {
     }
 }
 
-/// Why a [`bounded`] read gave no answer. Every caller reads either as "no proven
-/// strays"; only the census also cares which, because a read that is merely BUSY
-/// says nothing about how slow the box is.
+/// Why a [`bounded`] read gave no answer. Either way no stray is proven; the two are
+/// told apart because a read that is merely BUSY says nothing about how slow the box
+/// is.
 #[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 enum Miss {
@@ -2412,7 +2106,7 @@ enum Miss {
 /// Run `read` on the blocking pool, single-flight on `flag`, for at most `budget`.
 /// A read still running past its budget keeps its flag.
 #[cfg(target_os = "linux")]
-async fn bounded_outcome<T: Send + 'static>(
+async fn bounded<T: Send + 'static>(
     flag: &'static AtomicBool,
     budget: Duration,
     read: impl FnOnce() -> T + Send + 'static,
@@ -2440,16 +2134,6 @@ async fn bounded_outcome<T: Send + 'static>(
     }
 }
 
-/// [`bounded_outcome`] for a caller that does not care why there was no answer.
-#[cfg(target_os = "linux")]
-async fn bounded<T: Send + 'static>(
-    flag: &'static AtomicBool,
-    budget: Duration,
-    read: impl FnOnce() -> T + Send + 'static,
-) -> Option<T> {
-    bounded_outcome(flag, budget, read).await.ok()
-}
-
 /// Which of `candidates` are proven-stray wait loops on a fresh process table.
 /// Empty off Linux, past the budget, and whenever the table cannot be read: a shell
 /// not proven stray is work.
@@ -2460,7 +2144,7 @@ pub async fn stray_shells(candidates: Vec<(u32, u32)>) -> HashSet<u32> {
         if now < CENSUS_SKIP_UNTIL.load(Ordering::Acquire) {
             return HashSet::new();
         }
-        match bounded_outcome(&CENSUS_IN_FLIGHT, CENSUS_BUDGET, move || {
+        match bounded(&CENSUS_IN_FLIGHT, CENSUS_BUDGET, move || {
             live::verdicts(&candidates, IDLE_MIN)
         })
         .await
@@ -2498,122 +2182,6 @@ fn unix_now_secs() -> u64 {
 /// PURE: when a census that did not answer at `now` may next be attempted.
 fn census_skip_until(now: u64) -> u64 {
     now.saturating_add(CENSUS_COOLDOWN_SECS)
-}
-
-/// Record the proven strays under `claudes` before their pane is closed. The
-/// runner's pane kill reaches a stray background shell by neither route (the
-/// in-process pane signals the root pid alone, the PTY holder signals the PTY child
-/// and its group, and a background shell leads its own session and group), so what
-/// is not recorded here would outlive the close as an invisible orphan.
-pub async fn record_strays(claudes: Vec<u32>) -> Vec<RecordedStray> {
-    if claudes.is_empty() {
-        return Vec::new();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let recorded = bounded(&RECORD_IN_FLIGHT, RECORD_BUDGET, move || {
-            live::record(&claudes, IDLE_MIN)
-        })
-        .await;
-        if recorded.is_none() {
-            tracing::warn!(
-                "stray_wait: could not read this session's strays in time; any it holds will outlive its pane"
-            );
-        }
-        recorded.unwrap_or_default()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (&RECORD_IN_FLIGHT, RECORD_BUDGET);
-        Vec::new()
-    }
-}
-
-/// Of `recorded`, the strays that are STILL proven strays right now: the same
-/// process (pid, start ticks and argv) and, on a fresh process table, a stray of
-/// the same class ([`live::still_stray`], the re-proof [`end_strays`] runs before
-/// any signal).
-///
-/// The graceful-exit child gate reads this to leave a proven stray out of its
-/// count (plan `2026-11-08-wind-down-exempts-proven-strays-from-graceful-exit-child-refusal`,
-/// D2). It FAILS CLOSED: empty off Linux, past [`REPROVE_BUDGET`], while another
-/// re-proof is still running, and for every stray it cannot re-prove. A stray
-/// not kept here counts as a child, and the close stays refused.
-pub async fn reprove_strays(recorded: Vec<RecordedStray>) -> Vec<RecordedStray> {
-    reprove_strays_at(recorded, IDLE_MIN).await
-}
-
-/// [`reprove_strays`] at an explicit idle floor, so a test can judge a real loop
-/// whose polled file is seconds old.
-async fn reprove_strays_at(recorded: Vec<RecordedStray>, idle_min: u64) -> Vec<RecordedStray> {
-    if recorded.is_empty() {
-        return Vec::new();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let kept = bounded(&REPROVE_IN_FLIGHT, REPROVE_BUDGET, move || {
-            recorded
-                .into_iter()
-                .filter(|stray| match live::still_stray(stray, idle_min) {
-                    Ok(()) => true,
-                    Err(why) => {
-                        tracing::debug!(
-                            pid = stray.pid,
-                            why = %why,
-                            "stray_wait: a recorded stray is not re-proven; it counts as a child"
-                        );
-                        false
-                    }
-                })
-                .collect::<Vec<_>>()
-        })
-        .await;
-        if kept.is_none() {
-            tracing::warn!(
-                "stray_wait: could not re-prove this session's strays in time; each counts as a child"
-            );
-        }
-        kept.unwrap_or_default()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (recorded, idle_min, &REPROVE_IN_FLIGHT, REPROVE_BUDGET);
-        Vec::new()
-    }
-}
-
-/// End each recorded stray that outlived its pane's close; one line per stray to
-/// log. The only place the runner signals a stray: never outside a pane close.
-pub async fn end_strays(recorded: Vec<RecordedStray>) -> Vec<String> {
-    if recorded.is_empty() {
-        return Vec::new();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let count = u32::try_from(recorded.len()).unwrap_or(u32::MAX);
-        let budget = END_BUDGET_PER_STRAY
-            .saturating_mul(count)
-            .min(END_BUDGET_MAX);
-        let recorded_n = recorded.len();
-        match bounded_outcome(&END_IN_FLIGHT, budget, move || {
-            live::end(&recorded, IDLE_MIN, Duration::from_secs(5))
-        })
-        .await
-        {
-            Ok(lines) => lines,
-            Err(Miss::Busy) => vec![format!(
-                "another stray end is still running; {recorded_n} recorded stray wait loop(s) not ended"
-            )],
-            Err(Miss::Late) => {
-                vec!["could not finish ending its stray wait loops in time".to_string()]
-            }
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (END_BUDGET_PER_STRAY, END_BUDGET_MAX, &END_IN_FLIGHT);
-        Vec::new()
-    }
 }
 
 #[cfg(test)]
@@ -3108,15 +2676,15 @@ mod tests {
             }
         }
 
-        /// Starts in `group`, or its own when 0, as a background shell does; and dies
+        /// Starts in a process group of its own, as a background shell does; and dies
         /// with this test binary however it dies.
-        fn spawn(argv: &[String], group: i32) -> Child {
+        fn spawn(argv: &[String]) -> Child {
             let mut cmd = Command::new(&argv[0]);
             cmd.args(&argv[1..])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
-                .process_group(group);
+                .process_group(0);
             // SAFETY: prctl with these arguments is async-signal-safe and touches no
             // memory of the parent.
             unsafe {
@@ -3141,181 +2709,35 @@ mod tests {
             panic!("pid {pid} never ran {needle}");
         }
 
-        fn start_ticks(pid: u32) -> i64 {
-            let bytes = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
-            String::from_utf8_lossy(&bytes)
-                .rsplit_once(')')
-                .unwrap()
-                .1
-                .split_whitespace()
-                .nth(19)
-                .unwrap()
-                .parse()
-                .unwrap()
-        }
-
-        /// The tool-shell loop `cmd`. Polled files are frozen because the floor the
-        /// tests pass is 0.
-        fn start_loop(dir: &std::path::Path, cmd: &str, class: &str) -> (Reaped, RecordedStray) {
+        /// The tool-shell loop `cmd` and its pid. Polled files are frozen because the
+        /// floor the tests pass is 0.
+        fn start_loop(dir: &std::path::Path, cmd: &str) -> (Reaped, u32) {
             let cwd_file = dir.join("cwd");
-            let argv = tool_argv_at(cmd, cwd_file.to_str().unwrap());
-            let child = spawn(&argv, 0);
+            let child = spawn(&tool_argv_at(cmd, cwd_file.to_str().unwrap()));
             let pid = child.id();
             wait_for_argv(pid, "snapshot-bash");
-            let recorded = RecordedStray {
-                pid,
-                start: start_ticks(pid),
-                argv,
-                class: class.to_string(),
+            (Reaped(child), pid)
+        }
+
+        /// The verdict on `pid`, read again until it is as `wanted` (bounded, like
+        /// `wait_for_argv`). The loop forks its probe and its `sleep` every second, and
+        /// a child that has exited but is not yet reaped reads with an EMPTY argv,
+        /// which the classifier rightly will not call harmless ([`BETWEEN_STEPS`]).
+        /// That is a sample of the loop between steps, not a verdict on it.
+        fn verdict_on(pid: u32, wanted: impl Fn(&Verdict) -> bool) -> Verdict {
+            let read = || {
+                let table = live::read_table().unwrap();
+                stray_verdict(&table, pid, &live::LiveFacts::new(), 0)
             };
-            (Reaped(child), recorded)
-        }
-
-        fn poll_file_loop(file: &std::path::Path) -> String {
-            format!("until grep -q DONE {}; do sleep 1; done", file.display())
-        }
-
-        /// Reap it, so a zombie's still-present pid cannot read as alive.
-        fn reaped_shortly(child: &mut Reaped) -> bool {
-            for _ in 0..40 {
-                if child.0.try_wait().unwrap().is_some() {
-                    return true;
+            let mut verdict = read();
+            for _ in 0..100 {
+                if wanted(&verdict) {
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
+                verdict = read();
             }
-            false
-        }
-
-        /// The graceful-exit child gate's re-proof (plan
-        /// `2026-11-08-wind-down-exempts-proven-strays-from-graceful-exit-child-refusal`,
-        /// D2) on real processes: it keeps a recorded stray that is still the same
-        /// process and still a stray of its class, and drops one that is gone, one
-        /// whose start ticks differ (a reused pid), one whose argv differs (an
-        /// `exec`), and one whose loop condition has flipped; and the child gate's
-        /// `ChildExemptions::admitted` over the same real stray. One test, because
-        /// the re-proof is single-flight: two running at once could read each other
-        /// BUSY.
-        #[tokio::test]
-        async fn reprove_keeps_only_a_stray_whose_identity_and_verdict_still_hold() {
-            let dir = tempfile::tempdir().unwrap();
-
-            // Class (a): judged without the idle floor, so the production entry
-            // point at IDLE_MIN keeps it.
-            let token = format!("stray-wait-reprove-{}", std::process::id());
-            let cmd = format!("until ! pgrep -f \"{token}\" >/dev/null; do sleep 1; done");
-            let (_child, stray) = start_loop(dir.path(), &cmd, "a");
-            let wrong_start = RecordedStray {
-                start: stray.start + 1,
-                ..stray.clone()
-            };
-            let mut wrong_argv = stray.clone();
-            wrong_argv.argv.push("x".to_string());
-            // Above Linux's pid_max ceiling (2^22): no process can hold it.
-            let gone = RecordedStray {
-                pid: 4_000_000_001,
-                ..stray.clone()
-            };
-            let mut wrong_class = stray.clone();
-            wrong_class.class = "b-file".to_string();
-            assert_eq!(
-                reprove_strays(vec![
-                    wrong_start,
-                    stray.clone(),
-                    wrong_argv,
-                    gone,
-                    wrong_class
-                ])
-                .await,
-                vec![stray.clone()],
-                "only the unchanged stray of the same class is re-proven"
-            );
-            assert!(reprove_strays(Vec::new()).await.is_empty());
-
-            // The graceful-exit child gate's `ProvenStray` arm, end to end over
-            // the same real stray: admitted only while it re-proves, only among
-            // the children it is asked about.
-            use crate::terminal::graceful_exit::ChildExemptions;
-            let other = stray.pid.wrapping_add(1);
-            assert_eq!(
-                ChildExemptions::from_strays(vec![stray.clone()])
-                    .admitted(None, &[stray.pid, other])
-                    .await,
-                std::collections::BTreeSet::from([stray.pid]),
-                "a re-proven stray among the children is admitted"
-            );
-            assert!(
-                ChildExemptions::from_strays(vec![stray.clone()])
-                    .admitted(None, &[other])
-                    .await
-                    .is_empty(),
-                "a stray that WOULD re-prove is not admitted when it is not a child"
-            );
-            let mut execed = stray.clone();
-            execed.argv.push("x".to_string());
-            assert!(
-                ChildExemptions::from_strays(vec![execed])
-                    .admitted(None, &[stray.pid, other])
-                    .await
-                    .is_empty(),
-                "a stray whose argv changed is not admitted"
-            );
-
-            // Class (b-file): a loop whose condition flipped is the same process
-            // with the same argv and start ticks, now on its way to post-loop work.
-            let other = tempfile::tempdir().unwrap();
-            let file = other.path().join("x.log");
-            std::fs::write(&file, "Compiling\n").unwrap();
-            let flips = format!("{}; sleep 3600", poll_file_loop(&file));
-            let (_flipping, polled) = start_loop(other.path(), &flips, "b-file");
-            assert_eq!(
-                reprove_strays_at(vec![polled.clone()], 0).await,
-                vec![polled.clone()],
-                "frozen at a floor of 0: still a stray"
-            );
-            std::fs::write(&file, "DONE\n").unwrap();
-            assert!(
-                reprove_strays_at(vec![polled], 0).await.is_empty(),
-                "a loop whose condition flipped is work, not a stray"
-            );
-        }
-
-        #[test]
-        fn a_recorded_unchanged_stray_is_ended_and_nothing_else_is() {
-            let dir = tempfile::tempdir().unwrap();
-            let file = dir.path().join("x.log");
-            std::fs::write(&file, "Compiling\n").unwrap();
-            let (mut child, stray) = start_loop(dir.path(), &poll_file_loop(&file), "b-file");
-
-            // The classifier reads the real process as a stray ...
-            let table = live::read_table().unwrap();
-            let verdict = stray_verdict(&table, stray.pid, &live::LiveFacts::new(), 0);
-            assert!(verdict.stray, "{verdict:?}");
-            assert_eq!(verdict.class.as_deref(), Some("b-file"));
-
-            // ... an entry whose start time or argv is wrong is not signalled ...
-            let wrong_start = RecordedStray {
-                start: stray.start + 1,
-                ..stray.clone()
-            };
-            let mut wrong_argv = stray.clone();
-            wrong_argv.argv.push("x".to_string());
-            let lines = live::end(&[wrong_start, wrong_argv], 0, Duration::from_millis(500));
-            assert_eq!(lines, vec!["2 stray wait loop(s) gone with the pane"]);
-            assert!(
-                child.0.try_wait().unwrap().is_none(),
-                "the loop was signalled"
-            );
-
-            // ... and the recorded one is.
-            let lines = live::end(std::slice::from_ref(&stray), 0, Duration::from_secs(2));
-            assert_eq!(
-                lines,
-                vec![format!(
-                    "stray pid {} outlived the pane close; ended",
-                    stray.pid
-                )]
-            );
-            assert!(reaped_shortly(&mut child));
+            verdict
         }
 
         /// The class the plan exists for, on a real process: `pgrep -f` sees the
@@ -3325,77 +2747,38 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let token = format!("stray-wait-selfmatch-{}", std::process::id());
             let cmd = format!("until ! pgrep -f \"{token}\" >/dev/null; do sleep 1; done");
-            let (mut child, stray) = start_loop(dir.path(), &cmd, "a");
-            let read = || {
-                let table = live::read_table().unwrap();
-                stray_verdict(&table, stray.pid, &live::LiveFacts::new(), 0)
-            };
-            // The loop forks `pgrep` and `sleep` every second, and a child that has
-            // exited but is not yet reaped reads with an EMPTY argv, which the
-            // classifier rightly will not call harmless ([`BETWEEN_STEPS`]). That is a sample
-            // of the loop between steps, not a verdict on it, so read until a
-            // sample lands outside that window (bounded, like `wait_for_argv`).
-            let mut verdict = read();
-            for _ in 0..100 {
-                if verdict.stray {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-                verdict = read();
-            }
+            let (_child, pid) = start_loop(dir.path(), &cmd);
+            let verdict = verdict_on(pid, |v| v.stray);
             assert!(verdict.stray, "{verdict:?}");
             assert_eq!(verdict.class.as_deref(), Some("a"));
 
             // Its `$0`: a `sleep` given a stray argument would just exit.
-            let target = spawn(&sv(&["bash", "-c", "sleep 3600; :", &token]), 0);
-            let target = Reaped(target);
+            let target = Reaped(spawn(&sv(&["bash", "-c", "sleep 3600; :", &token])));
             wait_for_argv(target.0.id(), &token);
-            // Same window as above: an unreaped child reads BETWEEN_STEPS before the
-            // classifier ever reaches the live-pid wait.
             let waits_on = format!("waits on live pid {}", target.0.id());
-            let mut verdict = read();
-            for _ in 0..100 {
-                if !verdict.stray && verdict.why.starts_with(&waits_on) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-                verdict = read();
-            }
+            let verdict = verdict_on(pid, |v| !v.stray && v.why.starts_with(&waits_on));
             assert!(!verdict.stray, "{verdict:?}");
             assert!(verdict.why.starts_with(&waits_on), "{verdict:?}");
-            drop(target);
-
-            let lines = live::end(std::slice::from_ref(&stray), 0, Duration::from_secs(2));
-            assert_eq!(
-                lines,
-                vec![format!(
-                    "stray pid {} outlived the pane close; ended",
-                    stray.pid
-                )]
-            );
-            assert!(reaped_shortly(&mut child));
         }
 
-        /// A close records the strays under its claude on one walk, and the loops it
-        /// samples between steps are read again rather than left out: a stray the
-        /// record misses is never ended. Repeated so a sample in the window is likely.
+        /// A loop whose condition has flipped moves on to what comes after it in the
+        /// same process, with the same command line: that is work, and only the file it
+        /// polled tells the two apart.
         #[test]
-        fn a_close_records_a_real_stray_under_its_claude() {
+        fn a_real_loop_on_a_frozen_file_is_stray_until_the_file_lets_it_go() {
             let dir = tempfile::tempdir().unwrap();
-            let token = format!("stray-wait-record-{}", std::process::id());
-            let cmd = format!("until ! pgrep -f \"{token}\" >/dev/null; do sleep 1; done");
-            let (_child, stray) = start_loop(dir.path(), &cmd, "a");
-            for _ in 0..40 {
-                let recorded = live::record(&[std::process::id()], 0);
-                assert_eq!(
-                    recorded
-                        .into_iter()
-                        .filter(|r| r.pid == stray.pid)
-                        .collect::<Vec<_>>(),
-                    vec![stray.clone()]
-                );
-                std::thread::sleep(Duration::from_millis(25));
-            }
+            let file = dir.path().join("x.log");
+            std::fs::write(&file, "Compiling\n").unwrap();
+            let polled = file.display();
+            let cmd = format!("until grep -q DONE {polled}; do sleep 1; done; sleep 3600");
+            let (_child, pid) = start_loop(dir.path(), &cmd);
+            let verdict = verdict_on(pid, |v| v.stray);
+            assert!(verdict.stray, "{verdict:?}");
+            assert_eq!(verdict.class.as_deref(), Some("b-file"));
+
+            std::fs::write(&file, "DONE\n").unwrap();
+            let verdict = verdict_on(pid, |v| !v.stray);
+            assert!(!verdict.stray, "{verdict:?}");
         }
 
         /// The census judges a candidate only while the fresh table still names the
@@ -3405,75 +2788,25 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let token = format!("stray-wait-parent-{}", std::process::id());
             let cmd = format!("until ! pgrep -f \"{token}\" >/dev/null; do sleep 1; done");
-            let (_child, stray) = start_loop(dir.path(), &cmd, "a");
-            let parent = live::read_table().unwrap()[&stray.pid].0;
+            let (_child, pid) = start_loop(dir.path(), &cmd);
+            let parent = live::read_table().unwrap()[&pid].0;
             // The loop forks `pgrep` and `sleep` every second, and a child that has
             // exited but is not yet reaped reads with an EMPTY argv, so one sample
             // can land between steps and judge the loop not stray. Read until a
             // sample lands outside that window (bounded, as in the self-matching
             // test above); the parent check this test is about is deterministic.
-            let expected = [stray.pid].into_iter().collect::<HashSet<u32>>();
-            let mut judged = live::verdicts(&[(parent, stray.pid)], 0);
+            let expected = [pid].into_iter().collect::<HashSet<u32>>();
+            let mut judged = live::verdicts(&[(parent, pid)], 0);
             for _ in 0..100 {
                 if judged == expected {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(50));
-                judged = live::verdicts(&[(parent, stray.pid)], 0);
+                judged = live::verdicts(&[(parent, pid)], 0);
             }
             assert_eq!(judged, expected);
             let not_the_parent = parent.wrapping_add(1).max(1);
-            assert!(live::verdicts(&[(not_the_parent, stray.pid)], 0).is_empty());
-        }
-
-        /// A loop whose condition flipped moves on to its post-loop commands in the
-        /// same process, with the same argv and start time: identity alone cannot
-        /// tell, so the re-check on a fresh table has to, and that work must survive.
-        #[test]
-        fn a_loop_whose_condition_flipped_is_not_signalled() {
-            let dir = tempfile::tempdir().unwrap();
-            let file = dir.path().join("x.log");
-            std::fs::write(&file, "Compiling\n").unwrap();
-            let cmd = format!("{}; sleep 3600", poll_file_loop(&file));
-            let (mut child, stray) = start_loop(dir.path(), &cmd, "b-file");
-            std::fs::write(&file, "DONE\n").unwrap();
-            let lines = live::end(std::slice::from_ref(&stray), 0, Duration::from_millis(300));
-            assert_eq!(lines.len(), 1, "{lines:?}");
-            assert!(
-                lines[0].contains("could not end: no longer a b-file stray"),
-                "{lines:?}"
-            );
-            assert!(
-                child.0.try_wait().unwrap().is_none(),
-                "the post-loop work died"
-            );
-        }
-
-        /// A process group holding anything but the loop is not signalled as a group.
-        #[test]
-        fn a_foreign_member_of_the_group_survives() {
-            let dir = tempfile::tempdir().unwrap();
-            let file = dir.path().join("x.log");
-            std::fs::write(&file, "Compiling\n").unwrap();
-            let (mut child, stray) = start_loop(dir.path(), &poll_file_loop(&file), "b-file");
-            let group = i32::try_from(stray.pid).unwrap();
-            let foreign = Reaped(spawn(&["sleep".to_string(), "3600".to_string()], group));
-            let foreign_pid = foreign.0.id();
-            wait_for_argv(foreign_pid, "3600");
-            let lines = live::end(std::slice::from_ref(&stray), 0, Duration::from_secs(2));
-            assert_eq!(
-                lines,
-                vec![format!(
-                    "stray pid {} outlived the pane close; ended",
-                    stray.pid
-                )]
-            );
-            assert!(reaped_shortly(&mut child));
-            let mut foreign = foreign;
-            assert!(
-                foreign.0.try_wait().unwrap().is_none(),
-                "pid {foreign_pid} was not the loop's to end"
-            );
+            assert!(live::verdicts(&[(not_the_parent, pid)], 0).is_empty());
         }
 
         /// Measured by the pre-PR review: `comm` is cut at 15 bytes, which can split a
@@ -3483,10 +2816,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let exe = dir.path().join("aaaaaaaaaaaaaa\u{e9}");
             std::fs::copy("/bin/sleep", &exe).unwrap();
-            let child = Reaped(spawn(
-                &[exe.to_str().unwrap().to_string(), "3600".to_string()],
-                0,
-            ));
+            let child = Reaped(spawn(&sv(&[exe.to_str().unwrap(), "3600"])));
             let pid = child.0.id();
             wait_for_argv(pid, "3600");
             let comm = std::fs::read(format!("/proc/{pid}/comm")).unwrap();
@@ -3505,21 +2835,21 @@ mod tests {
         assert_eq!(census_skip_until(u64::MAX), u64::MAX);
     }
 
-    /// A read past its budget, or a second read while one is stuck, answers `None`
-    /// and returns at once. That is what stands between a dead mount and the route.
+    /// A read past its budget, or a second read while one is stuck, returns at once
+    /// without an answer. That is what stands between a dead mount and the route.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_stuck_read_is_abandoned_and_not_joined() {
         static FLAG: AtomicBool = AtomicBool::new(false);
         let (release, gate) = std::sync::mpsc::channel::<()>();
-        let stuck = bounded_outcome(&FLAG, Duration::from_millis(50), move || {
+        let stuck = bounded(&FLAG, Duration::from_millis(50), move || {
             let _ = gate.recv();
             1
         })
         .await;
         assert_eq!(stuck, Err(Miss::Late), "past its budget");
         assert_eq!(
-            bounded_outcome(&FLAG, Duration::from_secs(5), || 2).await,
+            bounded(&FLAG, Duration::from_secs(5), || 2).await,
             Err(Miss::Busy),
             "a stuck read is not joined, and says it was busy, not late"
         );
@@ -3532,7 +2862,7 @@ mod tests {
         }
         assert_eq!(
             bounded(&FLAG, Duration::from_secs(5), || 3).await,
-            Some(3),
+            Ok(3),
             "free again once it returns"
         );
     }

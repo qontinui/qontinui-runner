@@ -29,8 +29,7 @@ use crate::error::AppError;
 use crate::mcp::device_jwt_refresher::{refresh_cognito_bearer, RefreshClass};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
-use tauri::plugin::{Builder as PluginBuilder, TauriPlugin};
-use tauri::Runtime;
+use tauri::Emitter;
 use tracing::{error, info, warn};
 
 use crate::api_config::get_api_base_url;
@@ -272,7 +271,7 @@ fn require_tier_2() -> Result<(), AppError> {
 }
 
 /// User information returned after login
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserInfo {
     pub id: String,
     pub email: String,
@@ -280,7 +279,7 @@ pub struct UserInfo {
 }
 
 /// Authentication status information
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthStatus {
     pub authenticated: bool,
     pub user: Option<UserInfo>,
@@ -464,9 +463,48 @@ pub async fn reset_credential_store() -> Result<(), String> {
 /// # Errors
 ///
 /// Returns an error string if the validation request fails on a transient error.
+///
+/// With a `probe_token`, the verdict is ALSO pushed as
+/// [`AUTH_STATUS_VERDICT_EVENT`], before the profile lookup: a second route to
+/// the page for when command replies stall, which held a signed-in runner on
+/// "Checking authentication…" (coord finding 3943008d).
 #[tauri::command]
-pub async fn check_auth_status() -> Result<AuthStatus, String> {
-    check_auth_status_impl().await.map_err(String::from)
+pub async fn check_auth_status(
+    webview: tauri::Webview,
+    probe_token: Option<String>,
+) -> Result<AuthStatus, String> {
+    check_auth_status_impl(|status| {
+        let Some(probe_token) = probe_token else {
+            return;
+        };
+        let verdict = AuthStatusVerdict {
+            probe_token,
+            status,
+        };
+        // Best-effort: the command's own reply still carries the verdict.
+        if let Err(e) = webview.emit_to(webview.label(), AUTH_STATUS_VERDICT_EVENT, verdict) {
+            warn!("check_auth_status: could not push the verdict event: {e}");
+        }
+    })
+    .await
+    .map_err(String::from)
+}
+
+/// The same verdict for in-process callers, which have no webview to notify.
+pub(crate) async fn current_auth_status() -> Result<AuthStatus, String> {
+    check_auth_status_impl(|_| {}).await.map_err(String::from)
+}
+
+/// Must match `AUTH_STATUS_VERDICT_EVENT` in `src/lib/authProbeLedger.ts`.
+const AUTH_STATUS_VERDICT_EVENT: &str = "auth-status-verdict";
+
+/// Payload of [`AUTH_STATUS_VERDICT_EVENT`]. A page's plain `listen()` hears
+/// events addressed to any window, so the opaque `probe_token` is echoed for the
+/// page to recognise its own probes and drop superseded ones.
+#[derive(Debug, Clone, Serialize)]
+struct AuthStatusVerdict {
+    probe_token: String,
+    status: AuthStatus,
 }
 
 /// Wall-clock cap on the best-effort profile enrichment inside
@@ -488,7 +526,9 @@ const ENRICHMENT_BUDGET: std::time::Duration = std::time::Duration::from_secs(3)
 /// remaining budget on the profile fetch.
 const BEARER_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
 
-async fn check_auth_status_impl() -> Result<AuthStatus, AppError> {
+async fn check_auth_status_impl(
+    on_verdict: impl FnOnce(AuthStatus),
+) -> Result<AuthStatus, AppError> {
     info!("Checking authentication status");
 
     // Tier 0/1 — never reach the backend, never touch the keychain.
@@ -544,13 +584,23 @@ async fn check_auth_status_impl() -> Result<AuthStatus, AppError> {
     // autonomy-preserving logout, but an unauthenticated status reports no
     // device by convention.
     if !auth_manager.is_interactively_signed_in() {
-        return Ok(AuthStatus {
+        let status = AuthStatus {
             authenticated: false,
             user: None,
             device_id: None,
             store_unreadable,
-        });
+        };
+        on_verdict(status.clone());
+        return Ok(status);
     }
+
+    // The verdict is final here; only the profile is still missing.
+    on_verdict(AuthStatus {
+        authenticated: true,
+        user: None,
+        device_id: device_id.clone(),
+        store_unreadable,
+    });
 
     // We ARE signed in. Best-effort: enrich the status with the user's
     // profile via `/api/v1/auth/users/me`. A failure here (network error, or
@@ -2299,38 +2349,6 @@ pub async fn get_binding_gap_asks() -> Option<Vec<serde_json::Value>> {
     .await
     .ok()
     .flatten()
-}
-
-/// Build the Tauri plugin that registers this module's command handlers.
-///
-/// See `commands/mod.rs` for the migration guide explaining the plugin pattern.
-pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
-    PluginBuilder::new("qontinui_auth")
-        .invoke_handler(tauri::generate_handler![
-            logout,
-            check_auth_status,
-            get_device_info,
-            get_user_projects,
-            get_access_token_for_websocket,
-            is_api_ready,
-            get_api_port,
-            get_runner_tier,
-            set_runner_tier,
-            cognito_sign_in,
-            cognito_sign_in_password,
-            cognito_pending_sign_in,
-            cognito_cancel_sign_in,
-            qontinui_sign_out,
-            sign_out_full,
-            reset_credential_store,
-            device_jwt_present,
-            get_coord_device_token,
-            kick_device_jwt_refresher_cmd,
-            get_coord_credential_posture,
-            get_recovery_warning,
-            get_binding_gap_asks,
-        ])
-        .build()
 }
 
 #[cfg(test)]

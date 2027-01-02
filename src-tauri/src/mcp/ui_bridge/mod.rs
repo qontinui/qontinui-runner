@@ -518,6 +518,7 @@ pub fn routes() -> axum::Router<std::sync::Arc<crate::mcp::types::ApiState>> {
 mod manifest_drift_tests {
     use super::route_manifest;
     use super::sdk_route_table::canonicalise_path;
+    use crate::mcp::route_registration_tests::{merges_routes_of, routes_definition};
     use std::collections::HashSet;
     use std::path::PathBuf;
 
@@ -527,12 +528,14 @@ mod manifest_drift_tests {
     /// `route_manifest()` but never `.merge`d into [`routes`] passed it — and
     /// the SDK parity test, which reads the manifest, passed too — while every
     /// request 404'd. axum cannot list a router's routes, so this pins the
-    /// composition by source: each `<family>.rs` with `pub fn routes()` must
-    /// be `.merge(<family>::routes())`d AND contribute `<family>::route_entries()`.
+    /// composition by source: each `<family>.rs` with `pub fn routes()`, type
+    /// parameters or not, must be `.merge(<family>::routes())`d AND contribute
+    /// `<family>::route_entries()`.
     #[test]
     fn every_family_router_is_merged_and_listed() {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/mcp/ui_bridge");
         let mod_rs = std::fs::read_to_string(dir.join("mod.rs")).expect("read mod.rs");
+        let defines_routes = routes_definition();
         let mut families = Vec::new();
         for entry in std::fs::read_dir(&dir).expect("read_dir").flatten() {
             let path = entry.path();
@@ -543,7 +546,7 @@ mod manifest_drift_tests {
                 continue;
             }
             let src = std::fs::read_to_string(&path).expect("read family");
-            if src.contains("\npub fn routes()") {
+            if defines_routes.is_match(&src) {
                 families.push(stem.to_string());
             }
         }
@@ -553,7 +556,7 @@ mod manifest_drift_tests {
         );
         let mut problems = Vec::new();
         for f in &families {
-            if !mod_rs.contains(&format!(".merge({f}::routes())")) {
+            if !merges_routes_of(&mod_rs, f) {
                 problems.push(format!("{f}::routes() is never merged into routes()"));
             }
             if !mod_rs.contains(&format!("extend_from_slice({f}::route_entries())")) {
@@ -1001,8 +1004,8 @@ mod manifest_drift_tests {
         // Routes the SDK declares but the runner does not expose. The
         // 2026-05-07 Bucket C plan wired through the 14 entries that were
         // genuinely missing handlers — what remains here is intentional
-        // shape divergence (Bucket D) plus one deferred subsystem
-        // (spawn-headless, Bucket C7). Each remaining line documents the
+        // shape divergence (Bucket D) plus one route that the runner serves
+        // outside `route_manifest()`. Each remaining line documents the
         // reason it's NOT a simple alias.
         //
         // To remove a future entry: implement the runner handler in the
@@ -1016,9 +1019,9 @@ mod manifest_drift_tests {
             ("GET", "/ui-bridge/ai/analyze/data"),
             ("GET", "/ui-bridge/ai/analyze/regions"),
             ("GET", "/ui-bridge/ai/analyze/structured-data"),
-            // Spawn-headless — deferred (Bucket C7 of the 2026-05-07 plan).
-            // Real subsystem (CLI subprocess orchestration), not a handler;
-            // tracked separately.
+            // Spawn-headless — `mcp/headless_browser.rs` serves it, which
+            // `route_manifest()` does not list. Different shape: it needs an
+            // `appId` and answers with a session.
             ("POST", "/ui-bridge/control/sdk/spawn-headless"),
         ]
         .into_iter()

@@ -28,7 +28,6 @@ import { useState, useCallback, useEffect, useLayoutEffect, useMemo, useRef } fr
 import { invoke } from "@tauri-apps/api/core";
 import { instanceStorage } from "@/lib/instance-storage";
 import { describeThrown } from "@/lib/utils";
-import { resolvePort } from "@/lib/runner-api";
 import type { TranscriptSession } from "./useTranscriptSessions";
 import type { TerminalTab } from "./useTerminalManager";
 import type { SessionState } from "./useZoneLayout";
@@ -42,14 +41,21 @@ import {
   reuseUnchangedRows,
   type UnclassifiedSession,
 } from "./sessionManagerLiveRows";
-import { refreshLiveClaudeSessions, useLiveClaudeSessions } from "./useLiveClaudeSessions";
+import {
+  lastLookAtLiveSessions,
+  refreshLiveClaudeSessions,
+  useLiveClaudeSessions,
+} from "./useLiveClaudeSessions";
 import { refreshExternalClaudeScan, useExternalClaudeScan } from "./useExternalClaudeScan";
 import { finishedMarker, rowLastActivityAt, type SessionFacts } from "./sessionFacts";
+import { closingList } from "./closing/closingStore";
+import { useReadState } from "./closing/readStore";
 import { useSessionUnseen, type UnseenRow } from "./useSessionUnseen";
 import { focusedSessionKey, type UnseenVerdict } from "./sessionUnseen";
 import { useSessionFacts, useSessionInfoList, type SessionFactsRowInput } from "./useSessionFacts";
 import { useSessionQuery, type SessionQueryState } from "./useSessionQuery";
 import type { UnknownRow } from "./sessionQuery";
+import { createSharedPoll, useSharedPoll } from "./sharedPoll";
 import { digestRequestIds, useSessionDigests } from "./useSessionDigests";
 import { computeStatusCounts } from "./sessionCounts";
 import {
@@ -61,11 +67,12 @@ import {
   countUnidentified,
   type RegistryRead,
   type SessionActivity,
+  type SessionLocation,
   type SessionStatus,
   type StatusTabInput,
 } from "./sessionStatusModel";
 import { useSessionOrg, memberOf, sessionKeyFor, type SessionOrgView } from "./useSessionOrg";
-import type { SessionOrgApplyResponse, SessionOrgOp } from "./sessionOrgTypes";
+import type { ClosedSession, SessionOrgApplyResponse, SessionOrgOp } from "./sessionOrgTypes";
 import { parseGroupBy, type SessionGroupBy } from "./sessionGrouping";
 import {
   closeSessionsGracefully,
@@ -74,7 +81,10 @@ import {
   type CloseItemResult,
   type TerminalCloseOutcome,
 } from "./sessionClose";
-import type { ResumeOutcome } from "./resumeGate";
+import { fetchLiveClaudeHolders, type LiveClaudeSession } from "./liveClaudeSessions";
+import type { ClickResumeOptions, ResumeOutcome } from "./resumeGate";
+import type { ResumeTarget } from "./resumeInNewTab";
+import type { ResumeSessionOptions } from "./useShellIntegration";
 import { useRecentlyClosed, type UseRecentlyClosedResult } from "./useRecentlyClosed";
 
 export type { SessionGroupBy } from "./sessionGrouping";
@@ -364,8 +374,10 @@ export interface UseSessionManagerParams {
    */
   onResumeSession: (
     session: TranscriptSession,
-    opts?: { interactive?: boolean },
+    opts?: ResumeSessionOptions,
   ) => Promise<ResumeOutcome>;
+  /** The same funnel for a session whose transcript this window does not list. */
+  onResumeTarget: (target: ResumeTarget, opts?: ClickResumeOptions) => Promise<ResumeOutcome>;
   onSelectSession: (sessionId: string) => void;
   /**
    * Bring a session's open terminal tab into view. Called by `openSession`
@@ -374,6 +386,8 @@ export interface UseSessionManagerParams {
    * rather than to a read-only transcript of it.
    */
   onFocusSessionTab: (sessionId: string, tabId: string, source: UnifiedSession["source"]) => void;
+  /** Bring a tab into view that may be on another page of this window. */
+  onGoToPane: (pane: Pick<LiveClaudeSession, "terminalId" | "pageId">) => "revealed" | "not-found";
   /**
    * Close a session's terminal tab — the page's own close path
    * (`useTerminalManager().closeTerminalReporting`, which records the durable
@@ -426,7 +440,6 @@ export interface UseSessionManagerReturn {
   launchCommands: Record<string, string>;
   /** Machine-global default AI launch command template (null = built-in default). */
   defaultLaunchCommand: string | null;
-  fileLocks: FileLockInfo[];
 
   // Filter: the one query string (D5), persisted per window.
   /** The query, its parse, the filter result and every chip's count. */
@@ -461,7 +474,7 @@ export interface UseSessionManagerReturn {
    */
   resumeSession: (
     session: UnifiedSession,
-    opts?: { interactive?: boolean },
+    opts?: ResumeSessionOptions,
   ) => Promise<ResumeOutcome | null>;
   viewTranscript: (session: UnifiedSession) => void;
   /**
@@ -630,6 +643,25 @@ export function routeOpenSession(
   return session.source === "transcript" ? { kind: "transcript" } : { kind: "none" };
 }
 
+/** Where a resume of the row would open its terminal. */
+const folderOfTranscript = (row: UnifiedSession) => row._transcript?.project_path ?? null;
+
+/** What each account has used, asked for by config dir. */
+const accountUsagePoll = createSharedPoll<AccountUsageInfo[]>({
+  initial: [],
+  periodMs: 5 * 60 * 1000,
+  read: async (configDirs, previous) => {
+    if (configDirs.length === 0) return previous;
+    try {
+      const result = await invoke<CommandResponse>("check_accounts_usage", { configDirs });
+      if (result.success && result.data) return result.data as AccountUsageInfo[];
+    } catch {
+      // Silently fail
+    }
+    return previous;
+  },
+});
+
 export function useSessionManager(params: UseSessionManagerParams): UseSessionManagerReturn {
   const {
     tabs,
@@ -640,8 +672,10 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     desktopNotify,
     onRefreshSessions,
     onResumeSession,
+    onResumeTarget,
     onSelectSession,
     onFocusSessionTab,
+    onGoToPane,
     onCloseSessionTab,
     visibleTabIds,
     tabLockStates,
@@ -650,17 +684,11 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     focusedTabId = null,
   } = params;
 
-  // Account usage state
-  const [accountUsage, setAccountUsage] = useState<AccountUsageInfo[]>([]);
-
   // Per-account launch commands (e.g. "clg" for gmail, "clh" for hotmail)
   const [launchCommands, setLaunchCommands] = useState<Record<string, string>>({});
 
   // Machine-global default AI launch command template (null = built-in default)
   const [defaultLaunchCommand, setDefaultLaunchCommand] = useState<string | null>(null);
-
-  // Active file locks (for Launch Menu visibility)
-  const [fileLocks, setFileLocks] = useState<FileLockInfo[]>([]);
 
   // Filter/sort state (persisted across restarts)
   const STORAGE_PREFIX = "session-manager-";
@@ -683,7 +711,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
 
   // ── Organization (the runner's session-org store) ────────────────────────
 
-  const { view: org, apply: applyOrgRaw, importLegacyKeys } = useSessionOrg();
+  const { view: org, apply: applyOrgRaw, readClosed, importLegacyKeys } = useSessionOrg();
 
   // The one-time import of the retired `session-manager-pinned` /
   // `session-manager-labels` localStorage keys; the client runs it at most
@@ -741,73 +769,11 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     })();
   }, []);
 
-  // Stable key for config dirs so the interval doesn't reset on every session list change
-  const configDirsKey = useMemo(() => {
-    const fromSessions = transcriptSessions.map((s) => s.config_dir);
-    const dirs = [...new Set([...fromSessions, ...savedConfigDirs])].sort();
-    return dirs.join("|");
-  }, [transcriptSessions, savedConfigDirs]);
-
-  const configDirsRef = useRef<string[]>([]);
-  useEffect(() => {
-    configDirsRef.current = configDirsKey ? configDirsKey.split("|") : [];
-  }, [configDirsKey]);
-
-  const fetchAccountUsage = useCallback(async () => {
-    const configDirs = configDirsRef.current;
-    if (configDirs.length === 0) return;
-
-    try {
-      const result = await invoke<CommandResponse>("check_accounts_usage", {
-        configDirs,
-      });
-      if (result.success && result.data) {
-        setAccountUsage(result.data as AccountUsageInfo[]);
-      }
-    } catch {
-      // Silently fail
-    }
-  }, []);
-
-  useEffect(() => {
-    if (configDirsKey) {
-      fetchAccountUsage();
-      const interval = setInterval(fetchAccountUsage, 5 * 60 * 1000);
-      return () => clearInterval(interval);
-    }
-  }, [fetchAccountUsage, configDirsKey]);
-
-  // ── Fetch active file locks (every 10s) ────────────────────────────────────
-
-  const fetchFileLocks = useCallback(async () => {
-    try {
-      // Resolve at call time so secondary runners pick up the
-      // actually-bound port once `useApiReady` populates it (the
-      // `api-ready` event may arrive after this hook mounts).
-      const port = resolvePort();
-      const resp = await fetch(`http://127.0.0.1:${port}/file-locks/info`);
-      if (resp.ok) {
-        const data = (await resp.json()) as FileLockInfo[];
-        setFileLocks(data);
-      }
-    } catch {
-      // Silently fail — endpoint may not be available yet
-    }
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-    // Defer via microtask so the effect body itself doesn't synchronously
-    // trigger setState inside fetchFileLocks.
-    void Promise.resolve().then(() => {
-      if (!cancelled) void fetchFileLocks();
-    });
-    const interval = setInterval(fetchFileLocks, 10_000);
-    return () => {
-      cancelled = true;
-      clearInterval(interval);
-    };
-  }, [fetchFileLocks]);
+  const configDirs = useMemo(
+    () => [...transcriptSessions.map((s) => s.config_dir), ...savedConfigDirs],
+    [transcriptSessions, savedConfigDirs],
+  );
+  const accountUsage = useSharedPoll(accountUsagePoll, configDirs);
 
   // ── Build tab lookup for live status correlation ───────────────────────────
 
@@ -1104,7 +1070,13 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
       }),
     [allSessions, sessionKeyOf, claudeIdOf, pageId, unseenVerdictOf],
   );
-  const { facts: factsById } = useSessionFacts({ rows: factsRows, org, info: sessionInfo });
+  const closing = useReadState(closingList);
+  const { facts: factsById } = useSessionFacts({
+    rows: factsRows,
+    org,
+    info: sessionInfo,
+    closing,
+  });
   const liveFacts = useMemo(
     () => allSessions.map((s) => factsById.get(s.sessionId)).filter((f): f is SessionFacts => !!f),
     [allSessions, factsById],
@@ -1261,8 +1233,10 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     tabs,
     onRefreshSessions,
     onResumeSession,
+    onResumeTarget,
     onSelectSession,
     onFocusSessionTab,
+    onGoToPane,
     onCloseSessionTab,
   });
   useLayoutEffect(() => {
@@ -1272,8 +1246,10 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
       tabs,
       onRefreshSessions,
       onResumeSession,
+      onResumeTarget,
       onSelectSession,
       onFocusSessionTab,
+      onGoToPane,
       onCloseSessionTab,
     };
   });
@@ -1287,10 +1263,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
   }, [refreshDigests, refreshSessionInfo]);
 
   const resumeSession = useCallback(
-    async (
-      session: UnifiedSession,
-      opts?: { interactive?: boolean },
-    ): Promise<ResumeOutcome | null> => {
+    async (session: UnifiedSession, opts?: ResumeSessionOptions): Promise<ResumeOutcome | null> => {
       // A tab-sourced row has no transcript to resume — it IS the live tab.
       if (session.source !== "transcript") return null;
       // F1 inertness: a debug-injected fake has no real transcript on disk —
@@ -1304,6 +1277,12 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
       }
       return latest.current.onResumeSession(session._transcript, opts);
     },
+    [],
+  );
+
+  const resumeTarget = useCallback(
+    (target: ResumeTarget, opts?: ClickResumeOptions) =>
+      latest.current.onResumeTarget(target, opts),
     [],
   );
 
@@ -1349,6 +1328,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     (session: UnifiedSession): CloseItem => {
       const tabId = closableTabId(session);
       const tab = tabs.find((t) => t.id === tabId);
+      const live = liveRegistry.bySessionId.get(claudeIdOf(session) ?? "");
       return {
         sessionId: session.sessionId,
         title: session.registryName || session.resumeName || session.displayName,
@@ -1356,13 +1336,18 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
         tabAlive: liveTabIdForSession(session, tabs) !== null,
         processMayStillRun: tab !== undefined && tabMayStillRun(tab),
         sessionKey: sessionKeyOf(session),
-        resumeCmd:
-          session.source === "transcript" && !isInjectedSession(session)
-            ? `claude --resume ${session.sessionId}`
-            : null,
+        // The runner's line names the folder too, which a session without a
+        // listed transcript needs to be opened again.
+        resumeCmd: isInjectedSession(session)
+          ? null
+          : (live?.resumeCommand ??
+            (session.source === "transcript" ? `claude --resume ${session.sessionId}` : null)),
+        // The last message can also be the person's, which says less about it.
+        lastMessage:
+          (session.lastMessageType === "assistant" && session.lastMessagePreview) || null,
       };
     },
-    [closableTabId, sessionKeyOf, tabs, tabMayStillRun],
+    [closableTabId, sessionKeyOf, claudeIdOf, liveRegistry.bySessionId, tabs, tabMayStillRun],
   );
 
   const closeEffects = useMemo(
@@ -1421,12 +1406,39 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
 
   // ── Recently closed ────────────────────────────────────────────────────────
 
+  const locationOfClosed = useCallback(
+    ({ sessionKey, closedAt }: ClosedSession, row: UnifiedSession | null): SessionLocation => {
+      if (row?.zoneTabId) return row.status.location;
+      // The registry was read before it closed, and still calls it running.
+      const lookedAt = lastLookAtLiveSessions();
+      if (lookedAt !== null && closedAt > lookedAt) return "not-running";
+      const registry = registryForId(sessionKey);
+      return (
+        row?.status.location ??
+        classifyLocation({ tab: null, registry, externalScan: externalScan.state }).value
+      );
+    },
+    [registryForId, externalScan.state],
+  );
+
+  const goToTabOf = useCallback(async (sessionKey: string): Promise<boolean> => {
+    const live = await fetchLiveClaudeHolders();
+    const holder = live?.find((s) => s.sessionId === sessionKey && s.terminalId);
+    return holder !== undefined && latest.current.onGoToPane(holder) === "revealed";
+  }, []);
+
   const { recentlyClosed, reopenClosed, reopenLastClosed } = useRecentlyClosed({
     org,
+    readClosed,
     rows: allSessions,
+    keyOf: sessionKeyOf,
+    locationOf: locationOfClosed,
     applyOrg: applyOrgRaw,
     resume: resumeSession,
+    resumeTarget,
+    folderOf: folderOfTranscript,
     focus: openSession,
+    goToTab: goToTabOf,
   });
 
   return {
@@ -1436,7 +1448,6 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     accountUsage,
     launchCommands,
     defaultLaunchCommand,
-    fileLocks,
     query,
     queryUnknown,
     liveFacts,

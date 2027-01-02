@@ -3032,7 +3032,7 @@ mod cli_web_base_tests {
 /// Replace URL userinfo (`scheme://user:pass@host`) with `scheme://***@host`
 /// wherever a URL appears in `text`, so a base carrying credentials is never
 /// echoed into an error message.
-fn redact_url_userinfo(text: &str) -> String {
+pub fn redact_url_userinfo(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(i) = rest.find("://") {
@@ -4835,9 +4835,11 @@ mod tests {
     }
 
     fn temp_dir_for(test: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join("qontinui_test_paired_v2")
-            .join(format!("{test}_{}", uuid::Uuid::now_v7()));
+        // No shared parent under /tmp: it would belong to whichever user made it.
+        let dir = std::env::temp_dir().join(format!(
+            "qontinui_test_paired_v2_{test}_{}",
+            uuid::Uuid::now_v7()
+        ));
         std::fs::create_dir_all(&dir).expect("mkdir tempdir");
         dir
     }

@@ -14,6 +14,8 @@ import time
 from enum import Enum
 from typing import Any
 
+from run_outcome import Run, current_run
+
 
 class EventType(Enum):
     """Event types for communication with Tauri."""
@@ -52,6 +54,14 @@ class EventType(Enum):
     UI_BRIDGE_EXPLORATION_STOPPING = "ui_bridge_exploration_stopping"
 
 
+def _as_json(value: Any) -> Any:
+    """What json.dumps writes for an object: a pydantic model as its data, anything else as
+    its kind. An event the library sends from inside a step must not make the step fail."""
+    if hasattr(value, "model_dump"):
+        return value.model_dump(mode="json", by_alias=True, exclude_none=True, warnings=False)
+    return f"<{type(value).__name__}>"
+
+
 class EventManager:
     """
     Manages all event emission and translation.
@@ -68,6 +78,31 @@ class EventManager:
         """Initialize event manager."""
         self._sequence = 0
         self._output_lock = threading.Lock()
+        # The run that is on. An event is of this run unless the code that emits it says
+        # which run it belongs to (``run_outcome.current_run``).
+        self.run: Run | None = None
+
+    def _run_number(self) -> dict[str, str]:
+        """What marks an event as one of a run; nothing outside a run."""
+        run = current_run(default=self.run)
+        return {"run_number": run.number} if run else {}
+
+    def _write_event(self, event: dict[str, Any]) -> None:
+        """Number an event and write it as one line.
+
+        Both under the lock: the order of the lines is the order of the numbers, and two
+        threads cannot write into each other's line.
+        """
+        with self._output_lock:
+            event["sequence"] = self._sequence
+            self._write_line(event)
+            self._sequence += 1
+
+    @staticmethod
+    def _write_line(message: dict[str, Any]) -> None:
+        """In one piece: what prints without the lock, as the library does, cannot get
+        between a message and its line end."""
+        print(f"{json.dumps(message, default=_as_json)}\n", end="", flush=True)
 
     def emit_event(self, event_type: EventType, data: dict[str, Any]) -> None:
         """
@@ -77,17 +112,25 @@ class EventManager:
             event_type: Type of event to emit
             data: Event data dictionary
         """
-        event = {
-            "type": "event",
-            "event": event_type.value,
-            "timestamp": time.time(),
-            "sequence": self._sequence,
-            "data": data,
-        }
-        self._sequence += 1
-        # Use lock to prevent concurrent threads from interleaving JSON output
-        with self._output_lock:
-            print(json.dumps(event), flush=True)
+        self.emit_named_event(event_type.value, data)
+
+    def emit_named_event(self, event_name: str, data: dict[str, Any]) -> None:
+        """
+        Emit an event whose name need not be an EventType, as the library's own are.
+
+        Args:
+            event_name: Name of the event, sent as it is
+            data: Event data dictionary
+        """
+        self._write_event(
+            {
+                "type": "event",
+                "event": event_name,
+                "timestamp": time.time(),
+                # Last: the library has a ``run_number`` too, a repetition count.
+                "data": {**data, **self._run_number()},
+            }
+        )
 
     def emit_log(self, level: str, message: str) -> None:
         """
@@ -140,9 +183,7 @@ class EventManager:
             "event_type": event_type,
             "node": node_dict,
             "timestamp": time.time(),
-            "sequence": self._sequence,
         }
-        self._sequence += 1
 
         # Include path from root for easy breadcrumb display
         event_data["path"] = node.get_path_from_root()
@@ -151,9 +192,8 @@ class EventManager:
         if extra_data:
             event_data.update(extra_data)
 
-        # Use lock to prevent concurrent threads from interleaving JSON output
-        with self._output_lock:
-            print(json.dumps(event_data), flush=True)
+        event_data.update(self._run_number())
+        self._write_event(event_data)
 
     def emit_event_wrapper(self, event_type: str, data: dict[str, Any]) -> None:
         """
@@ -170,10 +210,10 @@ class EventManager:
         if event_type == "image_recognition":
             event = {
                 "type": "image_recognition",
-                "data": data,
+                "data": {**data, **self._run_number()},
             }
             with self._output_lock:
-                print(json.dumps(event), flush=True)
+                self._write_line(event)
             return
 
         # Map string event names to EventType enum values

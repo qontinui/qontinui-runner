@@ -21,6 +21,7 @@ Design Principles:
 
 from __future__ import annotations
 
+import sys
 import threading
 from collections.abc import Callable
 from typing import Any
@@ -157,11 +158,16 @@ class UnifiedDataCollector:
                 self._active_states_before = self.state_memory.get_active_state_names()
                 print(
                     f"[DEBUG] start_action: active_states_before = {self._active_states_before}",
+                    file=sys.stderr,
                     flush=True,
                 )
             else:
                 self._active_states_before = []
-                print("[DEBUG] start_action: no state_memory, using empty list", flush=True)
+                print(
+                    "[DEBUG] start_action: no state_memory, using empty list",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
             # Clear runtime buffers
             self._text_typed = None
@@ -444,11 +450,16 @@ class UnifiedDataCollector:
                 active_states_after = self.state_memory.get_active_state_names()
                 print(
                     f"[DEBUG] create_record: active_states_after = {active_states_after}",
+                    file=sys.stderr,
                     flush=True,
                 )
             else:
                 active_states_after = []
-                print("[DEBUG] create_record: no state_memory, using empty list", flush=True)
+                print(
+                    "[DEBUG] create_record: no state_memory, using empty list",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
             # Convert state lists to frozen sets
             state_before_set = frozenset(self._active_states_before)

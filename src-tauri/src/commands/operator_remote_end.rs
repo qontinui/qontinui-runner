@@ -19,6 +19,9 @@
 //!
 //! - no sign-in: a graceful end goes as today's device-socket end (a product
 //!   close); a `force` is refused `operator_sign_in_required`;
+//! - a target that knows the stamp takes the end as its owner's order
+//!   (`mcp/owner_end.rs`): `/exit` where Claude Code is idle at an empty prompt,
+//!   and with `force` otherwise the end of the tab;
 //! - a target that predates Phase 93 answers a stampless end
 //!   `remote_block_required`: graceful falls back to the device-socket end,
 //!   `force` to the user-session `terminal_close` of the target's terminal id

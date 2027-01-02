@@ -7,6 +7,10 @@
 # free of Windows/Git-Bash process plumbing that does not exist on the ubuntu
 # runner the guard actually runs on.
 #
+# The guard's verdict is the check run it PUBLISHES on the PR's head, not its own
+# exit status: the job exits 0 once a verdict of either colour is delivered. So
+# run_case reads the conclusion the stub `gh` was asked to publish.
+#
 # Findings format (what the stub emits, and what the shell consumes):
 #   <KIND>\t<path>\t<token>      KIND = REMOVED | CHANGED | !PARSE
 set -uo pipefail
@@ -48,6 +52,51 @@ if [ "${1:-}" = "pr" ] && [ "${2:-}" = "comment" ]; then
   echo "COMMENT_POSTED" >> "$FIXTURE/comment.log"; exit 0
 fi
 if [ "${1:-}" = "api" ]; then
+  # The check-run calls come first: their `-f` values are free text and must not
+  # be mistaken for one of the paths matched below.
+  method="GET"; prev=""; jq=""; status=""; conclusion=""; path=""; name=""; head=""
+  for a in "$@"; do
+    case "$prev" in
+      -X)   method="$a" ;;
+      --jq) jq="$a" ;;
+      -f)   case "$a" in
+              status=*) status="${a#status=}" ;;
+              conclusion=*) conclusion="${a#conclusion=}" ;;
+              name=*) name="${a#name=}" ;;
+              head_sha=*) head="${a#head_sha=}" ;;
+            esac ;;
+    esac
+    case "$a" in repos/*) [ -n "$path" ] || path="$a" ;; esac
+    prev="$a"
+  done
+  case "$method $path" in
+    "POST "*/check-runs)
+      [ -f "$FIXTURE/create-fails" ] && exit 1
+      echo "head_sha=$head" >> "$FIXTURE/check.log"
+      echo "name=$name status=$status" >> "$FIXTURE/check.log"; echo 4242; exit 0 ;;
+    "PATCH "*/check-runs/4242)
+      [ -f "$FIXTURE/publish-fails" ] && exit 1
+      echo "name=$name status=$status conclusion=$conclusion" >> "$FIXTURE/check.log"; exit 0 ;;
+    "PATCH "*/check-runs/75) [ -f "$FIXTURE/settle-fails" ] && exit 1
+      echo "old 75 name=$name conclusion=$conclusion" >> "$FIXTURE/check.log"; exit 0 ;;
+    "PATCH "*/check-runs/*) echo "old ${path##*/} name=$name conclusion=$conclusion" >> "$FIXTURE/check.log"; exit 0 ;;
+    "GET "*/issues/*/timeline)
+      # The second reading is the one `pass` makes.
+      if [ -f "$FIXTURE/timeline-read" ]; then cat "$FIXTURE/base-changes-2.txt" 2>/dev/null || echo 0
+      else touch "$FIXTURE/timeline-read"; echo 0; fi; exit 0 ;;
+    "GET "*/commits/*/check-runs) cat "$FIXTURE/old-checks.txt" 2>/dev/null; exit 0 ;;
+    # As GitHub answers: a fork's PR is listed only under the fork.
+    "GET repos/qontinui/qontinui-runner/commits/"*/pulls) cat "$FIXTURE/commit-pulls.txt"; exit 0 ;;
+    "GET "*/commits/*/pulls) cat "$FIXTURE/fork-pulls.txt"; exit 0 ;;
+    "GET "*/issues/*/comments) cat "$FIXTURE/comments.txt" 2>/dev/null; exit 0 ;;
+  esac
+  n="${path##*/}"
+  case "$jq" in
+    length)                cat "$FIXTURE/page-lengths.txt" 2>/dev/null || grep -c "" "$FIXTURE/files.txt"; exit 0 ;;
+    *cntrl*)               cat "$FIXTURE/odd-names.txt" 2>/dev/null; exit 0 ;;
+    *'.base.sha, .state'*) [ -f "$FIXTURE/pr-$n.txt" ] || exit 1; cat "$FIXTURE/pr-$n.txt"; exit 0 ;;
+    *'.head.sha, .base.ref'*) cat "$FIXTURE/head-now.txt"; exit 0 ;;
+  esac
   for a in "$@"; do
     if [ "$a" = ".changed_files" ]; then
       if [ -f "$FIXTURE/changed_files.txt" ]; then cat "$FIXTURE/changed_files.txt"
@@ -70,6 +119,9 @@ chmod +x "$HERE/bin/gh"
 
 # Stands in for the embedded python3 surface-differ: emits the canned findings
 # for this scenario and drains stdin (the heredoc'd script).
+# The guard waits between retries of a failed call; the scenarios do not.
+printf '#!/usr/bin/env bash\nexit 0\n' > "$HERE/bin/sleep"; chmod +x "$HERE/bin/sleep"
+
 cat > "$HERE/bin/python3" <<'STUB'
 #!/usr/bin/env bash
 cat > /dev/null 2>/dev/null || true
@@ -78,16 +130,34 @@ exit 0
 STUB
 chmod +x "$HERE/bin/python3"
 
+# want: 0 = `success` published, 1 = `failure` published. Two more for a guard that
+# could not deliver: `none` = no check was created, `pending` = created and never
+# completed. Those two must also fail the JOB; the first two must not.
 run_case () {
-  local name="$1" want_rc="$2" want_comment="$3" want_text="${4:-}" forbid_text="${5:-}"
-  rm -f "$FIXTURE/comment.log"
+  local name="$1" want="$2" want_comment="$3" want_text="${4:-}" forbid_text="${5:-}"
+  local want_rc=0 want_check got_check check="name=${CASE_CHECK-Guard gating workflows from self-edits}"
+  rm -f "$FIXTURE/comment.log" "$FIXTURE/check.log"
+  case "$want" in
+    0) want_check="$check status=completed conclusion=success" ;;
+    1) want_check="$check status=completed conclusion=failure" ;;
+    pending) want_check="$check status=in_progress"; want_rc=1 ;;
+    revoked) want_check="old 77 name= conclusion=failure"; want_rc=1 ;;
+    none) want_check=""; want_rc=1 ;;
+  esac
   export RUNNER_TEMP="$FIXTURE/tmp"; mkdir -p "$RUNNER_TEMP"
   export GITHUB_STEP_SUMMARY="$FIXTURE/summary.md"; : > "$GITHUB_STEP_SUMMARY"
-  export REPO="qontinui/qontinui-runner" PR_NUMBER=1 GH_TOKEN=x
-  export BASE_SHA=base HEAD_SHA=head
+  export REPO="qontinui/qontinui-runner" GH_TOKEN=x RUN_URL="https://example.invalid/run/1"
+  export HEAD_SHA="${CASE_HEAD-$HEAD}" HEAD_REPO="${CASE_HEAD_REPO-qontinui/qontinui-runner}"
+  export DEFAULT_BRANCH=main
   local out rc ok=1 why=""
   out="$(PATH="$HERE/bin:$PATH" bash "$BLOCK" 2>&1)"; rc=$?
-  [ "$rc" -eq "$want_rc" ] || { ok=0; why="rc=$rc want=$want_rc"; }
+  [ "$rc" -eq "$want_rc" ] || { ok=0; why="job rc=$rc want=$want_rc"; }
+  got_check="$(tail -n 1 "$FIXTURE/check.log" 2>/dev/null)"
+  [ "$got_check" = "$want_check" ] || { ok=0; why="$why; check '$got_check' want '$want_check'"; }
+  # Whatever was created went to the PR's head.
+  if [ -n "$want_check" ] && [ "$want" != revoked ] && ! grep -qxF "head_sha=$HEAD_SHA" "$FIXTURE/check.log"; then
+    ok=0; why="$why; the check is on the wrong sha"
+  fi
   if [ "$want_comment" = "yes" ]; then
     [ -f "$FIXTURE/comment.log" ] || { ok=0; why="$why; no notification posted"; }
   else
@@ -111,10 +181,17 @@ $(cat "$GITHUB_STEP_SUMMARY" 2>/dev/null)"
   fi
 }
 
+HEAD="1111111111111111111111111111111111111111"
+BASE="2222222222222222222222222222222222222222"
+OTHER="3333333333333333333333333333333333333333"
 new_fixture () {
   FIXTURE="$HERE/fx"; rm -rf "$FIXTURE"; mkdir -p "$FIXTURE"
   export FIXTURE
   : > "$FIXTURE/labels.txt"; : > "$FIXTURE/body.txt"; : > "$FIXTURE/findings.tsv"
+  # PR 1 is open and its head is the triggering run's sha.
+  echo 1 > "$FIXTURE/commit-pulls.txt"; : > "$FIXTURE/fork-pulls.txt"
+  echo "$HEAD $BASE open main" > "$FIXTURE/pr-1.txt"
+  echo "$HEAD main" > "$FIXTURE/head-now.txt"
 }
 
 TAB="$(printf '\t')"
@@ -128,7 +205,7 @@ new_fixture
 printf 'README.md\nsrc/main.rs\n' > "$FIXTURE/files.txt"
 run_case "A no .github change -> green, no notification" 0 no "No gating workflow modified"
 
-# The scope is now the TRIGGER, not a hand-maintained allowlist. A workflow that
+# The scope is whole DIRECTORIES, not a hand-maintained allowlist. A workflow that
 # was never on the old list is guarded from the moment it exists — the allowlist
 # failed open for exactly these, which is how secret-scan.yml went unguarded.
 new_fixture
@@ -139,9 +216,8 @@ new_fixture
 printf '.github/actions/some-new-action/action.yml\n' > "$FIXTURE/files.txt"
 run_case "C a brand-new composite action is guarded" 1 no "without declaring it"
 
-# The trigger's one exact path, end to end through the shell. A `paths:` entry
-# with no `case` arm fires the run and then drops the path, which reads as green.
-# test-surface.py section 7 compares the two lists; this proves the arm that is
+# An exact path, end to end through the shell. test-surface.py section 7 compares
+# the scope filter's arms with WHOLE_FILE_GATES; this proves the arm that is
 # there actually lets the path through. The findings are stubbed like every other
 # scenario, so the token is asserted as the shell handles it, not as it is derived.
 new_fixture
@@ -228,7 +304,7 @@ printf 'Gate-Removal: ci#security\n' > "$FIXTURE/body.txt"
 run_case "J a REMOVAL named with Gate-Removal -> green" 0 yes "REMOVED"
 
 # Workflow-level triggers are part of the surface — this is the self-disable
-# path (drop `.github/workflows/**` from ci-integrity's own `on.paths`).
+# path (point ci-integrity's own `on:` at a trigger that never completes).
 new_fixture
 printf '.github/workflows/ci-integrity.yml\n' > "$FIXTURE/files.txt"
 finding CHANGED ".github/workflows/ci-integrity.yml" "ci-integrity#workflow"
@@ -411,9 +487,118 @@ printf 'ci:gate-change=declared
 ' > "$FIXTURE/labels.txt"
 run_case "X9 an unreadable file count is a hard error, not a skip" 1 no "certifies nothing"
 
+# --- which PR, and delivering the verdict -------------------------------------
+#
+# The judge starts from another run's event and has to find its PR. Every way that
+# can go wrong must end in a red or a pending check, never in a pass.
+scoped () {
+  new_fixture
+  printf 'README.md\n' > "$FIXTURE/files.txt"
+}
+scoped; : > "$FIXTURE/commit-pulls.txt"; echo 1 > "$FIXTURE/fork-pulls.txt"
+CASE_HEAD_REPO="someone/qontinui-runner" run_case "R1 a fork PR is found through the fork" 0 no "Judging PR 1"
+
+scoped; : > "$FIXTURE/commit-pulls.txt"
+run_case "R2 no PR at this sha -> RED" 1 no "Need exactly one pull request"
+
+scoped; echo "$OTHER $BASE open main" > "$FIXTURE/pr-1.txt"
+run_case "R3 the PR has moved to another head -> RED" 1 no "Need exactly one pull request"
+
+scoped; printf '1\n2\n' > "$FIXTURE/commit-pulls.txt"; echo "$HEAD $BASE open main" > "$FIXTURE/pr-2.txt"
+run_case "R4 two open PRs on one head -> RED" 1 no "Several: close all but one"
+
+scoped; echo 2 > "$FIXTURE/fork-pulls.txt"; echo "$HEAD $BASE open main" > "$FIXTURE/pr-2.txt"
+CASE_HEAD_REPO="someone/qontinui-runner" run_case "R4b a fork PR on the head of a PR from here -> RED" 1 no "Several: close all but one"
+
+scoped; printf '1\n2\n' > "$FIXTURE/commit-pulls.txt"; echo "$HEAD $BASE closed main" > "$FIXTURE/pr-2.txt"
+run_case "R5 a closed PR on the same head does not get in the way" 0 no "Judging PR 1"
+
+scoped; rm "$FIXTURE/pr-1.txt"
+run_case "R6 the PR cannot be read -> RED" 1 no ""
+
+scoped; echo 'x;exit' > "$FIXTURE/commit-pulls.txt"
+run_case "R7 a PR number that is not a number -> RED" 1 no "Not a pull request number"
+
+scoped; CASE_HEAD_REPO="" run_case "R7b the head repository is gone -> RED" 1 no "The head repository is gone"
+
+scoped; echo "$OTHER main" > "$FIXTURE/head-now.txt"
+run_case "R8 the head moved while it was judged -> RED" 1 no "head or base moved while it was judged"
+
+scoped; echo "$HEAD release" > "$FIXTURE/head-now.txt"
+run_case "R8b the base moved while it was judged -> RED" 1 no "head or base moved while it was judged"
+
+# A pass against a feature branch must not read as one against main: the feature
+# branch may already carry the weakened gate, so its diff shows nothing.
+scoped; echo "$HEAD $BASE open feature" > "$FIXTURE/pr-1.txt"; echo "$HEAD feature" > "$FIXTURE/head-now.txt"
+CASE_CHECK="Guard gating workflows from self-edits (stacked)" \
+  run_case "R8c a stacked PR is answered under another name" 0 no "into feature"
+
+scoped; echo 2 > "$FIXTURE/base-changes-2.txt"
+run_case "R8b2 the base moved away and back while it was judged -> RED" 1 no "head or base moved while it was judged"
+
+# What earlier judgements left on this head, and what must become of it. A check
+# left red or unfinished under the other name would hold the PR for good.
+G="Guard gating workflows from self-edits"
+settled () { # settled <name> <expected lines about earlier checks>
+  if [ "$(grep '^old ' "$FIXTURE/check.log")" = "$2" ]; then echo "  PASS  $1"; PASS=$((PASS+1))
+  else echo "  FAIL  $1:"; grep '^old ' "$FIXTURE/check.log"; FAIL=$((FAIL+1)); fi
+}
+scoped; printf '%s\t%s\t%s\n' 71 failure "$G (stacked)" 72 none "$G (stacked)" 73 failure "$G" 74 none "$G" 75 success "$G" 4242 none "$G" > "$FIXTURE/old-checks.txt"
+run_case "R8f a retargeted PR is judged for main" 0 no "into main"
+settled "R8f ...its stacked checks no longer count, a dead plain one is closed red" \
+  "old 71 name=$G (stacked) conclusion=neutral
+old 72 name=$G (stacked) conclusion=neutral
+old 74 name=$G conclusion=failure"
+
+scoped; echo "$HEAD $BASE open feature" > "$FIXTURE/pr-1.txt"; echo "$HEAD feature" > "$FIXTURE/head-now.txt"
+printf '%s\t%s\t%s\n' 71 failure "$G (stacked)" 72 none "$G (stacked)" 73 failure "$G" 74 none "$G" 75 success "$G" 4242 none "$G" > "$FIXTURE/old-checks.txt"
+CASE_CHECK="$G (stacked)" run_case "R8g a stacked PR is judged again after an error" 0 no "into feature"
+settled "R8g ...every plain check moves to the stacked name as red, the green before the reds on top of it" \
+  "old 75 name=$G (stacked) conclusion=failure
+old 72 name=$G (stacked) conclusion=failure
+old 73 name=$G (stacked) conclusion=failure
+old 74 name=$G (stacked) conclusion=failure"
+
+scoped; echo "$HEAD $BASE open feature" > "$FIXTURE/pr-1.txt"; echo "$HEAD feature" > "$FIXTURE/head-now.txt"
+printf '%s\t%s\t%s\n' 73 failure "$G" 75 success "$G" > "$FIXTURE/old-checks.txt"; : > "$FIXTURE/settle-fails"
+CASE_CHECK="$G (stacked)" run_case "R8h an earlier plain green cannot be moved -> RED" 1 no "earlier check 75 could not be settled"
+settled "R8h ...and the red on top of it stays" ""
+
+# GitHub cuts the list at 3000 files, and a newline in a name must not hide it.
+scoped; echo 3001 > "$FIXTURE/changed_files.txt"; echo 3000 > "$FIXTURE/page-lengths.txt"
+for i in $(seq 1 3001); do echo "docs/$i"; done > "$FIXTURE/files.txt"
+run_case "R8d a cut list is counted by entry, not by line -> RED" 1 no "cannot certify anything"
+
+scoped; printf '"docs/a\\nb"\n' > "$FIXTURE/odd-names.txt"
+run_case "R8e a control character in a file name -> RED" 1 no "contains a control character"
+
+scoped; CASE_HEAD="main" run_case "R9 the run names no commit sha -> no check, job red" none no "names no commit sha"
+
+scoped; : > "$FIXTURE/create-fails"
+run_case "R10 the check cannot be created -> no check, job red" none no "Could not create the check run"
+
+scoped; : > "$FIXTURE/create-fails"; echo 77 > "$FIXTURE/old-checks.txt"
+run_case "R10b ...and an earlier green on this head is revoked" revoked no "Could not create the check run"
+
+scoped; : > "$FIXTURE/publish-fails"
+run_case "R11 the verdict cannot be published -> pending, job red" pending no "stays in_progress"
+
+# A label or body edit re-judges the same head, so the record is posted once.
+new_fixture
+printf '.github/workflows/ci.yml\n' > "$FIXTURE/files.txt"
+printf 'ci:gate-change=declared\n' > "$FIXTURE/labels.txt"
+run_case "R12a the first judgement posts the record" 0 yes "purely additive"
+printf '<!-- ci-integrity %s -->\n' "$(sha256sum < "$FIXTURE/summary.md" | cut -d' ' -f1)" > "$FIXTURE/comments.txt"
+run_case "R12b a second one with the same record does not repeat it" 0 no "purely additive"
+printf '<!-- ci-integrity %s -->\n' "$(printf x | sha256sum | cut -d' ' -f1)" > "$FIXTURE/comments.txt"
+run_case "R12c ...and one with a different record does post" 0 yes "purely additive"
+
+printf '  - .github/workflows/<!-- ci-integrity %s -->.yml\n' "$(sha256sum < "$FIXTURE/summary.md" | cut -d' ' -f1)" > "$FIXTURE/comments.txt"
+run_case "R12d a file name that contains the marker does not suppress the record" 0 yes "purely additive"
+
 # --- the guard's own blind-spot list ----------------------------------------
 #
-# NON_GATING is the one way a path under the trigger can be made INVISIBLE to
+# NON_GATING is the one way a path in the scope filter can be made INVISIBLE to
 # this guard, and the workflow states the invariant itself: "Every entry needs a
 # justification, because anything listed here is invisible to this guard. Empty
 # is the correct default: a file earns a place only once someone can say why
@@ -446,7 +631,7 @@ run_case "X9 an unreadable file count is a hard error, not a skip" 1 no "certifi
 # the FIRST one being narrowed -- tightening the `case "${f}" in
 # .github/workflows/*|.github/actions/*)` scope filter to a subdirectory would
 # un-watch paths with NON_GATING still empty and this still green. That half is
-# test-surface.py section 7's, which compares the filter's arms to the trigger and
+# test-surface.py section 7's, which pins the directories the filter must take and
 # rejects any arm that can drop a path before the default.
 NON_GATING_AWK='/^read -r -d .. NON_GATING <</{f=1;next} /^NONGATING$/{f=0} f'
 if [ ! -s "$BLOCK" ]; then

@@ -148,6 +148,10 @@ struct RegisterOverrides {
     /// id refuses; so does a contested row the key holds by the pin seed
     /// alone (the pin is not evidence of what the pane runs after `/clear`).
     take_from_live_pane: bool,
+    /// The launcher's spawn facts for the agentic plane's run `start` (run
+    /// ledger, Phase 4). `None` ⇒ the run is emitted with no origin, which
+    /// coord classifies `unknown`.
+    spawn: Option<crate::session::run_record_emitter::SpawnFacts>,
 }
 
 /// The parameters a later `claude --resume` must be pinned to: which account's
@@ -330,6 +334,14 @@ struct Inner {
     /// `SessionRegistry::tenant_scope_of`. Unattached → no row is a live
     /// pane's, so no live-pane adoption, seam move or finish-time repair runs.
     pane_row_tenant: OnceLock<PaneRowLookupFn>,
+    /// The session RUN emitter (plan
+    /// `2026-10-23-session-duration-by-work-type-and-per-device-session-load`,
+    /// Phase 4) — the agentic plane's half of the run ledger. A pinned
+    /// (agentic) registration emits a run `start`, its [`AiCoordRegistrar::close_session`]
+    /// the `end`, UNLESS the lifecycle store holds a CONFIRMED record for the
+    /// same id: that record is a counted run the store already emits.
+    /// Unattached (tests, ephemeral registrars) → no run rows.
+    run_emitter: OnceLock<Arc<crate::session::run_record_emitter::RunRecordEmitter>>,
     /// Runs at the top of [`AiCoordRegistrar::close_session`], while the
     /// session's binding and tenant are still recorded, so a consumer can
     /// queue its last rows for the session AHEAD of the `Closed` row (plan
@@ -425,6 +437,7 @@ impl AiCoordRegistrar {
                 terminal_coord_lookup: OnceLock::new(),
                 pane_rows: PaneRowOwners::default(),
                 pane_row_tenant: OnceLock::new(),
+                run_emitter: OnceLock::new(),
                 close_observer: OnceLock::new(),
                 #[cfg(test)]
                 handle_hook_fires: std::sync::atomic::AtomicU64::new(0),
@@ -444,6 +457,34 @@ impl AiCoordRegistrar {
         if self.inner.lifecycle_store.set(store).is_err() {
             warn!("ai_coord_register: lifecycle store already attached — ignoring");
         }
+    }
+
+    /// Attach the session RUN emitter (once, at startup). See
+    /// [`Inner::run_emitter`].
+    pub fn attach_run_record_emitter(
+        &self,
+        emitter: Arc<crate::session::run_record_emitter::RunRecordEmitter>,
+    ) {
+        if self.inner.run_emitter.set(emitter).is_err() {
+            warn!("ai_coord_register: run-record emitter already attached — ignoring");
+        }
+    }
+
+    /// Whether the agentic plane owns `claude_session_id`'s run accounting:
+    /// an emitter is attached and the lifecycle store holds no CONFIRMED
+    /// record for it (a confirmed record is a counted run the store emits).
+    fn agentic_run_emitter(
+        &self,
+        claude_session_id: &str,
+    ) -> Option<&Arc<crate::session::run_record_emitter::RunRecordEmitter>> {
+        let emitter = self.inner.run_emitter.get()?;
+        let store_owns = self
+            .inner
+            .lifecycle_store
+            .get()
+            .and_then(|s| s.get(claude_session_id))
+            .is_some_and(|r| r.confirmed_at.is_some());
+        (!store_owns).then_some(emitter)
     }
 
     /// Attach the terminal plane's harness-id → coord-id lookup (once, at
@@ -496,6 +537,31 @@ impl AiCoordRegistrar {
             payload,
         )?;
         Ok(Some(session_id))
+    }
+
+    /// Queue what the closer of finished sessions decided about, or did to, the
+    /// session of `session_id` (plan
+    /// `2026-12-23-finished-sessions-close-themselves`). `event` goes to coord
+    /// word for word. `tenant_id` is whose session it is as far as the caller
+    /// knows: when its tab is gone, this registrar has forgotten it.
+    pub fn record_lifecycle_event(
+        &self,
+        session_id: Uuid,
+        tenant_id: Option<Uuid>,
+        event: serde_json::Value,
+    ) -> std::io::Result<()> {
+        let mut payload = json!({ "event": event });
+        if let Some(tenant_id) = tenant_id {
+            payload["tenant_id"] = json!(tenant_id);
+        }
+        let payload = self.stamp_tenant(session_id, payload);
+        self.inner.outbox.record(
+            self.inner.machine_id,
+            session_id,
+            SessionEventKind::LifecycleEvent,
+            payload,
+        )?;
+        Ok(())
     }
 
     /// Resolve the coord row of harness id `claude_session_id` ITSELF, across
@@ -640,7 +706,7 @@ impl AiCoordRegistrar {
                 }
                 sync
             }
-            None => self.unfinish_session_on(&rec.claude_session_id, resolved),
+            None => self.unfinish_session_on(&rec.claude_session_id, resolved, "working"),
         }
     }
 
@@ -761,9 +827,25 @@ impl AiCoordRegistrar {
         purpose: &str,
         repo: Option<String>,
         workdir: Option<&std::path::Path>,
+        // The run ledger's spawn facts. `Some` ⇒ this registration IS one run
+        // of a `ClaudeSession` pinned to `task_run_id` (its process exit ends
+        // the run); `None` ⇒ the registration is not a run of its own (a
+        // unified workflow's umbrella row, whose phases are the sessions).
+        spawn: Option<crate::session::run_record_emitter::SpawnFacts>,
     ) -> Option<Uuid> {
         let Some(workdir) = workdir else {
-            return self.register_session(task_run_id, purpose, repo);
+            return self
+                .register_inner(
+                    task_run_id,
+                    Some(task_run_id),
+                    purpose,
+                    repo,
+                    RegisterOverrides {
+                        spawn,
+                        ..RegisterOverrides::default()
+                    },
+                )
+                .ok();
         };
         if !registration_enabled() {
             return None;
@@ -776,6 +858,7 @@ impl AiCoordRegistrar {
             repo,
             RegisterOverrides {
                 decided_tenant: Some(decided),
+                spawn,
                 ..RegisterOverrides::default()
             },
         )
@@ -877,6 +960,9 @@ impl AiCoordRegistrar {
                 decided_tenant: None,
                 door: Some(BindDoor::Transcript),
                 take_from_live_pane: false,
+                // A transcript bind is a terminal session the lifecycle store
+                // counts itself — never an agentic run.
+                spawn: None,
             },
         )
     }
@@ -916,6 +1002,9 @@ impl AiCoordRegistrar {
                 decided_tenant: Some(tenant),
                 door: Some(BindDoor::Transcript),
                 take_from_live_pane: true,
+                // A transcript bind is a terminal session the lifecycle store
+                // counts itself — never an agentic run.
+                spawn: None,
             },
         )?;
         if bound == row {
@@ -1275,6 +1364,22 @@ impl AiCoordRegistrar {
         // and the server-side rebind keyed on `claude_session_id` refreshes
         // `current_agent_session_id` on the existing handle row.
         self.spawn_handle_register(claude_session_id, session_id, task_run_id, name_alias);
+
+        // Run ledger, agentic plane: a FRESH pinned registration that states
+        // spawn facts is a run start (its `ClaudeSession`'s process exit ends
+        // it — `run_record_emitter::agentic_process_exited`). The sniffed plane
+        // is a terminal session the lifecycle store counts itself; an adoption
+        // binds a row that already exists.
+        if task_run_id.is_some() && adopt_coord_session.is_none() && overrides.spawn.is_some() {
+            if let Some(emitter) = self.agentic_run_emitter(claude_session_id) {
+                emitter.agentic_start(
+                    claude_session_id,
+                    overrides.spawn.clone(),
+                    tenant.map(|t| t.to_string()),
+                    Some(session_id),
+                );
+            }
+        }
 
         // A finished marker set while this session had no coord row in this
         // process (before its first registration, or before a runner restart
@@ -1654,6 +1759,11 @@ impl AiCoordRegistrar {
         let Some(session_id) = self.session_id_for(task_run_id) else {
             return false;
         };
+        // Run ledger: the agentic run's last known activity, which is where a
+        // run a stopped runner left open is later ended.
+        if let Some(emitter) = self.inner.run_emitter.get() {
+            emitter.agentic_touch(task_run_id);
+        }
         let payload = self.stamp_tenant(
             session_id,
             json!({ "id": session_id, "at": chrono::Utc::now() }),
@@ -2075,11 +2185,35 @@ impl AiCoordRegistrar {
     /// same [`FinishSync`] verdict. Best-effort; never disturbs the session.
     pub fn unfinish_session(&self, claude_session_id: &str) -> FinishSync {
         let resolved = self.resolve_coord_session_id(claude_session_id);
-        self.unfinish_session_on(claude_session_id, resolved)
+        self.unfinish_session_on(claude_session_id, resolved, "working")
     }
 
-    /// [`Self::unfinish_session`] against an already-resolved coord row.
-    fn unfinish_session_on(&self, claude_session_id: &str, resolved: Option<Uuid>) -> FinishSync {
+    /// Tell coord that the finish this session reported does not stand, and
+    /// what it is instead: `working`, or `waiting_human` for one that waits for
+    /// an answer from the operator (plan
+    /// `2026-12-23-finished-sessions-close-themselves`, D4). Addresses the row
+    /// exactly as [`Self::forward_finish_change`] does. Called from inside
+    /// `SessionLifecycleStore::take_finish_back`, so it cannot be overtaken by
+    /// a new finish of the same session.
+    pub fn unfinish_session_as(
+        &self,
+        rec: &crate::session::session_lifecycle_store::TerminalSessionRecord,
+        status: &'static str,
+    ) -> FinishSync {
+        self.repair_onto_live_pane(&rec.claude_session_id);
+        let resolved =
+            self.resolve_record(&rec.claude_session_id, rec.adopted_from.as_deref(), None);
+        self.unfinish_session_on(&rec.claude_session_id, resolved, status)
+    }
+
+    /// [`Self::unfinish_session`] against an already-resolved coord row, as
+    /// `status`.
+    fn unfinish_session_on(
+        &self,
+        claude_session_id: &str,
+        resolved: Option<Uuid>,
+        status: &'static str,
+    ) -> FinishSync {
         let Some(session_id) = resolved else {
             warn!(
                 "ai_coord_register: unfinish for {} stays local-only — no coord session \
@@ -2090,7 +2224,7 @@ impl AiCoordRegistrar {
         };
         let payload = self.stamp_tenant(
             session_id,
-            json!({ "id": session_id, "session_status": "working" }),
+            json!({ "id": session_id, "session_status": status }),
         );
         match self.inner.outbox.record(
             self.inner.machine_id,
@@ -2100,8 +2234,8 @@ impl AiCoordRegistrar {
         ) {
             Ok(_) => {
                 info!(
-                    "ai_coord_register: unfinish (working) queued for {} (coord {}) — not yet delivered",
-                    claude_session_id, session_id
+                    "ai_coord_register: unfinish ({}) queued for {} (coord {}) — not yet delivered",
+                    status, claude_session_id, session_id
                 );
                 FinishSync::Queued {
                     coord_session_id: session_id,
@@ -2168,6 +2302,12 @@ impl AiCoordRegistrar {
         // the R4 index.
         let payload = self.stamp_tenant(session_id, json!({ "id": session_id }));
         self.evict_tenant(session_id);
+
+        // Run ledger, agentic plane: the run ends here (a no-op for an id the
+        // agentic ledger holds no open run for — e.g. a sniffed session).
+        if let Some(emitter) = self.agentic_run_emitter(session_key) {
+            emitter.agentic_end(session_key, Some(session_id));
+        }
 
         // A `Closed` row carries no body — the drain loop maps it to
         // `PATCH /sessions/:id {state:"closed"}`. Coord finalizes it like any
@@ -5739,6 +5879,8 @@ mod tests {
                 gate_consuming_device_id: None,
                 gate_bound_boot_ms: None,
                 pane_native_terminal: None,
+                spawn: None,
+                run: Default::default(),
                 gate_dispatched_at: None,
             },
         );
@@ -5852,6 +5994,8 @@ mod tests {
                 gate_consuming_device_id: None,
                 gate_bound_boot_ms: None,
                 pane_native_terminal: None,
+                spawn: None,
+                run: Default::default(),
                 gate_dispatched_at: None,
             },
         );

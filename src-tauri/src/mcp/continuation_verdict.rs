@@ -113,7 +113,7 @@ use uuid::Uuid;
 
 use crate::mcp::policy_tenant::{self, PolicyTarget};
 
-mod background;
+pub(crate) mod background;
 pub use background::BackgroundWork;
 
 // ===========================================================================

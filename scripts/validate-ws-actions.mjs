@@ -92,9 +92,11 @@ export function extractRunnerActions(src) {
   return out;
 }
 
-// Match the wrapper-SDK relay vocabulary. Four call shapes coexist in
+// Match the wrapper-SDK relay vocabulary. Five call shapes coexist in
 // relay-handlers.ts:
 //   relayCommand('<name>'[, ...])
+//   relayCommandNamingTab('<name>', ...)  (relayCommand, with the answer naming
+//     the tab it came from; ui-bridge e17b0a85)
 //   relay.queueCommand<...>('<name>'[, ...])
 //   relayWithFallback('<name>'[, ...])
 //   liveRelayRead<...>('<name>'[, ...])  (reads routed like relayCommand,
@@ -111,7 +113,7 @@ export function extractRunnerActions(src) {
 // vocabulary: getIdleStatus is also called plainly there, which hid the miss.
 // `skipTypeArguments` walks the list instead. Whitespace is admitted between the list's `>` and the `(`.
 const WRAPPER_CALLEE =
-  /(?:\b(?:relayCommand|liveRelayRead|relayWithFallback)|\.queueCommand)(?=[<(])/g;
+  /(?:\b(?:relayCommand(?:NamingTab)?|liveRelayRead|relayWithFallback)|\.queueCommand)(?=[<(])/g;
 const WRAPPER_ACTION_ARG = /\s*\(\s*['"]([A-Za-z0-9_]+)['"]/y;
 
 export function extractWrapperActions(src) {

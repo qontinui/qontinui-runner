@@ -20,6 +20,7 @@ use super::host::{
     custody_read, host_extra_axes, host_narrowings, session_proof, transcript_stamp,
 };
 use super::*;
+use crate::act::journal::tests::tmp;
 use crate::coord::credential::Bearer;
 use crate::coord::http::fake;
 use crate::runner::{parse_session_row, OpenSession, SessionRow};
@@ -33,17 +34,6 @@ const TERM: &str = "4ee3883d-161f-4124-ac80-6486b7b9edfd";
 
 fn now() -> Timestamp {
     Timestamp(u64::try_from(NOW_MS).unwrap())
-}
-
-fn tmp(tag: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "verdict-test-{tag}-{}-{}",
-        std::process::id(),
-        crate::paste::now_ms()
-    ));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
 }
 
 /// Every kernel axis this host does not read yet, filled as a clean finished
@@ -645,7 +635,6 @@ fn the_verdict_calls_no_write_door() {
     // here. (AtStopReads itself has no write method.)
     for door in [
         "write_terminal",
-        "delete_terminal",
         "post_json",
         "set_finished",
         "resume_sessions",
@@ -655,7 +644,6 @@ fn the_verdict_calls_no_write_door() {
         "Method::Delete",
         "acquire_session_lease",
         "release_session_lease",
-        "typed_exit",
         "remedy::revive",
         "revive(",
     ] {

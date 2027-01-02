@@ -1,6 +1,6 @@
 [package]
 name = "qontinui-runner"
-version = "1.0.13"
+version = "1.0.14"
 description = "Desktop app for AI-assisted development: orchestrated AI coding sessions with visual feedback, self-verification, and real-time UI inspection"
 authors = ["Qontinui <contact@qontinui.org>"]
 edition = "2021"
@@ -175,6 +175,9 @@ qontinui-db = { path = "./clorinde" }
 # release (see that file for why it must not); keep it consistent across builds
 # for on-disk cluster compatibility.
 postgresql_embedded = { version = "0.20.2", features = ["bundled"] }
+# The crate `postgresql_embedded` unpacks with, named here only to replace that step
+# (see `unpack_bundled_archive`). Keep it at the version `postgresql_embedded` uses.
+postgresql_archive = { version = "0.20.4", default-features = false }
 qontinui-spec-check = { path = "../crates/spec-check" }
 # Carved out of this crate's own module tree (plan
 # 2026-08-21-runner-extract-crates-frontier-first, Phase 1). See
@@ -297,6 +300,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Kernel",
+    # VirtualAlloc / VirtualFree — the Windows test for
+    # `fleet::top_consumers` commits 320 MiB and asserts its own PrivateUsage
+    # is at least 256 MiB while it is held (plan 2026-11-05-devops-a-host-commit-climb-…, Phase 3).
+    "Win32_System_Memory",
     # GlobalMemoryStatusEx — free/total COMMIT, the memory quantity every
     # build guard on this machine agrees on (supervisor, cargo-guard.sh, and
     # now ci_node). Physical-available is the wrong number on Windows: builds
@@ -367,6 +374,12 @@ core-foundation-sys = "0.8"
 [target.'cfg(target_os = "linux")'.dependencies]
 atspi = "0.22"
 zbus = "4"
+# The type `tauri::webview::PlatformWebview::inner` returns, named so that
+# `src/renderer_process.rs` can end one view's renderer process. Pinned to the
+# version wry itself pins; a second version would be a second, unusable type.
+# Same reason: `gtk_window_get_size` is the inverse of the resize tao applies.
+gtk = "0.18"
+webkit2gtk = { version = "=2.0.2", features = ["v2_34"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"  # SIGTERM/SIGKILL via libc::kill in cfg(not(windows)) blocks

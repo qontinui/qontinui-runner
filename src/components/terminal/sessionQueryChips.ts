@@ -119,10 +119,10 @@ export const QUERY_CHIPS: readonly QueryChip[] = [
     title: "Marked finished (/finish-session)",
   },
   {
-    key: "ready-to-close",
-    label: "Ready to close",
+    key: "closable",
+    label: "Can close",
     token: "is:closable",
-    title: "Finished, or exited 0 with every pull request green",
+    title: "Finished, and nothing holds its tab open any more",
   },
   {
     key: "outside-runner",

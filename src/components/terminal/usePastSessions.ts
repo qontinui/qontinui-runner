@@ -1,4 +1,4 @@
-import { useState, useCallback, useEffect, useRef } from "react";
+import { useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { CommandResponse } from "./types";
 import type { ResumeAccount } from "@/lib/session-ledger";
@@ -129,13 +129,36 @@ export interface PastSessionsQuery {
   limit?: number;
 }
 
-export interface UsePastSessionsResult {
+export interface PastSessionsState {
   sessions: PastSession[];
   loading: boolean;
   /** True once a read has SUCCEEDED — before that an empty `sessions` is UNKNOWN, not none. */
   loaded: boolean;
   error: string | null;
-  refresh: () => void;
+}
+
+const UNREAD: PastSessionsState = { sessions: [], loading: false, loaded: false, error: null };
+
+/** Far beyond the longest read seen, a minute on a loaded machine. */
+const GIVE_UP_AFTER_MS = 5 * 60_000;
+
+/** Without it, a read that is never answered would be the window's last one. */
+const givesUp = () =>
+  new Promise<never>((_, reject) =>
+    setTimeout(() => reject(new Error("no answer within 5 minutes")), GIVE_UP_AFTER_MS),
+  );
+
+// One answer for the whole window, kept while nothing shows it. The Terminal
+// page mounts again the first time each tab is selected, so a read per mount
+// was a read per tab — each of them a walk over the session history on disk.
+let current = UNREAD;
+let asked = false;
+let again = false;
+const listeners = new Set<() => void>();
+
+function publish(change: Partial<PastSessionsState>): void {
+  current = { ...current, ...change };
+  for (const listener of listeners) listener();
 }
 
 /**
@@ -162,58 +185,93 @@ function extractSessions(data: unknown): PastSession[] | null {
 }
 
 /**
- * Load the runner's previous-sessions history (durable registry + transcript
- * snapshots) via the `terminal_session_list_history` Tauri command. Mirrors
- * {@link useTranscriptSessions}: loads once on mount (guarded by a ref so a
- * re-render doesn't refetch) and exposes an imperative `refresh`.
+ * One session's record by id, `null` when the runner has none. Throws when the
+ * history cannot be read: an unreadable history is UNKNOWN, not "no record".
+ * `includeShells`, so a session whose transcript is gone is still found.
  */
-export function usePastSessions(opts?: PastSessionsQuery): UsePastSessionsResult {
-  const [sessions, setSessions] = useState<PastSession[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [loaded, setLoaded] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const didLoad = useRef(false);
+export async function readPastSession(claudeSessionId: string): Promise<PastSession | null> {
+  const result = await invoke<CommandResponse>("terminal_session_list_history", {
+    opts: { includeShells: true } satisfies PastSessionsQuery,
+  });
+  const sessions = result.success ? extractSessions(result.data) : null;
+  if (sessions === null) {
+    throw new Error(result.message || "the session history could not be read");
+  }
+  return sessions.find((s) => s.claudeSessionId === claudeSessionId) ?? null;
+}
 
-  const fetchSessions = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const result = await invoke<CommandResponse>("terminal_session_list_history", {
-        opts: opts ?? null,
-      });
-      if (result.success) {
-        // The command wraps its payload: `data: { sessions: [...] }` (the same
-        // envelope `GET /sessions/history` returns). Accept a bare array too,
-        // and fall back to `[]` for anything else — a shape surprise must
-        // degrade to "no sessions", never throw into the render tree (an
-        // earlier revision assigned the envelope object straight to state,
-        // and `groupByCohort`'s `for...of` then crashed the whole panel).
-        // `loaded` stays false for it: that is a read we could not understand.
-        const extracted = extractSessions(result.data);
-        setSessions(extracted ?? []);
-        setLoaded(extracted !== null);
-      } else {
-        setError(result.message || "Failed to load previous sessions");
-      }
-    } catch (err) {
-      setError(`Failed to load previous sessions: ${err}`);
-    } finally {
-      setLoading(false);
+/**
+ * Load the runner's previous-sessions history (durable registry + transcript
+ * snapshots) via the `terminal_session_list_history` Tauri command. Asked for
+ * during a read, it reads once more after it: what the caller wants to see may
+ * be newer than what the read under way has already passed.
+ */
+async function readPastSessions(): Promise<void> {
+  asked = true;
+  if (current.loading) {
+    again = true;
+    return;
+  }
+  publish({ loading: true, error: null });
+  try {
+    const result = await Promise.race([
+      invoke<CommandResponse>("terminal_session_list_history", { opts: null }),
+      givesUp(),
+    ]);
+    if (result.success) {
+      // The command wraps its payload: `data: { sessions: [...] }` (the same
+      // envelope `GET /sessions/history` returns). Accept a bare array too,
+      // and fall back to `[]` for anything else — a shape surprise must
+      // degrade to "no sessions", never throw into the render tree (an
+      // earlier revision assigned the envelope object straight to state,
+      // and `groupByCohort`'s `for...of` then crashed the whole panel).
+      // `loaded` stays false for it: that is a read we could not understand.
+      const extracted = extractSessions(result.data);
+      publish({ sessions: extracted ?? [], loaded: extracted !== null });
+    } else {
+      publish({ error: result.message || "Failed to load previous sessions" });
     }
-  }, [opts]);
+  } catch (err) {
+    publish({ error: `Failed to load previous sessions: ${err}` });
+  } finally {
+    publish({ loading: false });
+  }
+  if (again) {
+    again = false;
+    void readPastSessions();
+  }
+}
 
-  useEffect(() => {
-    if (!didLoad.current) {
-      didLoad.current = true;
-      fetchSessions();
-    }
-  }, [fetchSessions]);
+export function refreshPastSessions(): void {
+  void readPastSessions();
+}
 
-  return {
-    sessions,
-    loading,
-    loaded,
-    error,
-    refresh: fetchSessions,
-  };
+/** Read the history unless this window already has. */
+export function loadPastSessionsOnce(): void {
+  if (!asked) refreshPastSessions();
+}
+
+function subscribe(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+/**
+ * The window's previous sessions, as last read. Showing them reads nothing: the
+ * surface that shows them says when, with {@link loadPastSessionsOnce} or
+ * {@link refreshPastSessions}.
+ */
+export function usePastSessions(): PastSessionsState {
+  return useSyncExternalStore(
+    subscribe,
+    () => current,
+    () => current,
+  );
+}
+
+/** Test seam: forget this window's answer. */
+export function __resetPastSessionsForTest(): void {
+  current = UNREAD;
+  asked = false;
+  again = false;
 }

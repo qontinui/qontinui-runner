@@ -64,6 +64,7 @@ import {
   releaseAndRelaunch,
   declineLeftoverDeadPanes,
   replacesDeadPane,
+  splitHeldRelaunches,
 } from "./useTerminalInitialization";
 import type { TerminalSessionRecord } from "./types";
 import type { SessionOpenArgs } from "./sessionRecordArgs";
@@ -381,7 +382,7 @@ describe("claimInitForPage (once-per-page-scope guard)", () => {
 
 // P1 restore idempotence, defect (a): `reconnectToExistingSessions` returns
 // `null` ONLY for an INDETERMINATE read (invoke failed / unsuccessful /
-// malformed response) — never for "definitely nothing" (that's `[]`).
+// malformed response) — never for "definitely nothing" (an empty result).
 // Coercing null to [] sent every open record down the cold `claude --resume`
 // path while its previous terminal generation was still alive, orphaning a
 // PTY generation per restore pass. null must ABORT the restore.
@@ -391,16 +392,18 @@ describe("decideReconnectOutcome (P1 null → abort-restore)", () => {
   });
 
   it("proceeds on an EMPTY list — a definitive cold start is not an abort", () => {
-    expect(decideReconnectOutcome([])).toEqual({
+    expect(decideReconnectOutcome({ reconnectedTabIds: [], held: {} })).toEqual({
       kind: "proceed",
       reconnectedTabIds: [],
+      held: {},
     });
   });
 
   it("proceeds with the reconnected ids when some PTYs survived", () => {
-    expect(decideReconnectOutcome(["t-1", "t-2"])).toEqual({
+    expect(decideReconnectOutcome({ reconnectedTabIds: ["t-1", "t-2"], held: {} })).toEqual({
       kind: "proceed",
       reconnectedTabIds: ["t-1", "t-2"],
+      held: {},
     });
   });
 });
@@ -2493,5 +2496,35 @@ describe("applyNeedsAccountNote (mark: false never touches the registry row)", (
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe("splitHeldRelaunches", () => {
+  const pane = (sessionId: string, state: "pending" | "withheld" | "released") => ({
+    sessionId,
+    pageId: "p",
+    state,
+    reason: state === "withheld" ? ("still-hosted" as const) : null,
+  });
+  const held = {
+    t1: pane("s-pending", "pending"),
+    t2: pane("s-withheld", "withheld"),
+    t3: pane("s-resumed", "withheld"),
+    t4: pane("s-released", "released"),
+  };
+  const resumed = new Map([["s-resumed", "t3"]]);
+
+  it("a full run replaces the released and the operator-resumed panes, and skips the rest", () => {
+    const { skip, replace } = splitHeldRelaunches(held, undefined, resumed);
+    expect([...replace]).toEqual([
+      ["s-resumed", "t3"],
+      ["s-released", "t4"],
+    ]);
+    expect([...skip]).toEqual(["s-pending", "s-withheld"]);
+  });
+
+  it("a re-run for named sessions replaces exactly theirs", () => {
+    const { replace } = splitHeldRelaunches(held, new Set(["s-withheld"]), resumed);
+    expect([...replace]).toEqual([["s-withheld", "t2"]]);
   });
 });

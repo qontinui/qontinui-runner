@@ -230,7 +230,7 @@ pub(crate) fn terminal_entry(
     let (grid_word, idle_since_ms) = match grid {
         None => ("exited", None),
         Some(GridIdle::Idle { since_ms }) => ("idle", Some(since_ms)),
-        Some(GridIdle::Busy) => ("busy", None),
+        Some(GridIdle::Busy { .. }) => ("busy", None),
         Some(GridIdle::Unknown) => ("unknown", None),
     };
     let current = idle_since_ms.and(open_key);
@@ -258,6 +258,11 @@ mod tests {
     use super::*;
     use crate::session::operator_touch::{self, KIND_IDLE_AT_PROMPT};
     use crate::session::operator_touch_close::OpenTouch;
+    use qontinui_runner_lib::wind_down::GridBusyEvidence;
+
+    const BUSY: GridIdle = GridIdle::Busy {
+        evidence: GridBusyEvidence::GenerationMoved,
+    };
 
     fn touch(key: &str, since: i64, at: i64) -> EmittedIdleTouch {
         EmittedIdleTouch {
@@ -356,7 +361,7 @@ mod tests {
     #[test]
     fn a_pane_that_is_not_idle_has_no_current_episode() {
         for (grid, word, alive) in [
-            (Some(GridIdle::Busy), "busy", true),
+            (Some(BUSY), "busy", true),
             (Some(GridIdle::Unknown), "unknown", true),
             (None, "exited", false),
         ] {
@@ -380,18 +385,11 @@ mod tests {
     #[test]
     fn ids_are_reported_or_null() {
         let coord = uuid::Uuid::new_v4();
-        let entry = terminal_entry(
-            "t9",
-            "claude-9",
-            Some(coord),
-            Some(GridIdle::Busy),
-            None,
-            vec![],
-        );
+        let entry = terminal_entry("t9", "claude-9", Some(coord), Some(BUSY), None, vec![]);
         assert_eq!(entry["terminalId"], "t9");
         assert_eq!(entry["claudeSessionId"], "claude-9");
         assert_eq!(entry["coordSessionId"], coord.to_string());
-        let unpinned = terminal_entry("t9", "", None, Some(GridIdle::Busy), None, vec![]);
+        let unpinned = terminal_entry("t9", "", None, Some(BUSY), None, vec![]);
         assert_eq!(unpinned["claudeSessionId"], Value::Null);
         assert_eq!(unpinned["coordSessionId"], Value::Null);
     }

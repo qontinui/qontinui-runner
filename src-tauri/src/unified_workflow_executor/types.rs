@@ -172,6 +172,13 @@ pub struct LoopResult {
     /// finalizer skip it.
     #[serde(default)]
     pub no_verification_steps: bool,
+    /// Why the stage stopped for cost, or `None`: set by the loop
+    /// (`CompletionReason::CostLimitReached`) or, when the agentic-first phase
+    /// stopped before the loop, by `stopped_for_cost`. A cost stop comes before
+    /// the fix is re-verified, so it refutes nothing: the compensation rollback
+    /// and the worktree finalizer skip it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_stop_reason: Option<String>,
     /// All unique file paths modified across all iterations (from resource tracker).
     #[serde(default)]
     pub files_modified: Vec<String>,
@@ -189,6 +196,30 @@ pub struct LoopResult {
 }
 
 impl LoopResult {
+    /// The result of a stage whose agentic-first phase stopped for cost, before
+    /// its verification loop ran. Nothing was verified, and the stop carries no
+    /// spend, so tokens and cost are unknown (`None`), not zero.
+    pub fn stopped_for_cost(iterations_run: u32, reason: String) -> Self {
+        Self {
+            iterations_run,
+            verification_passed: false,
+            max_iterations_reached: false,
+            critical_failure: false,
+            was_stopped: false,
+            unfixable_errors: false,
+            iteration_results: Vec::new(),
+            total_tokens: None,
+            total_cost_usd: None,
+            fix_attempts_exhausted: false,
+            no_verification_steps: false,
+            cost_stop_reason: Some(reason),
+            files_modified: Vec::new(),
+            fix_attempts: 0,
+            ci_auto_resumes: 0,
+            node_rollups: Vec::new(),
+        }
+    }
+
     /// Check if the workflow should proceed to completion phase.
     /// Proceeds if:
     /// - Verification passed (normal success path)
@@ -218,6 +249,11 @@ impl LoopResult {
             format!(
                 "NOTHING VERIFIED after {} iteration(s) - no required verification step ran, so the result is unknown, not passed",
                 self.iterations_run
+            )
+        } else if let Some(reason) = &self.cost_stop_reason {
+            format!(
+                "STOPPED FOR COST after {} iteration(s) - {}",
+                self.iterations_run, reason
             )
         } else if self.unfixable_errors {
             format!(
@@ -896,6 +932,13 @@ pub enum AgenticOutcome {
         input_tokens: Option<u64>,
         /// Output tokens generated (available for API providers only).
         output_tokens: Option<u64>,
+        /// Prompt-cache write tokens, when the provider reported them.
+        cache_creation_tokens: Option<u64>,
+        /// Prompt-cache read tokens, when the provider reported them.
+        cache_read_tokens: Option<u64>,
+        /// Cost the provider itself reported (Claude CLI `total_cost_usd`).
+        /// `None` = not reported; the recorder estimates instead.
+        reported_cost_usd: Option<f64>,
         /// Blueprint telemetry (Phase 4): de-duplicated tool names used.
         tools_used: Vec<String>,
         /// Blueprint telemetry (Phase 4): tool names rejected by a FailNode policy.
@@ -910,6 +953,13 @@ pub enum AgenticOutcome {
         input_tokens: Option<u64>,
         /// Output tokens generated (available for API providers only).
         output_tokens: Option<u64>,
+        /// Prompt-cache write tokens, when the provider reported them.
+        cache_creation_tokens: Option<u64>,
+        /// Prompt-cache read tokens, when the provider reported them.
+        cache_read_tokens: Option<u64>,
+        /// Cost the provider itself reported (Claude CLI `total_cost_usd`).
+        /// `None` = not reported; the recorder estimates instead.
+        reported_cost_usd: Option<f64>,
         /// Blueprint telemetry (Phase 4): de-duplicated tool names used.
         tools_used: Vec<String>,
         /// Blueprint telemetry (Phase 4): tool names rejected by a FailNode policy.
@@ -1471,6 +1521,7 @@ mod no_verification_steps_tests {
             total_cost_usd: None,
             fix_attempts_exhausted: false,
             no_verification_steps: true,
+            cost_stop_reason: None,
             files_modified: Vec::new(),
             fix_attempts: 0,
             ci_auto_resumes: 0,

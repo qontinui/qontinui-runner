@@ -115,12 +115,33 @@
 #       Under CTC_NO_MINT=1 or CTC_NO_ANON_MINT=1 the list is not read at all
 #       (the tenant-less read IS the anonymous mint): it stays UNKNOWN, with
 #       the flag named in CTC_BINDINGS_NOTE, and is cached as unread for the
-#       shell. A caller holding a static device credential reads it with
-#       ctc_bindings_over instead.
+#       shell. A no-mint caller reads it with ctc_bindings_held instead (a
+#       read over a device credential the device already holds).
 #   ctc_bindings_over <bearer-header-file> -> the same list and slugs, read
 #       over that (tenant-scoped) bearer; fills the fields only on a readable
 #       answer, otherwise leaves them as they were. ctc_expected_tenant calls it
 #       with the proven owner's bearer.
+#   ctc_bindings_held              -> the same list, read with ctc_bindings_over
+#       over a static device JWT the device ALREADY holds: $COORD_DEVICE_JWT,
+#       then ~/.qontinui/coord-device-jwt, stopping at the first that fills it.
+#       A source is used only when it is VALID: JWT-shaped, `exp` more than 60 s
+#       away, and -- when it carries a device_id claim and this device's id
+#       resolves -- naming THIS device (a non-plain claim names another). Its
+#       tenant_id is not consulted: coord_query_identity serves the device's
+#       bindings whichever bound tenant the bearer acts for. NEVER a mint: its
+#       only request kind is POST /mcp coord_query_identity, which issues no
+#       token -- one per usable held source, so at most two per shell -- and
+#       the bearer is staged in a 0600 $CTC_TMP/ctc.held.hdr removed right
+#       after the read. A coord url that is neither https nor loopback gets
+#       no token at all, and the note says so. It runs the same under
+#       CTC_NO_MINT, CTC_NO_ANON_MINT or neither. Once per shell: it returns
+#       at once when a list is already HELD (read and non-empty, whoever read
+#       it) or when this shell already
+#       tried; an unusable CTC_TMP is refused before any file or request and is
+#       not counted as a try. Reports, in labels only: CTC_BINDINGS_HELD_SRC
+#       (env|file|empty) and CTC_BINDINGS_HELD_NOTE (empty when the first source
+#       read; else one clause per source that gave no list, naming why). Call
+#       directly, never in $(...).
 #   ctc_slug_of <tenant>           -> prints the slug the last identity read
 #       named for that tenant, or nothing. PURE: it never reads the network.
 #   ctc_tenant_label <tenant>      -> prints `<slug> (<uuid>)`, or
@@ -948,6 +969,61 @@ ctc_bindings_over() {
     CTC_BINDINGS="$sv_b"; CTC_BINDINGS_NOTE="$sv_n"; CTC_BINDINGS_DROPPED="$sv_d"
     CTC_BINDING_SLUGS="$sv_s"; CTC_BINDINGS_COUNT="$sv_c"; CTC_BINDINGS_MULTI="$sv_m"
   fi
+  return 0
+}
+
+# _ctc_held_why <jwt-or-empty> <this-device-or-empty> -> nothing when the token
+# may carry ctc_bindings_held's read, else why not. One interpreter start
+# (_ctc_presenter_facts) reads exp and device_id together.
+_ctc_held_why() {
+  local hexp hsub hdev huser hten
+  [ -n "$1" ] || { printf 'is absent'; return 0; }
+  _ctc_shaped "$1" || { printf 'is not a JWT'; return 0; }
+  read -r hexp hsub hdev huser hten <<<"$(_ctc_presenter_facts "$1")"
+  if ! [[ "$hexp" =~ ^[0-9]+$ ]]; then printf 'carries no exp claim'
+  elif (( 10#$hexp - $(date +%s) <= 60 )); then printf 'is expired or within 60 s of expiry'
+  elif [ -n "$2" ] && [ "$hdev" != - ] && [ "${hdev,,}" != "${2,,}" ]; then printf 'names another device, not this one'
+  fi
+  return 0
+}
+
+# ctc_bindings_held -- see the header. A read over a held static device JWT,
+# never a mint; the walk's candidates still pass the ownership proof, and the
+# bearer the walk stages is still chosen by ctc_stage_for_tenant's tenant-
+# checked rungs.
+CTC_BINDINGS_HELD_SRC=""; CTC_BINDINGS_HELD_NOTE=""; _CTC_BINDINGS_HELD_TRIED=0
+ctc_bindings_held() {
+  local home_dir="${HOME:-${USERPROFILE:-}}" hsrc hname htok hwhy hdevice hskipped=""
+  { [ "$_CTC_BINDINGS_READ" = 1 ] && [ -n "$CTC_BINDINGS" ]; } && return 0
+  [ "$_CTC_BINDINGS_HELD_TRIED" = 1 ] && return 0
+  if ! _ctc_tmp_ok; then CTC_BINDINGS_HELD_SRC=""; CTC_BINDINGS_HELD_NOTE="$_CTC_TMP_WHY"; return 0; fi
+  _CTC_BINDINGS_HELD_TRIED=1
+  CTC_BINDINGS_HELD_SRC=""; CTC_BINDINGS_HELD_NOTE=""
+  # ctc_bindings_over sends nothing to such a url; without this the note would
+  # claim each token "was presented" to it.
+  if ! _ctc_url_ok; then CTC_BINDINGS_HELD_NOTE="$(ctc_sanitize "the binding list was not read over a held device credential: coord url $(_ctc_url) is neither https nor loopback, so no token was presented")"; return 0; fi
+  hdevice="$(_ctc_device)"
+  for hsrc in env file; do
+    htok=""
+    if [ "$hsrc" = env ]; then
+      hname='$COORD_DEVICE_JWT'; htok="$(printf '%s' "${COORD_DEVICE_JWT:-}" | tr -d '[:space:]')"
+    else
+      hname='~/.qontinui/coord-device-jwt'
+      [ -n "$home_dir" ] && [ -r "$home_dir/.qontinui/coord-device-jwt" ] && htok="$(tr -d '[:space:]' < "$home_dir/.qontinui/coord-device-jwt" 2>/dev/null || true)"
+    fi
+    hwhy="$(_ctc_held_why "$htok" "$hdevice")"
+    if [ -z "$hwhy" ]; then
+      ( umask 077; printf 'Authorization: Bearer %s\n' "$htok" > "$CTC_TMP/ctc.held.hdr" )
+      ctc_bindings_over "$CTC_TMP/ctc.held.hdr"
+      rm -f "$CTC_TMP/ctc.held.hdr"
+      if [ "$_CTC_BINDINGS_READ" = 1 ] && [ -n "$CTC_BINDINGS" ]; then
+        CTC_BINDINGS_HELD_SRC="$hsrc"; CTC_BINDINGS_HELD_NOTE="$(ctc_sanitize "$hskipped")"; return 0
+      fi
+      hwhy="was presented, but its coord_query_identity read returned no binding list"
+    fi
+    hskipped="${hskipped:+$hskipped; }$hname $hwhy"
+  done
+  CTC_BINDINGS_HELD_NOTE="$(ctc_sanitize "the binding list was not read over a held device credential: $hskipped")"
   return 0
 }
 

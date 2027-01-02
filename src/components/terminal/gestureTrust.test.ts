@@ -29,7 +29,9 @@ afterEach(() => resetGesturesForTest());
 
 describe("declaredSource", () => {
   it("keeps a human source on a person's recent gesture", () => {
-    const now = performance.now();
+    // Whole milliseconds: `(now + 10000) - now` can round above 10000 for a
+    // fractional clock reading, and the edge below is exact.
+    const now = Math.floor(performance.now());
     noteGesture(true, now);
     expect(declaredSource("keyboard", now)).toBe("keyboard");
     expect(declaredSource("operator_action", now + GESTURE_FRESH_MS)).toBe("operator_action");

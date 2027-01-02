@@ -998,6 +998,32 @@ fn app_code_from_body(body: &str) -> Option<String> {
     code
 }
 
+/// The app's own code, when the dispatch error carries one.
+fn app_code(err: &DispatchError) -> Option<String> {
+    use super::command_relay::CommandRelayError;
+    match err {
+        DispatchError::AppAnswered { code, .. } => code.clone(),
+        DispatchError::WebSocket(CommandRelayError::WrapperError(failure)) => failure.code.clone(),
+        DispatchError::HttpStatus { body, .. } => app_code_from_body(body),
+        _ => None,
+    }
+}
+
+/// The body `handle_snapshot` answers when a NAMED app's snapshot failed.
+/// `code` is the app's own and is present only when it sent one: the explorer
+/// reads an authentication refusal off it (`auth_wall`).
+pub(crate) fn named_snapshot_failure(err: &DispatchError) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "success": false,
+        "error": dispatch_err_message(err),
+        "failure_origin": dispatch_failure_origin(err),
+    });
+    if let Some(code) = app_code(err) {
+        body["code"] = serde_json::Value::String(code);
+    }
+    body
+}
+
 /// The IPC-fallback decision, made from the dispatch error's CLASS — never
 /// from the live connection state.
 ///
@@ -1037,17 +1063,13 @@ fn app_code_from_body(body: &str) -> Option<String> {
 /// Case 1.
 fn ipc_fallback_refusal(err: &DispatchError, route: &str) -> Option<serde_json::Value> {
     use super::command_relay::CommandRelayError;
-    let (app_code, retryable) = match err {
+    let retryable = match err {
         DispatchError::NotConnected => return None,
-        DispatchError::AppAnswered {
-            code, retryable, ..
-        } => (code.clone(), *retryable),
-        DispatchError::WebSocket(CommandRelayError::WrapperError(failure)) => {
-            (failure.code.clone(), failure.retryable)
-        }
-        DispatchError::HttpStatus { body, .. } => (app_code_from_body(body), None),
-        _ => (None, None),
+        DispatchError::AppAnswered { retryable, .. } => *retryable,
+        DispatchError::WebSocket(CommandRelayError::WrapperError(failure)) => failure.retryable,
+        _ => None,
     };
+    let app_code = app_code(err);
     let origin = dispatch_failure_origin(err);
     let detail = dispatch_err_message(err);
     let code = app_code.unwrap_or_else(|| SDK_DISPATCH_FAILED.to_string());
@@ -1080,12 +1102,11 @@ async fn handle_connect(
     State(state): State<Arc<ApiState>>,
     Json(req): Json<ConnectRequest>,
 ) -> Json<ApiResponse<ConnectResponse>> {
-    let url = crate::mcp::types::canonical_loopback_url(req.url.trim_end_matches('/'));
-    info!(url = %url, "Connecting to SDK app");
+    info!(url = %req.url, "Connecting to SDK app");
 
     match connect_or_reuse(
         &state.sdk_connection,
-        &url,
+        &req.url,
         ConnectHints {
             port: req.port,
             app_id: req.app_id,
@@ -1211,6 +1232,13 @@ pub fn spawn_stored_bearer_recheck(
     })
 }
 
+/// The address that the connection to the app at `url` is stored under: with
+/// `127.0.0.1` for `localhost`, and without a slash at its end. A route that is
+/// given an app's address by its caller finds the connection by this one.
+fn stored_url(url: &str) -> String {
+    crate::mcp::types::canonical_loopback_url(url.trim_end_matches('/'))
+}
+
 /// What `POST /ui-bridge/sdk/connect` does: make the stored connection to `url`
 /// active if its handshake still holds, and otherwise make a new handshake.
 pub(crate) async fn connect_or_reuse(
@@ -1218,6 +1246,7 @@ pub(crate) async fn connect_or_reuse(
     url: &str,
     hints: ConnectHints,
 ) -> Result<ConnectResponse, ConnectError> {
+    let url = &stored_url(url);
     let forward_list_known = refresh_forward_list_for(url).await;
 
     // Check if we're already connected to this URL
@@ -2085,13 +2114,14 @@ async fn try_health_check(
 /// If a URL is provided in the body, disconnect that specific connection.
 /// If no URL is provided, disconnect the active connection.
 async fn handle_disconnect(
-    State(state): State<Arc<ApiState>>,
+    State(state): State<crate::mcp::relay_binding::RelayState>,
     body: Option<Json<DisconnectRequest>>,
 ) -> Json<ApiResponse<String>> {
     let mut manager = state.sdk_connection.lock().await;
 
     let target_url = body
         .and_then(|b| b.0.url)
+        .map(|url| stored_url(&url))
         .or_else(|| manager.active_url.clone());
 
     match target_url {
@@ -3237,15 +3267,7 @@ pub(crate) async fn handle_snapshot(
                 };
                 (StatusCode::OK, Json(labelled)).into_response()
             }
-            Err(e) => (
-                StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({
-                    "success": false,
-                    "error": dispatch_err_message(&e),
-                    "failure_origin": dispatch_failure_origin(&e),
-                })),
-            )
-                .into_response(),
+            Err(e) => (StatusCode::BAD_GATEWAY, Json(named_snapshot_failure(&e))).into_response(),
         };
     }
 
@@ -4926,7 +4948,7 @@ pub(crate) async fn handle_switch(
     State(state): State<crate::mcp::relay_binding::RelayState>,
     Json(req): Json<SwitchRequest>,
 ) -> Json<ApiResponse<ConnectResponse>> {
-    let url = req.url.trim_end_matches('/').to_string();
+    let url = stored_url(&req.url);
     let forward_list_known = refresh_forward_list_for(&url).await;
     let mut manager = state.sdk_connection.lock().await;
 
@@ -5154,14 +5176,28 @@ async fn handle_cached_specs_all(
     }
 }
 
-/// GET /ui-bridge/sdk/cached-specs/:app_url — Return cached specs for one app
+/// The app that the `app_url` of a cached-specs request names, by the address
+/// that its specs are stored under. `discover-and-cache` stores those of a web
+/// app under [`stored_url`]. Those of a project folder have a `file://` address,
+/// which is stored as it is.
+fn cached_specs_app(query: &HashMap<String, String>) -> Result<String, &'static str> {
+    let given = query
+        .get("app_url")
+        .ok_or("Missing app_url query parameter")?;
+    if given.starts_with("file://") {
+        return Ok(given.clone());
+    }
+    Ok(stored_url(given))
+}
+
+/// GET /ui-bridge/sdk/cached-specs/by-app?app_url= — Return cached specs for one app
 async fn handle_cached_specs_for_app(
     State(state): State<Arc<ApiState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Json<ApiResponse<Vec<serde_json::Value>>> {
-    let app_url = match query.get("app_url") {
-        Some(url) => url.clone(),
-        None => return Json(ApiResponse::error("Missing app_url query parameter")),
+    let app_url = match cached_specs_app(&query) {
+        Ok(url) => url,
+        Err(why) => return Json(ApiResponse::error(why)),
     };
 
     let pg = &state.app_state.pg_db;
@@ -5196,7 +5232,7 @@ async fn handle_discover_and_cache(
     State(state): State<Arc<ApiState>>,
     Json(req): Json<DiscoverAndCacheRequest>,
 ) -> Json<ApiResponse<Vec<serde_json::Value>>> {
-    let url = crate::mcp::types::canonical_loopback_url(req.url.trim_end_matches('/'));
+    let url = stored_url(&req.url);
     let app_name = req.app_name.unwrap_or_else(|| "Unknown App".to_string());
 
     info!(url = %url, app_name = %app_name, "Discover-and-cache specs");
@@ -5310,9 +5346,9 @@ async fn handle_delete_cached_specs(
     State(state): State<Arc<ApiState>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Json<ApiResponse<serde_json::Value>> {
-    let app_url = match query.get("app_url") {
-        Some(url) => url.clone(),
-        None => return Json(ApiResponse::error("Missing app_url query parameter")),
+    let app_url = match cached_specs_app(&query) {
+        Ok(url) => url,
+        Err(why) => return Json(ApiResponse::error(why)),
     };
 
     let pg = &state.app_state.pg_db;
@@ -5503,6 +5539,50 @@ async fn handle_design_tokens_drift(
         ws_payload,
         Method::POST,
         "/design/tokens/drift",
+        body_inner,
+    )
+    .await
+    {
+        Ok(data) => Json(data),
+        Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
+    }
+}
+
+/// POST /ui-bridge/sdk/design/compare — Compare a target page with a reference, per dimension
+async fn handle_design_compare(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Json<serde_json::Value> {
+    let body_inner = body.map(|b| b.0);
+    let ws_payload = body_inner.clone().unwrap_or(serde_json::json!({}));
+    match dispatch_app_request(
+        &state,
+        "compareDesigns",
+        ws_payload,
+        Method::POST,
+        "/design/compare",
+        body_inner,
+    )
+    .await
+    {
+        Ok(data) => Json(data),
+        Err(e) => Json(serde_json::json!({ "success": false, "error": e })),
+    }
+}
+
+/// POST /ui-bridge/sdk/design/style-fingerprint — Per-component style vector, and distance with `against`
+async fn handle_design_style_fingerprint(
+    State(state): State<Arc<ApiState>>,
+    body: Option<Json<serde_json::Value>>,
+) -> Json<serde_json::Value> {
+    let body_inner = body.map(|b| b.0);
+    let ws_payload = body_inner.clone().unwrap_or(serde_json::json!({}));
+    match dispatch_app_request(
+        &state,
+        "styleFingerprint",
+        ws_payload,
+        Method::POST,
+        "/design/style-fingerprint",
         body_inner,
     )
     .await
@@ -8319,6 +8399,26 @@ pub fn routes() -> Router<Arc<ApiState>> {
             post(handle_design_tokens_drift),
         )
         .route(
+            "/ui-bridge/sdk/design/compare",
+            post(handle_design_compare)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::mcp::ui_bridge::design::DESIGN_COMPARE_BODY_LIMIT,
+                ))
+                .layer(axum::middleware::from_fn(
+                    crate::mcp::ui_bridge::vision_routes::limit_untrusted_vision_body,
+                )),
+        )
+        .route(
+            "/ui-bridge/sdk/design/style-fingerprint",
+            post(handle_design_style_fingerprint)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::mcp::ui_bridge::design::DESIGN_COMPARE_BODY_LIMIT,
+                ))
+                .layer(axum::middleware::from_fn(
+                    crate::mcp::ui_bridge::vision_routes::limit_untrusted_vision_body,
+                )),
+        )
+        .route(
             "/ui-bridge/sdk/design/style-guide/load",
             post(handle_design_load_style_guide),
         )
@@ -10224,6 +10324,7 @@ mod tests {
     /// `OutcomeUnknown`, never `app_unreachable` and never a failed attempt.
     #[tokio::test]
     async fn a_named_action_whose_answer_could_not_be_read_is_an_unknown_outcome() {
+        use crate::journey::explorer::{classify_answer, DriveFailure};
         let app = axum::Router::new().fallback(|| async { "<html>not json</html>" });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -10257,6 +10358,13 @@ mod tests {
             assert_eq!(
                 body["failure_origin"],
                 serde_json::json!("unknown"),
+                "{body}"
+            );
+            assert!(
+                matches!(
+                    classify_answer(body.clone()),
+                    Err(DriveFailure::OutcomeUnknown(_))
+                ),
                 "{body}"
             );
         }
@@ -10599,6 +10707,7 @@ async fn ",
     /// unreachable app. Drives the handler's named arm itself.
     #[tokio::test]
     async fn a_named_element_action_the_app_refused_is_an_app_failure() {
+        use crate::journey::explorer::{classify_answer, ActResult};
         let (registry, dispatcher) = http_app_answering(
             "named-act",
             serde_json::json!({"success": false, "error": "element not found: x", "code": "ELEMENT_NOT_FOUND"}),
@@ -10624,6 +10733,10 @@ async fn ",
             !crate::journey::capture::sdk_refusal(&body),
             "an error edge, not a refusal"
         );
+        assert!(
+            matches!(classify_answer(body.clone()), Ok(ActResult::Failed(_))),
+            "{body}"
+        );
     }
 
     /// The same for a named page navigation (the explorer's start URL): an
@@ -10631,6 +10744,7 @@ async fn ",
     /// no row), never `app_unreachable`.
     #[tokio::test]
     async fn a_named_navigation_the_app_refused_is_an_app_failure() {
+        use crate::journey::explorer::{classify_answer, ActResult};
         let (registry, dispatcher) = http_app_answering(
             "named-nav",
             serde_json::json!({"success": false, "error": "no such route"}),
@@ -10643,12 +10757,17 @@ async fn ",
         )
         .await;
         assert_eq!(body["failure_origin"], serde_json::json!("app"), "{body}");
+        assert!(
+            matches!(classify_answer(body.clone()), Ok(ActResult::Failed(_))),
+            "{body}"
+        );
     }
 
     /// A named app that is not there is a TRANSPORT refusal on both arms:
     /// nothing reached a UI, so the explorer reads `app_unreachable`.
     #[tokio::test]
     async fn a_named_app_that_is_not_there_is_a_transport_refusal() {
+        use crate::journey::explorer::{classify_answer, DriveFailure};
         let (registry, dispatcher) =
             http_app_answering("present", serde_json::json!({"success": true})).await;
         let (act, success, _) = named_element_action_with(
@@ -10667,6 +10786,13 @@ async fn ",
                 serde_json::json!("transport"),
                 "{body}"
             );
+            assert!(
+                matches!(
+                    classify_answer(body.clone()),
+                    Err(DriveFailure::Unreachable(_))
+                ),
+                "{body}"
+            );
         }
     }
 
@@ -10674,6 +10800,7 @@ async fn ",
     /// is the same unknown outcome — never read as having navigated.
     #[tokio::test]
     async fn a_named_navigation_with_no_success_flag_is_an_unknown_outcome() {
+        use crate::journey::explorer::{classify_answer, DriveFailure};
         let (registry, dispatcher) =
             http_app_answering("shrugging-nav", serde_json::json!({})).await;
         let body = named_page_navigate_with(
@@ -10688,13 +10815,24 @@ async fn ",
             serde_json::json!("unknown"),
             "{body}"
         );
-        // A navigation the app says it did is still acted: a success with no
-        // failure origin.
-        let (_registry, dispatcher) =
+        assert!(
+            matches!(
+                classify_answer(body.clone()),
+                Err(DriveFailure::OutcomeUnknown(_))
+            ),
+            "{body}"
+        );
+        // A navigation the app says it did is still acted.
+        let (registry, dispatcher) =
             http_app_answering("nav-ok", serde_json::json!({"success": true})).await;
         let body = named_page_navigate_with(&dispatcher, "nav-ok", serde_json::json!({})).await;
-        assert_eq!(body["success"], serde_json::json!(true), "{body}");
-        assert!(body.get("failure_origin").is_none(), "{body}");
+        assert!(
+            matches!(
+                classify_answer(body.clone()),
+                Ok(crate::journey::explorer::ActResult::Acted)
+            ),
+            "{body}"
+        );
     }
 
     /// A named action the app answered WITHOUT a boolean `success` is an
@@ -10703,6 +10841,7 @@ async fn ",
     /// outcome — never a failed attempt, never unreachable.
     #[tokio::test]
     async fn a_named_action_with_no_success_flag_is_an_unknown_outcome() {
+        use crate::journey::explorer::{classify_answer, DriveFailure};
         let (registry, dispatcher) =
             http_app_answering("shrugging", serde_json::json!({"result": null})).await;
         let (body, success, err) = named_element_action_with(
@@ -10725,6 +10864,13 @@ async fn ",
             body["error"]
                 .as_str()
                 .is_some_and(|e| e.starts_with("INDETERMINATE")),
+            "{body}"
+        );
+        assert!(
+            matches!(
+                classify_answer(body.clone()),
+                Err(DriveFailure::OutcomeUnknown(_))
+            ),
             "{body}"
         );
     }
@@ -11794,6 +11940,52 @@ mod connect_bearer_scope_tests {
         })
         .await;
         assert!(manager.reuse_stored_connection(&url, false).is_some());
+    }
+
+    /// An app at `localhost` is stored under `127.0.0.1`. A switch and a disconnect
+    /// find it by the address that the connect was given.
+    #[tokio::test]
+    async fn a_switch_and_a_disconnect_take_the_address_that_the_connect_was_given() {
+        let _door = crate::mcp::sdk_connect_door_tests::door();
+        let relay = crate::mcp::relay_binding::RelayState::standalone(Default::default());
+        for (host, end) in [("localhost", ""), ("LocalHost", "/"), ("127.0.0.1", "/")] {
+            let (port, _seen) = spawn_recorder().await;
+            let given = format!("http://{host}:{port}{end}");
+            let connected = connect_or_reuse(&relay.sdk_connection, &given, Default::default())
+                .await
+                .unwrap_or_else(|e| panic!("{given}: {}", e.message));
+            assert_eq!(connected.url, format!("http://127.0.0.1:{port}"));
+            relay.sdk_connection.lock().await.active_url = None;
+
+            let request = SwitchRequest { url: given.clone() };
+            let Json(switched) = handle_switch(State(relay.clone()), Json(request)).await;
+            assert!(switched.success, "{given}: {:?}", switched.error);
+            assert_eq!(
+                relay.sdk_connection.lock().await.active_url,
+                Some(connected.url)
+            );
+
+            let request = DisconnectRequest {
+                url: Some(given.clone()),
+            };
+            let Json(answer) = handle_disconnect(State(relay.clone()), Some(Json(request))).await;
+            let manager = relay.sdk_connection.lock().await;
+            assert!(manager.connections.is_empty(), "{given}: {:?}", answer.data);
+            assert_eq!(manager.active_url, None, "{given}");
+        }
+    }
+
+    #[test]
+    fn cached_specs_are_found_by_the_address_that_the_caller_gives() {
+        for (given, stored) in [
+            ("http://localhost:3001/", "http://127.0.0.1:3001"),
+            ("http://127.0.0.1:3001", "http://127.0.0.1:3001"),
+            ("file:///no-such/proj/", "file:///no-such/proj/"),
+        ] {
+            let query = HashMap::from([("app_url".to_string(), given.to_string())]);
+            assert_eq!(cached_specs_app(&query).as_deref(), Ok(stored));
+        }
+        assert!(cached_specs_app(&HashMap::new()).is_err());
     }
 
     /// No configured origin admits nothing but loopback.

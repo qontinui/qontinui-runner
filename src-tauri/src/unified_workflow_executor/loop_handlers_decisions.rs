@@ -285,13 +285,15 @@ pub fn targeted_group_fixed(result: &VerificationPhaseResult) -> bool {
 ///
 /// Both undo work, so both need a REFUTED run: a policy is configured, the
 /// loop did not pass, and nobody stopped it. A `no_verification_steps` exit
-/// refuted nothing because nothing was checked. So a `last_good` or `clean`
-/// policy never reverts or removes work on such an exit.
+/// refuted nothing because nothing was checked, and a cost stop
+/// (`cost_stop_reason`) ended before the fix was re-verified. So a `last_good`
+/// or `clean` policy never reverts or removes work on such an exit.
 pub fn compensation_applies(result: &LoopResult, policy: &RollbackPolicy) -> bool {
     !matches!(policy, RollbackPolicy::None)
         && !result.verification_passed
         && !result.was_stopped
         && !result.no_verification_steps
+        && result.cost_stop_reason.is_none()
 }
 
 // =============================================================================
@@ -311,6 +313,8 @@ pub struct PostAgenticSignalsSnapshot {
     pub stopped_before_pause: bool,
     /// Stop flag observed *after* the pause wait.
     pub stopped_after_pause: bool,
+    /// Why the agentic phase stopped for cost (`BudgetExceeded`), if it did.
+    pub cost_stop: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -320,6 +324,9 @@ pub enum PostAgenticSignalsDecision {
     Unfixable { reason: String },
     /// Task was stopped (before or after the pause wait) — complete Stopped.
     Stopped,
+    /// The agentic phase stopped for cost — complete with CostLimitReached, so
+    /// no later iteration pays for another session.
+    CostLimitReached { reason: String },
     /// Proceed to the approval gate.
     ProceedToApproval,
 }
@@ -345,6 +352,9 @@ pub fn decide_post_agentic_signals(
     }
     if snap.stopped_after_pause {
         return PostAgenticSignalsDecision::Stopped;
+    }
+    if let Some(reason) = snap.cost_stop.clone() {
+        return PostAgenticSignalsDecision::CostLimitReached { reason };
     }
     PostAgenticSignalsDecision::ProceedToApproval
 }
@@ -704,6 +714,7 @@ mod tests {
             unfixable_reason: None,
             stopped_before_pause: false,
             stopped_after_pause: false,
+            cost_stop: None,
         }
     }
 
@@ -743,6 +754,23 @@ mod tests {
 
         let mut snap = signals_snap();
         snap.stopped_after_pause = true;
+        assert_eq!(
+            decide_post_agentic_signals(&snap),
+            PostAgenticSignalsDecision::Stopped
+        );
+    }
+
+    #[test]
+    fn signals_cost_stop_completes_the_loop_after_a_user_stop() {
+        let mut snap = signals_snap();
+        snap.cost_stop = Some("over budget".to_string());
+        assert_eq!(
+            decide_post_agentic_signals(&snap),
+            PostAgenticSignalsDecision::CostLimitReached {
+                reason: "over budget".to_string()
+            }
+        );
+        snap.stopped_before_pause = true;
         assert_eq!(
             decide_post_agentic_signals(&snap),
             PostAgenticSignalsDecision::Stopped
@@ -956,6 +984,7 @@ mod nothing_checked_decision_tests {
             total_cost_usd: None,
             fix_attempts_exhausted: false,
             no_verification_steps,
+            cost_stop_reason: None,
             files_modified: Vec::new(),
             fix_attempts: 0,
             ci_auto_resumes: 0,
@@ -978,6 +1007,16 @@ mod nothing_checked_decision_tests {
             &nothing_checked,
             &RollbackPolicy::LastGood
         ));
+    }
+
+    /// A cost stop ends the loop before the fix is re-verified: nothing refuted
+    /// it, so no policy may revert or remove it.
+    #[test]
+    fn a_cost_stop_under_a_rollback_policy_compensates_nothing() {
+        let mut cost_stop = loop_exit(false, false, false);
+        cost_stop.cost_stop_reason = Some("over budget".to_string());
+        assert!(!compensation_applies(&cost_stop, &RollbackPolicy::Clean));
+        assert!(!compensation_applies(&cost_stop, &RollbackPolicy::LastGood));
     }
 
     /// The control: a refuted run does compensate under either policy, and

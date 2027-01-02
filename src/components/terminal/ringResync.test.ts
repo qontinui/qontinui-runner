@@ -20,11 +20,12 @@ function ring(start: number, end: number): ScrollbackRingWindow {
 function setup(reads: Array<() => Promise<ScrollbackRingWindow | null>>) {
   const gate = new RunnerGate();
   const writer = paneWriter(gate);
+  const requestResync = vi.fn();
   const stream = new PaneOutputStream(writer.queue, {
     isPaused: () => false,
     hasBackend: () => true,
     noteMissedOutput: vi.fn(),
-    requestResync: vi.fn(),
+    requestResync,
     scheduleFlush: vi.fn(),
   });
   stream.drainPending();
@@ -68,7 +69,7 @@ function setup(reads: Array<() => Promise<ScrollbackRingWindow | null>>) {
     warn: vi.fn(),
   } satisfies RingResyncHost;
   const resync = new RingResync(stream, host, 3);
-  return { gate, writer, stream, host, log, written, resync, state };
+  return { gate, writer, stream, requestResync, host, log, written, resync, state };
 }
 
 describe("RingResync", () => {
@@ -147,6 +148,17 @@ describe("RingResync", () => {
     expect(h.stream.writtenThrough).toBe(2_000);
   });
 
+  it("says nothing about a pass that failed while one more is queued", async () => {
+    const down = () => Promise.reject(new Error("ipc down"));
+    const h = setup([down, down, down, async () => ring(0, 2_000)]);
+    const first = h.resync.run();
+    void h.resync.run();
+    await first;
+    await vi.waitFor(() => expect(h.stream.writtenThrough).toBe(2_000));
+    expect(h.log).not.toContain("incomplete-marker");
+    expect(h.host.flowReset).not.toHaveBeenCalled();
+  });
+
   it("reports an overrun's lost output in front of the slice it replays", async () => {
     // The pane wrote through 1 000; the ring now holds only 3 000..5 000, so
     // 2 000 bytes are gone. They are OLDER than the slice, whose marks stay good.
@@ -176,5 +188,146 @@ describe("RingResync", () => {
     await h.resync.run();
     expect(h.host.outputLost).toHaveBeenCalledTimes(1);
     expect(h.log.indexOf("lost")).toBeGreaterThan(h.log.indexOf("incomplete-marker"));
+  });
+});
+
+describe("RingResync.writeThrough, in front of a mount's grid paint", () => {
+  /** A pane that has the first 1 000 bytes and awaits the paint of a snapshot. */
+  function mounting(...reads: Parameters<typeof setup>[0]) {
+    const h = setup(reads);
+    h.stream.receive(chunk(0, 1_000));
+    h.writer.settle();
+    h.stream.holdForPaint();
+    h.writer.sink.written.length = 0;
+    return h;
+  }
+  const sizes = (written: Array<Uint8Array | string>) => written.map((w) => w.length);
+
+  it("takes what never came from the ring, and what follows the snapshot behind the paint", async () => {
+    const h = mounting(async () => ring(0, 5_000));
+    await h.resync.writeThrough(4_000);
+    expect(sizes(h.written)).toEqual([3_000]);
+    expect(h.stream.writtenThrough).toBe(4_000);
+    expect(h.requestResync).not.toHaveBeenCalled();
+    expect(h.stream.paintSettled(true, 4_000)).toEqual({ behind: 0, skipped: 0 });
+    expect(h.requestResync).toHaveBeenCalledTimes(1);
+  });
+
+  it("asks for nothing more when the program had printed no more", async () => {
+    const h = mounting(async () => ring(0, 4_000));
+    await h.resync.writeThrough(4_000);
+    h.stream.paintSettled(true, 4_000);
+    expect(h.requestResync).not.toHaveBeenCalled();
+  });
+
+  it("reads no ring for a pane that holds everything the snapshot shows", async () => {
+    const h = mounting();
+    h.stream.receive(chunk(1_000, 3_500));
+    await h.resync.writeThrough(4_000);
+    expect(h.log).toEqual(["flush"]);
+    expect(h.writer.sink.written).toEqual([3_000]);
+  });
+
+  it("writes what the pane holds before what the ring brings", async () => {
+    const h = mounting(async () => ring(0, 4_000));
+    h.gate.tryEmit(700);
+    h.stream.receive(chunk(1_000, 500));
+    h.stream.receive(chunk(3_900, 200)); // behind a hole
+    await h.resync.writeThrough(4_000);
+    expect(h.log).toEqual(["flush", "read", "write"]);
+    expect(h.writer.sink.written).toEqual([500]);
+    expect(sizes(h.written)).toEqual([2_500]);
+    // Of the chunk behind the hole, the rest is past the snapshot.
+    h.stream.paintSettled(true, 4_000);
+    h.host.flushStaged();
+    expect(h.writer.sink.written).toEqual([500, 100]);
+    h.writer.settle();
+    expect(h.gate.gap).toBe(0);
+  });
+
+  it("says how much the ring has rolled past, up to the snapshot", async () => {
+    for (const [start, lost, rest] of [
+      [2_000, 1_000, 2_000],
+      [6_000, 3_000, null], // past the snapshot: the resync counts from there
+    ] as const) {
+      const h = mounting(async () => ring(start, 9_000));
+      await h.resync.writeThrough(4_000);
+      expect(h.log).toEqual(["flush", "read", "lost-marker", "lost", ...(rest ? ["write"] : [])]);
+      expect(h.written[0]).toContain(` ${lost} bytes of output were lost`);
+      expect(sizes(h.written.slice(1))).toEqual(rest ? [rest] : []);
+      expect(h.stream.writtenThrough).toBe(4_000);
+    }
+  });
+
+  it("tries a failed read again, and leaves the pane as it is when none succeeds", async () => {
+    for (const [failures, writes, skipped] of [
+      [2, [3_000], 0],
+      [3, [], 3_000],
+    ] as const) {
+      let left: number = failures;
+      const h = mounting(async () => {
+        if (left-- > 0) throw new Error("ipc down");
+        return ring(0, 5_000);
+      });
+      await h.resync.writeThrough(4_000);
+      expect(h.log.filter((l) => l === "read")).toHaveLength(3);
+      expect(h.host.warn).toHaveBeenCalledTimes(failures);
+      expect(sizes(h.written)).toEqual(writes);
+      expect(h.stream.paintSettled(true, 4_000)).toEqual({ behind: 0, skipped });
+    }
+  });
+
+  it("does nothing more for a pane that was disposed meanwhile", async () => {
+    for (const read of [async () => ring(0, 5_000), () => Promise.reject(new Error("gone"))]) {
+      const h = mounting(read);
+      const writing = h.resync.writeThrough(4_000);
+      h.state.disposed = true;
+      await writing;
+      expect(h.log).toEqual(["flush", "read"]);
+    }
+  });
+
+  it("reads no more for a resync that was under way until the paint has landed", async () => {
+    for (const how of ["it was asked for again", "it fell short"]) {
+      let release: (r: ScrollbackRingWindow) => void = () => {};
+      const first = () => new Promise<ScrollbackRingWindow>((resolve) => (release = resolve));
+      const h = setup([first, async () => ring(0, 5_000)]);
+      const resync = h.resync.run();
+      if (how === "it fell short") h.host.noteResynced.mockReturnValueOnce(false);
+      else void h.resync.run();
+      h.stream.holdForPaint();
+      release(ring(0, 1_000));
+      await resync;
+      expect(h.log, how).toEqual(["read", "write"]);
+      // The snapshot shows 2 000 bytes. The rest is read once it is painted.
+      expect(h.requestResync).not.toHaveBeenCalled();
+      h.stream.paintSettled(true, 2_000);
+      expect(h.requestResync).toHaveBeenCalledTimes(1);
+      await h.resync.run();
+      expect(sizes(h.written)).toEqual([1_000, 3_000]);
+      expect(h.log, how).toEqual(["read", "write", "read", "write"]);
+    }
+  });
+
+  it("keeps the held output for the paint when a resync was already under way", async () => {
+    for (const answer of [ring(0, 2_000), null]) {
+      let release: (r: ScrollbackRingWindow | null) => void = () => {};
+      const h = setup([() => new Promise((resolve) => (release = resolve))]);
+      const resync = h.resync.run();
+      h.stream.holdForPaint();
+      h.stream.receive(chunk(2_000, 700));
+      for (let i = 0; i < 3 && h.stream.resyncInFlight; i++) {
+        release(answer);
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      }
+      await resync;
+      h.host.flushStaged();
+      expect(h.writer.sink.written, "nothing under the paint").toEqual([]);
+      h.stream.paintSettled(true, 2_000);
+      h.host.flushStaged();
+      expect(h.writer.sink.written).toEqual([700]);
+    }
   });
 });

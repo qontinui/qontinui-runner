@@ -276,6 +276,8 @@ mod recording;
 mod recurring_agent_reconciler;
 mod reflection;
 mod regression_api;
+mod renderer_health; // `/health` webviewRenderer: one watchdog sample as a reading with a verdict
+mod renderer_process; // Which WebKitWebProcess children are ours, and retiring one whose window is gone (Linux)
 /// Renderer-memory self-watchdog (plan
 /// `2026-06-09-runner-renderer-memory-watchdog-and-twin-slo`, Phase 1 + the
 /// Phase 3.1 producer): samples the WebView2 subtree's working set, self-heals
@@ -396,6 +398,7 @@ mod wake_handler; // Phase F.1 — qontinui:// custom-URL deep-link wake handler
 mod webview_recovery; // Dead-webview detection (WebView2 ProcessFailed) + in-process recovery
 mod win32_compat;
 mod window_assignments;
+mod window_freeze_notice; // What the person is told when the window freezes
 mod window_manager;
 mod window_placement;
 mod workflow;
@@ -629,6 +632,15 @@ mod shutdown_budget {
         pub fn sub_deadline(&self, max: Duration) -> Instant {
             Instant::now() + self.slice(max)
         }
+
+        /// What the steps before the terminals' teardown have left of their
+        /// own slices. A wait placed there may use it without taking time from
+        /// any later step.
+        pub fn spare_before_terminal_close(&self) -> Duration {
+            self.remaining()
+                .saturating_sub(TERMINAL_CLOSE_BUDGET + AI_KILL_BUDGET)
+                .saturating_sub(Duration::from_secs(MISC_SECS))
+        }
     }
 
     #[cfg(test)]
@@ -650,6 +662,18 @@ mod shutdown_budget {
                 sum, WORKER_BUDGET,
                 "shutdown step caps must add up to WORKER_BUDGET exactly"
             );
+        }
+
+        /// A wait before the terminals' teardown gets the join and drain slices
+        /// at most, and nothing once those are used up.
+        #[test]
+        fn the_spare_before_the_terminal_close_leaves_every_later_step_its_slice() {
+            let fresh = Budget::start(WORKER_BUDGET).spare_before_terminal_close();
+            assert!(fresh <= SHUTDOWN_JOIN_BUDGET + EXIT_DRAIN_BUDGET);
+            assert!(fresh > EXIT_DRAIN_BUDGET, "{fresh:?}");
+            let later_steps = WORKER_BUDGET - SHUTDOWN_JOIN_BUDGET - EXIT_DRAIN_BUDGET;
+            let used_up = Budget::start(later_steps).spare_before_terminal_close();
+            assert_eq!(used_up, Duration::ZERO);
         }
 
         /// The async-cleanup grace is spent inside the misc slice, not on top
@@ -1798,7 +1822,7 @@ fn main() {
     // `mallopt` returns 1 and changes nothing. Logs nothing (logging does not
     // exist yet); `run_app` reports the attempt. A no-op off linux-gnu. Plan
     // `2026-11-11-runner-glibc-arena-retention-and-whole-log-tail` Phase 1;
-    // `tests/arena_cap_is_mains_first_statement.rs` keeps it first.
+    // `tests/repo_lints/arena_cap_is_mains_first_statement.rs` keeps it first.
     qontinui_runner_lib::malloc_tuning::apply_arena_cap_at_startup();
 
     // Anchor the process clock (`health_monitor::MONOTONIC_EPOCH`) as early as
@@ -3045,8 +3069,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             // untyped closure parameter (`move |invoke| { ... }`) — without
             // the explicit `impl Fn(...) -> bool` ascription the call to
             // `invoke.message.command()` is ambiguous.
-            let inner: Box<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> =
-                Box::new(tauri::generate_handler![
+            let inner: Arc<dyn Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync> =
+                Arc::new(tauri::generate_handler![
             commands::accessibility::a11y_ai_context,
             commands::accessibility::a11y_capture,
             commands::accessibility::a11y_click,
@@ -3743,7 +3767,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             // Phase 4: the Session Manager's query facts — one batched info
             // listing (the Tauri twin of `GET /control/sessions/info`), the
             // transcript full-text search behind `text:`, and coord's PR CI
-            // state behind `is:closable`.
+            // state for the hover card.
             commands::session_info_list::session_info_list,
             commands::transcript_search::transcript_search,
             commands::pr_ci_state::coord_pr_ci_states,
@@ -3905,6 +3929,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::terminal::terminal_set_title,
             commands::terminal::terminal_set_page,
             commands::terminal::terminal_set_visibility,
+            commands::terminal::terminal_in_front,
+            commands::folder_is_gone::folder_is_gone,
             commands::terminal::terminal_write,
             commands::terminal_analysis::analyze_architecture,
             commands::terminal_analysis::analyze_change_impact,
@@ -4028,17 +4054,27 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             ]);
             move |invoke: tauri::ipc::Invoke<tauri::Wry>| -> bool {
                 tauri_command_audit::record(invoke.message.command());
-                // Route by name BEFORE calling: a generated handler consumes
-                // the `Invoke` even when it does not own the command, so
-                // handlers cannot be chained. Commands moved onto a module's
-                // `ipc_group!` dispatch through that group's small frame;
-                // the rest still go through the central list above until
-                // Phase 2c of plan 2026-10-02-split-run-app-invoke-handler
-                // deletes it.
-                match ipc_registry::lookup(invoke.message.command()) {
-                    Some(group) => group(invoke),
-                    None => inner(invoke),
-                }
+                // This closure is called on the window thread, and every
+                // command runs on a command thread: a command run here holds
+                // the window for as long as it takes (`command_lane`).
+                let inner = Arc::clone(&inner);
+                let resolver = invoke.resolver.clone();
+                qontinui_runner_lib::command_lane::global().submit(
+                    invoke.message.command().to_string(),
+                    // Route by name BEFORE calling: a generated handler
+                    // consumes the `Invoke` even when it does not own the
+                    // command, so handlers cannot be chained. Commands moved
+                    // onto a module's `ipc_group!` dispatch through that
+                    // group's small frame; the rest still go through the
+                    // central list above until Phase 2c of plan
+                    // 2026-10-02-split-run-app-invoke-handler deletes it.
+                    move |command| match ipc_registry::lookup(command) {
+                        Some(group) => group(invoke),
+                        None => inner(invoke),
+                    },
+                    move |message| resolver.reject(message),
+                );
+                true
             }
         })
         .manage(shared_app_state)
@@ -4409,6 +4445,10 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // attached to the lifecycle store below (plan 2026-07-09
                 // §3.4, Phase 4).
                 let restore_record_outbox = registrar_outbox.clone();
+                // ... and for the session RUN emitter (plan
+                // 2026-10-23-session-duration-by-work-type-and-per-device-
+                // session-load, Phase 4), attached to the same store below.
+                let run_record_outbox = registrar_outbox.clone();
 
                 // Transcript coord sync (plan 2026-07-09-runner-session-
                 // history-cloud-sync, Phase 2) — durable mirror of AI
@@ -5056,6 +5096,36 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                     lifecycle_store.attach_restore_record_emitter(restore_record_emitter);
                 }
 
+                // Session RUN ledger (plan 2026-10-23-session-duration-by-work-
+                // type-and-per-device-session-load, Phase 4) — every counted
+                // open→close interval of a lifecycle record becomes a durable
+                // coord.session_runs row: `start` / `merge` / `end` rows ride the
+                // SAME outbox to `POST /coord/session-runs`, gated on
+                // Settings.session_metadata_sync_enabled like the restore mirror.
+                // The agentic plane (AiCoordRegistrar) shares the emitter so a
+                // session both planes see lands on one (ccsid, run_seq) row.
+                {
+                    let tm = term_for_session.clone();
+                    let run_record_emitter = std::sync::Arc::new(
+                        session::run_record_emitter::RunRecordEmitter::new(
+                            run_record_outbox,
+                            machine_id,
+                            Box::new(move |terminal_id: &str| {
+                                tm.get(terminal_id).and_then(|s| s.coord_session_id())
+                            }),
+                        ),
+                    );
+                    lifecycle_store.attach_run_record_emitter(run_record_emitter.clone());
+                    ai_coord_registrar.attach_run_record_emitter(run_record_emitter.clone());
+                    // Boot sweep: agentic runs the previous process left open
+                    // ended when it stopped (`runner-stopped`, at their last
+                    // known activity) — before any session re-registers.
+                    run_record_emitter.end_previous_process_agentic_runs();
+                    // The agentic plane's process-exit hook (a `ClaudeSession`
+                    // waiter thread) reaches it through the global.
+                    session::run_record_emitter::install_global(run_record_emitter);
+                }
+
                 let poll_lifecycle_store = lifecycle_store.clone();
                 let reconcile_lifecycle_store = lifecycle_store.clone();
                 let health_lifecycle_store = lifecycle_store.clone();
@@ -5188,6 +5258,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         // registry is empty — an empty snapshot is an honest
                         // freshness proof.
                         poll_lifecycle_store.snapshot_heartbeat();
+                        // Run ledger: the agentic plane's liveness merge, on
+                        // the same tick (bounded by its own 30-min cadence).
+                        session::run_record_emitter::agentic_liveness_tick();
 
                         // Session-identity reporter (plan
                         // 2026-10-19-session-lookup-by-name-shows-claude-account-in-web,
@@ -6109,6 +6182,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // that are finished and idle past their grace period with a
                 // graceful `/exit`, so a drained runner actually reaches idle;
                 // on undrain, restart exactly the stewards the drain stopped.
+                // Its tick also runs the closer of finished sessions
+                // (`session::closing`), whether or not a drain is on.
                 // Started after the looping supervisor so the two agree about
                 // which tabs exist, and after the lifecycle store is managed
                 // (it records each outcome there).
@@ -6119,7 +6194,7 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // Phase 2): a gate continuation idle past grace whose own gate
                 // reads work_completed/work_abandoned gets session_status
                 // finished recorded. Its OWN ticker — it must run on an
-                // undrained box, where the wind-down executor does nothing.
+                // undrained box, where the executor's drain arm does nothing.
                 session::continuation_finish_relay::start();
 
                 // Renderer-memory self-watchdog (plan
@@ -6415,6 +6490,25 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         placement,
                         is_secondary,
                     };
+
+                    window_freeze_notice::introduce_to_windows(&app.config().identifier);
+
+                    let page = app.handle().clone();
+                    let tell = move |held_up| {
+                        let event = qontinui_runner_lib::command_lane::HELD_UP_EVENT;
+                        if let Err(error) = tauri::Emitter::emit(&page, event, held_up) {
+                            warn!(%error, event, "could not tell the page");
+                        }
+                    };
+                    qontinui_runner_lib::command_lane::start(tell, || {
+                        logging::retract_last_crash_dump("command panic");
+                    });
+                    let page = app.handle().clone();
+                    let asked = qontinui_runner_lib::command_lane::ASK_EVENT;
+                    tauri::Listener::listen_any(app.handle(), asked, move |_| {
+                        qontinui_runner_lib::command_lane::global().tell_if_held_up(true);
+                        window_freeze_notice::tell_again(&page);
+                    });
 
                     boot_stage::stamp(boot_stage::BootStage::MainWindowBuild);
                     match webview_recovery::build_main_window(app.handle(), &spec) {

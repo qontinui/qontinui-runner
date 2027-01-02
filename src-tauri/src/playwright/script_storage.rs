@@ -7,9 +7,14 @@ use super::types::{
     default_browser, default_timeout_seconds, default_version, DisplayMode, SyncStatus, TESTS_FILE,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::PathBuf;
-use tracing::{error, info};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime};
+use tracing::{error, info, warn};
 use uuid::Uuid;
 
 // ============================================================================
@@ -220,51 +225,122 @@ pub fn get_results_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// Load the script library from disk
-pub fn load_script_library() -> PlaywrightLibrary {
-    match get_scripts_path() {
-        Ok(path) => {
-            if path.exists() {
-                match fs::read_to_string(&path) {
-                    Ok(contents) => match serde_json::from_str(&contents) {
-                        Ok(library) => {
-                            info!("Loaded playwright script library from {:?}", path);
-                            library
-                        }
-                        Err(e) => {
-                            error!("Failed to parse playwright scripts file: {}", e);
-                            PlaywrightLibrary::default()
-                        }
-                    },
-                    Err(e) => {
-                        error!("Failed to read playwright scripts file: {}", e);
-                        PlaywrightLibrary::default()
-                    }
-                }
-            } else {
-                info!("No playwright scripts file found, using empty library");
-                PlaywrightLibrary::default()
-            }
-        }
+/// How long the results of a run are kept after they last changed. A run's
+/// report names its videos and its trace by path, so they stay for as long as
+/// someone may still look.
+const RESULTS_KEPT_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// The results folder for a new run, not created yet. Deletes those of old runs.
+pub(super) fn new_run_results_dir() -> Result<PathBuf, String> {
+    Ok(new_run_results_dir_in(
+        &get_results_dir()?,
+        &get_scripts_path()?,
+    ))
+}
+
+fn new_run_results_dir_in(results: &Path, scripts_path: &Path) -> PathBuf {
+    // Without the library nobody knows which folders its scripts still name.
+    match read_script_library(scripts_path) {
+        Ok(library) => delete_old_run_results(results, &library, SystemTime::now()),
+        Err(e) => warn!("Old playwright results are kept: {e}"),
+    }
+    results.join(Uuid::new_v4().to_string())
+}
+
+/// Keeps the last results of every script in `library`, whatever their age. Only
+/// folders with a run's name go: anything else in here is not a run's. A folder
+/// that cannot be read or deleted stays, and does not stop the new run.
+fn delete_old_run_results(results: &Path, library: &PlaywrightLibrary, now: SystemTime) {
+    let last_results: HashSet<&OsStr> = library
+        .scripts
+        .iter()
+        .filter_map(|script| script.last_result.as_ref()?.report_path.as_deref())
+        .filter_map(|path| Path::new(path).file_name())
+        .collect();
+    let entries = match fs::read_dir(results) {
+        Ok(entries) => entries,
         Err(e) => {
-            error!("Failed to get playwright scripts path: {}", e);
-            PlaywrightLibrary::default()
+            warn!("Could not look for old playwright results in {results:?}: {e}");
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let is_run = name
+            .to_str()
+            .is_some_and(|name| Uuid::parse_str(name).is_ok());
+        // Neither call follows a link.
+        let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let is_old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|at| {
+                now.duration_since(at)
+                    .is_ok_and(|age| age > RESULTS_KEPT_FOR)
+            });
+        if is_run && is_dir && is_old && !last_results.contains(name.as_os_str()) {
+            if let Err(e) = fs::remove_dir_all(entry.path()) {
+                warn!(
+                    "Could not delete old playwright results {:?}: {e}",
+                    entry.path()
+                );
+            }
         }
     }
 }
 
-/// Save the script library to disk
-pub fn save_script_library(library: &PlaywrightLibrary) -> Result<(), String> {
-    let path = get_scripts_path()?;
+/// Load the script library from disk. An empty one if it cannot be read.
+fn load_script_library() -> PlaywrightLibrary {
+    get_scripts_path()
+        .map_err(|e| format!("Failed to get playwright scripts path: {}", e))
+        .and_then(|path| read_script_library(&path))
+        .unwrap_or_else(|e| {
+            error!("{e}");
+            PlaywrightLibrary::default()
+        })
+}
 
+/// Read the script library at `path`. An empty one if there is no file yet.
+fn read_script_library(path: &Path) -> Result<PlaywrightLibrary, String> {
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            info!("No playwright scripts file found, using empty library");
+            return Ok(PlaywrightLibrary::default());
+        }
+        Err(e) => return Err(format!("Failed to read playwright scripts file: {}", e)),
+    };
+    let library = serde_json::from_str(&contents)
+        .map_err(|e| format!("Failed to parse playwright scripts file: {}", e))?;
+    info!("Loaded playwright script library from {:?}", path);
+    Ok(library)
+}
+
+fn write_script_library(path: &Path, library: &PlaywrightLibrary) -> Result<(), String> {
     let contents = serde_json::to_string_pretty(library)
         .map_err(|e| format!("Failed to serialize playwright scripts: {}", e))?;
 
-    fs::write(&path, contents)
+    crate::fs_atomic::atomic_write(path, contents.as_bytes())
         .map_err(|e| format!("Failed to write playwright scripts file: {}", e))?;
 
     info!("Saved playwright script library to {:?}", path);
     Ok(())
+}
+
+/// Held while the library is changed, so that no change overwrites another.
+static LIBRARY_CHANGE: Mutex<()> = Mutex::new(());
+
+/// Read the script library at `path`, change it and save it. A library that
+/// cannot be read is not changed: saving would replace all of its scripts.
+fn change_script_library<T>(
+    path: &Path,
+    change: impl FnOnce(&mut PlaywrightLibrary) -> Result<T, String>,
+) -> Result<T, String> {
+    let _guard = LIBRARY_CHANGE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut library = read_script_library(path)?;
+    let changed = change(&mut library)?;
+    write_script_library(path, &library)?;
+    Ok(changed)
 }
 
 // ============================================================================
@@ -298,9 +374,7 @@ pub fn create_script(
     display_mode: DisplayMode,
     browser: String,
 ) -> Result<PlaywrightScript, String> {
-    let mut library = load_script_library();
-
-    let script = PlaywrightScript::with_details(
+    let created = PlaywrightScript::with_details(
         name,
         description,
         ai_instructions,
@@ -312,10 +386,10 @@ pub fn create_script(
         display_mode,
         browser,
     );
-    let created = script.clone();
-
-    library.scripts.push(script);
-    save_script_library(&library)?;
+    change_script_library(&get_scripts_path()?, |library| {
+        library.scripts.push(created.clone());
+        Ok(())
+    })?;
 
     info!(
         "Created playwright script: {} ({})",
@@ -339,54 +413,53 @@ pub fn update_script(
     display_mode: Option<DisplayMode>,
     browser: Option<String>,
 ) -> Result<PlaywrightScript, String> {
-    let mut library = load_script_library();
+    let updated = change_script_library(&get_scripts_path()?, |library| {
+        let script = library
+            .scripts
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| format!("Script not found: {}", id))?;
 
-    let script = library
-        .scripts
-        .iter_mut()
-        .find(|s| s.id == id)
-        .ok_or_else(|| format!("Script not found: {}", id))?;
+        if let Some(name) = name {
+            script.name = name;
+        }
+        if let Some(description) = description {
+            script.description = description;
+        }
+        if let Some(ai_instructions) = ai_instructions {
+            script.ai_instructions = Some(ai_instructions);
+        }
+        if let Some(target_url) = target_url {
+            script.target_url = target_url;
+        }
+        if let Some(script_content) = script_content {
+            script.script_content = script_content;
+        }
+        if let Some(category) = category {
+            script.category = category;
+        }
+        if let Some(tags) = tags {
+            script.tags = tags;
+        }
+        if let Some(timeout_seconds) = timeout_seconds {
+            script.timeout_seconds = timeout_seconds;
+        }
+        if let Some(display_mode) = display_mode {
+            script.display_mode = display_mode;
+        }
+        if let Some(browser) = browser {
+            script.browser = browser;
+        }
 
-    if let Some(name) = name {
-        script.name = name;
-    }
-    if let Some(description) = description {
-        script.description = description;
-    }
-    if let Some(ai_instructions) = ai_instructions {
-        script.ai_instructions = Some(ai_instructions);
-    }
-    if let Some(target_url) = target_url {
-        script.target_url = target_url;
-    }
-    if let Some(script_content) = script_content {
-        script.script_content = script_content;
-    }
-    if let Some(category) = category {
-        script.category = category;
-    }
-    if let Some(tags) = tags {
-        script.tags = tags;
-    }
-    if let Some(timeout_seconds) = timeout_seconds {
-        script.timeout_seconds = timeout_seconds;
-    }
-    if let Some(display_mode) = display_mode {
-        script.display_mode = display_mode;
-    }
-    if let Some(browser) = browser {
-        script.browser = browser;
-    }
+        script.modified_at = chrono::Utc::now().to_rfc3339();
 
-    script.modified_at = chrono::Utc::now().to_rfc3339();
+        // Mark as locally modified if previously synced
+        if script.sync_status == SyncStatus::Synced {
+            script.sync_status = SyncStatus::LocalModified;
+        }
 
-    // Mark as locally modified if previously synced
-    if script.sync_status == SyncStatus::Synced {
-        script.sync_status = SyncStatus::LocalModified;
-    }
-
-    let updated = script.clone();
-    save_script_library(&library)?;
+        Ok(script.clone())
+    })?;
 
     info!(
         "Updated playwright script: {} ({})",
@@ -395,18 +468,30 @@ pub fn update_script(
     Ok(updated)
 }
 
+/// Save the result of a script's last run
+pub(super) fn save_last_result(id: &str, result: &PlaywrightResult) -> Result<(), String> {
+    change_script_library(&get_scripts_path()?, |library| {
+        let script = library
+            .scripts
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| format!("Script not found: {}", id))?;
+        script.last_result = Some(result.clone());
+        Ok(())
+    })
+}
+
 /// Delete a script by ID
 pub fn delete_script(id: &str) -> Result<(), String> {
-    let mut library = load_script_library();
+    change_script_library(&get_scripts_path()?, |library| {
+        let initial_len = library.scripts.len();
+        library.scripts.retain(|s| s.id != id);
 
-    let initial_len = library.scripts.len();
-    library.scripts.retain(|s| s.id != id);
-
-    if library.scripts.len() == initial_len {
-        return Err(format!("Script not found: {}", id));
-    }
-
-    save_script_library(&library)?;
+        if library.scripts.len() == initial_len {
+            return Err(format!("Script not found: {}", id));
+        }
+        Ok(())
+    })?;
 
     info!("Deleted playwright script: {}", id);
     Ok(())
@@ -417,7 +502,6 @@ pub fn import_scripts(scripts_json: &str) -> Result<Vec<PlaywrightScript>, Strin
     let imported: Vec<PlaywrightScript> = serde_json::from_str(scripts_json)
         .map_err(|e| format!("Failed to parse import JSON: {}", e))?;
 
-    let mut library = load_script_library();
     let mut created = Vec::new();
 
     for mut script in imported {
@@ -431,11 +515,13 @@ pub fn import_scripts(scripts_json: &str) -> Result<Vec<PlaywrightScript>, Strin
         script.cloud_version = None;
         script.last_synced_at = None;
 
-        created.push(script.clone());
-        library.scripts.push(script);
+        created.push(script);
     }
 
-    save_script_library(&library)?;
+    change_script_library(&get_scripts_path()?, |library| {
+        library.scripts.extend(created.iter().cloned());
+        Ok(())
+    })?;
 
     info!("Imported {} playwright scripts", created.len());
     Ok(created)
@@ -443,7 +529,7 @@ pub fn import_scripts(scripts_json: &str) -> Result<Vec<PlaywrightScript>, Strin
 
 /// Export all scripts as JSON
 pub fn export_scripts() -> Result<String, String> {
-    let library = load_script_library();
+    let library = read_script_library(&get_scripts_path()?)?;
     serde_json::to_string_pretty(&library.scripts)
         .map_err(|e| format!("Failed to serialize scripts for export: {}", e))
 }
@@ -558,5 +644,154 @@ mod tests {
         let library = PlaywrightLibrary::default();
         assert!(library.scripts.is_empty());
         assert_eq!(library.version, "1.0.0");
+    }
+
+    /// A folder as a run leaves it, last changed `age` ago.
+    fn run_results(results: &Path, age: Duration) -> PathBuf {
+        let dir = results.join(Uuid::new_v4().to_string());
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("report.json"), "{}").unwrap();
+        // Set last, because writing the file changes it.
+        let at = SystemTime::now() - age;
+        filetime::set_file_mtime(&dir, filetime::FileTime::from_system_time(at)).unwrap();
+        dir
+    }
+
+    /// A script whose last run left its results in `dir`.
+    fn script_with_results(dir: &Path) -> PlaywrightScript {
+        let mut script = PlaywrightScript::new("Saved".to_string(), String::new());
+        let result = serde_json::json!({
+            "passed": true, "tests_passed": 1, "tests_failed": 0, "duration_ms": 1,
+            "report_path": dir, "executed_at": "2026-01-01T00:00:00Z",
+        });
+        script.last_result = Some(serde_json::from_value(result).unwrap());
+        script
+    }
+
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+    #[test]
+    fn only_the_results_of_old_runs_are_deleted() {
+        let temp = tempfile::tempdir().unwrap();
+        let results = temp.path();
+        let old = run_results(results, RESULTS_KEPT_FOR + DAY);
+        let recent = run_results(results, RESULTS_KEPT_FOR - DAY);
+        let last_of_a_script = run_results(results, RESULTS_KEPT_FOR + DAY);
+        // Old as well, but not the results of a run.
+        let other = results.join("kept-by-hand");
+        fs::rename(run_results(results, RESULTS_KEPT_FOR + DAY), &other).unwrap();
+        let mut library = PlaywrightLibrary::default();
+        library.scripts.push(script_with_results(&last_of_a_script));
+
+        delete_old_run_results(results, &library, SystemTime::now());
+
+        assert!(!old.exists());
+        assert!(recent.join("report.json").is_file());
+        assert!(last_of_a_script.join("report.json").is_file());
+        assert!(other.join("report.json").is_file());
+    }
+
+    #[test]
+    fn old_results_are_kept_while_the_library_cannot_be_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = temp.path().join(TESTS_FILE);
+        let results = temp.path().join("results");
+        let old = run_results(&results, RESULTS_KEPT_FOR + DAY);
+
+        fs::write(&library, "{ damaged").unwrap();
+        let new = new_run_results_dir_in(&results, &library);
+        assert_eq!(new.parent(), Some(results.as_path()));
+        assert!(!new.exists());
+        assert!(old.is_dir());
+
+        fs::remove_file(&library).unwrap();
+        new_run_results_dir_in(&results, &library);
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn a_library_that_cannot_be_read_is_not_overwritten() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(TESTS_FILE);
+        let add = |name: &str| {
+            change_script_library(&path, |library| {
+                let script = PlaywrightScript::new(name.to_string(), String::new());
+                library.scripts.push(script);
+                Ok(())
+            })
+        };
+
+        // No file yet is not a damaged one.
+        add("first").unwrap();
+        add("second").unwrap();
+        assert_eq!(read_script_library(&path).unwrap().scripts.len(), 2);
+
+        let whole = fs::read(&path).unwrap();
+        let damaged = &whole[..whole.len() / 2];
+        fs::write(&path, damaged).unwrap();
+        assert!(add("third").unwrap_err().contains("Failed to parse"));
+        assert_eq!(fs::read(&path).unwrap(), damaged);
+
+        // A link to itself is there, but cannot be opened.
+        #[cfg(unix)]
+        {
+            fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(&path, &path).unwrap();
+            assert!(add("fourth").unwrap_err().contains("Failed to read"));
+            assert!(path.is_symlink());
+        }
+    }
+
+    #[test]
+    fn changes_made_at_the_same_time_are_all_saved() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(TESTS_FILE);
+
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let path = &path;
+                scope.spawn(move || {
+                    for n in 0..5 {
+                        change_script_library(path, |library| {
+                            let name = format!("{thread}-{n}");
+                            let script = PlaywrightScript::new(name, String::new());
+                            library.scripts.push(script);
+                            Ok(())
+                        })
+                        .unwrap();
+                    }
+                });
+            }
+        });
+
+        assert_eq!(read_script_library(&path).unwrap().scripts.len(), 40);
+    }
+
+    #[test]
+    fn a_change_that_fails_is_not_saved() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(TESTS_FILE);
+
+        let failed: Result<(), String> =
+            change_script_library(&path, |_| Err("no such script".to_string()));
+
+        assert_eq!(failed.unwrap_err(), "no such script");
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_results_folder_is_not_deleted() {
+        let results = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::write(elsewhere.path().join("mine"), "").unwrap();
+        let link = results.path().join(Uuid::new_v4().to_string());
+        std::os::unix::fs::symlink(elsewhere.path(), &link).unwrap();
+        let later = SystemTime::now() + RESULTS_KEPT_FOR * 2;
+
+        delete_old_run_results(results.path(), &PlaywrightLibrary::default(), later);
+
+        assert!(link.is_symlink());
+        assert!(elsewhere.path().join("mine").is_file());
     }
 }

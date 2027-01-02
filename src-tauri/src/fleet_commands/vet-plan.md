@@ -779,7 +779,8 @@ three ways relative to a whole-plan vet:
    `metadata.phase_vets.<N> = {verdict, date, session, pr}`, written ONLY as
    `coord_work_unit_upsert`'s `metadata_patch: {"phase_vets": {"<N>": {…}}}`
    (coord has served `metadata_patch` since `f244a754e`). Send all four
-   fields; never read the stored value and merge it yourself, and never send
+   fields, with `pr: null` when there is no PR: the patch deletes a null key, so
+   an earlier entry's `pr` is cleared and an absent `pr` means no PR. Never read the stored value and merge it yourself, and never send
    `phase_vets` as an array: a patch replaces an array whole, so it would
    erase the other phases' verdicts, while object keys merge, so concurrent
    phase sessions each land their own entry with no read. `phase_vets` is
@@ -1976,19 +1977,153 @@ by name in §6 every time. A reason that only asserts difficulty ("hard to
 probe") rather than naming why no served anchor can observe the outcome is
 **Missing**: propose the claim instead.
 
-**Audit a declared `**Intake-exempt:** <class> — <reason>` header line** *(plan
-`2026-11-28-repo-intake-read-is-intermittent-and-step-0-47-proceeds-on-one-unknown`)*.
+**Audit a declared `**Intake-exempt:** <class> — <reason>` header line** *(plans
+`2026-11-28-repo-intake-read-is-intermittent-and-step-0-47-proceeds-on-one-unknown`
+and `2026-12-09-launchers-accept-every-served-intake-exempt-class`)*.
 It lets `/implement-plan` Step 0.47 and `/vet-imp-sweep` Step 3 proceed on a
 repo whose intake reads HOLD or UNKNOWN, so it must be honest against the plan's
 content: `fixer` / `steward` / `shepherd` only for a plan that IS that drain lane's
-work, `control-repair` only for a plan that repairs the intake control itself,
+work (when any phase of a `shepherd` plan allocates a worktree, its
+reason must name every PR replaced, `supersedes <owner/repo>#<n>`, or coord's
+allocation door refuses the class; a repair on the PR's own branch is `fixer`), `control-repair` only for a plan that repairs the intake control itself,
 and `throughput` only for a plan whose phases measurably cut CI or land time on the
 held repo itself (served clause `a-throughput-repair-of-a-held-repo-is-drain-class`).
+The two newer classes have audits of their own:
+
+- **`security-grant — <id>`** (served clause
+  `a-security-grant-repair-of-a-held-repo-is-drain-class`) is honest only when all
+  three hold: the cited record `<id>` (a coord finding or memory) exists and
+  describes a GRANT, a principal keeping or gaining an authority it should not
+  hold, rather than a WITHHOLD, a latent mix-up or a hardening wish; a phase removes
+  that authority, with a test that fails on today's code; and every other phase is
+  the fix's prerequisite or the same defect's fix, never unrelated scope riding the
+  exemption. A plan that only touches a security-surface glob is not this class.
+- **`operator — decision_record/<name>`** (served clause
+  `an-operator-ruling-exempts-one-named-plan-from-the-intake-cap`) is judged by the
+  launchers' verifier, LIVE and never by eye:
+
+  ```bash
+  python3 -I <workspace-root>/qontinui-claude-config/scripts/sweep-token-budget.py intake-exempt --plan <the plan file> --stem <plan stem> --verify [--plans-repo <owner/name>]
+  ```
+
+  It reads the record under the tenant proven to own the plans repo and applies the
+  clause's five conditions as a parser reads them: the record exists in that tenant;
+  coord serves `status` `accepted`, `withdrawn` false and `pending_with` null
+  (`why=provisional` until the customer or partner confirms); frontmatter
+  `decided_by: operator`; the plan's stem as a whole token in `plan:` or
+  `decision:`; and a `source` quoting the operator's words and the question that
+  drew them (the verifier checks only that it is non-empty; this audit reads it).
+  Always pass `--stem`: for an `operator` line the verifier refuses to run without
+  it (a usage error, exit 2), since the `<edited file>`'s own name is not the plan's
+  stem. A `why=door_override` line, or one ending ` door=override`, came through a
+  test seam, not coord: unset
+  `$SWEEP_TOKEN_BUDGET_OWNER_CALL` and run it again. Pass `--plans-repo` when the file is not inside the plans
+  checkout. Print its line in §6 verbatim, the attestation with it
+  (`verified=shape_only` until coord stamps who decided a record).
+
+  Then read the record itself: `coord_get_prompt_document` (kind
+  `decision_record`, name `<name>`), with `acting_tenant` set to the tenant
+  `coord_tenants_for_repo` resolves for the plans repo. An owner that is not
+  `resolved`, or any read in this step that does not answer (a question cited only
+  by a short id no read resolves included), is UNKNOWN: keep the line and report
+  it. Judge two things in the record:
+  - **Its `source`.** It must quote the operator's own words AND the question that
+    drew them: an AskUserQuestion dialog, or a coord question the operator
+    answered. When it cites a coord question, read that question
+    (`coord_get_answer`, the same `acting_tenant`). A `status` other than
+    `answered`, or an `answered_by` that is empty or starts with one of coord's
+    machine-responder prefixes (`MACHINE_RESPONDER_PREFIXES`: `agent:`, `auto:`,
+    `policy:`, `system:`), means the operator did not answer it, so the source
+    quotes no operator answer. A source that quotes no operator answer and question
+    makes the line **Wrong**. Record a security finding
+    [policy: security-and-autonomy/security-findings-are-recorded-before-anything-else]
+    with `prompt_document:decision_record/<name>` in its `resource_keys`, then
+    withdraw the record (`coord_write_prompt_document` operation `withdraw`, a
+    one-line reason in `content`, that finding as `notification_ref`, and a
+    one-line `change_note`, which coord requires on every write), as the clause's
+    "Who may write such a record" requires: an operator record the operator did
+    not give grants an exemption nobody decided.
+  - **Its own Bounds**, against the plan's phases: every phase must fall inside
+    them.
+
+  The line is **Wrong**, and deleted, when a phase falls outside the bounds, the
+  source fails the read above, or the verifier answers `why=not_found`,
+  `not_operator` or `withdrawn`: the line then cites no live operator ruling about
+  this plan. A `why=plan_not_named` line is deleted only when the record you read
+  above names the stem in neither its `plan:` nor its `decision:`, in any form. The
+  verifier reads `plan:` as a one-line value or flow list, or as the `- item` lines
+  right below an empty `plan:`, so a record that names the stem another way (a
+  flow list over several lines, a block list a comment or blank line breaks, a
+  quoted value followed by anything but a whitespace-led `#` comment after its
+  close quote, a stem only in an inline `#`
+  comment, all read `plan_not_named`)
+  keeps the line, reported: the launcher holds the plan until the record names
+  the stem in a form the verifier reads. Any other `why=` is a state a later read can
+  change, or an UNKNOWN, so keep the line and report it: the launcher re-reads the
+  record at every launch, and an `operator_unverified` verdict holds the plan there.
+  That includes `why=tenant_mismatch` and `why=record_mismatch`. The door stages only
+  a token for the proven owner and asks for the record the line names, and coord's
+  read is tenant-scoped, so a bad line reads `not_found`; either of those two means
+  the door or coord misread
+  [policy: verification-and-evidence/unknown-must-not-render-as-a-default]. A
+  `why=client_authored` record also goes to a security finding
+  [policy: security-and-autonomy/security-findings-are-recorded-before-anything-else],
+  since an operator ruling the operator did not give grants an exemption nobody
+  decided.
+
 The exemption itself is served policy
 [policy: planning-and-scope/a-repair-of-the-intake-cap-is-drain-class]; this audit
 is what keeps it honest. A class the plan's phases do not bear out is **Wrong** — delete the line, reported
-by name in §6. A class outside those five is unparseable and already read as
-absent; delete it as **Wrong** too.
+by name in §6. A class that `intake-exempt --classes` does not print is
+unparseable and already read as absent; delete it as **Wrong** too.
+
+**Audit each phase's `Commits to:` line** *(plan
+`2026-12-07-the-intake-step-holds-a-run-that-commits-nothing-to-the-held-repo`)*.
+`/implement-plan` Step 0.47, `/implement-phase` Part 0.0 and `/vet-imp-sweep`
+Step 3 read the intake cap for the repos a run's phases declare on
+`Commits to: <owner/name>[, <owner/name>…]` or `Commits to: none — <reason>`
+(the parser is `sweep-token-budget.py intake-repos --plan <file> [--phase N]`),
+so the line must be honest against its phase
+[policy: planning-and-scope/the-intake-cap-is-read-for-the-repos-a-run-commits-to].
+**Scope:** every phase on a whole-plan vet, shipped ones included (each judged
+against what it committed to — its landed pull requests and direct pushes —
+since a whole-plan read takes the union of every phase's line); under
+`--phase N`, phase N only. **First run the parser the launchers run:**
+`sweep-token-budget.py intake-repos --plan <the plan file>` on a whole-plan vet,
+and `--phase <id>` for each phase in scope, since each answer names one bad line,
+not necessarily the first, so fix it and re-run (where the
+script is absent, check the lines by eye for the same causes, as the launchers'
+own fallback does).
+Each `basis=invalid line=<n>` is a **Wrong** line or title at line `<n>`, and
+the INTAKE-REPOS section of `sweep-token-budget.py`'s docstring says why
+the parser fails closed there. Fix each one and re-run until no run answers
+`invalid`: one line per phase, in the grammar
+(a reason names no repo, so a phase that commits to two repos
+lists both before the dash), at the phase's top level and above any heading or
+line that opens with a phase's name; every code fence closed; a heading or
+mention reworded so the line does not open with the phase
+(`## Summary of the phases`).
+`basis=no_phase` under `--phase <id>` means the parser cannot find that phase's
+title — **Wrong** too. **Titles:** give every phase a title in one of the
+template's two shapes, `### Phase <id> — <name>` (a `##`–`####` heading) or
+`**Phase <id> — <name>**`,
+its id used by no other title, under the plan's `## Phases` heading,
+and rewrite any other title even where the parser answers `declared`, since
+a phase the parser does not see can narrow the read (the RESIDUE paragraph of
+that docstring says which titles leave one, with examples). A phase whose title
+the parser cannot read gets that title rewritten, not a line alone.
+Then judge each line against the phase's own steps: a phase that commits to a
+repo — on a branch for a pull request or by a direct push, edits to plan
+documents included — names that repo; `none` admits no commit anywhere; the
+status stamps a launcher itself writes (IN PROGRESS, SHIPPED) are not the
+phase's commits. A line that names
+too few repos, or says `none` for a phase that commits, is **Wrong** — correct
+it to the stricter reading.
+Once every phase has such a title, a missing line is not a defect, since the
+launchers fail closed to the `**Repo(s):**` line; but when the phase's commits
+are clear from its steps, add it, so new plans gain the line at vet.
+A declared repo missing
+from the plan's `**Repo(s):**` line is **Missing** — add it to that line.
 
 Don't flag style preferences or hypothetical concerns — only material defects.
 
@@ -2034,6 +2169,12 @@ Use `Edit` (not `Write`) to surgically fix the plan, preserving the author's voi
   skill. Mark a criterion written before a customer contract `[assumption]`. A
   phase with no `- Requirements:` line gets one naming the REQ ids it builds, or
   `none — <reason>` when it builds none.
+- **Correct or add each phase's `Commits to:` line** (the §3 `Commits to:`
+  audit, within its scope): the stricter reading wins, a line is added only
+  where the phase's commits are clear from its steps, a declared repo
+  missing from `**Repo(s):**` is added to that line, every
+  `basis=invalid` the parser named is fixed and every phase title the §3
+  **Titles** rule does not allow is rewritten, re-running it after the edit.
 - **Write a missing `## Done when`** (the §3 Done-when Missing defect, same
   scope rule): the claim §3 check 1 proposed, placed after `## Phases` and
   before `## Risks`, in `/create-plan` §5's shape — appended probe blocks in a

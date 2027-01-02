@@ -62,6 +62,12 @@ pub(crate) mod imagegen_probe;
 /// Phase 1). Appended in [`host_capabilities`].
 pub(crate) mod android_device_probe;
 
+/// How big this machine is: the total the memory floors are a fraction of, the
+/// kernel's commit accounting, cores, and the Windows pagefile (plan
+/// `2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated`,
+/// Phase 1). Served on `/health` as `machineCapability`.
+pub(crate) mod machine_capability;
+
 /// The `cred` family's regional half: fetches coord's probe catalogue, treats it
 /// as untrusted input, and runs what may run through the family's probe machinery
 /// (plan `2026-10-09-coord-knows-which-box-holds-which-credential`, Phase 3).
@@ -112,6 +118,11 @@ pub(crate) mod host_axes;
 /// [`spawn_budget_republisher`] so it inherits that function's shared-state
 /// ownership gate, exactly like [`resource_sample`].
 pub(crate) mod computer;
+/// Top commit consumers — the per-process attribution for a machine-total
+/// commit spike (plan
+/// `2026-11-05-devops-a-host-commit-climb-to-99-7-percent-names-no-consumer-and-reads-ok-two-minutes-out`,
+/// D1). Consumed by [`resource_sample`]'s host lane; never spawns a child.
+pub(crate) mod top_consumers;
 
 /// The one door a runner report takes to `coord.device_status.details`:
 /// primary-only, a connected coord only, the paired device bearer, and never
@@ -3706,6 +3717,15 @@ fn run_cred_refresh_cycle(
 /// [`CRED_REGIONAL_PROBES_MARKER`] would attest one tenant's catalogue to all of
 /// them. It is withheld there (coord then reads every regional zero as UNKNOWN);
 /// the regional tokens themselves fold exactly as before.
+///
+/// A cycle that does not reach its final fold (a panic anywhere in it, the
+/// regional half above all, which runs after the built-in half has already
+/// refreshed `ran_at`) folds the regional half as
+/// [`cred_probe_specs::RegionalCycle::NoAnswer`] on unwind. That withdraws
+/// [`CRED_REGIONAL_PROBES_MARKER`], which would otherwise stay advertised beside
+/// a fresh `ran_at`, attesting a measurement this cycle never made, and it ages
+/// every earned regional token, which would otherwise be advertised for as long
+/// as the cycle kept panicking.
 fn run_cred_refresh_cycle_scoped(
     cache: &Mutex<CredFamilyState>,
     env: &CredProbeEnv,
@@ -3714,6 +3734,41 @@ fn run_cred_refresh_cycle_scoped(
     ttl: Duration,
     single_tenant: bool,
 ) {
+    /// Folds the regional half as unanswered when dropped while still armed.
+    struct FoldRegionalUnansweredUnlessCompleted<'a> {
+        cache: &'a Mutex<CredFamilyState>,
+        started: std::time::Instant,
+        ttl: Duration,
+        armed: bool,
+    }
+    impl Drop for FoldRegionalUnansweredUnlessCompleted<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                // A poisoned lock (the panic hit inside a fold) is still ours to
+                // correct: the marker must not outlive an unfinished cycle.
+                self.cache
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .apply_regional(
+                        &cred_probe_specs::RegionalCycle::NoAnswer,
+                        self.started,
+                        self.ttl,
+                    );
+                warn!(
+                    "host_capabilities: cred refresh cycle did not complete; \
+                     {CRED_REGIONAL_PROBES_MARKER} withdrawn, earned regional tokens folded as \
+                     unanswered"
+                );
+            }
+        }
+    }
+    let mut unfinished = FoldRegionalUnansweredUnlessCompleted {
+        cache,
+        started,
+        ttl,
+        armed: true,
+    };
+
     let verdicts = probe_cred_family(env);
     cache
         .lock()
@@ -3724,6 +3779,8 @@ fn run_cred_refresh_cycle_scoped(
     state.apply_regional(&regional, started, ttl);
     // Under the same lock, so no heartbeat reads the marker in between.
     state.regional_measured &= single_tenant;
+    // The cycle completed; `state` (declared after the guard) unlocks first.
+    unfinished.armed = false;
 }
 
 /// Whether this device is bound to exactly ONE tenant, by BOTH reads: the local
@@ -3950,9 +4007,10 @@ struct HeartbeatPayload {
     /// **Always serialized, including 0**, like `capture_preview_count`: a
     /// device that has not sampled yet reports an honest baseline rather than
     /// an omitted field, and coord's COALESCE ingest tolerates absence so an
-    /// older coord simply ignores it. A 0 here means "nothing sampled" (the
-    /// kill-switch is set, or a non-Windows box with no WebView2 process
-    /// model), never "the renderer shrank to zero".
+    /// older coord simply ignores it. A 0 here means "nothing sampled" (no
+    /// sample yet, or an OS with no sampler), never "the renderer shrank to
+    /// zero". On Linux it is the runner's WebKitGTK processes. Healing being
+    /// off does not stop the sampling.
     renderer_memory_bytes: u64,
     /// Cumulative completed self-heals — a reload or recreate the recovery
     /// ladder actually VERIFIED — since this process started. Coord-side
@@ -4765,8 +4823,8 @@ const MAX_DIRTY_FILES_REPORTED: usize = 50;
 /// This roster and `agent_worktree::dirty::RUNNER_SCAFFOLDING` cover the same
 /// artifacts for DIFFERENT questions, and they deliberately DIFFER -- do not
 /// "sync" them. `RUNNER_SCAFFOLDING` asks "may we delete this disposable
-/// worktree?"; this asks "should git stop reporting it?". `.claude` is on that
-/// roster and must NEVER be added here: it is TRACKED in real repos
+/// worktree?"; this asks "should git stop reporting it?". `.claude` itself is on
+/// neither, and must NEVER be added here: it is TRACKED in real repos
 /// (`qontinui-claude-config` carries 119 paths under it), and excluding it
 /// would hide every NEW `.claude/commands/*.md` from `git status` -- an
 /// intended commit silently going missing. Before adding any entry here,
@@ -9012,7 +9070,7 @@ mod tests {",
     //
     // `every_fleet_coord_writer_attaches_device_auth` used to live here,
     // scoped to `fleet.rs` + `bin/qontinui_profile.rs`. It has been WIDENED,
-    // not deleted: `crates/runner-repo-tests/tests/coord_auth_pin.rs` runs the same predicate
+    // not deleted: `crates/runner-repo-tests/tests/repo_lints/coord_auth_pin.rs` runs the same predicate
     // over every coord-touching file in `src-tauri/src`, so the publishers
     // below are still pinned — along with the ~24 bare coord writers that the
     // file-scoped version explicitly disclaimed covering.

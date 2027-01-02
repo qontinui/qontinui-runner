@@ -506,6 +506,38 @@
       "reason": "name-precedence rule of Claude Code's own session registry"
     },
     {
+      "file": "src-tauri/src/session/closing/anyway.rs",
+      "item": "end_the_tab",
+      "pattern": "/exit",
+      "count": 1,
+      "class": "B",
+      "reason": "log line of the close a person asked for; the typed text itself is profile.graceful_exit (exit_text_for)"
+    },
+    {
+      "file": "src-tauri/src/session/closing/anyway/tests.rs",
+      "item": "exit_typed",
+      "pattern": "/exit",
+      "count": 1,
+      "class": "K",
+      "reason": "test pane playing a Claude that leaves once its /exit is typed"
+    },
+    {
+      "file": "src-tauri/src/session/closing/closer.rs",
+      "item": "end",
+      "pattern": "/exit",
+      "count": 1,
+      "class": "B",
+      "reason": "log line of the finished-session closer; the typed text itself is profile.graceful_exit (exit_text_for)"
+    },
+    {
+      "file": "src-tauri/src/session/closing/trees/only_here_tests.rs",
+      "item": "with_sources",
+      "pattern": ".claude/",
+      "count": 3,
+      "class": "K",
+      "reason": "test fixture building Claude Code's .claude/ command and skill layout"
+    },
+    {
       "file": "src-tauri/src/session/duplicate_hosts.rs",
       "item": "pane_claude_pids",
       "pattern": "ident:is_claude",
@@ -754,6 +786,14 @@
       "reason": "the bulk resume door selects only claude-provider rows because it relaunches by claude_session_id; a non-claude row would need its CliProfile resume argv (profile_for_program) to be resumable here"
     },
     {
+      "file": "src-tauri/src/session/run_record_emitter.rs",
+      "item": "agentic_snapshot",
+      "pattern": "DEFAULT_PROVIDER",
+      "count": 1,
+      "class": "M",
+      "reason": "every agentic run is reported as claude, because AgenticRun keeps no provider; takes the provider from the launch / profile_for_program"
+    },
+    {
       "file": "src-tauri/src/session/served_residue.rs",
       "item": "<module>",
       "pattern": ".claude/",
@@ -819,9 +859,9 @@
     },
     {
       "file": "src-tauri/src/session/served_residue.rs",
-      "item": "judge_changes",
+      "item": "served_files",
       "pattern": ".claude/",
-      "count": 5,
+      "count": 1,
       "class": "K",
       "reason": "recognises the .claude/ commands, skills and agents the runner serves into a worktree; Claude Code's own layout"
     },
@@ -1042,6 +1082,14 @@
       "reason": "transcript autobind reads Claude's transcript layout, so it targets Claude-provider rows only"
     },
     {
+      "file": "src-tauri/src/session/transcript_facts.rs",
+      "item": "EXIT",
+      "pattern": "/exit",
+      "count": 1,
+      "class": "K",
+      "reason": "reads Claude Code's own transcript format: its record of a typed /exit"
+    },
+    {
       "file": "src-tauri/src/session/wind_down_executor.rs",
       "item": "<LiveCloseEffects<'_> as CloseEffects>::wind_down_one",
       "pattern": "/exit",
@@ -1064,6 +1112,38 @@
       "count": 2,
       "class": "B",
       "reason": "graceful-exit outcome pid bookkeeping; the field name predates the provider seam"
+    },
+    {
+      "file": "src-tauri/src/session/wind_down_executor.rs",
+      "item": "wind_down_once",
+      "pattern": "/exit",
+      "count": 1,
+      "class": "B",
+      "reason": "wind-down executor log of the graceful-exit behaviour; the typed text itself is profile.graceful_exit"
+    },
+    {
+      "file": "src-tauri/src/session/wind_down_executor/tests.rs",
+      "item": "candidate_proc",
+      "pattern": "lit:claude",
+      "count": 1,
+      "class": "K",
+      "reason": "test fixture: a Claude process in a fake process table"
+    },
+    {
+      "file": "src-tauri/src/session/wind_down_executor/tests.rs",
+      "item": "claude_leaves_once_exit_is_typed",
+      "pattern": "/exit",
+      "count": 1,
+      "class": "K",
+      "reason": "test pane playing a Claude that leaves once its /exit is typed"
+    },
+    {
+      "file": "src-tauri/src/session/wind_down_executor/tests.rs",
+      "item": "exited",
+      "pattern": "ident:is_claude",
+      "count": 1,
+      "class": "K",
+      "reason": "test fixture of the graceful-exit outcome's pid bookkeeping"
     },
     {
       "file": "src-tauri/src/session/wind_down_observer.rs",
@@ -1099,7 +1179,7 @@
     },
     {
       "file": "src-tauri/src/terminal/graceful_exit.rs",
-      "item": "ChildExemption::GracefulExitOutcome",
+      "item": "PaneLook::PaneLook::assemble::GracefulExitOutcome",
       "pattern": "ident:is_claude",
       "count": 7,
       "class": "B",
@@ -1107,15 +1187,31 @@
     },
     {
       "file": "src-tauri/src/terminal/graceful_exit.rs",
-      "item": "ChildExemption::drive_graceful_exit",
+      "item": "PaneLook::PaneLook::assemble::claude_anchor",
       "pattern": "ident:is_claude",
-      "count": 14,
+      "count": 1,
+      "class": "B",
+      "reason": "graceful-exit protocol pid bookkeeping (main's PaneLook census); the exit command comes from the profile (exit_text_for); widening the census to every AI CLI is tracked in coord finding ea3f023e"
+    },
+    {
+      "file": "src-tauri/src/terminal/graceful_exit.rs",
+      "item": "PaneLook::PaneLook::assemble::claude_pids",
+      "pattern": "ident:is_claude",
+      "count": 1,
+      "class": "B",
+      "reason": "graceful-exit protocol pid bookkeeping (main's PaneLook census); the exit command comes from the profile (exit_text_for); widening the census to every AI CLI is tracked in coord finding ea3f023e"
+    },
+    {
+      "file": "src-tauri/src/terminal/graceful_exit.rs",
+      "item": "PaneLook::PaneLook::assemble::drive_graceful_exit",
+      "pattern": "ident:is_claude",
+      "count": 15,
       "class": "B",
       "reason": "graceful-exit protocol pid bookkeeping; the exit command comes from the profile (exit_text_for)"
     },
     {
       "file": "src-tauri/src/terminal/graceful_exit.rs",
-      "item": "PaneLook::claude_anchor",
+      "item": "PaneLook::PaneLook::assemble::pane_claudes",
       "pattern": "ident:is_claude",
       "count": 1,
       "class": "B",
@@ -1123,7 +1219,7 @@
     },
     {
       "file": "src-tauri/src/terminal/graceful_exit.rs",
-      "item": "PaneLook::claude_pids",
+      "item": "PaneLook::PaneLook::assemble::probe_within",
       "pattern": "ident:is_claude",
       "count": 1,
       "class": "B",
@@ -1131,9 +1227,9 @@
     },
     {
       "file": "src-tauri/src/terminal/graceful_exit.rs",
-      "item": "PaneLook::probe_exempting",
+      "item": "PaneLook::PaneLook::assemble::subtree_claude_pids",
       "pattern": "ident:is_claude",
-      "count": 4,
+      "count": 1,
       "class": "B",
       "reason": "graceful-exit protocol pid bookkeeping (main's PaneLook census); the exit command comes from the profile (exit_text_for); widening the census to every AI CLI is tracked in coord finding ea3f023e"
     },
@@ -1144,30 +1240,6 @@
       "count": 2,
       "class": "K",
       "reason": "Claude Code's own session registry witness for a JS-runtime claude"
-    },
-    {
-      "file": "src-tauri/src/terminal/graceful_exit.rs",
-      "item": "probe_within",
-      "pattern": "ident:is_claude",
-      "count": 1,
-      "class": "B",
-      "reason": "graceful-exit protocol pid bookkeeping (main's PaneLook census); the exit command comes from the profile (exit_text_for); widening the census to every AI CLI is tracked in coord finding ea3f023e"
-    },
-    {
-      "file": "src-tauri/src/terminal/graceful_exit.rs",
-      "item": "subtree_claude_pids",
-      "pattern": "ident:is_claude",
-      "count": 1,
-      "class": "B",
-      "reason": "graceful-exit protocol pid bookkeeping; the exit command comes from the profile (exit_text_for)"
-    },
-    {
-      "file": "src-tauri/src/terminal/graceful_exit.rs",
-      "item": "top_claude_children",
-      "pattern": "ident:is_claude",
-      "count": 2,
-      "class": "B",
-      "reason": "graceful-exit protocol pid bookkeeping; the exit command comes from the profile (exit_text_for)"
     },
     {
       "file": "src-tauri/src/terminal/holder_census.rs",
@@ -1288,14 +1360,6 @@
       "count": 1,
       "class": "K",
       "reason": "the ambient Claude Code config home, whose transcripts the Claude reader walks"
-    },
-    {
-      "file": "src/components/terminal/CloseAllFinishedDialog.tsx",
-      "item": "CloseAllFinishedDialog",
-      "pattern": "/exit",
-      "count": 1,
-      "class": "M",
-      "reason": "UI copy naming the graceful exit command; profile.graceful_exit"
     },
     {
       "file": "src/components/terminal/FleetSessionPicker.tsx",
@@ -1419,14 +1483,6 @@
     },
     {
       "file": "src/components/terminal/remoteSessionEndView.ts",
-      "item": "closeAllFinishedTitle",
-      "pattern": "/exit",
-      "count": 1,
-      "class": "M",
-      "reason": "UI copy naming the graceful exit command; profile.graceful_exit"
-    },
-    {
-      "file": "src/components/terminal/remoteSessionEndView.ts",
       "item": "viaSentence",
       "pattern": "/exit",
       "count": 1,
@@ -1488,6 +1544,22 @@
       "count": 1,
       "class": "K",
       "reason": "account label of a Claude config dir"
+    },
+    {
+      "file": "src/components/terminal/sessionReopen.ts",
+      "item": "RESUME_LINE",
+      "pattern": "--resume",
+      "count": 1,
+      "class": "M",
+      "reason": "reads back the resume line the runner rendered for a Claude session; profile.resume argv"
+    },
+    {
+      "file": "src/components/terminal/sessionReopen.ts",
+      "item": "RESUME_LINE",
+      "pattern": "CLAUDE_CONFIG_DIR",
+      "count": 1,
+      "class": "M",
+      "reason": "reads back the resume line the runner rendered for a Claude session; profile config-dir variable"
     },
     {
       "file": "src/components/terminal/sessionStateDetector.ts",

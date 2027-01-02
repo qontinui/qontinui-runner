@@ -1,9 +1,170 @@
 set -euo pipefail
+if ! [[ "${HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+echo "::error::The triggering run names no commit sha; nothing can be judged."
+exit 1
+fi
+CHECK="Guard gating workflows from self-edits"
+CHECK_ID=""
+for attempt in 1 2 3; do
+if CHECK_ID="$(gh api -X POST "repos/${REPO}/check-runs" \
+-f name="${CHECK}" \
+-f head_sha="${HEAD_SHA}" -f status=in_progress -f external_id="ci-integrity running" \
+-f details_url="${RUN_URL}" --jq '.id')" && [[ "${CHECK_ID}" =~ ^[0-9]+$ ]]; then
+break
+fi
+CHECK_ID=""
+sleep "$((attempt * 5))"
+done
+if [ -z "${CHECK_ID}" ]; then
+echo "::error::Could not create the check run on ${HEAD_SHA}."
+OLD="$(gh api --paginate -X GET "repos/${REPO}/commits/${HEAD_SHA}/check-runs" \
+-f check_name="${CHECK}" -f filter=all --jq '.check_runs[].id')" \
+|| echo "::error::Earlier checks could not be listed; an out-of-date green may still stand."
+for id in ${OLD}; do
+gh api -X PATCH "repos/${REPO}/check-runs/${id}" -f status=completed \
+-f conclusion=failure -f "output[title]=Superseded: a newer judgement could not be posted" \
+-f "output[summary]=See ${RUN_URL}" > /dev/null \
+|| echo "::error::The earlier check ${id} still stands and is out of date."
+done
+exit 1
+fi
+VERDICT=""
+PR_NUMBER="?"; BASE_REF="?"
+GUARD_LOG="${RUNNER_TEMP}/guard.log"
+exec 3>&1 > "${GUARD_LOG}" 2>&1
+finish() {
+local rc=$? conclusion=failure title='Undeclared or unverifiable gating change' attempt summary
+trap - EXIT
+set +e
+exec 1>&3 2>&1
+cat "${GUARD_LOG}"
+if [ "${rc}" -eq 0 ] && [ "${VERDICT}" = pass ]; then
+conclusion=success
+title='CI integrity intact'
+fi
+summary="$(tail -n 200 "${GUARD_LOG}" | tail -c 30000 | sed 's/^/    /')"
+for attempt in 1 2 3; do
+if gh api -X PATCH "repos/${REPO}/check-runs/${CHECK_ID}" \
+-f name="${CHECK}" -f status=completed -f conclusion="${conclusion}" \
+-f external_id="ci-integrity pr=${PR_NUMBER} base=${BASE_REF}" \
+-f "output[title]=${title}" -f "output[summary]=${summary}" > /dev/null; then
+echo "Published '${conclusion}' for PR ${PR_NUMBER} into ${BASE_REF} on ${HEAD_SHA}."
+exit 0
+fi
+sleep "$((attempt * 5))"
+done
+echo "::error::Could not publish '${conclusion}'; the check on ${HEAD_SHA} stays in_progress."
+exit 1
+}
+trap finish EXIT
+if ! [[ "${HEAD_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+echo "::error::The head repository is gone or has no readable name; the PR cannot be found."
+exit 1
+fi
+PRS=""
+for attempt in 1 2 3; do
+LISTED="$(gh api --paginate "repos/${REPO}/commits/${HEAD_SHA}/pulls" \
+--jq '.[] | select(.base.repo.full_name == env.REPO) | .number')"
+if [ "${HEAD_REPO}" != "${REPO}" ]; then
+LISTED="${LISTED} $(gh api --paginate "repos/${HEAD_REPO}/commits/${HEAD_SHA}/pulls" \
+--jq '.[] | select(.base.repo.full_name == env.REPO) | .number')"
+fi
+SEEN=" "; OPEN_PRS=""; CLOSED_PRS=""
+for n in ${LISTED}; do
+if ! [[ "${n}" =~ ^[0-9]+$ ]]; then
+echo "::error::Not a pull request number: refusing to guess."
+exit 1
+fi
+case "${SEEN}" in *" ${n} "*) continue ;; esac
+SEEN="${SEEN}${n} "
+ROW="$(gh api "repos/${REPO}/pulls/${n}" --jq '[.head.sha, .base.sha, .state, .base.ref] | join(" ")')"
+read -r row_head row_base row_state row_ref <<< "${ROW}"
+[ "${row_head}" = "${HEAD_SHA}" ] || continue
+if [ "${row_state}" = open ]; then
+OPEN_PRS="${OPEN_PRS}${n} ${row_base} ${row_ref}"$'\n'
+else
+CLOSED_PRS="${CLOSED_PRS}${n} ${row_base} ${row_ref}"$'\n'
+fi
+done
+PRS="${OPEN_PRS:-${CLOSED_PRS}}"
+[ -z "${PRS}" ] || break
+sleep "$((attempt * 10))"
+done
+if [ "$(grep -c . <<< "${PRS}" || true)" -ne 1 ]; then
+echo "::error::Need exactly one pull request whose head is ${HEAD_SHA}; found:"
+printf '%s\n' "${PRS:-  none}"
+echo "None: the PR has moved on, and its new head gets its own check."
+echo "Several: close all but one and then edit the body of the one that stays"
+echo "(closing starts no judge), or push a different commit to one of them."
+exit 1
+fi
+read -r PR_NUMBER BASE_SHA BASE_REF <<< "${PRS}"
+if ! [[ "${BASE_SHA}" =~ ^[0-9a-f]{40}$ ]] || [ -z "${BASE_REF}" ] || [ -z "${DEFAULT_BRANCH}" ]; then
+echo "::error::Could not read the base of PR ${PR_NUMBER}."
+exit 1
+fi
+PLAIN="${CHECK}"
+if [ "${BASE_REF}" != "${DEFAULT_BRANCH}" ]; then
+CHECK="${CHECK} (stacked)"
+fi
+settle() {
+local id="$1" name="$2" conclusion="$3"
+gh api -X PATCH "repos/${REPO}/check-runs/${id}" -f name="${name}" \
+-f status=completed -f conclusion="${conclusion}" \
+-f "output[title]=Replaced by a newer judgement" -f "output[summary]=See ${RUN_URL}" > /dev/null \
+|| { echo "The earlier check ${id} could not be settled."; return 1; }
+}
+EARLIER="$(gh api --paginate -X GET "repos/${REPO}/commits/${HEAD_SHA}/check-runs" \
+-f filter=all -f per_page=100 \
+--jq '.check_runs[] | select((.external_id // "") | startswith("ci-integrity ")) | [.id, .conclusion // "none", .name] | @tsv')"
+if [ "${CHECK}" != "${PLAIN}" ]; then
+while IFS=$'\t' read -r id was name; do
+if [ "${name}|${was}" = "${PLAIN}|success" ]; then
+settle "${id}" "${CHECK}" failure || exit 1
+fi
+done <<< "${EARLIER}"
+fi
+while IFS=$'\t' read -r id was name; do
+[ -n "${id}" ] && [ "${id}" != "${CHECK_ID}" ] || continue
+case "${CHECK}|${name}|${was}" in
+"${PLAIN}|${PLAIN} (stacked)|neutral") ;;
+"${PLAIN}|${PLAIN} (stacked)|"*)       settle "${id}" "${name}" neutral || true ;;
+*"|${PLAIN}|success")                  ;;
+"${CHECK}|${CHECK}|none")              settle "${id}" "${CHECK}" failure || true ;;
+"${PLAIN} (stacked)|${PLAIN}|"*)       settle "${id}" "${CHECK}" failure || true ;;
+esac
+done <<< "${EARLIER}"
+base_changes() {
+gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/timeline" \
+--jq '[.[] | select(.event == "base_ref_changed" or .event == "automatic_base_change_succeeded")] | length' \
+| awk '{ n += $1 } END { print n + 0 }'
+}
+BASE_CHANGES="$(base_changes)"
+echo "Judging PR ${PR_NUMBER} into ${BASE_REF} at ${HEAD_SHA}"
+pass() {
+local now changes
+changes="$(base_changes)"
+now="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '[.head.sha, .base.ref] | join(" ")')"
+if [ "${now}" != "${HEAD_SHA} ${BASE_REF}" ] || [ "${changes}" != "${BASE_CHANGES}" ]; then
+echo "::error::The PR's head or base moved while it was judged; that event starts its own judge."
+exit 1
+fi
+VERDICT=pass
+exit 0
+}
 read -r -d '' NON_GATING <<'NONGATING' || true
 CHANGED="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" \
 --jq '.[] | .filename, (.previous_filename // empty)')"
 DECLARED_COUNT="$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq '.changed_files')"
-SEEN_COUNT="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" --jq '.[].filename' | wc -l)"
+SEEN_COUNT="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" --jq 'length' \
+| awk '{ n += $1 } END { print n + 0 }')"
+ODD_NAMES="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files" \
+--jq '.[] | .filename, (.previous_filename // empty) | select(test("[[:cntrl:]]")) | @json')"
+if [ -n "${ODD_NAMES}" ]; then
+echo "::error::A changed file's name contains a control character, so the list below"
+echo "cannot be read line by line. Rename it."
+exit 1
+fi
 case "${DECLARED_COUNT}" in "" | *[!0-9]*) BAD=1 ;; *) BAD=0 ;; esac
 case "${SEEN_COUNT}"     in "" | *[!0-9]*) BAD=1 ;; esac
 if [ "${BAD}" -ne 0 ]; then
@@ -35,7 +196,7 @@ HIT_PATHS="${HIT_PATHS}${f}"$'\n'
 done <<< "${CHANGED}"
 if [ -z "${HIT_PATHS}" ]; then
 echo "No gating workflow modified — CI integrity intact."
-exit 0
+pass
 fi
 echo "Gating file(s) touched by this PR:"
 printf '%s' "${HIT_PATHS}" | sed 's/^/  - /'
@@ -108,8 +269,8 @@ if [ -z "${DECLARED}" ]; then
 echo "::error::This PR changes gating workflow(s) without declaring it:"
 printf '%s' "${HIT_PATHS}" | sed 's/^/  - /'
 echo ""
-echo "Declare it, then RE-RUN this job — applying a label does not"
-echo "re-trigger this workflow on its own:"
+echo "Declare it; applying the label or editing the PR body starts a new"
+echo "judge by itself:"
 if [ -n "${FINDINGS}" ]; then
 echo "  gh pr edit ${PR_NUMBER} --add-label 'ci:gate-change=alters-a-gate'"
 echo ""
@@ -162,7 +323,7 @@ echo "and add exactly these line(s) to the PR body:"
 printf '%s' "${MISSING}"
 echo ""
 fi
-echo "Then re-run this job. No operator is involved."
+echo "Either edit starts a new judge by itself. No operator is involved."
 exit 1
 fi
 fi
@@ -186,7 +347,15 @@ echo "No existing gate surface was altered — this change is purely additive."
 fi
 } > "${RUNNER_TEMP}/notice.md"
 cat "${RUNNER_TEMP}/notice.md" >> "${GITHUB_STEP_SUMMARY}"
+NOTICE_SHA="$(sha256sum < "${RUNNER_TEMP}/notice.md")"
+MARKER="<!-- ci-integrity ${NOTICE_SHA%% *} -->"
+POSTED="$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+--jq '.[] | select(.user.login == "github-actions[bot]") | .body')"
+if ! grep -qxF -- "${MARKER}" <<< "${POSTED}"; then
+printf '\n%s\n' "${MARKER}" >> "${RUNNER_TEMP}/notice.md"
 gh pr comment "${PR_NUMBER}" --repo "${REPO}" --body-file "${RUNNER_TEMP}/notice.md"
+fi
 echo ""
 echo "Gating change declared, verified and recorded — CI integrity intact."
-PY body sha256 652a615f92617c3252406db51d30b4dfaaf62096d4a4458021ae9b1ee89748cf
+pass
+PY body sha256 ff60dd418919de7ab64a3f5bf05bc8a465358c42e1f692b1acbe1efcd2a2b275

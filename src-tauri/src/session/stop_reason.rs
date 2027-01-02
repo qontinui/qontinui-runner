@@ -10,10 +10,10 @@
 //! inferred from process state, logs or coord. Three recorded axes decide the
 //! answer, in this precedence:
 //!
-//! 1. **`wind_down_outcome`** — the wind-down executor asked a FINISHED
-//!    session to `/exit`, on one of two arms recorded in `wind_down_arm`: the
-//!    DRAIN arm ([`WIND_DOWN_ARM_DRAIN`], and every outcome recorded before
-//!    the arm field existed) or the `finished_close` arm
+//! 1. **`wind_down_outcome`** — the runner asked a FINISHED session to
+//!    `/exit`, and `wind_down_arm` says why: the computer is drained
+//!    ([`WIND_DOWN_ARM_DRAIN`], and every outcome recorded before the arm field
+//!    existed), or the closer of finished sessions found that nothing holds it
 //!    ([`WIND_DOWN_ARM_FINISHED_CLOSE`]). The three outcomes in which the agent
 //!    left ([`WIND_DOWN_CLOSED`], [`WIND_DOWN_CLOSE_REFUSED`],
 //!    [`WIND_DOWN_CLOSE_UNKNOWN`]) are the stop, whatever `close_reason` the
@@ -98,8 +98,8 @@ pub enum StopCode {
     Finished,
     /// A drained runner asked this finished session to exit, and it did.
     WoundDown,
-    /// The `finished_close` arm closed this finished, idle session's window —
-    /// no drain involved.
+    /// The closer of finished sessions closed this session's tab — no drain
+    /// involved.
     ClosedAfterFinishing,
     /// [`CLOSE_REASON_EXPLICIT`] — the operator closed the tab.
     ClosedByOperator,
@@ -534,6 +534,8 @@ mod tests {
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
             pane_native_terminal: None,
+            spawn: None,
+            run: Default::default(),
             gate_dispatched_at: None,
             lane: crate::session::session_lifecycle_store::SessionLane::Pty,
         }
@@ -921,8 +923,9 @@ mod tests {
 
     /// The arm decides which code a wind-down stop reads as: the drain arm
     /// (and an outcome recorded before the arm field existed) is
-    /// `wound_down`, the `finished_close` arm is `closed_after_finishing`, and
-    /// an arm this version does not name is `unknown` with the raw value.
+    /// `wound_down`, the closer of finished sessions is
+    /// `closed_after_finishing`, and an arm this version does not name is
+    /// `unknown` with the raw value.
     #[test]
     fn the_wind_down_arm_decides_the_code() {
         for (arm, code) in [
@@ -1553,6 +1556,23 @@ mod tests {
                 "teardown_unbound_worker",
                 "CLOSE_REASON_WORKER_BIND_FAILED",
             ),
+            // Set on a detached clone that only becomes a coord run-end event,
+            // like the run-ledger entries in FORWARDERS below.
+            (
+                "session/run_record_emitter.rs",
+                "end_evicted_run",
+                "CLOSE_REASON_POLL_DEAD",
+            ),
+            (
+                "session/closing/anyway.rs",
+                "write_on_purpose",
+                "CLOSE_REASON_EXPLICIT",
+            ),
+            (
+                "session/session_lifecycle_store.rs",
+                "SessionLifecycleStore::closed_on_purpose",
+                "CLOSE_REASON_EXPLICIT",
+            ),
             (
                 "session/session_lifecycle_store.rs",
                 "SessionLifecycleStore::open_locked",
@@ -1674,6 +1694,44 @@ mod tests {
                 "session/past_sessions.rs",
                 "build_enriched",
                 "close_reason",
+                1,
+            ),
+            // Run ledger (plan 2026-10-23-session-duration-by-work-type-and-
+            // per-device-session-load, Phase 4). None of these writes reaches a
+            // registry record `stop_reason` reads: each sets the reason on a
+            // DETACHED clone of a record (`ended`, never stored — it is only
+            // turned into a coord `session_runs` end event), on the agentic
+            // ledger's own `AgenticRun` (not a `TerminalSessionRecord`), or on
+            // a `RunSnapshot` view that copies a stored record's reason. Coord
+            // maps the raw value and keeps an unmapped one under `other`.
+            (
+                "session/run_record_emitter.rs",
+                "AgenticRunLedger::close_run",
+                "AGENTIC_CLOSE_REASON",
+                1,
+            ),
+            (
+                "session/run_record_emitter.rs",
+                "RunSnapshot::from_record",
+                "<expr>",
+                1,
+            ),
+            (
+                "session/run_record_emitter.rs",
+                "boot_restore_boundary",
+                "RUNNER_STOPPED_CLOSE_REASON",
+                1,
+            ),
+            (
+                "session/run_record_emitter.rs",
+                "close_previous_process_run",
+                "RUNNER_STOPPED_CLOSE_REASON",
+                1,
+            ),
+            (
+                "session/session_lifecycle_store.rs",
+                "SessionLifecycleStore::prune",
+                "PRUNED_STALE_OPEN_CLOSE_REASON",
                 1,
             ),
         ];

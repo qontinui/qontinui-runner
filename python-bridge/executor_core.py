@@ -19,6 +19,8 @@ import tempfile
 import traceback
 from typing import Any
 
+from step_failure import error_text, plain
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -76,6 +78,11 @@ class ExecutorCore:
         self.action_executor = None
         self.state_executor = None
 
+        # Why the last configuration could not be loaded, and why the library's action
+        # executor did not start for the one that was
+        self.load_error: str | None = None
+        self.action_executor_error: str | None = None
+
         # Debug settings
         self.debug_settings = {"enable_image_debug": False, "top_matches_count": 5}
 
@@ -93,6 +100,7 @@ class ExecutorCore:
         Returns:
             True if configuration loaded successfully, False otherwise
         """
+        self.load_error = None
         try:
             self.emit_log("info", f"Loading configuration from: {config_path}")
 
@@ -105,6 +113,7 @@ class ExecutorCore:
                     "warning",
                     "Qontinui library not available - config loaded but execution will not work",
                 )
+                self.action_executor_error = "The qontinui library is not available."
                 return True
 
             # Create temp directory for images
@@ -152,6 +161,7 @@ class ExecutorCore:
         except Exception as e:
             from event_manager import EventType
 
+            self.load_error = plain(error_text(e))
             self.emit_event(
                 EventType.ERROR,
                 {
@@ -398,11 +408,25 @@ class ExecutorCore:
                 )
 
         except Exception as e:
-            self.emit_log("warning", f"Failed to initialize navigation: {e}")
+            # The load still succeeds: workflows run without navigation, so a
+            # configuration that never navigates must keep loading.
+            # NavigationConfigurationError lists every problem in ``.errors``;
+            # read it by attribute so an older library without the class works.
+            errors = getattr(e, "errors", None)
+            detail = (
+                "".join(f"\n  - {item}" for item in errors)
+                if isinstance(errors, list) and errors
+                else f" {e}"
+            )
+            self.emit_log(
+                "error",
+                f"Failed to initialize navigation; navigation is unavailable:{detail}",
+            )
             self.emit_log("debug", f"Traceback: {traceback.format_exc()}")
 
     def _initialize_executors(self):
         """Initialize StateExecutor and ActionExecutor."""
+        self.action_executor_error = None
         try:
             # Parse JSON config into QontinuiConfig object
             config_parser = ConfigParser()
@@ -430,6 +454,7 @@ class ExecutorCore:
 
         except Exception as e:
             self.emit_log("error", f"Failed to initialize StateExecutor: {e}")
+            self.action_executor_error = plain(error_text(e))
             self.emit_log("debug", f"Traceback: {traceback.format_exc()}")
             self.action_executor = None
             self.state_executor = None

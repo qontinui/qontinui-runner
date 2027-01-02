@@ -19,6 +19,8 @@
 //! Wire shapes:
 //! - `GET` → `ApiResponse<SessionOrgSnapshot>`; `data.status` is `"unknown"`
 //!   (with `reason` / `preservedAt`, `org: null`) when the file was unreadable.
+//!   `?closed=<n>` asks for the newest `n` closed sessions instead of the few
+//!   every answer carries.
 //! - `POST` body `{"ops": [{"op": "createGroup", "title": "…", …}, …]}` →
 //!   `ApiResponse<SessionOrgApplyResponse>` with one result per op. A refused
 //!   op is a per-op `ok: false`, not an HTTP error; a 500 means the batch
@@ -26,7 +28,11 @@
 
 use std::sync::Arc;
 
-use axum::{extract::State, http::StatusCode, response::Json};
+use axum::{
+    extract::{Query, State},
+    http::StatusCode,
+    response::Json,
+};
 use serde::Deserialize;
 use tauri::Manager;
 
@@ -37,6 +43,13 @@ use crate::session::session_org_store::{
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 type HandlerError = (StatusCode, Json<ApiResponse<()>>);
+
+/// `GET /terminal/session-org` query.
+#[derive(Debug, Deserialize)]
+pub struct ReadRequest {
+    /// How many of the closed sessions to answer, the newest first.
+    pub closed: Option<usize>,
+}
 
 /// `POST /terminal/session-org` body.
 #[derive(Debug, Deserialize)]
@@ -87,11 +100,12 @@ fn store(state: &ApiState) -> Result<Arc<SessionOrgStore>, Box<HandlerError>> {
 /// `GET /terminal/session-org`.
 pub async fn get_session_org_handler(
     State(state): State<Arc<ApiState>>,
+    Query(asked): Query<ReadRequest>,
 ) -> Result<Json<ApiResponse<SessionOrgSnapshot>>, HandlerError> {
     let store = store(&state).map_err(|e| *e)?;
     // `snapshot` takes the store's std mutex, which an apply holds through its
     // fsync — wait for it off the async workers, as the POST does.
-    let snapshot = spawn_blocking_tracked(move || store.snapshot())
+    let snapshot = spawn_blocking_tracked(move || store.snapshot(asked.closed))
         .await
         .map_err(|e| internal_error(format!("session org read task failed: {e}")))?;
     Ok(Json(ApiResponse::success(snapshot)))

@@ -827,7 +827,7 @@ fn is_session_uuid_dir(path: &Path) -> bool {
 
 /// Re-verify dirtiness at execution time (defense in depth — the pull may
 /// be stale). Reclaim-scoped: `git status --porcelain` MINUS the runner's own
-/// untracked scaffolding, via [`super::dirty::porcelain_is_dirty`] — the same
+/// untracked scaffolding, via [`super::dirty::verdict_of_porcelain`] — the same
 /// predicate the census reports with, so the two can never disagree and
 /// strand a worktree as "clean per coord, dirty per the runner" forever.
 ///
@@ -2051,7 +2051,7 @@ fn empty_session_min_age_secs() -> u64 {
 ///     prune can never see them. 10 such husks were on the operator's box
 ///     2026-08-03 against 20 populated dirs.
 ///  2. **Allocated, never populated** — [`super::allocate_and_materialize_with_claim`] creates
-///     `<session-uuid>/` *before* the locality fetch and `git worktree add`,
+///     `<session-uuid>/` *before* the parent-commit fetch and `git worktree add`,
 ///     so a failure in either leaves the empty parent behind. 494 of these
 ///     were measured 2026-07-27 against a 6,666-dir root; no removal path is
 ///     ever invoked for them at all.

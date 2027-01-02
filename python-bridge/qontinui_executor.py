@@ -26,6 +26,8 @@ import tempfile
 import threading
 import time
 import traceback
+import uuid
+from concurrent.futures import Future
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -75,9 +77,17 @@ from event_manager import EventManager, EventType  # noqa: E402
 from event_translator import EventTranslator  # noqa: E402
 from execution_tree import ExecutionNode, ExecutionTree  # noqa: E402
 from executor_core import ExecutorCore  # noqa: E402
+from run_outcome import (  # noqa: E402
+    DEFAULT_LIMIT_SECONDS,
+    Run,
+    belonging_to,
+    current_run,
+    outside_any_run,
+)
 from services.ui_bridge_explorer_service import (  # noqa: E402  (lightweight, no ML stack)
     UIBridgeExplorerService,
 )
+from step_failure import current_step, error_text, plain  # noqa: E402
 from training_export import TrainingExportCoordinator  # noqa: E402
 
 # isort: split
@@ -196,7 +206,16 @@ class QontinuiExecutor(
     def __init__(self) -> None:
         """Initialize executor and all modules."""
         self.config: Any = None
-        self.is_running = False
+        self._run_lock = threading.RLock()
+        # The run that is on, from the accepted start to its announced end
+        self._run: Run | None = None
+        # The run that was started last; its last step may outlive its end
+        self._last_run: Run | None = None
+        self._navigating = False
+        self._start_refusal: str | None = None
+        self._load_error: str | None = None
+        # What the step in progress gets to return in after a stop or the limit
+        self.stop_grace_seconds = 10.0
         self._is_paused = False
         self._pause_event = threading.Event()
         self._pause_event.set()  # Start in unpaused state (event is set = not waiting)
@@ -369,6 +388,10 @@ class QontinuiExecutor(
 
     def _emit_event_wrapper(self, event_type: str, data: dict[str, Any]):
         """Wrapper for EventTranslator to emit events."""
+        step = current_step()
+        if step is not None and event_type == "image_recognition":
+            image = data.get("template_name") or data.get("image_path")
+            step.note_look(Path(str(image or "")).name, bool(data.get("found")))
         self.event_manager.emit_event_wrapper(event_type, data)
 
     def _get_current_hierarchy(self) -> dict[str, Any]:
@@ -573,6 +596,7 @@ class QontinuiExecutor(
             QONTINUI_AVAILABLE,
         )
 
+        self._load_error = None
         success = self.executor_core.load_configuration(config_path)
 
         logger.debug(
@@ -581,6 +605,11 @@ class QontinuiExecutor(
             self.executor_core.action_executor,
             self.executor_core.state_executor,
         )
+
+        if success and GUIAutomation is None:
+            self._load_error = "The bridge's automation services could not be imported."
+            self.event_manager.emit_log("error", self._load_error)
+            return False
 
         if success:
             # Store reference to config
@@ -601,6 +630,8 @@ class QontinuiExecutor(
                 images=self.executor_core.images,
                 get_image_name_fn=self._get_image_name,
                 get_action_definition_fn=get_action_definition,
+                emit_named_event_fn=self.event_manager.emit_named_event,
+                no_action_executor_reason=self.executor_core.action_executor_error,
             )
             # Set pause event for synchronization
             self.gui_automation.set_pause_event(self._pause_event)
@@ -694,17 +725,14 @@ class QontinuiExecutor(
         Returns:
             Dict with 'success' key
         """
-        import asyncio
-
         if not self.gui_automation:
             return {"success": False, "error": "GUI automation not initialized"}
 
         try:
-            # Run async workflow in sync context
-            loop = self._get_or_create_async_loop()
-            future = asyncio.run_coroutine_threadsafe(
-                self.gui_automation.execute_workflow(workflow_id, transition_context),
-                loop,
+            # Run async workflow in sync context. A thread that the library started on its
+            # own does not say which run it belongs to; it can only be the one that is on.
+            future = self._run_on_loop(
+                current_run(default=self._run), workflow_id, transition_context
             )
             success = future.result(timeout=600)  # 10 minute timeout for workflows
             return {"success": success}
@@ -719,6 +747,9 @@ class QontinuiExecutor(
         monitor_offset_x: int | None = None,
         monitor_offset_y: int | None = None,
         initial_state_ids: list[str] | None = None,
+        run_number: str | None = None,
+        run_type: str | None = None,
+        max_duration_seconds: float | None = None,
     ) -> bool:
         """Start workflow execution in background thread.
 
@@ -728,22 +759,20 @@ class QontinuiExecutor(
             monitor_offset_x: DEPRECATED - X offset (ignored, library looks up internally)
             monitor_offset_y: DEPRECATED - Y offset (ignored, library looks up internally)
             initial_state_ids: Resolved initial active states from runner (overrides workflow config)
+            run_number: The number every event of the run carries (None = a new one)
+            run_type: What kind of run the caller wants it to be, passed on as it is
+            max_duration_seconds: Limit of the run, pauses included (None = 10 minutes)
+
+        Returns:
+            True if the run was started. If not, ``_start_refusal`` says why.
         """
-        # Store initial_state_ids for use in _run_workflow and event emission
-        self._initial_state_ids = initial_state_ids
         self.event_manager.emit_log(
             "info",
             f"[PYTHON_EXECUTOR] start_execution called: workflow_id={workflow_id}, monitor={monitor}",
         )
 
-        if self.is_running:
-            self.event_manager.emit_log("warning", "Execution already in progress")
-            return False
-
-        if not self.gui_automation:
-            self.event_manager.emit_log(
-                "error", "GUI automation not initialized - load config first"
-            )
+        run = self._claim_run(workflow_id, run_number, max_duration_seconds, initial_state_ids)
+        if run is None:
             return False
 
         # Store monitor selection for use in actions
@@ -781,158 +810,273 @@ class QontinuiExecutor(
                         "warning", f"Failed to set monitor in FrameworkSettings: {e}"
                     )
 
-        self.is_running = True
-        self.gui_automation.set_running(True)
-
         # Start input capture for coordinate validation if enabled
         if self.capture_input_for_validation:
             capture_session_id = f"exec-{workflow_id}-{int(time.time())}"
             self._start_input_capture_for_execution(capture_session_id)
 
-        # Start execution in background thread
-        thread = threading.Thread(target=self._run_workflow, args=(workflow_id,), daemon=True)
-        thread.start()
+        try:
+            self._announce_start(run, run_type)
 
-        self.event_manager.emit_event(
-            EventType.EXECUTION_STARTED,
-            {
-                "workflow_id": workflow_id,
-                "timestamp": time.time(),
-                "initial_state_ids": self._initial_state_ids or [],
-            },
-        )
+            # Start execution in background thread
+            thread = threading.Thread(target=self._run_workflow, args=(run,), daemon=True)
+            thread.start()
+        except Exception as e:
+            run.work_done(succeeded=False, problem=plain(error_text(e)))
+            self._end_run(run)
 
         return True
 
-    def _run_workflow(self, workflow_id: str):
-        """Run workflow in background thread."""
+    @property
+    def is_running(self) -> bool:
+        """A run is on until its end is announced; a navigation until it returns."""
+        return self._run is not None or self._navigating
+
+    def _refusal(self, max_duration_seconds: Any) -> str | None:
+        """Why no run can start now."""
+        if self._run is not None:
+            return "The previous run is still ending." if self._run.over else "A run is already on."
+        if self._navigating:
+            return "A navigation is still on."
+        if self._last_run is not None and not self._last_run.returned:
+            return "The last step of the previous run has not returned yet."
+        if not self.gui_automation:
+            return self._nothing_loaded()
+        if max_duration_seconds is not None and not (
+            isinstance(max_duration_seconds, int | float)
+            and not isinstance(max_duration_seconds, bool)
+            and 0 < max_duration_seconds <= threading.TIMEOUT_MAX
+        ):
+            most = int(threading.TIMEOUT_MAX)
+            return f"max_duration_seconds must be a positive number of seconds, at most {most}."
+        return None
+
+    def _nothing_loaded(self) -> str:
+        why = self._load_error or self.executor_core.load_error
+        if why:
+            return f"No configuration is loaded. The last one could not be loaded: {why}"
+        return "No configuration is loaded."
+
+    def _claim_run(
+        self,
+        workflow_id: str,
+        run_number: str | None,
+        max_duration_seconds: float | None,
+        initial_state_ids: list[str] | None,
+    ) -> Run | None:
+        """Make the new run the one that is on, or say in ``_start_refusal`` why not."""
+        with self._run_lock:
+            self._start_refusal = self._refusal(max_duration_seconds)
+            if self._start_refusal:
+                self.event_manager.emit_log("warning", f"Start refused: {self._start_refusal}")
+                return None
+            self._run = self._last_run = Run(
+                number=str(run_number or uuid.uuid4()),
+                workflow_id=workflow_id,
+                limit_seconds=(
+                    DEFAULT_LIMIT_SECONDS if max_duration_seconds is None else max_duration_seconds
+                ),
+                initial_state_ids=initial_state_ids,
+            )
+            return self._run
+
+    def _announce_start(self, run: Run, run_type: str | None) -> None:
+        """Tell the runner about the run, before anything of it can happen."""
+        config = self.config if isinstance(self.config, dict) else {}
+        data = {
+            "run_number": run.number,
+            "workflow_id": run.workflow_id,
+            "workflow_name": self.gui_automation.workflow_name(run.workflow_id),
+            "project_id": (config.get("metadata") or {}).get("projectId"),
+            "execution_mode": self.executor_core.mock_mode,
+            "states_total": len(config.get("states") or []),
+            "transitions_total": len(config.get("transitions") or []),
+            "max_duration_seconds": run.limit_seconds,
+            "started_at": run.started_at,
+            "timestamp": time.time(),
+            "initial_state_ids": run.initial_state_ids or [],
+        }
+        if run_type:
+            data["run_type"] = run_type
+        self.event_manager.run = run
+        self.event_manager.emit_event(EventType.EXECUTION_STARTED, data)
+
+    def _run_workflow(self, run: Run) -> None:
+        """Have the run carried out, and announce its end. Nothing else announces one."""
+        run.begin_work()
         try:
-            self.event_manager.emit_log("info", f"Starting workflow execution: {workflow_id}")
+            threading.Thread(target=self._carry_out, args=(run,), daemon=True).start()
+        except Exception as e:
+            run.work_done(succeeded=False, problem=plain(error_text(e)))
+            run.end_work()
 
-            # Reset navigation state
-            if self.gui_automation:
-                self.gui_automation.reset_navigation_state()
+        run.wait_over()
+        with self._run_lock:
+            # A paused run waits for this before it looks whether it may go on.
+            self._clear_pause()
+        # The library blocks while it carries a step out and cannot be interrupted.
+        run.wait_returned(self.stop_grace_seconds)
+        self._end_run(run)
 
-            # Workflow config, for the initial-state fallback below
-            workflow = self.executor_core.workflows.get(workflow_id) if self.executor_core else None
-
-            # Initialize state executor with initial states
-            # Priority: resolved from runner (self._initial_state_ids) > workflow config
-            if self.executor_core and self.executor_core.state_executor:
-                # Use runner-resolved initial states if available
-                initial_state_ids = self._initial_state_ids
-                if not initial_state_ids and workflow:
-                    # Fall back to extracting from workflow config
-                    if isinstance(workflow, dict):
-                        initial_state_ids = workflow.get("initialStateIds")
-                    elif hasattr(workflow, "initial_state_ids"):
-                        initial_state_ids = workflow.initial_state_ids
-
-                if initial_state_ids:
-                    self.event_manager.emit_log(
-                        "info",
-                        f"Initializing with initial states: {initial_state_ids}",
-                    )
-                    self.executor_core.state_executor.initialize(initial_state_ids)
-                else:
-                    self.executor_core.state_executor.initialize()
-
-            # Execute workflow (async method called from sync context)
-            import asyncio
-
-            loop = self._get_or_create_async_loop()
-            future = asyncio.run_coroutine_threadsafe(
-                self.gui_automation.execute_workflow(workflow_id), loop
-            )
-            success = future.result(timeout=600)  # 10 minute timeout for workflows
-
-            self.event_manager.emit_event(
-                EventType.EXECUTION_COMPLETED,
-                {
-                    "success": success,
-                    "workflow_id": workflow_id,
-                },
-            )
-
+    def _carry_out(self, run: Run) -> None:
+        """Set the run up and carry its steps out, in a thread of its own."""
+        try:
+            with belonging_to(run):
+                self._set_up(run)
+                run.work_done(succeeded=self._run_on_loop(run, run.workflow_id, None).result())
         except Exception as e:
             self.event_manager.emit_log("error", f"Workflow execution error: {e}")
             self.event_manager.emit_log("debug", f"Traceback: {traceback.format_exc()}")
-
-            self.event_manager.emit_event(
-                EventType.EXECUTION_COMPLETED,
-                {
-                    "success": False,
-                    "workflow_id": workflow_id,
-                    "error": str(e),
-                },
-            )
-
+            run.work_done(succeeded=False, problem=plain(error_text(e)))
         finally:
-            # Stop input capture for coordinate validation
-            self._stop_input_capture_for_execution()
+            run.work_done(succeeded=False)  # Unless it is over already
+            run.end_work()
 
-            self.is_running = False
-            self.gui_automation.set_running(False)
+    def _set_up(self, run: Run) -> None:
+        """Bring navigation and states to where the run begins."""
+        workflow_id = run.workflow_id
+        self.event_manager.emit_log("info", f"Starting workflow execution: {workflow_id}")
+
+        # Reset navigation state
+        self.gui_automation.reset_navigation_state()
+
+        # Workflow config, for the initial-state fallback below
+        workflow = self.executor_core.workflows.get(workflow_id)
+
+        # Initialize state executor with initial states
+        # Priority: resolved from runner (run.initial_state_ids) > workflow config
+        if self.executor_core.state_executor:
+            # Use runner-resolved initial states if available
+            initial_state_ids = run.initial_state_ids
+            if not initial_state_ids and workflow:
+                # Fall back to extracting from workflow config
+                if isinstance(workflow, dict):
+                    initial_state_ids = workflow.get("initialStateIds")
+                elif hasattr(workflow, "initial_state_ids"):
+                    initial_state_ids = workflow.initial_state_ids
+
+            if initial_state_ids:
+                self.event_manager.emit_log(
+                    "info",
+                    f"Initializing with initial states: {initial_state_ids}",
+                )
+                self.executor_core.state_executor.initialize(initial_state_ids)
+            else:
+                self.executor_core.state_executor.initialize()
+
+    def _run_on_loop(
+        self, run: Run | None, workflow_id: str, transition_context: dict | None
+    ) -> "Future[bool]":
+        """Carry a workflow out on the async loop, as part of ``run``.
+
+        The run has not returned while the workflow is at work, also when nobody waits for
+        it any more.
+        """
+        import asyncio
+
+        loop = self._get_or_create_async_loop()
+        with belonging_to(run):
+            future = asyncio.run_coroutine_threadsafe(
+                self.gui_automation.execute_workflow(workflow_id, transition_context), loop
+            )
+        if run is not None:
+            run.begin_work()
+            future.add_done_callback(lambda _: run.end_work())
+        return future
+
+    def _end_run(self, run: Run) -> None:
+        """Announce the end of the run and let the next one start, in one go."""
+        # Stop input capture for coordinate validation
+        self._stop_input_capture_for_execution()
+
+        with self._run_lock, run.lock:
+            status, reason = run.outcome(self.stop_grace_seconds)
+            self._clear_pause()
+            try:
+                self.event_manager.emit_event(
+                    EventType.EXECUTION_COMPLETED,
+                    {
+                        "run_number": run.number,
+                        "workflow_id": run.workflow_id,
+                        "status": status,
+                        # For readers that know no status
+                        "success": status == "completed",
+                        "reason": reason,
+                        "ended_at": time.time(),
+                    },
+                )
+            finally:
+                self.event_manager.run = None
+                self._run = None
+
+    def _clear_pause(self) -> None:
+        """Wake what is paused. The caller holds ``_run_lock``."""
+        self._is_paused = False
+        if self.gui_automation:
+            self.gui_automation.set_paused(False)
+        self._pause_event.set()
 
     def stop_execution(self):
-        """Stop the current execution."""
-        if self.is_running:
+        """Ask the run, or a navigation outside a run, to stop.
+
+        The run's own thread announces its end (``_run_workflow``).
+        """
+        with self._run_lock:
+            if not self.is_running:
+                return
             self.event_manager.emit_log("info", "Stopping execution...")
-            self.is_running = False
-
-            # Reset pause state
-            self._is_paused = False
-            self._pause_event.set()  # Unblock any waiting threads
-
-            # Stop input capture for coordinate validation
-            self._stop_input_capture_for_execution()
-
+            if self._run is not None:
+                self._run.request_stop()
             if self.gui_automation:
                 self.gui_automation.set_running(False)
-                self.gui_automation.set_paused(False)
+            self._clear_pause()
 
-            self.event_manager.emit_event(
-                EventType.EXECUTION_COMPLETED,
-                {"success": False, "reason": "User stopped"},
-            )
+        # Export training data if enabled
+        if self.training_export.is_enabled():
+            self.event_manager.emit_log("info", "Exporting training data on stop...")
+            self.training_export.export_data()
 
-            # Export training data if enabled
-            if self.training_export.is_enabled():
-                self.event_manager.emit_log("info", "Exporting training data on stop...")
-                self.training_export.export_data()
+    def _can_pause(self) -> bool:
+        return self.is_running and not (self._run is not None and self._run.over)
 
     def pause_execution(self):
         """Pause the current execution."""
-        if self.is_running and not self._is_paused:
-            self.event_manager.emit_log("info", "Pausing execution...")
-            self._is_paused = True
-            self._pause_event.clear()  # Block waiting threads
+        with self._run_lock:
+            if self._can_pause() and not self._is_paused:
+                self.event_manager.emit_log("info", "Pausing execution...")
+                self._is_paused = True
+                self._pause_event.clear()  # Block waiting threads
 
-            if self.gui_automation:
-                self.gui_automation.set_paused(True)
+                if self.gui_automation:
+                    self.gui_automation.set_paused(True)
 
-            self.event_manager.emit_event(EventType.EXECUTION_PAUSED, {"paused": True})
+                self.event_manager.emit_event(EventType.EXECUTION_PAUSED, {"paused": True})
 
     def resume_execution(self):
         """Resume a paused execution."""
-        if self.is_running and self._is_paused:
-            self.event_manager.emit_log("info", "Resuming execution...")
-            self._is_paused = False
-            self._pause_event.set()  # Unblock waiting threads
-
-            if self.gui_automation:
-                self.gui_automation.set_paused(False)
-
-            self.event_manager.emit_event(EventType.EXECUTION_RESUMED, {"paused": False})
+        with self._run_lock:
+            if self.is_running and self._is_paused:
+                self.event_manager.emit_log("info", "Resuming execution...")
+                self._clear_pause()
+                self.event_manager.emit_event(EventType.EXECUTION_RESUMED, {"paused": False})
 
     def navigate_to_state(self, target_state_id: str) -> dict[str, Any]:
-        """Navigate to a target state via navigation API."""
+        """Navigate to a target state via navigation API.
+
+        Not part of a run, also while one is on: its steps are not the run's.
+        """
+        with outside_any_run():
+            return self._navigate_to_state(target_state_id)
+
+    def _navigate_to_state(self, target_state_id: str) -> dict[str, Any]:
         self.event_manager.emit_log(
             "info", f"[NAVIGATE] navigate_to_state called: {target_state_id}"
         )
 
         if not QONTINUI_AVAILABLE:
             return {"success": False, "error": "Qontinui library not available"}
+        if not self.gui_automation:
+            return {"success": False, "error": self._nothing_loaded()}
 
         try:
             # Create navigation node
@@ -949,12 +1093,12 @@ class QontinuiExecutor(
             # Emit workflow_started
             self.event_manager.emit_tree_event("workflow_started", nav_node, None)
 
-            # IMPORTANT: Set is_running=True so navigation workflows can execute actions
-            # Without this, the gui_automation._execute_workflow_internal method will skip
-            # all actions because it checks `if not self.is_running: break`
-            was_running = self.is_running
-            self.is_running = True
-            self.gui_automation.set_running(True)
+            # A workflow outside a run carries its actions out only while gui_automation
+            # is set running; a stop clears that.
+            with self._run_lock:
+                was_navigating = self._navigating
+                self.gui_automation.set_running(True)
+                self._navigating = True
 
             # Navigate
             try:
@@ -988,10 +1132,10 @@ class QontinuiExecutor(
                     "path": result.get("path", []) if isinstance(result, dict) else [],
                 }
             finally:
-                # Restore is_running state after navigation
-                if not was_running:
-                    self.is_running = False
-                    self.gui_automation.set_running(False)
+                if not was_navigating:
+                    with self._run_lock:
+                        self._navigating = False
+                        self.gui_automation.set_running(False)
         except Exception as e:
             logger.error(f"Failed to navigate to state {target_state_id}: {e}")
 
@@ -1027,8 +1171,9 @@ class QontinuiExecutor(
         config_path = params.get("config_path")
         if not config_path:
             return {"success": False, "error": "config_path is required"}
-        success = self.load_configuration(config_path)
-        return {"success": success}
+        if self.load_configuration(config_path):
+            return {"success": True}
+        return {"success": False, "error": self._load_error or self.executor_core.load_error}
 
     def _cmd_start(self, params: dict[str, Any]) -> dict[str, Any]:
         """Handle the ``start`` command."""
@@ -1049,14 +1194,17 @@ class QontinuiExecutor(
             "info",
             f"[PYTHON_EXECUTOR] start command: workflow_id={workflow_id}, params={params}, resolved monitor={monitor}",
         )
-        success = self.start_execution(
+        started = self.start_execution(
             workflow_id,
             monitor=monitor,
             monitor_offset_x=monitor_offset_x,
             monitor_offset_y=monitor_offset_y,
             initial_state_ids=initial_state_ids,
+            run_number=params.get("run_number"),
+            run_type=params.get("run_type"),
+            max_duration_seconds=params.get("max_duration_seconds"),
         )
-        return {"success": success}
+        return {"success": True} if started else {"success": False, "error": self._start_refusal}
 
     def _cmd_stop(self, params: Any) -> dict[str, Any]:
         """Handle the ``stop`` command."""
@@ -1112,9 +1260,10 @@ class QontinuiExecutor(
 
             # Execute the action (async method called from sync context)
             loop = self._get_or_create_async_loop()
-            future = asyncio.run_coroutine_threadsafe(
-                self.gui_automation.execute_action(action_data), loop
-            )
+            with outside_any_run():
+                future = asyncio.run_coroutine_threadsafe(
+                    self.gui_automation.execute_action(action_data), loop
+                )
             success = future.result(timeout=120)  # 2 minute timeout for single actions
 
             self.event_manager.emit_log(
@@ -1199,7 +1348,9 @@ class QontinuiExecutor(
     def _cmd_ping(self, params: Any) -> dict[str, Any]:
         """Handle the ``ping`` command."""
         pong_message = {"type": "pong", "timestamp": time.time()}
-        print(json.dumps(pong_message), flush=True)
+        # Under the lock, or it can land inside an event's line
+        with self.event_manager._output_lock:
+            print(json.dumps(pong_message), flush=True)
         return {"success": True}
 
     def _cmd_navigate_to_state(self, params: dict[str, Any]) -> dict[str, Any]:

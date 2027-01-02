@@ -10,7 +10,7 @@
 # on a host fault (a process that will not stop); it judges nothing about the change
 # under test, so leaving its body unseen by ci-integrity, as every scripts/ci/
 # helper's is, costs no verdict. Both call sites stay compared there, and
-# crates/runner-repo-tests/tests/ci_rust_test_steps_split.rs pins that both call it. Both call it only after the prep
+# crates/runner-repo-tests/tests/repo_lints/ci_rust_test_steps_split.rs pins that both call it. Both call it only after the prep
 # action's account check passed: a provisioned pool account with no other job running
 # under it, so "this account" means "this registration". The runner exe sits behind the ./target junction, so its
 # image path is matched under the workspace OR the persistent target behind it.

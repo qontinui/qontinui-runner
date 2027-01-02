@@ -106,6 +106,8 @@ struct LaneTable {
     /// change nothing called `set` and Tauri built its own, unnamed and one
     /// worker per CPU), the dedicated multi-thread `fleet-pub-rt` built in
     /// `main.rs` for the tree publisher / census / reclaim callers, the
+    /// dedicated multi-thread `djwt-rt` the device-JWT refresher runs on
+    /// (`mcp::device_jwt_refresher::spawn_on_isolated_runtime`), the
     /// `fleet-hb-rt` current-thread runtime, and a further set of short-lived
     /// `new_current_thread` runtimes — `cognito-rt`, `pg-boot-rt`,
     /// `pg-stop-rt`, `online-learn-rt`, `envagent-rt`, `pair-rt`,
@@ -866,6 +868,14 @@ pub struct WedgeDiagnosticRecord {
     /// every other record.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runtime: Option<&'static str>,
+    /// The Tauri command that was running (`command_lane`). Absent when none
+    /// was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub running_command: Option<crate::command_lane::RunningCommand>,
+    /// Which detector asked for this record: the token it writes into
+    /// `wedge-incidents.log`, or `"runtime_lag"`. Several can be at work at
+    /// once, and only records of one of them describe one incident.
+    pub detector: &'static str,
 }
 
 /// Serialize one record as a single JSONL line (trailing `\n` included).
@@ -2000,6 +2010,8 @@ impl Default for BoundedCapturer {
 /// sick, so a failure to capture must never make it worse and must never panic.
 pub struct WedgeDiagnostics {
     dir: PathBuf,
+    /// [`WedgeDiagnosticRecord::detector`].
+    detector: &'static str,
     capturer: BoundedCapturer,
     /// UTC day of the last retention sweep, so the sweep costs one `read_dir`
     /// per day rather than one per escalation.
@@ -2010,18 +2022,15 @@ impl WedgeDiagnostics {
     /// Resolve the sink directory ONCE, on whatever thread constructs this —
     /// never inside the capture path, where a stall in path resolution would
     /// silence the whole record.
-    pub fn new(dir: PathBuf) -> Self {
-        Self {
-            dir,
-            capturer: BoundedCapturer::new(),
-            last_prune_day: None,
-        }
+    pub fn new(dir: PathBuf, detector: &'static str) -> Self {
+        Self::with_capturer(dir, detector, BoundedCapturer::new())
     }
 
     /// Test seam: an injected capturer.
-    pub fn with_capturer(dir: PathBuf, capturer: BoundedCapturer) -> Self {
+    pub fn with_capturer(dir: PathBuf, detector: &'static str, capturer: BoundedCapturer) -> Self {
         Self {
             dir,
+            detector,
             capturer,
             last_prune_day: None,
         }
@@ -2039,6 +2048,7 @@ impl WedgeDiagnostics {
         // figure describes the moment of the escalation rather than the moment
         // the last enumeration happened to finish.
         let tracked_blocking_bodies = TrackedBlockingBodies::sample();
+        let running_command = crate::command_lane::started().and_then(|lane| lane.running());
 
         let threads = match self.capturer.capture(CaptureStep::Threads) {
             Ok(StepOutput::Threads(Some(c))) => Captured::Value(c),
@@ -2072,13 +2082,15 @@ impl WedgeDiagnostics {
             children,
             threads_by_name_and_wait: None,
             runtime: None,
+            running_command,
+            detector: self.detector,
         }
     }
 
     /// Append one rendered line to today's file, rolling and pruning as needed.
     ///
     /// Raw blocking `std::fs`, exactly like
-    /// `health_monitor::write_wedge_breadcrumb` and for the same reason: the
+    /// `health_monitor::append_wedge_incident` and for the same reason: the
     /// durable record must not sit behind the tracing subscriber, which shares
     /// fate with the subsystem being reported.
     pub fn append(&mut self, day: &str, line: &str) {
@@ -2946,6 +2958,8 @@ mod tests {
             }),
             threads_by_name_and_wait: None,
             runtime: None,
+            running_command: None,
+            detector: "backend_wedged",
         }
     }
 
@@ -2984,6 +2998,22 @@ mod tests {
         assert!(
             v.get("runtime").is_none(),
             "`runtime` is written only by the runtime_starved capture: {line}"
+        );
+    }
+
+    #[test]
+    fn a_record_names_the_command_that_was_running_and_only_then() {
+        let mut record = fixture_record();
+        let line = render_record(&record);
+        assert!(!line.contains("running_command"), "{line}");
+        record.running_command = Some(crate::command_lane::RunningCommand {
+            command: "terminal_session_list_history".to_string(),
+            running_ms: 13_000,
+        });
+        let v: serde_json::Value = serde_json::from_str(&render_record(&record)).unwrap();
+        assert_eq!(
+            v["running_command"],
+            serde_json::json!({ "command": "terminal_session_list_history", "runningMs": 13_000 })
         );
     }
 
@@ -3064,7 +3094,7 @@ mod tests {
             + r#""user_time_ms":1234,"kernel_time_ms":56,"context_switches":789},"#
             + r#""children":{"total":324,"by_name":{"git.exe":324},"#
             + r#""oldest":[{"pid":9001,"name":"git.exe","elapsed_secs":4000,"#
-            + r#""cpu_percent":0.0}]}}"#
+            + r#""cpu_percent":0.0}]},"detector":"backend_wedged"}"#
             + "\n";
         assert_eq!(render_record(&fixture_record()), expected);
     }
@@ -3251,6 +3281,7 @@ mod tests {
 
         let mut rig = WedgeDiagnostics::with_capturer(
             tmp.path().to_path_buf(),
+            "ui_thread_wedged",
             BoundedCapturer::with_runner(Duration::from_millis(50), |s| match s {
                 CaptureStep::Threads => StepOutput::Threads(None),
                 CaptureStep::UiThread => StepOutput::UiThread(Err("ui_thread_not_identified")),
@@ -3329,6 +3360,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut rig = WedgeDiagnostics::with_capturer(
             tmp.path().to_path_buf(),
+            "ui_thread_wedged",
             BoundedCapturer::with_runner(Duration::from_millis(150), move |s| {
                 let _ = release_rx.recv();
                 match s {
@@ -3353,6 +3385,7 @@ mod tests {
         assert_eq!(v["threads"], "timed_out");
         assert_eq!(v["ui_thread"], "timed_out");
         assert_eq!(v["children"], "timed_out");
+        assert_eq!(v["detector"], "ui_thread_wedged");
         assert_eq!(v["consecutive_failures"], 63);
         assert_eq!(
             v["unresponsive_for_secs"], 4093,
@@ -3372,6 +3405,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut rig = WedgeDiagnostics::with_capturer(
             tmp.path().to_path_buf(),
+            "ui_thread_wedged",
             BoundedCapturer::with_runner(Duration::from_secs(2), |s| match s {
                 CaptureStep::Threads => StepOutput::Threads(Some(ThreadCensus {
                     total: 7,

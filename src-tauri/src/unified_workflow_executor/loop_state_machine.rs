@@ -130,6 +130,10 @@ pub(crate) enum CompletionReason {
     PhaseTimeout { phase: String, elapsed_ms: u64 },
     /// Fix attempts exhausted without progress — escalation to HITL was declined or non-blocking.
     FixAttemptsExhausted { fix_attempts: u32 },
+    /// The agentic phase stopped for cost (budget exceeded, or the cost circuit
+    /// breaker tripped). All five runtime flags stay false, as for
+    /// `FixAttemptsExhausted`: the completion phase would spend more.
+    CostLimitReached { reason: String },
 }
 
 // =============================================================================
@@ -341,10 +345,15 @@ impl CompletionReason {
             CompletionReason::ApprovalAborted => (false, true, false, false, false),
             CompletionReason::PhaseTimeout { .. } => (false, false, false, true, false),
             CompletionReason::FixAttemptsExhausted { .. } => (false, false, false, false, false),
+            CompletionReason::CostLimitReached { .. } => (false, false, false, false, false),
         };
 
         let fix_attempts_exhausted = matches!(&self, CompletionReason::FixAttemptsExhausted { .. });
         let no_verification_steps = matches!(&self, CompletionReason::NoVerificationSteps);
+        let cost_stop_reason = match &self {
+            CompletionReason::CostLimitReached { reason } => Some(reason.clone()),
+            _ => None,
+        };
 
         // Blueprint telemetry (Phase 4): the loop-level union is the
         // concatenation of every iteration's per-node rollups. Dedup is not
@@ -365,6 +374,7 @@ impl CompletionReason {
             unfixable_errors,
             fix_attempts_exhausted,
             no_verification_steps,
+            cost_stop_reason,
             total_tokens: None,
             total_cost_usd: None,
             files_modified: ctx.resource_tracker.files_modified(),
@@ -467,6 +477,19 @@ mod tests {
         let result = CompletionReason::UnfixableErrors.into_loop_result(&ctx);
         assert!(!result.verification_passed);
         assert!(result.unfixable_errors);
+    }
+
+    #[test]
+    fn test_completion_reason_cost_limit_keeps_its_reason() {
+        let ctx = make_test_context(2);
+        let result = CompletionReason::CostLimitReached {
+            reason: "over budget".to_string(),
+        }
+        .into_loop_result(&ctx);
+        assert!(!result.verification_passed);
+        assert!(!result.should_run_completion());
+        assert_eq!(result.cost_stop_reason.as_deref(), Some("over budget"));
+        assert!(result.summary().contains("over budget"));
     }
 
     #[test]
@@ -900,11 +923,11 @@ mod tests {
         // BuildFailureContext → RunAgentic
         // RunAgentic → PostAgentic
         // PostAgentic → CheckPostAgenticSignals
-        // CheckPostAgenticSignals → Complete(Unfixable/Stopped) | ApprovalGate
+        // CheckPostAgenticSignals → Complete(Unfixable/Stopped/CostLimit) | ApprovalGate
         // ApprovalGate → Complete(ApprovalAborted) | AdvanceIteration
         // AdvanceIteration → CheckPreconditions (loop back)
         //
-        // Total: 12 states and 10 completion reasons.
+        // Total: 12 states and 11 completion reasons.
         // This test verifies the enum variants match.
 
         let completion_variants = [
@@ -923,8 +946,11 @@ mod tests {
             },
             CompletionReason::FixAttemptsExhausted { fix_attempts: 3 },
             CompletionReason::NoVerificationSteps,
+            CompletionReason::CostLimitReached {
+                reason: "over budget".to_string(),
+            },
         ];
-        assert_eq!(completion_variants.len(), 10);
+        assert_eq!(completion_variants.len(), 11);
 
         // Each completion reason must produce a valid LoopResult
         let ctx = make_test_context(1);

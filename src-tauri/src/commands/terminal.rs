@@ -467,6 +467,13 @@ pub async fn terminal_create(
     // declares none. A bad or unresolvable entry is refused with an `Err`
     // before anything is allocated.
     edit_siblings: Option<Vec<String>>,
+    // Whether a person's click or key press opened this terminal
+    // (`navigator.userActivation`). `false` for the tabs the window opens by
+    // itself, at its start and for a gate. Absent when the window cannot tell,
+    // which counts as a person: the closer of finished sessions leaves a
+    // person's tab open longer (plan
+    // 2026-12-23-finished-sessions-close-themselves, D3 row 8).
+    started_by_person: Option<bool>,
 ) -> Result<CommandResponse, String> {
     // Spawn-time resource gate, EARLY-OUT arm (§Part D). The authority is still
     // the gate inside `TerminalSession::spawn` — every unattended seam reaches
@@ -600,6 +607,10 @@ pub async fn terminal_create(
     // so a CRITICAL refusal has somewhere to go — the frontend re-invokes with
     // `resource_override: true` once they pick "Start anyway".
     let create_resource_override = resource_override.unwrap_or(false);
+    // Run ledger (plan 2026-10-23-session-duration-by-work-type-and-per-device-
+    // session-load, Phase 4): the instant before the terminal exists.
+    let facts_app = app_handle.clone();
+    let spawn_since = crate::session::run_record_emitter::spawn_clock_ms();
     let joined = spawn_blocking_tracked(move || {
         let _create_span = tracing::debug_span!("terminal_spawn.manager_create").entered();
         // door-scan: spawn — the door's real spawn; the context is in hand until here.
@@ -625,6 +636,24 @@ pub async fn terminal_create(
     let info = settle_terminal_spawn(joined, &mut isolated_ctx, |ctx, e| {
         ctx.remove_unspawned("terminal_create command", e.child_started, &e.message)
     })?;
+    if started_by_person.unwrap_or(true) {
+        if let Some(session) = terminal_manager.get(&info.id) {
+            session
+                .persons_use()
+                .used(chrono::Utc::now().timestamp_millis());
+        }
+    }
+
+    // Run ledger: the runner UI's own "new terminal". A claude the operator
+    // launches in it inherits these facts onto its own record.
+    crate::session::run_record_emitter::stamp_spawn_facts(
+        &facts_app,
+        &info.id,
+        crate::session::run_record_emitter::SpawnFacts::new(
+            crate::coord_drain_state::SpawnOrigin::OperatorTerminal,
+        ),
+        spawn_since,
+    );
 
     // The D1 durable tenant stamp is written inside `create` (the chokepoint
     // every tenant-offering door shares); `Intent.tenant_id` below carries the
@@ -904,13 +933,20 @@ pub fn terminal_holder_states(
 /// and could permanently mis-bind them (the transcript-poll capture stops once
 /// a tab carries any id). Only confirmed rows are real, correctly-identified
 /// sessions worth lighting up session-scoped UI for.
+///
+/// `heldRelaunchesByTerminal` names the terminals, dead or about to read dead,
+/// that the lost-holder relaunch path owns ([`crate::terminal::holder_relaunch::held_panes`]). A
+/// restore closes a page's dead panes, and closing one of these would cancel
+/// its relaunch or drop its not-relaunched banner.
 #[tauri::command]
 pub fn terminal_list(
     app: tauri::AppHandle,
     terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
 ) -> Result<CommandResponse, String> {
     // The shared join: each terminal with its spawn name and its CONFIRMED
-    // open record. With no store managed, no terminal has a session id.
+    // open record. With no store managed, no terminal has a session id. Read
+    // BEFORE the holds below: a lost pane with a session to relaunch is held
+    // before it reads dead, so this order never answers it as dead and unheld.
     let store = app.try_state::<Arc<SessionLifecycleStore>>();
     let joined = crate::terminal::layout::join_terminals(
         terminal_manager.list(),
@@ -944,6 +980,17 @@ pub fn terminal_list(
         })
         .collect();
 
+    let held_relaunches_by_terminal: std::collections::HashMap<String, _> =
+        crate::terminal::holder_relaunch::held_panes(|session_id| {
+            store
+                .as_ref()
+                .and_then(|s| s.get(session_id))
+                .map(|rec| rec.terminal_id)
+        })
+        .into_iter()
+        .map(|p| (p.terminal_id.clone(), p))
+        .collect();
+
     let terminals: Vec<&crate::terminal::types::TerminalInfo> =
         joined.iter().map(|j| &j.info).collect();
     Ok(CommandResponse {
@@ -953,6 +1000,7 @@ pub fn terminal_list(
             "terminals": terminals,
             "sessionIdsByTerminal": serde_json::Value::Object(session_ids_by_terminal),
             "spawnNamesByTerminal": serde_json::Value::Object(spawn_names_by_terminal),
+            "heldRelaunchesByTerminal": held_relaunches_by_terminal,
         })),
     })
 }
@@ -1361,6 +1409,23 @@ pub fn terminal_ack(
     })
 }
 
+/// The window reports that this terminal has the keyboard and a person is there
+/// (they pressed a key or used the pointer), at most every half minute. The
+/// closer of finished sessions leaves such a tab open for its quiet time (plan
+/// `2026-12-23-finished-sessions-close-themselves`, D3 row 8). An id this
+/// runner does not know is ignored: a tab can close in between.
+#[tauri::command]
+pub fn terminal_in_front(
+    terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
+    terminal_id: String,
+) {
+    if let Some(session) = terminal_manager.get(&terminal_id) {
+        session
+            .persons_use()
+            .in_front(chrono::Utc::now().timestamp_millis());
+    }
+}
+
 /// Report this window's visibility tier for a set of terminals (Phase 5 of
 /// `plans/2026-07-28-runner-many-sessions-performance.md`, root cause A4).
 ///
@@ -1627,12 +1692,28 @@ pub fn terminal_cleanup_scrollback(
 /// scrollback preview (last lines), and page association. Used by the
 /// session reorganization feature.
 #[tauri::command]
-pub fn terminal_collect_session_metadata(
+pub async fn terminal_collect_session_metadata(
     terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
     page_ids: Vec<String>,
     max_scrollback_lines: Option<usize>,
 ) -> Result<CommandResponse, String> {
-    let max_lines = max_scrollback_lines.unwrap_or(20);
+    let terminal_manager = terminal_manager.inner().clone();
+    spawn_blocking_tracked(move || {
+        session_metadata(
+            &terminal_manager,
+            &page_ids,
+            max_scrollback_lines.unwrap_or(20),
+        )
+    })
+    .await
+    .map_err(|e| format!("session metadata task panicked: {e}"))
+}
+
+fn session_metadata(
+    terminal_manager: &TerminalManager,
+    page_ids: &[String],
+    max_lines: usize,
+) -> CommandResponse {
     let terminals = terminal_manager.list();
 
     let mut sessions = Vec::new();
@@ -1670,14 +1751,14 @@ pub fn terminal_collect_session_metadata(
         }));
     }
 
-    Ok(CommandResponse {
+    CommandResponse {
         success: true,
         message: None,
         data: Some(serde_json::json!({
             "sessions": sessions,
             "page_ids": page_ids,
         })),
-    })
+    }
 }
 
 /// Record (or refresh) a Claude terminal session in the durable,
@@ -1845,6 +1926,8 @@ pub(crate) fn record_session_open(
         gate_consuming_device_id: None,
         gate_bound_boot_ms: None,
         pane_native_terminal: None,
+        spawn: None,
+        run: Default::default(),
         gate_dispatched_at: None,
     };
     let session_id = record.claude_session_id.clone();
@@ -2334,23 +2417,28 @@ pub(crate) fn record_close_for(
 /// implement→ship safety nets
 /// ([`crate::session::finish_net_retire::retire_before_finish`]), and the body
 /// carries what that did under `nets`; an unmark never re-arms one
-/// (`nets.rearm`). Async, so the coord calls leave the main thread.
+/// (`nets.rearm`). Async, so no other command waits for the coord calls.
 #[tauri::command]
 pub async fn terminal_session_set_finished(
+    app: tauri::AppHandle,
     store: tauri::State<'_, Arc<SessionLifecycleStore>>,
     claude_session_id: String,
     finished: bool,
     reason: Option<String>,
 ) -> Result<CommandResponse, String> {
     let store = store.inner().clone();
-    set_finished_command(
+    let answer = set_finished_command(
         &store,
         &crate::session::finish_net_retire::CoordNetRetirer,
         &claude_session_id,
         finished,
         reason,
     )
-    .await
+    .await;
+    if finished && answer.as_ref().is_ok_and(|answer| answer.success) {
+        crate::session::closing::finish_check::look_after_a_finish(&app, &claude_session_id);
+    }
+    answer
 }
 
 /// [`terminal_session_set_finished`]'s body, over an injected retirer so the
@@ -2486,51 +2574,65 @@ pub fn terminal_cli_profiles() -> Vec<qontinui_types::cli_session::CliProfile> {
 /// was withheld or has run (see `BootRestorePhase`). A reader that merely
 /// LOOKS at the set must not release the poll's hold on records nobody has
 /// restored yet.
+///
+/// Runs on the blocking pool: it looks for every row's transcript in every
+/// account dir. A restore that coord withholds is answered without it.
 #[tauri::command]
-pub fn terminal_session_list_open(
+pub async fn terminal_session_list_open(
     store: tauri::State<'_, Arc<SessionLifecycleStore>>,
     purpose: Option<String>,
 ) -> Result<CommandResponse, String> {
     let is_boot_restore = purpose.as_deref() == Some(LIST_OPEN_PURPOSE_RESTORE);
+    if let Some(withheld) = restore_withheld_by_drain(is_boot_restore) {
+        return Ok(withheld);
+    }
+    let store = store.inner().clone();
+    spawn_blocking_tracked(move || list_open(&store, is_boot_restore))
+        .await
+        .map_err(|e| format!("terminal_session_list_open failed: {e}"))
+}
+
+fn restore_withheld_by_drain(is_boot_restore: bool) -> Option<CommandResponse> {
     // Coord's device drain (plan `2026-09-13-drained-runner-never-reaches-idle`,
     // D3): restoring tabs respawns `claude --resume` sessions autonomously, so
     // while the device is drained (or its drain state is unknown) the restore
     // set is withheld and the response says so. Nothing is closed or consumed;
     // the frontend re-runs the restore on `coord-drain-state-changed` once
     // autonomous spawns may run again.
-    if let crate::coord_drain_state::DrainGate::Defer { reason, class } =
+    let crate::coord_drain_state::DrainGate::Defer { reason, class } =
         crate::coord_drain_state::drain_gate_for_work(
             crate::coord_drain_state::SpawnOrigin::BootResume,
             "boot_resume:terminal_tabs",
         )
-    {
-        tracing::warn!("terminal_session_list_open: restore deferred — {reason}");
-        // Tell the lifecycle poll the boot restore is WITHHELD, so it does not
-        // sweep the very records this deferral promises to restore later as
-        // `no-terminal` orphans (plan
-        // `2026-10-01-drain-deferred-restore-is-swept-as-orphans`). No-op once
-        // the restore has run.
-        crate::session::session_lifecycle_store::apply_boot_restore_latch_event(
-            crate::session::session_lifecycle_store::boot_restore_latch_event(
-                is_boot_restore,
-                true,
-            ),
-        );
-        return Ok(CommandResponse {
-            success: true,
-            message: Some(reason.clone()),
-            data: Some(serde_json::json!({
-                "sessions": [],
-                "deferredByDrain": {
-                    "state": crate::coord_drain_state::current().label(),
-                    // `drained` | `unknown` | `role_closed`: what deferred it. A
-                    // dispatch role defers with the drain itself `clear`.
-                    "class": class.label(),
-                    "reason": reason,
-                },
-            })),
-        });
-    }
+    else {
+        return None;
+    };
+    tracing::warn!("terminal_session_list_open: restore deferred — {reason}");
+    // Tell the lifecycle poll the boot restore is WITHHELD, so it does not
+    // sweep the very records this deferral promises to restore later as
+    // `no-terminal` orphans (plan
+    // `2026-10-01-drain-deferred-restore-is-swept-as-orphans`). No-op once
+    // the restore has run.
+    crate::session::session_lifecycle_store::apply_boot_restore_latch_event(
+        crate::session::session_lifecycle_store::boot_restore_latch_event(is_boot_restore, true),
+    );
+    Some(CommandResponse {
+        success: true,
+        message: Some(reason.clone()),
+        data: Some(serde_json::json!({
+            "sessions": [],
+            "deferredByDrain": {
+                "state": crate::coord_drain_state::current().label(),
+                // `drained` | `unknown` | `role_closed`: what deferred it. A
+                // dispatch role defers with the drain itself `clear`.
+                "class": class.label(),
+                "reason": reason,
+            },
+        })),
+    })
+}
+
+fn list_open(store: &SessionLifecycleStore, is_boot_restore: bool) -> CommandResponse {
     // The prior shutdown marker's `at` is one input to the anchor. It is
     // captured ONCE at boot (main.rs setup, before this command can run) —
     // the on-disk marker itself already says `clean:false` for the NOW-
@@ -2550,7 +2652,7 @@ pub fn terminal_session_list_open(
     // `restorable_records`), so a restore that ran hours late (a coord drain
     // withheld it) admits the same crash cohort it would have admitted at boot,
     // however much this process has touched since.
-    let rows = restore_candidates(&store, prior_marker_at, boot_was_clean);
+    let rows = restore_candidates(store, prior_marker_at, boot_was_clean);
     // The boot restore is no longer withheld: it has RUN. From here the
     // lifecycle poll's normal orphan handling applies again (the rows the
     // restore takes are about to carry `restore_pending_at` or be rebound to a
@@ -2561,11 +2663,11 @@ pub fn terminal_session_list_open(
         crate::session::session_lifecycle_store::boot_restore_latch_event(is_boot_restore, false),
     );
 
-    Ok(CommandResponse {
+    CommandResponse {
         success: true,
         message: None,
         data: Some(serde_json::json!({ "sessions": rows })),
-    })
+    }
 }
 
 /// One row of [`terminal_session_list_open`]'s response: the registry record
@@ -2706,14 +2808,20 @@ fn restore_candidates(
         .restorable_records(prior_marker_at, boot_was_clean)
         .into_iter()
         .map(|rec| {
-            let transcript_exists =
-                store.probe_transcript_exists(&rec.claude_session_id, rec.working_dir.as_deref());
-            let location =
-                TranscriptLocation::from_holders(store.probe_transcript_config_dirs(
-                    &rec.claude_session_id,
-                    rec.working_dir.as_deref(),
-                ));
-            RestoreCandidate::new(rec, transcript_exists, location)
+            let (id, working_dir) = (&rec.claude_session_id, rec.working_dir.as_deref());
+            // Where the transcript is also answers whether there is one, so the
+            // account dirs are looked through once per row. A probe that knows
+            // existence only is asked for that.
+            let holders = store.probe_transcript_config_dirs(id, working_dir);
+            let transcript_exists = match &holders {
+                Some(dirs) => Some(!dirs.is_empty()),
+                None => store.probe_transcript_exists(id, working_dir),
+            };
+            RestoreCandidate::new(
+                rec,
+                transcript_exists,
+                TranscriptLocation::from_holders(holders),
+            )
         })
         .collect()
 }
@@ -2729,11 +2837,15 @@ fn restore_candidates(
 ///
 /// `opts` (all optional): `sinceMs`, `pageId`, `account`, `includeShells`,
 /// `limit`. Sorted newest-first by `lastSeenAt`.
+///
+/// Runs on the blocking pool: it reads the snapshot history and the head and
+/// tail of every listed session's transcript.
 #[tauri::command]
-pub fn terminal_session_list_history(
+pub async fn terminal_session_list_history(
     store: tauri::State<'_, Arc<SessionLifecycleStore>>,
     opts: Option<crate::session::past_sessions::PastSessionsOpts>,
 ) -> Result<CommandResponse, String> {
+    let store = store.inner().clone();
     let opts = opts.unwrap_or_default();
     // Resolve through the WRITE-side helper so this reads the same file
     // main.rs opened. It used to derive a port-keyed path under the unscoped
@@ -2742,8 +2854,11 @@ pub fn terminal_session_list_history(
     // — so this read a file nothing wrote, and on a recycled temp-runner port,
     // a PRIOR temp runner's history.
     let snapshot_path = crate::session::session_lifecycle_store::snapshot_history_path();
-    let sessions =
-        crate::session::past_sessions::build_past_sessions(store.inner(), &snapshot_path, &opts);
+    let sessions = spawn_blocking_tracked(move || {
+        crate::session::past_sessions::build_past_sessions(&store, &snapshot_path, &opts)
+    })
+    .await
+    .map_err(|e| format!("terminal_session_list_history failed: {e}"))?;
     Ok(CommandResponse {
         success: true,
         message: None,
@@ -3998,6 +4113,7 @@ pub(crate) fn create_terminal_session_backend(
                     session_registry,
                     coord_id,
                     Some(working_dir.clone()),
+                    None,
                     "create_terminal_session_backend",
                 );
             }
@@ -4266,6 +4382,8 @@ async fn poll_and_record_session<F>(
                 gate_consuming_device_id: gate_consuming_device_id.clone(),
                 gate_bound_boot_ms,
                 pane_native_terminal: None,
+                spawn: None,
+                run: Default::default(),
                 gate_dispatched_at: gate_dispatched_at.clone(),
             };
             store.record_open(record);
@@ -4375,6 +4493,8 @@ pub(crate) fn pinned_session_record(
         gate_consuming_device_id,
         gate_bound_boot_ms,
         pane_native_terminal: None,
+        spawn: None,
+        run: Default::default(),
         gate_dispatched_at,
     }
 }
@@ -5303,12 +5423,12 @@ mod tests {
                 .collect(),
             provider: (!claude.is_empty()).then(|| "claude".to_string()),
             top_level_children: 0,
-            exempted_children: Vec::new(),
             tracked_alive: Vec::new(),
             root: PaneRoot {
                 image: image.map(str::to_string),
                 descendants,
             },
+            session: None,
         }
     }
 
@@ -5648,6 +5768,8 @@ mod tests {
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
             pane_native_terminal: None,
+            spawn: None,
+            run: Default::default(),
             gate_dispatched_at: None,
         }
     }
@@ -5860,6 +5982,50 @@ mod tests {
             !offered.iter().any(|id| id == "disk-only-sess"),
             "a registry-absent transcript on disk must never become a restore candidate"
         );
+    }
+
+    /// Whether there is a transcript follows from where it was found. Only a probe
+    /// that cannot say where is asked a second time.
+    #[test]
+    fn a_restore_candidate_says_whether_it_has_a_transcript() {
+        #[derive(Debug)]
+        struct Probe {
+            knows_where: bool,
+        }
+        impl crate::session::snapshot_history::TranscriptProbe for Probe {
+            fn transcript_exists(&self, id: &str, _: Option<&str>) -> bool {
+                assert!(!self.knows_where, "the account dirs are read twice");
+                id == "kept"
+            }
+            fn transcript_config_dirs(
+                &self,
+                id: &str,
+                _: Option<&str>,
+            ) -> Option<Vec<std::path::PathBuf>> {
+                let found = (id == "kept").then(|| "/account".into());
+                self.knows_where.then(|| found.into_iter().collect())
+            }
+        }
+
+        for knows_where in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json"))
+                .expect("store opens");
+            store.attach_transcript_probe(Arc::new(Probe { knows_where }));
+            for id in ["gone", "kept"] {
+                store.record_open(TerminalSessionRecord {
+                    terminal_id: format!("term-{id}"),
+                    ..restore_candidate_record(id)
+                });
+            }
+            let mut offered: Vec<_> = restore_candidates(&store, None, false)
+                .into_iter()
+                .map(|c| (c.record.claude_session_id, c.transcript_exists))
+                .collect();
+            offered.sort();
+            let expected = [("gone", Some(false)), ("kept", Some(true))];
+            assert_eq!(offered, expected.map(|(id, has)| (id.to_string(), has)));
+        }
     }
 
     /// With NO probe attached every read is UNKNOWN, so a standalone store can

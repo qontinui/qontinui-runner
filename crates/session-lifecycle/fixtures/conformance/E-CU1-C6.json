@@ -50,7 +50,7 @@
    "now": 1,
    "expect": {
     "rule": "D20",
-    "action": "close"
+    "cleared": true
    },
    "readers": {
     "custody": {

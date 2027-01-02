@@ -2251,6 +2251,7 @@ async fn run_heartbeat_sender(api_state: Arc<ApiState>, writer: RelayWriter) {
                 // As `/health` does: a starved `app-rt` is DEGRADED, never
                 // errored. Plan 2026-10-19-runner-ui-wedge-signal-…, Phase 3.
                 app_runtime_starved: crate::ui_error::app_runtime_starved_now(),
+                command_thread_wedged: crate::ui_error::command_thread_wedged_now(),
                 ..Default::default()
             })
             .to_string();
@@ -2493,55 +2494,10 @@ async fn handle_outbound(
                     }
                 }
 
-                // Wire shapes are defined in `qontinui_runner_lib::relay_envelopes`
-                // (lib-side so the schema_export aggregator can register them) —
-                // see that module's docs for the discriminated-union contract
-                // shared with web + mobile consumers via
-                // `@qontinui/shared-types/tauri-events`.
-                use qontinui_runner_lib::relay_envelopes::RunnerRelayMessage;
-                let relay_msg = match channel {
-                    "phase-result" => {
-                        // event.payload = { execution_id, result }
-                        let payload = event.get("payload").cloned().unwrap_or(Value::Null);
-                        RunnerRelayMessage::PhaseCompleted { data: payload }
-                    }
-                    "ui-error" => RunnerRelayMessage::UiError {
-                        data: event.get("payload").cloned().unwrap_or(Value::Null),
-                    },
-                    "recent-crash" => RunnerRelayMessage::RecentCrash {
-                        data: event.get("payload").cloned().unwrap_or(Value::Null),
-                    },
-                    "ai-output" => RunnerRelayMessage::ChatResponse {
-                        data: event.get("payload").cloned().unwrap_or(Value::Null),
-                    },
-                    "session-state" => RunnerRelayMessage::ChatSessionState {
-                        data: event.get("payload").cloned().unwrap_or(Value::Null),
-                    },
-                    "terminal-output" => RunnerRelayMessage::TerminalOutput {
-                        terminal_id: event
-                            .get("payload")
-                            .and_then(|p| p.get("terminal_id"))
-                            .cloned()
-                            .unwrap_or(Value::Null),
-                        data: event
-                            .get("payload")
-                            .and_then(|p| p.get("data"))
-                            .cloned()
-                            .unwrap_or(Value::Null),
-                    },
-                    "terminal-exit" => RunnerRelayMessage::TerminalExit {
-                        terminal_id: event
-                            .get("payload")
-                            .and_then(|p| p.get("terminal_id"))
-                            .cloned()
-                            .unwrap_or(Value::Null),
-                        exit_code: event
-                            .get("payload")
-                            .and_then(|p| p.get("exit_code"))
-                            .cloned()
-                            .unwrap_or(Value::Null),
-                    },
-                    _ => continue,
+                let Some(relay_msg) =
+                    crate::mcp::relay_outbound::relay_message_for_event(channel, &event)
+                else {
+                    continue;
                 };
 
                 let text = serde_json::to_string(&relay_msg).unwrap_or_default();
@@ -4601,13 +4557,15 @@ async fn handle_chat_message(api_state: &Arc<ApiState>, data: &Value) -> Option<
 
     if let Some(sm) = session_manager {
         if let Some(session) = sm.get(task_run_id) {
+            // Named, so the per-run chat stream keeps the user's side too.
+            let session_ctx = relay_chat_context(task_run_id, "Ad-hoc Chat");
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 crate::mcp::shared::emit_ai_output(
                     &api_state.app_handle,
                     content,
                     "user_message",
                     None,
-                    None,
+                    Some(&session_ctx),
                 );
             }));
 
@@ -4769,6 +4727,17 @@ pub(crate) fn existing_relay_session_workdir(task_run_id: &str) -> Option<String
     dir.is_dir().then(|| dir.to_string_lossy().to_string())
 }
 
+/// The session context of a chat driven over the relay. Without one the
+/// session's output frames carry no `taskRunId` and its turn-end states are
+/// never emitted, so a web client cannot tell two chats apart or see an answer
+/// end. Same shape as the REST twin, `mcp::task_runs::create_ai_session`.
+fn relay_chat_context(
+    task_run_id: &str,
+    task_name: &str,
+) -> crate::execution_context::AiSessionContext {
+    crate::execution_context::AiSessionContext::for_session(task_run_id, task_name)
+}
+
 async fn handle_chat_create(api_state: &Arc<ApiState>, data: &Value) -> Option<Value> {
     info!("Handling chat_create command");
     // The WS relay (`runner_chat_ws.py`) nests the frontend's fields under
@@ -4869,12 +4838,12 @@ async fn handle_chat_create(api_state: &Arc<ApiState>, data: &Value) -> Option<V
             &working_dir,
             &bg_task_run_id,
             &bg_state.app_handle,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
+            Some(relay_chat_context(&bg_task_run_id, &bg_task_name)),
+            None, // finding_ctx
+            None, // progress_ctx
+            None, // pid_tracker
+            None, // model_override
+            None, // worktree
             None, // tool_policy
             None, // cli_session_ctx
             None, // agent_log_emitter — relay path, no coord agent_logs
@@ -6037,6 +6006,7 @@ async fn handle_terminal_create(api_state: &Arc<ApiState>, data: &Value) -> Opti
 
         // The PTY opens next: keep the unattended gate's slot (paced to this moment).
         unattended_slot.commit().await;
+        let spawn_since = crate::session::run_record_emitter::spawn_clock_ms();
         let create_app_handle = api_state.app_handle.clone();
         // Off the API runtime's workers: this create can block for seconds to
         // minutes (see `spawn_off_worker`).
@@ -6074,6 +6044,18 @@ async fn handle_terminal_create(api_state: &Arc<ApiState>, data: &Value) -> Opti
         };
         match created {
             Ok(info) => {
+                // Run ledger (plan 2026-10-23-session-duration-by-work-type-and-per-device-
+                // session-load, Phase 4). An HTTP / relay door: the caller's reason is not
+                // this runner's to name, so the origin is `unknown` — the kind says which door.
+                crate::session::run_record_emitter::stamp_spawn_facts(
+                    &api_state.app_handle,
+                    &info.id,
+                    crate::session::run_record_emitter::SpawnFacts::new(
+                        crate::coord_drain_state::SpawnOrigin::Unknown,
+                    )
+                    .spawn_kind("relay_terminal_create"),
+                    spawn_since,
+                );
                 if let Some(ctx) = isolated_ctx {
                     if let Some(session) = tm.get(&info.id) {
                         session.set_isolated_edit_ctx(ctx);
@@ -6640,6 +6622,8 @@ where
 /// attach grant (plan `2026-09-30-close-remote-sessions-from-the-local-runner`,
 /// Phase 1), or to close the terminal its create grant just spawned
 /// ([`end_under_create_grant`]). Runs in its own task (`runs_off_read_loop`).
+/// An end that the session's owner ordered on the web page needs no grant; it is
+/// [`crate::mcp::owner_end`]'s.
 ///
 /// Admission is `admit_terminal_end`: the terminal comes from the grant ROW's
 /// session, a named terminal is only compared, a missing `remote` block is
@@ -6656,6 +6640,10 @@ async fn handle_terminal_end(api_state: &Arc<ApiState>, data: &Value) -> Option<
     use crate::mcp::remote_terminal::{
         grants, now_epoch_secs, terminal_ended_frame, AdmittedEnd, EndOutcome, EndVerdict,
     };
+    let app = &api_state.app_handle;
+    if let Some(answer) = crate::mcp::owner_end::end_for_its_owner(app, data).await {
+        return Some(answer);
+    }
     let Some(tm) = api_state
         .app_handle
         .try_state::<Arc<crate::terminal::TerminalManager>>()
@@ -6852,8 +6840,8 @@ async fn end_under_create_grant(
 ///   guard-held, so it is freed on every path this leaves by, panic too.
 /// * `force: true` is the hard `tm.close`.
 /// * Otherwise it is `TerminalManager::graceful_exit`, presenting NO close
-///   authority. A relay end from another device is not the lifecycle Closer,
-///   and only the Closer will mint one (plan
+///   authority. A relay end from another device is neither the lifecycle Closer
+///   nor the order of the session's owner, and only those two mint one (plan
 ///   `2026-10-28-one-session-lifecycle-authority`, Phase 14 / R0a). So while a
 ///   live `claude` is in the pane, the end is refused `no_close_authority`
 ///   before a byte is typed (`refused`, with that reason, on the wire). A bare
@@ -9697,9 +9685,13 @@ mod remote_admission_tests {
                 .expect("char boundary")
         };
         let end = body("async fn handle_terminal_end(");
+        let owner = end
+            .find("owner_end::end_for_its_owner(app, data)")
+            .expect("the owner's end needs no grant");
         let branch = end
             .find("if carries_create_grant(data) {")
             .expect("handle_terminal_end must branch on the block kind");
+        assert!(owner < branch, "the owner's end comes before every grant");
         let arm = end
             .find("end_under_create_grant(tm, data, force)")
             .expect("the create branch must run the create arm");
@@ -12263,7 +12255,9 @@ mod egress_tests {
         let gate = out
             .find("outbound_egress_permitted(channel, &event)")
             .unwrap();
-        let build = out.find("let relay_msg = match channel").unwrap();
+        let build = out
+            .find("relay_message_for_event(channel, &event)")
+            .unwrap();
         assert!(gate < build);
     }
 }
@@ -12704,5 +12698,55 @@ mod resolve_local_terminal_tests {
             end("j-unknown").expect("admitted"),
             AdmittedEnd::NotLocal { .. }
         ));
+
+        // The same end without a grant, naming the pane and its session. With the
+        // stamp of the session's owner it never comes here; without it, it is
+        // refused.
+        let without_a_grant = serde_json::json!({
+            "type": "terminal_end",
+            "request_id": "end-2",
+            "force": true,
+            "session_id": claude_row.to_string(),
+            "terminal_id": "pane-b4dd",
+        });
+        let refused = admit_relay_terminal_end(
+            &grants,
+            || AcceptRemoteAttach::Tenant,
+            &without_a_grant,
+            NOW,
+            &tm,
+            Some(&registrar),
+            Some(&store),
+        )
+        .err()
+        .expect("refused");
+        assert_eq!(refused["code"], "operator_stamp_required");
+        assert_eq!(pane.kills(), 0);
+        assert!(tm.get("pane-b4dd").is_some());
+    }
+}
+
+#[cfg(test)]
+mod relay_chat_context_tests {
+    use super::relay_chat_context;
+
+    /// `chat_created` hands the client this id; the chat's own frames must
+    /// carry the same one, under the name the client gave.
+    #[test]
+    fn a_relay_chat_carries_its_own_run_id_and_no_workflow_phase() {
+        let ctx = relay_chat_context("run-1", "Ask the Twin");
+        assert_eq!(ctx.task_run_id(), "run-1");
+        assert_eq!(ctx.session_id, "run-1");
+        assert_eq!(ctx.session_name, "Ask the Twin");
+    }
+
+    /// The spawn passes it: `None` there is the defect this fixes.
+    #[test]
+    fn the_spawn_passes_the_context() {
+        let src = include_str!("backend_relay.rs");
+        let create = src.split_once("\nasync fn handle_chat_create(").unwrap().1;
+        let spawn = create.split_once("ClaudeSession::spawn(").unwrap().1;
+        let args = spawn.split_once("Ok(session)").unwrap().0;
+        assert!(args.contains("Some(relay_chat_context(&bg_task_run_id, &bg_task_name))"));
     }
 }

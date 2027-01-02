@@ -21,4 +21,4 @@ sudo apt install -y \
   libjavascriptcoregtk-4.0-dev \
   pkg-config
 
-echo "Done! You can now run: npm run tauri dev"
+echo "Done! You can now run: pnpm run tauri dev"

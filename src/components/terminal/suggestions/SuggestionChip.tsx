@@ -69,7 +69,7 @@ export function SuggestionChip({ zoneIdx }: Props) {
           className={`flex items-center gap-1.5 text-left ${
             applying ? "opacity-60 cursor-wait" : "hover:text-[#7aa2f7]"
           }`}
-          title={`Apply: ${chip.slash}`}
+          title={chip.detail ? `Apply: ${chip.slash}\n${chip.detail}` : `Apply: ${chip.slash}`}
         >
           <span className="truncate">{error ?? chip.headline}</span>
           <span className="font-mono text-[9px] text-[#7aa2f7] opacity-80 shrink-0">

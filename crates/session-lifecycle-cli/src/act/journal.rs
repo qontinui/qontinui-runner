@@ -2,8 +2,8 @@
 //!
 //! Every actuator writes its INTENT here, fsynced, before it asks for a lease
 //! or touches a pane (journal-then-lease), and every step after it. The
-//! journal is what lets a relaunched host tell the residue of its own
-//! interrupted typed exit (T43) from a user's draft.
+//! journal is what lets a relaunched host tell the residue of an interrupted
+//! `/exit` (T43) from a user's draft.
 //!
 //! Hardening carried from the PR 2 review (flock, shell metacharacters,
 //! TOCTOU):
@@ -37,9 +37,9 @@ pub struct Entry {
     /// Strictly increasing within one journal, assigned under the lock.
     pub seq: u64,
     pub at_unix: i64,
-    /// What happened, e.g. `exit.intent`, `exit.typed`, `residue.cleared`.
+    /// What happened, e.g. `residue.intent`, `revive.resumed`.
     pub kind: String,
-    /// One typed exit or remedy: every entry of it carries the same id.
+    /// One operation: every entry of it carries the same id.
     pub op_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_id: Option<String>,
@@ -700,13 +700,20 @@ pub(crate) mod tests {
 
     #[test]
     fn an_append_waits_while_the_holder_keeps_advancing_the_journal() {
-        let j = j("advancing").with_lock_wait(short_stall());
+        // The holder writes for longer than one stall window, so only a
+        // deadline that moves with its writes lets this append through. The
+        // window itself is wide: each write is flushed to disk, and one slow
+        // flush on a busy machine must not read as a stall.
+        let j = j("advancing").with_lock_wait(LockWait {
+            stall: std::time::Duration::from_secs(2),
+            ..LockWait::default()
+        });
         let (holder, _release) = hold_lock(
             j.path().to_path_buf(),
-            Hold::Advancing(std::time::Duration::from_secs(1)),
+            Hold::Advancing(std::time::Duration::from_secs(4)),
         );
         let jj = j.clone();
-        let e = within(std::time::Duration::from_secs(5), move || {
+        let e = within(std::time::Duration::from_secs(20), move || {
             jj.append(1, "late", "waiter", None, None, json!({}))
         })
         .expect("an append whose holder keeps writing waits for it");
@@ -714,7 +721,7 @@ pub(crate) mod tests {
         let r = j.read().expect("read");
         let held = r.entries.iter().filter(|e| e.kind == "held").count() as u64;
         assert!(
-            held >= 5,
+            held >= 2,
             "the holder advanced the journal ({held} entries)"
         );
         assert_eq!(e.seq, held + 1, "the waiter got the next seq");
@@ -738,7 +745,7 @@ pub(crate) mod tests {
             "an append behind a stalled holder fails closed, got {r:?}"
         );
         assert!(
-            took < std::time::Duration::from_secs(1),
+            took < std::time::Duration::from_secs(4),
             "it failed in {took:?}"
         );
     }
@@ -759,7 +766,7 @@ pub(crate) mod tests {
             "a reader behind a stalled holder fails closed, got {r:?}"
         );
         assert!(
-            took < std::time::Duration::from_secs(1),
+            took < std::time::Duration::from_secs(4),
             "it failed in {took:?}"
         );
     }

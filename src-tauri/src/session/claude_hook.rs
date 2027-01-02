@@ -8,8 +8,8 @@
 //! Phase-0 probe PROVED that a `SessionStart` hook supplied ONLY via
 //! `claude --settings <file>` fires on both, additively — Claude MERGES the
 //! `--settings` file's hooks on top of any `~/.claude` config WITHOUT writing
-//! to it. So the entire delivery is SIX runner-owned files in the runner's OWN
-//! app-data dir (`~/.qontinui/runner/session-restore/`) — five bundled scripts
+//! to it. So the entire delivery is SEVEN runner-owned files in the runner's OWN
+//! app-data dir (`~/.qontinui/runner/session-restore/`) — six bundled scripts
 //! and the one `--settings` carrier that registers them ([`hook_files`] is the
 //! roster):
 //!
@@ -29,9 +29,18 @@
 //!     D2/D6). `PermissionRequest`, unconditional: the DECISION is dialled at
 //!     the runner's pad per prompt, never at registration, so the key is in
 //!     both variants.
+//!   * `claude_bash_guard_hook.sh` — the command-safety rewrite guard (plan
+//!     `2026-10-03-runner-sessions-stop-on-builtin-command-safety-prompts`).
+//!     `PreToolUse` on `Bash`, and the second one whose REGISTRATION is gated:
+//!     on the tenant's `command_safety_rewrite` dial, on by default
+//!     ([`BashGuard`]). It denies a command Claude Code's own command-safety
+//!     check would stop on, with a reason saying how to rewrite it, so the
+//!     agent rewrites instead of the operator being asked. A carrier that
+//!     registers it has `-bg` in its name.
 //!   * `claude_hook_settings-lc.json` / `claude_hook_settings-lc-nostop.json`
 //!     ([`HOOK_SETTINGS_NAME`] / [`HOOK_SETTINGS_NAME_NOSTOP`]; a `-p<port>`
-//!     suffix before `.json` when the lifecycle hooks below are written) —
+//!     suffix before `.json` when the lifecycle hooks below are written, and
+//!     `-bg` before that when the guard above is registered) —
 //!     `{ "hooks": { "SessionStart": [...], "PreCompact": [...],
 //!     "PermissionRequest": [...], "Stop": [...] },
 //!     "permissions": { "allow": [...] },
@@ -102,6 +111,9 @@
 //! carrier with a file missing what this build delivers while this process's
 //! cache still reported a hit — the per-variant-name rule below, applied to
 //! the roster change. A future roster change takes a new token the same way.
+//! The guard needed none: a carrier WITHOUT it is byte-identical to the one
+//! older `-lc` builds write under the plain names, and one WITH it has a name
+//! (`-bg`) no older build writes.
 //!
 //! ## Two delivery paths, because only one has a wrapper in the chain
 //!
@@ -129,7 +141,7 @@
 //! ## Materialization
 //!
 //! [`materialize`] is idempotent, and CACHED: the first call in a process
-//! writes all six files (cheap, a few hundred bytes each) and every later call
+//! writes all seven files (cheap, a few hundred bytes each) and every later call
 //! for the same (`base_dir`, variant) costs one `stat` per file — see
 //! [`cached_materialization`]. A runner upgrade that ships a newer template
 //! still refreshes them because it is a NEW PROCESS, not because each call
@@ -141,6 +153,13 @@
 //! committed by a user inspecting their repo.
 
 use std::path::{Path, PathBuf};
+
+mod bash_guard;
+
+pub use bash_guard::BashGuard;
+use bash_guard::{
+    merge_bash_guard, BASH_GUARD_HOOK_SCRIPT, BASH_GUARD_HOOK_SCRIPT_NAME, BASH_GUARD_NAME_SUFFIX,
+};
 
 // Phase 82 (lifecycle plan): the lifecycle http-hook carrier. Every test that
 // names a symbol Phase 82 added or re-signed (`LifecycleHooks`, the 3-argument
@@ -160,8 +179,14 @@ mod lifecycle_carrier_tests {
             dir,
             StopHookRegistration::Registered,
             LifecycleHooks::Omitted,
+            BashGuard::Registered,
         );
-        let dark = settings_path(dir, StopHookRegistration::Omitted, LifecycleHooks::Omitted);
+        let dark = settings_path(
+            dir,
+            StopHookRegistration::Omitted,
+            LifecycleHooks::Omitted,
+            BashGuard::Omitted,
+        );
         let old = dir.join("claude_hook_settings-nostop.json");
         let s = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
 
@@ -269,10 +294,12 @@ mod lifecycle_carrier_tests {
                 LifecycleHooks::Omitted,
                 LifecycleHooks::Registered { port: 9876 },
             ] {
-                assert!(
-                    is_current_carrier(&settings_path(dir, reg, lifecycle)),
-                    "{reg:?} {lifecycle:?}"
-                );
+                for guard in [BashGuard::Registered, BashGuard::Omitted] {
+                    assert!(
+                        is_current_carrier(&settings_path(dir, reg, lifecycle, guard)),
+                        "{reg:?} {lifecycle:?} {guard:?}"
+                    );
+                }
             }
         }
         for other in [
@@ -288,6 +315,10 @@ mod lifecycle_carrier_tests {
             "claude_hook_settings-lc-p+9876.json",
             "claude_hook_settings-lc-p.json",
             "claude_hook_settings-lc-nostop-px.json",
+            "claude_hook_settings-bg.json",
+            "claude_hook_settings-lc-bg-bg.json",
+            "claude_hook_settings-lc-p9876-bg.json",
+            "claude_hook_settings-lc-bg-nostop.json",
             "",
         ] {
             assert!(!is_current_carrier(&dir.join(other)), "{other:?}");
@@ -322,8 +353,14 @@ mod lifecycle_carrier_tests {
         ] {
             let settings_path = tmp.path().join(reg.settings_name());
             assert!(
-                materialize_from_template(tmp.path(), reg, LifecycleHooks::Omitted, "{ not json")
-                    .is_none(),
+                materialize_from_template(
+                    tmp.path(),
+                    reg,
+                    LifecycleHooks::Omitted,
+                    BashGuard::Omitted,
+                    "{ not json"
+                )
+                .is_none(),
                 "{reg:?}: a malformed template degrades to no --settings"
             );
             assert!(
@@ -347,17 +384,17 @@ mod lifecycle_carrier_tests {
         assert!(dark_settings.exists());
     }
 
-    /// The roster [`hook_files`] stats: six entries — five scripts plus the
+    /// The roster [`hook_files`] stats: seven entries — six scripts plus the
     /// variant's carrier — every one of which [`materialize_with`] writes.
     #[test]
-    fn hook_files_is_the_six_entry_roster_materialize_writes() {
+    fn hook_files_is_the_seven_entry_roster_materialize_writes() {
         let tmp = tempfile::tempdir().unwrap();
         for reg in [
             StopHookRegistration::Registered,
             StopHookRegistration::Omitted,
         ] {
-            let files = hook_files(tmp.path(), reg, LifecycleHooks::Omitted);
-            assert_eq!(files.len(), 6);
+            let files = hook_files(tmp.path(), reg, LifecycleHooks::Omitted, BashGuard::Omitted);
+            assert_eq!(files.len(), 7);
             let names: Vec<String> = files
                 .iter()
                 .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
@@ -370,6 +407,7 @@ mod lifecycle_carrier_tests {
                     PRECOMPACT_HOOK_SCRIPT_NAME,
                     POLICY_HOOK_SCRIPT_NAME,
                     PERMISSION_REQUEST_HOOK_SCRIPT_NAME,
+                    BASH_GUARD_HOOK_SCRIPT_NAME,
                     reg.settings_name(),
                 ]
             );
@@ -437,6 +475,7 @@ mod lifecycle_carrier_tests {
                 tmp.path(),
                 reg,
                 LifecycleHooks::resolve(LIFECYCLE_HOOK_ROUTE_SERVED, 9876),
+                BashGuard::Omitted,
             )
             .unwrap();
             assert_eq!(
@@ -475,7 +514,9 @@ mod lifecycle_carrier_tests {
             StopHookRegistration::Omitted,
         ] {
             for lifecycle in [LifecycleHooks::Omitted, LC] {
-                let v = read_json(&materialize_variant(tmp.path(), reg, lifecycle).unwrap());
+                let v = read_json(
+                    &materialize_variant(tmp.path(), reg, lifecycle, BashGuard::Omitted).unwrap(),
+                );
                 assert_eq!(
                     v["env"][DISABLE_AUTOUPDATER_ENV], "1",
                     "{reg:?} {lifecycle:?}"
@@ -554,10 +595,10 @@ mod lifecycle_carrier_tests {
             StopHookRegistration::Registered,
             StopHookRegistration::Omitted,
         ] {
-            let path = materialize_variant(tmp.path(), reg, LC).unwrap();
+            let path = materialize_variant(tmp.path(), reg, LC, BashGuard::Omitted).unwrap();
             assert_eq!(
                 path.file_name().unwrap().to_string_lossy(),
-                settings_file_name(reg, LC)
+                settings_file_name(reg, LC, BashGuard::Omitted)
             );
             assert!(path.to_string_lossy().ends_with("-p49876.json"));
             let v = read_json(&path);
@@ -648,12 +689,14 @@ mod lifecycle_carrier_tests {
             tmp.path(),
             StopHookRegistration::Omitted,
             LifecycleHooks::Registered { port: 40_001 },
+            BashGuard::Omitted,
         )
         .unwrap();
         let b = materialize_variant(
             tmp.path(),
             StopHookRegistration::Omitted,
             LifecycleHooks::Registered { port: 40_002 },
+            BashGuard::Omitted,
         )
         .unwrap();
         assert_ne!(a, b);
@@ -672,6 +715,7 @@ mod lifecycle_carrier_tests {
             tmp.path(),
             StopHookRegistration::Omitted,
             LifecycleHooks::Registered { port: 40_001 },
+            BashGuard::Omitted,
         )
         .unwrap();
         assert_eq!(again, a, "port A again is served A's carrier, never B's");
@@ -1171,34 +1215,44 @@ impl StopHookRegistration {
 }
 
 /// The absolute path of the `--settings` carrier `base_dir` holds for the
-/// (`reg`, `lifecycle`) pair.
+/// (`reg`, `lifecycle`, `guard`) variant.
 ///
 /// THE one definition of that path. [`materialize_from_template`] writes it,
 /// [`hook_files`] stats it and `config_report_cmd::claude_settings_carrier_reading`
 /// REPORTS it, all through here — so a diagnostic that names the carrier cannot
 /// name a different file than the spawn seam writes. A second copy of
-/// `base_dir.join(settings_file_name(reg, lifecycle))` would compile, agree on the day it was
+/// `base_dir.join(settings_file_name(..))` would compile, agree on the day it was
 /// written, and start lying the first time either half moved, which is exactly
 /// the defect class the config report exists to expose.
 pub fn settings_path(
     base_dir: &Path,
     reg: StopHookRegistration,
     lifecycle: LifecycleHooks,
+    guard: BashGuard,
 ) -> PathBuf {
-    base_dir.join(settings_file_name(reg, lifecycle))
+    base_dir.join(settings_file_name(reg, lifecycle, guard))
 }
 
-/// The carrier's file name for a (Stop variant, lifecycle variant) pair:
-/// `claude_hook_settings-lc[-nostop][-p<port>].json`. Every per-process
+/// The carrier's file name for a (Stop, lifecycle, guard) variant:
+/// `claude_hook_settings-lc[-nostop][-bg][-p<port>].json`. Every per-process
 /// difference in the carrier's CONTENT is a component of this name.
-fn settings_file_name(reg: StopHookRegistration, lifecycle: LifecycleHooks) -> String {
+fn settings_file_name(
+    reg: StopHookRegistration,
+    lifecycle: LifecycleHooks,
+    guard: BashGuard,
+) -> String {
     let base = reg.settings_name();
     let stem = base.strip_suffix(".json").unwrap_or(base);
-    format!("{stem}{}.json", lifecycle.file_suffix())
+    format!(
+        "{stem}{}{}.json",
+        guard.file_suffix(),
+        lifecycle.file_suffix()
+    )
 }
 
-/// Whether `path` names a carrier THIS build writes — either Stop variant, plain
-/// or port-suffixed ([`settings_file_name`]). Every such file registers the
+/// Whether `path` names a carrier THIS build writes — either Stop variant, with
+/// or without the `Bash` guard, plain or port-suffixed ([`settings_file_name`]).
+/// Every such file registers the
 /// `PermissionRequest` hook ([`build_settings`] refuses a template without
 /// it), so this is what `GET /terminals` `permissionRequestHook` keys on for a
 /// `--settings` carried in a spawn's argv.
@@ -1209,7 +1263,8 @@ pub fn is_current_carrier(path: &Path) -> bool {
 }
 
 /// PURE: whether `name` is one of the names [`settings_file_name`] can
-/// produce — either Stop variant, plain or with a `-p<port>` lifecycle suffix
+/// produce — either Stop variant, an optional `-bg`, then nothing or a
+/// `-p<port>` lifecycle suffix
 /// naming a non-zero port.
 fn is_current_carrier_name(name: &str) -> bool {
     [HOOK_SETTINGS_NAME, HOOK_SETTINGS_NAME_NOSTOP]
@@ -1219,6 +1274,7 @@ fn is_current_carrier_name(name: &str) -> bool {
             let Some(rest) = name.strip_prefix(stem) else {
                 return false;
             };
+            let rest = rest.strip_prefix(BASH_GUARD_NAME_SUFFIX).unwrap_or(rest);
             if rest == ".json" {
                 return true;
             }
@@ -1392,12 +1448,12 @@ pub fn session_restore_dir() -> PathBuf {
 /// pinned via `--session-id`; only the confirmation hook is absent). The hook
 /// script is marked executable on Unix.
 ///
-/// CACHED PER (`base_dir`, [`StopHookRegistration`], [`LifecycleHooks`])
-/// (Phase 6, B2). The five SCRIPTS are byte-identical for a given `base_dir`
+/// CACHED PER (`base_dir`, [`StopHookRegistration`], [`LifecycleHooks`],
+/// [`BashGuard`]) (Phase 6, B2). The six SCRIPTS are byte-identical for a given `base_dir`
 /// (they are `include_str!`'d constants), and the settings file is a function
-/// of `base_dir` AND both variants — each pair writes a DIFFERENT filename with
-/// different content, so the cache carries the variants both to key the right
-/// file names and to rewrite rather than serve a path built under another
+/// of `base_dir` AND every variant — each combination writes a DIFFERENT
+/// filename with different content, so the cache carries the variants both to
+/// key the right file names and to rewrite rather than serve a path built under another
 /// flag state or port. Every terminal spawn used to rewrite all of them plus a `chmod`
 /// each; after the first materialize in this process a spawn with the SAME
 /// variant costs one `stat` per file (proving they are still there) and nothing
@@ -1405,13 +1461,15 @@ pub fn session_restore_dir() -> PathBuf {
 /// straight through to a full rewrite, so the cache can never serve a path that
 /// is not on disk or whose content disagrees with the wanted variant.
 ///
-/// Reads the live flag and [`LifecycleHooks::from_env`]; see
+/// Reads the live flag, [`LifecycleHooks::from_env`] and
+/// [`BashGuard::from_dial`]; see
 /// [`materialize_variant`] for the explicit-variant form.
 pub fn materialize(base_dir: &Path) -> Option<PathBuf> {
     materialize_variant(
         base_dir,
         StopHookRegistration::from_env(),
         LifecycleHooks::from_env(),
+        BashGuard::from_dial(),
     )
 }
 
@@ -1466,7 +1524,12 @@ pub fn spawn_settings_args(gate_continuation: bool) -> Vec<String> {
         crate::mcp::continuation_verdict::FlagReading::from_env(),
         gate_continuation,
     );
-    settings_args_from(materialize_with(&session_restore_dir(), reg))
+    settings_args_from(materialize_variant(
+        &session_restore_dir(),
+        reg,
+        LifecycleHooks::from_env(),
+        BashGuard::from_dial(),
+    ))
 }
 
 /// [`direct_spawn_settings_args`] over an already-resolved carrier path — the
@@ -1489,19 +1552,20 @@ fn settings_args_from(path: Option<PathBuf>) -> Vec<String> {
 }
 
 /// [`materialize`] with the `Stop`-hook registration variant supplied
-/// explicitly and NO lifecycle hooks (the unit-test surface; production reads
-/// the env).
+/// explicitly, NO lifecycle hooks and NO `Bash` guard (the unit-test surface;
+/// production reads the env and the dial).
 pub fn materialize_with(base_dir: &Path, stop: StopHookRegistration) -> Option<PathBuf> {
-    materialize_variant(base_dir, stop, LifecycleHooks::Omitted)
+    materialize_variant(base_dir, stop, LifecycleHooks::Omitted, BashGuard::Omitted)
 }
 
-/// [`materialize`] with both variants supplied explicitly.
+/// [`materialize`] with every variant supplied explicitly.
 pub fn materialize_variant(
     base_dir: &Path,
     stop: StopHookRegistration,
     lifecycle: LifecycleHooks,
+    guard: BashGuard,
 ) -> Option<PathBuf> {
-    materialize_from_template(base_dir, stop, lifecycle, HOOK_SETTINGS)
+    materialize_from_template(base_dir, stop, lifecycle, guard, HOOK_SETTINGS)
 }
 
 /// [`materialize_with`] against an explicit settings template. Private seam:
@@ -1512,9 +1576,10 @@ fn materialize_from_template(
     base_dir: &Path,
     stop: StopHookRegistration,
     lifecycle: LifecycleHooks,
+    guard: BashGuard,
     template: &str,
 ) -> Option<PathBuf> {
-    if let Some(settings_path) = cached_materialization(base_dir, stop, lifecycle) {
+    if let Some(settings_path) = cached_materialization(base_dir, stop, lifecycle, guard) {
         return Some(settings_path);
     }
     if let Err(e) = std::fs::create_dir_all(base_dir) {
@@ -1575,6 +1640,27 @@ fn materialize_from_template(
     }
     set_executable(&permission_request_script_path);
 
+    // PreToolUse `Bash` guard (command-safety rewrite) — same carrier, same
+    // fail-open posture; written always, registered only under `guard`. Written
+    // ATOMICALLY because it is the one hook that can stop a tool call: a
+    // session reading a half-written script would get bash's syntax-error exit,
+    // 2, which Claude Code reads as a block. It is also the one OPTIONAL hook,
+    // so a failed write costs the guard alone, not the whole carrier.
+    let bash_guard_script_path = base_dir.join(BASH_GUARD_HOOK_SCRIPT_NAME);
+    let guard = match crate::fs_atomic::atomic_write(
+        &bash_guard_script_path,
+        BASH_GUARD_HOOK_SCRIPT.as_bytes(),
+    ) {
+        Ok(_) => {
+            set_executable(&bash_guard_script_path);
+            guard
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, path = %bash_guard_script_path.display(), "session-restore: claude bash-guard script write failed; carrier written without it");
+            BashGuard::Omitted
+        }
+    };
+
     // Build the settings by parsing the template, resolving each `command`'s
     // OWN `@@…@@` placeholder to that script's absolute path, and (when dark)
     // dropping the `Stop` key entirely. serde_json does the JSON escaping, so a
@@ -1588,18 +1674,19 @@ fn materialize_from_template(
         &permission_request_script_path,
         stop,
     )
+    .and_then(|built| merge_bash_guard(&built, &bash_guard_script_path, guard))
     .and_then(|built| merge_lifecycle_hooks(&built, LIFECYCLE_HOOKS, lifecycle))
     {
         Some(s) => s,
         None => {
             tracing::warn!(
-                path = %settings_path(base_dir, stop, lifecycle).display(),
+                path = %settings_path(base_dir, stop, lifecycle, guard).display(),
                 "session-restore: claude hook settings template malformed — --settings hook delivery off (identity still pinned)"
             );
             return None;
         }
     };
-    let settings_path = settings_path(base_dir, stop, lifecycle);
+    let settings_path = settings_path(base_dir, stop, lifecycle, guard);
     if let Err(e) = std::fs::write(&settings_path, settings.as_bytes()) {
         tracing::warn!(error = %e, path = %settings_path.display(), "session-restore: claude hook settings write failed");
         return None;
@@ -1608,7 +1695,7 @@ fn materialize_from_template(
     if let Ok(mut done) = MATERIALIZED.lock() {
         done.insert(
             base_dir.to_path_buf(),
-            (stop, lifecycle, settings_path.clone()),
+            (stop, lifecycle, guard, settings_path.clone()),
         );
     }
     Some(settings_path)
@@ -1873,21 +1960,24 @@ fn merge_lifecycle_hooks(
 }
 
 /// Base dirs whose hook set this process has already materialized, mapped to
-/// the Stop registration and lifecycle variant it was built under and the
-/// settings path it returned. Both variants are part of the VALUE (not just
-/// the key) so a mismatch in either is detectable and forces a rewrite.
+/// the Stop registration, lifecycle and guard variants it was built under and
+/// the settings path it returned. The variants are part of the VALUE (not just
+/// the key) so a mismatch in any is detectable and forces a rewrite.
 static MATERIALIZED: once_cell::sync::Lazy<
     std::sync::Mutex<
-        std::collections::HashMap<PathBuf, (StopHookRegistration, LifecycleHooks, PathBuf)>,
+        std::collections::HashMap<
+            PathBuf,
+            (StopHookRegistration, LifecycleHooks, BashGuard, PathBuf),
+        >,
     >,
 > = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-/// Every file a [`materialize`] under (`reg`, `lifecycle`) is responsible for,
+/// Every file a [`materialize`] under (`reg`, `lifecycle`, `guard`) is responsible for,
 /// in `base_dir`.
 ///
-/// The five SCRIPTS are variant-INDEPENDENT (they are written unconditionally
-/// — registration is gated, materialization is not), so both variants leave all
-/// five on disk. The SETTINGS entry FOLLOWS THE VARIANT, so the existence
+/// The six SCRIPTS are variant-INDEPENDENT (they are written unconditionally
+/// — registration is gated, materialization is not), so every variant leaves all
+/// six on disk. The SETTINGS entry FOLLOWS THE VARIANT, so the existence
 /// check below validates the file this variant actually delivers rather than
 /// the other one's.
 ///
@@ -1900,19 +1990,21 @@ fn hook_files(
     base_dir: &Path,
     reg: StopHookRegistration,
     lifecycle: LifecycleHooks,
-) -> [PathBuf; 6] {
+    guard: BashGuard,
+) -> [PathBuf; 7] {
     [
         base_dir.join(HOOK_SCRIPT_NAME),
         base_dir.join(STOP_HOOK_SCRIPT_NAME),
         base_dir.join(PRECOMPACT_HOOK_SCRIPT_NAME),
         base_dir.join(POLICY_HOOK_SCRIPT_NAME),
         base_dir.join(PERMISSION_REQUEST_HOOK_SCRIPT_NAME),
-        settings_path(base_dir, reg, lifecycle),
+        base_dir.join(BASH_GUARD_HOOK_SCRIPT_NAME),
+        settings_path(base_dir, reg, lifecycle, guard),
     ]
 }
 
 /// The settings path for `base_dir` if this process already materialized it
-/// UNDER THE WANTED VARIANTS (Stop registration AND lifecycle) and all six
+/// UNDER THE WANTED VARIANTS (Stop, lifecycle AND guard) and all seven
 /// files are still present. `None` (⇒
 /// full rewrite) otherwise, so an operator who deletes the dir gets it back on
 /// the next spawn — and a variant change rewrites rather than serving a file
@@ -1929,13 +2021,14 @@ fn cached_materialization(
     base_dir: &Path,
     want: StopHookRegistration,
     want_lifecycle: LifecycleHooks,
+    want_guard: BashGuard,
 ) -> Option<PathBuf> {
-    let (cached_variant, cached_lifecycle, settings_path) =
+    let (cached_variant, cached_lifecycle, cached_guard, settings_path) =
         MATERIALIZED.lock().ok()?.get(base_dir)?.clone();
-    if cached_variant != want || cached_lifecycle != want_lifecycle {
+    if (cached_variant, cached_lifecycle, cached_guard) != (want, want_lifecycle, want_guard) {
         return None;
     }
-    if hook_files(base_dir, want, want_lifecycle)
+    if hook_files(base_dir, want, want_lifecycle, want_guard)
         .iter()
         .all(|p| p.exists())
     {
@@ -1984,7 +2077,7 @@ mod tests {
         assert!(settings_args_from(None).is_empty());
     }
 
-    /// Everything that must hold for BOTH variants: all five scripts on disk,
+    /// Everything that must hold for BOTH variants: all six scripts on disk,
     /// SessionStart + PreCompact + PermissionRequest registered and pointing at
     /// them, no
     /// unsubstituted placeholders, `permissions.allow` intact, and nothing
@@ -2002,13 +2095,17 @@ mod tests {
             reg.settings_name()
         );
 
-        // All five scripts exist alongside it — registration is gated,
+        // All six scripts exist alongside it — registration is gated,
         // MATERIALIZATION is not.
         let script_path = tmp.join(HOOK_SCRIPT_NAME);
         let stop_script_path = tmp.join(STOP_HOOK_SCRIPT_NAME);
         let precompact_script_path = tmp.join(PRECOMPACT_HOOK_SCRIPT_NAME);
         assert!(script_path.exists(), "hook script materialized");
         assert!(stop_script_path.exists(), "stop-hook script materialized");
+        assert!(
+            tmp.join(BASH_GUARD_HOOK_SCRIPT_NAME).exists(),
+            "bash-guard script materialized"
+        );
         assert!(
             precompact_script_path.exists(),
             "precompact-hook script materialized"
@@ -2301,7 +2398,8 @@ mod tests {
     /// shares it), so the two variants must not share a filename. If they did,
     /// a dark temp runner rewriting the file would silently disarm an armed
     /// primary whose own per-process cache still reports a hit (variant matches,
-    /// all six files exist) and therefore never rewrites. Distinct names make the
+    /// all seven files exist) and therefore never rewrites. Distinct names make
+    /// the
     /// collision impossible by construction.
     #[test]
     fn the_two_variants_write_distinct_settings_files_that_coexist() {
@@ -2341,7 +2439,7 @@ mod tests {
             "another instance's write cannot disarm this instance's settings"
         );
 
-        // Both variants leave all five SCRIPTS on disk (materialization is not
+        // Both variants leave all six SCRIPTS on disk (materialization is not
         // gated, only registration is).
         for name in [
             HOOK_SCRIPT_NAME,
@@ -2349,6 +2447,7 @@ mod tests {
             PRECOMPACT_HOOK_SCRIPT_NAME,
             POLICY_HOOK_SCRIPT_NAME,
             PERMISSION_REQUEST_HOOK_SCRIPT_NAME,
+            BASH_GUARD_HOOK_SCRIPT_NAME,
         ] {
             assert!(tmp.path().join(name).exists(), "{name} materialized");
         }
@@ -2446,7 +2545,7 @@ mod tests {
         let original = std::fs::read_to_string(&a).unwrap();
 
         // Cache HIT is observable: clobber the settings content, call again with
-        // the same (base_dir, variant) — all six files still exist, so the call
+        // the same (base_dir, variant) — all seven files still exist, so the call
         // short-circuits and our clobbered bytes are still there.
         std::fs::write(&a, "{\"clobbered\":true}").unwrap();
         let b = materialize_with(tmp.path(), StopHookRegistration::Registered).unwrap();
@@ -2454,7 +2553,7 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&b).unwrap(),
             "{\"clobbered\":true}",
-            "a cached call must not rewrite the six files"
+            "a cached call must not rewrite the seven files"
         );
 
         // Cache MISS on a missing file: delete the settings file and the next
@@ -2468,9 +2567,13 @@ mod tests {
             "an externally deleted file forces a rewrite"
         );
 
-        // Same for a deleted SCRIPT — the existence check covers all six,
-        // including the sixth entry this roster added.
-        for script in [STOP_HOOK_SCRIPT_NAME, PERMISSION_REQUEST_HOOK_SCRIPT_NAME] {
+        // Same for a deleted SCRIPT — the existence check covers all seven,
+        // including the guard, which is the newest entry.
+        for script in [
+            STOP_HOOK_SCRIPT_NAME,
+            PERMISSION_REQUEST_HOOK_SCRIPT_NAME,
+            BASH_GUARD_HOOK_SCRIPT_NAME,
+        ] {
             std::fs::write(&c, "{\"clobbered\":true}").unwrap();
             std::fs::remove_file(tmp.path().join(script)).unwrap();
             let d = materialize_with(tmp.path(), StopHookRegistration::Registered).unwrap();
@@ -2528,6 +2631,9 @@ mod tests {
         use crate::mcp::continuation_verdict::FLAG_ENV;
         let _lock = crate::test_env::env_lock();
         let _restore = crate::test_env::EnvVarRestore::capture(&[FLAG_ENV]);
+        // This test is about the Stop flag; the guard's dial has its own.
+        let guard = crate::mcp::fleet_policy_poller::command_safety::pin_for_test();
+        guard.set(crate::mcp::fleet_policy_poller::command_safety::CommandSafetyRewriteLevel::Off);
 
         let dark_dir = tempfile::tempdir().unwrap();
         std::env::remove_var(FLAG_ENV);
@@ -3066,9 +3172,10 @@ mod tests {
     /// and it must not get two different answers.
     ///
     /// The `Stop` hook is the ONE exception, and for a structural reason rather
-    /// than a stylistic one: it is the only script whose REGISTRATION is gated,
-    /// so it is only ever registered in the armed carrier. Its carrier is fixed,
-    /// so it is the only one that can name it and still be true — and the
+    /// than a stylistic one: its REGISTRATION is gated on the Stop flag, so it is
+    /// only ever registered in the armed carrier. (The `Bash` guard is gated too,
+    /// on a dial that is independent of the two names below.) Its carrier is
+    /// fixed, so it is the only one that can name it and still be true — and the
     /// assertion below pins that it DOES, because that fact is what makes its
     /// own dark-mode short-circuit vestigial for runner-spawned sessions.
     ///
@@ -3086,6 +3193,7 @@ mod tests {
                 PERMISSION_REQUEST_HOOK_SCRIPT_NAME,
                 PERMISSION_REQUEST_HOOK_SCRIPT,
             ),
+            (BASH_GUARD_HOOK_SCRIPT_NAME, BASH_GUARD_HOOK_SCRIPT),
         ] {
             // Checked separately, NOT by a single `contains` on the shorter
             // name: `claude_hook_settings-nostop.json` does not contain
@@ -3120,6 +3228,7 @@ mod tests {
                 PERMISSION_REQUEST_HOOK_SCRIPT_NAME,
                 PERMISSION_REQUEST_HOOK_SCRIPT,
             ),
+            (BASH_GUARD_HOOK_SCRIPT_NAME, BASH_GUARD_HOOK_SCRIPT),
         ] {
             for retired in RETIRED_SETTINGS_NAMES {
                 assert!(

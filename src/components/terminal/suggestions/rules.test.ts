@@ -33,6 +33,7 @@ const ctx = (overrides: Partial<SuggestionContext> = {}): SuggestionContext => (
   zoneCount: 1,
   currentLayoutId: "single",
   assignments: {},
+  tabFacts: {},
   sessionStates: {},
   stateEntryMs: {},
   focusedZone: 0,
@@ -56,6 +57,21 @@ describe("ruleErrorInZone", () => {
       actionId: "terminal.restart",
       args: { zone: 1 },
     });
+  });
+
+  it("says whether a click resumes a session or starts a new shell", () => {
+    const [session, shell] = ruleErrorInZone(
+      ctx({
+        assignments: { 0: "t-a", 1: "t-b" },
+        sessionStates: { "t-a": "error", "t-b": "error" },
+        tabFacts: { "t-a": { claudeSessionId: "s", exitCode: 137 }, "t-b": { exitCode: null } },
+      }),
+    );
+    expect(session.headline).toBe("Resume session? It exited with an error");
+    expect(session.detail).toBe("Exit code 137");
+    // No exit code: the pane may only have printed one.
+    expect(shell.headline).toBe("Restart shell? It reported an error");
+    expect(shell.detail).toBeUndefined();
   });
 
   it("emits nothing when no tab is in error state", () => {

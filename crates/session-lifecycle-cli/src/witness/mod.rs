@@ -4,7 +4,7 @@
 //!
 //! - [`screen`] — the VT screen (a port of the pyte 0.8.2 screen E-DR1 used).
 //! - [`classify`] — the 1:1 port of `witness.py` `classify_bytes`.
-//! - [`echo`] — the typed exit's `/exit` echo read.
+//! - [`echo`] — whether the composer holds exactly `/exit`.
 
 pub mod classify;
 pub mod echo;

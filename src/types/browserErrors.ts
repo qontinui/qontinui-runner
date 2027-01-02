@@ -110,41 +110,11 @@ export interface BrowserEventsResponse {
 }
 
 // =============================================================================
-// Error Snapshot Types
-// =============================================================================
-
-/** Page state captured at the time of an error */
-export interface ErrorSnapshotPageState {
-  url: string;
-  title: string;
-  elementCount: number;
-  /** Text from elements matching common error patterns */
-  visibleErrors: string[];
-}
-
-/** An error snapshot captured automatically when a significant error occurs */
-export interface ErrorSnapshot {
-  id: string;
-  error: {
-    message: string;
-    severity: BrowserErrorSeverity;
-    fingerprint: string;
-    sourceLocation?: string;
-    stack?: string;
-    timestamp: number;
-  };
-  pageState: ErrorSnapshotPageState;
-  recentActions: string[];
-  capturedAt: number;
-}
-
-// =============================================================================
 // Composite Report Type
 // =============================================================================
 
-/** Composite browser error report combining health, events, and snapshots */
+/** Composite browser error report combining health and events */
 export interface BrowserErrorReport {
   health: BrowserHealthReport;
   recentErrors: BrowserCapturedEvent[];
-  snapshots: ErrorSnapshot[];
 }

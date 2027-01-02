@@ -583,6 +583,20 @@ fn cache_path() -> Option<PathBuf> {
 /// cache version against `backend_url`. Any IO/parse failure is a miss, never
 /// an error.
 fn read_cache_at(path: &Path, backend_url: &str) -> Option<Vec<AgentTextUnit>> {
+    let cached = read_record_at(path)?;
+    if cached.backend_url != backend_url {
+        debug!(
+            "agent_skills: skill cache was written against {:?} but this session resolves \
+             {:?} — ignoring it rather than crossing backends",
+            cached.backend_url, backend_url
+        );
+        return None;
+    }
+    Some(cached.skills)
+}
+
+/// [`read_cache_at`] whatever backend it was written against.
+fn read_record_at(path: &Path) -> Option<CachedSkills> {
     let raw = std::fs::read_to_string(path).ok()?;
     let cached: CachedSkills = match serde_json::from_str(&raw) {
         Ok(c) => c,
@@ -601,15 +615,21 @@ fn read_cache_at(path: &Path, backend_url: &str) -> Option<Vec<AgentTextUnit>> {
         );
         return None;
     }
-    if cached.backend_url != backend_url {
-        debug!(
-            "agent_skills: skill cache was written against {:?} but this session resolves \
-             {:?} — ignoring it rather than crossing backends",
-            cached.backend_url, backend_url
-        );
-        return None;
-    }
-    Some(cached.skills)
+    Some(cached)
+}
+
+/// The account's skills as this runner keeps them on disk: what it got last, and
+/// so what it wrote for them into a workdir. For comparing only: they may be
+/// another backend's, because asking which one is in use loads the settings, and
+/// that can write.
+pub(crate) fn kept_skills() -> Vec<ResolvedSkill> {
+    cache_path().map_or_else(Vec::new, |path| kept_skills_at(&path))
+}
+
+fn kept_skills_at(path: &Path) -> Vec<ResolvedSkill> {
+    let units = read_record_at(path).map_or_else(Vec::new, |record| record.skills);
+    let usable = |unit| validate_override(unit, AgentSkillSource::DiskCache).ok();
+    units.iter().filter_map(usable).collect()
 }
 
 /// Persist `skills` as the cache at `path`. Best-effort: a write failure is
@@ -1653,6 +1673,23 @@ pub(crate) mod tests {
             reg.get("coord-revive").unwrap().source,
             AgentSkillSource::Builtin
         );
+    }
+
+    /// Only what can be provisioned is ever written into a workdir.
+    #[test]
+    fn the_kept_skills_are_those_that_can_be_provisioned() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join(CACHE_FILE);
+        assert_eq!(kept_skills_at(&path), []);
+
+        let mine = bundle(&[("SKILL.md", "# mine\n"), ("mine.sh", "echo mine\n")]);
+        let mut hidden = simple_unit("copy-source", "# not a skill\n");
+        hidden.is_invocable = false;
+        let units = [hidden, skill_unit("mine", mine.clone())];
+        write_cache_at(&path, "https://api.example", &units);
+        let kept = kept_skills_at(&path);
+        assert_eq!(kept.len(), 1);
+        assert_eq!((kept[0].dir_name(), &kept[0].files), ("mine", &mine));
     }
 
     /// A cache read against a path that does not exist is a miss, never an

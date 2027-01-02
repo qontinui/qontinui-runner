@@ -4,12 +4,11 @@
 //!
 //! Three generated families, each from a fixed seed so a failure replays:
 //!
-//! 1. **The guard over generated states**: no `Close` while any conjunct the
-//!    guard reads is `Unknown` (or `False`), every `Close` carries nine true
-//!    guards, and the guard's verdict is the Kleene conjunction of its parts.
+//! 1. **The guard over generated states**: it clears no finished session while
+//!    anything it reads is `Unknown`.
 //! 2. **The fold over generated event sequences**: `fold` is order-independent
-//!    over its `(at, seq)` key, and the same no-close-with-Unknown property holds
-//!    on every folded state.
+//!    over its `(at, seq)` key, and the same property holds on every folded
+//!    state.
 //! 3. **L2** (N8-1, NC8-1): a session held after a relayed exit — including
 //!    one that owes nothing — gets no Continue (so no queued message), the
 //!    hold-start notification once, and the `hold` cap on EVERY verdict, the
@@ -32,7 +31,7 @@ use crate::state::{
     Mode, Observed, OwnedAxis, PaneKind, PaneShape, Parked, Principal, SelfCont, SelfConts,
     SessionState, Timestamp, Tri, TypedExit, Unk, Writer,
 };
-use crate::testkit::{closable, dials, INTERIM, MIN, NOW, X};
+use crate::testkit::{clears, closable, dials, INTERIM, MIN, NOW, X};
 
 // ---------------------------------------------------------------------------
 // A deterministic generator (no dependency: the crate keeps its list empty)
@@ -283,11 +282,11 @@ fn gen_dials(r: &mut Rng) -> Dials {
 }
 
 /// A state from the clean closable base with each axis independently replaced
-/// (half the time) by a generated value, so the generator reaches the close
-/// often enough for the properties to mean something.
+/// (half the time) by a generated value, so the generator reaches a cleared
+/// session often enough for the properties to mean something.
 fn gen_state(r: &mut Rng) -> SessionState {
     let mut s = closable();
-    // A third of the states sit next to the close (one axis in ten replaced),
+    // A third of the states sit next to a cleared one (one axis in ten replaced),
     // the rest anywhere (every other axis replaced).
     let rate = if r.chance(33) { 10 } else { 50 };
     let by = match &s.hosting.value {
@@ -344,13 +343,13 @@ fn gen_state(r: &mut Rng) -> SessionState {
 }
 
 // ---------------------------------------------------------------------------
-// Property 1: the guard — no close with any Unknown conjunct
+// Property 1: the guard — nothing clears with any Unknown conjunct
 // ---------------------------------------------------------------------------
 
 /// The Unknowns read straight off the state and items, independently of the
 /// guard's own report: an axis `Unknown`, a touched tree that does not read
 /// Clean, an item `Unknown`, a stale read, a schema skew, an unreadable dial or
-/// pane kind. A close over any of them is the S2 violation.
+/// pane kind. To clear a session over any of them is the S2 violation.
 fn unknown_inputs(s: &SessionState, items: &[WorkItemView], d: &Dials) -> Vec<&'static str> {
     let mut out = Vec::new();
     if matches!(s.hosting.value, Hosting::Unknown(_)) {
@@ -439,27 +438,29 @@ fn guard_case(
     host: HostCaps,
 ) -> Option<String> {
     // The check is against the Unknowns read straight off the inputs, not
-    // against the guard's own report: `Close` is built only from an all-true
-    // `close_proof`, so re-asserting the guards here could not fail.
+    // against the guard's own report: a session clears by that report, so
+    // re-asserting it here could not fail.
     let dec = decide(s, items, d, host, NOW);
-    if dec.action.is_close() {
+    if clears(&dec) {
         let unknown = unknown_inputs(s, items, d);
         if !unknown.is_empty() {
-            return Some(format!("closed over Unknown input(s) {unknown:?}: {dec:?}"));
+            return Some(format!(
+                "cleared over Unknown input(s) {unknown:?}: {dec:?}"
+            ));
         }
     }
     None
 }
 
 struct Tally {
-    closes: usize,
+    cleared: usize,
     unknown_cases: usize,
 }
 
 fn run_guard_property(seed: u64) -> (Tally, Option<String>) {
     let mut r = Rng::new(seed);
     let mut t = Tally {
-        closes: 0,
+        cleared: 0,
         unknown_cases: 0,
     };
     for i in 0..CASES {
@@ -470,8 +471,8 @@ fn run_guard_property(seed: u64) -> (Tally, Option<String>) {
         if !unknown_inputs(&s, &items, &d).is_empty() {
             t.unknown_cases += 1;
         }
-        if decide(&s, &items, &d, host, NOW).action.is_close() {
-            t.closes += 1;
+        if clears(&decide(&s, &items, &d, host, NOW)) {
+            t.cleared += 1;
         }
         if let Some(why) = guard_case(&s, &items, &d, host) {
             return (t, Some(format!("seed {seed} case {i}: {why}")));
@@ -481,11 +482,11 @@ fn run_guard_property(seed: u64) -> (Tally, Option<String>) {
 }
 
 #[test]
-fn p1_no_generated_state_closes_with_an_unknown_conjunct() {
+fn p1_no_generated_state_clears_with_an_unknown_conjunct() {
     let (t, bad) = run_guard_property(0x5e55_1013);
     assert!(bad.is_none(), "{}", bad.unwrap_or_default());
-    // Not vacuous: the generator reaches the close and the Unknowns.
-    assert!(t.closes >= 50, "only {} generated closes", t.closes);
+    // Not vacuous: the generator reaches cleared sessions and the Unknowns.
+    assert!(t.cleared >= 50, "only {} generated states clear", t.cleared);
     assert!(
         t.unknown_cases >= CASES / 2,
         "only {} Unknown cases",
@@ -496,7 +497,7 @@ fn p1_no_generated_state_closes_with_an_unknown_conjunct() {
 #[test]
 fn p1_can_fail_each_dropped_conjunct_yields_a_counter_example() {
     // Each mutation lets one Unknown conjunct read True; the same generator must
-    // then find a close over an Unknown input.
+    // then find a session cleared over an Unknown input.
     for &m in P1_PARTNERS {
         let (_, bad) = mutation::with(&[m], || run_guard_property(0x5e55_1013));
         assert!(
@@ -507,7 +508,7 @@ fn p1_can_fail_each_dropped_conjunct_yields_a_counter_example() {
 }
 
 // ---------------------------------------------------------------------------
-// Property 2: the fold — order-independent, and the same no-close property
+// Property 2: the fold — order-independent, and the same property
 // ---------------------------------------------------------------------------
 
 fn gen_event(r: &mut Rng, by: Instance) -> EventKind {
@@ -555,7 +556,7 @@ fn gen_event(r: &mut Rng, by: Instance) -> EventKind {
 }
 
 /// A happy prefix (a live, finished, idle, clean session) so folded states
-/// reach the close, then random events over the last hour.
+/// clear, then random events over the last hour.
 fn gen_events(r: &mut Rng) -> (Vec<Event>, bool) {
     let by = Instance {
         pid: 11,
@@ -646,7 +647,7 @@ fn gen_events(r: &mut Rng) -> (Vec<Event>, bool) {
 fn run_fold_property(seed: u64) -> (Tally, Option<String>) {
     let mut r = Rng::new(seed);
     let mut t = Tally {
-        closes: 0,
+        cleared: 0,
         unknown_cases: 0,
     };
     for i in 0..CASES {
@@ -677,13 +678,13 @@ fn run_fold_property(seed: u64) -> (Tally, Option<String>) {
         } else {
             gen_dials(&mut r)
         };
-        // Only a prefixed sequence can reach the close: an unread one is
+        // Only a prefixed sequence can clear: an unread one is
         // Unknown everywhere and would satisfy the count without testing it.
         if prefixed && !unknown_inputs(&s, &items, &d).is_empty() {
             t.unknown_cases += 1;
         }
-        if decide(&s, &items, &d, X, NOW).action.is_close() {
-            t.closes += 1;
+        if clears(&decide(&s, &items, &d, X, NOW)) {
+            t.cleared += 1;
         }
         if let Some(why) = guard_case(&s, &items, &d, X) {
             return (
@@ -696,10 +697,10 @@ fn run_fold_property(seed: u64) -> (Tally, Option<String>) {
 }
 
 #[test]
-fn p2_no_folded_event_sequence_closes_with_an_unknown_conjunct() {
+fn p2_no_folded_event_sequence_clears_with_an_unknown_conjunct() {
     let (t, bad) = run_fold_property(0xf01d_0039);
     assert!(bad.is_none(), "{}", bad.unwrap_or_default());
-    assert!(t.closes >= 50, "only {} folded closes", t.closes);
+    assert!(t.cleared >= 50, "only {} folded states clear", t.cleared);
     assert!(
         t.unknown_cases >= CASES / 8,
         "only {} Unknown cases",

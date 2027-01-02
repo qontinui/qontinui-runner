@@ -10,6 +10,7 @@ Single Responsibility: Handle GUI interaction and action execution
 - Handle accessibility-based targeting via AccessibilityCaptureService
 """
 
+import contextlib
 import logging
 import time
 from collections.abc import Callable
@@ -17,7 +18,9 @@ from typing import Any
 
 from ai_prompt_executor import AIPromptExecutor
 from gemini_executor import GeminiExecutor
+from run_outcome import Run, current_run, note_problem
 from services.accessibility_capture_service import AccessibilityCaptureService
+from step_failure import Step, current_step, error_text, in_step, plain
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +32,11 @@ try:
 except ImportError:
     QONTINUI_AVAILABLE = False
     logger.debug("Qontinui library not available")
+
+
+def current_run_is_over() -> bool:
+    run = current_run()
+    return run is not None and run.over
 
 
 class GUIAutomation:
@@ -55,6 +63,8 @@ class GUIAutomation:
         images: dict,
         get_image_name_fn: Callable[[str], str | None],
         get_action_definition_fn: Callable[[str], Any],
+        emit_named_event_fn: Callable[[str, dict], None] | None = None,
+        no_action_executor_reason: str | None = None,
     ):
         """
         Initialize GUI automation module.
@@ -70,6 +80,8 @@ class GUIAutomation:
             images: Dictionary of loaded images
             get_image_name_fn: Function to get image name by ID
             get_action_definition_fn: Function to get action definition
+            emit_named_event_fn: Function to emit the library executor's own events
+            no_action_executor_reason: Why there is no action_executor, if there is none
         """
         self.emit_log = emit_log_fn
         self.emit_tree_event = emit_tree_event_fn
@@ -81,9 +93,12 @@ class GUIAutomation:
         self.images = images
         self.get_image_name = get_image_name_fn
         self.get_action_definition = get_action_definition_fn
+        self.no_action_executor_reason = no_action_executor_reason
+        # Whether workflows outside a run (a navigation) may go on. A run has its own say.
         self.is_running = False
         self._is_paused = False
         self._pause_event = None  # Will be set by executor
+        self.pause_between_steps_seconds = 0.5
         self._last_find_location = None
 
         # Initialize AI prompt executors for AI_PROMPT and RUN_PROMPT_SEQUENCE actions
@@ -98,6 +113,38 @@ class GUIAutomation:
 
         # Initialize accessibility capture service for ref-based actions
         self._accessibility_service: AccessibilityCaptureService | None = None
+
+        if emit_named_event_fn is not None:
+            self._take_over_library_events(emit_named_event_fn)
+
+    def _take_over_library_events(self, emit_named_event: Callable[[str, dict], None]) -> None:
+        """Send the library executor's events through the bridge, and read them.
+
+        The library catches a step's error and returns only ``False``; the event it prints
+        to standard output is the one place where the error's text stands.
+        """
+        if self.action_executor is None:
+            return
+
+        def emit_event(event_name: str, data: dict) -> None:
+            step = current_step()
+            if step is not None and event_name == "action_execution":
+                if data.get("success") is False:
+                    step.note_error(data.get("error"))
+            emit_named_event(event_name, data)
+
+        self.action_executor._emit_event = emit_event
+        # Its sub-executors hold the method that was bound when it was built.
+        context = getattr(self.action_executor, "context", None)
+        if context is not None:
+            context.emit_event = emit_event
+
+    def _step_error(self, message: str) -> None:
+        """Log why the step in progress fails, and keep it as the step's reason."""
+        self.emit_log("error", message)
+        step = current_step()
+        if step is not None:
+            step.note_error(message)
 
     def set_timeline_capture_fn(self, fn: Callable[[dict], None]) -> None:
         """Set the callback for emitting activity timeline captures."""
@@ -236,9 +283,7 @@ class GUIAutomation:
                     interactive_only=True,
                 )
                 if not result.get("success"):
-                    self.emit_log(
-                        "error", f"Failed to capture accessibility tree: {result.get('error')}"
-                    )
+                    self._step_error(f"Failed to capture accessibility tree: {result.get('error')}")
                     return False
 
             # If we have a direct ref, use it
@@ -254,7 +299,7 @@ class GUIAutomation:
                     is_interactive=is_interactive,
                 )
                 if not find_result.get("success") or find_result.get("count", 0) == 0:
-                    self.emit_log("error", "No elements found matching selector")
+                    self._step_error("No elements found matching selector")
                     return False
 
                 # Use the first match
@@ -301,15 +346,14 @@ class GUIAutomation:
                     "info", f"Accessibility action {action_type} on {target_ref} succeeded"
                 )
             else:
-                self.emit_log(
-                    "error",
-                    f"Accessibility action {action_type} on {target_ref} failed: {result.get('error')}",
+                self._step_error(
+                    f"Accessibility action {action_type} on {target_ref} failed: {result.get('error')}"
                 )
 
             return success
 
         except Exception as e:
-            self.emit_log("error", f"Accessibility action failed: {e}")
+            self._step_error(f"Accessibility action failed: {error_text(e)}")
             return False
 
     async def execute_action(self, action_data: dict[str, Any]) -> bool:
@@ -322,6 +366,19 @@ class GUIAutomation:
         Returns:
             True if action succeeded, False otherwise
         """
+        step = Step(
+            name=action_data.get("name"),
+            kind=str(action_data.get("type")),
+            config=action_data.get("config", {}),
+        )
+        surrounding = current_step()
+        with in_step(step):
+            return await self._execute_step(action_data, step, surrounding)
+
+    async def _execute_step(
+        self, action_data: dict[str, Any], step: Step, surrounding: Step | None
+    ) -> bool:
+        """Execute the action that is ``step``; ``surrounding`` is the step it is inside."""
         action_type = action_data.get("type")
         action_id = action_data.get("id", f"action-{action_type}-{id(action_data)}")
         config = action_data.get("config", {})
@@ -353,6 +410,7 @@ class GUIAutomation:
             action_id,
             action_type,
             metadata={
+                "action_name": step.name,
                 "config": config,
                 "is_expandable": action_def.is_expandable,
                 "action_definition": action_def.to_dict(),
@@ -363,21 +421,15 @@ class GUIAutomation:
         # Capture start time for record creation
         start_time = time.time()
         success = False
-        error_message = None
+        no_reason_given = None  # What to say about a failure that gave no reason
 
         try:
             self.emit_log("info", f"Executing action: {action_type}")
 
-            # Handle missing action executor
             if not QONTINUI_AVAILABLE or not self.action_executor:
-                self.emit_log(
-                    "warning", f"Simulating action: {action_type} (ActionExecutor not available)"
-                )
-                time.sleep(0.5)  # Simulate action delay
-                success = True
-                self.execution_tree.end_action(action_id, success=True)
-                self.emit_tree_event("action_completed", node, None)
-                return True
+                step.carried_out = False
+                self._step_error(self._why_no_action_executor())
+                return False
 
             # Convert action_data to Action object for library
             action = Action(
@@ -390,7 +442,7 @@ class GUIAutomation:
                 if workflow_id:
                     success = await self.execute_workflow(workflow_id)
                 else:
-                    self.emit_log("error", "RUN_WORKFLOW action missing workflowId")
+                    self._step_error("RUN_WORKFLOW action missing workflowId")
                     success = False
 
             # Handle AI_PROMPT - execute AI prompt via Claude CLI or Gemini
@@ -405,7 +457,7 @@ class GUIAutomation:
                 model = config.get("model")
 
                 if not prompt:
-                    self.emit_log("error", "AI_PROMPT action missing prompt")
+                    self._step_error("AI_PROMPT action missing prompt")
                     success = False
                 else:
                     # Route to appropriate executor based on provider
@@ -439,7 +491,7 @@ class GUIAutomation:
                     if result.get("output"):
                         node.metadata["ai_output"] = result["output"][:500]  # Truncate for display
                     if result.get("error"):
-                        error_message = result["error"]
+                        step.note_error(result["error"])
 
             # Handle RUN_PROMPT_SEQUENCE - execute sequence of AI prompts
             elif action_type == "RUN_PROMPT_SEQUENCE":
@@ -450,9 +502,7 @@ class GUIAutomation:
                 results_directory = config.get("resultsDirectory")
 
                 if not sequence_id and not inline_sequence:
-                    self.emit_log(
-                        "error", "RUN_PROMPT_SEQUENCE missing sequenceId or inlineSequence"
-                    )
+                    self._step_error("RUN_PROMPT_SEQUENCE missing sequenceId or inlineSequence")
                     success = False
                 else:
                     # Use inline sequence if provided, otherwise would look up by ID
@@ -465,6 +515,10 @@ class GUIAutomation:
                         results_directory=results_directory,
                     )
                     success = result["success"]
+                    step.note_error(result.get("error"))
+                    for prompt_step in result.get("steps", []):
+                        if not prompt_step.get("success"):
+                            step.note_error(prompt_step.get("error"))
 
                     # Store sequence results in metadata
                     node.metadata["sequence_results"] = {
@@ -493,6 +547,7 @@ class GUIAutomation:
                                     target_ref, text, clear_first=config.get("clearFirst", False)
                                 )
                                 success = fill_result.get("success", False)
+                                step.note_error(fill_result.get("error"))
                 else:
                     # Normal action delegation to library
                     success = await self.action_executor.execute_action(action)
@@ -500,14 +555,13 @@ class GUIAutomation:
                 # Normal action delegation to library
                 success = await self.action_executor.execute_action(action)
 
-            # Capture error message for failed GO_TO_STATE actions
-            if action_type == "GO_TO_STATE" and not success and not error_message:
+            if action_type == "GO_TO_STATE" and not success:
                 state_names = config.get("stateNames", [])
                 state_ids = config.get("stateIds", [])
                 target_state = (
                     state_names[0] if state_names else (state_ids[0] if state_ids else "unknown")
                 )
-                error_message = f"Navigation to state '{target_state}' failed - no path found or transition execution failed"
+                no_reason_given = f"Navigation to state '{target_state}' failed - no path found or transition execution failed"
 
             # Sync last_find_location from library if available
             if (
@@ -555,10 +609,16 @@ class GUIAutomation:
 
         except Exception as e:
             success = False
-            error_message = str(e)
+            step.note_error(error_text(e))
             self.emit_log("error", f"Action failed with exception: {e}")
 
         finally:
+            if not success and current_run_is_over():
+                no_reason_given = no_reason_given or "The run ended before the step was done."
+            if not success:
+                step.config = self._configurations_inside(config)
+            error_message = None if success else step.failure_text(no_reason_given)
+
             # Capture end time
             end_time = time.time()
 
@@ -586,13 +646,67 @@ class GUIAutomation:
             # End action in execution tree
             self.execution_tree.end_action(action_id, success=success, error=error_message)
 
-            # Emit tree event with enriched metadata
-            self.emit_tree_event("action_completed" if success else "action_failed", node, None)
+            self._announce_step_end(step, surrounding, node, error_message)
 
             # Emit activity timeline capture (screenpipe-inspired post-action capture)
             self._emit_capture_for_action(action_type, success)
 
         return success
+
+    def _configurations_inside(self, config: Any) -> list[Any]:
+        """A step's configuration, and those of the actions and workflows it names.
+
+        A LOOP, for one, holds only the ids of its actions, and reports their errors.
+        """
+        named: dict[str, list[Any]] = {}
+        for workflow_id, workflow in list(self.workflows.items()):
+            actions = workflow.get("actions") if isinstance(workflow, dict) else workflow
+            if not isinstance(actions, list):
+                continue
+            own = [a for a in actions if isinstance(a, dict)]
+            named.setdefault(workflow_id, []).extend(a.get("config") for a in own)
+            for action in own:
+                named.setdefault(str(action.get("id")), []).append(action.get("config"))
+
+        found: list[Any] = []
+        waiting = [config]
+        while waiting:
+            value = waiting.pop()
+            if isinstance(value, dict):
+                waiting.extend(value.values())
+            elif isinstance(value, list | tuple):
+                waiting.extend(value)
+            elif isinstance(value, str) and value in named:
+                inside = named.pop(value)  # Once each: a workflow can call itself.
+                found.extend(inside)
+                waiting.extend(inside)
+        return [config, *found]
+
+    def _why_no_action_executor(self) -> str:
+        if not QONTINUI_AVAILABLE:
+            return "The qontinui library is not available."
+        why = self.no_action_executor_reason or "it gave no reason."
+        return f"The library's action executor did not start: {why}"
+
+    def _announce_step_end(
+        self, step: Step, surrounding: Step | None, node: Any, error_message: str | None
+    ) -> None:
+        """Send the event that ends a step, and note its failure where it belongs.
+
+        ``error_message`` is ``None`` for a step that succeeded.
+        """
+        event_type = "action_completed" if error_message is None else "action_failed"
+        run = current_run()
+        # Counted and sent in one go: the run's end counts the steps announced before it.
+        with run.lock if run else contextlib.nullcontext():
+            number = run.end_step(step.carried_out) if run else None
+            if error_message is not None:
+                failure = step.failed(number, error_message)
+                if surrounding is not None:
+                    surrounding.note_failure(failure)
+                elif run is not None:
+                    run.note_failure(failure)
+            self.emit_tree_event(event_type, node, {"step_number": number} if run else None)
 
     async def execute_workflow(
         self, workflow_id: str, transition_context: dict | None = None
@@ -647,7 +761,28 @@ class GUIAutomation:
                 return await self._execute_workflow_internal(workflow_id)
         except Exception as e:
             self.emit_log("error", f"Workflow execution failed: {e}")
+            note_problem(plain(error_text(e)))
             return False
+
+    def _may_go_on(self, run: Run | None) -> bool:
+        """Whether a workflow may start its next step: its run says so, if it has one."""
+        return self.is_running if run is None else not run.over
+
+    def _find_workflow(self, workflow_id: str) -> tuple[str, Any]:
+        """The id and the data of a loaded workflow, asked for by its id or its name."""
+        if workflow_id in self.workflows:
+            return workflow_id, self.workflows[workflow_id]
+        for wf_id, wf_data in self.workflows.items():
+            if isinstance(wf_data, dict) and wf_data.get("name") == workflow_id:
+                self.emit_log("debug", f"Found workflow '{workflow_id}' by name (id: {wf_id})")
+                return wf_id, wf_data
+        return workflow_id, None
+
+    def workflow_name(self, workflow_id: str) -> str:
+        """The name of a loaded workflow; what was asked for if it has none."""
+        _, data = self._find_workflow(workflow_id)
+        name = data.get("name") if isinstance(data, dict) else None
+        return str(name or workflow_id)
 
     async def _execute_workflow_internal(self, workflow_id: str) -> bool:
         """
@@ -659,8 +794,11 @@ class GUIAutomation:
         Returns:
             True if workflow succeeded, False otherwise
         """
+        run = current_run()
+        if run is not None and run.over:
+            return False
+
         # Get workflow data
-        workflow_data = None
         workflow_name = workflow_id
         is_inline = False
 
@@ -670,19 +808,7 @@ class GUIAutomation:
             is_inline = True
             self.emit_log("debug", f"Workflow {workflow_id} called from action, marking as inline")
 
-        # Try local workflows first - by ID or by name
-        actual_workflow_id = workflow_id
-        if workflow_id in self.workflows:
-            workflow_data = self.workflows[workflow_id]
-        else:
-            # Try to find workflow by name
-            workflow_data = None
-            for wf_id, wf_data in self.workflows.items():
-                if isinstance(wf_data, dict) and wf_data.get("name") == workflow_id:
-                    workflow_data = wf_data
-                    actual_workflow_id = wf_id
-                    self.emit_log("debug", f"Found workflow '{workflow_id}' by name (id: {wf_id})")
-                    break
+        actual_workflow_id, workflow_data = self._find_workflow(workflow_id)
 
         if workflow_data is not None:
             if isinstance(workflow_data, dict):
@@ -695,6 +821,7 @@ class GUIAutomation:
             actions = registry.get_workflow(workflow_id)
             if actions is None:
                 self.emit_log("error", f"Workflow {workflow_id} not found")
+                note_problem(f"The configuration has no workflow '{workflow_id}'.")
                 return False
             workflow_name = (
                 registry.get_workflow_name(workflow_id)  # type: ignore[assignment]
@@ -706,7 +833,9 @@ class GUIAutomation:
             self.workflows[workflow_id] = {"actions": actions, "name": workflow_name}
             self.emit_log("debug", f"Loaded inline workflow {workflow_id} from registry")
         else:
+            # Without the library no workflow is read from the configuration.
             self.emit_log("error", f"Workflow {workflow_id} not found")
+            note_problem(f"No step was carried out: {self._why_no_action_executor()}")
             return False
 
         # Start workflow in execution tree
@@ -716,16 +845,14 @@ class GUIAutomation:
         self.emit_tree_event("workflow_started", node, None)
 
         success = True
+        cut_short = None
 
         try:
-            for _, action in enumerate(actions):
-                if not self.is_running:
-                    break
-
+            for position, action in enumerate(actions, start=1):
                 # Check for pause - wait until resumed or stopped
-                while self._is_paused and self.is_running:
+                while self._is_paused and self._may_go_on(run):
                     if self._pause_event:
-                        # Wait on the event with a timeout so we can check is_running
+                        # Wait on the event with a timeout so we can check for a stop
                         self._pause_event.wait(timeout=0.5)
                     else:
                         # Fallback: poll if no event is set
@@ -733,8 +860,9 @@ class GUIAutomation:
 
                         time_module.sleep(0.1)
 
-                # Check again after pause in case stop was called
-                if not self.is_running:
+                if not self._may_go_on(run):
+                    success = False
+                    cut_short = "Stopped before its last step."
                     break
 
                 # Execute action and track success, but always continue
@@ -746,17 +874,25 @@ class GUIAutomation:
                         "debug", "Action failed, continuing workflow (resilient automation)"
                     )
 
-                # Small delay between actions
-                time.sleep(0.5)
+                # Small delay between actions. Not after a run's last step: a stop in it
+                # would end a run as cancelled that has done everything.
+                if run is not None and position == len(actions) and current_step() is None:
+                    break
+                if run is not None:
+                    run.pause_between_steps(self.pause_between_steps_seconds)
+                else:
+                    time.sleep(self.pause_between_steps_seconds)
 
             # End workflow with success status
-            self.execution_tree.end_workflow(actual_workflow_id, success=success)
+            self.execution_tree.end_workflow(actual_workflow_id, success=success, error=cut_short)
             self.emit_tree_event("workflow_completed" if success else "workflow_failed", node, None)
 
         except Exception as e:
             # End workflow with failure status
-            self.execution_tree.end_workflow(actual_workflow_id, success=False, error=str(e))
-            self.emit_tree_event("workflow_failed", node, {"error": str(e)})
+            problem = plain(error_text(e))
+            note_problem(problem)
+            self.execution_tree.end_workflow(actual_workflow_id, success=False, error=problem)
+            self.emit_tree_event("workflow_failed", node, {"error": problem})
             success = False
 
         return success

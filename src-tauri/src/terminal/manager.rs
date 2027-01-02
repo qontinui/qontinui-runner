@@ -1517,6 +1517,8 @@ impl TerminalManager {
 
         if let Some(session) = session {
             session.close();
+            // Again: an exit already settling may have held the pane meanwhile.
+            super::holder_relaunch::cancel_for_terminal(id);
             // A terminal closed: its session leaves the census early (D7d).
             crate::session_placement::request_census_post();
             Ok(())
@@ -1545,21 +1547,18 @@ impl TerminalManager {
     /// **`authority`** (plan `2026-10-28-one-session-lifecycle-authority`,
     /// Phase 14 / R0a): once the probe has found a live `claude`, and before any
     /// byte is typed into it, a call presenting `None` is refused
-    /// `NoCloseAuthority`, with nothing typed and nothing closed. Only the
-    /// `finished_close` arm's `wind_down_exit` mints one, from the close guard's
-    /// `Close` token (`CloseAuthority::for_finished_close`); every other caller
-    /// passes `None` and is refused on any pane holding a live `claude`. A bare
-    /// shell pane still answers
+    /// `NoCloseAuthority`, with nothing typed and nothing closed. Two callers mint
+    /// one: `wind_down_exit`, from the decision of the closer of finished sessions
+    /// (`CloseAuthority::for_finished_close`), and `exit_by_order`, from a person's
+    /// order about this tab (`CloseAuthority::for_a_persons_order`). Every other
+    /// caller passes `None` and is refused on any pane holding a live `claude`. A
+    /// bare shell pane still answers
     /// `NoLiveClaude`, as before. See [`crate::terminal::close_authority`].
     ///
-    /// **`exempt`** (plan
-    /// `2026-11-08-wind-down-exempts-proven-strays-from-graceful-exit-child-refusal`):
-    /// the child-gate policy. A direct child of the `claude` it admits — today
-    /// only a recorded stray wait loop re-proven stray at the probe — is not
+    /// **`exempt`**: the child-gate policy, what of an idle session is not
     /// counted against the close. It never moves the check above, and every
-    /// caller but the wind-down `finished_close` arm passes
-    /// [`ChildExemptions::none`]. The close-time re-probe below counts nothing
-    /// and takes none.
+    /// caller but those two passes [`ChildExemptions::none`]. The close-time
+    /// re-probe below leaves nothing out.
     ///
     /// [`CloseAuthority`]: crate::terminal::close_authority::CloseAuthority
     /// [`ChildExemptions::none`]: crate::terminal::graceful_exit::ChildExemptions::none
@@ -1661,6 +1660,8 @@ impl TerminalManager {
     /// — reachable only from [`Self::graceful_exit`]'s gone arm. (The looping-agent
     /// supervisor closes an already-exited tab with plain [`Self::close`].)
     fn close_after_graceful_exit(&self, id: &str) -> Result<(), String> {
+        // Before and after, as in [`Self::close`].
+        super::holder_relaunch::cancel_for_terminal(id);
         let session = {
             let mut sessions = self
                 .sessions
@@ -1683,6 +1684,7 @@ impl TerminalManager {
         match session {
             Some(session) => {
                 session.close_after_graceful_exit();
+                super::holder_relaunch::cancel_for_terminal(id);
                 crate::session_placement::request_census_post();
                 Ok(())
             }
@@ -2688,61 +2690,66 @@ mod tests {
     }
 
     /// The child-gate policy survives `TerminalManager::graceful_exit` →
-    /// `graceful_exit_then` → the probe (plan
-    /// `2026-11-08-wind-down-exempts-proven-strays-from-graceful-exit-child-refusal`).
-    /// A pane whose `claude` has ONE direct child, presented an authority: with
-    /// that child admitted it gets past the child gate (and, since the scripted
-    /// `claude` never leaves, `/exit` is typed and the exit is stuck, nothing
-    /// killed); with no exemptions it is refused for the child, nothing typed.
+    /// `graceful_exit_then` → the probe. A pane whose `claude` has ONE direct
+    /// child, presented an authority: asked for an idle session, an idle one
+    /// leaves by `/exit` and its tab goes, and one that nothing calls idle is
+    /// refused; with no exemptions the idle one is refused for its child too.
     #[tokio::test(start_paused = true)]
     async fn graceful_exit_forwards_child_exemptions_to_the_child_gate() {
         use crate::terminal::close_authority::CloseAuthority;
         use crate::terminal::graceful_exit::{ChildExemptions, GracefulExitOutcome};
+        use crate::terminal::session::tests::{
+            idle_claude_pane_with_child, live_claude_pane_with_child,
+        };
         use std::sync::Arc;
+        use std::time::Duration;
 
         const CHILD: u32 = 5151;
 
         let tm = Arc::new(TerminalManager::new());
-        let admitted = crate::terminal::session::tests::live_claude_pane_with_child(CHILD);
-        tm.insert_for_test("admitted", admitted.session.clone());
-        let outcome = tm
-            .graceful_exit(
-                "admitted",
-                std::time::Duration::from_secs(60),
-                Some(CloseAuthority::for_test()),
-                ChildExemptions::admit_for_test(CHILD),
-            )
-            .await
-            .expect("the pane is registered");
-        assert!(
-            matches!(outcome, GracefulExitOutcome::ExitStuck { .. }),
-            "an admitted only child must pass the child gate: {outcome:?}"
-        );
-        assert_eq!(admitted.typed(), b"/exit\r");
-        assert_eq!(admitted.kills(), 0);
-        assert!(tm.get("admitted").is_some());
+        let exit = |id: &'static str, exempt| {
+            let authority = Some(CloseAuthority::for_test());
+            tm.graceful_exit(id, Duration::from_secs(60), authority, exempt)
+        };
 
-        let counted = crate::terminal::session::tests::live_claude_pane_with_child(CHILD);
-        tm.insert_for_test("counted", counted.session.clone());
-        let outcome = tm
-            .graceful_exit(
-                "counted",
-                std::time::Duration::from_secs(60),
-                Some(CloseAuthority::for_test()),
-                ChildExemptions::none(),
-            )
-            .await
-            .expect("the pane is registered");
-        match &outcome {
-            GracefulExitOutcome::Refused { reason, .. } => assert_eq!(
-                reason, "the claude process has 1 child process(es) attached",
-                "no exemption: the child counts and nothing is named"
-            ),
-            other => panic!("expected the child refusal, got {other:?}"),
+        let admitted = idle_claude_pane_with_child(CHILD);
+        tm.insert_for_test("admitted", admitted.session.clone());
+        let leaves = async {
+            for _ in 0..1_000 {
+                if admitted.typed() == b"/exit\r" {
+                    return admitted.claude_leaves();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let exempt = ChildExemptions::of_an_idle_session(false);
+        let (outcome, ()) = tokio::join!(exit("admitted", exempt), leaves);
+        assert!(
+            matches!(outcome, Ok(GracefulExitOutcome::Exited { .. })),
+            "the only child of an idle session must pass the child gate: {outcome:?}"
+        );
+        assert!(tm.get("admitted").is_none());
+
+        let one_child = "the claude process has 1 child process(es) attached";
+        let idle = idle_claude_pane_with_child(CHILD);
+        let unread = live_claude_pane_with_child(CHILD);
+        let if_idle = ChildExemptions::of_an_idle_session(false);
+        for (id, pane, exempt, because) in [
+            ("idle", &idle, ChildExemptions::none(), one_child),
+            ("unread", &unread, ChildExemptions::none(), one_child),
+            ("unread", &unread, if_idle, "the session is not idle"),
+        ] {
+            tm.insert_for_test(id, pane.session.clone());
+            match exit(id, exempt).await {
+                Ok(GracefulExitOutcome::Refused { reason, .. }) => {
+                    assert!(reason.starts_with(because), "{id}: {reason}")
+                }
+                other => panic!("{id}: expected `{because}`, got {other:?}"),
+            }
+            assert!(pane.typed().is_empty(), "{id}: typed into a live claude");
+            assert_eq!(pane.kills(), 0, "{id}");
+            assert!(tm.get(id).is_some(), "{id}");
         }
-        assert!(counted.typed().is_empty(), "typed into a live claude");
-        assert_eq!(counted.kills(), 0);
-        assert!(tm.get("counted").is_some());
     }
 
     /// R0c-2 through the manager: a registered pane whose shell runs an
@@ -3655,6 +3662,36 @@ mod handoff_tests {
         s.set_id_for_test(id);
         s.set_io_for_test(io);
         tm.insert_for_test(id, Arc::new(s));
+    }
+
+    /// A holder loss settling while its pane is closed may hold the pane after
+    /// the close's first cancel. Neither close leaves that hold behind.
+    #[test]
+    fn closing_a_pane_cancels_a_hold_registered_during_the_close() {
+        type Close = fn(&TerminalManager, &str) -> Result<(), String>;
+        let closes: [(&str, Close); 2] = [
+            ("held-close", TerminalManager::close),
+            ("held-graceful", TerminalManager::close_after_graceful_exit),
+        ];
+        for (id, close) in closes {
+            let tm = TerminalManager::new();
+            let mut io = FakeHolderIo::holder();
+            io.on_kill = Some(Box::new(move || {
+                crate::terminal::holder_relaunch::hold_for_test(id)
+            }));
+            let io = Arc::new(io);
+            pane(&tm, io.clone(), id);
+
+            close(&tm, id).expect("the pane closes");
+
+            assert_eq!(io.kill_count(), 1, "{id}: the hold was registered");
+            assert!(
+                crate::terminal::holder_relaunch::held_panes(|_| None)
+                    .iter()
+                    .all(|p| p.terminal_id != id),
+                "{id}: no hold outlives its pane"
+            );
+        }
     }
 
     #[test]

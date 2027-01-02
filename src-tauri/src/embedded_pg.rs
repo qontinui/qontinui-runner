@@ -764,6 +764,80 @@ fn installed_releases(install_root: &Path) -> Vec<postgresql_embedded::Version> 
         .collect()
 }
 
+/// The C++ runtime in the bundled Linux archive, relative to the release's folder.
+/// See [`unpack_bundled_archive`].
+const BUNDLED_LIBSTDCXX: &str = "lib/libstdc++.so.6";
+
+/// Compiles only while `postgresql_embedded` uses the same `postgresql_archive` as
+/// this crate. With two copies, [`use_own_unpacking`] would register in the unused one.
+const _: fn(postgresql_archive::Error) -> postgresql_embedded::Error =
+    postgresql_embedded::Error::ArchiveError;
+
+/// Make every `setup()` in this process unpack with [`unpack_bundled_archive`].
+/// Call it before the first `setup()`; later calls do nothing.
+fn use_own_unpacking() -> Result<(), String> {
+    static REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
+    REGISTERED
+        .get_or_init(|| {
+            // The bundled archive is the only one this app unpacks, whatever URL
+            // the crate names for it.
+            postgresql_archive::extractor::registry::register(
+                |_url| Ok(true),
+                |archive, directories| {
+                    unpack_bundled_archive(archive, &directories.get_path(".")?)
+                        .map_err(|e| postgresql_archive::Error::Unexpected(e.to_string()))?;
+                    Ok(Vec::new()) // the crate ignores the list of files
+                },
+            )
+            .map_err(|e| format!("embedded Postgres could not set up its unpacking: {e}"))
+        })
+        .clone()
+}
+
+/// Unpack the bundled `.tar.gz` as `release` (`pg-install/<X.Y.Z>`), ready to run
+/// on this system. It replaces the crate's own unpacking for two reasons:
+///
+/// - `postgresql_archive` 0.20 silently skips hard links. In 18.7.0 the time zone
+///   `UTC` is one. The crate's own connections (`database_exists`,
+///   `create_database`) ask for that time zone, and a server without it refuses
+///   them. (0.22 fixes this, but it raises tokio, serde and others with it.)
+/// - The Linux archive carries the [`BUNDLED_LIBSTDCXX`] of the system it was built
+///   on. That file needs GLIBC 2.36, so with it no server program starts on Ubuntu
+///   22.04 (2.35). Without it the loader takes the system's, which is new enough
+///   wherever this app itself runs. `setup()` runs `initdb` right after unpacking,
+///   so this is the only place to remove it.
+///
+/// The release appears under its name only when it is whole. Two processes that
+/// start at once each unpack into a folder of their own, and the first to finish wins.
+fn unpack_bundled_archive(archive: &[u8], release: &Path) -> std::io::Result<()> {
+    let install_root = release.parent().unwrap_or(release);
+    std::fs::create_dir_all(install_root)?;
+    let own = tempfile::Builder::new()
+        .prefix(".unpack-")
+        .tempdir_in(install_root)?;
+    tar::Archive::new(flate2::read::GzDecoder::new(archive)).unpack(own.path())?;
+
+    // Everything in the archive lies in one folder, `postgresql-<X.Y.Z>-<target>`.
+    let mut top = std::fs::read_dir(own.path())?;
+    let (Some(unpacked), None) = (top.next().transpose()?, top.next()) else {
+        return Err(std::io::Error::other(
+            "the bundled PostgreSQL archive does not hold exactly one folder",
+        ));
+    };
+    let unpacked = unpacked.path();
+    if cfg!(target_os = "linux") {
+        match std::fs::remove_file(unpacked.join(BUNDLED_LIBSTDCXX)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    match std::fs::rename(&unpacked, release) {
+        // Another process put the same release there first.
+        Err(_) if release.is_dir() => Ok(()),
+        other => other,
+    }
+}
+
 /// Which release must serve a cluster of major `cluster_major`, given the
 /// bundled requirement and the releases already installed.
 ///
@@ -1067,6 +1141,8 @@ async fn bootstrap_on_port(
         );
         settings.version = req;
     }
+
+    use_own_unpacking()?;
 
     // From here to a successful `start()`, this process owns no running
     // postmaster — so `handle` must never be *dropped*, only released. See
@@ -1423,7 +1499,7 @@ fn is_pgvector_index(line: &str) -> bool {
 /// query under `src-tauri/queries/` and no SQL in `src-tauri/src` touches
 /// `agent.work_artifacts`, since the runner reaches the plan library over HTTP.
 /// Keeping it would make every server the schema is applied to carry `pg_trgm`.
-/// The bundled 18.6.0 linux-x86_64 archive does ship it, but no other
+/// The bundled linux-x86_64 archive does ship it, but no other
 /// platform's archive has been checked, and a missing extension fails the
 /// whole single-batch apply. The dump emits no `CREATE EXTENSION pg_trgm` line,
 /// so this index is the only trigram construct to drop.
@@ -2313,6 +2389,177 @@ mod tests {
         let _ = conn.await;
         stop(managed.handle).await;
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What `pg-install` holds, by name.
+    fn install_entries(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(root.join("pg-install"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The bundled release's folder name, `X.Y.Z`.
+    fn bundled_release() -> String {
+        let version = Settings::default().version.to_string();
+        version.trim_start_matches('=').to_string()
+    }
+
+    /// Three starts in a row; only the first unpacks. None may leave a temporary
+    /// folder, touch the password, or (on Linux) run with the archive's libstdc++,
+    /// which does not load on Ubuntu 22.04. A start succeeds only with the archive's
+    /// hard links in place, because its connections ask for the time zone `UTC`.
+    #[tokio::test]
+    async fn every_start_runs_the_bundled_release_without_its_libstdcxx() {
+        let _guard = PG_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut password = None;
+        for start in 1..=3 {
+            let managed = bootstrap(root.clone(), "qontinui_release")
+                .await
+                .unwrap_or_else(|e| panic!("start {start}: {e}"));
+            assert_eq!(
+                install_entries(&root),
+                vec![bundled_release()],
+                "start {start}"
+            );
+            let stored = std::fs::read_to_string(root.join("pg-pass")).unwrap();
+            assert_eq!(
+                password.get_or_insert_with(|| stored.clone()),
+                &stored,
+                "start {start}"
+            );
+
+            let (client, conn) = connect_test_client(&managed.url).await;
+            let version: String = client
+                .query_one("SHOW server_version", &[])
+                .await
+                .unwrap()
+                .try_get(0)
+                .unwrap();
+            // The server says `18.7` for the release `18.7.0`.
+            let expected = bundled_release();
+            let expected = expected.rsplit_once('.').unwrap().0;
+            assert_eq!(version.split(' ').next(), Some(expected), "start {start}");
+
+            #[cfg(target_os = "linux")]
+            {
+                let release = root.join("pg-install").join(bundled_release());
+                assert!(!release.join(BUNDLED_LIBSTDCXX).exists(), "start {start}");
+                let pid = std::fs::read_to_string(root.join("pg-data/postmaster.pid")).unwrap();
+                let pid = pid.lines().next().unwrap().trim();
+                let maps = std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+                let loaded: Vec<&str> = maps.lines().filter(|l| l.contains("libstdc++")).collect();
+                assert!(!loaded.is_empty(), "the server loads a libstdc++");
+                assert!(
+                    loaded.iter().all(|l| !l.contains("pg-install")),
+                    "the server must use the system's libstdc++: {loaded:?}"
+                );
+            }
+            drop(client);
+            let _ = conn.await;
+            stop(managed.handle).await;
+        }
+    }
+
+    /// Two starts at once on an existing cluster, right after an update: each has
+    /// the bundled release still to unpack, one starts the server, and the other
+    /// joins it. Threads, because a start blocks its own thread throughout.
+    #[tokio::test]
+    async fn two_starts_at_once_after_an_update_share_one_server() {
+        let _guard = PG_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let first = bootstrap(root.clone(), "qontinui_release").await.unwrap();
+        stop(first.handle).await;
+        std::fs::remove_dir_all(root.join("pg-install")).unwrap();
+
+        let barrier = std::sync::Barrier::new(2);
+        let start = || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            barrier.wait();
+            runtime.block_on(bootstrap(root.clone(), "qontinui_release"))
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let (a, b) = (scope.spawn(start), scope.spawn(start));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        let (a, b) = (a.expect("start a"), b.expect("start b"));
+        assert_eq!(a.handle.port(), b.handle.port(), "one server");
+        assert_eq!(install_entries(&root), vec![bundled_release()]);
+        let (owner, joiner) = if a.handle.is_attached() {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        assert!(!owner.handle.is_attached() && joiner.handle.is_attached());
+        stop(joiner.handle).await;
+        stop(owner.handle).await;
+    }
+
+    /// A hard link must come out as the file it names, and a second unpacking must leave the first in place.
+    #[test]
+    fn unpacking_keeps_hard_links_and_a_release_already_in_place() {
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        for (path, body) in [("lib/libstdc++.so.6", "old"), ("share/Etc-UTC", "zone")] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            builder
+                .append_data(
+                    &mut header,
+                    format!("postgresql-1.2.3-x/{path}"),
+                    body.as_bytes(),
+                )
+                .unwrap();
+        }
+        let mut link = tar::Header::new_gnu();
+        link.set_entry_type(tar::EntryType::Link);
+        link.set_size(0);
+        builder
+            .append_link(
+                &mut link,
+                "postgresql-1.2.3-x/share/UTC",
+                "postgresql-1.2.3-x/share/Etc-UTC",
+            )
+            .unwrap();
+        let archive = builder.into_inner().unwrap().finish().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let release = dir.path().join("pg-install").join("1.2.3");
+        // Eight at once: one wins, and none fails or leaves its own folder behind.
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    unpack_bundled_archive(&archive, &release).unwrap();
+                });
+            }
+        });
+        assert_eq!(install_entries(dir.path()), vec!["1.2.3".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(release.join("share/UTC")).unwrap(),
+            "zone"
+        );
+        assert_eq!(
+            release.join(BUNDLED_LIBSTDCXX).exists(),
+            !cfg!(target_os = "linux")
+        );
+
+        std::fs::write(release.join("in-use"), "").unwrap();
+        unpack_bundled_archive(&archive, &release).unwrap();
+        assert!(release.join("in-use").exists(), "the first release stays");
+        assert_eq!(install_entries(dir.path()), vec!["1.2.3".to_string()]);
     }
 
     /// The point of the attach path: a SECOND concurrent bootstrap over the

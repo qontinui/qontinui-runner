@@ -172,6 +172,11 @@ use crate::settings::{
 };
 use qontinui_runner_lib::wedge_diagnostics::ThreadNameCensus;
 
+/// The machine-scaled memory ladder, SHADOW only: it changes no verdict (plan
+/// `2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-spawns-are-ungated`,
+/// Phase 2).
+pub(crate) mod commit_ladder;
+
 /// Tauri event carrying a resource-guard observation to the webview.
 ///
 /// Consumed by `src/hooks/useResourceGuardNotifications.ts`, which turns it into
@@ -1370,15 +1375,40 @@ pub(crate) fn merge_floors_reporting(
     fleet: SessionFloors,
 ) -> (SessionGuardSettings, Option<LadderCoercion>) {
     let hardcoded = SessionGuardSettings::default();
+    fold_floors(
+        local,
+        fleet,
+        hardcoded.warn_free_commit_bytes,
+        hardcoded.critical_free_commit_bytes,
+        SESSION_FLOOR_MAX_BYTES,
+    )
+}
+
+/// The one memory-floor fold, over the terms the machine owns: the default pair
+/// and the cap. PURE. [`merge_floors_reporting`] passes the shipped constants;
+/// [`commit_ladder`]'s shadow passes the same constants scaled to the machine,
+/// so a candidate ladder cannot drift from the fold that is enforced.
+///
+/// Only the defaults and the cap are ever scaled. `local` and `fleet` are
+/// absolute figures somebody chose, and are folded as given.
+fn fold_floors(
+    local: &SessionGuardSettings,
+    fleet: SessionFloors,
+    default_warn: u64,
+    default_critical: u64,
+    cap: u64,
+) -> (SessionGuardSettings, Option<LadderCoercion>) {
     let warn = tighten(
         local.warn_free_commit_bytes,
-        hardcoded.warn_free_commit_bytes,
+        default_warn,
         fleet.warn_free_bytes,
+        cap,
     );
     let requested_critical = tighten(
         local.critical_free_commit_bytes,
-        hardcoded.critical_free_commit_bytes,
+        default_critical,
         fleet.critical_free_bytes,
+        cap,
     );
     let (critical, coercion) = coerce_ladder(warn, requested_critical);
     (
@@ -2010,7 +2040,7 @@ fn coerce_ceiling_ladder(warn: usize, critical: usize) -> (usize, Option<LadderC
 }
 
 /// `max` over the two floors that always exist and the one that may not, capped
-/// at [`SESSION_FLOOR_MAX_BYTES`].
+/// at `cap` ([`SESSION_FLOOR_MAX_BYTES`] on the enforced path).
 ///
 /// The `None` arm is spelled out rather than folded in as `unwrap_or(0)`, which
 /// would be the same arithmetic and the wrong statement: an absent fleet floor
@@ -2023,13 +2053,13 @@ fn coerce_ceiling_ladder(warn: usize, critical: usize) -> (usize, Option<LadderC
 /// fleet column, and neither can walk this machine past the point where it can
 /// no longer start a session. See [`SESSION_FLOOR_MAX_BYTES`] for why an
 /// unreachable floor is the worse failure on this lane.
-fn tighten(local: u64, hardcoded: u64, fleet: Option<u64>) -> u64 {
+fn tighten(local: u64, hardcoded: u64, fleet: Option<u64>, cap: u64) -> u64 {
     let known = local.max(hardcoded);
     let raised = match fleet {
         Some(fleet_floor) => known.max(fleet_floor),
         None => known,
     };
-    raised.min(SESSION_FLOOR_MAX_BYTES)
+    raised.min(cap)
 }
 
 /// The effective floors for `lane`: [`merge_floors`] over the caller's local

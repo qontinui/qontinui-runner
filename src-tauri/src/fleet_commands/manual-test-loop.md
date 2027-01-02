@@ -161,6 +161,9 @@ which is a trade made deliberately — not a reason to skip it.)
 bash <workspace-root>/qontinui-claude-config/scripts/allocate-worktree.sh --repo <repo> --intent "<what for>" [--work-unit <uuid>]
 ```
 
+Exit 13 is a repo intake hold: register the gate it prints, hold that repo's
+group and continue the others. Never fall back to a hand-made worktree.
+
 The script (plan `2026-09-03-worktree-allocation-is-one-command-and-the-reflex-is-the-script`)
 POSTs the LITERAL `https://coord.qontinui.io/agents/allocate` — anonymous: no
 runner, no mint, no cached credential, no `$COORD_HTTP_URL` — handles every

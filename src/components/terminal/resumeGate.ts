@@ -74,10 +74,13 @@ export function paneHolderOf(holders: readonly LiveClaudeSession[]): LiveClaudeS
  * `ResumeOutcome` (`verified` / `failed`), which is the handshake verdict of
  * one typed command.
  *
- * - `resumed` — a tab was opened and its resume (or fork) verified.
+ * - `resumed` — a tab was opened and its resume verified.
+ * - `forked` — the same of a copy: the conversation itself was not resumed.
+ * - `went-to-pane` — a live process holds the conversation, and the operator
+ *   chose "go to the existing pane".
+ * - `in-flight` — an earlier resume of the same id is still under way.
  * - `skipped-live` — not resumed because a live process holds the
- *   conversation: a non-interactive caller skipped it, or the operator chose
- *   "go to the existing pane".
+ *   conversation, and nobody was asked.
  * - `skipped-unknown` — not resumed because liveness could not be read
  *   (non-interactive callers only; a click asks instead).
  * - `cancelled` — the operator cancelled the dialog.
@@ -96,6 +99,9 @@ export function paneHolderOf(holders: readonly LiveClaudeSession[]): LiveClaudeS
  */
 export type ResumeOutcome =
   | "resumed"
+  | "forked"
+  | "went-to-pane"
+  | "in-flight"
   | "skipped-live"
   | "skipped-unknown"
   | "cancelled"
@@ -449,20 +455,22 @@ export interface ClickResumeOptions {
   interactive?: boolean;
   /** The conversation's name from the caller (the transcript's `--resume` name). */
   conversationName?: string | null;
+  /** From a caller whose click is long past by now (`spawnSource.ts`). */
+  startedByPerson?: boolean | null;
 }
 
 /**
  * What a failed {@link ResumeAttempt} comes to. A refusal of the pre-type
  * liveness re-read is the gate's own answer, read late (`already-running` →
- * `skipped-live`, `liveness-unknown` → `skipped-unknown`), as is a resume of
- * an id already in flight; any other failure is `refused` when no tab was
- * opened and `failed` when one was.
+ * `skipped-live`, `liveness-unknown` → `skipped-unknown`); any other failure is
+ * `refused` when no tab was opened and `failed` when one was.
  */
 export function outcomeOfFailedAttempt(a: FailedAttempt): ResumeOutcome {
   switch (a.failure) {
     case "already-running":
-    case "in-flight":
       return "skipped-live";
+    case "in-flight":
+      return "in-flight";
     case "liveness-unknown":
       return "skipped-unknown";
     default:
@@ -489,7 +497,9 @@ async function attempt(
     deps.onError?.(err, target);
     return { outcome: "failed", openedTab: true };
   }
-  if (result.kind === "verified") return { outcome: "resumed", openedTab: true };
+  if (result.kind === "verified") {
+    return { outcome: mode.fork ? "forked" : "resumed", openedTab: true };
+  }
   deps.onFailed?.(result, target);
   return { outcome: outcomeOfFailedAttempt(result), openedTab: result.tabId !== null };
 }
@@ -502,7 +512,7 @@ async function attempt(
  * The id is claimed ({@link claimResume}) BEFORE the first liveness read and
  * held until the resume resolves, plus {@link RESUME_IN_FLIGHT_GRACE_MS} when
  * it opened a tab. A second request for an id in flight starts nothing and
- * reports `skipped-live` (`onInFlight` says why). The read is bounded
+ * reports `in-flight` (`onInFlight` says why). The read is bounded
  * ({@link readLiveWithin}), and the dialog is answered `cancel` when its page
  * stops showing it (`ResumeGateHost`) or its page unmounts
  * (`useShellIntegration`), so neither can hold the claim forever.
@@ -516,7 +526,7 @@ export async function runClickResume(
   const claim = claimResume(target.claudeSessionId);
   if (claim === null) {
     deps.onInFlight?.(target);
-    return "skipped-live";
+    return "in-flight";
   }
   const started: { openedTab: boolean } = { openedTab: false };
   const run = async (mode: StartResumeMode): Promise<ResumeOutcome> => {
@@ -546,7 +556,7 @@ export async function runClickResume(
       case "go-to-pane":
         // The dialog host navigated to the holder. Nothing was resumed,
         // because the conversation is already live there.
-        return decision.kind === "live" && paneHolderOf(holders) ? "skipped-live" : "cancelled";
+        return decision.kind === "live" && paneHolderOf(holders) ? "went-to-pane" : "cancelled";
       case "fork":
         if (!canFork) return "cancelled";
         return await run({
@@ -598,7 +608,7 @@ export async function runGatedRetry(
   const claim = claimResume(args.claudeSessionId);
   if (claim === null) {
     deps.onInFlight?.();
-    return "skipped-live";
+    return "in-flight";
   }
   const typed: { into: boolean } = { into: false };
   const run = async (): Promise<ResumeOutcome> => {
@@ -620,7 +630,7 @@ export async function runGatedRetry(
     });
     if (choice === "resume-anyway") return await run();
     if (choice === "go-to-pane" && decision.kind === "live" && paneHolderOf(holders)) {
-      return "skipped-live";
+      return "went-to-pane";
     }
     return "cancelled";
   } finally {

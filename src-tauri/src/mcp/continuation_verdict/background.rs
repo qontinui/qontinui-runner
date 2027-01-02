@@ -144,29 +144,54 @@ fn subagents_dir(transcript: &Path) -> Option<PathBuf> {
     Some(transcript.with_file_name(stem).join("subagents"))
 }
 
-/// Append every background Agent subagent with no `finished` key; a meta
-/// that cannot be read or recognised is named in `unknown` and skipped.
-fn running_subagents(
+/// Append every background Agent subagent with no `finished` key, with how long
+/// ago it launched; a meta that cannot be read or recognised is named in
+/// `unknown` and skipped.
+pub(crate) fn running_subagents(
     transcript: &Path,
     now: SystemTime,
     out: &mut Vec<(String, Duration)>,
     unknown: &mut Vec<String>,
 ) {
+    let agents = background_subagents(transcript, unknown).into_iter();
+    out.extend(agents.filter(|agent| !agent.finished).map(|agent| {
+        // While it runs, its meta was last written at its launch.
+        let age = now.duration_since(agent.written).unwrap_or_default();
+        (format!("agent:{}", agent.id), age)
+    }));
+}
+
+/// A subagent the session launched in the background.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Subagent {
+    pub id: String,
+    pub finished: bool,
+    /// When its meta was last written: at the launch, and again once it had
+    /// finished, which can be much later than its last word.
+    pub written: SystemTime,
+    /// Its own transcript.
+    pub transcript: PathBuf,
+}
+
+/// Every background Agent subagent of the session, finished or not; a meta that
+/// cannot be read or recognised is named in `unknown` and skipped.
+pub(crate) fn background_subagents(transcript: &Path, unknown: &mut Vec<String>) -> Vec<Subagent> {
+    let mut agents = Vec::new();
     let Some(dir) = subagents_dir(transcript) else {
         unknown.push(format!(
             "transcript path {} has no file stem",
             transcript.display()
         ));
-        return;
+        return agents;
     };
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
         // The harness creates the directory at the first subagent: a session
         // that never launched one has none, which is a measured zero.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return agents,
         Err(e) => {
             unknown.push(format!("reading {}: {e}", dir.display()));
-            return;
+            return agents;
         }
     };
     for entry in entries {
@@ -184,21 +209,20 @@ fn running_subagents(
         else {
             continue;
         };
-        match subagent_age(&entry, &name, now) {
-            Ok(Some(age)) => out.push((format!("agent:{id}"), age)),
-            Ok(None) => {}
+        match background_subagent(&entry, &name, id) {
+            Ok(agent) => agents.extend(agent),
             Err(why) => unknown.push(why),
         }
     }
+    agents
 }
 
-/// How long ago one meta's subagent launched, when it is a background
-/// subagent still running; `None` when it is finished or foreground.
-fn subagent_age(
+/// The subagent of one meta; `None` for a foreground one.
+fn background_subagent(
     entry: &std::fs::DirEntry,
     name: &str,
-    now: SystemTime,
-) -> Result<Option<Duration>, String> {
+    id: &str,
+) -> Result<Option<Subagent>, String> {
     let meta = read_meta(&entry.path(), name)?;
     let Some(shape) = meta.get("requestShape").and_then(Value::as_str) else {
         return Err(format!(
@@ -209,18 +233,21 @@ fn subagent_age(
     if shape != "background" {
         return Ok(None);
     }
-    match meta.get("finished") {
-        Some(Value::Bool(true)) => return Ok(None),
-        None | Some(Value::Bool(false)) => {}
+    let finished = match meta.get("finished") {
+        None => false,
+        Some(Value::Bool(finished)) => *finished,
         Some(other) => return Err(format!("{name} has a non-boolean finished: {other}")),
-    }
-    // The meta is written at launch and rewritten only when the subagent
-    // finishes, so while it runs its mtime is the launch time.
-    let modified = entry
+    };
+    let written = entry
         .metadata()
         .and_then(|m| m.modified())
         .map_err(|e| format!("mtime of {name}: {e}"))?;
-    Ok(Some(now.duration_since(modified).unwrap_or_default()))
+    Ok(Some(Subagent {
+        id: id.to_string(),
+        finished,
+        written,
+        transcript: entry.path().with_file_name(format!("agent-{id}.jsonl")),
+    }))
 }
 
 /// Parse one meta, reading it a second time when the first read is torn —

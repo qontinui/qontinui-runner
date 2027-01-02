@@ -16,14 +16,19 @@
  * quietly doing the plain action.
  */
 
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import { SessionSearchPalette } from "./SessionSearchPalette";
 import { planNewZone } from "./sessionNewZone";
 import type { PaletteEntry } from "./sessionSearchPaletteModel";
 import { useSessionSearchPaletteOpen } from "./sessionSearchPaletteStore";
 import type { LayoutRequestSource, TerminalWorkMode } from "./terminalWorkMode";
-import { usePastSessions, type PastSession } from "./usePastSessions";
+import {
+  loadPastSessionsOnce,
+  refreshPastSessions,
+  usePastSessions,
+  type PastSession,
+} from "./usePastSessions";
 import type { UnifiedSession, UseSessionManagerReturn } from "./useSessionManager";
 import type { ZoneAssignments } from "./useZoneLayout";
 
@@ -63,13 +68,23 @@ export function SessionSearchPaletteHost({
 }: SessionSearchPaletteHostProps) {
   const open = useSessionSearchPaletteOpen();
   const past = usePastSessions();
-  const refreshPast = past.refresh;
-  // Previous sessions are re-read each time the palette opens.
+  // Previous sessions are there before the palette first opens, and are re-read
+  // each time it does.
   useEffect(() => {
-    if (open) void refreshPast();
-  }, [open, refreshPast]);
+    if (open) refreshPastSessions();
+    else loadPastSessionsOnce();
+  }, [open]);
 
   const { liveFacts, allSessions, openSession, recentlyClosed, reopenClosed } = manager;
+
+  // The list holds only the newest closed sessions until more are asked for.
+  const { entries: closed, total: closedTotal, readMore: readMoreClosed } = recentlyClosed;
+  const isPartial = closed !== null && closedTotal !== null && closed.length < closedTotal;
+  const [readFailed, setReadFailed] = useState(false);
+  useEffect(() => {
+    if (!open || !isPartial || closedTotal === null) return;
+    void readMoreClosed(closedTotal).then((read) => setReadFailed(!read));
+  }, [open, isPartial, closedTotal, readMoreClosed]);
 
   /**
    * Make room for a session about to be resumed: in grid mode, an empty zone
@@ -138,12 +153,12 @@ export function SessionSearchPaletteHost({
         if (roomNote) notify(`Resumed ${entry.title}${roomNote}`, "error");
         return;
       }
-      const closed = recentlyClosed.entries?.find((c) => c.sessionKey === entry.sessionKey);
-      if (!closed) {
+      const picked = closed?.find((c) => c.sessionKey === entry.sessionKey);
+      if (!picked) {
         notify("Not reopened: the session is no longer in Recently closed", "error");
         return;
       }
-      void reopenClosed(closed).then((r) =>
+      void reopenClosed(picked).then((r) =>
         notify(`${entry.title}: ${r.detail}${roomNote}`, r.state === "done" ? "success" : "error"),
       );
     },
@@ -154,7 +169,7 @@ export function SessionSearchPaletteHost({
       makeRoomForResume,
       past.sessions,
       onResumePastSession,
-      recentlyClosed,
+      closed,
       reopenClosed,
       notify,
     ],
@@ -164,7 +179,8 @@ export function SessionSearchPaletteHost({
     <SessionSearchPalette
       live={liveFacts}
       previous={past.sessions}
-      closed={recentlyClosed.entries ?? []}
+      closed={closed ?? []}
+      olderClosed={!isPartial ? "read" : readFailed ? "failed" : "reading"}
       onActivate={onActivate}
     />
   );

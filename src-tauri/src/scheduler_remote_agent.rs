@@ -433,6 +433,10 @@ pub(crate) async fn launch(
         &crate::settings::get_claude_session_permission(),
     )?;
 
+    // Resolved before the spawn: the lookup can take seconds, and the timeout
+    // and the output pump start only after the child exists.
+    let run_tenant = crate::session::run_record_emitter::headless_run_tenant(&workdir_s).await;
+
     // A chosen account is a PIN for this spawn; `None` lets the spawn take its
     // own pick.
     let account_pin = account.map(crate::ai_provider::AccountChoice::Pinned);
@@ -469,6 +473,23 @@ pub(crate) async fn launch(
         spec.max_turns,
         spec.timeout.as_secs()
     );
+
+    // Run ledger (plan 2026-10-23-session-duration-by-work-type-and-per-device-
+    // session-load, Phase 4): a scheduled headless session pinned to
+    // `session_id` — no lifecycle record, so its run rides the agentic ledger
+    // from here to the child's exit (or its timeout kill).
+    crate::session::run_record_emitter::agentic_headless_start(
+        &session_id,
+        crate::session::run_record_emitter::SpawnFacts::new(
+            crate::coord_drain_state::SpawnOrigin::Scheduler,
+        )
+        .spawn_kind("scheduler_remote_agent")
+        .skill(crate::session::run_record_emitter::skill_of_prompt(
+            &spec.prompt,
+        )),
+        run_tenant,
+    );
+    let run_key = session_id.clone();
 
     let log_path = scheduler_logs_root().map(|d| d.join(format!("{}.log", spec.execution_id)));
     let pump_log = log_path.clone();
@@ -511,6 +532,7 @@ pub(crate) async fn launch(
                 (Ok(None), true)
             }
         };
+        crate::session::run_record_emitter::agentic_process_exited(&run_key);
         // Let the pump drain what the child wrote before it died.
         let _ = tokio::time::timeout(Duration::from_secs(5), pump).await;
         if let Some(p) = pid {

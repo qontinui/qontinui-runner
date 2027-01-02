@@ -13,7 +13,13 @@ import { useStateTransitionEffects } from "../useStateTransitionEffects";
 import { useWindowTitle } from "../useWindowTitle";
 import { getTerminalHotStore } from "../terminalHotStore";
 import { windowTitleCounts } from "../sessionCounts";
-import { restartInZone, type RestartOutcome } from "../restartInZone";
+import {
+  restartInZone,
+  resumePaneSession,
+  type RestartInZoneDeps,
+  type RestartOutcome,
+} from "../restartInZone";
+import { readPastSession } from "../usePastSessions";
 import { mutedTabIds as mutedTabIdsOf } from "../sessionMute";
 import { useSessionOrg } from "../useSessionOrg";
 import { useWindowAssignments } from "./WindowAssignmentsContext";
@@ -23,7 +29,7 @@ type TransitionEffectsReturn = ReturnType<typeof useStateTransitionEffects>;
 export type { RestartOutcome };
 
 export interface TransitionEffectsContextValue extends TransitionEffectsReturn {
-  handleRestartInZone: (zoneIdx: number) => Promise<RestartOutcome>;
+  handleRestartInZone: (zoneIdx: number, startedByPerson?: boolean) => Promise<RestartOutcome>;
   handleRestartInZoneRef: React.MutableRefObject<(zoneIdx: number) => void>;
 }
 
@@ -62,36 +68,39 @@ export function TransitionEffectsProvider({ children }: TransitionEffectsProvide
   );
 
   /**
-   * Replace the finished/errored pane in `zoneIdx` with a fresh terminal,
-   * retiring the old one — `restartInZone`, bound to this page's contexts.
+   * Replace the finished/errored pane in `zoneIdx`, retiring the old one —
+   * `restartInZone`, bound to this page's contexts. It reads them through a
+   * ref: resuming a session can take half a minute, and the pane must then be
+   * replaced on the page as it is, not as it was at the click.
    */
-  const { assignments, replaceTab, setFocusedZone, cosmeticZoneFor } = zoneLayout;
-  const handleRestartInZone = useCallback(
-    (zoneIdx: number): Promise<RestartOutcome> =>
-      restartInZone(
+  const { shellIntegration, workflowGen } = session;
+  const restartDeps: RestartInZoneDeps = {
+    zoneLayout,
+    tabs,
+    sessionStates: stateTracking.sessionStates,
+    zoneLabels: labelsAndTags.zoneLabels,
+    setZoneLabel: labelsAndTags.setZoneLabel,
+    createTerminal,
+    closeTerminal,
+    resumeSession: (claudeSessionId, startedByPerson) =>
+      resumePaneSession(
         {
-          zoneLayout: { assignments, replaceTab, setFocusedZone, cosmeticZoneFor },
-          tabs,
-          sessionStates: stateTracking.sessionStates,
-          zoneLabels: labelsAndTags.zoneLabels,
-          setZoneLabel: labelsAndTags.setZoneLabel,
-          createTerminal,
-          closeTerminal,
+          readPastSession,
+          resume: shellIntegration.resumeClickInTab,
+          notify: (message) => workflowGen.setNotification({ message, type: "error" }),
         },
-        zoneIdx,
+        claudeSessionId,
+        startedByPerson,
       ),
-    [
-      assignments,
-      replaceTab,
-      setFocusedZone,
-      cosmeticZoneFor,
-      tabs,
-      stateTracking.sessionStates,
-      labelsAndTags.zoneLabels,
-      labelsAndTags.setZoneLabel,
-      createTerminal,
-      closeTerminal,
-    ],
+  };
+  const restartDepsRef = useRef(restartDeps);
+  useEffect(() => {
+    restartDepsRef.current = restartDeps;
+  });
+  const handleRestartInZone = useCallback(
+    (zoneIdx: number, startedByPerson?: boolean): Promise<RestartOutcome> =>
+      restartInZone(() => restartDepsRef.current, zoneIdx, startedByPerson),
+    [],
   );
 
   useEffect(() => {

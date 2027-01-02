@@ -33,7 +33,7 @@ use axum::extract::{Json, Path, State};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use tauri::Manager;
 use tracing::{debug, error, info, warn};
@@ -223,14 +223,15 @@ fn steward_meta_store() -> &'static Mutex<HashMap<String, StewardMeta>> {
 /// Terminal ids of every steward session this runner started and still
 /// tracks — the steward half of wind-down's session-kind resolution
 /// (`mcp/restart_readiness.rs`). May name a terminal that has since exited;
-/// callers join it against live terminals. A poisoned store yields an empty
-/// set, which classifies every session as an ordinary terminal session — the
-/// strictest kind, since it alone must be declared `finished`.
+/// callers join it against live terminals. A poisoned store is read all the
+/// same: an empty set would hand a steward's tab to the closer of finished ones.
 pub(crate) fn steward_terminal_ids() -> std::collections::HashSet<String> {
     steward_meta_store()
         .lock()
-        .map(|guard| guard.keys().cloned().collect())
-        .unwrap_or_default()
+        .unwrap_or_else(PoisonError::into_inner)
+        .keys()
+        .cloned()
+        .collect()
 }
 
 /// The steward KIND a terminal hosts, when this runner started one there.
@@ -1349,6 +1350,11 @@ async fn start_steward(
     );
     // `create` consumes `app_handle`; the post-create coord wiring needs it.
     let wiring_handle = app_handle.clone();
+    // Run ledger (plan 2026-10-23-session-duration-by-work-type-and-per-device-
+    // session-load, Phase 4): the instant before the terminal exists, and an
+    // AppHandle kept back from the one `create` consumes.
+    let spawn_since = crate::session::run_record_emitter::spawn_clock_ms();
+    let facts_app = app_handle.clone();
     // Off the API runtime's workers: this create can block for seconds to
     // minutes (see `spawn_off_worker`).
     let created = {
@@ -1393,6 +1399,20 @@ async fn start_steward(
     match created {
         Ok(info) => {
             info!("HTTP: Created {} terminal: {}", spec.skill, info.id);
+            // Run ledger: a steward session, its skill named, under the origin
+            // the caller stated (`Steward`, or `OperatorTerminal` from the
+            // runner UI). The claude the steward command launches in this shell
+            // inherits the facts.
+            crate::session::run_record_emitter::stamp_spawn_facts(
+                &facts_app,
+                &info.id,
+                crate::session::run_record_emitter::SpawnFacts::new(origin)
+                    .spawn_kind(spec.kind)
+                    .skill(crate::session::run_record_emitter::valid_first_command(
+                        spec.skill,
+                    )),
+                spawn_since,
+            );
 
             // Recording the terminal id is what makes this steward reachable
             // by `status` and `stop`. If it fails we must NOT leave the PTY
@@ -1570,7 +1590,7 @@ pub fn stops_at_boundary(at: Option<&str>) -> bool {
 /// authority, answered as the stop route's body.
 ///
 /// No authority, because a steward stop is an HTTP door any local process
-/// reaches, and only the lifecycle Closer will mint one (plan
+/// reaches, and only the closer and a person's order mint one (plan
 /// `2026-10-28-one-session-lifecycle-authority`, Phase 14 / R0a). So while the
 /// steward's `claude` is in the pane, this is refused `no_close_authority`
 /// before a byte is typed. The answer is `stopped: false` with that outcome,

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, useCallback, type ReactNode } from "react";
 import { TerminalSquare, Copy, Check, RefreshCw, Layers, AlertTriangle } from "lucide-react";
-import { usePastSessions, type PastSession } from "./usePastSessions";
+import { refreshPastSessions, usePastSessions, type PastSession } from "./usePastSessions";
 import { refreshLiveClaudeSessions, useLiveClaudeSessions } from "./useLiveClaudeSessions";
 import { instanceStorage } from "@/lib/instance-storage";
 import { SinceRestartSection } from "./SinceRestartSection";
@@ -517,24 +517,25 @@ function PastSessionCard({
  * The "Previous Sessions" surface: every session that was ever on this runner,
  * grouped by crash/close cohort, with its real `/rename` name and a one-click
  * resume + copy-command action. Additive to the live SessionManager — fed by
- * its own `usePastSessions` hook.
+ * `usePastSessions`, which it re-reads each time it opens.
  */
 export function PastSessionsView({ onResumePastSession, recentlyClosed }: PastSessionsViewProps) {
-  const { sessions, loading, loaded, error, refresh: refreshSessions } = usePastSessions();
+  const { sessions, loading, loaded, error } = usePastSessions();
+  useEffect(refreshPastSessions, []);
   // The "Since restart" roster (null outside a `SinceRestartProvider`).
   const roster = useSinceRestart();
   const refreshRoster = roster?.refresh;
   // Finish/Unfinish on a card re-reads both this list and the roster.
   const onFinishSettled = useCallback(() => {
-    refreshSessions();
+    refreshPastSessions();
     refreshRoster?.();
-  }, [refreshSessions, refreshRoster]);
+  }, [refreshRoster]);
   const { ops: finishOps, setFinished } = useFinishOps(onFinishSettled);
   // …and a Finish/Unfinish made in the roster section re-reads this list.
   const finishEpoch = roster?.finishEpoch ?? 0;
   useEffect(() => {
-    if (finishEpoch > 0) refreshSessions();
-  }, [finishEpoch, refreshSessions]);
+    if (finishEpoch > 0) refreshPastSessions();
+  }, [finishEpoch]);
   // Live window names, for the subset of these rows whose process is still
   // running. Closed rows are always a miss and keep their `resumeName`.
   const registryNames = useLiveClaudeSessions().names;
@@ -566,9 +567,9 @@ export function PastSessionsView({ onResumePastSession, recentlyClosed }: PastSe
   // would leave the headline names up to a poll period stale — the operator
   // clicks Refresh precisely because they just renamed something.
   const refresh = useCallback(() => {
-    refreshSessions();
+    refreshPastSessions();
     void refreshLiveClaudeSessions();
-  }, [refreshSessions]);
+  }, []);
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
 
   const toggleExpand = useCallback((cohortId: number) => {

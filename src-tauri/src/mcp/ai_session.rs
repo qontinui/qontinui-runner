@@ -857,6 +857,12 @@ pub(crate) async fn promote_session_inner(
             format!("worktree promoted but re-register failed: {}", e),
         ));
     }
+    // When the pre-promotion process exited while the id had no holder, that
+    // ended the session's run and the promoted process is its next one. When
+    // its exit is still to come, the run is open and carries on.
+    crate::session::run_record_emitter::agentic_successor_registered(session_id, || {
+        session_manager.holds_live_session(session_id)
+    });
     // §4.3: best-effort emergent-task row. Idempotent.
     if let Some(pg) = pg_db_opt.as_ref() {
         if let Err(e) = pg
@@ -4387,6 +4393,17 @@ pub mod emergency_quit {
         // marker as the open rows' anchor (plan
         // `2026-10-28-force-exited-runner-strands-open-sessions-out-of-the-restore-set`,
         // Phase 3).
+        //
+        // First the commands the window sent before it closed: text typed into a
+        // terminal may still be waiting on a command thread.
+        if let Some(lanes) = qontinui_runner_lib::command_lane::started() {
+            if !lanes.flush(budget.spare_before_terminal_close()) {
+                warn!(
+                    commands = ?lanes.report(),
+                    "Shutdown: commands the window had sent did not finish and are lost"
+                );
+            }
+        }
         if let Some(tm) = app_handle.try_state::<Arc<crate::terminal::TerminalManager>>() {
             let teardown = tm.close_all(
                 budget.sub_deadline(shutdown_budget::TERMINAL_CLOSE_BUDGET),

@@ -2120,6 +2120,28 @@ async fn health(
         .unwrap_or(crate::session::tenant_pin::TenantPin::Unresolvable);
     let (active_tenant_id_json, active_tenant_pin) = active_tenant_health_fields(pin);
 
+    // The machine's capability and the shadow ladder derived from it (plan
+    // 2026-09-23-resource-guard-floors-are-constants-and-the-runners-own-git-
+    // spawns-are-ungated, Phases 1 and 2). Blocking (registry and pagefile stats
+    // on Windows, `/proc` on Linux), so it goes to the blocking pool like the
+    // pin read above. A join error established nothing: every field is UNKNOWN
+    // with that reason, never a zero. The ladder block reads settings.json, so it
+    // is built in the same task.
+    let (machine_capability, commit_ladder_shadow_json) = tokio::task::spawn_blocking(|| {
+        let capability = crate::fleet::machine_capability::probe();
+        let shadow = crate::resource_guard::commit_ladder::health_json(capability.ladder_basis);
+        (capability, shadow)
+    })
+    .await
+    .unwrap_or_else(|e| {
+        let reason = format!("capability probe task failed: {e}");
+        let shadow = serde_json::json!({ "armed": false, "unknown": &reason });
+        (
+            crate::fleet::machine_capability::unknown_everywhere(&reason),
+            shadow,
+        )
+    });
+
     // AI provider circuit breaker states
     let ai_provider_states: Vec<serde_json::Value> =
         crate::ai_provider::circuit_breaker::all_provider_states()
@@ -2350,6 +2372,7 @@ async fn health(
             .map(|s| s.posture.can_answer()),
         // A starved `app-rt` is DEGRADED, never errored (no recovery).
         app_runtime_starved,
+        command_thread_wedged: crate::ui_error::command_thread_wedged_now(),
     });
 
     // `frontendReady` is DERIVED, not latched (2026-08-05).
@@ -2435,8 +2458,18 @@ async fn health(
     // state was byte-identical on every surface to a healthy 200 ms overlap,
     // which is what made the 2026-08-06 incident two hours of blind diagnosis.
     // Serialized defensively: a health route must not panic on its own fields.
-    let ui_recovery_latch = serde_json::to_value(crate::webview_recovery::recovery_latch_report())
-        .unwrap_or(serde_json::Value::Null);
+    let mut ui_recovery_latch =
+        serde_json::to_value(crate::webview_recovery::recovery_latch_report())
+            .unwrap_or(serde_json::Value::Null);
+    // `lateRecreate {recreatedAtMs, pongAfterMs}`: the last recreate reported
+    // failed for want of a pong whose UI answered after all. `null` = none.
+    if let Some(latch) = ui_recovery_latch.as_object_mut() {
+        latch.insert(
+            "lateRecreate".to_string(),
+            serde_json::to_value(crate::webview_recovery::late_recreate())
+                .unwrap_or(serde_json::Value::Null),
+        );
+    }
     let window_swap_latch = serde_json::to_value(crate::webview_recovery::window_swap_report())
         .unwrap_or(serde_json::Value::Null);
 
@@ -2561,6 +2594,13 @@ async fn health(
             "fdExhaustedErrors": fd_exhausted_errors,
             "lastFdExhausted": (fd_inputs.last_exhausted_ms > 0).then_some(fd_inputs.last_exhausted_ms),
             "fdStarvedSuppressed": fd_starved_suppressed,
+            // Whether one of the two threads the window's commands run on has
+            // been held for several probes: like `wedged`, an input to
+            // `derived_status`. `null`: not watched.
+            "commandsWedged": crate::ui_error::command_thread_wedged_now(),
+            // For each of them: the running command, how many wait for it, and
+            // the slow ones since the start. `null`: a runner without a window.
+            "commands": qontinui_runner_lib::command_lane::started().map(|lanes| lanes.report()),
         },
         // PR-credential surface (plan qontinui-pr-credential-provisioning,
         // Phase 0): cached `gh auth status` verdict. `state: "pending"` +
@@ -2626,6 +2666,30 @@ async fn health(
         // with a serving emitter used to be diagnosable only by log grep on
         // the emitting box.
         "transportRung": transport_rung_health_snapshot(),
+        // Session run ledger rows (plan 2026-10-23-session-duration-by-work-
+        // type-and-per-device-session-load, Phase 4) the outbox drain
+        // ACK-dropped because the serving coord answered 404/405 for
+        // `POST /coord/session-runs` — a coord build predating the route.
+        // Non-zero means the run ledger is under-counting on this box.
+        "sessionRuns": {
+            "drainDropped": {
+                "noRoute": crate::session::coord_sync::SESSION_RUN_DROPPED_NO_ROUTE
+                    .load(Ordering::Relaxed),
+                // Ends coord did not keep, because it already holds another
+                // one for that run (delivered, counted, logged).
+                "conflict": crate::session::coord_sync::SESSION_RUN_CONFLICTS
+                    .load(Ordering::Relaxed),
+                // 401s with NO credential presented (nothing to wait for).
+                "noCredential": crate::session::coord_sync::SESSION_RUN_DROPPED_NO_CREDENTIAL
+                    .load(Ordering::Relaxed),
+                // 401 credential waits past their 24 h cap.
+                "credentialWaitExpired": crate::session::coord_sync::SESSION_RUN_DROPPED_CREDENTIAL_WAIT
+                    .load(Ordering::Relaxed),
+                // Any other 4xx the shared classifier drops (logged at `error!`).
+                "other4xx": crate::session::coord_sync::SESSION_RUN_DROPPED_OTHER_4XX
+                    .load(Ordering::Relaxed),
+            },
+        },
         // The coord session outbox drain (qontinui-runner manual-test-loop
         // 2026-09-23): `pending` rows and the `oldestUnackedAt` among them as
         // of the drain's last tick (`observedAt`; `pending: null` = no tick
@@ -2651,8 +2715,10 @@ async fn health(
         // to its count (only non-zero kinds; the values sum to the scalar).
         // `usageTotalsDropped4xx` counts usage_totals rows that got a non-429
         // 4xx since process start (ACKed in the usage arm, so never in
-        // `lastFailure`; a 404 is counted but re-sent). A stalled drain used
-        // to be invisible from here.
+        // `lastFailure`; a 404 is counted but re-sent).
+        // `lifecycleEventsDropped` counts what the closer decided about finished
+        // sessions and coord refused for good since process start. A stalled
+        // drain used to be invisible from here.
         "sessionOutbox": crate::session::coord_sync::session_outbox_health_json(),
         // The finish heal (plan 2026-11-05-finish-synced-is-stamped-on-a-2xx-
         // that-did-not-move-session-status, Phase 5): boot sweeps and finish
@@ -2738,6 +2804,13 @@ async fn health(
         // `sampledAt`. `status: unknown` before the first tick and
         // `unsupported` off linux-gnu: never zeros.
         "allocator": qontinui_runner_lib::malloc_tuning::health_json(),
+        // Plan 2026-12-08-runner-webview-renderer-memory-is-bounded-and-self-
+        // checked, Phase 3: the renderer process drawing the main window, any
+        // renderer no window owns (`orphanCount`), and what the watchdog would
+        // do about the reading (`shadow`). From the watchdog's own last sample,
+        // so it cannot disagree with the heartbeat. `verdict: unknown` carries
+        // its reason; it is never a healthy zero.
+        "webviewRenderer": crate::renderer_watchdog::health_json(),
         // Plan 2026-10-01-runner-thread-ceilings-ignore-the-machine-and-the-
         // guard-dialog-says-low-memory, Phase 2: the thread ceilings the spawn
         // guard ENFORCES right now, every machine input they were derived from
@@ -2749,6 +2822,19 @@ async fn health(
         // only populates where the fleet resource sample publishes, and `null`
         // there means the 256/400 floor by design, not a fault.
         "threadCeilings": crate::resource_guard::thread_ceilings_health_json(),
+        // Plan 2026-09-23-resource-guard-floors-are-constants-and-the-runners-
+        // own-git-spawns-are-ungated, Phase 1: how big this machine is.
+        // `ladderBasis` is the total paired with the free reading the memory
+        // floors judge; `commitLimit` is the kernel's commit accounting, which
+        // on Linux is a different number. A null field is UNKNOWN and
+        // `capabilityUnknown` names why. See `fleet::machine_capability`.
+        "machineCapability": machine_capability,
+        // Same plan, Phase 2, SHADOW (`armed: false`: no verdict uses it): the
+        // scale and rungs the memory ladder WOULD have on this machine, and how
+        // often each candidate has disagreed with the shipped ladder since
+        // boot. `samples: 0` means nothing has been judged yet, not agreement.
+        // See `resource_guard::commit_ladder`.
+        "commitLadderShadow": commit_ladder_shadow_json,
         // Plan 2026-10-03-retire-the-continuation-session-cap-and-let-the-
         // queue-pre-check-read-both-resource-lanes, Phase 3: what unattended
         // admission (gate continuations, coord launches) would decide RIGHT
@@ -6743,6 +6829,13 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     // anyway so the lane's full tool set is visible in one place and survives a
     // future narrowing of that prefix. coord's `agent_tool_access::DEVICE_DEFAULT_TOOLS`
     // is the grant authority; this list only forwards.
+    // Plan 2026-10-23-session-duration-by-work-type-and-per-device-session-load
+    // Phase 4: the session-load read (stats / concurrency / growth over
+    // `coord.session_runs`). Also covered by the `coord_query_` read-family
+    // prefix; named so the run ledger's agent door survives a narrowing of that
+    // prefix. coord's `TWIN_READ_TOOLS` grant is the authority; this list only
+    // forwards.
+    "coord_query_session_load",
     "coord_query_verification_metrics",
     "coord_recent_errors",
     "coord_recent_findings",
@@ -6825,13 +6918,16 @@ const COORD_MCP_ALLOWED_TOOLS: &[&str] = &[
     // Phase 3: the topic read/list and the three agent-writable topic writes
     // (upsert, member attach/confirm/reject/remove, merge). coord serves them
     // from a concurrent qontinui-coord PR; until it lands a call gets coord's
-    // unknown-tool refusal. `coord_topic_vectors_submit` (Phase 4) is HELD and
-    // deliberately absent.
+    // unknown-tool refusal. Phase 4 adds the `semantic` family's vector pair:
+    // the steward reads pending subproject documents and submits their
+    // vectors (coord serves both from qontinui-coord's Phase 4 PR).
     "coord_topic_get",
     "coord_topic_list",
     "coord_topic_member",
     "coord_topic_merge",
     "coord_topic_upsert",
+    "coord_topic_vectors_pending",
+    "coord_topic_vectors_submit",
     "coord_twin_catalog",
     "coord_typecheck_file",
     // Plan 2026-10-17-per-repo-tenant-binding-overrides-the-org-tenant Phase 6:
@@ -7016,6 +7112,14 @@ const COORD_MCP_DELIBERATE_EXCLUSIONS: &[&str] = &[
 /// door (`security-and-autonomy` content trigger 6 — the denial names an
 /// alternative path, deliberately).
 const COORD_MCP_DELIBERATE_EXCLUSION_DOORS: &[(&str, &str)] = &[
+    // The door the `coord_create_pr` note on `COORD_MCP_DELIBERATE_EXCLUSIONS`
+    // names. The route comes first because the CLI is not deliverable on every
+    // runner (`pr_door_without_personal_login`).
+    (
+        "coord_create_pr",
+        "POST /vcs/pull-requests on this runner's loopback API with your session's coord-mcp \
+         proxy nonce, or `qontinui-pr create`, which calls it",
+    ),
     (
         "coord_request_expedited_land",
         "POST /pr-merge/repos/:repo/pulls/:number/agent/expedite on coord with a device JWT and \
@@ -7698,7 +7802,11 @@ fn coord_mcp_runner_local_call(body: &[u8]) -> Option<(serde_json::Value, serde_
 /// The MCP `tools/call` result for one text payload. A tool that ran and
 /// refused (bad arguments, a schema violation, an unknown subtask) is a
 /// RESULT with `isError: true`, per MCP, not a JSON-RPC protocol error.
-fn coord_mcp_tool_result(id: serde_json::Value, text: String, is_error: bool) -> serde_json::Value {
+pub(crate) fn coord_mcp_tool_result(
+    id: serde_json::Value,
+    text: String,
+    is_error: bool,
+) -> serde_json::Value {
     serde_json::json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -9108,6 +9216,20 @@ async fn coord_mcp_proxy_handler(
             .into_response();
     }
 
+    // A session of this runner that reports finished is judged before coord
+    // hears of it (plan 2026-12-23-finished-sessions-close-themselves, Phase 5):
+    // what is still open is said while the session can act on it. `reported`
+    // hears coord's answer to a report that goes on.
+    use crate::mcp::finish_report;
+    let judged = finish_report::judge(&state.app_handle, nonce.as_deref(), body);
+    let (body, reported) = match judged.await {
+        finish_report::Passed::On(body) => (body, None),
+        finish_report::Passed::Report(body, reported) => (body, Some(reported)),
+        finish_report::Passed::Answered(answer) => {
+            return (axum::http::StatusCode::OK, Json(answer)).into_response();
+        }
+    };
+
     // C3/M2: the tenant whose DEVICE slot supplied the bearer, hoisted out of
     // the `Device` arm so the upstream verdict below can be filed against the
     // right credential. Stays `None` for an AGENT principal, whose bearer is
@@ -9980,6 +10102,10 @@ async fn coord_mcp_proxy_handler(
         coord_mcp_apply_tenant_verdict(nonce.as_deref(), &body, bytes).await
     } else {
         bytes
+    };
+    let bytes = match &reported {
+        Some(reported) => reported.answered(status, bytes),
+        None => bytes,
     };
 
     // The reverse direction, measured on the UNFILTERED upstream answer: names
@@ -11850,11 +11976,11 @@ async fn forward_coord_write(
     });
 
     // Verb-shaped on purpose — NOT `client.request(method, url)`:
-    // tests/coord_auth_pin.rs finds coord writes by builder verb (`.post(` /
+    // tests/repo_lints/coord_auth_pin.rs finds coord writes by builder verb (`.post(` /
     // `.delete(`), so a `.request(`-built write is invisible to that coverage
     // readout. Two annotated sites, one executes.
     // `.bearer_auth(` stays ON THE VERB LINE in both arms, not hoisted to the
-    // shared builder below: `tests/coord_auth_pin.rs` only scores a `.post(` /
+    // shared builder below: `tests/repo_lints/coord_auth_pin.rs` only scores a `.post(` /
     // `.delete(` as a reqwest write when a builder token sits in its window,
     // and the egress guard between the branch and the builder pushes the
     // nearest one out of reach — which reads as an UNANNOTATED coord write.
@@ -14328,10 +14454,10 @@ pub fn create_router(
         // touch keys this runner emitted, per terminal, for the overlord to
         // classify the touch a stop raised. Read-only.
         .merge(crate::mcp::operator_touches::routes())
-        // Phase 6 — `POST /terminals/{id}/graceful-exit`: the finished_close
-        // arm's own pass over one pane, now. It closes only what the tick
-        // would close; `/terminals/*` is a credential door.
-        .merge(crate::mcp::finished_close_door::routes())
+        // Finished sessions close themselves (plan 2026-12-23): the list of those
+        // still open, and one tab judged and closed now. `/terminals/*` is a
+        // credential door.
+        .merge(crate::mcp::closing_door::routes())
         // Section 5b of UI Bridge redesign — `/trace/...` Trace API. Gated
         // on `settings.trace_api.enabled` (default false) because it
         // depends on the Alembic migration `section_5b_01_ui_bridge_causal_columns`
@@ -14588,6 +14714,10 @@ mod transport_rung_counter_tests {
     };
     use std::sync::atomic::Ordering;
 
+    /// How long a test waits for an observation in the outbox. A thread of the
+    /// blocking pool writes it, and a busy machine can take seconds to start one.
+    const LANDS_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
     /// The lane-miss series of a PRIVATE counter set, read through the same
     /// renderer `GET /health` uses. Each test owns its counters, so the
     /// per-variant tests below assert "NO OTHER series moved" against a set no
@@ -14838,7 +14968,7 @@ mod transport_rung_counter_tests {
         );
 
         // The detached blocking task lands the row; bounded wait.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + LANDS_WITHIN;
         loop {
             let pending = outbox.pending().expect("pending readable");
             if !pending.is_empty() {
@@ -14905,7 +15035,7 @@ mod transport_rung_counter_tests {
             None,
         );
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + LANDS_WITHIN;
         loop {
             let pending = outbox.pending().expect("pending readable");
             if !pending.is_empty() {
@@ -14960,7 +15090,7 @@ mod transport_rung_counter_tests {
             None,
         );
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + LANDS_WITHIN;
         loop {
             let pending = outbox.pending().expect("pending readable");
             if !pending.is_empty() {
@@ -15047,7 +15177,7 @@ mod transport_rung_counter_tests {
             "a forwarded write moves `emitted` by one, exactly as a proxied call does"
         );
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + LANDS_WITHIN;
         loop {
             let pending = outbox.pending().expect("pending readable");
             if !pending.is_empty() {
@@ -15570,6 +15700,8 @@ mod self_id_chain_tests {
             gate_consuming_device_id: None,
             gate_bound_boot_ms: None,
             pane_native_terminal: None,
+            spawn: None,
+            run: Default::default(),
             gate_dispatched_at: None,
         }
     }
@@ -18864,9 +18996,8 @@ mod coord_mcp_body_gate_tests {
 
     /// The topic tools (plan
     /// `2026-11-16-subproject-topics-agents-and-coord-group-subprojects-into-topics-without-the-operator`
-    /// Phase 3) must forward, and the held Phase 4 vectors submit must not.
-    /// The source-text parser the drift verdict runs must read each back
-    /// exactly once.
+    /// Phases 3 and 4) must forward. The source-text parser the drift verdict
+    /// runs must read each back exactly once.
     #[test]
     fn topic_tools_are_allowed_and_parse_from_source() {
         let parsed = crate::build_drift::parse_tool_policy_consts(include_str!("mcp_api.rs"))
@@ -18877,6 +19008,8 @@ mod coord_mcp_body_gate_tests {
             "coord_topic_member",
             "coord_topic_merge",
             "coord_topic_upsert",
+            "coord_topic_vectors_pending",
+            "coord_topic_vectors_submit",
         ] {
             assert!(
                 COORD_MCP_ALLOWED_TOOLS.binary_search(&tool).is_ok(),
@@ -18899,10 +19032,6 @@ mod coord_mcp_body_gate_tests {
                 parsed.allowed
             );
         }
-        assert!(
-            !coord_mcp_tool_is_allowed("coord_topic_vectors_submit"),
-            "the Phase 4 vectors submit is held and must not forward yet"
-        );
         assert_eq!(parsed.allowed.len(), COORD_MCP_ALLOWED_TOOLS.len());
     }
 
@@ -18964,6 +19093,35 @@ mod coord_mcp_body_gate_tests {
                 parsed.allowed
             );
         }
+    }
+
+    /// Plan `2026-10-23-session-duration-by-work-type-and-per-device-session-load`
+    /// Phase 4: the session-load read is forwarded BY NAME (not only through the
+    /// `coord_query_` prefix), sits in sorted position, is not a deliberate
+    /// exclusion, and the source-text parser reads it back exactly once.
+    #[test]
+    fn session_load_read_is_allowed_by_name_and_parses_from_source() {
+        let tool = "coord_query_session_load";
+        let parsed = crate::build_drift::parse_tool_policy_consts(include_str!("mcp_api.rs"))
+            .expect("mcp_api.rs parses");
+        assert!(
+            COORD_MCP_ALLOWED_TOOLS.binary_search(&tool).is_ok(),
+            "{tool} must be named in sorted position in COORD_MCP_ALLOWED_TOOLS"
+        );
+        assert!(coord_mcp_tool_is_allowed(tool));
+        assert!(!coord_mcp_withholding_is_deliberate(tool));
+        assert!(gate(serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":tool,"arguments":{}}
+        }))
+        .is_ok());
+        assert_eq!(
+            parsed.allowed.iter().filter(|t| t.as_str() == tool).count(),
+            1,
+            "the parser must read {tool} exactly once: {:?}",
+            parsed.allowed
+        );
+        assert_eq!(parsed.allowed.len(), COORD_MCP_ALLOWED_TOOLS.len());
     }
 
     /// Plan `2026-09-17-a-sender-cannot-see-its-ack-and-recon-reads-answer-for-the-credentials-tenant`
@@ -20166,6 +20324,7 @@ mod coord_mcp_body_gate_tests {
         assert_eq!(d.in_allowlist_on_trunk, None);
         assert!(d.trunk_sha.is_none());
         assert!(d.remedy.starts_with("none"), "{}", d.remedy);
+        assert!(d.remedy.contains("POST /vcs/pull-requests"), "{}", d.remedy);
         // The prefix family counts as deliberate too.
         let d = super::coord_mcp_refusal_cause("coord_onboarding_doctor", None);
         assert_eq!(d.cause, super::CoordMcpRefusalCause::Deliberate);
@@ -20199,7 +20358,7 @@ mod coord_mcp_body_gate_tests {
             "coord_expedited_land_status"
         ));
         // A deliberate exclusion with no sanctioned door keeps the generic text.
-        let d = super::coord_mcp_refusal_cause("coord_create_pr", None);
+        let d = super::coord_mcp_refusal_cause("coord_push_to_branch", None);
         assert!(d.remedy.contains("/mcp directly"), "{}", d.remedy);
         // Every door row names a tool that IS deliberately excluded.
         for (tool, _) in super::COORD_MCP_DELIBERATE_EXCLUSION_DOORS {

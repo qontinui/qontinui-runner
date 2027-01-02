@@ -58,6 +58,9 @@
 //!    state costs one 304 and nothing else. Plan
 //!    `2026-08-20-runner-session-briefing-versioned-and-operator-editable`.
 //!
+//! Cache #8, the command-safety rewrite dial, is its own child module
+//! ([`command_safety`]), polled by the same loop.
+//!
 //! ## Lifecycle parallel to `device_jwt_refresher`
 //!
 //! Mirrors `mcp::device_jwt_refresher`'s shape so the call sites read
@@ -213,6 +216,8 @@ use tracing::{info, warn};
 
 use crate::mcp::types::ApiState;
 use crate::settings::AccountSelectionMode;
+
+pub(crate) mod command_safety;
 pub(crate) use qontinui_runner_lib::plan_workunit_adapter::trigger::CaptureVerdict;
 
 /// How often the loop refreshes the cached effective level. 45s sits in the
@@ -1710,7 +1715,8 @@ pub(crate) struct BriefingDial {
 /// Four process-global caches sit behind ONE poll loop, and they do NOT agree
 /// about what they can tell you:
 ///
-/// - Caches 1-3 (interception mode, session floors, plan-capture level) are a
+/// - Caches 1-3 and 8 (interception mode, session floors, plan-capture level,
+///   command-safety rewrite level) are a
 ///   bare `RwLock<T>`. They hold a VALUE and nothing else — no stamp, no
 ///   generation counter. So "when did this last change?" is genuinely
 ///   unanswerable from here, and [`caches_expose_refresh_time`](Self::caches_expose_refresh_time)
@@ -1771,10 +1777,21 @@ pub(crate) struct FleetPolicyDial {
     /// governs). Not a string with a resting default like caches 1 and 3,
     /// because "no opinion" is not a mode and must not render as one.
     pub(crate) account_selection_mode: Option<&'static str>,
+    /// Cache 8 — the RESOLVED `command_safety_rewrite` level (`on` | `off` |
+    /// `unrecognised`; only `off` removes the carrier's `PreToolUse` guard).
+    pub(crate) command_safety_rewrite_level: &'static str,
+    /// Cache 8's resting value — the domain default (`on`).
+    pub(crate) command_safety_rewrite_default: &'static str,
+    /// Whether the guard is registered in carriers materialized now.
+    pub(crate) command_safety_rewrite_guard_active: bool,
+    /// Whether coord has answered this process's `command_safety_rewrite` poll.
+    /// `false` ⇒ the level is the last answer persisted before a restart, or
+    /// the default.
+    pub(crate) command_safety_rewrite_answered: bool,
     /// Cache 4 — one entry per name in [`BRIEFING_NAMES`], always all three
     /// (an absent document is `present: false`, never a missing entry).
     pub(crate) briefings: Vec<BriefingDial>,
-    /// `false`, always, for caches 1-3 and 5 — see the type docs. Kept as a FIELD
+    /// `false`, always, for caches 1-3, 5 and 8 — see the type docs. Kept as a FIELD
     /// rather than a comment so the consumer's honesty is data-driven: a future
     /// stamp on those caches flips this and the report gains the fact without
     /// the consumer inventing one in the meantime.
@@ -1799,6 +1816,7 @@ pub(crate) fn dial_snapshot() -> FleetPolicyDial {
     let wsl = fleet_session_floors(Lane::Wsl.as_str());
     let threads = fleet_session_floors(Lane::Threads.as_str());
     let cache = briefing_snapshot();
+    let command_safety = command_safety::current();
 
     FleetPolicyDial {
         poll_interval_ms: POLL_INTERVAL.as_millis(),
@@ -1815,6 +1833,10 @@ pub(crate) fn dial_snapshot() -> FleetPolicyDial {
         plan_capture_record_level: PLAN_CAPTURE_RECORD,
         plan_capture_answered: plan_capture_answered(),
         account_selection_mode: fleet_account_selection_mode().map(AccountSelectionMode::as_str),
+        command_safety_rewrite_level: command_safety.level.as_str(),
+        command_safety_rewrite_default: command_safety::DEFAULT.as_str(),
+        command_safety_rewrite_guard_active: command_safety.level.guard_active(),
+        command_safety_rewrite_answered: command_safety.answered,
         briefings: BRIEFING_NAMES
             .iter()
             .map(|name| match cache.get(*name) {
@@ -3087,16 +3109,18 @@ async fn poller_loop(_api_state: Arc<ApiState>, mut shutdown_rx: watch::Receiver
     // returns without a shutdown signal (task_supervisor.rs:108), which would
     // re-run this probe + re-log every backoff window. Instead we log ONCE and
     // PARK on the shutdown channel — every cache already reads its default
-    // (interception `off`, plan capture `record`), so a non-polling parked loop
-    // is exactly "hold the defaults".
+    // (interception `off`, plan capture `record`), or, for the command-safety
+    // rewrite, the last answer restored from disk, so a non-polling parked loop
+    // is exactly "hold what we start with".
     if check_fleet_policy_capability().await == CapabilityCheck::Disabled {
         info!(
             "fleet_policy_poller: coord lacks fleet_policy capability — not polling; \
              interception stays {DEFAULT_MODE}, plan capture stays at its default \
              {PLAN_CAPTURE_DEFAULT_LEVEL} for the session prompt, and plan-capture writes stay \
-             held (no authoritative answer)"
+             held (no authoritative answer); command-safety rewrite stays at its last \
+             restored answer, else on"
         );
-        // Park until shutdown (every cache keeps its default).
+        // Park until shutdown (every cache keeps what it started with).
         let _ = shutdown_rx.changed().await;
         info!("Fleet-policy poller shutting down (was parked: coord lacks capability)");
         return;
@@ -3104,11 +3128,12 @@ async fn poller_loop(_api_state: Arc<ApiState>, mut shutdown_rx: watch::Receiver
 
     info!(
         "Fleet-policy poller started (domains={DOMAIN},{CONTROLS_DOMAIN},{PLAN_CAPTURE_DOMAIN},\
-         {ACCOUNT_SELECTION_DOMAIN},{PERMISSION_AUTO_ACCEPT_DOMAIN}, egress_*×6, interval={}s, \
+         {ACCOUNT_SELECTION_DOMAIN},{PERMISSION_AUTO_ACCEPT_DOMAIN},{}, egress_*×6, interval={}s, \
          fail-safe defaults: mode={DEFAULT_MODE}, session floors unset, account selection unset \
          (local mode governs), permission auto-accept unanswered (nothing accepted); domain \
          default: plan capture={PLAN_CAPTURE_DEFAULT_LEVEL}, plan-capture writes held until \
          coord answers)",
+        command_safety::DOMAIN,
         POLL_INTERVAL.as_secs()
     );
 
@@ -3126,6 +3151,7 @@ async fn poller_loop(_api_state: Arc<ApiState>, mut shutdown_rx: watch::Receiver
     let mut last_logged_plan_capture: Option<String> = None;
     let mut last_logged_account_selection: Option<String> = None;
     let mut last_logged_permission_auto_accept: Option<String> = None;
+    let mut command_safety_memory = command_safety::PollMemory::default();
     // One key PER DOCUMENT: the three session-briefing documents fail
     // independently (coord can serve one and 404 another), so a shared marker
     // would suppress one document's transition because another's was logged.
@@ -3477,6 +3503,9 @@ async fn poller_loop(_api_state: Arc<ApiState>, mut shutdown_rx: watch::Receiver
             }
             last_logged_permission_auto_accept = Some(permission_auto_accept_key);
         }
+
+        // Eighth cache: the command-safety rewrite dial.
+        command_safety::poll_once(&mut command_safety_memory).await;
 
         // Fourth cache: the three operator-editable session-briefing documents.
         // ONE conditional LIST GET per tick — coord validates `If-None-Match`

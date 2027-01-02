@@ -649,8 +649,9 @@ impl<T: std::io::Read + std::os::windows::io::AsRawHandle + Send + 'static> Wait
 /// Three bounds, because "the caller returns promptly" is not on its own a
 /// statement about what the reader keeps consuming afterwards:
 ///
-/// - **Memory** — the buffer never exceeds [`MAX_CAPTURED_BYTES`]; past that
-///   the reader drains and discards, and sets [`Self::was_truncated`].
+/// - **Memory** — the buffer never exceeds what the caller wants kept,
+///   [`MAX_CAPTURED_BYTES`] unless it named another limit; past that the reader
+///   drains and discards, and sets [`Self::was_truncated`].
 /// - **Thread** — dropping the handle sets `abandoned`, and the reader checks
 ///   it at least every [`READER_ABANDON_POLL`], so a reader outlives its call
 ///   by at most one poll no matter what still holds the write ends.
@@ -674,6 +675,11 @@ pub(crate) struct PipeDrain {
 
 impl PipeDrain {
     fn spawn<R: WaitablePipe>(pipe: Option<R>) -> Self {
+        Self::keeping(pipe, MAX_CAPTURED_BYTES)
+    }
+
+    /// [`Self::spawn`] with `most` in place of [`MAX_CAPTURED_BYTES`].
+    fn keeping<R: WaitablePipe>(pipe: Option<R>, most: usize) -> Self {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
 
@@ -716,7 +722,7 @@ impl PipeDrain {
                             match pipe.read(&mut chunk) {
                                 Ok(0) => break,
                                 Ok(n) => {
-                                    let room = MAX_CAPTURED_BYTES.saturating_sub(captured);
+                                    let room = most.saturating_sub(captured);
                                     if room < n {
                                         truncated_t.store(true, Ordering::Release);
                                     }
@@ -772,11 +778,12 @@ impl PipeDrain {
     }
 
     /// Start draining both of `child`'s captured streams — the stdout drain
-    /// first, then the stderr one — exactly as [`run_with_timeout`] does.
-    pub(crate) fn for_child(child: &mut std::process::Child) -> (Self, Self) {
+    /// first, then the stderr one — exactly as [`run_with_timeout`] does, but
+    /// keeping up to `most` bytes of each.
+    pub(crate) fn for_child(child: &mut std::process::Child, most: usize) -> (Self, Self) {
         (
-            Self::spawn(child.stdout.take()),
-            Self::spawn(child.stderr.take()),
+            Self::keeping(child.stdout.take(), most),
+            Self::keeping(child.stderr.take(), most),
         )
     }
 
@@ -879,8 +886,9 @@ pub enum Truncation {
     /// child wrote before the grace expired is present; anything it wrote after
     /// is absent and will never arrive.
     DrainGraceExpired,
-    /// The child wrote more than [`MAX_CAPTURED_BYTES`] on one stream. The
-    /// first `MAX_CAPTURED_BYTES` are present; the rest was read and discarded.
+    /// The child wrote more on one stream than is kept of it:
+    /// [`MAX_CAPTURED_BYTES`], or the limit the caller named. The first part is
+    /// present; the rest was read and discarded.
     ByteCap,
     /// No reader THREAD could be created for one of the streams, so it was
     /// never read at all. The captured bytes for it are empty — which is a
@@ -1169,7 +1177,7 @@ pub fn run_with_timeout_detailed(
     cmd: std::process::Command,
     timeout: std::time::Duration,
 ) -> std::io::Result<TimedRun> {
-    run_bounded(cmd, timeout, None)
+    run_bounded(cmd, timeout, None, Survivors::Release)
 }
 
 /// [`run_with_timeout_detailed`] for a child that reads a FIXED input on stdin
@@ -1206,7 +1214,12 @@ pub fn run_with_timeout_input(
     timeout: std::time::Duration,
     input: Vec<u8>,
 ) -> std::io::Result<TimedRun> {
-    run_bounded(cmd, timeout, Some((input, spawn_stdin_writer)))
+    run_bounded(
+        cmd,
+        timeout,
+        Some((input, spawn_stdin_writer)),
+        Survivors::Release,
+    )
 }
 
 /// Starts the detached thread that fills a child's stdin and then closes it.
@@ -1227,10 +1240,18 @@ fn spawn_stdin_writer(mut stdin: std::process::ChildStdin, input: Vec<u8>) -> st
         .map(drop)
 }
 
+/// What happens to the processes that a child leaves behind when it ends by
+/// itself. On expiry they are always killed.
+enum Survivors {
+    Release,
+    Kill,
+}
+
 fn run_bounded(
     mut cmd: std::process::Command,
     timeout: std::time::Duration,
     input: Option<(Vec<u8>, StdinWriter)>,
+    survivors: Survivors,
 ) -> std::io::Result<TimedRun> {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
@@ -1299,6 +1320,14 @@ fn run_bounded(
     loop {
         match child.try_wait()? {
             Some(status) => {
+                let tree = match survivors {
+                    Survivors::Release => Some(tree),
+                    // Before the drain, which a survivor would hold up.
+                    Survivors::Kill => {
+                        drop(tree);
+                        None
+                    }
+                };
                 // Bounded drain, never a join — see the doc comment. If the
                 // grace expires, something still holds the write ends; we take
                 // the partial read and go, rather than parking this (usually
@@ -1324,7 +1353,9 @@ fn run_bounded(
                 }
                 // Release the tree WITHOUT killing it: this command succeeded
                 // on its own terms and may have left something running.
-                tree.disarm();
+                if let Some(tree) = tree {
+                    tree.disarm();
+                }
                 return Ok(TimedRun {
                     outcome: TimedOutput::Completed(std::process::Output {
                         status,
@@ -1429,7 +1460,27 @@ pub fn output_with_timeout_labeled(
     timeout: std::time::Duration,
     label: &str,
 ) -> std::io::Result<std::process::Output> {
-    match run_with_timeout_detailed(cmd, timeout).map(|r| r.outcome) {
+    labeled_output(run_with_timeout_detailed(cmd, timeout), timeout, label)
+}
+
+/// [`output_with_timeout_labeled`], except that what remains of the command's
+/// tree is killed also when the command ends by itself, and not only when its
+/// time is up. On Unix, a process that was started detached has left the tree.
+pub fn output_with_timeout_whole_tree(
+    cmd: std::process::Command,
+    timeout: std::time::Duration,
+    label: &str,
+) -> std::io::Result<std::process::Output> {
+    let run = run_bounded(cmd, timeout, None, Survivors::Kill);
+    labeled_output(run, timeout, label)
+}
+
+fn labeled_output(
+    run: std::io::Result<TimedRun>,
+    timeout: std::time::Duration,
+    label: &str,
+) -> std::io::Result<std::process::Output> {
+    match run.map(|r| r.outcome) {
         Ok(TimedOutput::Completed(o)) => Ok(o),
         Ok(TimedOutput::TimedOut { pid, reaped }) => {
             tracing::warn!(
@@ -1753,6 +1804,7 @@ mod timeout_tests {
             cmd,
             Duration::from_secs(30),
             Some((vec![b'x'], at_the_ceiling)),
+            Survivors::Release,
         )
         .expect_err("a writer that cannot start is an error");
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
@@ -2241,6 +2293,20 @@ mod timeout_tests {
             after <= before,
             "reader threads leaked: {before} before, {after} after"
         );
+    }
+
+    /// The same shape through the door that leaves nothing running. The
+    /// grandchild holds our pipes, so the output can be complete only once it
+    /// is dead.
+    #[cfg(unix)]
+    #[test]
+    fn a_surviving_grandchild_is_killed_when_the_caller_asks_for_it() {
+        let _serial = GAUGE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = completed_with_surviving_grandchild(&dir.path().join("started"));
+        let run = run_bounded(cmd, Duration::from_secs(20), None, Survivors::Kill).expect("spawn");
+        assert!(matches!(run.outcome, TimedOutput::Completed(o) if o.status.success()));
+        assert!(run.truncation.is_none(), "{:?}", run.truncation);
     }
 
     /// **CRITICAL 3, timeout path.** Before the fix, `child.kill()` killed one
@@ -4343,9 +4409,15 @@ mod console_window_guard {
 /// `-C` names (`git reset --hard`, `worktree remove`, `git config --local`).
 ///
 /// A deliberate exception carries a `git-env-ok: <reason>` marker on the line
-/// or just above it. Today there is exactly one: `bin/qontinui_cli.rs`, a
-/// console tool that acts on the user's OWN shell repo, where the inherited
+/// or just above it. Under `src/` there is exactly one: `bin/qontinui_cli.rs`,
+/// a console tool that acts on the user's OWN shell repo, where the inherited
 /// environment is what the user means.
+///
+/// The build script is its own crate and cannot reach `no_window`, yet its git
+/// spawns stamp the sha `/health` serves, and a cargo build started from a git
+/// hook inherits that hook's `GIT_DIR`. So `build.rs` is read BY NAME and must
+/// hold exactly one marked spawn: `build_script_git`, which scrubs the same
+/// `git_posture` list.
 #[cfg(test)]
 mod raw_git_guard {
     use super::source_scan::{production_lines, rs_files};
@@ -4447,6 +4519,28 @@ mod raw_git_guard {
              `crate::process_helpers::no_window(\"git\")` instead. A deliberate exception \
              carries a `// git-env-ok: <reason>` comment on the line or just above it.",
             violations.join("\n")
+        );
+    }
+
+    /// Production code in `build.rs` spawns git only through its one marked
+    /// `build_script_git`; its `#[cfg(test)]` fixtures are not scanned.
+    /// Read by name, so a build script this guard cannot read fails it rather
+    /// than being skipped.
+    #[test]
+    fn the_build_script_spawns_git_only_through_its_scrubbing_constructor() {
+        let build_rs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("build.rs");
+        let src = std::fs::read_to_string(&build_rs)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", build_rs.display()));
+        let (unmarked, marked) = raw_git_spawns(&src);
+        assert!(
+            unmarked.is_empty(),
+            "raw git spawn(s) in build.rs at line(s) {unmarked:?} inherit a git hook's \
+             GIT_DIR and stamp the hook repository's sha. Build them with \
+             `build_script_git()`."
+        );
+        assert_eq!(
+            marked, 1,
+            "build.rs must carry exactly one marked raw git spawn (build_script_git)"
         );
     }
 

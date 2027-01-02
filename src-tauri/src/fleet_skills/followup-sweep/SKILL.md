@@ -58,7 +58,9 @@ carries `user_id` (`~/.qontinui/coord-device-jwt` does; the agent token
 3. **Fix.** `allocate-worktree.sh --repo <repo> --intent "followup sweep"` (a fleet
    script that the runner bundle does not carry; resolve it from the fleet's config
    checkout, never from this skill's directory, and on a device with no such
-   checkout use any isolated worktree off the repo's default branch). For
+   checkout use any isolated worktree off the repo's default branch). The sweep
+   opens new PRs, so it declares no intake class: exit 13 (repo intake hold) means
+   skip that repo and report it, never build it in another worktree. For
    each selected follow-up, in the selector's order (`trivial` first, whoever set
    the class, then the rest, oldest first within each):
    - if the issue is no longer present, record `already_fixed` with the commit
