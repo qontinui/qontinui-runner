@@ -239,45 +239,6 @@ pub async fn get_cost_by_target_page(
     })))
 }
 
-/// GET /analytics/token-usage/cost-per-interaction
-pub async fn get_cost_per_interaction(
-    State(state): State<Arc<ApiState>>,
-    Query(params): Query<TimeRangeParams>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    // checkpoint_db removed — token analytics not yet migrated to PG
-    let days = params.days.unwrap_or(7);
-    let rows: Vec<serde_json::Value> = vec![];
-    Ok(Json(
-        serde_json::json!({ "success": true, "data": rows, "days": days, "count": 0 }),
-    ))
-}
-
-/// GET /analytics/token-usage/page-complexity
-pub async fn get_page_complexity(
-    State(_state): State<Arc<ApiState>>,
-    Query(params): Query<TimeRangeParams>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    // checkpoint_db removed — token analytics not yet migrated to PG
-    let days = params.days.unwrap_or(7);
-    let rows: Vec<serde_json::Value> = vec![];
-    Ok(Json(
-        serde_json::json!({ "success": true, "data": rows, "days": days, "count": 0 }),
-    ))
-}
-
-/// GET /analytics/token-usage/model-action-matrix
-pub async fn get_model_action_matrix(
-    State(_state): State<Arc<ApiState>>,
-    Query(params): Query<TimeRangeParams>,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    // checkpoint_db removed — token analytics not yet migrated to PG
-    let days = params.days.unwrap_or(7);
-    let rows: Vec<serde_json::Value> = vec![];
-    Ok(Json(
-        serde_json::json!({ "success": true, "data": rows, "days": days, "count": 0 }),
-    ))
-}
-
 /// GET /analytics/account-usage
 ///
 /// Probes all configured Claude accounts for their 7-day utilization and
@@ -360,17 +321,5 @@ pub fn routes() -> Router<Arc<ApiState>> {
         .route(
             "/analytics/token-usage/by-page",
             get(get_cost_by_target_page),
-        )
-        .route(
-            "/analytics/token-usage/cost-per-interaction",
-            get(get_cost_per_interaction),
-        )
-        .route(
-            "/analytics/token-usage/page-complexity",
-            get(get_page_complexity),
-        )
-        .route(
-            "/analytics/token-usage/model-action-matrix",
-            get(get_model_action_matrix),
         )
 }

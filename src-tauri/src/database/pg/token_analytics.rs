@@ -1,6 +1,7 @@
 //! PostgreSQL token analytics operations via Clorinde-generated queries.
 
 use super::PgDb;
+use crate::commands::cost_dashboard::{known_cost_usd, CostProvenance};
 use crate::database::token_analytics::*;
 
 /// One phase's row of [`PgDb::get_phase_cost_with_cache`].
@@ -24,6 +25,27 @@ pub struct PhaseCacheCostRow {
     pub unknown_rows: i64,
 }
 
+/// The [`CostTotal`] of one aggregate row of `queries/token_analytics.sql`.
+/// A macro because Clorinde generates a distinct row type per query, all with
+/// the same seven cost columns.
+macro_rules! cost_total {
+    ($row:expr) => {
+        CostTotal {
+            total_cost_usd: known_cost_usd(
+                $row.precise_microusd,
+                $row.legacy_cents,
+                $row.priced_calls,
+            ),
+            unpriced_calls: $row.unpriced_calls.max(0) as u64,
+            cost_provenance: CostProvenance {
+                reported_rows: $row.reported_calls.max(0) as u64,
+                estimated_rows: $row.estimated_calls.max(0) as u64,
+                unknown_rows: $row.unknown_source_calls.max(0) as u64,
+            },
+        }
+    };
+}
+
 impl PgDb {
     /// Get daily cost breakdown for the last N days.
     pub async fn get_daily_cost(&self, days: u32) -> Result<Vec<DailyCostRow>, String> {
@@ -43,7 +65,7 @@ impl PgDb {
             .into_iter()
             .map(|r| DailyCostRow {
                 date: r.day,
-                total_cost_cents: r.total_cost_cents as u64,
+                cost: cost_total!(r),
                 total_input_tokens: r.total_input_tokens as u64,
                 total_output_tokens: r.total_output_tokens as u64,
                 call_count: r.call_count as u64,
@@ -69,7 +91,7 @@ impl PgDb {
             .into_iter()
             .map(|r| ModelCostRow {
                 model_used: r.model_used,
-                total_cost_cents: r.total_cost_cents as u64,
+                cost: cost_total!(r),
                 total_input_tokens: r.total_input_tokens as u64,
                 total_output_tokens: r.total_output_tokens as u64,
                 call_count: r.call_count as u64,
@@ -96,7 +118,7 @@ impl PgDb {
             .into_iter()
             .map(|r| PhaseCostRow {
                 phase: r.phase,
-                total_cost_cents: r.total_cost_cents as u64,
+                cost: cost_total!(r),
                 total_input_tokens: r.total_input_tokens as u64,
                 total_output_tokens: r.total_output_tokens as u64,
             })
@@ -152,7 +174,7 @@ impl PgDb {
             .into_iter()
             .map(|r| TaskRunCostRow {
                 task_run_id: r.task_run_id,
-                total_cost_cents: r.total_cost_cents as u64,
+                cost: cost_total!(r),
                 total_input_tokens: r.total_input_tokens as u64,
                 total_output_tokens: r.total_output_tokens as u64,
                 call_count: r.call_count as u64,
@@ -189,21 +211,21 @@ impl PgDb {
             .map_err(|e| crate::database::pg::pg_err("PG query unique providers", &e))?;
 
         let total_calls = totals.total_calls as u64;
-        let total_cost = totals.total_cost_cents as u64;
-        let avg_cost_per_call = if total_calls > 0 {
-            total_cost as f64 / total_calls as f64
-        } else {
-            0.0
-        };
+        let cost = cost_total!(totals);
+        // `total_cost_usd` is `None` without a priced call, so the divisor is
+        // at least 1.
+        let avg_cost_per_call_usd = cost
+            .total_cost_usd
+            .map(|usd| usd / totals.priced_calls as f64);
 
         Ok(TokenUsageSummary {
-            total_cost_cents: total_cost,
+            cost,
             total_input_tokens: totals.total_input_tokens as u64,
             total_output_tokens: totals.total_output_tokens as u64,
             total_calls,
             unique_models: unique_models as u64,
             unique_providers: unique_providers as u64,
-            avg_cost_per_call_cents: avg_cost_per_call,
+            avg_cost_per_call_usd,
             avg_duration_ms: Some(totals.avg_duration_ms as f64),
         })
     }
@@ -226,7 +248,7 @@ impl PgDb {
             .into_iter()
             .map(|r| TargetAppCostRow {
                 target_app: r.target_app,
-                total_cost_cents: r.total_cost_cents as u64,
+                cost: cost_total!(r),
                 total_input_tokens: r.total_input_tokens as u64,
                 total_output_tokens: r.total_output_tokens as u64,
                 call_count: r.call_count as u64,
@@ -319,7 +341,7 @@ impl PgDb {
             .into_iter()
             .map(|r| TargetPageCostRow {
                 target_page_url: r.target_page_url,
-                total_cost_cents: r.total_cost_cents as u64,
+                cost: cost_total!(r),
                 total_input_tokens: r.total_input_tokens as u64,
                 total_output_tokens: r.total_output_tokens as u64,
                 call_count: r.call_count as u64,
@@ -369,5 +391,163 @@ impl PgDb {
         let savings = cache_read * 2.70 / 1_000_000.0;
 
         Ok((hit_rate, savings))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::database::pg::token_usage::PhaseCost;
+    use crate::database::pg::PgDb;
+    use crate::database::token_analytics::CostTotal;
+
+    const UNPRICED: PhaseCost = PhaseCost {
+        cents: 0,
+        microusd: None,
+        source: None,
+    };
+
+    async fn create_task_run(pg: &PgDb, id: &str) {
+        let conn = pg.pool().get().await.expect("PG pool");
+        conn.execute(
+            "INSERT INTO task_runs (id, task_name) VALUES ($1, 'token analytics test')",
+            &[&id],
+        )
+        .await
+        .expect("insert task_run fixture");
+    }
+
+    async fn record(pg: &PgDb, task_run_id: &str, model: &str, cost: PhaseCost) {
+        pg.create_phase_token_usage_with_cache(
+            task_run_id,
+            "agentic",
+            None,
+            Some(1),
+            Some(model),
+            Some("claude_cli"),
+            10,
+            5,
+            cost,
+            Some(100),
+            0,
+            0,
+            Some("app"),
+            Some("/page"),
+        )
+        .await
+        .expect("insert phase_token_usage row");
+    }
+
+    /// The single group every cost aggregate must return for one task run, one
+    /// model, one phase, one app, one page and one day.
+    async fn every_cost_aggregate(pg: &PgDb) -> Vec<(&'static str, CostTotal)> {
+        macro_rules! only {
+            ($name:literal, $rows:expr) => {{
+                let mut rows = $rows.await.expect($name);
+                assert_eq!(rows.len(), 1, "{} groups", $name);
+                ($name, rows.remove(0).cost)
+            }};
+        }
+        vec![
+            only!("daily", pg.get_daily_cost(7)),
+            only!("by_model", pg.get_cost_by_model(7)),
+            only!("by_phase", pg.get_cost_by_phase(7)),
+            only!("task_runs", pg.get_task_run_costs(7, 50)),
+            only!("by_target_app", pg.get_cost_by_target_app(7)),
+            only!("by_target_page", pg.get_cost_by_target_page(7)),
+            (
+                "summary",
+                pg.get_token_usage_summary(7).await.expect("summary").cost,
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn token_analytics_totals_keep_fractions_of_a_cent_and_count_unpriced_calls() {
+        let pg = PgDb::new_for_test().await;
+        create_task_run(&pg, "run").await;
+        for _ in 0..4 {
+            record(&pg, "run", "m", PhaseCost::reported(0.0042)).await;
+        }
+        record(&pg, "run", "m", PhaseCost::cents_only(7)).await;
+        record(&pg, "run", "m", UNPRICED).await;
+
+        for (name, cost) in every_cost_aggregate(&pg).await {
+            assert_eq!(cost.total_cost_usd, Some(0.0868), "{name}");
+            assert_eq!(cost.unpriced_calls, 1, "{name}");
+            assert_eq!(cost.cost_provenance.reported_rows, 4, "{name}");
+            assert_eq!(cost.cost_provenance.estimated_rows, 0, "{name}");
+            assert_eq!(cost.cost_provenance.unknown_rows, 2, "{name}");
+        }
+        let summary = pg.get_token_usage_summary(7).await.expect("summary");
+        assert_eq!(summary.total_calls, 6);
+        let avg = summary.avg_cost_per_call_usd.expect("five priced calls");
+        assert!((avg - 0.0868 / 5.0).abs() < 1e-12, "{avg}");
+    }
+
+    #[tokio::test]
+    async fn token_analytics_totals_over_only_unpriced_calls_are_unknown() {
+        let pg = PgDb::new_for_test().await;
+        create_task_run(&pg, "run").await;
+        record(&pg, "run", "m", UNPRICED).await;
+
+        for (name, cost) in every_cost_aggregate(&pg).await {
+            assert_eq!(cost.total_cost_usd, None, "{name}");
+            assert_eq!(cost.unpriced_calls, 1, "{name}");
+        }
+        let summary = pg.get_token_usage_summary(7).await.expect("summary");
+        assert_eq!(summary.avg_cost_per_call_usd, None);
+    }
+
+    /// Ordered by the exact amount: the two sub-cent models both store 0 cents,
+    /// and the unknown one comes after the free one.
+    #[tokio::test]
+    async fn token_analytics_groups_sort_by_exact_cost_with_unknown_last() {
+        let pg = PgDb::new_for_test().await;
+        for (model, cost) in [
+            ("unknown", UNPRICED),
+            ("free", PhaseCost::reported(0.0)),
+            ("small", PhaseCost::reported(0.001)),
+            ("legacy", PhaseCost::cents_only(1)),
+            ("larger", PhaseCost::reported(0.004)),
+        ] {
+            create_task_run(&pg, model).await;
+            record(&pg, model, model, cost).await;
+        }
+        let expected = ["legacy", "larger", "small", "free", "unknown"];
+        let models: Vec<String> = pg
+            .get_cost_by_model(7)
+            .await
+            .expect("by model")
+            .into_iter()
+            .map(|r| r.model_used)
+            .collect();
+        assert_eq!(models, expected);
+        let runs: Vec<String> = pg
+            .get_task_run_costs(7, 50)
+            .await
+            .expect("task runs")
+            .into_iter()
+            .map(|r| r.task_run_id)
+            .collect();
+        assert_eq!(runs, expected);
+    }
+
+    #[test]
+    fn token_analytics_cost_fields_are_flat_on_the_wire() {
+        let row = crate::database::token_analytics::DailyCostRow {
+            date: "2026-01-01".to_string(),
+            cost: CostTotal {
+                total_cost_usd: None,
+                unpriced_calls: 2,
+                cost_provenance: Default::default(),
+            },
+            total_input_tokens: 1,
+            total_output_tokens: 1,
+            call_count: 2,
+        };
+        let json = serde_json::to_value(&row).expect("serialize");
+        assert!(json["total_cost_usd"].is_null());
+        assert_eq!(json["unpriced_calls"], 2);
+        assert!(json.get("cost").is_none());
     }
 }

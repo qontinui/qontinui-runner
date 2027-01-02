@@ -4,7 +4,7 @@
 //! per-phase breakdowns, and budget utilization.
 
 use crate::commands::compartments::{ExecutionCompartment, StorageCompartment};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::plugin::{Builder as PluginBuilder, TauriPlugin};
 use tauri::Runtime;
 
@@ -41,7 +41,7 @@ pub struct PhaseCostBreakdown {
 /// (`'estimated'`), or of UNKNOWN provenance (`NULL` — rows written before
 /// the column existed). Lets the UI label a figure instead of presenting an
 /// estimate as a bill.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CostProvenance {
     pub reported_rows: u64,
     pub estimated_rows: u64,
@@ -77,6 +77,15 @@ pub fn phase_cost_microusd(precise_microusd: i64, legacy_cents: i64) -> i64 {
 /// every dashboard dollar figure 1000x too low.
 pub fn microusd_to_usd(microusd: i64) -> f64 {
     microusd.max(0) as f64 / 1_000_000.0
+}
+
+/// The cost of a group of rows in USD, or `None` when none of them is priced.
+///
+/// A row is unpriced when nothing recorded a cost for it: no `cost_microusd`,
+/// no `cost_source` and no positive `cost_cents`. A group of only such rows has
+/// an unknown cost, and reporting it as `$0.00` would say the work was free.
+pub fn known_cost_usd(precise_microusd: i64, legacy_cents: i64, priced_rows: i64) -> Option<f64> {
+    (priced_rows > 0).then(|| microusd_to_usd(phase_cost_microusd(precise_microusd, legacy_cents)))
 }
 
 /// Aggregate the per-phase query rows into the dashboard figures. Pure, so
@@ -238,7 +247,7 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
 
 #[cfg(test)]
 mod tests {
-    use super::{microusd_to_usd, phase_cost_microusd, summarize, CostProvenance};
+    use super::{known_cost_usd, microusd_to_usd, phase_cost_microusd, summarize, CostProvenance};
     use crate::database::pg::token_analytics::PhaseCacheCostRow;
     use crate::database::pg::token_usage::PhaseCost;
 
@@ -265,6 +274,14 @@ mod tests {
         assert_eq!(phase_cost_microusd(-1, -5), 0);
         assert_eq!(microusd_to_usd(12_340_000), 12.34);
         assert_eq!(microusd_to_usd(-5), 0.0);
+    }
+
+    #[test]
+    fn a_group_without_a_priced_row_has_an_unknown_cost() {
+        assert_eq!(known_cost_usd(0, 0, 0), None);
+        // Measured and free is not unknown.
+        assert_eq!(known_cost_usd(0, 0, 1), Some(0.0));
+        assert_eq!(known_cost_usd(16_800, 7, 5), Some(0.0868));
     }
 
     /// Pin a phase_token_usage row as the writer produces it to the dollar

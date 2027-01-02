@@ -613,4 +613,48 @@ mod tests {
 
         cleanup_task_run(&pg, &run_id).await;
     }
+
+    async fn stored_total_cost_cents(pg: &PgDb, task_run_id: &str) -> Option<i64> {
+        pg.update_task_run_token_totals(task_run_id)
+            .await
+            .expect("update totals");
+        let conn = pg.pool.get().await.expect("PG pool");
+        conn.query_one(
+            "SELECT total_cost_cents FROM task_runs WHERE id = $1",
+            &[&task_run_id],
+        )
+        .await
+        .expect("read back")
+        .try_get(0)
+        .expect("total_cost_cents")
+    }
+
+    /// Four calls of $0.0042 and one legacy row of 7 cents are 8.68 cents. Each
+    /// small call stores 0 cents, so summing that column gave 7.
+    #[tokio::test]
+    async fn token_usage_task_run_total_is_rounded_once_and_null_when_nothing_is_priced() {
+        let pg = test_pg().await;
+        let run_id = unique_run_id("totals");
+        create_task_run(&pg, &run_id).await;
+        let record = |cost: PhaseCost| {
+            pg.create_phase_token_usage_with_cache(
+                &run_id, "agentic", None, None, None, None, 10, 5, cost, None, 0, 0, None, None,
+            )
+        };
+
+        record(PhaseCost::cents_only(0))
+            .await
+            .expect("unpriced row");
+        assert_eq!(stored_total_cost_cents(&pg, &run_id).await, None);
+
+        for _ in 0..4 {
+            record(PhaseCost::reported(0.0042))
+                .await
+                .expect("sub-cent row");
+        }
+        record(PhaseCost::cents_only(7)).await.expect("legacy row");
+        assert_eq!(stored_total_cost_cents(&pg, &run_id).await, Some(9));
+
+        cleanup_task_run(&pg, &run_id).await;
+    }
 }

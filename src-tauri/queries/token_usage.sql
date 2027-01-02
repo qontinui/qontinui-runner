@@ -33,5 +33,10 @@ WHERE task_run_id = :task_run_id AND iteration = :iteration;
 UPDATE task_runs SET
     total_input_tokens = COALESCE((SELECT SUM(input_tokens) FROM phase_token_usage WHERE task_run_id = :task_run_id), 0)::bigint,
     total_output_tokens = COALESCE((SELECT SUM(output_tokens) FROM phase_token_usage WHERE task_run_id = :task_run_id), 0)::bigint,
-    total_cost_cents = COALESCE((SELECT SUM(cost_cents) FROM phase_token_usage WHERE task_run_id = :task_run_id), 0)::bigint
+    total_cost_cents = (
+        SELECT CASE WHEN COUNT(*) FILTER (WHERE NOT (cost_microusd IS NULL AND cost_source IS NULL AND cost_cents <= 0)) > 0
+                    THEN round((COALESCE(SUM(cost_microusd), 0)
+                                + 10000 * COALESCE(SUM(cost_cents) FILTER (WHERE cost_microusd IS NULL), 0)) / 10000.0)::bigint
+               END
+        FROM phase_token_usage WHERE task_run_id = :task_run_id)
 WHERE id = :task_run_id;

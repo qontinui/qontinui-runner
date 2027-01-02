@@ -3,13 +3,29 @@
 //! Provides aggregated analytics on AI token usage and costs from the
 //! `phase_token_usage` table. Used by the LLM Observability dashboard.
 
+use crate::commands::cost_dashboard::CostProvenance;
 use serde::{Deserialize, Serialize};
+
+/// What a group of `phase_token_usage` rows cost, flattened into each row type
+/// below.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CostTotal {
+    /// The sum over the priced calls, at micro-USD precision. `None` when no
+    /// call in the group has a known cost: unknown, which is not zero.
+    pub total_cost_usd: Option<f64>,
+    /// Calls whose cost nothing recorded. They are missing from
+    /// `total_cost_usd`, so a non-zero count means that figure is incomplete.
+    pub unpriced_calls: u64,
+    /// Where the recorded costs came from, counted in rows.
+    pub cost_provenance: CostProvenance,
+}
 
 /// Daily cost aggregation row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DailyCostRow {
     pub date: String,
-    pub total_cost_cents: u64,
+    #[serde(flatten)]
+    pub cost: CostTotal,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub call_count: u64,
@@ -19,7 +35,8 @@ pub struct DailyCostRow {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelCostRow {
     pub model_used: String,
-    pub total_cost_cents: u64,
+    #[serde(flatten)]
+    pub cost: CostTotal,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub call_count: u64,
@@ -30,7 +47,8 @@ pub struct ModelCostRow {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhaseCostRow {
     pub phase: String,
-    pub total_cost_cents: u64,
+    #[serde(flatten)]
+    pub cost: CostTotal,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
 }
@@ -49,7 +67,8 @@ pub struct ProviderLatencyRow {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskRunCostRow {
     pub task_run_id: String,
-    pub total_cost_cents: u64,
+    #[serde(flatten)]
+    pub cost: CostTotal,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub call_count: u64,
@@ -60,7 +79,8 @@ pub struct TaskRunCostRow {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TargetAppCostRow {
     pub target_app: String,
-    pub total_cost_cents: u64,
+    #[serde(flatten)]
+    pub cost: CostTotal,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub call_count: u64,
@@ -71,49 +91,24 @@ pub struct TargetAppCostRow {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TargetPageCostRow {
     pub target_page_url: String,
-    pub total_cost_cents: u64,
+    #[serde(flatten)]
+    pub cost: CostTotal,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub call_count: u64,
-}
-
-/// Cost per successful UI Bridge interaction.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CostPerInteractionRow {
-    pub task_run_id: String,
-    pub total_cost_cents: u64,
-    pub successful_interactions: u64,
-    pub cost_per_interaction_cents: f64,
-}
-
-/// Page complexity: cost breakdown by page URL.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PageComplexityRow {
-    pub target_page_url: String,
-    pub call_count: u64,
-    pub total_cost_cents: u64,
-    pub avg_cost_per_call_cents: f64,
-}
-
-/// Model × action type success rate and cost.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ModelActionRow {
-    pub model: String,
-    pub action: String,
-    pub total: u64,
-    pub success_rate: f64,
-    pub avg_cost_cents: f64,
 }
 
 /// Overall token usage summary.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenUsageSummary {
-    pub total_cost_cents: u64,
+    #[serde(flatten)]
+    pub cost: CostTotal,
     pub total_input_tokens: u64,
     pub total_output_tokens: u64,
     pub total_calls: u64,
     pub unique_models: u64,
     pub unique_providers: u64,
-    pub avg_cost_per_call_cents: f64,
+    /// Averaged over the priced calls only; `None` when there are none.
+    pub avg_cost_per_call_usd: Option<f64>,
     pub avg_duration_ms: Option<f64>,
 }
