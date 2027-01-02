@@ -25,6 +25,7 @@ export interface RestoreView {
   epoch: number;
   completePages: ReadonlySet<string>;
   deferredPages: ReadonlySet<string>;
+  waitingPages: ReadonlySet<string>;
   needsAccount: NeedsAccountRecord[];
   /** The pages whose last restore failed. A page stays in here while it is tried again. */
   failures: ReadonlyMap<string, RestoreFailure>;
@@ -58,6 +59,8 @@ export class RestoreBook {
    * exist by then instead of re-laying the page out.
    */
   readonly drainDeferredPages = new Set<string>();
+  /** The deferred pages of which the registry has sessions to bring back. */
+  readonly recordsWait = new Set<string>();
   /**
    * Pages whose last run was deferred by the drain: the ones whose claim the lift
    * releases. Their next run does not close the trim hold until it knows it is not
@@ -98,6 +101,7 @@ export class RestoreBook {
     epoch: 0,
     completePages: new Set(),
     deferredPages: new Set(),
+    waitingPages: new Set(),
     needsAccount: [],
     failures: new Map(),
   };
@@ -153,6 +157,7 @@ export class RestoreBook {
     this.change({
       completePages: new Set(this.completePages),
       deferredPages: new Set(this.drainDeferredPages),
+      waitingPages: new Set(this.recordsWait),
     });
   }
 

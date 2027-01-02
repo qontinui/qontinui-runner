@@ -116,6 +116,8 @@ export interface ShellMarksSink {
   /**
    * A mount's ring replay starts: until {@link endReplay}, parsed sequences
    * update only a private summary of the marks — nothing else is reported.
+   * Called again during the replay it forgets the marks, but not that output
+   * was lost meanwhile.
    */
   beginReplay(): void;
   /**
@@ -199,7 +201,12 @@ export function shellMarksSink(
       unobserved();
     },
     beginReplay: () => {
-      replay = { mark: undefined, pendingAnnounce: false, announced: false, lost: false };
+      replay = {
+        mark: undefined,
+        pendingAnnounce: false,
+        announced: false,
+        lost: replay?.lost ?? false,
+      };
     },
     endReplay: () => {
       if (replay === null) return;

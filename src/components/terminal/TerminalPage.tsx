@@ -1153,6 +1153,7 @@ function TerminalPageInner({
     needsAccountRecords,
     restoreCompletePages,
     restoreDeferredPages,
+    restoreWaitingPages,
     restoreFailures,
     resumeWithheld,
   } = useTerminalInitialization({
@@ -2012,7 +2013,8 @@ function TerminalPageInner({
                   failure={restoreFailures.get(pageId)}
                   restored={restoreCompletePages.has(pageId)}
                   waiting={
-                    restoreDeferredPages.has(pageId) && sessionPersistence.hasWaitingSessions()
+                    restoreDeferredPages.has(pageId) &&
+                    (restoreWaitingPages.has(pageId) || sessionPersistence.hasWaitingSessions())
                   }
                 />
               )}

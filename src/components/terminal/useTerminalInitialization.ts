@@ -31,7 +31,7 @@ import { getPageBindings, type PageBindings } from "@/lib/pageBindings";
 import { fetchLiveClaudeSessionIds, type LiveSessionIds } from "./liveClaudeSessions";
 import { runClaimedRestoreResume } from "./resumeGate";
 import { readBracketedPasteMode } from "./bracketedPasteById";
-import { keepOutputForPane, showEarlierOutput } from "./earlierOutput";
+import { keepOutputForPane } from "./earlierOutput";
 import type { RestoreBook, RestoreFailure } from "./restoreBook";
 import { leaveSavedScreen } from "./savedScreen";
 import { createLogger } from "@/lib/logger";
@@ -631,6 +631,8 @@ export interface RestoreSet {
    * once autonomous spawns are allowed again.
    */
   deferredByDrain: string | null;
+  /** Deferred, and the page has sessions that a restore would bring back. */
+  recordsWait: boolean;
   /** Why the set could not be read. NOT "no sessions" either. `null`: it was read. */
   unread: string | null;
 }
@@ -656,19 +658,23 @@ export async function fetchRestoreSet(
     resp = await invoke<CommandResponse>("terminal_session_list_open", { purpose: "restore" });
   } catch (err) {
     console.warn("[TerminalPage] terminal_session_list_open failed:", err);
-    return { records: [], deferredByDrain: null, unread: String(err) };
+    return { records: [], deferredByDrain: null, recordsWait: false, unread: String(err) };
   }
   const data = resp?.data as
-    | { sessions?: TerminalSessionRecord[]; deferredByDrain?: { reason?: unknown } | null }
+    | {
+        sessions?: TerminalSessionRecord[];
+        deferredByDrain?: { reason?: unknown; pages?: unknown } | null;
+      }
     | undefined;
   if (data?.deferredByDrain && typeof data.deferredByDrain === "object") {
-    const reason = data.deferredByDrain.reason;
+    const { reason, pages } = data.deferredByDrain;
     return {
       records: [],
       deferredByDrain:
         typeof reason === "string" && reason.length > 0
           ? reason
           : "deferred by the coord device drain",
+      recordsWait: Array.isArray(pages) && pages.includes(pageId),
       unread: null,
     };
   }
@@ -676,7 +682,7 @@ export async function fetchRestoreSet(
   if (!Array.isArray(sessions)) {
     const unread = resp?.message || "the answer held no list of sessions";
     console.warn(`[TerminalPage] terminal_session_list_open failed: ${unread}`);
-    return { records: [], deferredByDrain: null, unread };
+    return { records: [], deferredByDrain: null, recordsWait: false, unread };
   }
   const byId = new Map<string, TerminalSessionRecord>();
   for (const rec of sessions) {
@@ -688,7 +694,7 @@ export async function fetchRestoreSet(
     }
     if (!byId.has(rec.claudeSessionId)) byId.set(rec.claudeSessionId, rec);
   }
-  return { records: [...byId.values()], deferredByDrain: null, unread: null };
+  return { records: [...byId.values()], deferredByDrain: null, recordsWait: false, unread: null };
 }
 
 /**
@@ -2266,8 +2272,6 @@ export function useTerminalInitialization({
     // (or clear) the other page's pending restores.
     const pendingRestores: Array<{
       tabId: string;
-      /** What the session printed before, oldest first. */
-      outputFiles: string[];
       isClaudeSession?: boolean;
       claudeSessionId?: string;
       claudeConfigDir?: string;
@@ -2405,6 +2409,8 @@ export function useTerminalInitialization({
           if (isLiveRun()) {
             restoreBook.deferredRetryPages.add(initPageId);
             restoreBook.drainDeferredPages.add(initPageId);
+            if (restoreSet.recordsWait) restoreBook.recordsWait.add(initPageId);
+            else restoreBook.recordsWait.delete(initPageId);
             sessionPersistence.keepEarlierOutput(null);
             // A lift that was published while this run was in flight found
             // nothing to release. A run that a lift itself started looks only
@@ -2472,6 +2478,29 @@ export function useTerminalInitialization({
           earlierOutput.flatMap((s) =>
             s.claudeSessionId === rec.claudeSessionId ? (s.scrollbackPath ?? []) : [],
           );
+
+        let drained = false;
+        const removeShownOutput = async () => {
+          try {
+            await invoke("terminal_cleanup_scrollback", {
+              keep: sessionPersistence.getNamedOutputFiles(),
+            });
+          } catch (err) {
+            console.warn("[TerminalPage] Failed to cleanup scrollback files:", err);
+          }
+        };
+        const showOutputOf =
+          (tabId: string, outputFiles: readonly string[]) =>
+          async (write: (text: string) => boolean): Promise<boolean> => {
+            const texts = await Promise.all(outputFiles.map(readSavedOutput));
+            const paste = await readBracketedPasteMode(tabId).catch(() => true);
+            const text = texts.map((t) => t && t + leaveSavedScreen(paste)).join("");
+            if (text && !write(text)) return false;
+            sessionPersistence.outputShown(outputFiles);
+            // A pane that came after the drain: its files are the last ones left.
+            if (drained) void removeShownOutput();
+            return true;
+          };
 
         const applyZoneCosmetics = (zoneIndex: number) => {
           if (zoneIndex < 0) return;
@@ -2644,6 +2673,11 @@ export function useTerminalInitialization({
             startedByPerson: false,
           });
           if (!tabId) continue;
+          // Before its pane is mounted: a pane shows it above its own output, and nowhere else.
+          const outputFiles = outputOf(rec);
+          if (restoreAction !== "skip-invalid" && outputFiles.length > 0) {
+            keepOutputForPane(tabId, showOutputOf(tabId, outputFiles));
+          }
           // Only a tab that will type a resume replaces a dead pane (review
           // r3, R2); any other leaves it for the restore-declined banner.
           if (replacesDeadPane(restoreAction)) createdThisRun.add(rec.claudeSessionId);
@@ -2769,11 +2803,10 @@ export function useTerminalInitialization({
 
           if (restoreAction !== "skip-invalid") {
             // auto-resume AND terminal-only tabs get their saved scrollback
-            // replayed by the drain; ONLY auto-resume entries type a resume
+            // shown by their pane; ONLY auto-resume entries type a resume
             // (`isClaudeSession` gates the typing in the drain loop).
             pendingRestores.push({
               tabId,
-              outputFiles: outputOf(rec),
               isClaudeSession: restoreAction === "auto-resume",
               claudeSessionId: rec.claudeSessionId,
               claudeConfigDir: typedDir,
@@ -2832,33 +2865,10 @@ export function useTerminalInitialization({
           zoneLayout.setFocusedZone(saved.focusedZone);
         }
 
-        // 6) Drain: restore scrollback then issue `claude --resume` for every
-        //    cold-created Claude tab. Identical mechanism to the prior restore;
-        //    the per-page gate flips in the drain's finally.
+        // 6) Drain: issue `claude --resume` for every cold-created Claude tab.
+        //    The per-page gate flips in the drain's finally.
         if (pendingRestores.length > 0) {
           drainScheduled = true;
-          let drained = false;
-          const removeShownOutput = async () => {
-            try {
-              await invoke("terminal_cleanup_scrollback", {
-                keep: sessionPersistence.getNamedOutputFiles(),
-              });
-            } catch (err) {
-              console.warn("[TerminalPage] Failed to cleanup scrollback files:", err);
-            }
-          };
-          const showOutputOf =
-            ({ tabId, outputFiles }: (typeof pendingRestores)[number]) =>
-            async (write: (text: string) => boolean): Promise<boolean> => {
-              const texts = await Promise.all(outputFiles.map(readSavedOutput));
-              const paste = await readBracketedPasteMode(tabId).catch(() => true);
-              const text = texts.map((t) => t && t + leaveSavedScreen(paste)).join("");
-              if (text && !write(text)) return false;
-              sessionPersistence.outputShown(outputFiles);
-              // A pane that came after the drain: its files are the last ones left.
-              if (drained) void removeShownOutput();
-              return true;
-            };
           setTimeout(async () => {
             try {
               // The page's scope was replaced while this drain waited (a
@@ -2866,19 +2876,6 @@ export function useTerminalInitialization({
               // records, so typing their resume here could fork a session.
               if (!isLiveRun()) pendingRestores.length = 0;
               for (const restore of pendingRestores) {
-                const ref = terminalRefs.current.get(restore.tabId);
-                const handle = ref?.current;
-
-                if (restore.outputFiles.length > 0) {
-                  keepOutputForPane(restore.tabId, showOutputOf(restore));
-                  if (handle) {
-                    await showEarlierOutput(
-                      restore.tabId,
-                      (text) => handle.writeToDisplay(text) !== false,
-                    );
-                  }
-                }
-
                 if (
                   restore.isClaudeSession &&
                   restore.claudeSessionId &&
@@ -3214,6 +3211,8 @@ export function useTerminalInitialization({
     restoreCompletePages: view.completePages,
     /** Pages whose restore the coord device drain deferred; they re-run when it lifts. */
     restoreDeferredPages: view.deferredPages,
+    /** The deferred ones of which the registry has sessions to bring back. */
+    restoreWaitingPages: view.waitingPages,
     /** Pages whose last restore failed, each with why. */
     restoreFailures: view.failures,
     /** Show why a lost holder's session was not relaunched (plan 2026-09-12, Phase 6). */

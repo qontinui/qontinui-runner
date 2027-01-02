@@ -1,7 +1,7 @@
 /**
  * What sessions printed in their last terminals and no pane has shown yet, by the terminal
- * that now continues each. The restore shows it in the panes that are there; a pane that is
- * mounted later (its page was not on screen) shows it above its own output.
+ * that now continues each. The restore leaves it here before the terminal's pane is mounted,
+ * and the pane shows it above its own output, at once or when its page comes on screen.
  */
 
 /** Hands the text to `write`, which says whether a screen took it. True when none is owed any more. */
@@ -26,8 +26,8 @@ export async function showEarlierOutput(
   let late = false;
   const run = async () => {
     try {
-      // The restore and a pane that is being mounted can both be reading it: the first
-      // writes. After the wait the screen has other text already.
+      // Two mounts of a pane can both be reading it: the first writes. After the wait
+      // the screen has other text already.
       const done = await show(
         (text) =>
           !late && waiting.get(terminalId) === show && write(text) && waiting.delete(terminalId),

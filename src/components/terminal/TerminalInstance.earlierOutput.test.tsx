@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /** What a pane shows of the session's last terminal when it is mounted, and where. */
 
-import { act, createRef } from "react";
+import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import type { Terminal } from "@xterm/xterm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -55,7 +55,7 @@ vi.mock("./backends", async () => {
 
 import { EARLIER_OUTPUT_WAIT_MS, keepOutputForPane } from "./earlierOutput";
 import { leaveSavedScreen } from "./savedScreen";
-import { TerminalInstance, type TerminalInstanceHandle } from "./TerminalInstance";
+import { TerminalInstance } from "./TerminalInstance";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 globalThis.ResizeObserver ??= class {
@@ -65,16 +65,13 @@ globalThis.ResizeObserver ??= class {
 } as never;
 
 let root: Root;
-const ref = createRef<TerminalInstanceHandle>();
 const marks = vi.fn();
 const pass = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
 /** The pane is mounted and its terminal is there. */
 async function mount(): Promise<void> {
   root = createRoot(document.createElement("div"));
   await act(async () =>
-    root.render(
-      <TerminalInstance ref={ref} terminalId="t" pageId="p" visible onShellIntegration={marks} />,
-    ),
+    root.render(<TerminalInstance terminalId="t" pageId="p" visible onShellIntegration={marks} />),
   );
 }
 async function start(): Promise<void> {
@@ -115,13 +112,6 @@ it("is above the pane's own output and off its screen, also what was below the c
   await mount();
   await start();
   expect(text()).toEqual(["$ new"]);
-});
-
-it("is not taken by a pane that has no screen yet", async () => {
-  await mount();
-  expect(ref.current?.writeToDisplay("too soon")).toBe(false);
-  await start();
-  expect(ref.current?.writeToDisplay("")).toBe(true);
 });
 
 it("goes on waiting when the pane goes while it is being read", async () => {

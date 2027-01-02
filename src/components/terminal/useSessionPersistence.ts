@@ -461,7 +461,8 @@ export function useSessionPersistence(pageId: string = "default") {
         const unnamed = savedEntryFor(layout.sessions, undefined, zoneIndex);
         const files = [
           ...new Set((own.length > 0 || !unnamed ? own : [unnamed]).map((s) => s.scrollbackPath)),
-        ].filter((file) => file !== undefined);
+          // One that names no session can be only one's: the first that is asked for.
+        ].filter((file) => file && !withheld.some((s) => s.scrollbackPath === file));
         for (const scrollbackPath of files.slice(-WAITING_FILES_PER_SESSION)) {
           withheld.push({ zoneIndex, claudeSessionId, scrollbackPath });
         }
