@@ -24,6 +24,14 @@ test("--profile dev and --profile=dev both pick dev", () => {
   assert.deepEqual(resolveProfile(["--profile=dev"], {}), { profile: "dev", source: "--profile" });
 });
 
+test("the leading -- that pnpm forwards is skipped; any other -- is refused", () => {
+  assert.deepEqual(resolveProfile(["--", "--profile", "dev"], {}), { profile: "dev", source: "--profile" });
+  assert.deepEqual(resolveProfile(["--"], {}), { profile: "release-checked", source: "default" });
+  assert.ok(resolveProfile(["--", "--", "--profile", "dev"], {}).error);
+  assert.ok(resolveProfile(["--profile", "dev", "--"], {}).error);
+  assert.ok(resolveProfile(["--", "--release"], {}).error);
+});
+
 test("the env var picks a profile, and the flag beats it", () => {
   const env = { QONTINUI_RUNNER_BUILD_PROFILE: "dev" };
   assert.deepEqual(resolveProfile([], env), { profile: "dev", source: "QONTINUI_RUNNER_BUILD_PROFILE" });

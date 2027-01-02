@@ -26,7 +26,9 @@ const KNOWN = {
  */
 export function resolveProfile(argv, env) {
   let fromArgv;
-  for (let i = 0; i < argv.length; i++) {
+  // `pnpm run build:exe -- --profile dev` passes the separator through as argv[0]
+  // (npm strips it). Only a leading one is a separator.
+  for (let i = argv[0] === "--" ? 1 : 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--profile") {
       if (i + 1 >= argv.length) return { error: "--profile needs a value" };
