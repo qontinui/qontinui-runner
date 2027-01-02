@@ -329,10 +329,11 @@ impl SessionLifecycleStore {
     }
 
     /// Queue `ends`, which the registry already holds as owed, and clear every
-    /// one that needs no further attempt. An end of a session on hold stays owed,
-    /// and one the registry no longer owes as it stands here is left out: since
-    /// the caller copied it, a hold was settled (the end now says something else,
-    /// or the run goes on), or it was sent. Call with no lock held.
+    /// one that needs no further attempt. An end of a session on hold stays owed.
+    /// Only an end that is still owed, unchanged, is sent. The caller's copy can
+    /// be out of date: the end was replaced or already sent, or a hold was settled
+    /// and the end now says something else, or its run goes on.
+    /// Call with no lock held.
     pub(super) fn queue_ends(&self, mut ends: Vec<OwedEnd>) {
         if ends.is_empty() {
             return;

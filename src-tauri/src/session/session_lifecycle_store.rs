@@ -5169,8 +5169,9 @@ impl SessionLifecycleStore {
     /// Phase 2). Stamps `confirmed_at` with now iff it is not already set
     /// (confirmation is monotonic — the first hook wins). A record confirmed
     /// before and open again is waiting for exactly this to become a run
-    /// (`RunAccounting::awaiting_proof`). No-op (no write) if the session is
-    /// absent, or confirmed and not waiting.
+    /// (`RunAccounting::awaiting_proof`), and one whose run a boot restore ended
+    /// begins its next run. No-op (no write) if the session is absent, or
+    /// confirmed with neither to do.
     ///
     /// Phase 4 reads `confirmed_at` (OR a real transcript on disk) to decide
     /// auto-resume vs treat-as-plain-shell; this method just records the signal.
@@ -5185,11 +5186,18 @@ impl SessionLifecycleStore {
                 }
             };
             let (confirmed, run_began) = match m.get_mut(claude_session_id) {
-                Some(rec) if rec.confirmed_at.is_none() || rec.run.awaiting_proof => {
+                Some(rec)
+                    if rec.confirmed_at.is_none()
+                        || rec.run.awaiting_proof
+                        || (rec.state == "open" && rec.run.ended) =>
+                {
                     rec.confirmed_at.get_or_insert(now);
-                    rec.run.prove(now);
                     // Confirmation is what makes an open record a run.
-                    begin_run_if_due(rec, &self.run_counter);
+                    if rec.run.prove(now) || !rec.run.ended {
+                        begin_run_if_due(rec, &self.run_counter);
+                    } else {
+                        begin_next_interval(rec, now, process_boot_ms(), &self.run_counter);
+                    }
                     let began = claim_start(rec, false);
                     (rec.clone(), began)
                 }

@@ -639,7 +639,14 @@ where
     T: serde::de::DeserializeOwned,
 {
     let facts = JsonValue::deserialize(d)?;
-    Ok(serde_json::from_value(facts).ok())
+    if facts.is_null() {
+        return Ok(None);
+    }
+    Ok(serde_json::from_value(facts)
+        .map_err(
+            |e| tracing::warn!(error = %e, "run_record_emitter: unreadable launch facts left out"),
+        )
+        .ok())
 }
 
 /// The store's `origin` in the contract's two-value `bind_origin`
@@ -767,7 +774,11 @@ pub struct AgenticRun {
     /// previous process left open).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub close_reason: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_facts"
+    )]
     pub spawn: Option<SpawnFacts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
@@ -863,9 +874,7 @@ impl AgenticRunLedger {
         ledger
     }
 
-    /// Read the file entry by entry, so one bad entry costs only itself. An
-    /// entry whose launch facts alone cannot be read (a launch origin this build
-    /// does not know) keeps its run without them.
+    /// Read the file entry by entry, so one bad entry costs only itself.
     fn load(path: &Path) -> LoadedLedger {
         let mut loaded = LoadedLedger::default();
         let lost = |error: &dyn std::fmt::Display| {
@@ -892,18 +901,12 @@ impl AgenticRunLedger {
                 return loaded;
             }
         };
-        for (id, mut entry) in entries {
+        for (id, entry) in entries {
             let seq = entry.get("seq").and_then(JsonValue::as_u64);
             if let Some(seq) = seq.and_then(|seq| u32::try_from(seq).ok()) {
                 loaded.numbers.push((id.clone(), seq));
             }
-            let run = AgenticRun::deserialize(&entry).or_else(|_| {
-                if let Some(fields) = entry.as_object_mut() {
-                    fields.remove("spawn");
-                }
-                AgenticRun::deserialize(&entry)
-            });
-            match run {
+            match AgenticRun::deserialize(&entry) {
                 Ok(run) => {
                     loaded.map.insert(id, run);
                 }

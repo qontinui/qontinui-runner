@@ -240,7 +240,7 @@ fn a_boot_resume_after_an_unproven_one_is_the_next_run() {
     assert!(came_up.row().run.opened_at.unwrap() >= boot);
 }
 
-/// Such a resume uses no number either, also when its tab is closed after the boot.
+/// Closing the tab of such a resume after the boot uses no number.
 #[test]
 fn an_unproven_resume_closed_after_a_boot_uses_no_number() {
     let mut row = left_open();
@@ -257,6 +257,26 @@ fn an_unproven_resume_closed_after_a_boot_uses_no_number() {
     r.hook("term-1");
     r.store.touch(SID);
     assert_eq!(r.events(), run(&[("start", 2)]));
+}
+
+/// A provider without a SessionStart hook (Codex) only confirms its session.
+#[test]
+fn a_confirmation_after_a_boot_begins_the_next_run() {
+    let mut unproven_row = left_open();
+    unproven_row.run.started = false;
+    unproven_row.run.start_emitted = false;
+    unproven_row.run.awaiting_proof = true;
+    for (row, before) in [(left_open(), vec![("end", 1)]), (unproven_row, Vec::new())] {
+        let r = registry(&[row]);
+        r.store.mark_restore_pending(SID, true);
+        r.store.confirm_session(SID);
+        r.store.clear_restore_pending(SID);
+        r.store.confirm_session(SID);
+        let mut expected = before;
+        expected.push(("start", 2));
+        assert_eq!(r.events(), run(&expected));
+        assert_eq!(r.facts_of_run_2()["spawn_origin"], "boot_resume");
+    }
 }
 
 #[test]
