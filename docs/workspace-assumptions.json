@@ -252,15 +252,6 @@
     },
     {
       "class": "machine_path",
-      "file": "src/projects/snapshot.rs",
-      "symbol": "const NOISE_PREFIXES",
-      "excerpt": "const NOISE_PREFIXES: [&str; 1] = [\"c:\\\\claude\\\\\"];",
-      "count": 1,
-      "disposition": "fallback_correct",
-      "note": "Filters the operator's C:\\claude agent-scratch rows out of project attribution; on another box it filters nothing, which only leaves some noise rows in the view."
-    },
-    {
-      "class": "machine_path",
       "file": "src/session_archive/discovery.rs",
       "symbol": "claude_root_for",
       "excerpt": "Some(PathBuf::from(\"C:\\\\claude\"))",

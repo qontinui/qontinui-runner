@@ -188,7 +188,6 @@ pub mod performance_settings; // Operator-tunable performance caps (many-session
 pub mod playwright_settings;
 pub mod pr_ci_state; // `coord_pr_ci_states`: batched PR CI state from coord's PR twin for the Session Manager's is:closable (plan 2026-10-13-…-operator-search Phase 4)
 pub mod project_logs;
-pub mod project_preview; // Projects dashboard §7.1 — the per-project Preview webview window
 pub mod rag;
 pub mod recap; // Session recap overview
 pub mod regression; // UI Bridge regression suite + run + diagnosis + per-assertion exercise log persistence (Section 11 Phase A2)

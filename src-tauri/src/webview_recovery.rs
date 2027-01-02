@@ -292,10 +292,9 @@ static MAIN_WINDOW_SPEC: OnceLock<MainWindowSpec> = OnceLock::new();
 /// # The non-main-builder contract
 ///
 /// "Both paths" means the two **main-window** paths only — it never covered
-/// the runner's other three `WebviewWindowBuilder` sites
+/// the runner's other two `WebviewWindowBuilder` sites
 /// (`commands::terminal_windows::build_pop_out_webview`,
-/// `click_overlay::initialize_overlay`,
-/// `commands::project_preview::open_project_preview`), and that omission is
+/// `click_overlay::initialize_overlay`), and that omission is
 /// what caused plan `2026-08-10-popout-webview2-creation-failure`: pop-outs on
 /// a secondary runner got no webview at all.
 ///
@@ -305,10 +304,10 @@ static MAIN_WINDOW_SPEC: OnceLock<MainWindowSpec> = OnceLock::new();
 /// * **A WebView2 *environment* option** (`data_directory`,
 ///   `additional_browser_args` — anything that configures the WebView2
 ///   environment rather than the window) → put it in [`WebviewEnvOptions`] /
-///   [`webview_env_options`], **not** in this chain. All four sites read that
+///   [`webview_env_options`], **not** in this chain. All three sites read that
 ///   one source, so every window gets it automatically.
 /// * **A main-window-only option** (title, placement, min size, …) → it
-///   belongs in this chain, and the other three sites deliberately do not get
+///   belongs in this chain, and the other two sites deliberately do not get
 ///   it.
 ///
 /// Adding an environment option directly to this chain re-opens that bug.
@@ -349,7 +348,7 @@ pub fn build_main_window(
         // responses pass through with their default headers.
         .on_web_resource_request(crate::asset_headers::stamp_no_store_on_index);
 
-    // The WebView2 environment options, from the same selector the three
+    // The WebView2 environment options, from the same selector the two
     // non-main builders read — so "identical environment" is structural rather
     // than a comment two modules apart. Note this reads the spec being built
     // FROM, not `main_window_spec()`: at startup nothing is recorded yet.
@@ -418,9 +417,9 @@ pub(crate) struct WebviewEnvOptions {
 /// Which WebView2 environment options a webview must be built with, given the
 /// spec the main window was (or will be) built from.
 ///
-/// **This is the single option source for all four `WebviewWindowBuilder`
-/// sites in the runner** — the main window here, plus the `term-N` pop-outs,
-/// the click overlay and the project preview, which reach it through
+/// **This is the single option source for all three `WebviewWindowBuilder`
+/// sites in the runner** — the main window here, plus the `term-N` pop-outs
+/// and the click overlay, which reach it through
 /// [`apply_main_window_env_options`].
 ///
 /// # Why both options, not just the folder
@@ -492,8 +491,8 @@ pub(crate) fn apply_main_window_env_options<'a, R: tauri::Runtime, M: tauri::Man
 /// something only a live window can answer.
 ///
 /// **Every `WebviewWindowBuilder` site in this crate calls this** — the main
-/// window in [`build_main_window`], plus the `term-N` pop-outs, the click
-/// overlay and the project preview. `webview_builders_all_apply_the_shared_env_options`
+/// window in [`build_main_window`], plus the `term-N` pop-outs and the
+/// click overlay. `webview_builders_all_apply_the_shared_env_options`
 /// pins that as a source-level invariant rather than a convention.
 ///
 /// # Why a window getter — and why NOT the two obvious checks
@@ -2686,15 +2685,14 @@ pub fn attach_process_failed_handler(window: &tauri::WebviewWindow) {
 
 /// [`attach_process_failed_handler`] for a **non-main** webview.
 ///
-/// Wired at all three non-main builder sites:
-/// `commands::terminal_windows::build_pop_out_webview` (`term-N`),
-/// `click_overlay::initialize_overlay`, and
-/// `commands::project_preview::open_project_preview`. Until plan
+/// Wired at both non-main builder sites:
+/// `commands::terminal_windows::build_pop_out_webview` (`term-N`) and
+/// `click_overlay::initialize_overlay`. Until plan
 /// `2026-08-10-popout-webview2-creation-failure` Phase 3 the subscription had
 /// exactly two call sites, both on a main window, so a pop-out whose webview
 /// *died* was as silent as one that never got built. This closes that gap one
 /// rung up from the build-time [`verify_window_has_a_webview`] probe those same
-/// three sites now run.
+/// two sites now run.
 #[cfg(windows)]
 pub fn attach_non_main_process_failed_handler(window: &tauri::WebviewWindow) {
     attach_process_failed(window, ProcessFailedRole::NonMain);
@@ -4652,20 +4650,20 @@ mod tests {
     /// secondary runner its window came up with no webview at all — silently,
     /// because `build()` still returned `Ok`.
     ///
-    /// Asserting "the four known sites are correct" would not have caught that
+    /// Asserting "the known sites are correct" would not have caught that
     /// bug and will not catch the next one. So this asserts the **general**
     /// rule instead: every `WebviewWindowBuilder::new` in the crate is followed
     /// — **within the next `WINDOW` lines**, not merely somewhere in the same
     /// file — by both halves of the contract: the shared environment options
-    /// going in, and the post-build webview probe coming out. A fifth site, or
-    /// an edit that drops either call from one of the four, fails here. All
-    /// four of those mutations were replayed against this scan to confirm it
+    /// going in, and the post-build webview probe coming out. A new site that
+    /// skips either call, or an edit that drops one, fails here. Those
+    /// mutations were replayed against this scan to confirm it
     /// detects them; a file-wide count, which is what this test did first, did
     /// not.
     ///
     /// `build_main_window` spells the options call as the private
     /// `apply_env_options(builder, webview_env_options(…))` because it is the
-    /// source of the values rather than a consumer of them; the three non-main
+    /// source of the values rather than a consumer of them; the two non-main
     /// sites go through `apply_main_window_env_options`. Both spellings count.
     #[test]
     fn webview_builders_all_apply_the_shared_env_options_and_probe_the_result() {
@@ -4673,7 +4671,7 @@ mod tests {
         // scan reaches this file.
         const BUILDER: &str = concat!("WebviewWindowBuilder", "::new");
         const PROBE: &str = "verify_window_has_a_webview(";
-        // `apply_main_window_env_options(` for the three non-main sites,
+        // `apply_main_window_env_options(` for the two non-main sites,
         // `webview_env_options(` for `build_main_window` itself.
         const ENV_OPTS: [&str; 2] = ["apply_main_window_env_options(", "webview_env_options("];
         // How far after a `WebviewWindowBuilder::new` the two required calls
@@ -4733,8 +4731,8 @@ mod tests {
         }
 
         assert!(
-            sites >= 4,
-            "expected at least the four known WebviewWindowBuilder sites, found {sites} — \
+            sites >= 3,
+            "expected at least the three known WebviewWindowBuilder sites, found {sites} — \
              the scan is broken, not the crate"
         );
     }

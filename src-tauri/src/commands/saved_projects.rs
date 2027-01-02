@@ -11,28 +11,19 @@
 //! - [`save_saved_projects`] — atomic replace (wizard "Next" commits here).
 //! - [`add_saved_project`] — idempotent append by normalized path.
 //! - [`remove_saved_project`] — remove **by id**; no error if absent.
-//! - [`discover_projects`] — scan a workspace dir for candidate projects.
-//! - [`project_snapshot`] — the joined dashboard view (see
-//!   [`crate::projects::snapshot`]).
-//! - [`set_project_front_page`] / [`bind_project_processes`] /
-//!   [`set_project_terminal_page`] — targeted field updates keyed by id.
+//! - [`set_project_terminal_page`] — bind the project's Terminal page, by id.
 //!
 //! # Path normalization
 //!
-//! Every project-scoped join in the dashboard — managed processes by `cwd`,
-//! terminal sessions by `working_dir`, AI sessions by touched `file_path` —
-//! is a path-prefix test against the project root. Those paths are written
-//! by different producers that each spell the same directory differently, so
-//! [`normalize_path`] canonicalizes before any comparison. It performs five
-//! normalizations (see the function docs); [`is_under`] then supplies the
-//! prefix *boundary* so `D:\foo` cannot swallow `D:\foobar`.
+//! Several flows add a project (the wizard, "New project", the folder picker)
+//! and each can spell the same directory differently, so [`normalize_path`]
+//! canonicalizes before any comparison. It performs five normalizations (see
+//! the function docs).
 //!
 //! `std::fs::canonicalize` is deliberately avoided: it requires the path to
 //! exist on disk, and the registry can legitimately hold a project whose
-//! directory was renamed later — we still want `remove_saved_project` and
-//! the joins to behave.
+//! directory was renamed later — we still want adding a project to behave.
 
-use serde_json::{json, Value};
 use std::sync::OnceLock;
 
 use tauri::plugin::{Builder as PluginBuilder, TauriPlugin};
@@ -62,17 +53,6 @@ static SUBST_ALIASES: OnceLock<SubstAliases> = OnceLock::new();
 /// machine with no substs at all, or a different letter.
 fn subst_aliases() -> &'static [(String, String)] {
     SUBST_ALIASES.get_or_init(build_subst_aliases)
-}
-
-/// The resolved `subst` table, for callers that must *reverse* the
-/// normalization rather than apply it.
-///
-/// The dashboard's SQL prefix filter is the one such caller: stored
-/// `file_path` values are raw, `normalize_path` is not reproducible in SQL
-/// (it consults this table), so the read side enumerates every spelling a
-/// root could have instead. See `projects::snapshot::prefix_spellings`.
-pub(crate) fn subst_alias_pairs() -> &'static [(String, String)] {
-    subst_aliases()
 }
 
 /// Enumerate `A:`..`Z:` via `QueryDosDeviceW` and keep the ones whose NT
@@ -150,12 +130,10 @@ fn is_drive_rooted(s: &str) -> bool {
 ///    the machine's live alias table (see [`subst_aliases`]).
 /// 5. **Case folded** (Windows only). Windows filesystems are
 ///    case-insensitive and every producer writes its own casing: the wizard
-///    uses the OS-reported name, `session_touched_files` records whatever the
-///    agent's tool passed, the terminal uses what the user typed.
+///    uses the OS-reported name, other flows what the user typed.
 ///
 /// The fold uses `str::to_lowercase` (full Unicode), not
-/// `to_ascii_lowercase`, so it agrees with Postgres `lower(file_path)` under
-/// the `en_US.utf8` collation — the SQL side of the same join.
+/// `to_ascii_lowercase`.
 ///
 /// The result is *not* a valid path to hand to the OS; it is a comparison
 /// key. Keep the original around for anything that touches disk.
@@ -250,38 +228,13 @@ fn resolve_subst_once(path: &str, aliases: &[(String, String)]) -> Option<String
     None
 }
 
-/// Prefix-boundary test: is `candidate` the same directory as `root`, or a
-/// descendant of it?
-///
-/// **Both arguments must already be [`normalize_path`]-normalized.** A naive
-/// `starts_with` would make the project root `D:\foo` swallow `D:\foobar`;
-/// this requires the candidate to equal the root or continue with a path
-/// separator.
-pub(crate) fn is_under(root: &str, candidate: &str) -> bool {
-    if root.is_empty() {
-        return false;
-    }
-    if candidate == root {
-        return true;
-    }
-    let Some(rest) = candidate.strip_prefix(root) else {
-        return false;
-    };
-    // A drive-root project (`d:\`) already ends with the separator, so any
-    // non-empty remainder is a descendant.
-    if root.ends_with(std::path::MAIN_SEPARATOR) {
-        return !rest.is_empty();
-    }
-    rest.starts_with(std::path::MAIN_SEPARATOR)
-}
-
 // NOTE: paths are stored **as given**, never normalized on write. The
 // normalized form is a comparison key, not a path: it is lowercased and
 // subst-resolved, so persisting it would turn a user's
 // `D:\projects\Papas-Pizzeria` into
 // `c:\users\jspin\documents\projects\papas-pizzeria` on screen and in every
 // "where does it live?" surface. Normalize at comparison time instead —
-// which is every call site in this module and in `projects::snapshot`.
+// which is every call site in this module.
 
 // ============================================================================
 // `id` backfill
@@ -422,452 +375,6 @@ pub fn remove_saved_project(id: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Scan `workspace_dir` for candidate projects.
-///
-/// A thin wrapper over the setup wizard's existing discovery: it reuses
-/// [`crate::commands::setup_wizard::scan_workspace_for_setup`] to find git
-/// roots carrying a recognised manifest, and
-/// [`crate::commands::setup_wizard::detect_project_framework_for_setup`] to
-/// sharpen the coarse manifest-derived type into a framework key
-/// ("react", "fastapi", …). Nothing is persisted — the caller decides which
-/// candidates to keep.
-///
-/// A candidate whose normalized path already matches a saved project keeps
-/// that project's `id` (and its user-authored fields), so the UI can render
-/// "already added" instead of proposing a duplicate.
-#[tauri::command]
-pub async fn discover_projects(workspace_dir: String) -> Result<Vec<SavedProject>, String> {
-    let found =
-        crate::commands::setup_wizard::scan_workspace_for_setup(workspace_dir, None).await?;
-    let existing = load_projects_backfilled()?;
-
-    let entries = found.as_array().cloned().unwrap_or_default();
-    let mut out: Vec<SavedProject> = Vec::with_capacity(entries.len());
-
-    for entry in entries {
-        let Some(path) = entry.get("path").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        let normalized = normalize_path(path);
-        if normalized.is_empty() {
-            continue;
-        }
-        let name = entry
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let manifest = entry
-            .get("manifest")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let coarse_type = entry
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
-            .to_string();
-
-        // Sharpen the manifest-derived type with the framework detector.
-        // "unknown" from the detector means "no framework scored" — keep the
-        // coarse manifest type in that case rather than degrading it.
-        let project_type = match crate::commands::setup_wizard::detect_project_framework_for_setup(
-            path.to_string(),
-        )
-        .await
-        {
-            Ok(fw) => match fw.get("key").and_then(|v| v.as_str()) {
-                Some(key) if key != "unknown" && !key.is_empty() => key.to_string(),
-                _ => coarse_type,
-            },
-            Err(e) => {
-                warn!("discover_projects: framework detection failed for {path}: {e}");
-                coarse_type
-            }
-        };
-
-        if let Some(known) = existing
-            .iter()
-            .find(|p| normalize_path(&p.path) == normalized)
-        {
-            out.push(known.clone());
-            continue;
-        }
-
-        out.push(SavedProject {
-            id: uuid::Uuid::new_v4().to_string(),
-            // Stored as scanned, not normalized — see the note above
-            // `normalize_path`'s call sites.
-            path: path.to_string(),
-            name,
-            project_type,
-            manifest,
-            description: None,
-            emoji: None,
-            color: None,
-            front_page_url: None,
-            process_ids: Vec::new(),
-            terminal_page_id: None,
-            zone_profile: None,
-            repo_slug: None,
-            notes: None,
-            pinned: false,
-            last_opened_ms: None,
-        });
-    }
-
-    info!("discover_projects: {} candidate(s)", out.len());
-    Ok(out)
-}
-
-/// The joined dashboard view of one project. See
-/// [`crate::projects::snapshot::build_snapshot`].
-///
-/// Process status comes through
-/// [`crate::process_capture::commands::get_managed_processes`] rather than
-/// straight off the manager, so a secondary runner's proxy-to-primary path is
-/// reused rather than re-implemented.
-#[tauri::command]
-pub async fn project_snapshot(
-    terminal_manager: tauri::State<'_, std::sync::Arc<crate::terminal::TerminalManager>>,
-    state: tauri::State<'_, std::sync::Arc<crate::commands::AppState>>,
-    id: String,
-) -> Result<qontinui_types::projects::ProjectSnapshot, String> {
-    let projects = load_projects_backfilled()?;
-    let terminals = terminal_manager.list();
-    let statuses = crate::process_capture::commands::get_managed_processes(state)
-        .await
-        .unwrap_or_else(|e| {
-            warn!("project_snapshot: process status unavailable: {e}");
-            Vec::new()
-        });
-    crate::projects::snapshot::build_snapshot(&projects, &id, &terminals, &statuses).await
-}
-
-/// Set (or clear, with `None`) a project's front-page URL.
-#[tauri::command]
-pub fn set_project_front_page(id: String, url: Option<String>) -> Result<(), String> {
-    let url = url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
-    if update_project(&id, |p| p.front_page_url = url.clone())? {
-        Ok(())
-    } else {
-        Err(format!("No saved project with id {id}"))
-    }
-}
-
-/// The COARSE project type [`crate::commands::setup_wizard::detect_framework`]
-/// expects, derived from the manifest actually on disk.
-///
-/// This exists because the runner has **two** framework vocabularies and they
-/// are not interchangeable:
-///
-/// - `setup_discovery` produces rich, hyphenated keys (`react-native`,
-///   `nextjs`, …). That is what `SavedProject.project_type` holds.
-/// - `setup_wizard::detect_framework` consumes a COARSE type (`node`,
-///   `python`, `rust`, `go`, `flutter`) and *returns* the underscored key
-///   `configs_for_framework` matches on (`react_native`).
-///
-/// Passing the rich key where the coarse one belongs falls through
-/// `detect_framework`'s `_ => String::new()` arm, and the caller then reports
-/// "we couldn't work out how this project starts" for a project it understands
-/// perfectly well. That was a live bug: an Expo app with `expo` and
-/// `react-native` right there in its `dependencies` never reached the
-/// `has_dep("expo")` check, because its `project_type` was `react-native` and
-/// the match arm wanted `node`.
-///
-/// Reading the manifest is also more trustworthy than the stored type: the
-/// registry value was written once at discovery and can be stale or absent,
-/// whereas the file on disk is what the project IS now.
-fn coarse_project_type(path: &str) -> &'static str {
-    let dir = std::path::Path::new(path);
-    if dir.join("package.json").exists() {
-        "node"
-    } else if dir.join("pyproject.toml").exists()
-        || dir.join("requirements.txt").exists()
-        || dir.join("setup.py").exists()
-    {
-        "python"
-    } else if dir.join("Cargo.toml").exists() {
-        "rust"
-    } else if dir.join("go.mod").exists() {
-        "go"
-    } else if dir.join("pubspec.yaml").exists() {
-        "flutter"
-    } else {
-        ""
-    }
-}
-
-/// Resolve the `configs_for_framework` key for a project, preferring what is on
-/// disk and falling back to the stored type.
-///
-/// The fallback normalises the rich vocabulary's hyphens to underscores, so a
-/// project whose manifest we cannot read still resolves when its recorded
-/// `project_type` happens to name a framework `configs_for_framework` knows.
-/// Belt and braces on purpose: the disk read is the accurate path, the stored
-/// type is the one that survives a moved/unreadable directory.
-pub(crate) fn resolve_framework_key(path: &str, stored_project_type: &str) -> String {
-    let coarse = coarse_project_type(path);
-    if !coarse.is_empty() {
-        let key = crate::commands::setup_wizard::detect_framework(path, coarse);
-        if !key.is_empty() {
-            return key;
-        }
-    }
-    // Fallback: the stored rich key, normalised. `react-native` → `react_native`.
-    stored_project_type.trim().replace('-', "_")
-}
-
-/// Whether a TCP port on loopback is free to bind RIGHT NOW.
-///
-/// Used to stop [`autoconfigure_project`] storing a framework's DEFAULT port
-/// when something else already owns it. Observed live: Expo's default 8081 was
-/// held by the Apache that ships with EDB Postgres, so a naive
-/// `http://localhost:8081` opened a Postgres status page and confidently
-/// presented it as the user's app.
-///
-/// A bind probe, not a connect probe: "can the dev server take this port"
-/// is the actual question, and a connect probe cannot distinguish a free port
-/// from one whose owner is merely idle.
-fn port_is_free(port: u16) -> bool {
-    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
-}
-
-/// The first free port at or after `start`, searched over a small window.
-///
-/// `None` when the whole window is occupied — the caller then reports the
-/// conflict rather than picking a port it has not verified.
-fn first_free_port(start: u16) -> Option<u16> {
-    (start..=start.saturating_add(20)).find(|p| port_is_free(*p))
-}
-
-/// Whether an Expo/React-Native project can serve itself over the web.
-///
-/// A React Native app has no web front page by default, so `Open` — which
-/// points a webview at a URL — is only meaningful when `react-native-web` is
-/// present (or the project declares a `web` script). Without it, `expo start`
-/// serves Metro's dev tooling, not the app, and opening that would be another
-/// confidently-wrong answer dressed as success.
-fn expo_supports_web(path: &str) -> bool {
-    let pkg_path = std::path::Path::new(path).join("package.json");
-    let Ok(contents) = std::fs::read_to_string(&pkg_path) else {
-        return false;
-    };
-    let Ok(pkg) = serde_json::from_str::<Value>(&contents) else {
-        return false;
-    };
-    let has_dep = |name: &str| {
-        pkg.get("dependencies").and_then(|d| d.get(name)).is_some()
-            || pkg
-                .get("devDependencies")
-                .and_then(|d| d.get(name))
-                .is_some()
-    };
-    has_dep("react-native-web")
-        || pkg
-            .get("scripts")
-            .and_then(|s| s.get("web"))
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.contains("--web"))
-}
-
-/// Adjust a suggested process config so the address it implies is actually
-/// reachable and actually the user's project.
-///
-/// Two corrections, both learned from a live failure:
-///
-/// 1. **React Native must serve WEB.** `configs_for_framework` suggests
-///    `expo start`, which is right for the process manager but serves Metro's
-///    dev tooling — not the app. `Open` points a webview at the URL, so for a
-///    web-capable Expo project we run `expo start --web`. A project WITHOUT
-///    web support gets no URL at all rather than one that opens dev tooling
-///    and calls it the app.
-/// 2. **The default port may be taken.** Expo's 8081 was held by EDB
-///    Postgres's Apache on the reporting machine. We bind-probe and move to
-///    the first free port, passing it explicitly so the dev server and the
-///    stored URL cannot disagree.
-///
-/// Returns the port the URL should use, or `None` when no honest URL exists.
-fn tune_config_for_open(config: &mut Value, framework: &str, path: &str) -> Option<u16> {
-    let default_port = config
-        .get("health_port")
-        .and_then(Value::as_u64)
-        .and_then(|p| u16::try_from(p).ok());
-
-    if framework == "react_native" {
-        if !expo_supports_web(path) {
-            // No web target. Start the dev server (still useful) but do NOT
-            // claim an address — `expo start` would serve Metro, not the app.
-            config.as_object_mut()?.remove("health_port");
-            return None;
-        }
-        let port = first_free_port(default_port.unwrap_or(8081))?;
-        let obj = config.as_object_mut()?;
-        obj.insert(
-            "args".to_string(),
-            json!(["expo", "start", "--web", "--port", port.to_string()]),
-        );
-        obj.insert("health_port".to_string(), json!(port));
-        return Some(port);
-    }
-
-    // Every other framework: keep the suggested command, but only claim the
-    // port if it is genuinely available. An occupied port means the URL would
-    // point at whatever already owns it.
-    let port = default_port?;
-    if port_is_free(port) {
-        Some(port)
-    } else {
-        None
-    }
-}
-
-/// What [`autoconfigure_project`] actually did, so the UI can report it
-/// truthfully instead of implying more than happened.
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AutoconfigureOutcome {
-    /// The framework key detection settled on (`react_native`, `nextjs`, …).
-    /// Empty when nothing was recognised — the honest "we don't know" case.
-    pub detected_framework: String,
-    /// The front-page URL now stored, or `None` when no port could be inferred.
-    pub front_page_url: Option<String>,
-    /// Process configs created AND bound to the project.
-    pub process_names: Vec<String>,
-}
-
-/// One-click setup for a project the user has not configured by hand.
-///
-/// The `Open` flow needs two things a discovered project does not have: a
-/// front-page URL and at least one bound process to serve it. Before this,
-/// neither could be supplied from the UI at all — `set_project_front_page` and
-/// `bind_project_processes` existed and were registered, but nothing in the
-/// frontend ever called them, so `Open` told the user to "add a front page
-/// address" while offering nowhere to add one. Worse, for the framework where
-/// that gap bites hardest (React Native, which serves no web page of its own)
-/// the user would also have had to know that Expo means `localhost:8081`.
-///
-/// This reuses the setup wizard's OWN detection rather than re-deriving it:
-/// [`crate::commands::setup_wizard::detect_framework`] reads the manifest, and
-/// [`crate::commands::setup_wizard::configs_for_framework`] already knows that
-/// `react_native` means `npx expo start` on port 8081. That knowledge existed
-/// and was simply unreachable from the Projects page.
-///
-/// **Honest about failure.** An unrecognised project returns
-/// `detected_framework: ""` with no URL and no processes rather than guessing a
-/// port — the caller then falls back to asking the user, which is a real
-/// answer. Nothing here is destructive: it only ADDS a process config and fills
-/// two empty fields, and the user can edit or clear both afterwards.
-#[tauri::command]
-pub async fn autoconfigure_project(
-    id: String,
-    state: tauri::State<'_, std::sync::Arc<crate::commands::AppState>>,
-) -> Result<AutoconfigureOutcome, String> {
-    let project = load_projects_backfilled()?
-        .into_iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| format!("No saved project with id {id}"))?;
-
-    let framework = resolve_framework_key(&project.path, &project.project_type);
-    let configs = if framework.is_empty() {
-        Vec::new()
-    } else {
-        crate::commands::setup_wizard::configs_for_framework(
-            &project.name,
-            &project.path,
-            &framework,
-        )
-    };
-
-    if configs.is_empty() {
-        info!(
-            "autoconfigure_project({id}): no config for detected framework {:?} — \
-             leaving the project untouched so the caller can ask the user",
-            framework
-        );
-        return Ok(AutoconfigureOutcome {
-            detected_framework: framework,
-            front_page_url: None,
-            process_names: Vec::new(),
-        });
-    }
-
-    let mut process_ids = project.process_ids.clone();
-    let mut process_names = Vec::new();
-    let mut port: Option<u16> = None;
-
-    for mut value in configs {
-        // Correct the suggestion BEFORE persisting it: point React Native at
-        // its web target, and move off a port something else already owns. The
-        // port comes back from the tuner rather than the raw suggestion, so the
-        // stored URL and the dev server's actual port cannot disagree.
-        let tuned = tune_config_for_open(&mut value, &framework, &project.path);
-        if port.is_none() {
-            port = tuned;
-        }
-        let config: qontinui_types::process_management::ProcessConfig =
-            serde_json::from_value(value)
-                .map_err(|e| format!("suggested process config was not a ProcessConfig: {e}"))?;
-        let (pid, pname) = (config.id.clone(), config.name.clone());
-        crate::process_capture::commands::save_process_config(config, state.clone()).await?;
-        if !process_ids.contains(&pid) {
-            process_ids.push(pid);
-        }
-        process_names.push(pname);
-    }
-
-    bind_project_processes(id.clone(), process_ids)?;
-
-    // runner-localhost-ok: a saved project's own dev server, not a runner port.
-    let front_page_url = port.map(|p| format!("http://localhost:{p}"));
-    if front_page_url.is_some() {
-        set_project_front_page(id.clone(), front_page_url.clone())?;
-    }
-
-    info!(
-        "autoconfigure_project({id}): framework={framework} processes={process_names:?} url={front_page_url:?}"
-    );
-    Ok(AutoconfigureOutcome {
-        detected_framework: framework,
-        front_page_url,
-        process_names,
-    })
-}
-
-/// Pin or unpin a project (plan §5.1 card extras).
-///
-/// A pinned project sorts first in the grid. Returns
-/// the value actually stored so the caller can reconcile its optimistic toggle
-/// against the persisted truth rather than assuming its own write won.
-#[tauri::command]
-pub fn set_project_pinned(id: String, pinned: bool) -> Result<bool, String> {
-    if update_project(&id, |p| p.pinned = pinned)? {
-        Ok(pinned)
-    } else {
-        Err(format!("No saved project with id {id}"))
-    }
-}
-
-/// Bind the set of managed-process config ids this project owns.
-///
-/// Replaces the existing binding wholesale (the UI edits the whole set), and
-/// de-duplicates while preserving the caller's order.
-#[tauri::command]
-pub fn bind_project_processes(id: String, process_ids: Vec<String>) -> Result<(), String> {
-    let mut deduped: Vec<String> = Vec::with_capacity(process_ids.len());
-    for pid in process_ids {
-        let pid = pid.trim().to_string();
-        if !pid.is_empty() && !deduped.contains(&pid) {
-            deduped.push(pid);
-        }
-    }
-    if update_project(&id, |p| p.process_ids = deduped.clone())? {
-        Ok(())
-    } else {
-        Err(format!("No saved project with id {id}"))
-    }
-}
-
 /// Bind (or, with `None`, unbind) the Terminal page this project activates
 /// onto.
 ///
@@ -907,170 +414,6 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
 // ============================================================================
 // Tests
 // ============================================================================
-
-#[cfg(test)]
-mod framework_key_tests {
-    use super::*;
-
-    /// The live bug: an Expo app whose `project_type` is the RICH key
-    /// `react-native` must still resolve to the `react_native` key
-    /// `configs_for_framework` matches on.
-    ///
-    /// Passing `project_type` straight to `detect_framework` fell through its
-    /// `_ => String::new()` arm — the coarse arm wanted `node` — so
-    /// `autoconfigure_project` reported "we couldn't work out how this project
-    /// starts" for a project with `expo` and `react-native` in its
-    /// dependencies. The two vocabularies are not interchangeable and this
-    /// pins that they are bridged.
-    #[test]
-    fn expo_project_resolves_despite_the_rich_project_type() {
-        let dir = std::env::temp_dir().join(format!("qr-fw-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        std::fs::write(
-            dir.join("package.json"),
-            r#"{"name":"mobile","dependencies":{"expo":"~52.0.0","react-native":"0.76.0"}}"#,
-        )
-        .expect("write package.json");
-        let path = dir.to_string_lossy().to_string();
-
-        assert_eq!(coarse_project_type(&path), "node", "package.json ⇒ node");
-        assert_eq!(
-            resolve_framework_key(&path, "react-native"),
-            "react_native",
-            "an Expo app must resolve even though project_type is the hyphenated rich key"
-        );
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// With no readable manifest, the stored rich key is normalised rather than
-    /// discarded — a moved or unreadable directory should degrade, not fail.
-    #[test]
-    fn falls_back_to_the_normalised_stored_type() {
-        let missing = std::env::temp_dir().join("qr-fw-does-not-exist-xyz");
-        let path = missing.to_string_lossy().to_string();
-        assert_eq!(coarse_project_type(&path), "");
-        assert_eq!(resolve_framework_key(&path, "react-native"), "react_native");
-        // Nothing known at all stays empty, so the caller reports honestly
-        // instead of inventing a framework.
-        assert_eq!(resolve_framework_key(&path, ""), "");
-    }
-
-    /// The live failure: Expo's default 8081 was owned by EDB Postgres's
-    /// Apache, so a naive config stored `http://localhost:8081` and opened a
-    /// Postgres status page as though it were the user's app. The tuner must
-    /// move to a free port AND pass it to the dev server, so the two cannot
-    /// disagree.
-    #[test]
-    fn react_native_moves_off_an_occupied_port_and_serves_web() {
-        let dir = std::env::temp_dir().join(format!("qr-port-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        std::fs::write(
-            dir.join("package.json"),
-            r#"{"name":"m","dependencies":{"expo":"~52","react-native":"0.76","react-native-web":"~0.19"}}"#,
-        )
-        .expect("write");
-        let path = dir.to_string_lossy().to_string();
-
-        // Occupy a port for real, then demand it as the default.
-        let squatter = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind squatter");
-        let taken = squatter.local_addr().expect("addr").port();
-        assert!(!port_is_free(taken), "the squatter really holds it");
-
-        let mut cfg = json!({"health_port": taken, "args": ["expo", "start"]});
-        let chosen = tune_config_for_open(&mut cfg, "react_native", &path).expect("a free port");
-
-        assert_ne!(chosen, taken, "must not hand back the occupied port");
-        assert_eq!(
-            cfg["health_port"].as_u64(),
-            Some(chosen as u64),
-            "config and returned port agree"
-        );
-        let args: Vec<String> = serde_json::from_value(cfg["args"].clone()).expect("args");
-        assert!(
-            args.contains(&"--web".to_string()),
-            "serves the app, not Metro"
-        );
-        assert!(
-            args.windows(2)
-                .any(|w| w[0] == "--port" && w[1] == chosen.to_string()),
-            "the port is passed to expo, so the URL cannot drift from reality: {args:?}"
-        );
-
-        drop(squatter);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// A React Native project with NO web support gets no URL at all. `expo
-    /// start` would serve Metro's dev tooling, and opening that while calling
-    /// it the user's app is the failure mode this whole change exists to stop.
-    #[test]
-    fn react_native_without_web_support_claims_no_url() {
-        let dir = std::env::temp_dir().join(format!("qr-noweb-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        std::fs::write(
-            dir.join("package.json"),
-            r#"{"name":"m","dependencies":{"expo":"~52","react-native":"0.76"}}"#,
-        )
-        .expect("write");
-        let path = dir.to_string_lossy().to_string();
-        assert!(!expo_supports_web(&path));
-
-        let mut cfg = json!({"health_port": 8081, "args": ["expo", "start"]});
-        assert_eq!(tune_config_for_open(&mut cfg, "react_native", &path), None);
-        assert!(
-            cfg.get("health_port").is_none(),
-            "no port claimed either — the process still runs, but nothing pretends it serves a page"
-        );
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// Non-RN frameworks keep their suggested command, but an occupied port
-    /// yields no URL rather than one pointing at whatever already owns it.
-    #[test]
-    fn other_frameworks_decline_an_occupied_port() {
-        let squatter = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
-        let taken = squatter.local_addr().expect("addr").port();
-
-        let mut busy = json!({"health_port": taken, "args": ["npm", "start"]});
-        assert_eq!(
-            tune_config_for_open(&mut busy, "nextjs", "/nonexistent"),
-            None,
-            "an occupied port must not become a stored URL"
-        );
-        drop(squatter);
-
-        let free = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
-        let p = free.local_addr().expect("addr").port();
-        drop(free);
-        let mut ok = json!({"health_port": p, "args": ["npm", "start"]});
-        assert_eq!(
-            tune_config_for_open(&mut ok, "nextjs", "/nonexistent"),
-            Some(p)
-        );
-    }
-
-    #[test]
-    fn coarse_type_recognises_the_other_manifests() {
-        for (file, expected) in [
-            ("Cargo.toml", "rust"),
-            ("go.mod", "go"),
-            ("pyproject.toml", "python"),
-            ("pubspec.yaml", "flutter"),
-        ] {
-            let dir = std::env::temp_dir().join(format!("qr-fw-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).expect("mkdir");
-            std::fs::write(dir.join(file), "").expect("write manifest");
-            assert_eq!(
-                coarse_project_type(&dir.to_string_lossy()),
-                expected,
-                "{file} ⇒ {expected}"
-            );
-            std::fs::remove_dir_all(&dir).ok();
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -1272,88 +615,6 @@ mod tests {
         assert_eq!(norm("\\\\"), "");
     }
 
-    // ---- is_under: the prefix boundary -----------------------------------
-
-    #[test]
-    fn is_under_matches_self_and_descendants() {
-        let root = norm(&tp(&["foo"]));
-        assert!(is_under(&root, &root), "a root is under itself");
-        assert!(is_under(&root, &norm(&tp(&["foo", "bar"]))));
-        assert!(is_under(&root, &norm(&tp(&["foo", "bar", "baz.rs"]))));
-    }
-
-    #[test]
-    fn is_under_rejects_sibling_with_shared_prefix() {
-        // The defect this helper exists to prevent: `D:\foo` must not
-        // swallow `D:\foobar`.
-        let root = norm(&tp(&["foo"]));
-        assert!(!is_under(&root, &norm(&tp(&["foobar"]))));
-        assert!(!is_under(&root, &norm(&tp(&["foobar", "baz.rs"]))));
-        assert!(!is_under(&root, &norm(&tp(&["fo"]))));
-    }
-
-    #[test]
-    fn is_under_rejects_unrelated_and_empty_roots() {
-        assert!(!is_under(
-            &norm(&tp(&["foo"])),
-            &norm(&tp(&["other", "bar"]))
-        ));
-        assert!(!is_under("", &norm(&tp(&["foo"]))));
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn is_under_handles_a_drive_root_project() {
-        let root = norm("E:\\");
-        assert_eq!(root, "e:");
-        assert!(is_under(&root, &norm("E:\\foo")));
-        // A drive root that keeps its separator (constructed, not normalized)
-        // must still take the trailing-separator branch.
-        assert!(is_under("e:\\", "e:\\foo"));
-        // Self-match is TRUE by contract: `is_under` answers "same directory
-        // OR descendant" (see its doc comment), and the `candidate == root`
-        // early return fires before the trailing-separator branch is reached.
-        // This assertion previously expected `false`, which contradicted that
-        // contract and failed on Windows only — the test is #[cfg(windows)],
-        // so Linux never ran it.
-        assert!(is_under("e:\\", "e:\\"));
-        // The meaningful negative for a drive root: a DIFFERENT drive is not a
-        // descendant, whatever the separators. `strip_prefix` fails outright,
-        // so this never reaches the trailing-separator branch.
-        assert!(!is_under("e:\\", "f:\\foo"));
-    }
-
-    #[test]
-    #[cfg(windows)]
-    fn is_under_works_across_spellings_after_normalization() {
-        let root = norm("D:\\qontinui-root\\qontinui-runner");
-        assert!(is_under(
-            &root,
-            &norm("/d/qontinui-root/qontinui-runner/src/main.rs")
-        ));
-        assert!(is_under(
-            &root,
-            &norm("C:\\Users\\jspin\\Documents\\qontinui-root\\qontinui-runner\\Cargo.toml")
-        ));
-        assert!(!is_under(
-            &root,
-            &norm("D:\\qontinui-root\\qontinui-runner-wt-projects-dash\\Cargo.toml")
-        ));
-    }
-
-    #[test]
-    fn nested_project_roots_both_match_longest_wins_is_the_callers_job() {
-        // `is_under` is deliberately not exclusive: a file under a nested
-        // project matches BOTH roots. Longest-prefix attribution is resolved
-        // once by the snapshot layer over the whole project list.
-        let outer = norm(&tp(&["work"]));
-        let inner = norm(&tp(&["work", "pizzeria"]));
-        let file = norm(&tp(&["work", "pizzeria", "src", "menu.tsx"]));
-        assert!(is_under(&outer, &file));
-        assert!(is_under(&inner, &file));
-        assert!(inner.len() > outer.len(), "inner root is the longer prefix");
-    }
-
     // ---- registry semantics ----------------------------------------------
 
     #[test]
@@ -1448,6 +709,31 @@ mod tests {
         assert_eq!(back.front_page_url, project.front_page_url);
         assert_eq!(back.process_ids, project.process_ids);
         assert!(back.pinned);
+    }
+
+    /// An entry still holding what only the removed Projects page wrote (the
+    /// front page, the bound processes, the pin) loads, and survives an edit.
+    #[test]
+    fn a_settings_file_with_the_removed_pages_fields_keeps_loading() {
+        let amb = crate::test_env::isolated_ambient();
+        std::fs::write(
+            amb.dir().join("settings.json"),
+            r#"{"saved_projects":[{
+                "id":"p-1","path":"/work/shop","name":"Shop","projectType":"react",
+                "manifest":"package.json","frontPageUrl":"http://localhost:3000",
+                "processIds":["proc-1"],"pinned":true,"lastOpenedMs":1700000000000
+            }]}"#,
+        )
+        .expect("write settings.json");
+
+        set_project_terminal_page("p-1".into(), Some("page-1".into())).expect("edit the entry");
+
+        let projects = list_saved_projects().expect("a readable list");
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].name, "Shop");
+        assert_eq!(projects[0].terminal_page_id.as_deref(), Some("page-1"));
+        assert_eq!(projects[0].process_ids, ["proc-1"]);
+        assert!(projects[0].pinned);
     }
 
     #[test]

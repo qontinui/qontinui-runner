@@ -119,16 +119,6 @@ reviewed = [
 
 [[disposition]]
 class = "machine_path"
-file = "src/projects/snapshot.rs"
-symbol = "const NOISE_PREFIXES"
-disposition = "fallback_correct"
-note = "Filters the operator's C:\\claude agent-scratch rows out of project attribution; on another box it filters nothing, which only leaves some noise rows in the view."
-reviewed = [
-    "const NOISE_PREFIXES: [&str; 1] = [\"c:\\\\claude\\\\\"];",
-]
-
-[[disposition]]
-class = "machine_path"
 file = "src/session_archive/discovery.rs"
 symbol = "claude_root_for"
 disposition = "fallback_correct"

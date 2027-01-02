@@ -4637,7 +4637,7 @@ impl Default for LockYieldPolicySettings {
 /// The canonical definition now lives in `qontinui-schemas`
 /// (`qontinui_types::projects::SavedProject`) so the TypeScript and Python
 /// bindings are generated rather than hand-mirrored — the struct grew from 4
-/// fields to 16 with the Projects dashboard, which is exactly where a
+/// fields to 16, which is exactly where a
 /// hand-mirror starts lying. Re-exported here so `settings::SavedProject`
 /// keeps working for every existing consumer.
 pub use qontinui_types::projects::SavedProject;

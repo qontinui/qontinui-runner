@@ -47,15 +47,21 @@ const RETENTION_ENV_VAR: &str = "QONTINUI_SESSION_TOUCHED_FILES_RETENTION_DAYS";
 /// margin errs long deliberately.
 const RETENTION_MARGIN_DAYS: u32 = 30;
 
-/// HARD FLOOR on any *configured* retention window: the widest live reader's
-/// own horizon, taken from that reader's own constant so the floor cannot
-/// drift away from what it protects.
+/// The history this table promises to keep, in days.
+///
+/// It was the window of the saved-projects dashboard, the widest reader the
+/// table ever had. That page is gone; the value stays, so no row is deleted
+/// earlier than before.
+pub(crate) const SESSION_WINDOW_DAYS: i64 = 90;
+
+/// HARD FLOOR on any *configured* retention window: [`SESSION_WINDOW_DAYS`],
+/// wider than the horizon of every live reader that states one.
 ///
 /// [`get_retention_days`] clamps every override UP to this. The invariant it
 /// establishes is that **no value an operator can set will delete a row inside
 /// a live reader's horizon** — the margin above is a cushion an operator may
 /// trim, this is not.
-const MIN_RETENTION_DAYS: u32 = crate::projects::snapshot::SESSION_WINDOW_DAYS as u32;
+const MIN_RETENTION_DAYS: u32 = SESSION_WINDOW_DAYS as u32;
 
 /// Default retention for `project.session_touched_files`, in days. Override
 /// with env var [`RETENTION_ENV_VAR`] — clamped to [`MIN_RETENTION_DAYS`],
@@ -64,8 +70,9 @@ const MIN_RETENTION_DAYS: u32 = crate::projects::snapshot::SESSION_WINDOW_DAYS a
 ///
 /// ## Which reader set this number
 ///
-/// The window is sized against the WIDEST live reader, not the most obvious
-/// one. Every consumer of this table and the horizon it needs:
+/// None of the live ones: it is [`SESSION_WINDOW_DAYS`] plus the margin, and
+/// every live reader that states a horizon needs less. Every consumer of this table and the horizon
+/// it needs:
 ///
 /// | Reader | Horizon |
 /// |---|---|
@@ -74,15 +81,9 @@ const MIN_RETENTION_DAYS: u32 = crate::projects::snapshot::SESSION_WINDOW_DAYS a
 /// | [`PgDb::hot_files`] / [`PgDb::hot_sessions`] via `GET /file-activity/heatmap` | caller-supplied, **clamped to 86 400 s** (24 h) by the handler |
 /// | Commit-time enumeration ([`PgDb::get_files_touched`] from `mcp::ai_session::commit_session_progress`, `unified_workflow_executor::task_lifecycle::auto_commit_on_success`, `mcp::sessions`) | unbounded query, but bounded in practice by one session's lifetime — and each of those call sites calls [`PgDb::clear_files_touched`] on success |
 /// | [`PgDb::get_sessions_for_files`] (the worktree-merge and file-registry guards) | unbounded query over currently-dirty files |
-/// | **`projects::snapshot::fetch_touched_rows`** (the saved-projects dashboard) | **`SESSION_WINDOW_DAYS` = 90 days** |
 ///
-/// The binding constraint is therefore the project-snapshot scan, not the
-/// commit-time enumeration: it is the only reader that deliberately reaches
-/// back months, to answer "which saved projects has this machine actually
-/// worked in". It filters `recorded_at >= NOW() - 90 days` itself, so a
-/// retention window at or above 90 days is invisible to it — and the constant
-/// is derived from that reader's own constant rather than re-typed, so the two
-/// cannot silently drift apart.
+/// A reader that reaches back further than [`SESSION_WINDOW_DAYS`] must raise
+/// that constant, not add a second number.
 const DEFAULT_RETENTION_DAYS: u32 = MIN_RETENTION_DAYS + RETENTION_MARGIN_DAYS;
 
 /// Default interval between sweeps: once per day. Matches
@@ -811,28 +812,22 @@ mod tests {
         let _ = db.clear_files_touched(&session_c).await;
     }
 
-    /// The floor and the default must both cover the widest live reader's own
-    /// horizon — `projects::snapshot`'s 90-day project-attribution scan. A
-    /// change to any of these constants that broke that ordering would
-    /// silently delete rows the saved-projects dashboard still queries, which
-    /// is why this asserts the relationship rather than a literal.
+    /// The floor and the default must both cover the promised history. This
+    /// asserts the relationship rather than a literal.
     #[test]
-    fn default_retention_covers_the_widest_reader() {
-        let widest_reader_days = crate::projects::snapshot::SESSION_WINDOW_DAYS as u32;
+    fn default_retention_covers_the_promised_history() {
+        let window_days = SESSION_WINDOW_DAYS as u32;
         assert_eq!(
-            MIN_RETENTION_DAYS, widest_reader_days,
-            "the floor IS the widest reader's horizon — it must be derived from it, not re-typed"
+            MIN_RETENTION_DAYS, window_days,
+            "the floor IS the promised history — it must be derived from it, not re-typed"
         );
         assert!(
-            DEFAULT_RETENTION_DAYS >= widest_reader_days,
-            "retention ({} days) must be >= the project-snapshot scan window ({} days)",
+            DEFAULT_RETENTION_DAYS >= window_days,
+            "retention ({} days) must be >= the promised history ({} days)",
             DEFAULT_RETENTION_DAYS,
-            widest_reader_days
+            window_days
         );
-        assert_eq!(
-            DEFAULT_RETENTION_DAYS,
-            widest_reader_days + RETENTION_MARGIN_DAYS
-        );
+        assert_eq!(DEFAULT_RETENTION_DAYS, window_days + RETENTION_MARGIN_DAYS);
     }
 
     /// THE REGRESSION GUARD for the `=0` defect: `NOW() - 0 days` is NOW, so a
@@ -902,7 +897,7 @@ mod tests {
         }
 
         // The total invariant, restated over every case at once.
-        let widest = crate::projects::snapshot::SESSION_WINDOW_DAYS as u32;
+        let widest = SESSION_WINDOW_DAYS as u32;
         for candidate in ["0", "1", "89", "90", "91", "365", "not-a-number", "-1", ""] {
             std::env::set_var(RETENTION_ENV_VAR, candidate);
             if let Some(days) = get_retention_days() {

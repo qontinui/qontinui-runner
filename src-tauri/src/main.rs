@@ -255,10 +255,6 @@ pub(crate) use qontinui_runner_lib::process_helpers;
 /// `2026-11-24-pressure-stops-record-box-stats-in-coord`, Phase 3). Every
 /// hook site is a `resource_guard` verdict.
 mod pressure_stop;
-/// Projects dashboard — the server-side join over the saved-project
-/// registry (`ProjectSnapshot`). See `commands::saved_projects` for the
-/// registry itself.
-mod projects;
 mod prompt_library;
 mod prompt_snippets;
 mod prompts;
@@ -3637,7 +3633,6 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             process_capture::commands::stop_all_managed_processes,
             process_capture::commands::stop_managed_process,
             prompt_library::list_prompt_templates,
-            commands::deconflict::list_overlapping_intents,
             commands::deconflict::resolve_escalation,
             commands::knowledge::search_knowledge,
             commands::project_logs::append_project_log,
@@ -3673,18 +3668,10 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::resource_guard_settings::save_session_guard_settings,
             repo_detection::register_repo_with_coord,
             repo_detection::tenant_for_repo,
-            commands::project_preview::close_project_preview,
-            commands::project_preview::open_project_preview,
             commands::saved_projects::add_saved_project,
-            commands::saved_projects::bind_project_processes,
-            commands::saved_projects::discover_projects,
             commands::saved_projects::list_saved_projects,
-            commands::saved_projects::project_snapshot,
             commands::saved_projects::remove_saved_project,
             commands::saved_projects::save_saved_projects,
-            commands::saved_projects::set_project_front_page,
-            commands::saved_projects::autoconfigure_project,
-            commands::saved_projects::set_project_pinned,
             commands::saved_projects::set_project_terminal_page,
             commands::screenshot::capture_and_upload_screenshot,
             commands::screenshot::capture_screenshot,
