@@ -254,41 +254,56 @@ pub fn dirty_subset_in_repo(repo: &Path, paths: &[String]) -> Result<Vec<String>
     Ok(out)
 }
 
-/// Returns true if `repo` is mid-merge / mid-rebase / mid-cherry-pick / etc.
+/// What git keeps in the gitdir while an operation waits to be continued or
+/// aborted. `sequencer` is last: on its own it means a cherry-pick or revert of
+/// several commits, either with `-n`, which writes no `*_HEAD` file, or with the
+/// conflict committed by hand, after which git leaves the directory behind.
+const OPERATION_MARKERS: &[&str] = &[
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+];
+
+/// The marker of the merge, cherry-pick, revert, rebase or `git am` that is
+/// unfinished in `repo`, or `None` when there is none. A failed read is an
+/// error, never `None`.
 ///
 /// Resolves the gitdir via `git rev-parse --git-dir` so this works for linked
 /// worktrees, where the gitdir is `<main-repo>/.git/worktrees/<name>/` rather
-/// than `<wt>/.git`. Checks the union of:
-///
-/// - `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `BISECT_LOG` (files)
-/// - `rebase-merge/`, `rebase-apply/` (directories)
+/// than `<wt>/.git`.
+pub(crate) fn unfinished_operation(repo: &Path) -> Result<Option<&'static str>, String> {
+    let gitdir = resolve_gitdir(repo)
+        .ok_or_else(|| format!("Failed to find the git directory of {}", repo.display()))?;
+    operation_marker_in(&gitdir)
+}
+
+fn operation_marker_in(gitdir: &Path) -> Result<Option<&'static str>, String> {
+    for marker in OPERATION_MARKERS {
+        let path = gitdir.join(marker);
+        if path
+            .try_exists()
+            .map_err(|e| format!("Failed to read {}: {e}", path.display()))?
+        {
+            return Ok(Some(marker));
+        }
+    }
+    Ok(None)
+}
+
+/// Returns true if `repo` is mid-merge / mid-rebase / mid-cherry-pick / etc.:
+/// any [`unfinished_operation`], or a bisect. A lone `sequencer` does not count,
+/// because it can outlive its operation.
 ///
 /// Returns `false` on any git failure (don't mask a probe error as
 /// "merging" — the caller treats that as `Unknown` upstream).
 pub fn is_mid_merge(repo: &Path) -> bool {
-    let gitdir = match resolve_gitdir(repo) {
-        Some(d) => d,
-        None => return false,
-    };
-
-    const FILES: &[&str] = &[
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "BISECT_LOG",
-    ];
-    for f in FILES {
-        if gitdir.join(f).is_file() {
-            return true;
-        }
-    }
-    const DIRS: &[&str] = &["rebase-merge", "rebase-apply"];
-    for d in DIRS {
-        if gitdir.join(d).is_dir() {
-            return true;
-        }
-    }
-    false
+    resolve_gitdir(repo).is_some_and(|gitdir| {
+        matches!(operation_marker_in(&gitdir), Ok(Some(marker)) if marker != "sequencer")
+            || gitdir.join("BISECT_LOG").is_file()
+    })
 }
 
 /// `git rev-parse --git-dir` against `repo` → absolute gitdir path.
@@ -515,6 +530,38 @@ mod tests {
         // detection; existence is the signal.
         fs::write(repo.join(".git").join("MERGE_HEAD"), "deadbeef\n").unwrap();
         assert!(is_mid_merge(&repo));
+    }
+
+    #[test]
+    fn a_bisect_is_mid_merge_but_not_an_unfinished_operation() {
+        let td = TempDir::new().unwrap();
+        let repo = init_repo(&td);
+        write_file(&repo, "f.txt", "hi");
+        commit_all(&repo, "seed");
+
+        fs::write(repo.join(".git").join("BISECT_LOG"), "").unwrap();
+        assert!(is_mid_merge(&repo));
+        assert_eq!(unfinished_operation(&repo), Ok(None));
+    }
+
+    #[test]
+    fn a_lone_sequencer_is_an_unfinished_operation_but_not_mid_merge() {
+        let td = TempDir::new().unwrap();
+        let repo = init_repo(&td);
+        write_file(&repo, "f.txt", "hi");
+        commit_all(&repo, "seed");
+
+        fs::create_dir(repo.join(".git").join("sequencer")).unwrap();
+        assert!(!is_mid_merge(&repo));
+        assert_eq!(unfinished_operation(&repo), Ok(Some("sequencer")));
+    }
+
+    #[test]
+    fn unfinished_operation_reports_a_failed_read() {
+        let td = TempDir::new().unwrap();
+        let missing = td.path().join("no-such-repo");
+        assert!(unfinished_operation(&missing).is_err());
+        assert!(!is_mid_merge(&missing));
     }
 
     #[test]
