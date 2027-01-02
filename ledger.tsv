@@ -31,3 +31,5 @@
 2027-01-02T11:15:52Z	guard	1						needs_the_lane.sh_of_origin/main	
 2027-01-02T12:11:41Z	drop	1	2027-01-01-builder-defects-found-while-fixing-the-audit-batch	a50de3f64a5c076e2192d78e1618cbb4424e4ec8	842795b35091134761c6e3f2fe631d0d0402735f				ref=lane-evict/2027-01-01-builder-defects-found-while-fixing-the-audit-batch/842795b3 session=693f3619-70a0-4b8a-b5f3-af0b6733bcf4 conflicts_with=bae2187567f080bce461cb463c52ef4f0135b50f reason=does_not_apply_on_main_8a460a121:_842795b35_conflicts_in_python-bridge/gui_automation.py;_built_again_in_a_fresh_lane
 2027-01-02T12:11:41Z	guard	1						needs_the_lane.sh_of_origin/main	
+2027-01-02T12:20:43Z	drop	1	2026-12-29-a-queued-continuation-outcome-is-starved-by-heartbeat-timeouts-and-loses-to-the-stranded-reroute						gate=1270d5a7-d042-48b2-8054-f3938693bc92
+2027-01-02T12:20:43Z	guard	1						needs_the_lane.sh_of_origin/main	
