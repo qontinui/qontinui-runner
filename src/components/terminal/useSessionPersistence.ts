@@ -105,6 +105,11 @@ const STALE_THRESHOLD_MS = 24 * 60 * 60 * 1000; // 24 hours
 /** How often an unchanged layout is saved again while its page is on screen, so that it does not read as stale. */
 export const LAYOUT_RESAVE_MS = 60 * 60 * 1000; // 1 hour
 /**
+ * How much earlier output of a session is kept while no pane shows it: each file is up to
+ * 1 MiB, and a few windows back is as far as anybody scrolls.
+ */
+const WAITING_FILES_PER_SESSION = 3;
+/**
  * No layout is saved for this long after the window began to close. Longer than the
  * runner's `FORCE_EXIT_BUDGET`: a window that is still there then did not close.
  */
@@ -449,24 +454,20 @@ export function useSessionPersistence(pageId: string = "default") {
       const withheld: SavedOutput[] = [];
       for (const { claudeSessionId, zoneIndex } of sessions ?? [...before, ...layout.sessions]) {
         if (!claudeSessionId) continue;
+        if (withheld.some((s) => s.claudeSessionId === claudeSessionId)) continue;
         const own = [...before, ...layout.sessions].filter(
           (s) => s.claudeSessionId === claudeSessionId,
         );
         const unnamed = savedEntryFor(layout.sessions, undefined, zoneIndex);
-        for (const { scrollbackPath } of own.length > 0 || !unnamed ? own : [unnamed]) {
-          // While it is withheld, a session without output is noted too: what its zone
-          // holds later is not its own.
-          if (!scrollbackPath && sessions) continue;
-          if (
-            !withheld.some(
-              (s) =>
-                s.scrollbackPath === scrollbackPath &&
-                (scrollbackPath || s.claudeSessionId === claudeSessionId),
-            )
-          ) {
-            withheld.push({ zoneIndex, claudeSessionId, scrollbackPath });
-          }
+        const files = [
+          ...new Set((own.length > 0 || !unnamed ? own : [unnamed]).map((s) => s.scrollbackPath)),
+        ].filter((file) => file !== undefined);
+        for (const scrollbackPath of files.slice(-WAITING_FILES_PER_SESSION)) {
+          withheld.push({ zoneIndex, claudeSessionId, scrollbackPath });
         }
+        // While it is withheld, a session without output is noted too: it waits as well, and
+        // what its zone holds later is not its own.
+        if (files.length === 0 && !sessions) withheld.push({ zoneIndex, claudeSessionId });
       }
       instanceStorage.setJSON(key, {
         ...layout,
@@ -477,6 +478,13 @@ export function useSessionPersistence(pageId: string = "default") {
       });
       return withheld;
     },
+    [key],
+  );
+
+  /** Whether sessions of the page wait for a restore that is withheld. */
+  const hasWaitingSessions = useCallback(
+    (): boolean =>
+      !!instanceStorage.getJSON<SavedSessionLayout | null>(key, null)?.withheld?.length,
     [key],
   );
 
@@ -535,6 +543,7 @@ export function useSessionPersistence(pageId: string = "default") {
       saveScrollbackBuffers,
       updateScrollbackPaths,
       keepEarlierOutput,
+      hasWaitingSessions,
       outputShown,
       getNamedOutputFiles,
       getSavedLayout,
@@ -547,6 +556,7 @@ export function useSessionPersistence(pageId: string = "default") {
       saveScrollbackBuffers,
       updateScrollbackPaths,
       keepEarlierOutput,
+      hasWaitingSessions,
       outputShown,
       getNamedOutputFiles,
       getSavedLayout,

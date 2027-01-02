@@ -2856,7 +2856,7 @@ export function useTerminalInitialization({
               if (text && !write(text)) return false;
               sessionPersistence.outputShown(outputFiles);
               // A pane that came after the drain: its files are the last ones left.
-              if (drained) await removeShownOutput();
+              if (drained) void removeShownOutput();
               return true;
             };
           setTimeout(async () => {
@@ -2952,7 +2952,7 @@ export function useTerminalInitialization({
               }
 
               drained = true;
-              await removeShownOutput();
+              void removeShownOutput();
 
               pendingRestores.length = 0;
             } finally {

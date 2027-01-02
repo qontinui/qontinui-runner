@@ -605,6 +605,7 @@ describe("TerminalInstance routes every received byte through PaneOutputStream",
         // Empty writes, carrying only a callback behind xterm's parse queue:
         "b.write(new Uint8Array(0", // shellMarksSink: a lost-output clear
         "backend.write(new Uint8Array(0", // shellMarksSink: the mount replay's end
+        "backend.write(new Uint8Array(0", // shellMarksSink: its start, behind the earlier output
       ].sort(),
     );
     expect(code).toMatch(/ackQueue\.flush\(/);

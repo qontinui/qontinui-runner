@@ -2011,7 +2011,9 @@ function TerminalPageInner({
                 <EmptyTerminalPage
                   failure={restoreFailures.get(pageId)}
                   restored={restoreCompletePages.has(pageId)}
-                  withheld={restoreDeferredPages.has(pageId)}
+                  waiting={
+                    restoreDeferredPages.has(pageId) && sessionPersistence.hasWaitingSessions()
+                  }
                 />
               )}
 

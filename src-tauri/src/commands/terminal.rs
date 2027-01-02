@@ -1621,9 +1621,9 @@ pub fn terminal_get_saved_scrollback(file_path: String) -> Result<CommandRespons
 
 /// Delete the saved scrollback files that no page needs any more.
 ///
-/// Called when a page's sessions are back with their output. `keep` names the files that
-/// the other pages still wait for. A file that this runner has written itself is for its
-/// next start and stays as well, named by a page or not yet.
+/// Called when panes show the output of a page's sessions. `keep` names every file that a
+/// page's saved layout still names, this page's included. A file that this runner has
+/// written itself is for its next start and stays as well, named by a page or not yet.
 #[tauri::command]
 pub fn terminal_cleanup_scrollback(
     app_handle: tauri::AppHandle,

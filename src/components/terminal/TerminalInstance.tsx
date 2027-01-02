@@ -1338,8 +1338,13 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // Above it goes what the session printed in its last terminal. That is scrolled
         // out of the screen, whose rows are then this program's own.
         await showEarlierOutput(terminalId, (earlier) => {
-          if (!disposed) backend.write(`${earlier}${"\r\n".repeat(backend.rows)}\x1b[H`);
-          return !disposed;
+          if (disposed) return false;
+          // From the last row: the old program may have left rows below its cursor.
+          const { rows } = backend;
+          backend.write(`${earlier}\x1b[${rows};1H${"\r\n".repeat(rows)}\x1b[H`);
+          // The marks in it are the old shell's.
+          backend.write(new Uint8Array(0), () => shellMarks.beginReplay());
+          return true;
         });
         if (disposed) return;
         try {

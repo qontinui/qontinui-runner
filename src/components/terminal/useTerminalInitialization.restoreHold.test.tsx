@@ -84,6 +84,7 @@ const LAYOUT_STATE = {
 const PERSISTENCE = {
   hasSavedLayout: () => false,
   keepEarlierOutput: () => [],
+  hasWaitingSessions: () => false,
   outputShown: NOOP,
   getNamedOutputFiles: () => [],
   getSavedLayout: () => null,
