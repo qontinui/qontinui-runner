@@ -30,6 +30,11 @@ export async function replayRing(
     await write(bytes.subarray(at - startOffset, end - startOffset), at);
     at = end;
   };
+  // The runner keeps the latest sizes only. Of those it forgot, the oldest it
+  // knows comes closest.
+  if (sizes.length > 0 && sizes[0].offset > startOffset && !isCancelled()) {
+    backend.resize(sizes[0].cols, sizes[0].rows);
+  }
   for (const { offset, cols, rows } of sizes) {
     await writeThrough(Math.min(offset, endOffset));
     if (isCancelled()) return;

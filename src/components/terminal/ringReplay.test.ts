@@ -53,7 +53,7 @@ describe("replayRing", () => {
 
   it("writes a ring whose oldest sizes are forgotten, or that names none", async () => {
     for (const [sizes, log] of [
-      [[[102, 90, 30]], ["ab at 100", "90x30", "cd at 102"]],
+      [[[102, 90, 30]], ["90x30", "ab at 100", "90x30", "cd at 102"]],
       [undefined, ["abcd at 100"]],
       // A change behind the last byte is the size that what follows has.
       [
