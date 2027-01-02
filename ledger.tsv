@@ -21,3 +21,4 @@
 2027-01-02T03:11:09Z	guard	1						needs_the_lane.sh_of_origin/main	
 2027-01-02T03:42:54Z	open	2						8a3624ab43af74175cc72e8ad9592221c30e7056	base=main
 2027-01-02T03:51:45Z	acquire	2	2027-01-02-force-merge-stash-refusals					8a3624ab43af74175cc72e8ad9592221c30e7056	session=f5260cfb-bb8b-45b5-973d-f24d8e65b9a5 device=1e89637e worktree=/home/jspinak/Projects/qontinui-root/agent-worktrees/01a2d475-468a-7853-b710-07c723e84661/qontinui-runner
+2027-01-02T12:00:25Z	evict	2	2027-01-02-force-merge-stash-refusals	8a3624ab43af74175cc72e8ad9592221c30e7056	66a420e1773f24929a05d52b3320e4b0ee276730			8a3624ab43af74175cc72e8ad9592221c30e7056	ref=lane-evict/2027-01-02-force-merge-stash-refusals/f5260cfb evicted_session=f5260cfb-bb8b-45b5-973d-f24d8e65b9a5 left_on=none device=1e89637e worktree=/home/jspinak/Projects/qontinui-root/agent-worktrees/01a2d475-468a-7853-b710-07c723e84661/qontinui-runner
