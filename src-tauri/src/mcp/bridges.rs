@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::info;
 
-use crate::executor::{BridgeInfo, BridgeMode, CreateBridgeResult, GuiLockInfo};
+use crate::executor::{
+    run_bridge_blocking, BridgeInfo, BridgeMode, CreateBridgeResult, GuiLockInfo,
+};
 use crate::mcp::types::{ApiResponse, ApiState};
 
 // ============================================================================
@@ -163,51 +165,39 @@ pub async fn run_bridge_workflow(
         bridge_id, request.workflow_id
     );
 
-    let bridge_manager_guard = state.app_state.bridge_manager.lock().await;
+    let Some(bridge_manager) = state.app_state.bridge_manager.lock().await.clone() else {
+        return Json(ApiResponse::<serde_json::Value>::error(
+            "Bridge manager not initialized",
+        ));
+    };
 
-    if let Some(ref bridge_manager) = *bridge_manager_guard {
-        // Load config if provided
+    // `PythonBridge` methods block on the runtime, so they must not run on
+    // this handler's worker thread.
+    let target = bridge_id.clone();
+    let started = run_bridge_blocking(move || -> Result<(), String> {
         if let Some(config_path) = request.config_path {
-            let load_result = bridge_manager
-                .with_bridge(&bridge_id, |bridge| bridge.load_configuration(&config_path));
-
-            if let Err(e) = load_result {
-                return Json(ApiResponse::<serde_json::Value>::error(format!(
-                    "Failed to access bridge: {}",
-                    e
-                )));
-            }
-
-            if let Ok(Err(e)) = load_result {
-                return Json(ApiResponse::<serde_json::Value>::error(format!(
-                    "Failed to load config: {}",
-                    e
-                )));
-            }
+            bridge_manager
+                .with_bridge(&target, |bridge| bridge.load_configuration(&config_path))
+                .map_err(|e| format!("Failed to access bridge: {}", e))?
+                .map_err(|e| format!("Failed to load config: {}", e))?;
         }
 
         let params = start_params(request.workflow_id, request.params);
+        bridge_manager
+            .with_bridge(&target, |bridge| {
+                bridge.start_execution_with_params(Some(params))
+            })?
+            .map_err(|e| format!("Failed to start workflow: {}", e))
+    })
+    .await
+    .and_then(|result| result);
 
-        // Start execution
-        let start_result = bridge_manager.with_bridge(&bridge_id, |bridge| {
-            bridge.start_execution_with_params(Some(params))
-        });
-
-        match start_result {
-            Ok(Ok(())) => Json(ApiResponse::success(serde_json::json!({
-                "message": "Workflow started",
-                "bridge_id": bridge_id,
-            }))),
-            Ok(Err(e)) => Json(ApiResponse::<serde_json::Value>::error(format!(
-                "Failed to start workflow: {}",
-                e
-            ))),
-            Err(e) => Json(ApiResponse::<serde_json::Value>::error(e)),
-        }
-    } else {
-        Json(ApiResponse::<serde_json::Value>::error(
-            "Bridge manager not initialized",
-        ))
+    match started {
+        Ok(()) => Json(ApiResponse::success(serde_json::json!({
+            "message": "Workflow started",
+            "bridge_id": bridge_id,
+        }))),
+        Err(e) => Json(ApiResponse::<serde_json::Value>::error(e)),
     }
 }
 

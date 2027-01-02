@@ -2132,25 +2132,22 @@ impl ClaudeSession {
     /// - `Ok(None)` — no `session_ctx`, empty output_log, or no parseable turns.
     /// - `Err(BuildReplayErr::NoPg)` — PG global isn't initialized; caller
     ///   typically aborts the respawn since persistence won't work either way.
-    fn build_replay_from_history(
+    async fn build_replay_from_history(
         session_id: &str,
-        session_ctx: Option<&AiSessionContext>,
+        task_run_id: Option<&str>,
     ) -> Result<Option<String>, BuildReplayErr> {
         use crate::claude_session::resume::{build_replay_prompt, parse_conversation};
 
-        let ctx = match session_ctx {
-            Some(c) => c,
-            None => return Ok(None),
+        let Some(task_run_id) = task_run_id else {
+            return Ok(None);
         };
 
-        let task_run_id = ctx.task_run_id();
         let pg = match crate::database::pg::PgDb::try_global() {
             Some(pg) => pg,
             None => return Err(BuildReplayErr::NoPg),
         };
 
-        let output_log =
-            tauri::async_runtime::block_on(pg.get_task_output(task_run_id)).unwrap_or_default();
+        let output_log = pg.get_task_output(task_run_id).await.unwrap_or_default();
 
         if output_log.is_empty() {
             info!(
@@ -2263,17 +2260,21 @@ impl ClaudeSession {
         };
 
         // 5. Read prior conversation so the new CLI can replay it.
-        let replay_prompt =
-            match Self::build_replay_from_history(&self.session_id, session_ctx.as_ref()) {
-                Ok(prompt) => prompt,
-                Err(BuildReplayErr::NoPg) => {
-                    warn!(
-                        "promote_to_worktree: no PG; respawning without replay context for {}",
-                        self.session_id
-                    );
-                    None
-                }
-            };
+        let replay_prompt = match Self::build_replay_from_history(
+            &self.session_id,
+            session_ctx.as_ref().map(|ctx| ctx.task_run_id()),
+        )
+        .await
+        {
+            Ok(prompt) => prompt,
+            Err(BuildReplayErr::NoPg) => {
+                warn!(
+                    "promote_to_worktree: no PG; respawning without replay context for {}",
+                    self.session_id
+                );
+                None
+            }
+        };
 
         // 6. Kill the existing CLI. cwd is immutable; this is the only way to
         //    move the process into the worktree.
@@ -2465,7 +2466,11 @@ impl ClaudeSession {
         );
 
         // 2. Read conversation history from DB
-        let conversation_context = match Self::build_replay_from_history(session_id, session_ctx) {
+        //    (this restart runs on the session's own waiter thread, never on a
+        //    runtime worker, so it may block)
+        let conversation_context = match tauri::async_runtime::block_on(
+            Self::build_replay_from_history(session_id, session_ctx.map(|ctx| ctx.task_run_id())),
+        ) {
             Ok(replay) => replay,
             Err(BuildReplayErr::NoPg) => {
                 return Err("no PG connection for reading conversation history".to_string());

@@ -439,13 +439,10 @@ pub async fn get_rag_availability(
 
     // Check SAM availability via Python bridge
     // SAM3 runs via the Python executor's segment_screenshot command
-    let sam_available = {
-        let manager_guard = state.app_state.bridge_manager.lock().await;
-        if let Some(ref manager) = *manager_guard {
-            manager.is_default_bridge_running()
-        } else {
-            false
-        }
+    let bridge_manager = state.app_state.bridge_manager.lock().await.clone();
+    let sam_available = match bridge_manager {
+        Some(manager) => manager.is_default_bridge_running_async().await,
+        None => false,
     };
 
     // Overall availability: at least one model must be available

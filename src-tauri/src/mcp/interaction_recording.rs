@@ -11,7 +11,7 @@ use serde_json::json;
 use std::sync::Arc;
 use tracing::{error, info};
 
-use crate::executor::{is_default_bridge_running, with_default_bridge};
+use crate::executor::{is_default_bridge_running, run_bridge_blocking, with_default_bridge};
 use crate::mcp::types::{api_error, ApiResponse, ApiState};
 
 /// Request body for starting interaction recording
@@ -51,6 +51,43 @@ pub struct RecordingStatusResponse {
     pub fps: Option<u32>,
 }
 
+/// Send `command` to the default bridge, off the runtime: bridge calls block
+/// on it, which panics on a handler's worker thread.
+///
+/// `Ok(false)` means no bridge is running, so nothing was sent.
+async fn send_to_running_bridge(
+    state: &ApiState,
+    command: &'static str,
+    params: Option<serde_json::Value>,
+) -> Result<bool, String> {
+    let app_state = state.app_state.clone();
+    run_bridge_blocking(move || {
+        if !is_default_bridge_running(&app_state) {
+            return Ok(false);
+        }
+        with_default_bridge(&app_state, |bridge| bridge.send_command(command, params))
+            .map_err(|e| format!("Failed to access Python bridge: {}", e))??;
+        Ok(true)
+    })
+    .await
+    .and_then(|result| result)
+}
+
+fn executor_not_running() -> (StatusCode, Json<ApiResponse<()>>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(api_error(
+            "Python executor is not running. Please start the executor first.",
+        )),
+    )
+}
+
+fn recording_error(action: &str, e: &str) -> (StatusCode, Json<ApiResponse<()>>) {
+    let message = format!("Failed to {} interaction recording: {}", action, e);
+    error!("{}", message);
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(api_error(message)))
+}
+
 /// POST /interaction-recording/start
 ///
 /// Start interaction recording (video + input capture).
@@ -66,50 +103,19 @@ pub async fn start_interaction_recording_handler(
         session_id, req.fps
     );
 
-    if !is_default_bridge_running(&state.app_state) {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(api_error(
-                "Python executor is not running. Please start the executor first.",
-            )),
-        ));
-    }
-
-    let fps = req.fps;
-    let output_dir = req.output_dir.clone();
-    let sid = session_id.clone();
-
     let params = json!({
-        "session_id": sid,
-        "fps": fps,
-        "output_dir": output_dir,
+        "session_id": session_id,
+        "fps": req.fps,
+        "output_dir": req.output_dir,
     });
 
-    let result = with_default_bridge(&state.app_state, |bridge| {
-        bridge
-            .send_command("start_interaction_recording", Some(params))
-            .map_err(|e| {
-                error!("Failed to start interaction recording: {}", e);
-                format!("Failed to start interaction recording: {}", e)
-            })
-    });
-
-    match result {
-        Ok(Ok(())) => Ok(Json(ApiResponse::success(StartRecordingResponse {
+    match send_to_running_bridge(&state, "start_interaction_recording", Some(params)).await {
+        Ok(true) => Ok(Json(ApiResponse::success(StartRecordingResponse {
             session_id,
             status: "recording".to_string(),
         }))),
-        Ok(Err(e)) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(api_error(format!(
-                "Failed to start interaction recording: {}",
-                e
-            ))),
-        )),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(api_error(format!("Failed to access Python bridge: {}", e))),
-        )),
+        Ok(false) => Err(executor_not_running()),
+        Err(e) => Err(recording_error("start", &e)),
     }
 }
 
@@ -121,39 +127,12 @@ pub async fn stop_interaction_recording_handler(
 ) -> Result<Json<ApiResponse<StopRecordingResponse>>, (StatusCode, Json<ApiResponse<()>>)> {
     info!("HTTP: Stopping interaction recording");
 
-    if !is_default_bridge_running(&state.app_state) {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(api_error(
-                "Python executor is not running. Please start the executor first.",
-            )),
-        ));
-    }
-
-    let result = with_default_bridge(&state.app_state, |bridge| {
-        bridge
-            .send_command("stop_interaction_recording", None)
-            .map_err(|e| {
-                error!("Failed to stop interaction recording: {}", e);
-                format!("Failed to stop interaction recording: {}", e)
-            })
-    });
-
-    match result {
-        Ok(Ok(())) => Ok(Json(ApiResponse::success(StopRecordingResponse {
+    match send_to_running_bridge(&state, "stop_interaction_recording", None).await {
+        Ok(true) => Ok(Json(ApiResponse::success(StopRecordingResponse {
             status: "stopped".to_string(),
         }))),
-        Ok(Err(e)) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(api_error(format!(
-                "Failed to stop interaction recording: {}",
-                e
-            ))),
-        )),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(api_error(format!("Failed to access Python bridge: {}", e))),
-        )),
+        Ok(false) => Err(executor_not_running()),
+        Err(e) => Err(recording_error("stop", &e)),
     }
 }
 
@@ -166,49 +145,18 @@ pub async fn stop_interaction_recording_handler(
 pub async fn get_interaction_recording_status_handler(
     State(state): State<Arc<ApiState>>,
 ) -> Result<Json<ApiResponse<RecordingStatusResponse>>, (StatusCode, Json<ApiResponse<()>>)> {
-    // Return not recording if executor is not running
-    if !is_default_bridge_running(&state.app_state) {
-        return Ok(Json(ApiResponse::success(RecordingStatusResponse {
+    // Not recording when no executor runs. Otherwise `send_command` is
+    // fire-and-forget: the actual status is managed by the Python executor, so
+    // the default status is returned either way.
+    match send_to_running_bridge(&state, "get_interaction_recording_status", None).await {
+        Ok(_) => Ok(Json(ApiResponse::success(RecordingStatusResponse {
             is_recording: false,
             session_id: None,
             duration: None,
             events_count: None,
             fps: None,
-        })));
-    }
-
-    let result = with_default_bridge(&state.app_state, |bridge| {
-        bridge
-            .send_command("get_interaction_recording_status", None)
-            .map_err(|e| {
-                error!("Failed to get interaction recording status: {}", e);
-                format!("Failed to get interaction recording status: {}", e)
-            })
-    });
-
-    match result {
-        Ok(Ok(())) => {
-            // send_command is fire-and-forget; return default status.
-            // The actual recording status is managed by the Python executor.
-            Ok(Json(ApiResponse::success(RecordingStatusResponse {
-                is_recording: false,
-                session_id: None,
-                duration: None,
-                events_count: None,
-                fps: None,
-            })))
-        }
-        Ok(Err(e)) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(api_error(format!(
-                "Failed to get interaction recording status: {}",
-                e
-            ))),
-        )),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(api_error(format!("Failed to access Python bridge: {}", e))),
-        )),
+        }))),
+        Err(e) => Err(recording_error("get the status of", &e)),
     }
 }
 
