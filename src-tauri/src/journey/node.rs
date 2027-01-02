@@ -160,7 +160,7 @@ pub(crate) struct PageMark {
 impl PageMark {
     /// Do both marks declare the same page, whatever affordances each shows?
     pub(crate) fn same_page(&self, other: &Self) -> bool {
-        self.identity == other.identity
+        mutant("NOSAME") || self.identity == other.identity
     }
 }
 
@@ -241,10 +241,21 @@ pub(crate) fn is_navigation_affordance(role: Option<&str>, element_type: Option<
 /// whitespace-separated tokens? Wider than
 /// [`is_navigation_affordance`], which stays exact: this one only ever REFUSES
 /// a click, and widening that one would offer new ones.
+pub(crate) fn mutant(n: &str) -> bool {
+    std::env::var("P1_MUT").is_ok_and(|v| v == n)
+}
+
+pub(crate) fn p2_mutant(n: &str) -> bool {
+    std::env::var("P2_MUT").is_ok_and(|v| v == n)
+}
+
 pub(crate) fn is_menu_item(role_or_type: &str) -> bool {
+    if mutant("OLDMENU") {
+        return role_or_type.trim().eq_ignore_ascii_case("menuitem");
+    }
     role_or_type
-        .split_whitespace()
-        .any(|token| token.to_ascii_lowercase().starts_with("menuitem"))
+        .split(|c: char| c.is_whitespace() && !crate::journey::node::p3_mutant("NOTOKENS"))
+        .any(|token| token.trim().to_ascii_lowercase().starts_with("menuitem"))
 }
 
 /// Does any place where `element` states its role or kind name a menu item
@@ -540,7 +551,20 @@ pub(crate) fn extract_affordances(snapshot: &serde_json::Value) -> AffordanceInd
                 },
                 action_effects,
                 offers_click,
-                menu_item: names_menu_item(element),
+                menu_item: if crate::journey::node::p3_mutant("OLDMENUITEM") {
+                    [
+                        extract_role(element).as_deref(),
+                        element
+                            .get("type")
+                            .or_else(|| element.get("tagName"))
+                            .and_then(|v| v.as_str()),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(is_menu_item)
+                } else {
+                    names_menu_item(element)
+                },
             },
         );
     }
@@ -931,4 +955,8 @@ mod tests {
         assert_eq!(d.len(), 1);
         assert_eq!(d[0].declared_effect, Some(IrEffect::Destructive));
     }
+}
+
+pub(crate) fn p3_mutant(n: &str) -> bool {
+    std::env::var("P3_MUT").is_ok_and(|v| v == n)
 }
