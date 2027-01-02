@@ -149,7 +149,7 @@ pub async fn handle_terminal_grid(
                 Json(api_error(format!("Grid lock poisoned: {}", e))),
             )
         })?;
-        grid.snapshot()
+        grid.snapshot().with_plain_colors()
     };
 
     Ok(Json(ApiResponse::success(snapshot)))

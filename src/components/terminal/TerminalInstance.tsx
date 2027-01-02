@@ -708,9 +708,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       /**
        * Paint the runner's `GridSnapshot` into the backend, once per mount, when
        * the pane's own terminal cannot know the whole picture
-       * (`PaneOutputStream.knowsPicture`). Not while the program is on the
-       * alternate screen: the grid has one screen only, so the paint would put
-       * the program's rows on the shell's.
+       * (`PaneOutputStream.knowsPicture`).
        *
        * The title is reported even when the paint is skipped.
        */
@@ -721,21 +719,19 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       ): boolean => {
         const b = backendRef.current;
         if (!b) return false;
-        const altScreen = snapshot.alt_screen === true;
-        const applied = allowPaint && !altScreen;
-        if (applied) {
+        if (allowPaint) {
           paintGrid(b, snapshot);
         }
         reportTitleFromSnapshot(snapshot.title);
         recordPaintGrid({
           terminalId,
           reason,
-          altScreen,
-          applied,
+          altScreen: snapshot.alt_screen === true,
+          applied: allowPaint,
           bytesWritten: bytesReceivedRef.current,
           ts: Date.now(),
         });
-        return applied;
+        return allowPaint;
       };
 
       /**

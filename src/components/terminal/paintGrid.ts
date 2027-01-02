@@ -1,24 +1,20 @@
 /**
  * paintGrid — render a Rust-side `GridSnapshot` into an `ITerminalBackend`.
  *
- * Used by the live-first bootstrap as a "catch-up" mechanism, NOT as the
- * source of truth. The live `terminal-output` listener is authoritative for
- * forward motion; paintGrid fills the gap between mount and listener attach
- * (those bytes are dropped by Tauri but live in the Rust grid). The periodic
- * idle re-sync was retired in Phase 2 — see the `paintGrid` doc below.
+ * A pane replays the runner's ring of past output. When that has lost its
+ * beginning, the pane's terminal cannot know the whole picture, and the
+ * runner's grid, which has seen all output, paints it.
  *
  * Design constraints:
  *   - DECAWM-off (`\x1b[?7l` / `\x1b[?7h`) wraps the whole paint to prevent
  *     trailing-column auto-wrap when backend.cols < snapshot.cols.
- *   - Absolute CUP per row (`\x1b[<r+1>;1H`) is idempotent — safe to write
- *     at any time without corrupting the live cursor's prior state.
+ *   - Every row is erased first and written only to its last visible cell.
+ *     Blanks behind it would count as text, and wrap when the pane gets narrower.
  *   - Wide-2 cells: emit the LEFT half (which carries the actual char)
  *     and SKIP the RIGHT-spacer cell (xterm advances the cursor for us).
  *   - SGR delta tracking minimises escape-sequence noise — we only emit
  *     fg/bg/attrs that differ from the previously-painted cell.
  *   - Single `backend.write()` at the end — assembled into one string.
- *
- * See `plans/terminal-grid-bootstrap-redesign.md` Layers 2 + 3.
  */
 
 import type { ITerminalBackend } from "./backends";
@@ -28,6 +24,8 @@ import type { ITerminalBackend } from "./backends";
 /**
  * High byte 0x01 marks the "default" color sentinel (matches Rust
  * `COLOR_DEFAULT = 0x0100_0000`). Low 24 bits hold packed RGB (0xRRGGBB).
+ * High bytes 0x10 to 0x1F mark the sixteen basic colours by number; the pane
+ * shows them in those of its theme.
  */
 export const COLOR_DEFAULT = 0x0100_0000;
 
@@ -45,9 +43,9 @@ export const ATTR_WIDE_RIGHT = 1 << 7;
 export interface GridCell {
   /** Rust `ch` → JSON `c`. */
   c: string;
-  /** Foreground color: COLOR_DEFAULT or 0x00RRGGBB. */
+  /** Foreground color: COLOR_DEFAULT, 0x00RRGGBB, or 0x1NRRGGBB for basic color N. */
   fg: number;
-  /** Background color: COLOR_DEFAULT or 0x00RRGGBB. */
+  /** Background color, in the same form. */
   bg: number;
   /** Rust `attrs` → JSON `a` (bitfield of ATTR_*). */
   a: number;
@@ -59,19 +57,31 @@ export interface GridCursor {
   visible: boolean;
 }
 
-export interface GridSnapshot {
+/** A place for the cursor, and the colours of the character that comes next. */
+export interface GridPen {
+  row: number;
+  col: number;
+  fg: number;
+  bg: number;
+  a: number;
+}
+
+/** What a screen keeps for itself while the other one is shown. */
+interface ScreenState {
+  cells: GridCell[];
+  /** What the program saved with `ESC 7`; absent when it never did. */
+  saved?: GridPen;
+  /** The first and the last row of the scroll region. */
+  region: [number, number];
+}
+
+export interface GridSnapshot extends ScreenState {
   cols: number;
   rows: number;
   cursor: GridCursor;
   /** Optional OSC 0/2 title. */
   title?: string;
-  /**
-   * True when the Rust grid is on the alternate screen (DEC `?1049h`). The
-   * grid is single-buffer, so a snapshot taken in this state holds alt-screen
-   * content; the bootstrap paint hard-skips when this is true rather than
-   * overlay it onto a freshly-mounted xterm. Always present from the current
-   * runner build; optional so an older build (no field) degrades to `false`.
-   */
+  /** True when the program is on the alternate screen; `cells` are that screen's. */
   alt_screen?: boolean;
   /**
    * Where in the output stream the program entered the alternate screen; absent
@@ -88,6 +98,10 @@ export interface GridSnapshot {
   stream_offset?: number;
   /** Row-major: cells[row * cols + col]. Length === rows * cols. */
   cells: GridCell[];
+  /** The cursor, and the colours of the next character. */
+  pen: GridPen;
+  /** The screen that comes back when the program leaves the alternate one. */
+  normal?: ScreenState;
 }
 
 // ---- Internals -----------------------------------------------------------
@@ -106,6 +120,12 @@ function appendSgrColor(out: string[], code: 38 | 48, color: number): void {
   if (color === COLOR_DEFAULT) {
     // 39 = default fg, 49 = default bg.
     out.push(`\x1b[${code === 38 ? 39 : 49}m`);
+    return;
+  }
+  const basic = (color >>> 24) - 0x10;
+  if (basic >= 0 && basic < 16) {
+    // 30-37 and 90-97; for the background 40-47 and 100-107.
+    out.push(`\x1b[${code - 8 + basic + (basic < 8 ? 0 : 52)}m`);
     return;
   }
   const r = (color >> 16) & 0xff;
@@ -161,70 +181,90 @@ function safeChar(ch: string): string {
   return ch;
 }
 
+/** Nothing of it shows: a space in no colour. */
+const isBlank = (cell: GridCell) =>
+  (cell.c === " " || cell.c === "") && cell.bg === COLOR_DEFAULT && cell.a === 0;
+
+const moveTo = (row: number, col: number) => `\x1b[${row + 1};${col + 1}H`;
+
+const setPen = (out: string[], { fg, bg, a }: GridPen) =>
+  appendSgrDelta(out, PEN_UNSET, { fg, bg, attrs: a });
+
+/** Write the cells of `row` from column `from` up to `to`. */
+function appendCells(
+  out: string[],
+  { cells, cols }: { cells: GridCell[]; cols: number },
+  row: number,
+  from: number,
+  to: number,
+): void {
+  out.push(moveTo(row, from));
+  let pen: PenState = PEN_UNSET;
+  for (let c = from; c < to; c++) {
+    const cell = cells[row * cols + c];
+    // The left half of a wide character has moved the cursor past this one.
+    if ((cell.a & ATTR_WIDE_RIGHT) !== 0) continue;
+    const next: PenState = { fg: cell.fg, bg: cell.bg, attrs: cell.a };
+    appendSgrDelta(out, pen, next);
+    pen = next;
+    out.push(safeChar(cell.c));
+  }
+}
+
+/** Write a screen: its rows, its scroll region and its saved cursor. */
+function appendScreen(
+  out: string[],
+  { cells, saved, region: [top, bottom] }: ScreenState,
+  { cols, rows }: GridSnapshot,
+): void {
+  for (let row = 0; row < rows; row++) {
+    out.push(`${moveTo(row, 0)}\x1b[0m\x1b[K`);
+    let end = cols;
+    while (end > 0 && isBlank(cells[row * cols + end - 1])) end--;
+    if (end > 0) appendCells(out, { cells, cols }, row, 0, end);
+  }
+  const pen = saved ?? { row: 0, col: 0, fg: COLOR_DEFAULT, bg: COLOR_DEFAULT, a: 0 };
+  out.push(`\x1b[${top + 1};${bottom + 1}r`, moveTo(pen.row, Math.min(pen.col, cols - 1)));
+  setPen(out, pen);
+  out.push("\x1b7");
+}
+
 // ---- Public API ----------------------------------------------------------
 
 /**
- * Paint a `GridSnapshot` into `backend`. Issues a single `backend.write()`.
- *
- * DECAWM-off + absolute CUP per row makes this an idempotent overlay. As of
- * Phase 2 (`plans/2026-06-13-terminal-rendering-robustness.md`) this is used
- * ONLY for the two one-shot bootstraps (mount-gap + reconnect) in
- * `TerminalInstance`, and the caller hard-skips it when the snapshot reports
- * the alt screen is active. The periodic idle reconciliation that re-painted
- * concurrently with the live stream was retired — the single-buffer grid
- * cannot model the alt screen, so a concurrent full-screen overlay could not
- * be made safe for a TUI like Claude.
+ * Paint a `GridSnapshot` into `backend`: both screens, when the program is on
+ * the alternate one, each with its saved cursor and scroll region, then the
+ * cursor and the colours. So output that comes behind it continues the picture,
+ * and the shell's screen is there when the program leaves. Issues a single
+ * `backend.write()`. The backend has the snapshot's size.
  */
-export function paintGrid(backend: ITerminalBackend, snapshot: GridSnapshot): void {
-  const { cols, rows, cells, cursor } = snapshot;
-  if (cols <= 0 || rows <= 0 || cells.length < cols * rows) {
+export function paintGrid(backend: Pick<ITerminalBackend, "write">, snapshot: GridSnapshot): void {
+  const { cols, rows, cells, cursor, pen, normal } = snapshot;
+  const size = cols * rows;
+  if (size <= 0 || cells.length < size || (normal && normal.cells.length < size)) {
     return;
   }
 
-  const out: string[] = [];
-
-  // 1. Disable autowrap for the duration of the paint. Re-enabled in step 4.
-  out.push("\x1b[?7l");
-
-  // 2. Per-row paint with SGR delta tracking. Reset pen at the start of
-  //    every row so the row is self-contained — a partial paint that gets
-  //    overwritten by a live byte stream still leaves the pen in a known
-  //    state at row boundaries.
-  for (let r = 0; r < rows; r++) {
-    // Absolute CUP — CSI is 1-based.
-    out.push(`\x1b[${r + 1};1H`);
-    let pen: PenState = PEN_UNSET;
-
-    for (let c = 0; c < cols; c++) {
-      const cell = cells[r * cols + c];
-      if (!cell) continue;
-
-      // Skip the RIGHT-spacer of a wide-2 cell — its left half already
-      // wrote the glyph and the parser advanced the cursor by 2.
-      if ((cell.a & ATTR_WIDE_RIGHT) !== 0) {
-        continue;
-      }
-
-      const next: PenState = { fg: cell.fg, bg: cell.bg, attrs: cell.a };
-      appendSgrDelta(out, pen, next);
-      pen = next;
-
-      out.push(safeChar(cell.c));
-    }
-
-    // End-of-row pen reset so any trailing garbage doesn't bleed into the
-    // next row's CUP+content emission below.
-    out.push("\x1b[0m");
+  // What the grid does not follow gets its default: origin and insert mode, and
+  // the character sets. No wrapping while cells are written.
+  const out = ["\x1b[?1047l\x1b[?6l\x1b[4l\x0f\x1b(B\x1b[?7l"];
+  if (normal) {
+    appendScreen(out, normal, snapshot);
+    // The colours do not matter to the switch: the screen it opens is empty.
+    out.push("\x1b[0m\x1b[?1047h");
   }
+  appendScreen(out, snapshot, snapshot);
 
-  // 3. Restore cursor to the snapshot's position + visibility.
-  const cr = Math.min(Math.max(cursor.row, 0), rows - 1) + 1;
-  const cc = Math.min(Math.max(cursor.col, 0), cols - 1) + 1;
-  out.push(`\x1b[${cr};${cc}H`);
-  out.push(cursor.visible ? "\x1b[?25h" : "\x1b[?25l");
-
-  // 4. Re-enable autowrap.
-  out.push("\x1b[?7h");
+  const row = Math.min(Math.max(cursor.row, 0), rows - 1);
+  if (cursor.col < cols) {
+    out.push(moveTo(row, Math.max(cursor.col, 0)));
+  } else {
+    // It waits behind the last column: only a character written there puts it there.
+    const last = cells[row * cols + cols - 1];
+    appendCells(out, snapshot, row, (last.a & ATTR_WIDE_RIGHT) !== 0 ? cols - 2 : cols - 1, cols);
+  }
+  setPen(out, pen);
+  out.push(cursor.visible ? "\x1b[?25h" : "\x1b[?25l", "\x1b[?7h");
 
   backend.write(out.join(""));
 }

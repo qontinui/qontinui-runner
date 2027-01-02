@@ -19,8 +19,13 @@ use vte::{Params, Perform};
 /// for the default tag so that an all-zero `u32` cell still renders as
 /// black-on-black explicit color rather than "default" — keeps Default
 /// derives unambiguous when callers want truly explicit black.
+///
+/// High bytes 0x10 to 0x1F mark the sixteen basic colours, which every terminal
+/// shows in those of its own theme: 0x10 plus the colour's number. The low bits
+/// hold its usual RGB.
 pub const COLOR_DEFAULT: u32 = 0x0100_0000;
 const COLOR_RGB_MASK: u32 = 0x00FF_FFFF;
+const COLOR_BASIC: u32 = 0x1000_0000;
 
 #[inline]
 fn pack_rgb(r: u8, g: u8, b: u8) -> u32 {
@@ -74,13 +79,14 @@ pub struct Cursor {
 
 /// What saving the cursor keeps: its place and the colours, not whether it is
 /// visible. The default is what restoring gives when nothing was saved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SavedCursor {
-    row: u16,
-    col: u16,
-    fg: u32,
-    bg: u32,
-    attrs: u16,
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct SavedCursor {
+    pub row: u16,
+    pub col: u16,
+    pub fg: u32,
+    pub bg: u32,
+    #[serde(rename = "a")]
+    pub attrs: u16,
 }
 
 impl Default for SavedCursor {
@@ -500,14 +506,19 @@ impl Grid {
         self.dirty = true;
     }
 
-    fn save_cursor(&mut self) {
-        self.saved = Some(SavedCursor {
+    /// What [`Self::save_cursor`] keeps: the cursor's place and the colours.
+    fn pen(&self) -> SavedCursor {
+        SavedCursor {
             row: self.cursor.row,
             col: self.cursor.col,
             fg: self.cur_fg,
             bg: self.cur_bg,
             attrs: self.cur_attrs,
-        });
+        }
+    }
+
+    fn save_cursor(&mut self) {
+        self.saved = Some(self.pen());
     }
 
     fn restore_cursor(&mut self) {
@@ -601,6 +612,23 @@ impl Grid {
             alt_since: self.alt_since,
             stream_offset: self.stream_boundary.resumable().then_some(self.stream_end),
             cells: self.cells.clone(),
+        }
+    }
+
+    /// [`Self::snapshot`] with everything a pane needs to go on from it: the
+    /// colours, the saved cursor and the scroll region, and the normal screen
+    /// while the alternate one is shown.
+    pub fn pane_snapshot(&self) -> PaneSnapshot {
+        PaneSnapshot {
+            grid: self.snapshot(),
+            pen: self.pen(),
+            saved: self.saved,
+            region: (self.scroll_top, self.scroll_bottom),
+            normal: self.normal.as_deref().map(|n| NormalScreen {
+                cells: n.cells.clone(),
+                saved: n.saved,
+                region: (n.scroll_top, n.scroll_bottom),
+            }),
         }
     }
 
@@ -1139,6 +1167,45 @@ pub struct GridSnapshot {
     pub cells: Vec<Cell>,
 }
 
+impl GridSnapshot {
+    /// Every colour as RGB or the default, for readers that do not know the
+    /// numbers of the basic ones.
+    pub fn with_plain_colors(mut self) -> Self {
+        for color in self.cells.iter_mut().flat_map(|c| [&mut c.fg, &mut c.bg]) {
+            if *color & COLOR_BASIC != 0 {
+                *color &= COLOR_RGB_MASK;
+            }
+        }
+        self
+    }
+}
+
+/// [`Grid::pane_snapshot`]: what the answer of `terminal_get_grid` carries.
+#[derive(Clone, Debug, Serialize)]
+pub struct PaneSnapshot {
+    #[serde(flatten)]
+    pub grid: GridSnapshot,
+    /// The cursor's place and the colours of the next character.
+    pub pen: SavedCursor,
+    /// The saved cursor of the screen that is shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved: Option<SavedCursor>,
+    /// The first and the last row of its scroll region.
+    pub region: (u16, u16),
+    /// The normal screen, while the alternate one is shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normal: Option<NormalScreen>,
+}
+
+/// The screen a full-screen program gives back when it ends.
+#[derive(Clone, Debug, Serialize)]
+pub struct NormalScreen {
+    pub cells: Vec<Cell>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved: Option<SavedCursor>,
+    pub region: (u16, u16),
+}
+
 // ---- Text snapshot, search, diff ----------------------------------------
 //
 // Higher-level helpers that operate on the rendered grid as text. These
@@ -1344,7 +1411,8 @@ fn ansi_color_16(idx: u8, bright: bool) -> u32 {
     } else {
         BASE[idx as usize & 7]
     };
-    pack_rgb(r, g, b)
+    let number = (idx as u32 & 7) + if bright { 8 } else { 0 };
+    COLOR_BASIC | number << 24 | pack_rgb(r, g, b)
 }
 
 fn palette_256(n: u8) -> u32 {
@@ -1943,6 +2011,34 @@ mod tests {
         // The history is no part of the screen.
         feed(&mut grid, b"\x1b[3J");
         assert_eq!(shown(&grid), (rows("one|two"), (1, 3)));
+    }
+
+    #[test]
+    fn readers_outside_see_no_colour_numbers() {
+        let mut grid = Grid::new(4, 1);
+        feed(
+            &mut grid,
+            b"\x1b[31;102ma\x1b[38;5;12;49mb\x1b[38;2;205;0;0mc",
+        );
+        let colors = |cells: &[Cell]| cells.iter().map(|c| (c.fg, c.bg)).collect::<Vec<_>>();
+        assert_eq!(
+            colors(&grid.cells),
+            [
+                (0x11CD_0000, 0x1A00_FF00),
+                (0x1C5C_5CFF, COLOR_DEFAULT),
+                (0x00CD_0000, COLOR_DEFAULT),
+                (COLOR_DEFAULT, COLOR_DEFAULT),
+            ]
+        );
+        assert_eq!(
+            colors(&grid.snapshot().with_plain_colors().cells),
+            [
+                (0x00CD_0000, 0x0000_FF00),
+                (0x005C_5CFF, COLOR_DEFAULT),
+                (0x00CD_0000, COLOR_DEFAULT),
+                (COLOR_DEFAULT, COLOR_DEFAULT),
+            ]
+        );
     }
 
     /// What bash sends when a line is edited in its middle.
