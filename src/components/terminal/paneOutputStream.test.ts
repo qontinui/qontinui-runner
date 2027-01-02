@@ -594,7 +594,6 @@ describe("TerminalInstance routes every received byte through PaneOutputStream",
     expect(sites).toEqual(
       [
         "backendRef.current?.write(<literal>", // input refused: the process exited
-        "backendRef.current?.write(data", // writeToDisplay: a parent's text, never PTY output
         "b.write(coalesced", // flushCoalesced: the acked queue's own write
         "b.write(data", // the resync's backend adapter (ringResync.ts)
         "b.write(detail.bytes", // remote earlier-output history

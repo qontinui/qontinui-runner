@@ -203,6 +203,25 @@ describe("shellMarksSink — a mount's ring replay", () => {
     });
   });
 
+  it("forgets the marks when the replay begins again, but not that output was lost", () => {
+    const ends = (lost: boolean) => {
+      const p = pane();
+      p.sink.beginReplay();
+      p.write("A");
+      if (lost) p.sink.outputDropped();
+      p.parse();
+      p.sink.beginReplay();
+      p.parse();
+      const before = lost ? ["A"] : [];
+      p.write(...before);
+      p.parse();
+      p.sink.endReplay();
+      return p.events.at(-1);
+    };
+    expect(ends(true)).toMatchObject({ type: "replayed_marks", mark: undefined });
+    expect(ends(false)).toMatchObject({ type: "replayed_marks", mark: undefined });
+  });
+
   it("carries a capability the ring ended on before its prompt's A", () => {
     // The ring stopped between bash's start and end entries: the capability is
     // replayed, its A arrives live.

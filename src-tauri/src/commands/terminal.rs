@@ -2620,6 +2620,8 @@ pub fn terminal_session_list_open(
                 true,
             ),
         );
+        let (prior_marker_at, boot_was_clean) =
+            crate::session::shutdown_marker::restore_admission_inputs();
         return Ok(CommandResponse {
             success: true,
             message: Some(reason.clone()),
@@ -2631,6 +2633,8 @@ pub fn terminal_session_list_open(
                     // dispatch role defers with the drain itself `clear`.
                     "class": class.label(),
                     "reason": reason,
+                    // The pages with sessions that wait for the restore.
+                    "pages": pages_to_restore(&store, prior_marker_at, boot_was_clean),
                 },
             })),
         });
@@ -2820,6 +2824,22 @@ fn restore_candidates(
             RestoreCandidate::new(rec, transcript_exists, location)
         })
         .collect()
+}
+
+/// The pages whose sessions a restore would bring back now, each once.
+fn pages_to_restore(
+    store: &SessionLifecycleStore,
+    prior_marker_at: Option<i64>,
+    boot_was_clean: bool,
+) -> Vec<String> {
+    let mut pages: Vec<String> = store
+        .restorable_records(prior_marker_at, boot_was_clean)
+        .into_iter()
+        .map(|rec| rec.page_id)
+        .collect();
+    pages.sort();
+    pages.dedup();
+    pages
 }
 
 /// List EVERY previous Claude terminal session for display — the "previous
@@ -5985,6 +6005,21 @@ mod tests {
             !offered.iter().any(|id| id == "disk-only-sess"),
             "a registry-absent transcript on disk must never become a restore candidate"
         );
+    }
+
+    #[test]
+    fn pages_to_restore_names_each_page_with_a_restorable_session_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = SessionLifecycleStore::open(dir.path().join("terminal-sessions.json"))
+            .expect("store opens");
+        for (id, page) in [("a", "p2"), ("b", "p1"), ("c", "p2"), ("closed", "p3")] {
+            let mut rec = restore_candidate_record(id);
+            rec.page_id = page.to_string();
+            rec.terminal_id = format!("term-{id}");
+            store.record_open(rec);
+        }
+        store.record_close("closed", "explicit");
+        assert_eq!(pages_to_restore(&store, None, false), ["p1", "p2"]);
     }
 
     /// One page is restored. The output of another page's sessions stays, and so does what

@@ -2,7 +2,8 @@
 /**
  * The restore as the operator meets it: the real Terminal page under the real providers,
  * mounted as `App.tsx` mounts them. Stand-ins are the runner behind them, who is signed in
- * with which tenant, and the component of a single terminal. One test has the real one, on
+ * with which tenant, and the component of a single terminal. The tests of the
+ * earlier output have the real one, on
  * an xterm that is not drawn.
  */
 
@@ -63,7 +64,9 @@ vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
         if (be.sessionsUnreadable) throw new Error("store locked");
         return ok({
           sessions: be.withheld ? [] : be.records,
-          deferredByDrain: be.withheld ? { reason: "drain" } : null,
+          deferredByDrain: be.withheld
+            ? { reason: "drain", pages: be.records.map((r) => r.pageId) }
+            : null,
         });
       case "terminal_create":
         be.panes.push("new");
@@ -122,7 +125,10 @@ vi.mock("./backends", async () => {
       const own: Record<string, unknown> = {
         rows: 5,
         cols: 80,
-        write: (data: Uint8Array | string, rendered?: () => void) => term.write(data, rendered),
+        write: (data: Uint8Array | string, rendered?: () => void) => {
+          if (typeof data === "string") be.shown.push(data);
+          term.write(data, rendered);
+        },
         readScrollbackRing: async () => ({
           bytes: new TextEncoder().encode("$ new"),
           startOffset: 0,
@@ -146,7 +152,6 @@ vi.mock("./TerminalInstance", async (importOriginal) => {
       getSelection: () => "",
       hasSelection: () => false,
       writeToTerminal: async () => ({ ok: true }),
-      writeToDisplay: (data: string) => be.shown.push(data),
       getScrollback: () => "",
       scrollToBottom: () => {},
       focus: () => {},
@@ -187,7 +192,7 @@ let root: Root;
 let host: HTMLElement;
 
 /** The window with these terminal pages, `page` selected. */
-async function show(pages: string[] = ["default"], page = "default"): Promise<void> {
+async function show(pages: string[] = ["default"], page = "default", ms = 500): Promise<void> {
   const noop = () => {};
   await act(async () => {
     root.render(
@@ -205,7 +210,7 @@ async function show(pages: string[] = ["default"], page = "default"): Promise<vo
       </ToastProvider>,
     );
   });
-  await pass(500);
+  await pass(ms);
 }
 async function pass(ms: number): Promise<void> {
   for (let t = 0; t < ms; t += 10) {
@@ -279,9 +284,13 @@ describe("the Terminal page", () => {
     expect(host.textContent).not.toContain("No terminals open");
   });
 
-  it("says that its sessions wait while their restore is withheld", async () => {
+  it.each([
+    ["the saved layout", () => (be.records = [])],
+    ["the registry", () => localStorage.clear()],
+  ])("says that its sessions wait when only %s names them", async (_, forget) => {
     be.withheld = true;
     lastWindowHadASession();
+    forget();
     await show();
     expect(host.textContent).toContain("Saved session tabs are not restored for now");
     expect(host.textContent).not.toContain("No terminals open");
@@ -319,6 +328,7 @@ describe("the Terminal page", () => {
   });
 
   it("leaves the old program's full screen after the earlier output", async () => {
+    be.realPanes = true;
     lastWindowHadASession();
     await show();
     await pass(4_000);
@@ -327,23 +337,37 @@ describe("the Terminal page", () => {
     expect(after).toContain("\x1b[?1049l");
   });
 
-  it("shows the earlier output in a pane that is mounted only after the restore", async () => {
-    be.realPanes = true;
-    lastWindowHadASession();
-    await show(["default", "page-2"]);
-    expect(be.panes).toEqual(["new"]);
-    await show(["default", "page-2"], "page-2");
-    await pass(4_000);
-    expect(be.calls).not.toContain("terminal_get_saved_scrollback");
-
-    await show(["default", "page-2"]);
-    await pass(2_000);
+  /** The one line of the last terminal, and under it this pane's own screen. */
+  function expectEarlierOutputAboveTheScreen(): void {
     const buffer = be.term.buffer.active;
     const lines = Array.from({ length: buffer.length }, (_, i) =>
       buffer.getLine(i)?.translateToString(true),
     );
     expect(lines.filter(Boolean)).toEqual(["full screen", "$ new"]);
+    expect(lines.slice(-5)[0]).toBe("$ new");
     const names = JSON.parse(localStorage.getItem(LAYOUT) ?? "null");
     expect(JSON.stringify(names)).not.toContain("/before/s");
+  }
+
+  it("shows the earlier output above the screen of a pane that is mounted at once", async () => {
+    be.realPanes = true;
+    lastWindowHadASession();
+    await show();
+    await pass(4_000);
+    expectEarlierOutputAboveTheScreen();
+  });
+
+  it("shows the earlier output above the screen of a pane that is mounted after the restore", async () => {
+    be.realPanes = true;
+    lastWindowHadASession();
+    await show(["default", "page-2"], "default", 10);
+    await show(["default", "page-2"], "page-2");
+    await pass(4_000);
+    expect(be.panes).toEqual(["new"]);
+    expect(be.calls).not.toContain("terminal_get_saved_scrollback");
+
+    await show(["default", "page-2"]);
+    await pass(2_000);
+    expectEarlierOutputAboveTheScreen();
   });
 });

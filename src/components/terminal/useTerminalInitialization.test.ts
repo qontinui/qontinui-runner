@@ -1756,6 +1756,17 @@ describe("fetchRestoreSet — coord device drain", () => {
     expect(out.deferredByDrain).toBe("coord has drained this device");
   });
 
+  it("says whether the deferred page has sessions to bring back", async () => {
+    const waits = async (pages?: string[]) => {
+      const data = { sessions: [], deferredByDrain: { reason: "x", pages } };
+      mockInvoke.mockResolvedValueOnce({ success: true, data });
+      return (await fetchRestoreSet("default")).recordsWait;
+    };
+    expect(await waits(["default", "p2"])).toBe(true);
+    expect(await waits(["p2"])).toBe(false);
+    expect(await waits()).toBe(false);
+  });
+
   it("falls back to a generic reason when the marker carries none", async () => {
     mockInvoke.mockResolvedValueOnce({
       success: true,
@@ -1777,7 +1788,12 @@ describe("fetchRestoreSet — coord device drain", () => {
 
     mockInvoke.mockResolvedValueOnce({ success: true, data: { sessions: [] } });
     const empty = await fetchRestoreSet("default");
-    expect(empty).toEqual({ records: [], deferredByDrain: null, unread: null });
+    expect(empty).toEqual({
+      records: [],
+      deferredByDrain: null,
+      recordsWait: false,
+      unread: null,
+    });
   });
 
   it("tells a set that could not be read from an empty one", async () => {

@@ -100,12 +100,6 @@ export interface TerminalInstanceHandle {
    * counts only `keyboard` and `operator_action` as a person at the keyboard.
    */
   writeToTerminal: (text: string, source: WriteSource) => Promise<TerminalWriteResult>;
-  /**
-   * Write raw output data directly to the terminal display without sending to the PTY.
-   * Used for replaying saved scrollback buffers on session restore. False when the
-   * display is not there yet.
-   */
-  writeToDisplay: (data: string) => boolean;
   /** Read up to `maxLines` lines from the terminal scrollback buffer. */
   getScrollback: (maxLines?: number) => string;
   /** Scroll the terminal viewport to the very bottom. */
@@ -491,10 +485,6 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       getSelection: () => backendRef.current?.getSelection() ?? "",
       hasSelection: () => backendRef.current?.hasSelection() ?? false,
       writeToTerminal: (text: string, source: WriteSource) => writePtyRef.current(text, source),
-      writeToDisplay: (data: string) => {
-        backendRef.current?.write(data);
-        return backendRef.current !== null;
-      },
       // The IMPERATIVE handle, not the automation surface: every caller is
       // in-tree and `maxLines` is `number`-typed by tsc, so it needs no runtime
       // guard. It does share the default, so there is exactly one 500 to change.

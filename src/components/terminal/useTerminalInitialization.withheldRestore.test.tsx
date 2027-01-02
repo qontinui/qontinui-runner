@@ -219,13 +219,12 @@ const writeTo = (pane: string) => (text: string) => {
   be.written.push({ pane, text });
   return true;
 };
-/** Every pane is on screen, or none. */
-const REFS = {
-  current: {
-    get: (pane: string) =>
-      be.offScreen ? undefined : { current: { writeToDisplay: writeTo(pane) } },
-  },
-};
+const REFS = { current: new Map() };
+/** A pane that is mounted shows what waits for it, as `TerminalInstance` does. */
+function Pane({ id }: { id: string }) {
+  useEffect(() => void showEarlierOutput(id, writeTo(id)), [id]);
+  return null;
+}
 
 interface ScopeValue {
   manager: ReturnType<typeof useTerminalManager>;
@@ -300,7 +299,7 @@ function Page({
     pageRenders++;
     failures = init.restoreFailures;
   });
-  return null;
+  return be.offScreen ? null : value.manager.tabs.map((t) => <Pane key={t.id} id={t.id} />);
 }
 
 const A = "page-a";
@@ -863,6 +862,26 @@ describe("the saved layout", () => {
     },
   );
 
+  it("gives output that names no session to one session only, also when two have its zone", async () => {
+    be.allowed = true;
+    be.panes = [];
+    lastWindowHad([], 1);
+    be.records = [record(1), record(2, 1)];
+    await open();
+    await pass(4_000);
+    expect(be.panes).toHaveLength(2);
+    expect(shown()).toEqual(["s1: /before/unnamed"]);
+  });
+
+  it("notes a withheld session once, whose output of two windows nobody has seen", async () => {
+    lastWindowHad([1]);
+    const before = saved();
+    const older = { zoneIndex: 1, claudeSessionId: sessionId(1), scrollbackPath: "/older/s1" };
+    instanceStorage.setJSON(layoutKey(A), { ...before, withheld: [older] });
+    await open();
+    expect(saved()?.withheld).toEqual([older, { ...older, scrollbackPath: "/before/s1" }]);
+  });
+
   // In each case session 1 was finished since the last window, so the tabs no longer have
   // the positions of the saved list.
   describe("when the window closes", () => {
@@ -873,6 +892,7 @@ describe("the saved layout", () => {
     });
 
     it("keeps the last window's files beside the new ones while the restore is not done", async () => {
+      be.offScreen = true;
       await open();
       await pass(1_000);
       expect(be.panes).toHaveLength(3);
@@ -880,6 +900,7 @@ describe("the saved layout", () => {
       await closeWindow();
       expect(files()).toEqual(["s1: none", "s2: /now/s2", "s3: /now/s3", "shell: /now/live"]);
       expect(waiting()).toEqual(["/before/s2", "/before/s3"]);
+      be.offScreen = false;
       await startAgain();
       await pass(6_000);
       expect(shown()).toEqual(["s2: /before/s2 /now/s2", "s3: /before/s3 /now/s3"]);
@@ -1247,8 +1268,8 @@ describe("the earlier output of a session", () => {
   );
 
   it("waits for its pane when the page was left before it could be written", async () => {
-    await open();
     be.offScreen = true;
+    await open();
     await selectPage(B);
     await pass(4_000);
     expect(be.written).toEqual([]);
@@ -1260,7 +1281,7 @@ describe("the earlier output of a session", () => {
     const mount = (screen: boolean) =>
       act(async () => {
         const write = screen ? writeTo("new-0") : () => false;
-        // Two at once: the restore can be showing it at the same time.
+        // Two at once, as when a pane is mounted again before the first has read it.
         const mounted = Promise.all([1, 2].map(() => showEarlierOutput("new-0", write)));
         await vi.advanceTimersByTimeAsync(50);
         await mounted;
@@ -1274,8 +1295,8 @@ describe("the earlier output of a session", () => {
   });
 
   it("waits in the saved layout when the window closes before its page is seen", async () => {
-    await open();
     be.offScreen = true;
+    await open();
     await selectPage(B);
     await pass(4_000);
     be.offScreen = false;
@@ -1326,8 +1347,8 @@ describe("the earlier output of a session", () => {
   it("does not wait for the clean-up of the files", async () => {
     be.cleanupHangs = true;
     const before = saved()?.savedAt ?? 0;
-    await open();
     be.offScreen = true;
+    await open();
     await pass(4_000);
     let shownNow = false;
     await act(async () => {
