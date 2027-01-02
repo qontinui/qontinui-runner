@@ -1,0 +1,108 @@
+{
+ "schema": "lane-resolution-packet/1",
+ "signed": [
+  "review-arm:0bb72675-9246-4720-b633-58a765ac4dec@f8409e749f50f4d8ddb0a9cb7c1d35fec94fb566",
+  "code-reviewer"
+ ],
+ "repo": "qontinui/qontinui-runner",
+ "onto": "15ec7e014fafa577a8e488405be07ca62638df8c",
+ "head": "f8409e749f50f4d8ddb0a9cb7c1d35fec94fb566",
+ "released_head": "d5209d2f0a2743cf10d9705b87f38521185e2169",
+ "commits": [
+  {
+   "released": "398f68b6e0b93c9f2148a17f140602f4e101c250",
+   "stem": "2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed",
+   "resolved": "329eab9306e1fa28f35d2d7c0939831e412824e0"
+  },
+  {
+   "released": "8a3a5fd491099c8d316638881e695f37b75d4180",
+   "stem": "2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed",
+   "resolved": "db73d9fadfa547d3beeac86ce7c72874f26aa811"
+  },
+  {
+   "released": "d5209d2f0a2743cf10d9705b87f38521185e2169",
+   "stem": "2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed",
+   "resolved": "f8409e749f50f4d8ddb0a9cb7c1d35fec94fb566"
+  }
+ ],
+ "merges": [],
+ "tools_commit": "72e915858a06ef38a4d3ccc26ae228f6f23a8e96",
+ "markers": [],
+ "generated": {},
+ "read_beside": {},
+ "not_regenerated": [],
+ "items": [
+  {
+   "id": "9aca7d660e8ce080",
+   "kind": "conflict",
+   "stem": "2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed",
+   "path": "src-tauri/src/commands/new_project_templates/react-ui-bridge/package.json.tmpl",
+   "commit": "db73d9fadfa547d3beeac86ce7c72874f26aa811",
+   "state": "accepted",
+   "test": "src-tauri/src/commands/new_project_templates/tests.rs::template_tool_and_kit_peer_pins_agree (rule 1 for the kit, rule 2 for ui-bridge); tests.rs::template_ui_bridge_pins_are_not_below_the_runners_own for the lane side"
+  },
+  {
+   "id": "63e4782b27fb2bf6",
+   "kind": "outside",
+   "stem": "2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed",
+   "path": "design/kit/package-lock.json",
+   "commit": "f8409e749f50f4d8ddb0a9cb7c1d35fec94fb566",
+   "state": "accepted",
+   "test": "src-tauri/src/commands/new_project_templates/tests.rs::template_tool_and_kit_peer_pins_agree (rule 3, stale lock)"
+  },
+  {
+   "id": "f18e2a719d19c374",
+   "kind": "outside",
+   "stem": "2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed",
+   "path": "design/kit/package-lock.json",
+   "commit": "f8409e749f50f4d8ddb0a9cb7c1d35fec94fb566",
+   "state": "accepted",
+   "test": ".github/workflows/ci.yml job design-guide, step 'Install design-kit': npm ci refuses a locked 0.91.0 against the 0.94.0 pin (seen in a dry run)"
+  },
+  {
+   "id": "500dac460aab6e2c",
+   "kind": "outside",
+   "stem": "2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed",
+   "path": "design/kit/package-lock.json",
+   "commit": "f8409e749f50f4d8ddb0a9cb7c1d35fec94fb566",
+   "state": "accepted",
+   "test": "none: npm ci accepts the old range here too (tried in a dry run) and no Rust rule reads this entry; I compared it with the registry's peerDependencies of ui-bridge 0.94.0"
+  },
+  {
+   "id": "55aa583dfec6ca6c",
+   "kind": "outside",
+   "stem": "2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed",
+   "path": "design/kit/package-lock.json",
+   "commit": "f8409e749f50f4d8ddb0a9cb7c1d35fec94fb566",
+   "state": "accepted",
+   "test": ".github/workflows/ci.yml job design-guide, step 'Install design-kit': npm ci refuses a locked 0.7.0 against the 0.9.2 pin (seen in a dry run)"
+  },
+  {
+   "id": "d6b643f6c27f9925",
+   "kind": "outside",
+   "stem": "2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed",
+   "path": "design/kit/package-lock.json",
+   "commit": "f8409e749f50f4d8ddb0a9cb7c1d35fec94fb566",
+   "state": "accepted",
+   "test": "none: npm ci accepts the lock with the old dependency line too (tried in a dry run) and no Rust rule reads it; I compared it with the registry's dependencies of headless 0.9.2"
+  },
+  {
+   "id": "e7617e5365e614e5",
+   "kind": "outside",
+   "stem": "2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed",
+   "path": "design/kit/package-lock.json",
+   "commit": "f8409e749f50f4d8ddb0a9cb7c1d35fec94fb566",
+   "state": "accepted",
+   "test": "none: npm ci accepts the lock without the line too (tried in a dry run) and nothing in the repo runs that command from design/kit; I compared it with the registry's bin of headless 0.9.2"
+  },
+  {
+   "id": "ba731645ba84b56a",
+   "kind": "outside",
+   "stem": "2026-11-07-an-sdk-contract-never-counts-a-skipped-check-as-passed",
+   "path": "design/kit/package.json",
+   "commit": "f8409e749f50f4d8ddb0a9cb7c1d35fec94fb566",
+   "state": "accepted",
+   "test": "src-tauri/src/commands/new_project_templates/tests.rs::template_tool_and_kit_peer_pins_agree (rule 2, ui-bridge pins)"
+  }
+ ]
+}
