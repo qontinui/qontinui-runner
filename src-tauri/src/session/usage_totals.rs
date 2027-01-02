@@ -463,6 +463,8 @@ fn read_usage_range(path: &Path, from: u64, to: Option<u64>) -> std::io::Result<
             obs.push(o);
         }
     }
+    #[cfg(test)]
+    test_reads::note(path, pos - from);
     Ok(RangeRead {
         path: path.to_path_buf(),
         end: pos,
@@ -909,6 +911,66 @@ pub fn usage_totals_payload(
         "claude_code_session_id": claude_session_id,
         "models": models,
     })
+}
+
+/// What the history reads of one test directory cost, and how long each takes.
+/// Keyed by directory, because the tests of this process run side by side.
+#[cfg(test)]
+pub(crate) mod test_reads {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct Watched {
+        delay: Duration,
+        bytes: HashMap<PathBuf, u64>,
+    }
+
+    static WATCHED: Mutex<Option<HashMap<PathBuf, Watched>>> = Mutex::new(None);
+
+    fn with<T>(f: impl FnOnce(&mut HashMap<PathBuf, Watched>) -> T) -> T {
+        let mut guard = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+        f(guard.get_or_insert_with(HashMap::new))
+    }
+
+    /// Counts the reads below `dir` until dropped.
+    pub(crate) struct Reads(PathBuf);
+
+    /// Count every history read below `dir`, and make each last at least
+    /// `delay`, so that two which may overlap do.
+    pub(crate) fn slow_down(dir: &Path, delay: Duration) -> Reads {
+        let watched = Watched {
+            delay,
+            ..Watched::default()
+        };
+        with(|w| w.insert(dir.to_path_buf(), watched));
+        Reads(dir.to_path_buf())
+    }
+
+    impl Reads {
+        pub(crate) fn bytes_of(&self, path: &Path) -> u64 {
+            with(|w| w[&self.0].bytes.get(path).copied().unwrap_or(0))
+        }
+    }
+
+    impl Drop for Reads {
+        fn drop(&mut self) {
+            with(|w| w.remove(&self.0));
+        }
+    }
+
+    pub(super) fn note(path: &Path, bytes: u64) {
+        let delay = with(|w| {
+            let (_, watched) = w.iter_mut().find(|(dir, _)| path.starts_with(dir))?;
+            *watched.bytes.entry(path.to_path_buf()).or_insert(0) += bytes;
+            Some(watched.delay)
+        });
+        if let Some(delay) = delay {
+            std::thread::sleep(delay);
+        }
+    }
 }
 
 #[cfg(test)]

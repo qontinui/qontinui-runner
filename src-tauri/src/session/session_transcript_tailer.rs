@@ -848,6 +848,27 @@ impl SessionTranscriptTailer {
             .try_observe(session_key, path, file_start, appended)
     }
 
+    /// The totals counted for a session so far.
+    #[cfg(test)]
+    pub(crate) fn usage_models(
+        &self,
+        claude_session_id: &str,
+    ) -> Vec<super::usage_totals::ModelUsageTotals> {
+        self.usage
+            .snapshot(claude_session_id)
+            .map(|d| d.models)
+            .unwrap_or_default()
+    }
+
+    /// The turns counted for a session so far, over all its models.
+    #[cfg(test)]
+    pub(crate) fn usage_turns(&self, claude_session_id: &str) -> i64 {
+        self.usage_models(claude_session_id)
+            .iter()
+            .map(|m| m.turn_count)
+            .sum()
+    }
+
     /// Queue a `usage_totals` row for every BOUND session whose totals changed
     /// since its last row, then forget sessions idle past [`USAGE_IDLE_EVICT`].
     ///

@@ -522,6 +522,97 @@ static STALL_WARNED: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 /// and no more often than this.
 const TRANSCRIPT_PROBE_INTERVAL_MS: i64 = 30_000;
 
+/// One agent's turn-ending searches: which session was looked at, whether a
+/// look is owed because the agent was busy since the last one, whether the first
+/// look of this idle spell came too early, when the last one started, and whether
+/// it still runs.
+#[derive(Debug, Default)]
+struct TurnEndingSearch {
+    session: String,
+    looked_since_busy: bool,
+    look_again: bool,
+    started_ms: i64,
+    running: bool,
+}
+
+/// `agent_id -> ` its [`TurnEndingSearch`].
+static TURN_ENDING_SEARCHES: Mutex<Option<HashMap<String, TurnEndingSearch>>> = Mutex::new(None);
+
+/// How often an agent that STAYS idle is searched again. A turn shorter than the
+/// tick shows no busy tick, so its ending is found here.
+const TURN_ENDING_SEARCH_INTERVAL_MS: i64 = 60_000;
+
+fn with_turn_ending_search<T>(agent_id: &str, f: impl FnOnce(&mut TurnEndingSearch) -> T) -> T {
+    let mut guard = TURN_ENDING_SEARCHES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let searches = guard.get_or_insert_with(HashMap::new);
+    f(searches.entry(agent_id.to_string()).or_default())
+}
+
+/// Run `search` for an idle agent on a blocking thread, when one is due: once
+/// when the agent becomes idle (or its session is a new one), then at most once
+/// per [`TURN_ENDING_SEARCH_INTERVAL_MS`], and never while the last one still
+/// runs. Called on EVERY tick, because a busy tick is what makes the next idle
+/// one due.
+///
+/// `search` returns whether it found the ending. The prompt can be back before
+/// the turn's last record is in the transcript, so the first look of an idle spell
+/// that finds nothing is repeated, once, on the next idle tick.
+///
+/// `search` sweeps the project folders of every Claude account on the box. On a
+/// busy disk that outlasts a tick, and a search started on each idle tick would
+/// pile up.
+fn search_turn_ending_when_due(
+    agent_id: &str,
+    claude_session_id: &str,
+    idle: bool,
+    now_ms: i64,
+    search: impl FnOnce() -> bool + Send + 'static,
+) {
+    // `Some(first)`: a search is due, and whether it is the spell's first.
+    let due = with_turn_ending_search(agent_id, |s| {
+        if s.session != claude_session_id {
+            s.session = claude_session_id.to_string();
+            s.looked_since_busy = false;
+        }
+        if !idle {
+            s.looked_since_busy = false;
+            return None;
+        }
+        // A wall clock set back reads as due, never as "not for hours".
+        let waited =
+            now_ms < s.started_ms || now_ms - s.started_ms >= TURN_ENDING_SEARCH_INTERVAL_MS;
+        if s.running || (s.looked_since_busy && !waited && !s.look_again) {
+            return None;
+        }
+        let first = !s.looked_since_busy;
+        s.looked_since_busy = true;
+        s.look_again = false;
+        s.started_ms = now_ms;
+        s.running = true;
+        Some(first)
+    });
+    let Some(first) = due else {
+        return;
+    };
+    /// Ends the search's turn however the search ends.
+    struct Running(String);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            with_turn_ending_search(&self.0, |s| s.running = false);
+        }
+    }
+    let running = Running(agent_id.to_string());
+    spawn_blocking_tracked(move || {
+        let this = running;
+        let found = search();
+        // Before `this` is dropped, so the next tick sees both. A busy
+        // tick or a new session meanwhile makes a first look due by itself.
+        with_turn_ending_search(&this.0, |s| s.look_again = first && !found);
+    });
+}
+
 /// Registry file path, port-namespaced like the session lifecycle store so a
 /// temp/secondary runner (9877+) never adopts — or double-spawns — the
 /// primary's agents.
@@ -1121,31 +1212,34 @@ async fn supervise_one(
     // Note this reads the TRANSCRIPT, not the grid `idle` was computed from —
     // the grid's normalizer collapses newlines, so the "last non-empty
     // paragraph" rule cannot be evaluated against it. See `turn_ending_shadow`.
-    if idle {
-        if let Some(csid) = rec.runtime.claude_session_id.as_deref() {
-            let agent_id = rec.def.id.clone();
-            let journal_path = rec.def.journal_path.clone();
-            let csid = csid.to_string();
-            // Off the tick's critical path: the read touches disk and sweeps
-            // every Claude config dir on the box, and shadow mode must never
-            // slow or perturb the loop it observes.
-            // Returns None when this tick saw the SAME ending already
-            // journalled — the common case at a 5s tick.
-            spawn_blocking_tracked(move || {
-                if let Some(ending) = crate::turn_ending_shadow::observe_turn_ending(
-                    &agent_id,
-                    &journal_path,
-                    &csid,
-                    now_ms,
-                ) {
-                    debug!(
-                        agent = %agent_id,
-                        ending = %ending.kind_label(),
-                        "looping_agent_supervisor: turn ending recorded (SHADOW MODE)"
-                    );
-                }
-            });
-        }
+    if let Some(csid) = rec.runtime.claude_session_id.as_deref() {
+        let agent_id = rec.def.id.clone();
+        let journal_path = rec.def.journal_path.clone();
+        let session = csid.to_string();
+        // Returns None when this tick saw the SAME ending already journalled —
+        // the common case once the agent sits at its prompt.
+        search_turn_ending_when_due(&rec.def.id, csid, idle, now_ms, move || {
+            let ending = crate::turn_ending_shadow::observe_turn_ending(
+                &agent_id,
+                &journal_path,
+                &session,
+                now_ms,
+            );
+            if let Some(ending) = ending.as_ref() {
+                debug!(
+                    agent = %agent_id,
+                    ending = %ending.kind_label(),
+                    "looping_agent_supervisor: turn ending recorded (SHADOW MODE)"
+                );
+            }
+            // No transcript, no readable ending, or still the previous turn's.
+            !matches!(
+                ending,
+                None | Some(
+                    qontinui_runner_lib::looping_agent::turn_ending::TurnEnding::Unknown { .. }
+                )
+            )
+        });
     }
 
     let input = TickInput {
@@ -4096,5 +4190,136 @@ mod slot_holder_status_tests {
             v.get("slotHolder").is_none(),
             "no observed holder must omit the key, not serialize null"
         );
+    }
+}
+
+#[cfg(test)]
+mod turn_ending_search_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    const TICK_MS: i64 = 5_000;
+    const T0: i64 = 1_800_000_000_000;
+
+    /// One agent's ticks, with a search that counts itself and then waits for a
+    /// word from the test. Each test has its own agent: the memo is global.
+    struct Agent {
+        id: String,
+        started: Arc<AtomicUsize>,
+    }
+
+    impl Agent {
+        fn new() -> Self {
+            Agent {
+                id: format!("turn-ending-{}", uuid::Uuid::new_v4()),
+                started: Arc::default(),
+            }
+        }
+
+        fn tick(&self, session: &str, idle: bool, at_ms: i64) -> mpsc::Sender<bool> {
+            let (finish, wait) = mpsc::channel();
+            let started = self.started.clone();
+            search_turn_ending_when_due(&self.id, session, idle, at_ms, move || {
+                started.fetch_add(1, Ordering::SeqCst);
+                // A search whose sender is gone found its ending.
+                wait.recv().unwrap_or(true)
+            });
+            finish
+        }
+
+        /// A tick whose search, if it starts one, ends at once.
+        async fn quick_tick(&self, session: &str, idle: bool, at_ms: i64) {
+            drop(self.tick(session, idle, at_ms));
+            self.ended().await;
+        }
+
+        /// The same with a search that finds no ending.
+        async fn vain_tick(&self, session: &str, idle: bool, at_ms: i64) {
+            let _ = self.tick(session, idle, at_ms).send(false);
+            self.ended().await;
+        }
+
+        async fn ended(&self) {
+            for _ in 0..3000 {
+                if !with_turn_ending_search(&self.id, |s| s.running) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the search never ended");
+        }
+
+        fn searches(&self) -> usize {
+            self.started.load(Ordering::SeqCst)
+        }
+    }
+
+    /// Fault: a search on every idle tick, as before.
+    #[tokio::test]
+    async fn a_search_that_outlasts_the_tick_is_not_started_twice() {
+        let agent = Agent::new();
+        let finish = agent.tick("s", true, T0);
+        // Ticks for well over a minute, a turn in between, and a new session:
+        // each makes a search due, and the first one still runs.
+        let mut others = Vec::new();
+        for n in 1..=20 {
+            others.push(agent.tick("s", n != 10, T0 + n * TICK_MS));
+        }
+        others.push(agent.tick("s2", true, T0 + 21 * TICK_MS));
+        drop(others);
+        drop(finish);
+        agent.ended().await;
+        assert_eq!(agent.searches(), 1, "one search ran while it was slow");
+        // What came due meanwhile is not lost.
+        agent.quick_tick("s2", true, T0 + 22 * TICK_MS).await;
+        assert_eq!(agent.searches(), 2);
+    }
+
+    /// Fault: no interval, or an interval that also delays a new turn's ending.
+    #[tokio::test]
+    async fn an_idle_agent_is_searched_at_once_and_then_once_a_minute() {
+        let agent = Agent::new();
+        agent.quick_tick("s", false, T0).await;
+        assert_eq!(agent.searches(), 0, "a busy agent has no turn ending");
+        for n in 1..=12 {
+            agent.quick_tick("s", true, T0 + n * TICK_MS).await;
+        }
+        assert_eq!(agent.searches(), 1, "55 s of idle ticks");
+        agent.quick_tick("s", true, T0 + 13 * TICK_MS).await;
+        assert_eq!(agent.searches(), 2, "a minute after the first");
+
+        agent.quick_tick("s", false, T0 + 14 * TICK_MS).await;
+        agent.quick_tick("s", true, T0 + 15 * TICK_MS).await;
+        assert_eq!(agent.searches(), 3, "the next turn ended");
+        agent.quick_tick("s2", true, T0 + 16 * TICK_MS).await;
+        assert_eq!(agent.searches(), 4, "another session");
+        agent.quick_tick("s2", true, T0 - TICK_MS).await;
+        assert_eq!(agent.searches(), 5, "the clock was set back");
+    }
+
+    /// The turn's last record reaches the transcript after the prompt is back.
+    /// Faults: no second look, which finds the ending a minute late; a look on
+    /// every tick until something is found.
+    #[tokio::test]
+    async fn a_first_look_that_finds_nothing_is_repeated_once() {
+        let agent = Agent::new();
+        agent.vain_tick("s", true, T0).await;
+        agent.vain_tick("s", true, T0 + TICK_MS).await;
+        assert_eq!(agent.searches(), 2, "the next tick looks again");
+        for n in 2..=12 {
+            agent.vain_tick("s", true, T0 + n * TICK_MS).await;
+        }
+        assert_eq!(agent.searches(), 2, "once, not on every tick");
+        // The minute's own look finds nothing in the usual case, and asks for no
+        // second one.
+        agent.vain_tick("s", true, T0 + 13 * TICK_MS).await;
+        agent.vain_tick("s", true, T0 + 14 * TICK_MS).await;
+        assert_eq!(agent.searches(), 3);
+        // The next turn has its own second look.
+        agent.vain_tick("s", false, T0 + 15 * TICK_MS).await;
+        agent.vain_tick("s", true, T0 + 16 * TICK_MS).await;
+        agent.vain_tick("s", true, T0 + 17 * TICK_MS).await;
+        assert_eq!(agent.searches(), 5);
     }
 }

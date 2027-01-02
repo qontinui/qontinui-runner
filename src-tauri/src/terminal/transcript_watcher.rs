@@ -28,13 +28,13 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use once_cell::sync::OnceCell;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader};
-use tokio::sync::{mpsc, Mutex as TokioMutex, Notify};
+use tokio::sync::{mpsc, Mutex as TokioMutex, Notify, Semaphore};
 use tracing::{debug, info, warn};
 
 use super::transcript::{
@@ -1805,6 +1805,10 @@ async fn settle_batch(
 /// `admit_sidechain` under the sidechain's own key. Its own function so the
 /// per-batch handoff `tail_session` performs can be driven by a test without
 /// the `AppHandle` / `PgDb` the rest of the loop needs.
+///
+/// The batch's token usage is counted at the very end, and a read it needs is not
+/// waited for ([`count_usage`]): neither this batch's heartbeat and emit nor those
+/// of the next ones may wait for a long read.
 async fn hand_batch_to_tailer(
     t: &Arc<SessionTranscriptTailer>,
     session_id: &str,
@@ -1814,34 +1818,33 @@ async fn hand_batch_to_tailer(
     bytes: &str,
     truncated: bool,
 ) {
+    hand_batch_reading_through(
+        &HISTORY_READS,
+        t,
+        session_id,
+        path,
+        sidechain,
+        file_start,
+        bytes,
+        truncated,
+    )
+    .await;
+}
+
+/// [`hand_batch_to_tailer`] with the [`HistoryReads`] given, so a test can hold
+/// the permits without holding up every other test of the process.
+#[allow(clippy::too_many_arguments)]
+async fn hand_batch_reading_through(
+    history: &'static HistoryReads,
+    t: &Arc<SessionTranscriptTailer>,
+    session_id: &str,
+    path: &Path,
+    sidechain: Option<&SidechainTail>,
+    file_start: u64,
+    bytes: &str,
+    truncated: bool,
+) {
     use crate::session::session_transcript_tailer::Admit;
-    // Token usage (plan `2026-10-09-kpi-telemetry-and-dashboards`
-    // Phase 1) — counted for every tailed session, bound or not,
-    // BEFORE the transcript gates below: binding and consent decide
-    // what is SHIPPED, at flush time, not what is counted. Same
-    // two-step: the steady state applies inline; a first sighting or
-    // a gap (which reads the file's history) goes to a blocking
-    // thread and is awaited, so this tail's batches stay ordered.
-    // Sidechains too: `usage_totals::transcript_owner` maps a
-    // `<sid>/subagents/agent-*.jsonl` key back to its parent session, so a
-    // subagent's usage lands in the parent's totals and never under its stem.
-    if !t.try_observe_usage(session_id, path, file_start, bytes) {
-        let (t, sid, p, b) = (
-            t.clone(),
-            session_id.to_string(),
-            path.to_path_buf(),
-            bytes.to_string(),
-        );
-        if let Err(e) =
-            spawn_blocking_tracked(move || t.observe_usage(&sid, &p, file_start, &b)).await
-        {
-            warn!(
-                "transcript_watcher: usage read for {} failed to run: {} (the usage \
-                 cursor is unchanged; the next batch retries)",
-                session_id, e
-            );
-        }
-    }
     let verdict = match sidechain {
         None => {
             // An append found the session unbound (coord was unreachable at
@@ -1908,6 +1911,203 @@ async fn hand_batch_to_tailer(
                 "transcript_watcher: deferred transcript emit for {} failed to run: {} \
                  (the file mark is unchanged; the next batch or a bind carries it)",
                 session_id, e
+            );
+        }
+    }
+    // Last: nothing above may wait for it.
+    count_usage(t, history, session_id, path, file_start, bytes);
+}
+
+/// How many usage-history reads run at once in the whole runner. After a
+/// restart the first write of every session asks for one. Not 1: a session with
+/// a long history would hold up the totals of all others.
+const HISTORY_READERS: usize = 4;
+
+/// The batches whose usage cannot be counted without reading history.
+struct HistoryReads {
+    permits: Semaphore,
+    /// Per session with such a batch: the batches that wait. An entry means one
+    /// [`read_history`] task runs for it, and that task removes it. A session's
+    /// main transcript and its subagents' are separate tails, and the first batch
+    /// of any of them reads the history of ALL: two tasks would read it side by
+    /// side.
+    sessions: std::sync::Mutex<BTreeMap<String, Vec<UncountedBatch>>>,
+}
+
+struct UncountedBatch {
+    session_id: String,
+    path: PathBuf,
+    file_start: u64,
+    bytes: String,
+}
+
+static HISTORY_READS: HistoryReads = HistoryReads::new();
+
+impl HistoryReads {
+    const fn new() -> Self {
+        Self {
+            permits: Semaphore::const_new(HISTORY_READERS),
+            sessions: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn sessions(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Vec<UncountedBatch>>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Let `batch` wait; `true` when the caller has to start the session's
+    /// [`read_history`].
+    ///
+    /// A batch that follows one of its file that still waits takes its place: the
+    /// read covers everything between the usage cursor and the batch, and the
+    /// older bytes are in the file. So a session keeps one batch per file in
+    /// memory however long it waits. A batch that starts BEFORE the waiting one
+    /// (the file was rewritten) replaces nothing.
+    ///
+    /// One exception is accepted: a file that was rewritten AND grew past the
+    /// waiting batch before the read. The new batch starts higher, so it takes the
+    /// place of a batch of the old content. That batch's usage is then not
+    /// counted: its bytes are in no file any more, and the read finds the new ones.
+    fn park(&self, owner: &str, batch: UncountedBatch) -> bool {
+        let mut sessions = self.sessions();
+        let Some(waiting) = sessions.get_mut(owner) else {
+            sessions.insert(owner.to_string(), vec![batch]);
+            return true;
+        };
+        Self::line_up(waiting, batch);
+        false
+    }
+
+    fn line_up(waiting: &mut Vec<UncountedBatch>, batch: UncountedBatch) {
+        let follows = |older: &UncountedBatch| {
+            older.path == batch.path && older.file_start <= batch.file_start
+        };
+        match waiting.iter().rposition(follows) {
+            Some(at) => waiting[at] = batch,
+            None => waiting.push(batch),
+        }
+    }
+
+    /// Count what needs no read any more: what `count` answers `true` for.
+    /// `true`: a batch is left. `false`: the session's entry is gone, in the same
+    /// step, so no later batch is missed.
+    ///
+    /// `count` parses, so it runs without the lock that every session shares. A
+    /// batch it panics on is given up, not the session: the usage cursor is
+    /// unchanged, and the next batch reads what is missing.
+    fn count_what_needs_no_read(
+        &self,
+        owner: &str,
+        count: impl Fn(&UncountedBatch) -> bool,
+    ) -> bool {
+        loop {
+            // The entry stays, so a batch that comes meanwhile starts no second task.
+            let Some(mut left) = self.sessions().get_mut(owner).map(std::mem::take) else {
+                return false;
+            };
+            left.retain(|b| {
+                let counted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| count(b)));
+                if counted.is_err() {
+                    warn!(
+                        "transcript_watcher: usage count for {} panicked on a batch (the usage \
+                         cursor is unchanged; the next batch retries)",
+                        owner
+                    );
+                }
+                matches!(counted, Ok(false))
+            });
+            let mut sessions = self.sessions();
+            let waiting = sessions.entry(owner.to_string()).or_default();
+            let came = std::mem::replace(waiting, left);
+            if came.is_empty() {
+                let left = !waiting.is_empty();
+                if !left {
+                    sessions.remove(owner);
+                }
+                return left;
+            }
+            for batch in came {
+                Self::line_up(waiting, batch);
+            }
+        }
+    }
+
+    /// The oldest waiting batch. The entry stays: its task still runs.
+    fn take(&self, owner: &str) -> Option<UncountedBatch> {
+        let mut sessions = self.sessions();
+        let waiting = sessions.get_mut(owner)?;
+        (!waiting.is_empty()).then(|| waiting.remove(0))
+    }
+}
+
+/// Count one batch's token usage (plan `2026-10-09-kpi-telemetry-and-dashboards`
+/// Phase 1) — for every tailed session, bound or not: binding and consent
+/// decide what is SHIPPED, at flush time, not what is counted.
+///
+/// The steady state applies inline. A first sighting or a gap needs the file's
+/// history: that batch is handed to the session's [`read_history`] and NOT
+/// awaited. With many sessions waiting for the few permits, a tail that waited
+/// for its own read would send its next heartbeat several reads late. Sidechains
+/// too: `usage_totals::transcript_owner` maps a `<sid>/subagents/agent-*.jsonl`
+/// key back to its parent session, so a subagent's usage lands in the parent's
+/// totals and never under its stem.
+///
+/// What a session that closes meanwhile loses is what it lost when the tail
+/// waited: the close never waited for the tail, so the totals it ships are those
+/// counted by then.
+fn count_usage(
+    t: &Arc<SessionTranscriptTailer>,
+    history: &'static HistoryReads,
+    session_id: &str,
+    path: &Path,
+    file_start: u64,
+    bytes: &str,
+) {
+    if t.try_observe_usage(session_id, path, file_start, bytes) {
+        return;
+    }
+    let (owner, _) = crate::session::usage_totals::transcript_owner(session_id, path);
+    let batch = UncountedBatch {
+        session_id: session_id.to_string(),
+        path: path.to_path_buf(),
+        file_start,
+        bytes: bytes.to_string(),
+    };
+    if history.park(&owner, batch) {
+        tokio::spawn(read_history(t.clone(), history, owner));
+    }
+}
+
+/// Count the waiting batches of one session until none is left, each read of its
+/// history under one of the [`HISTORY_READERS`] permits.
+async fn read_history(
+    t: Arc<SessionTranscriptTailer>,
+    history: &'static HistoryReads,
+    owner: String,
+) {
+    // Asked before each permit: one read covers the history of every file of the
+    // session, and a batch with nothing left to read waits for nobody.
+    while history.count_what_needs_no_read(&owner, |b| {
+        t.try_observe_usage(&b.session_id, &b.path, b.file_start, &b.bytes)
+    }) {
+        // The semaphore is never closed, so this is always a permit.
+        let permit = history.permits.acquire().await;
+        // Only now: the newest batch may have arrived during the wait.
+        let Some(b) = history.take(&owner) else {
+            continue;
+        };
+        let t = t.clone();
+        let read = spawn_blocking_tracked(move || {
+            let _held = permit;
+            t.observe_usage(&b.session_id, &b.path, b.file_start, &b.bytes);
+        });
+        if let Err(e) = read.await {
+            warn!(
+                "transcript_watcher: usage read for {} failed to run: {} (the usage \
+                 cursor is unchanged; the next batch retries)",
+                owner, e
             );
         }
     }
@@ -2627,6 +2827,327 @@ mod tests {
         );
         assert_eq!(fx.tailer.coverage().sidechain_heartbeats, 0);
         assert!(sidechain.is_some_and(|sc| sc.owner_is_workflow));
+    }
+
+    // ── Usage history is read once, last, and a few sessions at a time (plan
+    // `2027-01-02-the-runner-keeps-its-window-and-its-clean-up-on-a-busy-machine`
+    // Phase 5). One test thread each: the ambient and egress pins are per thread,
+    // and a spawned batch must see them.
+
+    /// A turn that spent tokens, as one transcript line. `id` keeps turns apart.
+    fn usage_line(id: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","uuid":"{id}","timestamp":"2027-01-02T00:00:00Z","requestId":"r-{id}","message":{{"id":"m-{id}","role":"assistant","model":"claude-x","content":[{{"type":"text","text":"t"}}],"usage":{{"input_tokens":10,"output_tokens":5}}}}}}"#
+        ) + "\n"
+    }
+
+    fn history() -> &'static HistoryReads {
+        Box::leak(Box::new(HistoryReads::new()))
+    }
+
+    /// One batch as a tail hands it over: `line` was appended to `path` after
+    /// its first `start` bytes.
+    struct Batch {
+        tailer: Arc<SessionTranscriptTailer>,
+        path: PathBuf,
+        start: u64,
+        line: String,
+    }
+
+    impl Batch {
+        fn append(fx: &SidechainFixture, path: &Path, line: String) -> Self {
+            let start = std::fs::metadata(path).unwrap().len();
+            append(path, &line);
+            Batch {
+                tailer: fx.tailer.clone(),
+                path: path.to_path_buf(),
+                start,
+                line,
+            }
+        }
+
+        async fn hand(self, history: &'static HistoryReads) {
+            let key = tail_key_for_event_path(&self.path).expect("dispatcher key");
+            let sidechain = SidechainTail::resolve(&self.path);
+            hand_batch_reading_through(
+                history,
+                &self.tailer,
+                &key,
+                &self.path,
+                sidechain.as_ref(),
+                self.start,
+                &self.line,
+                false,
+            )
+            .await;
+        }
+    }
+
+    /// Every batch handed over so far is counted.
+    async fn all_counted(history: &HistoryReads) {
+        assert!(
+            eventually(|| history.sessions().is_empty()).await,
+            "a batch still waits to be counted"
+        );
+    }
+
+    /// Wait until `done` holds; `false` after 30 s.
+    async fn eventually(mut done: impl FnMut() -> bool) -> bool {
+        for _ in 0..3000 {
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    const SOON: Duration = Duration::from_secs(30);
+
+    /// A parent with one turn in its own history and one in its subagent's.
+    fn fixture_with_history() -> SidechainFixture {
+        let fx = sidechain_fixture("");
+        append(&fx.parent_path, &usage_line("old-main"));
+        append(&fx.sidechain, &usage_line("old-sub"));
+        fx
+    }
+
+    /// After a restart a session's main transcript and its subagent's write at
+    /// the same moment, and each first batch needs the history of both files.
+    /// Each byte is read once. Fault: one reader per tail instead of per session,
+    /// which lets both read at once (reads in the fixture's directory are slowed,
+    /// so they overlap).
+    #[tokio::test]
+    async fn two_first_batches_of_one_session_read_its_history_once() {
+        let _ambient = crate::test_env::isolated_ambient();
+        let fx = fixture_with_history();
+        let dir = fx.parent_path.parent().unwrap().to_path_buf();
+        let reads =
+            crate::session::usage_totals::test_reads::slow_down(&dir, Duration::from_millis(300));
+        let main = Batch::append(&fx, &fx.parent_path, usage_line("new-main"));
+        let sub = Batch::append(&fx, &fx.sidechain, usage_line("new-sub"));
+        let history = history();
+        main.hand(history).await;
+        sub.hand(history).await;
+        all_counted(history).await;
+
+        for path in [&fx.parent_path, &fx.sidechain] {
+            let len = std::fs::metadata(path).unwrap().len();
+            let read = reads.bytes_of(path);
+            assert!(
+                (1..=len).contains(&read),
+                "{} has {len} bytes, {read} were read",
+                path.display()
+            );
+        }
+        assert_eq!(fx.tailer.usage_turns(&fx.parent), 4, "every turn, once");
+    }
+
+    /// A batch that arrives during its session's read has nothing left to read
+    /// afterwards, and waits for no permit. Fault: that not asked before the
+    /// permit, which queues it behind the reads of other sessions.
+    #[tokio::test]
+    async fn a_batch_whose_session_was_read_meanwhile_needs_no_permit() {
+        let _ambient = crate::test_env::isolated_ambient();
+        let fx = fixture_with_history();
+        let dir = fx.parent_path.parent().unwrap().to_path_buf();
+        let _slow =
+            crate::session::usage_totals::test_reads::slow_down(&dir, Duration::from_millis(300));
+        let history = history();
+        let _others = history
+            .permits
+            .acquire_many(HISTORY_READERS as u32 - 1)
+            .await
+            .unwrap();
+        let first = Batch::append(&fx, &fx.parent_path, usage_line("new-main"));
+        first.hand(history).await;
+        assert!(
+            eventually(|| history.permits.available_permits() == 0).await,
+            "the first batch's read took the last permit"
+        );
+        let second = Batch::append(&fx, &fx.parent_path, usage_line("newer-main"));
+        second.hand(history).await;
+        // Queued before the session asks for anything more, and then kept.
+        let _last = history.permits.acquire().await.unwrap();
+        all_counted(history).await;
+        assert_eq!(fx.tailer.usage_turns(&fx.parent), 4);
+    }
+
+    fn uncounted(path: &str) -> UncountedBatch {
+        UncountedBatch {
+            session_id: "s".to_string(),
+            path: PathBuf::from(path),
+            file_start: 0,
+            bytes: String::new(),
+        }
+    }
+
+    /// Counting a batch parses it, and the other sessions' tails must not wait for
+    /// that. Fault: the parse under the lock that all sessions share.
+    #[test]
+    fn a_batch_is_counted_without_the_lock_all_sessions_share() {
+        let history = history();
+        assert!(history.park("s", uncounted("a")));
+        let first = std::cell::Cell::new(true);
+        let left = history.count_what_needs_no_read("s", |_| {
+            assert!(history.sessions.try_lock().is_ok(), "the lock is held");
+            // Comes meanwhile; the running task has to see it.
+            if first.take() {
+                assert!(history.park("another", uncounted("b")));
+                assert!(!history.park("s", uncounted("c")));
+            }
+            true
+        });
+        assert!(!left);
+        let waiting: Vec<_> = history.sessions().keys().cloned().collect();
+        assert_eq!(waiting, ["another"]);
+    }
+
+    /// A panic in one batch's count ends neither the session's counting nor its
+    /// other batches. Fault: a panic that ends the task and leaves the entry, so
+    /// that no later batch starts another.
+    #[test]
+    fn a_batch_that_panics_does_not_end_its_sessions_count() {
+        let history = history();
+        history.park("s", uncounted("bad"));
+        history.park("s", uncounted("good"));
+        let counted = std::cell::RefCell::new(Vec::new());
+        let left = history.count_what_needs_no_read("s", |b| {
+            assert!(b.path != Path::new("bad"), "a batch that panics (test)");
+            counted.borrow_mut().push(b.path.clone());
+            true
+        });
+        assert!(!left);
+        assert_eq!(*counted.borrow(), [PathBuf::from("good")]);
+        assert!(history.park("s", uncounted("next")), "a new task starts");
+    }
+
+    /// The first heartbeat after a restart does not wait for the history.
+    /// Fault: the usage block ahead of the bind and the heartbeat, and awaited,
+    /// as before.
+    #[tokio::test]
+    async fn the_first_heartbeat_is_sent_before_the_history_is_read() {
+        use crate::egress::test_support::pin;
+        use crate::egress::{Flow, Level};
+        let _ambient = crate::test_env::isolated_ambient();
+        let _sync_on = pin(Flow::TranscriptSync, Level::On);
+        let fx = fixture_with_history();
+        let coord = registered(|| {
+            fx.registrar
+                .register_sniffed_session(&fx.parent, "Terminal 1", None)
+        });
+        let before = heartbeats(&fx, coord);
+        let history = history();
+        let held = history
+            .permits
+            .acquire_many(HISTORY_READERS as u32)
+            .await
+            .unwrap();
+        let batch = Batch::append(&fx, &fx.parent_path, usage_line("new-main")).hand(history);
+        assert!(
+            tokio::time::timeout(SOON, batch).await.is_ok(),
+            "the tail waits for the history read"
+        );
+        assert_eq!(heartbeats(&fx, coord), before + 1);
+        assert_eq!(admitted(&fx), 1, "the bytes went out");
+        assert_eq!(fx.tailer.usage_turns(&fx.parent), 0, "nothing is read yet");
+        drop(held);
+        all_counted(history).await;
+        assert_eq!(fx.tailer.usage_turns(&fx.parent), 3);
+    }
+
+    /// After a restart more sessions write than there are permits, and no read
+    /// ends. Every session's later batches still go out (their heartbeat in
+    /// production; here the un-throttled admission beside it), and once the reads
+    /// run each turn is counted, those of the batches that never got a read of
+    /// their own included. Fault: a tail that waits for its session's read.
+    #[tokio::test]
+    async fn later_batches_go_out_while_more_sessions_wait_than_there_are_permits() {
+        use crate::egress::test_support::pin;
+        use crate::egress::{Flow, Level};
+        let _ambient = crate::test_env::isolated_ambient();
+        let _sync_on = pin(Flow::TranscriptSync, Level::On);
+        let history = history();
+        let held = history
+            .permits
+            .acquire_many(HISTORY_READERS as u32)
+            .await
+            .unwrap();
+        let sessions: Vec<_> = (0..2 * HISTORY_READERS + 1)
+            .map(|_| fixture_with_history())
+            .collect();
+        for fx in &sessions {
+            registered(|| {
+                fx.registrar
+                    .register_sniffed_session(&fx.parent, "Terminal 1", None)
+            });
+            for id in ["new", "newer", "newest"] {
+                let batch = Batch::append(fx, &fx.parent_path, usage_line(id)).hand(history);
+                assert!(
+                    tokio::time::timeout(SOON, batch).await.is_ok(),
+                    "the session's tail waits for a read"
+                );
+            }
+            assert_eq!(admitted(fx), 3);
+            assert_eq!(fx.tailer.usage_turns(&fx.parent), 0, "nothing is read yet");
+            let waiting = history.sessions()[&fx.parent].len();
+            assert_eq!(waiting, 1, "only the newest batch is kept in memory");
+        }
+        drop(held);
+        all_counted(history).await;
+        for fx in &sessions {
+            // The two old turns, and the three new ones.
+            assert_eq!(fx.tailer.usage_turns(&fx.parent), 5);
+        }
+    }
+
+    /// A runner that starts late ends at the totals of one that read from the
+    /// start, whichever file it saw first. Fault: applying the batch without
+    /// its history when a read would have to wait.
+    #[tokio::test]
+    async fn a_restarted_runner_reaches_the_totals_of_one_that_read_all_along() {
+        let _ambient = crate::test_env::isolated_ambient();
+        for sub_first in [false, true] {
+            let all_along = sidechain_fixture("");
+            let late = sidechain_fixture("");
+            let history = history();
+            // Both see the same turns; `late` starts to tail after the old ones.
+            for id in ["a", "b", "c"] {
+                for (path, file) in [
+                    (&all_along.parent_path, "main"),
+                    (&all_along.sidechain, "sub"),
+                ] {
+                    let line = usage_line(&format!("{file}-{id}"));
+                    Batch::append(&all_along, path, line).hand(history).await;
+                    all_counted(history).await;
+                }
+                append(&late.parent_path, &usage_line(&format!("main-{id}")));
+                append(&late.sidechain, &usage_line(&format!("sub-{id}")));
+            }
+            let mut paths = [(&late.parent_path, "main"), (&late.sidechain, "sub")];
+            if sub_first {
+                paths.reverse();
+            }
+            for (path, file) in paths {
+                let line = usage_line(&format!("{file}-d"));
+                Batch::append(&late, path, line).hand(history).await;
+                all_counted(history).await;
+            }
+            for (path, file) in [
+                (&all_along.parent_path, "main"),
+                (&all_along.sidechain, "sub"),
+            ] {
+                let line = usage_line(&format!("{file}-d"));
+                Batch::append(&all_along, path, line).hand(history).await;
+                all_counted(history).await;
+            }
+            assert_eq!(all_along.tailer.usage_turns(&all_along.parent), 8);
+            assert_eq!(
+                late.tailer.usage_models(&late.parent),
+                all_along.tailer.usage_models(&all_along.parent),
+                "sub_first={sub_first}"
+            );
+        }
     }
 
     // ── Step 6 judges the file's head, not a restarted tail's first batch
