@@ -1,6 +1,5 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Info } from "lucide-react";
 import { StepIndicator } from "./StepIndicator";
 import { TierStep } from "./TierStep";
 import { WelcomeStep } from "./WelcomeStep";
@@ -9,6 +8,9 @@ import { ProcessStep } from "./ProcessStep";
 import { DevServicesStep } from "./DevServicesStep";
 import { AiProviderStep } from "./AiProviderStep";
 import { ClaudeConfigStep } from "./ClaudeConfigStep";
+import { SetupNotice } from "./SetupNotice";
+import { openSetupProject, PROJECTS_NOT_SAVED } from "./openSetupProject";
+import type { SetupProject as Project } from "./setupProject";
 
 export const SETUP_WIZARD_STEPS = [
   "Tier",
@@ -22,13 +24,6 @@ export const SETUP_WIZARD_STEPS = [
 
 /** Local alias so the (many) in-file references stay short. */
 const STEPS = SETUP_WIZARD_STEPS;
-
-interface Project {
-  path: string;
-  name: string;
-  type: string;
-  manifest: string;
-}
 
 interface ProcessConfig {
   id: string;
@@ -59,19 +54,21 @@ interface SetupWizardProps {
   currentStep: number;
   onStepChange: (step: number) => void;
   /**
-   * Marks setup complete (persists via `complete_setup`) and dismisses the
-   * wizard. Also lifted, for the same reason — it backs the component's
-   * `complete` action.
+   * The person finished the setup, and the first project they selected is open.
+   * The host marks setup complete, dismisses the wizard and shows the Terminal.
+   * `notice` says why no project was opened, or is `null`; the host shows it,
+   * because this component is gone by then.
    */
-  onComplete: () => void | Promise<void>;
+  onFinish: (notice: string | null) => void | Promise<void>;
 }
 
-export function SetupWizard({ currentStep, onStepChange, onComplete }: SetupWizardProps) {
+export function SetupWizard({ currentStep, onStepChange, onFinish }: SetupWizardProps) {
   const [, setWorkspacePath] = useState("");
   // Wizard-level, non-blocking advisory raised by a step (see the banner
   // below). Kept here so it survives the step transition that raised it.
   const [notice, setNotice] = useState<string | null>(null);
   const [selectedProjects, setSelectedProjects] = useState<Project[]>([]);
+  const [saveFailed, setSaveFailed] = useState(false);
   const [selectedProcessConfigs, setSelectedProcessConfigs] = useState<ProcessConfig[]>([]);
 
   const goNext = useCallback(() => {
@@ -82,6 +79,16 @@ export function SetupWizard({ currentStep, onStepChange, onComplete }: SetupWiza
     onStepChange(Math.max(currentStep - 1, 0));
   }, [currentStep, onStepChange]);
 
+  const handleProjectsSaved = useCallback(
+    (saved: boolean) => {
+      setSaveFailed(!saved);
+      if (!saved && selectedProjects.length > 0) setNotice(PROJECTS_NOT_SAVED);
+      // A notice about an earlier failed save is over once a save succeeds.
+      if (saved) setNotice((current) => (current === PROJECTS_NOT_SAVED ? null : current));
+    },
+    [selectedProjects],
+  );
+
   const handleAiProviderComplete = useCallback(
     (_aiConfig: { provider: string } | null) => {
       // AiProviderStep saves the provider internally; just advance
@@ -91,10 +98,15 @@ export function SetupWizard({ currentStep, onStepChange, onComplete }: SetupWiza
   );
 
   // Saves what only THIS component knows (the process configs the user picked)
-  // and then hands off to the lifted `onComplete`, which owns the
-  // `complete_setup` persist + dismissal. A failed config save must not block
-  // completion — the user can configure processes later.
+  // and opens the first selected project, then hands off to the lifted
+  // `onFinish`, which owns the `complete_setup` persist + dismissal. A failed
+  // config save must not block completion — the user can configure processes
+  // later. This is the only path that opens a project: the UI Bridge `complete`
+  // action bypasses this component.
+  const finishingRef = useRef(false);
   const finishSetup = useCallback(async () => {
+    if (finishingRef.current) return;
+    finishingRef.current = true;
     for (const config of selectedProcessConfigs) {
       try {
         await invoke("save_process_config", { config });
@@ -102,8 +114,8 @@ export function SetupWizard({ currentStep, onStepChange, onComplete }: SetupWiza
         console.error("Failed to save process config during setup:", err);
       }
     }
-    await onComplete();
-  }, [selectedProcessConfigs, onComplete]);
+    await onFinish(await openSetupProject(selectedProjects, saveFailed));
+  }, [selectedProcessConfigs, selectedProjects, saveFailed, onFinish]);
 
   // NOTE: the `setup-wizard` UI-Bridge component registration used to live
   // here. It has moved UP to `AppContent` (`src/App.tsx`), beside the
@@ -128,20 +140,8 @@ export function SetupWizard({ currentStep, onStepChange, onComplete }: SetupWiza
           would be unmounted before anyone could read it.
         */}
         {notice && (
-          <div
-            id="setup-wizard-notice"
-            role="status"
-            className="flex items-start gap-2 p-3 mb-4 rounded-md bg-muted/40 border border-border/50"
-          >
-            <Info className="w-4 h-4 text-muted-foreground shrink-0 mt-0.5" />
-            <div className="text-xs text-muted-foreground flex-1 min-w-0">{notice}</div>
-            <button
-              onClick={() => setNotice(null)}
-              aria-label="Dismiss notice"
-              className="text-muted-foreground hover:text-foreground shrink-0"
-            >
-              &times;
-            </button>
+          <div className="mb-4">
+            <SetupNotice notice={notice} onDismiss={() => setNotice(null)} />
           </div>
         )}
 
@@ -154,6 +154,7 @@ export function SetupWizard({ currentStep, onStepChange, onComplete }: SetupWiza
             selectedProjects={selectedProjects}
             onProjectsChange={setSelectedProjects}
             onWorkspacePathChange={setWorkspacePath}
+            onSaved={handleProjectsSaved}
             onNext={goNext}
             onBack={goBack}
           />

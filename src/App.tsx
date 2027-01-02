@@ -75,7 +75,7 @@ import ActionDetailModal from "./components/ActionDetailModal";
 import ImageDetailModal from "./components/ImageDetailModal";
 import { LoginScreen } from "./components/LoginScreen";
 import { TierUnavailableScreen } from "./components/TierUnavailableScreen";
-import { SetupWizard, SETUP_WIZARD_STEPS } from "./components/setup-wizard";
+import { SetupNotice, SetupWizard, SETUP_WIZARD_STEPS } from "./components/setup-wizard";
 import { registerOpenableView } from "./lib/openable-views";
 import { resolveAuthGate } from "./lib/authGate";
 import { setAuthOverlay, useAuthOverlay } from "./lib/authOverlayStore";
@@ -204,8 +204,9 @@ function AppContent() {
 
   // Persist "setup is done" and dismiss the wizard. Owns the `complete_setup`
   // call so the UI-Bridge `complete` action and the wizard's own Finish button
-  // land on the same path. Dismisses even when the persist fails — refusing to
-  // leave the wizard is worse than a setup flag that has to be re-written.
+  // (`finishWizard` below) land on the same path. It opens no project. Dismisses
+  // even when the persist fails — refusing to leave the wizard is worse than a
+  // setup flag that has to be re-written.
   const completeWizard = useCallback(async () => {
     try {
       await invoke("complete_setup");
@@ -238,7 +239,7 @@ function AppContent() {
         description:
           "Mark setup complete and dismiss the wizard. Persists via the same " +
           "`complete_setup` Tauri command the user-driven 'Finish' button uses. " +
-          "Does NOT save process configs — a programmatic caller has picked none.",
+          "Does NOT save process configs or open a project — a programmatic caller has picked none.",
         // `write` — persists `setup_completed` through the same `complete_setup` Tauri
         // command the Finish button uses. Dim 1: the prior value is a known boolean and
         // `go-to-step` reopens the wizard, so nothing becomes unreconstructible.
@@ -302,6 +303,18 @@ function AppContent() {
     clearErrorMonitorScope,
     ProfilerWrapper,
   } = useAppNavigation();
+
+  // The wizard's Finish button: the wizard has opened the chosen project, or
+  // says in `notice` why it could not. Either way the Terminal comes next.
+  const [setupNotice, setSetupNotice] = useState<string | null>(null);
+  const finishWizard = useCallback(
+    async (notice: string | null) => {
+      setSetupNotice(notice);
+      setActiveTab("terminal");
+      await completeWizard();
+    },
+    [completeWizard, setActiveTab],
+  );
 
   const terminalPages = useTerminalPages();
   // Main window only, decided once: both inputs are fixed for the window's
@@ -745,6 +758,12 @@ function AppContent() {
               backgroundActivities={backgroundActivities}
             />
 
+            {setupNotice && !wizardOpen && (
+              <div className="shrink-0 px-3 py-2">
+                <SetupNotice notice={setupNotice} onDismiss={() => setSetupNotice(null)} />
+              </div>
+            )}
+
             <div className="flex flex-1 overflow-hidden">
               <main className="flex-1 overflow-hidden relative">
                 {/*
@@ -1035,7 +1054,7 @@ function AppContent() {
             <SetupWizard
               currentStep={wizardStep}
               onStepChange={setWizardStep}
-              onComplete={completeWizard}
+              onFinish={finishWizard}
             />
           </div>
         )}

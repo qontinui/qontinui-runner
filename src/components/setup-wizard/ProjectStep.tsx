@@ -11,34 +11,8 @@ import {
   HardDrive,
   GitBranch,
 } from "lucide-react";
-import type { SavedProject } from "../../hooks/useSavedProjects";
 import { GithubRepoPicker } from "./GithubRepoPicker";
-
-interface Project {
-  path: string;
-  name: string;
-  type: string;
-  manifest: string;
-}
-
-/**
- * Map the wizard's internal Project shape to the persistence wire shape.
- * `type` -> `projectType` is the camelCase JSON contract expected by the Rust
- * `save_saved_projects` command.
- *
- * `id` is left empty: the wizard has no identity to assign, and
- * `save_saved_projects` mints a UUID for every entry that arrives without one
- * (`commands::saved_projects::backfill_ids`).
- */
-function toSavedProject(project: Project): SavedProject {
-  return {
-    id: "",
-    path: project.path,
-    name: project.name,
-    projectType: project.type,
-    manifest: project.manifest,
-  };
-}
+import { inShownOrder, toSavedProject, type SetupProject as Project } from "./setupProject";
 
 /**
  * Label for the Projects-step advance button.
@@ -59,6 +33,8 @@ interface ProjectStepProps {
   selectedProjects: Project[];
   onProjectsChange: (projects: Project[]) => void;
   onWorkspacePathChange: (path: string) => void;
+  /** Whether the selection was stored, reported before the step advances. */
+  onSaved: (saved: boolean) => void;
   onNext: () => void;
   onBack: () => void;
 }
@@ -93,6 +69,7 @@ export function ProjectStep({
   selectedProjects,
   onProjectsChange,
   onWorkspacePathChange,
+  onSaved,
   onNext,
   onBack,
 }: ProjectStepProps) {
@@ -183,18 +160,24 @@ export function ProjectStep({
   /**
    * Persist the current selection to the saved-projects store before advancing.
    * The Tauri command lives in `src-tauri/src/commands/saved_projects.rs`.
-   * Save failures are logged but must not block navigation — the user can
-   * still proceed through the wizard if persistence is unavailable.
+   * A failed save is reported through `onSaved` but must not block navigation —
+   * the user can still proceed through the wizard if persistence is unavailable.
+   *
+   * The selection is put in the order of the rows first: the setup opens its
+   * first entry when it ends, and rows are toggled in any order.
    */
   const handleNext = useCallback(async () => {
+    const ordered = inShownOrder(selectedProjects, discoveredProjects);
+    onProjectsChange(ordered);
     try {
-      const wireProjects = selectedProjects.map(toSavedProject);
-      await invoke<void>("save_saved_projects", { projects: wireProjects });
+      await invoke<void>("save_saved_projects", { projects: ordered.map(toSavedProject) });
+      onSaved(true);
     } catch (err) {
       console.warn("[ProjectStep] Failed to persist saved projects; continuing anyway:", err);
+      onSaved(false);
     }
     onNext();
-  }, [selectedProjects, onNext]);
+  }, [selectedProjects, discoveredProjects, onProjectsChange, onSaved, onNext]);
 
   return (
     <div className="tutorial-fade-in flex flex-col gap-6 py-4 px-4">
