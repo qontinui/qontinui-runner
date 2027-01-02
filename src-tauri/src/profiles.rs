@@ -2250,6 +2250,9 @@ pub fn ensure_coord_url(ws_url: &str) -> Result<()> {
 /// Path-parameterized core of [`ensure_coord_url`] (hermetic tests point it at
 /// a temp file; `env_active` stands in for the `QONTINUI_ENV` read so tests
 /// never touch process env).
+///
+/// Every runner of this machine shares the file, so it is replaced in one step,
+/// and its connection strings can hold passwords, so only its owner can read it.
 fn ensure_coord_url_at(
     path: &std::path::Path,
     env_active: Option<&str>,
@@ -2273,7 +2276,8 @@ fn ensure_coord_url_at(
         }
         let mut bytes = serde_json::to_vec_pretty(&Value::Object(root))?;
         bytes.push(b'\n');
-        std::fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))?;
+        crate::fs_atomic::atomic_write_owner_only(path, &bytes)
+            .with_context(|| format!("writing {}", path.display()))?;
         info!(
             "ensure_coord_url: created {} with coord_url",
             path.display()
@@ -2325,7 +2329,8 @@ fn ensure_coord_url_at(
             profile_obj.insert("coord_url".to_string(), Value::String(ws_url.to_string()));
             let mut out = serde_json::to_vec_pretty(&root)?;
             out.push(b'\n');
-            std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))?;
+            crate::fs_atomic::atomic_write_owner_only(path, &out)
+                .with_context(|| format!("writing {}", path.display()))?;
             info!(
                 "ensure_coord_url: added coord_url to profile '{active}' in {}",
                 path.display()
@@ -3327,6 +3332,32 @@ mod tests {
         ensure_coord_url_at(&path, None, PROD_COORD_WS_URL).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(v["profiles"]["prod"]["coord_url"], PROD_COORD_WS_URL);
+    }
+
+    /// Every runner of this machine shares the file: a reader that has it open
+    /// keeps the old content whole, and only the owner can read the new one,
+    /// whether the file was made or changed here.
+    #[cfg(unix)]
+    #[test]
+    fn ensure_coord_url_replaces_the_file_and_keeps_it_private() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        ensure_coord_url_at(&path, None, PROD_COORD_WS_URL).unwrap();
+        assert_eq!(mode(&path), 0o600);
+
+        let old = r#"{"active":"dev","profiles":{"dev":{}}}"#;
+        std::fs::write(&path, old).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut reader = std::fs::File::open(&path).unwrap();
+        ensure_coord_url_at(&path, None, PROD_COORD_WS_URL).unwrap();
+        let mut read = String::new();
+        reader.read_to_string(&mut read).unwrap();
+        assert_eq!(read, old);
+        assert_eq!(mode(&path), 0o600);
     }
 
     #[test]

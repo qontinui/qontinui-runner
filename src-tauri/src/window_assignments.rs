@@ -225,31 +225,28 @@ impl WindowAssignments {
     /// Register the `"main"` window record on boot if absent. Returns `true`
     /// if it was created. Persists on change.
     pub fn ensure_main(&self, now_ms: i64) -> bool {
-        let snapshot = {
-            let mut s = match self.inner.lock() {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(error = %e, "window_assignments: lock poisoned on ensure_main");
-                    return false;
-                }
-            };
-            if s.windows.contains_key(MAIN_WINDOW_LABEL) {
+        let mut s = match self.inner.lock() {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(error = %e, "window_assignments: lock poisoned on ensure_main");
                 return false;
             }
-            s.windows.insert(
-                MAIN_WINDOW_LABEL.to_string(),
-                WindowRecord {
-                    label: MAIN_WINDOW_LABEL.to_string(),
-                    kind: WindowKind::Main,
-                    title: None,
-                    geometry: None,
-                    bound_page: None,
-                    created_at: now_ms,
-                },
-            );
-            s.clone()
         };
-        self.persist(&snapshot);
+        if s.windows.contains_key(MAIN_WINDOW_LABEL) {
+            return false;
+        }
+        s.windows.insert(
+            MAIN_WINDOW_LABEL.to_string(),
+            WindowRecord {
+                label: MAIN_WINDOW_LABEL.to_string(),
+                kind: WindowKind::Main,
+                title: None,
+                geometry: None,
+                bound_page: None,
+                created_at: now_ms,
+            },
+        );
+        self.persist(&s);
         true
     }
 
@@ -361,29 +358,26 @@ impl WindowAssignments {
             bound_page,
             created_at: now_ms,
         };
-        let snapshot = {
-            // Same lock order as `reserve_popout_label`.
-            let mut reserved = match self.reserved_labels.lock() {
-                Ok(r) => r,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            let mut s = match self.inner.lock() {
-                Ok(s) => s,
-                Err(e) => {
-                    // The reservation is deliberately NOT released here. The
-                    // window this label names WAS built — releasing it would
-                    // hand the same label to the next open, whose `build()`
-                    // then fails with `WebviewLabelAlreadyExists`. Persistence
-                    // is what is lost on this path, not the allocation.
-                    warn!(error = %e, "window_assignments: lock poisoned on create_reserved_window");
-                    return record;
-                }
-            };
-            s.windows.insert(label.clone(), record.clone());
-            reserved.remove(&label);
-            s.clone()
+        // Same lock order as `reserve_popout_label`.
+        let mut reserved = match self.reserved_labels.lock() {
+            Ok(r) => r,
+            Err(poisoned) => poisoned.into_inner(),
         };
-        self.persist(&snapshot);
+        let mut s = match self.inner.lock() {
+            Ok(s) => s,
+            Err(e) => {
+                // The reservation is deliberately NOT released here. The
+                // window this label names WAS built — releasing it would
+                // hand the same label to the next open, whose `build()`
+                // then fails with `WebviewLabelAlreadyExists`. Persistence
+                // is what is lost on this path, not the allocation.
+                warn!(error = %e, "window_assignments: lock poisoned on create_reserved_window");
+                return record;
+            }
+        };
+        s.windows.insert(label.clone(), record.clone());
+        reserved.remove(&label);
+        self.persist(&s);
         record
     }
 
@@ -434,9 +428,7 @@ impl WindowAssignments {
             s.session_owner
                 .insert(session_id.to_string(), to.to_string());
         }
-        let snapshot = s.clone();
-        drop(s);
-        self.persist(&snapshot);
+        self.persist(&s);
         Some(prior)
     }
 
@@ -448,33 +440,28 @@ impl WindowAssignments {
         if label == MAIN_WINDOW_LABEL {
             return WindowClose::default();
         }
-        let (result, snapshot) = {
-            let mut s = match self.inner.lock() {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(error = %e, "window_assignments: lock poisoned on close_window");
-                    return WindowClose::default();
-                }
-            };
-            let reassigned: Vec<(String, WindowLabel)> = s
-                .session_owner
-                .iter()
-                .filter(|(_, owner)| owner.as_str() == label)
-                .map(|(sid, owner)| (sid.clone(), owner.clone()))
-                .collect();
-            for (sid, _) in &reassigned {
-                s.session_owner.remove(sid); // back to default "main"
+        let mut s = match self.inner.lock() {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(error = %e, "window_assignments: lock poisoned on close_window");
+                return WindowClose::default();
             }
-            let removed = s.windows.remove(label).is_some();
-            (
-                WindowClose {
-                    reassigned,
-                    removed,
-                },
-                s.clone(),
-            )
         };
-        self.persist(&snapshot);
+        let reassigned: Vec<(String, WindowLabel)> = s
+            .session_owner
+            .iter()
+            .filter(|(_, owner)| owner.as_str() == label)
+            .map(|(sid, owner)| (sid.clone(), owner.clone()))
+            .collect();
+        for (sid, _) in &reassigned {
+            s.session_owner.remove(sid); // back to default "main"
+        }
+        let removed = s.windows.remove(label).is_some();
+        let result = WindowClose {
+            reassigned,
+            removed,
+        };
+        self.persist(&s);
         result
     }
 
@@ -571,22 +558,19 @@ impl WindowAssignments {
     /// pop-out open forever. Mid-session callers must NOT use this (it would
     /// strand live tabs back on `main`).
     pub fn clear_session_owners(&self) -> usize {
-        let (count, snapshot) = {
-            let mut s = match self.inner.lock() {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(error = %e, "window_assignments: lock poisoned on clear_session_owners");
-                    return 0;
-                }
-            };
-            if s.session_owner.is_empty() {
+        let mut s = match self.inner.lock() {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(error = %e, "window_assignments: lock poisoned on clear_session_owners");
                 return 0;
             }
-            let count = s.session_owner.len();
-            s.session_owner.clear();
-            (count, s.clone())
         };
-        self.persist(&snapshot);
+        if s.session_owner.is_empty() {
+            return 0;
+        }
+        let count = s.session_owner.len();
+        s.session_owner.clear();
+        self.persist(&s);
         count
     }
 
@@ -603,43 +587,40 @@ impl WindowAssignments {
     /// loop. (A pop-out whose tabs were reassigned to `main` before shutdown is
     /// likewise empty here and correctly pruned — its tabs render on `main`.)
     pub fn prune_empty_pop_outs(&self) -> Vec<WindowLabel> {
-        let (pruned, snapshot) = {
-            let mut s = match self.inner.lock() {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(error = %e, "window_assignments: lock poisoned on prune_empty_pop_outs");
-                    return Vec::new();
-                }
-            };
-            let owned: std::collections::HashSet<&str> =
-                s.session_owner.values().map(|v| v.as_str()).collect();
-            // A PAGE-BOUND pop-out is intentionally retained even with no
-            // `session_owner` entry: its terminals are claimed by `page_id`
-            // (stable across restarts), not by the per-terminal owner map. The
-            // boot orphan sweep clears `session_owner` (all stale), which would
-            // otherwise make every page-bound window look empty and prune it —
-            // defeating page restore. Per-id pop-outs (no `bound_page`) still
-            // prune when empty, exactly as before.
-            let empties: Vec<WindowLabel> = s
-                .windows
-                .values()
-                .filter(|r| {
-                    r.kind == WindowKind::PopOut
-                        && r.bound_page.is_none()
-                        && !owned.contains(r.label.as_str())
-                })
-                .map(|r| r.label.clone())
-                .collect();
-            if empties.is_empty() {
+        let mut s = match self.inner.lock() {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(error = %e, "window_assignments: lock poisoned on prune_empty_pop_outs");
                 return Vec::new();
             }
-            for label in &empties {
-                s.windows.remove(label);
-            }
-            (empties, s.clone())
         };
-        self.persist(&snapshot);
-        pruned
+        let owned: std::collections::HashSet<&str> =
+            s.session_owner.values().map(|v| v.as_str()).collect();
+        // A PAGE-BOUND pop-out is intentionally retained even with no
+        // `session_owner` entry: its terminals are claimed by `page_id`
+        // (stable across restarts), not by the per-terminal owner map. The
+        // boot orphan sweep clears `session_owner` (all stale), which would
+        // otherwise make every page-bound window look empty and prune it —
+        // defeating page restore. Per-id pop-outs (no `bound_page`) still
+        // prune when empty, exactly as before.
+        let empties: Vec<WindowLabel> = s
+            .windows
+            .values()
+            .filter(|r| {
+                r.kind == WindowKind::PopOut
+                    && r.bound_page.is_none()
+                    && !owned.contains(r.label.as_str())
+            })
+            .map(|r| r.label.clone())
+            .collect();
+        if empties.is_empty() {
+            return Vec::new();
+        }
+        for label in &empties {
+            s.windows.remove(label);
+        }
+        self.persist(&s);
+        empties
     }
 
     /// Record a window's last-known geometry (for Phase-2 restore). Persists
@@ -647,23 +628,20 @@ impl WindowAssignments {
     /// is a no-op while a window sits still — no disk churn). Returns `true`
     /// when it wrote. Unknown labels are ignored.
     pub fn update_geometry(&self, label: &str, geometry: WindowGeometry) -> bool {
-        let snapshot = {
-            let mut s = match self.inner.lock() {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(error = %e, "window_assignments: lock poisoned on update_geometry");
-                    return false;
-                }
-            };
-            match s.windows.get_mut(label) {
-                Some(rec) if rec.geometry.as_ref() != Some(&geometry) => {
-                    rec.geometry = Some(geometry);
-                }
-                _ => return false, // unknown window, or geometry unchanged
+        let mut s = match self.inner.lock() {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(error = %e, "window_assignments: lock poisoned on update_geometry");
+                return false;
             }
-            s.clone()
         };
-        self.persist(&snapshot);
+        match s.windows.get_mut(label) {
+            Some(rec) if rec.geometry.as_ref() != Some(&geometry) => {
+                rec.geometry = Some(geometry);
+            }
+            _ => return false, // unknown window, or geometry unchanged
+        }
+        self.persist(&s);
         true
     }
 
@@ -674,23 +652,20 @@ impl WindowAssignments {
     /// window next moved. Persists only when a geometry was actually present;
     /// returns `true` when it wrote. Unknown labels are ignored.
     pub fn clear_geometry(&self, label: &str) -> bool {
-        let snapshot = {
-            let mut s = match self.inner.lock() {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(error = %e, "window_assignments: lock poisoned on clear_geometry");
-                    return false;
-                }
-            };
-            match s.windows.get_mut(label) {
-                Some(rec) if rec.geometry.is_some() => {
-                    rec.geometry = None;
-                }
-                _ => return false, // unknown window, or no geometry to clear
+        let mut s = match self.inner.lock() {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(error = %e, "window_assignments: lock poisoned on clear_geometry");
+                return false;
             }
-            s.clone()
         };
-        self.persist(&snapshot);
+        match s.windows.get_mut(label) {
+            Some(rec) if rec.geometry.is_some() => {
+                rec.geometry = None;
+            }
+            _ => return false, // unknown window, or no geometry to clear
+        }
+        self.persist(&s);
         true
     }
 
@@ -700,36 +675,35 @@ impl WindowAssignments {
     /// window set is known. Returns the session ids that were reassigned.
     /// `"main"` is always a valid target even before `ensure_main`.
     pub fn reconcile_orphans(&self) -> Vec<String> {
-        let (orphans, snapshot) = {
-            let mut s = match self.inner.lock() {
-                Ok(s) => s,
-                Err(e) => {
-                    warn!(error = %e, "window_assignments: lock poisoned on reconcile_orphans");
-                    return Vec::new();
-                }
-            };
-            let orphans: Vec<String> = s
-                .session_owner
-                .iter()
-                .filter(|(_, owner)| {
-                    owner.as_str() != MAIN_WINDOW_LABEL && !s.windows.contains_key(owner.as_str())
-                })
-                .map(|(sid, _)| sid.clone())
-                .collect();
-            if orphans.is_empty() {
+        let mut s = match self.inner.lock() {
+            Ok(s) => s,
+            Err(e) => {
+                warn!(error = %e, "window_assignments: lock poisoned on reconcile_orphans");
                 return Vec::new();
             }
-            for sid in &orphans {
-                s.session_owner.remove(sid);
-            }
-            (orphans, s.clone())
         };
-        self.persist(&snapshot);
+        let orphans: Vec<String> = s
+            .session_owner
+            .iter()
+            .filter(|(_, owner)| {
+                owner.as_str() != MAIN_WINDOW_LABEL && !s.windows.contains_key(owner.as_str())
+            })
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        if orphans.is_empty() {
+            return Vec::new();
+        }
+        for sid in &orphans {
+            s.session_owner.remove(sid);
+        }
+        self.persist(&s);
         orphans
     }
 
+    /// Called with the lock on `inner` held, so an older state never replaces a
+    /// newer one on disk.
     fn persist(&self, state: &WindowAssignmentsState) {
-        if let Err(e) = write_state(&self.path, state) {
+        if let Err(e) = crate::fs_atomic::replace_json(&self.path, state) {
             warn!(
                 error = %e,
                 path = %self.path.display(),
@@ -838,14 +812,6 @@ fn load_state(path: &Path) -> WindowAssignmentsState {
             WindowAssignmentsState::default()
         }
     }
-}
-
-fn write_state(path: &Path, state: &WindowAssignmentsState) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(state).map_err(std::io::Error::other)?;
-    std::fs::write(&tmp, &bytes)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1425,5 +1391,41 @@ mod tests {
         assert_eq!(wa.owner_of("x"), "main");
         wa.ensure_main(1);
         assert!(wa.snapshot().windows.contains_key("main"));
+    }
+
+    /// The window thread, the geometry poll and the app's commands all write.
+    /// The file ends up with the last state: no writer uses another's temp
+    /// file, and no older state replaces a newer one.
+    #[test]
+    fn many_writers_at_once_leave_the_last_state_on_disk() {
+        let (dir, wa) = store();
+        let path = dir.path().join("window-assignments.json");
+        std::thread::scope(|s| {
+            for writer in 0..8 {
+                let wa = &wa;
+                s.spawn(move || {
+                    for i in 0..25 {
+                        wa.assign_session(&format!("{writer}-{i}"), "term-1");
+                    }
+                });
+            }
+        });
+        let on_disk = load_state(&path);
+        assert_eq!(on_disk.session_owner.len(), 8 * 25);
+        assert_eq!(on_disk.session_owner, wa.snapshot().session_owner);
+    }
+
+    /// What lies at the one temp name every write used to share is in nobody's
+    /// way.
+    #[test]
+    fn a_squatted_temp_name_does_not_stop_a_write() {
+        let (dir, wa) = store();
+        let path = dir.path().join("window-assignments.json");
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        wa.assign_session("sess-A", "term-1");
+        assert_eq!(
+            WindowAssignments::open(&path).unwrap().owner_of("sess-A"),
+            "term-1"
+        );
     }
 }

@@ -961,26 +961,14 @@ fn write_last_budget_cache(body: &DeviceBudgetRequest, device_id: &str) {
         "captured_at": chrono::Utc::now().to_rfc3339(),
         "payload": body,
     });
-    let pretty = match serde_json::to_vec_pretty(&payload) {
-        Ok(b) => b,
-        Err(e) => {
-            tracing::debug!("fleet::publish_budget: cache serialize failed: {e}");
-            return;
-        }
-    };
     if let Some(parent) = path.parent() {
         if let Err(e) = std::fs::create_dir_all(parent) {
             tracing::debug!("fleet::publish_budget: cache mkdir failed: {e}");
             return;
         }
     }
-    let tmp = path.with_extension("json.tmp");
-    if let Err(e) = std::fs::write(&tmp, &pretty) {
+    if let Err(e) = crate::fs_atomic::replace_json(&path, &payload) {
         tracing::debug!("fleet::publish_budget: cache write failed: {e}");
-        return;
-    }
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        tracing::debug!("fleet::publish_budget: cache rename failed: {e}");
     }
 }
 

@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -80,6 +80,49 @@ fn rename_with_retry(tmp: &Path, path: &Path) -> io::Result<()> {
     }
 }
 
+/// A temp path beside `path` that no other write uses, in this process or in
+/// another: `{name}.{tag}.{pid}.{seq}.{nanos}`.
+///
+/// The pid keeps processes apart and the process-wide `{seq}` keeps threads
+/// apart. `{nanos}` is only there for the reader of a directory listing: two
+/// threads can read the same time within one tick.
+fn unique_temp(path: &Path, tag: &str) -> io::Result<PathBuf> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "path has no parent directory")
+    })?;
+    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "path has no UTF-8 file name")
+    })?;
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    Ok(parent.join(format!(
+        "{file_name}.{tag}.{}.{seq}.{nanos}",
+        std::process::id()
+    )))
+}
+
+/// Replace the JSON file at `path` with `value`, pretty-printed, in one step: a
+/// reader sees the old content or the new one, and a write that fails leaves
+/// the old file and no temp file.
+///
+/// It does not wait for the disk, so after a power cut the file can be empty.
+/// That makes it cheap enough to call under the lock that guards `value`, which
+/// is where a store has to call it: a copy written after the lock was released
+/// can replace a newer one. Use [`atomic_write`] where the bytes have to be on
+/// the disk before the old file goes.
+pub fn replace_json<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
+    let tmp = unique_temp(path, "tmp")?;
+    let result = fs::write(&tmp, &bytes).and_then(|()| rename_with_retry(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Atomically write `data` to `path` using a temp-file-then-rename pattern.
 ///
 /// On Windows, `fs::rename` uses MoveFileExW with MOVEFILE_REPLACE_EXISTING
@@ -91,39 +134,10 @@ fn rename_with_retry(tmp: &Path, path: &Path) -> io::Result<()> {
 /// caller must still expect `PermissionDenied` for a target held open for
 /// longer than the backoff ladder.
 ///
-/// The temp file name is `{name}.tmp.{pid}.{seq}.{nanos}` — the pid
-/// disambiguates concurrent processes, the process-global `{seq}` counter
-/// disambiguates concurrent same-process writers (e.g. the device-JWT refresher
-/// thread and an interactive write hitting the same store), and `{nanos}` is a
-/// human-readable timestamp. `{nanos}` alone was NOT unique: `SystemTime::now()`
-/// can return the same value on two threads within one tick, so two writers
-/// shared a temp path and one renamed the other's half-written temp over the
-/// store.
+/// The temp file is this call's own ([`unique_temp`]), and its bytes are on the
+/// disk before the rename.
 pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "atomic_write: path has no parent directory",
-        )
-    })?;
-    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "atomic_write: path has no UTF-8 file name",
-        )
-    })?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(
-        "{}.tmp.{}.{}.{}",
-        file_name,
-        std::process::id(),
-        seq,
-        nanos
-    ));
+    let tmp = unique_temp(path, "tmp")?;
 
     let result = (|| -> io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
@@ -160,30 +174,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
 /// permissions on both platforms (POSIX rename keeps the inode's mode;
 /// `MoveFileExW` keeps the file's explicit DACL).
 pub fn atomic_write_owner_only(path: &Path, data: &[u8]) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "atomic_write_owner_only: path has no parent directory",
-        )
-    })?;
-    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "atomic_write_owner_only: path has no UTF-8 file name",
-        )
-    })?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(
-        "{}.tmp.{}.{}.{}",
-        file_name,
-        std::process::id(),
-        seq,
-        nanos
-    ));
+    let tmp = unique_temp(path, "tmp")?;
 
     let result = (|| -> io::Result<()> {
         // Unix: create at 0600 so the bytes are never group/other-readable.
@@ -251,30 +242,7 @@ pub fn atomic_write_owner_only(path: &Path, data: &[u8]) -> io::Result<()> {
 /// gives up only the no-torn-read guarantee, which costs at most a transient
 /// parse error in a reader (no reader of `machine.json` mints on a read).
 pub fn atomic_create_new(path: &Path, data: &[u8]) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "atomic_create_new: path has no parent directory",
-        )
-    })?;
-    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "atomic_create_new: path has no UTF-8 file name",
-        )
-    })?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(
-        "{}.new.{}.{}.{}",
-        file_name,
-        std::process::id(),
-        seq,
-        nanos
-    ));
+    let tmp = unique_temp(path, "new")?;
 
     let write_tmp = (|| -> io::Result<()> {
         let mut f = fs::File::create(&tmp)?;
@@ -413,6 +381,53 @@ mod tests {
             .filter(|n| n.contains(".tmp."))
             .collect();
         assert!(debris.is_empty(), "temp files left behind: {debris:?}");
+    }
+
+    /// Many writers at once, each through a temp file of its own: no write
+    /// fails, the file always parses, and nothing is left beside it.
+    #[test]
+    fn replace_json_keeps_writers_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.json");
+        std::thread::scope(|s| {
+            for writer in 0..8u32 {
+                let path = &path;
+                s.spawn(move || {
+                    let value = vec![writer; 2_000];
+                    for _ in 0..50 {
+                        replace_json(path, &value).expect("no writer takes another's temp file");
+                        let read: Vec<u32> =
+                            serde_json::from_slice(&fs::read(path).unwrap()).expect("a whole file");
+                        assert!(read.len() == 2_000 && read.iter().all(|n| *n == read[0]));
+                    }
+                });
+            }
+        });
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// The target's name just fits into a directory entry and the longer name
+    /// of the temp file does not, so the write fails.
+    #[test]
+    fn a_replace_json_that_fails_leaves_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("n".repeat(250));
+        fs::write(&path, b"\"old\"").unwrap();
+        assert!(replace_json(&path, "new").is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"\"old\"");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// A value that cannot be written as JSON does not touch the file either.
+    #[test]
+    fn a_value_that_is_not_json_leaves_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.json");
+        replace_json(&path, &1).unwrap();
+        let no_json_key = std::collections::HashMap::from([(vec![1u8], 2)]);
+        assert!(replace_json(&path, &no_json_key).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"1");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// The ONLY test that is evidence for the Windows rename retry.

@@ -280,9 +280,8 @@ pub fn mark_teardown_complete(path: &Path) {
     write_marker(path, true, true);
 }
 
-/// Every marker write in this process holds this lock, so no two writers can
-/// interleave on the one `.json.tmp` path (a lost write, or a torn file the
-/// next boot reads as a crash). It also holds the marker paths this process
+/// Every marker write in this process holds this lock, so no older marker can
+/// replace a newer one. It also holds the marker paths this process
 /// has stamped `teardown_complete`. Within one process the marker only moves
 /// forward — running, then clean, then clean with the teardown complete — so a
 /// `mark_clean_shutdown` that lands after another door's
@@ -332,11 +331,7 @@ fn write_atomic(path: &Path, marker: &ShutdownMarker) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(marker).map_err(std::io::Error::other)?;
-    std::fs::write(&tmp, &bytes)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
+    crate::fs_atomic::replace_json(path, marker)
 }
 
 #[cfg(test)]

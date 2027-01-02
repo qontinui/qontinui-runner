@@ -518,7 +518,7 @@ fn cmd_use(name: &str) -> ExitCode {
         return ExitCode::from(1);
     }
     file.active = Some(name.to_string());
-    if let Err(e) = atomic_write(&path, &file) {
+    if let Err(e) = write_profiles(&path, &file) {
         eprintln!("write failed: {}", e);
         return ExitCode::from(2);
     }
@@ -551,7 +551,7 @@ fn cmd_init(host: &str, egress_default: Option<&str>) -> ExitCode {
     }
 
     let file = starter_profiles(host, egress_default);
-    if let Err(e) = atomic_write(&path, &file) {
+    if let Err(e) = write_profiles(&path, &file) {
         eprintln!("write {} failed: {}", path.display(), e);
         return ExitCode::from(2);
     }
@@ -823,7 +823,7 @@ fn cmd_network(profile_arg: Option<&str>, edit: NetworkEdit) -> ExitCode {
         .map_err(|e| e.to_string())
         .and_then(|mut doc| {
             set_network_value(&mut doc, &name, next.as_ref())?;
-            atomic_write_value(&path, &doc).map_err(|e| e.to_string())
+            write_profiles(&path, &doc).map_err(|e| e.to_string())
         });
     if let Err(e) = written {
         eprintln!("write {} failed: {e}", path.display());
@@ -859,22 +859,12 @@ fn set_network_value(
     Ok(())
 }
 
-fn atomic_write_value(path: &Path, doc: &serde_json::Value) -> std::io::Result<()> {
+/// Replace `profiles.json` in one step. It can hold connection strings with
+/// passwords, so only its owner can read it.
+fn write_profiles<T: serde::Serialize>(path: &Path, doc: &T) -> std::io::Result<()> {
     let pretty = serde_json::to_vec_pretty(doc)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &pretty)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-fn atomic_write(path: &Path, file: &ProfilesFile) -> std::io::Result<()> {
-    let pretty = serde_json::to_vec_pretty(file)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &pretty)?;
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    qontinui_runner_lib::fs_atomic::atomic_write_owner_only(path, &pretty)
 }
 
 // ============================================================================
@@ -2570,6 +2560,27 @@ mod tests {
             .expect("write must succeed despite the squatted tmp path");
         assert_eq!(read_device_file(&path).unwrap().device_id, file.device_id);
         assert!(squatted.is_dir(), "the squatted path must be untouched");
+    }
+
+    /// The same for `profiles.json`, which can hold passwords: only its owner
+    /// can read it afterwards.
+    #[test]
+    fn profiles_are_written_privately_and_past_a_squatted_temp_name() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("profiles.json");
+        std::fs::create_dir(path.with_extension("json.tmp")).expect("squat the temp name");
+        for doc in [serde_json::json!({"a": 1}), serde_json::json!({"a": 2})] {
+            write_profiles(&path, &doc).expect("the squatted name is in nobody's way");
+            let read: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(read, doc);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     #[test]

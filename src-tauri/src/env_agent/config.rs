@@ -17,7 +17,7 @@
 //! hardcoded.** Until the agent is enrolled (`is_enrolled()` false) the periodic
 //! capture loop no-ops.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -104,21 +104,23 @@ impl EnvAgentConfig {
         serde_json::from_slice(&bytes).ok()
     }
 
-    /// Persist this config atomically (tmp + rename), creating
-    /// `~/.qontinui/` if needed. Mirrors the atomic-write idiom used across the
-    /// runner (`fleet::write_last_budget_cache`, `pair::persist_pairing`).
+    /// Persist this config in one step, creating `~/.qontinui/` if needed.
+    /// Every runner of this machine writes the same file.
     pub fn save(&self) -> Result<(), String> {
         let path = Self::path().ok_or_else(|| "could not resolve home directory".to_string())?;
+        self.save_to(&path)
+    }
+
+    /// [`Self::save`] to an explicit path.
+    fn save_to(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
         }
         let pretty = serde_json::to_vec_pretty(self)
             .map_err(|e| format!("serialize env-agent.json: {e}"))?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, &pretty).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("rename {}: {e}", path.display()))?;
-        Ok(())
+        crate::fs_atomic::atomic_write(path, &pretty)
+            .map_err(|e| format!("write {}: {e}", path.display()))
     }
 
     /// True when a machine_id + environment_id are both present and non-empty.
@@ -202,5 +204,25 @@ mod tests {
         let parsed: EnvAgentConfig = serde_json::from_str(raw).expect("must decode");
         assert!(parsed.enrolled_at.is_none());
         assert!(parsed.is_enrolled());
+    }
+
+    /// Every runner of this machine writes this file, so none may use a temp
+    /// name that another could be using.
+    #[test]
+    fn a_squatted_temp_name_does_not_stop_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("env-agent.json");
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        let cfg = EnvAgentConfig {
+            backend_url: String::new(),
+            machine_id: "machine-abc".to_string(),
+            environment_id: String::new(),
+            enrolled_at: None,
+            scope_root: None,
+            repo_owner_allowlist: Vec::new(),
+        };
+        cfg.save_to(&path).unwrap();
+        let saved: EnvAgentConfig = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.machine_id, "machine-abc");
     }
 }

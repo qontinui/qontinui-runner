@@ -51,6 +51,8 @@ use std::sync::{Arc, Mutex};
 use tracing::warn;
 use uuid::Uuid;
 
+use crate::fs_atomic::replace_json;
+
 /// Deterministic, stable-across-restart identity for a terminal pane,
 /// derived from the `(page_id, title, working_dir)` triple the frontend
 /// round-trips through its `localStorage` layout on restore.
@@ -264,18 +266,16 @@ impl PaneSessionStore {
     /// disk. Best-effort: a write failure is logged, not propagated — the
     /// in-memory map still reflects the mapping for this process's lifetime.
     pub fn put(&self, key: &PaneKey, id: Uuid) {
-        let snapshot = {
-            let mut m = match self.map.lock() {
-                Ok(m) => m,
-                Err(e) => {
-                    warn!(error = %e, "pane_store: map lock poisoned on put");
-                    return;
-                }
-            };
-            m.insert(key.as_str().to_string(), id);
-            m.clone()
+        let mut m = match self.map.lock() {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(error = %e, "pane_store: map lock poisoned on put");
+                return;
+            }
         };
-        if let Err(e) = write_map(&self.path, &snapshot) {
+        m.insert(key.as_str().to_string(), id);
+        // Written under the lock, so an older map never replaces a newer one.
+        if let Err(e) = replace_json(&self.path, &*m) {
             warn!(
                 error = %e,
                 path = %self.path.display(),
@@ -290,18 +290,15 @@ impl PaneSessionStore {
     /// pane entirely). Best-effort flush.
     #[allow(dead_code)]
     pub fn remove(&self, key: &PaneKey) {
-        let snapshot = {
-            let mut m = match self.map.lock() {
-                Ok(m) => m,
-                Err(e) => {
-                    warn!(error = %e, "pane_store: map lock poisoned on remove");
-                    return;
-                }
-            };
-            m.remove(key.as_str());
-            m.clone()
+        let mut m = match self.map.lock() {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(error = %e, "pane_store: map lock poisoned on remove");
+                return;
+            }
         };
-        if let Err(e) = write_map(&self.path, &snapshot) {
+        m.remove(key.as_str());
+        if let Err(e) = replace_json(&self.path, &*m) {
             warn!(error = %e, "pane_store: persist failed on remove");
         }
     }
@@ -344,7 +341,7 @@ impl PaneSessionStore {
         if !f(&mut m) {
             return;
         }
-        if let Err(e) = write_json(&terminal_bindings_path(&self.path), &*m) {
+        if let Err(e) = replace_json(&terminal_bindings_path(&self.path), &*m) {
             warn!(error = %e, "pane_store: terminal-binding persist failed — kept in memory only");
         }
     }
@@ -358,18 +355,6 @@ fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
         warn!(error = %e, path = %path.display(), "pane_store: corrupt file — starting empty");
         T::default()
     })
-}
-
-/// Atomic replace through a temp file UNIQUE to this write (pid + counter), so
-/// no two writes — in this process or another — ever share one.
-fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
-    let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
-    std::fs::write(&tmp, &bytes)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
 }
 
 fn load_map(path: &Path) -> HashMap<String, Uuid> {
@@ -393,14 +378,6 @@ fn load_map(path: &Path) -> HashMap<String, Uuid> {
             HashMap::new()
         }
     }
-}
-
-fn write_map(path: &Path, map: &HashMap<String, Uuid>) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(map).map_err(std::io::Error::other)?;
-    std::fs::write(&tmp, &bytes)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -619,8 +596,50 @@ mod tests {
                 .unwrap()
                 .file_name()
                 .to_string_lossy()
-                .ends_with(".tmp")),
+                .contains(".tmp")),
             "no temp file left behind"
         );
+    }
+
+    /// Every pane that registers after a restart writes the map, many at once.
+    /// The file ends up with all of them: no writer uses another's temp file,
+    /// and no older map replaces a newer one.
+    #[test]
+    fn many_writers_at_once_leave_the_last_map_on_disk() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("pane-sessions.json");
+        let store = PaneSessionStore::open(&path).unwrap();
+        std::thread::scope(|s| {
+            for writer in 0..8 {
+                let store = &store;
+                s.spawn(move || {
+                    for i in 0..25 {
+                        let key = PaneKey::from_create("p", &format!("{writer}-{i}"), "");
+                        store.put(&key, Uuid::new_v4());
+                        if i % 2 == 0 {
+                            store.remove(&key);
+                        }
+                    }
+                });
+            }
+        });
+        let on_disk = load_map(&path);
+        assert_eq!(on_disk.len(), 8 * 12);
+        assert_eq!(on_disk, *store.map.lock().unwrap());
+    }
+
+    /// What lies at the one temp name every write used to share is in nobody's
+    /// way.
+    #[test]
+    fn a_squatted_temp_name_does_not_stop_a_write() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("pane-sessions.json");
+        let store = PaneSessionStore::open(&path).unwrap();
+        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        let (key, id) = (PaneKey::from_create("p", "t", ""), Uuid::new_v4());
+        store.put(&key, id);
+        assert_eq!(PaneSessionStore::open(&path).unwrap().get(&key), Some(id));
+        store.remove(&key);
+        assert_eq!(PaneSessionStore::open(&path).unwrap().get(&key), None);
     }
 }

@@ -331,11 +331,7 @@ fn write_at(path: &Path, record: &PortBreadcrumb) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(record).map_err(std::io::Error::other)?;
-    std::fs::write(&tmp, &bytes)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
+    crate::fs_atomic::replace_json(path, record)
 }
 
 /// Read one breadcrumb. `None` for absent / unreadable / unparseable / a schema
