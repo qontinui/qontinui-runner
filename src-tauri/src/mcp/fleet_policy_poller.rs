@@ -68,7 +68,7 @@
 //!
 //! - [`PollerState`] holds the `watch` shutdown channel + join handle.
 //! - [`start_poller`] spawns the loop via `task_supervisor::spawn_supervised`
-//!   so a panic self-heals (a dead poller would silently freeze BOTH caches —
+//!   so a panic self-heals (a dead poller would silently freeze all the caches —
 //!   see the refresher's supervisor rationale).
 //! - [`commands::auto_start_fleet_policy_poller`] is the idempotent boot entry
 //!   wired beside `auto_start_device_jwt_refresher` in `mcp_api`.
@@ -1708,7 +1708,7 @@ pub(crate) struct BriefingDial {
     pub(crate) provenance: Option<&'static str>,
 }
 
-/// Everything the fleet-policy dial currently holds, in one atomic-enough read.
+/// What the fleet-policy dial reports, in one atomic-enough read.
 ///
 /// # The freshness asymmetry this type exists to make visible
 ///
@@ -1729,7 +1729,7 @@ pub(crate) struct BriefingDial {
 ///   last-good must be distinguishable from a live confirmation.
 ///
 /// Reporting both halves under one honest shape is why this is a struct and
-/// not four getters.
+/// not one getter per cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct FleetPolicyDial {
     /// [`POLL_INTERVAL`] in milliseconds — the upper bound on how stale any of
@@ -1798,7 +1798,7 @@ pub(crate) struct FleetPolicyDial {
     pub(crate) caches_expose_refresh_time: bool,
 }
 
-/// Snapshot every cache this poller owns, WITHOUT polling.
+/// Snapshot the reported caches, WITHOUT polling.
 ///
 /// Lock-only and side-effect-free, exactly like the production readers —
 /// a config report must never be what makes a dial move, or the act of
@@ -2941,7 +2941,7 @@ pub fn start_poller(api_state: Arc<ApiState>) -> Arc<PollerState> {
 
     // SUPERVISOR. Same rationale as `device_jwt_refresher::start_refresher`:
     // `poller_loop` is long-lived and should only RETURN on shutdown. A bare
-    // panic would PERMANENTLY freeze BOTH caches at their last values (which,
+    // panic would PERMANENTLY freeze all the caches at their last values (which,
     // worse, could be a stale `gate` after the operator turned the policy off
     // — leaving every terminal blocking installs — or a stale session floor the
     // fleet has since lowered). Supervise it so a panic/wedge self-heals

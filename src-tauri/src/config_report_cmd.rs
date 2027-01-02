@@ -3332,7 +3332,7 @@ mod tests {
 
     /// **The freshness commitment, layer 10.**
     ///
-    /// Three caches carry a value and no stamp, so the row must say UNKNOWN for
+    /// The value-only caches carry a value and no stamp, so the row must say UNKNOWN for
     /// their last-refresh time — never `captured_at`. Substituting would make a
     /// runner that lost coord an hour ago render as freshly polled, which is
     /// the most convincing wrong answer this layer could give.
