@@ -2,3 +2,4 @@
 # time	event	batch	stem	from	to	review_id	banner	tip	extra
 2027-01-02T10:39:59Z	open	1						8a460a121a49e548594387f055f7a082fd938c90	base=main
 2027-01-02T10:55:31Z	acquire	1	2026-09-20-terminal-session-state-comes-from-events-not-screen-scraping					8a460a121a49e548594387f055f7a082fd938c90	session=11a7ce19-0207-4642-8d8f-53164a1d741b device=1e89637e worktree=/home/jspinak/Projects/qontinui-root/agent-worktrees/01a2d5f1-0394-7583-a2cb-3ab0c95d38d2/qontinui-runner
+2027-01-02T11:26:39Z	release	1	2026-09-20-terminal-session-state-comes-from-events-not-screen-scraping	8a460a121a49e548594387f055f7a082fd938c90	5dde9e84205efa4efdd4732408571f70af346d69	review-arm:3ff26c8c-4708-44a2-92a4-b5ec58727700@dc31979dbe7d18cb8403c3c3d303ee49f3341ec8	Ran 9 tests in 0.577s	5dde9e84205efa4efdd4732408571f70af346d69	commits=13
