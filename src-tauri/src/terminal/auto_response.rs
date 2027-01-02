@@ -1095,10 +1095,16 @@ mod tests {
             }
         }
         let dir = tempfile::tempdir().unwrap();
+        // A script goes by its own name, and waits here until its input ends.
         let run = |name: &str| {
             let program = dir.path().join(name);
-            std::fs::copy("/bin/sleep", &program).unwrap();
-            let child = std::process::Command::new(&program).arg("60").spawn();
+            crate::canonical_corpus::test_support::executable_script(
+                &program,
+                "#!/bin/sh\nread line\n",
+            );
+            let child = std::process::Command::new(&program)
+                .stdin(std::process::Stdio::piped())
+                .spawn();
             Program(child.unwrap())
         };
         let shell = run("fish");
