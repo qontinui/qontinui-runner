@@ -724,12 +724,12 @@ pub struct ExecuteActionResult {
 /// Go to state request - navigate to a target state using pathfinding
 #[derive(Debug, Deserialize)]
 pub struct GoToStateRequest {
-    /// The state ID or name to navigate to
+    /// The name of the state to navigate to
     pub state_id: String,
     /// Optional monitor index
     #[serde(default)]
     pub monitor_index: Option<i32>,
-    /// Timeout in seconds for navigation completion (default: 300)
+    /// Timeout in seconds for navigation completion (default 0: no timeout)
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u64,
 }

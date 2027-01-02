@@ -447,6 +447,7 @@ impl UnifiedActionService {
     ) -> Result<StateResult, ActionError> {
         let start = std::time::Instant::now();
         let timeout_str = timeout_seconds
+            .filter(|t| *t > 0)
             .map(|t| format!("{}s", t))
             .unwrap_or_else(|| "disabled".to_string());
         info!(
@@ -454,10 +455,7 @@ impl UnifiedActionService {
             state_id, monitor_index, timeout_str
         );
 
-        // Use a very large duration when timeout is disabled (effectively infinite)
-        let timeout_duration = timeout_seconds
-            .map(Duration::from_secs)
-            .unwrap_or(Duration::from_secs(u64::MAX / 2));
+        let timeout_duration = navigation_timeout(timeout_seconds);
 
         let params = navigate_to_state_params(state_id, config, monitor_index);
 
@@ -709,6 +707,16 @@ pub async fn load_config_from_storage(
     Ok(summary)
 }
 
+/// How long to wait for a navigation. `None` and 0 both mean "until it ends":
+/// 0 is what a request that names no timeout carries (`default_timeout`).
+fn navigation_timeout(timeout_seconds: Option<u64>) -> Duration {
+    match timeout_seconds {
+        // Effectively infinite.
+        None | Some(0) => Duration::from_secs(u64::MAX / 2),
+        Some(seconds) => Duration::from_secs(seconds),
+    }
+}
+
 /// Parameters of the executor's `navigate_to_state` command.
 ///
 /// `monitor_index` is left out when the caller named none: the executor then
@@ -735,6 +743,14 @@ fn navigate_to_state_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_navigation_without_a_timeout_waits_until_it_ends() {
+        let year = Duration::from_secs(365 * 24 * 3600);
+        assert!(navigation_timeout(None) > year);
+        assert!(navigation_timeout(Some(0)) > year);
+        assert_eq!(navigation_timeout(Some(30)), Duration::from_secs(30));
+    }
 
     #[test]
     fn navigate_params_leave_out_an_absent_monitor_index() {
