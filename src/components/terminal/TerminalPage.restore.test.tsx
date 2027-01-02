@@ -1,0 +1,265 @@
+// @vitest-environment jsdom
+/**
+ * The restore as the operator meets it: the real Terminal page under the real providers,
+ * mounted as `App.tsx` mounts them. Only the runner behind them and xterm are stand-ins.
+ */
+
+import { act, forwardRef, useImperativeHandle } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const SESSION = "11111111-1111-4111-8111-111111111111";
+const LAYOUT = "qontinui-terminal-session-layout";
+
+const { be } = vi.hoisted(() => ({
+  be: {
+    sessionsUnreadable: false,
+    panes: [] as string[],
+    records: [] as Array<Record<string, unknown>>,
+    /** Every command that the page sent. */
+    calls: [] as string[],
+    /** What was written to the panes' screens, beside their own output. */
+    shown: [] as string[],
+    onClose: new Set<(e: unknown) => unknown>(),
+    listeners: new Map<string, Set<(e: { payload: unknown }) => void>>(),
+  },
+}));
+
+vi.mock("@tauri-apps/api/core", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  isTauri: () => true,
+  invoke: vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+    const ok = (data: unknown) => ({ success: true, message: null, data });
+    be.calls.push(cmd);
+    await new Promise((r) => setTimeout(r, 5));
+    switch (cmd) {
+      case "terminal_list":
+        return ok({
+          terminals: be.panes.map((id, i) => ({
+            id,
+            pageId: "default",
+            title: `Terminal ${i + 1}`,
+            pid: i + 1,
+            isAlive: true,
+            exitCode: null,
+            createdAt: i + 1,
+          })),
+          sessionIdsByTerminal: {},
+          spawnNamesByTerminal: {},
+          heldRelaunchesByTerminal: {},
+        });
+      case "terminal_holder_sweep_status":
+      case "terminal_holder_sweep_settled":
+        return ok({ settled: true, held: [] });
+      case "terminal_session_list_open":
+        if (args?.purpose !== "restore") return ok({ sessions: [], deferredByDrain: null });
+        if (be.sessionsUnreadable) throw new Error("store locked");
+        return ok({ sessions: be.records, deferredByDrain: null });
+      case "terminal_create":
+        be.panes.push("new");
+        return ok({ id: "new", title: "Terminal 1", pid: 1, isAlive: true, createdAt: 1 });
+      case "terminal_save_scrollback":
+        return ok({ path: `/now/${args?.terminalId}` });
+      case "terminal_get_saved_scrollback":
+        return ok({ data: btoa("full screen") });
+      case "terminal_get_bracketed_paste":
+        return ok({ bracketedPaste: true });
+      default:
+        // The page does without it.
+        throw new Error(`not served: ${cmd}`);
+    }
+  }),
+}));
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: async (name: string, fn: (e: { payload: unknown }) => void) => {
+    const fns = be.listeners.get(name) ?? new Set();
+    be.listeners.set(name, fns.add(fn));
+    return () => fns.delete(fn);
+  },
+  once: async () => () => {},
+  emit: async () => {},
+}));
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({
+    label: "main",
+    onCloseRequested: async (fn: (e: unknown) => unknown) => {
+      be.onClose.add(fn);
+      return () => be.onClose.delete(fn);
+    },
+    listen: async () => () => {},
+    setTitle: async () => {},
+    isFocused: async () => true,
+    onFocusChanged: async () => () => {},
+  }),
+  getAllWindows: async () => [],
+}));
+vi.mock("@/contexts/TenantContext", () => ({
+  useTenant: () => ({
+    defaultTenantIdForNewSessions: null,
+    spawnTenantId: null,
+    setSpawnTenantId: () => {},
+    candidates: [],
+    showSwitcher: false,
+  }),
+}));
+vi.mock("../AuthProvider", () => ({ useAuth: () => ({ authStatus: { authenticated: true } }) }));
+vi.mock("./TerminalInstance", () => ({
+  TerminalInstance: forwardRef(function TerminalInstance(_props, ref) {
+    useImperativeHandle(ref, () => ({
+      getSelection: () => "",
+      hasSelection: () => false,
+      writeToTerminal: async () => ({ ok: true }),
+      writeToDisplay: (data: string) => be.shown.push(data),
+      getScrollback: () => "",
+      scrollToBottom: () => {},
+      focus: () => {},
+    }));
+    return null;
+  }),
+}));
+
+import { ToastProvider } from "@/contexts/ToastContext";
+import { TerminalSessionProvider } from "./contexts";
+import { WindowAssignmentsProvider } from "./contexts/WindowAssignmentsContext";
+import { TerminalPage } from "./TerminalPage";
+import { TerminalPageProvider } from "./TerminalPageContext";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+globalThis.ResizeObserver ??= class {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+} as never;
+window.matchMedia ??= (() => ({
+  matches: false,
+  addEventListener: () => {},
+  removeEventListener: () => {},
+})) as never;
+
+let root: Root;
+let host: HTMLElement;
+
+/** The window with these terminal pages, `page` selected. */
+async function show(pages: string[] = ["default"], page = "default"): Promise<void> {
+  const noop = () => {};
+  await act(async () => {
+    root.render(
+      <ToastProvider showToast={noop as never}>
+        <WindowAssignmentsProvider>
+          <TerminalSessionProvider
+            pages={pages.map((id) => ({ id, name: id }) as never)}
+            activePageId={page}
+          >
+            <TerminalPageProvider value={page}>
+              <TerminalPage />
+            </TerminalPageProvider>
+          </TerminalSessionProvider>
+        </WindowAssignmentsProvider>
+      </ToastProvider>,
+    );
+  });
+  await pass(500);
+}
+async function pass(ms: number): Promise<void> {
+  for (let t = 0; t < ms; t += 10) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+  }
+}
+const restores = () => be.calls.filter((c) => c === "terminal_holder_sweep_status").length;
+const storedFiles = () => {
+  const key = Object.keys(localStorage).find((k) => k.endsWith(LAYOUT) && !k.includes("page:"));
+  const layout = JSON.parse(localStorage.getItem(key ?? "") ?? "null");
+  return layout?.sessions.map((s: { scrollbackPath?: string }) => s.scrollbackPath ?? "none");
+};
+
+beforeEach(() => {
+  vi.useFakeTimers({
+    toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
+  });
+  Object.assign(be, { sessionsUnreadable: false, panes: [], records: [], calls: [], shown: [] });
+  be.onClose.clear();
+  localStorage.clear();
+  host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+});
+afterEach(async () => {
+  await act(async () => root.unmount());
+  await vi.advanceTimersByTimeAsync(31_000);
+  host.remove();
+  vi.useRealTimers();
+});
+
+describe("the Terminal page", () => {
+  it("says that the saved sessions could not be read instead of that there are none", async () => {
+    be.sessionsUnreadable = true;
+    await show();
+    expect(host.textContent).toContain("Your saved sessions could not be read. Trying again...");
+    expect(host.textContent).not.toContain("No terminals open");
+  });
+
+  it("does not restore a page again when another page is opened", async () => {
+    be.panes = ["one"];
+    await show();
+    expect(restores()).toBe(1);
+    await show(["default", "page-2"], "page-2");
+    await show(["default", "page-2"]);
+    expect(restores()).toBe(2);
+  });
+
+  it("keeps the names of the output files when a layout save is due as the window closes", async () => {
+    be.panes = ["one"];
+    await show();
+    await pass(1_000);
+    be.panes = ["one", "two"];
+    await act(async () => {
+      for (const fn of be.listeners.get("terminal-created") ?? []) {
+        fn({ payload: { id: "two", title: "Terminal 2", pid: 2, pageId: "default" } });
+      }
+    });
+    await act(async () => {
+      const closed = Promise.all([...be.onClose].map((fn) => fn({})));
+      await vi.advanceTimersByTimeAsync(50);
+      await closed;
+    });
+    await pass(1_000);
+    expect(storedFiles()).toEqual(["/now/one", "/now/two"]);
+  });
+
+  it("leaves the old program's full screen after the earlier output", async () => {
+    be.records = [
+      {
+        claudeSessionId: SESSION,
+        title: "s",
+        terminalId: "gone",
+        zoneIndex: 0,
+        pageId: "default",
+        provider: "claude",
+        state: "open",
+      },
+    ];
+    localStorage.setItem(
+      LAYOUT,
+      JSON.stringify({
+        layoutId: "single",
+        savedAt: Date.now(),
+        focusedZone: 0,
+        sessions: [
+          {
+            title: "s",
+            zoneIndex: 0,
+            savedAt: Date.now(),
+            claudeSessionId: SESSION,
+            scrollbackPath: "/before/s",
+          },
+        ],
+      }),
+    );
+    await show();
+    await pass(4_000);
+    const [earlier, after] = be.shown.join("").split("full screen");
+    expect(earlier).toBe("");
+    expect(after).toContain("\x1b[?1049l");
+  });
+});
