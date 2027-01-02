@@ -72,3 +72,5 @@
 2027-01-02T12:34:47Z	guard	1						needs_the_lane.sh_of_origin/main	
 2027-01-02T12:37:25Z	drop	1	2026-12-27-accessibility-capture-reads-the-wrong-scope						gate=3ada9d80-0d02-4442-b9b1-6a45bb5f04e8
 2027-01-02T12:37:25Z	guard	1						needs_the_lane.sh_of_origin/main	
+2027-01-02T12:39:56Z	drop	1	2026-12-29-repair-qontinui-runner-pr-3781						gate=85bde0e7-4172-46d4-907d-bf6f6be4afd7
+2027-01-02T12:39:56Z	guard	1						needs_the_lane.sh_of_origin/main	
