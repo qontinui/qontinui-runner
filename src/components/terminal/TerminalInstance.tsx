@@ -20,7 +20,7 @@ import type {
 } from "./backends";
 import { TerminalFindBar } from "./TerminalFindBar";
 import { paintGrid, type GridSnapshot } from "./paintGrid";
-import { getTerminalDebug, recordPaintGrid } from "./terminalDebug";
+import { getTerminalDebug, recordPaintGrid, type PaintGridLogEntry } from "./terminalDebug";
 import { instanceStorage } from "@/lib/instance-storage";
 import { readClipboard, writeClipboard } from "@/lib/clipboard";
 import { consumeInputChunk } from "./consumeInputChunk";
@@ -72,7 +72,11 @@ import {
   type TerminalOutputPayload,
 } from "./terminalEventDemux";
 import { declarePaneTier } from "./terminalVisibilityTiers";
-import { PaneVisibilityService, mountBootstrapPlan } from "./paneVisibilityService";
+import {
+  PaneVisibilityService,
+  mountBootstrapPlan,
+  type MountBootstrapPlan,
+} from "./paneVisibilityService";
 import { setWebglSlotVisible } from "./backends/webglContextLru";
 import {
   LIVE_TERMINAL_SCROLLBACK,
@@ -166,6 +170,19 @@ interface TerminalInstanceProps {
 // will break this file at compile time instead of silently dropping events.
 
 const encoder = new TextEncoder();
+
+/** The answer of `terminal_get_grid`. */
+interface GridAnswer {
+  success: boolean;
+  data: GridSnapshot | null;
+}
+
+/** The grid paint: whether it ran, and the snapshot's stream offset. */
+interface GridPaint {
+  painted: boolean;
+  offset: number | undefined;
+}
+const NOT_PAINTED: GridPaint = { painted: false, offset: undefined };
 
 /** Default terminal options shared by all backends. */
 const TERMINAL_OPTIONS = {
@@ -714,7 +731,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
        */
       const bootstrapPaint = (
         snapshot: GridSnapshot,
-        reason: "mount-bootstrap" | "reconnect-bootstrap",
+        reason: PaintGridLogEntry["reason"],
         allowPaint = true,
       ): boolean => {
         const b = backendRef.current;
@@ -751,6 +768,89 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         }
       };
 
+      const fetchGrid = (resetFlowControl: boolean) =>
+        invoke<GridAnswer>("terminal_get_grid", { terminalId, resetFlowControl });
+      /**
+       * Show what the grid's answer shows, while live chunks are held. The pane
+       * may be hidden by now.
+       */
+      const showGrid = async (
+        answer: GridAnswer | undefined,
+        reason: PaintGridLogEntry["reason"],
+        plan: () => MountBootstrapPlan,
+      ): Promise<GridPaint> => {
+        const shown = answer?.data;
+        const b = backendRef.current;
+        if (!shown || disposed || !b) return NOT_PAINTED;
+        // The snapshot and the output behind it have the size of the program's
+        // terminal. The pane has another one when its history could not be read,
+        // or when that size has just changed.
+        if (b.cols !== shown.cols || b.rows !== shown.rows) {
+          await allParsed(b);
+          if (!disposed) b.resize(shown.cols, shown.rows);
+        }
+        // What the snapshot shows of the output goes in FIRST, so the paint
+        // lands on top of it.
+        const offset = shown.stream_offset;
+        if (offset !== undefined && !disposed) await ringResync.writeThrough(offset);
+        // Asked behind the waits: a pane hidden meanwhile has started dropping
+        // chunks, so the paint is no longer safe.
+        if (!answer.success || disposed || !plan().paint) return NOT_PAINTED;
+        // Not from a snapshot that does not say what it shows: what follows it
+        // could then be applied twice.
+        const painted = bootstrapPaint(
+          shown,
+          reason,
+          offset !== undefined && !stream.knowsPicture(offset, shown.alt_since),
+        );
+        return { painted, offset };
+      };
+      /**
+       * Whatever came of the paint, the held chunks go out now. On reconnect,
+       * the bytes the runner sent between the mount ring read and the attach
+       * reached no handler; the snapshot's reset covered them. In front of a
+       * paint they came from the ring. Without one a resync replays them, unless
+       * the snapshot proves there were none.
+       */
+      const settlePaint = (gridPaint: GridPaint) => {
+        const { behind, skipped } = stream.paintSettled(gridPaint.painted, gridPaint.offset);
+        // Bytes the paint showed but this pane never parsed (the ring could not
+        // be read): their marks (a 633;C among them) are lost, so the replay's
+        // are not current.
+        if (skipped > 0) shellMarks.outputLost();
+        if (behind > 0) {
+          console.warn(
+            `[Terminal ${terminalId}] grid paint is ${behind} bytes behind what the pane has; replaying them from the paint`,
+          );
+        }
+      };
+      /** The mount has filled the pane; before that, its own paint shows the picture. */
+      let filled = false;
+      /** Paint again: output of a pane that was filled is lost. */
+      const paintAgain = async () => {
+        const b = backendRef.current;
+        const plan = () =>
+          mountBootstrapPlan({
+            hasLayout: true,
+            visible: visibleRef.current,
+            behind: paneService.behind,
+          });
+        if (!filled || !b || !plan().paint) return;
+        const { cols, rows } = b;
+        stream.holdForPaint();
+        let gridPaint = NOT_PAINTED;
+        try {
+          const answer = await fetchGrid(false);
+          await stream.receivedThrough(answer.data?.stream_offset);
+          gridPaint = await showGrid(answer, "overrun", plan);
+        } catch (err) {
+          console.warn(`[Terminal ${terminalId}] grid paint after lost output failed:`, err);
+        }
+        if (disposed) return;
+        settlePaint(gridPaint);
+        if (b.cols !== cols || b.rows !== rows) fitTerminal();
+      };
+
       // Mid-session recovery for a webview-emission gap, and the reveal
       // catch-up: see `ringResync.ts`.
       const ringResync = new RingResync(stream, {
@@ -775,6 +875,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         noteResynced: (through) => paneService.noteResynced(through),
         noteResyncFailed: () => paneService.noteResyncFailed(),
         outputLost: () => shellMarks.outputLost(),
+        pictureLost: () => void paintAgain(),
         flushStaged: () => flushCoalesced(),
         flowReset,
         warn: (message, error) =>
@@ -1474,17 +1575,15 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // a grid paint over its (stream-stale) buffer would splice history
         // once the reveal resync replays the dropped window. See
         // `mountBootstrapPlan`.
-        const bootstrapPlan = mountBootstrapPlan({
-          hasLayout: laidOut,
-          visible: visibleRef.current,
-          behind: paneService.behind,
-        });
+        const plan = () =>
+          mountBootstrapPlan({
+            hasLayout: laidOut,
+            visible: visibleRef.current,
+            behind: paneService.behind,
+          });
+        const bootstrapPlan = plan();
 
-        /** The grid paint: whether it ran, and the snapshot's stream offset. */
-        let gridPaint: { painted: boolean; offset: number | undefined } = {
-          painted: false,
-          offset: undefined,
-        };
+        let gridPaint = NOT_PAINTED;
         try {
           // Layer 4 polish: on the reconnect path the live `terminal-output`
           // listener was deferred past the ring replay. Attach it NOW, before
@@ -1503,64 +1602,26 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           // A cold mount holds its live chunks for the paint too, and gives the
           // last bytes the snapshot shows a moment to arrive.
           if (bootstrapPlan.paint) {
-            const fetchGrid = () =>
-              invoke<{ success: boolean; data: GridSnapshot | null }>("terminal_get_grid", {
-                terminalId,
-                resetFlowControl: isReconnecting,
-              });
-            let result: Awaited<ReturnType<typeof fetchGrid>> | undefined;
+            let answer: GridAnswer | undefined;
             if (isReconnecting) {
-              result = await stream.lateAttach({
+              answer = await stream.lateAttach({
                 register: () => {
                   outputUnsub = registerTerminalOutputHandler(terminalId, handleOutputPayload);
                 },
                 listening: () => awaitOutputListener("reconnect"),
                 isCancelled: () => disposed,
-                snapshot: fetchGrid,
+                snapshot: () => fetchGrid(true),
               });
             } else {
               stream.holdForPaint();
-              result = await fetchGrid();
-              await stream.receivedThrough(result.data?.stream_offset);
+              answer = await fetchGrid(false);
+              await stream.receivedThrough(answer.data?.stream_offset);
             }
-            // The snapshot and the output behind it have the size of the
-            // program's terminal. The pane has another one when its history
-            // could not be read, or when that size has just changed.
-            const shown = result?.data;
-            if (
-              shown &&
-              !disposed &&
-              (backend.cols !== shown.cols || backend.rows !== shown.rows)
-            ) {
-              await allParsed(backend);
-              if (!disposed) backend.resize(shown.cols, shown.rows);
-            }
-            // What the snapshot shows of the output goes in FIRST, so the paint
-            // lands on top of it.
-            const offset = shown?.stream_offset;
-            if (offset !== undefined && !disposed) await ringResync.writeThrough(offset);
-            if (
-              result?.success &&
-              result.data &&
-              !disposed &&
-              // Re-checked after the fetch: a pane hidden while it was in
-              // flight has started dropping chunks, so the paint is no
-              // longer safe.
-              mountBootstrapPlan({
-                hasLayout: laidOut,
-                visible: visibleRef.current,
-                behind: paneService.behind,
-              }).paint
-            ) {
-              // Not from a snapshot that does not say what it shows: what
-              // follows it could then be applied twice.
-              const painted = bootstrapPaint(
-                result.data,
-                isReconnecting ? "reconnect-bootstrap" : "mount-bootstrap",
-                offset !== undefined && !stream.knowsPicture(offset, result.data.alt_since),
-              );
-              gridPaint = { painted, offset };
-            }
+            gridPaint = await showGrid(
+              answer,
+              isReconnecting ? "reconnect-bootstrap" : "mount-bootstrap",
+              plan,
+            );
           }
         } catch (err) {
           console.warn(`[Terminal ${terminalId}] grid bootstrap failed:`, err);
@@ -1576,21 +1637,8 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           await awaitOutputListener("reconnect fallback");
           if (disposed) return;
         }
-        // Whatever came of the paint, the held chunks go out now. On reconnect,
-        // the bytes the runner sent between the mount ring read and the attach
-        // reached no handler; the snapshot's reset covered them. In front of a
-        // paint they came from the ring. Without one a resync replays them,
-        // unless the snapshot proves there were none.
-        const { behind, skipped } = stream.paintSettled(gridPaint.painted, gridPaint.offset);
-        // Bytes the paint showed but this pane never parsed (the ring could not
-        // be read): their marks (a 633;C among them) are lost, so the replay's
-        // are not current.
-        if (skipped > 0) shellMarks.outputLost();
-        if (behind > 0) {
-          console.warn(
-            `[Terminal ${terminalId}] grid paint is ${behind} bytes behind what the pane has; replaying them from the paint`,
-          );
-        }
+        settlePaint(gridPaint);
+        filled = true;
 
         // The pane's own size comes last. What was written so far belongs to the
         // program's size, so it is parsed first. A size that differs tells the

@@ -878,13 +878,11 @@ describe("TerminalInstance routes every received byte through PaneOutputStream",
     // The snapshot (which resets flow control on reconnect) goes through
     // `lateAttach`, which registers, awaits the runner-side listener, and only
     // then fetches (its order is pinned by behaviour above).
-    expect(code).toMatch(
-      /"terminal_get_grid", \{\s*terminalId,\s*resetFlowControl: isReconnecting,\s*\}/,
-    );
+    expect(code).toMatch(/"terminal_get_grid", \{ terminalId, resetFlowControl \}/);
     const attach = code.indexOf("await stream.lateAttach({");
     expect(attach).toBeGreaterThanOrEqual(0);
     expect(block(attach + "await stream.lateAttach(".length)).toMatch(
-      /^\{\s*register: \(\) => \{\s*outputUnsub = registerTerminalOutputHandler\(terminalId, handleOutputPayload\);\s*\},\s*listening: \(\) => awaitOutputListener\("reconnect"\),\s*isCancelled: \(\) => disposed,\s*snapshot: fetchGrid,\s*\}$/,
+      /^\{\s*register: \(\) => \{\s*outputUnsub = registerTerminalOutputHandler\(terminalId, handleOutputPayload\);\s*\},\s*listening: \(\) => awaitOutputListener\("reconnect"\),\s*isCancelled: \(\) => disposed,\s*snapshot: \(\) => fetchGrid\(true\),\s*\}$/,
     );
     // No other path registers this pane's handler on reconnect without
     // awaiting the listener before the reset its resync will issue.
@@ -893,16 +891,13 @@ describe("TerminalInstance routes every received byte through PaneOutputStream",
     expect(code.slice(fallback, fallback + 300)).toMatch(
       /stream\.beginLateAttach\(\);\s*outputUnsub = registerTerminalOutputHandler\(terminalId, handleOutputPayload\);\s*await awaitOutputListener\("reconnect fallback"\);/,
     );
-    const settle = code.indexOf(
-      "stream.paintSettled(gridPaint.painted, gridPaint.offset);",
-      fallback,
-    );
-    expect(settle).toBeGreaterThan(fallback);
+    const settle = code.indexOf("stream.paintSettled(gridPaint.painted, gridPaint.offset);");
+    expect(code.indexOf("settlePaint(gridPaint);", fallback)).toBeGreaterThan(fallback);
     // A paint behind the mount ring is logged.
     expect(code.slice(settle, settle + 400)).toMatch(/if \(behind > 0\) \{\s*console\.warn\(/);
     // Paint only a snapshot that carries its stream offset.
-    expect(code).toMatch(/"mount-bootstrap",\s*offset !== undefined &&/);
-    expect(code).toMatch(/gridPaint = \{ painted, offset \};/);
+    expect(code).toMatch(/reason,\s*offset !== undefined &&/);
+    expect(code).toMatch(/return \{ painted, offset \};/);
   });
 
   it("a listener that is not live is logged, never silently dropped", () => {

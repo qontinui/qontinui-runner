@@ -43,6 +43,13 @@ import {
  */
 export const RESYNC_MAX_ATTEMPTS = 5;
 
+/**
+ * Output is lost, so what follows does not continue the picture: back to the
+ * normal screen, with no scroll region and no colours, the cursor where it is.
+ * A program that enters the full screen again then finds it empty.
+ */
+const LEAVE_PICTURE = "\x1b[?1047l\x1b7\x1b[r\x1b[?6l\x1b8\x1b[0m";
+
 /** The pane's backend, as far as a resync needs it. */
 export interface ResyncBackend {
   /** Read the ring. Resets the runner's flow-control counters. */
@@ -70,6 +77,8 @@ export interface RingResyncHost {
    * stream where the loss sits.
    */
   outputLost(): void;
+  /** Output was lost, and the ring is written behind it: the picture is wrong. */
+  pictureLost(): void;
   /** Flush the acked write queue now. */
   flushStaged(): void;
   /** `terminal_flow_reset`, logged on failure. */
@@ -80,6 +89,8 @@ export interface RingResyncHost {
 export class RingResync {
   /** A resync was requested while one was already running. */
   private againRequested = false;
+  /** Output was lost since the last paint. */
+  private overran = false;
 
   constructor(
     private readonly stream: PaneOutputStream,
@@ -116,6 +127,7 @@ export class RingResync {
     const b = host.backend();
     if (host.isDisposed() || !b || !ring) return;
     this.replay(b, ring, offset);
+    this.overran = false;
     if (ring.endOffset > offset) stream.resyncOncePainted();
   }
 
@@ -133,7 +145,8 @@ export class RingResync {
       host.warn(
         `scrollback ring overran the missed window; ${lost} bytes of output are unrecoverable`,
       );
-      b.write(formatLostOutputMarker(lost));
+      b.write(LEAVE_PICTURE + formatLostOutputMarker(lost));
+      this.overran = true;
       stream.completeFrom = ring.startOffset;
       // The lost bytes are OLDER than the slice below, so report the loss
       // here, in front of it: the slice's own marks, if any, are current.
@@ -239,6 +252,9 @@ export class RingResync {
       if (retryQueued) {
         this.againRequested = false;
         void this.run();
+      } else if (this.overran && last) {
+        this.overran = false;
+        host.pictureLost();
       }
     }
   }

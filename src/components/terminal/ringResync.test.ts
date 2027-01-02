@@ -58,6 +58,7 @@ function setup(reads: Array<() => Promise<ScrollbackRingWindow | null>>) {
     noteResynced: vi.fn(() => true),
     noteResyncFailed: vi.fn(() => log.push("failed")),
     outputLost: vi.fn(() => log.push("lost")),
+    pictureLost: vi.fn(() => log.push("paint")),
     flushStaged: vi.fn(() => {
       log.push("flush");
       writer.queue.flush(writer.sink);
@@ -170,6 +171,9 @@ describe("RingResync", () => {
     const lost = h.log.indexOf("lost");
     expect(h.log.indexOf("lost-marker")).toBeLessThan(lost);
     expect(h.log.indexOf("write", lost)).toBeGreaterThan(lost);
+    // Behind it all the pane paints.
+    expect(h.host.pictureLost).toHaveBeenCalledTimes(1);
+    expect(h.log.at(-1)).toBe("paint");
   });
 
   it("does not report a loss for a resync that covered every missed byte", async () => {
@@ -178,6 +182,7 @@ describe("RingResync", () => {
     h.writer.settle();
     await h.resync.run();
     expect(h.host.outputLost).not.toHaveBeenCalled();
+    expect(h.host.pictureLost).not.toHaveBeenCalled();
   });
 
   it("reports a spliced resync's loss behind everything it wrote", async () => {

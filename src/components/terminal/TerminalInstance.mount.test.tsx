@@ -557,7 +557,7 @@ async function openPane(host: Runner, box: Size, { shownLater = false } = {}) {
   await vi.waitFor(() => expect([term.cols, term.rows]).toEqual([box.cols, box.rows]));
   await new Promise((resolve) => setTimeout(resolve, 60));
   await write(term, "");
-  return { term, added };
+  return { term, added, show };
 }
 
 describe("what a program asked its terminal", () => {
@@ -718,6 +718,44 @@ describe("a pane shows what a terminal shows that was open all along", () => {
         await act(async () => root.render(null));
       }
     }
+  });
+
+  describe("when output was lost while it was hidden", () => {
+    const shell = "one\r\ntwo\r\n$ view\r\n";
+    const page = `\x1b[?1049h\x1b[2;38r${wide(0)}\x1b[9;1H${wide(8)}`;
+    const back = "\x1b[?1049lback\r\n$ ";
+
+    /** A pane that is hidden while `hidden` is printed, of which the ring keeps the end. */
+    async function reveal(history: string, hidden: string) {
+      const host = new Runner(nothing);
+      await host.print(history);
+      const { term, added, show } = await openPane(host, { cols: COLS, rows: ROWS });
+      await show(false);
+      (await host.print(hidden))();
+      host.ringStart = host.printed.length - 30;
+      await show(true);
+      return { host, term, added };
+    }
+
+    it.each([
+      ["on the normal screen", shell, `${log.history}\x1b[4;5H\x1b[31mhere`],
+      ["in a full-screen program", shell + page, `${log.history}\x1b[2J\x1b[4;5H\x1b[31mhere`],
+      ["in one that began meanwhile", shell, `${page}${log.history}\x1b[4;5H\x1b[31mhere`],
+    ])("%s", async (_, history, hidden) => {
+      const { host, term } = await reveal(history, hidden);
+      await vi.waitFor(() => expect(gridOf(term)).toEqual(gridOf(host.screen)));
+      (await host.print(`.${back}`))();
+      await vi.waitFor(() => expect(gridOf(term)).toEqual(gridOf(host.screen)));
+    });
+
+    it("in a program whose whole output is still there, which is not painted", async () => {
+      const next = `${back}${log.history}\x1b[?1049h\x1b[3Hnext`;
+      const { host, term, added } = await reveal(shell + page, next);
+      await vi.waitFor(() => expect(screenOf(term)).toEqual(screenOf(host.screen)));
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      expect(added).toHaveLength(1);
+      expect(added[0]).toContain("bytes of output were lost");
+    });
   });
 
   it("over recordings of Claude Code, wherever it is mounted", { timeout: 60_000 }, async () => {

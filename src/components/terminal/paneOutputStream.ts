@@ -198,6 +198,7 @@ export class PaneOutputStream {
    *
    * Its handler was registered before the mount ring was read, so what the
    * snapshot shows is in the pane, held here, on its way here, or was never sent.
+   * So it is for a pane that paints again because output was lost.
    */
   holdForPaint(): void {
     this.awaitingPaint = true;
