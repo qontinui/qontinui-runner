@@ -173,10 +173,15 @@
 //!   too and counted as a `transcript_hole`. The mark is validated first: if
 //!   the JSONL was rewritten while sync was off, the mark is re-anchored past
 //!   the withheld batch on the NEW content (fingerprinted), never reset to 0,
-//!   so the rewritten content delivered while sync was off is not sent either. Bytes written while sync was off
-//!   but never delivered as a batch — the runner was down, or the tail was
-//!   re-started past them — carry no such record and CAN be sent later by a
-//!   gap fill or a bind once sync is on.
+//!   so the rewritten content delivered while sync was off is not sent either.
+//!   A withheld batch that has to wait for a writer is recorded for the next
+//!   start ([`super::withheld_ranges`]), and a bind that runs meanwhile stops
+//!   at it. Text that waits keeps the coord session it was written in, so a
+//!   close or a resume meanwhile neither loses nor moves it. Bytes written while
+//!   sync was off but never delivered as a batch — the runner was down or ended
+//!   within the moment before the record was written, or the tail was re-started
+//!   past them — carry no such record and CAN be sent later by a gap fill or a bind once sync is on; so can those of
+//!   a session that is not tracked yet (it has no mark), by its first bind.
 //!
 //! A session never tailed BY THIS BUILD has no floor and no mark, and a bind
 //! replays it from 0 in file order — which, for a session a pre-mark build
@@ -189,7 +194,7 @@
 //! batch rather than re-sending bytes under fresh `chunk_offset`s, which coord
 //! could not dedupe.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, TryLockError};
@@ -200,19 +205,40 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::claude_session::coord_register::{
-    AiCoordRegistrar, ResumeParams, TranscriptBindRefusal,
+    AiCoordRegistrar, CoordTarget, ResumeParams, TranscriptBindRefusal,
 };
 
 use super::transcript_emitter::{TranscriptEmitter, TranscriptOffsetLog};
 use super::usage_totals::{
     usage_totals_payload, UsageLedger, USAGE_FLUSH_INTERVAL, USAGE_IDLE_EVICT,
 };
+use super::withheld_ranges::{Found, WithheldFile, WithheldRange};
+
+/// How many blocking-pool threads the whole runner gives to transcript writes
+/// (watcher batches, gap fills, binds with their replay). Every write goes
+/// through two logs whose locks are held across an fsync, so more threads only
+/// wait: after a restart 508 of the pool's 512 did, and everything else that
+/// needs the pool waited behind them. Not 1: a long replay reads and redacts
+/// outside those locks.
+const TRANSCRIPT_WRITERS: usize = 4;
 
 /// Upper bound on one replay emit. Each emit is one outbox append + fsync and
 /// one offset reservation, so a multi-megabyte prefix is replayed as a handful
 /// of batches rather than one allocation of the whole file. Batches end on a
 /// line boundary; a single line longer than this is emitted alone.
 const REPLAY_BATCH_BYTES: usize = 1024 * 1024;
+
+/// Waiting transcript text past this is logged (once, until nothing waits any
+/// more). There is no limit: this only makes the growth visible.
+const WAITING_TEXT_NOTICE_BYTES: usize = 64 * 1024 * 1024;
+
+/// How long a session's writer task rests after a write that panicked, so that a
+/// batch which always panics does not keep a writer busy.
+const RETRY_AFTER_PANIC: Duration = Duration::from_secs(1);
+
+/// The key in the mark log that says: a runner that keeps a [`WithheldFile`] has
+/// run. A start that finds the key but no file knows that it could not be written.
+const WITHHELD_FILE_KEY: &str = "withheld-file";
 
 /// Most recent bytes of an unsent prefix a bind replays (module header,
 /// "Unsent prefix"). Below coord's 10 MiB warm FIFO so the prefix cannot by
@@ -249,7 +275,7 @@ const MAX_REPORTED_UNBOUND: usize = 16;
 /// Tails watched Claude Code transcripts into the coord transcript stream.
 /// Managed as Tauri state (`Arc<SessionTranscriptTailer>`) and handed to the
 /// transcript watcher, which feeds it from its per-session tail loop
-/// ([`Self::admit`] then [`Self::try_emit_batch`] / [`Self::emit_batch`]; for
+/// ([`Self::admit`] then [`Self::hand_batch`]; for
 /// a subagent sidechain, [`Self::note_sidechain_activity`] for the parent's
 /// liveness and [`Self::admit_sidechain`] under the sidechain's own key).
 pub struct SessionTranscriptTailer {
@@ -286,6 +312,206 @@ pub struct SessionTranscriptTailer {
     /// when it supersedes by seq) always carries the largest totals — a
     /// periodic row snapshotted before a close can never land after it.
     usage_emit: Mutex<()>,
+    /// Who may write transcripts now: [`TRANSCRIPT_WRITERS`] permits.
+    writers: Arc<tokio::sync::Semaphore>,
+    /// The watcher batches that wait for a writer. Taken out only under the
+    /// session lock, so a bind finds every one that was not written yet.
+    waiting: Mutex<Waiting>,
+    /// The withheld ranges whose mark is not durable, for the next start.
+    withheld_file: WithheldFile,
+    /// Those of them that wait for nothing but for a mark log that can be written
+    /// again (`TranscriptOffsetLog::is_durable`).
+    unmarked: Mutex<Vec<WithheldRange>>,
+    probes: Probes,
+}
+
+/// Test only: what to run once at a named point.
+#[cfg(test)]
+type Probes = Mutex<BTreeMap<&'static str, Box<dyn FnOnce() + Send>>>;
+/// Nothing. A type and not a field that only a test has, because the source
+/// scanners of `scripts/` cannot tell where such a field ends.
+#[cfg(not(test))]
+type Probes = ();
+
+/// See `SessionTranscriptTailer::waiting`.
+#[derive(Default)]
+struct Waiting {
+    /// Per session key, its batches in the order they came. An entry means that
+    /// one [`SessionTranscriptTailer::write_when_possible`] task runs for it, or
+    /// that [`SessionTranscriptTailer::hand_batch`] is about to start it; either
+    /// removes the entry. A withheld batch is in here until its mark has moved.
+    sessions: BTreeMap<String, VecDeque<WatcherBatch>>,
+    /// Bytes of text in `sessions`.
+    text: usize,
+    /// [`WAITING_TEXT_NOTICE_BYTES`] was passed and logged.
+    noticed: bool,
+}
+
+impl Waiting {
+    fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+
+    /// Let `batch` wait; `true` when `session_key` had no entry. An emit that
+    /// continues the one before it joins it, up to the size of one replay batch:
+    /// one write, so one round of fsyncs. A withheld range that continues the one
+    /// before it joins it too, but never the first in the queue: that one may be
+    /// applied just now, and what joined it would be removed with it.
+    fn push(&mut self, session_key: &str, batch: WatcherBatch) -> bool {
+        let vacant = !self.sessions.contains_key(session_key);
+        if let WatcherBatch::Emit { text, .. } = &batch {
+            self.text += text.len();
+        }
+        if self.text > WAITING_TEXT_NOTICE_BYTES && !self.noticed {
+            self.noticed = true;
+            tracing::warn!(
+                bytes = self.text,
+                sessions = self.sessions.len(),
+                "session_transcript_tailer: much transcript text waits in memory to be written — \
+                 the writes do not keep up"
+            );
+        }
+        let batches = self.sessions.entry(session_key.to_string()).or_default();
+        let first = batches.len() <= 1;
+        if let (Some(WatcherBatch::Withhold(last)), WatcherBatch::Withhold(range)) =
+            (batches.back_mut(), &batch)
+        {
+            if !first && last.extend(range) {
+                return vacant;
+            }
+        }
+        if let (
+            Some(WatcherBatch::Emit {
+                path: last_path,
+                file_start: last_start,
+                text: last,
+                to: last_to,
+                appends: last_appends,
+                ..
+            }),
+            WatcherBatch::Emit {
+                path,
+                file_start,
+                text,
+                truncated: false,
+                to,
+                appends,
+            },
+        ) = (batches.back_mut(), &batch)
+        {
+            if last_path == path
+                && last_to == to
+                && *last_start + last.len() as u64 == *file_start
+                && last.len() + text.len() <= REPLAY_BATCH_BYTES
+            {
+                last.push_str(text);
+                *last_appends += appends;
+                return vacant;
+            }
+        }
+        batches.push_back(batch);
+        vacant
+    }
+
+    /// The session's next batch. An emit leaves the queue here: if its write
+    /// fails, its bytes are still in the file, and the next batch's gap fill
+    /// carries them. A withheld one stays, because the queue is all that keeps
+    /// its bytes from that gap fill; [`Self::applied`] removes it.
+    fn next(&mut self, session_key: &str) -> Option<WatcherBatch> {
+        let batches = self.sessions.get_mut(session_key)?;
+        if let Some(WatcherBatch::Withhold(range)) = batches.front() {
+            return Some(WatcherBatch::Withhold(range.clone()));
+        }
+        let batch = batches.pop_front()?;
+        if let WatcherBatch::Emit { text, .. } = &batch {
+            self.text -= text.len();
+            self.noticed &= self.text > 0;
+        }
+        Some(batch)
+    }
+
+    /// The withheld batch that [`Self::next`] gave has moved the mark.
+    fn applied(&mut self, session_key: &str) {
+        if let Some(batches) = self.sessions.get_mut(session_key) {
+            if matches!(batches.front(), Some(WatcherBatch::Withhold(_))) {
+                batches.pop_front();
+            }
+        }
+    }
+
+    fn withheld(&self) -> impl Iterator<Item = &WithheldRange> {
+        self.sessions.values().flatten().filter_map(|b| match b {
+            WatcherBatch::Withhold(range) => Some(range),
+            WatcherBatch::Emit { .. } => None,
+        })
+    }
+}
+
+/// Ends the entry that [`SessionTranscriptTailer::hand_batch`] made for a
+/// withheld batch: removed when nothing waits any more, else a task takes it
+/// over. On drop, so that an entry without a task cannot remain after a panic.
+struct HandOver<'a> {
+    tailer: &'a Arc<SessionTranscriptTailer>,
+    session_key: &'a str,
+}
+
+impl Drop for HandOver<'_> {
+    fn drop(&mut self) {
+        {
+            let mut waiting = self.tailer.lock_waiting();
+            if waiting
+                .sessions
+                .get(self.session_key)
+                .is_none_or(VecDeque::is_empty)
+            {
+                waiting.sessions.remove(self.session_key);
+                return;
+            }
+        }
+        self.tailer.record_withheld_soon();
+        self.tailer.start_writing(self.session_key);
+    }
+}
+
+/// One batch the watcher read, and what to do with it.
+#[derive(Debug)]
+pub(crate) enum WatcherBatch {
+    Emit {
+        path: PathBuf,
+        file_start: u64,
+        text: String,
+        truncated: bool,
+        /// The coord session it was read for. [`SessionTranscriptTailer::hand_batch`]
+        /// fills it in, because the binding may be gone when its turn comes: the
+        /// session can close while it waits.
+        to: Option<CoordTarget>,
+        /// How many of the watcher's batches it holds.
+        appends: u64,
+    },
+    /// Consent was withheld for these bytes.
+    Withhold(WithheldRange),
+}
+
+impl WatcherBatch {
+    pub(crate) fn emit(path: &Path, file_start: u64, text: &str, truncated: bool) -> Self {
+        Self::Emit {
+            path: path.to_path_buf(),
+            file_start,
+            text: text.to_string(),
+            truncated,
+            to: None,
+            appends: 1,
+        }
+    }
+
+    pub(crate) fn withhold(session_key: &str, path: &Path, file_start: u64, len: usize) -> Self {
+        Self::Withhold(WithheldRange {
+            session_key: session_key.to_string(),
+            path: path.to_path_buf(),
+            file_start,
+            len: len as u64,
+        })
+    }
 }
 
 /// What one [`SessionTranscriptTailer::flush_usage_once`] pass did.
@@ -586,6 +812,25 @@ fn newline_precedes(path: &Path, offset: u64) -> Option<bool> {
     Some(b[0] == b'\n')
 }
 
+/// The end of the last complete line of `path`, `0` when there is none.
+fn last_line_end(path: &Path) -> std::io::Result<u64> {
+    const BLOCK: u64 = 64 * 1024;
+    let mut f = std::fs::File::open(path)?;
+    let mut end = f.metadata()?.len();
+    let mut block = Vec::new();
+    while end > 0 {
+        let start = end.saturating_sub(BLOCK);
+        f.seek(SeekFrom::Start(start))?;
+        block.clear();
+        f.by_ref().take(end - start).read_to_end(&mut block)?;
+        if let Some(at) = block.iter().rposition(|b| *b == b'\n') {
+            return Ok(start + at as u64 + 1);
+        }
+        end = start;
+    }
+    Ok(0)
+}
+
 /// The first line start at or after `offset` (`offset` itself when the byte
 /// before it is a newline), not past `limit`.
 fn next_line_start(path: &Path, offset: u64, limit: u64) -> std::io::Result<u64> {
@@ -697,8 +942,6 @@ struct Coverage {
     transcript_sync_permitted: Option<bool>,
     /// Counters at the last summary, so the reporter can stay quiet on an
     /// idle fleet without losing the ability to say "still nothing bound".
-    /// Compared field by field, not as a sum: a held batch moves one count
-    /// from `appends_emitted` to `held_batches`, which a sum cannot see.
     last_reported: [u64; 10],
 }
 
@@ -712,12 +955,14 @@ pub struct CoverageReport {
     /// zero-everything report means something different in each of the three
     /// states.
     pub transcript_sync_permitted: Option<bool>,
-    /// Distinct sessions whose appends reached the outbox.
+    /// Distinct sessions with a binding and an append to send.
     pub sessions_tailed: usize,
     /// Distinct sessions currently missing a coord binding.
     pub sessions_unbound: usize,
     /// Up to [`MAX_REPORTED_UNBOUND`] of those ids, for the operator to chase.
     pub unbound_session_ids: Vec<String>,
+    /// Appends whose text is in the outbox, and the bytes of it. Counted when the
+    /// outbox has them, not when they are admitted: a write can wait, or fail.
     pub appends_emitted: u64,
     pub bytes_emitted: u64,
     pub appends_skipped_unbound: u64,
@@ -813,7 +1058,8 @@ impl SessionTranscriptTailer {
 impl SessionTranscriptTailer {
     pub fn new(emitter: Arc<TranscriptEmitter>, registrar: Arc<AiCoordRegistrar>) -> Self {
         let marks = TranscriptOffsetLog::open(emitter.file_mark_log_path());
-        Self {
+        let (withheld_file, found) = WithheldFile::open(emitter.withheld_file_path());
+        let tailer = Self {
             emitter,
             registrar,
             coverage: Mutex::new(Coverage::default()),
@@ -824,7 +1070,170 @@ impl SessionTranscriptTailer {
             heartbeat_at: Mutex::new(HashMap::new()),
             usage: UsageLedger::new(),
             usage_emit: Mutex::new(()),
+            writers: Arc::new(tokio::sync::Semaphore::new(TRANSCRIPT_WRITERS)),
+            waiting: Mutex::default(),
+            withheld_file,
+            unmarked: Mutex::default(),
+            probes: Probes::default(),
+        };
+        tailer.recover_withheld(found);
+        tailer
+    }
+
+    /// Before anything is sent: move the marks past what the previous runner
+    /// withheld but did not get to mark.
+    fn recover_withheld(&self, found: Found) {
+        match found {
+            Found::Ranges(ranges) => {
+                for r in &ranges {
+                    self.withhold_locked(&r.session_key, &r.path, r.file_start, r.len as usize);
+                }
+            }
+            Found::Missing if self.marks.get(WITHHELD_FILE_KEY).is_none() => {}
+            Found::Missing | Found::Unknown => {
+                self.hold_unsent();
+                if !self.marks.is_durable() {
+                    // The next start must find what this one found.
+                    return;
+                }
+            }
         }
+        self.record_withheld();
+        // Also when that failed: what is withheld from now on may not be recorded
+        // either, and the next start must not read "nothing was withheld".
+        if self.marks.get(WITHHELD_FILE_KEY).is_none() {
+            self.marks.set(WITHHELD_FILE_KEY, 1);
+        }
+    }
+
+    /// Which unsent bytes were withheld is not known, so none of them is sent:
+    /// every mark goes to the end of its file.
+    fn hold_unsent(&self) {
+        let mut entries = Vec::new();
+        let mut held = 0u64;
+        for (mk, mark) in self.marks.entries() {
+            // `<session key>\u{1f}<file>`; the other keys have more parts, or one.
+            let mut parts = mk.split('\u{1f}');
+            let (Some(_), Some(file), None) = (parts.next(), parts.next(), parts.next()) else {
+                continue;
+            };
+            let path = Path::new(file);
+            let Ok(end) = last_line_end(path) else {
+                continue; // no file, so nothing to send
+            };
+            let mark = u64::try_from(mark).unwrap_or(0);
+            if end == mark {
+                continue;
+            }
+            held += end.saturating_sub(mark);
+            if let Some(fp) = first_line_fingerprint(path) {
+                entries.push((fingerprint_key(&mk), fp));
+            }
+            entries.push((mk, end as i64));
+            self.lock_coverage().transcript_holes += 1;
+        }
+        if entries.is_empty() {
+            return;
+        }
+        let entries: Vec<_> = entries.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        self.marks.set_many(&entries);
+        tracing::warn!(
+            bytes = held,
+            "transcript_hole: the record of transcript ranges written while sync was off is \
+             missing or unreadable — what no earlier runner sent is held back"
+        );
+    }
+
+    /// Write [`WithheldFile`] as it has to be now. Blocking.
+    fn record_withheld(&self) -> bool {
+        self.withheld_file.save(|| {
+            // In this order a range that moves from one to the other meanwhile is
+            // in both, never in neither.
+            let mut ranges: Vec<_> = self.lock_waiting().withheld().cloned().collect();
+            ranges.extend(self.lock_unmarked().iter().cloned());
+            ranges
+        })
+    }
+
+    /// [`Self::record_withheld`] on a pool thread of its own, not on one of the
+    /// writers: those are what the range waits for. At most two such threads
+    /// exist, one that writes and one that will write what came meanwhile.
+    fn record_withheld_soon(self: &Arc<Self>) {
+        if self.withheld_file.claim_save() {
+            let t = self.clone();
+            drop(
+                qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+                    t.record_withheld()
+                }),
+            );
+        }
+    }
+
+    fn lock_unmarked(&self) -> std::sync::MutexGuard<'_, Vec<WithheldRange>> {
+        self.unmarked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Where the first withheld batch that still waits begins in
+    /// `[from, until)` of `path`.
+    fn waiting_withheld(
+        &self,
+        session_key: &str,
+        path: &Path,
+        from: u64,
+        until: u64,
+    ) -> Option<u64> {
+        let ranges: Vec<_> = self
+            .lock_waiting()
+            .sessions
+            .get(session_key)?
+            .iter()
+            .filter_map(|b| match b {
+                WatcherBatch::Withhold(r) if r.file_start < until && r.end() > from => {
+                    Some(r.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        ranges
+            .iter()
+            .filter(|r| self.mark_key(session_key, &r.path) == self.mark_key(session_key, path))
+            .map(|r| r.file_start.max(from))
+            .min()
+    }
+
+    #[cfg(test)]
+    fn probe(&self, at: &'static str) {
+        let run = self
+            .probes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(at);
+        if let Some(run) = run {
+            run();
+        }
+    }
+
+    /// Test only: run `what` once, when `at` is reached next.
+    #[cfg(test)]
+    fn on_probe(&self, at: &'static str, what: impl FnOnce() + Send + 'static) {
+        self.probes.lock().unwrap().insert(at, Box::new(what));
+    }
+
+    /// Test only: every batch handed over so far is written.
+    #[cfg(test)]
+    pub(crate) fn nothing_waits(&self) -> bool {
+        self.lock_waiting().is_empty()
+    }
+
+    /// Test only: no other write runs until the result drops.
+    #[cfg(test)]
+    pub(crate) fn hold_writers(&self) -> impl Sized {
+        self.writers
+            .clone()
+            .try_acquire_many_owned(TRANSCRIPT_WRITERS as u32)
+            .expect("no write runs")
     }
 
     /// Fold one watcher batch into the usage ledger, reading any history of
@@ -1012,8 +1421,7 @@ impl SessionTranscriptTailer {
     /// Feed one batch of newly-appended transcript bytes for `session_key`
     /// (the JSONL stem — the pane's `claude_code_session_id`), BLOCKING on the
     /// session lock. The watcher does not call this from its async loop — it
-    /// uses [`Self::admit`] + [`Self::try_emit_batch`] and falls back to
-    /// [`Self::emit_batch`] on a blocking thread; this is the one-call form
+    /// uses [`Self::admit`] + [`Self::hand_batch`]; this is the one-call form
     /// for synchronous callers and tests.
     ///
     /// `file_start` is the JSONL byte offset `appended` begins at, and
@@ -1073,16 +1481,15 @@ impl SessionTranscriptTailer {
     }
 
     /// Gate 1 and the binding, with the coverage bookkeeping. `true` = this
-    /// batch should be emitted (then call [`Self::try_emit_batch`] or
-    /// [`Self::emit_batch`]); `false` = drop it. Never blocks on a session
-    /// lock.
+    /// batch should be emitted (then call [`Self::hand_batch`]);
+    /// `false` = drop it. Never blocks on a session lock.
     ///
     /// The gate ([`crate::egress::transcript_sync_permitted`]: the user's
     /// `Settings.coord_sync_enabled` AND the tenant's `egress_transcript_sync`)
     /// is resolved by the caller rather
     /// than inside the emitter because the coverage summary needs its value —
     /// "off" and "on but reaching nobody" are different diagnoses. The emit
-    /// path then calls `emit_inner`, which by contract does NOT re-check it.
+    /// path then calls `emit_to`, which by contract does NOT re-check it.
     ///
     /// A non-empty append on a BOUND key also heartbeats its coord row (at most
     /// once per [`TRANSCRIPT_HEARTBEAT_INTERVAL`]), before and regardless of
@@ -1171,8 +1578,6 @@ impl SessionTranscriptTailer {
         if bound {
             cov.tailed.insert(session_key.to_string());
             cov.unbound.remove(session_key);
-            cov.appends_emitted += 1;
-            cov.bytes_emitted += len as u64;
         } else {
             cov.unbound.insert(session_key.to_string());
             cov.appends_skipped_unbound += 1;
@@ -1261,30 +1666,212 @@ impl SessionTranscriptTailer {
         true
     }
 
-    /// A batch appended while Gate 1 was OFF: consent was withheld for these
-    /// bytes, so a TRACKED session's mark moves past them — the gap fill must
-    /// never send them later, when the toggle is back on. (An untracked
-    /// session has no mark to move; its bytes are only ever sent by an
-    /// explicit bind.) Non-blocking: `false` = the lock was busy and nothing
-    /// was done; run [`Self::withhold_batch`] on a blocking thread.
-    pub fn try_withhold_batch(
-        &self,
-        session_key: &str,
-        path: &Path,
-        file_start: u64,
-        len: usize,
-    ) -> bool {
+    /// Run a transcript write on the blocking pool, at most
+    /// [`TRANSCRIPT_WRITERS`] at a time; the wait for a turn is async and takes no
+    /// thread. Every path that writes a transcript from the pool comes through
+    /// here.
+    pub(crate) async fn on_writer<R: Send + 'static>(
+        self: &Arc<Self>,
+        write: impl FnOnce(&Self) -> R + Send + 'static,
+    ) -> Result<R, tokio::task::JoinError> {
+        // The semaphore is never closed, so this is always a permit.
+        let permit = self.writers.clone().acquire_owned().await;
+        let t = self.clone();
+        qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
+            // Goes with the thread: an aborted caller does not stop it.
+            let _held = permit;
+            write(&t)
+        })
+        .await
+    }
+
+    /// Write one watcher batch of `session_key`: now, where that takes no wait,
+    /// else from a task of the session, after the batches that wait already. The
+    /// caller is NOT made to wait, because a tail that waited for other sessions'
+    /// writes would send its next heartbeat late. What waits is kept in memory,
+    /// which is what the session wrote meanwhile. A withheld batch that waits is
+    /// recorded for the next start too ([`super::withheld_ranges`]).
+    pub(crate) fn hand_batch(self: &Arc<Self>, session_key: &str, mut batch: WatcherBatch) {
+        if let WatcherBatch::Emit { to, .. } = &mut batch {
+            *to = self.registrar.target_for(session_key);
+        }
+        let withheld = matches!(batch, WatcherBatch::Withhold(_));
+        let batch = {
+            let mut waiting = self.lock_waiting();
+            let follows = waiting.sessions.contains_key(session_key);
+            // A withheld batch is made to wait before it is tried: a bind that
+            // runs now has to see it.
+            let batch = if follows || withheld {
+                waiting.push(session_key, batch);
+                None
+            } else {
+                Some(batch)
+            };
+            drop(waiting);
+            if follows {
+                if withheld {
+                    self.record_withheld_soon();
+                }
+                return;
+            }
+            batch
+        };
+        #[cfg(test)]
+        self.probe("handing");
+        let Some(batch) = batch else {
+            let _rest = HandOver {
+                tailer: self,
+                session_key,
+            };
+            self.try_withhold_waiting(session_key);
+            return;
+        };
+        if let WatcherBatch::Emit {
+            path,
+            file_start,
+            text,
+            truncated,
+            ..
+        } = &batch
+        {
+            // Every permit: a write beside this one holds the logs across an
+            // fsync, and this is an async worker.
+            let turn = self.writers.try_acquire_many(TRANSCRIPT_WRITERS as u32);
+            if turn.is_ok() && self.try_emit_batch(session_key, path, *file_start, text, *truncated)
+            {
+                return;
+            }
+        }
+        // Another tail of this key may have been here since the check above.
+        let vacant = self.lock_waiting().push(session_key, batch);
+        if vacant {
+            self.start_writing(session_key);
+        }
+    }
+
+    fn start_writing(self: &Arc<Self>, session_key: &str) {
+        tokio::spawn(self.clone().write_when_possible(session_key.to_string()));
+    }
+
+    async fn write_when_possible(self: Arc<Self>, session_key: String) {
+        loop {
+            let key = session_key.clone();
+            let written = self
+                .on_writer(move |t| {
+                    {
+                        let lock = t.session_lock(&key);
+                        let _held = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        t.write_waiting_locked(&key);
+                    }
+                    // The marks have moved, so the record can forget the ranges.
+                    t.record_withheld();
+                })
+                .await;
+            if let Err(e) = written {
+                tracing::warn!(
+                    session_key,
+                    error = %e,
+                    "session_transcript_tailer: deferred transcript write failed to run (the \
+                     file mark is unchanged; the next batch or a bind carries it)"
+                );
+                tokio::time::sleep(RETRY_AFTER_PANIC).await;
+            }
+            let mut waiting = self.lock_waiting();
+            if waiting
+                .sessions
+                .get(&session_key)
+                .is_none_or(VecDeque::is_empty)
+            {
+                waiting.sessions.remove(&session_key);
+                return;
+            }
+        }
+    }
+
+    /// Write the batches of `session_key` that wait, in order. The caller holds
+    /// the session lock.
+    fn write_waiting_locked(&self, session_key: &str) {
+        while self.write_next_locked(session_key) {}
+    }
+
+    /// Write the next waiting batch; `false` when there is none. One at a time:
+    /// what has not been tried yet is still in the queue when a write panics. The
+    /// session's entry stays: it says that the session's task still runs.
+    fn write_next_locked(&self, session_key: &str) -> bool {
+        let Some(batch) = self.lock_waiting().next(session_key) else {
+            return false;
+        };
+        #[cfg(test)]
+        self.probe("batch");
+        match batch {
+            WatcherBatch::Emit {
+                path,
+                file_start,
+                text,
+                truncated,
+                to,
+                appends,
+            } => {
+                let sent = self.emit_locked(session_key, to, &path, file_start, &text, truncated);
+                self.count_sent(appends, sent);
+            }
+            WatcherBatch::Withhold(r) => {
+                self.withhold_locked(session_key, &r.path, r.file_start, r.len as usize);
+                self.lock_waiting().applied(session_key);
+            }
+        }
+        true
+    }
+
+    /// Move the mark past the withheld batches at the head of the queue, if that
+    /// takes no wait. An emit is left to the task: it may read a gap first.
+    fn try_withhold_waiting(&self, session_key: &str) {
+        let Ok(_turn) = self.writers.try_acquire_many(TRANSCRIPT_WRITERS as u32) else {
+            return;
+        };
+        if !self.logs_are_free() {
+            return;
+        }
         let lock = self.session_lock(session_key);
         let _held = match lock.try_lock() {
             Ok(g) => g,
             Err(TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(TryLockError::WouldBlock) => return false,
+            Err(TryLockError::WouldBlock) => return,
         };
-        self.withhold_locked(session_key, path, file_start, len);
-        true
+        let withheld_next = || {
+            matches!(
+                self.lock_waiting()
+                    .sessions
+                    .get(session_key)
+                    .and_then(VecDeque::front),
+                Some(WatcherBatch::Withhold(_))
+            )
+        };
+        while withheld_next() {
+            self.write_next_locked(session_key);
+        }
     }
 
-    /// Blocking form of [`Self::try_withhold_batch`].
+    fn lock_waiting(&self) -> std::sync::MutexGuard<'_, Waiting> {
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether a write would meet a busy log, and so wait for another session's
+    /// fsync.
+    fn logs_are_free(&self) -> bool {
+        self.marks.is_free() && self.emitter.offsets().is_free()
+    }
+
+    /// A batch appended while Gate 1 was OFF: consent was withheld for these
+    /// bytes, so a TRACKED session's mark moves past them — the gap fill must
+    /// never send them later, when the toggle is back on. (An untracked
+    /// session has no mark to move; its bytes are only ever sent by an
+    /// explicit bind.) Blocking; the watcher hands the batch to
+    /// [`Self::hand_batch`] instead.
     pub fn withhold_batch(&self, session_key: &str, path: &Path, file_start: u64, len: usize) {
         let lock = self.session_lock(session_key);
         let _held = lock
@@ -1294,6 +1881,27 @@ impl SessionTranscriptTailer {
     }
 
     fn withhold_locked(&self, session_key: &str, path: &Path, file_start: u64, len: usize) {
+        self.mark_past(session_key, path, file_start, len);
+        if self.marks.is_durable() {
+            return;
+        }
+        // The mark is in memory only, so the next start needs the range.
+        {
+            let mut unmarked = self.lock_unmarked();
+            let range = WithheldRange {
+                session_key: session_key.to_string(),
+                path: path.to_path_buf(),
+                file_start,
+                len: len as u64,
+            };
+            if !unmarked.iter_mut().rev().any(|r| r.extend(&range)) {
+                unmarked.push(range);
+            }
+        }
+        self.record_withheld();
+    }
+
+    fn mark_past(&self, session_key: &str, path: &Path, file_start: u64, len: usize) {
         let mk = self.mark_key(session_key, path);
         let Some(recorded) = self.marks.get(&mk).map(|m| u64::try_from(m).unwrap_or(0)) else {
             return;
@@ -1339,11 +1947,11 @@ impl SessionTranscriptTailer {
     }
 
     /// The NON-BLOCKING emit the watcher's async loop tries first. Emits and
-    /// returns `true` only on the common case: the session lock is free, the
-    /// watcher did not report a truncation, and the batch starts exactly at
-    /// the mark (no overlap to trim, no gap to fill, nothing to re-validate).
-    /// Anything else returns `false` having done NOTHING, and the caller runs
-    /// [`Self::emit_batch`] on a blocking thread — so a long replay holding
+    /// returns `true` only on the common case: the session lock and both logs are
+    /// free, the watcher did not report a truncation, the batch starts exactly at
+    /// the mark (no overlap to trim, no gap to fill, nothing to re-validate), and
+    /// the outbox took it. Anything else returns `false` having done NOTHING, and
+    /// the caller runs [`Self::emit_batch`] on a blocking thread — so a long replay holding
     /// the lock, or a gap fill reading megabytes, never stalls a runtime
     /// worker, and no batch is ever dropped for contention.
     pub fn try_emit_batch(
@@ -1354,7 +1962,7 @@ impl SessionTranscriptTailer {
         appended: &str,
         truncated: bool,
     ) -> bool {
-        if truncated {
+        if truncated || !self.logs_are_free() {
             return false;
         }
         let lock = self.session_lock(session_key);
@@ -1367,8 +1975,20 @@ impl SessionTranscriptTailer {
         if self.current_mark(&mk) != file_start {
             return false;
         }
-        let _ = self.emit_range(session_key, &mk, path, file_start, appended);
-        true
+        let to = self.registrar.target_for(session_key);
+        let sent = self.emit_range(session_key, to, &mk, path, file_start, appended);
+        self.count_sent(1, sent);
+        sent.is_some()
+    }
+
+    /// `appends` watcher batches were written; `sent` is [`Self::emit_range`]'s
+    /// answer.
+    fn count_sent(&self, appends: u64, sent: Option<(u64, u64)>) {
+        if let Some((bytes @ 1.., _)) = sent {
+            let mut cov = self.lock_coverage();
+            cov.appends_emitted += appends;
+            cov.bytes_emitted += bytes;
+        }
     }
 
     /// The full, BLOCKING emit of one watcher batch: validate the mark
@@ -1387,6 +2007,23 @@ impl SessionTranscriptTailer {
         let _held = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let to = self.registrar.target_for(session_key);
+        let sent = self.emit_locked(session_key, to, path, file_start, appended, truncated);
+        self.count_sent(1, sent);
+    }
+
+    /// [`Self::emit_batch`] for a caller that holds the session lock. Answers as
+    /// [`Self::emit_range`] does, for the batch alone; `None` has been logged, and
+    /// leaves the mark below the batch, so that the next batch or a bind sends it.
+    fn emit_locked(
+        &self,
+        session_key: &str,
+        to: Option<CoordTarget>,
+        path: &Path,
+        file_start: u64,
+        appended: &str,
+        truncated: bool,
+    ) -> Option<(u64, u64)> {
         let mk = self.mark_key(session_key, path);
         if file_start > 0 && self.marks.get(&mk).is_none() {
             // FIRST SEEN on the live path, mid-file (a resumed pane whose tail
@@ -1421,12 +2058,8 @@ impl SessionTranscriptTailer {
                         "session_transcript_tailer: first-seen batch held — line boundary \
                          unreadable; the next batch retries"
                     );
-                    // `admit` counted it as emitted; it was not.
-                    let mut cov = self.lock_coverage();
-                    cov.appends_emitted = cov.appends_emitted.saturating_sub(1);
-                    cov.bytes_emitted = cov.bytes_emitted.saturating_sub(appended.len() as u64);
-                    cov.held_batches += 1;
-                    return;
+                    self.lock_coverage().held_batches += 1;
+                    return None;
                 }
             };
             self.init_mark_at(&mk, path, aligned);
@@ -1437,7 +2070,9 @@ impl SessionTranscriptTailer {
             // tracked that never reached the emitter (a deferred or failed
             // batch). Emit them first, from the file, so the lane stays in
             // file order.
-            match self.replay_locked(session_key, &mk, path, mark, Some(file_start)) {
+            let gap =
+                self.replay_locked(session_key, to, &mk, path, mark, Some(file_start), &|| true);
+            match gap {
                 Ok(pass) if pass.stopped_at.is_none() => {}
                 other => {
                     tracing::warn!(
@@ -1448,11 +2083,33 @@ impl SessionTranscriptTailer {
                         "session_transcript_tailer: could not fill the gap below a batch — \
                          batch held back (mark unchanged; the next batch or a bind retries)"
                     );
-                    return;
+                    return None;
                 }
             }
         }
-        let _ = self.emit_range(session_key, &mk, path, file_start, appended);
+        let end = file_start + appended.len() as u64;
+        if let Some(at) = self.waiting_withheld(session_key, path, file_start, end) {
+            // Two tails read the same bytes, one with sync off. Consent wins.
+            tracing::warn!(
+                session_key,
+                file_start,
+                withheld_from = at,
+                "session_transcript_tailer: a batch overlaps one written while sync was off — \
+                 held back"
+            );
+            return None;
+        }
+        let sent = self.emit_range(session_key, to, &mk, path, file_start, appended);
+        if sent.is_none() {
+            tracing::warn!(
+                session_key,
+                file_start,
+                bound = to.is_some(),
+                "session_transcript_tailer: a batch was not queued — held back (mark \
+                 unchanged; the next batch or a bind carries it)"
+            );
+        }
+        sent
     }
 
     /// Start tracking a file mid-way: mark AND unsent-prefix floor at
@@ -1483,6 +2140,7 @@ impl SessionTranscriptTailer {
     fn emit_prefix_range(
         &self,
         session_key: &str,
+        to: Option<CoordTarget>,
         mk: &str,
         file_start: u64,
         text: &str,
@@ -1498,6 +2156,7 @@ impl SessionTranscriptTailer {
         if from >= file_end {
             return Some((0, 0));
         }
+        let to = to?;
         let unseen = text.get(usize::try_from(from - file_start).unwrap_or(usize::MAX)..)?;
         let lane_before = self.emitter.offsets().next_offset(session_key);
         self.report_hole_if_any(session_key, mk, lane_before);
@@ -1507,7 +2166,7 @@ impl SessionTranscriptTailer {
             (&hole_lane_key(mk), lane_before),
             (&key, file_end as i64),
         ]);
-        let chunks = self.emitter.emit_inner(session_key, unseen);
+        let chunks = self.emitter.emit_to(session_key, to, unseen);
         if chunks == 0 {
             self.marks
                 .set_many(&[(&key, sent as i64), (&hole_lane_key(mk), -1)]);
@@ -1609,10 +2268,12 @@ impl SessionTranscriptTailer {
     ///
     /// The mark is reserved BEFORE the emit and rolled back if nothing was
     /// queued (module header, "Crash posture"). Returns `(file bytes emitted,
-    /// chunks queued)`, or `None` when the emitter queued nothing.
+    /// chunks queued)`, or `None` when nothing was queued: the emitter failed, or
+    /// there is no coord session to send `to`.
     fn emit_range(
         &self,
         session_key: &str,
+        to: Option<CoordTarget>,
         mk: &str,
         path: &Path,
         file_start: u64,
@@ -1624,6 +2285,7 @@ impl SessionTranscriptTailer {
         if from >= file_end {
             return Some((0, 0)); // wholly emitted already
         }
+        let to = to?;
         let skip = usize::try_from(from - file_start).unwrap_or(usize::MAX);
         let Some(unseen) = text.get(skip..) else {
             // `validated_mark` keeps marks on line boundaries, which are
@@ -1654,7 +2316,7 @@ impl SessionTranscriptTailer {
             (&hole_lane_key(mk), lane_before),
             (mk, file_end as i64),
         ]);
-        let chunks = self.emitter.emit_inner(session_key, unseen);
+        let chunks = self.emitter.emit_to(session_key, to, unseen);
         if chunks == 0 {
             // Clean failure: nothing was queued. Roll the mark back and clear
             // the hole record — this is a retry, not a hole.
@@ -1708,8 +2370,13 @@ impl SessionTranscriptTailer {
     /// transcript lane and replay the part of `path` not yet emitted. The
     /// route behind `POST /sessions/transcript-bind`; see the module header.
     ///
-    /// Order is load-bearing: Gate 1 first (a disabled toggle writes nothing,
-    /// the binding included), then the session lock, then the binding, then
+    /// `sync_open` is Gate 1, ASKED here and not passed as an answer: this call
+    /// may have waited for a writer and for the session lock, and the user may
+    /// have turned sync off meanwhile. It is asked under the session lock and
+    /// again after each part of the file is read, before that part is sent.
+    ///
+    /// Order is load-bearing: the session lock first, then Gate 1 (a disabled
+    /// toggle writes nothing, the binding included), then the binding, then
     /// the replay — all under the one lock a concurrent watcher batch also
     /// takes, so the lane stays in file order. The replay covers whole lines
     /// only, exactly as the watcher reads them.
@@ -1723,15 +2390,18 @@ impl SessionTranscriptTailer {
         session_key: &str,
         path: &Path,
         req: BindRequest,
-        transcript_sync_permitted: bool,
+        sync_open: &dyn Fn() -> bool,
     ) -> Result<BindOutcome, BindRefusal> {
-        if !transcript_sync_permitted {
-            return Err(BindRefusal::SyncDisabled);
-        }
         let lock = self.session_lock(session_key);
         let _held = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !sync_open() {
+            return Err(BindRefusal::SyncDisabled);
+        }
+        // First what waits for a writer: a batch whose consent was withheld must
+        // have moved the mark before the replay reads from it.
+        self.write_waiting_locked(session_key);
 
         let existing = self.registrar.session_id_for(session_key);
         let already_bound = existing.is_some();
@@ -1780,6 +2450,7 @@ impl SessionTranscriptTailer {
             cov.tailed.insert(session_key.to_string());
         }
 
+        let to = self.registrar.target_for(session_key);
         let mk = self.mark_key(session_key, path);
         let mark = self.validated_mark(&mk, path, false);
         let unreadable =
@@ -1818,9 +2489,14 @@ impl SessionTranscriptTailer {
             }
             let lane_before_prefix = self.emitter.offsets().next_offset(session_key);
             pass = self
-                .replay_with(path, start, Some(floor), session_key, |start, text| {
-                    self.emit_prefix_range(session_key, &mk, start, text)
-                })
+                .replay_with(
+                    path,
+                    start,
+                    Some(floor),
+                    session_key,
+                    sync_open,
+                    |start, text| self.emit_prefix_range(session_key, to, &mk, start, text),
+                )
                 .map_err(unreadable)?;
             if pass.bytes > 0 {
                 prefix_after_chunk_offset = Some(lane_before_prefix);
@@ -1840,7 +2516,7 @@ impl SessionTranscriptTailer {
         //    never-tailed session that is the whole file from 0.
         if pass.stopped_at.is_none() {
             let cont = self
-                .replay_locked(session_key, &mk, path, mark, None)
+                .replay_locked(session_key, to, &mk, path, mark, None, sync_open)
                 .map_err(unreadable)?;
             pass.bytes += cont.bytes;
             pass.chunks += cont.chunks;
@@ -1880,18 +2556,24 @@ impl SessionTranscriptTailer {
     /// bounded, line-aligned batches. Caller holds the session lock.
     ///
     /// `stopped_at` is set when the pass could not cover its range: the
-    /// emitter queued nothing (the batch's start), a non-UTF-8 line, or — for a
+    /// emitter queued nothing (the batch's start), a non-UTF-8 line, sync turned
+    /// off, a withheld batch that waits ([`Self::waiting_withheld`]), or — for a
     /// bounded gap fill — the file not holding complete lines up to `until`.
+    ///
+    /// Both of those are asked about each batch AFTER it was read, so bytes that
+    /// the watcher found to be withheld by then are not sent.
     fn replay_locked(
         &self,
         session_key: &str,
+        to: Option<CoordTarget>,
         mk: &str,
         path: &Path,
         from: u64,
         until: Option<u64>,
+        sync_open: &dyn Fn() -> bool,
     ) -> std::io::Result<ReplayPass> {
-        self.replay_with(path, from, until, session_key, |start, text| {
-            self.emit_range(session_key, mk, path, start, text)
+        self.replay_with(path, from, until, session_key, sync_open, |start, text| {
+            self.emit_range(session_key, to, mk, path, start, text)
         })
     }
 
@@ -1902,6 +2584,7 @@ impl SessionTranscriptTailer {
         from: u64,
         until: Option<u64>,
         session_key: &str,
+        sync_open: &dyn Fn() -> bool,
         emit: impl Fn(u64, &str) -> Option<(u64, u64)>,
     ) -> std::io::Result<ReplayPass> {
         let mut file = std::fs::File::open(path)?;
@@ -1947,17 +2630,39 @@ impl SessionTranscriptTailer {
             }
             let stop = text.is_none();
             if !batch.is_empty() && (stop || batch.len() >= REPLAY_BATCH_BYTES) {
-                match emit(batch_start, &batch) {
-                    Some((b, c)) => {
-                        pass.bytes += b;
-                        pass.chunks += c;
+                #[cfg(test)]
+                self.probe("replay");
+                if !sync_open() {
+                    pass.stopped_at = Some(batch_start);
+                    return Ok(pass);
+                }
+                let withheld = self.waiting_withheld(session_key, path, batch_start, pos);
+                if let Some(at) = withheld {
+                    // Whole lines only: a mark inside a line reads as a rewrite.
+                    let before = (at - batch_start) as usize;
+                    let keep = batch.as_bytes()[..before]
+                        .iter()
+                        .rposition(|b| *b == b'\n')
+                        .map_or(0, |i| i + 1);
+                    batch.truncate(keep);
+                }
+                if !batch.is_empty() {
+                    match emit(batch_start, &batch) {
+                        Some((b, c)) => {
+                            pass.bytes += b;
+                            pass.chunks += c;
+                        }
+                        None => {
+                            // Nothing queued: stop BEFORE this batch rather than
+                            // skip ahead of a hole.
+                            pass.stopped_at = Some(batch_start);
+                            return Ok(pass);
+                        }
                     }
-                    None => {
-                        // Nothing queued: stop BEFORE this batch rather than
-                        // skip ahead of a hole.
-                        pass.stopped_at = Some(batch_start);
-                        return Ok(pass);
-                    }
+                }
+                if withheld.is_some() {
+                    pass.stopped_at = Some(batch_start + batch.len() as u64);
+                    return Ok(pass);
                 }
                 batch.clear();
                 batch_start = pos;
@@ -2879,8 +3584,22 @@ mod tests {
     /// registration kill switch the coord_register suite toggles (the same
     /// reason `sniff_register` retries).
     fn bind(t: &SessionTranscriptTailer, csid: &str, path: &Path) -> BindOutcome {
+        bind_in(t, csid, path, None)
+    }
+
+    /// [`bind`], with the new coord session in `tenant`.
+    fn bind_in(
+        t: &SessionTranscriptTailer,
+        csid: &str,
+        path: &Path,
+        tenant: Option<Uuid>,
+    ) -> BindOutcome {
         for _ in 0..200 {
-            match t.bind_and_replay(csid, path, BindRequest::default(), true) {
+            let req = BindRequest {
+                tenant,
+                ..BindRequest::default()
+            };
+            match t.bind_and_replay(csid, path, req, &|| true) {
                 Ok(o) => return o,
                 Err(BindRefusal::RegistrationDisabled) => {
                     std::thread::sleep(Duration::from_millis(10))
@@ -3084,7 +3803,7 @@ mod tests {
         let path = jsonl(dir.path(), &csid, "{\"n\":1}\n");
 
         assert_eq!(
-            t.bind_and_replay(&csid, &path, BindRequest::default(), false),
+            t.bind_and_replay(&csid, &path, BindRequest::default(), &|| false),
             Err(BindRefusal::SyncDisabled)
         );
         assert!(
@@ -3117,7 +3836,7 @@ mod tests {
                         tenant: None,
                         ..BindRequest::default()
                     },
-                    true,
+                    &|| true,
                 ) {
                     Ok(o) => Some(o),
                     Err(BindRefusal::RegistrationDisabled) => {
@@ -3162,7 +3881,7 @@ mod tests {
                         tenant: None,
                         ..BindRequest::default()
                     },
-                    true,
+                    &|| true,
                 ) {
                     Err(BindRefusal::RegistrationDisabled) => {
                         std::thread::sleep(Duration::from_millis(10));
@@ -3460,6 +4179,531 @@ mod tests {
         assert_eq!(delivered(&outbox, coord), format!("{l1}{l2}"));
     }
 
+    fn emit_of(path: &Path, file_start: usize, text: &str) -> WatcherBatch {
+        WatcherBatch::emit(path, file_start as u64, text, false)
+    }
+
+    /// Wait until `done` holds; `false` after 30 s.
+    async fn eventually(mut done: impl FnMut() -> bool) -> bool {
+        for _ in 0..3000 {
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    /// More sessions write than there are writers, and no write ends. The pool has
+    /// ONE thread more than there are writers, so unrelated work runs only if the
+    /// writes keep to their number. Fault: a write that goes to the pool without a
+    /// permit, as before. The sessions' tails are never held up
+    /// (`hand_batch` does not wait), and once the writes run, every session has
+    /// its bytes once and in order.
+    #[test]
+    fn transcript_writes_take_a_few_pool_threads_however_many_sessions_write() {
+        let dir = tempdir().unwrap();
+        let (t, _registrar, outbox) = tailer(dir.path());
+        let (l1, l2, l3) = ("{\"n\":1}\n", "{\"n\":2}\n", "{\"n\":3}\n");
+        let sessions: Vec<_> = (0..2 * TRANSCRIPT_WRITERS + 1)
+            .map(|_| {
+                let csid = Uuid::new_v4().to_string();
+                let path = jsonl(dir.path(), &csid, "");
+                let coord = bind(&t, &csid, &path).coord_session_id;
+                (csid, path, coord)
+            })
+            .collect();
+        let pool = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(TRANSCRIPT_WRITERS + 1)
+            .build()
+            .unwrap();
+        pool.block_on(async {
+            let stuck = t.emitter.offsets().hold();
+            for (csid, path, _) in &sessions {
+                for (start, line) in [(0, l1), (l1.len(), l2), (l1.len() + l2.len(), l3)] {
+                    append(path, line);
+                    t.hand_batch(csid, emit_of(path, start, line));
+                }
+            }
+            // A bind, whose replay needs the same log.
+            let (csid, path, _) = &sessions[0];
+            let (csid, path) = (csid.clone(), path.clone());
+            let bound = {
+                let t = t.clone();
+                tokio::spawn(async move {
+                    t.on_writer(move |t| {
+                        t.bind_and_replay(&csid, &path, BindRequest::default(), &|| true)
+                            .is_ok()
+                    })
+                    .await
+                })
+            };
+            let all_busy = eventually(|| t.writers.available_permits() == 0).await;
+            let unrelated =
+                tokio::time::timeout(Duration::from_secs(30), tokio::task::spawn_blocking(|| ()))
+                    .await
+                    .is_ok();
+            // Before any assertion: a failure must not leave the threads stuck.
+            drop(stuck);
+            assert!(unrelated, "the writes took every thread of the pool");
+            assert!(all_busy, "no write reached the pool");
+            assert!(
+                eventually(|| t.nothing_waits()).await,
+                "a batch still waits"
+            );
+            assert!(bound.await.unwrap().unwrap(), "the bind ran");
+        });
+        for (_, _, coord) in &sessions {
+            assert_eq!(delivered(&outbox, *coord), format!("{l1}{l2}{l3}"));
+        }
+    }
+
+    /// A batch whose consent was withheld waits for a writer when a bind comes
+    /// with sync on again. The bind sends none of it. Fault: a bind that leaves
+    /// the waiting batches alone, and so replays the file from the old mark.
+    #[tokio::test]
+    async fn a_bind_never_sends_a_withheld_batch_that_still_waits() {
+        let dir = tempdir().unwrap();
+        let (t, _registrar, outbox) = tailer(dir.path());
+        let csid = Uuid::new_v4().to_string();
+        let (sent, private, later) = ("{\"n\":1}\n", "{\"n\":2}\n", "{\"n\":3}\n");
+        let path = jsonl(dir.path(), &csid, sent);
+        let coord = bind(&t, &csid, &path).coord_session_id;
+        assert_eq!(delivered(&outbox, coord), sent);
+
+        let others = t
+            .writers
+            .acquire_many(TRANSCRIPT_WRITERS as u32)
+            .await
+            .unwrap();
+        append(&path, private);
+        t.hand_batch(
+            &csid,
+            WatcherBatch::withhold(&csid, &path, sent.len() as u64, private.len()),
+        );
+        append(&path, later);
+        t.hand_batch(&csid, emit_of(&path, sent.len() + private.len(), later));
+        bind(&t, &csid, &path);
+        assert_eq!(delivered(&outbox, coord), format!("{sent}{later}"));
+        drop(others);
+        assert!(eventually(|| t.nothing_waits()).await);
+        assert_eq!(delivered(&outbox, coord), format!("{sent}{later}"));
+    }
+
+    /// The watcher finds a batch to be withheld while a bind replays the same
+    /// part of the file. Fault: a replay that looks at the waiting batches only
+    /// before it starts.
+    #[tokio::test]
+    async fn a_replay_stops_at_a_batch_that_is_withheld_while_it_runs() {
+        let dir = tempdir().unwrap();
+        let (t, _registrar, outbox) = tailer(dir.path());
+        let csid = Uuid::new_v4().to_string();
+        let (sent, more, private) = ("{\"n\":1}\n", "{\"n\":2}\n", "{\"n\":3}\n");
+        let path = jsonl(dir.path(), &csid, sent);
+        let coord = bind(&t, &csid, &path).coord_session_id;
+        append(&path, more);
+        append(&path, private);
+
+        let at = (sent.len() + more.len()) as u64;
+        let batch = WatcherBatch::withhold(&csid, &path, at, private.len());
+        t.on_probe("replay", {
+            let (t, csid) = (t.clone(), csid.clone());
+            move || t.hand_batch(&csid, batch)
+        });
+        let replay = bind(&t, &csid, &path);
+        assert_eq!(delivered(&outbox, coord), format!("{sent}{more}"));
+        assert_eq!(replay.replay_stopped_at, Some(at));
+
+        assert!(eventually(|| t.nothing_waits()).await);
+        let later = "{\"n\":4}\n";
+        append(&path, later);
+        bind(&t, &csid, &path);
+        assert_eq!(delivered(&outbox, coord), format!("{sent}{more}{later}"));
+    }
+
+    /// Sync is turned off while a bind replays. Fault: the gate asked only before
+    /// the replay.
+    #[test]
+    fn a_replay_stops_when_sync_is_turned_off() {
+        let dir = tempdir().unwrap();
+        let (t, _registrar, outbox) = tailer(dir.path());
+        let csid = Uuid::new_v4().to_string();
+        let sent = "{\"n\":1}\n";
+        let path = jsonl(dir.path(), &csid, sent);
+        let coord = bind(&t, &csid, &path).coord_session_id;
+        append(&path, "{\"n\":2}\n");
+
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let asked = open.clone();
+        t.on_probe("replay", move || {
+            open.store(false, std::sync::atomic::Ordering::SeqCst)
+        });
+        let replay = t
+            .bind_and_replay(&csid, &path, BindRequest::default(), &|| {
+                asked.load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .unwrap();
+        assert_eq!(replay.replay_stopped_at, Some(sent.len() as u64));
+        assert_eq!(delivered(&outbox, coord), sent);
+    }
+
+    /// A write panics, and behind it waits a withheld batch. It is applied all the
+    /// same, so the next batch's gap fill does not send it. Fault: the whole list
+    /// taken before its first batch is written.
+    #[tokio::test]
+    async fn a_panic_between_waiting_batches_loses_no_withheld_one() {
+        let dir = tempdir().unwrap();
+        let (t, _registrar, outbox) = tailer(dir.path());
+        let csid = Uuid::new_v4().to_string();
+        let (sent, lost, private) = ("{\"n\":1}\n", "{\"n\":2}\n", "{\"n\":3}\n");
+        let path = jsonl(dir.path(), &csid, sent);
+        let coord = bind(&t, &csid, &path).coord_session_id;
+
+        let held = t.hold_writers();
+        append(&path, lost);
+        t.hand_batch(&csid, emit_of(&path, sent.len(), lost));
+        append(&path, private);
+        let at = (sent.len() + lost.len()) as u64;
+        t.hand_batch(
+            &csid,
+            WatcherBatch::withhold(&csid, &path, at, private.len()),
+        );
+        t.on_probe("batch", || panic!("the write of the first batch (test)"));
+        drop(held);
+        assert!(eventually(|| t.nothing_waits()).await);
+
+        let later = "{\"n\":4}\n";
+        append(&path, later);
+        t.hand_batch(&csid, emit_of(&path, at as usize + private.len(), later));
+        assert!(eventually(|| t.nothing_waits()).await);
+        let got = delivered(&outbox, coord);
+        assert!(!got.contains(private), "{got}");
+        assert!(got.ends_with(later), "{got}");
+    }
+
+    /// Two tails hand over batches of one key at the same moment, and neither can
+    /// be written. Both wait. Fault: the second one starts a list of its own in
+    /// place of the first one's, which held a withheld batch.
+    #[tokio::test]
+    async fn two_tails_of_one_key_lose_no_waiting_batch() {
+        let dir = tempdir().unwrap();
+        let (t, _registrar, outbox) = tailer(dir.path());
+        let csid = Uuid::new_v4().to_string();
+        let (sent, private, later) = ("{\"n\":1}\n", "{\"n\":2}\n", "{\"n\":3}\n");
+        let path = jsonl(dir.path(), &csid, sent);
+        let coord = bind(&t, &csid, &path).coord_session_id;
+        append(&path, private);
+        append(&path, later);
+
+        let held = t.hold_writers();
+        let other = WatcherBatch::withhold(&csid, &path, sent.len() as u64, private.len());
+        t.on_probe("handing", {
+            let (t, csid) = (t.clone(), csid.clone());
+            move || t.hand_batch(&csid, other)
+        });
+        t.hand_batch(&csid, emit_of(&path, sent.len() + private.len(), later));
+        drop(held);
+        assert!(eventually(|| t.nothing_waits()).await);
+        assert_eq!(delivered(&outbox, coord), format!("{sent}{later}"));
+    }
+
+    /// What the record of `t` holds for the next start.
+    fn recorded(t: &SessionTranscriptTailer) -> Found {
+        WithheldFile::open(t.emitter.withheld_file_path()).1
+    }
+
+    /// The runner ends while a withheld batch waits. The next one, with sync on
+    /// again, sends what came later and not that batch. Faults: the batch not
+    /// recorded when it has to wait; the record not applied at the start.
+    #[tokio::test]
+    async fn a_restart_remembers_a_withheld_batch_that_waited() {
+        let dir = tempdir().unwrap();
+        let (t, _registrar, _outbox) = tailer(dir.path());
+        let csid = Uuid::new_v4().to_string();
+        let (sent, private, later) = ("{\"n\":1}\n", "{\"n\":2}\n", "{\"n\":3}\n");
+        let path = jsonl(dir.path(), &csid, sent);
+        bind(&t, &csid, &path);
+        assert_eq!(recorded(&t), Found::Ranges(vec![]));
+
+        // Until the end: this runner never writes the mark.
+        let _held = t.hold_writers();
+        append(&path, private);
+        t.hand_batch(
+            &csid,
+            WatcherBatch::withhold(&csid, &path, sent.len() as u64, private.len()),
+        );
+        assert!(
+            eventually(|| matches!(recorded(&t), Found::Ranges(r) if r.len() == 1)).await,
+            "the waiting range is recorded"
+        );
+
+        let (t2, _registrar, outbox) = tailer(dir.path());
+        append(&path, later);
+        let coord = bind(&t2, &csid, &path).coord_session_id;
+        assert_eq!(delivered(&outbox, coord), later);
+        assert_eq!(
+            recorded(&t2),
+            Found::Ranges(vec![]),
+            "the mark has it, so the record does not keep it"
+        );
+    }
+
+    /// The same when the range cannot be recorded. The next start does not know
+    /// what was withheld, and sends nothing that was not sent before it. Fault: a
+    /// record that is missing read as "nothing was withheld".
+    #[tokio::test]
+    async fn a_restart_holds_back_what_it_has_no_record_of() {
+        let dir = tempdir().unwrap();
+        let (t, _registrar, _outbox) = tailer(dir.path());
+        let csid = Uuid::new_v4().to_string();
+        let (sent, private, later) = ("{\"n\":1}\n", "{\"n\":2}\n", "{\"n\":3}\n");
+        let path = jsonl(dir.path(), &csid, sent);
+        bind(&t, &csid, &path);
+
+        let _held = t.hold_writers();
+        let blocker = t.emitter.withheld_file_path().with_extension("json.new");
+        std::fs::create_dir(&blocker).unwrap();
+        append(&path, private);
+        t.hand_batch(
+            &csid,
+            WatcherBatch::withhold(&csid, &path, sent.len() as u64, private.len()),
+        );
+        assert!(eventually(|| recorded(&t) == Found::Missing).await);
+        std::fs::remove_dir(&blocker).unwrap();
+
+        let (t2, _registrar, outbox) = tailer(dir.path());
+        append(&path, later);
+        let coord = bind(&t2, &csid, &path).coord_session_id;
+        assert_eq!(delivered(&outbox, coord), later);
+        assert_eq!(t2.coverage().transcript_holes, 1, "and says so");
+    }
+
+    /// A session closes while its last batch waits, and is resumed: the batch goes
+    /// to the coord session it was written in, under that one's tenant, and what
+    /// comes after it to the new one. Neither counts as sent before it is queued.
+    /// Faults: the coord session looked up when the batch's turn comes (nothing is
+    /// sent, or it lands in the wrong one); an append counted when it is admitted.
+    #[tokio::test]
+    async fn a_batch_that_waits_while_its_session_closes_is_still_sent() {
+        let dir = tempdir().unwrap();
+        let (t, registrar, outbox) = tailer(dir.path());
+        let csid = Uuid::new_v4().to_string();
+        let (last, resumed) = ("{\"n\":1}\n", "{\"n\":2}\n");
+        let path = jsonl(dir.path(), &csid, "");
+        let tenant = Uuid::new_v4();
+        let old = bind_in(&t, &csid, &path, Some(tenant)).coord_session_id;
+
+        let held = t.hold_writers();
+        append(&path, last);
+        assert_eq!(t.admit(&csid, last.len(), true), Admit::Emit);
+        t.hand_batch(&csid, emit_of(&path, 0, last));
+        registrar.close_session(&csid);
+        let new = sniff_register(&registrar, &csid);
+        assert_ne!(old, new);
+        append(&path, resumed);
+        t.hand_batch(&csid, emit_of(&path, last.len(), resumed));
+        assert_eq!(t.coverage().appends_emitted, 0, "nothing is queued yet");
+        drop(held);
+        assert!(eventually(|| t.nothing_waits()).await);
+
+        assert_eq!(delivered(&outbox, old), last);
+        assert_eq!(delivered(&outbox, new), resumed);
+        let chunk = outbox
+            .pending()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.session_id == old && r.event_kind == SessionEventKind::OutputChunk.as_str())
+            .unwrap();
+        assert_eq!(chunk.payload["tenant_id"], serde_json::json!(tenant));
+        let sent = t.coverage();
+        assert_eq!((sent.appends_emitted, sent.bytes_emitted), (2, 16));
+    }
+
+    /// The first start of a build that keeps the record finds none, which says
+    /// nothing was withheld: unsent text is sent. Fault: held back there as well.
+    #[test]
+    fn a_first_start_without_a_record_sends_what_is_unsent() {
+        let dir = tempdir().unwrap();
+        let (t, _registrar, _outbox) = tailer(dir.path());
+        let csid = Uuid::new_v4().to_string();
+        let (sent, unsent) = ("{\"n\":1}\n", "{\"n\":2}\n");
+        let path = jsonl(dir.path(), &csid, sent);
+        bind(&t, &csid, &path);
+        append(&path, unsent);
+        // As the build before left it: marks, and no trace of a record.
+        let (marks, record) = (
+            t.emitter.file_mark_log_path(),
+            t.emitter.withheld_file_path(),
+        );
+        drop(t);
+        std::fs::remove_file(record).unwrap();
+        let log = std::fs::read_to_string(&marks).unwrap();
+        let (key, rest): (Vec<_>, Vec<_>) =
+            log.lines().partition(|l| l.contains(WITHHELD_FILE_KEY));
+        assert_eq!(key.len(), 1);
+        std::fs::write(&marks, rest.join("\n") + "\n").unwrap();
+
+        let (t2, _registrar, outbox) = tailer(dir.path());
+        let coord = bind(&t2, &csid, &path).coord_session_id;
+        assert_eq!(delivered(&outbox, coord), unsent);
+        assert_eq!(t2.coverage().transcript_holes, 0);
+    }
+
+    /// The very first record could not be written, and neither could the one of a
+    /// batch withheld later. The next start holds that batch back. Fault: the key
+    /// set only once a record was written, so that this reads as a first start.
+    #[tokio::test]
+    async fn a_first_record_that_fails_is_not_read_as_nothing_withheld() {
+        let dir = tempdir().unwrap();
+        // Where the emitter of `tailer` keeps it.
+        let record = {
+            let elsewhere = tempdir().unwrap();
+            let (t, _registrar, _outbox) = tailer(elsewhere.path());
+            let name = t.emitter.withheld_file_path();
+            dir.path().join(name.file_name().unwrap())
+        };
+        let blocker = record.with_extension("json.new");
+        std::fs::create_dir(&blocker).unwrap();
+        let (t, _registrar, _outbox) = tailer(dir.path());
+        assert_eq!(t.emitter.withheld_file_path(), record);
+        let csid = Uuid::new_v4().to_string();
+        let (sent, private, later) = ("{\"n\":1}\n", "{\"n\":2}\n", "{\"n\":3}\n");
+        let path = jsonl(dir.path(), &csid, sent);
+        bind(&t, &csid, &path);
+        let _held = t.hold_writers();
+        append(&path, private);
+        t.hand_batch(
+            &csid,
+            WatcherBatch::withhold(&csid, &path, sent.len() as u64, private.len()),
+        );
+        assert_eq!(recorded(&t), Found::Missing);
+
+        let (t2, _registrar, outbox) = tailer(dir.path());
+        append(&path, later);
+        let coord = bind(&t2, &csid, &path).coord_session_id;
+        assert_eq!(delivered(&outbox, coord), later);
+    }
+
+    /// A withheld batch that comes while others wait is recorded too. Fault:
+    /// recorded only when it is the one that starts the queue.
+    #[tokio::test]
+    async fn a_withheld_batch_that_joins_a_queue_is_recorded() {
+        let dir = tempdir().unwrap();
+        let (t, _registrar, _outbox) = tailer(dir.path());
+        let csid = Uuid::new_v4().to_string();
+        let (open, private) = ("{\"n\":1}\n", "{\"n\":2}\n");
+        let path = jsonl(dir.path(), &csid, "");
+        bind(&t, &csid, &path);
+
+        let _held = t.hold_writers();
+        append(&path, open);
+        t.hand_batch(&csid, emit_of(&path, 0, open));
+        append(&path, private);
+        t.hand_batch(
+            &csid,
+            WatcherBatch::withhold(&csid, &path, open.len() as u64, private.len()),
+        );
+        assert!(
+            eventually(|| matches!(recorded(&t), Found::Ranges(r) if r.len() == 1)).await,
+            "the joining range is recorded"
+        );
+    }
+
+    /// Withheld batches that follow each other wait as one range, but the first in
+    /// the queue keeps to itself, because it may be applied meanwhile. Fault: a
+    /// range that joins that one, and is then removed with it unmarked.
+    #[test]
+    fn withheld_batches_join_but_never_the_one_that_is_applied() {
+        let mut waiting = Waiting::default();
+        let path = Path::new("/t/s.jsonl");
+        let batch = |start| WatcherBatch::withhold("s", path, start, 8);
+        waiting.push("s", batch(0));
+        assert!(waiting.next("s").is_some(), "being applied");
+        waiting.push("s", batch(8));
+        waiting.push("s", batch(16));
+        waiting.push("s", batch(32));
+        waiting.applied("s");
+        let left: Vec<_> = waiting.withheld().map(|r| (r.file_start, r.len)).collect();
+        assert_eq!(left, [(8, 16), (32, 8)]);
+    }
+
+    /// Batches that wait are joined up to the size of one replay batch, and not
+    /// past it. Fault: no limit, so a long wait ends in one huge write.
+    #[test]
+    fn a_joined_batch_keeps_to_the_replay_batch_size() {
+        let mut waiting = Waiting::default();
+        let (part, path) = ("x".repeat(REPLAY_BATCH_BYTES / 2), Path::new("/t/s.jsonl"));
+        assert!(waiting.push("s", emit_of(path, 0, &part)));
+        for n in 1..5 {
+            assert!(!waiting.push("s", emit_of(path, n * part.len(), &part)));
+        }
+        let sizes: Vec<_> = std::iter::from_fn(|| waiting.next("s"))
+            .map(|b| match b {
+                WatcherBatch::Emit { text, .. } => text.len(),
+                WatcherBatch::Withhold(_) => 0,
+            })
+            .collect();
+        assert_eq!(sizes, [REPLAY_BATCH_BYTES, REPLAY_BATCH_BYTES, part.len()]);
+        assert_eq!(waiting.text, 0);
+    }
+
+    /// While any other write runs, a batch is not written on the caller's async
+    /// worker, which would wait for that write's fsync. Fault: one free permit is
+    /// enough.
+    #[tokio::test]
+    async fn a_batch_is_written_inline_only_when_no_other_write_runs() {
+        let dir = tempdir().unwrap();
+        let (t, _registrar, outbox) = tailer(dir.path());
+        let csid = Uuid::new_v4().to_string();
+        let (l1, l2) = ("{\"n\":1}\n", "{\"n\":2}\n");
+        let path = jsonl(dir.path(), &csid, "");
+        let coord = bind(&t, &csid, &path).coord_session_id;
+
+        let other = t.writers.clone().try_acquire_owned().unwrap();
+        append(&path, l1);
+        t.hand_batch(&csid, emit_of(&path, 0, l1));
+        assert_eq!(
+            delivered(&outbox, coord),
+            "",
+            "written beside another write"
+        );
+        drop(other);
+        assert!(eventually(|| t.nothing_waits()).await);
+        // The task's permit goes back a moment after its last batch is written.
+        assert!(eventually(|| t.writers.available_permits() == TRANSCRIPT_WRITERS).await);
+        append(&path, l2);
+        t.hand_batch(&csid, emit_of(&path, l1.len(), l2));
+        assert_eq!(delivered(&outbox, coord), format!("{l1}{l2}"));
+    }
+
+    /// Both binds (the watcher's own and `POST /sessions/transcript-bind`) go
+    /// through the limited writers.
+    #[test]
+    fn no_bind_goes_to_the_pool_around_the_writers() {
+        for (file, src, call) in [
+            (
+                "transcript_autobind.rs",
+                include_str!("transcript_autobind.rs"),
+                "apply_decision(t, &identity",
+            ),
+            (
+                "mcp/sessions.rs",
+                include_str!("../mcp/sessions.rs"),
+                "t.bind_and_replay(",
+            ),
+        ] {
+            let src: String = src.split_whitespace().collect::<Vec<_>>().join(" ");
+            let before = src.split_once(call).unwrap_or_else(|| panic!("{file}")).0;
+            assert!(
+                before
+                    .trim_end_matches([' ', '{'])
+                    .ends_with(".on_writer(move |t|"),
+                "{file}"
+            );
+        }
+    }
+
     /// Ownership: the session's own `cwd` decides; a workspace ROOT does not
     /// own the sessions in the worktrees under it.
     #[test]
@@ -3535,7 +4779,7 @@ mod tests {
                     tenant: None,
                     ..BindRequest::default()
                 },
-                true,
+                &|| true,
             )
             .unwrap();
         assert!(same.already_bound && same.adopted);
@@ -3551,7 +4795,7 @@ mod tests {
                     tenant: None,
                     ..BindRequest::default()
                 },
-                true,
+                &|| true,
             ),
             Err(BindRefusal::BoundToOtherRow {
                 bound,
@@ -3669,21 +4913,6 @@ mod tests {
             "a new held batch must be reported"
         );
         assert!(!t.report_coverage_once());
-
-        // An append counted at `admit` and then held moves one count from
-        // `appends_emitted` to `held_batches` — the sum is unchanged, and a
-        // report taken between the two must not hide the hold.
-        t.lock_coverage().appends_emitted += 1;
-        assert!(t.report_coverage_once());
-        {
-            let mut cov = t.lock_coverage();
-            cov.appends_emitted -= 1;
-            cov.held_batches += 1;
-        }
-        assert!(
-            t.report_coverage_once(),
-            "a count moving between counters must be reported"
-        );
     }
 
     // ── Plan 2026-10-09-kpi-telemetry-and-dashboards Phase 1: usage_totals ──

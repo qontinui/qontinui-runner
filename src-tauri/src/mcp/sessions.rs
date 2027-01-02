@@ -1850,20 +1850,21 @@ pub(crate) async fn transcript_bind_core(
     };
 
     // 8. Bind + replay — file I/O and fsyncs, off the async runtime.
-    let joined = spawn_blocking_tracked(move || {
-        tailer.bind_and_replay(
-            &session_key,
-            &path,
-            BindRequest {
-                adopt,
-                tenant,
-                ..BindRequest::default()
-            },
-            // Step 3 returned on every closed gate arm, so it is open here.
-            true,
-        )
-    })
-    .await;
+    let joined = tailer
+        .on_writer(move |t| {
+            t.bind_and_replay(
+                &session_key,
+                &path,
+                BindRequest {
+                    adopt,
+                    tenant,
+                    ..BindRequest::default()
+                },
+                // Step 3 read it open, but that was before the wait for a writer.
+                &|| (env.transcript_gate)(tenant).is_open(),
+            )
+        })
+        .await;
 
     match joined {
         Ok(Ok(o)) => {
@@ -1880,9 +1881,15 @@ pub(crate) async fn transcript_bind_core(
             });
             (StatusCode::OK, body)
         }
-        Ok(Err(BindRefusal::SyncDisabled)) => {
-            bind_error(StatusCode::CONFLICT, "sync_disabled", None)
-        }
+        Ok(Err(BindRefusal::SyncDisabled)) => bind_error(
+            StatusCode::CONFLICT,
+            "sync_disabled",
+            Some(
+                "transcript sync was turned off while the bind waited to run; nothing was \
+                 bound or written"
+                    .to_string(),
+            ),
+        ),
         Ok(Err(BindRefusal::RegistrationDisabled)) => bind_error(
             StatusCode::CONFLICT,
             "registration_disabled",
@@ -3193,6 +3200,40 @@ mod tests {
             e.transcript_gate = Box::new(|_| crate::egress::TranscriptGate::UserConsentOff);
             let (status, v) = transcript_bind_core(&bearer(&nonce), &body(&csid), e).await;
             assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(v["error"], "sync_disabled");
+            assert!(outbox.pending().unwrap().is_empty());
+        }
+
+        /// Sync is turned off while the bind waits for a writer. It answers 409
+        /// `sync_disabled` and writes nothing. Fault: the binder goes by the
+        /// answer from before the wait.
+        #[tokio::test]
+        async fn sync_turned_off_while_the_bind_waits_writes_nothing() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let dir = tempfile::tempdir().unwrap();
+            let (t, outbox) = tailer(dir.path());
+            let (nonce, wd) = registered_nonce();
+            let csid = uuid::Uuid::new_v4().to_string();
+            let cfg = config_with(dir.path(), &csid, &wd);
+            let held = t.hold_writers();
+            let mut e = env(Some(t), vec![cfg], true);
+            // Open for the first question only; the writers are free once the
+            // user has turned sync off.
+            let asked = Arc::new(AtomicUsize::new(0));
+            let seen = asked.clone();
+            e.transcript_gate = Box::new(move |_| match seen.fetch_add(1, Ordering::SeqCst) {
+                0 => crate::egress::TranscriptGate::Open,
+                _ => crate::egress::TranscriptGate::UserConsentOff,
+            });
+            let user = async {
+                while asked.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                drop(held);
+            };
+            let (headers, body) = (bearer(&nonce), body(&csid));
+            let ((status, v), ()) = tokio::join!(transcript_bind_core(&headers, &body, e), user);
+            assert_eq!(status, StatusCode::CONFLICT, "{v}");
             assert_eq!(v["error"], "sync_disabled");
             assert!(outbox.pending().unwrap().is_empty());
         }

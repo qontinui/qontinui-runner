@@ -135,6 +135,7 @@ pub mod transport;
 pub mod usage_totals; // Per-session, per-model token usage off live Claude Code transcripts -> `usage_totals` outbox rows (plan 2026-10-09-kpi-telemetry-and-dashboards, Phase 1)
 pub mod wind_down_executor; // The wind-down TICK: one pass of `closing`, then the finished, idle sessions of a drained computer (plan 2026-09-13-drained-runner-never-reaches-idle, Phase 4); and the one way to a typed /exit for both
 pub mod wind_down_observer; // Wind-down eligibility observation — the one entry point readiness and the drain wind-down tick share (plan 2026-09-13-drained-runner-never-reaches-idle)
+mod withheld_ranges; // Transcript ranges withheld while sync was off whose file mark is not durable yet, kept for the next start (plan 2027-01-02-the-runner-keeps-its-window-and-its-clean-up-on-a-busy-machine, Phase 5)
 pub mod workspace_tenant; // The workspace's own tenant declaration — tiers 1-3 of coord_mcp's authority order (plan 2026-09-20-per-tenant-coord-credentials-and-a-workspace-tenant-pin, D1/Phase 1)
 
 use std::collections::HashMap;

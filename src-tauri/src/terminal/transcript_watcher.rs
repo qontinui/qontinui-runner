@@ -1780,17 +1780,11 @@ async fn settle_batch(
     // the session's file mark and never re-emit bytes a
     // `POST /sessions/transcript-bind` replay already carried.
     //
-    // Two-step so this async loop never blocks on the tailer's session
-    // lock: `try_emit_batch` handles the common case (lock free, batch at
-    // the mark) inline — the same bounded local append this loop has
-    // always done synchronously — and returns false having done NOTHING
-    // otherwise. Only then does the batch go to a blocking thread, and it
-    // is AWAITED, so this tail's batches stay in file order and none is
-    // dropped for contention. The fallback runs only while a
-    // `/sessions/transcript-bind` replay holds the lock or a gap/rewrite
-    // needs the file read, so it adds no steady-state blocking-pool load
-    // (the per-wake fan-out that `commit_report`'s bounded queue exists to
-    // prevent).
+    // This async loop never blocks on the tailer's locks and never waits for
+    // another session's write: `SessionTranscriptTailer::hand_batch` writes
+    // inline in the common case (nothing in the way, batch at the mark) and
+    // otherwise lets the batch wait for one of the runner's few transcript
+    // writers, in file order.
     if let Some(t) = tailer {
         hand_batch_to_tailer(t, session_id, path, sidechain, file_start, bytes, truncated).await;
     }
@@ -1844,7 +1838,7 @@ async fn hand_batch_reading_through(
     bytes: &str,
     truncated: bool,
 ) {
-    use crate::session::session_transcript_tailer::Admit;
+    use crate::session::session_transcript_tailer::{Admit, WatcherBatch};
     let verdict = match sidechain {
         None => {
             // An append found the session unbound (coord was unreachable at
@@ -1876,43 +1870,19 @@ async fn hand_batch_reading_through(
             t.admit_sidechain(session_id, bytes.len(), t.transcript_sync_open(session_id))
         }
     };
-    // Same two-step for a batch whose consent was withheld (Gate 1
-    // off): a tracked session's mark moves past it, so no later gap
+    // Neither is waited for. A batch whose consent was withheld (Gate 1 off) is
+    // handed over too: a tracked session's mark moves past it, so no later gap
     // fill sends bytes written while sync was off.
-    if verdict == Admit::Withheld
-        && !t.try_withhold_batch(session_id, path, file_start, bytes.len())
-    {
-        let (t, sid, p, n) = (
-            t.clone(),
-            session_id.to_string(),
-            path.to_path_buf(),
-            bytes.len(),
-        );
-        if let Err(e) =
-            spawn_blocking_tracked(move || t.withhold_batch(&sid, &p, file_start, n)).await
-        {
-            warn!(
-                "transcript_watcher: withholding a consent-off batch for {} failed to run: {}",
-                session_id, e
-            );
-        }
-    }
-    if verdict == Admit::Emit && !t.try_emit_batch(session_id, path, file_start, bytes, truncated) {
-        let (t, sid, p, b) = (
-            t.clone(),
-            session_id.to_string(),
-            path.to_path_buf(),
-            bytes.to_string(),
-        );
-        if let Err(e) =
-            spawn_blocking_tracked(move || t.emit_batch(&sid, &p, file_start, &b, truncated)).await
-        {
-            warn!(
-                "transcript_watcher: deferred transcript emit for {} failed to run: {} \
-                 (the file mark is unchanged; the next batch or a bind carries it)",
-                session_id, e
-            );
-        }
+    match verdict {
+        Admit::Emit => t.hand_batch(
+            session_id,
+            WatcherBatch::emit(path, file_start, bytes, truncated),
+        ),
+        Admit::Withheld => t.hand_batch(
+            session_id,
+            WatcherBatch::withhold(session_id, path, file_start, bytes.len()),
+        ),
+        Admit::Drop => {}
     }
     // Last: nothing above may wait for it.
     count_usage(t, history, session_id, path, file_start, bytes);
@@ -2728,6 +2698,8 @@ mod tests {
             1,
             "the served coverage report counts that heartbeat as sidechain-sourced"
         );
+        // A write that had to wait would show only now.
+        assert!(eventually(|| fx.tailer.nothing_waits()).await);
         assert_eq!(
             rows_for(&fx.outbox, coord, SessionEventKind::OutputChunk),
             0,
@@ -3049,7 +3021,7 @@ mod tests {
             "the tail waits for the history read"
         );
         assert_eq!(heartbeats(&fx, coord), before + 1);
-        assert_eq!(admitted(&fx), 1, "the bytes went out");
+        assert_eq!(sent(&fx).await, 1, "the bytes went out");
         assert_eq!(fx.tailer.usage_turns(&fx.parent), 0, "nothing is read yet");
         drop(held);
         all_counted(history).await;
@@ -3058,7 +3030,7 @@ mod tests {
 
     /// After a restart more sessions write than there are permits, and no read
     /// ends. Every session's later batches still go out (their heartbeat in
-    /// production; here the un-throttled admission beside it), and once the reads
+    /// production; here the un-throttled count of sent batches), and once the reads
     /// run each turn is counted, those of the batches that never got a read of
     /// their own included. Fault: a tail that waits for its session's read.
     #[tokio::test]
@@ -3088,7 +3060,7 @@ mod tests {
                     "the session's tail waits for a read"
                 );
             }
-            assert_eq!(admitted(fx), 3);
+            assert_eq!(sent(fx).await, 3);
             assert_eq!(fx.tailer.usage_turns(&fx.parent), 0, "nothing is read yet");
             let waiting = history.sessions()[&fx.parent].len();
             assert_eq!(waiting, 1, "only the newest batch is kept in memory");
@@ -3198,10 +3170,11 @@ mod tests {
         )
     }
 
-    /// Batches the session tailer admitted for emission (a bound key, Gate 1
-    /// open), counted per batch with no throttle — unlike the heartbeat, which
-    /// a key sends at most once per 60 s.
-    fn admitted(fx: &SidechainFixture) -> u64 {
+    /// Batches the session tailer sent (a bound key, Gate 1 open), counted per
+    /// batch with no throttle — unlike the heartbeat, which a key sends at most
+    /// once per 60 s. Once the writes that wait are done.
+    async fn sent(fx: &SidechainFixture) -> u64 {
+        assert!(eventually(|| fx.tailer.nothing_waits()).await);
         fx.tailer.coverage().appends_emitted
     }
 
@@ -3426,16 +3399,16 @@ mod tests {
             "an interactive append, mid-file"
         );
         let mut check = HeadWorkflowCheck::default();
-        let before = admitted(&fx);
+        let before = sent(&fx).await;
         assert_eq!(
             settle_parent(&fx, &mut check, &first).await,
             None,
             "an interactive append is kept"
         );
         assert_eq!(
-            admitted(&fx) - before,
+            sent(&fx).await - before,
             1,
-            "a kept batch is admitted to the tailer, so the count read below moves for a batch that reaches it"
+            "a kept batch is sent by the tailer, so the count read below moves for a batch that reaches it"
         );
 
         let rewritten = queue_operation(&fx.parent, "enqueue", "2026-11-23T11:12:11.848Z");
@@ -3454,15 +3427,15 @@ mod tests {
         );
         // Not the heartbeat: the kept first batch already took the parent's
         // 60 s heartbeat slot, so a batch wrongly handed to the tailer would
-        // record none either. The admitted-batch count is not throttled.
-        let before = admitted(&fx);
+        // record none either. The sent-batch count is not throttled.
+        let before = sent(&fx).await;
         assert_eq!(
             settle_parent(&fx, &mut check, &second).await,
             Some(TailExit::WorkflowTornDown),
             "the rewritten file's head carries the marker"
         );
         assert_eq!(
-            admitted(&fx) - before,
+            sent(&fx).await - before,
             0,
             "a torn-down batch never reaches the tailer"
         );

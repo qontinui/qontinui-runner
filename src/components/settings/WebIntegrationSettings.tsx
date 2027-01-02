@@ -1529,8 +1529,9 @@ export function WebIntegrationSettings({ onLog }: WebIntegrationSettingsProps) {
               <strong className="font-medium text-foreground">On by default.</strong> Syncs AI
               conversation transcripts and tenant agentic memory (task outcomes, reflection fixes)
               to your coord tenant. Retained in the warm tier for ~7 days after the session closes,
-              then in a cold archive for 90 days. Off: no conversation or memory content leaves this
-              machine.
+              then in a cold archive for 90 days. Turning it on can also send earlier text,
+              including text written while it was off, from sessions that are open, resumed or
+              recently closed. Off: no conversation or memory content leaves this machine.
             </div>
             <div className="text-[10px] text-muted-foreground">
               Secrets matching common credential patterns are redacted before upload —

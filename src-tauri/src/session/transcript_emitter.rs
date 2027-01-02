@@ -158,7 +158,7 @@ use base64::Engine;
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::claude_session::coord_register::AiCoordRegistrar;
+use crate::claude_session::coord_register::{AiCoordRegistrar, CoordTarget};
 
 use super::local_store::{OutboxEvent, OutboxWriter};
 use super::redact::redact_secrets;
@@ -303,6 +303,39 @@ impl TranscriptOffsetLog {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         }
+    }
+
+    /// Whether nobody holds the log now. A caller on an async worker asks first:
+    /// the lock is held across fsyncs.
+    pub(crate) fn is_free(&self) -> bool {
+        !matches!(
+            self.state.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
+    /// Whether what [`Self::set`] records also reaches the file. `false` once a
+    /// write has failed, for the rest of this run.
+    pub(crate) fn is_durable(&self) -> bool {
+        !self.lock().state.degraded
+    }
+
+    /// Everything recorded.
+    pub(crate) fn entries(&self) -> Vec<(String, i64)> {
+        let lane = self.lock();
+        lane.state
+            .lanes
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect()
+    }
+
+    /// Keep every reader and writer of the log waiting until the result drops.
+    #[cfg(test)]
+    pub(crate) fn hold(&self) -> impl Sized + '_ {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Next `chunk_offset` for `session_key`; `0` for a lane never written.
@@ -536,15 +569,22 @@ impl TranscriptEmitter {
     /// scoping and the unwritable-home fallback come with the outbox path).
     /// See `session_transcript_tailer`'s "File marks" section.
     pub(crate) fn file_mark_log_path(&self) -> PathBuf {
+        self.sidecar_path("transcript-file-marks.jsonl")
+    }
+
+    /// Path of the tailer's [`super::withheld_ranges`] record, beside the marks.
+    pub(crate) fn withheld_file_path(&self) -> PathBuf {
+        self.sidecar_path("transcript-withheld.json")
+    }
+
+    fn sidecar_path(&self, name: &str) -> PathBuf {
         let stem = self
             .outbox
             .path()
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "session-outbox".to_string());
-        self.outbox
-            .path()
-            .with_file_name(format!("{stem}-transcript-file-marks.jsonl"))
+        self.outbox.path().with_file_name(format!("{stem}-{name}"))
     }
 
     /// Gate-2/3 + append path, split from [`Self::emit`] so tests can drive
@@ -552,28 +592,18 @@ impl TranscriptEmitter {
     ///
     /// **Gates 1 and 2 (`crate::egress::transcript_sync_permitted`) are NOT checked here.** It is
     /// the caller's obligation, and skipping it means transcript bytes leave
-    /// the machine without consent. `pub(crate)` for exactly one production
-    /// caller — [`super::session_transcript_tailer`], which must know the
-    /// gate's value anyway to report coverage and so checks it itself rather
-    /// than paying the settings read twice per append. Every other caller
-    /// goes through [`Self::emit`].
+    /// the machine without consent. Every other caller goes through
+    /// [`Self::emit`].
     ///
-    /// Returns how many chunks were durably queued: `0` means nothing reached
-    /// the outbox (empty text, no coord binding, or a clean outbox failure).
-    /// The tailer's file mark advances only on a non-zero return, so a
-    /// block this call dropped stays inside the range a later
-    /// `POST /sessions/transcript-bind` replay can re-read.
+    /// Returns how many chunks were durably queued: see [`Self::emit_to`]; `0`
+    /// also without a coord binding.
     pub(crate) fn emit_inner(&self, session_key: &str, text: &str) -> usize {
-        if text.is_empty() {
-            return 0;
-        }
-
         // Linkage: claude_session_id → coord session UUID via the registrar's
         // R4 index. No binding → skip silently (one debug line per session).
         // Coverage against the live pane set is the tailer's job, not this
         // one's: `session_transcript_tailer` counts these skips so a pane the
         // resume-sniffer never bound is visible rather than merely quiet.
-        let Some(session_id) = self.registrar.session_id_for(session_key) else {
+        let Some(to) = self.registrar.target_for(session_key) else {
             let mut skipped = self
                 .skipped_runs
                 .lock()
@@ -586,6 +616,24 @@ impl TranscriptEmitter {
             }
             return 0;
         };
+        self.emit_to(session_key, to, text)
+    }
+
+    /// [`Self::emit_inner`] for a caller that knows the coord session already. It
+    /// may be closed by now: coord stores a chunk that comes after the close.
+    ///
+    /// Gates 1 and 2 are NOT checked here either. `pub(crate)` for
+    /// [`super::session_transcript_tailer`], which must know the gate's value
+    /// anyway to report coverage and so checks it itself rather than paying the
+    /// settings read twice per append.
+    ///
+    /// Returns how many chunks were durably queued: `0` means nothing reached
+    /// the outbox (empty text, or a clean outbox failure). The tailer's file mark
+    /// advances only on a non-zero return, so a block this call dropped stays
+    /// inside the range a later `POST /sessions/transcript-bind` replay can
+    /// re-read.
+    pub(crate) fn emit_to(&self, session_key: &str, to: CoordTarget, text: &str) -> usize {
+        let session_id = to.session_id;
 
         // Gate 3 — redact unconditionally. Workflow runs carry no
         // coord-native Intent with a per-session opt-out, so no secret byte
@@ -613,14 +661,11 @@ impl TranscriptEmitter {
                 // The owning tenant picks the push's credential slot; the
                 // wire body is rebuilt from the named fields, so it never
                 // reaches coord.
-                self.registrar.stamp_tenant(
-                    session_id,
-                    json!({
-                        "stream": TRANSCRIPT_STREAM,
-                        "chunk_offset": end_offset,
-                        "payload_b64": base64::engine::general_purpose::STANDARD.encode(chunk),
-                    }),
-                ),
+                to.stamp(json!({
+                    "stream": TRANSCRIPT_STREAM,
+                    "chunk_offset": end_offset,
+                    "payload_b64": base64::engine::general_purpose::STANDARD.encode(chunk),
+                })),
             ));
             end_offset += chunk.len() as i64;
         }

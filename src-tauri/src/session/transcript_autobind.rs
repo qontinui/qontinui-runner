@@ -325,14 +325,17 @@ static LEDGER: std::sync::LazyLock<AttemptLedger> =
     std::sync::LazyLock::new(AttemptLedger::default);
 
 /// Apply a [`Decision`] through the tailer's binder, which writes nothing
-/// unless `gate` is open. Blocking (file I/O in the replay). Returns what to
-/// count, or `None` when the key was already bound.
+/// unless `gate` is open AND `again` says so each time the binder asks: `gate`
+/// was read before the wait for a writer, and the user may have turned sync off
+/// since. Blocking (file I/O in the replay). Returns what to count, or `None`
+/// when the key was already bound.
 pub(crate) fn apply_decision(
     tailer: &SessionTranscriptTailer,
     identity: &TranscriptIdentity,
     path: &Path,
     decision: &Decision,
     gate: BindGate,
+    again: &dyn Fn() -> BindGate,
 ) -> Option<AutoBindKind> {
     if gate.is_open() {
         forget_refusal(&identity.claude_session_id);
@@ -368,7 +371,17 @@ pub(crate) fn apply_decision(
     } else {
         AutoBindKind::Adopted
     };
-    match tailer.bind_and_replay(&identity.claude_session_id, path, req, gate.is_open()) {
+    // The newest answer; a closed one stays.
+    let latest = std::cell::Cell::new(gate);
+    let sync_open = || {
+        if latest.get().is_open() {
+            latest.set(again());
+        }
+        latest.get().is_open()
+    };
+    let bound = tailer.bind_and_replay(&identity.claude_session_id, path, req, &sync_open);
+    let gate = latest.get();
+    match bound {
         Ok(o) if o.already_bound => None,
         Ok(o) => {
             info!(
@@ -524,10 +537,28 @@ async fn bind_one(
     identity: TranscriptIdentity,
     path: &Path,
 ) {
-    bind_one_with(tailer, identity, path, |csid| async move {
+    let resolve = |csid: String| async move {
         crate::mcp::session_work_status::resolve_coord_row(&csid).await
-    })
-    .await;
+    };
+    bind_one_reading(tailer, identity, path, resolve, BindGate::read).await;
+}
+
+/// [`bind_one_reading`] with the gate as THIS thread reads it, for both readings:
+/// egress's test pins are per thread, and the second reading is on a pool thread.
+#[cfg(test)]
+async fn bind_one_with<F, Fut>(
+    tailer: &Arc<SessionTranscriptTailer>,
+    identity: TranscriptIdentity,
+    path: &Path,
+    resolve: F,
+) -> Decision
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = RowResolution>,
+{
+    let first = std::sync::OnceLock::new();
+    let read = move |scope| *first.get_or_init(|| BindGate::read(scope));
+    bind_one_reading(tailer, identity, path, resolve, read).await
 }
 
 /// [`bind_one`] with the coord resolver injected (`resolve_coord_row` is a
@@ -537,12 +568,14 @@ async fn bind_one(
 /// the watcher starts tailing, and a pane bound during the round trip must
 /// not lose to coord's stale pick. The settled decision is then applied under
 /// transcript sync's gate in its own scope ([`bind_scope`]) — the only consent
-/// check between it and the binder. Returns the decision applied.
-async fn bind_one_with<F, Fut>(
+/// check between it and the binder. `read` reads that gate: once here, and again
+/// when the binder runs, which may be much later. Returns the decision applied.
+async fn bind_one_reading<F, Fut>(
     tailer: &Arc<SessionTranscriptTailer>,
     identity: TranscriptIdentity,
     path: &Path,
     resolve: F,
+    read: impl Fn(crate::egress::SessionScope) -> BindGate + Send + 'static,
 ) -> Decision
 where
     F: FnOnce(String) -> Fut,
@@ -566,14 +599,16 @@ where
             }
         }
     };
-    // The one transcript gate, in the settled decision's scope. Read before the
-    // blocking hop: egress's test pins are per thread.
-    let gate = BindGate::read(bind_scope(&decision));
-    let (t, p, d) = (tailer.clone(), path.to_path_buf(), decision.clone());
-    let joined = qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
-        apply_decision(&t, &identity, &p, &d, gate).inspect(|k| t.note_autobind(*k))
-    })
-    .await;
+    // The one transcript gate, in the settled decision's scope.
+    let scope = bind_scope(&decision);
+    let gate = read(scope);
+    let (p, d) = (path.to_path_buf(), decision.clone());
+    let joined = tailer
+        .on_writer(move |t| {
+            apply_decision(t, &identity, &p, &d, gate, &|| read(scope))
+                .inspect(|k| t.note_autobind(*k))
+        })
+        .await;
     if let Err(e) = joined {
         warn!("transcript_autobind: bind task failed to run: {e}");
     }
@@ -1024,7 +1059,8 @@ mod tests {
                 &id,
                 &path,
                 &Decision::Defer("coord dark".into()),
-                CLOSED
+                CLOSED,
+                &|| CLOSED
             ),
             Some(AutoBindKind::Deferred)
         );
@@ -1034,7 +1070,14 @@ mod tests {
             "a closed gate keeps it"
         );
         assert_eq!(
-            apply_decision(&t, &id, &path, &Decision::Defer("coord dark".into()), OPEN),
+            apply_decision(
+                &t,
+                &id,
+                &path,
+                &Decision::Defer("coord dark".into()),
+                OPEN,
+                &|| OPEN
+            ),
             Some(AutoBindKind::Deferred)
         );
         assert_eq!(standing_refusal(&key), None, "the open gate forgot it");
@@ -1070,7 +1113,7 @@ mod tests {
             .split_once(concat!("#[cfg(test)]\n", "mod tests"))
             .expect("the test module marker");
         assert!(
-            code.contains("fn bind_one_with"),
+            code.contains("fn bind_one_reading"),
             "the split kept the module's code"
         );
         for needle in [
@@ -1270,7 +1313,7 @@ mod tests {
         d: &Decision,
     ) -> Option<AutoBindKind> {
         for _ in 0..100 {
-            let r = apply_decision(t, id, p, d, OPEN);
+            let r = apply_decision(t, id, p, d, OPEN, &|| OPEN);
             if r != Some(AutoBindKind::Deferred) {
                 return r;
             }
@@ -1360,7 +1403,14 @@ mod tests {
         assert_eq!(patch[0].payload["no_heartbeat"], true);
         // A second pass never re-registers or double-counts.
         assert_eq!(
-            apply_decision(&t, &id, &path, &Decision::Mint(Uuid::new_v4()), OPEN),
+            apply_decision(
+                &t,
+                &id,
+                &path,
+                &Decision::Mint(Uuid::new_v4()),
+                OPEN,
+                &|| OPEN
+            ),
             None
         );
         assert_eq!(registrar.session_id_for(CSID), Some(row));
@@ -1374,13 +1424,27 @@ mod tests {
         let id = identity_from_path(&path).unwrap();
 
         assert_eq!(
-            apply_decision(&t, &id, &path, &Decision::Defer("coord down".into()), OPEN),
+            apply_decision(
+                &t,
+                &id,
+                &path,
+                &Decision::Defer("coord down".into()),
+                OPEN,
+                &|| OPEN
+            ),
             Some(AutoBindKind::Deferred)
         );
         // The transcript gate closed: bind_and_replay refuses before
         // registering anything.
         assert_eq!(
-            apply_decision(&t, &id, &path, &Decision::Mint(Uuid::new_v4()), CLOSED),
+            apply_decision(
+                &t,
+                &id,
+                &path,
+                &Decision::Mint(Uuid::new_v4()),
+                CLOSED,
+                &|| CLOSED
+            ),
             Some(AutoBindKind::Deferred)
         );
         assert!(registrar.session_id_for(CSID).is_none());
@@ -1537,6 +1601,48 @@ mod tests {
         .await;
         assert_eq!(decision, Decision::Adopt(coords));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Sync is turned off while the bind waits for a writer, and the session
+    /// writes on. Nothing is bound or sent. Fault: the binder goes by the answer
+    /// from before the wait.
+    #[tokio::test]
+    async fn sync_turned_off_while_an_autobind_waits_binds_nothing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let (t, r, outbox) = tailer(dir.path());
+        let path = transcript(dir.path(), CSID, "{\"type\":\"user\"}\n");
+        let id = identity_from_path(&path).unwrap();
+        let (off, asked) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let read = {
+            let (off, asked) = (off.clone(), asked.clone());
+            move |_| {
+                asked.store(true, Ordering::SeqCst);
+                if off.load(Ordering::SeqCst) {
+                    CLOSED
+                } else {
+                    OPEN
+                }
+            }
+        };
+        let held = t.hold_writers();
+        let resolve = |_| std::future::ready(RowResolution::Existing(Uuid::new_v4()));
+        let bind = bind_one_reading(&t, id, &path, resolve, read);
+        let user = async {
+            while !asked.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            off.store(true, Ordering::SeqCst);
+            transcript(dir.path(), CSID, "{\"type\":\"user\"}\n{\"off\":1}\n");
+            drop(held);
+        };
+        tokio::join!(bind, user);
+        assert!(r.session_id_for(CSID).is_none());
+        assert!(outbox.pending().unwrap().is_empty());
+        assert_eq!(t.coverage().autobind_deferred, 1);
     }
 
     /// D1's re-check: a pane bound WHILE coord's answer is in flight is

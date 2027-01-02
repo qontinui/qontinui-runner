@@ -188,6 +188,24 @@ pub(crate) fn adopted_resume_patch(
     Some(p)
 }
 
+/// The coord session that text belongs to, and its tenant. Good after the
+/// session's close too, which forgets both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CoordTarget {
+    pub session_id: Uuid,
+    pub tenant: Option<Uuid>,
+}
+
+impl CoordTarget {
+    /// See [`AiCoordRegistrar::stamp_tenant`].
+    pub(crate) fn stamp(&self, mut payload: serde_json::Value) -> serde_json::Value {
+        if let Some(t) = self.tenant {
+            payload["tenant_id"] = json!(t);
+        }
+        payload
+    }
+}
+
 /// See [`AiCoordRegistrar::recorded_row`] and
 /// [`AiCoordRegistrar::recorded_row_for_record`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1570,16 +1588,31 @@ impl AiCoordRegistrar {
         }
     }
 
+    /// Where text of `session_key` goes now: see [`CoordTarget`]. `None` when
+    /// this process has no coord session for it.
+    pub(crate) fn target_for(&self, session_key: &str) -> Option<CoordTarget> {
+        // One critical section, as at registration: a close takes the binding out
+        // first and the tenant after it, so the two read here belong together.
+        let bindings = self.inner.reverse.lock().ok()?;
+        let session_id = *bindings.get(session_key)?;
+        let tenant = self
+            .inner
+            .tenants
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&session_id).copied());
+        Some(CoordTarget { session_id, tenant })
+    }
+
     /// Stamp `session_id`'s owning tenant (see [`Inner::tenants`]) onto a thin
     /// row's payload, so the drain presents that tenant's credential slot.
-    /// A session with no recorded tenant is left unstamped. Also used by the
-    /// transcript emitter, whose `output_chunk` rows belong to these sessions
-    /// but are not written here. Only for rows whose wire body is rebuilt
-    /// from named fields — never a row the drain forwards verbatim.
+    /// A session with no recorded tenant is left unstamped. Only for rows whose
+    /// wire body is rebuilt from named fields — never a row the drain forwards
+    /// verbatim.
     pub(crate) fn stamp_tenant(
         &self,
         session_id: Uuid,
-        mut payload: serde_json::Value,
+        payload: serde_json::Value,
     ) -> serde_json::Value {
         let tenant = self
             .inner
@@ -1587,10 +1620,7 @@ impl AiCoordRegistrar {
             .lock()
             .ok()
             .and_then(|g| g.get(&session_id).copied());
-        if let Some(t) = tenant {
-            payload["tenant_id"] = json!(t);
-        }
-        payload
+        CoordTarget { session_id, tenant }.stamp(payload)
     }
 
     /// The tenant decision `session_key`'s registration recorded, if it
