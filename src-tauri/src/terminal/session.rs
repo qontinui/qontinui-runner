@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 
 use super::child_path::{child_base_path, compose_child_path};
 use super::exit_notice::{ExitNoticeSink, TauriExitSink};
-use super::grid::{Grid, GridPerformer, GridSnapshot, SizeChange};
+use super::grid::{Grid, GridPerformer, PaneSnapshot, SizeChange};
 use super::interceptor::OutputInterceptor;
 use super::pane_io::{LocalPty, PaneIo, ScrubbedCommand};
 use super::spawn_refusal::SpawnFailure;
@@ -5416,7 +5416,7 @@ impl TerminalSession {
     /// Known limitation: when the snapshot offset S is behind the mount ring's
     /// end E, the pane replays [S, E) after the paint, so those bytes may appear
     /// twice in its scrollback (once from the ring, once from the replay).
-    pub fn grid_snapshot(&self, reset_flow: bool) -> Result<GridSnapshot, String> {
+    pub fn grid_snapshot(&self, reset_flow: bool) -> Result<PaneSnapshot, String> {
         if reset_flow {
             self.reset_flow_control();
         }
@@ -5424,7 +5424,7 @@ impl TerminalSession {
             .grid
             .lock()
             .map_err(|e| format!("Grid lock poisoned: {}", e))?;
-        Ok(g.snapshot())
+        Ok(g.pane_snapshot())
     }
 
     /// Reset flow control counters so a reconnecting frontend doesn't hit backpressure.

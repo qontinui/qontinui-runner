@@ -4813,6 +4813,45 @@ mod scrollback_answer_tests {
         assert_eq!(grid.get("alt_since"), None);
     }
 
+    /// `terminal_get_grid` hands over both screens, each with its saved cursor
+    /// and scroll region, and the numbers of the basic colours.
+    #[test]
+    fn the_grids_answer_has_all_that_a_pane_goes_on_from() {
+        let session = make_test_session(Arc::new(Mutex::new(Vec::new())));
+        session.print_for_test(b"\x1b[2;9r\x1b[2;3H\x1b[31mA\x1b[?1049h");
+        session.print_for_test(b"\x1b[3;8r\x1b[1;5H\x1b[0;1;94mB\x1b7\x1b[44m");
+        let answer = || serde_json::to_value(session.grid_snapshot(false).unwrap()).unwrap();
+        let grid = answer();
+        let red = 0x11cd_0000;
+        let bright_blue = 0x1c5c_5cff;
+        let blue = 0x1400_00ee;
+        let default = 0x0100_0000;
+        assert_eq!(grid["alt_screen"], true);
+        assert_eq!(
+            grid["cells"][4],
+            serde_json::json!({ "c": "B", "fg": bright_blue, "bg": default, "a": 1 })
+        );
+        assert_eq!(
+            grid["pen"],
+            serde_json::json!({ "row": 0, "col": 5, "fg": bright_blue, "bg": blue, "a": 1 })
+        );
+        assert_eq!(
+            grid["saved"],
+            serde_json::json!({ "row": 0, "col": 5, "fg": bright_blue, "bg": default, "a": 1 })
+        );
+        assert_eq!(grid["region"], serde_json::json!([2, 7]));
+        let normal = &grid["normal"];
+        assert_eq!(normal["cells"][82]["c"], "A");
+        assert_eq!(normal["cells"][82]["fg"], red);
+        assert_eq!(
+            normal["saved"],
+            serde_json::json!({ "row": 1, "col": 3, "fg": red, "bg": default, "a": 0 })
+        );
+        assert_eq!(normal["region"], serde_json::json!([1, 8]));
+        session.print_for_test(b"\x1b[?1049l");
+        assert_eq!(answer().get("normal"), None);
+    }
+
     #[test]
     fn the_answer_says_how_far_a_pane_has_parsed_the_output() {
         let session = make_test_session(Arc::new(Mutex::new(Vec::new())));

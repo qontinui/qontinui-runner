@@ -18,6 +18,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import type { ITerminalBackend, RingSize } from "./backends";
+import { gridOf } from "./gridOfTerminalHelpers";
 import { COLOR_DEFAULT, type GridSnapshot } from "./paintGrid";
 import type { ShellIntegrationEvent } from "./shellIntegrationEvents";
 
@@ -208,26 +209,11 @@ class Runner {
   }
 
   private snapshot(): GridSnapshot {
-    const { cols, rows } = this.screen;
-    const { active } = this.screen.buffer;
-    const full = active.type === "alternate";
+    const { type } = this.screen.buffer.active;
     return {
-      cols,
-      rows,
-      alt_screen: full,
-      alt_since: full ? this.printed.lastIndexOf("\x1b[?1049h") : undefined,
+      ...gridOf(this.screen),
+      alt_since: type === "alternate" ? this.printed.lastIndexOf("\x1b[?1049h") : undefined,
       stream_offset: this.printed.length,
-      cursor: { row: active.cursorY, col: active.cursorX, visible: true },
-      cells: Array.from({ length: rows * cols }, (_, i) => ({
-        c:
-          active
-            .getLine(active.baseY + Math.floor(i / cols))
-            ?.getCell(i % cols)
-            ?.getChars() || " ",
-        fg: COLOR_DEFAULT,
-        bg: COLOR_DEFAULT,
-        a: 0,
-      })),
       ...this.wrongGrid,
     };
   }
@@ -699,17 +685,44 @@ describe("a pane shows what a terminal shows that was open all along", () => {
     expect(added).toEqual([]);
   });
 
-  it("over recordings of Claude Code, wherever it is mounted", { timeout: 60_000 }, async () => {
-    const dir = join(__dirname, "../../../src-tauri/src/terminal/fixtures/idle-chrome");
-    let seed = 7;
-    /** From `low` to below `high`, the same in every run. */
-    const random = (low: number, high: number) => {
-      seed = (seed * 48_271) % 2_147_483_647;
-      return low + (seed % (high - low));
-    };
-    for (const name of readdirSync(dir).filter((file) => file.endsWith(".vt.gz"))) {
+  const dir = join(__dirname, "../../../src-tauri/src/terminal/fixtures/idle-chrome");
+  const recordings = readdirSync(dir)
+    .filter((file) => file.endsWith(".vt.gz"))
+    .map((name) => {
       const [, cols, rows] = /-(\d+)x(\d+)\.vt\.gz$/.exec(name)!.map(Number);
-      const recorded = gunzipSync(readFileSync(join(dir, name)));
+      return { name, cols, rows, recorded: gunzipSync(readFileSync(join(dir, name))) };
+    });
+  /** Numbers from `low` to below `high`, the same in every run. */
+  const randoms = (seed: number) => (low: number, high: number) => {
+    seed = (seed * 48_271) % 2_147_483_647;
+    return low + (seed % (high - low));
+  };
+
+  it("when the beginning of the output is gone", { timeout: 60_000 }, async () => {
+    const random = randoms(11);
+    for (const { name, cols, rows, recorded } of recordings) {
+      for (const fullScreen of [false, true]) {
+        const host = new Runner(nothing, { cols, rows });
+        const shell = "one\r\n\x1b[31mtwo\x1b[m\r\n$ claude\r\n";
+        await host.print(fullScreen ? `${shell}\x1b[?1049h` : shell);
+        const cut = random(1, recorded.length);
+        await host.print(recorded.subarray(0, cut));
+        host.ringStart = random(shell.length + 1, host.printed.length);
+        const { term, added } = await openPane(host, { cols, rows });
+        const where = `${name} at ${host.ringStart}, ${cut}`;
+        expect(added, where).toHaveLength(1);
+        expect(gridOf(term), where).toEqual(gridOf(host.screen));
+        (await host.print("\x1b[?1049l\x1b[31m$ "))();
+        await vi.waitFor(() => expect(gridOf(term), where).toEqual(gridOf(host.screen)));
+        if (fullScreen) expect(screenOf(term).slice(0, 4)).toEqual(["one", "two", "$ claude", "$"]);
+        await act(async () => root.render(null));
+      }
+    }
+  });
+
+  it("over recordings of Claude Code, wherever it is mounted", { timeout: 60_000 }, async () => {
+    const random = randoms(7);
+    for (const { name, cols, rows, recorded } of recordings) {
       for (const fullScreen of [false, true]) {
         const host = new Runner(nothing, { cols, rows });
         const cut = random(1, recorded.length);
