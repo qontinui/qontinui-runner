@@ -121,6 +121,40 @@ fn link_target(path: &Path) -> io::Result<PathBuf> {
     Err(io::Error::other("the path is a loop of symbolic links"))
 }
 
+/// Run `write` on the file that a write to `path` is for. An error behind a link
+/// names both: the link alone does not tell which folder refused.
+fn through_link(path: &Path, write: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+    let target = link_target(path)?;
+    write(&target).map_err(|e| {
+        if target == path {
+            return e;
+        }
+        let (link, target) = (path.display(), target.display());
+        io::Error::new(e.kind(), format!("{link} is a link to {target}: {e}"))
+    })
+}
+
+/// Create the temp file `tmp` for a write to `target`. It has the mode of a
+/// `target` that exists, from before the first byte: the rename puts this file
+/// in its place.
+fn create_temp(tmp: &Path, target: &Path) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Ok(had) = fs::metadata(target) {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = had.permissions().mode() & 0o777;
+        let file = options.mode(mode).open(tmp)?;
+        // The umask may have taken some of it. Where that stays so, the file is
+        // open to fewer, not to more.
+        let _ = file.set_permissions(fs::Permissions::from_mode(mode));
+        return Ok(file);
+    }
+    #[cfg(not(unix))]
+    let _ = target;
+    options.open(tmp)
+}
+
 /// The links that [`link_target`] follows: as many as Linux does.
 const MAX_LINKS: usize = 40;
 
@@ -195,13 +229,16 @@ fn sweep_temps_of(dir: &Path, file: Option<&str>, min_age: Duration) -> usize {
 /// the disk before the old file goes.
 pub fn replace_json<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
-    let path = &link_target(path)?;
-    let tmp = unique_temp(path, "tmp")?;
-    let result = fs::write(&tmp, &bytes).and_then(|()| rename_with_retry(&tmp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    result
+    through_link(path, |path| {
+        let tmp = unique_temp(path, "tmp")?;
+        let result = create_temp(&tmp, path)
+            .and_then(|mut f| f.write_all(&bytes))
+            .and_then(|()| rename_with_retry(&tmp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    })
 }
 
 /// Atomically write `data` to `path` using a temp-file-then-rename pattern.
@@ -217,13 +254,16 @@ pub fn replace_json<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> io:
 ///
 /// The temp file is this call's own ([`unique_temp`]), and its bytes are on the
 /// disk before the rename. A `path` that is a symbolic link stays one: the file
-/// it names is replaced.
+/// it names is replaced. The new file has the mode of the old one.
 pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
-    let path = &link_target(path)?;
+    through_link(path, |path| write_synced(path, data))
+}
+
+fn write_synced(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = unique_temp(path, "tmp")?;
 
     let result = (|| -> io::Result<()> {
-        let mut f = fs::File::create(&tmp)?;
+        let mut f = create_temp(&tmp, path)?;
         f.write_all(data)?;
         f.flush()?;
         f.sync_all()?;
@@ -243,8 +283,8 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
 /// For credential stores, `atomic_write` followed by a permission fix is NOT
 /// equivalent to this. Two things go wrong with that ordering:
 ///
-/// 1. `atomic_write` creates its temp with `File::create`, i.e. default umask
-///    (typically `0644`) / parent-inherited ACL. The ciphertext is therefore
+/// 1. `atomic_write` creates its temp with the mode of the old file, or else
+///    the default one (typically `0644`) / parent-inherited ACL. The ciphertext is therefore
 ///    other-user-readable for the WHOLE write, not merely for a sliver after
 ///    the rename.
 /// 2. The rename installs a NEW inode. If the post-hoc hardening then fails, a
@@ -255,9 +295,13 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
 /// visible to another user, and a hardening failure aborts the write instead of
 /// publishing a loosened file. The rename itself preserves the temp's
 /// permissions on both platforms (POSIX rename keeps the inode's mode;
-/// `MoveFileExW` keeps the file's explicit DACL).
+/// `MoveFileExW` keeps the file's explicit DACL). The mode of an existing target
+/// does not count here: one that others can read does not stay so.
 pub fn atomic_write_owner_only(path: &Path, data: &[u8]) -> io::Result<()> {
-    let path = &link_target(path)?;
+    through_link(path, |path| write_owner_only(path, data))
+}
+
+fn write_owner_only(path: &Path, data: &[u8]) -> io::Result<()> {
     let tmp = unique_temp(path, "tmp")?;
 
     let result = (|| -> io::Result<()> {
@@ -551,6 +595,59 @@ mod tests {
             assert!(write(&path).is_err(), "a loop names no file");
             assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    fn mode_of(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// Also one that the umask would not give a new file, and also behind a link.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_mode() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        type Write = fn(&Path) -> io::Result<()>;
+        let writes: [(Write, [u32; 3]); 3] = [
+            (|path| atomic_write(path, b"7"), [0o600, 0o666, 0o440]),
+            (|path| replace_json(path, &7), [0o600, 0o666, 0o440]),
+            (|path| atomic_write_owner_only(path, b"7"), [0o600; 3]),
+        ];
+        for (write, after) in writes {
+            for (had, has) in [0o600, 0o666, 0o440].into_iter().zip(after) {
+                let dir = tempfile::tempdir().unwrap();
+                let original = dir.path().join("original.json");
+                fs::write(&original, b"old").unwrap();
+                fs::set_permissions(&original, fs::Permissions::from_mode(had)).unwrap();
+                let link = dir.path().join("settings.json");
+                symlink(&original, &link).unwrap();
+                for path in [&original, &link] {
+                    write(path).unwrap();
+                    assert_eq!(fs::read(&original).unwrap(), b"7");
+                    assert_eq!(mode_of(&original), has, "had {had:o}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_error_behind_a_link_names_the_link_and_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let (link, target) = (dir.path().join("settings.json"), dir.path().join("no/file"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        for result in [
+            atomic_write(&link, b"7"),
+            atomic_write_owner_only(&link, b"7"),
+            replace_json(&link, &7),
+        ] {
+            let e = result.unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::NotFound);
+            for path in [&link, &target] {
+                assert!(e.to_string().contains(path.to_str().unwrap()), "{e}");
+            }
         }
     }
 
