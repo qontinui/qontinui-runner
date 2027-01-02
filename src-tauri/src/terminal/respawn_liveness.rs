@@ -895,8 +895,13 @@ pub(crate) async fn confirm_respawn<E: RespawnEffects>(
         }
         match verdict {
             LivenessVerdict::Alive => {
-                if let (Some(old), Some(OldPane::Running)) = (old, hold.old_pane()) {
-                    hand_off(store, &*panes, &old.terminal_id, &current);
+                if let Some(old) = old {
+                    if hold.old_pane() == Some(OldPane::Running) {
+                        hand_off(store, &*panes, &old.terminal_id, &current);
+                    } else {
+                        // It exited meanwhile; its tab may still be listed.
+                        panes.move_isolated_edit_ctx(&old.terminal_id, &current);
+                    }
                 }
                 hold.finish_replaying(Some(&current));
                 return RespawnOutcome::Alive {
@@ -959,6 +964,9 @@ pub(crate) async fn confirm_respawn<E: RespawnEffects>(
                 // the row. UNKNOWN, not dead. An old pane still alive as a bare
                 // shell is left open (nothing is killed on an UNKNOWN), marked
                 // superseded so its later close ends nothing.
+                if let Some(o) = old {
+                    panes.move_isolated_edit_ctx(&o.terminal_id, &current);
+                }
                 if let Some(o) = old_running {
                     store.mark_terminal_superseded(&o.terminal_id, &current);
                     if hold.has_held(&o.terminal_id) {
@@ -1332,6 +1340,8 @@ mod tests {
         closed: std::sync::Mutex<Vec<String>>,
         /// Panes whose close fails (already gone).
         gone: std::sync::Mutex<Vec<String>>,
+        /// `(from, to)` of every isolated-edit context move.
+        moved: std::sync::Mutex<Vec<(String, String)>>,
         /// Panes still alive whose subtree holds no `claude` (a bare shell).
         no_claude: std::sync::Mutex<Vec<String>>,
         /// Panes whose subtree cannot be read (a failed process snapshot).
@@ -1349,7 +1359,13 @@ mod tests {
             self.closed.lock().unwrap().push(terminal_id.to_string());
             Ok(())
         }
-        fn move_isolated_edit_ctx(&self, _from: &str, _to: &str) {}
+        fn move_isolated_edit_ctx(&self, from: &str, to: &str) {
+            assert!(
+                !self.closed.lock().unwrap().iter().any(|c| c == from),
+                "{from} closed with its context still on it"
+            );
+            self.moved.lock().unwrap().push((from.into(), to.into()));
+        }
         fn alive(&self, terminal_id: &str) -> bool {
             !self.gone.lock().unwrap().iter().any(|g| g == terminal_id)
                 && !self.closed.lock().unwrap().iter().any(|c| c == terminal_id)
@@ -1641,6 +1657,26 @@ mod tests {
             "the old pane's exit-close is TerminalSuperseded"
         );
         assert_eq!(store.get(SID).unwrap().state, "open");
+        assert_eq!(
+            *fx.panes.moved.lock().unwrap(),
+            [("old".into(), "new-1".into())]
+        );
+    }
+
+    /// An old pane that exits while the new one starts is not handed off, but
+    /// its tab can still be listed with the context on it.
+    #[tokio::test]
+    async fn an_old_pane_that_exits_meanwhile_still_gives_its_context_up() {
+        let (_d, store) = fresh_store();
+        let old = record("old", "/src");
+        let mut fx = Fake::new(&store, vec![LivenessVerdict::Alive]);
+        fx.old_exits_in_spawn = true;
+        let out = confirm_respawn(&mut fx, &store, Some(&old), MAX_RESPAWN_ATTEMPTS).await;
+        assert!(matches!(out, RespawnOutcome::Alive { .. }), "{out:?}");
+        assert_eq!(
+            *fx.panes.moved.lock().unwrap(),
+            [("old".into(), "new-1".into())]
+        );
     }
 
     #[tokio::test]
@@ -1826,6 +1862,7 @@ mod tests {
             "no coord Closed, nonce kept"
         );
         assert_eq!(store.get(SID).unwrap().state, "open");
+        assert!(fx.panes.moved.lock().unwrap().is_empty());
     }
 
     /// Without an old pane (respawn receiver, resume door) an unpainted pane is
@@ -2753,6 +2790,10 @@ mod tests {
         );
         assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert_eq!(store.get(SID).unwrap().state, "open");
+        assert_eq!(
+            *fx.panes.moved.lock().unwrap(),
+            [("old".into(), "new-1".into())]
+        );
     }
 
     // ---- round 6 -----------------------------------------------------------

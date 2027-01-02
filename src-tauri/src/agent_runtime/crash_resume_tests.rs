@@ -68,7 +68,7 @@ fn after_the_lift_the_exit_hook_has_nothing_to_report_and_the_anchor_is_held() {
     let _amb = crate::test_env::isolated_ambient();
     let _g = lock();
     let c = registered();
-    let handoff = lift_with(&c.terminal_id, crash(1)).expect("a registered continuation");
+    let handoff = lift_with(&c.terminal_id, crash(1), || None).expect("a registered continuation");
     assert!(!hosts_live_continuation(&c.terminal_id));
     assert!(
         deregister_exited_continuation(&c.terminal_id).is_none(),
@@ -89,7 +89,7 @@ fn after_the_lift_the_exit_hook_has_nothing_to_report_and_the_anchor_is_held() {
 #[test]
 fn a_pane_without_a_continuation_lifts_nothing() {
     let _g = lock();
-    assert!(lift_with("an-operators-pane", crash(1)).is_none());
+    assert!(lift_with("an-operators-pane", crash(1), || None).is_none());
 }
 
 #[test]
@@ -98,7 +98,9 @@ fn a_resumed_session_is_the_continuation_in_its_new_pane() {
     let _g = lock();
     let c = registered();
     let new = format!("{}-resumed", c.terminal_id);
-    lift_with(&c.terminal_id, crash(1)).unwrap().moved_to(&new);
+    lift_with(&c.terminal_id, crash(1), || None)
+        .unwrap()
+        .moved_to(&new);
     {
         let registry = lock_recover(continuation_sessions(), "continuation_sessions");
         let live = registry.live.get(&new).expect("registered on the new pane");
@@ -122,10 +124,9 @@ fn an_unresumed_crash_owes_one_report_of_the_original_exit() {
     let _amb = crate::test_env::isolated_ambient();
     let _g = lock();
     let c = registered();
-    let owed = lift_with(&c.terminal_id, crash(137))
+    let owed = lift_with(&c.terminal_id, crash(137), || None)
         .unwrap()
-        .give_up()
-        .expect("a report is owed");
+        .give_up_for_test();
     assert_eq!(
         owed.gate,
         Some(ExitedGate {
@@ -147,19 +148,34 @@ fn an_unresumed_crash_owes_one_report_of_the_original_exit() {
     );
 }
 
+/// The resume's task panicked or was aborted before a new pane had the session.
 #[test]
-fn a_dropped_handoff_frees_the_anchor_and_registers_nothing() {
+fn a_handoff_dropped_without_a_new_pane_gives_the_session_up() {
     let _amb = crate::test_env::isolated_ambient();
     let _g = lock();
     let c = registered();
-    drop(lift_with(&c.terminal_id, crash(1)).unwrap());
+    drop(lift_with(&c.terminal_id, crash(1), || None).unwrap());
     assert!(!anchor_is_reserved(&c));
     assert!(!hosts_live_continuation(&c.terminal_id));
     assert_eq!(
-        crate::session::continuation_outcome_outbox::take_episode(c.gate_id).as_deref(),
-        Some(EPISODE),
-        "no report took the episode"
+        crate::session::continuation_outcome_outbox::take_episode(c.gate_id),
+        None,
+        "the report took the episode"
     );
+}
+
+/// The same, after the new pane had taken the session's row over.
+#[test]
+fn a_handoff_dropped_after_the_spawn_registers_the_new_pane() {
+    let _amb = crate::test_env::isolated_ambient();
+    let _g = lock();
+    let c = registered();
+    let new = format!("{}-resumed", c.terminal_id);
+    let host = new.clone();
+    drop(lift_with(&c.terminal_id, crash(1), move || Some(host)).unwrap());
+    assert!(hosts_live_continuation(&new));
+    let ended = deregister_exited_continuation(&new).unwrap();
+    assert_eq!(ended.report_to().map(|g| g.gate_id), Some(c.gate_id));
 }
 
 #[test]

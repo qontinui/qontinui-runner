@@ -49,14 +49,6 @@ pub(crate) fn pane_exit_code(terminal_id: &str) -> Option<i32> {
     pane_exit_facts(terminal_id).and_then(|(facts, _)| facts.code)
 }
 
-/// The gate the continuation on `terminal_id` answers, for a log line.
-pub(crate) fn continuation_gate(terminal_id: &str) -> Option<uuid::Uuid> {
-    lock_recover(continuation_sessions(), "continuation_sessions")
-        .live
-        .get(terminal_id)
-        .and_then(|s| s.gate_id)
-}
-
 /// What was taken off the crashed pane.
 struct Lifted {
     session: ContinuationSession,
@@ -88,13 +80,29 @@ pub(super) struct Unresumed {
 ///
 /// Must run on the PTY waiter's own thread, before its exit hook: afterwards
 /// the hook finds no registration and posts nothing.
-pub(crate) fn lift_for_crash_resume(terminal_id: &str) -> Option<CrashHandoff> {
-    lift_with(terminal_id, pane_exit_facts(terminal_id))
+///
+/// A handoff dropped unsettled (the resume's task panicked or was aborted) asks
+/// the store where `session_id` runs now: it is moved there, or reported when
+/// no new pane has it.
+pub(crate) fn lift_for_crash_resume(terminal_id: &str, session_id: &str) -> Option<CrashHandoff> {
+    let (dead, session_id) = (terminal_id.to_string(), session_id.to_string());
+    lift_with(terminal_id, pane_exit_facts(terminal_id), move || {
+        use tauri::Manager;
+        let app = crate::tauri_app_handle::current()?;
+        let store = app.try_state::<std::sync::Arc<
+            crate::session::session_lifecycle_store::SessionLifecycleStore,
+        >>()?;
+        store
+            .get(&session_id)
+            .filter(|row| row.state == "open" && row.terminal_id != dead)
+            .map(|row| row.terminal_id)
+    })
 }
 
 fn lift_with(
     terminal_id: &str,
     exit: Option<(crate::terminal::session::PaneExitFacts, std::time::Instant)>,
+    new_host: impl FnOnce() -> Option<String> + Send + 'static,
 ) -> Option<CrashHandoff> {
     let (session, reservation) = lock_recover(continuation_sessions(), "continuation_sessions")
         .take_live_reserving_anchor(terminal_id)?;
@@ -104,16 +112,16 @@ fn lift_with(
         load_local_device_id(),
     );
     Some(CrashHandoff {
-        // Dropped unsettled (the resume's task ended without a result):
-        // nothing is known about the session, so nothing is posted. Dropping
-        // the permit frees the anchor.
         owed: OwedSettle::new(
             Some(Lifted {
                 session,
                 reservation,
                 detail,
             }),
-            drop,
+            move |lifted| match new_host() {
+                Some(host) => lifted.register_on(&host),
+                None => lifted.give_up().post(),
+            },
         ),
         gate_identity,
     })
@@ -127,67 +135,73 @@ impl CrashHandoff {
 
     /// The session runs again in `new_terminal_id`: it is the continuation now.
     pub(crate) fn moved_to(self, new_terminal_id: &str) {
-        self.owed.settle(|lifted| {
-            let mut carried = CarriedContinuation::from(lifted.session);
-            // The resumed pane runs `claude` as its direct child.
-            carried.shell_hosted = false;
-            restore_continuation_registration(
-                new_terminal_id.to_string(),
-                carried,
-                lifted.reservation,
-            );
-        });
+        self.owed
+            .settle(|lifted| lifted.register_on(new_terminal_id));
     }
 
     /// The session could not be resumed: report its original exit, once, and
     /// free its anchor and its slot, as the exit hook would have.
     pub(crate) fn report_unresumed(self) {
-        let Some(unresumed) = self.give_up() else {
-            return;
-        };
+        self.owed.settle(|lifted| lifted.give_up().post());
+    }
+}
+
+impl Lifted {
+    fn register_on(self, terminal_id: &str) {
+        let mut carried = CarriedContinuation::from(self.session);
+        // The resumed pane runs `claude` as its direct child.
+        carried.shell_hosted = false;
+        restore_continuation_registration(terminal_id.to_string(), carried, self.reservation);
+    }
+
+    /// The session is lost: what to report, with the anchor freed.
+    fn give_up(self) -> Unresumed {
+        // The episode leaves the book BEFORE the anchor is free, so a fresh
+        // claim of the same gate cannot lend this report its own.
+        let exited = ExitedContinuation::left_live(self.session);
+        drop(self.reservation);
+        Unresumed {
+            gate: exited.report_to(),
+            consuming_device_id: outcome_device_for(&exited.session, None),
+            terminal_id: exited.session.terminal_id.clone(),
+            detail: self.detail,
+        }
+    }
+}
+
+impl Unresumed {
+    fn post(self) {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             warn!(
-                terminal_id = %unresumed.terminal_id,
+                terminal_id = %self.terminal_id,
+                gate = ?self.gate,
                 "agent_runtime: no runtime to report an unresumed continuation on"
             );
             return;
         };
         let local_device_id = load_local_device_id();
-        if let Some(device_id) = unresumed.consuming_device_id.or(local_device_id) {
+        if let Some(device_id) = self.consuming_device_id.or(local_device_id) {
             spawn_work_unreported_fallback(
                 &handle,
-                unresumed.gate,
+                self.gate,
                 device_id,
-                &unresumed.terminal_id,
-                unresumed.detail,
+                &self.terminal_id,
+                self.detail,
             );
         }
         if let Some(device_id) = local_device_id {
             request_pending_replay(device_id, ReplayTrigger::CapacityFreed, &handle);
         }
     }
+}
 
-    /// Settle the handoff as lost: what to report, with the anchor freed.
-    fn give_up(self) -> Option<Unresumed> {
+#[cfg(test)]
+impl CrashHandoff {
+    fn give_up_for_test(self) -> Unresumed {
         let mut unresumed = None;
-        self.owed.settle(|lifted| {
-            let Lifted {
-                session,
-                reservation,
-                detail,
-            } = lifted;
-            // The episode leaves the book BEFORE the anchor is free, so a fresh
-            // claim of the same gate cannot lend this report its own.
-            let exited = ExitedContinuation::left_live(session);
-            drop(reservation);
-            unresumed = Some(Unresumed {
-                gate: exited.report_to(),
-                consuming_device_id: outcome_device_for(&exited.session, None),
-                terminal_id: exited.session.terminal_id.clone(),
-                detail,
-            });
-        });
-        unresumed
+        self.owed
+            .settle(|lifted| unresumed = Some(lifted.give_up()));
+        unresumed.expect("a handoff owes a report")
     }
 }
 
@@ -211,9 +225,13 @@ pub(super) fn unresumed_for_test(gate_id: uuid::Uuid, code: i32, episode: &str) 
         code: Some(code),
         close_requested: false,
     };
-    lift_with(&terminal_id, Some((facts, std::time::Instant::now())))
-        .and_then(CrashHandoff::give_up)
-        .expect("a registered continuation owes a report")
+    lift_with(
+        &terminal_id,
+        Some((facts, std::time::Instant::now())),
+        || None,
+    )
+    .expect("a registered continuation")
+    .give_up_for_test()
 }
 
 #[cfg(test)]

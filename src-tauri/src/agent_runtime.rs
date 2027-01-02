@@ -88,8 +88,7 @@ mod launch_frame;
 // `2027-01-02-a-crashed-gate-continuation-is-resumed-in-place-instead-of-dropped`).
 mod crash_resume;
 pub(crate) use crash_resume::{
-    continuation_ended_on_purpose, continuation_gate, lift_for_crash_resume, pane_exit_code,
-    CrashHandoff,
+    continuation_ended_on_purpose, lift_for_crash_resume, pane_exit_code, CrashHandoff,
 };
 mod pending_launches;
 // coord's spawn precedence on pulled rows, and the pass's merge by it (plan
@@ -6144,8 +6143,9 @@ impl std::ops::Deref for ExitedContinuation {
 /// How a continuation session that STARTED ended — the `exit=` class of the
 /// `work_unreported` detail coord classifies (plan
 /// `2026-10-01-a-lost-gate-continuation-is-never-re-delivered`, D2). Coord
-/// re-delivers ONLY [`WorkExit::Crashed`]; the wire tokens are a contract with
-/// `continuation_spawn_retry::classify_work_exit` and must not be renamed.
+/// re-delivers none of them: a crashed one is resumed here instead
+/// ([`crash_resume`]). Operators and agents read the wire tokens, so do not
+/// rename them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkExit {
     /// The process ended on its own with a failing code.

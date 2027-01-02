@@ -540,7 +540,11 @@ enum Plan {
     /// PTY: route to the context-handoff trigger.
     PtyHandoff,
     /// PTY: respawn `--resume <id>` from this record.
-    PtyResume(Box<TerminalSessionRecord>),
+    PtyResume {
+        record: Box<TerminalSessionRecord>,
+        /// Its pane hosted a registered continuation when this was decided.
+        continuation: bool,
+    },
     /// PTY: the CLI retries a transient fault itself; the account stays.
     PtyHoldAccount,
     /// Structured: restart in place after `delay`.
@@ -765,7 +769,10 @@ fn plan_for_with(
                     terminal_id,
                     "exited session will be resumed under the same id"
                 );
-                Plan::PtyResume(record.clone())
+                Plan::PtyResume {
+                    record: record.clone(),
+                    continuation: crate::agent_runtime::hosts_live_continuation(terminal_id),
+                }
             }
             RecoveryPolicy::Never
             | RecoveryPolicy::WaitUntilReset
@@ -818,8 +825,10 @@ fn continuation_not_to_resume(
         record,
         crate::session::tracking_health::primary_boot_unix_millis_or_init(),
     )
-    .then_some("its gate's outcome belongs to the dispatch or the move that holds it")
+    .then_some(GATE_IS_HELD)
 }
+
+const GATE_IS_HELD: &str = "its gate's outcome belongs to the dispatch or the move that holds it";
 
 const CONTINUATION_ENDED_ON_PURPOSE: &str = "the continuation was ended on purpose";
 
@@ -832,18 +841,37 @@ type ResumeTask = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>
 /// The registration is lifted HERE, before the task exists: this runs on the
 /// PTY waiter's thread, whose exit hook comes next and would otherwise report
 /// the crash, and coord accepts one such report per dispatch.
-fn start_crash_resume(
+///
+/// `resume` answers the new pane's id and the session's in-flight hold, kept
+/// until the message is delivered so that no other mover takes the pane.
+fn start_crash_resume<H, Fut>(
     terminal_id: String,
     failure_id: String,
     record: Box<TerminalSessionRecord>,
+    was_continuation: bool,
+    resume: impl FnOnce(
+        Box<TerminalSessionRecord>,
+        Option<crate::commands::terminal::GateIdentity>,
+    ) -> Fut,
     spawn: impl FnOnce(ResumeTask),
-) {
-    let continuation = crate::agent_runtime::lift_for_crash_resume(&terminal_id);
+) where
+    H: Send + 'static,
+    Fut: std::future::Future<Output = Result<(String, H), String>> + Send + 'static,
+{
+    let continuation =
+        crate::agent_runtime::lift_for_crash_resume(&terminal_id, &record.claude_session_id);
+    if was_continuation && continuation.is_none() {
+        // Its dispatch, a move or the reaper took the registration since the
+        // plan, and answers its gate. Resumed now, it would run without one.
+        declined(&TauriFailureSink, &terminal_id, &failure_id, GATE_IS_HELD);
+        return;
+    }
+    let gate_identity = continuation.as_ref().and_then(|c| c.gate_identity());
+    let resumed = resume(record, gate_identity);
     spawn(Box::pin(async move {
         let sink = TauriFailureSink;
-        let gate_identity = continuation.as_ref().and_then(|c| c.gate_identity());
-        match resume_in_place(&record, gate_identity).await {
-            Ok(new_terminal_id) => {
+        match resumed.await {
+            Ok((new_terminal_id, _in_flight)) => {
                 // First, and with no await before it: until then an exit of the
                 // new pane has no registration to report.
                 let prompt = resumed_prompt(continuation.as_ref());
@@ -899,7 +927,7 @@ async fn prompt_resumed_continuation(terminal_id: &str, prompt: &str) {
         IdlePromptOutcome::Submitted | IdlePromptOutcome::AlreadyBusy => {}
         outcome => warn!(
             terminal_id,
-            gate = ?crate::agent_runtime::continuation_gate(terminal_id),
+            gate = ?crate::agent_runtime::live_gate_continuation_gate_id(terminal_id),
             ?outcome,
             "a crash-resumed continuation was not told to go on — it waits at its prompt"
         ),
@@ -937,10 +965,23 @@ fn carry_out(
                 declined(sink, &terminal_id, &failure.id, &outcome.reason);
             }
         }
-        (RecoveryTarget::Pty { terminal_id, .. }, Plan::PtyResume(record)) => {
-            start_crash_resume(terminal_id, failure.id.clone(), record, |resume| {
-                tauri::async_runtime::spawn(resume);
-            });
+        (
+            RecoveryTarget::Pty { terminal_id, .. },
+            Plan::PtyResume {
+                record,
+                continuation,
+            },
+        ) => {
+            start_crash_resume(
+                terminal_id,
+                failure.id.clone(),
+                record,
+                continuation,
+                |record, gate| async move { resume_in_place(&record, gate).await },
+                |task| {
+                    tauri::async_runtime::spawn(task);
+                },
+            );
         }
         (RecoveryTarget::Pty { terminal_id, .. }, Plan::PtyHoldAccount) => info!(
             terminal_id,
@@ -1051,7 +1092,7 @@ fn plan_name(plan: &Plan) -> &'static str {
         Plan::Declined(_) => "declined",
         Plan::PtyMigrate => "pty_migrate",
         Plan::PtyHandoff => "pty_handoff",
-        Plan::PtyResume(_) => "pty_resume",
+        Plan::PtyResume { .. } => "pty_resume",
         Plan::PtyHoldAccount => "pty_hold_account",
         Plan::StructuredRestart { .. } => "structured_restart",
     }
@@ -1516,6 +1557,8 @@ fn resume_overtaken(
 /// gate's own hold deadline: the gate releases a loaded spawn after one.
 const RESUME_WAIT_DEADLINE: Duration =
     Duration::from_secs(2 * crate::unattended_spawn_gate::UNATTENDED_HOLD_DEADLINE.as_secs());
+/// How often a waiting crash resume renews its session's restore grace.
+const KEEP_RESTORABLE_EVERY: Duration = Duration::from_secs(60);
 /// How often a crash resume looks again while another mover holds its session.
 const RESUME_WAIT_RECHECK: Duration = Duration::from_secs(5);
 
@@ -1535,7 +1578,7 @@ const RESUME_WAIT_RECHECK: Duration = Duration::from_secs(5);
 async fn resume_in_place(
     record: &TerminalSessionRecord,
     gate_identity: Option<crate::commands::terminal::GateIdentity>,
-) -> Result<String, String> {
+) -> Result<(String, super::in_flight::SessionInFlight), String> {
     use crate::terminal::respawn_liveness::RespawnOutcome;
     use tauri::Manager;
 
@@ -1572,7 +1615,8 @@ async fn resume_in_place(
 
     let dead_pane_listed = || terminal_manager.get(&record.terminal_id).is_some();
     let give_up_at = tokio::time::Instant::now() + RESUME_WAIT_DEADLINE;
-    let (_in_flight, released) = loop {
+    let mut kept_restorable_at = tokio::time::Instant::now();
+    let (in_flight, released) = loop {
         if crate::drain::is_draining() {
             return Err("the runner is draining".to_string());
         }
@@ -1617,6 +1661,12 @@ async fn resume_in_place(
         };
         if tokio::time::Instant::now() + wait > give_up_at {
             return Err(format!("it waited too long for {waiting_for}"));
+        }
+        // The wait can outlast the restore grace of an exited pane. A runner
+        // that dies during it must still find the session in its restore set.
+        if kept_restorable_at.elapsed() >= KEEP_RESTORABLE_EVERY {
+            store.keep_restorable(id);
+            kept_restorable_at = tokio::time::Instant::now();
         }
         tokio::time::sleep(wait).await;
     };
@@ -1688,7 +1738,7 @@ async fn resume_in_place(
             "dead pane already gone after the resume"
         );
     }
-    Ok(new_terminal_id)
+    Ok((new_terminal_id, in_flight))
 }
 
 /// The terminal a crash resume landed on, or why it did not. A pane that runs
@@ -3053,7 +3103,7 @@ mod tests {
             .unwrap_or_else(|p| p.into_inner());
         let claim =
             super::super::in_flight::SessionInFlight::claim(&sid, "account-migration").unwrap();
-        assert!(matches!(plan_for(&target, &f, now), Plan::PtyResume(_)));
+        assert!(matches!(plan_for(&target, &f, now), Plan::PtyResume { .. }));
         drop(claim);
 
         let bound_here = |boot_ms: i64| {
@@ -3079,7 +3129,7 @@ mod tests {
             crate::agent_runtime::hosts_live_continuation(&term),
             "a declined one stays registered for its exit hook"
         );
-        assert!(matches!(plan_for(&target, &f, now), Plan::PtyResume(_)));
+        assert!(matches!(plan_for(&target, &f, now), Plan::PtyResume { .. }));
         crate::agent_runtime::deregister_continuation_for_test(&term);
 
         // This process bound the gate and no longer registers the pane: the
@@ -3133,11 +3183,87 @@ mod tests {
         );
         assert!(crate::agent_runtime::hosts_live_continuation(&term));
         let mut unpolled = None;
-        start_crash_resume(term.clone(), "f".into(), Box::new(record), |task| {
-            unpolled = Some(task);
-        });
+        start_crash_resume(
+            term.clone(),
+            "f".into(),
+            Box::new(record),
+            true,
+            |_, _| std::future::pending::<Result<(String, ()), String>>(),
+            |task| unpolled = Some(task),
+        );
         assert!(unpolled.is_some());
         assert!(!crate::agent_runtime::hosts_live_continuation(&term));
+    }
+
+    /// The resume gets the gate, and its result decides who is the
+    /// continuation afterwards. One whose registration was taken since the plan
+    /// is not resumed: it would run without its gate.
+    #[test]
+    fn a_resumes_result_settles_the_continuation() {
+        let _amb = crate::test_env::isolated_ambient();
+        let _registry = crate::agent_runtime::CONTINUATION_REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::session_lifecycle_store::SessionLifecycleStore::open(
+            dir.path().join("s.json"),
+        )
+        .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let hosts = crate::agent_runtime::hosts_live_continuation;
+        let run = |registered: bool, succeeds: bool| {
+            let sid = uuid::Uuid::new_v4().to_string();
+            let (term, new) = (format!("term-{sid}"), format!("new-{sid}"));
+            let record = Box::new(open_claude_row(&store, &sid, &term));
+            let gate = uuid::Uuid::new_v4();
+            if registered {
+                crate::agent_runtime::register_restored_continuation(
+                    term.clone(),
+                    gate,
+                    Some(uuid::Uuid::new_v4()),
+                );
+            }
+            let result = if succeeds {
+                Ok((new.clone(), ()))
+            } else {
+                Err("no".to_string())
+            };
+            let (mut given, mut task) = (None, None);
+            start_crash_resume(
+                term.clone(),
+                "f".into(),
+                record,
+                true,
+                |_, id| {
+                    given = id.map(|i| i.gate_id);
+                    std::future::ready(result)
+                },
+                |t| task = Some(t),
+            );
+            if succeeds {
+                if let Some(task) = task.take() {
+                    rt.block_on(task);
+                }
+            }
+            drop(task);
+            assert!(!hosts(&term));
+            (given == Some(gate), new)
+        };
+
+        let (given, new) = run(true, true);
+        assert!(given, "the resumed pane is spawned with the gate");
+        assert!(hosts(&new), "the new pane is the continuation");
+        crate::agent_runtime::deregister_continuation_for_test(&new);
+
+        let (given, new) = run(true, false);
+        assert!(given && !hosts(&new));
+
+        let (given, new) = run(false, true);
+        assert!(!given && !hosts(&new), "not resumed without its gate");
     }
 
     /// Only a continuation is told to go on, and the text says who sent it and
@@ -3151,7 +3277,7 @@ mod tests {
         let term = format!("term-{}", uuid::Uuid::new_v4());
         let (gate, device) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
         crate::agent_runtime::register_restored_continuation(term.clone(), gate, Some(device));
-        let handoff = crate::agent_runtime::lift_for_crash_resume(&term).unwrap();
+        let handoff = crate::agent_runtime::lift_for_crash_resume(&term, "s").unwrap();
         let text = resumed_prompt(Some(&handoff)).unwrap();
         assert!(text.contains("runner sent this message"), "{text}");
         assert!(text.contains("report its outcome"), "{text}");
