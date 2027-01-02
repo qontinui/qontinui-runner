@@ -1514,16 +1514,12 @@ fn is_trigram_index(line: &str) -> bool {
 ///
 ///   1. `public.vector(N)` column types → `bytea`. The runner stores every
 ///      embedding as `bytea` and computes cosine similarity in Rust
-///      (`database::embeddings`), and none of the SEVEN `vector` columns — in
-///      `coord.memory_records`, `project.domain_knowledge`,
-///      `project.execution_issues` (three) and `project.project_embeddings`
-///      (two) — are ever read or written as a vector by the runner, so `bytea`
-///      is behaviourally identical here and needs no extension.
-///   2. Drop the FOUR `ivfflat`/`vector_cosine_ops` indexes over those columns —
-///      three `ivfflat` on the `project.*` tables plus one `hnsw` on
-///      `coord.memory_records`, which the same `vector_cosine_ops` filter
-///      catches (they require pgvector and only accelerate similarity queries
-///      the runner never issues).
+///      (`database::embeddings`), and never reads or writes any of the schema's
+///      `vector` columns as a vector, so `bytea` is behaviourally identical here
+///      and needs no extension.
+///   2. Drop every `ivfflat`/`vector_cosine_ops` index over those columns, the
+///      `hnsw` one on `coord.memory_records` included (they require pgvector and
+///      only accelerate similarity queries the runner never issues).
 ///
 /// Both renderings also drop the `pg_trgm` indexes ([`is_trigram_index`]).
 ///
@@ -2306,12 +2302,12 @@ mod tests {
         let dtype: String = client
             .query_one(
                 "SELECT data_type FROM information_schema.columns \
-                 WHERE table_schema = 'project' AND table_name = 'domain_knowledge' \
-                   AND column_name = 'content_embedding'",
+                 WHERE table_schema = 'coord' AND table_name = 'memory_records' \
+                   AND column_name = 'embedding'",
                 &[],
             )
             .await
-            .expect("domain_knowledge.content_embedding should exist after schema apply")
+            .expect("memory_records.embedding should exist after schema apply")
             .try_get(0)
             .expect("data_type");
         assert_eq!(
