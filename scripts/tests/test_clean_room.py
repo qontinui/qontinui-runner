@@ -550,7 +550,7 @@ class FakeRunner:
         *,
         ui_bridge=True,
         provision=True,
-        page_text="Projects Terminal Settings",
+        page_text="Terminal Settings",
         refusal=None,
         refusal_status=400,
         glossary=None,
@@ -561,6 +561,9 @@ class FakeRunner:
         project_id="p1",
         exits_on_close=True,
         occupied_before_launch=False,
+        project_list=True,
+        opens_page=True,
+        page_folder_used=True,
     ):
         self.fixture = fixture_path
         self.ui_bridge = ui_bridge
@@ -578,6 +581,12 @@ class FakeRunner:
         self.project_id = project_id
         self.exits_on_close = exits_on_close
         self.occupied_before_launch = occupied_before_launch
+        # Whether the saved-project list is registered; whether opening a project
+        # turns to its page; whether a terminal there starts in the page's folder.
+        self.project_list = project_list
+        self.opens_page = opens_page
+        self.page_folder_used = page_folder_used
+        self.page_folder = None
         self.process = None  # set by the test's start_process
         self.projects = []
         self.terminals = []
@@ -587,13 +596,18 @@ class FakeRunner:
     def ok(data):
         return 200, json.dumps({"success": True, "data": data})
 
+    @classmethod
+    def action_ok(cls, result):
+        """A component action's answer: its own envelope inside the runner's."""
+        return cls.ok({"success": True, "result": result})
+
     def _routes(self):
         return {
             ("GET", "/health"): lambda p: self.ok(
                 {"responsive": True, "uiBridgeIpcObserved": self.ui_bridge}
             ),
             ("GET", "/ui-bridge/control/elements"): lambda p: self.ok(
-                {"elements": [{"id": "nav:projects", "label": "Projects"}], "count": 1}
+                {"elements": [{"id": "nav:terminal", "label": "Terminal"}], "count": 1}
             ),
             ("POST", "/ui-bridge/control/page/summary"): lambda p: self.ok(
                 {"title": "Qontinui Runner", "text": self.page_text}
@@ -602,20 +616,35 @@ class FakeRunner:
             ("POST", "/ui-bridge/invoke/list_saved_projects"): lambda p: self.ok(
                 self.projects
             ),
-            ("POST", "/ui-bridge/control/tab/activate"): lambda p: self.ok(
-                {"activeTab": p["tabId"]}
-            ),
             ("GET", "/ui-bridge/control/components"): lambda p: self.ok(
                 {
                     "components": [
-                        {"id": f"projects.card-{x['id']}"} for x in self.projects
+                        {"id": "terminal-pages"},
+                        *([{"id": "terminal-projects"}] if self.project_list else []),
                     ]
                 }
             ),
             (
                 "POST",
-                f"/ui-bridge/control/component/projects.card-{self.project_id}/action/work-on-it",
-            ): self._work_on_it,
+                "/ui-bridge/control/component/terminal-projects/action/open",
+            ): self._open_project,
+            (
+                "POST",
+                "/ui-bridge/control/component/terminal-pages/action/list-pages",
+            ): lambda p: self.action_ok(
+                [
+                    {"pageId": "default", "active": False, "defaultWorkingDir": None},
+                    {
+                        "pageId": "page-1",
+                        "active": True,
+                        "defaultWorkingDir": self.page_folder,
+                    },
+                ]
+            ),
+            (
+                "POST",
+                "/ui-bridge/control/component/terminal-page/action/create-plain-terminal",
+            ): self._create_on_page,
             ("GET", "/terminals"): lambda p: self.ok({"terminals": self.terminals}),
             ("POST", "/terminals"): self._create_terminal,
             ("GET", "/settings/paths"): lambda p: self.ok(
@@ -624,7 +653,6 @@ class FakeRunner:
             ("GET", "/ui-bridge/control/tabs"): lambda p: self.ok(
                 {
                     "tabs": [
-                        {"id": "projects"},
                         {"id": "terminal"},
                         {"id": "settings-paths"},
                     ]
@@ -638,17 +666,27 @@ class FakeRunner:
         self.projects.append(proj)
         return self.ok(None)
 
-    def _work_on_it(self, payload):
+    def _open_project(self, payload):
+        project = next(
+            (p for p in self.projects if p["id"] == payload["params"]["projectId"]),
+            None,
+        )
+        if project is None:
+            return self.ok({"success": False, "error": "no saved project"})
+        if self.opens_page:
+            self.page_folder = project["path"]
+        return self.action_ok({"projectId": project["id"], "path": project["path"]})
+
+    def _create_on_page(self, payload):
         # The real runner provisions `.claude/commands/` on every terminal
         # spawn (v1.0.11+); `provision=False` models the v1.0.10 regression.
-        self.terminals.append(
-            {"id": "t1", "workingDir": str(self.fixture), "isAlive": True}
-        )
+        folder = self.page_folder if self.page_folder_used else "C:/Users/someone"
+        self.terminals.append({"id": "t1", "workingDir": folder, "isAlive": True})
         if self.provision:
             d = self.fixture / ".claude" / "commands"
             d.mkdir(parents=True, exist_ok=True)
             (d / "whereami.md").write_text("x", encoding="utf-8")
-        return self.ok({"ok": True})
+        return self.action_ok({"success": True, "tab_id": "t1"})
 
     def _create_terminal(self, payload):
         if self.refusal is not None:
@@ -809,7 +847,7 @@ class ScenarioTests(unittest.TestCase):
             self.assertEqual(got[s][0], "pass", (s, steps[s]))
         # No known plan-authoring control: not measured, so not a fail.
         self.assertEqual(got["author_plan"], ("unknown", "ui_element_not_found"))
-        self.assertIn('"projects"', steps["author_plan"].detail)
+        self.assertIn('"settings-paths"', steps["author_plan"].detail)
         # Today's release ignores tenantId and creates the session.
         self.assertEqual(
             got["unpaired_refusal"], ("unknown", "tenant_scope_not_refused")
@@ -967,6 +1005,41 @@ class ScenarioTests(unittest.TestCase):
         steps, _ = self._run(FakeRunner(self.fixture, project_id=""))
         self.assertEqual(steps["open_repo"].outcome, "fail")
         self.assertIn("no id", steps["open_repo"].reason)
+
+    def test_opening_goes_through_the_list_and_makes_no_terminal(self):
+        fake = FakeRunner(self.fixture)
+        steps, _ = self._run(fake)
+        self.assertEqual(steps["open_repo"].outcome, "pass", steps["open_repo"])
+        self.assertEqual(steps["start_session"].outcome, "pass", steps["start_session"])
+        component = "/ui-bridge/control/component"
+        order = [
+            ("POST", f"{component}/terminal-projects/action/open"),
+            ("POST", f"{component}/terminal-pages/action/list-pages"),
+            ("POST", f"{component}/terminal-page/action/create-plain-terminal"),
+            ("GET", "/terminals"),
+        ]
+        at = [fake.calls.index(c) for c in order]
+        self.assertEqual(at, sorted(at))
+
+    def test_missing_project_list_is_unknown_not_a_product_fail(self):
+        fake = FakeRunner(self.fixture, project_list=False)
+        steps, _ = self._run(fake)
+        self.assertEqual(
+            (steps["open_repo"].outcome, steps["open_repo"].reason),
+            ("unknown", "ui_element_not_found"),
+        )
+        self.assertEqual(steps["start_session"].outcome, "unknown")
+
+    def test_open_that_leaves_another_page_active_fails(self):
+        steps, _ = self._run(FakeRunner(self.fixture, opens_page=False))
+        self.assertEqual(steps["open_repo"].outcome, "fail")
+        self.assertIn("None", steps["open_repo"].detail)
+        self.assertEqual(steps["start_session"].reason, "prior_step_not_passed")
+
+    def test_a_terminal_in_another_folder_fails_start_session(self):
+        steps, _ = self._run(FakeRunner(self.fixture, page_folder_used=False))
+        self.assertEqual(steps["open_repo"].outcome, "pass")
+        self.assertEqual(steps["start_session"].outcome, "fail")
 
     def test_no_provisioned_commands_fails(self):
         steps, _ = self._run(FakeRunner(self.fixture, provision=False))

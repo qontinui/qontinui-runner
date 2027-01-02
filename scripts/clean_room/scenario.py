@@ -13,10 +13,11 @@ evidence_ref, detail}` per step:
                           answers /health responsive
   ui_bridge_ready         a UI Bridge round-trip completes and its control
                           routes answer -- the precondition for every UI step
-  open_repo               the foreign repo is added and its project card is
-                          rendered on the Projects page
-  start_session           the card's "Work on it" action binds a live session
-                          to the foreign repo
+  open_repo               the foreign repo is added and, opened from the
+                          project list beside "+", is the folder of the active
+                          terminal page (a page, not yet a terminal)
+  start_session           a terminal created on that page is a live session in
+                          the foreign repo
   session_lists_commands  that session was provisioned with slash commands
                           (the v1.0.10 regression, as a permanent assertion:
                           every terminal spawn provisions its cwd since v1.0.11)
@@ -34,15 +35,15 @@ evidence_ref, detail}` per step:
 
 DRIVING. Everything is HTTP to the runner's UI Bridge and its own routes, with
 two stated exceptions: adding a project goes through the UI Bridge INVOKE door
-(`add_saved_project`), because the Projects page's own control opens a native
-folder picker that nothing can drive over HTTP; and `session_lists_commands`
+(`add_saved_project`), because the list's "Add a folder" opens a native folder
+picker that nothing can drive over HTTP; and `session_lists_commands`
 reads the provisioned `.claude/commands/` in the session's working directory,
 because no route lists a session's commands. Both are observations of what the
 product did, not substitutes for it.
 
 NO AGENT CLI. A GitHub-hosted box has no agent CLI and no agent account, so the
-session is the plain session the product binds to a project; what is measured is
-the product's own work (binding, provisioning, refusing), not a model's.
+session is a plain terminal on the project's page; what is measured is
+the product's own work (opening it in the project's folder, provisioning, refusing), not a model's.
 
 HONESTY RULES, each asserted by scripts/tests/test_clean_room.py:
   * A step that depends on one that did not pass is unknown(prior_step_not_passed)
@@ -82,6 +83,7 @@ if __package__ in (None, ""):
     from clean_room.outcome import StepResult, failed, passed, unknown
     from clean_room.transport import (
         Observer,
+        Response,
         Runner,
         TransportError,
         urllib_transport,
@@ -90,7 +92,16 @@ else:
     from . import artifact
     from .fleet_nouns import Vocabulary, VocabularyUnavailable, load_vocabulary
     from .outcome import StepResult, failed, passed, unknown
-    from .transport import Observer, Runner, TransportError, urllib_transport
+    from .transport import (
+        Observer,
+        Response,
+        Runner,
+        TransportError,
+        urllib_transport,
+    )
+
+# The UI Bridge component of the saved-project list beside "+" on the Terminal.
+PROJECT_LIST = "terminal-projects"
 
 STEPS = (
     "preflight",
@@ -527,41 +538,90 @@ class Scenario:
             )
         self.project_id = str(match.get("id") or "")
         if not self.project_id:
-            # An empty id would make the card check below match ANY card.
+            # The list's `open` action takes the project by its id.
             return failed("open_repo", "the saved project carries no id", ref)
 
-        self.runner.post(
-            "/ui-bridge/control/tab/activate", {"tabId": "projects"}, timeout=30
-        )
-        card = f"projects.card-{self.project_id}"
-
-        def card_rendered() -> str | None:
+        # Asked first: an action on a component that is not registered times out
+        # as a 500, which would read as the product refusing to open a project.
+        def list_registered() -> str | None:
             r, cref = self.runner.get("/ui-bridge/control/components", timeout=30)
-            return (
-                cref
-                if re.search(re.escape(card) + r"(?![A-Za-z0-9_-])", r.body)
-                else None
-            )
+            data = r.envelope_data
+            comps = data.get("components") if isinstance(data, dict) else data
+            ids = [c.get("id") for c in comps or [] if isinstance(c, dict)]
+            return cref if PROJECT_LIST in ids else None
 
-        cref = self._wait(30, card_rendered)
-        self._observe_ui()
-        if not cref:
+        if not self._wait(30, list_registered):
+            self._observe_ui()
             return unknown(
                 "open_repo",
                 "ui_element_not_found",
                 ref,
-                f"component {card} not registered on the Projects page",
+                f"component {PROJECT_LIST} not registered on the Terminal",
+            )
+        resp, ref = self.runner.post(
+            f"/ui-bridge/control/component/{PROJECT_LIST}/action/open",
+            {"params": {"projectId": self.project_id}},
+            timeout=60,
+        )
+        if not self._action_ok(resp):
+            return failed(
+                "open_repo",
+                f"opening the project was refused ({resp.status})",
+                ref,
+                self._code_of(resp.json),
+            )
+
+        seen: dict[str, Any] = {}
+
+        def on_project_page() -> bool:
+            r, pref = self.runner.post(
+                "/ui-bridge/control/component/terminal-pages/action/list-pages",
+                {"params": {}},
+                timeout=30,
+            )
+            seen["ref"] = pref
+            data = r.envelope_data
+            rows = data.get("result") if isinstance(data, dict) else None
+            active = [
+                p
+                for p in (rows if isinstance(rows, list) else [])
+                if isinstance(p, dict) and p.get("active")
+            ]
+            seen["folder"] = active[0].get("defaultWorkingDir") if active else None
+            return self._is_fixture(seen["folder"])
+
+        opened = self._wait(30, on_project_page)
+        self._observe_ui()
+        if not opened:
+            return failed(
+                "open_repo",
+                "the active terminal page is not the foreign repo's after opening it",
+                seen.get("ref"),
+                f"active page's folder: {seen.get('folder')!r}",
             )
         return passed(
             "open_repo",
-            f"the foreign repo is saved and its card {card} is rendered",
-            cref,
+            "the foreign repo is saved and the active terminal page is its own",
+            seen.get("ref"),
+        )
+
+    def _is_fixture(self, path: Any) -> bool:
+        def norm(p: Any) -> str:
+            return os.path.normcase(os.path.normpath(str(p)))
+
+        return bool(path) and norm(path) == norm(self.config.fixture_path)
+
+    @staticmethod
+    def _action_ok(resp: Response) -> bool:
+        """A component action reports its own failure inside a 200 envelope."""
+        data = resp.envelope_data
+        return resp.status == 200 and not (
+            isinstance(data, dict) and data.get("success") is False
         )
 
     def step_start_session(self) -> StepResult:
-        card = f"projects.card-{self.project_id}"
         resp, ref = self.runner.post(
-            f"/ui-bridge/control/component/{card}/action/work-on-it",
+            "/ui-bridge/control/component/terminal-page/action/create-plain-terminal",
             {"params": {}},
             timeout=60,
         )
@@ -570,16 +630,15 @@ class Scenario:
                 "start_session",
                 "ui_element_not_found",
                 ref,
-                f"{card} has no work-on-it action",
+                "terminal-page has no create-plain-terminal action",
             )
-        if resp.status != 200:
+        if not self._action_ok(resp):
             return failed(
                 "start_session",
-                f"'Work on it' was refused ({resp.status})",
+                f"creating a terminal on the project's page was refused ({resp.status})",
                 ref,
                 self._code_of(resp.json),
             )
-        want = os.path.normcase(os.path.normpath(str(self.config.fixture_path)))
         found: dict[str, Any] = {}
 
         def bound() -> bool:
@@ -588,10 +647,8 @@ class Scenario:
             data = r.envelope_data
             terms = data.get("terminals") if isinstance(data, dict) else data
             for t in terms if isinstance(terms, list) else []:
-                wd = t.get("workingDir") or t.get("working_dir") or ""
-                if os.path.normcase(os.path.normpath(str(wd))) == want and t.get(
-                    "isAlive", t.get("is_alive")
-                ):
+                wd = t.get("workingDir") or t.get("working_dir")
+                if self._is_fixture(wd) and t.get("isAlive", t.get("is_alive")):
                     self.terminal_id = str(t.get("id"))
                     return True
             return False
@@ -601,12 +658,12 @@ class Scenario:
         if self.terminal_id:
             return passed(
                 "start_session",
-                f"a live session {self.terminal_id} is bound to the foreign repo",
+                f"a live session {self.terminal_id} runs in the foreign repo",
                 found.get("ref"),
             )
         return failed(
             "start_session",
-            f"no live session bound to the foreign repo within {int(self.config.session_timeout_s)}s of 'Work on it'",
+            f"no live session in the foreign repo within {int(self.config.session_timeout_s)}s of creating a terminal on its page",
             found.get("ref"),
         )
 
