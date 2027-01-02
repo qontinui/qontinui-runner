@@ -1542,6 +1542,20 @@ jobs:
       # Variance is dominated by hosted-runner load + cache state. 90 min =
       # p90 + 20 min headroom covers the slow tail without hiding genuine
       # regressions.
+      # PROOF RUN ONLY: take the reap out of the guard, so the test that forces a
+      # failed bootstrap has to fail. The Rust in the commit is left as it is.
+      - name: Mutate the guard under test
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          p = "src-tauri/src/embedded_pg.rs"
+          s = open(p).read()
+          a = "let ended = test_harness::reap_postmaster(&self.0, None);"
+          assert s.count(a) == 1, s.count(a)
+          open(p, "w").write(s.replace(a, 'let ended = format!("MUTANT: nothing reaped in {}", self.0.display());'))
+          PY
+          git diff -- src-tauri
+
       - name: Build Rust tests
         id: build_rust_tests
         timeout-minutes: 90
@@ -1958,6 +1972,11 @@ jobs:
             exit 1
           fi
           echo "recovered ${#BINS[@]} test binaries from the build step"
+          # PROOF RUN ONLY: the shape tests of this file run first and would stop the
+          # run on the jobs switched off below, before the mutated test is reached.
+          ONLY=(); for b in "${BINS[@]}"; do case "$b" in */qontinui_runner_lib-*) ONLY+=("$b") ;; esac; done
+          [ "${#ONLY[@]}" -eq 1 ] || { echo "::error::expected one lib test binary, got ${#ONLY[@]}"; exit 1; }
+          BINS=("${ONLY[@]}")
 
           # Emit cargo's own `Running \`<path>\`` announcement before each
           # binary. That line is not cosmetic: `binaryIdFromAnnouncementLine`
@@ -1986,7 +2005,7 @@ jobs:
             for b in "${BINS[@]}"; do
               printf '     Running `%s`\n' "$b"
               exe="${b//\\//}"
-              "$exe" || return $?
+              "$exe" embedded_pg || return $?
             done
           }
           run_all 2>&1 | tee "$GITHUB_WORKSPACE/cargo-test-output.log"
@@ -2046,6 +2065,13 @@ jobs:
       # redded and the run half never ran: the run log is then absent, and
       # there is nothing to classify — so the shell checks for both logs first
       # and says so instead.
+      - name: Is a test Postgres left behind
+        if: always()
+        shell: bash
+        run: |
+          echo "left behind under this job's temp root (none expected):"
+          pgrep -af 'qr-embedded-pg-test-reap' | grep -v pgrep || echo "LEFTOVER: none"
+
       - name: Classify failed tests (solo re-run)
         if: failure()
         continue-on-error: true
@@ -2405,7 +2431,7 @@ jobs:
       # (plan 2026-09-17-runner-tests-share-in-process-mutable-state, Phase 1
       # — the recorded coord gap).
       - name: Report test results to coord (best-effort)
-        if: always()
+        if: false
         continue-on-error: true
         shell: bash
         env:
@@ -2770,13 +2796,14 @@ jobs:
   # `test`. It waits on `route-windows` ONLY, never on `route`, so the longest
   # required leg no longer queues behind the ubuntu leg's router.
   test-windows:
+    if: false
     name: test (${{ matrix.platform }})
     # `!cancelled()` is load-bearing: `route-windows` is SKIPPED on every
     # pull_request or a non-`auto` lane, and a job that needs a skipped job is
     # skipped too, which would turn the required `test (windows-latest)`
     # context into `skipped` (= passing to coord).
     needs: [route-windows]
-    if: ${{ !cancelled() }}
+    # was: if: ${{ !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -2816,11 +2843,12 @@ jobs:
   # scope, distinct from the `test` job's) so candidate/PR runs don't add ~2.6
   # GB saves against the 10 GB repo cache cap.
   clippy-windows:
+    if: false
     name: Clippy (windows)
     # Routed like `test`'s windows leg (see `route-windows`); `!cancelled()`
     # keeps it from being SKIPPED on a pull_request, where route-windows is.
     needs: route-windows
-    if: ${{ !cancelled() }}
+    # was: if: ${{ !cancelled() }}
     # coord-pools: [self-hosted, Windows, X64, qontinui-runner-ci-windows, ram-40g] | [windows-latest]
     runs-on: ${{ fromJSON((github.run_attempt == 1 && github.event_name != 'pull_request' && vars.RUNNER_CI_WINDOWS_LANE == 'self-hosted' && '["self-hosted","Windows","X64","qontinui-runner-ci-windows","ram-40g"]') || (github.run_attempt == 1 && needs['route-windows'].outputs.labels) || '["windows-latest"]') }}
     # Default-target clippy, 23 successful runs 2026-10-22..10-25 on commits now
@@ -3014,6 +3042,7 @@ jobs:
   # is overwritten with `skipped` the way the job-level-`if:` trap above
   # (`labeled`) would.
   holder-changes:
+    if: false
     # Light self-hosted lane (RUNNER_CI_LIGHT_LANE, override RUNNER_CI_LANE_CI);
     # hosted for a fork PR or when the lane is not `self-hosted`. git + python3
     # only: no apt, no sudo, no Rust, so ram-2g. A hosted slot cost this 1 s job
@@ -3175,6 +3204,7 @@ jobs:
   # lacks; every event runs them, so a broken script reds the PR that breaks
   # it. Nothing needs this job.
   windows-deferral-selftest:
+    if: false
     # coord-pools: [self-hosted, Linux, X64, qontinui, ram-2g] | [ubuntu-latest]
     runs-on: ${{ fromJSON(((vars.RUNNER_CI_LANE_CI || vars.RUNNER_CI_LIGHT_LANE) == 'self-hosted' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '["self-hosted","Linux","X64","qontinui","ram-2g"]' || '"ubuntu-latest"') }}
     timeout-minutes: 15
@@ -3255,6 +3285,7 @@ jobs:
   # change can reach these crates; the ubuntu-latest arm always runs. See
   # `holder-changes` for why and for what it reads.
   holder-crates:
+    if: false
     name: Holder crates (${{ matrix.platform }})
     strategy:
       fail-fast: false
@@ -3275,7 +3306,7 @@ jobs:
     # keeps this job running when `holder-changes` fails (the matrix then
     # falls back to both arms, above).
     needs: [route-windows, holder-changes]
-    if: ${{ !cancelled() }}
+    # was: if: ${{ !cancelled() }}
     # coord-pools: [ubuntu-latest] | [self-hosted, Windows, X64, qontinui-runner-ci-windows, ram-40g] | [windows-latest]
     runs-on: ${{ fromJSON(matrix.platform == 'windows-latest' && ((github.run_attempt == 1 && github.event_name != 'pull_request' && vars.RUNNER_CI_WINDOWS_LANE == 'self-hosted' && '["self-hosted","Windows","X64","qontinui-runner-ci-windows","ram-40g"]') || (github.run_attempt == 1 && needs['route-windows'].outputs.labels) || '["windows-latest"]') || '["ubuntu-latest"]') }}
     # UNMEASURED at introduction: no run of this job exists yet. Both crates
@@ -3386,6 +3417,7 @@ jobs:
   # sibling checkout beside the repo, and the vitest suite imports @qontinui/*
   # exclusively from npm (see vitest.config.ts).
   frontend-tests:
+    if: false
     name: Frontend unit tests (vitest)
     # Light self-hosted lane (RUNNER_CI_LIGHT_LANE, override RUNNER_CI_LANE_CI);
     # hosted for a fork PR or when the lane is not `self-hosted`.
@@ -3497,6 +3529,7 @@ jobs:
   # test_fixtures.rs) asserts the same anchors from inside the debug test leg;
   # this job additionally holds if the whole module is ever removed.
   seam-gate:
+    if: false
     # Light self-hosted lane, as frontend-tests. ram-2g: a checkout and three
     # greps.
     # coord-pools: [self-hosted, Linux, X64, qontinui, ram-2g] | [ubuntu-latest]
@@ -3562,6 +3595,7 @@ jobs:
   # hand-written and evaluated by nothing. Mirrors qontinui-web frontend-ci.yml
   # job `design-guide` (qontinui-web#2302).
   design-guide:
+    if: false
     name: Generated style guide (compile --check + validate-guide)
     # HOSTED only, deliberately: it needs Chromium and its system libraries
     # (installed with apt), which no light self-hosted pool here is known to
@@ -3674,6 +3708,7 @@ jobs:
           echo "validate-guide: conforming fixture passes; the seeded fixture fails each of its four rules, as it must."
 
   security:
+    if: false
     # Light self-hosted lane (RUNNER_CI_LIGHT_LANE, override RUNNER_CI_LANE_CI).
     # `cargo install cargo-audit` writes into $CARGO_HOME, so the job gives
     # itself one under $RUNNER_TEMP and takes the toolchain from the
