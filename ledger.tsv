@@ -1,3 +1,4 @@
 # lane ledger v1 lane=qontinui/qontinui-runner/auto-37
 # time	event	batch	stem	from	to	review_id	banner	tip	extra
 2027-01-02T04:04:46Z	open	1						8a3624ab43af74175cc72e8ad9592221c30e7056	base=main
+2027-01-02T04:04:52Z	acquire	1	2026-10-12-digital-twin-runner-panels-end-to-end					8a3624ab43af74175cc72e8ad9592221c30e7056	session=324210d5-4501-40c8-aa96-e1c96c69a385 device=bcf4751a worktree=/data/qontinui/agent-worktrees/01a2d491-6dc5-7061-935d-a974587b313e/qontinui-runner
