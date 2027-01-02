@@ -1393,6 +1393,8 @@ fn agentic_snapshot(ccsid: &str, run: &AgenticRun, coord_session_id: Option<Uuid
         // KNOWS the id exactly.
         bind_origin: Some(ORIGIN_AUTHORITATIVE),
         account_label: None,
+        // Every agentic run is a Claude Code process: a `ClaudeSession`, or a
+        // headless `spawn_claude_child`. No other CLI has an agentic lane.
         provider: Some(super::session_lifecycle_store::DEFAULT_PROVIDER.to_string()),
         coord_session_id,
         tenant_id: run.tenant_id.clone(),

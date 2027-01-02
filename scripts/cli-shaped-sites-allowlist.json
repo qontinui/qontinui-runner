@@ -606,8 +606,8 @@
       "item": "agentic_snapshot",
       "pattern": "DEFAULT_PROVIDER",
       "count": 1,
-      "class": "M",
-      "reason": "every agentic run is reported as claude, because AgenticRun keeps no provider; takes the provider from the launch / profile_for_program"
+      "class": "K",
+      "reason": "the agentic lane launches Claude Code only (ClaudeSession, or a headless spawn_claude_child), so its run record names Claude Code"
     },
     {
       "file": "src-tauri/src/session/served_residue.rs",
