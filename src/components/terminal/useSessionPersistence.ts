@@ -73,11 +73,22 @@ export interface SavedSessionConfig {
   remote?: RemoteTabIdentity;
 }
 
+/** Where the output of an earlier terminal is, and whose it is. */
+export type SavedOutput = Pick<
+  SavedSessionConfig,
+  "zoneIndex" | "claudeSessionId" | "scrollbackPath"
+>;
+
 export interface SavedSessionLayout {
   /** Layout preset ID (e.g., "quad", "six", "nine") */
   layoutId: string;
   /** Session configs, one per zone */
   sessions: SavedSessionConfig[];
+  /**
+   * The output of sessions whose restore is withheld. They have no tab, so `sessions`
+   * loses them at the next save.
+   */
+  withheld?: SavedOutput[];
   /** When the layout was saved */
   savedAt: number;
   /** Focused zone index */
@@ -149,6 +160,24 @@ export function savedEntryFor<T extends { zoneIndex: number; claudeSessionId?: s
     own[0] ??
     entries.find((s) => !s.claudeSessionId && s.zoneIndex >= 0 && s.zoneIndex === zoneIndex)
   );
+}
+
+/**
+ * All earlier output that a layout names, one file per session: the newest. A layout that
+ * is a day old counts only for the sessions whose restore was withheld.
+ */
+export function savedOutputOf(layout: SavedSessionLayout | null, now: number): SavedOutput[] {
+  if (!layout) return [];
+  const sessions = now - layout.savedAt < STALE_THRESHOLD_MS ? layout.sessions : [];
+  const newer = new Set(sessions.filter((s) => s.scrollbackPath).map((s) => s.claudeSessionId));
+  const withheld = (layout.withheld ?? []).filter((s) => !newer.has(s.claudeSessionId));
+  const older = new Set(withheld.map((s) => s.claudeSessionId));
+  return [
+    ...withheld,
+    ...sessions.filter(
+      (s) => s.scrollbackPath || !s.claudeSessionId || !older.has(s.claudeSessionId),
+    ),
+  ];
 }
 
 // ---------------------------------------------------------------------------
@@ -267,6 +296,7 @@ export function useSessionPersistence(pageId: string = "default") {
             );
             return;
           }
+          if (existing?.withheld) layout.withheld = existing.withheld;
         } catch {
           // If the guard read fails, fall through to the normal write.
         }
@@ -356,6 +386,37 @@ export function useSessionPersistence(pageId: string = "default") {
     [key],
   );
 
+  /** What the page's earlier terminals printed, as far as it was saved. */
+  const getSavedOutput = useCallback(
+    (): SavedOutput[] =>
+      savedOutputOf(instanceStorage.getJSON<SavedSessionLayout | null>(key, null), Date.now()),
+    [key],
+  );
+
+  /**
+   * The restore is withheld: keep what is known of the sessions' output through the saves
+   * that follow, in this window and the next. Only of those that name their session: other
+   * terminals may take the zones.
+   */
+  const keepWithheldOutput = useCallback(() => {
+    const layout = instanceStorage.getJSON<SavedSessionLayout | null>(key, null);
+    if (!layout) return;
+    const withheld = savedOutputOf(layout, Date.now())
+      .filter((s) => s.claudeSessionId)
+      .map(({ zoneIndex, claudeSessionId, scrollbackPath }) => ({
+        zoneIndex,
+        claudeSessionId,
+        scrollbackPath,
+      }));
+    instanceStorage.setJSON(key, { ...layout, withheld });
+  }, [key]);
+
+  /** The restore is done. */
+  const dropWithheldOutput = useCallback(() => {
+    const layout = instanceStorage.getJSON<SavedSessionLayout | null>(key, null);
+    if (layout?.withheld) instanceStorage.setJSON(key, { ...layout, withheld: undefined });
+  }, [key]);
+
   const getSavedLayout = useCallback((): SavedSessionLayout | null => {
     return instanceStorage.getJSON<SavedSessionLayout | null>(key, null);
   }, [key]);
@@ -378,6 +439,9 @@ export function useSessionPersistence(pageId: string = "default") {
       saveSessionLayout,
       saveScrollbackBuffers,
       updateScrollbackPaths,
+      getSavedOutput,
+      keepWithheldOutput,
+      dropWithheldOutput,
       getSavedLayout,
       clearSavedLayout,
       hasSavedLayout,
@@ -386,6 +450,9 @@ export function useSessionPersistence(pageId: string = "default") {
       saveSessionLayout,
       saveScrollbackBuffers,
       updateScrollbackPaths,
+      getSavedOutput,
+      keepWithheldOutput,
+      dropWithheldOutput,
       getSavedLayout,
       clearSavedLayout,
       hasSavedLayout,

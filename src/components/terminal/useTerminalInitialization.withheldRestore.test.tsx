@@ -34,6 +34,12 @@ const { be } = vi.hoisted(() => ({
     /** A restore that is done removes the last window's files. */
     filesRemoved: 0,
     onClose: new Set<() => Promise<void>>(),
+    /** How often a listener for the closing window was asked for. */
+    closeListeners: 0,
+    /** Set: the next one is there only when it is called. */
+    holdCloseListener: null as null | ((release: () => void) => void),
+    /** The terminals whose output was written to a file, once per write. */
+    saves: [] as string[],
     restoreReads: [] as number[],
     stateReads: 0,
     /** Restore runs begun: each one first asks which panes survived the last runner. */
@@ -101,6 +107,7 @@ vi.mock("@tauri-apps/api/core", () => ({
       }
       case "terminal_save_scrollback": {
         const pane = be.panes.find((p) => p.id === args?.terminalId);
+        be.saves.push(String(args?.terminalId));
         return ok({ path: `/now/${pane?.title ?? pane?.id}` });
       }
       case "terminal_get_saved_scrollback":
@@ -136,6 +143,10 @@ vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({
     label: "main",
     onCloseRequested: async (fn: () => Promise<void>) => {
+      be.closeListeners++;
+      const hold = be.holdCloseListener;
+      be.holdCloseListener = null;
+      if (hold) await new Promise<void>((release) => hold(release));
       be.onClose.add(fn);
       return () => be.onClose.delete(fn);
     },
@@ -311,6 +322,17 @@ async function closeWindow(): Promise<void> {
     await saved;
   });
 }
+/** The window is gone without another word, and a new one opens: no terminal survived. */
+async function startAgain(): Promise<void> {
+  const stored = Object.entries({ ...localStorage });
+  await act(async () => root.unmount());
+  await vi.advanceTimersByTimeAsync(5_000);
+  localStorage.clear();
+  for (const [key, value] of stored) localStorage.setItem(key, value);
+  be.panes = [];
+  be.written = [];
+  await open();
+}
 
 const sessionId = (n: number) => `1111111${n}-1111-4111-8111-111111111111`;
 /** Session `n` as the registry has it; the terminal it ran in is gone. */
@@ -324,7 +346,8 @@ const record = (n: number, zoneIndex = n) => ({
   provider: "claude",
   state: "open",
 });
-const saved = () => instanceStorage.getJSON<SavedSessionLayout | null>(layoutKey(A), null);
+const saved = (page = A) =>
+  instanceStorage.getJSON<SavedSessionLayout | null>(layoutKey(page), null);
 /** The page as the last window left it: session `n` in zone `n`, its output in a file. */
 function lastWindowHad(sessions: number[], unnamedInZone?: number): void {
   const entry = (title: string, zoneIndex: number, claudeSessionId?: string) => ({
@@ -347,8 +370,8 @@ const shown = () =>
     return `${nameOf(tab?.claudeSessionId)}: ${text}`;
   });
 /** The file that the saved layout names for each session. */
-const files = () =>
-  saved()?.sessions.map((s) => `${nameOf(s.claudeSessionId)}: ${s.scrollbackPath ?? "none"}`);
+const files = (page = A) =>
+  saved(page)?.sessions.map((s) => `${nameOf(s.claudeSessionId)}: ${s.scrollbackPath ?? "none"}`);
 
 // For the whole file: the drain subscription's poll is module-wide, and it is
 // set up once, on whichever clock the first mount finds.
@@ -370,6 +393,10 @@ beforeEach(() => {
   be.records = [];
   be.written = [];
   be.filesRemoved = 0;
+  be.onClose.clear();
+  be.closeListeners = 0;
+  be.holdCloseListener = null;
+  be.saves = [];
   be.restoreReads = [];
   be.stateReads = 0;
   be.runs = 0;
@@ -754,5 +781,101 @@ describe("the saved layout", () => {
     await render(A, 3);
     expect(scopes.get(A)?.persistence).toBe(before);
     expect(scopes.get(B)?.persistence).not.toBe(before);
+  });
+});
+
+describe("the closing window", () => {
+  it("is listened for once, however often the page renders and whichever page is selected", async () => {
+    be.allowed = true;
+    await open();
+    await render(A, 20);
+    await selectPage(B);
+    expect(be.closeListeners).toBe(1);
+    expect(be.onClose.size).toBe(1);
+  });
+
+  it("is no longer listened for when the page goes before the listener is there", async () => {
+    let registered = NOOP;
+    be.holdCloseListener = (release) => (registered = release);
+    await open();
+    await act(async () => root.unmount());
+    expect(be.onClose.size).toBe(0);
+    registered();
+    await vi.advanceTimersByTimeAsync(5);
+    expect(be.closeListeners).toBe(1);
+    expect(be.onClose.size).toBe(0);
+  });
+
+  it("writes the output of each terminal once", async () => {
+    be.allowed = true;
+    be.panes = [
+      { id: "one", pageId: A },
+      { id: "two", pageId: A },
+    ];
+    await open();
+    await render(A, 20);
+    await closeWindow();
+    expect(be.saves.sort()).toEqual(["one", "two"]);
+  });
+
+  it("names the output in the layout of the page on screen, not in the first page's", async () => {
+    be.allowed = true;
+    be.panes.push({ id: "other", pageId: B });
+    await open();
+    await pass(1_000);
+    await selectPage(B);
+    await pass(1_000);
+    const before = saved(A);
+    expect(files(B)).toEqual(["shell: none"]);
+    await closeWindow();
+    expect(files(B)).toEqual(["shell: /now/other"]);
+    expect(saved(A)).toEqual(before);
+  });
+
+  it.each([
+    ["with a terminal open", true],
+    ["with none open", false],
+  ])("keeps the output of a withheld restore for the next window, %s", async (_, opened) => {
+    lastWindowHad([0, 1]);
+    be.records = [record(0), record(1)];
+    if (!opened) be.panes = [];
+    await open();
+    // It waits for longer than a saved layout counts.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(25 * 60 * 60 * 1_000);
+    });
+    await closeWindow();
+    expect(be.saves).toEqual(opened ? ["live"] : []);
+    expect(be.filesRemoved).toBe(0);
+
+    // The next one waits too, and closes again.
+    await startAgain();
+    expect(be.written).toEqual([]);
+    await closeWindow();
+
+    be.allowed = true;
+    await startAgain();
+    // From here on the drain state says so as well.
+    await publish();
+    await pass(6_000);
+    expect(shown()).toEqual(["s0: /before/s0", "s1: /before/s1"]);
+    expect(be.filesRemoved).toBe(1);
+    expect(saved()?.withheld).toBeUndefined();
+  });
+
+  it("gives a session that was resumed by hand meanwhile its newer output", async () => {
+    lastWindowHad([0, 1]);
+    be.records = [record(0), record(1)];
+    await open();
+    await act(async () =>
+      scopes.get(A)?.manager.updateTab("live", { claudeSessionId: sessionId(1) }),
+    );
+    await pass(1_000);
+    await closeWindow();
+    be.allowed = true;
+    await startAgain();
+    await publish();
+    await pass(6_000);
+    expect(shown()).toEqual(["s0: /before/s0", "s1: /now/live"]);
   });
 });
