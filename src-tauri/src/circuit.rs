@@ -34,6 +34,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+mod saturation;
+
+pub use saturation::{EndedSaturation, SaturationEpisode, SATURATION_MIN_EVENTS, SATURATION_QUIET};
+
 /// The three breaker states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CircuitState {
@@ -176,6 +180,11 @@ pub struct CircuitSnapshot {
     pub trips: u64,
     pub wait_timeouts: u64,
     pub wait_timeout_last_at: Option<SystemTime>,
+    /// The wait-timeout saturation going on now, if any. It never moves
+    /// [`Self::state`]: a full pool is busy, not down.
+    pub saturation: Option<SaturationEpisode>,
+    /// The saturation that ended last in this process.
+    pub last_saturation: Option<EndedSaturation>,
     pub backend_errors: u64,
     pub ambiguous_errors: u64,
 }
@@ -253,6 +262,7 @@ struct Inner {
     trips: u64,
     wait_timeouts: u64,
     wait_timeout_last_at: Option<SystemTime>,
+    saturation: saturation::SaturationWindow,
     backend_errors: u64,
     ambiguous_errors: u64,
 }
@@ -323,6 +333,7 @@ impl Circuit {
                 trips: 0,
                 wait_timeouts: 0,
                 wait_timeout_last_at: None,
+                saturation: saturation::SaturationWindow::default(),
                 backend_errors: 0,
                 ambiguous_errors: 0,
             }),
@@ -433,7 +444,7 @@ impl Circuit {
         let mut g = self.lock();
         let now = self.clock.now();
         if let Outcome::NonTripFailure(kind) = &outcome {
-            self.count_non_trip(&mut g, *kind);
+            self.count_non_trip(&mut g, *kind, now);
         }
         // In background mode a HalfOpen breaker belongs to its trial: only
         // `finish_trial` may move it. A late outcome from a call admitted
@@ -470,11 +481,13 @@ impl Circuit {
         }
     }
 
-    fn count_non_trip(&self, g: &mut Inner, kind: NonTripKind) {
+    fn count_non_trip(&self, g: &mut Inner, kind: NonTripKind, now: Instant) {
         match kind {
             NonTripKind::WaitTimeout => {
+                let wall = self.clock.wall_now();
                 g.wait_timeouts += 1;
-                g.wait_timeout_last_at = Some(self.clock.wall_now());
+                g.wait_timeout_last_at = Some(wall);
+                g.saturation.record(now, wall);
             }
             NonTripKind::BackendError => g.backend_errors += 1,
             NonTripKind::Ambiguous => g.ambiguous_errors += 1,
@@ -623,6 +636,7 @@ impl Circuit {
 
     fn snapshot_locked(&self, g: &Inner, now: Instant) -> CircuitSnapshot {
         let open = g.state != CircuitState::Closed;
+        let (saturation, last_saturation) = g.saturation.view(now);
         CircuitSnapshot {
             state: g.state,
             since: if open { g.since_wall } else { None },
@@ -642,6 +656,8 @@ impl Circuit {
             trips: g.trips,
             wait_timeouts: g.wait_timeouts,
             wait_timeout_last_at: g.wait_timeout_last_at,
+            saturation,
+            last_saturation,
             backend_errors: g.backend_errors,
             ambiguous_errors: g.ambiguous_errors,
         }
@@ -720,6 +736,42 @@ mod tests {
         assert_eq!(s.ambiguous_errors, 1000);
         assert!(s.wait_timeout_last_at.is_some());
         assert_eq!(s.trips, 0);
+    }
+
+    #[test]
+    fn a_snapshot_carries_the_saturation_while_the_breaker_stays_closed() {
+        let (c, clock) = manual(pg_config());
+        let first = clock.wall_now();
+        for _ in 0..4 {
+            c.record(Outcome::NonTripFailure(NonTripKind::WaitTimeout));
+            clock.advance(Duration::from_secs(10));
+        }
+        // Neither of these is a wait timeout, so neither completes the window.
+        c.record(Outcome::NonTripFailure(NonTripKind::BackendError));
+        c.record(Outcome::NonTripFailure(NonTripKind::Ambiguous));
+        assert_eq!(c.snapshot().saturation, None);
+        c.record(Outcome::NonTripFailure(NonTripKind::WaitTimeout));
+        let episode = SaturationEpisode {
+            since: first,
+            duration: Duration::from_secs(40),
+            events: 5,
+        };
+        let s = c.snapshot();
+        assert_eq!(s.state, CircuitState::Closed);
+        assert_eq!(s.saturation.as_ref(), Some(&episode));
+        assert_eq!(s.last_saturation, None);
+
+        // No further event: reading the clock alone ends it.
+        clock.advance(SATURATION_QUIET);
+        let s = c.snapshot();
+        assert_eq!(s.saturation, None);
+        assert_eq!(
+            s.last_saturation,
+            Some(EndedSaturation {
+                episode,
+                ended_at: first + Duration::from_secs(40),
+            })
+        );
     }
 
     #[test]

@@ -370,6 +370,7 @@ pub fn spawn_database_report_publisher() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qontinui_runner_lib::circuit::{EndedSaturation, SaturationEpisode};
     use qontinui_runner_lib::pg_circuit::{CauseClass, ProbeObservation};
     use serde_json::json;
     use std::time::SystemTime;
@@ -418,6 +419,8 @@ mod tests {
             trips: 1,
             wait_timeouts: 0,
             wait_timeout_last_at: None,
+            saturation: None,
+            last_saturation: None,
             backend_errors: 0,
             ambiguous_errors: 0,
         }
@@ -470,6 +473,8 @@ mod tests {
                 trips: 1,
                 wait_timeouts: 0,
                 wait_timeout_last_at: None,
+                saturation: None,
+                last_saturation: None,
                 backend_errors: 0,
                 ambiguous_errors: 0,
             }),
@@ -770,6 +775,63 @@ mod tests {
         }
     }
 
+    fn episode(since: &str, secs: u64, events: u64) -> SaturationEpisode {
+        SaturationEpisode {
+            since: system_time(since),
+            duration: Duration::from_secs(secs),
+            events,
+        }
+    }
+
+    /// Coord reads an absent `episode` as "this build does not measure it" and
+    /// a `null` as "measured, not saturated", so a healthy breaker must send
+    /// the null.
+    #[test]
+    fn wait_timeout_episodes_are_sent_as_null_or_whole_and_never_left_out() {
+        let now = Instant::now();
+        let quiet = breaker(CircuitState::Closed, None);
+        let wait_timeouts = |b: CircuitSnapshot| {
+            let s = snapshot(Some(b), CauseClass::Unknown, now);
+            bag(&s, DbArm::External, None, now)["breaker"]["wait_timeouts"].clone()
+        };
+        assert_eq!(
+            wait_timeouts(quiet.clone()),
+            json!({"events": 0, "last_at": null, "episode": null, "last_episode": null})
+        );
+        let since = "2026-12-29T05:00:00Z";
+        let at = system_time("2026-12-29T05:10:00Z");
+        let rendered_since = qontinui_runner_lib::pg_circuit::rfc3339(system_time(since));
+        let rendered_end = qontinui_runner_lib::pg_circuit::rfc3339(at);
+        let live = CircuitSnapshot {
+            wait_timeouts: 90,
+            wait_timeout_last_at: Some(at),
+            saturation: Some(episode(since, 600, 90)),
+            ..quiet.clone()
+        };
+        assert_eq!(
+            wait_timeouts(live)["episode"],
+            json!({"since": rendered_since, "for_ms": 600_000, "events": 90})
+        );
+        let ended = CircuitSnapshot {
+            last_saturation: Some(EndedSaturation {
+                episode: episode(since, 600, 90),
+                ended_at: at,
+            }),
+            ..quiet
+        };
+        let got = wait_timeouts(ended);
+        assert_eq!(got["episode"], Value::Null);
+        assert_eq!(
+            got["last_episode"],
+            json!({
+                "since": rendered_since,
+                "for_ms": 600_000,
+                "events": 90,
+                "ended_at": rendered_end,
+            })
+        );
+    }
+
     /// Test 7: `/health` and the bag come out of one serializer. Every field
     /// `/health` serves is in the bag under its snake_case name with the same
     /// value, and the bag adds only `build_id`, `reported_at` and
@@ -781,6 +843,11 @@ mod tests {
         if let Some(b) = s.breaker.as_mut() {
             b.wait_timeouts = 2;
             b.wait_timeout_last_at = Some(system_time("2026-11-24T16:10:00Z"));
+            b.saturation = Some(episode("2026-11-24T16:05:00Z", 300, 40));
+            b.last_saturation = Some(EndedSaturation {
+                episode: episode("2026-11-24T15:00:00Z", 60, 7),
+                ended_at: system_time("2026-11-24T15:01:00Z"),
+            });
             b.backend_errors = 5;
         }
         let root = Some("/data/embedded-pg".to_string());

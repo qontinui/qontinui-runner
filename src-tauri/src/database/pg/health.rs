@@ -28,7 +28,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
-use qontinui_runner_lib::circuit::{CircuitSnapshot, CircuitState};
+use qontinui_runner_lib::circuit::{CircuitSnapshot, CircuitState, SaturationEpisode};
 use qontinui_runner_lib::pg_circuit::{rfc3339, CauseClass, ProbeObservation};
 
 /// An observation older than this is UNKNOWN, not current. Pinned above the
@@ -157,6 +157,15 @@ impl PgHealthSnapshot {
     }
 }
 
+/// One wait-timeout saturation, live or ended.
+fn saturation_json(e: &SaturationEpisode) -> serde_json::Value {
+    serde_json::json!({
+        "since": rfc3339(e.since),
+        "forMs": e.duration.as_millis() as u64,
+        "events": e.events,
+    })
+}
+
 /// The `/health` `database` block: [`database_health_json_with`] over this
 /// process's own arm, port and data root.
 pub fn database_health_json(s: &PgHealthSnapshot, now: Instant) -> serde_json::Value {
@@ -203,6 +212,15 @@ pub fn database_health_json_with(
             "waitTimeouts": {
                 "events": b.wait_timeouts,
                 "lastAt": b.wait_timeout_last_at.map(rfc3339),
+                // `null` says measured and not saturated. A build that does
+                // not measure it has no such key, and coord keeps the two
+                // apart, so both keys are always written.
+                "episode": b.saturation.as_ref().map(saturation_json),
+                "lastEpisode": b.last_saturation.as_ref().map(|e| {
+                    let mut j = saturation_json(&e.episode);
+                    j["endedAt"] = rfc3339(e.ended_at).into();
+                    j
+                }),
             },
             "backendErrors": b.backend_errors,
         })
@@ -308,7 +326,7 @@ fn obs(age: Duration, reachable: bool, now: Instant) -> ProbeObservation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qontinui_runner_lib::circuit::{Circuit, Outcome};
+    use qontinui_runner_lib::circuit::{Circuit, EndedSaturation, Outcome};
     use qontinui_runner_lib::pg_circuit::PG_CIRCUIT_CONFIG;
 
     fn breaker(open: bool) -> CircuitSnapshot {
@@ -346,6 +364,31 @@ mod tests {
         assert_eq!(j["stale"], false);
         assert_eq!(s.status_reachable(now), Some(false));
         assert_eq!(j["schema_ok"], serde_json::Value::Null);
+    }
+
+    /// The published bag is spelled in snake_case, and its parity test passes
+    /// whichever way `/health` spells a key, so the spelling is pinned here.
+    #[test]
+    fn health_spells_the_saturation_fields_in_camel_case() {
+        let now = Instant::now();
+        let mut s = snap(None, false, CauseClass::Unknown);
+        let at = SystemTime::UNIX_EPOCH;
+        let episode = SaturationEpisode {
+            since: at,
+            duration: Duration::from_secs(7),
+            events: 5,
+        };
+        let b = s.breaker.as_mut().expect("a breaker");
+        b.saturation = Some(episode.clone());
+        b.last_saturation = Some(EndedSaturation {
+            episode,
+            ended_at: at,
+        });
+        let j = database_health_json(&s, now);
+        let w = &j["breaker"]["waitTimeouts"];
+        assert_eq!(w["episode"]["forMs"], 7000, "{w}");
+        assert_eq!(w["lastEpisode"]["forMs"], 7000, "{w}");
+        assert_eq!(w["lastEpisode"]["endedAt"], rfc3339(at), "{w}");
     }
 
     #[test]
