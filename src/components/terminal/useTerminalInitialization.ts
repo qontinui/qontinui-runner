@@ -26,7 +26,7 @@ import type { CommandResponse, TerminalSessionRecord } from "./types";
 import {
   LAYOUT_RESAVE_MS,
   savedEntryFor,
-  type SavedSessionConfig,
+  type SavedOutput,
   type SaveSessionLayoutParams,
 } from "./useSessionPersistence";
 import { noteRecordedZone, recordedZoneLedgerFor, type SessionOpenArgs } from "./sessionRecordArgs";
@@ -1944,6 +1944,11 @@ interface UseTerminalInitializationParams {
         pinned?: boolean;
       }>;
     } | null;
+    /** What the page's earlier terminals printed, and the files it is in. */
+    getSavedOutput: () => SavedOutput[];
+    /** Keep the withheld sessions' output named until {@link dropWithheldOutput}. */
+    keepWithheldOutput: () => void;
+    dropWithheldOutput: () => void;
     clearSavedLayout: () => void;
     hasSavedLayout: () => boolean;
   };
@@ -2079,11 +2084,6 @@ export function useTerminalInitialization({
   // lift releases. Their next run does not close the trim hold until it knows it
   // is not deferred again.
   const deferredRetryPages = useRef<Set<string>>(new Set());
-  // What the saved layout said about a deferred page's sessions and their output. The
-  // page saves its layout while it waits, without them.
-  const withheldEntries = useRef<
-    Map<string, Pick<SavedSessionConfig, "zoneIndex" | "claudeSessionId" | "scrollbackPath">[]>
-  >(new Map());
   // How many snapshots have allowed autonomous spawns: a run compares it to see
   // whether one came while it was asking.
   const allowedSnapshots = useRef(0);
@@ -2291,7 +2291,6 @@ export function useTerminalInitialization({
       restoreCompletePages.current.delete(initPageId);
       drainDeferredPages.current.delete(initPageId);
       deferredRetryPages.current.delete(initPageId);
-      withheldEntries.current.delete(initPageId);
       rerun.timers.cancel(initPageId);
       rerun.queue.forget(initPageId);
     }
@@ -2480,14 +2479,7 @@ export function useTerminalInitialization({
           if (isLiveRun()) {
             deferredRetryPages.current.add(initPageId);
             drainDeferredPages.current.add(initPageId);
-            if (!withheldEntries.current.has(initPageId) && sessionPersistence.hasSavedLayout()) {
-              const entries = sessionPersistence.getSavedLayout()?.sessions ?? [];
-              // Only those that name their session: other terminals may take the zones.
-              withheldEntries.current.set(
-                initPageId,
-                entries.filter((s) => s.claudeSessionId),
-              );
-            }
+            sessionPersistence.keepWithheldOutput();
             // A lift that was published while this run was in flight found
             // nothing to release. A run that a lift itself started looks only
             // when another one came meanwhile: if the two answers ever
@@ -2547,15 +2539,9 @@ export function useTerminalInitialization({
             });
           }
         }
-        // What was kept while the restore was withheld comes first: the page has saved its
-        // layout since then, if anything was open.
-        const withheld = withheldEntries.current.get(initPageId) ?? [];
+        const savedOutput = sessionPersistence.getSavedOutput();
         const outputOf = ({ claudeSessionId, zoneIndex }: TerminalSessionRecord) =>
-          (
-            savedEntryFor(withheld, claudeSessionId, zoneIndex) ??
-            savedEntryFor(saved?.sessions ?? [], claudeSessionId, zoneIndex)
-          )?.scrollbackPath;
-        if (isLiveRun()) withheldEntries.current.delete(initPageId);
+          savedEntryFor(savedOutput, claudeSessionId, zoneIndex)?.scrollbackPath;
 
         const applyZoneCosmetics = (zoneIndex: number) => {
           if (zoneIndex < 0) return;
@@ -3026,10 +3012,14 @@ export function useTerminalInitialization({
                 }
               }
 
-              try {
-                await invoke("terminal_cleanup_scrollback");
-              } catch (err) {
-                console.warn("[TerminalPage] Failed to cleanup scrollback files:", err);
+              // The new scope of a re-minted page still needs them.
+              if (isLiveRun()) {
+                sessionPersistence.dropWithheldOutput();
+                try {
+                  await invoke("terminal_cleanup_scrollback");
+                } catch (err) {
+                  console.warn("[TerminalPage] Failed to cleanup scrollback files:", err);
+                }
               }
 
               pendingRestores.length = 0;
@@ -3040,6 +3030,8 @@ export function useTerminalInitialization({
               publishRestorePages();
             }
           }, 1500);
+        } else if (isLiveRun()) {
+          sessionPersistence.dropWithheldOutput();
         }
 
         // NOTE: deliberately do NOT clearSavedLayout(). The cosmetic snapshot
@@ -3237,21 +3229,27 @@ export function useTerminalInitialization({
     }
   }, [pageId, sessionPersistence]);
 
+  // One listener for the whole mount, which asks for the page on screen only when the
+  // window closes. Registering takes a round trip, so a clean-up can come first: then the
+  // listener goes as soon as it is there.
+  const onWindowClose = useRef(handleWindowClose);
   useEffect(() => {
-    let unlisten: (() => void) | null = null;
-
-    getCurrentWindow()
-      .onCloseRequested(async () => {
-        await handleWindowClose();
-      })
+    onWindowClose.current = handleWindowClose;
+  }, [handleWindowClose]);
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void getCurrentWindow()
+      .onCloseRequested(() => onWindowClose.current())
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) fn();
+        else unlisten = fn;
       });
-
     return () => {
+      disposed = true;
       unlisten?.();
     };
-  }, [handleWindowClose]);
+  }, []);
 
   return {
     /**

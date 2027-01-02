@@ -82,6 +82,9 @@ const LAYOUT_STATE = {
 };
 const PERSISTENCE = {
   hasSavedLayout: () => false,
+  getSavedOutput: () => [],
+  keepWithheldOutput: NOOP,
+  dropWithheldOutput: NOOP,
   getSavedLayout: () => null,
   clearSavedLayout: NOOP,
   saveSessionLayout: NOOP,

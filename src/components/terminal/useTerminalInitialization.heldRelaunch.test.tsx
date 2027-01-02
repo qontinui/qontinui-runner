@@ -160,6 +160,9 @@ const ZONES = {
 const LABELS = { setZoneLabel: NOOP, setZoneNote: NOOP, setPinnedZones: NOOP };
 const PERSISTENCE = {
   hasSavedLayout: () => false,
+  getSavedOutput: () => [],
+  keepWithheldOutput: NOOP,
+  dropWithheldOutput: NOOP,
   getSavedLayout: () => null,
   clearSavedLayout: NOOP,
   saveSessionLayout: NOOP,
