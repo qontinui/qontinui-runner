@@ -9,7 +9,7 @@
  * strand the user on a page their navigation no longer lists.
  *
  * The same holds for `projects`, the landing tab until the Terminal took its
- * place: nearly every install has it stored, so it is migrated to `terminal`.
+ * place: an install that stored it is moved to `terminal`.
  * Any other stored tab still reopens.
  *
  * These tests pin the rule that closes it, and — just as importantly — its

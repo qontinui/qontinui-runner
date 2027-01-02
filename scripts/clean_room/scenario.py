@@ -541,8 +541,8 @@ class Scenario:
             # The list's `open` action takes the project by its id.
             return failed("open_repo", "the saved project carries no id", ref)
 
-        # Asked first: an action on a component that is not registered times out
-        # as a 500, which would read as the product refusing to open a project.
+        # Asked first, so that a release without the list reads as unknown rather
+        # than as the product refusing to open a project.
         def list_registered() -> str | None:
             r, cref = self.runner.get("/ui-bridge/control/components", timeout=30)
             data = r.envelope_data

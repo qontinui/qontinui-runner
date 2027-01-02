@@ -494,7 +494,8 @@ const LEGACY_TAB_MIGRATIONS: Record<string, MainTabId> = {
   "live-page-generator": "unified-workflow-builder",
   "spec-discovery": "unified-workflow-builder",
   "page-sweep": "unified-workflow-builder",
-  // The app used to open on Projects, so nearly every install has it stored.
+  // The app used to open on Projects: installs that stored it move with the
+  // landing tab.
   projects: "terminal",
   "run-plan": "terminal",
   logs: "run-recap",
