@@ -3830,10 +3830,16 @@ jobs:
   # 2026-11-19-the-visual-system-is-prose-no-build-step-compiles-and-the-project-template-ships-no-design
   # Phase 8). src/design-system/qontinui-runner.styleguide.uibridge.json and
   # its siblings (tokens.css, tokens.ts, theme.css, conditions.css,
-  # compile-report.json, design-budgets.json, visual-system.thresholds.json) are `design-kit
-  # compile` output of design/language.dtcg.json; until this job the guide was
+  # compile-report.json, design-budgets.json, visual-system.thresholds.json) and
+  # design/compiled.json are `design-kit
+  # compile` output of design/language.dtcg.json and design/assets.json; until
+  # this job the guide was
   # hand-written and evaluated by nothing. Mirrors qontinui-web frontend-ci.yml
   # job `design-guide` (qontinui-web#2302).
+  # It also fails when git tracks a picture, icon, video or font that
+  # design/assets.json does not name (plan
+  # 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it
+  # Phase 6), in this repo and in a project made from the New Project template.
   design-guide:
     name: Generated style guide (compile --check + validate-guide)
     # HOSTED only, deliberately: it needs Chromium and its system libraries
@@ -3862,7 +3868,7 @@ jobs:
           package-manager-cache: false
 
       # The kit is installed OUTSIDE the app from design/kit/package-lock.json
-      # (the git tag v0.4.1 resolved to its commit, plus the EXACT ui-bridge
+      # (the pinned git tag resolved to its commit, plus the EXACT ui-bridge
       # peers validate-guide drives and the typescript `index` needs), never
       # through the app's pnpm tree:
       # `--root` points validate-guide at the tool directory, where it finds
@@ -3877,6 +3883,52 @@ jobs:
           cp design/kit/package.json design/kit/package-lock.json "$kit"/
           npm ci --prefix "$kit" --no-audit --no-fund
           echo "DESIGN_KIT_DIR=$kit" >> "$GITHUB_ENV"
+
+      # design/assets.json must name every picture, icon, video and font git
+      # tracks, with the right checksum. Against a base, a new file must also say
+      # where it comes from, under which licence, and whether AI made it; a file
+      # older than the list may still say `unknown`. The checkout is shallow, so
+      # the base is fetched first, and retried, so that one failed connection to
+      # github.com does not fail the job. A base that stays unreadable does. A
+      # push to main or develop has no base.
+      # Longest case: 4 fetches of 65 s plus 90 s of waits, 350 s.
+      - name: Every picture, icon, video and font is declared
+        timeout-minutes: 7
+        shell: bash
+        env:
+          GIT_TERMINAL_PROMPT: "0"
+          PR_BASE: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          dk="$DESIGN_KIT_DIR/node_modules/.bin/design-kit"
+          base=""
+          case "$GITHUB_EVENT_NAME:$GITHUB_REF" in
+            pull_request:*) base="$PR_BASE" ;;
+            push:refs/heads/merge-candidate*) base=main ;;
+          esac
+          args=()
+          if [ -n "$base" ]; then
+            for attempt in 1 2 3 4; do
+              rc=0
+              timeout -k 5 60 git fetch --no-tags --depth=1 origin "+refs/heads/$base:refs/remotes/origin/$base" || rc=$?
+              if [ "$rc" -eq 0 ]; then break; fi
+              echo "attempt $attempt of 4 to fetch the base '$base' failed (exit $rc; 124 = no answer within 60 s)"
+              if [ "$attempt" -lt 4 ]; then sleep $((attempt * 15)); fi
+            done
+            if [ "$rc" -ne 0 ]; then
+              echo "::error file=design/assets.json::The base branch '$base' could not be fetched in 4 attempts; git's errors are above. New files cannot be told from old ones, so no verdict was reached."
+              exit 1
+            fi
+            args=(--base "origin/$base")
+          fi
+          rc=0
+          "$dk" assets check --root . "${args[@]}" || rc=$?
+          case "$rc" in
+            0) ;;
+            1) echo "::error file=design/assets.json::A picture, icon, video or font and design/assets.json do not agree. Each line above names the file and says what to do. design/DECISIONS.md says how to add one."; exit 1 ;;
+            2) echo "::error file=design/assets.json::design-kit assets check exited 2: design/assets.json could not be read, or the command was misused. Read the lines above."; exit 1 ;;
+            *) echo "::error file=design/assets.json::design-kit assets check exited $rc (3 = UNKNOWN: the base or the list of files could not be read). No verdict was reached."; exit 1 ;;
+          esac
 
       # The New Project scaffold's first `npm install` must resolve: render the
       # react-ui-bridge template's package.json and resolve it, peers included.
@@ -3941,8 +3993,9 @@ jobs:
           echo "::error::could not clone $url in 4 attempts; git's errors are above. No style-guide verdict was reached."
           exit 1
 
-      # 1. The committed outputs are a fresh compile of the source (a hand edit
-      #    to the guide, or a source edit without a recompile, is red). The
+      # 1. The committed outputs, design/compiled.json among them, are a fresh
+      #    compile of the source and of design/assets.json (a hand edit to the
+      #    guide, or a source edit without a recompile, is red). The
       #    compile builds @qontinui/design-tokens at the ref the source names.
       # 2. validate-guide over the conforming fixture must pass (exit 0).
       # 3. validate-guide over the seeded off-scale fixture must exit 1 AND name
@@ -3966,7 +4019,7 @@ jobs:
           "$dk" compile --root . --out src/design-system --check || rc=$?
           case "$rc" in
             0) ;;
-            1) echo "::error file=design/language.dtcg.json::src/design-system/ is not a fresh compile of design/language.dtcg.json. Install the kit as design/kit/package-lock.json pins it, run 'design-kit compile --root . --out src/design-system' at the repo root and commit the result; never edit the generated files by hand."; exit 1 ;;
+            1) echo "::error file=design/language.dtcg.json::src/design-system/ and design/compiled.json are not a fresh compile of design/language.dtcg.json and design/assets.json. Run 'npm ci --prefix design/kit', then 'design/kit/node_modules/.bin/design-kit compile --root . --out src/design-system' at the repo root and commit the result; never edit the generated files by hand."; exit 1 ;;
             2) echo "::error file=design/language.dtcg.json::design-kit compile exited 2: the source was refused, or the tool failed (for example building @qontinui/design-tokens at the source's ref). Read the lines above; this is not a drift verdict."; exit 1 ;;
             *) echo "::error file=design/language.dtcg.json::design-kit compile exited $rc (3 = UNKNOWN). No drift verdict was reached."; exit 1 ;;
           esac
@@ -3998,12 +4051,15 @@ jobs:
           echo "validate-guide: conforming fixture passes; the seeded fixture fails each of its four rules, as it must."
 
       # The react-ui-bridge template commits compiled outputs too (src/design/,
-      # specimen.html, the component index in CLAUDE.md), and every scaffold's
+      # design/compiled.json, specimen.html, the component index in CLAUDE.md), and every scaffold's
       # own `npm run build` checks them, so stale ones break a new project on
       # its first build. Render the whole template and run the same checks here
       # with the kit installed above. The build does not notice a token the kit
       # reads and the template never declares (AppShell once shipped broken that
       # way), so compare tokens.css with the kit's own token contract too.
+      # A scaffold's own CI also runs `assets check` on the files git tracks.
+      # Run it here in a git repository of its own, then once more with a picture
+      # the list does not name: that second run must fail.
       - name: New Project template's committed design outputs are current
         timeout-minutes: 3
         shell: bash
@@ -4022,6 +4078,8 @@ jobs:
                 "$template/$f" > "$app/${f%.tmpl}"
             done
           cd "$app"
+          git init -q -b main .
+          git add -A
           failed=""
           for check in compile specimen index; do
             rc=0
@@ -4029,10 +4087,26 @@ jobs:
             [ "$rc" -eq 0 ] || failed="$failed $check(exit $rc)"
           done
           if [ -n "$failed" ]; then
-            echo "::error file=src-tauri/src/commands/new_project_templates/react-ui-bridge/design/language.dtcg.json.tmpl::the react-ui-bridge template's committed design outputs failed:$failed. Exit 1 is drift: render the template, run 'npm run design:compile' in it and copy src/design/* and specimen.html back to their .tmpl files; from CLAUDE.md copy only the block between the design-kit-index markers, because the rest holds {{name}}. Any other exit is not a drift verdict; read the lines above."
+            echo "::error file=src-tauri/src/commands/new_project_templates/react-ui-bridge/design/language.dtcg.json.tmpl::the react-ui-bridge template's committed design outputs failed:$failed. Exit 1 is drift: render the template, run 'npm run design:compile' in it and copy src/design/* and specimen.html back to their .tmpl files; from CLAUDE.md copy only the block between the design-kit-index markers, because the rest holds {{name}}, and in design/compiled.json put {{name}} back where the project's name is. Any other exit is not a drift verdict; read the lines above."
             exit 1
           fi
           "$dk" lint-classes src
+          rc=0
+          "$dk" assets check || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error file=src-tauri/src/commands/new_project_templates/react-ui-bridge/design/assets.json.tmpl::design-kit assets check exited $rc on a project made from the template (1 = the list and git do not agree, 2 = the list could not be read, 3 = UNKNOWN). A new project's first CI run would fail the same way."
+            exit 1
+          fi
+          mkdir -p public/media/images
+          cp "$GITHUB_WORKSPACE/src-tauri/icons/32x32.png" public/media/images/undeclared.png
+          git add public
+          rc=0
+          "$dk" assets check > "$RUNNER_TEMP/undeclared.out" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/undeclared.out"
+          if [ "$rc" -ne 1 ] || ! grep -q '^public/media/images/undeclared.png: undeclared-file:' "$RUNNER_TEMP/undeclared.out"; then
+            echo "::error file=src-tauri/src/commands/new_project_templates/react-ui-bridge/design/assets.json.tmpl::design-kit assets check exited $rc on a project with a picture its list does not name; it must exit 1 and name that picture."
+            exit 1
+          fi
           # Run from the kit directory so the bare import resolves there.
           cd "$DESIGN_KIT_DIR"
           DESIGN_OUT="$app/src/design" node --input-type=module -e '

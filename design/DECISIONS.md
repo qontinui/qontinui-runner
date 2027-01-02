@@ -25,6 +25,9 @@ change in the source does not reach those. To change a value of the source:
    size and checksum.
 4. `git add` the file, compile as above, and commit `design/compiled.json` too.
 
+CI (`design-guide` in `ci.yml`) fails on a picture, icon, video or font that git
+tracks and the list does not name.
+
 ## Colours and typefaces recorded on 2027-01-02
 
 `src/index.css` had its own values, and most of them differed from the

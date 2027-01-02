@@ -645,7 +645,9 @@ fn path_filter_violations(
 
 /// Globs the map keeps on purpose although nothing matches them today.
 /// `**/*.psm1` mirrors `powershell-parse.yml`'s own filter (the map says so).
-const GLOBS_ALLOWED_TO_MATCH_NOTHING: [&str; 1] = ["**/*.psm1"];
+/// `public/media/**` is where the app's pictures and videos go; `design-guide`
+/// reads the whole directory, and the app ships no such file yet.
+const GLOBS_ALLOWED_TO_MATCH_NOTHING: [&str; 2] = ["**/*.psm1", "public/media/**"];
 
 /// Directory names never walked: VCS metadata and build or install output,
 /// none of which the map describes.

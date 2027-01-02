@@ -120,7 +120,7 @@ global = [
 # in `clippy-windows`.)
 # Whole tree: the vite build's Tailwind scan (header). Known reads beyond
 # the scan, for when that is bounded: src/**, src-tauri/**, crates/**,
-# vendor/**, icons/**, specs/**, examples/**, atlas/**, scripts/**,
+# vendor/**, design/**, specs/**, examples/**, atlas/**, scripts/**,
 # python-bridge/**, python/**, .github/workflows/** (workflow_paths_
 # self_inclusion.rs), docs/runner-config-layers.md, docs/workspace-
 # assumptions.{json,md} and docs/workspace-assumptions.dispositions.toml
@@ -230,11 +230,19 @@ observes = [".github/scripts/route-ci-lane.py"]
 # app's pnpm tree, so the app's own manifest is not read. It also renders the
 # react-ui-bridge New Project template: its package.json must resolve and its
 # committed design outputs must be current.
+# `design-kit assets check` reads every picture, icon, video and font git
+# tracks, wherever it is, and fails on one design/assets.json does not name. So
+# the job observes those file types in the whole tree: a new picture elsewhere
+# must touch it. The kit reads an extension in any case, hence both spellings.
+# It also reads everything in the media root, where a `.json` can be an
+# animation; public/media/ holds nothing yet.
 name = "design-guide"
 observes = [
   "design/**",
   "src/design-system/**",
   "src-tauri/src/commands/new_project_templates/react-ui-bridge/**",
+  "public/media/**",
+  "**/*.{png,jpg,jpeg,webp,avif,gif,svg,ico,icns,mp4,webm,woff2,woff,ttf,otf,PNG,JPG,JPEG,WEBP,AVIF,GIF,SVG,ICO,ICNS,MP4,WEBM,WOFF2,WOFF,TTF,OTF}",
 ]
 
 [[targets]]
