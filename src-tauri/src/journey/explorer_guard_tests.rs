@@ -150,10 +150,34 @@ async fn a_page_that_moves_on_after_the_fresh_look_is_not_clicked() {
     assert_eq!(o.unsettled.attempts_failed, 1, "{:?}", o.unsettled);
 }
 
-/// A toast that changes again after the fresh look is not the action's change:
-/// the wait compares the page with what it showed immediately before the click.
+/// After a refusal because the page moved on, the run carries on from where the
+/// app is now, not from the look that the last peek contradicted.
 #[tokio::test]
-async fn a_change_before_the_click_is_not_taken_for_its_slow_route_change() {
+async fn a_page_that_moved_on_after_the_fresh_look_is_looked_at_again() {
+    let mut app = one_page(vec![nav("x1", "Open")]);
+    app.page("other", page_node("other"), vec![nav("y1", "More")]);
+    app.go("other", "y1", "A");
+    // An observed way from home to `other`, so that it is in the run's reach.
+    let mut edge = observed("explorer", None, Some("link"));
+    edge.id = "00000000-0000-4000-9000-000000000001".into();
+    edge.to_node = Some(page_node("other"));
+    app.edges.push(edge);
+    app.after_snapshot.insert(
+        1,
+        Change::Elements("home".into(), vec![nav("x1", "Open"), delete("x3")]),
+    );
+    app.after_snapshot
+        .insert(2, Change::Current("other".into()));
+    let o = run(&mut app, &request(home(), 60, 5, 60)).await;
+    assert_eq!(clicked(&app), ["More"]);
+    assert_eq!(o.unsettled.attempts_failed, 1, "{:?}", o.unsettled);
+    nothing_vanishes(&o, &app);
+}
+
+/// A toast that changes between the fresh look and the click changes what the
+/// page offers, not which page it is: the wait still holds out for the route.
+#[tokio::test]
+async fn a_toast_that_changes_around_the_click_is_not_taken_for_its_slow_route_change() {
     let mut app = one_page(vec![nav("x1", "Open")]);
     let with = |toast: &str| {
         let toast = json!({ "id": "toast", "type": "button", "role": "button", "label": toast,
@@ -253,6 +277,66 @@ async fn an_undeclared_stateful_menu_item_is_never_clicked_even_as_a_link() {
             "{role}: a declared read is activated"
         );
     }
+}
+
+/// `extract_role` answers with the first place that holds a string, which may be
+/// empty or plainer than the next. Every place counts, and every token of it.
+#[tokio::test]
+async fn a_menu_item_named_in_any_place_or_token_is_never_clicked() {
+    for places in [
+        json!({ "role": "", "accessibility": { "role": "menuitem" } }),
+        json!({ "role": "link", "accessibility": { "role": "menuitemradio" } }),
+        json!({ "role": "link", "attributes": { "role": "menuitem" } }),
+        json!({ "role": "link", "accessibility": { "role": "link" },
+                "attributes": { "role": "MenuItemCheckbox" } }),
+        json!({ "role": "link", "tagName": "MENUITEM" }),
+        json!({ "role": "none menuitem" }),
+        json!({ "role": "link", "attributes": { "role": "presentation\tmenuitem" } }),
+    ] {
+        let element = |offers: Value| {
+            let mut e = json!({ "id": "x1", "type": "link", "label": "Item" });
+            for more in [&places, &offers] {
+                for (k, v) in more.as_object().unwrap() {
+                    e[k] = v.clone();
+                }
+            }
+            e
+        };
+        let mut app = one_page(vec![element(json!({ "actions": ["click"] }))]);
+        let o = run(&mut app, &request(home(), 60, 5, 60)).await;
+        assert!(app.activations.is_empty(), "{places}");
+        assert_eq!(o.unsettled.undrivable, 1, "{places}: {:?}", o.unsettled);
+        assert_eq!(o.stopped_because, StopReason::FrontierUnsettled, "{places}");
+        nothing_vanishes(&o, &app);
+
+        let read = json!({ "customActions": [{ "id": "show", "effect": "read" }] });
+        let mut app = one_page(vec![element(read)]);
+        run(&mut app, &request(home(), 60, 5, 60)).await;
+        assert_eq!(
+            app.activations,
+            [("x1".to_string(), "show".to_string())],
+            "{places}: a declared read is activated"
+        );
+    }
+}
+
+/// What the ledger says of a menu item, without the live element.
+#[test]
+fn a_recorded_role_that_lists_a_menu_item_is_no_candidate_and_no_route() {
+    let role = "link menuitem";
+    assert!(!replayable(&observed("explorer", None, Some(role))));
+    assert!(replayable(&observed("explorer", Some("read"), Some(role))));
+
+    let mut row = entry("home", "fp-item", "2026-10-28T10:00:00.000000Z", None);
+    row.affordance_role = Some(role.into());
+    let home = row.node_key.clone();
+    let graph = routing_graph(&[], &[row], &writing());
+    let selection = select_next(&select_at(&graph, &home));
+    assert_eq!(
+        selection.choice,
+        Choice::Stop(StopReason::FrontierExhausted)
+    );
+    assert_eq!(selection.menu_items, 1);
 }
 
 /// Its frontier row records no role, so only what the run saw live says that it

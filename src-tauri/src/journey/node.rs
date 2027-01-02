@@ -236,15 +236,32 @@ pub(crate) fn is_navigation_affordance(role: Option<&str>, element_type: Option<
             .is_some_and(|t| matches!(t.as_str(), "link" | "menuitem"))
 }
 
-/// Is this role or element type a menu item's: `menuitem`, or one of its
-/// stateful kinds (`menuitemcheckbox`, `menuitemradio`)? Wider than
+/// Does this role or element type name a menu item, `menuitem` or one of its
+/// stateful kinds (`menuitemcheckbox`, `menuitemradio`), in any of its
+/// whitespace-separated tokens? Wider than
 /// [`is_navigation_affordance`], which stays exact: this one only ever REFUSES
 /// a click, and widening that one would offer new ones.
 pub(crate) fn is_menu_item(role_or_type: &str) -> bool {
     role_or_type
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("menuitem")
+        .split_whitespace()
+        .any(|token| token.to_ascii_lowercase().starts_with("menuitem"))
+}
+
+/// Does any place where `element` states its role or kind name a menu item
+/// ([`is_menu_item`])? Not [`extract_role`], which answers with the first place
+/// that holds a string, so an empty or plainer role there would hide the rest.
+fn names_menu_item(element: &serde_json::Value) -> bool {
+    [
+        element.get("role"),
+        element.pointer("/accessibility/role"),
+        element.pointer("/attributes/role"),
+        element.get("type"),
+        element.get("tagName"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|v| v.as_str())
+    .any(is_menu_item)
 }
 
 /// Digest of a snapshot's interactive ELEMENT affordances: the sorted,
@@ -282,7 +299,7 @@ pub(crate) struct ElementAffordance {
     /// the same snapshot layer as everything above, so a check of it can
     /// never look at a different layer of the answer than the index did.
     pub offers_click: bool,
-    /// Role or type is a menu item's ([`is_menu_item`]). D4's navigation arm
+    /// Some place names it a menu item ([`names_menu_item`]). D4's navigation arm
     /// admits it, but a menu item is as often a command ("Delete", "Log out") as
     /// a link, so the explorer fires one only on a declared `read` (`explorer::live_activation`).
     pub menu_item: bool,
@@ -506,16 +523,6 @@ pub(crate) fn extract_affordances(snapshot: &serde_json::Value) -> AffordanceInd
             .into_iter()
             .flatten()
             .any(|a| a.as_str() == Some("click"));
-        let menu_item = [
-            extract_role(element).as_deref(),
-            element
-                .get("type")
-                .or_else(|| element.get("tagName"))
-                .and_then(|v| v.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        .any(is_menu_item);
         index.elements.insert(
             id.to_string(),
             ElementAffordance {
@@ -533,7 +540,7 @@ pub(crate) fn extract_affordances(snapshot: &serde_json::Value) -> AffordanceInd
                 },
                 action_effects,
                 offers_click,
-                menu_item,
+                menu_item: names_menu_item(element),
             },
         );
     }

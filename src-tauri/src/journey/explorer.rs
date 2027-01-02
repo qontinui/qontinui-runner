@@ -49,17 +49,18 @@
 //! rendered in a sidebar.
 //!
 //! The explorer is stricter than D4 in one place: an undeclared menu item is
-//! NOT activated. Any role or type that starts with `menuitem` is one
-//! ([`super::node::is_menu_item`]: `menuitemcheckbox` and `menuitemradio`
-//! too), whatever else would make the element navigation. A menu's items are
+//! NOT activated. One is any element with a token that starts with `menuitem`
+//! (`menuitemcheckbox` and `menuitemradio` too) in any place that states its role
+//! or kind ([`super::node::ElementAffordance::menu_item`]), whatever else would
+//! make the element navigation. A menu's items are
 //! commands as often as links, and the acceptance target's own menus hold an
 //! undeclared "Delete" and "Log out" (qontinui-web `FolderTree.tsx`,
 //! `UserMenu.tsx`). Such an entry keeps its
 //! `not_yet_activated` row and is counted [`Unsettled::undrivable`], so it is
 //! reported and never reads as explored. A menu item that declares `read` is
-//! activated like any other declared read. A frontier row records the role but
-//! not the type, so an item that is one by type alone is recognised once the run
-//! has seen it live; one known only from an earlier run can cost the actions of
+//! activated like any other declared read. A frontier row records one role and no
+//! type, so an item that only another place names is recognised once the run has
+//! seen it live; one known only from an earlier run can cost the actions of
 //! going to it, and is then refused.
 //!
 //! ## The click guard
@@ -1092,8 +1093,8 @@ struct Run<'a, D: ExploreDriver> {
     visited: BTreeSet<String>,
     node: Option<JourneyNode>,
     affordances: AffordanceIndex,
-    /// The last look is newer than the last action: the node, snapshot and
-    /// affordances describe the app as it is now.
+    /// The last look is newer than the last action, and no peek has contradicted
+    /// it: the node, snapshot and affordances describe the app as it is now.
     fresh: bool,
     /// The cursor's resolved-snapshot count at the last look.
     snapshots_seen: Option<u64>,
@@ -1107,8 +1108,8 @@ struct Run<'a, D: ExploreDriver> {
     /// What the next look may still wait for the app to reach another page and
     /// hold still there ([`CHANGE_WAIT`]); zero when no edge awaits a change.
     change_owed: Duration,
-    /// The page at the last look or, once an action is fired, at the peek that
-    /// licensed it: what the page is compared with to see the action's change.
+    /// The page at the last look, which the click guard holds an action to: what
+    /// the page is compared with to see the action's change.
     mark: Option<PageMark>,
     /// The node the start URL last landed on.
     url_lands_on: Option<String>,
@@ -1576,31 +1577,31 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
         target: Target<'_>,
         element_id: String,
     ) -> Result<Checked, Halt> {
-        let seen = self.peek_in_budget().await?.filter(|now| {
+        let held = self.peek_in_budget().await?.is_some_and(|now| {
             Some(&now.mark) == self.mark.as_ref() && target.held_by(&now.affordances, &element_id)
         });
-        let (element_id, now) = match seen {
-            Some(now) => (element_id, now),
-            None => {
-                if self.look().await?.key() != target.node_key {
-                    return Ok(Checked::Refused);
-                }
-                let Some(found) = element_with_fingerprint(&self.affordances, target.fingerprint)
-                    .filter(|id| target.held_by(&self.affordances, id))
-                else {
-                    return Ok(Checked::Refused);
-                };
-                let seen = self.peek_in_budget().await?.filter(|now| {
-                    self.mark.as_ref().is_some_and(|m| m.same_page(&now.mark))
-                        && target.held_by(&now.affordances, &found)
-                });
-                match seen {
-                    Some(now) => (found, now),
-                    None => return Ok(Checked::Refused),
-                }
+        let element_id = if held {
+            element_id
+        } else {
+            if self.look().await?.key() != target.node_key {
+                return Ok(Checked::Refused);
             }
+            let Some(found) = element_with_fingerprint(&self.affordances, target.fingerprint)
+                .filter(|id| target.held_by(&self.affordances, id))
+            else {
+                return Ok(Checked::Refused);
+            };
+            let held = self.peek_in_budget().await?.is_some_and(|now| {
+                self.mark.as_ref().is_some_and(|m| m.same_page(&now.mark))
+                    && target.held_by(&now.affordances, &found)
+            });
+            if !held {
+                // The app is no longer as that look saw it.
+                self.fresh = false;
+                return Ok(Checked::Refused);
+            }
+            found
         };
-        self.mark = Some(now.mark);
         self.check_time()?;
         self.check_stop()?;
         self.act(&element_id, target.action)
