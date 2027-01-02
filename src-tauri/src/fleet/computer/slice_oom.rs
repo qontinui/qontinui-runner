@@ -43,6 +43,12 @@
 //!   kernel records is ONE
 //!   slice-level event with `victim_unit: null` — "inside this slice, child
 //!   not placed".
+//! * **Outside every watched slice** (a container, a login session): what
+//!   vmstat counted and nothing above explains is named from the same kernel
+//!   records ([`place_residual`]), by the recorded `task_memcg` and `comm`
+//!   (`attribution: "kernel_oom_record"`, `victim_slice: null`). What no
+//!   record names stays the `vmstat_delta` event, whose `kernel_log` says
+//!   whether the log could be read.
 //!
 //! ## Arithmetic
 //!
@@ -79,7 +85,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::events::{self, event_id, rfc3339, ComputerEvent, ComputerObs, ObsInput};
+use super::events::{self, event_id, rfc3339, ComputerEvent, ComputerObs, ObsInput, UnitObs};
 use super::journal_oom::{
     self, boot_key, JournalRead, Journalctl, KernelOomRecord, KernelRead, UnitOomEntry,
 };
@@ -432,7 +438,7 @@ pub(crate) async fn collect(prev: Option<&ComputerObs>, input: &ObsInput<'_>) ->
 
 /// [`collect`] against explicit [`Sources`]: the slice read in one tracked
 /// blocking body, then — only when [`journal_window`] asks, i.e. on a tick
-/// with a slice kill to place — a wait until the read plus the lookahead
+/// with a kill to place — a wait until the read plus the lookahead
 /// ([`lookahead_wait`]), then the journal reads, concurrently, under the
 /// sources' one deadline.
 ///
@@ -701,13 +707,14 @@ fn plan_slice<'a>(
     }
 }
 
-/// Layer C's journal window for this tick: from the earliest consumed
-/// baseline among the user-manager slices whose kill no counter will explain,
-/// to this tick's read plus [`JOURNAL_LOOKAHEAD_SECS`]. Evaluated before the derive, over the PREVIOUS state
-/// with the derive's own arithmetic — so the fork happens only when the
-/// derive can use it. The window starts at the slice baseline's
-/// `observed_at`, never at the loop's `last_tick_at` (which advances on ticks
-/// that consume nothing). `None` = no read needed. PURE.
+/// The journal window for this tick: from the earliest consumed baseline a
+/// read could explain a kill since — a slice's, or vmstat's own when a kill
+/// is left that no slice consumes — to this tick's read plus
+/// [`JOURNAL_LOOKAHEAD_SECS`]. Evaluated before the derive, over the PREVIOUS
+/// state with the derive's own arithmetic — so the fork happens only when the
+/// derive can use it. The window starts at the time a baseline was read,
+/// never at the loop's `last_tick_at` (which advances on ticks that consume
+/// nothing). `None` = no read needed. PURE.
 pub(crate) fn journal_window(
     prev: Option<&ComputerObs>,
     input: &ObsInput<'_>,
@@ -746,12 +753,18 @@ pub(crate) fn journal_window(
         .filter(|p| p.left > 0)
         .filter_map(|p| p.since)
         .min();
-    let since = user.into_iter().chain(kernel).min()?;
+    // The residual the derive will leave: kills outside every watched slice.
+    // Only the kernel log can name those, since the vmstat baseline.
+    let consumed: u64 = plans.iter().map(|p| p.left).sum();
+    let residual = (budget > consumed)
+        .then(|| events::vmstat_baseline_at(prev))
+        .flatten();
+    let since = user.into_iter().chain(kernel).chain(residual).min()?;
     (since < read.read_at).then_some(JournalWindow {
         since,
         until: window_end(read.read_at),
         user: user.is_some(),
-        kernel: kernel.is_some(),
+        kernel: kernel.is_some() || residual.is_some(),
     })
 }
 
@@ -827,6 +840,136 @@ fn place_kernel(
         .collect()
 }
 
+/// A kernel record that already named a kill outside every watched slice
+/// (`ComputerObs.residual_records`). The window looks past the vmstat read,
+/// so the next tick can read the same record again.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub(crate) struct ResidualRecord {
+    pub(crate) realtime_usec: u64,
+    pub(crate) task_memcg: String,
+    pub(crate) comm: String,
+}
+
+impl From<&KernelOomRecord> for ResidualRecord {
+    fn from(r: &KernelOomRecord) -> Self {
+        Self {
+            realtime_usec: r.realtime_usec,
+            task_memcg: r.task_memcg.clone(),
+            comm: r.comm.clone(),
+        }
+    }
+}
+
+/// What [`place_residual`] needs.
+pub(crate) struct ResidualInput<'a> {
+    pub(crate) kernel: Option<&'a KernelRead>,
+    pub(crate) read: Option<&'a SliceOomRead>,
+    /// When the vmstat baseline was read ([`events::vmstat_baseline_at`]).
+    pub(crate) since: Option<DateTime<Utc>>,
+    pub(crate) boot: &'a str,
+    /// The watched units' observations, last tick's and this tick's.
+    pub(crate) units: Vec<&'a UnitObs>,
+    /// The records earlier ticks already used.
+    pub(crate) used: &'a [ResidualRecord],
+    /// The kills vmstat counted and nothing else accounts for.
+    pub(crate) need: u64,
+}
+
+/// Kernel records naming the kills outside every watched slice, one kill
+/// each: this boot, inside the window, not in a watched slice (its own arm
+/// counts those), not a watched unit's kill its own event already counted,
+/// not used before; at most `need`, OLDEST first — the window ends after the
+/// vmstat read, so the newest record may be a kill the next tick counts. PURE.
+pub(crate) fn place_residual(a: &ResidualInput<'_>) -> Vec<KernelOomRecord> {
+    let (Some(KernelRead::Read(records)), Some(read), Some(since)) = (a.kernel, a.read, a.since)
+    else {
+        return Vec::new();
+    };
+    let boot = boot_key(a.boot);
+    if boot.is_empty() || read.source != SliceSource::Read {
+        return Vec::new();
+    }
+    let (from, to) = (micros(since), micros(window_end(read.read_at)));
+    let within = |path: &str, cgroup: &str| path == cgroup || is_under(path, cgroup);
+    let mut placed: Vec<KernelOomRecord> = records
+        .iter()
+        .filter(|r| boot_key(&r.boot_id) == boot && r.realtime_usec >= from && r.realtime_usec < to)
+        .filter(|r| !read.slices.iter().any(|s| within(&r.task_memcg, &s.cgroup)))
+        .filter(|r| {
+            !a.units.iter().any(|u| {
+                u.oom_counted_until
+                    .is_some_and(|t| micros(t) >= r.realtime_usec)
+                    && u.control_group
+                        .as_deref()
+                        .is_some_and(|cg| within(&r.task_memcg, cg))
+            })
+        })
+        .filter(|r| !a.used.contains(&ResidualRecord::from(*r)))
+        .cloned()
+        .collect();
+    placed.sort_by_key(|r| r.realtime_usec);
+    placed.truncate(usize::try_from(a.need).unwrap_or(usize::MAX));
+    placed
+}
+
+/// One `oom_kill` event per `(task_memcg, comm)` of [`place_residual`]'s
+/// records, which come oldest first. `vmstat` is the `(previous, current)`
+/// total. PURE.
+pub(crate) fn residual_events(
+    placed: &[KernelOomRecord],
+    boot: &str,
+    now_s: &str,
+    status: &str,
+    vmstat: (u64, u64),
+) -> Vec<ComputerEvent> {
+    let mut groups: Vec<(&KernelOomRecord, u64)> = Vec::new();
+    for r in placed {
+        match groups
+            .iter_mut()
+            .find(|(g, _)| g.task_memcg == r.task_memcg && g.comm == r.comm)
+        {
+            Some((_, count)) => *count += 1,
+            None => groups.push((r, 1)),
+        }
+    }
+    let how = "kernel_oom_record";
+    groups
+        .into_iter()
+        .map(|(r, count)| {
+            let unit = r
+                .task_memcg
+                .rsplit('/')
+                .find(|c| c.ends_with(".scope") || c.ends_with(".service"));
+            ComputerEvent {
+                client_event_id: event_id(
+                    "oom_kill",
+                    &[
+                        boot,
+                        &r.task_memcg,
+                        &r.comm,
+                        how,
+                        &r.realtime_usec.to_string(),
+                    ],
+                ),
+                kind: "oom_kill".into(),
+                observed_at: event_time(r.realtime_usec, now_s),
+                detail: json!({
+                    "victim_unit": unit,
+                    "victim_slice": null,
+                    "victim_cgroup": r.task_memcg,
+                    "victim_comm": r.comm,
+                    "victim_comm_source": "kernel_log",
+                    "slices": status,
+                    "count": count,
+                    "attribution": how,
+                    "oom_kill_total": vmstat.1,
+                    "previous_oom_kill_total": vmstat.0,
+                }),
+            }
+        })
+        .collect()
+}
+
 /// `(victim_comm, victim_comm_source)` for a slice event whose narrowest
 /// proven cgroup is `cgroup`: only an EXACT `task_memcg` match names a comm.
 /// `None` = the kernel log was not asked (the fields are left out). PURE.
@@ -849,7 +992,7 @@ fn comm_for(
 }
 
 /// Microseconds since the epoch (0 before it). PURE.
-fn micros(t: DateTime<Utc>) -> u64 {
+pub(crate) fn micros(t: DateTime<Utc>) -> u64 {
     u64::try_from(t.timestamp_micros()).unwrap_or(0)
 }
 
@@ -3643,11 +3786,15 @@ esac
             "2026-11-27T00:15:10Z",
             vec![slice("qontinui-runner.slice", RUNNER_SLICE, 5, &[])],
         );
-        // vmstat +2: one kill elsewhere, so the budget is not what stops it.
+        // vmstat +1: the unit's own event explains it, and nothing is left.
         assert_eq!(
-            journal_window(Some(&o0), &input(&killed, Some(12), Some(&r1)), &r1),
+            journal_window(Some(&o0), &input(&killed, Some(11), Some(&r1)), &r1),
             None
         );
+        // vmstat +2: one more kill, outside every slice. Only the kernel log
+        // can name that one.
+        let w = journal_window(Some(&o0), &input(&killed, Some(12), Some(&r1)), &r1).unwrap();
+        assert!(!w.user && w.kernel, "{w:?}");
         // The same tick with the unit's counter unchanged: the slice kill is
         // unexplained, and both reads are asked for.
         let w = journal_window(Some(&o0), &input(&units, Some(12), Some(&r1)), &r1).unwrap();
@@ -4026,5 +4173,415 @@ esac
             "carried in the new boot"
         );
         assert_eq!(o2.slices["agent-builds.slice"].oom_kill, 0);
+    }
+
+    // ---- kills outside every watched slice ------------------------------
+    // Plan `2026-12-30-devops-an-oom-kill-outside-the-watched-slices-drops-the-kernel-record-that-names-it`.
+
+    const DOCKER_A: &str = "/system.slice/docker-aaaa1111.scope";
+    const DOCKER_B: &str = "/system.slice/docker-bbbb2222.scope";
+
+    fn us(at: &str) -> u64 {
+        micros(t(at))
+    }
+
+    /// A read in which the watched slice did not move since [`baseline`].
+    fn quiet(at: &str) -> SliceOomRead {
+        read(at, vec![slice("agent-builds.slice", AGENT, 288, &[])])
+    }
+
+    /// One tick at `now` whose slices were read at `read_at`.
+    fn tick(
+        prev: &ComputerObs,
+        units: &[WatchedUnit],
+        oom: Option<u64>,
+        (now, read_at): (&str, &str),
+        kernel: Option<&KernelRead>,
+    ) -> (Vec<ComputerEvent>, ComputerObs) {
+        let r = quiet(read_at);
+        let inp = ObsInput {
+            kernel,
+            ..input(units, oom, Some(&r))
+        };
+        derive(Some(prev), &inp, t(now))
+    }
+
+    const T1: (&str, &str) = ("2026-11-27T00:15:10Z", "2026-11-27T00:15:11Z");
+    const T2: (&str, &str) = ("2026-11-27T00:15:40Z", "2026-11-27T00:15:41Z");
+    const T3: (&str, &str) = ("2026-11-27T00:16:10Z", "2026-11-27T00:16:11Z");
+
+    /// Case 1, the incident: five kills in one container, no slice moved.
+    #[test]
+    fn a_kill_outside_every_slice_is_named_from_the_kernel_record() {
+        let o0 = baseline(&[]);
+        let k = KernelRead::Read(
+            (0..5)
+                .map(|i| {
+                    krec(
+                        DOCKER_A,
+                        "postgres",
+                        us("2026-11-27T00:15:00Z") + i * 1000,
+                        BOOT,
+                    )
+                })
+                .collect(),
+        );
+        let (ev, _) = tick(&o0, &[], Some(34083), T1, Some(&k));
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert_eq!(ev[0].observed_at, "2026-11-27T00:15:00Z");
+        assert_eq!(
+            ev[0].detail,
+            json!({
+                "victim_unit": "docker-aaaa1111.scope",
+                "victim_slice": null,
+                "victim_cgroup": DOCKER_A,
+                "victim_comm": "postgres",
+                "victim_comm_source": "kernel_log",
+                "slices": "read",
+                "count": 5,
+                "attribution": "kernel_oom_record",
+                "oom_kill_total": 34083,
+                "previous_oom_kill_total": 34078,
+            })
+        );
+    }
+
+    /// Case 2: a kill no record names stays a counted, victimless event.
+    #[test]
+    fn a_partly_recorded_residual_keeps_its_remainder() {
+        let o0 = baseline(&[]);
+        let k = KernelRead::Read(vec![krec(
+            DOCKER_A,
+            "postgres",
+            us("2026-11-27T00:15:00Z"),
+            BOOT,
+        )]);
+        let (ev, _) = tick(&o0, &[], Some(34080), T1, Some(&k));
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert_eq!(ev[0].detail["victim_unit"], "docker-aaaa1111.scope");
+        assert_eq!(ev[0].detail["count"], 1);
+        assert_eq!(ev[1].detail["attribution"], "vmstat_delta");
+        assert_eq!(ev[1].detail["count"], 1);
+        assert_eq!(ev[1].detail["kernel_log"], "read");
+    }
+
+    /// Case 3: an unreadable log says so; a log never asked adds no field.
+    #[test]
+    fn an_unreadable_kernel_log_is_said_on_the_residual() {
+        let o0 = baseline(&[]);
+        let (ev, _) = tick(&o0, &[], Some(34079), T1, Some(&KernelRead::Unreadable));
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert_eq!(ev[0].detail["attribution"], "vmstat_delta");
+        assert_eq!(ev[0].detail["kernel_log"], "unreadable");
+        let (ev, _) = tick(&o0, &[], Some(34079), T1, None);
+        assert_eq!(ev[0].detail["attribution"], "vmstat_delta");
+        assert_eq!(ev[0].detail.get("kernel_log"), None);
+    }
+
+    /// Case 4: a record under a watched slice belongs to that slice's arm,
+    /// even when its counter has not moved yet.
+    #[test]
+    fn a_record_inside_a_watched_slice_never_names_the_residual() {
+        let o0 = baseline(&[]);
+        for memcg in [format!("{AGENT}/{SCOPE}"), AGENT.to_string()] {
+            let k = KernelRead::Read(vec![krec(
+                &memcg,
+                "rustc",
+                us("2026-11-27T00:15:00Z"),
+                BOOT,
+            )]);
+            let (ev, _) = tick(&o0, &[], Some(34079), T1, Some(&k));
+            assert_eq!(ev.len(), 1, "{ev:?}");
+            assert_eq!(ev[0].detail["attribution"], "vmstat_delta");
+        }
+    }
+
+    /// Case 5: a record stamped after the vmstat read may be a kill the
+    /// counter has not counted yet. The oldest is used first, whatever order
+    /// they arrive in, and the later one names the next tick's kill.
+    #[test]
+    fn the_oldest_record_is_used_first_and_the_later_one_names_the_next_kill() {
+        let o0 = baseline(&[]);
+        let k = KernelRead::Read(vec![
+            krec(DOCKER_B, "redis", us("2026-11-27T00:15:12Z"), BOOT),
+            krec(DOCKER_A, "postgres", us("2026-11-27T00:15:00Z"), BOOT),
+        ]);
+        let (ev1, o1) = tick(&o0, &[], Some(34079), T1, Some(&k));
+        assert_eq!(ev1.len(), 1, "{ev1:?}");
+        assert_eq!(ev1[0].detail["victim_cgroup"], DOCKER_A);
+        let (ev2, _) = tick(&o1, &[], Some(34080), T2, Some(&k));
+        assert_eq!(ev2.len(), 1, "{ev2:?}");
+        assert_eq!(ev2[0].detail["victim_cgroup"], DOCKER_B);
+    }
+
+    /// Case 6: no residual, no kernel read for one — and a slice's own kill
+    /// does not pull the window back to the vmstat baseline.
+    #[test]
+    fn no_residual_asks_for_no_kernel_read() {
+        let r0 = quiet("2026-11-27T00:14:40Z");
+        // vmstat was read at :38, the slices at :40.
+        let (_, o0) = derive(
+            None,
+            &input(&[], Some(34078), Some(&r0)),
+            t("2026-11-27T00:14:38Z"),
+        );
+        let still = quiet(T1.1);
+        assert_eq!(
+            journal_window(Some(&o0), &input(&[], Some(34078), Some(&still)), &still),
+            None
+        );
+        let moved = read(T1.1, vec![slice("agent-builds.slice", AGENT, 289, &[])]);
+        let w = journal_window(Some(&o0), &input(&[], Some(34079), Some(&moved)), &moved).unwrap();
+        assert_eq!(w.since, t("2026-11-27T00:14:40Z"));
+        // One more kill, outside the slice: now the window starts at :38.
+        let w = journal_window(Some(&o0), &input(&[], Some(34080), Some(&moved)), &moved).unwrap();
+        assert_eq!(w.since, t("2026-11-27T00:14:38Z"));
+        assert!(w.kernel, "{w:?}");
+    }
+
+    /// Case 7: a kill in the root cgroup has no unit, and still says what the
+    /// kernel recorded.
+    #[test]
+    fn a_kill_in_the_root_cgroup_has_a_comm_and_no_unit() {
+        let o0 = baseline(&[]);
+        let k = KernelRead::Read(vec![krec("/", "stress", us("2026-11-27T00:15:00Z"), BOOT)]);
+        let (ev, _) = tick(&o0, &[], Some(34079), T1, Some(&k));
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert_eq!(ev[0].detail["victim_unit"], serde_json::Value::Null);
+        assert_eq!(ev[0].detail["victim_cgroup"], "/");
+        assert_eq!(ev[0].detail["victim_comm"], "stress");
+    }
+
+    /// Case 8: two containers are two events.
+    #[test]
+    fn two_scopes_are_two_events_with_different_ids() {
+        let o0 = baseline(&[]);
+        let at = us("2026-11-27T00:15:00Z");
+        let k = KernelRead::Read(vec![
+            krec(DOCKER_A, "postgres", at, BOOT),
+            krec(DOCKER_B, "postgres", at, BOOT),
+        ]);
+        let (ev, _) = tick(&o0, &[], Some(34080), T1, Some(&k));
+        assert_eq!(ev.len(), 2, "{ev:?}");
+        assert_eq!(ev[0].detail["victim_cgroup"], DOCKER_A);
+        assert_eq!(ev[1].detail["victim_cgroup"], DOCKER_B);
+        assert_ne!(ev[0].client_event_id, ev[1].client_event_id);
+    }
+
+    /// Case 9: a record of another boot names nothing.
+    #[test]
+    fn a_record_from_another_boot_names_nothing() {
+        let o0 = baseline(&[]);
+        let k = KernelRead::Read(vec![krec(
+            DOCKER_A,
+            "postgres",
+            us("2026-11-27T00:15:00Z"),
+            "00000000-0000-0000-0000-000000000001",
+        )]);
+        let (ev, _) = tick(&o0, &[], Some(34079), T1, Some(&k));
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert_eq!(ev[0].detail["attribution"], "vmstat_delta");
+    }
+
+    /// Case 10: `/proc/vmstat` was unreadable for a tick and the kill fell in
+    /// that gap. The window starts at the last SUCCESSFUL read.
+    #[test]
+    fn a_kill_during_an_unreadable_vmstat_tick_is_still_named() {
+        let o0 = baseline(&[]);
+        let (ev1, o1) = tick(&o0, &[], None, T1, None);
+        assert!(ev1.is_empty(), "{ev1:?}");
+        let r2 = quiet(T2.1);
+        let w = journal_window(Some(&o1), &input(&[], Some(34079), Some(&r2)), &r2).unwrap();
+        assert_eq!(w.since, t("2026-11-27T00:14:40Z"));
+        let k = KernelRead::Read(vec![krec(
+            DOCKER_A,
+            "postgres",
+            us("2026-11-27T00:14:50Z"),
+            BOOT,
+        )]);
+        let (ev2, _) = tick(&o1, &[], Some(34079), T2, Some(&k));
+        assert_eq!(ev2.len(), 1, "{ev2:?}");
+        assert_eq!(ev2[0].detail["victim_cgroup"], DOCKER_A);
+    }
+
+    /// Case 11: a watched unit killed between the vmstat read and the unit
+    /// scan is counted by its own event this tick and by vmstat the next; its
+    /// record must not name it a second time. A unit whose counter could not
+    /// be read was never counted, so its record does name the kill.
+    #[test]
+    fn a_watched_unit_already_counted_is_not_named_again() {
+        let before = watched(RUNNER_SERVICE, Some(0));
+        let after = watched(RUNNER_SERVICE, Some(1));
+        let r0 = quiet("2026-11-27T00:14:40Z");
+        let (_, o0) = derive(
+            None,
+            &input(&before, Some(34078), Some(&r0)),
+            t("2026-11-27T00:14:40Z"),
+        );
+        let cgroup = before[0].control_group.clone().unwrap();
+        let k = KernelRead::Read(vec![krec(
+            &cgroup,
+            "qontinui-runner",
+            us(T1.0) + 500_000,
+            BOOT,
+        )]);
+        let (ev1, o1) = tick(&o0, &after, Some(34078), T1, None);
+        assert_eq!(ooms(&ev1).len(), 1, "{ev1:?}");
+        assert_eq!(ev1[0].detail["victim_unit"], "qontinui-runner.service");
+        let (ev2, _) = tick(&o1, &after, Some(34079), T2, Some(&k));
+        let o = ooms(&ev2);
+        assert_eq!(o.len(), 1, "{ev2:?}");
+        assert_eq!(o[0].detail["attribution"], "vmstat_delta");
+
+        let unread = watched(RUNNER_SERVICE, None);
+        let (ev1, o1) = tick(&o0, &unread, Some(34078), T1, None);
+        assert!(ooms(&ev1).is_empty(), "{ev1:?}");
+        let (ev2, _) = tick(&o1, &unread, Some(34079), T2, Some(&k));
+        let o = ooms(&ev2);
+        assert_eq!(o.len(), 1, "{ev2:?}");
+        assert_eq!(o[0].detail["victim_unit"], "qontinui-runner.service");
+        assert_eq!(o[0].detail["attribution"], "kernel_oom_record");
+    }
+
+    /// Case 12: a used record stays used across a tick with no vmstat delta.
+    #[test]
+    fn a_used_record_never_names_a_second_kill() {
+        let o0 = baseline(&[]);
+        // Inside tick 1's lookahead, so still inside tick 3's window.
+        let k = KernelRead::Read(vec![krec(DOCKER_A, "postgres", us(T1.0) + 500_000, BOOT)]);
+        let (ev1, o1) = tick(&o0, &[], Some(34079), T1, Some(&k));
+        assert_eq!(ev1.len(), 1, "{ev1:?}");
+        let (ev2, o2) = tick(&o1, &[], None, T2, None);
+        assert!(ev2.is_empty(), "{ev2:?}");
+        // The list survives a runner restart, like the rest of the state.
+        let o2: ComputerObs = serde_json::from_str(&serde_json::to_string(&o2).unwrap()).unwrap();
+        let (ev3, _) = tick(&o2, &[], Some(34080), T3, Some(&k));
+        assert_eq!(ev3.len(), 1, "{ev3:?}");
+        assert_eq!(ev3[0].detail["attribution"], "vmstat_delta");
+        assert_eq!(ev3[0].detail["kernel_log"], "read");
+    }
+
+    /// A reboot with `/proc/vmstat` unreadable drops what belonged to the old
+    /// boot: the used records, the total and the total's time.
+    #[test]
+    fn a_reboot_drops_the_used_records_and_the_totals_time() {
+        let o0 = baseline(&[]);
+        let k = KernelRead::Read(vec![krec(DOCKER_A, "postgres", us(T1.0) + 500_000, BOOT)]);
+        let (_, o1) = tick(&o0, &[], Some(34079), T1, Some(&k));
+        assert_eq!(o1.residual_records.len(), 1, "{o1:?}");
+        assert_eq!(o1.oom_total_read_at, Some(t(T1.0)));
+        let r2 = quiet(T2.1);
+        let inp = ObsInput {
+            boot_id: Some("11111111-2222-4333-8444-555555555555"),
+            booted_at: Some("2026-11-27T00:15:30Z"),
+            ..input(&[], None, Some(&r2))
+        };
+        let (_, o2) = derive(Some(&o1), &inp, t(T2.0));
+        assert!(o2.residual_records.is_empty(), "{o2:?}");
+        assert_eq!((o2.oom_kill_total, o2.oom_total_read_at), (None, None));
+    }
+
+    /// The total's time is dropped with the total when it may not be carried.
+    #[test]
+    fn a_total_that_is_not_carried_keeps_no_time() {
+        let o0 = baseline(&[]);
+        let r1 = quiet(T1.1);
+        let inp = ObsInput {
+            carry_oom_baseline: false,
+            ..input(&[], None, Some(&r1))
+        };
+        let (_, o1) = derive(Some(&o0), &inp, t(T1.0));
+        assert_eq!((o1.oom_kill_total, o1.oom_total_read_at), (None, None));
+    }
+
+    /// A state file from before `oom_total_read_at`: the window starts at
+    /// `last_seen_at`, and that time survives a failed vmstat read.
+    #[test]
+    fn an_old_state_file_falls_back_to_last_seen_at() {
+        let mut o0 = baseline(&[]);
+        o0.oom_total_read_at = None;
+        let (_, o1) = tick(&o0, &[], None, T1, None);
+        assert_eq!(o1.oom_total_read_at, Some(t("2026-11-27T00:14:40Z")));
+        let r2 = quiet(T2.1);
+        for prev in [&o0, &o1] {
+            let w = journal_window(Some(prev), &input(&[], Some(34079), Some(&r2)), &r2).unwrap();
+            assert_eq!(w.since, t("2026-11-27T00:14:40Z"));
+        }
+    }
+
+    /// Case 13: one kill per tick in the same scope is two events.
+    #[test]
+    fn two_ticks_of_one_scope_get_distinct_ids() {
+        let o0 = baseline(&[]);
+        let rec = |at: &str| krec(DOCKER_A, "postgres", us(at), BOOT);
+        let k1 = KernelRead::Read(vec![rec("2026-11-27T00:15:00Z")]);
+        let (ev1, o1) = tick(&o0, &[], Some(34079), T1, Some(&k1));
+        let k2 = KernelRead::Read(vec![rec("2026-11-27T00:15:30Z")]);
+        let (ev2, _) = tick(&o1, &[], Some(34080), T2, Some(&k2));
+        assert_eq!((ev1.len(), ev2.len()), (1, 1), "{ev1:?} {ev2:?}");
+        assert_eq!(ev1[0].detail["victim_cgroup"], DOCKER_A);
+        assert_eq!(ev2[0].detail["victim_cgroup"], DOCKER_A);
+        assert_ne!(ev1[0].client_event_id, ev2[0].client_event_id);
+    }
+
+    /// End to end: `collect_from` alone. No slice moves, vmstat does, and a
+    /// container's record is in the kernel log.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collect_from_reads_the_kernel_log_for_a_kill_outside_every_slice() {
+        let d = tempfile::tempdir().unwrap();
+        let fake = tempfile::tempdir().unwrap();
+        agent_tree(d.path(), 288, 0);
+        let src = Sources {
+            cgroup_root: d.path().to_path_buf(),
+            euid: Some(1000),
+            journalctl: journal_oom::Journalctl {
+                program: "sh".into(),
+                leading: vec![fake
+                    .path()
+                    .join("journalctl.sh")
+                    .to_string_lossy()
+                    .into_owned()],
+            },
+            deadline: Duration::from_secs(5),
+            lookahead: Duration::from_millis(50),
+        };
+        let r0 = collect_from(None, &input(&[], Some(34078), None), &src).await;
+        let (_, o0) = derive(
+            None,
+            &input(&[], Some(34078), r0.slices.as_ref()),
+            Utc::now(),
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let killed_at = micros(Utc::now());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let script = format!(
+            r#"case "$*" in
+  "--version") echo 'systemd 257 (257.4)'; echo '+PAM +PCRE2 +ZSTD' ;;
+  "-k -b -n 1 "*) echo '{{"_BOOT_ID":"27cd98773ff347f083889880a31d5902"}}' ;;
+  "-k -o json "*) echo '{{"__REALTIME_TIMESTAMP":"{killed_at}","_BOOT_ID":"27cd98773ff347f083889880a31d5902","MESSAGE":"oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),cpuset=docker-aaaa1111.scope,mems_allowed=0,oom_memcg={DOCKER_A},task_memcg={DOCKER_A},task=postgres,pid=4242,uid=70"}}' ;;
+  *) exit 2 ;;
+esac
+"#
+        );
+        std::fs::write(fake.path().join("journalctl.sh"), script).unwrap();
+
+        let base = input(&[], Some(34079), None);
+        let r1 = collect_from(Some(&o0), &base, &src).await;
+        assert!(
+            matches!(r1.kernel, Some(KernelRead::Read(ref k)) if k.len() == 1),
+            "{r1:?}"
+        );
+        assert_eq!(r1.journal, None, "no user-journal read for it");
+        let inp = ObsInput {
+            slices: r1.slices.as_ref(),
+            journal: r1.journal.as_ref(),
+            kernel: r1.kernel.as_ref(),
+            ..base
+        };
+        let (ev, _) = derive(Some(&o0), &inp, Utc::now());
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert_eq!(ev[0].detail["victim_unit"], "docker-aaaa1111.scope");
+        assert_eq!(ev[0].detail["attribution"], "kernel_oom_record");
     }
 }

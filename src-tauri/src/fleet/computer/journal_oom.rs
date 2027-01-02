@@ -1,6 +1,6 @@
 //! Journal reads that NAME the victim of an OOM kill inside a watched slice
 //! (plan `2026-11-27-devops-oom-kills-inside-agent-build-slices-carry-no-victim`,
-//! Layer C).
+//! Layer C) and, from the kernel log alone, of one outside every watched slice.
 //!
 //! The common shape is a build whose scope the kill ended: by the next tick
 //! the scope is gone, so no cgroup counter can name it. The user manager logs
@@ -31,6 +31,9 @@
 //! Readability is probed (`journalctl -k -b -n 1` returning an entry), never
 //! assumed from an exit code. Nothing here widens host privilege: on a box
 //! with `dmesg_restrict` and no journal group the arm reads `unreadable`.
+//! The same read names a kill OUTSIDE every watched slice (a container, a
+//! login session): vmstat counted it, no slice counter did, and the record is
+//! the only evidence of its cgroup (`slice_oom::place_residual`).
 //!
 //! ## Readability is probed, on both arms
 //!
@@ -41,9 +44,10 @@
 //!
 //! ## Bounded and quiet
 //!
-//! The forks run only on a tick where a watched slice has a kill to place,
-//! forked as `access.rs` forks `tailscale` (no window, killed on drop), and
-//! all of them run CONCURRENTLY under one overall deadline ([`READ_TIMEOUT`]),
+//! The forks run only on a tick with a kill to place, in a watched slice or
+//! (the kernel log alone) outside them all, forked as `access.rs` forks
+//! `tailscale` (no window, killed on drop), and all of them run
+//! CONCURRENTLY under one overall deadline ([`READ_TIMEOUT`]),
 //! so a tick waits at most that long for every journal read together. A
 //! missing binary, a non-zero exit, a timeout and unparseable output are all
 //! `unreadable`, and the tick goes on. The binary is a [`Journalctl`] value,

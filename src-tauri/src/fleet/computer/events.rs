@@ -63,6 +63,12 @@ pub(crate) struct UnitObs {
     /// in a state file written before it existed.
     #[serde(default)]
     pub(crate) control_group: Option<String>,
+    /// Up to when this unit's OOM kills are already counted by its own event:
+    /// the slice read's time (taken after the unit scan) on the last tick
+    /// that event was derived. A kernel record in the unit's cgroup stamped at
+    /// or before it is that kill, even when vmstat counts it a tick later.
+    #[serde(default)]
+    pub(crate) oom_counted_until: Option<DateTime<Utc>>,
 }
 
 /// The last observation of one computer.
@@ -86,6 +92,16 @@ pub(crate) struct ComputerObs {
     /// it existed, which loads as "no baseline yet".
     #[serde(default)]
     pub(crate) slices: BTreeMap<String, slice_oom::SliceObs>,
+    /// When `oom_kill_total` was read (just before, so never too late).
+    /// `last_seen_at` is not that time: it advances on a tick whose
+    /// `/proc/vmstat` read failed, while the total is carried. Read it through
+    /// [`vmstat_baseline_at`].
+    #[serde(default)]
+    pub(crate) oom_total_read_at: Option<DateTime<Utc>>,
+    /// The kernel records that already named a kill outside every watched
+    /// slice and that the next tick's window can still return.
+    #[serde(default)]
+    pub(crate) residual_records: Vec<slice_oom::ResidualRecord>,
 }
 
 /// How far two `booted_at` readings may disagree and still be the same boot.
@@ -231,6 +247,14 @@ pub(crate) fn vmstat_window(
     baseline.zip(input.oom_kill_total)
 }
 
+/// When the vmstat baseline of [`vmstat_window`] was read: where the kernel
+/// log can first hold a kill the delta counts. A state file written before
+/// `oom_total_read_at` existed falls back to `last_seen_at`. PURE.
+pub(crate) fn vmstat_baseline_at(prev: &ComputerObs) -> Option<DateTime<Utc>> {
+    prev.oom_total_read_at
+        .or_else(|| prev.last_seen_at.as_deref().and_then(parse_ts))
+}
+
 /// A watched unit's OOM kill on this transition: `(count, attribution)`. A
 /// cgroup `memory.events` delta while the cgroup lives, else the unit's own
 /// `Result=oom-kill` on this transition (with `OOMPolicy=stop` the cgroup is
@@ -360,6 +384,7 @@ pub(crate) fn derive(
                         cgroup_oom_kill: w.cgroup_oom_kill,
                         failed_open: cur_state == Some("failed"),
                         control_group: w.control_group.clone(),
+                        oom_counted_until: None,
                     },
                 );
                 continue;
@@ -369,8 +394,10 @@ pub(crate) fn derive(
             let changed =
                 p.state_changed_at != r.state_changed_at || p.active_state != r.active_state;
             let control_group = w.control_group.clone().or_else(|| p.control_group.clone());
+            let mut oom_counted_until = p.oom_counted_until;
 
             if let Some((count, how)) = unit_oom_victim(p, w, rebooted) {
+                oom_counted_until = input.slices.map(|s| s.read_at).or(oom_counted_until);
                 let (at, key) = if how == "unit_result" {
                     (transition_at.clone(), transition_at.clone())
                 } else {
@@ -478,6 +505,7 @@ pub(crate) fn derive(
                     cgroup_oom_kill: w.cgroup_oom_kill,
                     failed_open,
                     control_group,
+                    oom_counted_until,
                 },
             );
         }
@@ -519,42 +547,83 @@ pub(crate) fn derive(
     events.extend(sliced.events);
 
     // ---- machine-wide OOM kills nothing above accounts for ---------------
+    // Named from the kernel's own record where it has one, else counted
+    // without a victim.
+    let mut residual_records = if rebooted {
+        Vec::new()
+    } else {
+        prev.residual_records.clone()
+    };
     if let Some((a, b)) = v_window {
-        if b > a {
-            let unattributed = (b - a).saturating_sub(attributed);
-            if unattributed > 0 {
-                let how = if rebooted {
-                    "vmstat_since_boot"
-                } else {
-                    "vmstat_delta"
-                };
-                events.push(ComputerEvent {
-                    client_event_id: event_id("oom_kill", &[boot, "", &b.to_string()]),
-                    kind: "oom_kill".into(),
-                    observed_at: now_s.clone(),
-                    detail: json!({
-                        "victim_unit": null,
-                        "victim_slice": null,
-                        "slices": sliced.status,
-                        "count": unattributed,
-                        "attribution": how,
-                        "oom_kill_total": b,
-                        "previous_oom_kill_total": a,
-                    }),
+        let residual = b.saturating_sub(a).saturating_sub(attributed);
+        let placed = slice_oom::place_residual(&slice_oom::ResidualInput {
+            kernel: input.kernel,
+            read: input.slices,
+            since: vmstat_baseline_at(prev),
+            boot,
+            // Last tick's units too: a counted unit may be gone by now.
+            units: prev.units.values().chain(units.values()).collect(),
+            used: &residual_records,
+            need: residual,
+        });
+        events.extend(slice_oom::residual_events(
+            &placed,
+            boot,
+            &now_s,
+            sliced.status,
+            (a, b),
+        ));
+        let unnamed = residual.saturating_sub(placed.len() as u64);
+        if unnamed > 0 {
+            let how = if rebooted {
+                "vmstat_since_boot"
+            } else {
+                "vmstat_delta"
+            };
+            let mut detail = json!({
+                "victim_unit": null,
+                "victim_slice": null,
+                "slices": sliced.status,
+                "count": unnamed,
+                "attribution": how,
+                "oom_kill_total": b,
+                "previous_oom_kill_total": a,
+            });
+            // Absent = the kernel log was not asked. `read` = it held no
+            // unclaimed record for these kills, not that the kernel logged
+            // nothing (reports are rate-limited, and a group kill writes one
+            // line for several kills).
+            if let Some(k) = input.kernel {
+                detail["kernel_log"] = json!(match k {
+                    super::journal_oom::KernelRead::Read(_) => "read",
+                    super::journal_oom::KernelRead::Unreadable => "unreadable",
                 });
             }
+            events.push(ComputerEvent {
+                client_event_id: event_id("oom_kill", &[boot, "", &b.to_string()]),
+                kind: "oom_kill".into(),
+                observed_at: now_s.clone(),
+                detail,
+            });
         }
+        residual_records.extend(placed.iter().map(slice_oom::ResidualRecord::from));
+        // The next window starts at this tick's `now`: an older record cannot
+        // come back.
+        residual_records.retain(|r| r.realtime_usec >= slice_oom::micros(now));
     }
 
+    // The total and the time it was read move together.
+    let (oom_kill_total, oom_total_read_at) = match input.oom_kill_total {
+        Some(v) => (Some(v), Some(now)),
+        None if rebooted || !input.carry_oom_baseline => (None, None),
+        None => (
+            prev.oom_kill_total,
+            prev.oom_kill_total.and(vmstat_baseline_at(prev)),
+        ),
+    };
     let next = ComputerObs {
         boot_id: input.boot_id.map(str::to_string).or(prev.boot_id.clone()),
-        oom_kill_total: input
-            .oom_kill_total
-            .or(if rebooted || !input.carry_oom_baseline {
-                None
-            } else {
-                prev.oom_kill_total
-            }),
+        oom_kill_total,
         units,
         booted_at: input
             .booted_at
@@ -563,6 +632,8 @@ pub(crate) fn derive(
         last_seen_at: Some(now_s),
         kind: prev.kind.clone(),
         slices: sliced.next,
+        oom_total_read_at,
+        residual_records,
     };
     (events, next)
 }
