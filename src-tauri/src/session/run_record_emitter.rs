@@ -2348,8 +2348,9 @@ pub(crate) mod tests {
     }
 
     /// The poll brings every open session here every 45 s. Only a row that is
-    /// due may cost a load of the settings and the terminal map's lock, with
-    /// consent as without it.
+    /// due may cost a load of the settings and the terminal map's lock. Without
+    /// consent the row stays due, and a refusal holds for a minute: every second
+    /// tick asks, and none looks the terminal up.
     #[test]
     fn a_liveness_tick_that_is_not_due_asks_nobody() {
         use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -2380,6 +2381,7 @@ pub(crate) mod tests {
                 em.liveness_at(&r, t0 + n * 45_000);
             };
             let sent = usize::from(consent);
+            let (asked_by_39, asked_by_40) = if consent { (1, 2) } else { (20, 21) };
             let now = || {
                 let queued = outbox.pending().unwrap().len();
                 (asked.load(Relaxed), looked_up.load(Relaxed), queued)
@@ -2388,9 +2390,13 @@ pub(crate) mod tests {
             tick(0);
             assert_eq!(now(), (1, sent, sent));
             (1..40).for_each(&mut tick);
-            assert_eq!(now(), (1, sent, sent), "39 ticks in the half hour after it");
+            assert_eq!(
+                now(),
+                (asked_by_39, sent, sent),
+                "39 ticks in the half hour after it"
+            );
             tick(40);
-            assert_eq!(now(), (2, 2 * sent, 2 * sent), "due again");
+            assert_eq!(now(), (asked_by_40, 2 * sent, 2 * sent), "due again");
         }
     }
 
