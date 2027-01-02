@@ -116,7 +116,10 @@ pid_is_this_run() {
   local pid="$1"
   if [[ "$IS_WINDOWS" == "1" ]]; then
     [[ "$WIN_PIDS_OK" == "1" ]] || return 0
-    printf '%s\n' "$WIN_PIDS" | grep -qx -- "$pid"
+    # Compared in bash. Under pipefail `printf | grep -q` can read a live pid as
+    # dead: grep stops at the match, and printf fails on the closed pipe. A
+    # here-string of 64 KB can hang Git Bash.
+    [[ $'\n'"$WIN_PIDS"$'\n' == *$'\n'"$pid"$'\n'* ]]
     return
   fi
   # The writer is this hook's parent; see DETECTION above.

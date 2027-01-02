@@ -135,7 +135,9 @@ else
         bad "real tree: wrapper rc=$wrap_rc vs direct rc=$direct_rc, output differs"
     fi
     roots_out="$(QONTINUI_HOOK_REPO_ROOT="$REPO_ROOT" bash "$WRAPPER" --list-roots 2>&1)"
-    if printf '%s\n' "$roots_out" | grep -q '^  src-tauri/src$'; then
+    # Not `grep -q`: it stops at the match, and under pipefail a printf that is
+    # still writing then turns the match into a failure.
+    if printf '%s\n' "$roots_out" | grep '^  src-tauri/src$' >/dev/null; then
         ok "--list-roots passed through and reports src-tauri/src in scope"
     else
         bad "--list-roots did not report src-tauri/src"

@@ -154,6 +154,40 @@ else
         0 "$GUARD_RC" "$GUARD_OUT"
 fi
 
+# The Windows arm, on every platform: `uname` and `ps` are shims, and the writer
+# is the first live process in the list.
+#   30000 processes: 200 KB of the list follow the match. A lookup that pipes
+#     the list into `grep -q` then loses it every time; with a short list it
+#     does so only now and then.
+#   9370 processes: 65,589 characters, a size at which a here-string hangs Git
+#     Bash for good. The time limit makes that a failed case.
+# Process 7 is not in the list, but a part of every pid in it.
+new_repo
+printf 'fn b() { 4 }\n' > "$WORK/src-tauri/b.rs"
+WIN_BIN="$(dirname "$WORK")/win-bin"
+mkdir -p "$WIN_BIN"
+printf '#!/usr/bin/env bash\necho MINGW64_NT-10.0\n' > "$WIN_BIN/uname"
+cat > "$WIN_BIN/ps" <<'SHIM'
+#!/usr/bin/env bash
+awk -v rows="$WIN_ROWS" 'BEGIN {
+    print "      PID    PPID    PGID     WINPID   TTY         UID    STIME COMMAND"
+    for (i = 1; i <= rows; i++)
+        printf "%9d %7d %7d %10d  ?  197609 00:00:00 x\n", i, 1, 1, 700000 + i
+}'
+SHIM
+chmod +x "$WIN_BIN/uname" "$WIN_BIN/ps"
+fake_stash "$(date +%s)" 700001
+# A stock Mac has no `timeout`, and Windows has another program of that name.
+LIMIT=()
+timeout -k 1 5 true >/dev/null 2>&1 && LIMIT=(timeout -k 5 60)
+for rows in 30000 9370; do
+    run_guard ${LIMIT[@]+"${LIMIT[@]}"} env PRE_COMMIT=1 WIN_ROWS="$rows" PATH="$WIN_BIN:$PATH"
+    check "Windows: the writer is the first of $rows live processes -> refused" 1 "$GUARD_RC" "$GUARD_OUT"
+done
+mv "$PATCH" "${PATCH%-*}-7"
+run_guard env PRE_COMMIT=1 WIN_ROWS=30000 PATH="$WIN_BIN:$PATH"
+check "Windows: the writer is none of them -> exit 0" 0 "$GUARD_RC" "$GUARD_OUT"
+
 new_repo
 run_guard env PRE_COMMIT=1
 check "clean tree, empty store -> exit 0" 0 "$GUARD_RC" "$GUARD_OUT"
@@ -212,7 +246,7 @@ CFG
         "$PY" -m pre_commit run --hook-stage pre-push \
         --from-ref "$BASE_SHA" --to-ref "$TO_SHA" 2>&1)"
     FW_RC=$?
-    if printf '%s' "$FW_OUT" | grep -q 'Stashing unstaged files'; then
+    if [[ "$FW_OUT" == *'Stashing unstaged files'* ]]; then
         ok "the framework stashed (precondition: this is the defect's shape)"
     else
         bad "the framework stashed (precondition: this is the defect's shape)" "$FW_OUT"
