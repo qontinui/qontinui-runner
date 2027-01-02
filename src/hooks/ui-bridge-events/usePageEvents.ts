@@ -33,6 +33,7 @@ import {
   runClickByTextRequest,
   runClickBySelectorRequest,
   runFindByTextRequest,
+  scrollAndClickAt,
   scrubbedTextContent,
 } from "./textActionRequests";
 import { isContentRedacted } from "@qontinui/ui-bridge";
@@ -411,7 +412,7 @@ export function usePageEvents(context: Pick<UIBridgeEventContext, "bridgeRef" | 
               const targetIdx = typeof selectorIndex === "number" ? selectorIndex : 0;
               const target = elements[targetIdx] as HTMLElement | undefined;
               if (target) {
-                target.click();
+                scrollAndClickAt()(target);
               }
             }
 

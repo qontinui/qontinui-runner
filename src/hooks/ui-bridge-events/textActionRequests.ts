@@ -41,14 +41,15 @@ function tagName(tag: string | undefined): string | undefined {
 export type ClickPosition = { x: number; y: number };
 
 /**
- * The clicker both click requests hand the primitives: scroll the target into
+ * The clicker of every relay click request, `query_selector`'s included: scroll the target into
  * view, then send the SDK's shared primary-click sequence (pointer + mouse
  * events, focus, `click`) at `position`. `primaryClickSyncAt` does not scroll,
  * so the scroll stays here, before the click reads the target's box. A native
  * `el.click()` fired no pointer events and carried no point, so a canvas or
- * pointer-driven handler never saw the click.
+ * pointer-driven handler never saw the click. It also ran outside the SDK's
+ * dispatch scope, which is what marks a click as not a person's.
  */
-function scrollAndClickAt(position: ClickPosition | undefined): (el: HTMLElement) => void {
+export function scrollAndClickAt(position?: ClickPosition): (el: HTMLElement) => void {
   return (el) => {
     el.scrollIntoView({ block: "center" });
     primaryClickSyncAt(el, position);
@@ -62,11 +63,18 @@ function scrollAndClickAt(position: ClickPosition | undefined): (el: HTMLElement
  */
 function parsePosition(
   position: unknown,
-): { ok: true; value: ClickPosition | undefined } | { ok: false; outcome: TextActionOutcome<never> } {
+):
+  | { ok: true; value: ClickPosition | undefined }
+  | { ok: false; outcome: TextActionOutcome<never> } {
   if (position === undefined || position === null) return { ok: true, value: undefined };
   if (typeof position === "object" && !Array.isArray(position)) {
     const { x, y } = position as { x?: unknown; y?: unknown };
-    if (typeof x === "number" && Number.isFinite(x) && typeof y === "number" && Number.isFinite(y)) {
+    if (
+      typeof x === "number" &&
+      Number.isFinite(x) &&
+      typeof y === "number" &&
+      Number.isFinite(y)
+    ) {
       return { ok: true, value: { x, y } };
     }
   }

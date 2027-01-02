@@ -88,15 +88,21 @@ function sdkDispatching(): boolean {
  * Whether a watched event was a person's, a click our own handler makes out of
  * one included: a menu turns Enter, Space and a released drag into
  * `element.click()` while it handles the key or pointer event, and that click
- * is untrusted. An event is such a click while the person's event is still
- * being dispatched, which ends before any other task can run.
+ * is untrusted. A click is such a one while the person's event is still being
+ * dispatched, which ends before any other task can run. Only a click: script
+ * that a microtask runs in that time can send keys too, and no menu does.
  */
 function madeByPerson(event: Event): boolean {
   if (personMade(event.isTrusted)) {
     personEvent = event;
     return true;
   }
-  return !sdkDispatching() && personEvent !== null && personEvent.eventPhase !== 0 /* Event.NONE */;
+  return (
+    event.type === "click" &&
+    !sdkDispatching() &&
+    personEvent !== null &&
+    personEvent.eventPhase !== 0 /* Event.NONE */
+  );
 }
 
 /** Record one gesture. Exported so tests can record a trusted one. */
