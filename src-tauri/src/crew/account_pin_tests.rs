@@ -20,6 +20,8 @@ fn fn_body<'a>(src: &'a str, signature: &str) -> &'a str {
 /// Which arms launch their child under the frame's pin: (terminal, headless).
 /// Each needs both halves: the dispatch hands the arm the resolved pin, and the
 /// arm resolves its child's account from it.
+/// A needle that is itself a spawn or allocating call is spelled in pieces, so
+/// the source scans of those calls do not read this file as a call site.
 fn arms_honouring_the_pin(src: &str) -> (bool, bool) {
     let squeeze = |s: &str| s.split_whitespace().collect::<String>();
     let dispatch = squeeze(fn_body(src, "async fn run_gate_continuation_inner("));
@@ -39,7 +41,10 @@ fn arms_honouring_the_pin(src: &str) -> (bool, bool) {
             && terminal.contains("}=resolve_account_for_spawn(account_pin).await;"),
         resolves
             && call("run_continuation_headless(").contains(",account_pin.as_ref(),")
-            && headless.contains("spawn_claude_child(workdir,initial_prompt,account_pin,"),
+            && headless.contains(concat!(
+                "spawn_claude_child",
+                "(workdir,initial_prompt,account_pin,"
+            )),
     )
 }
 
@@ -230,7 +235,7 @@ async fn not_in_roster_reports_typed_outcome() {
         at("crew::account_pin::resolve_frame_pin("),
         at("match claim_if_spawn_ready("),
         at("return Err(refuse_account_pin("),
-        at("match acquire_continuation_workdir("),
+        at(concat!("match acquire_continuation_workdir", "(")),
         at("run_continuation_terminal("),
         at("run_continuation_headless("),
     ];
