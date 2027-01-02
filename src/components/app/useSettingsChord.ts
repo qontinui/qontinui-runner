@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { GLOBAL_CHORDS, matchesChord } from "@/lib/globalChords";
 import { isSettingsTabId } from "@/components/settings/settings-tabs";
-import type { TabChangeSource } from "@/components/navigation";
+import { gestureSource, type TabChangeSource } from "@/components/navigation";
 import type { MainTabId } from "./tab-types";
 
 interface UseSettingsChordParams {
@@ -31,7 +31,7 @@ export function useSettingsChord({ activeTab, onTabChange, enabled }: UseSetting
       e.stopPropagation();
       // A held key repeats; toggling on each repeat would flash both pages.
       if (e.repeat) return;
-      onTabChange(isSettingsTabId(activeTab) ? returnTabRef.current : "settings", "operator");
+      onTabChange(isSettingsTabId(activeTab) ? returnTabRef.current : "settings", gestureSource());
     };
     // Capture, so the chord is taken before the focused terminal sees the key.
     window.addEventListener("keydown", onKeyDown, { capture: true });

@@ -20,17 +20,12 @@ import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS } from "@/components/ui/menuStyles"
 import { useFeatureDisclosure } from "@/contexts/FeatureDisclosureContext";
 import { useProductMode, type ProductMode } from "@/contexts/ProductModeContext";
 import { NavIcon } from "./NavIcon";
+import { gestureSource, type TabChangeSource } from "./tabChangeSource";
 import { activeMoreItem, buildMoreGroups, type MoreGroup, type MoreItem } from "./navModel";
 
 const BUTTON_CLASS =
   "flex shrink-0 items-center gap-1.5 px-2.5 py-1 rounded-md text-sm font-medium whitespace-nowrap " +
   "transition-colors outline-hidden focus-visible:ring-2 focus-visible:ring-primary";
-
-/**
- * Who changed the tab: the operator at the screen, or an agent through a
- * registered UI Bridge action. Only the first may move the keyboard focus.
- */
-export type TabChangeSource = "operator" | "automation";
 
 type SelectHandler = (source: TabChangeSource) => void;
 
@@ -103,7 +98,7 @@ function SwitchButton({
       data-ui-bridge-persist="true"
       aria-current={isCurrent ? "page" : undefined}
       title={description}
-      onClick={() => onSelect("operator")}
+      onClick={() => onSelect(gestureSource())}
       className={`${BUTTON_CLASS} ${stateClass(isCurrent)}`}
     >
       <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
@@ -148,7 +143,7 @@ function MoreMenuItem({
       data-ui-bridge-id={`nav:${item.id}`}
       aria-current={isCurrent ? "page" : undefined}
       title={item.description}
-      onSelect={() => onSelect("operator")}
+      onSelect={() => onSelect(gestureSource())}
       className={`${MENU_ITEM_CLASS} ${item.parentId ? "pl-9" : ""} ${isCurrent ? "text-primary" : "text-foreground"}`}
     >
       <NavIcon name={item.icon} />

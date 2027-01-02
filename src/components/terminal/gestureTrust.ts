@@ -30,6 +30,7 @@
  */
 const GESTURES = [
   "pointerdown",
+  "pointerup",
   "mousedown",
   "mouseup",
   "click",
@@ -61,6 +62,8 @@ export const GESTURE_FRESH_MS = 10_000;
 /** What a gesture says about the write that follows it. */
 export type GestureVerdict = "person" | "script" | "none";
 
+/** The last event a person made, to ask whether it is still being handled. */
+let personEvent: Event | null = null;
 let last: { trusted: boolean; at: number } | null = null;
 let watching = false;
 
@@ -72,10 +75,28 @@ let watching = false;
  * that count, which is held only for one synchronous call.
  */
 export function personMade(isTrusted: boolean): boolean {
+  return isTrusted && !sdkDispatching();
+}
+
+function sdkDispatching(): boolean {
   const sdk = (globalThis as { __UI_BRIDGE_SDK_DISPATCH__?: { depth?: unknown } })
     .__UI_BRIDGE_SDK_DISPATCH__;
-  const dispatching = typeof sdk?.depth === "number" && sdk.depth > 0;
-  return isTrusted && !dispatching;
+  return typeof sdk?.depth === "number" && sdk.depth > 0;
+}
+
+/**
+ * Whether a watched event was a person's, a click our own handler makes out of
+ * one included: a menu turns Enter, Space and a released drag into
+ * `element.click()` while it handles the key or pointer event, and that click
+ * is untrusted. An event is such a click while the person's event is still
+ * being dispatched, which ends before any other task can run.
+ */
+function madeByPerson(event: Event): boolean {
+  if (personMade(event.isTrusted)) {
+    personEvent = event;
+    return true;
+  }
+  return !sdkDispatching() && personEvent !== null && personEvent.eventPhase !== 0 /* Event.NONE */;
 }
 
 /** Record one gesture. Exported so tests can record a trusted one. */
@@ -98,20 +119,17 @@ export function watchGestures(target: EventTarget): void {
   if (watching) return;
   watching = true;
   for (const type of GESTURES) {
-    target.addEventListener(
-      type,
-      (event) => noteGesture(personMade(event.isTrusted), performance.now()),
-      {
-        capture: true,
-        passive: true,
-      },
-    );
+    target.addEventListener(type, (event) => noteGesture(madeByPerson(event), performance.now()), {
+      capture: true,
+      passive: true,
+    });
   }
 }
 
 /** Forget every gesture and stop counting as watching (tests only). */
 export function resetGesturesForTest(): void {
   last = null;
+  personEvent = null;
   watching = false;
 }
 

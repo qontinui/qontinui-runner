@@ -25,6 +25,7 @@ vi.mock("@qontinui/ui-bridge", async (original) => ({
   },
 }));
 
+import { personClick, personKey } from "@/lib/__test-helpers__/person-event";
 import type { SavedProject } from "@/hooks/useSavedProjects";
 import { getActiveProjectHint } from "./activeProject";
 import { PROJECT_LIST_COMPONENT_ID, ProjectListMenu } from "./ProjectListMenu";
@@ -75,11 +76,11 @@ async function flush() {
   }
 }
 async function press(key: string, el: Element = document.activeElement!) {
-  act(() => void el.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })));
+  act(() => void personKey(el, key));
   await flush();
 }
 async function click(el: HTMLElement) {
-  act(() => el.click());
+  act(() => personClick(el));
   await flush();
 }
 async function openMenu() {
@@ -197,6 +198,14 @@ describe("what the list says", () => {
 });
 
 describe("opening a project", () => {
+  it("by an agent's click asks for no keyboard focus", async () => {
+    await mount();
+    await openMenu();
+    act(() => byId("terminal.project-open-p-shop")!.click());
+    await flush();
+    expect(onShowTerminal.mock.calls).toEqual([["automation"]]);
+  });
+
   it("activates the stored record and shows the Terminal", async () => {
     await mount();
     await openMenu();

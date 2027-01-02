@@ -85,7 +85,7 @@ import { resolveAuthGate } from "./lib/authGate";
 import { setAuthOverlay, useAuthOverlay } from "./lib/authOverlayStore";
 import { resolveAuthGatePresentation } from "./lib/authGatePresentation";
 import { LogSourcePicker } from "./components/LogSourcePicker";
-import type { TabChangeSource } from "./components/navigation";
+import { gestureSource, type TabChangeSource } from "./components/navigation";
 import { TerminalPage } from "./components/terminal";
 import { ProjectListMenu } from "./components/terminal/ProjectListMenu";
 import { TerminalPageTabBar } from "./components/terminal/TerminalPageTabBar";
@@ -338,7 +338,10 @@ function AppContent() {
     },
     [focusOpenedProject, setActiveTab],
   );
-  const handleProjectOpened = useCallback(() => showOpenedProject("operator"), [showOpenedProject]);
+  const handleProjectOpened = useCallback(
+    () => showOpenedProject(gestureSource()),
+    [showOpenedProject],
+  );
   const { popOutPage } = useTerminalWindowActions();
   const [showReorganize, setShowReorganize] = useState(false);
 

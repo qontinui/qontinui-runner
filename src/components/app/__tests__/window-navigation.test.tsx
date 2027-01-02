@@ -28,6 +28,7 @@ vi.mock("@/hooks", () => ({
 // The doctor badge polls the backend; it is not what these tests are about.
 vi.mock("@/components/doctor", () => ({ DoctorHealthBadge: () => null }));
 
+import { personClick, personKey } from "@/lib/__test-helpers__/person-event";
 import { AdvisorySlot } from "@/components/terminal/AdvisoryStack";
 import {
   requestTerminalFocus,
@@ -112,14 +113,10 @@ async function openWindow(search: string, stored: string | null, state: ShellSta
 
 /** Press Ctrl+, on `target`; returns the event, to ask whether it was taken. */
 function pressSettingsChord(target: EventTarget = document.body, init: KeyboardEventInit = {}) {
-  const e = new KeyboardEvent("keydown", {
-    key: ",",
-    ctrlKey: true,
-    bubbles: true,
-    cancelable: true,
-    ...init,
+  let e!: KeyboardEvent;
+  act(() => {
+    e = personKey(target, ",", { ctrlKey: true, ...init });
   });
-  act(() => void target.dispatchEvent(e));
   return e;
 }
 
@@ -224,9 +221,9 @@ describe("a window bound to no page", () => {
   it("shows the switch in a pop-out opened without a page", async () => {
     await openWindow("?view=terminal&window=w2", "help");
     expect(nav.activeTab).toBe("terminal");
-    act(() => switchButton("settings")!.click());
+    act(() => personClick(switchButton("settings")!));
     expect(nav.activeTab).toBe("settings");
-    act(() => switchButton("terminal")!.click());
+    act(() => personClick(switchButton("terminal")!));
     expect(nav.activeTab).toBe("terminal");
   });
 });
@@ -287,11 +284,11 @@ describe("coming back to the Terminal", () => {
 
     act(() => {
       switchButton("settings")!.focus();
-      switchButton("settings")!.click();
+      personClick(switchButton("settings")!);
     });
     act(() => {
       switchButton("terminal")!.focus();
-      switchButton("terminal")!.click();
+      personClick(switchButton("terminal")!);
     });
     expect(document.activeElement).toBe(pane(2));
   });
@@ -309,13 +306,21 @@ describe("coming back to the Terminal", () => {
     expect(document.activeElement).toBe(pane(1));
   });
 
-  it.each(["setActiveTab", "activate-tab event"])(
+  it.each(["setActiveTab", "activate-tab event", "script click", "script key"])(
     "leaves the keyboard alone when no operator switched (%s)",
     async (door) => {
       await openWindow("", "terminal");
       pane(2).focus();
       pressSettingsChord();
       if (door === "setActiveTab") act(() => nav.setActiveTab("terminal"));
+      else if (door === "script click") act(() => switchButton("terminal")!.click());
+      else if (door === "script key")
+        act(
+          () =>
+            void document.body.dispatchEvent(
+              new KeyboardEvent("keydown", { key: ",", ctrlKey: true, bubbles: true }),
+            ),
+        );
       else
         act(() =>
           tauri

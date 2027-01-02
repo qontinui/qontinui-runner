@@ -16,7 +16,7 @@ import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS } from "@/components/ui/menuStyles"
 import { readSavedProjects, useSavedProjects, type SavedProject } from "@/hooks/useSavedProjects";
 import { guardedHandler } from "@/lib/ui-bridge/guardedHandler";
 import { describeThrown } from "@/lib/utils";
-import type { TabChangeSource } from "@/components/navigation";
+import { gestureSource, type TabChangeSource } from "@/components/navigation";
 import { activateSavedProject } from "./activeProject";
 import { addProjectFolder, folderName } from "./addProjectFolder";
 import { textArg } from "./commands";
@@ -82,15 +82,16 @@ export function ProjectListMenu({ onShowTerminal }: ProjectListMenuProps) {
    * bound to a page, in another window, since the list was read.
    */
   const openRow = async ({ id, name }: SavedProject) => {
+    const source = gestureSource();
     try {
       const project = (await readSavedProjects()).find((p) => p.id === id);
-      if (project) return openProject(project, "operator");
+      if (project) return openProject(project, source);
       setNote({ text: `“${name}” is no longer in the list.`, failed: true });
     } catch (err) {
       const why = describeThrown(err, "unknown error");
       setNote({ text: `“${name}” could not be opened: ${why}`, failed: true });
     }
-    arrowRef.current?.focus();
+    if (source === "operator") arrowRef.current?.focus();
   };
 
   const addFolder = async (path: string, source: TabChangeSource) => {
@@ -113,6 +114,7 @@ export function ProjectListMenu({ onShowTerminal }: ProjectListMenuProps) {
     }
     if (!path) return;
     try {
+      // Whoever opened the picker, a person chose the folder in it.
       await addFolder(path, "operator");
     } catch (err) {
       const why = describeThrown(err, "unknown error");

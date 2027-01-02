@@ -21,6 +21,7 @@ vi.mock("@qontinui/navigation", async (importOriginal) => ({
   },
 }));
 
+import { personClick, personDispatch, personKey } from "@/lib/__test-helpers__/person-event";
 import { TAB_LIST, type MainTabId } from "@/components/app/tab-types";
 import { isSettingsTabId } from "@/components/settings/settings-tabs";
 import { buildMoreGroups } from "./navModel";
@@ -111,11 +112,27 @@ describe("the two buttons", () => {
     render({ activeTab: "projects" });
     expect(byId("nav:terminal")!.textContent).toBe("Terminal");
     expect(byId("nav:settings")!.textContent).toBe("Settings");
-    act(() => byId("nav:terminal")!.click());
-    act(() => byId("nav:settings")!.click());
+    act(() => personClick(byId("nav:terminal")!));
+    act(() => personClick(byId("nav:settings")!));
     expect(onTabChange.mock.calls).toEqual([
       ["terminal", "operator"],
       ["settings", "operator"],
+    ]);
+  });
+
+  it.each(["mouse", "touch", "Enter", " "] as const)("know the operator by %s", (by) => {
+    render({ activeTab: "projects" });
+    act(() => personClick(byId("nav:terminal")!, by));
+    expect(onTabChange.mock.calls).toEqual([["terminal", "operator"]]);
+  });
+
+  it("take a click script makes for automation, also right after a person's", () => {
+    render({ activeTab: "projects" });
+    act(() => personClick(byId("nav:settings")!));
+    act(() => byId("nav:terminal")!.click());
+    expect(onTabChange.mock.calls).toEqual([
+      ["settings", "operator"],
+      ["terminal", "automation"],
     ]);
   });
 
@@ -209,7 +226,7 @@ describe("the More button", () => {
     render({ moreGroups: DEFAULT_GROUPS });
     openMore();
     act(() => byId("nav:help")!.click());
-    expect(onTabChange.mock.calls).toEqual([["help", "operator"]]);
+    expect(onTabChange.mock.calls).toEqual([["help", "automation"]]);
     expect(document.querySelector('[role="menu"]')).toBeNull();
   });
 
@@ -231,6 +248,46 @@ describe("the More button", () => {
   it("stays for the mode switch when the mode lists no page", () => {
     render({ canSwitchMode: true });
     expect(more()).not.toBeNull();
+  });
+});
+
+describe("who picked a page in More", () => {
+  const help = () => byId("nav:help")!;
+  beforeEach(() => {
+    render({ moreGroups: DEFAULT_GROUPS });
+    openMore();
+  });
+
+  // Radix answers the key, and a drag released on the item, with `click()`.
+  it.each(["Enter", " "])("a person with the key %j", (key) => {
+    act(() => void personKey(help(), key));
+    expect(onTabChange.mock.calls).toEqual([["help", "operator"]]);
+  });
+  it("a person releasing a drag on it", () => {
+    act(() => personDispatch(help(), new MouseEvent("pointerup", { bubbles: true })));
+    expect(onTabChange.mock.calls).toEqual([["help", "operator"]]);
+  });
+  it("a person clicking it", () => {
+    act(() => personClick(help()));
+    expect(onTabChange.mock.calls).toEqual([["help", "operator"]]);
+  });
+  it("an agent pressing Enter on it", () => {
+    act(
+      () =>
+        void help().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })),
+    );
+    expect(onTabChange.mock.calls).toEqual([["help", "automation"]]);
+  });
+  it("an agent whose click lands while a person's key is being handled", () => {
+    const sdk = globalThis as { __UI_BRIDGE_SDK_DISPATCH__?: { depth: number } };
+    const during = () => {
+      sdk.__UI_BRIDGE_SDK_DISPATCH__ = { depth: 1 };
+      help().click();
+      delete sdk.__UI_BRIDGE_SDK_DISPATCH__;
+    };
+    host.addEventListener("keydown", during);
+    act(() => void personKey(host, "x"));
+    expect(onTabChange.mock.calls).toEqual([["help", "automation"]]);
   });
 });
 
