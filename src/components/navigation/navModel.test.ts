@@ -1,4 +1,6 @@
 /** What the More button lists, derived from the real `@qontinui/navigation`. */
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   getProductMode,
@@ -93,5 +95,34 @@ describe("buildMoreGroups", () => {
     expect(getShowHiddenItems()).toBe(true);
     setProductMode(before[0]);
     setShowHiddenItems(before[1]);
+  });
+});
+
+describe("the navigation data the runner ships", () => {
+  const read = (file: string) =>
+    readFileSync(resolve(__dirname, "../../../src-tauri/data", file), "utf8");
+  const VISIBLE = ["nav:terminal", "nav:settings", "nav:more"];
+
+  it.each(["runner_state_machine.json", "htn_methods/runner_navigation.json"])(
+    "names only items the navigation has (%s)",
+    (file) => {
+      const text = read(file);
+      const inMenu = [ADVANCED, VISUAL].flatMap((d) =>
+        ids(buildMoreGroups(d, null)).map((id) => `nav:${id}`),
+      );
+      const named = new Set(text.match(/nav[:-][a-z:-]+/g)!.filter((n) => !n.startsWith("nav-to")));
+      for (const id of named) expect([...VISIBLE, ...inMenu]).toContain(id);
+      expect(text.toLowerCase()).not.toContain("sidebar");
+    },
+  );
+
+  it("opens More before it clicks a page inside", () => {
+    const { methods } = JSON.parse(read("htn_methods/runner_navigation.json")) as {
+      methods: { actions: [string, string][] }[];
+    };
+    for (const { actions } of methods) {
+      const clicks = actions.filter(([a]) => a === "click_element").map(([, id]) => id);
+      if (!VISIBLE.includes(clicks.at(-1)!)) expect(clicks[0]).toBe("nav:more");
+    }
   });
 });

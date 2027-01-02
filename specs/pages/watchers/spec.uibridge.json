@@ -22,7 +22,7 @@
         }
       ],
       "category": "element-presence",
-      "description": "The Watchers page is in the AUTOMATE sidebar group (alongside Scheduled Tasks and Triggers). As of the 2026-06 lean IA it is demoted behind the 'Show advanced automation features' toggle (Settings → General) and is not in the default sidebar. It is a runner-only page.",
+      "description": "The Watchers page is in the AUTOMATE group of the status bar's More menu (alongside Scheduled Tasks and Triggers). The menu lists it only while 'Show advanced automation features' (Settings → General) is on. It is a runner-only page.",
       "id": "watchers-navigation",
       "name": "Page Navigation",
       "source": "migrated"
@@ -698,7 +698,7 @@
   "stateMachine": {
     "states": [
       {
-        "description": "The Watchers page is in the AUTOMATE sidebar group (alongside Scheduled Tasks and Triggers). As of the 2026-06 lean IA it is demoted behind the 'Show advanced automation features' toggle (Settings → General) and is not in the default sidebar. It is a runner-only page.",
+        "description": "The Watchers page is in the AUTOMATE group of the status bar's More menu (alongside Scheduled Tasks and Triggers). The menu lists it only while 'Show advanced automation features' (Settings → General) is on. It is a runner-only page.",
         "elements": [
           {
             "textContent": "Watchers"
