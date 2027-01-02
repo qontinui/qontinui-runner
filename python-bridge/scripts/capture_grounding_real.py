@@ -198,6 +198,25 @@ def fetch_png(base_url: str, key: str) -> bytes | None:
     return None
 
 
+def _stored_arrivals(base_url: str, wait_s: float = 60.0) -> dict:
+    """Return the arrival time of each capture the server already holds.
+
+    Retries, because a dev server compiles the route on its first request.
+    """
+    endpoint = f"{base_url}/api/grounding-isolated/page-capture"
+    deadline = time.time() + wait_s
+    while True:
+        try:
+            resp = requests.get(endpoint, timeout=30)
+            resp.raise_for_status()
+            return {e.get("key"): e.get("receivedAt") for e in resp.json()["entries"]}
+        except Exception as exc:
+            if time.time() >= deadline:
+                logger.error("cannot read the page-capture store at %s: %s", endpoint, exc)
+                sys.exit(1)
+            time.sleep(1.0)
+
+
 def run_capture(
     ui_bridge_url: str,
     base_url: str,
@@ -230,6 +249,10 @@ def run_capture(
         f"&_t={int(time.time())}"
     )
     logger.info("driving host: %s", host_url)
+
+    # The server keeps captures from earlier runs under the same keys. Note
+    # their arrival times, so that only a capture made by this run counts.
+    stale = _stored_arrivals(base_url)
 
     # Use UI Bridge hard navigation — forces full reload of the current
     # tab to pick up the ?real= query param that triggers self-drive.
@@ -271,7 +294,7 @@ def run_capture(
             )
             for e in r.json().get("entries", []):
                 key = e.get("key")
-                if key in pending and key not in captured:
+                if key in pending and key not in captured and e.get("receivedAt") != stale.get(key):
                     logger.info("  captured %s (%d elements)", key, e["elements"])
                     pending.discard(key)
                     # Fetch full entry
