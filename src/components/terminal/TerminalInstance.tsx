@@ -9,7 +9,6 @@ import {
 } from "react";
 import { FilePathLinkProvider } from "./FilePathLinkProvider";
 import { invoke } from "@tauri-apps/api/core";
-import type { TerminalExitEvent } from "@qontinui/shared-types/tauri-events";
 import { useUIBridgeOptional } from "@qontinui/ui-bridge";
 import { createTerminalBackend } from "./backends";
 import type {
@@ -171,6 +170,9 @@ interface TerminalInstanceProps {
 
 const encoder = new TextEncoder();
 
+/** The control character that ends an open escape sequence. */
+const CANCEL = new Uint8Array([0x18]);
+
 /** The answer of `terminal_get_grid`. */
 interface GridAnswer {
   success: boolean;
@@ -243,7 +245,7 @@ const TERMINAL_OPTIONS = {
  */
 const DEAD_TERMINAL_SCROLLBACK = 2000;
 
-/** How often, and how many times, an exit looks whether the pane is filled: 10 s. */
+/** How often, and how many times, an exit looks whether the pane is at rest: 10 s. */
 const EXIT_LOOK_MS = 20;
 const EXIT_LOOKS = 500;
 
@@ -832,8 +834,11 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       let filled = false;
       /** The pane was never compared with the grid, because it was hidden. */
       let paintOwed = true;
+      /** What the pane shows is being replaced. */
       let painting = false;
-      const mayPaint = () => filled && visibleRef.current && backendRef.current !== null;
+      /** Nothing is dropped any more: a hidden pane drops output, but not once there is none. */
+      const dropsNothing = () => visibleRef.current || exitedRef.current !== null;
+      const mayPaint = () => filled && dropsNothing() && backendRef.current !== null;
       /**
        * Show the grid's picture again: output of a pane that was filled is lost,
        * or a pane that was mounted hidden is shown.
@@ -843,7 +848,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         if (!b || painting) return;
         painting = true;
         // What it dropped while it was hidden comes in front of the paint.
-        const plan = () => ({ resize: false, paint: visibleRef.current });
+        const plan = () => ({ resize: false, paint: dropsNothing() });
         const { cols, rows } = b;
         stream.holdForPaint();
         let gridPaint = NOT_PAINTED;
@@ -852,7 +857,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           await stream.receivedThrough(answer.data?.stream_offset);
           gridPaint = await showGrid(answer, "overrun", plan);
         } catch (err) {
-          console.warn(`[Terminal ${terminalId}] grid paint after lost output failed:`, err);
+          console.warn(`[Terminal ${terminalId}] grid paint of a filled pane failed:`, err);
         }
         painting = false;
         if (disposed) return;
@@ -1050,19 +1055,48 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         }
       };
 
-      /** Shows an exit and tells the page of it; set once the pane is filled. */
-      let showExit: ((payload: TerminalExitEvent) => void) | null = null;
-      // Process-exit handler — demuxed alongside `terminal-output`, so a
-      // window installs one `terminal-exit` listener no matter how many
-      // panes are mounted. Runs in every visibility tier: a hidden pane
-      // must still record the exit and release its scrollback. Registered
-      // before any await, since nothing repeats an exit that no pane heard.
-      // Fresh backend for this pane → no recorded exit yet. (A restart
-      // allocates a NEW terminal id, but a reconnect re-runs this setup for
-      // the same one, and a stale `exitedRef` would refuse writes forever.)
-      exitedRef.current = null;
-      refusalNoticeShownRef.current = false;
-      const exitUnsub = registerTerminalExitHandler(terminalId, async (payload) => {
+      /** The mount is through. */
+      let ready = false;
+      /** Where the output of the ended program ended. */
+      let outputEnd = 0;
+      let endShown = false;
+      /** Waits until no mount, resync or paint is under way, but not for ever. */
+      const atRest = async () => {
+        const busy = () => !ready || stream.resyncInFlight || painting;
+        for (let look = 0; look < EXIT_LOOKS && !disposed && busy(); look++) {
+          await new Promise((resolve) => setTimeout(resolve, EXIT_LOOK_MS));
+        }
+      };
+      /**
+       * Say that the program has ended, behind the last line it printed. What the
+       * pane lacks of its output, because it was hidden or the runner skipped it,
+       * comes first. Called again when the mount is through.
+       */
+      const showEnd = async () => {
+        await atRest();
+        if (stream.writtenThrough < outputEnd && ready) {
+          void resyncFromRing();
+          await atRest();
+        }
+        if (paintOwed && !stream.hasBeginning && mayPaint()) {
+          void paintAgain();
+          await atRest();
+        }
+        const b = backendRef.current;
+        if (!ready || disposed || endShown || !b) return;
+        endShown = true;
+        flushCoalesced();
+        const code = exitedRef.current?.exitCode ?? "unknown";
+        b.write(`\r\n\x1b[90m[Process exited with code ${code}]\x1b[0m\r\n`);
+        // Release the memory held by this now-dead pane. It will never emit
+        // more output, so trim its scrollback to the tail — this is the
+        // accumulator behind the WebView2 "out of memory" crash when many
+        // finished sessions stay mounted. See DEAD_TERMINAL_SCROLLBACK.
+        b.setScrollback(DEAD_TERMINAL_SCROLLBACK);
+        scrollbackCapRef.current = DEAD_TERMINAL_SCROLLBACK;
+      };
+      /** The runner says that the program has ended: by the event, or with the ring. */
+      const programEnded = async (exitCode: number | null, endOffset = 0) => {
         // A pane can be told about its exit TWICE, and that is by design on
         // the Rust side: the waiter thread announces "the child process
         // ended", and `close_with_deadline` announces "the session is gone"
@@ -1075,18 +1109,27 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         if (exitedRef.current) return;
         // Record it BEFORE painting: every write path reads this to refuse
         // (and explain) instead of resolving into a dead PTY.
-        exitedRef.current = { exitCode: payload.exitCode ?? null };
+        exitedRef.current = { exitCode };
         refusalNoticeShownRef.current = false;
-        // The notice goes behind the output that a mount still filling the pane,
-        // or a resync, brings. The page is told in any case: when neither ends,
-        // and by a pane that is gone.
-        const filling = () => !showExit || stream.resyncInFlight;
-        for (let look = 0; look < EXIT_LOOKS && !disposed && filling(); look++) {
-          await new Promise((resolve) => setTimeout(resolve, EXIT_LOOK_MS));
-        }
-        if (showExit && !disposed) showExit(payload);
-        else onExitRef.current?.(payload.exitCode ?? null);
-      });
+        outputEnd = endOffset;
+        await showEnd();
+        // The page is told in any case: also by a pane that is never filled, or gone.
+        onExitRef.current?.(exitCode);
+      };
+      // Process-exit handler — demuxed alongside `terminal-output`, so a
+      // window installs one `terminal-exit` listener no matter how many
+      // panes are mounted. Runs in every visibility tier: a hidden pane
+      // must still record the exit and release its scrollback. Registered
+      // before any await, since nothing repeats an exit that no pane heard.
+      // Fresh backend for this pane → no recorded exit yet. (A restart
+      // allocates a NEW terminal id, but a reconnect re-runs this setup for
+      // the same one, and a stale `exitedRef` would refuse writes forever.)
+      exitedRef.current = null;
+      refusalNoticeShownRef.current = false;
+      const exitUnsub = registerTerminalExitHandler(
+        terminalId,
+        (payload) => void programEnded(payload.exitCode ?? null, payload.endOffset),
+      );
 
       // Cold-mount path: register the output handler IMMEDIATELY — before any
       // awaits — so we don't lose bytes during the backend's async init.
@@ -1109,17 +1152,18 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       // part of the TARGET's ring the attach did not ship and raises it here.
       // Earlier bytes cannot be prepended to a running byte stream, so the
       // pane is re-rendered in one pass: read the LOCAL ring first (its end is
-      // the new stream anchor), then synchronously reset, write the history,
-      // write the ring. `writtenThrough` / `nextExpectedOffset` are set to the
-      // ring's end (not max'd): a live chunk that landed between the ring
-      // snapshot and the reset was wiped with the old buffer, and anchoring
-      // below it lets the ordinary gap detection pull it back from the ring.
+      // the new stream anchor), hold live chunks, and once the pane has parsed
+      // what it was given, reset it, write the history and write the ring.
+      // (What still waits in xterm's queue survives a reset, and would appear
+      // twice.) `writtenThrough` / `nextExpectedOffset` are set to the ring's
+      // end (not max'd): a live chunk the pane wrote after the ring was read is
+      // wiped with the old buffer, and a resync brings it back.
       const onRemoteHistory = (ev: Event) => {
         const detail = (ev as CustomEvent<RemoteHistoryDetail>).detail;
         if (!detail || detail.terminalId !== terminalId) return;
         const b = backendRef.current;
-        if (!b || !stream.backendReady || disposed) {
-          detail.report?.({ rendered: false, reason: "the pane is not ready" });
+        if (!b || !ready || painting || disposed) {
+          detail.report?.({ rendered: false, reason: "the pane is being filled" });
           return;
         }
         if (stream.resyncInFlight) {
@@ -1159,12 +1203,31 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
             });
             return;
           }
+          if (stream.resyncInFlight || painting) {
+            detail.report?.({ rendered: false, reason: "a scrollback resync is in flight" });
+            return;
+          }
+          painting = true;
+          stream.holdForPaint();
+          flushCoalesced();
+          await allParsed(b);
+          if (disposed) return;
+          const wiped = stream.writtenThrough > ring.endOffset;
           b.reset();
+          // A reset leaves a sequence or character open that was cut in two.
+          b.write(CANCEL);
           answers.writeOld(b, detail.bytes);
           answers.parsedBefore(ring.parsedThrough);
           answers.writeOutput(b, ring.bytes, ring.startOffset);
           noteRingReplay(ring.bytes.length, ring.bytes.length);
           stream.reanchor(ring.endOffset, ring.startOffset);
+          painting = false;
+          if (wiped) stream.resyncOncePainted();
+          settlePaint(NOT_PAINTED);
+          if (endShown) {
+            endShown = false;
+            void showEnd();
+          }
           detail.report?.({ rendered: true, bytes: detail.bytes.length });
         })();
       };
@@ -1496,7 +1559,8 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         //      pane's terminal cannot know it: the ring had lost its beginning.
         //   3. Let the held chunks go, and fit the pane to its box. The fit comes
         //      last, so nothing above is parsed at a size it was not written for.
-        //   4. Ready: observers and timers start.
+        //   4. Ready: observers and timers start. If the program has ended, this is
+        //      said now, behind its last line (`showEnd`).
         //
         // A pane is mounted when its terminal page is selected and when the
         // window is loaded, and each mount starts with an empty terminal. (Not
@@ -1514,6 +1578,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           const ring = await backend.readScrollbackRing(terminalId);
           if (disposed) return;
           if (ring) {
+            if (ring.ended) void programEnded(ring.ended.exitCode, ring.endOffset);
             answers.parsedBefore(ring.parsedThrough);
             await replayRing(
               backend,
@@ -1699,18 +1764,8 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           onReconnectedRef.current?.();
         }
 
-        showExit = (payload) => {
-          backend.write(
-            `\r\n\x1b[90m[Process exited with code ${payload.exitCode ?? "unknown"}]\x1b[0m\r\n`,
-          );
-          // Release the memory held by this now-dead pane. It will never emit
-          // more output, so trim its scrollback to the tail — this is the
-          // accumulator behind the WebView2 "out of memory" crash when many
-          // finished sessions stay mounted. See DEAD_TERMINAL_SCROLLBACK.
-          backend.setScrollback(DEAD_TERMINAL_SCROLLBACK);
-          scrollbackCapRef.current = DEAD_TERMINAL_SCROLLBACK;
-          onExitRef.current?.(payload.exitCode ?? null);
-        };
+        ready = true;
+        if (exitedRef.current) void showEnd();
 
         // Backend is live: the visibility tier may now run its services (the
         // ResizeObserver + the ack-floor/title-poll timer). A pane that

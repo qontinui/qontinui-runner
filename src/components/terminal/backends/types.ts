@@ -153,6 +153,8 @@ export interface ScrollbackRingWindow {
    * answered what the program asked its terminal. See `terminalAnswers.ts`.
    */
   parsedThrough?: number;
+  /** The program has ended, with this exit code. */
+  ended?: { exitCode: number | null } | null;
 }
 
 /** A terminal size, and the stream offset from which it applied. */

@@ -40,6 +40,7 @@ interface LocalScrollbackResponse {
     endOffset: number;
     sizes?: RingSize[];
     parsedThrough?: number;
+    ended?: { exitCode: number | null } | null;
   } | null;
 }
 
@@ -79,5 +80,6 @@ export async function readLocalScrollbackRing(
     endOffset: data.endOffset,
     sizes: data.sizes,
     parsedThrough: data.parsedThrough,
+    ended: data.ended,
   };
 }

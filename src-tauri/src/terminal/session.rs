@@ -1633,7 +1633,7 @@ pub(crate) trait WaiterEffects: Send {
         exit: &crate::session::failure_recovery::PtyExit<'_>,
     );
     /// The Tauri `terminal-exit` event plus its WS re-broadcast.
-    fn emit_exit(&self, terminal_id: &str, code: Option<i32>);
+    fn emit_exit(&self, terminal_id: &str, code: Option<i32>, end_offset: u64);
     /// Settle unseen review notes `unknown`.
     fn settle_review_notes(&self, terminal_id: &str);
     /// The mobile "exited" push.
@@ -1667,8 +1667,8 @@ impl WaiterEffects for TauriWaiterEffects {
     ) {
         crate::session::failure_recovery::report_pty_exit(terminal_id, runner_initiated, exit);
     }
-    fn emit_exit(&self, terminal_id: &str, code: Option<i32>) {
-        TauriExitSink { app: &self.app }.emit_exit(terminal_id, code);
+    fn emit_exit(&self, terminal_id: &str, code: Option<i32>, end_offset: u64) {
+        TauriExitSink { app: &self.app }.emit_exit(terminal_id, code, end_offset);
     }
     fn settle_review_notes(&self, terminal_id: &str) {
         // Fire-and-forget; never `confirmed` on a guess.
@@ -1729,7 +1729,15 @@ struct Waiter {
     started: Instant,
     /// Ends when the page has heard of the terminal ([`TerminalSession::take_unannounced`]).
     announced: std::sync::mpsc::Receiver<()>,
+    /// Ends when the reader thread has read and sent the last of the output.
+    all_read: std::sync::mpsc::Receiver<()>,
+    /// How much output there was.
+    produced: Arc<AtomicU64>,
 }
+
+/// How long an exit waits for the end of the output. A program in the background
+/// can keep the terminal open.
+const LAST_OUTPUT_WAIT: Duration = Duration::from_millis(200);
 
 /// What [`Waiter::settled`] concluded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1781,6 +1789,9 @@ impl Waiter {
                  as the process's exit"
             );
         }
+
+        // The reader stops at its next look once `is_alive` is cleared below.
+        let _ = self.all_read.recv_timeout(LAST_OUTPUT_WAIT);
 
         let code = match waited {
             Ok(code) => Some(code),
@@ -1867,7 +1878,7 @@ impl Waiter {
         // sends a second one when the SESSION goes away, which is a different
         // fact and the one that makes the webview drop the tab. See
         // `terminal::exit_notice`.
-        effects.emit_exit(&self.id, code);
+        effects.emit_exit(&self.id, code, self.produced.load(Ordering::Relaxed));
 
         // Review notes sent into this pane and not yet seen arriving in its
         // transcript can no longer arrive: settle them `unknown`.
@@ -2719,9 +2730,12 @@ impl TerminalSession {
         let reader_agent_status_limiter = Arc::new(Mutex::new(
             crate::terminal::agent_status_sideband::SidebandRateLimiter::new(),
         ));
+        let (unread, all_read) = std::sync::mpsc::channel::<()>();
         let reader_handle = thread::Builder::new()
             .name(format!("terminal-reader-{}", &id))
             .spawn(move || {
+                // Dropped when this thread ends.
+                let _unread = unread;
                 let mut parser = vte::Parser::new();
                 let mut buf = [0u8; PTY_READ_BYTES];
                 // Phase 4 — sync-output (DEC 2026) frame coalescing. While the
@@ -3116,6 +3130,8 @@ impl TerminalSession {
             grid: grid.clone(),
             started: Instant::now(),
             announced,
+            all_read,
+            produced: total_bytes_produced.clone(),
         };
         let waiter_effects = TauriWaiterEffects { app: app_handle };
         let waiter_handle = thread::Builder::new()
@@ -6568,7 +6584,7 @@ impl TerminalSession {
             terminal_id = %self.id,
             "Announcing terminal-exit for a torn-down session"
         );
-        sink.emit_exit(&self.id, self.exit_code());
+        sink.emit_exit(&self.id, self.exit_code(), self.total_bytes_produced());
         true
     }
 
@@ -6649,6 +6665,8 @@ impl TerminalSession {
             grid: self.grid.clone(),
             started: Instant::now(),
             announced: std::sync::mpsc::channel().1,
+            all_read: std::sync::mpsc::channel().1,
+            produced: self.total_bytes_produced.clone(),
         }
     }
 
@@ -12108,11 +12126,12 @@ pub(crate) mod tests {
     fn teardown_announces_the_exit() {
         let session = make_test_session(Arc::new(Mutex::new(Vec::new())));
         *session.exit_code.lock().unwrap() = Some(7);
+        session.print_for_test(b"bye\r\n");
 
         let sink = crate::terminal::exit_notice::RecordingExitSink::default();
         assert!(session.notify_exit_on_teardown(Some(&sink)));
 
-        assert_eq!(sink.notices(), vec![("test".to_string(), Some(7))]);
+        assert_eq!(sink.notices(), vec![("test".to_string(), Some(7), 5)]);
     }
 
     /// THE BUG, stated as a test: a pane whose child exited long ago has no
@@ -12131,7 +12150,7 @@ pub(crate) mod tests {
 
         let sink = crate::terminal::exit_notice::RecordingExitSink::default();
         // Stand in for the waiter's own earlier announcement.
-        sink.emit_exit(&session.id, Some(0));
+        sink.emit_exit(&session.id, Some(0), 0);
 
         assert!(session.notify_exit_on_teardown(Some(&sink)));
         assert_eq!(
@@ -12349,6 +12368,8 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct RecordingWaiterEffects {
         pub(crate) calls: Mutex<Vec<&'static str>>,
+        /// Where the exit event said that the output ended.
+        pub(crate) ended_at: Mutex<Option<u64>>,
     }
 
     impl WaiterEffects for RecordingWaiterEffects {
@@ -12360,7 +12381,8 @@ pub(crate) mod tests {
         ) {
             self.calls.lock().unwrap().push("failure_report");
         }
-        fn emit_exit(&self, _terminal_id: &str, _code: Option<i32>) {
+        fn emit_exit(&self, _terminal_id: &str, _code: Option<i32>, end_offset: u64) {
+            *self.ended_at.lock().unwrap() = Some(end_offset);
             self.calls.lock().unwrap().push("exit_event");
         }
         fn settle_review_notes(&self, _terminal_id: &str) {
@@ -12708,7 +12730,7 @@ pub(crate) mod tests {
             seen: Seen,
         }
         impl WaiterEffects for Order {
-            fn emit_exit(&self, _: &str, _: Option<i32>) {}
+            fn emit_exit(&self, _: &str, _: Option<i32>, _: u64) {}
             fn settle_review_notes(&self, _: &str) {}
             fn push_mobile_exited(&self, _: &str, _: &str, _: Option<i32>) {}
             fn close_pop_out_if_empty(&self, _: &str, _: Option<i32>) {}
@@ -12753,6 +12775,38 @@ pub(crate) mod tests {
             session.settle_waiter_for_test(Err("holder gone".into()), &effects);
 
             assert_eq!(*seen.lock().unwrap(), expected, "intent {intent:?}");
+        }
+    }
+
+    /// The exit event tells where the output ended, so it waits until the reader
+    /// has read the rest, and until then the terminal counts as alive: a reader
+    /// stops once it does not. A program in the background can keep the terminal
+    /// open, so it does not wait for ever.
+    #[test]
+    fn an_exit_is_told_behind_the_last_output() {
+        for ends in [true, false] {
+            let session = make_test_session(Arc::new(Mutex::new(Vec::new())));
+            session.is_alive.store(true, Ordering::SeqCst);
+            session.print_for_test(b"first ");
+            let (unread, all_read) = std::sync::mpsc::channel();
+            let waiter = Waiter {
+                all_read,
+                ..session.waiter()
+            };
+            let effects = RecordingWaiterEffects::default();
+            let told = thread::scope(|scope| {
+                let effects = &effects;
+                let told = scope.spawn(move || waiter.settled(Ok(0), effects));
+                thread::sleep(Duration::from_millis(50));
+                assert!(session.is_alive.load(Ordering::SeqCst));
+                session.print_for_test(b"last");
+                let still_open = (!ends).then_some(unread);
+                let told = told.join().unwrap();
+                drop(still_open);
+                told
+            });
+            assert_eq!(told, WaiterVerdict::Exited);
+            assert_eq!(*effects.ended_at.lock().unwrap(), Some(10));
         }
     }
 

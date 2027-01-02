@@ -49,8 +49,9 @@
 /// window — mean "the child process ended", which a session tear-down does not,
 /// so they stay where they are.
 pub trait ExitNoticeSink {
-    /// Deliver one exit notice for `terminal_id`.
-    fn emit_exit(&self, terminal_id: &str, exit_code: Option<i32>);
+    /// Deliver one exit notice for `terminal_id`, whose output ended at
+    /// `end_offset` in its stream.
+    fn emit_exit(&self, terminal_id: &str, exit_code: Option<i32>, end_offset: u64);
 
     /// Deliver the notice a HANDOFF close sends in place of the exit notice:
     /// the session left this runner, but its process is still running in PTY
@@ -67,12 +68,23 @@ pub const TERMINAL_HANDED_OFF_EVENT: &str = "terminal-handed-off";
 /// Blanket forward through a reference, so a caller can hand out a borrowed
 /// sink (a test's recorder, say) without giving it away.
 impl<T: ExitNoticeSink + ?Sized> ExitNoticeSink for &T {
-    fn emit_exit(&self, terminal_id: &str, exit_code: Option<i32>) {
-        (**self).emit_exit(terminal_id, exit_code)
+    fn emit_exit(&self, terminal_id: &str, exit_code: Option<i32>, end_offset: u64) {
+        (**self).emit_exit(terminal_id, exit_code, end_offset)
     }
     fn emit_handed_off(&self, terminal_id: &str, holder_pid: u32) {
         (**self).emit_handed_off(terminal_id, holder_pid)
     }
+}
+
+/// The payload of the Tauri `terminal-exit` event: the shared event, and beside
+/// it the place at which the output ended. A pane that has not written that far
+/// reads the rest before it says that the program has ended.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalExitNotice {
+    #[serde(flatten)]
+    pub event: crate::terminal::types::TerminalExitEvent,
+    pub end_offset: u64,
 }
 
 /// Production sink: the Tauri `terminal-exit` event plus the WS relay
@@ -84,12 +96,15 @@ pub struct TauriExitSink<'a> {
 }
 
 impl ExitNoticeSink for TauriExitSink<'_> {
-    fn emit_exit(&self, terminal_id: &str, exit_code: Option<i32>) {
+    fn emit_exit(&self, terminal_id: &str, exit_code: Option<i32>, end_offset: u64) {
         use tauri::Emitter;
 
-        let event = crate::terminal::types::TerminalExitEvent {
-            terminal_id: terminal_id.to_string(),
-            exit_code,
+        let event = TerminalExitNotice {
+            event: crate::terminal::types::TerminalExitEvent {
+                terminal_id: terminal_id.to_string(),
+                exit_code,
+            },
+            end_offset,
         };
         if let Err(e) = self.app.emit("terminal-exit", &event) {
             tracing::warn!(
@@ -137,14 +152,14 @@ impl ExitNoticeSink for TauriExitSink<'_> {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct RecordingExitSink {
-    notices: std::sync::Mutex<Vec<(String, Option<i32>)>>,
+    notices: std::sync::Mutex<Vec<(String, Option<i32>, u64)>>,
     handed_off: std::sync::Mutex<Vec<(String, u32)>>,
 }
 
 #[cfg(test)]
 impl RecordingExitSink {
-    /// Every `(terminal_id, exit_code)` this sink was handed, in order.
-    pub(crate) fn notices(&self) -> Vec<(String, Option<i32>)> {
+    /// Every `(terminal_id, exit_code, end_offset)` this sink was handed, in order.
+    pub(crate) fn notices(&self) -> Vec<(String, Option<i32>, u64)> {
         self.notices.lock().unwrap().clone()
     }
 
@@ -156,11 +171,11 @@ impl RecordingExitSink {
 
 #[cfg(test)]
 impl ExitNoticeSink for RecordingExitSink {
-    fn emit_exit(&self, terminal_id: &str, exit_code: Option<i32>) {
+    fn emit_exit(&self, terminal_id: &str, exit_code: Option<i32>, end_offset: u64) {
         self.notices
             .lock()
             .unwrap()
-            .push((terminal_id.to_string(), exit_code));
+            .push((terminal_id.to_string(), exit_code, end_offset));
     }
     fn emit_handed_off(&self, terminal_id: &str, holder_pid: u32) {
         self.handed_off
@@ -177,8 +192,8 @@ mod tests {
     #[test]
     fn a_recording_sink_captures_id_and_code() {
         let sink = RecordingExitSink::default();
-        sink.emit_exit("term-1", Some(3));
-        assert_eq!(sink.notices(), vec![("term-1".to_string(), Some(3))]);
+        sink.emit_exit("term-1", Some(3), 40);
+        assert_eq!(sink.notices(), vec![("term-1".to_string(), Some(3), 40)]);
     }
 
     /// An unknown exit code (the `wait()` itself failed, or the pane never ran
@@ -187,7 +202,23 @@ mod tests {
     #[test]
     fn an_unknown_exit_code_still_produces_a_notice() {
         let sink = RecordingExitSink::default();
-        sink.emit_exit("term-1", None);
-        assert_eq!(sink.notices(), vec![("term-1".to_string(), None)]);
+        sink.emit_exit("term-1", None, 0);
+        assert_eq!(sink.notices(), vec![("term-1".to_string(), None, 0)]);
+    }
+
+    #[test]
+    fn the_event_says_where_the_output_ended() {
+        let event = |exit_code| TerminalExitNotice {
+            event: crate::terminal::types::TerminalExitEvent {
+                terminal_id: "term-1".to_string(),
+                exit_code,
+            },
+            end_offset: 40,
+        };
+        assert_eq!(
+            serde_json::to_value(event(Some(3))).unwrap(),
+            serde_json::json!({ "terminalId": "term-1", "exitCode": 3, "endOffset": 40 })
+        );
+        assert_eq!(serde_json::to_value(event(None)).unwrap()["endOffset"], 40);
     }
 }

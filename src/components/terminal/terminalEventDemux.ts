@@ -39,6 +39,9 @@ import { noteOutputEvent } from "./transportStats";
  */
 export type TerminalOutputPayload = TerminalOutputEvent & { offset?: number };
 
+/** The end of a program. `endOffset`: where its output ended, when the runner says so. */
+export type TerminalExitPayload = TerminalExitEvent & { endOffset?: number };
+
 type PayloadHandler<P> = (payload: P) => void;
 
 /**
@@ -149,7 +152,7 @@ const outputDemux = new TerminalEventDemux<TerminalOutputPayload>(
   "terminal-output",
   countOutputEvent,
 );
-const exitDemux = new TerminalEventDemux<TerminalExitEvent>("terminal-exit");
+const exitDemux = new TerminalEventDemux<TerminalExitPayload>("terminal-exit");
 
 /**
  * Receive `terminal-output` payloads for ONE terminal. Returns an unregister
@@ -178,7 +181,7 @@ export function terminalOutputListening(): Promise<boolean> {
 /** Receive `terminal-exit` payloads for ONE terminal. */
 export function registerTerminalExitHandler(
   terminalId: string,
-  handler: (payload: TerminalExitEvent) => void,
+  handler: (payload: TerminalExitPayload) => void,
 ): () => void {
   return exitDemux.register(terminalId, handler);
 }

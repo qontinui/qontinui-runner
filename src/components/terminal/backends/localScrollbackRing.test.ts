@@ -64,7 +64,7 @@ describe("readLocalScrollbackRing", () => {
     expect(ring!.endOffset - ring!.startOffset).toBe(ring!.bytes.length);
   });
 
-  it("passes on the sizes of the bytes, and how far a pane has parsed them", async () => {
+  it("passes on the sizes of the bytes, how far a pane has parsed them, and the end", async () => {
     const sizes = [
       { offset: 0, cols: 80, rows: 24 },
       { offset: 1002, cols: 120, rows: 40 },
@@ -72,11 +72,12 @@ describe("readLocalScrollbackRing", () => {
     const answer = ringResponse("hello", 1000);
     const invoker = vi.fn(async () => ({
       ...answer,
-      data: { ...answer.data, sizes, parsedThrough: 1003 },
+      data: { ...answer.data, sizes, parsedThrough: 1003, ended: { exitCode: 3 } },
     }));
     expect(await readLocalScrollbackRing("t", invoker)).toMatchObject({
       sizes,
       parsedThrough: 1003,
+      ended: { exitCode: 3 },
     });
   });
 

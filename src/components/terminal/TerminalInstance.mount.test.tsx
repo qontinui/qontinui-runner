@@ -10,7 +10,7 @@
  * is hard: around the answer to the grid request the mount paints from.
  */
 
-import { act } from "react";
+import { act, createRef } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { Terminal } from "@xterm/xterm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -20,7 +20,9 @@ import { gunzipSync } from "node:zlib";
 import type { ITerminalBackend, RingSize } from "./backends";
 import { gridOf } from "./gridOfTerminalHelpers";
 import { COLOR_DEFAULT, type GridSnapshot } from "./paintGrid";
+import type { RemoteHistoryDetail } from "./remoteTabs";
 import type { ShellIntegrationEvent } from "./shellIntegrationEvents";
+import type { TerminalInstanceHandle } from "./TerminalInstance";
 
 const { pane } = vi.hoisted(() => ({
   pane: {
@@ -29,7 +31,7 @@ const { pane } = vi.hoisted(() => ({
     /** This window has the terminal. */
     owned: true,
     onOutput: null as ((payload: { data: string; offset: number }) => void) | null,
-    onExit: null as ((payload: { exitCode: number }) => void) | null,
+    onExit: null as ((payload: { exitCode: number; endOffset?: number }) => void) | null,
   },
 }));
 
@@ -57,6 +59,7 @@ vi.mock("./terminalEventDemux", () => ({
 }));
 
 const { TerminalInstance } = await import("./TerminalInstance");
+const { REMOTE_HISTORY_EVENT } = await import("./remoteTabs");
 
 const COLS = 160;
 const ROWS = 40;
@@ -118,6 +121,8 @@ class Runner {
   received = "";
   /** The place up to which a pane has parsed the output. */
   parsedThrough = 0;
+  /** The program has ended. */
+  ended: { exitCode: number } | null = null;
   /** Changes how the pane's terminal parses. */
   whenParsing: (term: Terminal) => void = () => {};
   /** Shows or hides the pane. */
@@ -195,16 +200,22 @@ class Runner {
     return { success: true, data };
   }
 
+  /** The program ends, and the runner says where its output ended. */
+  end() {
+    this.ended = { exitCode: 0 };
+    pane.onExit?.({ exitCode: 0, endOffset: this.printed.length });
+  }
+
   /** The ring as it is now. What the program prints right behind it comes as output. */
   async ring() {
     this.ringReads++;
-    const { ringStart: startOffset, printed, parsedThrough } = this;
+    const { ringStart: startOffset, printed, parsedThrough, ended } = this;
     const sizes = [...this.sizes];
     const { behindRing = "" } = this.around;
     this.around.behindRing = "";
     (await this.print(behindRing))();
     const bytes = new Uint8Array(printed.subarray(startOffset));
-    return { bytes, startOffset, endOffset: printed.length, sizes, parsedThrough };
+    return { bytes, startOffset, endOffset: printed.length, sizes, parsedThrough, ended };
   }
 
   deliver(event: () => void) {
@@ -251,7 +262,8 @@ function backendFor(host: Runner, box: Size) {
     attachCustomKeyEventHandler: () => {},
     getInputElement: () => null,
     getViewportElement: () => null,
-    setScrollback: () => {},
+    setScrollback: (lines: number) => void (term.options.scrollback = lines),
+    reset: () => term.reset(),
     fit: () => term.resize(box.cols, box.rows),
     resize: (cols: number, rows: number) => term.resize(cols, rows),
     get cols() {
@@ -566,14 +578,20 @@ describe("a pane mounted over a program that prints around the grid's answer", (
 });
 
 /** Mount a pane with this box over `host`, and wait until it has settled. */
-async function openPane(host: Runner, box: Size, { shownLater = false } = {}) {
+async function openPane(
+  host: Runner,
+  box: Size,
+  { shownLater = false, onExit = (_code: number | null) => {} } = {},
+) {
   const { backend, term, added } = backendFor(host, box);
   pane.backend = backend;
   pane.invoke = (cmd, args) => host.invoke(cmd, args);
   const show = (visible: boolean) => {
     vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(visible ? 1_600 : 0);
     return act(async () => {
-      root.render(<TerminalInstance terminalId="t" visible={visible} pageId="page" />);
+      root.render(
+        <TerminalInstance terminalId="t" visible={visible} pageId="page" onExit={onExit} />,
+      );
     });
   };
   await show(!shownLater);
@@ -587,6 +605,144 @@ async function openPane(host: Runner, box: Size, { shownLater = false } = {}) {
   await write(term, "");
   return { term, added, show };
 }
+
+describe("the end of a program", () => {
+  const box = { cols: COLS, rows: ROWS };
+  const END = "[Process exited with code 0]";
+  const steps = (from: number, to: number) =>
+    Array.from({ length: to - from }, (_, i) => `step ${from + i}`);
+  const text = (lines: string[]) => lines.map((line) => `${line}\r\n`).join("");
+  const linesOf = (term: Terminal) => allOf(term).lines.filter((line) => line !== "");
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 120));
+
+  it.each([10, 2_540])(
+    "stands behind the %i lines it printed while its pane was hidden",
+    async (count) => {
+      const host = new Runner(nothing);
+      const { term, show } = await openPane(host, box);
+      await show(false);
+      (await host.print(text(steps(0, count))))();
+      host.end();
+      await settled();
+      await show(true);
+      await settled();
+      const lines = linesOf(term);
+      expect(lines.slice(-11)).toEqual([...steps(count - 10, count), END]);
+      expect(lines.filter((line) => line === END)).toHaveLength(1);
+      expect(host.ringReads, "once to mount, once for the rest").toBe(2);
+    },
+  );
+
+  it("stands behind a burst that the runner sent only in part", async () => {
+    const host = new Runner(nothing);
+    const { term } = await openPane(host, box);
+    (await host.print(text(steps(0, 50))))();
+    await host.print(text(steps(50, 500)));
+    host.end();
+    await settled();
+    expect(linesOf(term)).toEqual([...steps(0, 500), END]);
+  });
+
+  it("does not read the ring for a pane that has everything", async () => {
+    const host = new Runner(nothing);
+    const { term } = await openPane(host, box);
+    (await host.print(text(steps(0, 50))))();
+    host.end();
+    await settled();
+    expect(linesOf(term)).toEqual([...steps(0, 50), END]);
+    expect(host.ringReads).toBe(1);
+  });
+
+  it.each([false, true])(
+    "is behind the picture when output is lost that a hidden pane missed (mounted hidden: %s)",
+    async (shownLater) => {
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      const host = new Runner(nothing);
+      await host.print(text(steps(0, 60)));
+      if (shownLater) {
+        host.ringStart = host.printed.length - 30;
+        host.end();
+      }
+      const { term, show } = await openPane(host, box, { shownLater });
+      if (!shownLater) {
+        await show(false);
+        (await host.print(text(steps(60, 160))))();
+        host.ringStart = host.printed.length - 30;
+        host.end();
+        await settled();
+        await show(true);
+      }
+      await settled();
+      const count = shownLater ? 60 : 160;
+      const lines = linesOf(term);
+      expect(lines.slice(-31)).toEqual([...steps(count - 30, count), END]);
+      expect(lines.filter((line) => line === END)).toHaveLength(1);
+    },
+  );
+
+  it("is told by a pane that is mounted after it, which then takes no input", async () => {
+    const host = new Runner(nothing);
+    await host.print(text(steps(0, 5)));
+    host.end();
+    for (let mount = 0; mount < 2; mount++) {
+      const onExit = vi.fn();
+      const { term } = await openPane(host, box, { onExit });
+      await settled();
+      expect(linesOf(term)).toEqual([...steps(0, 5), END]);
+      expect(onExit.mock.calls).toEqual([[0]]);
+      await act(async () => root.render(null));
+    }
+    const pane = createRef<TerminalInstanceHandle>();
+    await act(async () =>
+      root.render(<TerminalInstance ref={pane} terminalId="t" visible pageId="page" />),
+    );
+    await settled();
+    const answer = await pane.current?.writeToTerminal("x", "keyboard");
+    expect(answer).toMatchObject({ success: false });
+    expect(host.received).toBe("");
+  });
+
+  describe("and the earlier output of a remote tab", () => {
+    const earlier = (report: RemoteHistoryDetail["report"]) =>
+      window.dispatchEvent(
+        new CustomEvent(REMOTE_HISTORY_EVENT, {
+          detail: { terminalId: "t", bytes: Buffer.from("earlier\r\n"), report },
+        }),
+      );
+
+    it("is shown with the last lines, which are printed while the ring is read", async () => {
+      const host = new Runner(nothing);
+      await host.print(text(steps(0, 60)));
+      const { term } = await openPane(host, box);
+      // Cut in two: what is open when the pane is emptied does not take from what follows.
+      const [first, second] = [`${text(steps(60, 70))}\x1b[3`, "1mend\r\n"];
+      host.around.behindRing = first;
+      const report = vi.fn();
+      earlier(report);
+      await vi.waitFor(() => expect(report).toHaveBeenCalled());
+      expect(report.mock.calls[0][0]).toMatchObject({ rendered: true });
+      await settled();
+      expect(linesOf(term)).toEqual(["earlier", ...steps(0, 70)]);
+      (await host.print(second))();
+      host.end();
+      await settled();
+      expect(linesOf(term)).toEqual(["earlier", ...steps(0, 70), "end", END]);
+      // Once more, now that it has ended.
+      earlier(report);
+      await settled();
+      expect(linesOf(term)).toEqual(["earlier", ...steps(0, 70), "end", END]);
+    });
+
+    it("is not shown while the pane is being filled", async () => {
+      const report = vi.fn();
+      const host = new Runner({ ...nothing, meanwhile: () => earlier(report) });
+      await host.print(text(steps(0, 60)));
+      const { term } = await openPane(host, box);
+      expect(report.mock.calls[0][0]).toMatchObject({ rendered: false });
+      expect(linesOf(term)).toEqual(steps(0, 60));
+    });
+  });
+});
 
 describe("what a program asked its terminal", () => {
   const QUESTION = "\x1b[c";

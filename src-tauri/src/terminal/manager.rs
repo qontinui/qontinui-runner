@@ -2602,7 +2602,7 @@ mod tests {
             ) {
                 self.0.lock().unwrap().push("failure");
             }
-            fn emit_exit(&self, _: &str, code: Option<i32>) {
+            fn emit_exit(&self, _: &str, code: Option<i32>, _: u64) {
                 assert_eq!(code, Some(0));
                 self.0.lock().unwrap().push("exit");
             }

@@ -1515,6 +1515,8 @@ pub fn terminal_flow_reset(
 /// ([`TerminalSession::sizes_since`](crate::terminal::session::TerminalSession::sizes_since)),
 /// and `parsedThrough` the place up to which a pane has parsed them before
 /// ([`TerminalSession::note_parsed`](crate::terminal::session::TerminalSession::note_parsed)).
+/// `ended` is there once the program has ended, with its exit code: a pane that
+/// is mounted only then has not heard the event.
 #[tauri::command]
 pub fn terminal_get_scrollback(
     terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
@@ -1549,6 +1551,9 @@ fn scrollback_answer(session: &crate::terminal::session::TerminalSession) -> ser
         "endOffset": end_offset,
         "sizes": session.sizes_since(start_offset),
         "parsedThrough": session.parsed_through(),
+        "ended": session
+            .exit_snapshot()
+            .map(|(exit, _)| serde_json::json!({ "exitCode": exit.code })),
     })
 }
 
@@ -4803,6 +4808,7 @@ mod scrollback_answer_tests {
                     { "offset": 7, "cols": 120, "rows": 40 },
                 ],
                 "parsedThrough": 0,
+                "ended": null,
             })
         );
         // The answer of `terminal_get_grid`.
@@ -4850,6 +4856,23 @@ mod scrollback_answer_tests {
         assert_eq!(normal["region"], serde_json::json!([1, 8]));
         session.print_for_test(b"\x1b[?1049l");
         assert_eq!(answer().get("normal"), None);
+    }
+
+    #[test]
+    fn the_answer_says_that_the_program_has_ended() {
+        use crate::terminal::session::tests::RecordingWaiterEffects;
+        for (waited, code) in [(Ok(3), Some(3)), (Err("no status".to_string()), None)] {
+            let session = make_test_session(Arc::new(Mutex::new(Vec::new())));
+            assert_eq!(
+                scrollback_answer(&session)["ended"],
+                serde_json::Value::Null
+            );
+            session.settle_waiter_for_test(waited, &RecordingWaiterEffects::default());
+            assert_eq!(
+                scrollback_answer(&session)["ended"],
+                serde_json::json!({ "exitCode": code })
+            );
+        }
     }
 
     #[test]
