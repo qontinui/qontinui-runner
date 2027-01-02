@@ -136,6 +136,11 @@ pub async fn on_own_thread<R: Send + 'static>(
     what: &str,
     work: impl FnOnce() -> R + Send + 'static,
 ) -> Result<R, String> {
+    if crate::window_thread::fault("rec-e") {
+        return qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(work)
+            .await
+            .map_err(|_| format!("{what} panicked"));
+    }
     let (done_tx, done_rx) = oneshot::channel::<R>();
     std::thread::Builder::new()
         .name("off-runtime-job".to_string())

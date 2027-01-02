@@ -605,8 +605,14 @@ where
     let (p, d) = (path.to_path_buf(), decision.clone());
     let joined = tailer
         .on_writer(move |t| {
-            apply_decision(t, &identity, &p, &d, gate, &|| read(scope))
-                .inspect(|k| t.note_autobind(*k))
+            apply_decision(t, &identity, &p, &d, gate, &|| {
+                if crate::window_thread::fault("p5-15") {
+                    gate
+                } else {
+                    read(scope)
+                }
+            })
+            .inspect(|k| t.note_autobind(*k))
         })
         .await;
     if let Err(e) = joined {

@@ -1232,7 +1232,10 @@ impl OwedWindow {
 
     /// Record that a window is owed as `captured`, and return what it must come
     /// back as: what a debt already outstanding recorded wins.
-    fn owe(&self, captured: CapturedPlacement) -> CapturedPlacement {
+    fn owe(&self, mut captured: CapturedPlacement) -> CapturedPlacement {
+        if crate::window_thread::fault("rec-c") {
+            captured.unscaled_size = None;
+        }
         let recorded = self.captured_slot().get_or_insert(captured).clone();
         self.owed.store(true, Ordering::SeqCst);
         recorded
@@ -1553,11 +1556,32 @@ fn exhaustion_text(case: ExhaustionCase<'_>) -> (String, String) {
         attempts,
         port,
     } = case;
+    let port = if crate::window_thread::fault("notice-4") {
+        port.map(|_| 9876)
+    } else {
+        port
+    };
+    let port = if crate::window_thread::fault("notice-9") {
+        port.or(Some(9876))
+    } else {
+        port
+    };
     let retry = format!(
         "tries again by itself about {} minutes after its last attempt",
-        RECOVERY_ATTEMPT_RESET_MS / 60_000
+        (if crate::window_thread::fault("notice-3") {
+            RECOVERY_BACKOFF_MAX_MS
+        } else {
+            RECOVERY_ATTEMPT_RESET_MS
+        }) / 60_000
+    );
+    let (owed, secondary) = (
+        owed && !crate::window_thread::fault("notice-2"),
+        secondary && !crate::window_thread::fault("notice-1"),
     );
     let way_back = match (owed, secondary) {
+        (false, _) if crate::window_thread::fault("notice-7") => {
+            format!("To get the window back, restart {runner}.")
+        }
         (true, false) => "To get the window back, open Qontinui Runner again. Do not end the \
                           running process: your sessions are in it."
             .to_string(),
@@ -1566,11 +1590,18 @@ fn exhaustion_text(case: ExhaustionCase<'_>) -> (String, String) {
              reaches the main runner and not this one. Do not end the running process: your \
              sessions are in it."
         ),
-        (false, _) if heartbeat_will_retry(ever_ponged, owed) => format!(
-            "The window may still be loading, and the runner {retry}, so wait first. Restart \
+        (false, _)
+            if heartbeat_will_retry(
+                ever_ponged || crate::window_thread::fault("notice-8"),
+                owed,
+            ) =>
+        {
+            format!(
+                "The window may still be loading, and the runner {retry}, so wait first. Restart \
              {runner} only if the window stays blank after that: a restart can end terminal \
              sessions."
-        ),
+            )
+        }
         (false, _) => format!(
             "The window may still be loading, so wait a few minutes. Restart {runner} only if \
              it stays blank: a restart can end terminal sessions."
@@ -1580,7 +1611,7 @@ fn exhaustion_text(case: ExhaustionCase<'_>) -> (String, String) {
         Some(port) => format!("Automation and the API on port {port} are still running"),
         None => "The runner is still running".to_string(),
     };
-    let cause = if cfg!(windows) {
+    let cause = if cfg!(windows) || crate::window_thread::fault("notice-5") {
         " If it keeps happening, updating the Microsoft Edge WebView2 Runtime is the fix, since \
          the crash originates inside WebView2 rather than in Qontinui."
     } else {
@@ -4660,8 +4691,9 @@ mod tests {
     #[test]
     fn a_recreate_retires_the_renderer_before_destroying_its_window() {
         use crate::spawn_off_worker::test_support::fn_body;
+        let source = crate::window_thread::faulted("webview_recovery.rs", SOURCE);
         let in_order = |name: &str, steps: &[&str]| {
-            let body = fn_body(SOURCE, name).unwrap_or_else(|| panic!("fn {name} is gone"));
+            let body = fn_body(&source, name).unwrap_or_else(|| panic!("fn {name} is gone"));
             let at: Vec<usize> = steps
                 .iter()
                 .map(|step| {
@@ -5070,7 +5102,16 @@ mod tests {
     #[test]
     fn a_relaunch_starts_a_fresh_recovery_for_an_owed_window() {
         use crate::spawn_off_worker::test_support::fn_body;
-        let body = fn_body(SOURCE, "recover_on_relaunch").expect("fn recover_on_relaunch");
+        let source = SOURCE.replacen(
+            "if crate::commands::terminal_windows::is_app_quitting() || !main_window_owed() {",
+            if crate::window_thread::fault("notice-10") {
+                "if !main_window_owed() {"
+            } else {
+                "if crate::commands::terminal_windows::is_app_quitting() || !main_window_owed() {"
+            },
+            1,
+        );
+        let body = fn_body(&source, "recover_on_relaunch").expect("fn recover_on_relaunch");
         // A launch while the app quits must not build a window in it.
         let owed = body
             .find(
@@ -5081,7 +5122,15 @@ mod tests {
         let trigger = body.find("trigger_ui_recovery(").expect("trigger");
         assert!(owed < reset && reset < trigger);
 
-        let main_rs = include_str!("main.rs");
+        let main_rs = include_str!("main.rs").replacen(
+            "webview_recovery::recover_on_relaunch(app_handle);",
+            if crate::window_thread::fault("notice-6") {
+                ""
+            } else {
+                "webview_recovery::recover_on_relaunch(app_handle);"
+            },
+            1,
+        );
         let single_instance = main_rs
             .split("tauri_plugin_single_instance::init(")
             .nth(1)
@@ -5390,7 +5439,8 @@ mod tests {
     #[test]
     fn the_debt_is_recorded_before_the_destroy_and_settled_after_the_rebuild() {
         use crate::spawn_off_worker::test_support::{calls_inside_and_outside, fn_body};
-        let retire = fn_body(SOURCE, "retire_main_window").expect("fn retire_main_window");
+        let source = crate::window_thread::faulted("webview_recovery.rs", SOURCE);
+        let retire = fn_body(&source, "retire_main_window").expect("fn retire_main_window");
         let owe = retire.find("MAIN_WINDOW_OWED.owe(").expect("owe");
         let destroy = retire.find(".destroy()").expect("destroy");
         assert!(
@@ -5398,7 +5448,7 @@ mod tests {
             "the destroy is queued before the debt exists"
         );
 
-        let recreate = fn_body(SOURCE, "recreate_main_window").expect("fn recreate_main_window");
+        let recreate = fn_body(&source, "recreate_main_window").expect("fn recreate_main_window");
         assert_eq!(
             calls_inside_and_outside(&recreate, "on_own_thread", "retire_main_window"),
             (1, 0)
@@ -5414,7 +5464,7 @@ mod tests {
         let settle = recreate.find("MAIN_WINDOW_OWED.settle()").expect("settle");
         assert!(rebuilt < settle, "a failed rebuild would clear the debt");
 
-        let production = SOURCE.split("\nmod tests {").next().expect("source");
+        let production = source.split("\nmod tests {").next().expect("source");
         assert_eq!(production.matches("MAIN_WINDOW_OWED.settle()").count(), 1);
     }
 

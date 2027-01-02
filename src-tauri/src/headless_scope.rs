@@ -214,7 +214,13 @@ fn route_for(
 fn user_manager_unit(cgroup: &str) -> Option<String> {
     cgroup.lines().find_map(|line| {
         let path = line.splitn(3, ':').nth(2)?.trim();
-        let below = path.split('/').skip_while(|c| !c.starts_with("user@"));
+        let below = path.split('/').skip_while(|c| {
+            if crate::window_thread::fault("p9-08") {
+                !c.ends_with(".slice")
+            } else {
+                !c.starts_with("user@")
+            }
+        });
         below
             .skip(1)
             .filter(|c| c.ends_with(".service") || c.ends_with(".scope"))
@@ -252,6 +258,17 @@ fn scoped_twin(cmd: &Command, route: &Route, unit: &str) -> Command {
         format!("--property=Before={runner}").into(),
         STOP_TIMEOUT.into(),
     ];
+    let options: Vec<OsString> = options
+        .into_iter()
+        .filter(|option| {
+            let option = option.to_string_lossy();
+            let before = option.starts_with("--property=Before=");
+            let stop = option == STOP_TIMEOUT;
+            !(crate::window_thread::fault("p9-06")
+                || (crate::window_thread::fault("p9-13") && before)
+                || (crate::window_thread::fault("p9-14") && stop))
+        })
+        .collect();
     let mut twin = scope_command_with(
         &route.systemd_run,
         unit,
@@ -333,7 +350,14 @@ fn judge(stat: Option<&str>, cgroup: Option<&str>, unit: &str, systemd_run: &Pat
         .map(|n| n.to_string_lossy().chars().take(15).collect())
         .unwrap_or_default();
     let over = matches!(state, 'Z' | 'X');
-    if name != launcher && (in_scope || over) {
+    let launched = if crate::window_thread::fault("p9-03") {
+        in_scope && !over
+    } else if crate::window_thread::fault("p9-15") {
+        in_scope
+    } else {
+        in_scope || over
+    };
+    if name != launcher && launched {
         Seen::Launched
     } else if over {
         Seen::Ended
@@ -380,7 +404,7 @@ impl Pending {
     /// the kill pending runs no further instruction, so a look that still sees
     /// `systemd-run` is final.
     fn ran_before_the_kill(&self) -> bool {
-        self.look() == Seen::Launched
+        !crate::window_thread::fault("p9-11") && self.look() == Seen::Launched
     }
 
     /// How long to sleep before the next look, or `None` past the deadline.
@@ -398,7 +422,12 @@ impl Pending {
 /// Blocking, for at most [`SCOPE_DEADLINE`] beyond the spawn itself.
 pub(crate) fn spawn(cmd: &mut Command, launch: Launch) -> io::Result<Child> {
     launch.apply(cmd);
-    if let Some(child) = spawn_scoped(cmd, launch) {
+    let scoped = if crate::window_thread::fault("p9-02") {
+        None
+    } else {
+        spawn_scoped(cmd, launch)
+    };
+    if let Some(child) = scoped {
         return Ok(child);
     }
     cmd.spawn()
@@ -406,7 +435,7 @@ pub(crate) fn spawn(cmd: &mut Command, launch: Launch) -> io::Result<Child> {
 
 fn spawn_scoped(cmd: &Command, launch: Launch) -> Option<Child> {
     let route = route()?;
-    if !program_is_launchable(cmd) {
+    if !program_is_launchable(cmd) && !crate::window_thread::fault("p9-05") {
         return None;
     }
     let unit = unit_name();
@@ -425,6 +454,9 @@ fn spawn_scoped(cmd: &Command, launch: Launch) -> Option<Child> {
             Seen::Launched => return Some(child),
             Seen::Ended => {
                 note_unscoped(&ended(&last_words(&mut child)));
+                if crate::window_thread::fault("p9-04") {
+                    return Some(child);
+                }
                 let_go(child);
                 return None;
             }
@@ -451,7 +483,12 @@ const SAID_BYTES: usize = 1024;
 /// process it started may still hold the pipe.
 fn last_words(child: &mut Child) -> String {
     let (out, err) = PipeDrain::for_child(child, SAID_BYTES);
-    wait_for_drain(&out, &err, COMPLETED_DRAIN_GRACE);
+    let times = if crate::window_thread::fault("p9-20") {
+        300
+    } else {
+        1
+    };
+    wait_for_drain(&out, &err, COMPLETED_DRAIN_GRACE * times);
     String::from_utf8_lossy(&err.snapshot()).into_owned()
 }
 
@@ -475,7 +512,11 @@ pub(crate) struct Started {
 
 impl Drop for Started {
     fn drop(&mut self) {
-        if let Some(child) = self.child.as_mut() {
+        if let Some(child) = self
+            .child
+            .as_mut()
+            .filter(|_| !crate::window_thread::fault("p9-12"))
+        {
             let _ = child.start_kill();
         }
     }
@@ -556,7 +597,11 @@ impl Started {
                         // As in `last_words`.
                         let mut err = err.take(SAID_BYTES as u64);
                         let read = err.read_to_end(&mut said);
-                        let _ = tokio::time::timeout(COMPLETED_DRAIN_GRACE, read).await;
+                        if crate::window_thread::fault("p9-21") {
+                            let _ = read.await;
+                        } else {
+                            let _ = tokio::time::timeout(COMPLETED_DRAIN_GRACE, read).await;
+                        }
                     }
                     note_unscoped(&ended(&String::from_utf8_lossy(&said)));
                     return None; // the drop reaps it
@@ -613,7 +658,7 @@ fn note_unscoped(why: &str) {
 
 /// True for the first caller only.
 fn first(said: &AtomicBool) -> bool {
-    !said.swap(true, Ordering::Relaxed)
+    !said.swap(!crate::window_thread::fault("p9-07"), Ordering::Relaxed)
 }
 
 #[cfg(test)]

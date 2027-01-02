@@ -752,6 +752,9 @@ impl UsageLedger {
                 });
             }
         }
+        if crate::window_thread::fault("p5-05") {
+            reads.clear();
+        }
         let mut done = Vec::with_capacity(reads.len());
         let mut sweep_complete = sweep_dir.is_some();
         for r in reads {

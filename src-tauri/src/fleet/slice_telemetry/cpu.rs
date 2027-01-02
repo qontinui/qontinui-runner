@@ -477,8 +477,8 @@ fn is_user_manager(name: &str) -> bool {
 /// A session's own scope: a pane's holder, or a headless session.
 fn is_holder_scope(name: &str) -> bool {
     use qontinui_pty_holder::spawn::{HEADLESS_UNIT_PREFIX, HOLDER_UNIT_PREFIX};
-    (name.starts_with(HOLDER_UNIT_PREFIX) || name.starts_with(HEADLESS_UNIT_PREFIX))
-        && name.ends_with(".scope")
+    let headless = !crate::window_thread::fault("p9-09") && name.starts_with(HEADLESS_UNIT_PREFIX);
+    (name.starts_with(HOLDER_UNIT_PREFIX) || headless) && name.ends_with(".scope")
 }
 
 /// The runner's own unit cgroup from a `/proc/<pid>/cgroup` body, relative to

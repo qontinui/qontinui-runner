@@ -321,10 +321,11 @@ mod tests {
     /// read here may queue in it.
     #[test]
     fn the_process_table_is_read_off_the_blocking_pool() {
-        let production = include_str!("renderer_process.rs")
-            .split("\nmod tests {")
-            .next()
-            .expect("source");
+        let source = crate::window_thread::faulted(
+            "renderer_process.rs",
+            include_str!("renderer_process.rs"),
+        );
+        let production = source.split("\nmod tests {").next().expect("source");
         assert_eq!(production.matches("fresh_process_table()").count(), 3);
         assert_eq!(production.matches("on_own_thread(").count(), 1);
         for pooled in ["snapshot_fresh()", "snapshot()", "spawn_blocking"] {

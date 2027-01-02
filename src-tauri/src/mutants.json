@@ -1,0 +1,96 @@
+[
+ {
+  "fault": "rec-a",
+  "file": "webview_recovery.rs",
+  "edits": [
+   [
+    "    let captured = MAIN_WINDOW_OWED.owe(captured);\n",
+    ""
+   ],
+   [
+    "    if let Err(e) = existing.destroy() {\n        warn!(error = %e, \"UI recovery: destroy() of the dead main window failed \u2014 rebuilding anyway\");\n    }\n    captured\n",
+    "    if let Err(e) = existing.destroy() {\n        warn!(error = %e, \"UI recovery: destroy() of the dead main window failed \u2014 rebuilding anyway\");\n    }\n    MAIN_WINDOW_OWED.owe(captured)\n"
+   ]
+  ]
+ },
+ {
+  "fault": "rec-b",
+  "file": "webview_recovery.rs",
+  "edits": [
+   [
+    "    crate::renderer_process::terminate_web_process(&existing);\n    if let Err(e) = existing.destroy() {\n        warn!(error = %e, \"UI recovery: destroy() of the dead main window failed \u2014 rebuilding anyway\");\n    }\n",
+    "    if let Err(e) = existing.destroy() {\n        warn!(error = %e, \"UI recovery: destroy() of the dead main window failed \u2014 rebuilding anyway\");\n    }\n    crate::renderer_process::terminate_web_process(&existing);\n"
+   ]
+  ]
+ },
+ {
+  "fault": "rec-d1",
+  "file": "webview_recovery.rs",
+  "edits": [
+   [
+    "on_own_thread(\"retiring the old main window\", move || {",
+    "spawn_blocking_tracked(move || {"
+   ]
+  ]
+ },
+ {
+  "fault": "rec-d2",
+  "file": "webview_recovery.rs",
+  "edits": [
+   [
+    "on_own_thread(\"rebuilding the main window\", move || {",
+    "spawn_blocking_tracked(move || {"
+   ]
+  ]
+ },
+ {
+  "fault": "rec-f",
+  "file": "renderer_process.rs",
+  "edits": [
+   [
+    "        crate::off_runtime::on_own_thread(\n            \"reading the process table\",\n            crate::process_capture::process_table::snapshot_fresh_blocking,\n        )\n        .await\n        .map_err(|e| warn!(\"UI recovery: {e}\"))\n        .ok()\n",
+    "        Some(crate::process_capture::process_table::snapshot_fresh().await)\n"
+   ]
+  ]
+ },
+ {
+  "fault": "p5-13",
+  "file": "mcp/sessions.rs",
+  "edits": [
+   [
+    "    };\n\n    // 8. Bind + replay \u2014 file I/O and fsyncs, off the async runtime.\n    let joined = tailer\n        .on_writer(move |t| {\n            t.bind_and_replay(\n                &session_key,\n                &path,\n",
+    "    };\n\n    // 8. Bind + replay \u2014 file I/O and fsyncs, off the async runtime.\n    let t = tailer;\n    let joined = spawn_blocking_tracked(move || {\n            t.bind_and_replay(\n                &session_key,\n                &path,\n"
+   ]
+  ]
+ },
+ {
+  "fault": "p5-39",
+  "file": "session/session_transcript_tailer.rs",
+  "edits": [
+   [
+    "    /// caller that is dropped while it waits, and then closes the session, does not\n    /// lose the block.\n    pub(crate) async fn emit_block(self: &Arc<Self>, session_key: &str, text: String) {\n        self.write_block(session_key, text, TranscriptEmitter::sync_open)\n            .await;\n    }\n\n",
+    "    /// caller that is dropped while it waits, and then closes the session, does not\n    /// lose the block.\n    pub(crate) async fn emit_block(self: &Arc<Self>, session_key: &str, text: String) {\n        self.write_block(session_key, text, |_| true)\n            .await;\n    }\n\n"
+   ]
+  ]
+ },
+ {
+  "fault": "p9-10",
+  "file": "claude_session/session.rs",
+  "edits": [
+   [
+    "\n        // In a systemd scope of its own, so the session is not charged to the\n        // runner's group.\n        let launch = crate::headless_scope::Launch::PIPED;\n        let mut child = match crate::headless_scope::spawn(&mut cmd, launch) {\n            Ok(c) => {\n                // From here a CLI process exists: every later failure may have\n                // left it running in `working_dir`.\n",
+    "\n        // In a systemd scope of its own, so the session is not charged to the\n        // runner's group.\n        let _ = crate::headless_scope::Launch::PIPED;\n        cmd.stdin(std::process::Stdio::piped())\n            .stdout(std::process::Stdio::piped())\n            .stderr(std::process::Stdio::piped());\n        let mut child = match cmd.spawn() {\n            Ok(c) => {\n                // From here a CLI process exists: every later failure may have\n                // left it running in `working_dir`.\n"
+   ]
+  ]
+ },
+ {
+  "fault": "p9-16",
+  "file": "mcp/task_runs.rs",
+  "edits": [
+   [
+    "\n        // Processing state\n        crate::commands::ai_session::emit_session_state(&handle, &trid, &trid, session.state());\n        Ok::<_, String>(())\n    })\n    .await\n    .unwrap_or_else(|e| {\n        Err(format!(\n            \"Session creation failed: the spawn task failed: {e}\"\n",
+    "\n        // Processing state\n        crate::commands::ai_session::emit_session_state(&handle, &trid, &trid, session.state());\n        Ok::<_, String>((session, system_prompt))\n    })\n    .await\n    .map(|r| {\n        r.and_then(|(s, p)| s.send_initial_prompt(&p).map_err(|e| e.to_string()))\n    })\n    .unwrap_or_else(|e| {\n        Err(format!(\n            \"Session creation failed: the spawn task failed: {e}\"\n"
+   ]
+  ]
+ }
+]

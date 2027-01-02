@@ -3421,7 +3421,7 @@ mod tests {
     /// the prompt sent by the handler once the closure has returned.
     #[test]
     fn an_ad_hoc_session_is_started_completely_before_the_handler_is_resumed() {
-        let src = include_str!("task_runs.rs");
+        let src = crate::window_thread::faulted("mcp/task_runs.rs", include_str!("task_runs.rs"));
         let handler = src
             .split_once("pub async fn create_ai_session(")
             .and_then(|(_, rest)| rest.split_once("\n}\n"))

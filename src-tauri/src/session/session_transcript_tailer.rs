@@ -376,7 +376,7 @@ impl Waiting {
         if let (Some(WatcherBatch::Withhold(last)), WatcherBatch::Withhold(range)) =
             (batches.back_mut(), &batch)
         {
-            if !first && last.extend(range) {
+            if (!first || crate::window_thread::fault("p5-38")) && last.extend(range) {
                 return vacant;
             }
         }
@@ -402,7 +402,8 @@ impl Waiting {
             if last_path == path
                 && last_to == to
                 && *last_start + last.len() as u64 == *file_start
-                && last.len() + text.len() <= REPLAY_BATCH_BYTES
+                && (crate::window_thread::fault("p5-25")
+                    || last.len() + text.len() <= REPLAY_BATCH_BYTES)
             {
                 last.push_str(text);
                 *last_appends += appends;
@@ -468,7 +469,9 @@ impl Drop for HandOver<'_> {
                 return;
             }
         }
-        self.tailer.record_withheld_soon();
+        if !crate::window_thread::fault("p5-20") {
+            self.tailer.record_withheld_soon();
+        }
         self.tailer.start_writing(self.session_key);
     }
 }
@@ -1085,11 +1088,19 @@ impl SessionTranscriptTailer {
     fn recover_withheld(&self, found: Found) {
         match found {
             Found::Ranges(ranges) => {
-                for r in &ranges {
+                let known = if crate::window_thread::fault("p5-21") {
+                    0
+                } else {
+                    ranges.len()
+                };
+                for r in ranges.iter().take(known) {
                     self.withhold_locked(&r.session_key, &r.path, r.file_start, r.len as usize);
                 }
             }
-            Found::Missing if self.marks.get(WITHHELD_FILE_KEY).is_none() => {}
+            Found::Missing
+                if !crate::window_thread::fault("p5-35")
+                    && (crate::window_thread::fault("p5-22")
+                        || self.marks.get(WITHHELD_FILE_KEY).is_none()) => {}
             Found::Missing | Found::Unknown => {
                 self.hold_unsent();
                 if !self.marks.is_durable() {
@@ -1098,10 +1109,12 @@ impl SessionTranscriptTailer {
                 }
             }
         }
-        self.record_withheld();
+        let recorded = self.record_withheld();
         // Also when that failed: what is withheld from now on may not be recorded
         // either, and the next start must not read "nothing was withheld".
-        if self.marks.get(WITHHELD_FILE_KEY).is_none() {
+        if (recorded || !crate::window_thread::fault("p5-37"))
+            && self.marks.get(WITHHELD_FILE_KEY).is_none()
+        {
             self.marks.set(WITHHELD_FILE_KEY, 1);
         }
     }
@@ -1577,6 +1590,10 @@ impl SessionTranscriptTailer {
         if bound {
             cov.tailed.insert(session_key.to_string());
             cov.unbound.remove(session_key);
+            if crate::window_thread::fault("p5-32") {
+                cov.appends_emitted += 1;
+                cov.bytes_emitted += len as u64;
+            }
         } else {
             cov.unbound.insert(session_key.to_string());
             cov.appends_skipped_unbound += 1;
@@ -1674,7 +1691,11 @@ impl SessionTranscriptTailer {
         write: impl FnOnce(&Self) -> R + Send + 'static,
     ) -> Result<R, tokio::task::JoinError> {
         // The semaphore is never closed, so this is always a permit.
-        let permit = self.writers.clone().acquire_owned().await;
+        let permit = if crate::window_thread::fault("p5-11") {
+            None
+        } else {
+            Some(self.writers.clone().acquire_owned().await)
+        };
         let t = self.clone();
         qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked(move || {
             // Goes with the thread: an aborted caller does not stop it.
@@ -1708,7 +1729,7 @@ impl SessionTranscriptTailer {
             };
             drop(waiting);
             if follows {
-                if withheld {
+                if withheld && !crate::window_thread::fault("p5-36") {
                     self.record_withheld_soon();
                 }
                 return;
@@ -1735,14 +1756,25 @@ impl SessionTranscriptTailer {
         {
             // Every permit: a write beside this one holds the logs across an
             // fsync, and this is an async worker.
-            let turn = self.writers.try_acquire_many(TRANSCRIPT_WRITERS as u32);
+            let turns = if crate::window_thread::fault("p5-26") {
+                1
+            } else {
+                TRANSCRIPT_WRITERS as u32
+            };
+            let turn = self.writers.try_acquire_many(turns);
             if turn.is_ok() && self.try_emit_batch(session_key, path, *file_start, text, *truncated)
             {
                 return;
             }
         }
         // Another tail of this key may have been here since the check above.
-        let vacant = self.lock_waiting().push(session_key, batch);
+        let vacant = {
+            let mut waiting = self.lock_waiting();
+            if crate::window_thread::fault("p5-18") {
+                waiting.sessions.remove(session_key);
+            }
+            waiting.push(session_key, batch)
+        };
         if vacant {
             self.start_writing(session_key);
         }
@@ -1792,6 +1824,19 @@ impl SessionTranscriptTailer {
     /// Write the batches of `session_key` that wait, in order. The caller holds
     /// the session lock.
     fn write_waiting_locked(&self, session_key: &str) {
+        if crate::window_thread::fault("p5-17") {
+            let all = match self.lock_waiting().sessions.get_mut(session_key) {
+                Some(batches) => std::mem::take(batches),
+                None => return,
+            };
+            for batch in all {
+                self.lock_waiting().push(session_key, batch);
+                if !self.write_next_locked(session_key) {
+                    return;
+                }
+            }
+            return;
+        }
         while self.write_next_locked(session_key) {}
     }
 
@@ -1813,6 +1858,11 @@ impl SessionTranscriptTailer {
                 to,
                 appends,
             } => {
+                let to = if crate::window_thread::fault("p5-31") {
+                    self.registrar.target_for(session_key)
+                } else {
+                    to
+                };
                 let sent = self.emit_locked(session_key, to, &path, file_start, &text, truncated);
                 self.count_sent(appends, sent);
             }
@@ -1881,17 +1931,24 @@ impl SessionTranscriptTailer {
         };
         // Before the wait: a block made while sync is off is not sent, also when
         // sync is turned on meanwhile.
-        if !sync_open(to) {
+        if !crate::window_thread::fault("p5-33") && !sync_open(to) {
             return;
         }
         let (t, key) = (self.clone(), session_key.to_string());
         let write = move |t: &Self| {
             // And after it: sync may have been turned off.
-            if sync_open(to) {
+            if crate::window_thread::fault("p5-34") || sync_open(to) {
                 t.emitter.emit_to(&key, to, &text);
             }
         };
-        let written = tokio::spawn(async move { t.on_writer(write).await }).await;
+        let written = if crate::window_thread::fault("p5-29") {
+            tokio::spawn(async move { t.on_writer(write).await });
+            Ok(Ok(()))
+        } else if crate::window_thread::fault("p5-30") {
+            Ok(t.on_writer(write).await)
+        } else {
+            tokio::spawn(async move { t.on_writer(write).await }).await
+        };
         if let Ok(Err(e)) | Err(e) = written {
             tracing::warn!(
                 session_key,
@@ -2442,7 +2499,9 @@ impl SessionTranscriptTailer {
         }
         // First what waits for a writer: a batch whose consent was withheld must
         // have moved the mark before the replay reads from it.
-        self.write_waiting_locked(session_key);
+        if !crate::window_thread::fault("p5-12") {
+            self.write_waiting_locked(session_key);
+        }
 
         let existing = self.registrar.session_id_for(session_key);
         let already_bound = existing.is_some();
@@ -2673,11 +2732,15 @@ impl SessionTranscriptTailer {
             if !batch.is_empty() && (stop || batch.len() >= REPLAY_BATCH_BYTES) {
                 #[cfg(test)]
                 self.probe("replay");
-                if !sync_open() {
+                if !crate::window_thread::fault("p5-16") && !sync_open() {
                     pass.stopped_at = Some(batch_start);
                     return Ok(pass);
                 }
-                let withheld = self.waiting_withheld(session_key, path, batch_start, pos);
+                let withheld = if crate::window_thread::fault("p5-19") {
+                    None
+                } else {
+                    self.waiting_withheld(session_key, path, batch_start, pos)
+                };
                 if let Some(at) = withheld {
                     // Whole lines only: a mark inside a line reads as a rewrite.
                     let before = (at - batch_start) as usize;
@@ -4788,12 +4851,15 @@ mod tests {
         for (file, src, call) in [
             (
                 "transcript_autobind.rs",
-                include_str!("transcript_autobind.rs"),
+                include_str!("transcript_autobind.rs").to_string(),
                 "apply_decision(t, &identity",
             ),
             (
                 "mcp/sessions.rs",
-                include_str!("../mcp/sessions.rs"),
+                crate::window_thread::faulted(
+                    "mcp/sessions.rs",
+                    include_str!("../mcp/sessions.rs"),
+                ),
                 "t.bind_and_replay(",
             ),
         ] {

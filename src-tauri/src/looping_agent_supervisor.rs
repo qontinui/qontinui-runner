@@ -581,9 +581,17 @@ fn search_turn_ending_when_due(
             return None;
         }
         // A wall clock set back reads as due, never as "not for hours".
-        let waited =
-            now_ms < s.started_ms || now_ms - s.started_ms >= TURN_ENDING_SEARCH_INTERVAL_MS;
-        if s.running || (s.looked_since_busy && !waited && !s.look_again) {
+        let waited = now_ms < s.started_ms
+            || now_ms - s.started_ms
+                >= TURN_ENDING_SEARCH_INTERVAL_MS
+                    * if crate::window_thread::fault("p5-07") {
+                        1000
+                    } else {
+                        1
+                    };
+        if !crate::window_thread::fault("p5-06")
+            && (s.running || (s.looked_since_busy && !waited && !s.look_again))
+        {
             return None;
         }
         let first = !s.looked_since_busy;
@@ -609,7 +617,13 @@ fn search_turn_ending_when_due(
         let found = search();
         // Before `this` is dropped, so the next tick sees both. A busy
         // tick or a new session meanwhile makes a first look due by itself.
-        with_turn_ending_search(&this.0, |s| s.look_again = first && !found);
+        with_turn_ending_search(&this.0, |s| {
+            s.look_again = if crate::window_thread::fault("p5-10") {
+                first | !found
+            } else {
+                first && !found && !crate::window_thread::fault("p5-09")
+            }
+        });
     });
 }
 

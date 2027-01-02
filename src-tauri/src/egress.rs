@@ -2834,7 +2834,10 @@ mod tests {
     #[test]
     fn session_aware_paths_ask_in_the_sessions_tenant() {
         let squash = |src: &str| src.split_whitespace().collect::<String>();
-        let tailer = squash(include_str!("session/session_transcript_tailer.rs"));
+        let tailer = squash(&crate::window_thread::faulted(
+            "session/session_transcript_tailer.rs",
+            include_str!("session/session_transcript_tailer.rs"),
+        ));
         assert!(
             tailer.contains(&squash(
                 "transcript_sync_gate_session(crate::egress::SessionScope::from_lookup(self.registrar.recorded_tenant(session_key),))"

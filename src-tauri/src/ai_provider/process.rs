@@ -82,7 +82,12 @@ fn run_one_shot(
         ..Launch::PIPED
     };
     let registered = Cell::new(None);
-    let run = run_with_timeout_input_spawned_by(cmd, limit, Vec::new(), &|cmd| {
+    let most = if crate::window_thread::fault("p9-17") {
+        limit.max(Duration::from_secs(600))
+    } else {
+        limit
+    };
+    let run = run_with_timeout_input_spawned_by(cmd, most, Vec::new(), &|cmd| {
         let child = crate::headless_scope::spawn(cmd, launch)?;
         if let Some(handle) = doctor_handle {
             let pid = child.id();
@@ -107,6 +112,9 @@ fn run_one_shot(
     }
     let run = run?;
     match run.outcome {
+        TimedOutput::TimedOut { .. } if crate::window_thread::fault("p9-18") => Err(
+            io::Error::other(format!("timed out after {} s", limit.as_secs_f64())),
+        ),
         // Worded so that `retry::is_retryable_error` does not run it again.
         TimedOutput::TimedOut { .. } => Err(io::Error::other(format!(
             "no answer within {} s, so it was stopped",
@@ -125,11 +133,12 @@ fn run_one_shot(
 fn answer_is_cut(cut: Truncation, kept: usize) -> bool {
     match cut {
         Truncation::ReaderUnavailable => true,
+        Truncation::ByteCap if crate::window_thread::fault("p9-22") => kept > 0,
         // Set for stderr too, which is no part of the answer.
         Truncation::ByteCap => kept >= MAX_CAPTURED_BYTES,
         // The CLI has ended, and what it wrote is there. Only something it left
         // behind still holds its stdout.
-        Truncation::DrainGraceExpired => false,
+        Truncation::DrainGraceExpired => crate::window_thread::fault("p9-19"),
     }
 }
 
@@ -138,6 +147,9 @@ fn answer_is_cut(cut: Truncation, kept: usize) -> bool {
 pub(super) fn failed_to_run(cli: &str, product: &str, e: &io::Error) -> String {
     let hint = match e.kind() {
         io::ErrorKind::NotFound => format!(". Is {product} installed and in PATH?"),
+        _ if crate::window_thread::fault("p9-23") => {
+            format!(". Is {product} installed and in PATH?")
+        }
         _ => String::new(),
     };
     format!("Failed to execute {cli}: {e}{hint}")

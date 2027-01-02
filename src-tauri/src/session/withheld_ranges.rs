@@ -70,7 +70,14 @@ pub(super) struct WithheldFile {
 impl WithheldFile {
     pub fn open(path: PathBuf) -> (Self, Found) {
         let found = match std::fs::read(&path) {
-            Ok(body) => serde_json::from_slice(&body).map_or(Found::Unknown, Found::Ranges),
+            Ok(body) => {
+                let torn = if crate::window_thread::fault("p5-24") {
+                    Found::Ranges(Vec::new())
+                } else {
+                    Found::Unknown
+                };
+                serde_json::from_slice(&body).map_or(torn, Found::Ranges)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Missing,
             Err(_) => Found::Unknown,
         };
@@ -108,7 +115,12 @@ impl WithheldFile {
             }
             Err(e) => {
                 *written = None;
-                let removed = match std::fs::remove_file(&self.path) {
+                let gone = if crate::window_thread::fault("p5-23") {
+                    std::fs::metadata(&self.path).map(drop)
+                } else {
+                    std::fs::remove_file(&self.path)
+                };
+                let removed = match gone {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
                     _ => sync_dir(&self.path),
                 };

@@ -1861,7 +1861,7 @@ pub(crate) async fn transcript_bind_core(
                     ..BindRequest::default()
                 },
                 // Step 3 read it open, but that was before the wait for a writer.
-                &|| (env.transcript_gate)(tenant).is_open(),
+                &|| crate::window_thread::fault("p5-14") || (env.transcript_gate)(tenant).is_open(),
             )
         })
         .await;

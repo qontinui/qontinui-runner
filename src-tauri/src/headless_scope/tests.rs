@@ -206,6 +206,7 @@ fn every_headless_session_start_goes_through_the_scope() {
             "crate::headless_scope::spawn(&mut cmd, launch)",
         ),
     ] {
+        let src = crate::window_thread::faulted(file, src);
         let code: Vec<&str> = src
             .lines()
             .map(str::trim)

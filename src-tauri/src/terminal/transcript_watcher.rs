@@ -1839,6 +1839,9 @@ async fn hand_batch_reading_through(
     truncated: bool,
 ) {
     use crate::session::session_transcript_tailer::{Admit, WatcherBatch};
+    if crate::window_thread::fault("p5-03") {
+        count_usage(t, history, session_id, path, file_start, bytes).await;
+    }
     let verdict = match sidechain {
         None => {
             // An append found the session unbound (coord was unreachable at
@@ -1885,7 +1888,9 @@ async fn hand_batch_reading_through(
         Admit::Drop => {}
     }
     // Last: nothing above may wait for it.
-    count_usage(t, history, session_id, path, file_start, bytes);
+    if !crate::window_thread::fault("p5-03") {
+        count_usage(t, history, session_id, path, file_start, bytes).await;
+    }
 }
 
 /// How many usage-history reads run at once in the whole runner. After a
@@ -1955,6 +1960,7 @@ impl HistoryReads {
             older.path == batch.path && older.file_start <= batch.file_start
         };
         match waiting.iter().rposition(follows) {
+            Some(at) if crate::window_thread::fault("p5-08") => waiting.insert(at + 1, batch),
             Some(at) => waiting[at] = batch,
             None => waiting.push(batch),
         }
@@ -1974,11 +1980,20 @@ impl HistoryReads {
     ) -> bool {
         loop {
             // The entry stays, so a batch that comes meanwhile starts no second task.
-            let Some(mut left) = self.sessions().get_mut(owner).map(std::mem::take) else {
+            let mut held = crate::window_thread::fault("p5-27").then(|| self.sessions());
+            let entry = match held.as_mut() {
+                Some(sessions) => sessions.get_mut(owner).map(std::mem::take),
+                None => self.sessions().get_mut(owner).map(std::mem::take),
+            };
+            let Some(mut left) = entry else {
                 return false;
             };
             left.retain(|b| {
-                let counted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| count(b)));
+                let counted = if crate::window_thread::fault("p5-28") {
+                    Ok(count(b))
+                } else {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| count(b)))
+                };
                 if counted.is_err() {
                     warn!(
                         "transcript_watcher: usage count for {} panicked on a batch (the usage \
@@ -1988,7 +2003,7 @@ impl HistoryReads {
                 }
                 matches!(counted, Ok(false))
             });
-            let mut sessions = self.sessions();
+            let mut sessions = held.take().unwrap_or_else(|| self.sessions());
             let waiting = sessions.entry(owner.to_string()).or_default();
             let came = std::mem::replace(waiting, left);
             if came.is_empty() {
@@ -2027,7 +2042,7 @@ impl HistoryReads {
 /// What a session that closes meanwhile loses is what it lost when the tail
 /// waited: the close never waited for the tail, so the totals it ships are those
 /// counted by then.
-fn count_usage(
+async fn count_usage(
     t: &Arc<SessionTranscriptTailer>,
     history: &'static HistoryReads,
     session_id: &str,
@@ -2038,7 +2053,10 @@ fn count_usage(
     if t.try_observe_usage(session_id, path, file_start, bytes) {
         return;
     }
-    let (owner, _) = crate::session::usage_totals::transcript_owner(session_id, path);
+    let (mut owner, _) = crate::session::usage_totals::transcript_owner(session_id, path);
+    if crate::window_thread::fault("p5-01") {
+        owner = session_id.to_string();
+    }
     let batch = UncountedBatch {
         session_id: session_id.to_string(),
         path: path.to_path_buf(),
@@ -2046,7 +2064,12 @@ fn count_usage(
         bytes: bytes.to_string(),
     };
     if history.park(&owner, batch) {
-        tokio::spawn(read_history(t.clone(), history, owner));
+        let reading = read_history(t.clone(), history, owner);
+        if crate::window_thread::fault("p5-03") || crate::window_thread::fault("p5-04") {
+            reading.await;
+        } else {
+            tokio::spawn(reading);
+        }
     }
 }
 
@@ -2059,11 +2082,17 @@ async fn read_history(
 ) {
     // Asked before each permit: one read covers the history of every file of the
     // session, and a batch with nothing left to read waits for nobody.
-    while history.count_what_needs_no_read(&owner, |b| {
-        t.try_observe_usage(&b.session_id, &b.path, b.file_start, &b.bytes)
-    }) {
+    let left = || {
+        history.count_what_needs_no_read(&owner, |b| {
+            t.try_observe_usage(&b.session_id, &b.path, b.file_start, &b.bytes)
+        })
+    };
+    while crate::window_thread::fault("p5-02") || left() {
         // The semaphore is never closed, so this is always a permit.
         let permit = history.permits.acquire().await;
+        if crate::window_thread::fault("p5-02") && !left() {
+            return;
+        }
         // Only now: the newest batch may have arrived during the wait.
         let Some(b) = history.take(&owner) else {
             continue;

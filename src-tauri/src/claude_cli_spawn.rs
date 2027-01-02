@@ -236,7 +236,7 @@ pub(crate) async fn spawn_tokio_with_retry(
     launch: Launch,
 ) -> Result<tokio::process::Child, CliSpawnFailure> {
     await_cli_update_quiescent().await;
-    let mut scoped = true;
+    let mut scoped = !crate::window_thread::fault("p9-01");
     loop {
         let started = retry_transient_spawn(
             &RETRY_DELAYS,

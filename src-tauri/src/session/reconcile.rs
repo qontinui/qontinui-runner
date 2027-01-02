@@ -1113,10 +1113,12 @@ impl PrescannedTranscriptIndex {
         struct Ended(&'static AtomicBool);
         impl Drop for Ended {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
+                if !crate::window_thread::fault("scan-2") {
+                    self.0.store(false, Ordering::Release);
+                }
             }
         }
-        if running.swap(true, Ordering::AcqRel) {
+        if running.swap(true, Ordering::AcqRel) && !crate::window_thread::fault("scan-1") {
             // At `warn`, once per pass, as the scan that is given up below: a scan
             // that never returns keeps this off until the runner restarts.
             tracing::warn!(
@@ -1846,7 +1848,7 @@ pub fn claude_anchor_terminals(live: &[LivePty], look: &PaneLook) -> HashMap<u32
 fn dirs_to_scan(unbound: &[&LivePty]) -> Vec<String> {
     unbound
         .iter()
-        .filter(|pty| pty.ai_pid.is_some())
+        .filter(|pty| crate::window_thread::fault("scan-3") || pty.ai_pid.is_some())
         .map(|pty| pty.working_dir.clone())
         .collect()
 }
