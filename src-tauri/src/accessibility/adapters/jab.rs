@@ -15,8 +15,9 @@
 //!   long as `isJavaWindow()` returns true for it.
 //! - Walk the accessible-context tree, mapping JAB roles + state strings to
 //!   [`UnifiedRole`] and [`UnifiedState`].
-//! - Dispatch `Invoke` (→ `doAccessibleActions("click")`) and `Value`
-//!   (→ `setTextContents`) interactions. Other patterns return structured
+//! - Dispatch `Invoke` (→ `doAccessibleActions("click")`, or the mouse for an
+//!   element without a click action), `CoordinateClick` (→ the mouse) and
+//!   `Value` (→ `setTextContents`) interactions. Other patterns return structured
 //!   "not supported in this phase" errors rather than panicking.
 //!
 //! # Known limitations (tracked for Phase 3 follow-up)
@@ -28,9 +29,12 @@
 //!   supported. The 32-bit DLL name is defined as a constant for future work
 //!   but the cross-arch bridging (out-of-process helper + IPC) is out of scope
 //!   for this phase.
-//! - **JAB strings are UTF-16** with a fixed 1024-wchar cap (256 for roles, states and
-//!   action names); extremely long
-//!   labels get truncated by JAB itself before we see them.
+//! - **A click that opens a modal dialog is reported as failed.** Java performs
+//!   the action before it answers, so the answer comes after the dialog closes,
+//!   and the DLL gives up after a few seconds.
+//! - **JAB strings are UTF-16** with a fixed 1024-wchar cap (256 for roles,
+//!   states and action names); extremely long labels get truncated by JAB
+//!   itself before we see them.
 
 #![cfg(target_os = "windows")]
 
@@ -62,6 +66,7 @@ use super::super::traits::{
 };
 use super::dll_calls::{run_alone, run_walk, DllLock, Stopped, Walk, WalkLimits};
 use super::java_refs::JavaRefs;
+use super::mouse::click_middle;
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 // ---------------------------------------------------------------------------
@@ -567,6 +572,32 @@ fn parse_jab_states(states: &str) -> UnifiedState {
     out
 }
 
+/// Which of an element's actions is the click, if one is.
+///
+/// A button's only action is the click, and its name can be translated. That
+/// does not hold for other elements: a text field has all its editor commands
+/// as actions, such as "cut", and a tree node's only action expands it.
+fn click_action(names: &[String], role: UnifiedRole) -> Option<usize> {
+    names
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case("click"))
+        .or_else(|| {
+            let acts_as_button = matches!(
+                role,
+                UnifiedRole::Button
+                    | UnifiedRole::Checkbox
+                    | UnifiedRole::Radio
+                    | UnifiedRole::Combobox
+                    | UnifiedRole::Hyperlink
+                    | UnifiedRole::Menu
+                    | UnifiedRole::Menuitem
+                    | UnifiedRole::Menuitemcheckbox
+                    | UnifiedRole::Menuitemradio
+            );
+            (names.len() == 1 && acts_as_button).then_some(0)
+        })
+}
+
 /// Derive the list of [`InteractionPattern`]s an element supports from its
 /// context-info interface flags.
 fn patterns_for(info: &AccessibleContextInfo, role: UnifiedRole) -> Vec<InteractionPattern> {
@@ -945,6 +976,29 @@ impl JabConnection {
         }))
     }
 
+    /// Click the middle of an element, where it is on the screen now.
+    fn click_with_mouse(
+        &self,
+        handle: JabHandle,
+        pattern: InteractionPattern,
+    ) -> anyhow::Result<InteractionResult> {
+        let mut info = AccessibleContextInfo::default();
+        let ok =
+            unsafe { (self.dll.get_accessible_context_info)(handle.vm_id, handle.ac, &mut info) };
+        if ok == 0 {
+            return Ok(InteractionResult::err(
+                pattern,
+                "getAccessibleContextInfo failed, so the element's place is not known",
+            ));
+        }
+        Ok(
+            match click_middle(info.x, info.y, info.width, info.height) {
+                Ok(()) => InteractionResult::ok(pattern),
+                Err(why) => InteractionResult::err(pattern, why),
+            },
+        )
+    }
+
     fn interact(
         &self,
         platform_handle: u64,
@@ -958,33 +1012,33 @@ impl JabConnection {
 
         match pattern {
             InteractionPattern::Invoke | InteractionPattern::Toggle => {
-                // Read the list of available actions and perform the one
-                // named "click" (or the first action if none match).
+                // Perform the action that is the click, else use the mouse.
                 let mut actions = AccessibleActions::default();
                 let got = unsafe { (dll.get_accessible_actions)(h.vm_id, h.ac, &mut actions) };
-                if got == 0 || actions.actions_count == 0 {
-                    return Ok(InteractionResult::err(
-                        pattern,
-                        "element exposes no accessible actions",
-                    ));
-                }
+                let count = if got == 0 { 0 } else { actions.actions_count };
+                let count = count.clamp(0, MAX_ACTION_INFO as i32) as usize;
+                let names: Vec<String> = actions.action_info[..count]
+                    .iter()
+                    .map(|action| decode_utf16_z(&action.name))
+                    .collect();
 
-                // Pick the "click" action if present, else action 0.
-                let mut chosen: Option<AccessibleActionInfo> = None;
-                for i in 0..actions.actions_count.min(MAX_ACTION_INFO as i32) as usize {
-                    let name = decode_utf16_z(&actions.action_info[i].name);
-                    if name.eq_ignore_ascii_case("click") {
-                        chosen = Some(actions.action_info[i]);
-                        break;
-                    }
-                }
-                let picked = chosen.unwrap_or(actions.action_info[0]);
+                let mut info = AccessibleContextInfo::default();
+                let known =
+                    unsafe { (dll.get_accessible_context_info)(h.vm_id, h.ac, &mut info) } != 0;
+                let role = if known {
+                    map_jab_role(&decode_utf16_z(&info.role_en_us))
+                } else {
+                    UnifiedRole::Unknown
+                };
+                let Some(picked) = click_action(&names, role) else {
+                    return self.click_with_mouse(h, pattern);
+                };
 
                 let mut request = AccessibleActionsToDo {
                     actions_count: 1,
                     actions: unsafe { std::mem::zeroed() },
                 };
-                request.actions[0] = picked;
+                request.actions[0] = actions.action_info[picked];
 
                 let mut failure: i32 = -1;
                 let ok =
@@ -992,7 +1046,11 @@ impl JabConnection {
                 if ok == 0 {
                     return Ok(InteractionResult::err(
                         pattern,
-                        format!("doAccessibleActions failed at index {failure}"),
+                        format!(
+                            "doAccessibleActions failed at index {failure}. The action may have \
+                             been performed all the same: one that opens a modal dialog does \
+                             not return until the dialog closes."
+                        ),
                     ));
                 }
                 Ok(InteractionResult::ok(pattern))
@@ -1014,12 +1072,7 @@ impl JabConnection {
                 Ok(InteractionResult::ok(pattern))
             }
 
-            InteractionPattern::CoordinateClick => {
-                // Fall back to returning the stored bounds center via success;
-                // the coordinate-click is performed by the InteractionEngine
-                // using a platform mouse API, not by JAB itself.
-                Ok(InteractionResult::ok(pattern))
-            }
+            InteractionPattern::CoordinateClick => self.click_with_mouse(h, pattern),
 
             // The following patterns have JAB mappings but require more ABI
             // plumbing than Phase 3 covers. Return a structured "not yet"
@@ -1176,6 +1229,25 @@ mod tests {
         assert_eq!(map_jab_role("  PUSH BUTTON  "), UnifiedRole::Button);
         // Fallback
         assert_eq!(map_jab_role("hyperjump"), UnifiedRole::Unknown);
+    }
+
+    #[test]
+    fn only_an_action_that_is_the_click_is_picked() {
+        let pick = |names: &[&str], role| {
+            let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+            click_action(&names, role)
+        };
+        assert_eq!(pick(&["Click"], UnifiedRole::Button), Some(0));
+        assert_eq!(pick(&["klicken"], UnifiedRole::Button), Some(0));
+        assert_eq!(
+            pick(&["toggle expand", "click"], UnifiedRole::Treeitem),
+            Some(1)
+        );
+        // The mouse clicks these.
+        assert_eq!(pick(&["toggle expand"], UnifiedRole::Treeitem), None);
+        assert_eq!(pick(&["cut", "paste"], UnifiedRole::Edit), None);
+        assert_eq!(pick(&["increment", "decrement"], UnifiedRole::Button), None);
+        assert_eq!(pick(&[], UnifiedRole::Treeitem), None);
     }
 
     #[test]

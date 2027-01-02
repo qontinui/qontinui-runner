@@ -17,6 +17,9 @@ pub mod uia;
 #[cfg(windows)]
 pub mod jab;
 
+#[cfg(windows)]
+mod mouse;
+
 #[cfg(any(windows, test))]
 mod dll_calls;
 #[cfg(any(windows, test))]

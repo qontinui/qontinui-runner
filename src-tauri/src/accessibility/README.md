@@ -32,6 +32,7 @@ accessibility/
     jab.rs                - Windows Java Access Bridge, for Swing/AWT windows.
     java_refs.rs          - The Java references a JAB connection must release.
     dll_calls.rs          - Taking turns with the JAB DLL.
+    mouse.rs              - A mouse click at a place on the screen (Windows).
     ax.rs                 - macOS AX via core-foundation FFI.
 ```
 
@@ -67,8 +68,9 @@ the one registry of them, which is Tauri managed state. It gives a client of the
   first.
 - Only the shared connection saves refs to disk; the file is named after the
   backend only.
-- On Linux a capture on any connection, the shared one included, fails if its
-  root is gone. It used to return one empty node with `include_hidden`.
+- A capture on any connection, the shared one included, fails if its root is
+  gone. It used to return one empty node on Windows and macOS, and on Linux with
+  `include_hidden`.
 
 Inside the runner a connection has no id. It does not expire and does not count
 toward the 32:

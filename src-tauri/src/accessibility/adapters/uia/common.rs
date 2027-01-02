@@ -36,6 +36,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_PATTERN_ID,
 };
 
+use crate::accessibility::adapters::mouse::click_middle;
 use crate::accessibility::adapters::next_handle;
 use crate::accessibility::events::A11yEvent;
 use crate::accessibility::model::{
@@ -527,61 +528,11 @@ pub(super) unsafe fn interact_with_element(
 
         InteractionPattern::CoordinateClick => match element.CurrentBoundingRectangle() {
             Ok(rect) => {
-                let cx = rect.left + (rect.right - rect.left) / 2;
-                let cy = rect.top + (rect.bottom - rect.top) / 2;
-
-                use windows::Win32::UI::Input::KeyboardAndMouse::{
-                    SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE,
-                    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
-                };
-                use windows::Win32::UI::WindowsAndMessaging::{
-                    GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
-                };
-
-                let screen_w = GetSystemMetrics(SM_CXSCREEN) as f64;
-                let screen_h = GetSystemMetrics(SM_CYSCREEN) as f64;
-
-                let abs_x = ((cx as f64 / screen_w) * 65535.0) as i32;
-                let abs_y = ((cy as f64 / screen_h) * 65535.0) as i32;
-
-                let inputs = [
-                    INPUT {
-                        r#type: INPUT_MOUSE,
-                        Anonymous: INPUT_0 {
-                            mi: MOUSEINPUT {
-                                dx: abs_x,
-                                dy: abs_y,
-                                mouseData: 0,
-                                dwFlags: MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTDOWN,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    },
-                    INPUT {
-                        r#type: INPUT_MOUSE,
-                        Anonymous: INPUT_0 {
-                            mi: MOUSEINPUT {
-                                dx: abs_x,
-                                dy: abs_y,
-                                mouseData: 0,
-                                dwFlags: MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_LEFTUP,
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    },
-                ];
-
-                let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-                if sent == 2 {
-                    Ok(InteractionResult::ok(pattern))
-                } else {
-                    Ok(InteractionResult::err(
-                        pattern,
-                        "SendInput failed for coordinate click",
-                    ))
-                }
+                let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+                Ok(match click_middle(rect.left, rect.top, width, height) {
+                    Ok(()) => InteractionResult::ok(pattern),
+                    Err(why) => InteractionResult::err(pattern, why),
+                })
             }
             Err(e) => Ok(InteractionResult::err(
                 pattern,
