@@ -29,10 +29,15 @@ const { be } = vi.hoisted(() => ({
     panes: [] as Array<{ id: string; pageId: string; title?: unknown }>,
     /** The sessions a restore brings back once it is allowed. */
     records: [] as Array<Record<string, unknown>>,
+    /** Whether the new program of every pane asked for bracketed paste; null: unreadable. */
+    pasteMode: null as boolean | null,
     /** What was written to which pane. The mock's files hold their own names. */
     written: [] as Array<{ pane: string; text: string }>,
     /** A restore that is done removes the last window's files. */
     filesRemoved: 0,
+    /** Every file that a saved layout named. */
+    files: new Set<string>(),
+    removed: new Set<string>(),
     onClose: new Set<() => Promise<void>>(),
     /** How often a listener for the closing window was asked for. */
     closeListeners: 0,
@@ -110,10 +115,15 @@ vi.mock("@tauri-apps/api/core", () => ({
         be.saves.push(String(args?.terminalId));
         return ok({ path: `/now/${pane?.title ?? pane?.id}` });
       }
+      case "terminal_get_bracketed_paste":
+        return ok(be.pasteMode === null ? null : { bracketedPaste: be.pasteMode });
       case "terminal_get_saved_scrollback":
-        return ok({ data: btoa(String(args?.filePath)) });
+        return ok({
+          data: be.removed.has(String(args?.filePath)) ? "" : btoa(String(args?.filePath)),
+        });
       case "terminal_cleanup_scrollback":
         be.filesRemoved++;
+        for (const f of be.files) if (!(args?.keep as string[]).includes(f)) be.removed.add(f);
         return ok({});
       case "coord_drain_state_get":
         be.stateReads++;
@@ -157,6 +167,8 @@ vi.mock("@tauri-apps/api/window", () => ({
 
 import { ToastProvider } from "@/contexts/ToastContext";
 import { instanceStorage } from "@/lib/instance-storage";
+import { RestoreBook } from "./restoreBook";
+import { leaveSavedScreen } from "./savedScreen";
 import { useSessionPersistence, type SavedSessionLayout } from "./useSessionPersistence";
 import { useTerminalInitialization } from "./useTerminalInitialization";
 import { useTerminalManager } from "./useTerminalManager";
@@ -210,11 +222,20 @@ const Scope = memo(function Scope({
 });
 
 let pageRenders = 0;
-function Page({ pageId, value }: { pageId: string; value: ScopeValue }) {
+function Page({
+  pageId,
+  value,
+  restoreBook,
+}: {
+  pageId: string;
+  value: ScopeValue;
+  restoreBook: RestoreBook;
+}) {
   useEffect(() => {
     pageRenders++;
   });
   useTerminalInitialization({
+    restoreBook,
     pageId,
     authenticated: true,
     tabs: value.manager.tabs,
@@ -246,11 +267,14 @@ const layoutKey = (page: string) => `page:${page}:qontinui-terminal-session-layo
 const scopes = new Map<string, ScopeValue>();
 let select: (page: string) => void = NOOP;
 let remint: () => void = NOOP;
+let remountPage: () => void = NOOP;
 
 /** Two pages, as the provider mounts them: one restore hook follows the selected one. */
 function Window() {
   const [values, setValues] = useState<Record<string, ScopeValue>>({});
   const [selected, setSelected] = useState(A);
+  const [restoreBook] = useState(() => new RestoreBook());
+  const [mount, nextMount] = useReducer((n: number) => n + 1, 0);
   const [generation, nextGeneration] = useReducer((n: number) => n + 1, 0);
   const publish = useMemo(
     () => (pageId: string, value: ScopeValue) => {
@@ -262,12 +286,15 @@ function Window() {
   useEffect(() => {
     select = setSelected;
     remint = nextGeneration;
+    remountPage = nextMount;
   }, []);
   return (
     <>
       <Scope key={generation} pageId={A} publish={publish} />
       <Scope pageId={B} publish={publish} />
-      {values[selected] ? <Page pageId={selected} value={values[selected]} /> : null}
+      {values[selected] ? (
+        <Page key={mount} pageId={selected} value={values[selected]} restoreBook={restoreBook} />
+      ) : null}
     </>
   );
 }
@@ -336,11 +363,11 @@ async function startAgain(): Promise<void> {
 
 const sessionId = (n: number) => `1111111${n}-1111-4111-8111-111111111111`;
 /** Session `n` as the registry has it; the terminal it ran in is gone. */
-const record = (n: number, zoneIndex = n) => ({
+const record = (n: number, zoneIndex = n, pageId = A) => ({
   claudeSessionId: sessionId(n),
   title: `s${n}`,
   terminalId: `gone-${n}`,
-  pageId: A,
+  pageId,
   zoneIndex,
   workingDir: "/w",
   provider: "claude",
@@ -349,7 +376,7 @@ const record = (n: number, zoneIndex = n) => ({
 const saved = (page = A) =>
   instanceStorage.getJSON<SavedSessionLayout | null>(layoutKey(page), null);
 /** The page as the last window left it: session `n` in zone `n`, its output in a file. */
-function lastWindowHad(sessions: number[], unnamedInZone?: number): void {
+function lastWindowHad(sessions: number[], unnamedInZone?: number, page = A): void {
   const entry = (title: string, zoneIndex: number, claudeSessionId?: string) => ({
     title,
     zoneIndex,
@@ -360,14 +387,15 @@ function lastWindowHad(sessions: number[], unnamedInZone?: number): void {
   const entries = sessions.map((n) => entry(`s${n}`, n, sessionId(n)));
   if (unnamedInZone !== undefined) entries.push(entry("unnamed", unnamedInZone));
   const layout = { layoutId: "quad", focusedZone: 0, savedAt: Date.now(), sessions: entries };
-  instanceStorage.setJSON(layoutKey(A), layout satisfies SavedSessionLayout);
+  for (const e of entries) be.files.add(e.scrollbackPath);
+  instanceStorage.setJSON(layoutKey(page), layout satisfies SavedSessionLayout);
 }
 const nameOf = (claudeSessionId?: string) => (claudeSessionId ? `s${claudeSessionId[7]}` : "shell");
 /** The earlier output that each session's tab shows. */
-const shown = () =>
+const shown = (page = A) =>
   be.written.map(({ pane, text }) => {
-    const tab = scopes.get(A)?.manager.tabs.find((t) => t.id === pane);
-    return `${nameOf(tab?.claudeSessionId)}: ${text}`;
+    const tab = scopes.get(page)?.manager.tabs.find((t) => t.id === pane);
+    return `${nameOf(tab?.claudeSessionId)}: ${text.replace(leaveSavedScreen(true), "")}`;
   });
 /** The file that the saved layout names for each session. */
 const files = (page = A) =>
@@ -393,6 +421,9 @@ beforeEach(() => {
   be.records = [];
   be.written = [];
   be.filesRemoved = 0;
+  be.files.clear();
+  be.removed.clear();
+  be.pasteMode = null;
   be.onClose.clear();
   be.closeListeners = 0;
   be.holdCloseListener = null;
@@ -877,5 +908,121 @@ describe("the closing window", () => {
     await publish();
     await pass(6_000);
     expect(shown()).toEqual(["s0: /before/s0", "s1: /now/live"]);
+  });
+});
+
+describe("the earlier output of a session", () => {
+  beforeEach(() => {
+    be.allowed = true;
+    be.panes = [];
+    lastWindowHad([0]);
+    be.records = [record(0)];
+  });
+
+  it.each([
+    [true, true],
+    [false, false],
+    [null, true],
+  ])(
+    "ends by leaving the old program's screen, with bracketed paste as the new one has it (%s)",
+    async (now, kept) => {
+      be.pasteMode = now;
+      await open();
+      await pass(4_000);
+      expect(be.written.map((w) => w.text)).toEqual([`/before/s0${leaveSavedScreen(kept)}`]);
+    },
+  );
+
+  it("is still there for a page that is selected after another one was restored", async () => {
+    lastWindowHad([1], undefined, B);
+    be.records.push(record(1, 1, B));
+    await open();
+    await pass(4_000);
+    expect(shown()).toEqual(["s0: /before/s0"]);
+    expect([...be.removed]).toEqual(["/before/s0"]);
+
+    be.written = [];
+    await selectPage(B);
+    await pass(4_000);
+    expect(shown(B)).toEqual(["s1: /before/s1"]);
+    expect([...be.removed]).toEqual(["/before/s0", "/before/s1"]);
+  });
+
+  it("is kept for a page that still waits for its restore", async () => {
+    be.allowed = false;
+    be.panes = [{ id: "live", pageId: B }];
+    lastWindowHad([1, 2], undefined, B);
+    be.records.push(record(1, 1, B));
+    await open();
+    await selectPage(B);
+    await pass(1_000);
+    // B has saved what it shows meanwhile.
+    expect(files(B)).toEqual(["shell: none"]);
+    await selectPage(A);
+    be.allowed = true;
+    await publish();
+    await pass(4_000);
+    expect(be.filesRemoved).toBe(1);
+
+    be.written = [];
+    await selectPage(B);
+    await pass(4_000);
+    expect(shown(B)).toEqual(["s1: /before/s1"]);
+  });
+});
+
+describe("a page component that is mounted again, as opening a new page does", () => {
+  const remount = async () => {
+    await act(async () => remountPage());
+    await pass(100);
+  };
+
+  it("does not restore the pages that were restored already", async () => {
+    be.allowed = true;
+    await open();
+    await selectPage(B);
+    expect(be.runs).toBe(2);
+    await remount();
+    await selectPage(A);
+    await selectPage(B);
+    expect(be.runs).toBe(2);
+    expect(be.restoreReads).toHaveLength(2);
+  });
+
+  it("goes on saving the layout of a page whose restore ended meanwhile", async () => {
+    be.allowed = true;
+    let answer = NOOP;
+    be.holdRestoreRead = (release) => (answer = release);
+    await open();
+    await remount();
+    answer();
+    await pass(1_000);
+    expect(be.runs).toBe(1);
+    expect(saved()?.sessions).toHaveLength(1);
+  });
+
+  it("still asks once for a restore that was withheld", async () => {
+    await open();
+    await remount();
+    await render(A, 10);
+    expect(be.restoreReads).toHaveLength(1);
+    be.allowed = true;
+    await publish();
+    await publish();
+    expect(be.restoreReads).toHaveLength(2);
+  });
+
+  it("still tries a restore again that was broken off", async () => {
+    be.allowed = true;
+    be.listUnreadable = true;
+    await open();
+    expect(be.runs).toBe(1);
+    await remount();
+    expect(be.runs).toBe(2);
+    be.listUnreadable = false;
+    await pass(4_500);
+    expect(scopes.get(A)?.manager.tabs.map((t) => t.id)).toEqual(["live"]);
+    await pass(20_000);
+    expect(be.runs).toBe(3);
   });
 });

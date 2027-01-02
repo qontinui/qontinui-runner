@@ -417,6 +417,29 @@ export function useSessionPersistence(pageId: string = "default") {
     if (layout?.withheld) instanceStorage.setJSON(key, { ...layout, withheld: undefined });
   }, [key]);
 
+  /**
+   * The output files that the other pages' layouts name, whichever window shows them. A page
+   * that was removed took its layout with it.
+   */
+  const getOutputFilesOfOtherPages = useCallback((): string[] => {
+    const files: string[] = [];
+    for (const [stored, value] of [
+      ...instanceStorage.entriesByPrefix("page:"),
+      ...instanceStorage.entriesByPrefix(BASE_STORAGE_KEY),
+    ]) {
+      if (!stored.includes(BASE_STORAGE_KEY) || stored.startsWith(key)) continue;
+      try {
+        const layout = JSON.parse(value) as SavedSessionLayout | null;
+        for (const s of [...(layout?.sessions ?? []), ...(layout?.withheld ?? [])]) {
+          if (s.scrollbackPath) files.push(s.scrollbackPath);
+        }
+      } catch {
+        // Not a layout that can be restored, so nothing will ask for its files.
+      }
+    }
+    return files;
+  }, [key]);
+
   const getSavedLayout = useCallback((): SavedSessionLayout | null => {
     return instanceStorage.getJSON<SavedSessionLayout | null>(key, null);
   }, [key]);
@@ -442,6 +465,7 @@ export function useSessionPersistence(pageId: string = "default") {
       getSavedOutput,
       keepWithheldOutput,
       dropWithheldOutput,
+      getOutputFilesOfOtherPages,
       getSavedLayout,
       clearSavedLayout,
       hasSavedLayout,
@@ -453,6 +477,7 @@ export function useSessionPersistence(pageId: string = "default") {
       getSavedOutput,
       keepWithheldOutput,
       dropWithheldOutput,
+      getOutputFilesOfOtherPages,
       getSavedLayout,
       clearSavedLayout,
       hasSavedLayout,

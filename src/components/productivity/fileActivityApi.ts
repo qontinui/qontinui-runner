@@ -47,7 +47,7 @@ export interface FileLockInfoEntry {
   file_path: string;
   holder_task_run_id: string;
   holder_name: string;
-  /** seconds since unix epoch (Rust `u64` from `SystemTime::UNIX_EPOCH`). */
+  /** ms since unix epoch. */
   acquired_at: number;
 }
 

@@ -590,8 +590,8 @@ function AppContent() {
   // `"login"` are OVERLAYS above the permanently-mounted app tree — never
   // early returns — so no auth state change (real sign-out, transient probe
   // blip, or any future trigger) can unmount `<TerminalPage>`. Terminal PTYs,
-  // scrollback, and the restore guard (`didInitPages`, a useRef inside
-  // `useTerminalInitialization`) survive every gate flip by construction —
+  // scrollback, and the restore guard (the `RestoreBook` of
+  // `TerminalSessionProvider`) survive every gate flip by construction —
   // the old early returns were what let restore respawn `claude --resume`
   // over still-alive sessions after a blip.
   const presentation = resolveAuthGatePresentation(gate);

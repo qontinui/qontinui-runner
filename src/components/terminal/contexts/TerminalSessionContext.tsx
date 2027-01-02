@@ -68,6 +68,7 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useWindowAssignments, ownedTabs } from "./WindowAssignmentsContext";
+import { RestoreBook, RestoreBookContext } from "../restoreBook";
 import { MAIN_WINDOW_LABEL } from "@/lib/windowLabel";
 import {
   subscribeTerminalOutputStream,
@@ -1147,6 +1148,7 @@ export function TerminalSessionProvider({
   }, [pages, activePageId]);
 
   const activeValue = values[activePageId] ?? null;
+  const [restoreBook] = useState(() => new RestoreBook());
 
   // Layout effect, not a passive one, so the ref matches what the provider last
   // committed. A scope publishes its value from a passive effect, so a lookup
@@ -1181,7 +1183,7 @@ export function TerminalSessionProvider({
           same spinner TerminalPage uses while not `initialized`. */}
       {activeValue ? (
         <TerminalSessionContext.Provider value={activeValue}>
-          {children}
+          <RestoreBookContext.Provider value={restoreBook}>{children}</RestoreBookContext.Provider>
         </TerminalSessionContext.Provider>
       ) : (
         <div className="h-full flex items-center justify-center bg-[#1a1b26]">
