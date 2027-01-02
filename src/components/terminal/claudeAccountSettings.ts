@@ -1,7 +1,8 @@
 /**
  * The Claude accounts of this machine as Settings has them: their folders and
  * their launch commands. Read once per WINDOW, because every Terminal page needs
- * them, and read again when the runner says that the saved file changed.
+ * them, and read again when the runner says that the saved file changed, and when
+ * the window gets the focus.
  */
 
 import { useSyncExternalStore } from "react";
@@ -47,15 +48,24 @@ async function readField<T>(command: string, field: string): Promise<T> {
 
 /** Follow changes, once per window. Before the first read, so that none is missed. */
 function follow(): Promise<unknown> {
-  following ??= listen(CLAUDE_ACCOUNTS_CHANGED_EVENT, refreshClaudeAccountSettings).catch((err) =>
-    console.warn("[claude-accounts] changes cannot be followed:", err),
-  );
+  following ??= listen(CLAUDE_ACCOUNTS_CHANGED_EVENT, refreshClaudeAccountSettings).catch((err) => {
+    console.warn("[claude-accounts] changes cannot be followed:", err);
+    // The next read tries again.
+    following = null;
+  });
   return following;
+}
+
+/** Another runner of this machine can change the saved file, and tells only its own windows. */
+function readWhenBack(): void {
+  if (!reading) refreshClaudeAccountSettings();
 }
 
 async function read(): Promise<void> {
   reading = true;
   asked = true;
+  // Adding the same listener again does nothing.
+  window.addEventListener("focus", readWhenBack);
   await follow();
   do {
     again = false;
@@ -69,12 +79,14 @@ async function read(): Promise<void> {
         console.warn("[claude-accounts] could not be read:", part.reason);
       }
     }
-    current = {
+    const next = {
       configDirs: dirs.status === "fulfilled" ? dirs.value : current.configDirs,
       launchCommands: commands.status === "fulfilled" ? commands.value : current.launchCommands,
       loaded: current.loaded || dirs.status === "fulfilled",
       failed,
     };
+    // What did not change shows nothing anew.
+    if (JSON.stringify(next) !== JSON.stringify(current)) current = next;
     // The next page that needs them asks again.
     asked = !failed;
     for (const listener of listeners) listener();
@@ -112,4 +124,5 @@ export function __resetClaudeAccountSettingsForTest(): void {
   reading = false;
   again = false;
   following = null;
+  window.removeEventListener("focus", readWhenBack);
 }

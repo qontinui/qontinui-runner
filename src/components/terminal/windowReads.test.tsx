@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const runner = vi.hoisted(() => ({
   invoke: vi.fn<(cmd: string) => Promise<unknown>>(),
   changed: new Set<() => void>(),
+  listenFails: false,
 }));
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: runner.invoke,
@@ -21,14 +22,20 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: async (name: string, handler: () => void) => {
-    if (name === "claude-accounts-changed") runner.changed.add(handler);
+    if (name === "claude-accounts-changed") {
+      if (runner.listenFails) throw new Error("no events");
+      runner.changed.add(handler);
+    }
     return () => {};
   },
   once: async () => () => {},
   emit: async () => {},
 }));
 
-import { __resetClaudeAccountSettingsForTest } from "./claudeAccountSettings";
+import {
+  __resetClaudeAccountSettingsForTest,
+  useClaudeAccountSettings,
+} from "./claudeAccountSettings";
 import { __resetLatestPlanForTest } from "./latestPlan";
 import { SinceRestartSection } from "./SinceRestartSection";
 import { SinceRestartProvider } from "./SinceRestartContext";
@@ -103,6 +110,7 @@ beforeEach(() => {
   __resetClaudeAccountSettingsForTest();
   __resetLatestPlanForTest();
   runner.changed.clear();
+  runner.listenFails = false;
   answers = {
     [DIRS]: { dirs: ["/a"] },
     [COMMANDS]: { commands: { "/a": "cla" } },
@@ -162,6 +170,39 @@ describe("the accounts", () => {
     await change(["/a", "/b"]);
     await change([]);
     expect(calls(DIRS)).toBe(3);
+  });
+
+  it("are read again when the window gets the focus, once for all pages", async () => {
+    await show(3);
+    let drawn = 0;
+    const readers = createRoot(document.createElement("div"));
+    const Reader = () => {
+      useClaudeAccountSettings();
+      drawn++;
+      return null;
+    };
+    act(() => readers.render(createElement(Reader)));
+    window.dispatchEvent(new Event("focus"));
+    await settle();
+    expect([calls(DIRS), calls(COMMANDS)]).toEqual([2, 2]);
+    expect(drawn, "the same accounts are not drawn again").toBe(1);
+    answers[DIRS] = { dirs: ["/a", "/other-runner"] };
+    window.dispatchEvent(new Event("focus"));
+    await settle();
+    for (const { manager } of pages) {
+      expect(manager.savedConfigDirs).toEqual(["/a", "/other-runner"]);
+    }
+    act(() => readers.unmount());
+  });
+
+  it("are followed by a later read when the first could not follow them", async () => {
+    runner.listenFails = true;
+    await show(1);
+    expect(runner.changed.size).toBe(0);
+    runner.listenFails = false;
+    window.dispatchEvent(new Event("focus"));
+    await settle();
+    expect(runner.changed.size).toBe(1);
   });
 
   it("are read once more when they change during a read", async () => {
