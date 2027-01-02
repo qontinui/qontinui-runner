@@ -14,20 +14,25 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { Terminal } from "@xterm/xterm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ITerminalBackend } from "./backends";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
+import type { ITerminalBackend, RingSize } from "./backends";
 import { COLOR_DEFAULT, type GridSnapshot } from "./paintGrid";
 import type { ShellIntegrationEvent } from "./shellIntegrationEvents";
 
 const { pane } = vi.hoisted(() => ({
   pane: {
-    invoke: (_cmd: string): unknown => null,
+    invoke: (_cmd: string, _args?: Record<string, unknown>): unknown => null,
     backend: null as unknown,
     onOutput: null as ((payload: { data: string; offset: number }) => void) | null,
     onExit: null as ((payload: { exitCode: number }) => void) | null,
   },
 }));
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: async (cmd: string) => pane.invoke(cmd) }));
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: async (cmd: string, args?: Record<string, unknown>) => pane.invoke(cmd, args),
+}));
 vi.mock("./backends", () => ({ createTerminalBackend: async () => pane.backend }));
 vi.mock("./backends/webglContextLru", () => ({ setWebglSlotVisible: () => {} }));
 vi.mock("./contexts/WindowAssignmentsContext", () => ({
@@ -59,11 +64,17 @@ const lineAt = (t: Terminal, y: number) =>
   (t.buffer.active.getLine(y)?.translateToString(true) ?? "").trimEnd();
 const screenOf = (t: Terminal) =>
   Array.from({ length: t.rows }, (_, y) => lineAt(t, t.buffer.active.baseY + y));
+/** Every line of its buffer, the cursor, and which buffer it is. */
+const allOf = (t: Terminal) => {
+  const { active } = t.buffer;
+  const lines = Array.from({ length: active.length }, (_, y) => lineAt(t, y));
+  return { type: active.type, cursor: [active.cursorX, active.cursorY], lines };
+};
 
 /** Output around the grid's answer. */
 interface Around {
-  /** Printed when the pane resizes its terminal: a reconnecting one does not hear it yet. */
-  atResize?: string;
+  /** Printed behind the pane's first read of the ring: a reconnecting one does not hear it yet. */
+  behindRing?: string;
   /** Printed before the grid is read: the snapshot shows it. */
   before: string;
   /** Printed after it. */
@@ -80,27 +91,61 @@ interface Around {
   refused?: boolean;
 }
 
+/** A terminal's size. */
+interface Size {
+  cols: number;
+  rows: number;
+}
+
 /** The runner's side of one terminal whose program printed `history` before the pane mounted. */
 class Runner {
-  /** The program's screen: what its output draws at the size it prints for. */
-  readonly screen = new Terminal({
-    cols: COLS,
-    rows: ROWS,
-    scrollback: 5_000,
-    allowProposedApi: true,
-  });
+  /** The program's screen: a terminal that is open all along, and has the size it prints for. */
+  readonly screen: Terminal;
+  readonly sizes: RingSize[];
+  /** Output before this place is no longer kept. */
+  ringStart = 0;
+  /** What the grid's answer says instead of the screen. */
+  wrongGrid: Partial<GridSnapshot> = {};
   printed = Buffer.alloc(0);
   answered = false;
   ringReads = 0;
   /** Shows or hides the pane. */
   show = async (_visible: boolean) => {};
 
-  constructor(private readonly around: Around) {}
+  constructor(
+    private readonly around: Around,
+    { cols, rows }: Size = { cols: COLS, rows: ROWS },
+  ) {
+    this.screen = new Terminal({ cols, rows, scrollback: 5_000, allowProposedApi: true });
+    this.sizes = [{ offset: 0, cols, rows }];
+  }
+
+  resize(cols: number, rows: number) {
+    if (cols === this.screen.cols && rows === this.screen.rows) return;
+    // The runner's grid only cuts or pads at a new size; the program corrects
+    // that with what it prints next.
+    const { cells, cursor, cols: had } = this.snapshot();
+    const blank = { c: " ", fg: COLOR_DEFAULT, bg: COLOR_DEFAULT, a: 0 };
+    this.wrongGrid = {
+      cells: Array.from({ length: rows * cols }, (_, i) => {
+        const col = i % cols;
+        return (col < had && cells[Math.floor(i / cols) * had + col]) || blank;
+      }),
+      cursor: {
+        row: Math.min(cursor.row, rows - 1),
+        col: Math.min(cursor.col, cols - 1),
+        visible: true,
+      },
+    };
+    this.screen.resize(cols, rows);
+    this.sizes.push({ offset: this.printed.length, cols, rows });
+  }
 
   /** The program prints: the runner has it at once, the pane when it is delivered. */
-  async print(text: string): Promise<() => void> {
+  async print(text: string | Uint8Array): Promise<() => void> {
     const offset = this.printed.length;
-    const data = Buffer.from(text);
+    if (text.length > 0) this.wrongGrid = {};
+    const data = Buffer.from(text as string);
     this.printed = Buffer.concat([this.printed, data]);
     await write(this.screen, data);
     return () => {
@@ -108,11 +153,9 @@ class Runner {
     };
   }
 
-  async invoke(cmd: string): Promise<unknown> {
+  async invoke(cmd: string, args: Record<string, unknown> = {}): Promise<unknown> {
     if (cmd === "terminal_resize") {
-      const { atResize = "" } = this.around;
-      this.around.atResize = "";
-      (await this.print(atResize))();
+      this.resize(args.cols as number, args.rows as number);
     }
     if (cmd !== "terminal_get_grid") return null;
     const first = await this.print(this.around.before);
@@ -133,35 +176,51 @@ class Runner {
     return { success: true, data };
   }
 
+  /** The ring as it is now. What the program prints right behind it comes as output. */
+  async ring() {
+    this.ringReads++;
+    const { ringStart: startOffset, printed } = this;
+    const sizes = [...this.sizes];
+    const { behindRing = "" } = this.around;
+    this.around.behindRing = "";
+    (await this.print(behindRing))();
+    const bytes = new Uint8Array(printed.subarray(startOffset));
+    return { bytes, startOffset, endOffset: printed.length, sizes };
+  }
+
   deliver(event: () => void) {
     if (this.around.late > 0) setTimeout(event, this.around.late);
     else event();
   }
 
   private snapshot(): GridSnapshot {
+    const { cols, rows } = this.screen;
     const { active } = this.screen.buffer;
+    const full = active.type === "alternate";
     return {
-      cols: COLS,
-      rows: ROWS,
-      alt_screen: active.type === "alternate",
+      cols,
+      rows,
+      alt_screen: full,
+      alt_since: full ? this.printed.lastIndexOf("\x1b[?1049h") : undefined,
       stream_offset: this.printed.length,
       cursor: { row: active.cursorY, col: active.cursorX, visible: true },
-      cells: Array.from({ length: ROWS * COLS }, (_, i) => ({
+      cells: Array.from({ length: rows * cols }, (_, i) => ({
         c:
           active
-            .getLine(active.baseY + Math.floor(i / COLS))
-            ?.getCell(i % COLS)
+            .getLine(active.baseY + Math.floor(i / cols))
+            ?.getCell(i % cols)
             ?.getChars() || " ",
         fg: COLOR_DEFAULT,
         bg: COLOR_DEFAULT,
         a: 0,
       })),
+      ...this.wrongGrid,
     };
   }
 }
 
-/** The pane's terminal: a real xterm, at xterm's own size until the pane fits it. */
-function backendFor(host: Runner) {
+/** The pane's terminal: a real xterm, at xterm's own size until the pane sets it. */
+function backendFor(host: Runner, box: Size) {
   const term = new Terminal({ scrollback: 5_000, allowProposedApi: true });
   /** The output the pane was given, in order. */
   const output: Uint8Array[] = [];
@@ -187,7 +246,8 @@ function backendFor(host: Runner) {
     getInputElement: () => null,
     getViewportElement: () => null,
     setScrollback: () => {},
-    fit: () => term.resize(COLS, ROWS),
+    fit: () => term.resize(box.cols, box.rows),
+    resize: (cols: number, rows: number) => term.resize(cols, rows),
     get cols() {
       return term.cols;
     },
@@ -196,10 +256,9 @@ function backendFor(host: Runner) {
     },
     // Longer than the pane waits before it looks again whether an exit can be told.
     readScrollbackRing: async () => {
-      host.ringReads++;
-      const bytes = new Uint8Array(host.printed);
+      const ring = await host.ring();
       await new Promise((resolve) => setTimeout(resolve, 25));
-      return { bytes, startOffset: 0, endOffset: bytes.length };
+      return ring;
     },
   } satisfies Partial<ITerminalBackend>;
   return { backend, term, output, added };
@@ -258,17 +317,19 @@ async function mountOver(
   {
     isReconnecting = false,
     ring = true,
+    /** So many bytes of the history are no longer kept. */
+    lost = 0,
     onExit = () => {},
     onShellIntegration = (_event: ShellIntegrationEvent) => {},
   } = {},
 ) {
-  const host = new Runner(around);
+  const host = new Runner({ ...around });
   await host.print(program.history);
-  const { backend, term, output, added } = backendFor(host);
-  pane.backend = ring
-    ? backend
-    : { ...backend, readScrollbackRing: () => Promise.reject(new Error("no ring")) };
-  pane.invoke = (cmd) => host.invoke(cmd);
+  host.ringStart = lost;
+  const { backend, term, output, added } = backendFor(host, { cols: COLS, rows: ROWS });
+  if (!ring) backend.readScrollbackRing = () => Promise.reject(new Error("no ring"));
+  pane.backend = backend;
+  pane.invoke = (cmd, args) => host.invoke(cmd, args);
   host.show = (visible) =>
     act(async () => {
       root.render(
@@ -326,7 +387,7 @@ describe("a pane mounted over a program that prints around the grid's answer", (
   }
 
   /** A log's lines once more: printed around the answer, then the steps behind them. */
-  const around = { atResize: "a\r\n", before: "b\r\n", after: "c\r\n", late: 0 };
+  const around = { behindRing: "a\r\n", before: "b\r\n", after: "c\r\n", late: 0 };
   const history = log.history.trimEnd().split("\r\n");
   const allLines = [...history, "a", "b", "c", "step 7", "step 8", "step 9"];
 
@@ -336,8 +397,27 @@ describe("a pane mounted over a program that prints around the grid's answer", (
       for (const how of [{ late: 20 }, { skipped: true }, { refused: true }]) {
         const { lines, added } = await mountOver(log, { ...around, ...how }, { isReconnecting });
         await vi.waitFor(() => expect(lines()).toEqual(allLines));
-        expect(added).toHaveLength("refused" in how ? 0 : 1);
+        expect(added, "its terminal knows the whole picture").toEqual([]);
         await act(async () => root.render(null));
+      }
+    }
+  });
+
+  it("is painted when the beginning of the output is gone", async () => {
+    for (const isReconnecting of [false, true]) {
+      for (const [, around] of cases) {
+        for (const program of [log, redrawing]) {
+          // Cut inside a line: what is left does not say where the cursor was.
+          const lost = program.history.indexOf("\n", 500) - 3;
+          const { host, term, given, added } = await mountOver(program, around(program), {
+            isReconnecting,
+            lost,
+          });
+          expect(screenOf(term)).toEqual(screenOf(host.screen));
+          expect(given).toBe(host.printed.subarray(lost).toString());
+          expect(added).toHaveLength(1);
+          await act(async () => root.render(null));
+        }
       }
     }
   });
@@ -369,7 +449,7 @@ describe("a pane mounted over a program that prints around the grid's answer", (
           { isReconnecting },
         );
         expect([pane.onOutput, pane.onExit]).toEqual([null, null]);
-        expect(given).toBe(log.history + (isReconnecting ? "" : around.atResize));
+        expect(given).toBe(log.history + (isReconnecting ? "" : around.behindRing));
         expect(added).toEqual([]);
         // One more would reset the counters of the pane that shows it next. A
         // reconnecting pane has sent for the ring by the time it is unmounted.
@@ -452,6 +532,123 @@ describe("a pane mounted over a program that prints around the grid's answer", (
       });
       expect(screenOf(term)).toEqual(screenOf(host.screen));
       await act(async () => root.render(null));
+    }
+  });
+});
+
+/** Mount a pane with this box over `host`, and wait until it has settled. */
+async function openPane(host: Runner, box: Size, { shownLater = false } = {}) {
+  const { backend, term, added } = backendFor(host, box);
+  pane.backend = backend;
+  pane.invoke = (cmd, args) => host.invoke(cmd, args);
+  const show = (visible: boolean) => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(visible ? 1_600 : 0);
+    return act(async () => {
+      root.render(<TerminalInstance terminalId="t" visible={visible} pageId="page" />);
+    });
+  };
+  await show(!shownLater);
+  if (shownLater) {
+    // It looks for a box for a second.
+    await new Promise((resolve) => setTimeout(resolve, 1_200));
+    await show(true);
+  }
+  await vi.waitFor(() => expect([term.cols, term.rows]).toEqual([box.cols, box.rows]));
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  await write(term, "");
+  return { term, added };
+}
+
+describe("a pane shows what a terminal shows that was open all along", () => {
+  const wide = (n: number) => `row ${n} `.padEnd(150, "=");
+
+  it("when a full-screen program never draws again", async () => {
+    for (const shownLater of [false, true]) {
+      const host = new Runner(nothing);
+      const rows = Array.from({ length: ROWS }, (_, n) => `\x1b[${n + 1}H${wide(n)}`);
+      await host.print(`$ view\r\n\x1b[?1049h${rows.join("")}`);
+      const { term, added } = await openPane(host, { cols: COLS, rows: ROWS }, { shownLater });
+      expect(screenOf(term)).toEqual(Array.from({ length: ROWS }, (_, n) => wide(n)));
+      expect(added).toEqual([]);
+      await act(async () => root.render(null));
+    }
+  });
+
+  it("when a full-screen program set a scroll region before its size changed", async () => {
+    const host = new Runner(nothing, { cols: 80, rows: 24 });
+    await host.print("$ vi\r\n\x1b[?1049h\x1b[1;24r");
+    host.resize(120, 40);
+    const lines = Array.from({ length: 39 }, (_, n) => `line ${n + 1}`);
+    await host.print(`\x1b[H\x1b[2J${lines.join("\r\n")}`);
+    const { term } = await openPane(host, { cols: 120, rows: 40 });
+    expect(screenOf(term)).toEqual([...lines, ""]);
+  });
+
+  it("when a log's pane has other rows or columns than its terminal had", async () => {
+    for (const box of [
+      { cols: 120, rows: 50 },
+      { cols: 120, rows: 30 },
+      { cols: 60, rows: 40 },
+    ]) {
+      const host = new Runner(nothing, { cols: 120, rows: 40 });
+      const lines = Array.from({ length: 100 }, (_, n) => `entry ${n} `.padEnd(50, "."));
+      await host.print(lines.map((line) => `${line}\r\n`).join(""));
+      const { term } = await openPane(host, box);
+      expect(allOf(term)).toEqual(allOf(host.screen));
+      expect(allOf(term).lines.filter((line) => line !== "")).toEqual(lines);
+      await act(async () => root.render(null));
+    }
+  });
+
+  it("whatever the runner's own picture says", async () => {
+    const host = new Runner(nothing);
+    await host.print("1\r\n2\r\n3\r\n\x1b[?1049h\x1b[Hpage\x1b[?1049lback\r\n$ ");
+    host.wrongGrid = {
+      cells: Array.from({ length: COLS * ROWS }, () => ({
+        c: "x",
+        fg: COLOR_DEFAULT,
+        bg: COLOR_DEFAULT,
+        a: 0,
+      })),
+    };
+    const { term } = await openPane(host, { cols: COLS, rows: ROWS });
+    expect(screenOf(term).slice(0, 6)).toEqual(["1", "2", "3", "back", "$", ""]);
+  });
+
+  it("when the output since a full-screen program began is still there", async () => {
+    const host = new Runner(nothing);
+    await host.print("$ old\r\n$ view\r\n");
+    host.ringStart = 7;
+    await host.print(`\x1b[?1049h\x1b[H${wide(0)}`);
+    const { term, added } = await openPane(host, { cols: COLS, rows: ROWS });
+    expect(screenOf(term)).toEqual(screenOf(host.screen));
+    expect(added).toEqual([]);
+  });
+
+  it("over recordings of Claude Code, wherever it is mounted", { timeout: 60_000 }, async () => {
+    const dir = join(__dirname, "../../../src-tauri/src/terminal/fixtures/idle-chrome");
+    let seed = 7;
+    /** From `low` to below `high`, the same in every run. */
+    const random = (low: number, high: number) => {
+      seed = (seed * 48_271) % 2_147_483_647;
+      return low + (seed % (high - low));
+    };
+    for (const name of readdirSync(dir).filter((file) => file.endsWith(".vt.gz"))) {
+      const [, cols, rows] = /-(\d+)x(\d+)\.vt\.gz$/.exec(name)!.map(Number);
+      const recorded = gunzipSync(readFileSync(join(dir, name)));
+      for (const fullScreen of [false, true]) {
+        const host = new Runner(nothing, { cols, rows });
+        const cut = random(1, recorded.length);
+        const resized = random(0, cut);
+        await host.print(fullScreen ? "$ claude\r\n\x1b[?1049h" : "$ claude\r\n");
+        await host.print(recorded.subarray(0, resized));
+        host.resize(random(40, 140), random(12, 50));
+        await host.print(recorded.subarray(resized, cut));
+        const box = { cols: random(40, 140), rows: random(12, 50) };
+        const { term } = await openPane(host, box);
+        expect(allOf(term), `${name} at ${resized}, ${cut}`).toEqual(allOf(host.screen));
+        await act(async () => root.render(null));
+      }
     }
   });
 });

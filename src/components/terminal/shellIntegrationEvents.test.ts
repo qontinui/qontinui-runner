@@ -300,7 +300,7 @@ describe("TerminalInstance wiring onto the sink (source scan)", () => {
   it("listens for OSC 633 in replay mode BEFORE the mount's ring replay is written", () => {
     const listen = source.indexOf("backend.onOsc633((data) => shellMarks.osc633(data))");
     const begin = source.indexOf("shellMarks.beginReplay()");
-    const replay = source.indexOf("backend.write(ring.bytes)");
+    const replay = source.indexOf("replayRing(backend, ring");
     expect(listen).toBeGreaterThan(-1);
     expect(begin).toBeGreaterThan(listen);
     expect(replay).toBeGreaterThan(begin);

@@ -22,7 +22,7 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
-import type { ScrollbackRingWindow } from "./types";
+import type { RingSize, ScrollbackRingWindow } from "./types";
 
 /** The runner command that serves the ring. Exported for the seam test. */
 export const LOCAL_SCROLLBACK_RING_COMMAND = "terminal_get_scrollback";
@@ -34,7 +34,7 @@ export const LOCAL_SCROLLBACK_RING_COMMAND = "terminal_get_scrollback";
  */
 interface LocalScrollbackResponse {
   success?: boolean;
-  data?: { data?: string; startOffset: number; endOffset: number } | null;
+  data?: { data?: string; startOffset: number; endOffset: number; sizes?: RingSize[] } | null;
 }
 
 /** The IPC call, injectable for tests. Defaults to Tauri's `invoke`. */
@@ -71,5 +71,6 @@ export async function readLocalScrollbackRing(
     bytes: decodeRingBytes(data.data),
     startOffset: data.startOffset,
     endOffset: data.endOffset,
+    sizes: data.sizes,
   };
 }

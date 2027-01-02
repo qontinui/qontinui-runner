@@ -62,6 +62,7 @@ import { RenderAckAccumulator, ACK_FLOOR_INTERVAL_MS } from "./flowControl";
 import { AckedWriteQueue } from "./ackedWriteQueue";
 import { PaneOutputStream, decodeOutputPayload } from "./paneOutputStream";
 import { RingResync } from "./ringResync";
+import { replayRing, writeParsed } from "./ringReplay";
 import { useWindowAssignments } from "./contexts/WindowAssignmentsContext";
 import {
   registerTerminalOutputHandler,
@@ -684,23 +685,13 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         queueMicrotask(flushCoalesced);
       };
       /**
-       * Apply a one-shot bootstrap paint of the Rust `GridSnapshot` into the
-       * backend, with the Phase-2 alt-screen guard.
+       * Paint the runner's `GridSnapshot` into the backend, once per mount, when
+       * the pane's own terminal cannot know the whole picture
+       * (`PaneOutputStream.knowsPicture`). Not while the program is on the
+       * alternate screen: the grid has one screen only, so the paint would put
+       * the program's rows on the shell's.
        *
-       * The periodic idle reconciliation paint was RETIRED in Phase 2: the
-       * Rust grid is single-buffer and can't model the alt screen that
-       * Claude's TUI lives on, so a periodic full-screen overlay could never
-       * be made safe. The live `terminal-output` stream is authoritative for
-       * forward motion; offset-dedup + remount ring-replay are the recovery
-       * path for missed chunks. paintGrid now runs ONLY for the two one-shot
-       * bootstraps (mount-gap + reconnect), and even those hard-skip when the
-       * snapshot reports the alt screen is active — overlaying a single-buffer
-       * snapshot that holds alt content onto a freshly-mounted xterm can
-       * mis-place rows. In that case we let the live stream + ring-replay
-       * populate instead.
-       *
-       * Title reporting is decoupled from the paint (see the ack timer) so
-       * titles still flow up even when the paint is skipped.
+       * The title is reported even when the paint is skipped.
        */
       const bootstrapPaint = (
         snapshot: GridSnapshot,
@@ -1024,7 +1015,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           b.write(detail.bytes);
           b.write(ring.bytes);
           noteRingReplay(ring.bytes.length, ring.bytes.length);
-          stream.reanchor(ring.endOffset);
+          stream.reanchor(ring.endOffset, ring.startOffset);
           detail.report?.({ rendered: true, bytes: detail.bytes.length });
         })();
       };
@@ -1102,9 +1093,6 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           capture: true,
           passive: false,
         });
-
-        // Initial fit after layout settles
-        requestAnimationFrame(() => fitTerminal());
 
         // Track selection changes for parent components
         disposables.push(
@@ -1348,29 +1336,21 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           }),
         );
 
-        // Layer 2 bootstrap (live-first):
-        //   1. The live `terminal-output` listener was attached at the very
-        //      top of this effect, BEFORE createTerminalBackend. Bytes that
-        //      arrived during async init were buffered by `stream` — drain
-        //      them here now that the backend exists.
-        //   2. Forward motion is owned ENTIRELY by the live `terminal-output`
-        //      stream (with offset-dedup + remount ring-replay as the recovery
-        //      path). The periodic idle reconciliation paint was retired in
-        //      Phase 2 — see `bootstrapPaint` above for why.
-        //   3. After waiting for the container to have non-zero dims, fit
-        //      + terminal_resize + brief 50ms wait for SIGWINCH, then fetch
-        //      the GridSnapshot for the one-shot mount-gap bootstrap paint
-        //      (alt-screen-guarded via bootstrapPaint).
-        // Replay the Rust-side scrollback ring BEFORE any live/pending bytes
-        // land. TerminalInstance remounts whenever the zone layout reshapes
-        // (maximize / single-view toggle, layout switch, hidden↔assigned
-        // reclassification) and on page reload — each remount discards the
-        // previous xterm buffer, and the grid bootstrap below restores only
-        // the visible rows×cols screen. Without this replay a remounted pane
-        // has an EMPTY scrollback (wheel / Shift+PgUp scroll nothing) until
-        // fresh output accumulates. The ring is written at the backend's
-        // default size; the bootstrap fit below reflows it to the real
-        // viewport, same as the disk-based session-restore path.
+        // ── Filling the pane ──
+        //   1. Replay the runner's ring of past output, at the sizes it was
+        //      written for. Live chunks that arrived meanwhile were buffered by
+        //      `stream` and follow right behind it.
+        //   2. Hold live chunks, fetch the grid, and write what its picture
+        //      shows and the pane still lacks. Paint the picture only if the
+        //      pane's terminal cannot know it: the ring had lost its beginning.
+        //   3. Let the held chunks go, and fit the pane to its box. The fit comes
+        //      last, so nothing above is parsed at a size it was not written for.
+        //   4. Ready: observers and timers start.
+        //
+        // A pane is mounted when its terminal page is selected and when the
+        // window is loaded, and each mount starts with an empty terminal. (Not
+        // when a pane is maximized or the layout changes: the zone grid keeps
+        // one cell per tab.)
         try {
           // The ring read resets the flow-control counters, and the chunks
           // counted after it are acked only if they reach this pane's
@@ -1383,19 +1363,19 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           const ring = await backend.readScrollbackRing(terminalId);
           if (disposed) return;
           if (ring) {
+            await replayRing(backend, ring, () => disposed);
+            if (disposed) return;
             if (ring.bytes.length > 0) {
-              backend.write(ring.bytes);
               noteRingReplay(ring.bytes.length, ring.bytes.length);
             }
             // For every ring, an empty one included: it seeds
             // `nextExpectedOffset` and `writtenThrough`, so a hole after this
             // ring reads as a gap, and the reconnect path's late-attach resync
             // replays from here.
-            stream.applyMountRing(ring.endOffset);
+            stream.applyMountRing(ring.endOffset, ring.startOffset);
           }
         } catch (e) {
-          // Best-effort: a failed replay degrades to the pre-fix behavior
-          // (screen-only bootstrap), never blocks the live stream.
+          // Without its history the pane is painted, and live output goes on.
           console.warn(`[Terminal ${terminalId}] scrollback replay failed:`, e);
         }
 
@@ -1412,13 +1392,12 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // report the marks it ends in and go live.
         backend.write(new Uint8Array(0), () => shellMarks.endReplay());
 
-        // Wait for the container to have non-zero dimensions before
-        // fitting. On fast initial mount the layout is already done; on
-        // slow mount (off-screen tab, second pane in a not-yet-laid-out
-        // grid) we need to wait. Without this guard, fitAddon computes
-        // ~10x5 from a 0x0 box and the subsequent terminal_resize
-        // SIGWINCHes Claude into a 10x5 redraw — the Rust grid is then
-        // destructively resized and stays at 10x5 forever.
+        // The fit below needs a container with non-zero dimensions. On fast
+        // initial mount the layout is already done; on slow mount (off-screen
+        // tab, second pane in a not-yet-laid-out grid) we need to wait. Without
+        // this guard, fitAddon computes ~10x5 from a 0x0 box and the subsequent
+        // terminal_resize SIGWINCHes Claude into a 10x5 redraw — the Rust grid
+        // is then destructively resized and stays at 10x5 forever.
         const hasLayout = () => {
           const cc = containerRef.current;
           return !!cc && cc.clientWidth > 0 && cc.clientHeight > 0;
@@ -1472,32 +1451,11 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           offset: undefined,
         };
         try {
-          if (bootstrapPlan.resize) {
-            backend.fit();
-            // Sanity check: refuse to ship a tiny resize that would wipe
-            // the grid. Claude's TUI requires a non-trivial viewport;
-            // anything below this is almost certainly a measurement error.
-            if (backend.cols >= 20 && backend.rows >= 5) {
-              await invoke("terminal_resize", {
-                terminalId,
-                cols: backend.cols,
-                rows: backend.rows,
-              });
-              // Brief wait for SIGWINCH to propagate to the child process.
-              await new Promise<void>((resolve) => setTimeout(resolve, 50));
-            } else {
-              console.warn(
-                `[Terminal ${terminalId}] skipping bootstrap resize: too small (${backend.cols}x${backend.rows})`,
-              );
-            }
-          }
-          if (disposed) return;
           // Layer 4 polish: on the reconnect path the live `terminal-output`
-          // listener was deferred past the ring replay and the bootstrap
-          // resize. Attach it NOW, before asking for the grid, holding live
-          // chunks until the paint lands so none races it. Registering
-          // before the snapshot is what makes its `stream_offset` usable: a
-          // byte past it reaches this handler.
+          // listener was deferred past the ring replay. Attach it NOW, before
+          // asking for the grid, holding live chunks until the paint lands so
+          // none races it. Registering before the snapshot is what makes its
+          // `stream_offset` usable: a byte past it reaches this handler.
           //
           // On reconnect the snapshot also resets the flow-control counters,
           // and `lateAttach` issues it only once the runner-side listener is
@@ -1530,9 +1488,21 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
               result = await fetchGrid();
               await stream.receivedThrough(result.data?.stream_offset);
             }
+            // The snapshot and the output behind it have the size of the
+            // program's terminal. The pane has another one when its history
+            // could not be read, or when that size has just changed.
+            const shown = result?.data;
+            if (
+              shown &&
+              !disposed &&
+              (backend.cols !== shown.cols || backend.rows !== shown.rows)
+            ) {
+              await writeParsed(backend);
+              if (!disposed) backend.resize(shown.cols, shown.rows);
+            }
             // What the snapshot shows of the output goes in FIRST, so the paint
             // lands on top of it.
-            const offset = result?.data?.stream_offset;
+            const offset = shown?.stream_offset;
             if (offset !== undefined && !disposed) await ringResync.writeThrough(offset);
             if (
               result?.success &&
@@ -1552,7 +1522,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
               const painted = bootstrapPaint(
                 result.data,
                 isReconnecting ? "reconnect-bootstrap" : "mount-bootstrap",
-                offset !== undefined,
+                offset !== undefined && !stream.knowsPicture(offset, result.data.alt_since),
               );
               gridPaint = { painted, offset };
             }
@@ -1587,10 +1557,34 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           );
         }
 
-        // (Phase 2) The periodic idle re-paint heartbeat that used to be
-        // primed here was retired — forward motion is owned by the live
-        // `terminal-output` stream. The one-shot bootstrap paint above is the
-        // only paintGrid that runs now.
+        // The pane's own size comes last. What was written so far belongs to the
+        // program's size, so it is parsed first. A size that differs tells the
+        // program to redraw, and its output follows live.
+        if (bootstrapPlan.resize) {
+          flushCoalesced();
+          await writeParsed(backend);
+          if (disposed) return;
+          try {
+            backend.fit();
+            // Refuse to ship a tiny resize that would wipe the grid: Claude's TUI
+            // requires a non-trivial viewport, and anything below this is almost
+            // certainly a measurement error.
+            if (backend.cols >= 20 && backend.rows >= 5) {
+              await invoke("terminal_resize", {
+                terminalId,
+                cols: backend.cols,
+                rows: backend.rows,
+              });
+            } else {
+              console.warn(
+                `[Terminal ${terminalId}] skipping bootstrap resize: too small (${backend.cols}x${backend.rows})`,
+              );
+            }
+          } catch (err) {
+            console.warn(`[Terminal ${terminalId}] bootstrap resize failed:`, err);
+          }
+          if (disposed) return;
+        }
 
         // Reconnect callback fires only on actual reconnects (not first
         // mount), preserving the prior semantic.

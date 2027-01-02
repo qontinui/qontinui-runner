@@ -72,6 +72,19 @@ pub struct Cursor {
     pub visible: bool,
 }
 
+// ---- Size history --------------------------------------------------------
+
+/// A size of the grid, and the place in the output from which it applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct SizeChange {
+    pub offset: u64,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+/// How many size changes a grid remembers; the oldest goes first.
+const MAX_SIZE_CHANGES: usize = 32;
+
 // ---- Grid ----------------------------------------------------------------
 
 pub struct Grid {
@@ -98,6 +111,14 @@ pub struct Grid {
     /// see [`Grid::sync_output`].
     sync_output_opened_at: Option<Instant>,
     alt_screen: bool,
+    /// Where in the output the alternate screen was entered: the last
+    /// [`Self::stream_end`] before the switch, so the switch itself is never
+    /// before it. `None` on the normal screen. Modes 47 and 1047 count too, as
+    /// in `crates/pty-holder/src/modes.rs`.
+    alt_since: Option<u64>,
+    /// The sizes this grid has had, oldest first, never empty. A pane replays
+    /// the output at the sizes it was written for.
+    sizes: Vec<SizeChange>,
     /// Exclusive end, in the session's absolute output stream, of the bytes this
     /// grid has absorbed (`ring` / `terminal-output` offsets), taken at the
     /// last point where no escape sequence or UTF-8 character was open.
@@ -232,6 +253,12 @@ impl Grid {
             sync_output: false,
             sync_output_opened_at: None,
             alt_screen: false,
+            alt_since: None,
+            sizes: vec![SizeChange {
+                offset: 0,
+                cols,
+                rows,
+            }],
             stream_end: 0,
             stream_boundary: SequenceBoundary::default(),
             bracketed_paste: false,
@@ -378,7 +405,40 @@ impl Grid {
         if self.cursor.col >= cols {
             self.cursor.col = cols - 1;
         }
+        self.note_size();
         self.dirty = true;
+    }
+
+    /// Record the present size at the present place in the output.
+    fn note_size(&mut self) {
+        let change = SizeChange {
+            offset: self.stream_end,
+            cols: self.cols,
+            rows: self.rows,
+        };
+        match self.sizes.last_mut() {
+            Some(last) if last.offset == change.offset => *last = change,
+            _ => self.sizes.push(change),
+        }
+        if self.sizes.len() > MAX_SIZE_CHANGES {
+            self.sizes.remove(0);
+        }
+    }
+
+    /// The sizes that output from `start` on was written for: the last one at
+    /// or before `start`, and all later ones.
+    pub fn sizes_since(&self, start: u64) -> Vec<SizeChange> {
+        let later = self.sizes.partition_point(|s| s.offset <= start);
+        self.sizes[later.saturating_sub(1)..].to_vec()
+    }
+
+    /// The program switched to the alternate screen, or back from it.
+    fn note_screen(&mut self, alternate: bool) {
+        self.alt_since = match (alternate, self.alt_since) {
+            (true, None) => Some(self.stream_end),
+            (true, since) => since,
+            (false, _) => None,
+        };
     }
 
     pub fn clear(&mut self) {
@@ -441,6 +501,7 @@ impl Grid {
             cursor: self.cursor,
             title: self.title.clone(),
             alt_screen: self.alt_screen,
+            alt_since: self.alt_since,
             stream_offset: self.stream_boundary.resumable().then_some(self.stream_end),
             cells: self.cells.clone(),
         }
@@ -870,6 +931,11 @@ pub struct GridSnapshot {
     /// hard-skips in that case rather than overlay alt content onto a fresh
     /// xterm. See `paintGrid.ts` / `TerminalInstance.tsx`.
     pub alt_screen: bool,
+    /// Where in the output the alternate screen was entered; absent on the
+    /// normal screen. A pane that has the output from there on knows the whole
+    /// picture and is not painted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alt_since: Option<u64>,
     /// Exclusive end, in the absolute output stream, of the bytes this
     /// snapshot reflects. A pane that paints the snapshot already shows every
     /// stream byte before this offset, so it must not replay them on top of the
@@ -1285,7 +1351,11 @@ impl<'a> Perform for GridPerformer<'a> {
                 for p in params.iter().flatten() {
                     match *p {
                         25 => self.grid.cursor.visible = true,
-                        1049 => self.grid.alt_screen = true,
+                        47 | 1047 => self.grid.note_screen(true),
+                        1049 => {
+                            self.grid.note_screen(true);
+                            self.grid.alt_screen = true;
+                        }
                         2004 => self.grid.bracketed_paste = true,
                         2026 => self.grid.open_sync_output(),
                         _ => {}
@@ -1296,7 +1366,11 @@ impl<'a> Perform for GridPerformer<'a> {
                 for p in params.iter().flatten() {
                     match *p {
                         25 => self.grid.cursor.visible = false,
-                        1049 => self.grid.alt_screen = false,
+                        47 | 1047 => self.grid.note_screen(false),
+                        1049 => {
+                            self.grid.note_screen(false);
+                            self.grid.alt_screen = false;
+                        }
                         2004 => self.grid.bracketed_paste = false,
                         2026 => self.grid.close_sync_output(),
                         _ => {}
@@ -1620,6 +1694,67 @@ mod tests {
         assert_eq!(snap.cells[last], Cell::default());
         // Cell at (row=0, col=80) is in the new region — default.
         assert_eq!(snap.cells[80], Cell::default());
+    }
+
+    fn size(offset: u64, cols: u16, rows: u16) -> SizeChange {
+        SizeChange { offset, cols, rows }
+    }
+
+    /// Feed `data` as the session reader would, behind what was fed before.
+    fn read(grid: &mut Grid, at: &mut u64, data: &[u8]) {
+        feed(grid, data);
+        grid.absorb_stream(*at, data);
+        *at += data.len() as u64;
+    }
+
+    #[test]
+    fn a_resize_is_recorded_with_its_place_in_the_output() {
+        let (mut grid, mut at) = (Grid::new(80, 24), 0);
+        // Before any output the new size replaces the first one.
+        grid.resize(90, 24);
+        read(&mut grid, &mut at, b"0123456789");
+        grid.resize(100, 30);
+        grid.resize(120, 40);
+        grid.resize(120, 40);
+        read(&mut grid, &mut at, b"abcde");
+        grid.resize(60, 20);
+        let all = [size(0, 90, 24), size(10, 120, 40), size(15, 60, 20)];
+        assert_eq!(grid.sizes_since(0), all);
+        // Cut at the start of the output: the size that held there, and later ones.
+        assert_eq!(grid.sizes_since(9), all);
+        assert_eq!(grid.sizes_since(10), all[1..]);
+        assert_eq!(grid.sizes_since(14), all[1..]);
+        assert_eq!(grid.sizes_since(99), all[2..]);
+    }
+
+    #[test]
+    fn only_the_last_size_changes_are_kept() {
+        let (mut grid, mut at) = (Grid::new(80, 24), 0);
+        for n in 0..40 {
+            read(&mut grid, &mut at, b"x");
+            grid.resize(100 + n, 30);
+        }
+        let kept = grid.sizes_since(0);
+        assert_eq!(kept.len(), MAX_SIZE_CHANGES);
+        assert_eq!(kept[0], size(9, 108, 30));
+        assert_eq!(kept[MAX_SIZE_CHANGES - 1], size(40, 139, 30));
+    }
+
+    #[test]
+    fn the_snapshot_says_where_the_full_screen_began() {
+        for mode in [47, 1047, 1049] {
+            let (mut grid, mut at) = (Grid::new(80, 24), 0);
+            read(&mut grid, &mut at, b"$ top\r\n");
+            assert_eq!(grid.snapshot().alt_since, None);
+            let enter = format!("\x1b[?{mode}h");
+            read(&mut grid, &mut at, enter.as_bytes());
+            read(&mut grid, &mut at, b"frame");
+            // Entering again does not move it.
+            read(&mut grid, &mut at, enter.as_bytes());
+            assert_eq!(grid.snapshot().alt_since, Some(7), "{mode}");
+            read(&mut grid, &mut at, format!("\x1b[?{mode}l").as_bytes());
+            assert_eq!(grid.snapshot().alt_since, None, "{mode}");
+        }
     }
 
     #[test]

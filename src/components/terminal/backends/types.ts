@@ -143,6 +143,18 @@ export interface ScrollbackRingWindow {
   bytes: Uint8Array;
   startOffset: number;
   endOffset: number;
+  /**
+   * The terminal's size at `startOffset`, and every later change of it with its
+   * place in the stream: the sizes the bytes were written for.
+   */
+  sizes?: RingSize[];
+}
+
+/** A terminal size, and the stream offset from which it applied. */
+export interface RingSize {
+  offset: number;
+  cols: number;
+  rows: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -248,6 +260,11 @@ export interface ITerminalBackend {
   // -- Layout ---------------------------------------------------------------
   /** Fit the terminal to its container. */
   fit(): void;
+  /**
+   * Set the size in cells. What was written and is not parsed yet would be
+   * parsed at the new size: wait for the write's callback first.
+   */
+  resize(cols: number, rows: number): void;
   /** Current column count. */
   readonly cols: number;
   /** Current row count. */

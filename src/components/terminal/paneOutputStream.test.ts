@@ -49,7 +49,7 @@ describe("PaneOutputStream — routing", () => {
     const c = chunk(900, 300); // 100 bytes already in the ring through 1000
     gate.tryEmit(300);
     expect(h.stream.receive(c)).toBe("buffer");
-    h.stream.applyMountRing(1_000);
+    h.stream.applyMountRing(1_000, 0);
     expect(h.stream.drainPending()).toBe(300);
     expect(h.stream.backendReady).toBe(true);
     h.settle();
@@ -97,7 +97,7 @@ describe("PaneOutputStream — routing", () => {
     const h = harness(new RunnerGate());
     h.stream.receive(chunk(900, 200)); // the ring has half of it
     h.stream.receive(chunk(1_500, 100)); // the 400 bytes in between were never sent
-    h.stream.applyMountRing(1_000);
+    h.stream.applyMountRing(1_000, 0);
     expect(h.stream.drainPending()).toBe(300);
     expect(h.hooks.requestResync).toHaveBeenCalledTimes(1);
     h.settle();
@@ -246,7 +246,7 @@ describe("PaneOutputStream — no surplus builds up across resets", () => {
 describe("PaneOutputStream — an empty mount ring still anchors the stream", () => {
   it("a chunk past a hole after an empty ring reads as a gap", () => {
     const h = harness(new RunnerGate());
-    h.stream.applyMountRing(0); // `{ bytes: [], startOffset: 0, endOffset: 0 }`
+    h.stream.applyMountRing(0, 0); // `{ bytes: [], startOffset: 0, endOffset: 0 }`
     h.stream.drainPending();
     expect(h.stream.nextExpectedOffset).toBe(0);
     expect(h.stream.receive(chunk(30_000, 100))).toBe("hold");
@@ -261,7 +261,7 @@ describe("PaneOutputStream — a cold mount's paint", () => {
     gate.attach((c) => h.stream.receive(c));
     gate.produce(1_000);
     gate.flush(); // buffered: the backend is not ready
-    h.stream.applyMountRing(gate.readRing());
+    h.stream.applyMountRing(gate.readRing(), 0);
     h.stream.drainPending();
     h.settle();
     expect(h.sink.written, "the ring replay showed it").toEqual([]);
@@ -413,7 +413,7 @@ describe("PaneOutputStream — a cold mount's paint", () => {
 
   it("settles nothing when no paint was awaited", () => {
     const h = harness(new RunnerGate());
-    h.stream.applyMountRing(1_000);
+    h.stream.applyMountRing(1_000, 0);
     h.stream.drainPending();
     expect(h.stream.paintSettled(false, undefined)).toEqual({ behind: 0, skipped: 0 });
     h.stream.beginLateAttach();
@@ -432,7 +432,7 @@ describe("PaneOutputStream — the reconnect path's late attach", () => {
   function reconnect(gate: RunnerGate) {
     const h = harness(gate);
     const ringEnd = gate.readRing(); // terminal_get_scrollback
-    h.stream.applyMountRing(ringEnd);
+    h.stream.applyMountRing(ringEnd, 0);
     h.stream.drainPending();
     return { ...h, ringEnd };
   }
@@ -616,7 +616,7 @@ describe("PaneOutputStream — the reconnect path's late attach", () => {
     const ring = "hello\x1b[38;5;";
     gate.produce(ring.length);
     gate.gridBoundary = 5; // the boundary tracker stopped before the ESC
-    h.stream.applyMountRing(gate.readRing());
+    h.stream.applyMountRing(gate.readRing(), 0);
     h.stream.drainPending();
     h.stream.beginLateAttach();
     gate.attach((c) => h.stream.receive(c));
@@ -802,7 +802,6 @@ describe("TerminalInstance routes every received byte through PaneOutputStream",
         "b.write(data", // the resync's backend adapter (ringResync.ts)
         "b.write(detail.bytes", // remote earlier-output history
         "b.write(ring.bytes", // remote earlier-output re-render from the local ring
-        "backend.write(ring.bytes", // the mount ring replay
         "backend.write(<literal>", // process-exited notice
         // Empty writes, carrying only a callback behind xterm's parse queue:
         "b.write(new Uint8Array(0", // shellMarksSink: a lost-output clear
@@ -898,7 +897,7 @@ describe("TerminalInstance routes every received byte through PaneOutputStream",
     // A paint behind the mount ring is logged.
     expect(code.slice(settle, settle + 400)).toMatch(/if \(behind > 0\) \{\s*console\.warn\(/);
     // Paint only a snapshot that carries its stream offset.
-    expect(code).toMatch(/"mount-bootstrap",\s*offset !== undefined,/);
+    expect(code).toMatch(/"mount-bootstrap",\s*offset !== undefined &&/);
     expect(code).toMatch(/gridPaint = \{ painted, offset \};/);
   });
 
@@ -920,13 +919,13 @@ describe("TerminalInstance routes every received byte through PaneOutputStream",
   });
 
   it("anchors the stream on every mount ring, an empty one included", () => {
-    const at = code.indexOf("stream.applyMountRing(ring.endOffset)");
+    const at = code.indexOf("stream.applyMountRing(ring.endOffset, ring.startOffset)");
     expect(at).toBeGreaterThanOrEqual(0);
     // Inside `if (ring) {`, and outside `if (ring.bytes.length > 0) {`.
     const ringGuard = code.lastIndexOf("if (ring) {", at);
     expect(ringGuard).toBeGreaterThanOrEqual(0);
     expect(block(ringGuard + "if (ring) ".length)).toContain(
-      "stream.applyMountRing(ring.endOffset)",
+      "stream.applyMountRing(ring.endOffset, ring.startOffset)",
     );
     const bytesGuard = code.lastIndexOf("if (ring.bytes.length > 0) {", at);
     expect(bytesGuard).toBeGreaterThan(ringGuard);

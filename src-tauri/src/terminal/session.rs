@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 
 use super::child_path::{child_base_path, compose_child_path};
 use super::exit_notice::{ExitNoticeSink, TauriExitSink};
-use super::grid::{Grid, GridPerformer, GridSnapshot};
+use super::grid::{Grid, GridPerformer, GridSnapshot, SizeChange};
 use super::interceptor::OutputInterceptor;
 use super::pane_io::{LocalPty, PaneIo, ScrubbedCommand};
 use super::spawn_refusal::SpawnFailure;
@@ -5363,6 +5363,16 @@ impl TerminalSession {
         (data, start_offset)
     }
 
+    /// The sizes that the output from `start` on was written for
+    /// ([`Grid::sizes_since`]). Empty when the grid cannot be read: the pane
+    /// then replays at its own size.
+    pub fn sizes_since(&self, start: u64) -> Vec<SizeChange> {
+        self.grid
+            .lock()
+            .map(|g| g.sizes_since(start))
+            .unwrap_or_default()
+    }
+
     /// Snapshot the cell grid; with `reset_flow`, reset flow control first
     /// (`terminal_get_grid`'s `resetFlowControl`).
     ///
@@ -5457,6 +5467,25 @@ impl TerminalSession {
             self.bytes_sent.load(Ordering::Acquire),
             self.bytes_acked.load(Ordering::Acquire),
         )
+    }
+
+    /// The program prints `data`: into the ring and the grid, as the reader
+    /// does it. Test builds only.
+    #[cfg(test)]
+    pub(crate) fn print_for_test(&self, data: &[u8]) {
+        let start = tee_into_scrollback(
+            &self.scrollback_buffer,
+            &self.total_bytes_produced,
+            data,
+            SCROLLBACK_CAPACITY,
+        );
+        advance_grid(
+            &self.grid,
+            &self.grid_generation,
+            &mut vte::Parser::new(),
+            data,
+            start,
+        );
     }
 
     /// Count `len` bytes as sent, as the reader does before an emit. Test

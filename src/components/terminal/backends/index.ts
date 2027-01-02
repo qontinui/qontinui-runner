@@ -1,7 +1,7 @@
 export type { BackendType, ITerminalBackend, TerminalBackendOptions } from "./types";
 export type { ITerminalLinkProvider, ITerminalLink, IDisposable } from "./types";
 export type { TerminalSearchOptions, TerminalSearchResults } from "./types";
-export type { ScrollbackRingWindow } from "./types";
+export type { RingSize, ScrollbackRingWindow } from "./types";
 // `readLocalScrollbackRing` is deliberately NOT re-exported here: this index
 // statically pulls in XtermBackend (and with it `@xterm/addon-canvas`, which
 // touches `self` at import), so a backend-less consumer that only needs the

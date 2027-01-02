@@ -133,6 +133,7 @@ export class RingResync {
         `scrollback ring overran the missed window; ${lost} bytes of output are unrecoverable`,
       );
       b.write(formatLostOutputMarker(lost));
+      stream.completeFrom = ring.startOffset;
       // The lost bytes are OLDER than the slice below, so report the loss
       // here, in front of it: the slice's own marks, if any, are current.
       host.outputLost();

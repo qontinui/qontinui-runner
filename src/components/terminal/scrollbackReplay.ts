@@ -2,9 +2,8 @@
  * scrollbackReplay — pure helper for deduping live `terminal-output` chunks
  * against a scrollback-ring replay.
  *
- * Why this exists: `TerminalInstance` remounts whenever the zone layout
- * reshapes (maximize / single-view toggle, layout switch, hidden↔assigned
- * reclassification) and on page reload. Each remount discards the xterm
+ * Why this exists: `TerminalInstance` is mounted again when its terminal page is
+ * selected and when the window is loaded. Each remount discards the xterm
  * buffer, and the grid bootstrap (`terminal_get_grid` + `paintGrid`) restores
  * only the visible rows×cols screen — so a remounted pane had an EMPTY
  * scrollback until new output accumulated. The fix replays the Rust-side

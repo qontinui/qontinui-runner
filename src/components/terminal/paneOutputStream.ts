@@ -86,6 +86,11 @@ export class PaneOutputStream {
   replayedThrough = 0;
   /** Exclusive end of the bytes the pane has (ring replays plus live chunks). */
   writtenThrough = 0;
+  /**
+   * From here through {@link writtenThrough} the pane has every byte, parsed in
+   * order. `null` while that is not known: its history could not be read.
+   */
+  completeFrom: number | null = null;
   /** Exclusive end of the last chunk observed. `null` means there is no baseline yet. */
   nextExpectedOffset: number | null = null;
 
@@ -147,7 +152,7 @@ export class PaneOutputStream {
   }
 
   /**
-   * The mount's ring read returned a window ending at `endOffset`. Call it for
+   * The mount's ring read returned the window from `startOffset` to `endOffset`. Call it for
    * every ring the read returns, an EMPTY one included: an empty ring is still
    * a valid anchor (offset 0 on a fresh terminal), and skipping it leaves
    * `nextExpectedOffset` null, so a later chunk past an unseen hole is spliced
@@ -159,7 +164,8 @@ export class PaneOutputStream {
    * gap, and a late attach that cannot paint ({@link paintSettled})
    * replays from `writtenThrough`, so it starts exactly where this ring ended.
    */
-  applyMountRing(endOffset: number): void {
+  applyMountRing(endOffset: number, startOffset: number): void {
+    this.completeFrom = startOffset;
     this.replayedThrough = endOffset;
     this.writtenThrough = Math.max(this.writtenThrough, endOffset);
     this.nextExpectedOffset = Math.max(this.nextExpectedOffset ?? 0, endOffset);
@@ -314,6 +320,18 @@ export class PaneOutputStream {
   }
 
   /**
+   * Whether the pane's own terminal knows the whole picture that a snapshot at
+   * `snapshotOffset` shows: it has parsed all output, or all since the program
+   * entered the full screen (`altSince`). It understands more of the output than
+   * the runner's grid, so a paint could only make such a picture worse.
+   */
+  knowsPicture(snapshotOffset: number, altSince: number | undefined): boolean {
+    const from = this.completeFrom;
+    if (from === null || this.writtenThrough < snapshotOffset) return false;
+    return from === 0 || (altSince !== undefined && altSince >= from);
+  }
+
+  /**
    * The mount's grid paint landed, or was skipped: held chunks go out, and live
    * ones are written again. Nothing happens unless the paint was awaited.
    *
@@ -355,6 +373,7 @@ export class PaneOutputStream {
     if (painted && snapshotOffset !== undefined) {
       const behind = Math.max(0, this.writtenThrough - snapshotOffset);
       const skipped = Math.max(0, snapshotOffset - this.writtenThrough);
+      if (skipped > 0) this.completeFrom = snapshotOffset;
       this.replayedThrough = snapshotOffset;
       this.writtenThrough = snapshotOffset;
       // `nextExpectedOffset` tracks what the runner has SENT, not what the
@@ -405,6 +424,7 @@ export class PaneOutputStream {
     const rest = this.held;
     this.held = [];
     for (const c of rest) {
+      if (isEmissionGap(this.writtenThrough, c.offset)) this.completeFrom = c.offset ?? null;
       this.queue.stageChunk(c, this.replayedThrough);
       this.advanceWritten(c);
     }
@@ -417,7 +437,8 @@ export class PaneOutputStream {
    * snapshot and the reset was wiped with the old buffer, and anchoring below
    * it lets the ordinary gap detection pull it back.
    */
-  reanchor(endOffset: number): void {
+  reanchor(endOffset: number, startOffset: number): void {
+    this.completeFrom = startOffset;
     this.replayedThrough = endOffset;
     this.writtenThrough = endOffset;
     this.nextExpectedOffset = endOffset;

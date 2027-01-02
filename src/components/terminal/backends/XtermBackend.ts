@@ -379,6 +379,10 @@ export class XtermBackend implements ITerminalBackend {
     this.fitAddon.fit();
   }
 
+  resize(cols: number, rows: number): void {
+    this.term.resize(cols, rows);
+  }
+
   get cols(): number {
     return this.term.cols;
   }

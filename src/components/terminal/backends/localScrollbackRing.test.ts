@@ -64,6 +64,16 @@ describe("readLocalScrollbackRing", () => {
     expect(ring!.endOffset - ring!.startOffset).toBe(ring!.bytes.length);
   });
 
+  it("passes on the sizes the bytes were written for", async () => {
+    const sizes = [
+      { offset: 0, cols: 80, rows: 24 },
+      { offset: 1002, cols: 120, rows: 40 },
+    ];
+    const answer = ringResponse("hello", 1000);
+    const invoker = vi.fn(async () => ({ ...answer, data: { ...answer.data, sizes } }));
+    expect((await readLocalScrollbackRing("t", invoker))?.sizes).toEqual(sizes);
+  });
+
   it("returns an empty window (not null) for an empty ring", async () => {
     const invoker = vi.fn(async () => ringResponse("", 42));
     const ring = await readLocalScrollbackRing("t", invoker);

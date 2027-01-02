@@ -1504,7 +1504,8 @@ pub fn terminal_flow_reset(
 /// TerminalInstance remounts that zone-layout changes and page reloads cause
 /// (`terminal_get_grid` only restores the visible rows×cols screen), then
 /// uses `endOffset` to dedup against offset-stamped live `terminal-output`
-/// chunks.
+/// chunks. `sizes` names the terminal sizes those bytes were written for
+/// ([`TerminalSession::sizes_since`](crate::terminal::session::TerminalSession::sizes_since)).
 #[tauri::command]
 pub fn terminal_get_scrollback(
     terminal_manager: tauri::State<'_, Arc<TerminalManager>>,
@@ -1514,6 +1515,15 @@ pub fn terminal_get_scrollback(
         .get(&terminal_id)
         .ok_or_else(|| format!("Terminal not found: {}", terminal_id))?;
 
+    Ok(CommandResponse {
+        success: true,
+        message: None,
+        data: Some(scrollback_answer(&session)),
+    })
+}
+
+/// The data of [`terminal_get_scrollback`]'s answer.
+fn scrollback_answer(session: &crate::terminal::session::TerminalSession) -> serde_json::Value {
     // Reset backpressure BEFORE snapshotting the ring: emission resumes at
     // the reset, so every chunk skipped up to this instant is either inside
     // the snapshot (tee'd before it) or delivered live after it — no chunk
@@ -1524,16 +1534,11 @@ pub fn terminal_get_scrollback(
     let (data, start_offset) = session.get_scrollback_buffer();
     let end_offset = start_offset + data.len() as u64;
     crate::terminal::transport_stats::record_ring_replay(data.len());
-    let encoded = STANDARD.encode(&data);
-
-    Ok(CommandResponse {
-        success: true,
-        message: None,
-        data: Some(serde_json::json!({
-            "data": encoded,
-            "startOffset": start_offset,
-            "endOffset": end_offset,
-        })),
+    serde_json::json!({
+        "data": STANDARD.encode(&data),
+        "startOffset": start_offset,
+        "endOffset": end_offset,
+        "sizes": session.sizes_since(start_offset),
     })
 }
 
@@ -4762,6 +4767,40 @@ pub fn plugin() -> TauriPlugin<tauri::Wry> {
             terminal_report_bridge_registration_failure,
         ])
         .build()
+}
+
+#[cfg(test)]
+mod scrollback_answer_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::terminal::session::tests::make_test_session;
+
+    #[test]
+    fn the_answer_names_the_sizes_the_output_was_written_for() {
+        let session = make_test_session(Arc::new(Mutex::new(Vec::new())));
+        session.print_for_test(b"$ top\r\n");
+        session.resize(120, 40).unwrap();
+        session.print_for_test(b"\x1b[?1049hframe");
+        assert_eq!(
+            scrollback_answer(&session),
+            serde_json::json!({
+                "data": STANDARD.encode(b"$ top\r\n\x1b[?1049hframe"),
+                "startOffset": 0,
+                "endOffset": 20,
+                "sizes": [
+                    { "offset": 0, "cols": 80, "rows": 24 },
+                    { "offset": 7, "cols": 120, "rows": 40 },
+                ],
+            })
+        );
+        // The answer of `terminal_get_grid`.
+        let grid = serde_json::to_value(session.grid_snapshot(false).unwrap()).unwrap();
+        assert_eq!(grid["alt_since"], 7);
+        session.print_for_test(b"\x1b[?1049l");
+        let grid = serde_json::to_value(session.grid_snapshot(false).unwrap()).unwrap();
+        assert_eq!(grid.get("alt_since"), None);
+    }
 }
 
 #[cfg(test)]

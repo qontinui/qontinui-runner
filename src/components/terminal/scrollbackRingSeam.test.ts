@@ -129,6 +129,7 @@ function scriptedBackend(rings: (ScrollbackRingWindow | null)[]) {
       return rings.shift() ?? null;
     },
     fit() {},
+    resize() {},
     cols: 80,
     rows: 24,
     scrollToBottom() {},

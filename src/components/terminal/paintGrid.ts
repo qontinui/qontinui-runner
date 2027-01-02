@@ -74,6 +74,11 @@ export interface GridSnapshot {
    */
   alt_screen?: boolean;
   /**
+   * Where in the output stream the program entered the alternate screen; absent
+   * on the normal screen, and where the terminal layer does not pass the switch on.
+   */
+  alt_since?: number;
+  /**
    * Exclusive end, in the session's absolute output stream, of the bytes the
    * snapshot reflects (`Grid::stream_end`). A pane that paints the snapshot
    * already shows every stream byte before it, so it must not replay them.
