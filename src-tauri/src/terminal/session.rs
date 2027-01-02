@@ -21,7 +21,7 @@ use tracing::{debug, info, warn};
 
 use super::child_path::{child_base_path, compose_child_path};
 use super::exit_notice::{ExitNoticeSink, TauriExitSink};
-use super::grid::{Grid, GridPerformer, GridSnapshot, SizeChange};
+use super::grid::{Grid, GridSnapshot, SizeChange};
 use super::interceptor::OutputInterceptor;
 use super::pane_io::{LocalPty, PaneIo, ScrubbedCommand};
 use super::spawn_refusal::SpawnFailure;
@@ -190,8 +190,7 @@ fn advance_grid(
     stream_start: u64,
 ) {
     if let Ok(mut g) = grid.lock() {
-        let mut perf = GridPerformer::new(&mut g);
-        parser.advance(&mut perf, data);
+        g.feed(parser, data);
         g.absorb_stream(stream_start, data);
     }
     // Release: pairs with the Acquire load in `TerminalSession::grid_generation`

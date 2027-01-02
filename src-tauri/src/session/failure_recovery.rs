@@ -2789,6 +2789,26 @@ mod tests {
         .is_none());
     }
 
+    /// The marker counts where the CLI prints it after it has left its full
+    /// screen: among the last rows of the shell's own screen.
+    #[test]
+    fn a_failed_resume_is_seen_after_a_full_screen_program() {
+        let mut grid = crate::terminal::grid::Grid::new(120, 40);
+        let mut parser = vte::Parser::new();
+        grid.feed(&mut parser, b"$ claude --resume\r\n\x1b[?1049h");
+        for row in 1..=40 {
+            grid.feed(&mut parser, format!("\x1b[{row};1Hpage {row}").as_bytes());
+        }
+        let message = "No conversation found with session ID: 0b7e2a3c-1d4f-4a5b-9c8d-7e6f5a4b3c2d";
+        grid.feed(
+            &mut parser,
+            format!("\x1b[H\x1b[?1049l{message}\r\n$ ").as_bytes(),
+        );
+        let screen = grid.text_snapshot().text;
+        let tail = screen_tail(&screen, RESUME_MARKER_ROWS);
+        assert_eq!(tail, format!("$ claude --resume\n{message}\n$"));
+    }
+
     /// U1: a respawned `--resume` that fails — its screen shows the profile's
     /// resume-failure marker, or it exits within seconds — is `resume_failed`
     /// (never retried), not `process_exited` (resumed again, up to the cap).
