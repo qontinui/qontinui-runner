@@ -729,7 +729,7 @@ pub struct GoToStateRequest {
     /// Optional monitor index
     #[serde(default)]
     pub monitor_index: Option<i32>,
-    /// Timeout in seconds for navigation completion (default 0: no timeout)
+    /// Timeout in seconds for navigation completion (default 0: up to an hour)
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u64,
 }
