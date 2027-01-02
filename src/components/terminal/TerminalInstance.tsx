@@ -569,6 +569,26 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
      * when one came meanwhile.
      */
     const fitRef = useRef({ held: true, asked: false });
+    /** How many sizes were sent, and whether a refused one was already made up for. */
+    const sizeRef = useRef({ sent: 0, retried: false });
+    /** Tell the program the pane's size. If that is refused, `again` runs, but only once. */
+    const sendSize = useCallback(
+      async ({ cols, rows }: ITerminalBackend, again: () => void) => {
+        const sizes = sizeRef.current;
+        const sent = ++sizes.sent;
+        try {
+          await invoke("terminal_resize", { terminalId, cols, rows });
+          sizes.retried = false;
+        } catch (err) {
+          console.warn(`[Terminal ${terminalId}] resize failed:`, err);
+          // A later one brings its own size.
+          if (sizes.retried || sent !== sizes.sent) return;
+          sizes.retried = true;
+          again();
+        }
+      },
+      [terminalId],
+    );
     const fitTerminal = useCallback(() => {
       if (fitTimerRef.current) clearTimeout(fitTimerRef.current);
       fitTimerRef.current = setTimeout(() => {
@@ -584,16 +604,12 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         if (clientWidth === 0 || clientHeight === 0) return;
         try {
           backend.fit();
-          invoke("terminal_resize", {
-            terminalId,
-            cols: backend.cols,
-            rows: backend.rows,
-          }).catch(() => {});
+          void sendSize(backend, fitTerminal);
         } catch {
           // Container may not be visible yet
         }
       }, 50);
-    }, [terminalId]);
+    }, [sendSize]);
 
     /** What the box over the pane says ({@link PaneNotice}). */
     const [facts, setFacts] = useState(NOTHING_KNOWN);
@@ -1921,14 +1937,9 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
             // requires a non-trivial viewport, and anything below this is almost
             // certainly a measurement error.
             if (backend.cols >= 20 && backend.rows >= 5) {
-              const resized = invoke("terminal_resize", {
-                terminalId,
-                cols: backend.cols,
-                rows: backend.rows,
-              });
+              const resized = sendSize(backend, fitTerminal);
               // It waits for the same thread as a history that is late.
               if (!stream.isWithoutHistory) await resized;
-              else resized.catch((e) => console.warn(`[Terminal ${terminalId}] resize failed:`, e));
             } else {
               console.warn(
                 `[Terminal ${terminalId}] skipping bootstrap resize: too small (${backend.cols}x${backend.rows})`,

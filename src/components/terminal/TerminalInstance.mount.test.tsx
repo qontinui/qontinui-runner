@@ -1348,6 +1348,54 @@ describe("a pane shows what a terminal shows that was open all along", () => {
       });
     });
 
+    it.each([
+      ["first", 1, 2],
+      ["first", 9, 2],
+      ["next", 1, 2],
+      ["next", 9, 2],
+    ])(
+      "sends its %s size again when the runner refuses it %i times, %i times in all",
+      async (which, refusals, sends) => {
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        const host = new Runner(nothing);
+        const box = { cols: COLS, rows: ROWS };
+        const resized = { cols: 120, rows: 30 };
+        await host.print(print(steps(0, 5)));
+        const { backend, term } = backendFor(host, box);
+        pane.backend = backend;
+        let left = 0;
+        let sent = 0;
+        pane.invoke = async (cmd, args) => {
+          if (cmd === "terminal_resize") {
+            sent += 1;
+            if (left-- > 0) throw new Error("refused");
+          }
+          return host.invoke(cmd, args);
+        };
+        const refuse = () => {
+          Object.assign(box, resized);
+          left = refusals;
+          sent = 0;
+        };
+        if (which === "first") refuse();
+        await act(async () =>
+          root.render(<TerminalInstance terminalId="t" visible pageId="page" />),
+        );
+        await vi.waitFor(() => expect(screenOf(term).join("")).not.toBe(""));
+        await pause(150);
+        if (which === "next") {
+          refuse();
+          watchers.forEach((tell) => tell());
+        }
+        await pause(400);
+        expect(sent).toBe(sends);
+        expect(sizeOf(term)).toEqual(resized);
+        expect(sizeOf(host.screen)).toEqual(
+          refusals < sends ? resized : { cols: COLS, rows: ROWS },
+        );
+      },
+    );
+
     it("lets a fit wait for a picture that is on its way", async () => {
       const host = new Runner(nothing);
       const box = { cols: COLS, rows: ROWS };

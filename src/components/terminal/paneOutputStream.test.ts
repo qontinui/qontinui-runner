@@ -847,7 +847,6 @@ describe("TerminalInstance routes every received byte through PaneOutputStream",
     // paused gate shut.
     expect(swallows.sort()).toEqual(
       [
-        "invoke terminal_resize",
         "invoke terminal_grid_text",
         "invoke terminal_write",
         "invoke terminal_write",
