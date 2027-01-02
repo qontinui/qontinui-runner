@@ -195,6 +195,64 @@ pub struct LaunchPayload {
     /// pending-list pass's merge: a live frame's order is coord's own.
     #[serde(default, deserialize_with = "deserialize_lenient_precedence")]
     pub precedence: Option<Precedence>,
+    /// How this launch is surfaced (plan
+    /// `2026-11-08-coord-fixers-open-terminal-tabs-and-spawn-kinds-are-capped`
+    /// Phase 1): `terminal` opens a visible tab on the launch's typed page
+    /// ([`run_agent_terminal`]), `headless` runs today's tokio child.
+    ///
+    /// An ABSENT key means [`Presentation::Headless`] — the reverse of
+    /// [`GateContinuationPayload::presentation`], whose derived default is
+    /// `Terminal`. Every coord that predates the key sends none and gets
+    /// exactly today's behaviour, so the default comes from its own fn
+    /// ([`default_launch_presentation`]), never from `#[derive(Default)]`.
+    ///
+    /// Read leniently ([`deserialize_launch_presentation`]): a `null` or a value
+    /// this runner does not know is `Headless` with a warning, never a frame
+    /// parse failure that would drop the whole launch.
+    #[serde(
+        default = "default_launch_presentation",
+        deserialize_with = "deserialize_launch_presentation"
+    )]
+    pub presentation: Presentation,
+    /// Coord's intent-derived display name for this launch (`fix-runner#1863`,
+    /// `red-main-coord`, …; coord's `spawn_name` grammar). On the terminal arm
+    /// it becomes `claude --name`, the tab title, the commit `Session-Name`
+    /// trailer and the input [`crate::terminal::spawn_pages::SpawnGroup::classify`]
+    /// places the tab by. Unread on the headless arm. Absent on a coord that
+    /// predates it.
+    #[serde(default)]
+    pub session_name: Option<String>,
+}
+
+/// [`LaunchPayload::presentation`]'s default: a launch frame that names no
+/// presentation runs headless, as every launch did before the key existed.
+fn default_launch_presentation() -> Presentation {
+    Presentation::Headless
+}
+
+/// [`LaunchPayload::presentation`]'s reader. Only `"terminal"` opens a tab;
+/// `"headless"`, `null` and any value a newer coord might send run headless.
+/// A strict enum here would fail the WHOLE frame on an unknown value, and a
+/// launch frame that does not parse is dropped with no lifecycle post, leaving
+/// coord's row `spawning` and re-dispatched on every reconnect.
+fn deserialize_launch_presentation<'de, D>(d: D) -> Result<Presentation, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(match value.as_str() {
+        Some("terminal") => Presentation::Terminal,
+        Some("headless") => Presentation::Headless,
+        _ => {
+            if !value.is_null() {
+                warn!(
+                    "agent_runtime: launch frame names an unknown presentation {value}; \
+                     running it headless"
+                );
+            }
+            Presentation::Headless
+        }
+    })
 }
 
 impl LaunchPayload {
@@ -15087,7 +15145,7 @@ async fn run_agent_subprocess(
 
     // Step 0a: the harness this spawn asks for (`{"acp": "<id>"}`), refused
     // here — before any credential mint or worktree — when this device cannot
-    // run it. Never a silent Claude fallback. An agent spawn is always headless.
+    // run it. Never a silent Claude fallback. An ACP agent spawn is always headless.
     let acp_agent = {
         let harness = payload.harness.clone();
         let resolved = spawn_blocking_tracked(move || {
@@ -15362,7 +15420,11 @@ async fn run_agent_subprocess(
 
     // Step 2: heartbeat task — runs for the agent's whole life.
     let hb_payload = payload.clone();
-    let hb_task = tokio::spawn(async move { run_heartbeat_loop(hb_payload).await });
+    // Aborted on drop as well as explicitly, so a panic in either arm cannot
+    // leave a detached heartbeat renewing the claim of a run that is gone.
+    let hb_task = AbortOnDrop(tokio::spawn(
+        async move { run_heartbeat_loop(hb_payload).await },
+    ));
 
     // Step 3: subprocess + restart loop.
     let mut restarts = 0u32;
@@ -15393,13 +15455,93 @@ async fn run_agent_subprocess(
     // limited account yet, so a respawn's draw can land on that same account
     // again. A pin is passed to every attempt unchanged and takes no pick at all.
 
+    // The presentation branch (plan
+    // `2026-11-08-coord-fixers-open-terminal-tabs-and-spawn-kinds-are-capped`
+    // Phase 1). Everything above is shared; only the spawn differs. A
+    // `terminal` launch runs as a visible tab and returns when the tab ends,
+    // with no restart loop (see `run_agent_terminal`). An ACP spawn has no
+    // terminal form, so it takes the headless arm whatever it was asked for.
+    let terminal_host = match payload.presentation {
+        Presentation::Terminal if acp_agent.is_none() => agent_terminal_host(),
+        _ => None,
+    };
+    let terminal_host = match agent_launch_arm(payload.presentation, terminal_host.is_some()) {
+        AgentLaunchArm::Terminal => terminal_host,
+        AgentLaunchArm::Headless => None,
+    };
+
     // coord's launch decision for this spawn, validated once and logged once:
     // every (re)spawn attempt below launches at the same model and effort.
     let launch = payload.launch.resolve();
     launch.log(
-        LaunchSeam::Headless,
+        if terminal_host.is_some() {
+            LaunchSeam::Terminal
+        } else {
+            LaunchSeam::Headless
+        },
         &format!("coord agent spawn agent={}", payload.agent_id),
     );
+
+    if let Some(host) = terminal_host {
+        let outcome = run_agent_terminal(
+            host,
+            &payload,
+            &primary_wt,
+            pinned_account.clone(),
+            coord_mcp,
+            &launch,
+            &stop,
+            primary_push_ref.as_deref(),
+        )
+        .await;
+        hb_task.0.abort();
+        let superseded = launch_was_superseded(payload.agent_id);
+        // A launch that never created a pane ran no child, and a superseded one
+        // is treated as a refused launch: their added trees go to the remover
+        // (which still keeps any tree with a commit or dirty work). Every other
+        // launch keeps them, as the headless arm does once a child ran.
+        remove_unspawned_launch_trees(
+            payload.agent_id,
+            launch_trees_to_remove(added_trees, outcome.child_ran && !superseded),
+            false,
+            if superseded {
+                COORD_CLOSED_LAUNCH_REASON
+            } else {
+                "terminal launch ended before a pane was created"
+            },
+        )
+        .await;
+        // The agent's own clean exit is reported, as the headless arm reports it.
+        if let Some(body) = clean_exit_report(
+            outcome.agent_exit_code,
+            stop.is_cancelled() || superseded,
+            SpawnPhase::Exited,
+            0,
+            primary_push_ref.as_deref(),
+        ) {
+            let credential = {
+                let slot = agent_token_slot.read().await;
+                exit_report_credential(
+                    &slot.token,
+                    slot.is_rejected(),
+                    slot.ttl_secs(chrono::Utc::now().timestamp()) <= 0,
+                )
+            };
+            tokio::spawn(report_spawn_exited(payload.agent_id, body, credential));
+        }
+        // door-scan: keep(post-child) the arm settled the trees above, by whether a child ran
+        return Ok(());
+    }
+    if payload.presentation == Presentation::Terminal {
+        warn!(
+            "agent_runtime: agent_id={agent_id} asked for a terminal but {}; running it headless",
+            if acp_agent.is_some() {
+                "an ACP agent has no terminal form"
+            } else {
+                "this runner has no terminal host (no Tauri runtime / TerminalManager)"
+            }
+        );
+    }
 
     // The tenant the worktree is owned by, as the registrar would resolve it:
     // the run rows present that tenant's credential. Resolved before any spawn,
@@ -15657,7 +15799,7 @@ async fn run_agent_subprocess(
         tokio::time::sleep(Duration::from_secs(2u64.pow(restarts.min(3)))).await;
     }
 
-    hb_task.abort();
+    hb_task.0.abort();
 
     // A supersede can also land asynchronously (the consumed-ack settle or the
     // spool drain) after the child already exited 0, without ever cancelling
@@ -15760,6 +15902,831 @@ async fn remove_unspawned_launch_trees(
         &format!("coord agent launch: {reason}"),
     )
     .await;
+}
+
+// =============================================================================
+// Terminal arm for coord launches (plan
+// `2026-11-08-coord-fixers-open-terminal-tabs-and-spawn-kinds-are-capped`,
+// Phase 1)
+// =============================================================================
+
+/// A task handle aborted when dropped — on every exit route, a panic included.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Which arm a coord launch runs on, once every shared setup step is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentLaunchArm {
+    /// A visible tab on the launch's typed page ([`run_agent_terminal`]).
+    Terminal,
+    /// Today's tokio child and its restart loop.
+    Headless,
+}
+
+/// Route a launch. A `terminal` frame opens a tab only when this runner has a
+/// terminal host (a Tauri runtime with a `TerminalManager`); without one it
+/// runs headless rather than failing, because `presentation` asks how the work
+/// is SHOWN — a runner that cannot show it can still do it. A `headless` frame
+/// (and every frame from a coord that sends no key) runs headless.
+fn agent_launch_arm(presentation: Presentation, terminal_host_available: bool) -> AgentLaunchArm {
+    match presentation {
+        Presentation::Terminal if terminal_host_available => AgentLaunchArm::Terminal,
+        _ => AgentLaunchArm::Headless,
+    }
+}
+
+/// The managed Tauri state a terminal launch spawns through, reached from this
+/// backend task via the process-global AppHandle (the same door
+/// [`run_continuation_terminal`] uses).
+struct AgentTerminalHost {
+    app: tauri::AppHandle,
+    terminal_manager: Arc<crate::terminal::TerminalManager>,
+    session_registry: Arc<crate::session::SessionRegistry>,
+}
+
+/// The terminal host, or `None` when this runner has no webview runtime or the
+/// state is not managed yet.
+fn agent_terminal_host() -> Option<AgentTerminalHost> {
+    use tauri::Manager;
+    let app = crate::tauri_app_handle::current()?;
+    let terminal_manager = app
+        .try_state::<Arc<crate::terminal::TerminalManager>>()?
+        .inner()
+        .clone();
+    let session_registry = app
+        .try_state::<Arc<crate::session::SessionRegistry>>()?
+        .inner()
+        .clone();
+    Some(AgentTerminalHost {
+        app,
+        terminal_manager,
+        session_registry,
+    })
+}
+
+/// One live agent terminal in [`agent_terminals`].
+struct AgentTerminalEntry {
+    agent_id: uuid::Uuid,
+    /// Fired once by [`notify_agent_terminal_exit`] from the pane's on-exit hook.
+    exited: Option<tokio::sync::oneshot::Sender<crate::terminal::session::PaneExitFacts>>,
+}
+
+/// Live coord-launch terminals, `terminal_id → (agent_id, exit signal)`. An
+/// entry lives exactly as long as its [`AgentTerminalRegistration`], which
+/// [`run_agent_terminal`] holds until the tab ends, so the map names every
+/// agent running in a tab and nothing that has finished.
+#[allow(clippy::type_complexity)]
+fn agent_terminals(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, AgentTerminalEntry>> {
+    static AGENT_TERMINALS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, AgentTerminalEntry>>,
+    > = std::sync::OnceLock::new();
+    AGENT_TERMINALS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// A terminal's registration in [`agent_terminals`]; dropping it removes the
+/// entry, on every exit from the run task, a panic included.
+struct AgentTerminalRegistration {
+    terminal_id: String,
+    exited: tokio::sync::oneshot::Receiver<crate::terminal::session::PaneExitFacts>,
+}
+
+impl Drop for AgentTerminalRegistration {
+    fn drop(&mut self) {
+        lock_recover(agent_terminals(), "agent_terminals").remove(&self.terminal_id);
+    }
+}
+
+/// Register `terminal_id` as `agent_id`'s tab and arm its exit signal.
+fn register_agent_terminal(agent_id: uuid::Uuid, terminal_id: &str) -> AgentTerminalRegistration {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    lock_recover(agent_terminals(), "agent_terminals").insert(
+        terminal_id.to_string(),
+        AgentTerminalEntry {
+            agent_id,
+            exited: Some(tx),
+        },
+    );
+    AgentTerminalRegistration {
+        terminal_id: terminal_id.to_string(),
+        exited: rx,
+    }
+}
+
+/// The terminal a live coord launch runs in, if it runs in one.
+#[cfg(test)]
+fn agent_terminal_of(agent_id: uuid::Uuid) -> Option<String> {
+    lock_recover(agent_terminals(), "agent_terminals")
+        .iter()
+        .find(|(_, e)| e.agent_id == agent_id)
+        .map(|(id, _)| id.clone())
+}
+
+/// Called from a backend-created pane's on-exit hook
+/// (`commands::terminal::create_terminal_session_backend`): wakes the
+/// [`run_agent_terminal`] waiting on that pane. A no-op for every pane that is
+/// not a coord launch's. The hook is installed only when the pane's coord
+/// registration succeeded, and a pane can exit before it is registered here, so
+/// [`await_agent_terminal_end`] also polls liveness; this signal only makes the
+/// common case prompt.
+pub(crate) fn notify_agent_terminal_exit(
+    terminal_id: &str,
+    exit: crate::terminal::session::PaneExitFacts,
+) {
+    let sender = lock_recover(agent_terminals(), "agent_terminals")
+        .get_mut(terminal_id)
+        .and_then(|e| e.exited.take());
+    if let Some(tx) = sender {
+        let _ = tx.send(exit);
+    }
+}
+
+/// How often [`await_agent_terminal_end`] re-reads the pane's liveness — the
+/// backstop for an exit the on-exit hook could not signal.
+const AGENT_TERMINAL_LIVENESS_POLL: Duration = Duration::from_secs(5);
+
+/// The reason a stop reports, matching the headless arm's word for word.
+const AGENT_STOPPED_REASON: &str = "stopped by operator (events.agent.stop_requested)";
+
+/// The reason a stopped terminal launch reports: coord's own supersession of it
+/// is named as such, as the headless arm names it.
+fn agent_stop_reason(agent_id: uuid::Uuid) -> &'static str {
+    if launch_was_superseded(agent_id) {
+        COORD_CLOSED_LAUNCH_REASON
+    } else {
+        AGENT_STOPPED_REASON
+    }
+}
+
+/// What [`run_agent_terminal`] hands back to the shared tail.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct AgentTerminalOutcome {
+    /// A pane's child ran (or may have), so the launch's trees may hold work.
+    child_ran: bool,
+    /// The started agent's OWN exit code; `None` for a tab that was closed,
+    /// stopped, never started, or whose exit nobody observed.
+    agent_exit_code: Option<i64>,
+}
+
+/// How a STARTED agent terminal's life ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AgentTerminalEnd {
+    /// Coord's `stop_requested` cancelled the agent's stop token.
+    Stopped,
+    /// The PTY exited; `None` when no exit facts were recorded.
+    Exited(Option<crate::terminal::session::PaneExitFacts>),
+    /// The manager no longer holds the pane (closed by the operator or any
+    /// other close door) before an exit was observed here.
+    PaneGone,
+}
+
+/// The end a pane's current state already shows, or `None` while it runs.
+fn agent_terminal_end_of(
+    terminal_manager: &crate::terminal::TerminalManager,
+    terminal_id: &str,
+) -> Option<AgentTerminalEnd> {
+    match terminal_manager.get(terminal_id) {
+        None => Some(AgentTerminalEnd::PaneGone),
+        Some(s) if !s.is_alive() => Some(AgentTerminalEnd::Exited(
+            s.exit_snapshot().map(|(facts, _)| facts),
+        )),
+        Some(_) => None,
+    }
+}
+
+/// Wait until the agent's tab ends: its PTY exits (the on-exit signal, or the
+/// liveness poll), the pane disappears, or coord stops the agent.
+async fn await_agent_terminal_end(
+    terminal_manager: &crate::terminal::TerminalManager,
+    registration: &mut AgentTerminalRegistration,
+    stop: &tokio_util::sync::CancellationToken,
+) -> AgentTerminalEnd {
+    loop {
+        if stop.is_cancelled() {
+            return AgentTerminalEnd::Stopped;
+        }
+        // A fired exit signal first: the pane may already be closed and gone,
+        // and its facts (a crash code) live only in the signal then.
+        if let Ok(facts) = registration.exited.try_recv() {
+            return AgentTerminalEnd::Exited(Some(facts));
+        }
+        if let Some(end) = agent_terminal_end_of(terminal_manager, &registration.terminal_id) {
+            return end;
+        }
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => return AgentTerminalEnd::Stopped,
+            exit = &mut registration.exited => {
+                return match exit {
+                    Ok(facts) => AgentTerminalEnd::Exited(Some(facts)),
+                    // The sender went without a send: read the pane instead.
+                    Err(_) => agent_terminal_end_of(terminal_manager, &registration.terminal_id)
+                        .unwrap_or(AgentTerminalEnd::Exited(None)),
+                };
+            }
+            _ = tokio::time::sleep(AGENT_TERMINAL_LIVENESS_POLL) => {}
+        }
+    }
+}
+
+/// What a started agent terminal's end reports to coord, as `(reason,
+/// exit_code)`; `None` posts nothing.
+///
+/// Unlike the headless arm there is NO restart: the operator can see the tab,
+/// and the session reports its own outcome to coord. So the runner reports only
+/// the two ends the headless arm reports too — coord's stop, and the agent's
+/// own non-zero exit (a crash). The agent's own clean exit is not a failure; the
+/// caller posts `spawn-exited` for it ([`clean_exit_report`]), as the headless arm
+/// does. A tab the operator or the runner closed
+/// (`close_requested`, or a pane gone) and an exit whose code nobody observed
+/// post nothing: an interactive `claude` does not exit on its own after its
+/// turn, so closing a finished session's tab is the ORDINARY end, and reporting
+/// it as a failure would tell coord that work which may have landed did not.
+fn agent_terminal_end_report(
+    end: AgentTerminalEnd,
+    stop_reason: &str,
+) -> Option<(String, Option<i64>)> {
+    match end {
+        AgentTerminalEnd::Stopped => Some((stop_reason.to_string(), None)),
+        AgentTerminalEnd::Exited(Some(facts)) => match facts.agent_exit_code() {
+            Some(code) if code != 0 => {
+                Some((format!("non-zero exit code {code}"), Some(i64::from(code))))
+            }
+            _ => None,
+        },
+        AgentTerminalEnd::Exited(None) | AgentTerminalEnd::PaneGone => None,
+    }
+}
+
+/// Close an agent's tab on coord's stop with `TerminalManager::close` — a hard
+/// kill, as the headless arm's `child.kill()` on the same stop is (the close
+/// kills the pane's whole process tree, where `child.kill()` reaches `claude`
+/// alone). No graceful stop-by-id exists (no production `CloseAuthority`; the
+/// plan records it out of scope). Run off the async worker: the close joins the
+/// pane's threads synchronously.
+async fn close_agent_terminal_on_stop(
+    terminal_manager: &Arc<crate::terminal::TerminalManager>,
+    terminal_id: &str,
+    agent_id: uuid::Uuid,
+) {
+    info!(
+        "agent_runtime: stop requested for agent_id={agent_id}; closing its terminal \
+         terminal_id={terminal_id} (no restart)"
+    );
+    let terminal_manager = terminal_manager.clone();
+    let id = terminal_id.to_string();
+    match spawn_blocking_tracked(move || terminal_manager.close(&id)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => warn!(
+            "agent_runtime: agent_id={agent_id}: closing terminal {terminal_id} on stop \
+             failed: {e} — its claude may still be running"
+        ),
+        Err(e) => warn!(
+            "agent_runtime: agent_id={agent_id}: close task for terminal {terminal_id} \
+             failed: {e:#}"
+        ),
+    }
+}
+
+/// The re-offerable deferral a PTY create refused by the resource guard's
+/// CRITICAL floor reports, or `None` for any other create error. A launch is
+/// admitted against load in `spawn_run_task` well before the PTY exists, and
+/// load can cross the floor in between; a plain `spawn-failed` would latch the
+/// work failed, while a `deferred_load:` reason has coord re-offer it.
+fn pty_floor_deferral_reason(create_error: &str) -> Option<String> {
+    let rest = create_error.strip_prefix(crate::resource_guard::CRITICAL_REFUSAL_PREFIX)?;
+    let lane: String = rest
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    let lane = if lane.is_empty() {
+        "unknown".to_string()
+    } else {
+        lane
+    };
+    Some(format!("deferred_load:pty_critical_floor:{lane}"))
+}
+
+/// Run a coord launch as a VISIBLE terminal tab.
+///
+/// Every setup step — account pin, agent credential, worktrees, the agent token
+/// slot and AGENT-proxy `.mcp.json`, provisioning, heartbeat — has already run
+/// in [`run_agent_subprocess`], which calls this where its headless restart
+/// loop would begin and keeps the heartbeat (and, through its caller, the
+/// [`AgentRunTeardown`]) alive until this returns. So the token slot, the
+/// daemons and the heartbeat live exactly as long as the tab.
+///
+/// Differences from the headless arm, each deliberate:
+/// - the prompt is the trailing positional of an INTERACTIVE `claude` (never
+///   `--print`), built by [`build_continuation_claude_command`] with the pinned
+///   `--session-id`, `--name <session_name>`, the briefing in
+///   `--append-system-prompt(-file)` and the operator's permission posture
+///   layered over `--dangerously-skip-permissions` by the launch seam — the
+///   same posture [`headless_agent_args`] renders;
+/// - a session that never STARTS is retried with a fresh id up to
+///   [`CONTINUATION_START_MAX_ATTEMPTS`] (the gate-continuation bound), but a
+///   session that started is NEVER restarted (headless restarts up to
+///   [`MAX_RESTARTS`]): see [`agent_terminal_end_report`];
+/// - a stalled start is handled as the gate continuation's is: the runner closes
+///   a live, quiet pane whose transcript is known absent and retries, and a close
+///   that did not complete is waited out ([`await_unobserved_agent`]), never
+///   retried on top of a `claude` that may still run;
+/// - coord's stop, or its supersession of the launch, closes the tab
+///   ([`close_agent_terminal_on_stop`]).
+///
+/// Each PTY passes the unattended spawn gate, like every other unattended tab.
+/// The launch's `consumed` ack waits for the start VERDICT, not for the PTY:
+/// coord ignores a `spawn-failed` after the ack, and a created pane may still
+/// never start ([`ack_launch_started`]).
+///
+/// It does not steal focus: the tab lands on its typed page (`fixer-<n>` for a
+/// coord fixer) without switching the operator's view to it.
+#[allow(clippy::too_many_arguments)]
+async fn run_agent_terminal(
+    host: AgentTerminalHost,
+    payload: &LaunchPayload,
+    primary_wt: &str,
+    pinned_account: Option<crate::ai_provider::AccountChoice>,
+    coord_mcp: crate::coord_mcp::CoordMcpDelivery,
+    launch: &AppliedLaunch,
+    stop: &tokio_util::sync::CancellationToken,
+    primary_push_ref: Option<&str>,
+) -> AgentTerminalOutcome {
+    let agent_id = payload.agent_id;
+    let AgentTerminalHost {
+        app,
+        terminal_manager,
+        session_registry,
+    } = host;
+
+    let spawn_name = payload
+        .session_name
+        .as_deref()
+        .and_then(crate::session::launch_spec::sanitize_session_name);
+    let title = spawn_name.clone().unwrap_or_else(|| {
+        let id = agent_id.to_string();
+        format!("coord agent {}", id.get(..8).unwrap_or(&id))
+    });
+
+    // This launch's pin when it has one, else a fresh pick of its OWN, never the
+    // shared resolved dir read back (see `resolve_account_for_spawn`).
+    let crate::ai_provider::ResolvedSpawnAccount {
+        dir: selected_config_dir,
+        source: config_dir_source,
+        ..
+    } = resolve_account_for_spawn(pinned_account).await;
+    if selected_config_dir.is_none()
+        && !crate::ai_provider::oauth_refresh::default_location_has_valid_credentials()
+    {
+        let instance = crate::instance::instance_name().unwrap_or_else(|| "primary".to_string());
+        let reason = format!(
+            "no authenticated Claude account on this runner — run /login (instance={instance})"
+        );
+        warn!("agent_runtime: agent_id={agent_id} terminal launch aborted — {reason}");
+        report_spawn_failed(agent_id, &reason, None, 0, primary_push_ref).await;
+        return AgentTerminalOutcome::default();
+    }
+    let launch_cfg =
+        crate::session::launch_spec::LaunchConfig::from_settings(selected_config_dir.as_deref());
+    let served = crate::served_corpus::probe_async(primary_wt).await;
+    let intent_repo = payload.worktrees.first().map(|w| w.repo.clone());
+    let group = crate::terminal::spawn_pages::SpawnGroup::classify(
+        spawn_name.as_deref(),
+        Some(payload.initial_prompt.as_str()),
+    );
+    // The PTY seam derives workspace trust through the trust gate's sync door,
+    // which reads only the dial cache — warm it from this async context first
+    // (the same step the gate-continuation terminal takes).
+    crate::claude_session::trust_gate::warm_dial().await;
+
+    let mut attempt: u32 = 1;
+    loop {
+        // A retry runs only after an earlier attempt's pane ran a child here.
+        let mut outcome = AgentTerminalOutcome {
+            child_ran: attempt > 1,
+            agent_exit_code: None,
+        };
+        // A stop that landed during setup (or a retry back-off) spawns nothing,
+        // as the headless loop's pre-spawn check does.
+        if stop.is_cancelled() {
+            report_spawn_failed(
+                agent_id,
+                agent_stop_reason(agent_id),
+                None,
+                attempt.saturating_sub(1),
+                primary_push_ref,
+            )
+            .await;
+            return outcome;
+        }
+        // Fresh per attempt: the CLI refuses a reused id, and a never-started
+        // pane stays visible under its own.
+        let session_id = uuid::Uuid::new_v4();
+        let pinned_session_id = session_id.to_string();
+        let claude_bin = spawn_blocking_tracked(resolve_claude_bin)
+            .await
+            .unwrap_or_else(|_| claude_bin_path());
+        // WHOSE policy body: the tenant a new session in `primary_wt` resolves to
+        // (a stated tenant only; anything else composes no body).
+        let policy_tenant =
+            crate::mcp::policy_tenant::new_session_policy_tenant(std::path::Path::new(primary_wt))
+                .await;
+        let prompt_carrier = crate::session::spawn_prompt::resolve_system_prompt_carrier(
+            Some(crate::terminal::runner_context(
+                crate::terminal::spawn_seam_api_port(),
+                coord_mcp,
+                &served,
+            )),
+            policy_tenant,
+        );
+        let policy_delivery = prompt_carrier.as_ref().and_then(|c| c.policy_delivery());
+        let argv = build_continuation_claude_command(
+            claude_bin,
+            &pinned_session_id,
+            spawn_name.as_deref(),
+            Vec::new(),
+            payload.initial_prompt.clone(),
+            prompt_carrier,
+            crate::session::claude_hook::direct_spawn_settings_args(),
+            &launch_cfg,
+            launch.spec_model(),
+            launch.spec_effort(),
+        );
+        let policy_delivery =
+            crate::session::spawn_prompt::delivery_unless_replacement(policy_delivery, &argv);
+
+        // The group's typed page, under `page_placement`'s restore-aware loads.
+        let placement = crate::terminal::spawn_pages::place(group, || {
+            crate::terminal::page_placement::page_loads(
+                &terminal_manager,
+                crate::terminal::page_placement::lifecycle_store(&app).as_deref(),
+            )
+        });
+        let target_page = placement.page_id().to_string();
+        let capture_hint = crate::commands::terminal::SessionCaptureHint {
+            config_dir: selected_config_dir.clone(),
+            working_dir: primary_wt.to_string(),
+            title: title.clone(),
+            spawn_name: spawn_name.clone(),
+            page_id: Some(target_page.clone()),
+            claude_session_id: Some(pinned_session_id.clone()),
+            zone_index: None,
+            inject_agent_git_identity: true,
+            // No gate: a coord launch reports through the agent lifecycle posts.
+            gate_identity: None,
+            coord_lineage: Some(
+                crate::commands::terminal::CoordSessionLineage::for_pinned_session(
+                    &pinned_session_id,
+                ),
+            ),
+            policy_delivery,
+            spawn_origin: crate::coord_drain_state::SpawnOrigin::CoordDispatch,
+        };
+        // Unattended spawn gate: pace this PTY and hold it while the machine is
+        // loaded, as the gate-continuation and condition-check tabs do. A hold can
+        // last minutes, so it is raced against coord's stop (dropping the wait
+        // leaves the queue).
+        let work_key = format!("agent:{agent_id}");
+        let unattended_slot = tokio::select! {
+            biased;
+            _ = stop.cancelled() => {
+                placement.release();
+                // door-scan: keep(retry) the loop head reports the stop
+                continue;
+            }
+            slot = crate::unattended_spawn_gate::admit(
+                crate::coord_drain_state::SpawnOrigin::CoordDispatch,
+                "coord-launch terminal",
+                &work_key,
+            ) => slot,
+        };
+        // For a `spawn_stalled` report; read after the gate so it describes the
+        // tree the PTY opens on.
+        let preconditions = SpawnPreconditions::evaluate(
+            primary_wt,
+            None,
+            selected_config_dir.as_deref(),
+            config_dir_source.as_str(),
+        );
+        // Run ledger: the instant before the terminal exists.
+        let spawn_since = crate::session::run_record_emitter::spawn_clock_ms();
+        // Synchronous create, run on the blocking pool exactly as the
+        // gate-continuation and condition-check sites do (`spawn_off_worker`).
+        let result = {
+            let (tm, sr, app) = (
+                terminal_manager.clone(),
+                session_registry.clone(),
+                app.clone(),
+            );
+            let (title, workdir) = (title.clone(), primary_wt.to_string());
+            let (slug, topic, repo) = (
+                payload.work_unit_slug().map(str::to_string),
+                payload.correlation_topic.clone(),
+                intent_repo.clone(),
+            );
+            crate::spawn_off_worker::run_terminal_create_off_worker(move || {
+                crate::commands::terminal::create_tracked_terminal_session_backend(
+                    &tm,
+                    &sr,
+                    app,
+                    title,
+                    workdir,
+                    slug,
+                    topic,
+                    repo,
+                    Some(argv),
+                    // The worktrees were materialized by the shared setup; there
+                    // is no isolated-edit context to park on the pane.
+                    None,
+                    capture_hint,
+                    Some(target_page),
+                    // UNATTENDED autonomous work: respect the resource floor,
+                    // exactly as the gate-continuation terminal does.
+                    false,
+                )
+            })
+            .await
+        };
+        // Listed by the manager now (or the create failed): stop reserving.
+        placement.release();
+
+        let (terminal_id, coord_session_id) = match result {
+            Ok(created) => created,
+            Err(failure) => {
+                // No PTY opened: give the pace slot back.
+                unattended_slot.refund();
+                outcome.child_ran |= failure.failure.child_started;
+                let e = failure.failure.message;
+                if let Some(reason) = pty_floor_deferral_reason(&e) {
+                    info!(
+                        "agent_runtime: agent_id={agent_id} terminal create refused by the \
+                         resource floor; deferring ({reason}): {e}"
+                    );
+                    report_launch_deferral(agent_id, &reason).await;
+                    return outcome;
+                }
+                let (reason, phase) = classify_pty_spawn_error(&e);
+                warn!("agent_runtime: agent_id={agent_id} terminal create failed: {reason}");
+                report_spawn_failed_in_phase(
+                    agent_id,
+                    &reason,
+                    None,
+                    attempt.saturating_sub(1),
+                    primary_push_ref,
+                    phase,
+                )
+                .await;
+                return outcome;
+            }
+        };
+        outcome.child_ran = true;
+        // Running now, so the readings see it (see `admit_launch`).
+        settle_launch_spawn_unit(agent_id);
+        // Run ledger: the same facts the headless arm states.
+        crate::session::run_record_emitter::stamp_spawn_facts(
+            &app,
+            &terminal_id,
+            crate::session::run_record_emitter::SpawnFacts::new(
+                crate::coord_drain_state::SpawnOrigin::CoordDispatch,
+            )
+            .agent_id(Some(agent_id.to_string()))
+            .spawn_kind("agent_spawn")
+            .skill(crate::session::run_record_emitter::skill_of_prompt(
+                &payload.initial_prompt,
+            )),
+            spawn_since,
+        );
+        let mut registration = register_agent_terminal(agent_id, &terminal_id);
+
+        let transcripts = continuation_transcripts(
+            selected_config_dir.as_deref(),
+            primary_wt,
+            &pinned_session_id,
+        );
+        let settled = tokio::select! {
+            biased;
+            _ = stop.cancelled() => None,
+            s = await_continuation_start(&terminal_manager, &terminal_id, &transcripts) => Some(s),
+        };
+        let Some(settled) = settled else {
+            close_agent_terminal_on_stop(&terminal_manager, &terminal_id, agent_id).await;
+            report_spawn_failed(
+                agent_id,
+                agent_stop_reason(agent_id),
+                None,
+                attempt.saturating_sub(1),
+                primary_push_ref,
+            )
+            .await;
+            return outcome;
+        };
+        if let Some(stalled) = &settled.stalled {
+            let (silent, pid, facts) = terminal_stall_report(stalled, settled.close);
+            report_spawn_stalled(agent_id, &preconditions, silent, pid, Some(facts)).await;
+        }
+        // A transcript that appeared ACROSS the runner's own close: the session
+        // started and the runner ended it, so nothing of its own will report.
+        if settled.closed_by_runner() && matches!(settled.start, ContinuationStart::Started { .. })
+        {
+            let reason = "agent terminal closed by the runner as stalled; its transcript appeared \
+                          across the close";
+            warn!("agent_runtime: agent_id={agent_id} terminal_id={terminal_id}: {reason}");
+            report_spawn_failed_in_phase(
+                agent_id,
+                reason,
+                None,
+                attempt.saturating_sub(1),
+                primary_push_ref,
+                SpawnPhase::Exited,
+            )
+            .await;
+            return outcome;
+        }
+        let step = continuation_attempt_step(settled, attempt, &terminal_manager, &terminal_id);
+        // A pane that died within ~100 ms can exit before its coord session id
+        // was bound, so its exit hook never closed the row.
+        if matches!(
+            step,
+            AttemptStep::Retry { .. } | AttemptStep::Exhausted { .. }
+        ) {
+            if let Some(coord_id) = coord_session_id {
+                if let Err(e) = session_registry.close_by_id(coord_id) {
+                    debug!(
+                        "agent_runtime: never-started agent terminal coord session \
+                         {coord_id} close: {e}"
+                    );
+                }
+            }
+        }
+        // No step carries a context: this launch parks none on its pane.
+        match step {
+            AttemptStep::NotRetried { reason, .. } => {
+                warn!("agent_runtime: agent_id={agent_id} terminal_id={terminal_id}: {reason}");
+                report_spawn_failed(
+                    agent_id,
+                    &reason,
+                    None,
+                    attempt.saturating_sub(1),
+                    primary_push_ref,
+                )
+                .await;
+                return outcome;
+            }
+            AttemptStep::Retry { detail, .. } => {
+                warn!(
+                    "agent_runtime: agent_id={agent_id} terminal_id={terminal_id} never started \
+                     (attempt {attempt}/{CONTINUATION_START_MAX_ATTEMPTS}): {detail} — retrying \
+                     in {}s",
+                    CONTINUATION_START_RETRY_DELAY.as_secs()
+                );
+                attempt += 1;
+                // A stop here ends the wait; the loop head reports it.
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => {}
+                    _ = tokio::time::sleep(CONTINUATION_START_RETRY_DELAY) => {}
+                }
+            }
+            AttemptStep::Exhausted {
+                reason, exit_code, ..
+            } => {
+                warn!("agent_runtime: agent_id={agent_id} terminal_id={terminal_id} {reason}");
+                report_spawn_failed(
+                    agent_id,
+                    &reason,
+                    exit_code.map(i64::from),
+                    attempt.saturating_sub(1),
+                    primary_push_ref,
+                )
+                .await;
+                return outcome;
+            }
+            AttemptStep::HeldUnknown {
+                reason,
+                pane_live,
+                child,
+                ..
+            } => {
+                error!(
+                    "agent_runtime: agent_id={agent_id} terminal_id={terminal_id} \
+                     child={child:?}: {reason} — nothing is reported until it ends, the launch \
+                     is stopped, or (with its pane gone) {}s pass",
+                    CONTINUATION_UNOBSERVED_HOLD_BOUND.as_secs()
+                );
+                let end = await_unobserved_agent(
+                    &terminal_manager,
+                    &mut registration,
+                    pane_live,
+                    child,
+                    stop,
+                )
+                .await;
+                if end == AgentTerminalEnd::Stopped && terminal_manager.get(&terminal_id).is_some()
+                {
+                    close_agent_terminal_on_stop(&terminal_manager, &terminal_id, agent_id).await;
+                }
+                let why = match end {
+                    AgentTerminalEnd::Stopped => agent_stop_reason(agent_id).to_string(),
+                    _ if transcripts.read() == TranscriptRead::Present => {
+                        format!("{reason}; it did start, and ended unobserved")
+                    }
+                    _ => reason,
+                };
+                report_spawn_failed_in_phase(
+                    agent_id,
+                    &why,
+                    None,
+                    attempt.saturating_sub(1),
+                    primary_push_ref,
+                    SpawnPhase::Exited,
+                )
+                .await;
+                return outcome;
+            }
+            AttemptStep::Started { .. } => {
+                info!(
+                    "agent_runtime: agent_id={agent_id} terminal session started \
+                     terminal_id={terminal_id} group={} coord_session={coord_session_id:?} \
+                     attempt={attempt}",
+                    group.page_prefix()
+                );
+                // The headless first-start posts, in the same order: the ledger
+                // ack and which session the dispatch launched (both off this
+                // path), then spawn-complete.
+                tokio::spawn(ack_launch_started(agent_id));
+                tokio::spawn(report_session_launched(agent_id, session_id));
+                if report_spawn_complete(
+                    agent_id,
+                    None,
+                    Some("coord launch (terminal)"),
+                    primary_push_ref,
+                )
+                .await
+                {
+                    // Cancels `stop`, which ends the wait below.
+                    note_launch_superseded(agent_id, "spawn-complete answered 409 superseded");
+                }
+                let end =
+                    await_agent_terminal_end(&terminal_manager, &mut registration, stop).await;
+                if end == AgentTerminalEnd::Stopped {
+                    close_agent_terminal_on_stop(&terminal_manager, &terminal_id, agent_id).await;
+                }
+                info!(
+                    "agent_runtime: agent_id={agent_id} terminal_id={terminal_id} ended: {end:?}"
+                );
+                if let AgentTerminalEnd::Exited(Some(facts)) = end {
+                    outcome.agent_exit_code = facts.agent_exit_code().map(i64::from);
+                }
+                if let Some((reason, code)) =
+                    agent_terminal_end_report(end, agent_stop_reason(agent_id))
+                {
+                    report_spawn_failed_in_phase(
+                        agent_id,
+                        &reason,
+                        code,
+                        0,
+                        primary_push_ref,
+                        SpawnPhase::Exited,
+                    )
+                    .await;
+                }
+                return outcome;
+            }
+        }
+    }
+}
+
+/// Wait out an agent whose stalled pane's close did not complete, so its
+/// `claude` may still run: on the pane while it is live, else on the child's
+/// own process, bounded by [`CONTINUATION_UNOBSERVED_HOLD_BOUND`]. Ends early on
+/// coord's stop.
+async fn await_unobserved_agent(
+    terminal_manager: &crate::terminal::TerminalManager,
+    registration: &mut AgentTerminalRegistration,
+    pane_live: bool,
+    child: Option<crate::process_capture::process_tree::PidWithSpawnedAt>,
+    stop: &tokio_util::sync::CancellationToken,
+) -> AgentTerminalEnd {
+    if pane_live {
+        return await_agent_terminal_end(terminal_manager, registration, stop).await;
+    }
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => AgentTerminalEnd::Stopped,
+        _ = hold_unobserved_start(
+            CONTINUATION_UNOBSERVED_HOLD_BOUND,
+            CONTINUATION_UNOBSERVED_HOLD_POLL,
+            continuation_child_reader(child),
+        ) => AgentTerminalEnd::PaneGone,
+    }
 }
 
 /// `git worktree add` each allocated worktree from the primary checkout
@@ -21325,6 +22292,8 @@ mod tests {
             launch: LaunchFrame::default(),
             harness: None,
             precedence: None,
+            presentation: Presentation::Headless,
+            session_name: None,
         };
         let serialized = serde_json::to_value(serde_json::json!({
             "channel": format!("events.agent.spawn_requested.{}", payload.target_device_id),
@@ -21475,6 +22444,217 @@ mod tests {
         })))
         .unwrap();
         assert_eq!(with.account.as_deref(), Some(".claude-hotmail"));
+    }
+
+    /// Plan `2026-11-08-coord-fixers-open-terminal-tabs-and-spawn-kinds-are-capped`
+    /// Phase 1: an ABSENT `presentation` is HEADLESS (the reverse of the gate
+    /// continuation's derived `Terminal` default), so every coord that predates
+    /// the key keeps today's behaviour; both keys parse when present.
+    #[test]
+    fn launch_payload_presentation_defaults_to_headless() {
+        let without: LaunchPayload =
+            serde_json::from_value(launch_body_with(serde_json::json!({}))).unwrap();
+        assert_eq!(without.presentation, Presentation::Headless);
+        assert_eq!(without.session_name, None);
+
+        let terminal: LaunchPayload = serde_json::from_value(launch_body_with(serde_json::json!({
+            "presentation": "terminal",
+            "session_name": "fix-runner#1863"
+        })))
+        .unwrap();
+        assert_eq!(terminal.presentation, Presentation::Terminal);
+        assert_eq!(terminal.session_name.as_deref(), Some("fix-runner#1863"));
+
+        let headless: LaunchPayload = serde_json::from_value(launch_body_with(
+            serde_json::json!({ "presentation": "headless" }),
+        ))
+        .unwrap();
+        assert_eq!(headless.presentation, Presentation::Headless);
+    }
+
+    /// An unknown or `null` presentation must not fail the frame (a launch
+    /// that does not parse is dropped with no lifecycle post): it runs headless.
+    #[test]
+    fn an_unknown_presentation_runs_headless_instead_of_dropping_the_frame() {
+        for value in [
+            serde_json::json!("popout"),
+            serde_json::Value::Null,
+            serde_json::json!(7),
+        ] {
+            let p: LaunchPayload = serde_json::from_value(launch_body_with(
+                serde_json::json!({ "presentation": value.clone() }),
+            ))
+            .unwrap_or_else(|e| panic!("{value} must parse: {e}"));
+            assert_eq!(p.presentation, Presentation::Headless, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_pty_floor_refusal_defers_the_launch_and_nothing_else_does() {
+        let refusal = format!(
+            "{}commit_pressure: Not starting a new terminal session: low memory.",
+            crate::resource_guard::CRITICAL_REFUSAL_PREFIX
+        );
+        let reason = pty_floor_deferral_reason(&refusal).expect("a floor refusal defers");
+        assert_eq!(reason, "deferred_load:pty_critical_floor:commit_pressure");
+        assert!(!reason.contains(char::is_whitespace), "{reason}");
+        assert_eq!(pty_floor_deferral_reason("spawn_blocked: trust"), None);
+        assert_eq!(pty_floor_deferral_reason("no such file"), None);
+    }
+
+    #[test]
+    fn a_terminal_frame_routes_to_the_terminal_arm() {
+        let frame: LaunchPayload = serde_json::from_value(launch_body_with(
+            serde_json::json!({ "presentation": "terminal" }),
+        ))
+        .unwrap();
+        assert_eq!(
+            agent_launch_arm(frame.presentation, true),
+            AgentLaunchArm::Terminal
+        );
+        // No terminal host (no Tauri runtime): the work still runs, headless.
+        assert_eq!(
+            agent_launch_arm(frame.presentation, false),
+            AgentLaunchArm::Headless
+        );
+        let legacy: LaunchPayload =
+            serde_json::from_value(launch_body_with(serde_json::json!({}))).unwrap();
+        assert_eq!(
+            agent_launch_arm(legacy.presentation, true),
+            AgentLaunchArm::Headless
+        );
+        assert_eq!(
+            agent_launch_arm(Presentation::Headless, true),
+            AgentLaunchArm::Headless
+        );
+    }
+
+    /// The branch sits where the headless restart loop begins: every shared
+    /// setup step precedes it, and the terminal arm provisions no device-JWT
+    /// `.mcp.json` of its own (the shared step wrote the AGENT-proxy one).
+    #[test]
+    fn the_terminal_arm_branches_after_every_shared_setup_step() {
+        let source = include_str!("agent_runtime.rs");
+        let (prod, _) = source
+            .split_once("#[cfg(test)]\nmod tests")
+            .expect("the test module marker");
+        let body_of = |signature: &str| -> &str {
+            let (_, rest) = prod
+                .split_once(signature)
+                .unwrap_or_else(|| panic!("{signature} exists"));
+            rest.split_once("\n}\n").map_or(rest, |(body, _)| body)
+        };
+        let subprocess = body_of("async fn run_agent_subprocess(");
+        let branch = subprocess
+            .find("run_agent_terminal(")
+            .expect("run_agent_subprocess calls run_agent_terminal");
+        for step in [
+            "resolve_spawn_account(",
+            "fetch_agent_credential(",
+            "materialize_worktrees(",
+            "register_agent_token(",
+            "write_coord_mcp_agent_proxy_config(",
+            "provision_agent_definitions_recorded(",
+            "provision_fleet_commands_for_session(",
+            "provision_fleet_skills_for_session(",
+            "run_heartbeat_loop(",
+        ] {
+            let at = subprocess
+                .find(step)
+                .unwrap_or_else(|| panic!("{step} is a shared setup step"));
+            assert!(
+                at < branch,
+                "{step} must run before the presentation branch"
+            );
+        }
+        let restart_loop = subprocess
+            .find("headless_agent_args(")
+            .expect("the headless restart loop");
+        assert!(
+            branch < restart_loop,
+            "the branch precedes the restart loop"
+        );
+
+        let terminal = body_of("async fn run_agent_terminal(");
+        assert!(!terminal.contains("provision_coord_mcp_for_session"));
+        assert!(terminal.contains("spawn_pages::place("));
+        assert!(terminal.contains("placement.release()"));
+        assert!(terminal.contains("inject_agent_git_identity: true"));
+        assert!(terminal.contains("gate_identity: None"));
+        // A stop is honoured before any pane is created.
+        let stop_check = terminal
+            .find("if stop.is_cancelled()")
+            .expect("a pre-create stop check");
+        let create = terminal
+            .find("create_tracked_terminal_session_backend(")
+            .expect("the create");
+        assert!(stop_check < create);
+        // coord ignores a spawn-failed after the ack, so a created pane that may
+        // still never start must not be acked.
+        let verdict = terminal
+            .find("await_continuation_start(")
+            .expect("the start verdict");
+        let ack = terminal.find("ack_launch_started(").expect("the ack");
+        assert!(create < verdict && verdict < ack);
+    }
+
+    #[test]
+    fn the_agent_terminal_map_removes_its_entry_when_the_run_ends() {
+        let agent_id = uuid::Uuid::new_v4();
+        let terminal_id = format!("term-{agent_id}");
+        let mut registration = register_agent_terminal(agent_id, &terminal_id);
+        assert_eq!(agent_terminal_of(agent_id), Some(terminal_id.clone()));
+
+        // The pane's on-exit hook wakes the waiter with the exit facts …
+        let facts = crate::terminal::session::PaneExitFacts {
+            code: Some(0),
+            close_requested: false,
+        };
+        notify_agent_terminal_exit(&terminal_id, facts);
+        assert_eq!(registration.exited.try_recv(), Ok(facts));
+        // … a second notification (or one for a pane that is not an agent's)
+        // is a no-op …
+        notify_agent_terminal_exit(&terminal_id, facts);
+        notify_agent_terminal_exit("not-an-agent-terminal", facts);
+        // … and the run ending drops the entry.
+        drop(registration);
+        assert_eq!(agent_terminal_of(agent_id), None);
+    }
+
+    #[test]
+    fn a_started_agent_terminal_reports_only_a_stop_or_a_crash() {
+        let exited = |code: Option<i32>, close_requested: bool| {
+            AgentTerminalEnd::Exited(Some(crate::terminal::session::PaneExitFacts {
+                code,
+                close_requested,
+            }))
+        };
+        assert_eq!(
+            agent_terminal_end_report(AgentTerminalEnd::Stopped, AGENT_STOPPED_REASON),
+            Some((AGENT_STOPPED_REASON.to_string(), None))
+        );
+        assert_eq!(
+            agent_terminal_end_report(exited(Some(3), false), AGENT_STOPPED_REASON),
+            Some(("non-zero exit code 3".to_string(), Some(3)))
+        );
+        // A clean exit is no failure (the caller posts spawn-exited for it).
+        assert_eq!(
+            agent_terminal_end_report(exited(Some(0), false), AGENT_STOPPED_REASON),
+            None
+        );
+        // A tab the runner or operator closed is the ordinary end, not a failure.
+        assert_eq!(
+            agent_terminal_end_report(exited(Some(1), true), AGENT_STOPPED_REASON),
+            None
+        );
+        assert_eq!(
+            agent_terminal_end_report(AgentTerminalEnd::PaneGone, AGENT_STOPPED_REASON),
+            None
+        );
+        assert_eq!(
+            agent_terminal_end_report(AgentTerminalEnd::Exited(None), AGENT_STOPPED_REASON),
+            None
+        );
     }
 
     #[test]
