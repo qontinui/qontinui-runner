@@ -114,9 +114,12 @@ use uuid::Uuid;
 /// from its single definition in `profiles`.
 use qontinui_runner_lib::profiles::connected_coord_base;
 
-use super::canonical_paths::default_canonical_path;
+use super::canonical_paths::{
+    agent_worktree_root, default_canonical_path, path_is_within, SCRIPT_WORKTREE_ROOT_DIRNAME,
+};
 use super::fs_capacity::{fs_capacity, InodeReading};
 use super::temp_volumes::{probe_temp_volumes, TempVolumeReport};
+use super::walk_proof::{read_store_ack, ChunkOutcome, WalkComplete, WalkProof, WalkWholeness};
 use crate::ci_node::admission::MountReading;
 // The trunk resolver used to live here, private. It now backs four call sites
 // across the binary (this census, the reclaim-safety probe, the fleet tree
@@ -446,6 +449,7 @@ fn merged_snapshot(
             worktrees,
             cargo_locks: None,
             temp_volumes: None,
+            walk_complete: None,
         }),
         taken_at: now,
         build_ms,
@@ -520,6 +524,9 @@ struct CensusChunk {
     /// no retention prune, so per-chunk volume rows would bloat it (~12k rows
     /// already).
     volumes: Option<Vec<VolumeReport>>,
+    /// `Some` ONLY on the final chunk: whether the walk read everything it
+    /// looked at.
+    wholeness: Option<WalkWholeness>,
 }
 
 /// Accumulates rows and flushes a chunk after `max_rows` rows OR `max_age`
@@ -588,17 +595,19 @@ impl ChunkEmitter {
             let _ = self.tx.send(CensusChunk {
                 rows,
                 volumes: None,
+                wholeness: None,
             });
         }
     }
 
     /// Emit the final chunk: the buffered remainder plus the walk's volume
-    /// reports (the ONLY chunk that carries volumes).
-    fn finish(mut self, volumes: Vec<VolumeReport>) {
+    /// reports and wholeness (the ONLY chunk that carries either).
+    fn finish(mut self, volumes: Vec<VolumeReport>, wholeness: WalkWholeness) {
         let rows = self.chunker.take_remainder();
         let _ = self.tx.send(CensusChunk {
             rows,
             volumes: Some(volumes),
+            wholeness: Some(wholeness),
         });
     }
 }
@@ -617,6 +626,10 @@ struct ChunkPoster {
     tenant_id: Option<Uuid>,
     posted: u32,
     failed: u32,
+    /// What this walk can prove to coord. Its clock starts when the poster is
+    /// built, so a walk's poster is built BEFORE the walk ([`stream_walk`]).
+    /// The cached volumes poster never consults it.
+    proof: WalkProof,
 }
 
 /// The scope a census walk declares: the device default (`machine.json`'s
@@ -656,6 +669,7 @@ impl ChunkPoster {
             tenant_id,
             posted: 0,
             failed: 0,
+            proof: WalkProof::begin(),
         }
     }
 
@@ -729,8 +743,15 @@ impl ChunkPoster {
             return;
         }
         let volumes = chunk.volumes.unwrap_or_default();
-        let body = self.body(volumes, chunk.rows, None);
-        self.send(body, true).await;
+        let walk_complete = chunk
+            .wholeness
+            .and_then(|w| self.proof.declare(&w, census_post_timeout_secs()));
+        let body = WorktreeCensusReq {
+            walk_complete,
+            ..self.body(volumes, chunk.rows, None)
+        };
+        let outcome = self.send(body, true).await;
+        self.proof.record(outcome);
     }
 
     /// The raw census body this poster sends: it carries `machine.json`'s
@@ -751,6 +772,7 @@ impl ChunkPoster {
             worktrees,
             cargo_locks,
             temp_volumes: None,
+            walk_complete: None,
         }
     }
 
@@ -801,10 +823,11 @@ impl ChunkPoster {
 
     /// The single wire send. `release_boot_gate` is `true` only for bodies
     /// that actually refresh coord's WORKTREE view (census chunks) — see
-    /// [`ChunkPoster::post_volumes`].
-    async fn send(&mut self, body: WorktreeCensusReq, release_boot_gate: bool) {
+    /// [`ChunkPoster::post_volumes`]. Returns what is known about the body's
+    /// fate at coord: a 2xx alone does not say it was stored.
+    async fn send(&mut self, body: WorktreeCensusReq, release_boot_gate: bool) -> ChunkOutcome {
         let Some((client, url)) = &self.dest else {
-            return;
+            return ChunkOutcome::NotSent;
         };
         let (body, scope) = scope_census_body(body, &crate::auth::device_holds_usable_binding);
         // Tenant-scoped: when the body declares `tenant_id` the scope is
@@ -837,6 +860,16 @@ impl ChunkPoster {
                     body.worktrees.len(),
                     body.volumes.len()
                 );
+                let outcome = match resp.bytes().await {
+                    Ok(ack) => read_store_ack(&ack),
+                    Err(_) => ChunkOutcome::Unconfirmed,
+                };
+                if outcome == ChunkOutcome::NotStored {
+                    warn!(
+                        "worktree_census: coord accepted a chunk POST {url} but did not store it"
+                    );
+                }
+                outcome
             }
             Ok(resp) => {
                 self.failed += 1;
@@ -846,10 +879,12 @@ impl ChunkPoster {
                 warn!(
                     "worktree_census: coord returned {status} for chunk POST {url}: {excerpt} — dropping chunk, walk continues"
                 );
+                ChunkOutcome::SendFailed
             }
             Err(e) => {
                 self.failed += 1;
                 warn!("worktree_census: chunk POST {url}: {e} — dropping chunk, walk continues");
+                ChunkOutcome::SendFailed
             }
         }
     }
@@ -901,36 +936,55 @@ pub(super) async fn build_and_publish() -> Result<BuildOutcome, String> {
 
     CENSUS_BUILDS_STARTED.fetch_add(1, Ordering::AcqRel);
     let started = Instant::now();
-    // The walk stats real files under every worktree's node_modules/target
-    // and shells out to git — a synchronous multi-HOUR disk walk on large
-    // populations. Run it on the blocking pool so the shared
-    // fleet-publishers runtime's async worker isn't pinned for the duration
-    // (the starvation class PR #391 isolated the heartbeat from), and drain
-    // its chunks here concurrently.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CensusChunk>();
-    let walker =
-        spawn_blocking_tracked(move || build_census_chunked(&root, device_id, tenant_id, tx));
-
     let mut poster = ChunkPoster::new(device_id, tenant_id);
-    // Ends when the walker drops `tx` (completion or panic).
-    while let Some(chunk) = rx.recv().await {
-        merge_chunk_into_latest(&chunk.rows, device_id, tenant_id);
-        poster.post(chunk).await;
-    }
-
-    let built = walker.await;
+    let built = stream_walk(&mut poster, root, |rows| {
+        merge_chunk_into_latest(rows, device_id, tenant_id)
+    })
+    .await;
     CENSUS_BUILD_ACTIVE.store(false, Ordering::Release);
     let build_ms = started.elapsed().as_millis() as u64;
-    let req = built.map_err(|e| format!("census walk panicked: {e}"))?;
+    let req = built?;
     info!(
-        "worktree_census: census walk completed in {}ms ({} worktrees, {} volumes; {} chunk POSTs ok, {} failed)",
+        "worktree_census: census walk completed in {}ms ({} worktrees, {} volumes; {} chunk POSTs ok, {} failed; {})",
         build_ms,
         req.worktrees.len(),
         req.volumes.len(),
         poster.posted,
-        poster.failed
+        poster.failed,
+        poster.proof.summary()
     );
     Ok(BuildOutcome::Built(publish_census(req, build_ms)))
+}
+
+/// Run one walk of `root` and POST its chunks as they are produced, handing
+/// each chunk's rows to `on_rows` first.
+///
+/// Takes a poster that is already built: building it starts the walk proof's
+/// clock, and a clock started after the walk would understate its age.
+///
+/// The walk stats real files under every worktree's node_modules/target and
+/// shells out to git — a synchronous multi-HOUR disk walk on large
+/// populations. It runs on the blocking pool so the shared fleet-publishers
+/// runtime's async worker isn't pinned for the duration (the starvation class
+/// PR #391 isolated the heartbeat from), and its chunks drain here
+/// concurrently.
+async fn stream_walk(
+    poster: &mut ChunkPoster,
+    root: PathBuf,
+    on_rows: impl Fn(&[WorktreeCensus]),
+) -> Result<WorktreeCensusReq, String> {
+    let (device_id, tenant_id) = (poster.device_id, poster.tenant_id);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CensusChunk>();
+    let walker =
+        spawn_blocking_tracked(move || build_census_chunked(&root, device_id, tenant_id, tx));
+    // Ends when the walker drops `tx` (completion or panic).
+    while let Some(chunk) = rx.recv().await {
+        on_rows(&chunk.rows);
+        poster.post(chunk).await;
+    }
+    walker
+        .await
+        .map_err(|e| format!("census walk panicked: {e}"))
 }
 
 /// Kick a census walk in the BACKGROUND (the `?refresh=1` path). Returns
@@ -1413,6 +1467,10 @@ pub struct WorktreeCensusReq {
     /// `Some(vec![])` = probed, nothing to add.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temp_volumes: Option<Vec<TempVolumeReport>>,
+    /// Carried ONLY on the final chunk of a whole, fully stored walk; the
+    /// contract is in [`super::walk_proof`]. OMITTED = nothing is claimed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub walk_complete: Option<WalkComplete>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2281,16 +2339,17 @@ pub(crate) fn probe_clone_rootness(path: &Path) -> CloneRootness {
 /// True unless `path` is MEASURED not to be a git clone root — i.e.
 /// `CloneRoot` **or** `Undetermined`.
 ///
-/// This is the fail-closed bool for the CLASSIFYING callers (the sibling and
-/// `.claude/worktrees` scans, and [`is_canonical_repo_root`]), where "true"
-/// means "keep it out of the worktree candidate set / treat it as a repo
-/// root" — the protective answer in every one of them. It is deliberately NOT
-/// named `is_git_clone_root`: it can be true for a path whose clone-ness was
-/// never established, and a two-state name over a three-state world is the
-/// exact defect this replaced.
+/// This is the fail-closed bool for [`is_canonical_repo_root`], its only
+/// production caller, where "true" means "treat it as a repo root" — the
+/// protective answer. It is deliberately NOT named `is_git_clone_root`: it can
+/// be true for a path whose clone-ness was never established, and a two-state
+/// name over a three-state world is the exact defect this replaced.
 ///
-/// The DELETE gate does not use it. [`super::reclaim::remove_worktree`] reads
-/// [`probe_clone_rootness`] directly, because it must distinguish "a clone —
+/// The census's worktree scans read [`probe_clone_rootness`] directly, because
+/// "unknowable" costs the walk its wholeness and "a clone" does not.
+///
+/// The DELETE gate does not use it either. [`super::reclaim::remove_worktree`]
+/// reads [`probe_clone_rootness`] directly, because it must distinguish "a clone —
 /// refuse loudly" from "unknowable — refuse loudly for a different reason",
 /// and because a bool cannot be made to fail closed for a caller that needs
 /// the opposite polarity.
@@ -2303,7 +2362,7 @@ pub(crate) fn probe_clone_rootness(path: &Path) -> CloneRootness {
 /// Naming is not a reliable proxy for it. On 2026-07-31 the census cleared
 /// `qontinui-coord-wt-prcreate-fix` — a 26.5 GB real clone — for removal purely
 /// because its name matched the worktree pattern. Every place that decides
-/// "repo root or worktree?" keys on this function instead.
+/// "repo root or worktree?" keys on [`probe_clone_rootness`] instead.
 pub(crate) fn may_be_git_clone_root(path: &Path) -> bool {
     !probe_clone_rootness(path).permits_destructive_removal()
 }
@@ -2330,25 +2389,43 @@ pub(crate) fn is_canonical_repo_root(path: &Path) -> bool {
 
 /// Run `git -C <canonical> worktree list --porcelain` and return the
 /// `worktree <path>` lines as absolute paths. Best-effort: a non-git
-/// dir or git failure yields an empty list.
-fn git_registered_worktrees(canonical: &Path) -> Vec<PathBuf> {
-    let canonical_str = match canonical.to_str() {
-        Some(s) => s,
-        None => return Vec::new(),
+/// dir or git failure yields an empty list, and notes the gap.
+fn git_registered_worktrees(canonical: &Path, wholeness: &mut WalkWholeness) -> Vec<PathBuf> {
+    let Some(canonical_str) = canonical.to_str() else {
+        wholeness.note(|| format!("repo path is not UTF-8: {}", canonical.display()));
+        return Vec::new();
     };
     let mut cmd = crate::process_helpers::no_window("git");
     cmd.args(["-C", canonical_str, "worktree", "list", "--porcelain"]);
-    let ProbeOutcome::Captured(stdout) = run_probe(
+    let stdout = match run_probe(
         cmd,
         CENSUS_GIT_LOCAL_TIMEOUT,
         "worktree_census: git worktree list",
-    ) else {
-        return Vec::new();
+    ) {
+        ProbeOutcome::Captured(stdout) => stdout,
+        ProbeOutcome::Degraded(reason) => {
+            wholeness.note(|| format!("git worktree list failed in {canonical_str}: {reason:?}"));
+            return Vec::new();
+        }
     };
-    String::from_utf8_lossy(&stdout)
-        .lines()
+    parse_worktree_list(&stdout, canonical, wholeness)
+}
+
+/// The paths in `git worktree list --porcelain` output, verbatim: a path may
+/// end in a space, and `lines()` already drops a CRLF. Output that is not UTF-8
+/// names a path this walk then looks for under a wrong name, which is a gap.
+fn parse_worktree_list(
+    stdout: &[u8],
+    canonical: &Path,
+    wholeness: &mut WalkWholeness,
+) -> Vec<PathBuf> {
+    let text = String::from_utf8_lossy(stdout);
+    if matches!(text, std::borrow::Cow::Owned(_)) {
+        wholeness.note(|| format!("git worktree list in {} is not UTF-8", canonical.display()));
+    }
+    text.lines()
         .filter_map(|line| line.strip_prefix("worktree "))
-        .map(|p| PathBuf::from(p.trim()))
+        .map(PathBuf::from)
         .collect()
 }
 
@@ -2362,37 +2439,131 @@ fn git_registered_worktrees(canonical: &Path) -> Vec<PathBuf> {
 /// check the name match alone was enough to enter the reclaim candidate set —
 /// which is how `qontinui-coord-wt-prcreate-fix` (a 26.5 GB clone) came to be
 /// cleared for removal on 2026-07-31.
-fn sibling_and_claude_worktrees(root: &Path, canonical: &Path, repo: &str) -> Vec<PathBuf> {
+fn sibling_and_claude_worktrees(
+    root: &Path,
+    canonical: &Path,
+    repo: &str,
+    wholeness: &mut WalkWholeness,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
 
     // Sibling `<repo>-wt-*` in the qontinui-root parent dir.
     let prefix = format!("{repo}-wt-");
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() || may_be_git_clone_root(&path) {
-                continue;
-            }
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with(&prefix) {
-                    out.push(path);
-                }
-            }
+    for path in wholeness.list_dir(root) {
+        let is_sibling = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with(&prefix));
+        if is_sibling && is_linked_worktree_dir(&path, wholeness) {
+            out.push(path);
         }
     }
 
     // Per-repo `.claude/worktrees/*`.
     let claude_wts = canonical.join(".claude").join("worktrees");
-    if let Ok(entries) = std::fs::read_dir(&claude_wts) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() && !may_be_git_clone_root(&path) {
-                out.push(path);
-            }
+    for path in wholeness.list_dir_if_present(&claude_wts) {
+        if is_linked_worktree_dir(&path, wholeness) {
+            out.push(path);
         }
     }
 
     out
+}
+
+/// A directory MEASURED not to be a clone. A clone is left out for what it is;
+/// one whose clone-ness could not be measured is left out too, but may be a
+/// worktree, so it is noted as a gap.
+fn is_linked_worktree_dir(path: &Path, wholeness: &mut WalkWholeness) -> bool {
+    if !wholeness.is_listed_dir(path) {
+        return false;
+    }
+    match probe_clone_rootness(path) {
+        CloneRootness::NotCloneRoot => true,
+        CloneRootness::CloneRoot => false,
+        CloneRootness::Undetermined => {
+            wholeness.note(|| {
+                format!(
+                    "cannot tell whether {} is a clone: it or its `.git` is a link, or cannot \
+                     be read; remove the link to let walks count as whole",
+                    path.display()
+                )
+            });
+            false
+        }
+    }
+}
+
+/// `dir` may hold one link per allocation into a data volume. With the volume
+/// unmounted all of them dangle, and the worktrees behind them read as removed.
+///
+/// A dangling link is an ordinary leftover while the directory its target was
+/// in is still there, so only "links, and no sign of the volume behind any" is
+/// a gap. Limit: a volume mounted directly at that directory leaves an empty
+/// mount point, which still exists, so its absence goes unseen here.
+fn note_unread_worktree_links(dir: &Path, wholeness: &mut WalkWholeness) {
+    if !wholeness.is_listed_dir(dir) {
+        return;
+    }
+    let entries = wholeness.list_dir(dir);
+    let mut links = entries.iter().filter(|p| p.is_symlink()).peekable();
+    let volume_is_there = |link: &PathBuf| {
+        link.exists()
+            || std::fs::read_link(link)
+                .is_ok_and(|to| dir.join(to).parent().is_some_and(Path::is_dir))
+    };
+    if links.peek().is_some() && !links.any(volume_is_there) {
+        wholeness.note(|| {
+            format!(
+                "every link in {} dangles, and no directory they point into exists",
+                dir.display()
+            )
+        });
+    }
+}
+
+/// A registered worktree that is not found reads as removed, but not when the
+/// worktree root it belongs to holds no directory at all: that is also what the
+/// mount point of an unmounted volume looks like.
+///
+/// Accepted cost: a device whose last worktree was deleted by hand waits for
+/// `git worktree prune` before a walk counts as whole.
+fn note_unread_worktree_root(
+    root: &Path,
+    canonical: &Path,
+    worktree: &Path,
+    wholeness: &mut WalkWholeness,
+) {
+    let not_found =
+        std::fs::metadata(worktree).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    if !not_found || wholeness.gap().is_some() {
+        return;
+    }
+    let known_roots = [
+        agent_worktree_root(canonical),
+        root.join(SCRIPT_WORKTREE_ROOT_DIRNAME),
+    ];
+    // Git registers the resolved path, so the root is also tried resolved.
+    let belongs_to = |dir: &&PathBuf| {
+        path_is_within(dir, worktree)
+            || std::fs::canonicalize(dir)
+                .map(|real| comparable_path(&real))
+                .is_ok_and(|real| path_is_within(Path::new(&real), worktree))
+    };
+    let Some(dir) = known_roots.iter().find(belongs_to) else {
+        return;
+    };
+    let holds_a_dir = std::fs::read_dir(dir)
+        .is_ok_and(|entries| entries.flatten().any(|entry| entry.path().is_dir()));
+    if !holds_a_dir {
+        wholeness.note(|| {
+            format!(
+                "{} is not found and {} holds no directory (unmounted?); if it was deleted, \
+                 run `git worktree prune`",
+                worktree.display(),
+                dir.display()
+            )
+        });
+    }
 }
 
 /// Run a git query against a worktree, returning trimmed stdout on
@@ -2834,29 +3005,33 @@ fn capture_worktree_with(
 /// census row for each, and hand each row to `on_row` as soon as it is
 /// captured (the chunked-emission feed — a row costs ~2s of git spawns, so
 /// push-per-row is what lets chunks flow DURING the walk).
-fn enumerate_worktrees_with(root: &Path, on_row: &mut dyn FnMut(WorktreeCensus)) {
+///
+/// Returns whether the walk was whole: a worktree that could not be looked for
+/// is missing from the rows exactly as a removed one is.
+fn enumerate_worktrees_with(root: &Path, on_row: &mut dyn FnMut(WorktreeCensus)) -> WalkWholeness {
+    let mut wholeness = WalkWholeness::default();
     // Discover the governed repos: every top-level `qontinui-*` dir with
     // a `.git` (matches fleet::tree_publisher's notion of a governed
     // repo, but here it's the canonical checkout we anchor the worktree
     // search on).
     let mut repo_roots: Vec<(String, PathBuf)> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
+    for path in wholeness.list_dir(root) {
+        let name = match path.file_name().and_then(|n| n.to_str()) {
+            // Only these can be repo roots, so only these may cost the walk
+            // its wholeness when they cannot be read.
+            Some(n) if n.starts_with("qontinui-") => n.to_string(),
+            Some(SCRIPT_WORKTREE_ROOT_DIRNAME) => {
+                note_unread_worktree_links(&path, &mut wholeness);
                 continue;
             }
-            let name = match path.file_name().and_then(|n| n.to_str()) {
-                Some(n) => n.to_string(),
-                None => continue,
-            };
-            // Canonical checkout: `qontinui-*` whose `.git` is a DIRECTORY.
-            // Linked worktrees are excluded structurally (their `.git` is a
-            // file) — they're discovered as worktrees OF their repo, not as
-            // repos themselves.
-            if is_canonical_repo_root(&path) {
-                repo_roots.push((name, path));
-            }
+            _ => continue,
+        };
+        // Canonical checkout: `qontinui-*` whose `.git` is a DIRECTORY.
+        // Linked worktrees are excluded structurally (their `.git` is a
+        // file) — they're discovered as worktrees OF their repo, not as
+        // repos themselves.
+        if wholeness.is_listed_dir(&path) && is_canonical_repo_root(&path) {
+            repo_roots.push((name, path));
         }
     }
 
@@ -2876,15 +3051,22 @@ fn enumerate_worktrees_with(root: &Path, on_row: &mut dyn FnMut(WorktreeCensus))
         // did before this call existed.
         fetch_trunk(canonical);
 
-        let mut candidates: Vec<PathBuf> = Vec::new();
-        candidates.extend(git_registered_worktrees(canonical));
-        candidates.extend(sibling_and_claude_worktrees(root, canonical, repo));
+        let mut candidates = git_registered_worktrees(canonical, &mut wholeness);
+        for worktree in &candidates {
+            note_unread_worktree_root(root, canonical, worktree, &mut wholeness);
+        }
+        candidates.extend(sibling_and_claude_worktrees(
+            root,
+            canonical,
+            repo,
+            &mut wholeness,
+        ));
         // The canonical tree itself is reported too (it's a worktree of
         // the repo and its node_modules/target footprint matters).
         candidates.push(canonical.clone());
 
         for wt in candidates {
-            if !wt.is_dir() {
+            if !wholeness.is_dir(&wt) {
                 continue;
             }
             let key = dedup_key(&wt);
@@ -2894,6 +3076,7 @@ fn enumerate_worktrees_with(root: &Path, on_row: &mut dyn FnMut(WorktreeCensus))
             on_row(capture_worktree(repo, &wt));
         }
     }
+    wholeness
 }
 
 // ---------------------------------------------------------------------------
@@ -2907,8 +3090,8 @@ fn enumerate_worktrees_with(root: &Path, on_row: &mut dyn FnMut(WorktreeCensus))
 /// FINAL chunk only. Returns the complete census body for the walk-completion
 /// snapshot replace.
 ///
-/// Synchronous — always run on the blocking pool ([`build_and_publish`] is
-/// the only caller and the only place a walk starts).
+/// Synchronous — always run on the blocking pool ([`stream_walk`] is the
+/// only caller, and [`build_and_publish`] the only place a walk starts).
 fn build_census_chunked(
     root: &Path,
     device_id: Uuid,
@@ -2923,7 +3106,7 @@ fn build_census_chunked(
         tx,
     );
     let mut worktrees: Vec<WorktreeCensus> = Vec::new();
-    enumerate_worktrees_with(root, &mut |row| {
+    let wholeness = enumerate_worktrees_with(root, &mut |row| {
         worktrees.push(row.clone());
         emitter.on_row(row);
     });
@@ -2933,7 +3116,7 @@ fn build_census_chunked(
     // low-disk alarm's volumes are both derived from this reading.
     let mounts = mounts();
     let volumes = collect_volumes(&mounts, &paths, inodes_at);
-    emitter.finish(volumes.clone());
+    emitter.finish(volumes.clone(), wholeness);
 
     let req = WorktreeCensusReq {
         device_id,
@@ -2942,6 +3125,7 @@ fn build_census_chunked(
         worktrees,
         cargo_locks: None,
         temp_volumes: None,
+        walk_complete: None,
     };
     // Low-free-space alarm — a LEADING signal so low disk surfaces here rather
     // than as phantom cargo build failures (`os error 112`). Runs on every
@@ -4069,6 +4253,9 @@ async fn census_cycle<F, Fut>(
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+mod walk_proof_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4087,6 +4274,7 @@ mod tests {
             tenant_id: Some(t),
             posted: 0,
             failed: 0,
+            proof: WalkProof::begin(),
         };
         let (body, scope) =
             scope_census_body(poster.body(Vec::new(), Vec::new(), None), &|x| *x == t);
@@ -4135,6 +4323,7 @@ mod tests {
             worktrees: Vec::new(),
             cargo_locks: None,
             temp_volumes: None,
+            walk_complete: None,
         };
         let live = Cell::new(true);
         let calls = Cell::new(0u32);
@@ -4686,7 +4875,12 @@ mod tests {",
         // Same naming shape, but a separate repository.
         make_clone(root, "qontinui-coord-wt-prcreate-fix");
 
-        let found = sibling_and_claude_worktrees(root, &canonical, "qontinui-coord");
+        let found = sibling_and_claude_worktrees(
+            root,
+            &canonical,
+            "qontinui-coord",
+            &mut WalkWholeness::default(),
+        );
         assert!(
             found.contains(&real_wt),
             "genuine sibling worktree must still be discovered"
@@ -5606,6 +5800,7 @@ mod tests {",
                 worktrees: rows,
                 cargo_locks: None,
                 temp_volumes: None,
+                walk_complete: None,
             }),
             taken_at: chrono::Utc::now(),
             build_ms: 0,
@@ -6512,6 +6707,7 @@ mod tests {",
             tenant_id: None,
             posted: 0,
             failed: 0,
+            proof: WalkProof::begin(),
         };
         let chunk = poster.body(vec![healthy_internal()], Vec::new(), None);
         let chunk = serde_json::to_value(chunk).unwrap();
@@ -7739,15 +7935,18 @@ mod tests {",
         for i in 0..5 {
             emitter.on_row(row("r", &format!("p{i}"), 0));
         }
-        emitter.finish(vec![VolumeReport {
-            volume: "D:".to_string(),
-            drive_letter: Some("D:".to_string()),
-            total_bytes: 100,
-            free_bytes: 40,
-            removable: false,
-            read_only: false,
-            inodes: InodeReading::default(),
-        }]);
+        emitter.finish(
+            vec![VolumeReport {
+                volume: "D:".to_string(),
+                drive_letter: Some("D:".to_string()),
+                total_bytes: 100,
+                free_bytes: 40,
+                removable: false,
+                read_only: false,
+                inodes: InodeReading::default(),
+            }],
+            WalkWholeness::default(),
+        );
 
         let mut chunks = Vec::new();
         while let Ok(c) = rx.try_recv() {
@@ -7792,6 +7991,7 @@ mod tests {",
                 ],
                 cargo_locks: None,
                 temp_volumes: None,
+                walk_complete: None,
             }),
             taken_at: chrono::Utc::now() - chrono::Duration::hours(2),
             build_ms: 12_345,
@@ -7890,6 +8090,7 @@ mod tests {",
                 worktrees: vec![row("qontinui-runner", "D:/x/a", 5)],
                 cargo_locks: None,
                 temp_volumes: None,
+                walk_complete: None,
             },
             777,
         );

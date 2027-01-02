@@ -3044,6 +3044,7 @@ mod tests {
             worktrees: rows,
             cargo_locks: None,
             temp_volumes: None,
+            walk_complete: None,
         }
     }
 
