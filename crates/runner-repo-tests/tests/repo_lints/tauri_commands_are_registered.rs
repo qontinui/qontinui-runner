@@ -676,26 +676,78 @@ fn every_command_whose_order_matters_is_a_plain_command() {
     }
 }
 
-/// Text typed just before the window closes is still waiting on a command
-/// thread. It has to be written before the terminals close: one step directly
-/// behind the other, so that no condition can skip only the first.
-#[test]
-fn a_shutdown_runs_the_waiting_commands_before_it_closes_the_terminals() {
-    let shutdown = source("src/mcp/ai_session.rs");
+const FLUSH: &str = "        if let Some(lanes) = qontinui_runner_lib::command_lane::started() {";
+
+/// Whether `shutdown` runs the waiting commands directly before it closes the
+/// terminals, and always: one step right behind the other, so that no condition
+/// can skip only the first.
+fn flushes_before_it_closes(shutdown: &str) -> Result<(), String> {
     let code: Vec<&str> = shutdown
         .lines()
         .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with("//"))
         .collect();
     let closes = |l: &&str| l.contains(".close_all(");
-    assert_eq!(code.iter().filter(|l| closes(l)).count(), 1);
+    if code.iter().filter(|l| closes(l)).count() != 1 {
+        return Err("the terminals are not closed in exactly one place".into());
+    }
 
-    let flush = "        if let Some(lanes) = qontinui_runner_lib::command_lane::started() {";
-    let flush = code.iter().position(|l| *l == flush);
-    let flush = flush.expect("the flush is gone, or behind a condition");
+    let flush = code.iter().position(|l| *l == FLUSH).ok_or(
+        "the flush is gone, or behind a condition, or its line is worded differently: then \
+         bring `FLUSH` in line with it",
+    )?;
+    // An attribute such as `#[cfg(windows)]` is no end of a statement.
+    let above = flush.checked_sub(1).map_or("", |above| code[above]);
+    if !above.ends_with([';', '{', '}']) {
+        return Err(format!("something stands above the flush: {above}"));
+    }
     let mut steps = code[flush..].split_inclusive(|l| *l == "        }");
-    let (flush, close) = (steps.next().unwrap(), steps.next().unwrap());
+    let (flush, close) = (
+        steps.next().unwrap_or_default(),
+        steps.next().unwrap_or_default(),
+    );
     let wait = "            if !lanes.flush(budget.spare_before_terminal_close()) {";
-    assert_eq!(flush[1], wait);
-    assert!(close[0].starts_with("        if let Some("), "{close:?}");
-    assert!(close.iter().any(closes), "{close:?}");
+    if flush.get(1) != Some(&wait) {
+        return Err(format!("the flush does not wait first: {flush:?}"));
+    }
+    let unconditional = close
+        .first()
+        .is_some_and(|l| l.starts_with("        if let Some("));
+    if !unconditional || !close.iter().any(closes) {
+        return Err(format!("the close is not the next step: {close:?}"));
+    }
+    Ok(())
+}
+
+/// Text typed just before the window closes is still waiting on a command
+/// thread. It has to be written before the terminals close.
+#[test]
+fn a_shutdown_runs_the_waiting_commands_before_it_closes_the_terminals() {
+    let shutdown = source("src/mcp/ai_session.rs");
+    assert_eq!(flushes_before_it_closes(&shutdown), Ok(()));
+}
+
+/// The guard above sees what would take the flush away.
+#[test]
+fn a_shutdown_without_its_flush_is_noticed() {
+    let shutdown = source("src/mcp/ai_session.rs");
+    for (instead, noticed) in [
+        (
+            format!("        #[cfg(windows)]\n{FLUSH}"),
+            "above the flush",
+        ),
+        (
+            format!("        #[cfg(\n            windows\n        )]\n{FLUSH}"),
+            "above the flush",
+        ),
+        (
+            FLUSH.replace("Some(lanes)", "Some(all)"),
+            "worded differently",
+        ),
+        (format!("    {FLUSH}"), "behind a condition"),
+    ] {
+        let changed = shutdown.replacen(FLUSH, &instead, 1);
+        assert_ne!(changed, shutdown);
+        let found = flushes_before_it_closes(&changed).unwrap_err();
+        assert!(found.contains(noticed), "{instead}: {found}");
+    }
 }
