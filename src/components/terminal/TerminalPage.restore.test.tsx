@@ -1,12 +1,14 @@
 // @vitest-environment jsdom
 /**
  * The restore as the operator meets it: the real Terminal page under the real providers,
- * mounted as `App.tsx` mounts them. Stand-ins are the runner behind them, the component of
- * a single terminal, and who is signed in with which tenant.
+ * mounted as `App.tsx` mounts them. Stand-ins are the runner behind them, who is signed in
+ * with which tenant, and the component of a single terminal. One test has the real one, on
+ * an xterm that is not drawn.
  */
 
-import { act, forwardRef, useImperativeHandle } from "react";
+import { act, forwardRef, useImperativeHandle, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import type { Terminal } from "@xterm/xterm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const SESSION = "11111111-1111-4111-8111-111111111111";
@@ -16,6 +18,9 @@ const { be } = vi.hoisted(() => ({
   be: {
     sessionsUnreadable: false,
     withheld: false,
+    /** The panes are real ones. */
+    realPanes: false,
+    term: null as unknown as Terminal,
     panes: [] as string[],
     records: [] as Array<Record<string, unknown>>,
     /** Every command that the page sent. */
@@ -108,8 +113,35 @@ vi.mock("@/contexts/TenantContext", () => ({
   }),
 }));
 vi.mock("../AuthProvider", () => ({ useAuth: () => ({ authStatus: { authenticated: true } }) }));
-vi.mock("./TerminalInstance", () => ({
-  TerminalInstance: forwardRef(function TerminalInstance(_props, ref) {
+vi.mock("./backends", async () => {
+  const { Terminal } = await import("@xterm/xterm");
+  return {
+    createTerminalBackend: async () => {
+      const term = new Terminal({ cols: 80, rows: 5, allowProposedApi: true });
+      be.term = term;
+      const own: Record<string, unknown> = {
+        rows: 5,
+        cols: 80,
+        write: (data: Uint8Array | string, rendered?: () => void) => term.write(data, rendered),
+        readScrollbackRing: async () => ({
+          bytes: new TextEncoder().encode("$ new"),
+          startOffset: 0,
+          endOffset: 5,
+        }),
+        getViewportElement: () => null,
+        getInputElement: () => null,
+      };
+      // Every other method does nothing and can be disposed of.
+      return new Proxy(own, {
+        get: (_, name: string) =>
+          name === "then" ? undefined : (own[name] ?? (() => ({ dispose: () => {} }))),
+      });
+    },
+  };
+});
+vi.mock("./TerminalInstance", async (importOriginal) => {
+  const real = await importOriginal<typeof import("./TerminalInstance")>();
+  const StandIn = forwardRef(function StandIn(_props, ref) {
     useImperativeHandle(ref, () => ({
       getSelection: () => "",
       hasSelection: () => false,
@@ -120,13 +152,23 @@ vi.mock("./TerminalInstance", () => ({
       focus: () => {},
     }));
     return null;
-  }),
-}));
+  });
+  return {
+    ...real,
+    TerminalInstance: forwardRef<
+      TerminalInstanceHandle,
+      ComponentProps<typeof real.TerminalInstance>
+    >(function TerminalInstance(props, ref) {
+      return be.realPanes ? <real.TerminalInstance {...props} ref={ref} /> : <StandIn ref={ref} />;
+    }),
+  };
+});
 
 import { ToastProvider } from "@/contexts/ToastContext";
 import { TerminalSessionProvider } from "./contexts";
 import { WindowAssignmentsProvider } from "./contexts/WindowAssignmentsContext";
 import { TerminalPage } from "./TerminalPage";
+import type { TerminalInstanceHandle } from "./TerminalInstance";
 import { TerminalPageProvider } from "./TerminalPageContext";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -179,11 +221,43 @@ const storedFiles = () => {
   return layout?.sessions.map((s: { scrollbackPath?: string }) => s.scrollbackPath ?? "none");
 };
 
+/** The page as the last window left it: one session, whose output is in a file. */
+function lastWindowHadASession(): void {
+  be.records = [
+    {
+      claudeSessionId: SESSION,
+      title: "s",
+      terminalId: "gone",
+      zoneIndex: 0,
+      pageId: "default",
+      provider: "claude",
+      state: "open",
+    },
+  ];
+  localStorage.setItem(
+    LAYOUT,
+    JSON.stringify({
+      layoutId: "single",
+      savedAt: Date.now(),
+      focusedZone: 0,
+      sessions: [
+        {
+          title: "s",
+          zoneIndex: 0,
+          savedAt: Date.now(),
+          claudeSessionId: SESSION,
+          scrollbackPath: "/before/s",
+        },
+      ],
+    }),
+  );
+}
+
 beforeEach(() => {
   vi.useFakeTimers({
     toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"],
   });
-  Object.assign(be, { sessionsUnreadable: false, withheld: false });
+  Object.assign(be, { sessionsUnreadable: false, withheld: false, realPanes: false });
   Object.assign(be, { panes: [], records: [], calls: [], shown: [] });
   be.onClose.clear();
   localStorage.clear();
@@ -207,9 +281,13 @@ describe("the Terminal page", () => {
 
   it("says that its sessions wait while their restore is withheld", async () => {
     be.withheld = true;
+    lastWindowHadASession();
     await show();
     expect(host.textContent).toContain("Saved session tabs are not restored for now");
     expect(host.textContent).not.toContain("No terminals open");
+    // A new page has none that could wait.
+    await show(["default", "page-2"], "page-2");
+    expect(host.textContent).toContain("No terminals open. Press Ctrl+Shift+T");
   });
 
   it("does not restore a page again when another page is opened", async () => {
@@ -241,38 +319,31 @@ describe("the Terminal page", () => {
   });
 
   it("leaves the old program's full screen after the earlier output", async () => {
-    be.records = [
-      {
-        claudeSessionId: SESSION,
-        title: "s",
-        terminalId: "gone",
-        zoneIndex: 0,
-        pageId: "default",
-        provider: "claude",
-        state: "open",
-      },
-    ];
-    localStorage.setItem(
-      LAYOUT,
-      JSON.stringify({
-        layoutId: "single",
-        savedAt: Date.now(),
-        focusedZone: 0,
-        sessions: [
-          {
-            title: "s",
-            zoneIndex: 0,
-            savedAt: Date.now(),
-            claudeSessionId: SESSION,
-            scrollbackPath: "/before/s",
-          },
-        ],
-      }),
-    );
+    lastWindowHadASession();
     await show();
     await pass(4_000);
     const [earlier, after] = be.shown.join("").split("full screen");
     expect(earlier).toBe("");
     expect(after).toContain("\x1b[?1049l");
+  });
+
+  it("shows the earlier output in a pane that is mounted only after the restore", async () => {
+    be.realPanes = true;
+    lastWindowHadASession();
+    await show(["default", "page-2"]);
+    expect(be.panes).toEqual(["new"]);
+    await show(["default", "page-2"], "page-2");
+    await pass(4_000);
+    expect(be.calls).not.toContain("terminal_get_saved_scrollback");
+
+    await show(["default", "page-2"]);
+    await pass(2_000);
+    const buffer = be.term.buffer.active;
+    const lines = Array.from({ length: buffer.length }, (_, i) =>
+      buffer.getLine(i)?.translateToString(true),
+    );
+    expect(lines.filter(Boolean)).toEqual(["full screen", "$ new"]);
+    const names = JSON.parse(localStorage.getItem(LAYOUT) ?? "null");
+    expect(JSON.stringify(names)).not.toContain("/before/s");
   });
 });

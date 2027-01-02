@@ -162,6 +162,7 @@ const LABELS = { setZoneLabel: NOOP, setZoneNote: NOOP, setPinnedZones: NOOP };
 const PERSISTENCE = {
   hasSavedLayout: () => false,
   keepEarlierOutput: () => [],
+  hasWaitingSessions: () => false,
   outputShown: NOOP,
   getNamedOutputFiles: () => [],
   getSavedLayout: () => null,

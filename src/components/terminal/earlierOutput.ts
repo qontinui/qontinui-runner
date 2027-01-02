@@ -9,6 +9,9 @@ type ShowOutput = (write: (text: string) => boolean) => Promise<boolean>;
 
 const waiting = new Map<string, ShowOutput>();
 
+/** How long a pane, and the sessions after it, wait for a runner that does not answer. */
+export const EARLIER_OUTPUT_WAIT_MS = 5_000;
+
 export function keepOutputForPane(terminalId: string, show: ShowOutput): void {
   waiting.set(terminalId, show);
 }
@@ -20,13 +23,27 @@ export async function showEarlierOutput(
 ): Promise<void> {
   const show = waiting.get(terminalId);
   if (!show) return;
-  try {
-    // The restore and a pane that is being mounted can both be reading it: the first writes.
-    const done = await show(
-      (text) => waiting.get(terminalId) === show && write(text) && waiting.delete(terminalId),
-    );
-    if (done) waiting.delete(terminalId);
-  } catch (err) {
-    console.warn(`[Terminal ${terminalId}] could not show the session's earlier output:`, err);
-  }
+  let late = false;
+  const run = async () => {
+    try {
+      // The restore and a pane that is being mounted can both be reading it: the first
+      // writes. After the wait the screen has other text already.
+      const done = await show(
+        (text) =>
+          !late && waiting.get(terminalId) === show && write(text) && waiting.delete(terminalId),
+      );
+      if (done) waiting.delete(terminalId);
+    } catch (err) {
+      console.warn(`[Terminal ${terminalId}] could not show the session's earlier output:`, err);
+    }
+  };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const waited = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      late = true;
+      resolve();
+    }, EARLIER_OUTPUT_WAIT_MS);
+  });
+  await Promise.race([run(), waited]);
+  clearTimeout(timer);
 }

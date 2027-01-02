@@ -42,6 +42,8 @@ const { be } = vi.hoisted(() => ({
     written: [] as Array<{ pane: string; text: string }>,
     /** A restore that is done removes the last window's files. */
     filesRemoved: 0,
+    /** The removal never ends. */
+    cleanupHangs: false,
     /** Every file that a saved layout named. */
     files: new Set<string>(),
     removed: new Set<string>(),
@@ -136,6 +138,7 @@ vi.mock("@tauri-apps/api/core", () => ({
         });
       case "terminal_cleanup_scrollback":
         be.filesRemoved++;
+        if (be.cleanupHangs) await new Promise(() => {});
         for (const f of be.files) if (!(args?.keep as string[]).includes(f)) be.removed.add(f);
         return ok({});
       case "coord_drain_state_get":
@@ -469,6 +472,7 @@ beforeEach(() => {
   be.records = [];
   be.written = [];
   be.filesRemoved = 0;
+  be.cleanupHangs = false;
   be.files.clear();
   be.removed.clear();
   be.livenessUnknown = false;
@@ -938,6 +942,15 @@ describe("the saved layout", () => {
     expect(waiting()).toEqual(["/before/s1"]);
   });
 
+  it("leaves output that names no session where it is when the restore is broken off", async () => {
+    be.allowed = true;
+    be.sessionsUnreadable = true;
+    lastWindowHad([], 0);
+    await open();
+    await closeWindow();
+    expect(files()).toEqual(["shell: /before/unnamed"]);
+  });
+
   it("does not give a session without output that of the terminal that took its zone", async () => {
     lastWindowHad([0, 1]);
     const before = saved();
@@ -1188,6 +1201,8 @@ describe("a layout save that is pending when the window closes", () => {
     expect(scopes.get(A)?.manager.tabs.map((t) => t.id)).toEqual(["two", "three"]);
     await closeWindow();
     expect(named()).toEqual([...names, "third: /now/third"]);
+    // It took the zone of the one that ended, which is still that one's here.
+    expect(saved()?.sessions.map((s) => s.zoneIndex)).toEqual([0, 1, -1]);
     await closeWindow();
     expect(named()).toHaveLength(3);
   });
@@ -1290,6 +1305,38 @@ describe("the earlier output of a session", () => {
     await startAgain();
     await pass(4_000);
     expect(shown()).toEqual(["s2: /before/s2"]);
+  });
+
+  it("is the last three windows' when nobody has looked at its pane for longer", async () => {
+    be.offScreen = true;
+    for (let n = 1; n <= 5; n++) {
+      // The mock names a file after the terminal's title.
+      be.records = [{ ...record(0), title: `${n}` }];
+      await (n === 1 ? open() : startAgain());
+      await pass(4_000);
+      await closeWindow();
+    }
+    be.offScreen = false;
+    await startAgain();
+    await pass(4_000);
+    expect(shown()).toEqual(["s0: /now/3 /now/4 /now/5"]);
+    expect(waiting()).toEqual([]);
+  });
+
+  it("does not wait for the clean-up of the files", async () => {
+    be.cleanupHangs = true;
+    const before = saved()?.savedAt ?? 0;
+    await open();
+    be.offScreen = true;
+    await pass(4_000);
+    let shownNow = false;
+    await act(async () => {
+      void showEarlierOutput("new-0", writeTo("new-0")).then(() => (shownNow = true));
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(shownNow).toBe(true);
+    // Nor does the page's layout wait to be saved.
+    expect(saved()?.savedAt).toBeGreaterThan(before);
   });
 
   it("is shown however old the layout is", async () => {
