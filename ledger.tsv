@@ -68,3 +68,5 @@
 2027-01-02T11:43:24Z	guard	1						needs_the_lane.sh_of_origin/main	
 2027-01-02T12:28:19Z	drop	1	2026-12-29-repair-qontinui-runner-pr-3781	1a8a15c7490f745ae0afc947a0634f1c38a314b2	a0983ce9fc97f6093e9940fcdfa42842d7d97125				ref=lane-evict/2026-12-29-repair-qontinui-runner-pr-3781/a0983ce9 session=f55c8bcd-4af2-4939-b28e-234c33d94e7d conflicts_with=bf7d96468e4eb02400e18cf7538ddabb280c1edb reason=does_not_fit_main
 2027-01-02T12:28:19Z	guard	1						needs_the_lane.sh_of_origin/main	
+2027-01-02T12:34:47Z	drop	1	2026-12-27-configured-search-regions-name-the-right-monitor-and-carry-an-id	2aaeacf3f829d147f73d4c46de3ba8eaea75bb55	1a8a15c7490f745ae0afc947a0634f1c38a314b2				ref=lane-evict/2026-12-27-configured-search-regions-name-the-right-monitor-and-carry-an-id/1a8a15c7 session=f55c8bcd-4af2-4939-b28e-234c33d94e7d conflicts_with=71c9abc26e3fb39f6f65daf33723ddaae101c0af reason=does_not_fit_main
+2027-01-02T12:34:47Z	guard	1						needs_the_lane.sh_of_origin/main	
