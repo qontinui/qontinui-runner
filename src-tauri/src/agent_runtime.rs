@@ -428,6 +428,10 @@ pub struct GateContinuationPayload {
     /// refused (`spawn_failed: account_pin_refused: ...`); it is never replaced
     /// by this runner's own pick. Absent = the runner picks.
     ///
+    /// One exception: an ACP agent whose settings name no `env_account_var` runs
+    /// under no Claude account, so the pin does not apply to it. It starts
+    /// without one, and a pin that could not be honoured does not refuse it.
+    ///
     /// Never fails the frame, and an unreadable value is refused rather than
     /// read as absent ([`crate::crew::account_pin::deserialize_pin_key`]).
     #[serde(

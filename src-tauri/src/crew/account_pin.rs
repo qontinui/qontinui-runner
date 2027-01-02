@@ -192,8 +192,8 @@ pub(crate) async fn resolve_frame_pin(
     })?;
     Ok(resolved.map(|acct| {
         tracing::info!(
-            "gate continuation pinned to Claude account '{}' (account_selection_mode does not \
-             apply to this spawn)",
+            "gate continuation frame pins Claude account '{}' (a child that takes an account runs \
+             under it, not under account_selection_mode's pick)",
             acct.account_name
         );
         if let Some(secs) = acct.cooldown_remaining_secs {
