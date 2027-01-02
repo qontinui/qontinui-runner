@@ -114,15 +114,17 @@ mut_range_bound = { level = "allow", priority = 2 }
 [profile.dev]
 debug = 0
 split-debuginfo = "packed"
-# incremental: OFF, and it is a DISK decision, not a speed one. rustc keys its
-# incremental cache on the SOURCE PATH, so the many worktrees that share this
-# repo's CARGO_TARGET_DIR each mint their own cache inside it, and nothing
-# reaps them. Measured on merytshost 2026-09-02: target/debug/incremental held
-# 101 GB across 342 per-source-tree caches. The failure mode is a capability
-# loss rather than a slow build — the root fs reaches 100% and Rust phase
-# agents die with `No space left on device` writing dep-graph.part.bin, which
-# reads as a code failure and gets misdiagnosed as one (coord finding
-# 91ff6f2d). Set here rather than via .cargo/config.toml's `build.incremental`
+# incremental: OFF, and it is a DISK decision, not a speed one. A cache belongs
+# to a cargo metadata hash, not to a worktree: worktrees with the same
+# dependencies share one (coord finding 1dda0c27), every other set of them mints
+# its own in the shared CARGO_TARGET_DIR, and nothing reaps them. Measured on
+# merytshost 2026-09-02: target/debug/incremental held 101 GB across 342 caches.
+# OFF also costs memory: the runner's test build needs about 34 GB without the
+# incremental cache and 32 GB with it, even when the cache is empty.
+# The failure mode of a full disk is a capability loss rather than a slow build
+# — the root fs reaches 100% and Rust phase agents die with `No space left on
+# device` writing dep-graph.part.bin, which reads as a code failure and gets
+# misdiagnosed as one (coord finding 91ff6f2d). Set here rather than via .cargo/config.toml's `build.incremental`
 # because this table already owns the dev profile and wins over it; a
 # developer who wants incremental locally overrides per-invocation with
 # CARGO_INCREMENTAL=1. Sibling fix: qontinui-coord#1851.

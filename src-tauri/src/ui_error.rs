@@ -1472,10 +1472,13 @@ pub struct NativeUiLiveness {
 /// directly and still fires. When nothing else fired, `wedged` is the probe's
 /// answer, as in [`classify_native_ui`] — `Some(false)` with reason
 /// `"pumping"` when it came back, otherwise `None` with reason
-/// `"app_runtime_starved"`. A starved runtime triggers NO recovery: recreating
-/// a webview cannot fix it, and the recovery gate reads `wedged`, which this
-/// never raises. `starved` of `None` (UNKNOWN) or `Some(false)` with no
-/// recent episode changes nothing.
+/// `"app_runtime_starved"`. This corrects what is PUBLISHED and nothing else:
+/// the recovery gate (`heartbeat.rs`) reads neither `wedged` nor the starved
+/// state, only the age of the main window's pong and whether the ping could be
+/// delivered ([`PingDelivery::suppresses_recovery`]). So a starvation that also
+/// holds that pong back does not prevent a recovery, though recreating a
+/// webview cannot fix it. `app_runtime_starved` of `None` (UNKNOWN) or
+/// `Some(false)` with no recent episode changes nothing.
 pub fn apply_app_runtime_starvation(
     mut v: NativeUiLiveness,
     app_runtime_starved: Option<bool>,
