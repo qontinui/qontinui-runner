@@ -36,7 +36,7 @@ jobs:
       startsWith(github.event.label.name, 'ci:gate-change=') ||
       (github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.base != null))
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 6
     steps:
       - name: Nothing to do here
         run: echo "ci-integrity.yml judges this pull request from the default branch's copy."
