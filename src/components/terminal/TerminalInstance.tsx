@@ -556,9 +556,12 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
 
     // Debounced fit — coalesce rapid resize events
     const fitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    /** What the pane shows is being written at the program's size. A fit follows. */
+    const fitHeldRef = useRef(true);
     const fitTerminal = useCallback(() => {
       if (fitTimerRef.current) clearTimeout(fitTimerRef.current);
       fitTimerRef.current = setTimeout(() => {
+        if (fitHeldRef.current) return;
         const backend = backendRef.current;
         if (!backend || !containerRef.current) return;
         // Skip resize when container is hidden (e.g., compact mode) to avoid
@@ -588,6 +591,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       const container = containerRef.current;
 
       let disposed = false;
+      fitHeldRef.current = true;
       const disposables: Array<{ dispose(): void }> = [];
       let outputUnsub: (() => void) | null = null;
       let ackTimer: ReturnType<typeof setInterval> | null = null;
@@ -859,6 +863,20 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       let paintOwed = true;
       /** What the pane shows is being replaced. */
       let painting = false;
+      const beginPaint = () => {
+        painting = true;
+        fitHeldRef.current = true;
+        stream.holdForPaint();
+      };
+      /** However it went. The pane's own size comes last, as when it is mounted. */
+      const endPaint = (gridPaint: GridPaint) => {
+        painting = false;
+        // By now the hold belongs to the next mount.
+        if (disposed) return;
+        fitHeldRef.current = false;
+        settlePaint(gridPaint);
+        fitTerminal();
+      };
       /** Nothing is dropped any more: a hidden pane drops output, but not once there is none. */
       const dropsNothing = () => visibleRef.current || exitedRef.current !== null;
       const mayPaint = () =>
@@ -870,11 +888,9 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       const paintAgain = async () => {
         const b = backendRef.current;
         if (!b || painting) return;
-        painting = true;
+        beginPaint();
         // What it dropped while it was hidden comes in front of the paint.
         const plan = () => ({ resize: false, paint: dropsNothing() });
-        const { cols, rows } = b;
-        stream.holdForPaint();
         let gridPaint = NOT_PAINTED;
         try {
           const answer = await fetchGrid(false);
@@ -883,14 +899,11 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         } catch (err) {
           console.warn(`[Terminal ${terminalId}] grid paint of a filled pane failed:`, err);
         }
-        painting = false;
-        if (disposed) return;
-        if (gridPaint === NOT_PAINTED) {
+        if (gridPaint === NOT_PAINTED && !disposed) {
           paintOwed = true;
           ringResync.paintFailed();
         }
-        settlePaint(gridPaint);
-        if (b.cols !== cols || b.rows !== rows) fitTerminal();
+        endPaint(gridPaint);
       };
 
       // Mid-session recovery for a webview-emission gap, and the reveal
@@ -1239,23 +1252,24 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
             detail.report?.({ rendered: false, reason: "a scrollback resync is in flight" });
             return;
           }
-          painting = true;
-          stream.holdForPaint();
-          flushCoalesced();
-          await allParsed(b);
-          if (disposed) return;
-          const wiped = stream.writtenThrough > ring.endOffset;
-          b.reset();
-          // A reset leaves a sequence or character open that was cut in two.
-          b.write(CANCEL);
-          answers.writeOld(b, detail.bytes);
-          answers.parsedBefore(ring.parsedThrough);
-          answers.writeOutput(b, ring.bytes, ring.startOffset);
-          noteRingReplay(ring.bytes.length, ring.bytes.length);
-          stream.reanchor(ring.endOffset, ring.startOffset);
-          painting = false;
-          if (wiped) stream.resyncOncePainted();
-          settlePaint(NOT_PAINTED);
+          beginPaint();
+          try {
+            flushCoalesced();
+            await allParsed(b);
+            if (disposed) return;
+            const wiped = stream.writtenThrough > ring.endOffset;
+            b.reset();
+            // A reset leaves a sequence or character open that was cut in two.
+            b.write(CANCEL);
+            answers.writeOld(b, detail.bytes);
+            answers.parsedBefore(ring.parsedThrough);
+            answers.writeOutput(b, ring.bytes, ring.startOffset);
+            noteRingReplay(ring.bytes.length, ring.bytes.length);
+            stream.reanchor(ring.endOffset, ring.startOffset);
+            if (wiped) stream.resyncOncePainted();
+          } finally {
+            endPaint(NOT_PAINTED);
+          }
           if (endShown) {
             endShown = false;
             void showEnd();
@@ -1344,33 +1358,37 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
          */
         const fillLate = async (ring: ScrollbackRingWindow | null) => {
           if (disposed) return;
-          painting = true;
-          stream.holdForPaint();
-          flushCoalesced();
-          await allParsed(backend);
-          if (disposed) return;
-          if (ring) {
-            backend.reset();
-            backend.write(CANCEL);
-            shellMarks.beginReplay();
-            try {
-              await writeHistory(ring);
-            } catch (e) {
-              console.warn(`[Terminal ${terminalId}] scrollback replay failed:`, e);
-            }
+          beginPaint();
+          try {
+            flushCoalesced();
+            await allParsed(backend);
             if (disposed) return;
-            backend.write(new Uint8Array(0), () => shellMarks.endReplay());
-            // What the pane wrote behind the ring is gone with the rest.
-            if (stream.writtenThrough > ring.endOffset) stream.resyncOncePainted();
-            stream.reanchor(ring.endOffset, ring.startOffset);
-            note({ history: "expected" });
+            if (ring) {
+              backend.reset();
+              backend.write(CANCEL);
+              shellMarks.beginReplay();
+              try {
+                await writeHistory(ring);
+              } catch (e) {
+                console.warn(`[Terminal ${terminalId}] scrollback replay failed:`, e);
+              }
+              if (disposed) return;
+              backend.write(new Uint8Array(0), () => shellMarks.endReplay());
+              // What the pane wrote behind the ring is gone with the rest.
+              if (stream.writtenThrough > ring.endOffset) stream.resyncOncePainted();
+              stream.reanchor(ring.endOffset, ring.startOffset);
+              note({ history: "expected" });
+            }
+            stream.historySettled();
+          } finally {
+            if (!disposed && mayPaint()) {
+              painting = false;
+              await paintAgain();
+            } else {
+              endPaint(NOT_PAINTED);
+            }
           }
-          stream.historySettled();
-          painting = false;
-          if (mayPaint()) await paintAgain();
-          else settlePaint(NOT_PAINTED);
           if (disposed) return;
-          fitTerminal();
           if (ring && endShown) {
             endShown = false;
             void showEnd();
@@ -1880,6 +1898,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         }
 
         ready = true;
+        fitHeldRef.current = false;
         note({ ready: true });
         if (exitedRef.current) void showEnd();
         if (stream.isWithoutHistory) void history?.then(fillLate);

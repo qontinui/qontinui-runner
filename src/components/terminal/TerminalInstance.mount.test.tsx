@@ -142,10 +142,10 @@ class Runner {
   /** Shows or hides the pane. */
   show = async (_visible: boolean) => {};
 
-  constructor(
-    readonly around: Around,
-    { cols, rows }: Size = { cols: COLS, rows: ROWS },
-  ) {
+  readonly around: Around;
+
+  constructor(around: Around, { cols, rows }: Size = { cols: COLS, rows: ROWS }) {
+    this.around = { ...around };
     this.screen = new Terminal({ cols, rows, scrollback: 5_000, allowProposedApi: true });
     this.sizes = [{ offset: 0, cols, rows }];
   }
@@ -323,6 +323,8 @@ const redrawing: Program = {
 };
 
 let root: Root;
+/** Who is told about the size of a pane's box. */
+const watchers = new Set<() => void>();
 
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -334,8 +336,14 @@ beforeEach(() => {
   vi.stubGlobal(
     "ResizeObserver",
     class {
-      observe() {}
-      disconnect() {}
+      constructor(readonly tell: () => void) {}
+      observe() {
+        watchers.add(this.tell);
+        setTimeout(() => watchers.has(this.tell) && this.tell());
+      }
+      disconnect() {
+        watchers.delete(this.tell);
+      }
     },
   );
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(1_600);
@@ -365,7 +373,7 @@ async function mountOver(
     onShellIntegration = (_event: ShellIntegrationEvent) => {},
   } = {},
 ) {
-  const host = new Runner({ ...around });
+  const host = new Runner(around);
   await host.print(program.history);
   host.ringStart = lost;
   const { backend, term, output, added } = backendFor(host, { cols: COLS, rows: ROWS });
@@ -1238,6 +1246,40 @@ describe("a pane shows what a terminal shows that was open all along", () => {
       await vi.waitFor(() => expect(linesOf(term)).toEqual([...steps(0, 60), ...steps(150, 260)]));
     });
 
+    it.each([
+      ["a pane that was filled", false, false],
+      ["a pane that was mounted hidden", true, false],
+      ["a pane that gets no picture", false, true],
+    ])("ends at the size its box got meanwhile: %s", async (_, shownLater, refused) => {
+      const host = new Runner({ ...nothing, refused });
+      const box = { cols: COLS, rows: ROWS };
+      const resized = { cols: 120, rows: 30 };
+      let asked = false;
+      const losesOutput = () => {
+        host.ringStart = host.printed.length - 30;
+        // Behind the answer's picture, and long enough for a fit.
+        host.around.meanwhile = async () => {
+          asked = true;
+          Object.assign(box, resized);
+          watchers.forEach((tell) => tell());
+          await new Promise((resolve) => setTimeout(resolve, 90));
+        };
+      };
+      await host.print(print(steps(0, 60)));
+      if (shownLater) losesOutput();
+      const { term, show } = await openPane(host, box, { shownLater });
+      if (!shownLater) {
+        await show(false);
+        (await host.print(print(steps(60, 160))))();
+        losesOutput();
+        await show(true);
+      }
+      await vi.waitFor(() => expect(asked).toBe(true));
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      const sizeOf = ({ cols, rows }: Terminal) => ({ cols, rows });
+      expect([term, host.screen].map(sizeOf)).toEqual([resized, resized]);
+    });
+
     /** Mount a pane that stays hidden, and has a box. */
     async function mountHidden(host: Runner) {
       const { backend, term, added } = backendFor(host, { cols: COLS, rows: ROWS });
@@ -1278,6 +1320,22 @@ describe("a pane shows what a terminal shows that was open all along", () => {
       const kept = [...steps(40, 60), ...steps(60 + gone, 60 + hidden)];
       await vi.waitFor(() => expect(linesOf(term)).toEqual(kept));
       expect(added.join("").includes("bytes of output were lost")).toBe(gone > 0);
+    });
+
+    it("keeps each line once that is printed while the picture is on its way", async () => {
+      const host = new Runner(nothing);
+      await host.print(print(steps(0, 60)));
+      host.ringStart = print(steps(0, 40)).length;
+      const { term, added, show } = await mountHidden(host);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      host.around.after = print(steps(60, 100));
+      host.around.meanwhile = () => new Promise((resolve) => setTimeout(resolve, 30));
+      await show(true);
+      // The picture brings back what had been on the screen: 39 lines.
+      await vi.waitFor(() => expect(linesOf(term)).toEqual(steps(21, 100)));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(linesOf(term)).toEqual(steps(21, 100));
+      expect(added.join(""), "painted").toContain("\x1b[?7l");
     });
 
     it("paints once when it is shown before it is ready", async () => {
