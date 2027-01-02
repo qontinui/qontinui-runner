@@ -185,7 +185,9 @@ fn resolve_repo_name(working_dir: &Path, git_dir: &Path) -> String {
 /// URL basename without a trailing `.git`. Handles both `git@host:org/x.git`
 /// and `https://host/org/x.git` forms.
 fn origin_url_basename(config_path: &Path) -> Option<String> {
-    origin_url_from_config(config_path).map(|url| repo_basename_from_url(&url))
+    // Masked: in an address without a path the basename is the host, password and all.
+    origin_url_from_config(config_path)
+        .map(|url| repo_basename_from_url(&crate::pair::redact_url_userinfo(&url)))
 }
 
 /// The raw `[remote "origin"] url` of one git config file, or `None` when the
@@ -338,6 +340,8 @@ fn parse_reflog_line(line: &str) -> Option<ReflogEntry> {
     }
     // Split prefix (SHAs + committer + ts) from "<verb>: <msg>" on the TAB.
     let (prefix, subject) = line.split_once('\t')?;
+    // A pull by address is logged with the address, which can hold a password.
+    let subject = crate::pair::redact_url_userinfo(subject);
     let mut parts = prefix.split_whitespace();
     let _old = parts.next()?;
     let new_sha = parts.next()?.to_string();
@@ -442,8 +446,12 @@ fn reflog_line_count(git_dir: &Path) -> usize {
 // ---------------------------------------------------------------------------
 
 /// The body of our `pre-push` hook. Appends a single
-/// `QONTINUI_GIT_PUSH <remote> <url> <unix-ts>` line to `push_file`, then
+/// `QONTINUI_GIT_PUSH <remote> <unix-ts>` line to `push_file`, then
 /// chains the user's shelved hook (if present) so their hook still runs.
+///
+/// The line never has a remote's URL, because a URL can hold a password. In a
+/// push by address git gives the address in place of the name, and the line
+/// says `-` when it has a colon. A name has none, nor has a plain path.
 ///
 /// `git` invokes `pre-push` with argv `<remote-name> <remote-url>` and
 /// pipes `<local-ref> <local-sha> <remote-ref> <remote-sha>` lines on
@@ -458,7 +466,8 @@ fn hook_body(push_file: &Path) -> String {
 # `{backup}` next to this file and is sourced below so it still runs.
 __qontinui_remote="$1"
 __qontinui_url="$2"
-printf 'QONTINUI_GIT_PUSH %s %s %s\n' "$__qontinui_remote" "$__qontinui_url" "$(date +%s)" >> "{push_file}" 2>/dev/null || true
+case "$1" in *:*) __qontinui_name="-" ;; *) __qontinui_name="$1" ;; esac
+printf 'QONTINUI_GIT_PUSH %s %s\n' "$__qontinui_name" "$(date +%s)" >> "{push_file}" 2>/dev/null || true
 # Bounded read, never an unbounded command substitution: git closes our stdin after the last ref line,
 # but on Windows the pipe's write end can leak into another process and EOF
 # never arrives -- `cat` then blocks forever at 0 CPU with no child (finding
@@ -591,24 +600,17 @@ fn push_temp_file(session_id: Uuid) -> PathBuf {
     std::env::temp_dir().join(format!("qontinui-gitop-{session_id}.push"))
 }
 
-/// Parse a `QONTINUI_GIT_PUSH <remote> <url> <ts>` hook line into a push
-/// op. Returns `None` for non-matching lines.
+/// Parse a `QONTINUI_GIT_PUSH <remote> <ts>` hook line into a push op.
+/// Returns `None` for non-matching lines.
 fn parse_push_line(line: &str, git_dir: &Path) -> Option<GitOp> {
     let rest = line.trim().strip_prefix("QONTINUI_GIT_PUSH")?;
-    let mut parts = rest.split_whitespace();
-    let remote = parts.next().unwrap_or("origin").to_string();
-    let url = parts.next().map(|s| s.to_string());
-    let mut metadata = serde_json::Map::new();
-    metadata.insert("remote".to_string(), serde_json::Value::String(remote));
-    if let Some(u) = url {
-        metadata.insert("remote_url".to_string(), serde_json::Value::String(u));
-    }
+    let remote = rest.split_whitespace().next().unwrap_or("origin");
     Some(GitOp {
         op_kind: "push".to_string(),
         sha: current_head_sha(git_dir),
         branch: current_branch(git_dir),
         message: None,
-        metadata: Some(serde_json::Value::Object(metadata)),
+        metadata: Some(serde_json::json!({ "remote": remote })),
     })
 }
 
@@ -1247,6 +1249,15 @@ mod tests {
             origin_url_basename(&config).as_deref(),
             Some("qontinui-runner")
         );
+        std::fs::write(
+            &config,
+            "[remote \"origin\"]\n\turl = https://user:word@git.example\n",
+        )
+        .unwrap();
+        assert_eq!(
+            origin_url_basename(&config).as_deref(),
+            Some("***@git.example")
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -1286,14 +1297,56 @@ mod tests {
     #[test]
     fn parse_push_line_extracts_remote() {
         let op = parse_push_line(
-            "QONTINUI_GIT_PUSH origin git@github.com:qontinui/x.git 1716500000",
+            "QONTINUI_GIT_PUSH origin 1716500000",
             Path::new("/nonexistent/.git"),
         )
         .expect("push op");
         assert_eq!(op.op_kind, "push");
         let md = op.metadata.expect("metadata");
         assert_eq!(md["remote"], "origin");
-        assert_eq!(md["remote_url"], "git@github.com:qontinui/x.git");
+    }
+
+    /// An address as a user can have it for a remote, or type it.
+    const ADDRESS: &str = "https://someone:example-word@host.example/x.git";
+
+    /// Runs the hook as git does: for a push to a named remote, then for a push
+    /// by address. Neither its file nor the report has anything of the address.
+    #[cfg(unix)]
+    #[test]
+    fn a_push_is_noted_and_reported_without_the_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let (hook, push_file) = (dir.path().join("pre-push"), dir.path().join("pushes"));
+        std::fs::write(&hook, hook_body(&push_file)).unwrap();
+        for remote in ["origin", ADDRESS] {
+            let ran = std::process::Command::new("bash")
+                .arg(&hook)
+                .args([remote, ADDRESS])
+                .stdin(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(ran.success());
+        }
+        let noted = std::fs::read_to_string(&push_file).unwrap();
+        assert!(!noted.contains("host.example"), "{noted}");
+        let reported: Vec<_> = noted
+            .lines()
+            .filter_map(|l| parse_push_line(l, Path::new("/nonexistent/.git")))
+            .filter_map(|op| op.metadata)
+            .collect();
+        let expected = ["origin", "-"].map(|r| serde_json::json!({ "remote": r }));
+        assert_eq!(reported, expected);
+    }
+
+    #[test]
+    fn a_pull_by_address_is_reported_without_the_password() {
+        let line =
+            format!("old new T <t@example.com> 1 +0000\tpull -q {ADDRESS} main: Fast-forward");
+        let entry = parse_reflog_line(&line).expect("entry");
+        let op = reflog_entry_to_op(&entry, Path::new("/nonexistent/.git")).expect("op");
+        assert_eq!(op.op_kind, "merge");
+        let report = format!("{op:?}");
+        assert!(report.contains("host.example"), "{report}");
+        assert!(!report.contains("example-word"), "{report}");
     }
 
     #[test]
