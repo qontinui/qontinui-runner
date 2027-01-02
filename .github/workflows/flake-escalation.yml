@@ -361,7 +361,7 @@ jobs:
       - name: Add swapfile (Ubuntu — guard against link-time OOM)
         run: |
           sudo swapoff -a || true
-          sudo fallocate -l 12G /swapfile
+          sudo fallocate -l 32G /swapfile
           sudo chmod 600 /swapfile
           sudo mkswap /swapfile
           sudo swapon /swapfile
