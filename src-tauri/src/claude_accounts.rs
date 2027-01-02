@@ -39,6 +39,10 @@ use crate::settings::AccountSelectionMode;
 
 const CLAUDE_ACCOUNTS_FILE: &str = "claude-accounts.json";
 
+/// Sent to every window after this runner changed the roster file. It carries
+/// no content: the windows read the roster again.
+pub const CLAUDE_ACCOUNTS_CHANGED_EVENT: &str = "claude-accounts-changed";
+
 /// On-disk shape of `claude-accounts.json`: exactly the six machine-global
 /// roster fields, with types matching the corresponding `Settings` fields
 /// (`Settings.claude_config_dirs`, `Settings.ai.claude_cli.account_selection_mode`,
@@ -478,7 +482,27 @@ pub fn effective_selection_with_fleet() -> (
     (mode, source, fleet)
 }
 
-/// Read-modify-write the machine-global roster file (last-writer-wins).
+#[cfg(test)]
+thread_local! {
+    /// How often this test thread announced a change.
+    static ANNOUNCED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Tell the windows that the roster file changed.
+fn announce_change() {
+    #[cfg(test)]
+    ANNOUNCED.with(|n| n.set(n.get() + 1));
+    let Some(handle) = crate::tauri_app_handle::current() else {
+        return;
+    };
+    use tauri::Emitter;
+    if let Err(e) = handle.emit(CLAUDE_ACCOUNTS_CHANGED_EVENT, ()) {
+        warn!("claude_accounts: emit {CLAUDE_ACCOUNTS_CHANGED_EVENT} failed: {e}");
+    }
+}
+
+/// Read-modify-write the machine-global roster file (last-writer-wins), and
+/// tell the windows when it then differs from before.
 ///
 /// When the file is absent (and the migration found nothing to seed), the
 /// starting point is the CURRENT effective roster from `load_settings()` —
@@ -486,9 +510,14 @@ pub fn effective_selection_with_fleet() -> (
 /// roster fields that so far only lived in a per-instance settings.json.
 pub fn update(mutate: impl FnOnce(&mut ClaudeAccountsFile)) -> Result<(), String> {
     let path = roster_path_for_write("claude_accounts::update")?;
-    let mut file = load_with_migration().unwrap_or_else(roster_from_current_settings);
+    let before = load_with_migration();
+    let mut file = before.clone().unwrap_or_else(roster_from_current_settings);
     mutate(&mut file);
-    save_to(&path, &file)
+    save_to(&path, &file)?;
+    if before.as_ref() != Some(&file) {
+        announce_change();
+    }
+    Ok(())
 }
 
 /// `true` when the roster file at `path` EXISTS but cannot be read or parsed.
@@ -513,9 +542,13 @@ pub fn is_unreadable(path: &Path) -> bool {
 /// is zero. Refuses, writing nothing, when the file exists but cannot be read.
 pub fn append_config_dirs(dirs: &[String]) -> Result<usize, String> {
     let path = roster_path_for_write("claude_accounts::append_config_dirs")?;
-    append_config_dirs_at(&path, dirs, || {
+    let added = append_config_dirs_at(&path, dirs, || {
         load_with_migration().unwrap_or_else(roster_from_current_settings)
-    })
+    })?;
+    if added > 0 {
+        announce_change();
+    }
+    Ok(added)
 }
 
 /// [`append_config_dirs`] against an explicit file. `start` supplies the
@@ -680,6 +713,61 @@ mod tests {
 
         assert_eq!(added, 1);
         assert_eq!(roster_at(&path).claude_config_dirs, vec![x, b]);
+    }
+
+    /// The roster file inside a fixture, for a test that writes through the
+    /// public doors. The path is checked before the first write.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn roster_inside_a_fixture() -> (
+        crate::test_env::IsolatedAmbient,
+        crate::test_env::EnvVarRestore,
+    ) {
+        let amb = crate::test_env::isolated_ambient();
+        let xdg = crate::test_env::EnvVarRestore::capture(&["XDG_CONFIG_HOME"]);
+        std::env::set_var("XDG_CONFIG_HOME", amb.dir().join("xdg-config"));
+        let path = claude_accounts_file_path().expect("roster path");
+        assert!(
+            path.starts_with(amb.dir()),
+            "the roster escaped the fixture"
+        );
+        // In this order: bindings drop from the last to the first, and the lock
+        // that `amb` holds has to outlive the restore.
+        (amb, xdg)
+    }
+
+    /// How often this thread announced a change since the last call.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn announced() -> u32 {
+        ANNOUNCED.with(|n| n.replace(0))
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn an_update_is_announced_once_and_only_when_it_changed_something() {
+        let (_amb, _xdg) = roster_inside_a_fixture();
+        let _ = announced();
+        update(|r| r.claude_config_dirs = vec!["/a".to_string()]).unwrap();
+        assert_eq!(announced(), 1, "the first save");
+        update(|r| r.claude_config_dirs = vec!["/a".to_string()]).unwrap();
+        assert_eq!(announced(), 0, "nothing changed");
+        update(|r| {
+            r.claude_account_launch_commands
+                .insert("/a".to_string(), "cla".to_string());
+        })
+        .unwrap();
+        assert_eq!(announced(), 1, "a launch command");
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn an_append_is_announced_once_and_only_when_it_added_something() {
+        let (amb, _xdg) = roster_inside_a_fixture();
+        let a = mk_account(amb.dir(), ".claude-a");
+        let _ = announced();
+        append_config_dirs(std::slice::from_ref(&a)).unwrap();
+        assert_eq!(announced(), 1, "an added account");
+        append_config_dirs(&[a]).unwrap();
+        assert_eq!(announced(), 0, "nothing was added");
     }
 
     #[test]

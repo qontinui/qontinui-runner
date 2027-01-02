@@ -23,6 +23,7 @@ import { useUIComponent } from "@qontinui/ui-bridge";
 import type { LedgerEntry, LedgerGeneration, ResumeAccount } from "@/lib/session-ledger";
 import { displayNameOf } from "@/lib/session-ledger";
 import { CURRENT_ROSTER, useSinceRestart, type SinceRestartValue } from "./SinceRestartContext";
+import { loadClaudeAccountSettingsOnce } from "./claudeAccountSettings";
 import {
   SINCE_RESTART_CAPTURE_ID,
   SINCE_RESTART_DONE_ID,
@@ -247,6 +248,8 @@ function ReviewRow({
           <select
             data-ui-bridge-id={sinceRestartAccountId(id)}
             value=""
+            // Asks again when the last read failed.
+            onFocus={loadClaudeAccountSettingsOnce}
             onChange={(e) => {
               const v = e.target.value;
               if (!v) return;
@@ -261,7 +264,11 @@ function ReviewRow({
             title={row.detail ?? "Choose the account this session ran under"}
           >
             <option value="">
-              {roster.accountRoster === null ? "Reading accounts…" : "Choose account…"}
+              {roster.accountRoster !== null
+                ? "Choose account…"
+                : roster.accountRosterFailed
+                  ? "Accounts could not be read"
+                  : "Reading accounts…"}
             </option>
             {(roster.accountRoster ?? []).map((dir) => (
               <option key={dir} value={dir}>

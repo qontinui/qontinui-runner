@@ -22,7 +22,6 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { invoke } from "@tauri-apps/api/core";
 import { instanceStorage } from "@/lib/instance-storage";
 import {
   captureSessionLedger,
@@ -50,12 +49,12 @@ import {
   type StripModel,
 } from "./sinceRestart";
 import { describeResumeFailure, type ResumeAttempt, type ResumeTarget } from "./resumeInNewTab";
+import { loadClaudeAccountSettingsOnce, useClaudeAccountSettings } from "./claudeAccountSettings";
 import { accountRosterOf, loadDefaultConfigHome } from "./defaultConfigHome";
 import type { NeedsAccountRecord } from "./useTerminalInitialization";
 import { loadKnownPageIds } from "./useTerminalPages";
 import { useFinishOps } from "./useFinishOps";
 import { personActsNow, type SpawnSource } from "./spawnSource";
-import type { CommandResponse } from "./types";
 
 /** `instanceStorage` keys — per runner instance, like every view preference. */
 const REVIEWED_KEY = "terminal.since-restart.reviewed";
@@ -114,6 +113,8 @@ export interface SinceRestartValue {
    * home (the chooser offers that as its own entry); null until read.
    */
   accountRoster: string[] | null;
+  /** The roster could not be read: the chooser says so instead of waiting. */
+  accountRosterFailed: boolean;
   /** The default Claude home's path (`claude_default_config_home`); null until read or unknown. */
   defaultConfigHome: string | null;
   chooseAccount: (claudeSessionId: string, account: ResumeAccount) => void;
@@ -305,22 +306,14 @@ export function SinceRestartProvider({
   }, []);
 
   // ── account roster for the chooser ───────────────────────────────────────
-  const [configDirs, setConfigDirs] = useState<string[] | null>(null);
+  const accounts = useClaudeAccountSettings();
   const wantsRoster = rows.some((r) => r.state === "needs-account");
   useEffect(() => {
-    if (!wantsRoster || configDirs !== null) return;
-    invoke<CommandResponse>("get_claude_config_dirs")
-      .then((res) => {
-        const dirs = (res?.data as { dirs?: unknown } | undefined)?.dirs;
-        setConfigDirs(
-          Array.isArray(dirs) ? dirs.filter((d): d is string => typeof d === "string") : [],
-        );
-      })
-      .catch(() => setConfigDirs([]));
-  }, [wantsRoster, configDirs]);
+    if (wantsRoster) loadClaudeAccountSettingsOnce();
+  }, [wantsRoster]);
   const accountRoster = useMemo(
-    () => (configDirs === null ? null : accountRosterOf(configDirs, defaultConfigHome)),
-    [configDirs, defaultConfigHome],
+    () => (accounts.loaded ? accountRosterOf(accounts.configDirs, defaultConfigHome) : null),
+    [accounts, defaultConfigHome],
   );
 
   // ── the sequential resume queue ──────────────────────────────────────────
@@ -452,6 +445,7 @@ export function SinceRestartProvider({
       progress,
       resuming: running > 0,
       accountRoster,
+      accountRosterFailed: accounts.failed,
       defaultConfigHome,
       chooseAccount,
       finishOps,
@@ -483,6 +477,7 @@ export function SinceRestartProvider({
       progress,
       running,
       accountRoster,
+      accounts.failed,
       defaultConfigHome,
       chooseAccount,
       finishOps,
