@@ -670,9 +670,8 @@ impl UiaState {
         })
     }
 
-    /// Capture the tree starting from the stored root element. Clears the
-    /// handle table on every call so stale handles from an earlier
-    /// capture cannot be re-used.
+    /// Capture the tree starting from the stored root element. The caller
+    /// clears the handle table first.
     pub(super) fn capture_tree(
         &self,
         max_depth: Option<u32>,
@@ -683,7 +682,12 @@ impl UiaState {
             .as_ref()
             .ok_or_else(|| anyhow!("No root element set"))?;
 
-        self.handles.clear();
+        // `build_node` leaves empty what an element does not answer. For the
+        // root that would make an application that is gone look like an empty
+        // one.
+        // SAFETY: COM call on an element of an MTA-initialized `IUIAutomation`.
+        unsafe { root_element.CurrentControlType() }
+            .map_err(|e| anyhow!("Root element is gone: {e}"))?;
 
         build_node(
             root_element,

@@ -28,7 +28,8 @@
 //!   supported. The 32-bit DLL name is defined as a constant for future work
 //!   but the cross-arch bridging (out-of-process helper + IPC) is out of scope
 //!   for this phase.
-//! - **JAB strings are UTF-16** with a fixed 256-wchar cap; extremely long
+//! - **JAB strings are UTF-16** with a fixed 1024-wchar cap (256 for roles, states and
+//!   action names); extremely long
 //!   labels get truncated by JAB itself before we see them.
 
 #![cfg(target_os = "windows")]
@@ -38,7 +39,7 @@ use std::os::raw::{c_int, c_void};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context};
 use async_trait::async_trait;
@@ -74,15 +75,17 @@ type AccessibleContext = i64;
 
 /// JVM identifier as returned by `getAccessibleContextFromHWND`. Also opaque —
 /// the caller hands it back to subsequent JAB calls for the same element.
-type VmId = i64;
+/// The header declares it `long`, which has 32 bits on Windows.
+type VmId = i32;
 
 /// JAB boolean — `int` at the ABI boundary (nonzero = true).
 type JabBool = c_int;
 
-/// Maximum string length used by `AccessibleContextInfo` fields. JAB's header
-/// hard-codes 256 wchars for most text fields and 64 for roles.
-const MAX_STRING_SIZE: usize = 256;
-const SHORT_STRING_SIZE: usize = 64;
+/// `MAX_STRING_SIZE` and `SHORT_STRING_SIZE` of JAB's `AccessBridgePackages.h`,
+/// in wchars. The DLL fills the structs below, so a smaller value here makes it
+/// write past their end.
+const MAX_STRING_SIZE: usize = 1024;
+const SHORT_STRING_SIZE: usize = 256;
 
 /// 64-bit DLL name. The runner itself is 64-bit, so we use this when targeting
 /// a 64-bit JVM.
@@ -104,8 +107,8 @@ struct AccessibleContextInfo {
     description: [u16; MAX_STRING_SIZE],
     role: [u16; SHORT_STRING_SIZE],
     role_en_us: [u16; SHORT_STRING_SIZE],
-    states: [u16; MAX_STRING_SIZE],
-    states_en_us: [u16; MAX_STRING_SIZE],
+    states: [u16; SHORT_STRING_SIZE],
+    states_en_us: [u16; SHORT_STRING_SIZE],
     index_in_parent: i32,
     children_count: i32,
     x: i32,
@@ -135,12 +138,11 @@ impl Default for AccessibleContextInfo {
 const MAX_ACTION_INFO: usize = 256;
 const MAX_ACTIONS_TO_DO: usize = 32;
 
-/// Single action descriptor: name + description.
+/// Single action descriptor.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct AccessibleActionInfo {
     name: [u16; SHORT_STRING_SIZE],
-    description: [u16; MAX_STRING_SIZE],
 }
 
 impl Default for AccessibleActionInfo {
@@ -174,6 +176,13 @@ impl Default for AccessibleActionsToDo {
         unsafe { std::mem::zeroed() }
     }
 }
+
+// The sizes of the header's structs.
+const _: () = {
+    assert!(std::mem::size_of::<AccessibleContextInfo>() == 6188);
+    assert!(std::mem::size_of::<AccessibleActions>() == 131_076);
+    assert!(std::mem::size_of::<AccessibleActionsToDo>() == 16_388);
+};
 
 // ---------------------------------------------------------------------------
 // Function signatures for the JAB DLL exports we use
@@ -230,6 +239,11 @@ const WALK_LIMITS: WalkLimits = WalkLimits {
     slow_failures: 3,
 };
 
+/// How long after loading the DLL a failed connect is tried again, and how long
+/// to wait between two tries.
+const JVM_ANSWER_TIME: Duration = Duration::from_secs(3);
+const RETRY_PAUSE: Duration = Duration::from_millis(100);
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -238,6 +252,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct JabDll {
     /// Keep the library alive — symbols reference into this allocation.
     _library: Library,
+    loaded_at: Instant,
     windows_run: unsafe extern "C" fn(),
     is_java_window: FnIsJavaWindow,
     get_accessible_context_from_hwnd: FnGetAccessibleContextFromHWND,
@@ -267,6 +282,14 @@ impl JabDll {
         let dll = Self::start()?;
         *slot = Some(dll.clone());
         Ok(dll)
+    }
+
+    /// Whether the DLL was loaded so recently that a running JVM may not have
+    /// answered it yet. Until it has, its windows are not known as Java windows.
+    fn is_new() -> bool {
+        lock(&SHARED_DLL)
+            .as_ref()
+            .is_some_and(|dll| dll.loaded_at.elapsed() < JVM_ANSWER_TIME)
     }
 
     /// Load the DLL and call `Windows_run()`, which Java Access Bridge requires
@@ -328,13 +351,14 @@ impl JabDll {
                 b"getAccessibleChildFromContext\0",
             )?;
             let get_accessible_actions =
-                get_sym::<FnGetAccessibleActions>(&lib, b"getAccessibleActionsFromContext\0")?;
+                get_sym::<FnGetAccessibleActions>(&lib, b"getAccessibleActions\0")?;
             let do_accessible_actions =
                 get_sym::<FnDoAccessibleActions>(&lib, b"doAccessibleActions\0")?;
             let set_text_contents = get_sym::<FnSetTextContents>(&lib, b"setTextContents\0")?;
 
             Ok(Self {
                 _library: lib,
+                loaded_at: Instant::now(),
                 windows_run,
                 is_java_window,
                 get_accessible_context_from_hwnd,
@@ -1051,9 +1075,22 @@ impl PlatformAdapter for JabAdapter {
     async fn connect(&mut self, target: ConnectionTarget, _timeout_ms: u64) -> anyhow::Result<()> {
         // If the caller goes away meanwhile, the result is dropped, and with
         // it the Java reference.
-        let connection = run_alone(&JAB_CALLS, move || JabConnection::open(target)).await??;
-        self.connection = Some(Arc::new(connection));
-        Ok(())
+        loop {
+            let target = target.clone();
+            let (opened, is_new) = run_alone(&JAB_CALLS, move || {
+                (JabConnection::open(target), JabDll::is_new())
+            })
+            .await?;
+            match opened {
+                Ok(connection) => {
+                    self.connection = Some(Arc::new(connection));
+                    return Ok(());
+                }
+                Err(e) if is_new => debug!("Trying the Java window again: {e:#}"),
+                Err(e) => return Err(e),
+            }
+            tokio::time::sleep(RETRY_PAUSE).await;
+        }
     }
 
     async fn disconnect(&mut self) -> anyhow::Result<()> {

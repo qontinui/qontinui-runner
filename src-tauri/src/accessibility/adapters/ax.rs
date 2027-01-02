@@ -44,9 +44,9 @@ type AXError = i32;
 type pid_t = i32;
 
 const AX_ERROR_SUCCESS: AXError = 0;
-const AX_ERROR_API_DISABLED: AXError = -25200;
-const AX_ERROR_INVALID_UI_ELEMENT: AXError = -25201;
-const AX_ERROR_ATTRIBUTE_UNSUPPORTED: AXError = -25204;
+// Values of `AXError.h`.
+const AX_ERROR_INVALID_UI_ELEMENT: AXError = -25202;
+const AX_ERROR_CANNOT_COMPLETE: AXError = -25204;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -194,6 +194,27 @@ fn ax_string_attr(element: AXUIElementRef, attr_name: &str) -> Option<String> {
         Some(s.to_string())
     } else {
         None
+    }
+}
+
+/// Fail if the application or the window of `root` no longer exists.
+///
+/// [`build_tree`] leaves empty what an element does not answer. For the root
+/// that would make an application that is gone look like an empty one.
+fn check_root_exists(root: AXUIElementRef) -> anyhow::Result<()> {
+    let role = CFString::new("AXRole");
+    let mut value: CFTypeRef = std::ptr::null();
+    let err =
+        unsafe { AXUIElementCopyAttributeValue(root, role.as_concrete_TypeRef(), &mut value) };
+    if !value.is_null() {
+        unsafe { CFRelease(value) };
+    }
+    match err {
+        // The second is also the answer of an application that has ended.
+        AX_ERROR_INVALID_UI_ELEMENT | AX_ERROR_CANNOT_COMPLETE => {
+            bail!("root element is gone or does not answer (AXError {err})")
+        }
+        _ => Ok(()),
     }
 }
 
@@ -377,6 +398,7 @@ fn map_ax_role(role_str: &str) -> UnifiedRole {
 // ---------------------------------------------------------------------------
 
 /// Build a `UnifiedNode` tree from an AXUIElement, recording handles in the table.
+/// The caller keeps its own reference to `element`.
 fn build_tree(
     element: AXUIElementRef,
     handles: &HandleTable,
@@ -392,8 +414,6 @@ fn build_tree(
     // Check hidden state early to skip if not wanted
     let hidden = ax_bool_attr(element, "AXHidden").unwrap_or(false);
     if hidden && !include_hidden {
-        // Release the element since we won't store it
-        unsafe { CFRelease(element as CFTypeRef) };
         return None;
     }
 
@@ -454,6 +474,8 @@ fn build_tree(
         let child_refs = ax_children(element);
         let mut child_nodes = Vec::with_capacity(child_refs.len());
         for child_ref in child_refs {
+            // Releases our reference after the walk; the table has its own.
+            let _child = SendableAXElement::new(child_ref);
             if let Some(child_node) = build_tree(
                 child_ref,
                 handles,
@@ -463,11 +485,6 @@ fn build_tree(
                 include_hidden,
             ) {
                 child_nodes.push(child_node);
-            } else {
-                // build_tree releases on skip, but if it returned None for
-                // reasons other than hidden we still need to release
-                // (build_tree handles its own release in the hidden case;
-                // in the null case nothing to release)
             }
         }
         child_nodes
@@ -734,12 +751,15 @@ impl PlatformAdapter for AxAdapter {
         let root_arc = self.root.clone();
         let handles = self.handles.clone();
 
+        // Cleared here and not by the blocking task, which can start after its
+        // caller went away and would then clear the handles of a later capture.
+        handles.clear();
+
         spawn_blocking_tracked(move || {
             let guard = root_arc.lock().unwrap();
             let root_el = guard.as_ref().context("no root element — not connected")?;
 
-            // Clear old handles before building a fresh tree
-            handles.clear();
+            check_root_exists(root_el.as_ptr())?;
 
             let ref_counter = AtomicU64::new(0);
 

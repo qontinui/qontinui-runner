@@ -347,6 +347,11 @@ impl PlatformAdapter for UiaAdapter {
             .ok_or_else(|| anyhow!("UIA adapter not connected"))?
             .clone();
 
+        // Old handles must not act on a changed tree. Cleared here and not by
+        // the blocking task, which can start after its caller went away and
+        // would then clear the handles of a later capture.
+        state.handles.clear();
+
         spawn_blocking_tracked(move || state.capture_tree(max_depth, include_hidden)).await?
     }
 

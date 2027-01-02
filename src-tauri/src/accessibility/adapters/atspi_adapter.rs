@@ -738,6 +738,9 @@ impl PlatformAdapter for AtspiAdapter {
         let root = self.accessible_proxy(&root_addr).await?;
         check_root_exists(&root.get_role().await, &root.get_state().await)?;
 
+        // Old handles must not act on a changed tree, and would pile up.
+        self.handle_table.write().await.clear();
+
         let node = self
             .capture_node(&root_addr, 0, max_depth, include_hidden)
             .await?
