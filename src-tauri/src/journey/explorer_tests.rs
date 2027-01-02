@@ -138,6 +138,8 @@ struct SimApp {
     events: EdgeEvents,
     /// `page -> components` the page's snapshot carries.
     components: BTreeMap<String, Vec<Value>>,
+    /// `page -> the raw "page" object` of its snapshot, when a test needs one.
+    raw_pages: BTreeMap<String, Value>,
     /// From this many snapshots on, the APP answers a snapshot with a
     /// failure (it is reachable; it gave no snapshot).
     snapshot_refused_from: Option<usize>,
@@ -256,6 +258,7 @@ impl SimApp {
             jump_at_snapshot: None,
             events: EdgeEvents::default(),
             components: BTreeMap::new(),
+            raw_pages: BTreeMap::new(),
             snapshot_refused_from: None,
             barrier_delay: Duration::ZERO,
             tokio_clock: None,
@@ -334,7 +337,8 @@ impl SimApp {
         let current = self.current.as_ref().expect("on a page");
         let page = &self.pages[current];
         let components = self.components.get(current).cloned().unwrap_or_default();
-        json!({ "elements": page.elements, "components": components })
+        let raw_page = self.raw_pages.get(current).cloned().unwrap_or(Value::Null);
+        json!({ "elements": page.elements, "components": components, "page": raw_page })
     }
 
     fn ts(&mut self) -> String {
@@ -1178,10 +1182,59 @@ async fn a_login_page_is_an_auth_wall_with_its_node_recorded() {
         &json!({ "success": false, "code": "TAB_STALE" })
     ));
     let labelled = JourneyNode::new(None, Vec::<String>::new(), None, Some("sign-in".into()));
-    assert!(is_auth_wall(&labelled));
-    assert!(!is_auth_wall(&page_node("loginsettings")));
+    assert!(is_auth_wall(&labelled, false));
+    assert!(!is_auth_wall(&page_node("loginsettings"), false));
     let near_miss = JourneyNode::new(None, Vec::<String>::new(), Some("/login/help".into()), None);
-    assert!(!is_auth_wall(&near_miss), "the template set is closed");
+    assert!(
+        !is_auth_wall(&near_miss, false),
+        "the template set is closed"
+    );
+}
+
+/// Most apps do not assert that a route pattern came from their router, so
+/// their login page's node names nothing. The raw snapshot still does, and
+/// the raw path reaches neither the stop node nor its explanation.
+#[tokio::test]
+async fn a_login_page_of_an_app_that_asserts_no_route_is_an_auth_wall() {
+    let mut app = SimApp::site();
+    app.page("login", unknown_node(), vec![link("submit")]);
+    app.raw_pages
+        .insert("login".into(), json!({ "pathname": "/login" }));
+    app.pages.get_mut("home").unwrap().elements = vec![link("signout")];
+    app.go("home", "signout", "login");
+    let o = run(&mut app, &request(home(), 60, 5, 60)).await;
+    assert_eq!(
+        o.stopped_because,
+        StopReason::AuthWall,
+        "{}",
+        o.stop_explanation
+    );
+    assert_eq!(o.stop_node, Some(unknown_node()));
+    assert!(!activated_ids(&app).contains("submit"));
+    assert!(!o.stop_explanation.contains("/login"));
+}
+
+/// Pages with no identity share one node, so a frontier that looks exhausted
+/// over them may hide another page's work: never `frontier_exhausted`.
+#[tokio::test]
+async fn a_run_that_stood_on_a_page_with_no_identity_is_never_exhausted() {
+    let mut app = SimApp::site();
+    app.pages.get_mut("A").unwrap().node = unknown_node();
+    let o = run(&mut app, &request(home(), 60, 5, 60)).await;
+    assert_eq!(
+        o.stopped_because,
+        StopReason::FrontierUnsettled,
+        "{}",
+        o.stop_explanation
+    );
+    assert_eq!(
+        o.unsettled,
+        Unsettled {
+            stood_on_unknown_page: true,
+            ..earned()
+        },
+        "nothing else unsettled it"
+    );
 }
 
 #[tokio::test]
@@ -1313,6 +1366,10 @@ fn selection_takes_the_oldest_safe_entry_and_fails_closed_on_a_stale_reason() {
         },
         Unsettled {
             snapshot_refused_by_app: true,
+            ..Default::default()
+        },
+        Unsettled {
+            stood_on_unknown_page: true,
             ..Default::default()
         },
     ] {

@@ -1831,6 +1831,7 @@ fn main() {
     // `init_logging`, so its log line goes nowhere; the stage is still
     // recorded (it is the `+0` the later stage lines are offsets from).
     boot_stage::stamp(boot_stage::BootStage::ProcessStart);
+    journey::retention::mark_process_start();
 
     // A SUBJECT runner (`QONTINUI_INSTANCE_ROOT` set) validates its launch env
     // and roots its locations BEFORE anything below reads a path; a no-op for

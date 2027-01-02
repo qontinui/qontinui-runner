@@ -186,21 +186,25 @@ pub(crate) struct LoadedPageSpec {
 /// the page id is not a valid spec id, or no IR document exists for it.
 /// `Err` means the question could not be answered (the specs root could not be
 /// resolved for a registered app, or the IR document is malformed) — distinct
-/// from "no spec", so a caller does not read a failure as an absence.
+/// from "no spec", so a caller does not read a failure as an absence. It names
+/// only the step that failed: the detail can hold the page id, which may be a
+/// slugged URL path.
 pub(crate) async fn load_page_spec(
     pg: &crate::database::pg::PgDb,
     app_id: &str,
     page_id: &str,
-) -> Result<Option<LoadedPageSpec>, String> {
+) -> Result<Option<LoadedPageSpec>, &'static str> {
     if invalid_page_id(page_id) {
         return Ok(None);
     }
     let root = match storage::resolve_specs_root(pg, app_id).await {
         Ok(root) => root,
         Err(qontinui_types::apps::AppError::NotRegistered { .. }) => return Ok(None),
-        Err(e) => return Err(format!("specs root for app {app_id}: {e}")),
+        Err(_) => return Err("the specs root could not be resolved"),
     };
-    let Some(ir) = storage::read_ir(&root, app_id, page_id)? else {
+    let ir = storage::read_ir(&root, app_id, page_id)
+        .map_err(|_| "the spec document could not be read or parsed")?;
+    let Some(ir) = ir else {
         return Ok(None);
     };
     let app = fetch_app_for_thresholds(pg, app_id).await;

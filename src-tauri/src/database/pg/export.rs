@@ -8,7 +8,8 @@ use crate::database::types::{DatabaseStats, TableRowCount};
 use super::PgDb;
 
 impl PgDb {
-    /// Export all settings.
+    /// Export all settings except the journey scrub marker: it says what was
+    /// done to THIS database, so it must not travel to another one.
     #[expect(
         clippy::disallowed_methods,
         reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
@@ -21,8 +22,8 @@ impl PgDb {
             .map_err(|e| format!("PG pool error: {}", e))?;
         let rows = conn
             .query(
-                "SELECT key, value, updated_at FROM settings ORDER BY key",
-                &[],
+                "SELECT key, value, updated_at FROM settings WHERE key <> $1 ORDER BY key",
+                &[&crate::journey::retention::TEMPLATE_SCRUB_VERSION],
             )
             .await
             .map_err(|e| crate::database::pg::pg_err("PG export_all_settings", &e))?;

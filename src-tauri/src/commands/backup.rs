@@ -462,7 +462,9 @@ pub async fn import_all_data_impl(
                 })
                 .unwrap_or_default();
 
-            if key.is_empty() {
+            // A restored scrub marker would stop this database from ever being
+            // scrubbed, so one in a backup is skipped.
+            if key.is_empty() || key == crate::journey::retention::TEMPLATE_SCRUB_VERSION {
                 skipped += 1;
                 continue;
             }
