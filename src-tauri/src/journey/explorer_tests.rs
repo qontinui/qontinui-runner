@@ -16,6 +16,7 @@ use qontinui_types::journey::{
 };
 use serde_json::{json, Value};
 
+use super::record::*;
 use super::select::without_broken;
 use super::*;
 use crate::journey::capture::{BarrierMiss, BARRIER_TIMEOUT};
