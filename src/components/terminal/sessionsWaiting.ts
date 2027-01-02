@@ -14,7 +14,7 @@ import type { SessionState } from "./useZoneLayout";
 export interface SessionsWaiting {
   /** The Claude sessions that wait, by session id. */
   ids: readonly string[];
-  /** Those of `ids` whose process runs in this runner, so in one of its tabs. */
+  /** Those of `ids` whose process runs in this runner. */
   inRunner: readonly string[];
   /** Waiting tabs that carry no Claude session id (yet), by tab id. */
   unnamedTabs: readonly string[];
@@ -108,7 +108,10 @@ export function waitingInWindow(
  *
  * A session typed into a plain shell is seen twice until its tab learns its id:
  * as a waiting session no tab carries, and as a waiting tab with no id. So each
- * such tab first stands for such a session, and only the rest are added.
+ * such tab first stands for such a session, and only the rest are added. The
+ * session can also be one with no loaded tab: on a page not opened yet, or a
+ * headless one. It then hides one waiting plain terminal, so the count can be
+ * one too low for each, though never zero.
  */
 export function countWaiting(shares: readonly (SessionsWaiting | undefined)[]): number | null {
   const claimed = union(shares, "claimed");

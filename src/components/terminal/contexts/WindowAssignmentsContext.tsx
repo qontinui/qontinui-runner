@@ -58,6 +58,8 @@ interface WindowAssignmentsValue {
    * yields the legacy owner-map-only answer.
    */
   isOwned: (sessionId: string, pageId?: string | null) => boolean;
+  /** The window that renders a session: its page's window, else its owner. */
+  hostOf: (sessionId: string, pageId?: string | null) => string;
   /** Every open window's label, or `null` until the registry has been read. */
   windowLabels: readonly string[] | null;
   /** The page THIS window is bound to (pop-out-page windows only), else null. */
@@ -102,6 +104,17 @@ export function ownerOfSession(assignments: SessionOwnerMap, sessionId: string):
   return assignments[sessionId] ?? MAIN_WINDOW_LABEL;
 }
 
+/** The window that renders a session. Pure form of `hostOf`. */
+export function hostOfSession(
+  assignments: SessionOwnerMap,
+  pageBindings: Record<string, string>,
+  sessionId: string,
+  pageId?: string | null,
+): string {
+  const boundTo = pageId ? pageBindings[pageId] : undefined;
+  return boundTo || ownerOfSession(assignments, sessionId);
+}
+
 /**
  * Pure form of `isOwned` — whether the window labelled `windowLabel` owns
  * `sessionId`, i.e. is the window that renders it and therefore the one that
@@ -127,9 +140,7 @@ export function isOwnedBy(
   sessionId: string,
   pageId?: string | null,
 ): boolean {
-  const boundTo = pageId ? (pageBindings[pageId] ?? null) : null;
-  if (boundTo) return boundTo === windowLabel;
-  return ownerOfSession(assignments, sessionId) === windowLabel;
+  return hostOfSession(assignments, pageBindings, sessionId, pageId) === windowLabel;
 }
 
 /**
@@ -240,6 +251,12 @@ export function WindowAssignmentsProvider({ children }: { children: ReactNode })
     [windowLabel, assignments, pageBindings],
   );
 
+  const hostOf = useCallback(
+    (sessionId: string, pageId?: string | null): string =>
+      hostOfSession(assignments, pageBindings, sessionId, pageId),
+    [assignments, pageBindings],
+  );
+
   const boundPage = useMemo<string | null>(() => {
     for (const [pid, label] of Object.entries(pageBindings)) {
       if (label === windowLabel) return pid;
@@ -248,8 +265,8 @@ export function WindowAssignmentsProvider({ children }: { children: ReactNode })
   }, [pageBindings, windowLabel]);
 
   const value = useMemo<WindowAssignmentsValue>(
-    () => ({ windowLabel, assignments, ownerOf, isOwned, windowLabels, boundPage }),
-    [windowLabel, assignments, ownerOf, isOwned, windowLabels, boundPage],
+    () => ({ windowLabel, assignments, ownerOf, isOwned, hostOf, windowLabels, boundPage }),
+    [windowLabel, assignments, ownerOf, isOwned, hostOf, windowLabels, boundPage],
   );
 
   return <WindowAssignmentsContext value={value}>{children}</WindowAssignmentsContext>;
@@ -268,6 +285,7 @@ export function useWindowAssignments(): WindowAssignmentsValue {
       assignments: {},
       ownerOf: () => MAIN_WINDOW_LABEL,
       isOwned: () => true,
+      hostOf: () => MAIN_WINDOW_LABEL,
       windowLabels: null,
       boundPage: null,
     }),

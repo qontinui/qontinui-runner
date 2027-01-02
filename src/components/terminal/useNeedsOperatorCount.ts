@@ -106,8 +106,15 @@ function useWindowsNotBuilt(labels: readonly string[]): ReadonlySet<string> {
  * and of every other open one; `null` while that is not known.
  */
 export function useNeedsOperatorCount(pages: readonly PageSession[]): number | null {
-  const { windowLabel, windowLabels, isOwned } = useWindowAssignments();
-  const allTerminals = useLiveTerminals(pages.some((p) => p.session && !p.session.initialized));
+  const { windowLabel, windowLabels, isOwned, hostOf } = useWindowAssignments();
+  const [others, setOthers] = useState<Record<string, SessionsWaiting>>({});
+  const otherLabels = windowLabels?.filter((label) => label !== windowLabel) ?? [];
+  const silent = otherLabels.filter((label) => !others[label]);
+  const missing = useWindowsNotBuilt(silent);
+  const notBuilt = silent.filter((label) => missing.has(label));
+  const allTerminals = useLiveTerminals(
+    notBuilt.length > 0 || pages.some((p) => p.session && !p.session.initialized),
+  );
 
   const computed = waitingInWindow(
     pages,
@@ -124,7 +131,6 @@ export function useNeedsOperatorCount(pages: readonly PageSession[]): number | n
     reportWaiting(windowLabel, own);
   }, [own, windowLabel]);
 
-  const [others, setOthers] = useState<Record<string, SessionsWaiting>>({});
   useEffect(
     () =>
       listenWaiting(
@@ -136,15 +142,15 @@ export function useNeedsOperatorCount(pages: readonly PageSession[]): number | n
     [windowLabel],
   );
 
-  const otherLabels = windowLabels?.filter((label) => label !== windowLabel) ?? [];
-  const notBuilt = useWindowsNotBuilt(otherLabels.filter((label) => !others[label]));
-
   if (windowLabels === null) return countWaiting([own, undefined]);
-  // Only open windows count: what a closed one last said is void.
-  return countWaiting([
-    own,
-    ...otherLabels
-      .filter((label) => others[label] || !notBuilt.has(label))
-      .map((label) => others[label]),
-  ]);
+  // Only open windows count: what a closed one last said is void. One that was
+  // never built says nothing, and is left out unless a terminal runs in it: no
+  // window shows that one, so whether it waits is not known.
+  const counted = otherLabels.filter(
+    (label) =>
+      !notBuilt.includes(label) ||
+      allTerminals === null ||
+      allTerminals.some((t) => hostOf(t.id, t.pageId) === label),
+  );
+  return countWaiting([own, ...counted.map((label) => others[label])]);
 }

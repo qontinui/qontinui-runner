@@ -276,6 +276,30 @@ describe("over the windows", () => {
       expect(main.count()).toBe("1");
     });
 
+    it("stays unknown while a terminal runs on the page of one that was never built", async () => {
+      windows = { main: null, "term-1": "b" };
+      terminals = [{ id: "t-9", pageId: "b", isAlive: true }];
+      const main = await openWindow("main", [page("a")]);
+      await wait();
+      await settle();
+      expect(main.count()).toBe("null");
+      terminals = [
+        { id: "t-9", pageId: "b", isAlive: false },
+        { id: "t-1", pageId: "a", isAlive: true },
+      ];
+      await act(async () => {
+        dispatch("terminal-exit", {});
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(main.count()).toBe("0");
+      terminals = [{ id: "t-8", pageId: "b", isAlive: true }];
+      await act(async () => {
+        dispatch("terminal-created", {});
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(main.count()).toBe("null");
+    });
+
     it("stays unknown for one that is open", async () => {
       windows = { main: null, "term-1": "b" };
       openWindows.current = ["main", "term-1"];
