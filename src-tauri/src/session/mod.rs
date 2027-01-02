@@ -1981,9 +1981,8 @@ impl SessionRegistry {
             transport,
             transport_handle: TransportHandle::External,
             // Externally-owned mirror — the real PTY belongs to the legacy
-            // path, so no output pipe (the legacy path doesn't share output
-            // through this primitive). Phase 8 streaming only attaches to
-            // sessions started via `start`/`start_with_parent`.
+            // path. Its pipe is attached when the pane is bound
+            // (`attach_output_pipe`), if the session shares its output.
             output_pipe: None,
             // A fresh `Started` row: this process authored its create body,
             // which carries this tenant. Not a coord confirmation.
@@ -2645,7 +2644,8 @@ impl SessionRegistry {
     /// Attach an output pipe to an existing externally-owned session so
     /// its PTY output streams to coord. Used by `terminal_create` after it
     /// registers an external session and has a broadcast receiver from the
-    /// real PTY.
+    /// real PTY. A session that does not share its output gets no pipe
+    /// ([`Self::shares_output`]).
     ///
     /// The spawned pipe task is stored on the session record so it lives
     /// for the session's lifetime and is aborted on close (same lifecycle
@@ -2656,6 +2656,9 @@ impl SessionRegistry {
         rx: tokio::sync::broadcast::Receiver<String>,
         redact: bool,
     ) {
+        if !self.shares_output(id) {
+            return;
+        }
         // Resolved BEFORE taking the `sessions` lock: `session_tenant` locks the
         // coord-sync registry slot and then `sessions` itself, so calling it
         // while holding `sessions` would invert the order.
@@ -2678,6 +2681,13 @@ impl SessionRegistry {
             // abort the just-spawned pipe so it doesn't leak.
             handle.abort();
         }
+    }
+
+    /// Whether session `id` shares its terminal output with coord: the
+    /// [`Intent::share_output`] it was registered with. An unknown id does not.
+    pub(crate) fn shares_output(&self, id: Uuid) -> bool {
+        self.with_record(id, |rec| rec.intent.share_output)
+            .unwrap_or(false)
     }
 
     /// Borrow the coord-sync facade. Phase 3 will use this to drive the
@@ -3523,6 +3533,27 @@ mod tests {
             rec.output_pipe.is_none(),
             "default (non-shared) session pays zero overhead — no pipe"
         );
+    }
+
+    /// The door of the terminal panes, which run outside the registry's
+    /// transports: the same rule as above.
+    #[tokio::test]
+    async fn an_attached_pipe_follows_what_the_session_shares() {
+        let (reg, _fx) = make_tapping_registry();
+        for shares in [true, false] {
+            let mut intent = shell_intent();
+            intent.share_output = shares;
+            let id = reg
+                .register_external_with_lineage(intent, None, None)
+                .unwrap();
+            let (output, rx) = tokio::sync::broadcast::channel::<String>(8);
+            reg.attach_output_pipe(id, rx, true);
+            assert_eq!(
+                output.receiver_count(),
+                usize::from(shares),
+                "shares its output: {shares}; readers of it for coord"
+            );
+        }
     }
 
     #[test]

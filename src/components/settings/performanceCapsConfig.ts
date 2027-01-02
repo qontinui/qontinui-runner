@@ -173,7 +173,7 @@ export const PERF_CAP_FIELDS: readonly PerfCapField[] = [
     type: "boolean",
     label: "Share terminal output with coord",
     description:
-      "Declares Intent.share_output on terminal sessions mirrored into coord. This is a configuration and privacy choice, not a performance one — no per-terminal output pipe exists either way. Applies to terminals opened after the save.",
+      "Whether the output of a terminal session is streamed to coord (Intent.share_output). This is a configuration and privacy choice, not a performance one. Applies to terminals opened after the save.",
   },
   {
     key: "redact_terminal_secrets",

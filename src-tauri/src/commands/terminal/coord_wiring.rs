@@ -1073,9 +1073,10 @@ pub(crate) async fn wire_coord_session_decided(
 /// the drain loop's next tick, so coord answers the output POST NotFound and
 /// the pipe drops it.
 ///
-/// Answers how the drain ended: `None` with no output to drain, `Some(true)`
-/// when the pipe ended on its own (on `Closed`), `Some(false)` when it was
-/// aborted at the budget.
+/// Answers how the drain ended: `None` with no output to drain (a session that
+/// does not share its output has none for coord), `Some(true)` when the pipe
+/// ended on its own (on `Closed`), `Some(false)` when it was aborted at the
+/// budget.
 async fn close_unbound_pane(
     registry: &Arc<SessionRegistry>,
     terminal_id: &str,
@@ -1085,7 +1086,7 @@ async fn close_unbound_pane(
     door: &'static str,
 ) -> Option<bool> {
     let mut drain_ended = None;
-    if let Some(mut early) = early_output {
+    if let Some(mut early) = early_output.filter(|_| registry.shares_output(coord_id)) {
         let drained = drain_pane_output(&mut early);
         let mut pipe = crate::session::output_pipe::spawn(
             registry.coord_sync().clone(),
@@ -1405,7 +1406,7 @@ pub(crate) fn bind_registered_coord_session_with_output(
             binding_store,
             door,
         );
-        // The output pipe so PTY output streams to coord.
+        // The output pipe, so PTY output streams to coord if the session shares it.
         let rx = early_output.unwrap_or_else(|| session.subscribe_output());
         registry.attach_output_pipe(coord_id, rx, true);
     }
@@ -3003,6 +3004,66 @@ mod terminal_tenant_decision_tests {
         let nothing =
             close_unbound_pane(&fx.registry, "t-drained", coord, false, None, "test").await;
         assert_eq!(nothing, None, "no output, no drain");
+    }
+
+    /// What a pane's session declares while "Share terminal output" is off. Set
+    /// here and not through the settings, which other tests of this process
+    /// share; `intent_sharing_follows_the_setting` covers that half.
+    fn private_intent() -> Intent {
+        let mut intent = fixture_intent();
+        intent.share_output = false;
+        intent
+    }
+
+    /// A running pane whose session does not share its output gets no output
+    /// pipe. The control with sharing on is
+    /// `the_bind_pipes_a_pre_subscribed_output_receiver`.
+    #[tokio::test]
+    async fn a_pane_opened_with_sharing_off_gets_no_output_pipe() {
+        let fx = test_support::registry();
+        let tm = TerminalManager::new();
+        let session = fixture_pane(&tm, "t-private");
+        let coord = fx
+            .registry
+            .register_external_with_lineage(private_intent(), None, None)
+            .expect("registers");
+        let (output, early) = tokio::sync::broadcast::channel::<String>(8);
+        bind_registered_coord_session_with_output(
+            &tm,
+            &fx.registry,
+            "t-private",
+            coord,
+            Some(early),
+            None,
+            "test",
+        );
+        assert_eq!(
+            session.coord_session_id(),
+            Some(coord),
+            "bound all the same"
+        );
+        assert_eq!(output.receiver_count(), 0, "pipes reading its output");
+    }
+
+    /// The other door: a pane that exited during its create. The control with
+    /// sharing on is `an_exited_panes_drain_consumes_its_output_and_closes_the_row`.
+    #[tokio::test]
+    async fn an_exited_pane_opened_with_sharing_off_is_not_drained() {
+        let fx = test_support::registry();
+        let coord = fx
+            .registry
+            .register_external_with_lineage(private_intent(), None, None)
+            .expect("registers");
+        let (output, early) = tokio::sync::broadcast::channel::<String>(8);
+        output.send("ZXhpdCAx".to_string()).unwrap();
+        let drain =
+            close_unbound_pane(&fx.registry, "t-private", coord, false, Some(early), "test").await;
+        assert_eq!(drain, None, "no pipe read its output");
+        assert_eq!(
+            fx.registry.describe_by_id(coord).unwrap().state,
+            crate::session::SessionState::Closed,
+            "its row is closed all the same"
+        );
     }
 
     /// A pane CLOSED (removed from the map) during the create's waits is never

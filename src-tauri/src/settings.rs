@@ -4442,13 +4442,10 @@ pub struct PerformanceSettings {
     #[serde(default = "default_grid_scan_interval_ms")]
     pub grid_scan_interval_ms: u64,
     /// Default `Intent::share_output` for terminal sessions mirrored into
-    /// coord. This is a **config/correctness** knob, not a performance one:
-    /// no per-terminal coord output pipe exists (`output_pipe: None` on both
-    /// terminal registration paths), so turning it off changes what the
-    /// intent JSON declares to coord and — via
-    /// [`crate::session::intent::Intent::effective_redact_secrets`] — the
-    /// default for secret redaction. Default `true`, matching the value
-    /// that used to be hardcoded at both terminal create sites.
+    /// coord: whether a new session's terminal output streams there at all.
+    /// Off, no output pipe is attached to it
+    /// (`session::SessionRegistry::shares_output`). Default `true`, matching
+    /// the value that used to be hardcoded at both terminal create sites.
     #[serde(default = "default_share_terminal_output")]
     pub share_terminal_output: bool,
     /// Explicit `Intent::redact_secrets` for terminal sessions. `None` (the
