@@ -102,6 +102,7 @@ import { useLiveRef } from "./useLiveRef";
 import { useWindowAssignments } from "./contexts/WindowAssignmentsContext";
 import { useTerminalInitialization, runVerifiedResume } from "./useTerminalInitialization";
 import { useRestoreBook } from "./restoreBook";
+import { EmptyTerminalPage } from "./EmptyTerminalPage";
 import { SessionFailureBanner } from "./SessionFailureBanner";
 import { RelaunchWithheldNote } from "./RelaunchWithheldNote";
 import { RestoreTerminalOnlyNote } from "./RestoreTerminalOnlyNote";
@@ -1148,34 +1149,39 @@ function TerminalPageInner({
     // useKeyboardShortcuts.
   } = useUIStateCx();
 
-  const { needsAccountRecords, restoreCompletePages, restoreDeferredPages, resumeWithheld } =
-    useTerminalInitialization({
-      restoreBook: useRestoreBook(),
-      pageId,
-      authenticated: authStatus?.authenticated,
-      tabs,
-      terminalRefs,
-      reconnectToExistingSessions,
-      createTerminal,
-      createPlanTab,
-      adoptWorkerTab,
-      setInitialized,
-      updateTab,
-      zoneLayout,
-      labelsAndTags,
-      sessionPersistence,
-      // The grid as the operator will see it (`gridView`): in tmux mode the
-      // saved session layout is the snapshot's grid, so each session's label,
-      // notes and pin are saved against ITS zone, not the one viewport's.
-      layoutState: {
-        layoutId: zoneLayout.gridView.layoutId,
-        assignments: zoneLayout.gridView.assignments,
-        zoneLabels: labelsAndTags.zoneLabels,
-        zoneNotes: labelsAndTags.zoneNotes,
-        pinnedZones: labelsAndTags.pinnedZones,
-        focusedZone: zoneLayout.gridView.focusedZone,
-      },
-    });
+  const {
+    needsAccountRecords,
+    restoreCompletePages,
+    restoreDeferredPages,
+    restoreFailures,
+    resumeWithheld,
+  } = useTerminalInitialization({
+    restoreBook: useRestoreBook(),
+    pageId,
+    authenticated: authStatus?.authenticated,
+    tabs,
+    terminalRefs,
+    reconnectToExistingSessions,
+    createTerminal,
+    createPlanTab,
+    adoptWorkerTab,
+    setInitialized,
+    updateTab,
+    zoneLayout,
+    labelsAndTags,
+    sessionPersistence,
+    // The grid as the operator will see it (`gridView`): in tmux mode the
+    // saved session layout is the snapshot's grid, so each session's label,
+    // notes and pin are saved against ITS zone, not the one viewport's.
+    layoutState: {
+      layoutId: zoneLayout.gridView.layoutId,
+      assignments: zoneLayout.gridView.assignments,
+      zoneLabels: labelsAndTags.zoneLabels,
+      zoneNotes: labelsAndTags.zoneNotes,
+      pinnedZones: labelsAndTags.pinnedZones,
+      focusedZone: zoneLayout.gridView.focusedZone,
+    },
+  });
 
   // Zone re-resolution backstop (`useRecordedZoneBackstop`): keeps each
   // session's durable recorded zone in step with its zone in the grid, and
@@ -2002,15 +2008,10 @@ function TerminalPageInner({
                   tenantSwitcherShown={tenantSwitcherShown}
                 />
               ) : (
-                <div className="h-full flex flex-col items-center justify-center text-[#565f89] gap-2">
-                  <span className="text-sm">
-                    No terminals open. Press{" "}
-                    <kbd className="px-1.5 py-0.5 rounded bg-[#2a2d3d] text-[#a9b1d6] text-xs font-mono">
-                      Ctrl+Shift+T
-                    </kbd>{" "}
-                    or click + to create one.
-                  </span>
-                </div>
+                <EmptyTerminalPage
+                  failure={restoreFailures.get(pageId)}
+                  restored={restoreCompletePages.has(pageId)}
+                />
               )}
 
               {/* Keep ZoneMinimap a DIRECT child of this positioned container:

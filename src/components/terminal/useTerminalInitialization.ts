@@ -36,7 +36,7 @@ import { getPageBindings, type PageBindings } from "@/lib/pageBindings";
 import { fetchLiveClaudeSessionIds, type LiveSessionIds } from "./liveClaudeSessions";
 import { runClaimedRestoreResume } from "./resumeGate";
 import { readBracketedPasteMode } from "./bracketedPasteById";
-import type { RestoreBook } from "./restoreBook";
+import type { RestoreBook, RestoreFailure } from "./restoreBook";
 import { leaveSavedScreen } from "./savedScreen";
 import { createLogger } from "@/lib/logger";
 import type { SpawnSource } from "./spawnSource";
@@ -623,11 +623,13 @@ export interface RestoreSet {
    * once autonomous spawns are allowed again.
    */
   deferredByDrain: string | null;
+  /** Why the set could not be read. NOT "no sessions" either. `null`: it was read. */
+  unread: string | null;
 }
 
 /**
- * {@link fetchOpenRecords}, keeping the drain deferral distinguishable from an
- * empty restore set. Exported for unit tests.
+ * {@link fetchOpenRecords}, keeping the drain deferral and a failed read
+ * distinguishable from an empty restore set. Exported for unit tests.
  */
 export async function fetchRestoreSet(
   pageId: string,
@@ -646,7 +648,7 @@ export async function fetchRestoreSet(
     resp = await invoke<CommandResponse>("terminal_session_list_open", { purpose: "restore" });
   } catch (err) {
     console.warn("[TerminalPage] terminal_session_list_open failed:", err);
-    return { records: [], deferredByDrain: null };
+    return { records: [], deferredByDrain: null, unread: String(err) };
   }
   const data = resp?.data as
     | { sessions?: TerminalSessionRecord[]; deferredByDrain?: { reason?: unknown } | null }
@@ -659,10 +661,15 @@ export async function fetchRestoreSet(
         typeof reason === "string" && reason.length > 0
           ? reason
           : "deferred by the coord device drain",
+      unread: null,
     };
   }
   const sessions = data?.sessions;
-  if (!Array.isArray(sessions)) return { records: [], deferredByDrain: null };
+  if (!Array.isArray(sessions)) {
+    const unread = resp?.message || "the answer held no list of sessions";
+    console.warn(`[TerminalPage] terminal_session_list_open failed: ${unread}`);
+    return { records: [], deferredByDrain: null, unread };
+  }
   const byId = new Map<string, TerminalSessionRecord>();
   for (const rec of sessions) {
     if (!rec || typeof rec.claudeSessionId !== "string") continue;
@@ -673,7 +680,7 @@ export async function fetchRestoreSet(
     }
     if (!byId.has(rec.claudeSessionId)) byId.set(rec.claudeSessionId, rec);
   }
-  return { records: [...byId.values()], deferredByDrain: null };
+  return { records: [...byId.values()], deferredByDrain: null, unread: null };
 }
 
 /**
@@ -2224,6 +2231,7 @@ export function useTerminalInitialization({
       completePages.delete(initPageId);
       restoreBook.drainDeferredPages.delete(initPageId);
       restoreBook.deferredRetryPages.delete(initPageId);
+      restoreBook.noteFailure(initPageId, null);
       rerun.timers.cancel(initPageId);
       rerun.queue.forget(initPageId);
     }
@@ -2323,12 +2331,14 @@ export function useTerminalInitialization({
       // it issues the resume commands); the `finally` below only opens the gate
       // when NO drain was scheduled, so the flag always flips exactly once.
       let drainScheduled = false;
-      // True when the reconnect result was INDETERMINATE (`null`) and restore
-      // was aborted: `settleRestoreRun` retries it, and so does the page's next
-      // activation. The auto-save gate is left CLOSED so the retried restore
+      // True when the reconnect result was INDETERMINATE (`null`) or the saved
+      // sessions could not be read, and restore was aborted: `settleRestoreRun`
+      // retries it, and so does the page's next activation. The auto-save gate is left CLOSED so the retried restore
       // still runs with saves suppressed (an open gate would let the debounced
       // save clobber the cosmetic snapshot mid-retry).
       let restoreAborted = false;
+      // What an empty page says instead of "No terminals open".
+      let failure: RestoreFailure | null = null;
       try {
         // 1) Reconnect to live PTYs that survived a React remount. These tabs
         //    are plain (no claudeSessionId on the wire) but their ids are the
@@ -2354,6 +2364,7 @@ export function useTerminalInitialization({
         const reconnectDecision = decideReconnectOutcome(await reconnectToExistingSessions());
         if (reconnectDecision.kind === "abort-restore") {
           restoreAborted = true;
+          failure = { what: "terminals-unlisted", cause: "terminal_list gave no list" };
           // A deferral retry reaches here with the hold still open.
           setRestoreSettled(false);
           // The page keeps its claim. Released here, it started the next run at
@@ -2397,6 +2408,15 @@ export function useTerminalInitialization({
           knownPageIds: loadKnownPageIds(),
           adoptOrphans,
         });
+        if (restoreSet.unread !== null) {
+          // Nothing is known of this page's sessions, so nothing may be concluded
+          // from it: broken off and tried again like the unreadable list above.
+          restoreAborted = true;
+          failure = { what: "sessions-unread", cause: restoreSet.unread };
+          setRestoreSettled(false);
+          if (adoptOrphans) restoreBook.releaseOrphans();
+          return;
+        }
         if (restoreSet.deferredByDrain !== null) {
           // Coord device drain (plan `2026-09-13-drained-runner-never-reaches-idle`,
           // Phase 3): the backend withheld the restore set because restoring
@@ -2979,6 +2999,7 @@ export function useTerminalInitialization({
         // Restore is best-effort. Whatever bound before the throw stays bound;
         // the page renders in whatever state it reached (see the `finally`).
         console.error(`[TerminalPage] restore failed for page ${initPageId}:`, err);
+        failure = { what: "restore-failed", cause: String(err) };
       } finally {
         // Always open the auto-save gate. If a drain timer was scheduled it
         // owns the flip (after resume commands are issued); otherwise — no
@@ -2986,14 +3007,16 @@ export function useTerminalInitialization({
         // so brand-new sessions still persist. Never leave it permanently
         // closed (that would silently disable persistence).
         //
-        // Exception (P1 abort-restore): when the reconnect was indeterminate
-        // the whole restore was aborted for a retry (`settleRestoreRun`) —
+        // Exception (P1 abort-restore): when the reconnect was indeterminate, or
+        // the saved sessions could not be read, the whole restore was aborted for
+        // a retry (`settleRestoreRun`) —
         // the gate must stay CLOSED so the retried restore still runs with
         // auto-save suppressed. Not permanent: the retry flips it via this
         // same finally / its drain timer.
         if (!drainScheduled && !restoreAborted) {
           openRestoreGate();
         }
+        if (isLiveRun()) restoreBook.noteFailure(initPageId, failure);
         // Publishes the deferral too (set before the early return above).
         restoreBook.publishPages();
         // ALWAYS leave the loading state, even if restore threw. `initialized`
@@ -3204,6 +3227,8 @@ export function useTerminalInitialization({
     restoreCompletePages: view.completePages,
     /** Pages whose restore the coord device drain deferred; they re-run when it lifts. */
     restoreDeferredPages: view.deferredPages,
+    /** Pages whose last restore failed, each with why. */
+    restoreFailures: view.failures,
     /** Show why a lost holder's session was not relaunched (plan 2026-09-12, Phase 6). */
     resumeWithheld,
   };

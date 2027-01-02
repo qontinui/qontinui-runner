@@ -7,6 +7,18 @@ import {
   type RestoreRerunWiring,
 } from "./useTerminalInitialization";
 
+/** Why a page's restore brought nothing back. */
+export interface RestoreFailure {
+  /**
+   * - `terminals-unlisted`: the running terminals could not be listed. It is tried again.
+   * - `sessions-unread`: the saved sessions could not be read. It is tried again.
+   * - `restore-failed`: anything else. It is not.
+   */
+  what: "terminals-unlisted" | "sessions-unread" | "restore-failed";
+  /** The technical error. */
+  cause: string;
+}
+
 /** What the page shows of the book. A new object whenever something in it changed. */
 export interface RestoreView {
   /** Grows when a page's claim was given back: the page on screen then restores again. */
@@ -14,6 +26,8 @@ export interface RestoreView {
   completePages: ReadonlySet<string>;
   deferredPages: ReadonlySet<string>;
   needsAccount: NeedsAccountRecord[];
+  /** The pages whose last restore failed. A page stays in here while it is tried again. */
+  failures: ReadonlyMap<string, RestoreFailure>;
 }
 
 /**
@@ -85,6 +99,7 @@ export class RestoreBook {
     completePages: new Set(),
     deferredPages: new Set(),
     needsAccount: [],
+    failures: new Map(),
   };
 
   readonly subscribe = (listener: () => void): (() => void) => {
@@ -139,6 +154,15 @@ export class RestoreBook {
       completePages: new Set(this.completePages),
       deferredPages: new Set(this.drainDeferredPages),
     });
+  }
+
+  /** How the newest restore of `pageId` ended: `null` when it did not fail. */
+  noteFailure(pageId: string, failure: RestoreFailure | null): void {
+    if (!failure && !this.view.failures.has(pageId)) return;
+    const failures = new Map(this.view.failures);
+    if (failure) failures.set(pageId, failure);
+    else failures.delete(pageId);
+    this.change({ failures });
   }
 
   readonly setNeedsAccount = (
