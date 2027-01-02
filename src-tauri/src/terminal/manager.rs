@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter};
 use tracing::{debug, error, info, warn};
@@ -1839,6 +1840,18 @@ impl TerminalManager {
             .collect();
         pairs.sort_by_key(|(_, sess)| sess.info().created_at);
         pairs
+    }
+
+    /// Wait until what people typed is in their terminals, `limit` at the longest
+    /// for all together. `false`: some of it is not, because a program does not
+    /// read.
+    pub fn flush_typed(&self, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        let mut all = true;
+        for (_, session) in self.sessions_snapshot() {
+            all &= session.flush_typed(end.saturating_duration_since(Instant::now()));
+        }
+        all
     }
 
     /// Whether [`Self::close_all`] has begun. Monotonic: once true it stays true.

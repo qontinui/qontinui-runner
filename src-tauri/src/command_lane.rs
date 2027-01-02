@@ -37,8 +37,8 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 
 /// The commands of a terminal's live stream. They only touch sessions in memory,
-/// one each (`terminal_set_visibility` several), except `terminal_write`: that one
-/// waits when the program in the pane does not read its input.
+/// one each (`terminal_set_visibility` several). `terminal_write` too: it hands the
+/// text to the terminal's typing thread, and only that waits for the program.
 pub const TERMINAL_STREAM: &[&str] = &[
     "terminal_ack",
     "terminal_flow_reset",

@@ -923,7 +923,7 @@ pub async fn write_terminal_handler(
     })?;
 
     session
-        .write(&bytes, crate::terminal::session::PtyWriteCaller::HttpWrite)
+        .type_input(&bytes, crate::terminal::session::PtyWriteCaller::HttpWrite)
         .map_err(|e| {
             // A dead PTY is not a runner fault -- it is an ACTION failure whose
             // whole diagnosis is the typed `TERMINAL_EXITED: ...` envelope. 500
@@ -937,6 +937,11 @@ pub async fn write_terminal_handler(
                     StatusCode::BAD_REQUEST,
                     Json(terminal_exited_response(&id, &e, bytes.len())),
                 );
+            }
+            // Nor is a program that does not read its input.
+            if e.starts_with(crate::terminal::typed_input::TERMINAL_INPUT_FULL) {
+                warn!("HTTP: refused write to terminal {}: {}", id, e);
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(api_error(e)));
             }
             error!("HTTP: Failed to write to terminal {}: {}", id, e);
             (
@@ -1355,7 +1360,7 @@ async fn handle_ws_terminal(
                         Some("input") => {
                             if let Some(data) = msg.get("data").and_then(|d| d.as_str()) {
                                 if let Ok(bytes) = STANDARD.decode(data) {
-                                    if let Err(e) = session.write(
+                                    if let Err(e) = session.type_input(
                                         &bytes,
                                         crate::terminal::session::PtyWriteCaller::WebSocketInput,
                                     ) {

@@ -715,6 +715,11 @@ fn flushes_before_it_closes(shutdown: &str) -> Result<(), String> {
     if !unconditional || !close.iter().any(closes) {
         return Err(format!("the close is not the next step: {close:?}"));
     }
+    // The commands only hand typed text over; the terminals' own threads write it.
+    let typed = close.iter().position(|l| l.contains("tm.flush_typed("));
+    if typed.is_none() || typed > close.iter().position(closes) {
+        return Err("typed text is not written before the close".into());
+    }
     Ok(())
 }
 
@@ -750,4 +755,6 @@ fn a_shutdown_without_its_flush_is_noticed() {
         let found = flushes_before_it_closes(&changed).unwrap_err();
         assert!(found.contains(noticed), "{instead}: {found}");
     }
+    let found = flushes_before_it_closes(&shutdown.replace("tm.flush_typed(", "tm.forget("));
+    assert!(found.unwrap_err().contains("typed text"));
 }

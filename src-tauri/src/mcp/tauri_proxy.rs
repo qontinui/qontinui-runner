@@ -579,7 +579,7 @@ async fn dispatch(state: Arc<ApiState>, req: TauriInvokeRequest) -> TauriInvokeR
                 Ok(b) => b,
                 Err(e) => return TauriInvokeResponse::err(format!("Invalid base64 data: {}", e)),
             };
-            match session.write(
+            match session.type_input(
                 &bytes,
                 crate::terminal::session::PtyWriteCaller::TauriInvokeProxy,
             ) {

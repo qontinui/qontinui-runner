@@ -1523,6 +1523,11 @@ impl Write for FrameWriter {
 }
 
 impl PaneIo for RemotePaneIo {
+    /// A frame is handed on at once, and whoever types hears of one that is not.
+    fn writer_can_block(&self) -> bool {
+        false
+    }
+
     fn note_writer(&self, tag: &str) {
         let mut g = self.interactivity.lock().unwrap_or_else(|e| e.into_inner());
         g.writer_tag = Some(tag.to_string());

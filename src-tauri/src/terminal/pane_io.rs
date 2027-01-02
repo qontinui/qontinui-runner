@@ -53,7 +53,8 @@
 //! it.
 
 use std::io::{Read, Write};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtyPair, PtySize};
@@ -130,6 +131,13 @@ pub trait PaneIo: Send + Sync {
 
     /// A writer into the pane's input. Called once per session.
     fn writer(&self) -> Result<Box<dyn Write + Send>, String>;
+
+    /// Whether a write can wait for the program to read. Typed text then goes
+    /// through a queue ([`super::typed_input`]); otherwise it is written at once,
+    /// and its sender hears of a failure.
+    fn writer_can_block(&self) -> bool {
+        true
+    }
 
     /// Name the producer ([`crate::terminal::session::PtyWriteCaller::tag`])
     /// of the write the session funnel is about to make through this pane's
@@ -334,6 +342,7 @@ impl OpenedPty {
             pid,
             #[cfg(windows)]
             root,
+            input_ended: Arc::new(AtomicBool::new(false)),
             master: Mutex::new(Some(pair.master)),
             child: Mutex::new(Some(child)),
         })
@@ -442,6 +451,8 @@ pub struct LocalPty {
     /// identity [`PaneIo::kill`]'s in-process tree termination is rooted at.
     #[cfg(windows)]
     root: Option<qontinui_runner_win32::process_tree::OwnedProcess>,
+    /// Nobody reads the pane's input any more ([`end_input`]).
+    input_ended: Arc<AtomicBool>,
     /// `None` once [`PaneIo::release`] has dropped the OS handle.
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     /// `None` once the waiter thread has taken it via [`PaneIo::wait`].
@@ -467,6 +478,56 @@ impl LocalPty {
     }
 }
 
+/// The most the pane's writer hands the OS at once. Less than an empty terminal
+/// takes without anybody reading, so a write that [`end_input`] has set free is
+/// not stuck again.
+const INPUT_PIECE: usize = 4096;
+
+/// The pane's input. A program that does not read blocks a write into it, and
+/// neither its end nor a closed terminal ends that write by itself.
+struct PtyInput {
+    writer: Box<dyn Write + Send>,
+    ended: Arc<AtomicBool>,
+}
+
+impl Write for PtyInput {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.ended.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "nobody reads this terminal's input any more",
+            ));
+        }
+        self.writer.write(&data[..data.len().min(INPUT_PIECE)])
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.writer.flush()
+    }
+}
+
+/// Nobody reads the input of the pane behind `master` any more: end a write that
+/// is blocked on it, and refuse the next. Linux keeps such a write blocked even
+/// when the program is gone, until the input is emptied from the program's side.
+fn end_input(ended: &AtomicBool, master: Option<&(dyn MasterPty + Send)>) {
+    ended.store(true, Ordering::SeqCst);
+    #[cfg(target_os = "linux")]
+    if let Some(fd) = master.and_then(|m| m.as_raw_fd()) {
+        // SAFETY: `fd` stays open while `master` is borrowed; `peer` is a
+        // descriptor of our own, closed right here.
+        unsafe {
+            let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+            let peer = libc::ioctl(fd, libc::TIOCGPTPEER, flags);
+            if peer >= 0 {
+                libc::tcflush(peer, libc::TCIFLUSH);
+                libc::close(peer);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = master;
+}
+
 impl PaneIo for LocalPty {
     fn reader(&self) -> Result<Box<dyn Read + Send>, String> {
         let master = self
@@ -487,9 +548,12 @@ impl PaneIo for LocalPty {
             .lock()
             .map_err(|e| format!("Master lock poisoned: {}", e))?;
         match master.as_ref() {
-            Some(m) => m
-                .take_writer()
-                .map_err(|e| format!("Failed to take PTY writer: {}", e)),
+            Some(m) => Ok(Box::new(PtyInput {
+                writer: m
+                    .take_writer()
+                    .map_err(|e| format!("Failed to take PTY writer: {}", e))?,
+                ended: Arc::clone(&self.input_ended),
+            })),
             None => Err("PTY master already released".to_string()),
         }
     }
@@ -526,6 +590,9 @@ impl PaneIo for LocalPty {
             return Err("child already waited on".to_string());
         };
         let status = child.wait().map_err(|e| e.to_string())?;
+        let master = self.master.lock().unwrap_or_else(|e| e.into_inner());
+        end_input(&self.input_ended, master.as_deref());
+        drop(master);
         // Recover the real code (plan
         // 2026-08-27-operator-touch-observation-runner-emitter §2b) instead of
         // flattening every non-zero exit to a bare `1` — see the trait doc for
@@ -629,6 +696,7 @@ impl PaneIo for LocalPty {
         // blocked on a full PTY must not park a shutdown past its slice.
         match crate::safe_lock::lock_with_deadline(&self.master, "terminal master pty", budget) {
             Some(mut master) => {
+                end_input(&self.input_ended, master.as_deref());
                 drop(master.take());
                 Ok(())
             }
@@ -679,8 +747,7 @@ impl PaneIo for InertPaneIo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
 
     /// A scripted, in-memory [`PaneIo`]: output is a fixed byte script, input
     /// lands in a shared buffer, and every control call is recorded. Proves
@@ -889,6 +956,66 @@ mod tests {
         let mut buf = [0u8; 4];
         assert_eq!(reader.read(&mut buf).expect("read"), 0);
         assert_eq!(pane.credential_scrub(), CredentialScrub::NoChildEnv);
+    }
+
+    /// A program that does not read its input blocks a write into its terminal.
+    /// That write ends when the program does, and when the terminal is closed
+    /// over a program that ignores the signal.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_blocked_write_ends_with_its_program_and_with_its_terminal() {
+        for (ignores, by) in [("", "the program's end"), ("trap '' TERM; ", "the close")] {
+            let mut cmd = CommandBuilder::new("sh");
+            cmd.arg("-c");
+            // `R` says that the terminal no longer reads lines or echoes. Before
+            // that it drops what is too much for it.
+            cmd.arg(format!(
+                "{ignores}stty raw -echo; printf R; while :; do sleep 1; done"
+            ));
+            cmd.cwd(std::env::temp_dir());
+            let pane = Arc::new(
+                LocalPty::open("blocked-write", 80, 24)
+                    .expect("openpty")
+                    .spawn(ScrubbedCommand::seal(cmd))
+                    .expect("spawn"),
+            );
+            let mut reader = pane.reader().expect("reader");
+            let mut ready = [0u8; 1];
+            reader.read_exact(&mut ready).expect("read");
+            assert_eq!(&ready, b"R");
+
+            let mut writer = pane.writer().expect("writer");
+            let (done, ended) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done.send(writer.write_all(&[b'x'; 300_000]));
+            });
+            assert!(
+                ended.recv_timeout(Duration::from_millis(500)).is_err(),
+                "{by}: the write does not block, so this shows nothing"
+            );
+
+            let waits = Arc::clone(&pane);
+            let waiter = std::thread::spawn(move || waits.wait());
+            pane.kill(Duration::from_secs(1)).expect("kill");
+            if !ignores.is_empty() {
+                std::thread::sleep(Duration::from_millis(100));
+                pane.release(Duration::from_secs(1)).expect("release");
+            }
+            let written = ended.recv_timeout(Duration::from_secs(10));
+            // Whatever came of it, leave no program behind.
+            let pid = pane.pid().expect("pid") as i32;
+            if !ignores.is_empty() {
+                // SAFETY: the waiter has not reaped this child of ours.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+            waiter.join().expect("join").expect("wait");
+            assert!(
+                written
+                    .unwrap_or_else(|_| panic!("{by} does not end the write"))
+                    .is_err(),
+                "{by}: the rest was never read"
+            );
+        }
     }
 
     /// A real local PTY through the seam: open, spawn a one-shot echo through

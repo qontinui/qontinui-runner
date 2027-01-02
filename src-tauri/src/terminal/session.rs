@@ -25,6 +25,7 @@ use super::grid::{Grid, PaneSnapshot, SizeChange};
 use super::interceptor::OutputInterceptor;
 use super::pane_io::{LocalPty, PaneIo, ScrubbedCommand};
 use super::spawn_refusal::SpawnFailure;
+use super::typed_input::{TypedInput, TERMINAL_INPUT_FULL};
 use super::types::{TerminalId, TerminalInfo};
 use super::visibility::{
     ActivityDigestState, BackgroundHold, TerminalActivityWire, VisibilityState, VisibilityTier,
@@ -703,6 +704,9 @@ const SUBMIT_ENTER: &[u8] = b"\r";
 /// gate at all, which left the entire `TERMINAL_EXITED` chain unreachable
 /// through every one of them.
 pub const TERMINAL_EXITED: &str = "TERMINAL_EXITED";
+
+/// How long a prompt waits for the text that was typed before it.
+const TYPED_BEFORE_PROMPT: Duration = Duration::from_secs(10);
 
 /// Machine-readable code prefixing an error [`TerminalSession::submit_prompt`]
 /// or [`TerminalSession::insert_prompt`] returns once some of the prompt had
@@ -1941,6 +1945,8 @@ pub struct TerminalSession {
     page_id: Arc<Mutex<String>>,
     /// Thread-safe writer into the pane (PTY stdin today).
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// What people typed that is not written yet ([`Self::type_input`]).
+    typed: TypedInput<PtyWriteCaller>,
     /// The byte source behind this pane — resize, kill, release. Shared with
     /// the waiter thread, which blocks on [`PaneIo::wait`].
     io: Arc<dyn PaneIo>,
@@ -3149,6 +3155,7 @@ impl TerminalSession {
             })?;
 
         Ok(Self {
+            typed: TypedInput::new(&id),
             id,
             title,
             activity_title: Arc::new(Mutex::new(None)),
@@ -4601,6 +4608,31 @@ impl TerminalSession {
         Ok(())
     }
 
+    /// Accept typed input: the door for what comes from a keyboard, near or far.
+    ///
+    /// It never waits for a program that does not read, unlike [`Self::write`],
+    /// which the terminal's typing thread calls. So `Ok` means accepted. A
+    /// terminal that has exited refuses it ([`TERMINAL_EXITED`]), and so does one
+    /// where too much waits ([`TERMINAL_INPUT_FULL`]).
+    pub fn type_input(self: &Arc<Self>, data: &[u8], caller: PtyWriteCaller) -> Result<(), String> {
+        self.liveness_gate()?;
+        if !self.io.writer_can_block() {
+            return self.write(data, caller);
+        }
+        // Not an `Arc`: an idle typing thread must not keep a dropped pane alive.
+        let session = Arc::downgrade(self);
+        self.typed
+            .push(data, caller, move |data, caller| match session.upgrade() {
+                Some(session) => session.write(data, caller),
+                None => Err("the terminal is gone".to_string()),
+            })
+    }
+
+    /// Wait until what was typed by now is written, `limit` at the longest.
+    pub(super) fn flush_typed(&self, limit: Duration) -> bool {
+        self.typed.wait_through(limit)
+    }
+
     /// The liveness gate [`Self::write`] runs before touching the writer:
     /// `Err` carrying the typed [`TERMINAL_EXITED`] prefix once the process
     /// behind the PTY has exited.
@@ -4636,6 +4668,12 @@ impl TerminalSession {
     /// cannot park the relay's serial read loop behind a slow PTY write.
     pub fn probe_writable(&self) -> Result<(), String> {
         self.liveness_gate()?;
+        if self.typed.is_full() {
+            return Err(format!(
+                "{TERMINAL_INPUT_FULL}: terminal {} does not read its input, and no more can wait.",
+                self.id
+            ));
+        }
         if self.writer.is_poisoned() {
             return Err(format!(
                 "terminal {} is not writable -- its PTY writer lock is poisoned.",
@@ -4658,6 +4696,11 @@ impl TerminalSession {
     /// The composer's draft state, as the input funnel reads it — the
     /// lifecycle kernel's I axis. `Draft` for a runner-inserted draft.
     pub fn draft_state(&self) -> super::input_funnel::PaneDraftState {
+        if self.typed.is_waiting() {
+            return super::input_funnel::PaneDraftState::Unknown {
+                reason: super::input_funnel::DraftUnknownReason::InputWaiting,
+            };
+        }
         let slots = self.last_input.lock().unwrap_or_else(|e| e.into_inner());
         slots.funnel.draft_state().clone()
     }
@@ -4893,6 +4936,15 @@ impl TerminalSession {
         caller: PtyWriteCaller,
         op: PromptOp,
     ) -> Result<SanitizeReport, String> {
+        // What was typed first stands first. Nothing of the prompt is written yet.
+        if !self.flush_typed(TYPED_BEFORE_PROMPT) {
+            return Err(format!(
+                "terminal {} does not read its input: text typed earlier still waits, so the \
+                 prompt was not written",
+                self.id
+            ));
+        }
+
         // Same LIVENESS GATE as `write`. `submit_prompt` takes the writer lock
         // directly rather than routing through `write`, so it does NOT inherit
         // that gate — without this, `POST /terminals/{id}/submit-prompt` and
@@ -6316,6 +6368,7 @@ impl TerminalSession {
             CloseIntent::RunnerKill.store(&self.close_intent);
         }
         self.is_alive.store(false, Ordering::SeqCst);
+        self.typed.close();
 
         // Phase 2 — drop the isolated edit context first so the
         // claim-release fire-and-forget posts ahead of the PTY teardown
@@ -6553,6 +6606,7 @@ impl TerminalSession {
             store.mark_terminal_handed_off(&self.id);
         }
         self.is_alive.store(false, Ordering::SeqCst);
+        self.typed.close();
         warn!(
             terminal_id = %self.id,
             holder_pid,
@@ -6606,6 +6660,7 @@ impl TerminalSession {
         // SeqCst, before the kill — see `CloseIntent`.
         CloseIntent::RunnerKill.store(&self.close_intent);
         self.is_alive.store(false, Ordering::SeqCst);
+        self.typed.close();
 
         if let Err(e) = self.io.kill(KILL_FLOOR) {
             warn!(terminal_id = %self.id, pid = ?self.child_pid, "kill-only {e}");
@@ -7510,6 +7565,7 @@ pub(crate) mod tests {
             working_dir: ".".to_string(),
             page_id: Arc::new(Mutex::new("default".to_string())),
             writer: Arc::new(Mutex::new(writer)),
+            typed: TypedInput::new("test"),
             io: Arc::new(crate::terminal::pane_io::InertPaneIo),
             wire_flow: Arc::new(WireFlow::new(Arc::new(
                 crate::terminal::pane_io::InertPaneIo,
@@ -12871,6 +12927,10 @@ pub(crate) mod tests {
     // The operator-input emitter through the real write funnels:
     // `terminal/session/tests/operator_input_funnel.rs`.
     mod operator_input_funnel;
+
+    // Typing into a terminal whose program does not read:
+    // `terminal/session/tests/typing.rs`.
+    mod typing;
 
     // ---- operator-touch close signal (plan 2026-10-05-operator-touch-close-
     // path, Phase 3, D4) — through the real write / submit_prompt funnel ----

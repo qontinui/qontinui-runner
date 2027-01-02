@@ -220,6 +220,9 @@ pub enum DraftUnknownReason {
     /// (backspace, arrows, Ctrl-U, Escape, …) whose effect on the composer the
     /// funnel does not model. Cleared by the next submit.
     EditingInput,
+    /// Typed input is accepted and not in the terminal yet, so the funnel has
+    /// not seen it. Cleared when it is written.
+    InputWaiting,
 }
 
 /// The pane's composer, as the input funnel reads it — the kernel's I axis.

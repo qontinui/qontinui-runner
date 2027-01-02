@@ -686,6 +686,9 @@ impl<P: PaneIo> PaneIo for WithNotice<P> {
     fn writer(&self) -> Result<Box<dyn Write + Send>, String> {
         self.inner.writer()
     }
+    fn writer_can_block(&self) -> bool {
+        self.inner.writer_can_block()
+    }
     fn note_writer(&self, tag: &str) {
         self.inner.note_writer(tag)
     }

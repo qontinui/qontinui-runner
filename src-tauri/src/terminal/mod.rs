@@ -65,6 +65,7 @@ pub mod transcript_watcher;
 #[cfg(test)]
 mod transport_cost;
 pub mod transport_stats;
+pub mod typed_input; // Typed text waits here for its program, so that no door waits for it
 pub mod typed_resume_sniff;
 pub mod types;
 pub mod usage_limit;

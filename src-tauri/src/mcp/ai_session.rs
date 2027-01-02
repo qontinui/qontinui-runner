@@ -4394,8 +4394,8 @@ pub mod emergency_quit {
         // `2026-10-28-force-exited-runner-strands-open-sessions-out-of-the-restore-set`,
         // Phase 3).
         //
-        // First the commands the window sent before it closed: text typed into a
-        // terminal may still be waiting on a command thread.
+        // First the commands the window sent before it closed, then the text typed
+        // into the terminals: it may still be waiting for its program to read.
         if let Some(lanes) = qontinui_runner_lib::command_lane::started() {
             if !lanes.flush(budget.spare_before_terminal_close()) {
                 warn!(
@@ -4405,6 +4405,13 @@ pub mod emergency_quit {
             }
         }
         if let Some(tm) = app_handle.try_state::<Arc<crate::terminal::TerminalManager>>() {
+            // Programs that read take it at once; do not wait long for the others.
+            let limit = budget
+                .spare_before_terminal_close()
+                .min(std::time::Duration::from_secs(2));
+            if !tm.flush_typed(limit) {
+                warn!("Shutdown: a program did not read what was typed; that text is lost");
+            }
             let teardown = tm.close_all(
                 budget.sub_deadline(shutdown_budget::TERMINAL_CLOSE_BUDGET),
                 close_mode,

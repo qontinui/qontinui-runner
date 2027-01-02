@@ -2761,7 +2761,7 @@ impl TerminalInputSink for crate::terminal::TerminalManager {
         provenance: RelayInputProvenance,
     ) -> Result<(), String> {
         match self.get(terminal_id) {
-            Some(session) => session.write(
+            Some(session) => session.type_input(
                 bytes,
                 crate::terminal::session::PtyWriteCaller::RemoteTerminalInput(provenance),
             ),
