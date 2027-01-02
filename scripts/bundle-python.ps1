@@ -276,10 +276,10 @@ function Show-Summary {
     Write-Host "  SAM3 support: $(if ($NoSam3) {'No'} else {'Yes'})"
     Write-Host ""
     Write-Host "  Next steps:" -ForegroundColor Yellow
-    Write-Host "  1. Run 'npm run tauri build' to create the installer"
+    Write-Host "  1. Run 'pnpm run tauri build' to create the installer"
     Write-Host "  2. The installer will include the bundled Python executor"
     Write-Host ""
-    Write-Host "  For development, use 'npm run tauri dev' which falls back"
+    Write-Host "  For development, use 'pnpm run tauri dev' which falls back"
     Write-Host "  to Poetry-based Python when the bundled executor is not found."
     Write-Host ""
 }
