@@ -84,7 +84,7 @@ export function RendererMemoryWatchdogNotices({ showToast }: RendererMemoryWatch
 
   return (
     <div
-      className="fixed top-4 left-1/2 -translate-x-1/2 z-toast flex flex-col gap-2 w-full max-w-xl px-4 pointer-events-none"
+      className="fixed top-14 left-1/2 -translate-x-1/2 z-toast flex flex-col gap-2 w-full max-w-xl px-4 pointer-events-none"
       data-ui-bridge-id="renderer-watchdog.notices"
     >
       {/* §6 Q3 — persistent, non-dismissible, and above the countdown because

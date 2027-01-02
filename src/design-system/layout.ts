@@ -6,16 +6,6 @@
  */
 
 // ============================================
-// Sidebar Dimensions
-// ============================================
-
-export const SIDEBAR = {
-  WIDTH_EXPANDED: 220,
-  WIDTH_COLLAPSED: 56,
-  TRANSITION_DURATION: 200, // ms
-} as const;
-
-// ============================================
 // Content Layout
 // ============================================
 
@@ -44,8 +34,6 @@ export const Z_INDEX = {
   DROPDOWN: 10,
   /** Sticky headers, floating buttons */
   STICKY: 20,
-  /** Sidebars, navigation drawers */
-  SIDEBAR: 30,
   /** Popovers, tooltips */
   POPOVER: 40,
   /** Modal overlays (backdrop) */

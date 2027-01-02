@@ -4,7 +4,7 @@
  * `ProductModeContext` DERIVES the effective mode rather than storing it. That
  * is the whole design: the user's last mode is remembered, but only honoured
  * while the "visual" disclosure is on. Storing the effective mode instead would
- * mean a persisted `"visual"` could resurrect the visual sidebar for someone who
+ * mean a persisted `"visual"` could resurrect the visual pages for someone who
  * had since hidden it — or, if we reset the stored value on hide, that
  * re-enabling the disclosure would silently drop them back to AI Dev.
  */

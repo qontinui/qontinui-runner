@@ -531,6 +531,7 @@ const PageSessionScope = memo(function PageSessionScope({
   // real path (transcripts with no `injected_tab` produce zero synthetic tabs).
   const {
     sessions: transcriptSessions,
+    loaded: transcriptsLoaded,
     loading: sessionsLoading,
     refresh: refreshSessions,
     loadMessages,
@@ -860,6 +861,7 @@ const PageSessionScope = memo(function PageSessionScope({
     sessionStates: stateTracking.sessionStates,
     staleTabs: stateTracking.staleTabs,
     transcriptSessions,
+    transcriptsLoaded,
     sessionsLoading,
     desktopNotify: desktopNotifyFlag,
     onRefreshSessions: refreshSessions,

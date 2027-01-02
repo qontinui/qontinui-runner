@@ -20,10 +20,10 @@ import { createContext, useCallback, useContext, useMemo, useState } from "react
  *   - "visual" — VISUAL GUI AUTOMATION: image matching, screen capture, state
  *     machines, device (ADB) control. This one is not a per-item flag but a
  *     whole product mode — enabling it reveals the AI Dev / Visual switcher in
- *     the sidebar, which in turn swaps the entire nav to the `productMode:
+ *     the More menu, which in turn swaps the entire nav to the `productMode:
  *     "visual"` item set. With the disclosure off the switcher is not
  *     rendered AND the product mode is pinned to "ai", so no visual-mode item
- *     can leak into the sidebar through a stale persisted mode.
+ *     can leak into the navigation through a stale persisted mode.
  *
  * Neither disclosure changes what is REGISTERED. Every route, tab id and
  * settings sub-tab stays reachable by deep-link, UI Bridge `activate-tab` and

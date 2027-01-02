@@ -1,12 +1,5 @@
 import React, { useState, useEffect, useReducer, useRef } from "react";
-import {
-  Info,
-  Tag,
-  FolderKanban,
-  Globe,
-  Cloud,
-  Play,
-} from "lucide-react";
+import { Info, Tag, FolderKanban, Globe, Cloud, Play } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 import { instanceStorage } from "@/lib/instance-storage";
 import type { BackgroundActivity, ActivityType } from "../hooks/useBackgroundActivities";
@@ -37,6 +30,8 @@ interface StatusIndicatorProps {
   pythonStatus: "stopped" | "running";
   executionActive: boolean;
   backgroundActivities?: BackgroundActivity[];
+  /** The Terminal / Settings switch, at the bar's left end. */
+  navigation?: React.ReactNode;
 }
 
 // Helper to get icon for activity type
@@ -64,6 +59,7 @@ const StatusIndicator: React.FC<StatusIndicatorProps> = ({
   pythonStatus,
   executionActive,
   backgroundActivities = [],
+  navigation,
 }) => {
   const [banner, dispatchBanner] = useReducer(errorBannerReducer, INITIAL_ERROR_BANNER_STATE);
   const infoTimers = useRef(new Set<ReturnType<typeof setTimeout>>());
@@ -148,8 +144,11 @@ const StatusIndicator: React.FC<StatusIndicatorProps> = ({
 
   return (
     <div className="relative">
-      {/* Status Bar */}
-      <div className="flex items-center gap-4 px-4 py-2 bg-card border-b border-border">
+      {/* Status Bar. When it is crowded only the runner and project names give
+          way — cut short, with the whole name in a tooltip. */}
+      <div className="flex items-center gap-4 px-4 py-2 bg-card border-b border-border [&>*]:shrink-0">
+        {navigation}
+
         {/* Title */}
         <div className="flex items-center gap-2 pr-3 border-r border-border">
           <div
@@ -174,12 +173,13 @@ const StatusIndicator: React.FC<StatusIndicatorProps> = ({
 
         {/* Runner Name */}
         {runnerName && (
-          <div className="flex items-center gap-2 pr-3 border-r border-border">
-            <Tag className="w-4 h-4 text-primary" />
+          <div className="flex items-center gap-2 pr-3 border-r border-border min-w-16 shrink!">
+            <Tag className="w-4 h-4 shrink-0 text-primary" />
             <span
+              title={runnerName}
               data-content-role="label"
               data-content-label="runner name"
-              className="text-sm font-medium text-foreground"
+              className="truncate text-sm font-medium text-foreground"
             >
               {runnerName}
             </span>
@@ -188,12 +188,13 @@ const StatusIndicator: React.FC<StatusIndicatorProps> = ({
 
         {/* Selected Project */}
         {projectName && (
-          <div className="flex items-center gap-2 pr-3 border-r border-border">
-            <FolderKanban className={`w-4 h-4 ${getAccentColors("blue").text}`} />
+          <div className="flex items-center gap-2 pr-3 border-r border-border min-w-16 shrink!">
+            <FolderKanban className={`w-4 h-4 shrink-0 ${getAccentColors("blue").text}`} />
             <span
               data-content-role="label"
               data-content-label="project name"
-              className="text-sm font-medium text-foreground"
+              title={projectName}
+              className="truncate text-sm font-medium text-foreground"
             >
               {projectName}
             </span>

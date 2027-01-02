@@ -198,6 +198,7 @@ async function mount(
       sessionStates: {},
       staleTabs: new Set<string>(),
       transcriptSessions: transcripts,
+      transcriptsLoaded: true,
       sessionsLoading: false,
       desktopNotify: false,
       onRefreshSessions: () => {},

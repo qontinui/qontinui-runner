@@ -1,1 +1,1 @@
-export { Sidebar, useSidebarState, type SidebarProps } from "./Sidebar";
+export { NavigationSwitch, type NavigationSwitchProps } from "./NavigationSwitch";

@@ -133,6 +133,8 @@ export const GLOBAL_CHORDS = {
    * both registries, and the same `e.key` on every keyboard layout.
    */
   sessionSearch: { key: " ", shift: true, meta: false },
+  /** Open Settings, and from Settings go back (`app/useSettingsChord`) — Cmd/Ctrl+, no Shift. */
+  openSettings: { key: ",", shift: false, meta: true },
 } as const satisfies Record<string, GlobalChord>;
 
 /**

@@ -789,9 +789,6 @@
   .z-sticky {
     z-index: 20;
   }
-  .z-sidebar {
-    z-index: 30;
-  }
   .z-popover {
     z-index: 40;
   }

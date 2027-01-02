@@ -6,6 +6,7 @@ import { instanceStorage } from "@/lib/instance-storage";
 import { getPageBindings, subscribePageBindings } from "@/lib/pageBindings";
 import { getPerfCaps, getPerfCapsLoadState, loadPerfCaps } from "@/lib/perfCaps";
 import { DEFAULT_PAGE_NAME, nextAutoPageName, renameRefusal, uniquePageName } from "./pageNaming";
+import { readPinnedPageId } from "@/lib/pinnedPage";
 import { MAIN_WINDOW_LABEL, readWindowLabel } from "@/lib/windowLabel";
 import {
   broadcastRosterSaved,
@@ -75,21 +76,6 @@ export interface TerminalPageConfig {
 export const PAGES_STORAGE_KEY = "qontinui-terminal-pages";
 const STORAGE_KEY = PAGES_STORAGE_KEY;
 const ACTIVE_PAGE_KEY = "qontinui-terminal-active-page";
-
-/**
- * A page-pinned pop-out window carries `?page=<id>` (set by the pop-out-page
- * boot hint in `terminal_windows.rs`). Such a window shows ONLY that one page,
- * fixes it as active, and never mutates the shared page list / active-page key —
- * it is a read-only detached view of one page. Returns null in the main window.
- */
-export function readPinnedPageId(): string | null {
-  try {
-    const v = new URLSearchParams(window.location.search).get("page");
-    return v && v.trim() ? v : null;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * The persisted page list, with the implicit "default" page injected when

@@ -5,11 +5,12 @@ import { createLogger } from "@/lib/logger";
 import {
   TAB_LIST,
   ACTIVE_TAB_STORAGE_KEY,
-  DEFAULT_TAB_ID,
   isValidTabId,
   type MainTabId,
 } from "@/components/app/tab-types";
+import { readActiveTab } from "@/components/app/active-tab";
 import { instanceStorage } from "@/lib/instance-storage";
+import { readPinnedPageId } from "@/lib/pinnedPage";
 import {
   getGlobalStubRegistry,
   installStubFetchInterceptor,
@@ -820,7 +821,7 @@ export function usePageEvents(context: Pick<UIBridgeEventContext, "bridgeRef" | 
 
         case "tabs_list": {
           try {
-            const activeTab = instanceStorage.getItem(ACTIVE_TAB_STORAGE_KEY) ?? DEFAULT_TAB_ID;
+            const activeTab = readActiveTab();
             await sendResponse({
               requestId,
               type,
@@ -830,7 +831,7 @@ export function usePageEvents(context: Pick<UIBridgeEventContext, "bridgeRef" | 
                 // Each entry keeps the existing {id, label} shape and adds
                 // `canonical` (short alias matching the snapshot's
                 // availableTabs entries) plus `section` so agents can
-                // filter / group the 90+ tab catalog (sidebar nav vs.
+                // filter / group the 90+ tab catalog (top-level nav vs.
                 // run-detail vs. settings sub-tabs, etc.).
                 tabs: TAB_LIST.map((entry) => ({
                   id: entry.id,
@@ -886,10 +887,21 @@ export function usePageEvents(context: Pick<UIBridgeEventContext, "bridgeRef" | 
               });
               return true;
             }
-            const previousTab = instanceStorage.getItem(ACTIVE_TAB_STORAGE_KEY) ?? DEFAULT_TAB_ID;
+            const previousTab = readActiveTab();
+            if (readPinnedPageId() !== null && tabId !== "terminal") {
+              await sendResponse({
+                requestId,
+                type,
+                success: false,
+                error: "this window is bound to a terminal page and shows nothing else",
+                data: { error: "window_bound_to_page", activeTab: previousTab },
+                timestamp: Date.now(),
+              });
+              return true;
+            }
             // Fire the same event the runner's `useAppNavigation` hook already
             // listens for. This is the exact code path a user click traverses
-            // (via the sidebar's `setActiveTab(tab)` -> `ui-bridge-set-tab`),
+            // (via the navigation switch's `setActiveTab(tab)`),
             // so lazy-mounts, `url-state-sync`, the `activeTab`-keyed effects
             // in `useAppNavigation`, etc. all fire as usual.
             window.dispatchEvent(
@@ -900,7 +912,9 @@ export function usePageEvents(context: Pick<UIBridgeEventContext, "bridgeRef" | 
             // Persist immediately so that `tabs_list` polled right after sees
             // the new value (the React effect in `useAppNavigation` would also
             // persist on the next render, but agents may read back before that).
-            instanceStorage.setItem(ACTIVE_TAB_STORAGE_KEY, tabId);
+            if (readPinnedPageId() === null) {
+              instanceStorage.setItem(ACTIVE_TAB_STORAGE_KEY, tabId);
+            }
             await sendResponse({
               requestId,
               type,
@@ -1148,7 +1162,7 @@ export function usePageEvents(context: Pick<UIBridgeEventContext, "bridgeRef" | 
           // a static `primaryActions` list — we just supply the dynamic
           // pieces here (current tab, tab list, components, intents).
           try {
-            const activeTab = instanceStorage.getItem(ACTIVE_TAB_STORAGE_KEY) ?? DEFAULT_TAB_ID;
+            const activeTab = readActiveTab();
 
             const tabs = TAB_LIST.map((entry) => ({
               id: entry.id,

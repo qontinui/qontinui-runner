@@ -26,7 +26,6 @@ export {
 
 // Layout
 export {
-  SIDEBAR,
   CONTENT,
   Z_INDEX,
   ELEVATION,

@@ -9,7 +9,7 @@ interface ProductModeContextValue {
   /**
    * The EFFECTIVE mode. Pinned to "ai" whenever the "visual" feature
    * disclosure is off, so a persisted `"visual"` from an earlier session can
-   * never resurrect the visual sidebar for a user who has since hidden it.
+   * never resurrect the visual pages for a user who has since hidden it.
    */
   mode: ProductMode;
   setMode: (mode: ProductMode) => void;
@@ -17,7 +17,7 @@ interface ProductModeContextValue {
    * Whether the AI Dev / Visual switcher should be offered at all. False
    * until the user enables "Show visual GUI automation" in Settings → General
    * — visual automation is an optional paradigm, so its entry point is itself
-   * disclosure-gated rather than permanently occupying the sidebar header.
+   * disclosure-gated rather than permanently occupying the navigation.
    */
   canSwitchMode: boolean;
 }
@@ -27,7 +27,7 @@ interface ProductModeContextValue {
  *
  * Pure and exported so the pin can be tested without mounting a provider: the
  * whole point of deriving rather than storing is that a persisted `"visual"`
- * from an earlier session cannot resurrect the visual sidebar for a user who
+ * from an earlier session cannot resurrect the visual pages for a user who
  * has since hidden it — and that the preference is REMEMBERED, so re-enabling
  * the disclosure restores their last mode instead of resetting them to AI Dev.
  */
@@ -66,10 +66,7 @@ export function ProductModeProvider({ children }: { children: React.ReactNode })
 
   const mode = effectiveProductMode(storedMode, canSwitchMode);
 
-  const value = useMemo(
-    () => ({ mode, setMode, canSwitchMode }),
-    [mode, setMode, canSwitchMode],
-  );
+  const value = useMemo(() => ({ mode, setMode, canSwitchMode }), [mode, setMode, canSwitchMode]);
 
   return <ProductModeContext.Provider value={value}>{children}</ProductModeContext.Provider>;
 }

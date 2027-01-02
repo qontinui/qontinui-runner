@@ -43,7 +43,7 @@ export function ResourceGuardGrantBanner() {
   if (grants.length === 0) return null;
 
   return (
-    <div className="fixed top-3 left-1/2 -translate-x-1/2 z-40 flex flex-col gap-2">
+    <div className="fixed top-14 left-1/2 -translate-x-1/2 z-40 flex flex-col gap-2">
       {grants.map((grant) => (
         // The visible row is not a live region: its countdown changes every
         // second, and a polite region would read it aloud every second. The

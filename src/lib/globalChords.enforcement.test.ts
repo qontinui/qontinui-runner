@@ -383,7 +383,6 @@ const KEY_FIELD_ROSTER: readonly string[] = [
   "components/meta-optimizer/RegressionAlertBanner.tsx",
   "components/meta-optimizer/RobustnessTab.tsx",
   "components/meta-optimizer/SpanEventsTab.tsx",
-  "components/navigation/Sidebar.tsx",
   "components/observations/ObservationBrowser.tsx",
   "components/orchestration-loop/OrchestrationLoopPanel.tsx",
   "components/pipeline-events/PipelineEventsTimeline.tsx",
@@ -719,7 +718,6 @@ const KNOWN_SHARED_CHORDS: Record<string, string> = {
 const KNOWN_SWITCH_KEY_REGISTRIES: string[] = [
   "components/PromptSnippetSelector.tsx",
   "components/active-dashboard/ActiveRunsBar.tsx",
-  "components/navigation/Sidebar.tsx",
   // The Session Manager list's bare keys (↑/↓/Enter/Space/Escape); its one
   // modified key, Ctrl/Cmd+A, returns before the switch and is in KNOWN_KEY_CLAIMS.
   "components/terminal/sessionSelection.ts",
@@ -2772,12 +2770,14 @@ describe("hand-rolled chord claims", () => {
       ]),
     ).toEqual([]);
     // And the live files this describes are in the tree right now — the two
-    // above plus `terminal/sessionSearchPaletteStore.ts`, whose
-    // Ctrl+Shift+Space listener routes through `GLOBAL_CHORDS.sessionSearch`.
+    // above, `terminal/sessionSearchPaletteStore.ts`, whose Ctrl+Shift+Space
+    // listener routes through `GLOBAL_CHORDS.sessionSearch`, and
+    // `app/useSettingsChord.ts`, whose Ctrl+, goes through
+    // `GLOBAL_CHORDS.openSettings`.
     const ungraded = LISTENER_GRADES.filter((g) => g.globalListener && g.scan === null).map(
       (g) => g.rel,
     );
-    expect(ungraded.length, "the ungraded-listener case must be LIVE, not hypothetical").toBe(3);
+    expect(ungraded.length, "the ungraded-listener case must be LIVE, not hypothetical").toBe(4);
   });
 
   it("reaches a claimant registered through `onkeydown` — the D9 prefilter", () => {

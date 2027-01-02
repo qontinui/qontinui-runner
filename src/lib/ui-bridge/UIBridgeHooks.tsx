@@ -28,7 +28,6 @@ import { useVisionCacheInvalidation } from "../../hooks/useVisionCacheInvalidati
 // ---------------------------------------------------------------------------
 export interface UIBridgeHooksProps {
   activeTab: string;
-  sidebarCollapsed: boolean;
   isActionModalOpen: boolean;
   isImageModalOpen: boolean;
   showLogSourcePicker: boolean;
@@ -113,7 +112,6 @@ const ANY_SECTION = [
 
 export function UIBridgeHooks({
   activeTab,
-  sidebarCollapsed,
   isActionModalOpen,
   isImageModalOpen,
   showLogSourcePicker,
@@ -152,28 +150,6 @@ export function UIBridgeHooks({
   // -------------------------------------------------------------------------
   // 1. UI States
   // -------------------------------------------------------------------------
-
-  // Sidebar collapsed / expanded
-  useUIState({
-    id: "sidebar-collapsed",
-    name: "Sidebar Collapsed",
-    activeWhen: () => sidebarCollapsed,
-    group: "sidebar",
-    metadata: { persistent: true },
-  });
-
-  useUIState({
-    id: "sidebar-expanded",
-    name: "Sidebar Expanded",
-    activeWhen: () => !sidebarCollapsed,
-    group: "sidebar",
-  });
-
-  useUIStateGroup({
-    id: "sidebar",
-    name: "Sidebar Visibility",
-    states: ["sidebar-collapsed", "sidebar-expanded"],
-  });
 
   // Action detail modal (blocking)
   useUIState({
@@ -485,14 +461,6 @@ export function UIBridgeHooks({
     fromStates: ["log-source-picker-modal"],
     activateStates: [],
     exitStates: ["log-source-picker-modal"],
-  });
-
-  useUITransition({
-    id: "toggle-sidebar",
-    name: "Toggle Sidebar",
-    fromStates: ["sidebar-collapsed", "sidebar-expanded"],
-    activateStates: [],
-    exitStates: [],
   });
 
   useUITransition({
@@ -837,6 +805,12 @@ export function UIBridgeHooks({
         category: "Palettes",
       },
       {
+        combo: "Ctrl+,",
+        description: "Open Settings; from Settings, go back to the page it was opened from",
+        scope: "global",
+        category: "Navigation",
+      },
+      {
         combo: "Ctrl+Shift+I",
         description: "Toggle zone timeline",
         scope: "terminal",
@@ -1000,38 +974,6 @@ export function UIBridgeHooks({
         combo: "1-9",
         description: "Quick select run by position",
         scope: "active-runs",
-        category: "Navigation",
-      },
-
-      // ---- Sidebar navigation shortcuts ----
-      {
-        combo: "ArrowDown",
-        description: "Navigate to next sidebar item",
-        scope: "sidebar",
-        category: "Navigation",
-      },
-      {
-        combo: "ArrowUp",
-        description: "Navigate to previous sidebar item",
-        scope: "sidebar",
-        category: "Navigation",
-      },
-      {
-        combo: "ArrowRight",
-        description: "Expand sidebar item or open flyout",
-        scope: "sidebar",
-        category: "Navigation",
-      },
-      {
-        combo: "ArrowLeft",
-        description: "Collapse sidebar item or close flyout",
-        scope: "sidebar",
-        category: "Navigation",
-      },
-      {
-        combo: "Enter",
-        description: "Activate selected sidebar item",
-        scope: "sidebar",
         category: "Navigation",
       },
 

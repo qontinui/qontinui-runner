@@ -143,6 +143,7 @@ function params(
     staleTabs,
     visibleTabIds: new Set<string>(),
     transcriptSessions,
+    transcriptsLoaded: true,
     sessionsLoading: false,
     desktopNotify: false,
     onRefreshSessions: () => {},

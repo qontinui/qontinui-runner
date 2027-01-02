@@ -63,6 +63,8 @@ export interface TranscriptMessage {
 
 export interface UseTranscriptSessionsResult {
   sessions: TranscriptSession[];
+  /** A listing has succeeded, so an empty `sessions` means there are none. */
+  loaded: boolean;
   loading: boolean;
   error: string | null;
   refresh: () => void;
@@ -71,6 +73,7 @@ export interface UseTranscriptSessionsResult {
 
 export function useTranscriptSessions(): UseTranscriptSessionsResult {
   const [sessions, setSessions] = useState<TranscriptSession[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const didLoad = useRef(false);
@@ -82,6 +85,7 @@ export function useTranscriptSessions(): UseTranscriptSessionsResult {
       const result = await invoke<CommandResponse>("transcript_list_sessions");
       if (result.success && result.data) {
         setSessions(result.data as TranscriptSession[]);
+        setLoaded(true);
       } else {
         setError(result.message || "Failed to load sessions");
       }
@@ -171,6 +175,7 @@ export function useTranscriptSessions(): UseTranscriptSessionsResult {
 
   return {
     sessions,
+    loaded,
     loading,
     error,
     refresh: fetchSessions,

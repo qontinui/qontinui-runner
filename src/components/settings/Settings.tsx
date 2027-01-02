@@ -126,7 +126,7 @@ export function Settings({ defaultTab, onLog, onDebugModeChange }: SettingsProps
   }, [activeTab]);
 
   // Sub-nav buttons: the disclosure-visible set UNION the active tab. The rule
-  // lives in `settings-tabs.ts` so the sidebar's Settings flyout applies the
+  // lives in `settings-tabs.ts` so the landing decision applies the
   // identical one — see `settingsTabsFor`.
   const supervisorObserved = useSupervisorObserved();
   const subNavTabs = useMemo(
@@ -325,7 +325,7 @@ export function Settings({ defaultTab, onLog, onDebugModeChange }: SettingsProps
         Sub-tab navigation. Without this bar the Settings page renders only
         the currently active sub-panel and gives the user no way to switch
         between Account / AI / Storage / etc. from inside the Settings tab —
-        they had to use the sidebar one row per sub-tab. The bar lets a single
+        they had to use the navigation, one row per sub-tab. The bar lets a single
         `settings`-tab activation see and reach every subsection.
 
         Clicking a button calls our wrapping `setActiveTab` which both flips

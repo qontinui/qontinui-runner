@@ -60,11 +60,7 @@ export function StolenBanner() {
   if (notices.length === 0) return null;
 
   return (
-    <div
-      role="region"
-      aria-label="Stolen claim notifications"
-      style={containerStyle}
-    >
+    <div role="region" aria-label="Stolen claim notifications" style={containerStyle}>
       {notices.map((n) => (
         <div key={n.id} role="status" aria-live="polite" style={bannerStyle}>
           <div style={{ flex: 1 }}>
@@ -81,15 +77,13 @@ export function StolenBanner() {
                   was revoked
                   {n.currentHolder ? (
                     <>
-                      {" "}by machine{" "}
-                      <code style={codeStyle}>{n.currentHolder.slice(0, 8)}</code>
+                      {" "}
+                      by machine <code style={codeStyle}>{n.currentHolder.slice(0, 8)}</code>
                     </>
                   ) : null}
                 </>
               )}
-              . Agent{" "}
-              <code style={codeStyle}>{n.agentId.slice(0, 8)}</code>
-              {" "}has been notified.
+              . Agent <code style={codeStyle}>{n.agentId.slice(0, 8)}</code> has been notified.
             </p>
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -129,7 +123,7 @@ export function StolenBanner() {
 
 const containerStyle: React.CSSProperties = {
   position: "fixed",
-  top: 16,
+  top: 56, // under the status bar
   right: 16,
   zIndex: 9998,
   display: "flex",

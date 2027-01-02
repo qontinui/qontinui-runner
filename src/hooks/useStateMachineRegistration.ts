@@ -5,7 +5,7 @@
  * creates an AutomationEngine (from ui-bridge-auto), and registers it on
  * `window.__UI_BRIDGE__.stateMachine`.
  *
- * The engine provides physical UI interaction (clicking sidebar items, etc.),
+ * The engine provides physical UI interaction (clicking buttons, etc.),
  * event-driven state detection, pathfinding, and self-healing — all backed by
  * the UI Bridge SDK's live element registry.
  */
@@ -36,6 +36,7 @@ import { loadDiscoveredSpecs } from "@/lib/ui-bridge/use-discovered-specs";
 import { compileStateMachineFromSpecs } from "@/lib/compile-state-machine";
 import { persistCompiledStateMachine } from "@/lib/persist-compiled-state-machine";
 import { persistQuarantinedCompilation } from "@/lib/persist-quarantined-compilation";
+import { resolveExternalTabId } from "@/components/app/tab-types";
 import { PAGE_TO_TAB } from "@/components/app/useAppNavigation";
 import type { SpecConfig } from "@/lib/spec-prompt-builder";
 
@@ -156,10 +157,7 @@ interface StateMachineAPI {
   navigateTo: (id: string) => Promise<unknown>;
 }
 
-function buildEngineAdapter(
-  engine: AutomationEngine,
-  domExecutor?: DefaultDOMExecutor,
-): StateMachineAPI {
+function buildEngineAdapter(engine: AutomationEngine): StateMachineAPI {
   const allDefs = () => engine.stateMachine.getAllStateDefinitions();
   const allTransitions = () => engine.stateMachine.getTransitionDefinitions();
 
@@ -251,60 +249,25 @@ function buildEngineAdapter(
     },
 
     navigateTo: async (targetStateId) => {
-      let resolved = resolveStateId(targetStateId);
+      const resolved = resolveStateId(targetStateId);
 
-      // page-* alias: execute the sidebar navigation transition's DOM actions
-      // directly (click the sidebar nav item) to navigate to the page.
+      // page-* alias: switch tabs through the app's own navigation. The
+      // navigation switch keeps only Terminal and Settings on screen — the rest
+      // are behind its More menu — so there is no nav item to click for most.
       if (!resolved && targetStateId.startsWith("page-")) {
         const slug = targetStateId.slice(5); // e.g. "error-monitor"
-        const transitionId = `sidebar-to-${slug}`;
-        const transitions = allTransitions();
-        const sidebarT = transitions.find((t) => t.id === transitionId);
-        if (sidebarT && domExecutor) {
-          if (sidebarT.actions.length === 0) {
-            throw new Error(`Sidebar transition "${transitionId}" has no actions`);
-          }
-          // Execute each action in the transition (typically a single sidebar click)
-          for (const action of sidebarT.actions) {
-            const found = domExecutor.findElement(action.target);
-            if (!found) {
-              throw new Error(`Element not found for sidebar transition "${transitionId}"`);
-            }
-            await domExecutor.executeAction(found.id, action.action, action.params);
-            if (action.waitAfter?.timeout) {
-              const ms = Math.min(action.waitAfter.timeout, 5000);
-              await new Promise((r) => setTimeout(r, ms));
-            }
-          }
-          // Update state machine state
-          const next = new Set(engine.getActiveStates());
-          for (const s of sidebarT.exitStates) next.delete(s);
-          for (const s of sidebarT.activateStates) next.add(s);
-          engine.stateMachine.setActiveStates(next);
+        const navigateHandler = (
+          getUIBridgeGlobal() as { navigateHandler?: (url: string) => void } | undefined
+        )?.navigateHandler;
+        if (navigateHandler && (PAGE_TO_TAB[slug] || resolveExternalTabId(slug))) {
+          navigateHandler(slug);
           return {
             navigatedTo: targetStateId,
-            path: [transitionId],
+            path: [],
             totalCost: 1,
             activeStates: Array.from(engine.getActiveStates()),
-            strategy: "sidebar-shortcut",
+            strategy: "tab-navigation",
           };
-        }
-
-        // Fallback: sidebar transition not compiled — click the nav item directly
-        // by searching for a [data-nav-item="<slug>"] element in the DOM.
-        if (domExecutor) {
-          const navElement = domExecutor.findElement({ attributes: { "data-nav-item": slug } });
-          if (navElement) {
-            await domExecutor.executeAction(navElement.id, "click");
-            await new Promise((r) => setTimeout(r, 2000));
-            return {
-              navigatedTo: targetStateId,
-              path: [],
-              totalCost: 1,
-              activeStates: Array.from(engine.getActiveStates()),
-              strategy: "sidebar-direct-click",
-            };
-          }
         }
       }
 
@@ -401,7 +364,7 @@ function createAndRegisterEngine(
 
   const bridge = getUIBridgeGlobal();
   if (bridge) {
-    bridge.stateMachine = buildEngineAdapter(engine, executor);
+    bridge.stateMachine = buildEngineAdapter(engine);
     // Expose a simple JSON loading function on the bridge for easy testing.
     // Usage: window.__UI_BRIDGE__.loadStateMachine(jsonString)
     bridge.loadStateMachine = (json: string) => {

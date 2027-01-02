@@ -4,13 +4,9 @@ import { useRouteAwareness } from "@qontinui/ui-bridge";
 import { useApiReady, useRenderPerformance } from "@/hooks";
 import { getApiPort } from "@/lib/runner-api";
 import { instanceStorage } from "@/lib/instance-storage";
+import { readPinnedPageId } from "@/lib/pinnedPage";
 import type { MainTabId } from "./tab-types";
-import {
-  ACTIVE_TAB_STORAGE_KEY,
-  resolveExternalTabId,
-  setActiveTabAndPersist,
-  SIDEBAR_COLLAPSED_KEY,
-} from "./tab-types";
+import { ACTIVE_TAB_STORAGE_KEY, resolveExternalTabId, setActiveTabAndPersist } from "./tab-types";
 import { resolveLandingTab } from "./landing-tab";
 import { useFeatureDisclosure } from "@/contexts/FeatureDisclosureContext";
 import { useProductMode } from "@/contexts/ProductModeContext";
@@ -103,10 +99,14 @@ export interface ErrorMonitorScope {
 interface UseAppNavigationReturn {
   activeTab: MainTabId;
   setActiveTab: (tab: MainTabId) => void;
-  sidebarCollapsed: boolean;
-  handleSidebarCollapsedChange: (value: boolean) => void;
-  terminalSessionCount: number;
-  setTerminalSessionCount: (count: number) => void;
+  /**
+   * This window is bound to one terminal page: it always shows the Terminal, so
+   * it has no navigation, and nothing changes or stores its tab.
+   */
+  isPagePinned: boolean;
+  /** Sessions that need the operator, as the Terminal page reports them; `null` = unknown. */
+  needsOperatorCount: number | null;
+  setNeedsOperatorCount: (count: number | null) => void;
   staleTaskMessage: string | null;
   setStaleTaskMessage: (msg: string | null) => void;
   errorMonitorScope: ErrorMonitorScope;
@@ -121,8 +121,8 @@ export function useAppNavigation(): UseAppNavigationReturn {
 
   const { isEnabled } = useFeatureDisclosure();
   // The EFFECTIVE mode (already pinned to "ai" while the visual disclosure is
-  // off). The landing decision must model the sidebar that will actually
-  // render, so it takes the same value `Sidebar` filters with.
+  // off). The landing decision must model the navigation that will
+  // actually render, so it takes the same value `NavigationSwitch` filters with.
   const { mode: productMode } = useProductMode();
 
   /**
@@ -144,8 +144,11 @@ export function useAppNavigation(): UseAppNavigationReturn {
     }
   });
 
+  /** See {@link UseAppNavigationReturn.isPagePinned}. Fixed for the window's life. */
+  const [isPagePinned] = useState(() => readPinnedPageId() !== null);
+
   const [activeTab, setActiveTab] = useState<MainTabId>(() => {
-    if (isTerminalPopout) return "terminal";
+    if (isTerminalPopout || isPagePinned) return "terminal";
     const stored = instanceStorage.getItem(ACTIVE_TAB_STORAGE_KEY);
     // Not `migrateTabId`: a persisted tab that still EXISTS but is currently
     // behind a feature disclosure is not somewhere to open on. See
@@ -171,7 +174,7 @@ export function useAppNavigation(): UseAppNavigationReturn {
   const hasNavigatedRef = useRef(false);
 
   /**
-   * The ONE setter every deliberate navigation goes through — the sidebar, the
+   * The ONE setter every deliberate navigation goes through — the switch, the
    * UI Bridge listeners, the Tauri events, and `TabContent`'s own
    * `setActiveTab` prop (this is what the hook returns). Wrapping the setter
    * rather than calling a `markNavigated()` at each of the ten call sites means
@@ -179,22 +182,50 @@ export function useAppNavigation(): UseAppNavigationReturn {
    * clobberable by the reconciliation above.
    */
   const activeTabRef = useRef(activeTab);
-  const setActiveTabTracked = useCallback((tab: MainTabId) => {
-    // A set to the tab we are ALREADY on is not a navigation. `Settings.tsx`
-    // mirrors its `defaultTab` prop back through `ui-bridge-set-tab` on mount,
-    // which lands here — so without this guard, merely RENDERING a settings
-    // panel arms the ref and tells the reconciliation below that the user has
-    // navigated. On a temp runner that means it never adopts its own
-    // port-namespaced tab. The ref must mean "the user navigated", not
-    // "something dispatched a tab event".
-    if (tab === activeTabRef.current) {
+  const setActiveTabTracked = useCallback(
+    (tab: MainTabId) => {
+      if (isPagePinned) {
+        if (tab === "terminal") return;
+        // A window bound to a terminal page has no way back from another page.
+        console.warn(
+          `[useAppNavigation] ignoring tab change to "${tab}": this window is bound to a terminal page`,
+        );
+        return;
+      }
+      // A set to the tab we are ALREADY on is not a navigation. `Settings.tsx`
+      // mirrors its `defaultTab` prop back through `ui-bridge-set-tab` on mount,
+      // which lands here — so without this guard, merely RENDERING a settings
+      // panel arms the ref and tells the reconciliation below that the user has
+      // navigated. On a temp runner that means it never adopts its own
+      // port-namespaced tab. The ref must mean "the user navigated", not
+      // "something dispatched a tab event".
+      if (tab === activeTabRef.current) {
+        setActiveTab(tab);
+        return;
+      }
+      activeTabRef.current = tab;
+      hasNavigatedRef.current = true;
       setActiveTab(tab);
-      return;
-    }
-    activeTabRef.current = tab;
-    hasNavigatedRef.current = true;
-    setActiveTab(tab);
-  }, []);
+    },
+    [isPagePinned],
+  );
+
+  /**
+   * Navigate on behalf of an event: set the tab and store it in one step.
+   * Returns whether the window navigated — a page-bound one does not, and the
+   * tab it would have stored belongs to the main window.
+   */
+  const navigateAndPersist = useCallback(
+    (tab: MainTabId): boolean => {
+      if (isPagePinned) {
+        setActiveTabTracked(tab);
+        return false;
+      }
+      setActiveTabAndPersist(setActiveTabTracked, instanceStorage, tab);
+      return true;
+    },
+    [isPagePinned, setActiveTabTracked],
+  );
 
   // Keep the mirror honest for sets that bypass the wrapper (the reconciliation
   // below, and the initial state).
@@ -214,19 +245,8 @@ export function useAppNavigation(): UseAppNavigationReturn {
     typeof useRouteAwareness
   >[0]);
 
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
-    // Honor a persisted explicit choice first. Otherwise default-collapse on
-    // narrow viewports (<1280px) so the content area gets enough horizontal
-    // room — addresses page-health `spatial_coverage` WARNING where the
-    // sidebar occupied ~23% of the left half and content shrank to 9-20%.
-    const stored = instanceStorage.getItem(SIDEBAR_COLLAPSED_KEY);
-    if (stored !== null) return stored === "true";
-    if (typeof window !== "undefined" && window.innerWidth < 1280) return true;
-    return false;
-  });
-
-  const [terminalSessionCount, setTerminalSessionCount] = useState(0);
-  const autoCollapsedRef = useRef(false);
+  // Unknown until the Terminal page has read its sessions.
+  const [needsOperatorCount, setNeedsOperatorCount] = useState<number | null>(null);
 
   const [staleTaskMessage, setStaleTaskMessage] = useState<string | null>(null);
   const [errorMonitorScope, setErrorMonitorScope] = useState<ErrorMonitorScope>({});
@@ -255,7 +275,7 @@ export function useAppNavigation(): UseAppNavigationReturn {
     if (hasReconciledApiPortRef.current) return;
     hasReconciledApiPortRef.current = true;
     // A pop-out terminal window has no business adopting the main window's tab.
-    if (isTerminalPopout) return;
+    if (isTerminalPopout || isPagePinned) return;
     // A deliberate navigation in the gap between mount and isApiReady=true wins.
     if (hasNavigatedRef.current) return;
     const stored = instanceStorage.getItem(ACTIVE_TAB_STORAGE_KEY);
@@ -266,23 +286,23 @@ export function useAppNavigation(): UseAppNavigationReturn {
       productMode,
     });
     setActiveTab(correct);
-  }, [isApiReady, isEnabled, isTerminalPopout, productMode]);
+  }, [isApiReady, isEnabled, isPagePinned, isTerminalPopout, productMode]);
 
   useEffect(() => {
     registerNavigate((page: string) => {
       const tabId = PAGE_TO_TAB[page];
       if (tabId) {
-        setActiveTabAndPersist(setActiveTabTracked, instanceStorage, tabId);
+        navigateAndPersist(tabId);
       }
     });
-  }, [registerNavigate, setActiveTabTracked]);
+  }, [registerNavigate, navigateAndPersist]);
 
   useEffect(() => {
     const handler = (e: WindowEventMap["ui-bridge-navigate"]) => {
       const { page } = e.detail;
       const tabId = PAGE_TO_TAB[page];
       if (tabId) {
-        setActiveTabAndPersist(setActiveTabTracked, instanceStorage, tabId);
+        navigateAndPersist(tabId);
       }
     };
     // Direct tab setter (bypasses PAGE_TO_TAB for navigate_tab endpoint).
@@ -298,7 +318,7 @@ export function useAppNavigation(): UseAppNavigationReturn {
         );
         return;
       }
-      setActiveTabAndPersist(setActiveTabTracked, instanceStorage, tabId);
+      navigateAndPersist(tabId);
     };
     window.addEventListener("ui-bridge-navigate", handler);
     window.addEventListener("ui-bridge-set-tab", directHandler as EventListener);
@@ -306,7 +326,7 @@ export function useAppNavigation(): UseAppNavigationReturn {
       window.removeEventListener("ui-bridge-navigate", handler);
       window.removeEventListener("ui-bridge-set-tab", directHandler as EventListener);
     };
-  }, [setActiveTabTracked]);
+  }, [navigateAndPersist]);
 
   // Tauri-native listener for the `ui-bridge:activate-tab` event emitted by
   // `POST /ui-bridge/control/activate-tab/{tab_id}`. This is intentionally
@@ -333,7 +353,7 @@ export function useAppNavigation(): UseAppNavigationReturn {
           );
           return;
         }
-        setActiveTabAndPersist(setActiveTabTracked, instanceStorage, tabId);
+        navigateAndPersist(tabId);
       });
     };
 
@@ -342,7 +362,7 @@ export function useAppNavigation(): UseAppNavigationReturn {
     return () => {
       if (unlisten) unlisten();
     };
-  }, [setActiveTabTracked]);
+  }, [navigateAndPersist]);
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
@@ -357,8 +377,8 @@ export function useAppNavigation(): UseAppNavigationReturn {
         const { page } = event.payload;
         const tabId = PAGE_TO_TAB[page];
         if (tabId) {
-          setActiveTabAndPersist(setActiveTabTracked, instanceStorage, tabId);
-          if (page === "state-machine") {
+          const navigated = navigateAndPersist(tabId);
+          if (navigated && page === "state-machine") {
             setTimeout(() => window.dispatchEvent(new Event("sm-show-exploration")), 200);
           }
         } else {
@@ -374,28 +394,27 @@ export function useAppNavigation(): UseAppNavigationReturn {
         unlisten();
       }
     };
-  }, [setActiveTabTracked]);
+  }, [navigateAndPersist]);
 
   useEffect(() => {
     const handleNavigateToErrorMonitor = (
       e: CustomEvent<{ taskRunId?: string; taskRunName?: string }>,
     ) => {
       const { taskRunId, taskRunName } = e.detail ?? {};
-      setErrorMonitorScope({ taskRunId, taskRunName });
-      setActiveTabAndPersist(setActiveTabTracked, instanceStorage, "error-monitor");
+      if (navigateAndPersist("error-monitor")) setErrorMonitorScope({ taskRunId, taskRunName });
     };
     window.addEventListener("navigate-to-error-monitor", handleNavigateToErrorMonitor);
     return () =>
       window.removeEventListener("navigate-to-error-monitor", handleNavigateToErrorMonitor);
-  }, [setActiveTabTracked]);
+  }, [navigateAndPersist]);
 
   useEffect(() => {
     const handleNavigateToActive = () => {
-      setActiveTabAndPersist(setActiveTabTracked, instanceStorage, "active");
+      navigateAndPersist("active");
     };
     window.addEventListener("navigate-to-active", handleNavigateToActive);
     return () => window.removeEventListener("navigate-to-active", handleNavigateToActive);
-  }, [setActiveTabTracked]);
+  }, [navigateAndPersist]);
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
@@ -419,60 +438,16 @@ export function useAppNavigation(): UseAppNavigationReturn {
     };
   }, []);
 
-  const handleSidebarCollapsedChange = useCallback((value: boolean) => {
-    autoCollapsedRef.current = false;
-    setSidebarCollapsed(value);
-    instanceStorage.setItem(SIDEBAR_COLLAPSED_KEY, JSON.stringify(value));
-  }, []);
-
-  useEffect(() => {
-    const shouldAutoCollapse = activeTab === "terminal" && terminalSessionCount > 1;
-
-    if (shouldAutoCollapse && !sidebarCollapsed) {
-      autoCollapsedRef.current = true;
-      // eslint-disable-next-line react-hooks/set-state-in-effect -- auto-collapse sidebar for terminal multi-session
-      setSidebarCollapsed(true);
-    } else if (!shouldAutoCollapse && autoCollapsedRef.current) {
-      autoCollapsedRef.current = false;
-      setSidebarCollapsed(false);
-    }
-  }, [activeTab, terminalSessionCount, sidebarCollapsed]);
-
-  // Viewport-driven auto-collapse: when the window narrows below 1280px,
-  // collapse the sidebar so the content area gets the horizontal room it
-  // needs (page-health `spatial_coverage` improvement). When the window
-  // widens past the threshold, re-expand IF the previous collapse was
-  // automatic (autoCollapsedRef set) so we don't undo an explicit operator
-  // toggle.
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const NARROW_BREAKPOINT_PX = 1280;
-    const onResize = () => {
-      const narrow = window.innerWidth < NARROW_BREAKPOINT_PX;
-      setSidebarCollapsed((current) => {
-        if (narrow && !current) {
-          autoCollapsedRef.current = true;
-          return true;
-        }
-        if (!narrow && current && autoCollapsedRef.current) {
-          autoCollapsedRef.current = false;
-          return false;
-        }
-        return current;
-      });
-    };
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
-
   // Backstop persistence: every event-handler that calls `setActiveTab`
   // already persists synchronously via `setActiveTabAndPersist`, but this
   // useEffect catches any caller we missed (and also runs once on mount to
   // seed storage with the initial state) so storage and React state never
-  // permanently diverge.
+  // permanently diverge. A page-bound window stores nothing: the stored tab is
+  // the main window's.
   useEffect(() => {
+    if (isPagePinned) return;
     instanceStorage.setItem(ACTIVE_TAB_STORAGE_KEY, activeTab);
-  }, [activeTab]);
+  }, [activeTab, isPagePinned]);
 
   // Register navigateHandler on __UI_BRIDGE__ so that pageNavigate commands
   // (soft-navigation path) and the NL executor can navigate the runner via
@@ -489,7 +464,7 @@ export function useAppNavigation(): UseAppNavigationReturn {
         const path = raw.split(/[?#]/)[0];
         const tabId = PAGE_TO_TAB[path];
         if (tabId) {
-          setActiveTabAndPersist(setActiveTabTracked, instanceStorage, tabId);
+          navigateAndPersist(tabId);
           return;
         }
         // Fall back: the path may itself be a tab id (or a legacy alias for
@@ -501,7 +476,7 @@ export function useAppNavigation(): UseAppNavigationReturn {
           console.warn(`[useAppNavigation] navigateHandler: no tab for path "${url}" — ignoring`);
           return;
         }
-        setActiveTabAndPersist(setActiveTabTracked, instanceStorage, direct);
+        navigateAndPersist(direct);
       };
     }
     return () => {
@@ -512,15 +487,14 @@ export function useAppNavigation(): UseAppNavigationReturn {
         delete g2.navigateHandler;
       }
     };
-  }, [setActiveTabTracked]);
+  }, [navigateAndPersist]);
 
   return {
     activeTab,
     setActiveTab: setActiveTabTracked,
-    sidebarCollapsed,
-    handleSidebarCollapsedChange,
-    terminalSessionCount,
-    setTerminalSessionCount,
+    isPagePinned,
+    needsOperatorCount,
+    setNeedsOperatorCount,
     staleTaskMessage,
     setStaleTaskMessage,
     errorMonitorScope,

@@ -81,7 +81,7 @@ import { resolveAuthGate } from "./lib/authGate";
 import { setAuthOverlay, useAuthOverlay } from "./lib/authOverlayStore";
 import { resolveAuthGatePresentation } from "./lib/authGatePresentation";
 import { LogSourcePicker } from "./components/LogSourcePicker";
-import { Sidebar } from "./components/navigation";
+import { NavigationSwitch } from "./components/navigation";
 import { TerminalPage } from "./components/terminal";
 import { TerminalPageTabBar } from "./components/terminal/TerminalPageTabBar";
 import {
@@ -120,7 +120,10 @@ import { autoPopulateCtr, getGlobalCtr } from "@qontinui/ui-bridge/ctr";
 import { getGlobalRegistry, useUIComponent } from "@qontinui/ui-bridge";
 
 import { instanceStorage } from "@/lib/instance-storage";
-import { ACTIVE_TAB_STORAGE_KEY, DEFAULT_TAB_ID, TAB_LIST } from "@/components/app/tab-types";
+import { readActiveTab } from "@/components/app/active-tab";
+import { TAB_LIST } from "@/components/app/tab-types";
+import { useFocusReturn } from "@/components/app/useFocusReturn";
+import { useSettingsChord } from "@/components/app/useSettingsChord";
 import { toTabCanonical } from "@/hooks/ui-bridge-events/utils";
 import { acquireSingletonListener } from "@/hooks/ui-bridge-events/singleton-listener";
 import { guardedHandler } from "@/lib/ui-bridge/guardedHandler";
@@ -289,9 +292,9 @@ function AppContent() {
   const {
     activeTab,
     setActiveTab,
-    sidebarCollapsed,
-    handleSidebarCollapsedChange,
-    setTerminalSessionCount,
+    isPagePinned,
+    needsOperatorCount,
+    setNeedsOperatorCount,
     staleTaskMessage,
     setStaleTaskMessage,
     errorMonitorScope,
@@ -632,6 +635,17 @@ function AppContent() {
     return () => setAuthOverlay(null);
   }, [authOverlay]);
 
+  useSettingsChord({
+    activeTab,
+    setActiveTab,
+    enabled: !isPagePinned && !wizardOpen && presentation.mode === "none",
+  });
+
+  // The Terminal is hidden, not unmounted, behind the other pages; this hands
+  // its keyboard focus back when it is shown again.
+  const terminalSurfaceRef = useRef<HTMLDivElement | null>(null);
+  useFocusReturn(terminalSurfaceRef, activeTab === "terminal");
+
   // An open Radix modal sets document.body's pointer-events to "none" and
   // traps focus inside its own (now invisible, z<20000) content — both defeat
   // the overlay seal. Radix dismissable layers listen for Escape at the
@@ -693,7 +707,6 @@ function AppContent() {
           <RunnerPageContext activeTab={activeTab} />
           <UIBridgeHooks
             activeTab={activeTab}
-            sidebarCollapsed={sidebarCollapsed}
             isActionModalOpen={modalState.isActionModalOpen}
             isImageModalOpen={modalState.isImageModalOpen}
             showLogSourcePicker={showLogSourcePicker}
@@ -716,19 +729,22 @@ function AppContent() {
           <BindingGapAskBanner />
           <div className="h-screen w-screen bg-background grid-dots flex flex-col overflow-hidden min-w-[1200px] min-h-[700px]">
             <StatusIndicator
+              // A window bound to one terminal page has nowhere else to go.
+              navigation={
+                isPagePinned ? null : (
+                  <NavigationSwitch
+                    activeTab={activeTab}
+                    onTabChange={setActiveTab}
+                    needsOperatorCount={needsOperatorCount}
+                  />
+                )
+              }
               pythonStatus={execution.pythonStatus}
               executionActive={execution.executionActive}
               backgroundActivities={backgroundActivities}
             />
 
             <div className="flex flex-1 overflow-hidden">
-              <Sidebar
-                activeTab={activeTab}
-                onTabChange={setActiveTab}
-                collapsed={sidebarCollapsed}
-                onCollapsedChange={handleSidebarCollapsedChange}
-              />
-
               <main className="flex-1 overflow-hidden relative">
                 {/*
                   Single owner of the top-right advisory corner (finding
@@ -771,6 +787,7 @@ function AppContent() {
                     clearErrorMonitorScope={clearErrorMonitorScope}
                   />
                   <div
+                    ref={terminalSurfaceRef}
                     className={`absolute inset-0 flex flex-col ${activeTab === "terminal" ? "" : "hidden"}`}
                   >
                     <TerminalPageTabBar
@@ -874,7 +891,7 @@ function AppContent() {
                               <TerminalPage
                                 onNavigateToBuilder={navigateToBuilder}
                                 onNavigateToActive={navigateToActive}
-                                onSessionCountChange={setTerminalSessionCount}
+                                onSessionCountChange={setNeedsOperatorCount}
                                 pages={terminalPages.visiblePages}
                               />
                             </TerminalPageProvider>
@@ -1189,7 +1206,7 @@ function RunnerTabsEnricher() {
     const registry = getGlobalRegistry();
     if (!registry) return;
     const dispose = registry.registerSnapshotEnricher("runner-tabs", () => {
-      const activeTabId = instanceStorage.getItem(ACTIVE_TAB_STORAGE_KEY) ?? DEFAULT_TAB_ID;
+      const activeTabId = readActiveTab();
       const availableTabs = TAB_LIST.map((entry) => ({
         id: entry.id,
         label: entry.label,

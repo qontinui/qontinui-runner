@@ -79,7 +79,7 @@ export const DEFAULT_SETTINGS_SUB_TAB: SettingsTab = "backend-connection";
  * agentic loop, so either opt-in should surface it). A tab with no `requires`
  * is always in the sub-nav.
  *
- * Gating is presentation-only, exactly like the sidebar's: every panel stays
+ * Gating is presentation-only, exactly like the navigation's: every panel stays
  * mounted-and-routable by id, so a deep-link or a UI Bridge `activate-tab` to
  * `settings-playwright` still renders it with its sub-nav intact.
  */
@@ -106,7 +106,7 @@ export interface SettingsTabDef {
  * `WebIntegrationSettings`, mounted under the `backend-connection` panel id.
  *
  * The `requires` annotations keep the default Settings page proportional to
- * the default sidebar: a Terminal-first user gets account/connection/AI/MCP/
+ * the default navigation: a Terminal-first user gets account/connection/AI/MCP/
  * logs/storage/security and nothing else. The loop-workflow and visual-GUI
  * panels — which configure subsystems whose PAGES are themselves behind a
  * disclosure — appear alongside the feature they configure instead of sitting
@@ -215,7 +215,7 @@ export function isTabShown(
  * panel with nothing marked active and no way back to it after navigating away.
  * That "reachable but invisible" shape is the exact defect the Settings sub-nav
  * was rebuilt to prevent, and having the rule in one place is what keeps the
- * sidebar's Settings flyout from disagreeing with the Settings page about it.
+ * landing decision from disagreeing with the Settings page about it.
  *
  * Order always follows `SETTINGS_TABS`, so an active gated tab appears in its
  * canonical position rather than appended to the end.
@@ -231,18 +231,13 @@ export function settingsTabsFor(
 }
 
 /**
- * Should a `settings-*` nav item appear in the SIDEBAR's Settings flyout?
+ * Is a `settings-*` id listed by the Settings page right now?
  *
- * The runner lists its settings panels in two places — this flyout (fed by
- * `@qontinui/navigation`'s `SETTINGS_ITEMS`) and the Settings page's own
- * sub-nav (fed by `SETTINGS_TABS` above). They must agree, or the flyout
- * advertises a Playwright panel that the page it opens does not list.
- *
- * Rather than duplicate the requirement onto the nav package's items — which
- * would put runner-specific panel knowledge in a registry qontinui-web also
- * consumes, and give the fact two owners that drift apart — the flyout asks
- * THIS registry. `SETTINGS_TABS` stays the single place that knows which
- * settings panel belongs to which paradigm.
+ * For callers outside that page: the landing decision (`app/landing-tab.ts`)
+ * asks it before opening the runner on a settings panel. The answer comes from
+ * `SETTINGS_TABS`, the single place that knows which panel belongs to which
+ * paradigm, so the runner never opens on a panel the page's own sub-nav does
+ * not list.
  *
  * Ids that are not settings panels (or are settings ids with no sub-tab, which
  * cannot happen given the compile-time completeness guard above) are visible.

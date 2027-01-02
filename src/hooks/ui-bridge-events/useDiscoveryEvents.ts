@@ -3,8 +3,7 @@ import type { BridgeSnapshot } from "@qontinui/ui-bridge";
 import type { UIBridgeRequestPayload, UIBridgeEventContext } from "./types";
 import { getUIBridgeGlobal, toFindRequest } from "./utils";
 import { createLogger } from "@/lib/logger";
-import { ACTIVE_TAB_STORAGE_KEY, DEFAULT_TAB_ID } from "@/components/app/tab-types";
-import { instanceStorage } from "@/lib/instance-storage";
+import { readActiveTab } from "@/components/app/active-tab";
 import { describeThrown } from "@/lib/utils";
 
 const logger = createLogger("UIBridgeDiscoveryEvents");
@@ -227,7 +226,7 @@ export function useDiscoveryEvents(
             // `tab_activate` last set. Falls back to `DEFAULT_TAB_ID` — the
             // initial tab the runner shell selects on first launch — when
             // nothing is persisted yet.
-            getActiveTab: () => instanceStorage.getItem(ACTIVE_TAB_STORAGE_KEY) ?? DEFAULT_TAB_ID,
+            getActiveTab: () => readActiveTab(),
           });
           logger.debug(`get_snapshot: snapshot created (${snapshot.elements.length} elements)`);
 

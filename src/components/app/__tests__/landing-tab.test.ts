@@ -6,7 +6,7 @@
  * existing install has a real one persisted — very often `prompt-home`, which
  * was the landing tab before the Terminal-first IA and is now behind the
  * "advanced" disclosure. Landing there again would both miss the goal and
- * strand the user on a page their sidebar no longer lists.
+ * strand the user on a page their navigation no longer lists.
  *
  * That asymmetry cuts both ways, and it is why moving the default from
  * `terminal` to `projects` is safe: a fresh install has nothing persisted and
@@ -14,7 +14,7 @@
  * included, since it is still a visible nav item and so resolves to itself.
  *
  * These tests pin the rule that closes it, and — just as importantly — its
- * limits: a page that is simply not a sidebar item must NOT be bounced, or the
+ * limits: a page that is simply not a navigation item must NOT be bounced, or the
  * fix would throw users off every legitimately-deep destination they left open.
  */
 import { describe, expect, it } from "vitest";
@@ -62,15 +62,16 @@ describe("resolveLandingTab", () => {
     // Every install that has ever opened a tab has one persisted, and
     // `terminal` is still a visible nav item in every disclosure state, so it
     // resolves to itself and the landing tab does NOT move underneath anyone.
-    for (const ctx of [NEITHER, ADVANCED]) {
+    for (const ctx of [NEITHER, ADVANCED, VISUAL]) {
       expect(resolveLandingTab("terminal", ctx)).toBe("terminal");
+      expect(resolveLandingTab("settings", ctx)).toBe("settings");
     }
   });
 
   it("bounces a persisted tab that is now behind a disclosure", () => {
     // THE upgrade case: an existing runner persisted `prompt-home`, which is
     // now `hidden: ["runner"]`. Without this rule the runner still opens on
-    // Home and nothing in the sidebar is highlighted.
+    // Home and nothing in the navigation is highlighted.
     expect(resolveLandingTab("prompt-home", NEITHER)).toBe(DEFAULT_TAB_ID);
     expect(resolveLandingTab("active", NEITHER)).toBe(DEFAULT_TAB_ID);
     expect(resolveLandingTab("run-image", NEITHER)).toBe(DEFAULT_TAB_ID);
@@ -83,15 +84,15 @@ describe("resolveLandingTab", () => {
     }
   });
 
-  it("honours a visual-mode page only when the sidebar is actually in Visual mode", () => {
+  it("honours a visual-mode page only when the navigation is actually in Visual mode", () => {
     // With `visual` off the product mode is pinned to "ai", so a visual-only
-    // item is not in the sidebar and must not be opened on.
+    // item is not in the navigation and must not be opened on.
     expect(resolveLandingTab("gui-automation", NEITHER)).toBe(DEFAULT_TAB_ID);
     expect(resolveLandingTab("gui-automation", VISUAL)).toBe("gui-automation");
 
     // The disclosure alone is not enough: a user who enabled visual automation
-    // but is sitting in AI Dev mode gets a sidebar with no `gui-automation`
-    // item, so landing there would open a page the sidebar does not list. This
+    // but is sitting in AI Dev mode gets a navigation with no `gui-automation`
+    // item, so landing there would open a page the navigation does not list. This
     // is why the landing decision takes the EFFECTIVE mode rather than dropping
     // the product-mode filter whenever the disclosure is on.
     expect(resolveLandingTab("gui-automation", VISUAL_IN_AI_MODE)).toBe(DEFAULT_TAB_ID);
@@ -101,7 +102,7 @@ describe("resolveLandingTab", () => {
     // `settings-execution-variables` is gated by `settings-tabs.ts` but has no
     // entry in the nav package's SETTINGS_ITEMS, so a rule keyed on nav-registry
     // membership would wave it straight through and cold-start on a panel the
-    // sidebar cannot highlight.
+    // navigation cannot highlight.
     expect(resolveLandingTab("settings-execution-variables", NEITHER)).toBe(DEFAULT_TAB_ID);
     expect(resolveLandingTab("settings-execution-variables", ADVANCED)).toBe(
       "settings-execution-variables",
@@ -119,7 +120,7 @@ describe("resolveLandingTab", () => {
     }
   });
 
-  it("never bounces a page that is not a sidebar item at all", () => {
+  it("never bounces a page that is not a navigation item at all", () => {
     // These are reachable only by deep-link or an in-app hand-off. They were
     // never in the nav, so their absence from it says nothing about intent —
     // bouncing them would be the fix causing its own stranding.
@@ -131,7 +132,7 @@ describe("resolveLandingTab", () => {
     //
     // `run-recap` USED to be in this list. As of @qontinui/navigation 0.4.0 it
     // is a registered nav item (in the demoted REVIEW group), so it is no
-    // longer "not a sidebar item at all" — it is a GATED one, and belongs to
+    // longer "not a navigation item at all" — it is a GATED one, and belongs to
     // the gated case asserted below.
     for (const tab of ["workflow-queue", "memory-search", "capture"]) {
       expect(resolveLandingTab(tab, NEITHER)).toBe(tab);
@@ -191,7 +192,7 @@ describe("resolveLandingTab", () => {
 
   it("leaves the shared registry's global filter state exactly as it found it", () => {
     // `resolveLandingTab` mutates the nav package's module-global product-mode
-    // and hidden-item flags to answer its question. The Sidebar reads those SAME
+    // and hidden-item flags to answer its question. The More menu is derived through those SAME
     // globals, so anything left set here leaks into whatever renders next.
     // Assert the actual globals, not just that repeated calls agree — the latter
     // passes vacuously because every call re-sets them on entry.

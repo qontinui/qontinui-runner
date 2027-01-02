@@ -2,6 +2,7 @@ import { useCallback } from "react";
 import { getApiPort, getApiBase } from "@/lib/runner-api";
 import type { MainTabId } from "@/components/app/tab-types";
 import { migrateTabId } from "@/components/app/tab-types";
+import { readPinnedPageId } from "@/lib/pinnedPage";
 import type { UIBridgeRequestPayload, UIBridgeEventContext } from "./types";
 import {
   closestElementIds,
@@ -393,6 +394,17 @@ export function useControlEvents(
 
           // Validate via migrateTabId (maps legacy names, validates against VALID_TAB_IDS)
           const resolved = migrateTabId(tab);
+
+          if (readPinnedPageId() !== null && resolved !== "terminal") {
+            await sendResponse({
+              requestId,
+              type,
+              success: false,
+              error: "this window is bound to a terminal page and shows nothing else",
+              timestamp: Date.now(),
+            });
+            return true;
+          }
 
           // Use direct tab setter (bypasses PAGE_TO_TAB)
           window.dispatchEvent(

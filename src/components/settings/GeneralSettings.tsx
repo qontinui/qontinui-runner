@@ -45,8 +45,8 @@ export function GeneralSettings({ onLog }: GeneralSettingsProps) {
   const [autostartEnabled, setAutostartEnabled] = useState<boolean>(false);
 
   // The two optional feature sets. Persisted in localStorage by
-  // FeatureDisclosureContext and consumed reactively by the Sidebar (which
-  // calls setShowHiddenItems() for "advanced" and gates the AI Dev / Visual
+  // FeatureDisclosureContext and consumed reactively by the navigation
+  // switch (whose More menu lists the "advanced" pages and gates the AI Dev / Visual
   // switcher on "visual") and by the Settings sub-nav.
   const { isEnabled, setEnabled } = useFeatureDisclosure();
   const showAdvancedAutomation = isEnabled("advanced");
@@ -260,7 +260,7 @@ export function GeneralSettings({ onLog }: GeneralSettingsProps) {
         Optional feature sets. The runner ships two large paradigms alongside
         its Terminal-first default — the verification-agentic loop workflow and
         visual GUI automation — and each is revealed here. Turning one on adds
-        its pages to the sidebar AND its panels to this Settings sub-nav; both
+        its pages to the More menu AND its panels to this Settings sub-nav; both
         default off so a session-driven user is not asked to navigate machinery
         they never use. Nothing is uninstalled either way: every route, tab and
         settings panel stays reachable by deep-link regardless.
@@ -302,10 +302,10 @@ export function GeneralSettings({ onLog }: GeneralSettingsProps) {
             <div className="space-y-1">
               <div className="text-sm font-medium">Show visual GUI automation</div>
               <div className="text-xs text-muted-foreground">
-                Adds the AI Dev / Visual switcher to the top of the sidebar. Switching to Visual
-                swaps the menu to the image-matching, state-machine and device-control surfaces
-                (Dashboard, Execute, Visual GUI) and reveals their settings panels (Self-Healing,
-                Mobile, image-match debugging).
+                Adds the AI Dev / Visual switcher to the More menu in the status bar. Switching to
+                Visual swaps that menu to the image-matching, state-machine and device-control
+                surfaces (Dashboard, Execute, Visual GUI) and reveals their settings panels
+                (Self-Healing, Mobile, image-match debugging).
               </div>
             </div>
             <button

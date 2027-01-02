@@ -144,6 +144,7 @@ import { useApplyZoneProfile } from "./useApplyZoneProfile";
 import { useZoneProfileRestore } from "./useZoneProfileRestore";
 import { useHotField } from "./useTerminalHotStore";
 import { memberOf } from "./useSessionOrg";
+import { countTabsInState, needsOperatorCount } from "./sessionCounts";
 
 const logger = createLogger("TerminalPage");
 
@@ -191,7 +192,8 @@ const WORK_MODE_SCHEMA = {
 interface TerminalPageProps {
   onNavigateToBuilder?: () => void;
   onNavigateToActive?: () => void;
-  onSessionCountChange?: (count: number) => void;
+  /** Sessions that need the operator ({@link needsOperatorCount}); `null` = unknown. */
+  onSessionCountChange?: (count: number | null) => void;
   /** The Terminal pages — the Session Manager's Move to page targets. */
   pages?: readonly { id: string; name: string }[];
 }
@@ -737,10 +739,6 @@ function TerminalPageInner({
     }),
   });
 
-  useEffect(() => {
-    onSessionCountChange?.(tabs.length);
-  }, [tabs.length, onSessionCountChange]);
-
   const { fileConflicts, sessionPersistence } = session;
   // File-lock maps live in the page hot store (plan Phase 1) — the whole-map
   // subscriptions here only fire on a REAL lock change, not on the 10 s poll
@@ -1086,6 +1084,15 @@ function TerminalPageInner({
   const { handleRestartInZone } = transitionEffects;
 
   const { workflowGen, sessionManager, shellIntegration } = session;
+
+  const needsOperator = needsOperatorCount(
+    sessionManager.needsInputCount,
+    countTabsInState(tabs, stateTracking.sessionStates, "needs-input"),
+    sessionManager.needsInputKnown,
+  );
+  useEffect(() => {
+    onSessionCountChange?.(needsOperator);
+  }, [needsOperator, onSessionCountChange]);
 
   // Resume a historical (Previous Sessions) record — through THE click gate
   // (`resumeClick` → `resumeGate.runClickResume` → `resumeInNewTab`), which

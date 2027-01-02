@@ -21,6 +21,7 @@ export const SHORTCUT_GROUPS: { title: string; shortcuts: ShortcutDef[] }[] = [
       { keys: "Ctrl+Tab", description: "Next zone / tab" },
       { keys: "Ctrl+Shift+Tab", description: "Previous zone / tab" },
       { keys: "Ctrl+1-9", description: "Focus zone by number" },
+      { keys: "Ctrl+,", description: "Open Settings / go back from Settings" },
       {
         keys: "Ctrl+Shift+N",
         description: "Jump to next session needing input (a tab here, else a Session Manager row)",

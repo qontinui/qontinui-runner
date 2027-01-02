@@ -213,8 +213,6 @@ const VALID_TAB_IDS: MainTabId[] = [
   "helper-tasks",
 ];
 
-export const SIDEBAR_COLLAPSED_KEY = "qontinui-sidebar-collapsed";
-
 /**
  * The tab the runner opens on when nothing else decides it: a cold start with
  * no persisted `activeTab`, or a persisted value that no longer names a page.
@@ -223,7 +221,7 @@ export const SIDEBAR_COLLAPSED_KEY = "qontinui-sidebar-collapsed";
  * argument, which was right about the Home prompt (it composes a
  * verification-agentic LOOP WORKFLOW and lives behind the "Show advanced
  * automation features" disclosure, so landing a fresh install there would
- * strand the user on a page their own sidebar no longer lists) but wrong about
+ * strand the user on a page their own navigation does not list) but wrong about
  * what a first-run user is ready for. The Terminal is still where the work
  * happens — most sessions are Claude Code / shell sessions run from it — but it
  * opens on a directory the user has to already know. Projects answers the prior
@@ -244,7 +242,7 @@ export const SIDEBAR_COLLAPSED_KEY = "qontinui-sidebar-collapsed";
  * Every fallback in the app routes through this constant rather than
  * hard-coding a tab id, so the landing page is one edit — the previous spread
  * of literal `?? "prompt-home"` defaults across App.tsx, the UI Bridge event
- * hooks and the sidebar is exactly how a default drifts out of sync.
+ * hooks and the navigation is exactly how a default drifts out of sync.
  */
 export const DEFAULT_TAB_ID: MainTabId = "projects";
 
@@ -366,7 +364,7 @@ export const TAB_LABELS: Record<MainTabId, string> = {
 /**
  * Logical section a tab belongs to — surfaces in `GET /control/tabs` so
  * agents can navigate the 90+ tab catalog by grouping:
- *   - "nav":      sidebar top-level navigation tabs
+ *   - "nav":      top-level navigation tabs
  *   - "run":      run-detail sub-tabs (opened from a specific run)
  *   - "monitor":  live-monitor sub-tabs
  *   - "settings": settings panel sub-tabs
@@ -377,7 +375,7 @@ export const TAB_LABELS: Record<MainTabId, string> = {
 export type TabSection = "nav" | "run" | "monitor" | "settings" | "build" | "config" | "system";
 
 /**
- * Sidebar top-level navigation tabs. Explicit override — these don't share a
+ * Top-level navigation tabs. Explicit override — these don't share a
  * common prefix with each other, so we hand-list them rather than try to
  * infer them. Everything not in this set falls through to the prefix rule.
  */
@@ -427,7 +425,7 @@ const CONFIG_TAB_IDS: ReadonlySet<MainTabId> = new Set<MainTabId>(["triggers", "
 /**
  * Derive the section for a tab id. Prefix rule covers the large families
  * (run-*, monitor-*, settings-*, config-*); the explicit overrides above
- * capture sidebar nav and build/config tabs that don't share a prefix.
+ * capture top-level nav and build/config tabs that don't share a prefix.
  * Unknown ids fall back to "system".
  */
 export function deriveSection(id: MainTabId): TabSection {

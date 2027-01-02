@@ -8,4 +8,4 @@ export { useAppNavigation } from "./useAppNavigation";
 export type { ErrorMonitorScope } from "./useAppNavigation";
 export { useRunLastWorkflow } from "./useRunLastWorkflow";
 export type { MainTabId, LogSubTab } from "./tab-types";
-export { migrateTabId, SIDEBAR_COLLAPSED_KEY } from "./tab-types";
+export { migrateTabId } from "./tab-types";

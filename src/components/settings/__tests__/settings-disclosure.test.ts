@@ -5,7 +5,7 @@
  * the visual-GUI-automation pages behind two opt-in disclosures. Their SETTINGS
  * panels had to move with them — a sub-nav that still advertised "Playwright"
  * and "Self-Healing" to a user who cannot open a workflow builder is the same
- * clutter the sidebar change removed, one click deeper.
+ * clutter the navigation change removed, one click deeper.
  *
  * The invariant these tests lock is the one that makes the gating safe: it is
  * PRESENTATION-ONLY. Every panel keeps its id, its `MainTabId` mapping and its
@@ -166,19 +166,19 @@ describe("settingsTabsFor — the anti-stranding rule", () => {
   });
 });
 
-describe("the sidebar Settings flyout agrees with the Settings sub-nav", () => {
-  // The runner lists its settings panels in TWO places. If they disagree, the
-  // flyout offers a panel whose own page has no button for it — the shape that
-  // stranded users before. `isSettingsNavItemVisible` is what keeps the flyout
-  // reading its answer off the same registry.
-  const flyoutVisible = (predicate: (d: FeatureDisclosure) => boolean) =>
+describe("the landing decision agrees with the Settings sub-nav", () => {
+  // Whether the runner may OPEN on a settings panel is asked outside the
+  // Settings page (`landing-tab.ts`). If the two disagree, a cold start lands on
+  // a panel whose own page has no button for it. `isSettingsNavItemVisible` is
+  // what keeps both reading their answer off the same registry.
+  const visibleNavIds = (predicate: (d: FeatureDisclosure) => boolean) =>
     SETTINGS_TABS.map((t) => `settings-${t.id}`).filter((navId) =>
       isSettingsNavItemVisible(navId, predicate),
     );
 
   it("hides exactly the sub-tabs the Settings page hides", () => {
     for (const predicate of [NONE, only("advanced"), only("visual"), ALL]) {
-      expect(flyoutVisible(predicate)).toEqual(
+      expect(visibleNavIds(predicate)).toEqual(
         idsOf(visibleSettingsTabs(predicate)).map((id) => `settings-${id}`),
       );
     }
@@ -193,17 +193,17 @@ describe("the sidebar Settings flyout agrees with the Settings sub-nav", () => {
   it("applies the anti-stranding rule identically to the Settings page", () => {
     // The two surfaces must agree in the case that matters: a gated-but-active
     // panel. Before the shared `settingsTabsFor`, the page added it back and the
-    // flyout did not — so the flyout hid the very page on screen.
+    // navigation did not — so it hid the very page on screen.
     expect(isSettingsNavItemVisible("settings-playwright", NONE, "settings-playwright")).toBe(true);
     expect(isSettingsNavItemVisible("settings-playwright", NONE, "settings-general")).toBe(false);
-    expect(flyoutVisible(NONE)).toEqual(
+    expect(visibleNavIds(NONE)).toEqual(
       idsOf(settingsTabsFor(NONE, null)).map((id) => `settings-${id}`),
     );
   });
 
   it("keeps an unmapped settings-* id visible rather than silently dropping it", () => {
     // Defensive: a `settings-*` nav id the registry does not know about is a
-    // bug to surface elsewhere, not a reason to vanish it from the flyout.
+    // bug to surface elsewhere, not a reason to refuse it.
     expect(isSettingsNavItemVisible("settings-does-not-exist", NONE)).toBe(true);
   });
 });
@@ -226,7 +226,7 @@ describe("dev-surface tabs need an OBSERVED supervisor (plan B2)", () => {
     for (const id of DEV) expect(idsOf(visibleSettingsTabs(ALL))).not.toContain(id);
   });
 
-  it("the sidebar Settings flyout omits both when not observed, includes both when observed", () => {
+  it("isSettingsNavItemVisible omits both when not observed, includes both when observed", () => {
     for (const id of DEV) {
       const navId = `settings-${id}`;
       expect(isSettingsNavItemVisible(navId, ALL, "settings-general", false)).toBe(false);

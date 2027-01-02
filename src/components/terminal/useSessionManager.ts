@@ -353,6 +353,8 @@ export interface UseSessionManagerParams {
   sessionStates: Record<string, SessionState>;
   staleTabs: Set<string>;
   transcriptSessions: TranscriptSession[];
+  /** The transcript listing has succeeded at least once. */
+  transcriptsLoaded: boolean;
   sessionsLoading: boolean;
   desktopNotify: boolean;
   onRefreshSessions: () => void;
@@ -534,6 +536,12 @@ export interface UseSessionManagerReturn {
   /** Rows reading `Needs you`. */
   needsInputCount: number;
   /**
+   * The reads `needsInputCount` rests on have answered in full: the transcript
+   * listing, its first digests, and the live registry. While this is false a
+   * zero means "none seen", not "none".
+   */
+  needsInputKnown: boolean;
+  /**
    * Live unmanaged `claude` processes with no registry row — counted, never
    * attributed to a session. `null` = UNKNOWN (the scan or the registry read
    * did not answer), never rendered as zero.
@@ -636,6 +644,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     sessionStates,
     staleTabs,
     transcriptSessions,
+    transcriptsLoaded,
     sessionsLoading,
     desktopNotify,
     onRefreshSessions,
@@ -1209,6 +1218,9 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
   }, [allSessions]);
   const noOutputCount = activityCounts["no-output-mid-tool"];
   const needsInputCount = activityCounts["needs-you"];
+  const firstDigestsPending =
+    digestsLoading && digestIds.length > 0 && Object.keys(digests).length === 0;
+  const needsInputKnown = transcriptsLoaded && liveRegistry.read === "ok" && !firstDigestsPending;
 
   const unidentifiedCount = useMemo(
     () => countUnidentified(externalScan, liveRegistry.read === "ok" ? liveRegistry.pids : null),
@@ -1467,6 +1479,7 @@ export function useSessionManager(params: UseSessionManagerParams): UseSessionMa
     activityCounts,
     noOutputCount,
     needsInputCount,
+    needsInputKnown,
     unidentifiedCount,
     // Session-model counts for the StatusStrip (excludes PTY-only tabs).
     claudeSessionCount: statusCounts.claudeSessionCount,

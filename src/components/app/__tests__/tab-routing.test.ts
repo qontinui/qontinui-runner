@@ -108,11 +108,11 @@ describe("the landing tab", () => {
   });
 
   it("is distinguished from a legacy alias, not inferred from equality with it", () => {
-    // The regression this locks: Sidebar.selectTab used to infer "unknown id"
+    // The regression this locks: selectTab used to infer "unknown id"
     // from `migrateTabId` returning the fallback — which misclassifies any
     // legacy alias whose target IS the landing tab as unknown and silently
-    // drops a legitimate click. `resolveExternalTabId` — which the sidebar now
-    // uses — distinguishes the two by returning null only for genuinely
+    // drops a legitimate click. `resolveExternalTabId` — which the navigation
+    // switch uses — distinguishes the two by returning null only for genuinely
     // unknown ids.
     //
     // No live alias currently targets the landing tab (`run-plan` -> `terminal`

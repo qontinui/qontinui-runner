@@ -598,7 +598,7 @@ export function WebIntegrationAuthBanner() {
         aria-live="assertive"
         style={{
           position: "fixed",
-          top: 16,
+          top: 56, // under the status bar
           left: "50%",
           transform: "translateX(-50%)",
           zIndex: 9999,
@@ -757,7 +757,7 @@ export function WebIntegrationAuthBanner() {
         aria-live="polite"
         style={{
           position: "fixed",
-          top: 16,
+          top: 56, // under the status bar
           left: "50%",
           transform: "translateX(-50%)",
           zIndex: 9999,
@@ -835,7 +835,7 @@ export function WebIntegrationAuthBanner() {
         data-testid="recovery-warning-banner"
         style={{
           position: "fixed",
-          top: 16,
+          top: 56, // under the status bar
           left: "50%",
           transform: "translateX(-50%)",
           zIndex: 9999,
@@ -935,7 +935,7 @@ export function WebIntegrationAuthBanner() {
       aria-live="polite"
       style={{
         position: "fixed",
-        top: 16,
+        top: 56, // under the status bar
         left: "50%",
         transform: "translateX(-50%)",
         zIndex: 9999,
