@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Process-global monotonic counter for temp-file names. Combined with the pid
 /// and a timestamp it guarantees a UNIQUE temp path per `atomic_write` call, so
@@ -104,6 +104,80 @@ fn unique_temp(path: &Path, tag: &str) -> io::Result<PathBuf> {
     )))
 }
 
+/// The file that a write to `path` is for: what a symbolic link names, also when
+/// that file does not exist yet, so a link stays one.
+fn link_target(path: &Path) -> io::Result<PathBuf> {
+    let mut target = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        // Any other failure to read it as a link meets the write as well.
+        let Ok(next) = fs::read_link(&target) else {
+            return Ok(target);
+        };
+        target = match target.parent() {
+            Some(dir) => dir.join(next),
+            None => next,
+        };
+    }
+    Err(io::Error::other("the path is a loop of symbolic links"))
+}
+
+/// The links that [`link_target`] follows: as many as Linux does.
+const MAX_LINKS: usize = 40;
+
+/// The file that a temp file with this name was for, when it is a name that
+/// [`unique_temp`] makes.
+fn temp_is_for(name: &str) -> Option<&str> {
+    let mut parts = name.rsplitn(5, '.');
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    for _ in ["nanos", "seq", "pid"] {
+        parts.next().filter(|part| number(part))?;
+    }
+    parts.next().filter(|tag| ["tmp", "new"].contains(tag))?;
+    parts.next()
+}
+
+/// Remove the temp files that writers which died left in `dir`, and beside the
+/// files that links in `dir` name. Returns how many.
+///
+/// Only those last written `min_age` ago: a younger one can be the file that
+/// another runner is writing now.
+pub fn sweep_temp_files(dir: &Path, min_age: Duration) -> usize {
+    let mut swept = sweep_temps_of(dir, None, min_age);
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+            continue;
+        }
+        let Ok(target) = link_target(&entry.path()) else {
+            continue;
+        };
+        if let (Some(dir), Some(name)) = (target.parent(), target.file_name()) {
+            swept += sweep_temps_of(dir, name.to_str(), min_age);
+        }
+    }
+    swept
+}
+
+/// [`sweep_temp_files`] for the temp files in `dir`, of one file only when
+/// `file` names it.
+fn sweep_temps_of(dir: &Path, file: Option<&str>, min_age: Duration) -> usize {
+    let mut swept = 0;
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(owner) = name.to_str().and_then(temp_is_for) else {
+            continue;
+        };
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= min_age));
+        let wanted = file.is_none_or(|file| file == owner);
+        if old && wanted && fs::remove_file(entry.path()).is_ok() {
+            swept += 1;
+        }
+    }
+    swept
+}
+
 /// Replace the JSON file at `path` with `value`, pretty-printed, in one step: a
 /// reader sees the old content or the new one, and a write that fails leaves
 /// the old file and no temp file.
@@ -115,6 +189,7 @@ fn unique_temp(path: &Path, tag: &str) -> io::Result<PathBuf> {
 /// the disk before the old file goes.
 pub fn replace_json<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
+    let path = &link_target(path)?;
     let tmp = unique_temp(path, "tmp")?;
     let result = fs::write(&tmp, &bytes).and_then(|()| rename_with_retry(&tmp, path));
     if result.is_err() {
@@ -135,8 +210,10 @@ pub fn replace_json<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> io:
 /// longer than the backoff ladder.
 ///
 /// The temp file is this call's own ([`unique_temp`]), and its bytes are on the
-/// disk before the rename.
+/// disk before the rename. A `path` that is a symbolic link stays one: the file
+/// it names is replaced.
 pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    let path = &link_target(path)?;
     let tmp = unique_temp(path, "tmp")?;
 
     let result = (|| -> io::Result<()> {
@@ -174,6 +251,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
 /// permissions on both platforms (POSIX rename keeps the inode's mode;
 /// `MoveFileExW` keeps the file's explicit DACL).
 pub fn atomic_write_owner_only(path: &Path, data: &[u8]) -> io::Result<()> {
+    let path = &link_target(path)?;
     let tmp = unique_temp(path, "tmp")?;
 
     let result = (|| -> io::Result<()> {
@@ -428,6 +506,90 @@ mod tests {
         assert!(replace_json(&path, &no_json_key).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"1");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// Each way to replace a file goes through a link to the file it names, also
+    /// one that does not exist yet, and leaves no temp file on either side.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_stays_a_link_and_its_file_is_replaced() {
+        use std::os::unix::fs::symlink;
+        type Write = fn(&Path) -> io::Result<()>;
+        let writes: [Write; 3] = [
+            |path| atomic_write(path, b"7"),
+            |path| atomic_write_owner_only(path, b"7"),
+            |path| replace_json(path, &7),
+        ];
+        for write in writes {
+            for there in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let (home, kept) = (dir.path().join("home"), dir.path().join("kept"));
+                fs::create_dir(&home).unwrap();
+                fs::create_dir(&kept).unwrap();
+                let original = kept.join("original.json");
+                if there {
+                    fs::write(&original, b"old").unwrap();
+                }
+                symlink("../kept/original.json", home.join("first")).unwrap();
+                let path = home.join("profiles.json");
+                symlink(home.join("first"), &path).unwrap();
+                write(&path).unwrap();
+                assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+                assert_eq!(fs::read(&original).unwrap(), b"7");
+                assert_eq!(fs::read_dir(&kept).unwrap().count(), 1);
+                assert_eq!(fs::read_dir(&home).unwrap().count(), 2);
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("loop.json");
+            symlink("loop.json", &path).unwrap();
+            assert!(write(&path).is_err(), "a loop names no file");
+            assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn the_sweep_takes_old_temp_files_only() {
+        const HOUR: Duration = Duration::from_secs(3600);
+        let dir = tempfile::tempdir().unwrap();
+        let put = |path: PathBuf, age: Duration| {
+            let file = fs::File::create(&path).unwrap();
+            file.set_modified(SystemTime::now() - age).unwrap();
+            path
+        };
+        let temp = |tag| unique_temp(&dir.path().join("profiles.json"), tag).unwrap();
+        let gone = [put(temp("tmp"), 2 * HOUR), put(temp("new"), 2 * HOUR)];
+        let mut stay = vec![put(temp("tmp"), HOUR / 2)];
+        for name in [
+            "profiles.json",
+            "profiles.json.tmp",
+            "profiles.json.tmp.12.3",
+            "profiles.json.tmp.12.3.4x",
+            "profiles.json.bak.12.3.4",
+            "backup.2026.12.31",
+        ] {
+            stay.push(put(dir.path().join(name), 2 * HOUR));
+        }
+        assert_eq!(sweep_temp_files(dir.path(), HOUR), 2);
+        assert!(gone.iter().all(|path| !path.exists()));
+        assert!(stay.iter().all(|path| path.exists()));
+        assert_eq!(sweep_temp_files(&dir.path().join("absent"), HOUR), 0);
+    }
+
+    /// A write through a link puts its temp file beside the file it names.
+    #[cfg(unix)]
+    #[test]
+    fn the_sweep_looks_beside_a_linked_file() {
+        let (dir, kept) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let original = kept.path().join("original.json");
+        std::os::unix::fs::symlink(&original, dir.path().join("profiles.json")).unwrap();
+        let of_it = unique_temp(&original, "tmp").unwrap();
+        let of_another = unique_temp(&kept.path().join("other.json"), "tmp").unwrap();
+        for path in [&of_it, &of_another] {
+            fs::write(path, b"").unwrap();
+        }
+        assert_eq!(sweep_temp_files(dir.path(), Duration::ZERO), 1);
+        assert!(!of_it.exists() && of_another.exists());
     }
 
     /// The ONLY test that is evidence for the Windows rename retry.

@@ -2563,6 +2563,22 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 // SessionRegistry::close_by_id funnel; the sweep reaps files
                 // orphaned by crashes/kills. Never fails or slows the boot.
                 credential_helper::spawn_startup_sweep();
+                // Temp files of a write that a crash cut off. One of
+                // `profiles.json` holds its passwords.
+                std::thread::spawn(|| {
+                    let Some(shared) = qontinui_runner_lib::ambient::qontinui_dir() else {
+                        return;
+                    };
+                    let own =
+                        instance::scope_path(&qontinui_runner_lib::ambient::runner_dir_or_cwd());
+                    let hour = std::time::Duration::from_secs(3600);
+                    for dir in [shared, own] {
+                        let swept = qontinui_runner_lib::fs_atomic::sweep_temp_files(&dir, hour);
+                        if swept > 0 {
+                            info!("removed {swept} old temp file(s) from {}", dir.display());
+                        }
+                    }
+                });
                 // Scheduled-maintenance executor (Phase 1, plan
                 // 2026-06-08-coord-scheduled-maintenance-subsystem) — a
                 // sibling of the reclaim pull-loop. Periodically pulls
