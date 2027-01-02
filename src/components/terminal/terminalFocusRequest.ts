@@ -13,8 +13,9 @@ import { useEffect, useRef, useState } from "react";
 let waiting: { from: Element | null } | null = null;
 const listeners = new Set<() => void>();
 
-export function requestTerminalFocus(): void {
-  waiting = { from: document.activeElement };
+/** `from`: what had the focus when the operator asked, when that was earlier. */
+export function requestTerminalFocus(from: Element | null = document.activeElement): void {
+  waiting = { from };
   for (const notify of [...listeners]) notify();
 }
 

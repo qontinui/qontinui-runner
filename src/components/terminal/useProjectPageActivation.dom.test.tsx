@@ -4,6 +4,7 @@
  * already has, and only the window it was opened in turns to it.
  */
 import { act } from "react";
+import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -22,6 +23,7 @@ import { mountHookWindow, settle, unmountAllWindows } from "@/lib/__test-helpers
 import { resetBus } from "@/lib/__test-helpers__/tauri-window-bus";
 import { setPageBinding, setPageBindings } from "@/lib/pageBindings";
 import { activateSavedProject, subscribeActiveProject } from "./activeProject";
+import { useTerminalFocusRequest } from "./terminalFocusRequest";
 import { useProjectPageActivation } from "./useProjectPageActivation";
 import { useTerminalPages } from "./useTerminalPages";
 
@@ -43,6 +45,21 @@ function usePagesWithActivation() {
 async function activate(project: SavedProject) {
   act(() => activateSavedProject(project));
   await settle();
+}
+
+type Hook = ReturnType<typeof usePagesWithActivation>;
+
+/** Whether a page that is ready now is given the keyboard. */
+function takesFocus(): boolean {
+  const focus = vi.fn();
+  const root = createRoot(document.createElement("div"));
+  function Page() {
+    useTerminalFocusRequest(true, focus);
+    return null;
+  }
+  act(() => root.render(<Page />));
+  act(() => root.unmount());
+  return focus.mock.calls.length > 0;
 }
 
 const bindings = () =>
@@ -106,14 +123,16 @@ describe("opening a project", () => {
     await activate({ ...SHOP, terminalPageId: pageId });
     expect(invoke).toHaveBeenCalledWith("focus_runner_window", { label: "term-2" });
     expect(win.hook().activePageId).toBe(other);
-    expect(win.hook().openedElsewhere()).toBe(true);
+    act(() => win.hook().focusOpenedProject());
+    expect(takesFocus()).toBe(false);
     await activate({ ...SHOP, id: "p-blog", path: "D:/work/blog" });
-    expect(win.hook().openedElsewhere()).toBe(false);
+    act(() => win.hook().focusOpenedProject());
+    expect(takesFocus()).toBe(true);
   });
 
   describe("whose window cannot be brought forward", () => {
     /** SHOP's page is detached into `term-2`, and raising that fails with `why`. */
-    async function openDetached(why: string) {
+    async function openDetached(why: string, afterOpening?: (hook: Hook) => void) {
       const win = await mountHookWindow(usePagesWithActivation, "main");
       await activate(SHOP);
       const pageId = win.hook().activePageId;
@@ -125,7 +144,12 @@ describe("opening a project", () => {
       invoke.mockImplementation((cmd: string) =>
         cmd === "focus_runner_window" ? Promise.reject(why) : answer(cmd),
       );
-      await activate({ ...SHOP, terminalPageId: pageId });
+      // As the app does it: in the same step that opened the project.
+      act(() => {
+        activateSavedProject({ ...SHOP, terminalPageId: pageId });
+        afterOpening?.(win.hook());
+      });
+      await settle();
       return { win, pageId, other };
     }
 
@@ -133,8 +157,24 @@ describe("opening a project", () => {
       const { win, pageId } = await openDetached("window not found: term-2");
       expect(win.hook().activePageId).toBe(pageId);
       expect(win.hook().visiblePages.map((p) => p.id)).toContain(pageId);
-      expect(win.hook().openedElsewhere()).toBe(false);
       expect(onWindowNotRaised).not.toHaveBeenCalled();
+      // No operator asked for the keyboard.
+      expect(takesFocus()).toBe(false);
+    });
+
+    it("gives that page the keyboard when the operator opened it", async () => {
+      await openDetached("window not found: term-2", (hook) => hook.focusOpenedProject());
+      expect(takesFocus()).toBe(true);
+    });
+
+    it("leaves the keyboard where the operator has put it meanwhile", async () => {
+      const input = document.body.appendChild(document.createElement("input"));
+      await openDetached("window not found: term-2", (hook) => {
+        hook.focusOpenedProject();
+        input.focus();
+      });
+      expect(takesFocus()).toBe(false);
+      input.remove();
     });
 
     it("says so when that window is still there", async () => {

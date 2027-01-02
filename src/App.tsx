@@ -94,7 +94,6 @@ import {
   shouldServePageRoster,
 } from "./components/terminal/TerminalPagesBridge";
 import { SessionRecoveryBanner } from "./components/terminal/SessionRecoveryBanner";
-import { requestTerminalFocus } from "./components/terminal/terminalFocusRequest";
 import { RunnerDrainBanner } from "./components/terminal/RunnerDrainBanner";
 import { useProjectPageActivation } from "./components/terminal/useProjectPageActivation";
 import { useTerminalPages } from "./components/terminal/useTerminalPages";
@@ -325,20 +324,19 @@ function AppContent() {
   // zone profile. Mounted HERE because the page roster lives in `terminalPages`,
   // and because the Terminal tree stays mounted (hidden) on every tab, so an
   // activation from any surface lands.
-  const { openedElsewhere } = useProjectPageActivation({
+  const { focusOpenedProject } = useProjectPageActivation({
     activePageId: terminalPages.activePageId,
     ensureProjectPage: terminalPages.ensureProjectPage,
     onWindowNotRaised: useCallback((message: string) => showToast(message, "error"), [showToast]),
   });
   // A project was just opened: show the Terminal and, when the operator did it,
-  // put the keyboard in the project's page. A page in a pop-out window has the
-  // keyboard there.
+  // put the keyboard in the project's page.
   const showOpenedProject = useCallback(
     (source: TabChangeSource) => {
       setActiveTab("terminal");
-      if (source === "operator" && !openedElsewhere()) requestTerminalFocus();
+      if (source === "operator") focusOpenedProject();
     },
-    [openedElsewhere, setActiveTab],
+    [focusOpenedProject, setActiveTab],
   );
   const handleProjectOpened = useCallback(() => showOpenedProject("operator"), [showOpenedProject]);
   const { popOutPage } = useTerminalWindowActions();

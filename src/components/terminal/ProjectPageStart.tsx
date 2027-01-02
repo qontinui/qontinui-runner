@@ -35,9 +35,8 @@ export function ProjectPageStart({ folder, onOpenTerminal, onStartClaude }: Proj
     setFailure(null);
     try {
       const started = await run();
-      if (started.length === 0) {
-        setFailure("Nothing was started. Check that the folder still exists.");
-      }
+      // Why is not known here: the person may have declined the launch.
+      if (started.length === 0) setFailure("Nothing was started.");
     } catch (err) {
       setFailure(`Nothing was started: ${describeThrown(err, "unknown error")}`);
     } finally {

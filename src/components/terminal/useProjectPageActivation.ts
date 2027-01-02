@@ -26,6 +26,7 @@ import { invoke } from "@tauri-apps/api/core";
 
 import { createLogger } from "@/lib/logger";
 import { subscribeActiveProject, type ActiveProjectHint } from "./activeProject";
+import { requestTerminalFocus } from "./terminalFocusRequest";
 import { setPageBinding } from "@/lib/pageBindings";
 import { cancelZoneProfileRestore, requestZoneProfileRestore } from "./useZoneProfileRestore";
 import { describeThrown } from "@/lib/utils";
@@ -119,8 +120,11 @@ export function useProjectPageActivation({
   activePageId,
   ensureProjectPage,
   onWindowNotRaised,
-}: ProjectPageActivationDeps): { openedElsewhere: () => boolean } {
+}: ProjectPageActivationDeps): { focusOpenedProject: () => void } {
   const elsewhereRef = useRef(false);
+  // The keyboard was asked for while the page was in another window: what had
+  // it then, in case that window turns out to be gone.
+  const focusOwedRef = useRef<{ from: Element | null } | null>(null);
   // `projectId → pageId` resolved during THIS session. See
   // `planProjectActivation` for why the in-memory hint is not enough.
   const sessionBindings = useRef<Map<string, string>>(new Map());
@@ -149,6 +153,7 @@ export function useProjectPageActivation({
 
   const activate = useCallback((hint: ActiveProjectHint | null) => {
     const activation = ++activationRef.current;
+    focusOwedRef.current = null;
     const plan = planProjectActivation(hint, sessionBindings.current);
     if (!plan) {
       // Deactivation (or a hint with no id): nothing to bind, and any queued
@@ -208,6 +213,9 @@ export function useProjectPageActivation({
           // open it here.
           setPageBinding(pageId, null);
           elsewhereRef.current = showPage(pageId).detachedWindow !== null;
+          if (focusOwedRef.current && !elsewhereRef.current) {
+            requestTerminalFocus(focusOwedRef.current.from);
+          }
           armProfile();
         } else {
           latestNotRaised.current(
@@ -240,7 +248,14 @@ export function useProjectPageActivation({
     setPendingProfile(null);
   }, [activePageId, pendingProfile]);
 
-  /** Whether the last project opened has its page in another window. */
-  const openedElsewhere = useCallback(() => elsewhereRef.current, []);
-  return { openedElsewhere };
+  /**
+   * Put the keyboard in the page of the project just opened. A page in another
+   * window has it there; if that window proves to be gone, the page opens here
+   * and gets it then.
+   */
+  const focusOpenedProject = useCallback(() => {
+    if (elsewhereRef.current) focusOwedRef.current = { from: document.activeElement };
+    else requestTerminalFocus();
+  }, []);
+  return { focusOpenedProject };
 }

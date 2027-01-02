@@ -76,7 +76,7 @@ it("says when nothing was started", async () => {
   expect(alert()).toBeNull();
   onOpenTerminal.mockResolvedValue([]);
   await act(async () => button("open-terminal").click());
-  expect(alert()).toContain("Nothing was started");
+  expect(alert()).toBe("Nothing was started.");
 });
 
 it("says why a start failed, until the next one", async () => {
