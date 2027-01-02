@@ -69,6 +69,7 @@ agent_runtime.rs | run_agent_subprocess | autonomous | start_launch_task > run_a
 agent_runtime.rs | run_condition_check_terminal | autonomous | run_condition_check_terminal | pty
 agent_runtime.rs | run_continuation_headless | autonomous | run_gate_continuation_inner > run_continuation_headless | headless
 agent_runtime.rs | run_continuation_terminal | autonomous | run_gate_continuation_inner | pty
+agent_runtime/pre_claim_readiness_tests.rs | spawn_claude_child_execs_the_override | exempt | a unit test: the override's interpreter is a symlink loop, so the exec fails and no process runs
 claude_session/runner.rs | run_claude_session_interactive | helper | run_claude_session_interactive(
 claude_session/runner.rs | run_claude_session_interactive_with_retry | helper | run_claude_session_interactive_with_retry(
 commands/ai_session.rs | create_ai_session | operator | -

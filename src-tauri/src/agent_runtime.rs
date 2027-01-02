@@ -26835,6 +26835,7 @@ mod tests {
         assert!(claim_gate_dispatch(gate_id), "the dispatcher's claim");
         let admission = evaluate_continuation_guard(
             Some("pre-claim-deferral-anchor"),
+            None,
             &|_id: &str| false,
             &|| thread_reading(Some(10)),
         );
