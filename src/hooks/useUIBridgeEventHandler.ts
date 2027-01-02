@@ -52,6 +52,7 @@ import {
 } from "./ui-bridge-events";
 
 import type { UIBridgeRequestPayload, UIBridgeResponsePayload } from "./ui-bridge-events/types";
+import { MAIN_WINDOW_LABEL } from "@/lib/windowLabel";
 import { answerPing, httpSendResponse, httpSendPong } from "./ui-bridge-events/utils";
 
 /**
@@ -239,7 +240,7 @@ export function useUIBridgeEventHandler(): void {
       try {
         log.debug("Setting up ui-bridge-request listener");
 
-        unlisten = await listen<UIBridgeRequestPayload>("ui-bridge-request", (event) => {
+        const onRequest = (event: { payload: UIBridgeRequestPayload }) => {
           if (!isMounted) {
             log.debug("Component unmounted, ignoring event");
             return;
@@ -247,13 +248,12 @@ export function useUIBridgeEventHandler(): void {
 
           const payload = event.payload;
 
-          // Multi-window addressing (Phase 0): the Rust dispatcher stamps a
-          // target `windowLabel` only when it isn't "main". A window ignores
-          // any request addressed to a different window. When the field is
-          // absent (single-window default) every window — i.e. just "main"
-          // today — processes it, so behavior is unchanged.
-          const target = payload.windowLabel;
-          if (target && target !== myWindowLabelRef.current) {
+          // A request runs in one window. Rust stamps `windowLabel` only when
+          // the target is not the main window, so one without it is for main: an
+          // ordinary pop-out registers the same components, and answering too
+          // would carry every action out twice.
+          const target = payload.windowLabel || MAIN_WINDOW_LABEL;
+          if (target !== myWindowLabelRef.current) {
             log.debug(
               `Ignoring request for window '${target}' (this window is '${myWindowLabelRef.current}')`,
             );
@@ -266,6 +266,11 @@ export function useUIBridgeEventHandler(): void {
           handleRequest(payload).catch((error) => {
             console.error("[UIBridgeEventHandler] Unhandled error in request handler:", error);
           });
+        };
+        // Subscribed under this window's label: the default target receives
+        // what Rust emits to any other window as well.
+        unlisten = await listen<UIBridgeRequestPayload>("ui-bridge-request", onRequest, {
+          target: myWindowLabelRef.current,
         });
 
         // Listen for ping and respond with pong (Tauri event + HTTP fallback).
