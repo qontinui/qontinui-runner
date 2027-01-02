@@ -169,6 +169,7 @@ const PERSISTENCE = {
   clearSavedLayout: NOOP,
   saveSessionLayout: NOOP,
   saveScrollbackBuffers: async () => ({}),
+  beginClosing: () => true,
   updateScrollbackPaths: NOOP,
 };
 

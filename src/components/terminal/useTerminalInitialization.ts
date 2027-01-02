@@ -1931,6 +1931,8 @@ interface UseTerminalInitializationParams {
   };
   sessionPersistence: {
     saveSessionLayout: (params: SaveSessionLayoutParams) => void;
+    /** Save what is due, then nothing more until the window is gone. False: it was closing already. */
+    beginClosing: () => boolean;
     saveScrollbackBuffers: (tabs: Array<{ id: string }>) => Promise<Record<string, string>>;
     updateScrollbackPaths: (
       pathMap: Record<string, string>,
@@ -3180,10 +3182,15 @@ export function useTerminalInitialization({
     // and no terminal shows that output yet.
     const restoring = !completePages.has(pageId);
 
+    // As they are now: the terminals begin to end while their output is written.
+    const { assignments } = layoutStateRef.current;
+    const first = sessionPersistence.beginClosing();
     try {
       const pathMap = await sessionPersistence.saveScrollbackBuffers(terminalTabs);
-      const { assignments } = layoutStateRef.current;
-      sessionPersistence.updateScrollbackPaths(pathMap, terminalTabs, assignments, restoring);
+      // Asked again, the files are newer but their names are the same, and the terminals
+      // that are left may have moved to the zones of others.
+      if (first)
+        sessionPersistence.updateScrollbackPaths(pathMap, terminalTabs, assignments, restoring);
     } catch (err) {
       console.warn("[TerminalPage] Failed to save scrollback on close:", err);
     }

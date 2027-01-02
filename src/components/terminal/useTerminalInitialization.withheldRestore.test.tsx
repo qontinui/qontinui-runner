@@ -48,6 +48,8 @@ const { be } = vi.hoisted(() => ({
     holdCloseListener: null as null | ((release: () => void) => void),
     /** The terminals whose output was written to a file, once per write. */
     saves: [] as string[],
+    /** Set: the next output is written only when this has ended. */
+    duringSave: null as null | (() => Promise<void>),
     restoreReads: [] as number[],
     stateReads: 0,
     /** Restore runs begun: each one first asks which panes survived the last runner. */
@@ -117,7 +119,10 @@ vi.mock("@tauri-apps/api/core", () => ({
       case "terminal_save_scrollback": {
         const pane = be.panes.find((p) => p.id === args?.terminalId);
         be.saves.push(String(args?.terminalId));
-        return ok({ path: `/now/${pane?.title ?? pane?.id}` });
+        const during = be.duringSave;
+        be.duringSave = null;
+        await during?.();
+        return ok({ path: `/now/${pane?.title ?? args?.terminalId}` });
       }
       case "terminal_get_bracketed_paste":
         return ok(be.pasteMode === null ? null : { bracketedPaste: be.pasteMode });
@@ -186,7 +191,11 @@ import { instanceStorage } from "@/lib/instance-storage";
 import { setCliProfiles, type ServedCliProfile } from "./providerAdapter";
 import { RestoreBook } from "./restoreBook";
 import { leaveSavedScreen } from "./savedScreen";
-import { useSessionPersistence, type SavedSessionLayout } from "./useSessionPersistence";
+import {
+  CLOSING_MS,
+  useSessionPersistence,
+  type SavedSessionLayout,
+} from "./useSessionPersistence";
 import { useTerminalInitialization } from "./useTerminalInitialization";
 import { useTerminalManager } from "./useTerminalManager";
 import { useZoneLabelsAndTags } from "./useZoneLabelsAndTags";
@@ -453,6 +462,7 @@ beforeEach(() => {
   be.closeListeners = 0;
   be.holdCloseListener = null;
   be.saves = [];
+  be.duringSave = null;
   be.restoreReads = [];
   be.stateReads = 0;
   be.runs = 0;
@@ -462,9 +472,9 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await act(async () => root.unmount());
-  // A page saves its layout once more as it goes, half a second later, and a restore
-  // that is under way goes on to its end.
-  await vi.advanceTimersByTimeAsync(5_000);
+  // A page saves its layout once more as it goes, half a second later or after the
+  // wait of a closing window, and a restore that is under way goes on to its end.
+  await vi.advanceTimersByTimeAsync(CLOSING_MS);
   vi.restoreAllMocks();
   scopes.clear();
   localStorage.clear();
@@ -807,7 +817,7 @@ describe("the saved layout", () => {
       while (be.filesRemoved === 0) await pass(5);
       await pass(20);
       await closeWindow();
-      expect(files()).toEqual(["s1: /before/s1", "s2: /now/s2", "s3: /now/s3"]);
+      expect(files()).toEqual(["s2: /now/s2", "s3: /now/s3"]);
     });
 
     it("does so when the save is refused, because it would name fewer sessions", async () => {
@@ -992,6 +1002,77 @@ describe("the closing window", () => {
     await publish();
     await pass(6_000);
     expect(shown()).toEqual(["s0: /before/s0", "s1: /now/live"]);
+  });
+});
+
+describe("a layout save that is pending when the window closes", () => {
+  beforeEach(async () => {
+    be.allowed = true;
+    be.panes = [
+      { id: "one", pageId: A },
+      { id: "two", pageId: A },
+    ];
+    await open();
+    await pass(1_000);
+  });
+  const rename = (title: string) => act(async () => scopes.get(A)?.manager.renameTab("one", title));
+  const endOne = () =>
+    act(async () => {
+      be.panes = be.panes.filter((p) => p.id !== "one");
+      await scopes.get(A)?.manager.closeTerminal("one");
+    });
+  const named = () => saved()?.sessions.map((s) => `${s.title}: ${s.scrollbackPath ?? "none"}`);
+  const title = (id: string) => scopes.get(A)?.manager.tabs.find((t) => t.id === id)?.title;
+  const all = (one: string) => [`${one}: /now/one`, `${title("two")}: /now/two`];
+
+  it("does not take the names of the output away", async () => {
+    await rename("changed");
+    await closeWindow();
+    const stored = saved();
+    // The change is in it as well.
+    expect(named()).toEqual(all("changed"));
+    await pass(1_000);
+    expect(saved()).toEqual(stored);
+  });
+
+  it("writes nothing for the terminals that end while the runner does", async () => {
+    await closeWindow();
+    const stored = saved();
+    await endOne();
+    expect(scopes.get(A)?.manager.tabs.map((t) => t.id)).toEqual(["two"]);
+    await pass(1_000);
+    // A second click on the X finds only what is left.
+    await closeWindow();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(saved()).toEqual(stored);
+  });
+
+  it("leaves each name with its terminal when one ends while the output is written", async () => {
+    let written = NOOP;
+    be.duringSave = () => new Promise<void>((done) => (written = done));
+    const names = all(title("one") ?? "");
+    const closing = Promise.all([...be.onClose].map((fn) => fn()));
+    await endOne();
+    await pass(100);
+    written();
+    await closing;
+    expect(named()).toEqual(names);
+  });
+
+  it("is written later with the names when the window did not close after all", async () => {
+    await closeWindow();
+    await rename("later");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CLOSING_MS);
+    });
+    expect(named()).toEqual(all("later"));
+    await rename("as before");
+    await pass(600);
+    expect(named()).toEqual(all("as before"));
+    // The name goes with its terminal.
+    await endOne();
+    await pass(600);
+    expect(named()).toEqual([`${title("two")}: /now/two`]);
   });
 });
 

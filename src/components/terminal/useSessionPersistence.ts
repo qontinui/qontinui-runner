@@ -104,6 +104,11 @@ const DEBOUNCE_MS = 500;
 const STALE_THRESHOLD_MS = 24 * 60 * 60 * 1000; // 24 hours
 /** How often an unchanged layout is saved again while its page is on screen, so that it does not read as stale. */
 export const LAYOUT_RESAVE_MS = 60 * 60 * 1000; // 1 hour
+/**
+ * No layout is saved for this long after the window began to close. Longer than the
+ * runner's `FORCE_EXIT_BUDGET`: a window that is still there then did not close.
+ */
+export const CLOSING_MS = 30_000;
 
 function storageKey(pageId: string): string {
   return pageId === "default" ? BASE_STORAGE_KEY : `page:${pageId}:${BASE_STORAGE_KEY}`;
@@ -206,6 +211,12 @@ export interface SaveSessionLayoutParams {
 export function useSessionPersistence(pageId: string = "default") {
   const key = storageKey(pageId);
   const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** What the timer will save. */
+  const pendingSave = useRef<(() => void) | null>(null);
+  /** The window is closing: nothing is saved before this time. */
+  const closingUntil = useRef(0);
+  /** The output files that this window has written, by terminal. */
+  const writtenOutput = useRef<Record<string, string>>({});
 
   // Clean up debounce timer on unmount
   useEffect(() => {
@@ -222,7 +233,8 @@ export function useSessionPersistence(pageId: string = "default") {
         clearTimeout(debounceTimer.current);
       }
 
-      debounceTimer.current = setTimeout(() => {
+      pendingSave.current = () => {
+        pendingSave.current = null;
         const { layoutId, tabs, assignments, zoneLabels, zoneNotes, pinnedZones, focusedZone } =
           params;
 
@@ -253,6 +265,7 @@ export function useSessionPersistence(pageId: string = "default") {
             type: tab.type,
             planFilePath: tab.planFilePath,
             remote: tab.remote,
+            scrollbackPath: writtenOutput.current[tab.id],
           });
         }
 
@@ -271,6 +284,7 @@ export function useSessionPersistence(pageId: string = "default") {
             type: tab.type,
             planFilePath: tab.planFilePath,
             remote: tab.remote,
+            scrollbackPath: writtenOutput.current[tab.id],
           });
         }
 
@@ -306,10 +320,31 @@ export function useSessionPersistence(pageId: string = "default") {
         } catch {
           // storage may be full or unavailable — silently ignore
         }
-      }, DEBOUNCE_MS);
+      };
+      debounceTimer.current = setTimeout(
+        () => pendingSave.current?.(),
+        Math.max(DEBOUNCE_MS, closingUntil.current - Date.now()),
+      );
     },
     [key],
   );
+
+  /**
+   * The window begins to close. A save that is due is made at once, so that the output of
+   * every terminal finds its entry. After that the terminals end one by one, and a save
+   * would lose them and the names of their output. Returns false when it was closing
+   * already: then it has lost terminals, and what is due stays for later.
+   */
+  const beginClosing = useCallback((): boolean => {
+    const now = Date.now();
+    const first = now >= closingUntil.current;
+    if (first) {
+      if (debounceTimer.current !== null) clearTimeout(debounceTimer.current);
+      pendingSave.current?.();
+    }
+    closingUntil.current = now + CLOSING_MS;
+    return first;
+  }, []);
 
   /**
    * Save scrollback buffers for all active terminals to disk.
@@ -363,6 +398,7 @@ export function useSessionPersistence(pageId: string = "default") {
       /** Leave the files that are already named: a running restore still reads them. */
       keepNamed: boolean,
     ) => {
+      Object.assign(writtenOutput.current, pathMap);
       try {
         const layout = instanceStorage.getJSON<SavedSessionLayout | null>(key, null);
         if (!layout) return;
@@ -460,6 +496,7 @@ export function useSessionPersistence(pageId: string = "default") {
   return useMemo(
     () => ({
       saveSessionLayout,
+      beginClosing,
       saveScrollbackBuffers,
       updateScrollbackPaths,
       getSavedOutput,
@@ -472,6 +509,7 @@ export function useSessionPersistence(pageId: string = "default") {
     }),
     [
       saveSessionLayout,
+      beginClosing,
       saveScrollbackBuffers,
       updateScrollbackPaths,
       getSavedOutput,
