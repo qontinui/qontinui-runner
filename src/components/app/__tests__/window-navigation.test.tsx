@@ -380,6 +380,8 @@ describe("the shell around the page", () => {
     expect(stack.className).not.toMatch(/fixed|absolute/);
     const follows = (a: Element, b: Element) =>
       (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+    // Many banners scroll; they do not take the terminal's height.
+    expect(stack.className).toMatch(/max-h-.*overflow-y-auto/);
     expect(follows(switchButton("terminal")!, stack)).toBe(true);
     expect(follows(stack, main)).toBe(true);
     const advisories = document.getElementById("advisory")!.closest("[data-ui-bridge-id]")!;

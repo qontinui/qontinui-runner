@@ -52,3 +52,10 @@ it("fails when the page never appears", async () => {
   await vi.advanceTimersByTimeAsync(6000);
   await failed;
 });
+
+it("has nothing to do for the page on screen, also in a window that does not navigate", async () => {
+  navigateHandler.mockReturnValue(false);
+  expect(await adapter.navigateTo("page-terminal")).toMatchObject({
+    navigatedTo: "page-terminal",
+  });
+});

@@ -262,7 +262,8 @@ export function buildEngineAdapter(engine: AutomationEngine): StateMachineAPI {
           getUIBridgeGlobal() as { navigateHandler?: (url: string) => boolean } | undefined
         )?.navigateHandler;
         if (navigateHandler && tab) {
-          if (!navigateHandler(slug)) {
+          // Already on screen, as the Terminal always is in a bound window.
+          if (!(await whenTabShown(tab, 0)) && !navigateHandler(slug)) {
             throw new Error(
               `Not navigated to ${targetStateId}: this window is bound to a terminal page and shows nothing else`,
             );
@@ -325,6 +326,7 @@ function registerNavigationOnlyStub(): void {
       if (tab) {
         const handler = (bridge as { navigateHandler?: (url: string) => boolean }).navigateHandler;
         if (typeof handler === "function") {
+          if (await whenTabShown(tab, 0)) return true;
           return handler(normalized) && (await whenTabShown(tab));
         }
         // navigateHandler not yet registered — warn so silent no-op is audible.
