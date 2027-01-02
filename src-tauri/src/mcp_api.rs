@@ -2594,7 +2594,7 @@ async fn health(
             "fdExhaustedErrors": fd_exhausted_errors,
             "lastFdExhausted": (fd_inputs.last_exhausted_ms > 0).then_some(fd_inputs.last_exhausted_ms),
             "fdStarvedSuppressed": fd_starved_suppressed,
-            // Whether one of the two threads the window's commands run on has
+            // Whether one of the threads the window's commands run on has
             // been held for several probes: like `wedged`, an input to
             // `derived_status`. `null`: not watched.
             "commandsWedged": crate::ui_error::command_thread_wedged_now(),

@@ -8,12 +8,16 @@
 //! `2026-12-29-selecting-a-terminal-tab-runs-slow-commands-on-the-window-thread`).
 //!
 //! So the router in `main.rs` hands every command to [`CommandLanes`] and
-//! returns at once. There are two lanes. Each is ONE thread that runs its
+//! returns at once. There are three lanes. Each is ONE thread that runs its
 //! commands in the order they arrived:
 //!
 //! - the commands of a terminal's live stream ([`TERMINAL_STREAM`]), whose order
 //!   among each other matters and which must not wait for anything else, or
 //!   typing would;
+//! - the two of the clipboard ([`CLIPBOARD`]), so that a paste brings the copy
+//!   made just before it. They may wait for another program, which must hold up
+//!   neither typing nor the rest, and copying goes on while a terminal takes no
+//!   input;
 //! - all others. A new command belongs here, without anyone having to say so.
 //!
 //! What this does not do is make a slow command fast: the commands behind it in
@@ -34,12 +38,8 @@ use serde::Serialize;
 
 /// The commands of a terminal's live stream. They only touch sessions in memory,
 /// one each (`terminal_set_visibility` several), except `terminal_write`: that one
-/// waits when the program in the pane does not read its input. The two of the
-/// clipboard only start a task here, so that copying and pasting work while
-/// another command holds up the rest.
+/// waits when the program in the pane does not read its input.
 pub const TERMINAL_STREAM: &[&str] = &[
-    "clipboard_read_text",
-    "clipboard_write_text",
     "terminal_ack",
     "terminal_flow_reset",
     "terminal_get_bracketed_paste",
@@ -50,6 +50,9 @@ pub const TERMINAL_STREAM: &[&str] = &[
     "terminal_set_visibility",
     "terminal_write",
 ];
+
+/// Copying and pasting. Both wait for whichever program owns the clipboard.
+pub const CLIPBOARD: &[&str] = &["clipboard_read_text", "clipboard_write_text"];
 
 /// A command that has run this long holds up the ones behind it.
 pub const HELD_UP: Duration = Duration::from_secs(3);
@@ -112,6 +115,7 @@ pub struct LaneReport {
 #[serde(rename_all = "camelCase")]
 pub struct LanesReport {
     pub terminals: LaneReport,
+    pub clipboard: LaneReport,
     pub others: LaneReport,
 }
 
@@ -390,6 +394,7 @@ fn millis(duration: Duration) -> u64 {
 
 pub struct CommandLanes {
     terminals: CommandLane,
+    clipboard: CommandLane,
     others: CommandLane,
 }
 
@@ -407,8 +412,15 @@ impl CommandLanes {
         };
         Self {
             terminals: lane("ui-terminals", true),
+            // The page is not told: its notice speaks of typing and buttons, and
+            // both go on. The log and `/health` name the command.
+            clipboard: CommandLane::start("ui-clipboard", held_up_after, |_| {}, on_panic),
             others: lane("ui-commands", false),
         }
+    }
+
+    fn all(&self) -> [&CommandLane; 3] {
+        [&self.terminals, &self.clipboard, &self.others]
     }
 
     /// Run `command` after everything submitted to its lane before it. Never
@@ -425,6 +437,8 @@ impl CommandLanes {
     ) {
         let lane = if TERMINAL_STREAM.contains(&command.as_str()) {
             &self.terminals
+        } else if CLIPBOARD.contains(&command.as_str()) {
+            &self.clipboard
         } else {
             &self.others
         };
@@ -438,7 +452,7 @@ impl CommandLanes {
     /// asking that thread something.
     pub fn flush(&self, limit: Duration) -> bool {
         let deadline = Instant::now() + limit;
-        let markers = [self.terminals.marker(), self.others.marker()];
+        let markers = self.all().map(CommandLane::marker);
         markers.iter().all(|reached| {
             let left = deadline.saturating_duration_since(Instant::now());
             reached.recv_timeout(left).is_ok()
@@ -449,14 +463,14 @@ impl CommandLanes {
     /// that may have missed it. [`CommandLanes::submit`] does this too, but when
     /// nothing more is submitted, somebody else has to.
     pub fn tell_if_held_up(&self, again: bool) {
-        for lane in [&self.terminals, &self.others] {
+        for lane in self.all() {
             lane.shared.tell_if_held_up(again);
         }
     }
 
     /// The command that has been running longest.
     pub fn running(&self) -> Option<RunningCommand> {
-        let lanes = [&self.terminals, &self.others].map(|lane| lane.shared.progress());
+        let lanes = self.all().map(|lane| lane.shared.progress());
         let running = lanes.iter().filter_map(|lane| lane.running.as_ref());
         running.min_by_key(|r| r.since).map(Running::report)
     }
@@ -464,6 +478,7 @@ impl CommandLanes {
     pub fn report(&self) -> LanesReport {
         LanesReport {
             terminals: self.terminals.report(),
+            clipboard: self.clipboard.report(),
             others: self.others.report(),
         }
     }
@@ -471,7 +486,7 @@ impl CommandLanes {
     /// How often each command has run since the start.
     pub fn runs(&self) -> BTreeMap<String, u64> {
         let mut all = BTreeMap::new();
-        for lane in [&self.terminals, &self.others] {
+        for lane in self.all() {
             for (command, runs) in &lane.shared.progress().runs {
                 *all.entry(command.clone()).or_default() += runs.completed;
             }
@@ -638,7 +653,7 @@ mod tests {
         );
     }
 
-    /// Why there are two lanes: text typed into a terminal arrives while any
+    /// Why there is more than one lane: text typed into a terminal arrives while any
     /// other command takes its time, and the other way round.
     #[test]
     fn typing_does_not_wait_for_other_commands() {
@@ -660,13 +675,76 @@ mod tests {
         assert_eq!(lanes.runs()["terminal_write"], 2);
     }
 
+    /// A paste brings the copy made just before it, however long that copy takes
+    /// and however long a terminal has been taking no input.
     #[test]
-    fn the_longest_running_command_of_both_lanes_is_the_one_named() {
+    fn a_paste_brings_the_copy_before_it_while_a_terminal_takes_no_input() {
+        let lanes = lanes();
+        let (release, begun, handle) = blocker();
+        lanes.submit("terminal_write".into(), handle, ignored);
+        begun.recv_timeout(LONG).unwrap();
+
+        let clipboard = Arc::new(Mutex::new("old"));
+        let (paste, pasted) = mpsc::channel();
+        let copied_to = Arc::clone(&clipboard);
+        let copy = move |_: &str| {
+            std::thread::sleep(Duration::from_millis(100));
+            *copied_to.lock().unwrap() = "new";
+            true
+        };
+        lanes.submit("clipboard_write_text".into(), copy, ignored);
+        let read = move |_: &str| paste.send(*clipboard.lock().unwrap()).is_ok();
+        lanes.submit("clipboard_read_text".into(), read, ignored);
+        assert_eq!(pasted.recv_timeout(Duration::from_secs(10)), Ok("new"));
+        assert_eq!(lanes.running().unwrap().command, "terminal_write");
+        drop(release);
+        assert!(lanes.flush(LONG));
+    }
+
+    /// A program that does not hand out the clipboard holds up no typing and no
+    /// button, `/health` names the command, and the page's notice, which speaks
+    /// of typing and buttons, stays away.
+    #[test]
+    fn a_held_clipboard_is_reported_and_holds_up_nothing_else() {
+        let (tell, told) = mpsc::channel();
+        let after = Duration::from_millis(1);
+        let tell = move |held_up: HeldUp| tell.send(held_up).unwrap();
+        let lanes = CommandLanes::start(after, tell, || {});
+        let (release, begun, handle) = blocker();
+        lanes.submit("clipboard_read_text".into(), handle, ignored);
+        begun.recv_timeout(LONG).unwrap();
+        lanes.submit("clipboard_write_text".into(), |_| true, ignored);
+        for quick in ["terminal_write", "get_settings"] {
+            let (ran, has_run) = mpsc::channel();
+            lanes.submit(quick.into(), move |_| ran.send(()).is_ok(), ignored);
+            assert!(has_run.recv_timeout(LONG).is_ok(), "{quick}");
+        }
+        std::thread::sleep(after * 20);
+        lanes.tell_if_held_up(true);
+
+        let health = serde_json::to_value(lanes.report()).unwrap();
+        let clipboard = &health["clipboard"];
+        assert_eq!(clipboard["running"]["command"], "clipboard_read_text");
+        assert_eq!(clipboard["waiting"], 1);
+        assert_eq!(lanes.running().unwrap().command, "clipboard_read_text");
+        drop(release);
+        assert!(lanes.flush(LONG));
+        assert_eq!(lanes.runs()["clipboard_write_text"], 1);
+        let about_the_clipboard = told
+            .try_iter()
+            .filter_map(|held_up| held_up.by)
+            .any(|by| by.command.starts_with("clipboard_"));
+        assert!(!about_the_clipboard);
+    }
+
+    #[test]
+    fn the_longest_running_command_of_all_lanes_is_the_one_named() {
         let lanes = lanes();
         assert_eq!(lanes.running(), None);
         for (first, second) in [
             ("terminal_write", "get_settings"),
             ("get_settings", "terminal_write"),
+            ("clipboard_read_text", "terminal_write"),
         ] {
             let releases = [first, second].map(|command| {
                 let (release, begun, handle) = blocker();
@@ -689,8 +767,6 @@ mod tests {
         let (ran, has_run) = mpsc::channel();
         let stream = [
             "terminal_resize",
-            "clipboard_write_text",
-            "clipboard_read_text",
             "terminal_write",
             "terminal_ack",
             "terminal_flow_reset",
@@ -943,7 +1019,7 @@ mod tests {
     fn a_flush_gives_up_at_its_limit() {
         let lanes = lanes();
         assert!(lanes.flush(Duration::ZERO), "nothing to wait for");
-        for command in ["terminal_write", "get_settings"] {
+        for command in ["terminal_write", "clipboard_read_text", "get_settings"] {
             let (release, begun, handle) = blocker();
             lanes.submit(command.into(), handle, ignored);
             begun.recv_timeout(LONG).unwrap();
@@ -953,7 +1029,7 @@ mod tests {
             drop(release);
             assert!(lanes.flush(LONG));
         }
-        assert_eq!(lanes.runs().len(), 2, "a flush is not a command");
+        assert_eq!(lanes.runs().len(), 3, "a flush is not a command");
     }
 
     /// The page goes on sending while the runner shuts down.

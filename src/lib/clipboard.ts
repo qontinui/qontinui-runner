@@ -1,5 +1,4 @@
 import { invoke } from "@tauri-apps/api/core";
-import { withTimeout } from "./withTimeout";
 
 /**
  * The browser's own Async Clipboard functions, captured by
@@ -30,19 +29,6 @@ function browserReadTextFallback(): Promise<string> {
 }
 
 /**
- * The page's copies, one behind the other. A paste waits for them: the runner
- * starts the two commands in order but does not finish them in order, and the
- * paste would bring what was copied before.
- */
-let copies: Promise<unknown> = Promise.resolve();
-
-/**
- * How long the next copy or paste waits for one that does not end. After that
- * their order is no longer certain: the paste may bring the older text.
- */
-const COPY_LIMIT_MS = 5_000;
-
-/**
  * Write text to the OS clipboard reliably from within the Tauri webview.
  *
  * Why not `navigator.clipboard.writeText`? The browser Async Clipboard API is
@@ -60,14 +46,12 @@ const COPY_LIMIT_MS = 5_000;
  * @returns `true` if the text reached the clipboard, `false` otherwise. Never
  *   throws — callers can rely on the boolean to decide whether to show
  *   success/failure feedback.
+ *
+ * Nobody has to wait for a copy before the next copy or paste: the runner
+ * carries them out in the order they were asked for (`CLIPBOARD` in
+ * `command_lane.rs`).
  */
-export function writeClipboard(text: string): Promise<boolean> {
-  const copy = copies.then(() => copyNow(text));
-  copies = copies.then(() => withTimeout(copy, COPY_LIMIT_MS, "copy").catch(() => {}));
-  return copy;
-}
-
-async function copyNow(text: string): Promise<boolean> {
+export async function writeClipboard(text: string): Promise<boolean> {
   try {
     await invoke("clipboard_write_text", { text });
     return true;
@@ -98,7 +82,6 @@ async function copyNow(text: string): Promise<boolean> {
  *   tell a failed read from an empty clipboard.
  */
 export async function readClipboard(): Promise<string> {
-  await copies;
   try {
     const text = await invoke<unknown>("clipboard_read_text");
     if (typeof text !== "string") throw new Error("clipboard_read_text returned a non-string");

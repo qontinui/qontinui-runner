@@ -1,30 +1,34 @@
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke }));
 
 const { readClipboard, writeClipboard } = await import("./clipboard");
 
-/** The runner's clipboard: a longer text takes longer to get there. */
+/** The runner: it carries out one clipboard command after the other. */
 let clipboard: string;
 beforeEach(() => {
   clipboard = "old";
-  invoke.mockImplementation(async (cmd: string, args?: { text: string }) => {
-    if (!args) return clipboard;
-    await new Promise((resolve) => setTimeout(resolve, args.text.length));
-    clipboard = args.text;
+  let before: Promise<unknown> = Promise.resolve();
+  invoke.mockReset().mockImplementation((_: string, args?: { text: string }) => {
+    const answer = before.then(() => (args ? void (clipboard = args.text) : clipboard));
+    before = answer;
+    return answer;
   });
 });
 
-afterEach(() => {
-  vi.useRealTimers();
-});
-
-it("pastes what was copied last, however long the copies take", async () => {
-  const copied = [writeClipboard("a longer text"), writeClipboard("new")];
-  expect(await readClipboard()).toBe("new");
+it("asks for a copy and a paste at once and in order, so the runner keeps the order", async () => {
+  const copied = [writeClipboard("first"), writeClipboard("new")];
+  const pasted = readClipboard();
+  // All of them before any is answered: a page that waited could only bring the
+  // paste later, or the older text once it gave up waiting.
+  expect(invoke.mock.calls).toEqual([
+    ["clipboard_write_text", { text: "first" }],
+    ["clipboard_write_text", { text: "new" }],
+    ["clipboard_read_text"],
+  ]);
+  expect(await pasted).toBe("new");
   expect(await Promise.all(copied)).toEqual([true, true]);
-  expect(clipboard).toBe("new");
 });
 
 it("pastes after a copy that failed", async () => {
@@ -33,17 +37,4 @@ it("pastes after a copy that failed", async () => {
   const copied = writeClipboard("new");
   expect(await readClipboard()).toBe("old");
   expect(await copied).toBe(false);
-});
-
-it("copies and pastes again after a copy that never ends", async () => {
-  vi.useFakeTimers();
-  invoke.mockReturnValueOnce(new Promise(() => {}));
-  void writeClipboard("stuck");
-  void writeClipboard("new");
-  let pasted = "";
-  void readClipboard().then((text) => (pasted = text));
-  await vi.advanceTimersByTimeAsync(4_900);
-  expect(clipboard + pasted).toBe("old");
-  await vi.advanceTimersByTimeAsync(200);
-  expect(pasted).toBe("new");
 });
