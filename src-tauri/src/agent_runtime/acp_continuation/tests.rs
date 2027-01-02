@@ -1045,4 +1045,9 @@ async fn a_pinned_continuation_exports_the_pinned_account_to_the_agent() {
 
     let dispatch = include_str!("../../agent_runtime.rs");
     assert!(dispatch.contains("acp_launch_env(agent, gate_identity, account_pin.clone())"));
+    // The agent-launch arm hands over its own pin too.
+    let launch: String = dispatch.split_whitespace().collect();
+    assert!(launch.contains("&payload.initial_prompt,agent,pinned_account.clone(),"));
+    let arm = include_str!("../acp_continuation.rs");
+    assert!(arm.contains("acp_launch_env(agent, None, account_pin).await"));
 }

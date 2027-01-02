@@ -299,6 +299,11 @@ type AnsweredCell = Arc<tokio::sync::OnceCell<CrewLease>>;
 static ANSWERED: LazyLock<Mutex<HashMap<(String, String), AnsweredCell>>> =
     LazyLock::new(Default::default);
 
+/// The account each stop was found to be hit on, by (session, entry uuid). A
+/// migration that is rolled back leaves the stop in the other account's copy
+/// too, and a stop whose first post did not reach coord is still owed then.
+static HIT_ON: LazyLock<Mutex<HashMap<(String, String), String>>> = LazyLock::new(Default::default);
+
 /// Coord's latest answer for each session, whichever stop it was about.
 static LATEST_ANSWER: LazyLock<Mutex<HashMap<String, CrewLease>>> = LazyLock::new(Default::default);
 
@@ -373,16 +378,20 @@ async fn report_stop(
     search_dirs: impl FnOnce(Option<&str>) -> Vec<PathBuf> + Send + 'static,
 ) -> CrewLease {
     let session = &record.claude_session_id;
+    let key = (session.clone(), stop.entry_uuid.clone());
     let cell = {
         let mut answered = ANSWERED.lock().unwrap_or_else(|e| e.into_inner());
-        answered
-            .entry((session.clone(), stop.entry_uuid.clone()))
-            .or_default()
-            .clone()
+        answered.entry(key.clone()).or_default().clone()
     };
+    let placed_here = HIT_ON
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .is_some_and(|dir| dir == config_dir);
     // A stop coord has answered for keeps that answer: the files are not read
-    // again, so one that cannot be read later changes nothing.
-    if cell.get().is_none() {
+    // again, so one that cannot be read later changes nothing. Nor are they for
+    // one already placed on this account.
+    if cell.get().is_none() && !placed_here {
         let (id, dir, entry) = (
             session.clone(),
             config_dir.to_string(),
@@ -400,6 +409,10 @@ async fn report_stop(
             );
             return known_lease(session);
         }
+        HIT_ON
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, config_dir.to_string());
     }
     let posted = cell
         .get_or_try_init(|| async {

@@ -221,7 +221,7 @@ pub(crate) async fn acp_launch_env(
     let account = match &agent.env_account_var {
         None => None,
         Some(var) => {
-            // This spawn's own pick, resolved once — never the shared
+            // This spawn's own pin or pick, resolved once — never the shared
             // resolved dir a concurrent sibling's pick can rewrite.
             super::resolve_account_for_spawn(account_pin)
                 .await
@@ -838,11 +838,13 @@ pub(crate) enum AcpSpawnEnd {
 /// and every other stop reason is a failure; and it is run ONCE, never
 /// restarted — a partially-run agent session is not safely replayable, which is
 /// why the restart loop of the Claude arm does not apply.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_agent_spawn_acp(
     agent_id: uuid::Uuid,
     workdir: &str,
     prompt: &str,
     agent: &ResolvedAcpAgent,
+    account_pin: Option<crate::ai_provider::AccountChoice>,
     coord_mcp: crate::coord_mcp::CoordMcpDelivery,
     push_ref: Option<&str>,
     stop: &tokio_util::sync::CancellationToken,
@@ -863,7 +865,7 @@ pub(crate) async fn run_agent_spawn_acp(
     let launch = match select_headless_harness(
         Some(agent),
         workdir,
-        acp_launch_env(agent, None, None).await,
+        acp_launch_env(agent, None, account_pin).await,
     ) {
         HeadlessHarness::Acp(l) => l,
         // `Some(agent)` always selects ACP.

@@ -371,6 +371,44 @@ fn a_stop_is_this_accounts_unless_another_account_hit_it() {
     assert!(carried());
 }
 
+/// A migration that is rolled back leaves the stop in the other account's copy.
+/// The stop was placed here before that, so an event coord never got is still
+/// posted when the stop comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rolled_back_migration_does_not_hide_an_undelivered_event() {
+    let _amb = crate::test_env::isolated_ambient();
+    let (root, dir) = account_dir();
+    let down = FakeCoord::start(503, serde_json::json!({})).await;
+    let pane = Pane::new(&dir, &down);
+    let other = root.path().join(".claude-other");
+    let ask = |config_dir: String| {
+        let dirs = vec![PathBuf::from(&dir), other.clone()];
+        let (record, stop) = (pane.record.clone(), pane.stop.clone());
+        async move { report_stop(&record, &config_dir, &stop, move |_| dirs).await }
+    };
+    ask(dir.clone()).await;
+    assert_eq!(down.events().len(), 1);
+
+    for account in [PathBuf::from(&dir), other.clone()] {
+        let project = account.join("projects").join("-work-tree");
+        std::fs::create_dir_all(&project).unwrap();
+        let file = format!("{}.jsonl", pane.record.claude_session_id);
+        std::fs::write(
+            project.join(file),
+            format!("{{\"uuid\":\"{STOP_UUID}\"}}\n"),
+        )
+        .unwrap();
+    }
+    let up = FakeCoord::holding(serde_json::json!(false)).await;
+    ask(other.to_string_lossy().into_owned()).await;
+    assert!(
+        up.events().is_empty(),
+        "on the other account it was carried"
+    );
+    ask(dir.clone()).await;
+    assert_eq!(up.events().len(), 1, "back where it was hit, it is posted");
+}
+
 /// A respawn moves a session to another account and remembers nothing of it, in
 /// this same process: a fresh stop the old account's transcript has too is not
 /// posted against the new one, and one hit after the move is.

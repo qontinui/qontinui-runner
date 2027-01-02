@@ -15566,6 +15566,7 @@ async fn run_agent_subprocess(
                 &primary_wt,
                 &payload.initial_prompt,
                 agent,
+                pinned_account.clone(),
                 coord_mcp,
                 primary_push_ref.as_deref(),
                 &stop,
