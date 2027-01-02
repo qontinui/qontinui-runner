@@ -673,6 +673,12 @@ def run_capture_host(
     screenshot_store = f"{base_origin}/api/grounding-isolated/screenshot"
     stale_bboxes = _stored_arrivals(bbox_store)
     stale_shots = _stored_arrivals(screenshot_store)
+    # The host page keeps the last bbox it echoed until it is reloaded.
+    stale_echoes = {
+        (el.get("state") or {}).get("value") or el.get("value")
+        for el in client.get_control_snapshot().get("elements", [])
+        if el.get("id") in ("capture-last-echo", "capture-last-bbox")
+    }
 
     samples = draw_samples(num_samples, seed)
     total_written = 0
@@ -731,7 +737,7 @@ def run_capture_host(
                         ):
                             continue
                         raw = (el.get("state") or {}).get("value") or el.get("value") or ""
-                        if raw:
+                        if raw and raw not in stale_echoes:
                             try:
                                 candidate = json.loads(raw)
                             except Exception:
