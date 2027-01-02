@@ -273,6 +273,7 @@ fn production_lines(text: &str) -> Vec<String> {
     let mut pending_cfg_test = false;
     let mut first_item_line = false;
     let mut attr_depth = 0;
+    let mut pending_depth: i32 = 0;
     let mut cfg_test_active = false;
     let mut cfg_test_depth: i32 = 0;
 
@@ -287,6 +288,7 @@ fn production_lines(text: &str) -> Vec<String> {
             pending_cfg_test = true;
             first_item_line = true;
             attr_depth = 0;
+            pending_depth = depth;
         }
         // Part of an outer attribute, which may span lines, not of the item.
         let in_attr = pending_cfg_test && (attr_depth > 0 || trimmed.starts_with("#["));
@@ -306,7 +308,13 @@ fn production_lines(text: &str) -> Vec<String> {
             cfg_test_active = true;
             cfg_test_depth = depth;
             pending_cfg_test = false;
+        } else if pending_cfg_test && depth + opens - closes < pending_depth {
+            // The struct, enum or match around a test-only member ended, and the
+            // member with it: one that spans lines has no first-line comma. (A
+            // SIBLING after such a member, in the same block, still reads as test.)
+            pending_cfg_test = false;
         } else if pending_cfg_test
+            && !is_comment_line
             && (raw.trim_end().ends_with(';')
                 || raw
                     .split("//")
@@ -407,6 +415,31 @@ fn production_after_a_test_only_variant_or_arm_is_still_scanned() {
         sees_clear(arm),
         "a test-only match arm hid the arm after it"
     );
+}
+
+/// A test-only member that spans lines ends with the block around it.
+#[test]
+fn production_after_a_multi_line_test_only_member_is_still_scanned() {
+    for block in [
+        "fn tag(e: E) -> Vec<u8> {\n    match e {\n        E::A => vec![],\n        #[cfg(test)]\n        E::Test(d) => vec![\n            d,\n        ],\n    }\n}\n",
+        "struct S {\n    #[cfg(test)]\n    f: Arc<\n        Mutex<u8>,\n    >,\n}\n",
+    ] {
+        let src = format!("{block}\nfn prod() {{\n    s.clear_interactive_signed_out();\n}}\n");
+        assert!(
+            production_lines(&src)
+                .iter()
+                .any(|l| l.contains(CLEAR_CALL)),
+            "hid the production fn after it: {block}"
+        );
+    }
+}
+
+/// A comment that ends in `;` is not the end of a braceless test-only item.
+#[test]
+fn a_comment_ending_in_a_semicolon_does_not_end_a_test_item() {
+    let src =
+        "#[cfg(test)]\n// helper for x;\nfn t(s: &S) {\n    s.clear_interactive_signed_out();\n}\n";
+    assert!(!production_lines(src).iter().any(|l| l.contains(CLEAR_CALL)));
 }
 
 /// Remove single-line `/* … */` block comments and a trailing `// …` line

@@ -152,6 +152,7 @@ fn scan_production_ddl(text: &str) -> BTreeSet<String> {
     let mut pending_cfg_test = false;
     let mut first_item_line = false;
     let mut attr_depth = 0;
+    let mut pending_depth: i32 = 0;
     let mut depth: i32 = 0;
 
     for (i, raw) in lines.iter().enumerate() {
@@ -167,6 +168,7 @@ fn scan_production_ddl(text: &str) -> BTreeSet<String> {
             pending_cfg_test = true;
             first_item_line = true;
             attr_depth = 0;
+            pending_depth = depth;
         }
         // Part of an outer attribute, which may span lines, not of the item.
         let in_attr = pending_cfg_test && (attr_depth > 0 || stripped.starts_with("#["));
@@ -206,7 +208,13 @@ fn scan_production_ddl(text: &str) -> BTreeSet<String> {
             cfg_test_active = true;
             cfg_test_depth = depth;
             pending_cfg_test = false;
+        } else if pending_cfg_test && new_depth < pending_depth {
+            // The struct, enum or match around a test-only member ended, and the
+            // member with it: one that spans lines has no first-line comma. (A
+            // SIBLING after such a member, in the same block, still reads as test.)
+            pending_cfg_test = false;
         } else if pending_cfg_test
+            && !is_comment(line)
             && (line.trim_end().ends_with(';')
                 || line
                     .split("//")
@@ -302,6 +310,28 @@ fn production_after_a_test_only_variant_or_arm_is_still_scanned() {
     }
     let arm = "fn tag(e: E) {\n    match e {\n        #[cfg(test)]\n        E::Test => a(),\n        E::A => {\n            let q = \"CREATE TABLE IF NOT EXISTS coord.widgets (id INT)\";\n        }\n    }\n}\n";
     assert!(sees_ddl(arm), "a test-only match arm hid the arm after it");
+}
+
+/// A test-only member that spans lines ends with the block around it.
+#[test]
+fn production_after_a_multi_line_test_only_member_is_still_scanned() {
+    for block in [
+        "fn tag(e: E) -> Vec<u8> {\n    match e {\n        E::A => vec![],\n        #[cfg(test)]\n        E::Test(d) => vec![\n            d,\n        ],\n    }\n}\n",
+        "struct S {\n    #[cfg(test)]\n    f: Arc<\n        Mutex<u8>,\n    >,\n}\n",
+    ] {
+        let src = format!("{block}\nfn prod() {{\n    let q = \"CREATE TABLE IF NOT EXISTS coord.widgets (id INT)\";\n}}\n");
+        assert!(
+            !scan_production_ddl(&src).is_empty(),
+            "hid the production fn after it: {block}"
+        );
+    }
+}
+
+/// A comment that ends in `;` is not the end of a braceless test-only item.
+#[test]
+fn a_comment_ending_in_a_semicolon_does_not_end_a_test_item() {
+    let src = "#[cfg(test)]\n// helper for x;\nfn t() {\n    let q = \"CREATE TABLE IF NOT EXISTS coord.widgets (id INT)\";\n}\n";
+    assert!(scan_production_ddl(src).is_empty());
 }
 
 fn is_comment(line: &str) -> bool {

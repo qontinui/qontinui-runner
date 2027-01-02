@@ -200,6 +200,8 @@ pub(crate) fn test_spans(lines: &[&str]) -> Vec<(usize, usize)> {
         // leaves in the parent — has no span here; searching past it would
         // latch onto the next PRODUCTION `mod … {`.
         let Some(open) = (i + 1..(i + 8).min(lines.len()))
+            // A comment between the attribute and the item is neither.
+            .filter(|&j| !lines[j].trim_start().starts_with("//"))
             .find(|&j| {
                 // Raw OR comment-stripped: stripping also cuts at a string's
                 // `//` (`const U: &str = "http://x";`).
@@ -1785,6 +1787,15 @@ fn production_after_an_out_of_line_test_mod_is_still_scanned() {
         1,
         "a URL constant hid the production module after it"
     );
+}
+
+/// A comment between `#[cfg(test)]` and its module is not the module's end, also
+/// when it ends in `;`.
+#[test]
+fn a_comment_above_a_test_module_does_not_lose_its_span() {
+    let src = "#[cfg(test)]\n// helpers;\nmod tests {\n    fn f() {}\n}\n";
+    let lines: Vec<&str> = src.lines().collect();
+    assert_eq!(test_spans(&lines), vec![(2, 5)]);
 }
 
 #[test]
