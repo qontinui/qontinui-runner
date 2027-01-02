@@ -16,11 +16,12 @@ use super::super::{
     CLOSE_REASON_EXPLICIT, PRUNED_STALE_OPEN_CLOSE_REASON, RESTORE_TIER_TERMINAL_ONLY,
 };
 use super::{owe_end, OwedEnd, TabEnd};
+use crate::coord_drain_state::SpawnOrigin;
 use crate::session::local_store::OutboxWriter;
 use crate::session::run_record_emitter::tests::{bodies, events, rec, SID};
 use crate::session::run_record_emitter::{
     begin_run_if_due, end_evicted_run, end_run_if_due, process_boot_ms, AgenticRunLedger,
-    RunAccounting, RunRecordEmitter,
+    PendingSpawn, RunAccounting, RunRecordEmitter, SpawnFacts,
 };
 use crate::session::run_seq_counter::RunSeqCounter;
 
@@ -502,6 +503,35 @@ fn run_ends_an_owed_end_with_an_unknown_launch_origin_is_sent() {
     assert!(next.ends()[0]["facts"].get("spawn_origin").is_none());
 }
 
+/// On the row itself it costs the facts, and not the row.
+#[test]
+fn run_ends_a_row_with_an_unknown_launch_origin_is_kept() {
+    let newer = serde_json::json!({ "spawnOrigin": "of_a_newer_build" });
+    for (place, facts) in [
+        ("/spawn", newer.clone()),
+        (
+            "/run/pendingSpawn",
+            serde_json::json!({ "terminalId": "term-1", "facts": newer }),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut row = left_open(SID, 1_700_000_060_000);
+        row.spawn = Some(SpawnFacts::new(SpawnOrigin::GateContinuation));
+        row.run.pending_spawn = Some(PendingSpawn {
+            terminal_id: "term-1".to_string(),
+            facts: SpawnFacts::new(SpawnOrigin::GateContinuation),
+        });
+        let mut row = serde_json::to_value(&row).unwrap();
+        *row.pointer_mut(place).expect(place) = facts;
+        let file = serde_json::json!({ SID: row });
+        std::fs::write(dir.path().join(REGISTRY), file.to_string()).unwrap();
+        let kept = Runner::new(&dir).store.get(SID).expect(place);
+        assert_eq!(kept.run.seq, 1, "{place}");
+        assert_eq!(kept.spawn.is_none(), place == "/spawn");
+        assert_eq!(kept.run.pending_spawn.is_none(), place != "/spawn");
+    }
+}
+
 /// `TerminalManager::create` holds the lock on all terminals while it writes
 /// the registry, and a queued end asks that same lock for its coord session.
 #[test]
@@ -700,6 +730,39 @@ fn run_ends_a_held_end_names_the_coord_session_of_the_tab_that_is_gone() {
         r.ends()[0]["facts"]["coord_session_id"],
         coord.to_string().as_str()
     );
+}
+
+/// The window's close wrote its end down during the order and gets to the queue
+/// after the order is settled. Its copy says what is no longer true.
+#[test]
+fn run_ends_a_close_overtaken_by_the_settled_order_sends_nothing_of_its_own() {
+    for gone in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Runner::new(&dir);
+        r.open();
+        let before = r.store.get(SID).unwrap();
+        let hold = r.store.hold_run_end(SID, "term-1");
+        r.store.record_close(SID, "pty-exit");
+        let late = r.owed();
+        assert_eq!(late.len(), 1);
+        // The outbox takes no rows, so the settled end is still owed.
+        r.refuse_rows();
+        let tab = if gone {
+            let at = Utc::now().timestamp_millis();
+            TabEnd::Gone { at }
+        } else {
+            let reopen = Some(Box::new(before));
+            TabEnd::Stays { reopen }
+        };
+        r.store.settle_run_end(hold, tab);
+        r.accept_rows();
+
+        r.store.queue_ends(late);
+        assert!(r.ends().is_empty(), "{:?}", r.ends());
+        r.store.send_owed_ends();
+        let reasons: Vec<JsonValue> = r.ends().iter().map(|e| e["close_reason"].clone()).collect();
+        assert_eq!(reasons, if gone { vec!["explicit"] } else { vec![] });
+    }
 }
 
 /// The poll was wrong: the session's record opens again during the order.

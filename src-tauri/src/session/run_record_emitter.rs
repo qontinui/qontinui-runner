@@ -327,7 +327,11 @@ pub struct RunAccounting {
     pub awaiting_proof: bool,
     /// Launch facts that arrived while the record's run had ended and its next
     /// one had not begun. [`begin_next_interval`] uses them once.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_facts"
+    )]
     pub pending_spawn: Option<PendingSpawn>,
 }
 
@@ -567,13 +571,16 @@ pub fn wire_close_reason(raw: &str) -> &str {
 }
 
 /// Count the record's current open interval as a run when it is due: open,
-/// confirmed, not waiting for proof, not yet counted, and not a headless worker's row, whose run the
-/// ledger counts. Its number is the next one of `counter`. Returns `true` when
-/// this call began the run.
+/// confirmed, not waiting for proof, not over, not yet counted, and not a
+/// headless worker's row, whose run the ledger counts. An interval can be over
+/// without a run: a resume the previous runner never saw come up
+/// ([`boot_restore_boundary`]). The run's number is the next one of `counter`.
+/// Returns `true` when this call began the run.
 pub fn begin_run_if_due(rec: &mut TerminalSessionRecord, counter: &RunSeqCounter) -> bool {
     if rec.state != "open"
         || rec.confirmed_at.is_none()
         || rec.run.awaiting_proof
+        || rec.run.ended
         || rec.run.started
         || rec.lane == SessionLane::Structured
     {
@@ -626,9 +633,13 @@ pub struct RunSnapshot {
 
 /// Launch facts this build cannot read (a launch origin of a newer one) are
 /// left out: they must not cost the run its end, or the registry its row.
-fn known_facts<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SpawnFacts>, D::Error> {
+pub(super) fn known_facts<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
     let facts = JsonValue::deserialize(d)?;
-    Ok(SpawnFacts::deserialize(facts).ok())
+    Ok(serde_json::from_value(facts).ok())
 }
 
 /// The store's `origin` in the contract's two-value `bind_origin`

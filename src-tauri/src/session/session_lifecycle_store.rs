@@ -1312,7 +1312,11 @@ pub struct TerminalSessionRecord {
     /// typed `claude --session-id` row inherits the seam row's facts, as it
     /// inherits [`Self::spawn_device_default`]). `None` = no launcher stated
     /// one, which coord classifies `unknown` — never a default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::run_record_emitter::known_facts"
+    )]
     pub spawn: Option<SpawnFacts>,
     /// The record's run counter (same plan). Every open→close interval that
     /// is confirmed is one run; a re-open after a close is `seq + 1`.

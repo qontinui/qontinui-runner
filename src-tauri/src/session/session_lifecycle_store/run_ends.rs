@@ -329,12 +329,27 @@ impl SessionLifecycleStore {
     }
 
     /// Queue `ends`, which the registry already holds as owed, and clear every
-    /// one that needs no further attempt. An end of a session on hold stays owed.
-    /// Call with no lock held.
+    /// one that needs no further attempt. An end of a session on hold stays owed,
+    /// and one the registry no longer owes as it stands here is left out: since
+    /// the caller copied it, a hold was settled (the end now says something else,
+    /// or the run goes on), or it was sent. Call with no lock held.
     pub(super) fn queue_ends(&self, mut ends: Vec<OwedEnd>) {
+        if ends.is_empty() {
+            return;
+        }
         {
+            let m = match self.map.lock() {
+                Ok(m) => m,
+                Err(e) => {
+                    warn!(error = %e, "session_lifecycle_store: lock poisoned on queue_ends");
+                    return;
+                }
+            };
             let holds = self.run_end_holds();
-            ends.retain(|end| !holds.held.contains_key(&end.run.claude_session_id));
+            ends.retain(|end| {
+                !holds.held.contains_key(&end.run.claude_session_id)
+                    && m.values().any(|rec| rec.run.owed_ends.contains(end))
+            });
         }
         self.queue_ends_now(ends);
     }

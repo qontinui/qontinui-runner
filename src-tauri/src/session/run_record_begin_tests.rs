@@ -240,6 +240,25 @@ fn a_boot_resume_after_an_unproven_one_is_the_next_run() {
     assert!(came_up.row().run.opened_at.unwrap() >= boot);
 }
 
+/// Such a resume uses no number either, also when its tab is closed after the boot.
+#[test]
+fn an_unproven_resume_closed_after_a_boot_uses_no_number() {
+    let mut row = left_open();
+    row.run.started = false;
+    row.run.start_emitted = false;
+    row.run.awaiting_proof = true;
+    let r = registry(&[row]);
+    r.store.mark_restore_pending(SID, true);
+    r.store.record_close(SID, "pty-exit");
+    assert_eq!(r.row().run.seq, 1);
+    assert!(!r.row().run.started);
+
+    r.store.record_open(unproven(SID, "term-1"));
+    r.hook("term-1");
+    r.store.touch(SID);
+    assert_eq!(r.events(), run(&[("start", 2)]));
+}
+
 #[test]
 fn a_boot_resume_that_fails_adds_no_run() {
     let r = registry(&[left_open()]);
