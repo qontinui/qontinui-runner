@@ -17,6 +17,7 @@ import type {
   ScrollbackRingWindow,
   TerminalSearchResults,
 } from "./backends";
+import { NOTHING_KNOWN, PaneNotice, type PaneFacts } from "./PaneNotice";
 import { TerminalFindBar } from "./TerminalFindBar";
 import { paintGrid, type GridSnapshot } from "./paintGrid";
 import { getTerminalDebug, recordPaintGrid, type PaintGridLogEntry } from "./terminalDebug";
@@ -67,6 +68,7 @@ import { useWindowAssignments } from "./contexts/WindowAssignmentsContext";
 import {
   registerTerminalOutputHandler,
   terminalOutputListening,
+  whenTerminalOutputListening,
   registerTerminalExitHandler,
   type TerminalOutputPayload,
 } from "./terminalEventDemux";
@@ -169,6 +171,9 @@ interface TerminalInstanceProps {
 // will break this file at compile time instead of silently dropping events.
 
 const encoder = new TextEncoder();
+
+/** A pane whose history takes longer goes on without it, and gets it when it comes. */
+const HISTORY_PATIENCE_MS = 5_000;
 
 /** The control character that ends an open escape sequence. */
 const CANCEL = new Uint8Array([0x18]);
@@ -444,6 +449,8 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
     // Set by the `terminal-exit` handler further down; read by every write so
     // a refused write can say WHY instead of resolving into the void.
     const exitedRef = useRef<{ exitCode: number | null } | null>(null);
+    /** The terminal that `exitedRef` speaks of. */
+    const exitedTerminalRef = useRef(terminalId);
     // One inline notice per exit — automation that retries a write must not
     // paper the dead pane with duplicate banners.
     const refusalNoticeShownRef = useRef(false);
@@ -571,6 +578,11 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       }, 50);
     }, [terminalId]);
 
+    /** What the box over the pane says ({@link PaneNotice}). */
+    const [facts, setFacts] = useState(NOTHING_KNOWN);
+    /** Raised to build the pane again, as when its page is selected again. */
+    const [reloads, setReloads] = useState(0);
+
     useEffect(() => {
       if (!containerRef.current) return;
       const container = containerRef.current;
@@ -584,6 +596,10 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       let paneTierDeclaration: ReturnType<typeof declarePaneTier> | null = null;
       let wheelScrollOverride: ((e: WheelEvent) => void) | null = null;
       let contextMenuCopyPaste: ((e: MouseEvent) => void) | null = null;
+      setFacts(NOTHING_KNOWN);
+      const note = (change: Partial<PaneFacts>) => {
+        if (!disposed) setFacts((known) => ({ ...known, ...change }));
+      };
       // Ensure the dev instrumentation hook (window.__qontinuiTerminal) exists
       // so it's discoverable from the console even before any paint fires.
       getTerminalDebug();
@@ -682,6 +698,13 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           console.warn(
             `[Terminal ${terminalId}] terminal-output listener is not live (${why}); bytes counted after the next reset may never be acked`,
           );
+          note({ deaf: true });
+          const callOff = whenTerminalOutputListening(() => {
+            if (disposed) return;
+            note({ deaf: false });
+            void resyncFromRing();
+          });
+          disposables.push({ dispose: callOff });
         }
         return live;
       };
@@ -838,7 +861,8 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       let painting = false;
       /** Nothing is dropped any more: a hidden pane drops output, but not once there is none. */
       const dropsNothing = () => visibleRef.current || exitedRef.current !== null;
-      const mayPaint = () => filled && dropsNothing() && backendRef.current !== null;
+      const mayPaint = () =>
+        filled && !stream.isWithoutHistory && dropsNothing() && backendRef.current !== null;
       /**
        * Show the grid's picture again: output of a pane that was filled is lost,
        * or a pane that was mounted hidden is shown.
@@ -880,6 +904,8 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
                 readScrollbackRing: async () => {
                   const ring = await b.readScrollbackRing(terminalId);
                   answers.parsedBefore(ring?.parsedThrough);
+                  // Its event may have come while this window heard none.
+                  if (ring?.ended) void programEnded(ring.ended.exitCode, ring.endOffset);
                   return ring;
                 },
                 write: (data, from) =>
@@ -897,7 +923,11 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
               }
             : null;
         },
-        noteRingReplay,
+        noteRingReplay: (ringBytes, sliceBytes) => {
+          noteRingReplay(ringBytes, sliceBytes);
+          // All there is, in a pane that could not read it before.
+          if (ringBytes > 0 && sliceBytes === ringBytes) note({ history: "expected" });
+        },
         noteResynced: (through) => paneService.noteResynced(through),
         noteResyncFailed: () => paneService.noteResyncFailed(),
         outputLost: () => shellMarks.outputLost(),
@@ -1106,12 +1136,12 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // news to this pane, though: repeating the notice would print a
         // second "[Process exited]" line and re-trim a scrollback that is
         // already trimmed.
+        outputEnd = Math.max(outputEnd, endOffset);
         if (exitedRef.current) return;
         // Record it BEFORE painting: every write path reads this to refuse
         // (and explain) instead of resolving into a dead PTY.
         exitedRef.current = { exitCode };
         refusalNoticeShownRef.current = false;
-        outputEnd = endOffset;
         await showEnd();
         // The page is told in any case: also by a pane that is never filled, or gone.
         onExitRef.current?.(exitCode);
@@ -1121,10 +1151,12 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
       // panes are mounted. Runs in every visibility tier: a hidden pane
       // must still record the exit and release its scrollback. Registered
       // before any await, since nothing repeats an exit that no pane heard.
-      // Fresh backend for this pane → no recorded exit yet. (A restart
-      // allocates a NEW terminal id, but a reconnect re-runs this setup for
-      // the same one, and a stale `exitedRef` would refuse writes forever.)
-      exitedRef.current = null;
+      // What is known about the end survives when the pane is built again: a
+      // restart allocates a NEW terminal id, so this one does not come back.
+      if (exitedTerminalRef.current !== terminalId) {
+        exitedTerminalRef.current = terminalId;
+        exitedRef.current = null;
+      }
       refusalNoticeShownRef.current = false;
       const exitUnsub = registerTerminalExitHandler(
         terminalId,
@@ -1162,7 +1194,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         const detail = (ev as CustomEvent<RemoteHistoryDetail>).detail;
         if (!detail || detail.terminalId !== terminalId) return;
         const b = backendRef.current;
-        if (!b || !ready || painting || disposed) {
+        if (!b || !ready || painting || stream.isWithoutHistory || disposed) {
           detail.report?.({ rendered: false, reason: "the pane is being filled" });
           return;
         }
@@ -1269,6 +1301,81 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
 
         // Open terminal in container
         backend.open(container);
+
+        /**
+         * The runner's ring of past output. A refused read is repeated once.
+         * `null`: it cannot be had, and the pane says so.
+         */
+        const readHistory = async (): Promise<ScrollbackRingWindow | null> => {
+          let why: unknown = new Error("the runner answered without data");
+          for (let attempt = 0; attempt < 2 && !disposed; attempt++) {
+            try {
+              const ring = await backend.readScrollbackRing(terminalId);
+              if (ring) return ring;
+              break;
+            } catch (e) {
+              why = e;
+            }
+          }
+          if (!disposed) {
+            console.warn(`[Terminal ${terminalId}] reading the scrollback failed:`, why);
+            note({ history: "missing", historyError: describeThrown(why, "no reason given") });
+          }
+          return null;
+        };
+        /** Write the whole ring into the empty pane. Resolves once it is parsed. */
+        const writeHistory = async (ring: ScrollbackRingWindow) => {
+          if (ring.ended) void programEnded(ring.ended.exitCode, ring.endOffset);
+          answers.parsedBefore(ring.parsedThrough);
+          await replayRing(
+            backend,
+            ring,
+            () => disposed,
+            (bytes, from) =>
+              new Promise((resolve) => answers.writeOutput(backend, bytes, from, resolve)),
+          );
+          if (disposed) return;
+          reportParsed();
+          if (ring.bytes.length > 0) noteRingReplay(ring.bytes.length, ring.bytes.length);
+        };
+        /**
+         * The history that was late has come, or cannot be had. It goes in front of
+         * what the pane shows by now, so the pane is filled once more, from the start.
+         */
+        const fillLate = async (ring: ScrollbackRingWindow | null) => {
+          if (disposed) return;
+          painting = true;
+          stream.holdForPaint();
+          flushCoalesced();
+          await allParsed(backend);
+          if (disposed) return;
+          if (ring) {
+            backend.reset();
+            backend.write(CANCEL);
+            shellMarks.beginReplay();
+            try {
+              await writeHistory(ring);
+            } catch (e) {
+              console.warn(`[Terminal ${terminalId}] scrollback replay failed:`, e);
+            }
+            if (disposed) return;
+            backend.write(new Uint8Array(0), () => shellMarks.endReplay());
+            // What the pane wrote behind the ring is gone with the rest.
+            if (stream.writtenThrough > ring.endOffset) stream.resyncOncePainted();
+            stream.reanchor(ring.endOffset, ring.startOffset);
+            note({ history: "expected" });
+          }
+          stream.historySettled();
+          painting = false;
+          if (mayPaint()) await paintAgain();
+          else settlePaint(NOT_PAINTED);
+          if (disposed) return;
+          fitTerminal();
+          if (ring && endShown) {
+            endShown = false;
+            void showEnd();
+          }
+        };
 
         // Style viewport scrollbar to match the runner's dark theme
         const viewport = backend.getViewportElement();
@@ -1551,7 +1658,8 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
 
         // ── Filling the pane ──
         //   1. Replay the runner's ring of past output, at the sizes it was
-        //      written for. What a pane parsed before is not answered again
+        //      written for. If it takes too long, the pane goes on with what it
+        //      hears, without a picture, and `fillLate` starts over when it comes. What a pane parsed before is not answered again
         //      (`answers`). Live chunks that arrived meanwhile were buffered by
         //      `stream` and follow right behind it.
         //   2. Hold live chunks, fetch the grid, and write what its picture
@@ -1566,6 +1674,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // window is loaded, and each mount starts with an empty terminal. (Not
         // when a pane is maximized or the layout changes: the zone grid keeps
         // one cell per tab.)
+        let history: Promise<ScrollbackRingWindow | null> | null = null;
         try {
           // The ring read resets the flow-control counters, and the chunks
           // counted after it are acked only if they reach this pane's
@@ -1575,28 +1684,29 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
             await awaitOutputListener("cold mount");
             if (disposed) return;
           }
-          const ring = await backend.readScrollbackRing(terminalId);
+          history = readHistory();
+          const arrived = await Promise.race([
+            history,
+            new Promise<"late">((resolve) =>
+              setTimeout(() => resolve("late"), HISTORY_PATIENCE_MS),
+            ),
+          ]);
           if (disposed) return;
-          if (ring) {
-            if (ring.ended) void programEnded(ring.ended.exitCode, ring.endOffset);
-            answers.parsedBefore(ring.parsedThrough);
-            await replayRing(
-              backend,
-              ring,
-              () => disposed,
-              (bytes, from) =>
-                new Promise((resolve) => answers.writeOutput(backend, bytes, from, resolve)),
-            );
-            if (disposed) return;
-            reportParsed();
-            if (ring.bytes.length > 0) {
-              noteRingReplay(ring.bytes.length, ring.bytes.length);
+          if (arrived === "late") {
+            stream.goOnWithoutHistory();
+            note({ history: "late" });
+            if (!outputUnsub) {
+              outputUnsub = registerTerminalOutputHandler(terminalId, handleOutputPayload);
+              void awaitOutputListener("reconnect");
             }
+          } else if (arrived) {
+            await writeHistory(arrived);
+            if (disposed) return;
             // For every ring, an empty one included: it seeds
             // `nextExpectedOffset` and `writtenThrough`, so a hole after this
             // ring reads as a gap, and the reconnect path's late-attach resync
             // replays from here.
-            stream.applyMountRing(ring.endOffset, ring.startOffset);
+            stream.applyMountRing(arrived.endOffset, arrived.startOffset);
           }
         } catch (e) {
           // Without its history the pane is painted, and live output goes on.
@@ -1690,7 +1800,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
           //
           // A cold mount holds its live chunks for the paint too, and gives the
           // last bytes the snapshot shows a moment to arrive.
-          if (bootstrapPlan.paint) {
+          if (bootstrapPlan.paint && !stream.isWithoutHistory) {
             let answer: GridAnswer | undefined;
             if (isReconnecting) {
               answer = await stream.lateAttach({
@@ -1742,11 +1852,14 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
             // requires a non-trivial viewport, and anything below this is almost
             // certainly a measurement error.
             if (backend.cols >= 20 && backend.rows >= 5) {
-              await invoke("terminal_resize", {
+              const resized = invoke("terminal_resize", {
                 terminalId,
                 cols: backend.cols,
                 rows: backend.rows,
               });
+              // It waits for the same thread as a history that is late.
+              if (!stream.isWithoutHistory) await resized;
+              else resized.catch((e) => console.warn(`[Terminal ${terminalId}] resize failed:`, e));
             } else {
               console.warn(
                 `[Terminal ${terminalId}] skipping bootstrap resize: too small (${backend.cols}x${backend.rows})`,
@@ -1765,7 +1878,9 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         }
 
         ready = true;
+        note({ ready: true });
         if (exitedRef.current) void showEnd();
+        if (stream.isWithoutHistory) void history?.then(fillLate);
 
         // Backend is live: the visibility tier may now run its services (the
         // ResizeObserver + the ack-floor/title-poll timer). A pane that
@@ -1787,6 +1902,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         // `./bridgeInputRegistration.ts`), but the pane is still degraded and
         // that must be visible.
         console.error(`[Terminal ${terminalId}] backend initialization failed:`, err);
+        note({ displayError: describeThrown(err, "no reason given") });
       });
 
       // Cleanup
@@ -1835,7 +1951,7 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         backendRef.current = null;
       };
       // eslint-disable-next-line react-hooks/exhaustive-deps -- mount-once effect; the bridge is read through `uiBridgeRef`, refreshed by its own effect above
-    }, [terminalId, backendType, fitTerminal]);
+    }, [terminalId, backendType, fitTerminal, reloads]);
 
     /**
      * UI Bridge input registration — its OWN effect, deliberately not part of
@@ -2217,6 +2333,14 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
             onClose={closeFind}
           />
         )}
+        <PaneNotice
+          terminalId={terminalId}
+          visible={visible}
+          facts={facts}
+          reloads={reloads}
+          onReload={() => setReloads((n) => n + 1)}
+          belowFindBar={findOpen}
+        />
       </div>
     );
   },

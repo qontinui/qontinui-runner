@@ -624,7 +624,7 @@ describe("mountBootstrapPlan — a pane mounted hidden neither resizes nor paint
       /const plan = \(\) =>\s*mountBootstrapPlan\(\{\s*hasLayout: laidOut,\s*visible: visibleRef\.current,\s*behind: paneService\.behind,\s*\}\);\s*const bootstrapPlan = plan\(\);/,
     );
     expect(source).toContain("if (bootstrapPlan.resize) {");
-    expect(source).toContain("if (bootstrapPlan.paint) {");
+    expect(source).toContain("if (bootstrapPlan.paint && !stream.isWithoutHistory) {");
     // The layout wait reports the box it measured rather than assuming one.
     expect(source).toContain("resolve(hasLayout());");
     expect(source).not.toMatch(/setTimeout\(\(\) => \{\s*ro\.disconnect\(\);\s*resolve\(true\);/);

@@ -76,6 +76,11 @@ export class PaneOutputStream {
   backendReady = false;
   /** A resync's ring read is in flight. The component sets this. */
   resyncInFlight = false;
+  /**
+   * The pane goes on without its history, which fills it once it comes. Until
+   * then no resync runs, and what follows a gap is written all the same.
+   */
+  private withoutHistory = false;
   /** Live chunks are held until the mount's grid paint lands. */
   private awaitingPaint = false;
   /** The handler was registered after the mount ring read ({@link beginLateAttach}). */
@@ -308,13 +313,28 @@ export class PaneOutputStream {
   /**
    * Whether a resync may run now. While the paint is awaited it may not: its
    * ring replay would start at the mount ring's end, under bytes the paint is
-   * about to show. The request is remembered instead, and {@link paintSettled}
+   * about to show. Nor without the history, which brings all of it. The request is remembered instead, and {@link paintSettled}
    * issues it once the offsets reflect the paint.
    */
   mayResyncNow(): boolean {
-    if (!this.awaitingPaint) return true;
+    if (!this.awaitingPaint && !this.withoutHistory) return true;
     this.resyncOncePainted();
     return false;
+  }
+
+  /** The history is late: show what there is. */
+  goOnWithoutHistory(): void {
+    this.withoutHistory = true;
+  }
+
+  /** The late history has come or is given up. The caller holds for a paint. */
+  historySettled(): void {
+    this.withoutHistory = false;
+  }
+
+  /** The pane waits for a history that is late. */
+  get isWithoutHistory(): boolean {
+    return this.withoutHistory;
   }
 
   /** Ask for a resync when the awaited paint has settled. */

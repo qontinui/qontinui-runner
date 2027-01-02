@@ -807,10 +807,12 @@ describe("TerminalInstance routes every received byte through PaneOutputStream",
         "b.write(detail.bytes", // remote earlier-output history
         "b.write(ring.bytes", // remote earlier-output re-render from the local ring
         "b.write(CANCEL", // the same: ends a sequence the reset left open
+        "backend.write(CANCEL", // the same, for a history that came late
         "b.write(<literal>", // process-exited notice
         // Empty writes, carrying only a callback behind xterm's parse queue:
         "b.write(new Uint8Array(0", // shellMarksSink: a lost-output clear
         "backend.write(new Uint8Array(0", // shellMarksSink: the mount replay's end
+        "backend.write(new Uint8Array(0", // shellMarksSink: the end of a late one
       ].sort(),
     );
     expect(code).toMatch(/ackQueue\.flush\(/);
@@ -852,6 +854,7 @@ describe("TerminalInstance routes every received byte through PaneOutputStream",
         "invoke terminal_write",
         "invoke terminal_write",
         "invoke terminal_report_bridge_registration_failure",
+        "try backend.readScrollbackRing", // repeated once, then reported
         "try b.findNext",
         "try backend.fit",
         "try backendRef.current?.dispose",
@@ -911,26 +914,21 @@ describe("TerminalInstance routes every received byte through PaneOutputStream",
   });
 
   it("the cold mount waits for the listener before its ring read resets the counters", () => {
-    const read = code.indexOf("const ring = await backend.readScrollbackRing(terminalId);");
+    const read = code.indexOf("history = readHistory();");
     expect(read).toBeGreaterThanOrEqual(0);
-    expect(code.slice(read - 300, read)).toMatch(
-      /if \(!isReconnecting\) \{\s*await awaitOutputListener\("cold mount"\);\s*if \(disposed\) return;\s*\}\s*$/,
+    expect(code.slice(read - 300, read).trimEnd()).toMatch(
+      /if \(!isReconnecting\) \{\s*await awaitOutputListener\("cold mount"\);\s*if \(disposed\) return;\s*\}$/,
     );
   });
 
   it("anchors the stream on every mount ring, an empty one included", () => {
-    const at = code.indexOf("stream.applyMountRing(ring.endOffset, ring.startOffset)");
+    const at = code.indexOf("stream.applyMountRing(arrived.endOffset, arrived.startOffset)");
     expect(at).toBeGreaterThanOrEqual(0);
-    // Inside `if (ring) {`, and outside `if (ring.bytes.length > 0) {`.
-    const ringGuard = code.lastIndexOf("if (ring) {", at);
+    // Under no condition but that there is a ring.
+    const ringGuard = code.lastIndexOf("if (arrived) {", at);
     expect(ringGuard).toBeGreaterThanOrEqual(0);
-    expect(block(ringGuard + "if (ring) ".length)).toContain(
-      "stream.applyMountRing(ring.endOffset, ring.startOffset)",
-    );
-    const bytesGuard = code.lastIndexOf("if (ring.bytes.length > 0) {", at);
-    expect(bytesGuard).toBeGreaterThan(ringGuard);
-    expect(block(bytesGuard + "if (ring.bytes.length > 0) ".length)).not.toContain(
-      "applyMountRing",
+    expect(block(ringGuard + "if (arrived) ".length)).toMatch(
+      /^\{\s*await writeHistory\(arrived\);\s*if \(disposed\) return;\s*stream\.applyMountRing\(/,
     );
   });
 

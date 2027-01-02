@@ -30,6 +30,7 @@ vi.mock("@tauri-apps/api/event", () => ({
 import {
   acquireSingletonListener,
   singletonListenerReady,
+  whenSingletonListenerLive,
   _resetSingletonRegistry,
 } from "./singleton-listener";
 import {
@@ -171,5 +172,34 @@ describe("terminalOutputListening", () => {
     pending[0].resolve();
     expect(await listening).toBe(true);
     unregister();
+  });
+});
+
+describe("a consumer whose listen() failed twice", () => {
+  it("is told once when a later attempt makes the listener live", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const release = acquireSingletonListener("evt", () => {});
+    const ready = singletonListenerReady("evt");
+    pending[0].reject(new Error("ipc down"));
+    await flushMicrotasks();
+    pending[1].reject(new Error("still down"));
+    expect(await ready).toBe(false);
+
+    const told = vi.fn();
+    const calledOff = vi.fn();
+    whenSingletonListenerLive("evt", told);
+    whenSingletonListenerLive("evt", calledOff)();
+    // The next consumer starts the later attempt.
+    const second = acquireSingletonListener("evt", () => {});
+    expect(told).not.toHaveBeenCalled();
+    pending[2].resolve();
+    await flushMicrotasks();
+    expect(told).toHaveBeenCalledTimes(1);
+    expect(calledOff).not.toHaveBeenCalled();
+    // It is live now, so whoever asks is told at once.
+    whenSingletonListenerLive("evt", told);
+    expect(told).toHaveBeenCalledTimes(2);
+    release();
+    second();
   });
 });

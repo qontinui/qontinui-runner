@@ -25,6 +25,7 @@ import type { TerminalOutputEvent, TerminalExitEvent } from "@qontinui/shared-ty
 import {
   acquireSingletonListener,
   singletonListenerReady,
+  whenSingletonListenerLive,
 } from "@/hooks/ui-bridge-events/singleton-listener";
 import { isOwnedByThisWindow } from "./terminalVisibilityTiers";
 import { noteOutputEvent } from "./transportStats";
@@ -176,6 +177,15 @@ export function registerTerminalOutputHandler(
  */
 export function terminalOutputListening(): Promise<boolean> {
   return singletonListenerReady("terminal-output");
+}
+
+/**
+ * Calls `tell` once this window's `terminal-output` listener is live after all.
+ * For a pane that {@link terminalOutputListening} told `false`. Returns a
+ * function that calls it off.
+ */
+export function whenTerminalOutputListening(tell: () => void): () => void {
+  return whenSingletonListenerLive("terminal-output", tell);
 }
 
 /** Receive `terminal-exit` payloads for ONE terminal. */

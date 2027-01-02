@@ -69,6 +69,10 @@ interface Subscription<T> {
   listenPromise: Promise<UnlistenFn> | null;
   /** Live handlers — the single listener fans out to every one of them. */
   handlers: Set<HandlerBox<T>>;
+  /** The listener is live in the runner. */
+  live: boolean;
+  /** Called once it is ({@link whenSingletonListenerLive}). */
+  whenLive: Set<() => void>;
   /** The stable trampoline every listen() for this subscription registers. */
   dispatch: (event: Event<T>) => void;
 }
@@ -85,10 +89,18 @@ const subscriptions = new Map<string, Subscription<unknown>>();
 function startListen<T>(eventName: string, sub: Subscription<T>): Promise<UnlistenFn> {
   const promise = listen<T>(eventName, sub.dispatch);
   sub.listenPromise = promise;
-  promise.catch((e) => {
-    console.warn(`[singleton-listener] listen("${eventName}") failed; will retry:`, e);
-    if (sub.listenPromise === promise) sub.listenPromise = null;
-  });
+  promise.then(
+    () => {
+      sub.live = true;
+      const told = [...sub.whenLive];
+      sub.whenLive.clear();
+      for (const tell of told) tell();
+    },
+    (e) => {
+      console.warn(`[singleton-listener] listen("${eventName}") failed; will retry:`, e);
+      if (sub.listenPromise === promise) sub.listenPromise = null;
+    },
+  );
   return promise;
 }
 
@@ -112,6 +124,8 @@ export function acquireSingletonListener<T>(eventName: string, handler: Handler<
     const created: Subscription<T> = {
       listenPromise: null,
       handlers,
+      live: false,
+      whenLive: new Set(),
       // Stable trampoline: closed over the handler set, so it always fans out
       // to the current handlers. The Tauri listener is registered with THIS
       // function (again only if a listen() failed). Iterating the Set directly
@@ -204,6 +218,20 @@ export async function singletonListenerReady(eventName: string): Promise<boolean
   // down or someone else already retried, in which case await theirs.
   if (subscriptions.get(eventName) !== sub) return false;
   return live(sub.listenPromise ?? startListen(eventName, sub));
+}
+
+/**
+ * Calls `tell` once, when a later attempt has made the listener for `eventName`
+ * live; at once if it is. For a consumer that {@link singletonListenerReady}
+ * told `false`, and that holds its subscription meanwhile. Returns a function
+ * that calls it off.
+ */
+export function whenSingletonListenerLive(eventName: string, tell: () => void): () => void {
+  const sub = subscriptions.get(eventName);
+  if (!sub) return () => {};
+  if (sub.live) tell();
+  else sub.whenLive.add(tell);
+  return () => void sub.whenLive.delete(tell);
 }
 
 /** Test-only: number of live singleton subscriptions. */

@@ -28,6 +28,11 @@ const { pane } = vi.hoisted(() => ({
   pane: {
     invoke: (_cmd: string, _args?: Record<string, unknown>): unknown => null,
     backend: null as unknown,
+    /** Why its terminal cannot be built. */
+    displayError: null as unknown,
+    /** The window hears the output, and what is called once it does after all. */
+    listening: true,
+    onListening: [] as (() => void)[],
     /** This window has the terminal. */
     owned: true,
     onOutput: null as ((payload: { data: string; offset: number }) => void) | null,
@@ -38,7 +43,12 @@ const { pane } = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: async (cmd: string, args?: Record<string, unknown>) => pane.invoke(cmd, args),
 }));
-vi.mock("./backends", () => ({ createTerminalBackend: async () => pane.backend }));
+vi.mock("./backends", () => ({
+  createTerminalBackend: async () => {
+    if (pane.displayError) throw pane.displayError;
+    return pane.backend;
+  },
+}));
 vi.mock("./backends/webglContextLru", () => ({ setWebglSlotVisible: () => {} }));
 vi.mock("./contexts/WindowAssignmentsContext", () => ({
   useWindowAssignments: () => ({ isOwned: () => pane.owned }),
@@ -51,7 +61,11 @@ vi.mock("./terminalEventDemux", () => ({
     pane.onOutput = handler;
     return () => (pane.onOutput = null);
   },
-  terminalOutputListening: async () => true,
+  terminalOutputListening: async () => pane.listening,
+  whenTerminalOutputListening: (tell: () => void) => {
+    pane.onListening.push(tell);
+    return () => {};
+  },
   registerTerminalExitHandler: (_id: string, handler: typeof pane.onExit) => {
     pane.onExit = handler;
     return () => (pane.onExit = null);
@@ -312,6 +326,11 @@ let root: Root;
 
 beforeEach(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  // A pane learns things while nobody acts, and tells its box.
+  const { error } = console;
+  vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
+    if (!String(args[0]).includes("not wrapped in act")) error(...args);
+  });
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -574,6 +593,248 @@ describe("a pane mounted over a program that prints around the grid's answer", (
       expect(screenOf(term)).toEqual(screenOf(host.screen));
       await act(async () => root.render(null));
     }
+  });
+});
+
+describe("a pane without its text", () => {
+  const box = { cols: COLS, rows: ROWS };
+  const lines = (from: number, to: number) =>
+    Array.from({ length: to - from }, (_, i) => `step ${from + i}`);
+  const text = (from: number, to: number) =>
+    lines(from, to)
+      .map((line) => `${line}\r\n`)
+      .join("");
+  const LATE = "Older text of this session is still loading.";
+  const MISSING = "Older text of this session could not be loaded.";
+  const SLOW =
+    "The text of this session is taking longer than usual to load. Waiting does not stop your session.";
+  const DISPLAY = "The text of this session can't be shown here. This does not stop your session.";
+  const DEAF =
+    "New text does not arrive here. What you see may be old. This does not stop your session.";
+
+  const notice = () => document.querySelector<HTMLElement>("[data-pane-notice]");
+  /** The sentence of the box, and its buttons. */
+  const says = () => {
+    const shown = notice();
+    if (!shown) return null;
+    return [
+      shown.querySelector("span")?.textContent ?? shown.textContent,
+      ...[...shown.querySelectorAll("button")].map(
+        (b) => (b.textContent || b.getAttribute("aria-label")) + (b.disabled ? " (off)" : ""),
+      ),
+    ];
+  };
+  const press = (label: string) =>
+    act(async () => {
+      const buttons = [...document.querySelectorAll("button")];
+      buttons.find((b) => (b.textContent || b.getAttribute("aria-label")) === label)?.click();
+    });
+  const pass = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+  /** The clock has to run for the program's own screen to take it. */
+  const print = async (host: Runner, output: string) => {
+    const printed = host.print(output);
+    await pass(20);
+    return printed;
+  };
+  const filled = (term: Terminal) => allOf(term).lines.filter((line) => line !== "");
+
+  /** Mount a pane whose terminal is new each time. */
+  const mount = async (host: Runner, { visible = true, ring = host.ring.bind(host) } = {}) => {
+    const shown = { term: null as unknown as Terminal };
+    const build = () => {
+      const made = backendFor(host, box);
+      shown.term = made.term;
+      pane.backend = Object.defineProperties(made.backend, {
+        readScrollbackRing: { value: () => ring() },
+      });
+    };
+    build();
+    pane.invoke = (cmd, args) => {
+      // The cleanup of a pane that is built again.
+      if (cmd === "terminal_flow_reset") build();
+      return host.invoke(cmd, args);
+    };
+    const show = (on: boolean) =>
+      act(async () => root.render(<TerminalInstance terminalId="t" visible={on} pageId="page" />));
+    await show(visible);
+    return { shown, show };
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers({
+      toFake: [
+        "setTimeout",
+        "clearTimeout",
+        "setInterval",
+        "clearInterval",
+        "Date",
+        "requestAnimationFrame",
+      ],
+    });
+    vi.setSystemTime(new Date(2027, 0, 2, 14, 2, 0));
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    // First: what a test stubbed was the false clock's own.
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+    pane.displayError = null;
+    pane.listening = true;
+    pane.onListening = [];
+  });
+
+  it("says that its display could not be started, and is built again", async () => {
+    const host = new Runner(nothing);
+    await print(host, text(0, 3));
+    pane.displayError = new Error("no canvas");
+    const { shown } = await mount(host);
+    await pass(10);
+    expect(says()).toEqual([DISPLAY, "Reload this view"]);
+    expect(notice()?.title).toBe("no canvas");
+    await press("Reload this view");
+    await pass(10);
+    expect(says()).toEqual([`Reloading did not help. ${DISPLAY}`, "Reload this view"]);
+    pane.displayError = null;
+    await press("Reload this view");
+    expect(says()).toEqual([DISPLAY, "Reloading... (off)"]);
+    await pass(200);
+    expect(says()).toBeNull();
+    expect(filled(shown.term)).toEqual(lines(0, 3));
+    expect(host.received).toBe("");
+  });
+
+  it("says that it hears no new output, until it does, and then asks for what it missed", async () => {
+    const host = new Runner(nothing);
+    await print(host, text(0, 3));
+    pane.listening = false;
+    const { shown } = await mount(host);
+    await pass(200);
+    expect(says()).toEqual([DEAF, "Reload this view"]);
+    // Nobody hears this, nor the end.
+    await print(host, text(3, 6));
+    host.ended = { exitCode: 0 };
+    await act(async () => pane.onListening.forEach((tell) => tell()));
+    await pass(500);
+    expect(says()).toBeNull();
+    expect(filled(shown.term)).toEqual([...lines(0, 6), "[Process exited with code 0]"]);
+  });
+
+  it("says that its text takes long while it is on screen, and since when", async () => {
+    const host = new Runner(nothing);
+    await print(host, text(0, 3));
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (frame: FrameRequestCallback) => frames.push(frame));
+    const { show } = await mount(host, { visible: false });
+    await pass(60_000);
+    expect(says()).toBeNull();
+    await show(true);
+    await pass(4_900);
+    expect(says()).toBeNull();
+    await pass(200);
+    expect(says()).toEqual([SLOW]);
+    await pass(56_000);
+    expect(says()).toEqual([`${SLOW} Since 14:03.`, "Reload this view"]);
+    await press("Reload this view");
+    expect(says()).toEqual([`${SLOW} Since 14:03.`, "Reloading... (off)"]);
+    await pass(5_100);
+    expect(says()).toEqual([`Reloading did not help. ${SLOW} Since 14:03.`, "Reload this view"]);
+    await act(async () => frames.forEach((frame) => frame(0)));
+    await pass(500);
+    expect(says()).toBeNull();
+  });
+
+  it("goes on without its history when that is late, and shows all when it comes", async () => {
+    const host = new Runner(nothing);
+    await print(host, text(0, 60));
+    let answer = () => {};
+    const slow = new Promise<void>((resolve) => (answer = resolve));
+    const { shown } = await mount(host, {
+      ring: async () => {
+        if (host.ringReads > 0) return host.ring();
+        const ring = await host.ring();
+        await slow;
+        return ring;
+      },
+    });
+    await pass(1_000);
+    (await print(host, text(60, 62)))();
+    await pass(3_900);
+    expect(says()).toBeNull();
+    await pass(400);
+    expect(says()).toEqual([LATE]);
+    (await print(host, text(62, 64)))();
+    await pass(100);
+    expect(filled(shown.term)).toEqual(lines(60, 64));
+    await act(async () => answer());
+    await pass(1_000);
+    expect(says()).toBeNull();
+    expect(filled(shown.term)).toEqual(lines(0, 64));
+    (await print(host, text(64, 65)))();
+    await pass(100);
+    expect(filled(shown.term)).toEqual(lines(0, 65));
+  });
+
+  it("repeats a refused read of its history once", async () => {
+    const host = new Runner(nothing);
+    await print(host, text(0, 3));
+    let refused = false;
+    const { shown } = await mount(host, {
+      ring: async () => {
+        if (refused) return host.ring();
+        refused = true;
+        throw new Error("busy");
+      },
+    });
+    await pass(200);
+    expect(says()).toBeNull();
+    expect(vi.mocked(console.warn).mock.calls.flat().join()).not.toContain(
+      "reading the scrollback",
+    );
+    expect(filled(shown.term)).toEqual(lines(0, 3));
+  });
+
+  it.each([
+    ["is refused twice", () => Promise.reject(new Error("busy")), "busy"],
+    ["comes without data", async () => null as never, "the runner answered without data"],
+  ])("says that its history is missing when it %s", async (_, ring, why) => {
+    const host = new Runner(nothing);
+    await print(host, text(0, 60));
+    const { shown } = await mount(host, { ring });
+    await pass(300);
+    expect(says()).toEqual([MISSING, "Reload this view", "Close"]);
+    expect(notice()?.title).toBe(why);
+    (await print(host, text(60, 62)))();
+    await pass(300);
+    expect(filled(shown.term).slice(-2)).toEqual(lines(60, 62));
+    await press("Close");
+    expect(says()).toEqual(["Older text is missing"]);
+  });
+
+  it("knows after a reload too that its program has ended", async () => {
+    const host = new Runner(nothing);
+    await print(host, text(0, 3));
+    let broken = true;
+    const ring = async () => {
+      if (broken) throw new Error("busy");
+      // As an older runner answers.
+      return { ...(await host.ring()), ended: null };
+    };
+    const { shown } = await mount(host, { ring });
+    await pass(300);
+    await act(async () => host.end());
+    await pass(300);
+    broken = false;
+    await press("Reload this view");
+    await pass(500);
+    expect(says()).toBeNull();
+    expect(filled(shown.term)).toEqual([...lines(0, 3), "[Process exited with code 0]"]);
+  });
+
+  it("says nothing when its program has printed nothing", async () => {
+    await mount(new Runner(nothing));
+    await pass(70_000);
+    expect(says()).toBeNull();
   });
 });
 
