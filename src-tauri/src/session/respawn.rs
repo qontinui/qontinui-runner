@@ -2650,6 +2650,8 @@ mod tests {
     /// [`materialize`] makes the first assertion fail.
     #[tokio::test]
     async fn materialize_waits_out_a_running_cli_install_before_step_zero() {
+        // Step 0 reads the process-global drain gate; no test may open it here.
+        let _drain_lock = crate::coord_drain_state::GLOBAL_TEST_LOCK.lock().await;
         let fx = crate::commands::terminal::coord_wiring::test_support::registry();
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(
