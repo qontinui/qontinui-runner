@@ -106,7 +106,7 @@ export interface ProjectPageActivationDeps {
     boundPageId?: string | null;
     projectName: string;
     defaultWorkingDir?: string | null;
-  }) => { pageId: string; created: boolean };
+  }) => { pageId: string; created: boolean; detachedWindow: string | null };
 }
 
 export function useProjectPageActivation({
@@ -147,7 +147,7 @@ export function useProjectPageActivation({
     // Steps 1 + 2 in one call: resolve (creating on a dangling/absent id) the
     // project's page, write the project root as its `defaultWorkingDir`, and
     // make it active. Never throws — an activation must not be failable.
-    const { pageId } = latestEnsure.current({
+    const { pageId, detachedWindow } = latestEnsure.current({
       boundPageId: plan.boundPageId,
       projectName: plan.projectName,
       defaultWorkingDir: plan.projectRoot,
@@ -167,6 +167,19 @@ export function useProjectPageActivation({
       });
     }
 
+    if (detachedWindow) {
+      // The page lives in a pop-out, which owns its layout: go there instead.
+      cancelZoneProfileRestore();
+      setPendingProfile(null);
+      void invoke("focus_runner_window", { label: detachedWindow }).catch((err) => {
+        log.warn(
+          "Could not bring the project's window to the front",
+          `${detachedWindow}: ${describeThrown(err, "focus failed")}`,
+        );
+      });
+      return;
+    }
+
     // Step 3 — armed here, fired by the effect below once `activePageId` has
     // caught up.
     if (plan.zoneProfile) {
@@ -177,7 +190,9 @@ export function useProjectPageActivation({
     }
   }, []);
 
-  useEffect(() => subscribeActiveProject(activate), [activate]);
+  // Only the window the project was opened in turns to its page. If every window
+  // did, each would make a page of its own for a project that has none yet.
+  useEffect(() => subscribeActiveProject(activate, { otherWindows: false }), [activate]);
 
   useEffect(() => {
     if (!pendingProfile) return;

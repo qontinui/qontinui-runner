@@ -31,6 +31,8 @@ export interface PageRosterEntry {
   active: boolean;
   /** `"main"`, or the label of the pop-out window the page is detached into. */
   window: string;
+  /** The folder a new terminal on the page opens in; `null` when it sets none. */
+  defaultWorkingDir: string | null;
 }
 
 /** Build the roster in tab order (the persisted order of `allPages`). */
@@ -44,6 +46,7 @@ export function buildPageRoster(
     name: p.name,
     active: p.id === activePageId,
     window: boundPages[p.id] ?? MAIN_WINDOW_LABEL,
+    defaultWorkingDir: p.defaultWorkingDir ?? null,
   }));
 }
 
@@ -90,8 +93,9 @@ export function TerminalPagesBridge({
         id: "list-pages",
         label: "List Pages",
         description:
-          "Return [{pageId, name, active, window}] for every terminal page in tab order. " +
-          '`window` is "main" or the pop-out window label; the default page\'s pageId is "default".',
+          "Return [{pageId, name, active, window, defaultWorkingDir}] for every terminal page in tab order. " +
+          '`window` is "main" or the pop-out window label; the default page\'s pageId is "default". ' +
+          "`defaultWorkingDir` is the folder a new terminal on the page opens in, or null.",
         paramSchema: LIST_PAGES_SCHEMA,
         // `read` — reports the page roster; changes nothing.
         effect: "read",

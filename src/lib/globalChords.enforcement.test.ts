@@ -436,6 +436,8 @@ const KEY_FIELD_ROSTER: readonly string[] = [
   "components/terminal/ZoneDiffOverlay.tsx",
   "components/terminal/ZoneHoverActions.tsx",
   "components/terminal/ZoneProfilePicker.tsx",
+  "components/terminal/activeProject.ts",
+  "components/terminal/addProjectFolder.ts",
   "components/terminal/aiSessionSpawnEnvelope.ts",
   "components/terminal/approveAll.test.ts",
   "components/terminal/approveAll.ts",

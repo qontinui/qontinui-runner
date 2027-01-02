@@ -4,8 +4,8 @@
 #   pnpm exec vitest run src/lib/ui-bridge/actionSurfaces.enforcement.test.ts
 # after setting UPDATE_ACTION_SURFACE_GOLDEN=1.
 #
-# total: 218
-#   guarded: 49
+# total: 221
+#   guarded: 52
 #   literal: 67
 #   registry: 44
 #   delegated: 10
@@ -58,6 +58,9 @@ src/components/settings/Settings.tsx	literal	component	reset	schema=no	arity=0	e
 src/components/settings/Settings.tsx	guarded	component	switch-tab	schema=yes	arity=-	effect=write
 src/components/settings/Settings.tsx	literal	component	list-tabs	schema=no	arity=0	effect=read
 src/components/terminal/CommandBar.selection.test.ts	fixture	free	-	schema=no	arity=0	effect=-
+src/components/terminal/ProjectListMenu.tsx	guarded	component	open	schema=yes	arity=-	effect=write
+src/components/terminal/ProjectListMenu.tsx	guarded	component	remove	schema=yes	arity=-	effect=destructive
+src/components/terminal/ProjectListMenu.tsx	guarded	component	add-folder	schema=yes	arity=-	effect=write
 src/components/terminal/SessionGroupSuggestionsDialog.tsx	literal	component	list-suggestions	schema=no	arity=0	effect=read
 src/components/terminal/SessionGroupSuggestionsDialog.tsx	guarded	component	accept-suggestion	schema=yes	arity=-	effect=write
 src/components/terminal/SessionGroupSuggestionsDialog.tsx	guarded	component	dismiss-suggestion	schema=yes	arity=-	effect=write

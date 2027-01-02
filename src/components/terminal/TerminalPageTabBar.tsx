@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, type ReactNode } from "react";
 import { Plus, Shuffle, SquareArrowOutUpRight, BrushCleaning } from "lucide-react";
 import type { TerminalPageConfig } from "./useTerminalPages";
 import { PageRenameInput, PageTab, PinnedPageTitle } from "./PageTab";
@@ -20,6 +20,8 @@ interface TerminalPageTabBarProps {
    * roster (detached pages included), which this strip cannot see.
    */
   onAddPage: () => void;
+  /** The saved-project list, shown beside "+". */
+  projectMenu?: ReactNode;
   onRemovePage: (id: string) => void;
   /**
    * Rename a page. Returning `false` means the name was refused (another page
@@ -68,6 +70,7 @@ export function TerminalPageTabBar({
   activePageId,
   onSelectPage,
   onAddPage,
+  projectMenu,
   onRemovePage,
   onRenamePage,
   onReorderPage,
@@ -263,6 +266,7 @@ export function TerminalPageTabBar({
         >
           <Plus className="w-3 h-3" />
         </button>
+        {projectMenu}
         {pages.length >= 2 && onReorganize && (
           <button
             onClick={onReorganize}

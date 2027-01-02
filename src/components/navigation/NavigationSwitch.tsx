@@ -16,6 +16,7 @@ import { useNavigationItem } from "@qontinui/navigation";
 
 import { resolveExternalTabId, type MainTabId } from "@/components/app/tab-types";
 import { isSettingsTabId } from "@/components/settings/settings-tabs";
+import { MENU_CONTENT_CLASS, MENU_ITEM_CLASS } from "@/components/ui/menuStyles";
 import { useFeatureDisclosure } from "@/contexts/FeatureDisclosureContext";
 import { useProductMode, type ProductMode } from "@/contexts/ProductModeContext";
 import { NavIcon } from "./NavIcon";
@@ -24,10 +25,6 @@ import { activeMoreItem, buildMoreGroups, type MoreGroup, type MoreItem } from "
 const BUTTON_CLASS =
   "flex shrink-0 items-center gap-1.5 px-2.5 py-1 rounded-md text-sm font-medium whitespace-nowrap " +
   "transition-colors outline-hidden focus-visible:ring-2 focus-visible:ring-primary";
-
-const MENU_ITEM_CLASS =
-  "flex items-center gap-2 px-3 py-1.5 text-sm rounded-md cursor-pointer outline-hidden " +
-  "data-[highlighted]:bg-muted/50 transition-colors";
 
 function stateClass(isCurrent: boolean): string {
   return isCurrent
@@ -203,7 +200,7 @@ function MoreMenu({
           align="start"
           sideOffset={5}
           data-ui-bridge-id="nav:more-menu"
-          className="z-50 min-w-[240px] max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto bg-popover text-popover-foreground border border-border rounded-lg shadow-xl p-1"
+          className={MENU_CONTENT_CLASS}
         >
           {canSwitchMode && (
             <>

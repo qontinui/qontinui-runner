@@ -24,7 +24,8 @@
 
 import { useEffect, useState } from "react";
 
-import { instanceStorage } from "@/lib/instance-storage";
+import type { SavedProject } from "@/hooks/useSavedProjects";
+import { instanceStorage, namespacedKey } from "@/lib/instance-storage";
 
 /** Window event dispatched when a project is activated (or deactivated). */
 export const PROJECT_ACTIVATED_EVENT = "project-activated";
@@ -101,11 +102,29 @@ export function setActiveProjectHint(hint: ActiveProjectHint | null): void {
 }
 
 /**
+ * Open a saved project: bind it to its terminal page and make that page the
+ * active one. Pass a record read from the store, id included — a hint without
+ * an id binds nothing.
+ */
+export function activateSavedProject(project: SavedProject): void {
+  setActiveProjectHint({
+    id: project.id,
+    name: project.name,
+    path: project.path,
+    terminalPageId: project.terminalPageId,
+    zoneProfile: project.zoneProfile,
+  });
+}
+
+/**
  * Subscribe to activations. Handles both the in-window `CustomEvent` and the
  * cross-window `storage` event (a pop-out terminal window should follow the
- * main window's project).
+ * main window's project). `otherWindows: false` leaves the second out.
  */
-export function subscribeActiveProject(cb: (hint: ActiveProjectHint | null) => void): () => void {
+export function subscribeActiveProject(
+  cb: (hint: ActiveProjectHint | null) => void,
+  { otherWindows = true }: { otherWindows?: boolean } = {},
+): () => void {
   const onActivated = (e: Event) => {
     const detail = (e as CustomEvent<ActiveProjectHint | null>).detail ?? null;
     // Cache whatever the publisher sent so a reload starts from it even when
@@ -113,9 +132,12 @@ export function subscribeActiveProject(cb: (hint: ActiveProjectHint | null) => v
     instanceStorage.setJSON(STORAGE_KEY, detail);
     cb(detail);
   };
-  const onStorage = () => cb(getActiveProjectHint());
+  // Every key another window writes arrives here; only ours is an activation.
+  const onStorage = (e: StorageEvent) => {
+    if (e.key === namespacedKey(STORAGE_KEY)) cb(getActiveProjectHint());
+  };
   window.addEventListener(PROJECT_ACTIVATED_EVENT, onActivated as EventListener);
-  window.addEventListener("storage", onStorage);
+  if (otherWindows) window.addEventListener("storage", onStorage);
   return () => {
     window.removeEventListener(PROJECT_ACTIVATED_EVENT, onActivated as EventListener);
     window.removeEventListener("storage", onStorage);

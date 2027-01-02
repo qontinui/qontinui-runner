@@ -17,6 +17,7 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { createLogger } from "@/lib/logger";
 import { describeThrown } from "@/lib/utils";
+import { samePath } from "@/components/terminal/pathCompare";
 
 const log = createLogger("useSavedProjects");
 
@@ -69,6 +70,20 @@ export interface UseSavedProjectsResult {
   saveAll: (projects: SavedProject[]) => Promise<void>;
 }
 
+/** The persisted list as it is now. Throws when it cannot be read. */
+export async function readSavedProjects(): Promise<SavedProject[]> {
+  const result = await invoke<SavedProject[]>("list_saved_projects");
+  return Array.isArray(result) ? result : [];
+}
+
+/** The saved project for a folder, whichever way its path is spelled. */
+export function findProjectByPath(
+  projects: readonly SavedProject[],
+  path: string,
+): SavedProject | undefined {
+  return projects.find((p) => samePath(p.path, path));
+}
+
 /**
  * Guard that returns true when the Tauri invoke bridge is available at runtime.
  * During SSR / unit tests / plain-browser dev, `window.__TAURI_INTERNALS__` is
@@ -117,8 +132,7 @@ export function useSavedProjects(): UseSavedProjectsResult {
     setLoading(true);
     setError(null);
     try {
-      const result = await invoke<SavedProject[]>("list_saved_projects");
-      setProjects(Array.isArray(result) ? result : []);
+      setProjects(await readSavedProjects());
     } catch (err) {
       const msg = describeThrown(err, "Failed to list saved projects");
       log.error("Failed to list saved projects", msg);

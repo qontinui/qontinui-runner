@@ -1,6 +1,7 @@
 import { getApiPort } from "./runner-api";
 
-function namespacedKey(key: string): string {
+/** The raw `localStorage` key this instance stores `key` under. */
+export function namespacedKey(key: string): string {
   const port = getApiPort();
   return port === 9876 ? key : `${key}:${port}`;
 }

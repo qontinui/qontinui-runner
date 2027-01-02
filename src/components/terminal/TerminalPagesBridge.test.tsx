@@ -64,9 +64,30 @@ describe("TerminalPagesBridge list-pages", () => {
       activePageId: "page-7",
     });
     expect(rows).toEqual([
-      { pageId: "default", name: "Terminal", active: false, window: "main" },
-      { pageId: "page-7", name: "coord merge train", active: true, window: "main" },
+      {
+        pageId: "default",
+        name: "Terminal",
+        active: false,
+        window: "main",
+        defaultWorkingDir: null,
+      },
+      {
+        pageId: "page-7",
+        name: "coord merge train",
+        active: true,
+        window: "main",
+        defaultWorkingDir: null,
+      },
     ]);
+  });
+
+  it("names the folder a project's page opens new terminals in", () => {
+    const rows = listPages({
+      allPages: [{ id: "p-a", name: "shop", createdAt: 1, defaultWorkingDir: "D:/work/shop" }],
+      boundPages: {},
+      activePageId: "p-a",
+    }) as Array<{ defaultWorkingDir: string | null }>;
+    expect(rows[0].defaultWorkingDir).toBe("D:/work/shop");
   });
 
   it("still lists a page detached into a pop-out, naming that window", () => {
@@ -80,9 +101,21 @@ describe("TerminalPagesBridge list-pages", () => {
       activePageId: "default",
     });
     expect(rows).toEqual([
-      { pageId: "default", name: "Terminal", active: true, window: "main" },
-      { pageId: "p-a", name: "runner fixes", active: false, window: "terminal-popout-3" },
-      { pageId: "p-b", name: "web review", active: false, window: "main" },
+      {
+        pageId: "default",
+        name: "Terminal",
+        active: true,
+        window: "main",
+        defaultWorkingDir: null,
+      },
+      {
+        pageId: "p-a",
+        name: "runner fixes",
+        active: false,
+        window: "terminal-popout-3",
+        defaultWorkingDir: null,
+      },
+      { pageId: "p-b", name: "web review", active: false, window: "main", defaultWorkingDir: null },
     ]);
   });
 

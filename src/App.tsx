@@ -83,6 +83,7 @@ import { resolveAuthGatePresentation } from "./lib/authGatePresentation";
 import { LogSourcePicker } from "./components/LogSourcePicker";
 import { NavigationSwitch } from "./components/navigation";
 import { TerminalPage } from "./components/terminal";
+import { ProjectListMenu } from "./components/terminal/ProjectListMenu";
 import { TerminalPageTabBar } from "./components/terminal/TerminalPageTabBar";
 import {
   TerminalPagesBridge,
@@ -308,9 +309,9 @@ function AppContent() {
   const [servePageRoster] = useState(() => shouldServePageRoster(terminalPages.isPinned));
   // Projects-dashboard §7.2 steps 1–3: bind an activated project to its
   // Terminal page, pin that page's cwd to the project root, and reinstate its
-  // zone profile. Mounted HERE — not in the Projects tab — because the page
-  // roster lives in `terminalPages`, and because the Terminal tree stays
-  // mounted (hidden) on every tab, so an activation from any surface lands.
+  // zone profile. Mounted HERE because the page roster lives in `terminalPages`,
+  // and because the Terminal tree stays mounted (hidden) on every tab, so an
+  // activation from any surface lands.
   useProjectPageActivation({
     activePageId: terminalPages.activePageId,
     ensureProjectPage: terminalPages.ensureProjectPage,
@@ -795,6 +796,9 @@ function AppContent() {
                       activePageId={terminalPages.activePageId}
                       onSelectPage={terminalPages.setActivePageId}
                       onAddPage={terminalPages.addPage}
+                      projectMenu={
+                        <ProjectListMenu onShowTerminal={() => setActiveTab("terminal")} />
+                      }
                       onRemovePage={terminalPages.removePage}
                       onRenamePage={terminalPages.renamePage}
                       onReorderPage={terminalPages.reorderPage}

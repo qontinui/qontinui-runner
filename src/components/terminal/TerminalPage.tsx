@@ -105,6 +105,7 @@ import { RelaunchWithheldNote } from "./RelaunchWithheldNote";
 import { RestoreTerminalOnlyNote } from "./RestoreTerminalOnlyNote";
 import { dismissSessionFailure, useSessionFailures } from "./useSessionFailures";
 import { structuredLaunchCwd } from "./providerLaunchModel";
+import { ProjectPageStart } from "./ProjectPageStart";
 import { RemoteRestoreBanner } from "./RemoteRestoreBanner";
 import { useZoneActions } from "./useZoneActions";
 import { writeWhenReady as writeWhenReadyHelper } from "./writeWhenReady";
@@ -194,8 +195,11 @@ interface TerminalPageProps {
   onNavigateToActive?: () => void;
   /** Sessions that need the operator ({@link needsOperatorCount}); `null` = unknown. */
   onSessionCountChange?: (count: number | null) => void;
-  /** The Terminal pages — the Session Manager's Move to page targets. */
-  pages?: readonly { id: string; name: string }[];
+  /**
+   * The Terminal pages — the Session Manager's Move to page targets, and where
+   * this page's own folder is read.
+   */
+  pages?: readonly { id: string; name: string; defaultWorkingDir?: string }[];
 }
 
 export function TerminalPage(props: TerminalPageProps) {
@@ -1576,12 +1580,12 @@ function TerminalPageInner({
    * capacity, as `/spawn-ai best` does; with no account configured, or for any
    * other CLI, the CLI's own default account.
    */
-  const handleLaunchProvider = (provider: string): void => {
+  const handleLaunchProvider = (provider: string): Promise<string[]> => {
     const configDir =
       provider === CLAUDE_PROVIDER
         ? ([...spawnAccounts].sort(compareByUsageHeadroom)[0]?.config_dir ?? null)
         : null;
-    void launchAiSessions(1, provider, configDir);
+    return launchAiSessions(1, provider, configDir);
   };
 
   /**
@@ -1784,6 +1788,9 @@ function TerminalPageInner({
     },
   });
 
+  // Set on a project's page: new terminals there open in the project's folder.
+  const pageFolder = pages?.find((p) => p.id === pageId)?.defaultWorkingDir;
+
   if (!initialized) {
     return (
       <div className="h-full flex items-center justify-center bg-[#1a1b26]">
@@ -1950,7 +1957,7 @@ function TerminalPageInner({
                 }
                 view={sessionPanelView}
                 onViewChange={setSessionPanelView}
-                onLaunchProvider={handleLaunchProvider}
+                onLaunchProvider={(provider) => void handleLaunchProvider(provider)}
                 onLaunchStructured={(provider) => void handleLaunchStructured(provider)}
               />
             )}
@@ -1967,6 +1974,12 @@ function TerminalPageInner({
                   onExportZone={handleExportZone}
                   onUserInputLine={midSessionProbe.feed}
                   tenantSwitcherShown={tenantSwitcherShown}
+                />
+              ) : pageFolder ? (
+                <ProjectPageStart
+                  folder={pageFolder}
+                  onOpenTerminal={() => handleQuickLaunch(1)}
+                  onStartClaude={() => handleLaunchProvider(CLAUDE_PROVIDER)}
                 />
               ) : (
                 <div className="h-full flex flex-col items-center justify-center text-[#565f89] gap-2">

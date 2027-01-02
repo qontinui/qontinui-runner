@@ -3,7 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { COORD_DRAIN_STATE_EVENT } from "@/hooks/useCoordDrainState";
 import { instanceStorage } from "@/lib/instance-storage";
-import { getPageBindings, subscribePageBindings } from "@/lib/pageBindings";
+import { getPageBindings, subscribePageBindings, windowForPage } from "@/lib/pageBindings";
+import { samePath } from "./pathCompare";
 import { getPerfCaps, getPerfCapsLoadState, loadPerfCaps } from "@/lib/perfCaps";
 import { DEFAULT_PAGE_NAME, nextAutoPageName, renameRefusal, uniquePageName } from "./pageNaming";
 import { readPinnedPageId } from "@/lib/pinnedPage";
@@ -426,7 +427,9 @@ export interface ProjectPageResolution {
  *     after the project (`created: true`). Reusing the id rather than minting a
  *     fresh one keeps the binding stable across windows: two windows that both
  *     start dangling converge on one page id instead of forking two;
- *   - no bound id at all mints a fresh uuid (`created: true`).
+ *   - no bound id at all goes to the page already opened for the same folder (a
+ *     project taken off the list and added again has lost its binding), and
+ *     mints a fresh uuid when there is none (`created: true`).
  *
  * It never throws and never returns "not found" — an activation must never
  * fail on a dangling page id.
@@ -447,7 +450,7 @@ export function resolveProjectPage(
 ): ProjectPageResolution {
   const bound = cleanOptional(boundPageId);
   const dir = cleanOptional(defaultWorkingDir);
-  const existing = bound ? pages.find((p) => p.id === bound) : undefined;
+  const existing = pages.find((p) => (bound ? p.id === bound : samePath(p.defaultWorkingDir, dir)));
 
   if (existing) {
     return {
@@ -794,7 +797,8 @@ export function useTerminalPages() {
   // backend can still report a just-closed page (a PTY not yet dead, or its
   // restore record not yet marked closed), and without this guard the
   // reconcile that `terminal-exit` triggers re-mints the tab as "Page N".
-  // Cleared for an id when it is explicitly reopened (`addPage`/`openPage`).
+  // Cleared for an id when it is explicitly reopened (`addPage`/`openPage`/
+  // `ensureProjectPage`).
   const closedPageIdsRef = useRef<Set<string>>(new Set());
   const [activePageId, setActivePageIdState] = useState<string>(() =>
     isPinned ? pinnedPageId! : instanceStorage.getItem(ACTIVE_PAGE_KEY) || "default",
@@ -1462,7 +1466,7 @@ export function useTerminalPages() {
       projectName: string;
       /** The project root; becomes the page's `defaultWorkingDir`. */
       defaultWorkingDir?: string | null;
-    }): { pageId: string; created: boolean } => {
+    }): { pageId: string; created: boolean; detachedWindow: string | null } => {
       const seed = resolveProjectPage(
         allPagesRef.current,
         opts.boundPageId,
@@ -1472,6 +1476,7 @@ export function useTerminalPages() {
       // The ref takes the resolution made against ITSELF, never one built on
       // `base` (see `renamePage`).
       allPagesRef.current = seed.pages;
+      closedPageIdsRef.current.delete(seed.pageId);
       updatePages((base) => {
         // Re-resolve against the authoritative roster (the ref can lag by a
         // tick), pinning the id already reported to the caller so the two
@@ -1480,10 +1485,13 @@ export function useTerminalPages() {
         return resolveProjectPage(base, seed.pageId, opts.projectName, opts.defaultWorkingDir)
           .pages;
       });
-      setActivePageId(seed.pageId);
-      return { pageId: seed.pageId, created: seed.created };
+      // A page detached into a pop-out has no tab here to switch to; the caller
+      // brings that window to the front instead.
+      const detachedWindow = isPinned ? null : windowForPage(seed.pageId);
+      if (!detachedWindow) setActivePageId(seed.pageId);
+      return { pageId: seed.pageId, created: seed.created, detachedWindow };
     },
-    [setActivePageId, updatePages],
+    [isPinned, setActivePageId, updatePages],
   );
 
   /**
