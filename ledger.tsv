@@ -3,3 +3,4 @@
 2027-01-02T05:03:35Z	open	1						8a3624ab43af74175cc72e8ad9592221c30e7056	base=main
 2027-01-02T05:03:42Z	acquire	1	2026-11-26-the-app-shell-is-never-derived-from-what-every-role-does-on-every-page					8a3624ab43af74175cc72e8ad9592221c30e7056	session=972c3aab-63c0-4b75-b81e-f0314228cc86 device=bcf4751a worktree=/data/qontinui/agent-worktrees/01a2d4c6-dc1f-71a3-9cd0-58bf09676aa7/qontinui-runner
 2027-01-02T05:07:42Z	release	1	2026-11-26-the-app-shell-is-never-derived-from-what-every-role-does-on-every-page	8a3624ab43af74175cc72e8ad9592221c30e7056	9d0cecbd4927bf4850fae3c75ac6e12fd6bb799e	review-arm:84951f97-4655-4488-be31-6a18b559fe89@1c063eff98b483499546bc7cb24e7e866dbadee9	Ran 9 tests in 0.489s	9d0cecbd4927bf4850fae3c75ac6e12fd6bb799e	commits=1
+2027-01-02T05:08:11Z	gates	1							close_gate=b2877b90-e541-47f0-87b5-1e493e7f4695 backstop_gate=77cdcf7d-e220-4104-a772-528c4c632ba7 pr_gate=none
