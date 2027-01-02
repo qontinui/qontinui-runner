@@ -1073,6 +1073,26 @@ describe("buildHookGenPrompt — one home for the route hook", () => {
   });
 });
 
+describe("buildHookGenPrompt — the output includes the file that mounts the route component", () => {
+  it.each([
+    ["next_js", ["`app/layout.tsx`", "`pages/_app.tsx`"]],
+    ["react", ["the COMPLETE updated file that defines the routes"]],
+    ["vue", ["the COMPLETE updated file that renders the routed content"]],
+    ["expo_router", ["`app/_layout.tsx`", "the file that rendered `NavigationContainer`"]],
+    ["react_native", ["`app/_layout.tsx`", "the file that rendered `NavigationContainer`"]],
+  ])("%s", (framework, files) => {
+    const rulesOf = (categories: HookCategory[]) => {
+      const prompt = buildHookGenPrompt({ framework, project_path: "/x" }, categories);
+      return prompt.slice(prompt.indexOf("### File Structure Rules"));
+    };
+    const rules = rulesOf(["route-awareness"]);
+    for (const file of files) expect(rules).toContain(file);
+    expect(rules).toContain("without that file the app reports no route");
+    expect(rules).toContain("Output it at the path it already has");
+    expect(rulesOf(["state-machine"])).not.toContain("the app reports no route");
+  });
+});
+
 describe("buildHookGenPrompt — the web output example follows the framework", () => {
   const example = (framework: string): string =>
     fencesFor(

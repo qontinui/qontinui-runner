@@ -1287,13 +1287,24 @@ import { useLocation } from 'react-router-dom';`,
 // Import the current-route hook of the router this app uses, if it has one.`,
 };
 
+/**
+ * Applying the output mounts only UIBridgeHooks (`add_hooks_to_layout` in
+ * `ui_bridge_integration.rs`), so the route component must arrive mounted. A
+ * file block replaces the whole file, hence "complete".
+ */
+const MOUNT_FILE_RULE =
+  "Nothing else mounts it: without that file the app reports no route. Output it at the path it already has (for example `src/app/layout.tsx`, not a new `app/layout.tsx`), start from the file's current content, change only what the mounting needs, and never shorten it. If it already renders the component, do not output it.";
+
 const WEB_ROUTE_FILES: Record<WebRouter, string> = {
   nextjs:
-    "**`src/lib/ui-bridge/RouteAwareness.tsx`** (App Router) and/or **`src/lib/ui-bridge/PagesRouteAwareness.tsx`** (Pages Router) — the ONE component per router that calls `useRouteAwareness()`. Also output that router's not-found file (`app/not-found.tsx`, `pages/404.tsx`), with its `useMarkRouteUnmatched()` call.",
+    "**`src/lib/ui-bridge/RouteAwareness.tsx`** (App Router) and/or **`src/lib/ui-bridge/PagesRouteAwareness.tsx`** (Pages Router) — the ONE component per router that calls `useRouteAwareness()`. Also output that router's not-found file (`app/not-found.tsx`, `pages/404.tsx`), with its `useMarkRouteUnmatched()` call, and the COMPLETE updated file that renders the component: the root layout (`app/layout.tsx`) and/or `pages/_app.tsx`. " +
+    MOUNT_FILE_RULE,
   "react-router":
-    '**`src/lib/ui-bridge/RouteAwareness.tsx`** — the layout route element, the ONE component that calls `useRouteAwareness()` and provides `RouteUnmatchedContext`. Also output the `path="*"` element, with its `useMarkRouteUnmatched()` call.',
+    '**`src/lib/ui-bridge/RouteAwareness.tsx`** — the layout route element, the ONE component that calls `useRouteAwareness()` and provides `RouteUnmatchedContext`. Also output the `path="*"` element, with its `useMarkRouteUnmatched()` call, and the COMPLETE updated file that defines the routes, with the layout route around them. ' +
+    MOUNT_FILE_RULE,
   other:
-    "**`src/lib/ui-bridge/RouteAwareness.tsx`** — the ONE component that calls `useRouteAwareness()`. It wraps the routed content, because it provides `RouteUnmatchedContext` to the not-found component. Also output the not-found file, with its `useMarkRouteUnmatched()` call.",
+    "**`src/lib/ui-bridge/RouteAwareness.tsx`** — the ONE component that calls `useRouteAwareness()`. It wraps the routed content, because it provides `RouteUnmatchedContext` to the not-found component. Also output the not-found file, with its `useMarkRouteUnmatched()` call, and the COMPLETE updated file that renders the routed content, with the component around it. " +
+    MOUNT_FILE_RULE,
 };
 
 /** Number the file rules, so an omitted one leaves no gap. */
@@ -1402,7 +1413,8 @@ ${numbered([
    - Renders \`null\` — placed inside the UIBridgeNativeProvider tree`,
   ...(withRoute
     ? [
-        "**`src/lib/ui-bridge/RouteAwareness.tsx`** (Expo Router) or **`src/lib/ui-bridge/Navigation.tsx`** (React Navigation) — the ONE component that calls `useRouteAwareness()`. The route template is the screen's identity; there is no page context on React Native.",
+        "**`src/lib/ui-bridge/RouteAwareness.tsx`** (Expo Router) or **`src/lib/ui-bridge/Navigation.tsx`** (React Navigation) — the ONE component that calls `useRouteAwareness()`. The route template is the screen's identity; there is no page context on React Native. Also output the COMPLETE updated file that renders it: `app/_layout.tsx` (Expo Router), or the file that rendered `NavigationContainer` (React Navigation). " +
+          MOUNT_FILE_RULE,
       ]
     : []),
   "**`src/lib/ui-bridge/intents.ts`** — Intent definitions (only if intents category selected)",
@@ -1674,7 +1686,7 @@ generation. The system will apply the changes for you.**
    }
    ${
      categories.includes("route-awareness")
-       ? "The Route Awareness category IS selected: output the route file and the not-found handling its recipe above names, in this same response."
+       ? "The Route Awareness category IS selected: output the route file, the not-found handling its recipe above names and the updated file that mounts the route component, in this same response."
        : "The Route Awareness category is NOT selected: output no route file and no not-found file, and leave any that already exist as they are. If you removed a call, say in your response that regenerating with the Route Awareness category restores route reporting."
    }
 ${
