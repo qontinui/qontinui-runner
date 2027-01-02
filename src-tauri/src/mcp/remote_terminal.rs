@@ -1069,7 +1069,7 @@ pub fn gate_remote_frame<P: FnOnce() -> AcceptRemoteAttach>(
         None => Ok(None),
         // A remote frame streams this terminal to another device: the
         // `egress_terminal_stream` switch of the tenant whose session is on
-        // that terminal (the default scope when none is known) is checked
+        // that terminal (every bound tenant's when none is known) is checked
         // before any grant work.
         Some(_)
             if !crate::egress::permit_or_count_session(
@@ -1263,7 +1263,8 @@ where
     };
 
     // The attach streams that terminal out: asked in the tenant of the session
-    // on it (the default scope when none is known), before anything is bound.
+    // on it (every bound tenant when none is known), before anything is bound.
+    // The relay asks nothing before this: the request names no terminal.
     if !crate::egress::permit_or_count_session(
         crate::egress::Flow::TerminalStream,
         crate::egress::terminal_session_tenant(&terminal_id),
@@ -12180,7 +12181,7 @@ mod egress_tests {
             .unwrap_err(),
             AttachRefusal::EgressOff
         );
-        // Another terminal: the default scope (on) lets the grant decide.
+        // Another terminal: no bound tenant is off, so the grant decides.
         assert_eq!(
             gate_remote_frame(
                 &table,
@@ -12230,6 +12231,56 @@ mod egress_tests {
         )
         .unwrap_err();
         assert_eq!(err["code"], AttachRefusal::EgressOff.code(), "{err}");
+    }
+
+    /// Plan 2027-01-02-text-from-a-terminal-leaves-only-while-its-output-may,
+    /// Phase 3: the attach request as the web backend sends it (no terminal id
+    /// at its top level) is judged by the tenant the pane is registered under,
+    /// on and off, while the device default and the other tenant say the
+    /// opposite and the pane's stored record names no tenant.
+    #[test]
+    fn an_attach_follows_the_tenant_its_pane_is_registered_under() {
+        use crate::egress::test_support::{pin_for, Panes};
+        let panes = Panes::new();
+        let row = panes.open("t-b", Some(Panes::B), None);
+        let attached = || {
+            let grants = RemoteAttachGrants::new();
+            grants.insert(
+                AttachGrant {
+                    grant_jti: "j".into(),
+                    source_device_id: "src".into(),
+                    session_id: row,
+                    terminal_id: None,
+                    expires_at: 10_000,
+                },
+                0,
+            );
+            admit_terminal_attach(
+                &grants,
+                &RemoteCreateReaper::default(),
+                || AcceptRemoteAttach::Tenant,
+                &json!({
+                    "type": "terminal_attach",
+                    "request_id": "rq",
+                    "remote": {"grant_jti": "j"},
+                }),
+                1,
+                |id| (id == row).then(|| ("t-b".to_string(), ())),
+            )
+            .map(|_| ())
+            .map_err(|frame| frame["code"].clone())
+        };
+        for (a, b) in [(Level::On, Level::Off), (Level::Off, Level::On)] {
+            let _default = pin(Flow::TerminalStream, a);
+            let _a = pin_for(Flow::TerminalStream, Panes::A, a);
+            let _b = pin_for(Flow::TerminalStream, Panes::B, b);
+            let expected = if b == Level::On {
+                Ok(())
+            } else {
+                Err(AttachRefusal::EgressOff.code().into())
+            };
+            assert_eq!(attached(), expected, "the pane's tenant says {b:?}");
+        }
     }
 
     /// M3: the source side of an attach (no local session) and a remote frame

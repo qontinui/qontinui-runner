@@ -76,8 +76,9 @@
 //! switches. The poller asks coord once per tenant this device holds a
 //! credential for, presenting THAT tenant's credential, and files each answer
 //! under the tenant the presented credential names. A call site that knows
-//! its session's tenant asks [`permit_for`] with it; everything else asks in
-//! the default scope, whose tenant is the one a new session is stamped with
+//! its session's tenant asks [`permit_for`] with it, and one that cannot
+//! establish it asks every bound tenant (below); everything else asks in the
+//! default scope, whose tenant is the one a new session is stamped with
 //! (`session::resolve_new_session_tenant`), so the two agree. A move of the
 //! default scope (re-pairing, a new coord) takes effect once coord has
 //! answered for the new scope; until then the stricter of the two applies.
@@ -109,9 +110,9 @@
 //! - the web relay (`terminal_*`, `chat_get_output`, the `http_request`
 //!   task-run reads and the `terminal-*` / `ai-output` / `session-state`
 //!   forwards) and the target side of remote terminal attach ask in the tenant
-//!   of the session the frame names — the open session on its terminal
-//!   ([`terminal_session_tenant`]) or the registrar's record for its task run
-//!   ([`task_run_session_tenant`]); the content fields of task-run, findings
+//!   of the session the frame names — the one on its terminal, by the tenant
+//!   it is registered under ([`terminal_session_tenant`]), or the registrar's
+//!   record for its task run ([`task_run_session_tenant`]); the content fields of task-run, findings
 //!   and pending-question reads over `http_request` are blanked per record
 //!   in that record's run's tenant;
 //! - what cannot be attributed is judged by the strictest bound tenant: a
@@ -386,14 +387,15 @@ pub(crate) struct EgressVerdict {
 pub(crate) enum SessionScope {
     /// The session's tenant is known.
     Tenant(Uuid),
-    /// The session was positively established as the device default's (spawned
-    /// without a tenant choice, or a route with no tenant dimension). Judged in
+    /// The content was positively established as the device default's (a route
+    /// with no tenant dimension, or a path whose session was spawned without a
+    /// tenant choice; never a terminal: [`terminal_session_tenant`]). Judged in
     /// the DEFAULT scope only — the tenant a new session is stamped with — and
     /// never by the strictest rule: such a session's sends present the device
     /// default's credential, so that tenant's switch is the one that governs.
     DeviceDefault,
-    /// The tenant could not be established: no session record, an
-    /// unregistered run after a restart, a stamp that is not a UUID, a frame
+    /// The tenant could not be established: no session record, a terminal
+    /// session no tenant was decided for, an unregistered run after a restart, a stamp that is not a UUID, a frame
     /// naming no session. A CONTENT flow is then judged by the STRICTEST
     /// verdict across every tenant this device is bound to — never the default
     /// scope alone, which says nothing about whose content it is.
@@ -1051,10 +1053,11 @@ pub(crate) fn permit_for(flow: Flow, tenant: Option<Uuid>) -> EgressVerdict {
     state().permit_for(flow, tenant)
 }
 
-/// The app handle the session-tenant lookups read the lifecycle store and
-/// the AI-session registrar through. Installed once at boot, after both are
-/// managed; before that (and in a process that never installs it) every
-/// lookup answers `None`, i.e. the default scope.
+/// The app handle the session-tenant lookups read the terminal manager, the
+/// session registry, the lifecycle store and the AI-session registrar through.
+/// Installed once at boot; before that (and in a process that never installs
+/// it), and while a state a lookup needs is not managed yet, it answers
+/// [`SessionScope::Unresolved`].
 static SESSION_TENANT_APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 
 /// Install the handle [`terminal_session_tenant`] / [`task_run_session_tenant`]
@@ -1063,41 +1066,75 @@ pub(crate) fn install_session_tenant_lookup(app: tauri::AppHandle) {
     let _ = SESSION_TENANT_APP.set(app);
 }
 
-/// The scope of the open session on terminal `terminal_id`: its spawn tenant
-/// (the lifecycle store's `tenant_id`), [`SessionScope::DeviceDefault`] for a
-/// session spawned without a tenant choice, and [`SessionScope::Unresolved`]
-/// when no open session is there, the stamp is not a UUID (logged — it names
-/// no scope coord could have answered for), or the lookup is not installed.
+/// The scope of the session on terminal `terminal_id`, read through the
+/// installed app: [`terminal_session_tenant_in`] over its terminal manager,
+/// session registry and lifecycle store. [`SessionScope::Unresolved`] while any
+/// of the three cannot be reached.
 pub(crate) fn terminal_session_tenant(terminal_id: &str) -> SessionScope {
     #[cfg(test)]
     if let Some(faked) = test_support::faked_session_tenant(terminal_id) {
         return faked;
     }
+    #[cfg(test)]
+    if let Some((manager, registry, store)) = test_support::pane_sources() {
+        return terminal_session_tenant_in(terminal_id, &manager, &registry, &store);
+    }
+    use std::sync::Arc;
     use tauri::Manager;
     let Some(app) = SESSION_TENANT_APP.get() else {
         return SessionScope::Unresolved;
     };
-    let Some(store) = app.try_state::<std::sync::Arc<
-        crate::session::session_lifecycle_store::SessionLifecycleStore,
-    >>() else {
+    let (Some(manager), Some(registry), Some(store)) = (
+        app.try_state::<Arc<crate::terminal::TerminalManager>>(),
+        app.try_state::<Arc<crate::session::SessionRegistry>>(),
+        app.try_state::<Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>>(),
+    ) else {
         return SessionScope::Unresolved;
     };
-    let Some(record) = store.find_open_by_terminal(terminal_id) else {
+    terminal_session_tenant_in(terminal_id, &manager, &registry, &store)
+}
+
+/// Whose session runs on terminal `terminal_id`, open or already closed:
+///
+/// 1. the tenant the registry holds the pane's session under, found by the
+///    manager's note of the bind, else by the session's own PTY handle. A
+///    session held WITHOUT a tenant has none decided:
+///    [`SessionScope::Unresolved`], and the stored record is not asked;
+/// 2. with no such session, the tenant named in the terminal's open lifecycle
+///    record;
+/// 3. else, or when that stamp is not a UUID (logged),
+///    [`SessionScope::Unresolved`]: every bound tenant must say yes.
+///
+/// Never the device default. The three locks are taken one after the other.
+pub(crate) fn terminal_session_tenant_in(
+    terminal_id: &str,
+    manager: &crate::terminal::TerminalManager,
+    registry: &crate::session::SessionRegistry,
+    store: &crate::session::session_lifecycle_store::SessionLifecycleStore,
+) -> SessionScope {
+    let registered = manager
+        .noted_coord_session(terminal_id)
+        .and_then(|id| registry.intent_tenant_of(id))
+        .or_else(|| registry.intent_tenant_on_pty(terminal_id));
+    if let Some(tenant) = registered {
+        return SessionScope::from_lookup(tenant);
+    }
+    let Some(stamped) = store
+        .find_open_by_terminal(terminal_id)
+        .and_then(|record| record.tenant_id)
+    else {
         return SessionScope::Unresolved;
     };
-    match record.tenant_id {
-        None => SessionScope::DeviceDefault,
-        Some(stamped) => match Uuid::parse_str(&stamped) {
-            Ok(t) => SessionScope::Tenant(t),
-            Err(_) => {
-                warn!(
-                    terminal_id,
-                    stamped,
-                    "egress: session tenant is not a UUID — judged by the strictest bound tenant"
-                );
-                SessionScope::Unresolved
-            }
-        },
+    match Uuid::parse_str(&stamped) {
+        Ok(t) => SessionScope::Tenant(t),
+        Err(_) => {
+            warn!(
+                terminal_id,
+                stamped,
+                "egress: session tenant is not a UUID — judged by the strictest bound tenant"
+            );
+            SessionScope::Unresolved
+        }
     }
 }
 
@@ -1522,6 +1559,7 @@ pub(crate) mod test_support {
         static TENANT_PINS: RefCell<Vec<(Flow, Uuid, Level)>> = const { RefCell::new(Vec::new()) };
         static SESSION_TENANTS: RefCell<Vec<(String, super::SessionScope)>> = const { RefCell::new(Vec::new()) };
         static BOUND: RefCell<Option<Vec<Uuid>>> = const { RefCell::new(None) };
+        static PANE_SOURCES: RefCell<Option<PaneSources>> = const { RefCell::new(None) };
     }
 
     pub(crate) fn pinned(flow: Flow) -> Option<Level> {
@@ -1593,6 +1631,170 @@ pub(crate) mod test_support {
     pub(crate) fn fake_session_tenant(key: &str, scope: super::SessionScope) -> FakeSessionTenant {
         SESSION_TENANTS.with(|m| m.borrow_mut().push((key.to_string(), scope)));
         FakeSessionTenant
+    }
+
+    /// What [`super::terminal_session_tenant`] reads in production.
+    pub(crate) type PaneSources = (
+        Arc<crate::terminal::TerminalManager>,
+        Arc<crate::session::SessionRegistry>,
+        Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>,
+    );
+
+    pub(crate) fn pane_sources() -> Option<PaneSources> {
+        PANE_SOURCES.with(|s| s.borrow().clone())
+    }
+
+    /// RAII: the real terminal lookup reads these sources on this thread.
+    pub(crate) struct UsePaneSources;
+
+    impl Drop for UsePaneSources {
+        fn drop(&mut self) {
+            PANE_SOURCES.with(|s| *s.borrow_mut() = None);
+        }
+    }
+
+    pub(crate) fn use_pane_sources(sources: PaneSources) -> UsePaneSources {
+        PANE_SOURCES.with(|s| *s.borrow_mut() = Some(sources));
+        UsePaneSources
+    }
+
+    /// Real panes for the terminal lookup, on a device bound to [`Self::A`]
+    /// (its default) and [`Self::B`]: a terminal manager, a session registry
+    /// with no reachable coord, and a lifecycle store.
+    pub(crate) struct Panes {
+        pub manager: Arc<crate::terminal::TerminalManager>,
+        pub registry: Arc<crate::session::SessionRegistry>,
+        pub store: Arc<crate::session::session_lifecycle_store::SessionLifecycleStore>,
+        _use: UsePaneSources,
+        _bound: FakeBound,
+        _dir: tempfile::TempDir,
+        _amb: crate::test_env::IsolatedAmbient,
+    }
+
+    impl Panes {
+        pub const A: Uuid = Uuid::from_u128(0x7e7a_00a1);
+        pub const B: Uuid = Uuid::from_u128(0x7e7a_00b2);
+        /// The terminal of a session the registry starts itself.
+        pub const TAKEN_OVER: &'static str = "t-taken-over";
+
+        pub fn new() -> Self {
+            use crate::session::{
+                DynTransport, ExternalTransport, Intent, Transport, TransportError, TransportHandle,
+            };
+            struct OnPane;
+            impl Transport for OnPane {
+                fn start(&self, _: &Intent) -> Result<TransportHandle, TransportError> {
+                    Ok(TransportHandle::Pty {
+                        terminal_id: Panes::TAKEN_OVER.to_string(),
+                    })
+                }
+                fn write_input(&self, _: &TransportHandle, _: &[u8]) -> Result<(), TransportError> {
+                    Ok(())
+                }
+                fn resize(
+                    &self,
+                    _: &TransportHandle,
+                    _: u16,
+                    _: u16,
+                ) -> Result<(), TransportError> {
+                    Ok(())
+                }
+                fn close(&self, _: &TransportHandle) -> Result<(), TransportError> {
+                    Ok(())
+                }
+                fn tap_output(
+                    &self,
+                    _: &TransportHandle,
+                ) -> Option<tokio::sync::broadcast::Receiver<String>> {
+                    None
+                }
+            }
+            let amb = crate::test_env::isolated_ambient();
+            let dir = tempfile::tempdir().unwrap();
+            let outbox = Arc::new(
+                crate::session::local_store::OutboxWriter::open(dir.path().join("outbox.jsonl"))
+                    .unwrap(),
+            );
+            let hour = Duration::from_secs(3600);
+            let coord = crate::session::coord_sync::CoordSync::new_for_test(
+                outbox,
+                "http://127.0.0.1:1".into(),
+                hour,
+                hour,
+            );
+            let transports = crate::session::SessionTransports {
+                pty: Arc::new(OnPane) as DynTransport,
+                claude_cli: Arc::new(ExternalTransport) as DynTransport,
+                workflow: Arc::new(ExternalTransport) as DynTransport,
+            };
+            let registry =
+                crate::session::SessionRegistry::new(Uuid::new_v4(), transports, coord.clone());
+            coord.attach_registry(&registry);
+            let manager = Arc::new(crate::terminal::TerminalManager::new());
+            let store = Arc::new(
+                crate::session::session_lifecycle_store::SessionLifecycleStore::open(
+                    dir.path().join("terminal-sessions.json"),
+                )
+                .unwrap(),
+            );
+            Self {
+                _use: use_pane_sources((manager.clone(), registry.clone(), store.clone())),
+                _bound: fake_bound_tenants(vec![Self::A, Self::B]),
+                manager,
+                registry,
+                store,
+                _dir: dir,
+                _amb: amb,
+            }
+        }
+
+        pub fn intent(tenant: Option<Uuid>) -> crate::session::Intent {
+            let mut intent = crate::session::coord_identity::tests::intent();
+            intent.tenant_id = tenant;
+            intent
+        }
+
+        /// A pane as a create door leaves it: registered under the DECIDED
+        /// `tenant` (`None` = undecided yet) and bound, while its stored record
+        /// names only a tenant somebody CHOSE: `chosen`.
+        pub fn open(&self, id: &str, tenant: Option<Uuid>, chosen: Option<Uuid>) -> Uuid {
+            let row = self
+                .registry
+                .register_external_with_lineage_decided(
+                    Self::intent(tenant),
+                    None,
+                    None,
+                    Some(crate::session::NewSessionTenant::Undetermined),
+                )
+                .unwrap();
+            let pane = Arc::new(crate::terminal::session::tests::make_test_session_with_id(
+                id,
+            ));
+            self.manager.insert_for_test(id, pane.clone());
+            self.manager.bind_coord_session(&pane, row);
+            self.record(id, chosen.map(|t| t.to_string()));
+            row
+        }
+
+        /// The stored record of a pane, naming `chosen`.
+        pub fn record(&self, id: &str, chosen: Option<String>) {
+            use crate::session::session_lifecycle_store as s;
+            let mut record = s::TerminalSessionRecord::bound_to_pane(
+                &format!("claude-{id}"),
+                "/cfg",
+                s::ORIGIN_AUTHORITATIVE,
+                Some(1),
+                s::PaneBinding {
+                    terminal_id: id.to_string(),
+                    working_dir: Some("/repo".to_string()),
+                    page_id: "default".to_string(),
+                    zone_index: 0,
+                    title: None,
+                },
+            );
+            record.tenant_id = chosen;
+            self.store.record_open(record);
+        }
     }
 
     pub(crate) fn faked_bound_tenants() -> Option<Vec<Uuid>> {
@@ -1755,6 +1957,116 @@ register_flow_tests! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn streams(terminal_id: &str) -> bool {
+        permit_session(Flow::TerminalStream, terminal_session_tenant(terminal_id)).allowed
+    }
+
+    /// Plan 2027-01-02-text-from-a-terminal-leaves-only-while-its-output-may,
+    /// Phase 3: a pane whose folder decided its tenant names none in its stored
+    /// record, and still follows the switch of the tenant it is registered
+    /// under, on and off, at the lookup and for every later remote frame (the
+    /// first one: `remote_terminal`'s
+    /// `an_attach_follows_the_tenant_its_pane_is_registered_under`).
+    /// Asking the record alone reads the device default and fails both ways.
+    #[test]
+    fn a_pane_follows_the_switch_of_the_tenant_its_session_is_registered_under() {
+        use crate::mcp::remote_terminal::{
+            gate_remote_frame, AcceptRemoteAttach, AttachRefusal, RemoteAttachGrants,
+        };
+        use test_support::{pin, pin_for, Panes};
+        let panes = Panes::new();
+        panes.open("t-b", Some(Panes::B), None);
+        let later_frame = || {
+            gate_remote_frame(
+                &RemoteAttachGrants::new(),
+                || AcceptRemoteAttach::Tenant,
+                &serde_json::json!({"remote": {"grant_jti": "j"}}),
+                Some("t-b"),
+                0,
+            )
+            .unwrap_err()
+        };
+        for (a, b) in [(Level::On, Level::Off), (Level::Off, Level::On)] {
+            // The flow-wide pin is the device default's scope, tenant A.
+            let _default = pin(Flow::TerminalStream, a);
+            let _a = pin_for(Flow::TerminalStream, Panes::A, a);
+            let _b = pin_for(Flow::TerminalStream, Panes::B, b);
+            assert_eq!(
+                terminal_session_tenant("t-b"),
+                SessionScope::Tenant(Panes::B)
+            );
+            assert_eq!(streams("t-b"), b == Level::On);
+            // Past the switch, the (empty) grant table decides.
+            let expected = if b == Level::On {
+                AttachRefusal::GrantUnknown
+            } else {
+                AttachRefusal::EgressOff
+            };
+            assert_eq!(later_frame(), expected);
+        }
+    }
+
+    /// A session the registry started itself is found by its PTY handle, and a
+    /// pane's session still after its tab was closed.
+    #[test]
+    fn a_taken_over_session_and_a_closed_tab_keep_their_tenant() {
+        use test_support::Panes;
+        let panes = Panes::new();
+        panes
+            .registry
+            .start(Panes::intent(Some(Panes::B)))
+            .expect("starts");
+        assert_eq!(
+            terminal_session_tenant(Panes::TAKEN_OVER),
+            SessionScope::Tenant(Panes::B)
+        );
+
+        let row = panes.open("t-b", Some(Panes::B), None);
+        panes.manager.close("t-b").expect("closes");
+        panes.registry.close_by_id(row).expect("closes");
+        assert!(panes.manager.get("t-b").is_none());
+        assert_eq!(
+            terminal_session_tenant("t-b"),
+            SessionScope::Tenant(Panes::B)
+        );
+    }
+
+    /// Undecided in the registry: every bound tenant must say yes, whatever the
+    /// record names. Unknown to the registry: a tenant named in the record
+    /// counts, and one that names none (or no UUID) is unresolved as well.
+    #[test]
+    fn an_undecided_or_unknown_pane_needs_every_bound_tenants_yes() {
+        use test_support::{pin, pin_for, Panes};
+        let panes = Panes::new();
+        let row = panes.open("t-undecided", None, Some(Panes::A));
+        panes.record("t-named", Some(Panes::A.to_string()));
+        panes.record("t-unnamed", None);
+        panes.record("t-garbled", Some("not-a-uuid".to_string()));
+        let unresolved = ["t-undecided", "t-unnamed", "t-garbled", "t-nobody"];
+        for id in unresolved {
+            assert_eq!(
+                terminal_session_tenant(id),
+                SessionScope::Unresolved,
+                "{id}"
+            );
+        }
+        assert_eq!(
+            terminal_session_tenant("t-named"),
+            SessionScope::Tenant(Panes::A)
+        );
+        let _on = pin(Flow::TerminalStream, Level::On);
+        assert!(unresolved.iter().all(|id| streams(id)));
+        let _b = pin_for(Flow::TerminalStream, Panes::B, Level::Off);
+        assert!(!unresolved.iter().any(|id| streams(id)));
+        assert!(streams("t-named"));
+        // Decided later: the pane follows that tenant from then on.
+        assert!(panes
+            .registry
+            .post_withheld_row_with_tenant(row, Panes::A)
+            .unwrap());
+        assert!(streams("t-undecided"));
+    }
     use std::collections::HashSet;
 
     const TENANT_A: Uuid = Uuid::from_u128(0xA);

@@ -5143,8 +5143,9 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 let holder_sweep_store = lifecycle_store.clone();
                 app.manage(lifecycle_store);
                 // The egress switches' session-tenant lookups (relay frames,
-                // remote attach) read the lifecycle store and the AI-session
-                // registrar through this handle; both are managed by now.
+                // remote attach) read the terminal manager, the session
+                // registry, the lifecycle store and the AI-session registrar
+                // through this handle; one not managed yet reads as unresolved.
                 egress::install_session_tenant_lookup(app.handle().clone());
 
                 // VT output sanitizer: terminal output is UNTRUSTED (whatever a

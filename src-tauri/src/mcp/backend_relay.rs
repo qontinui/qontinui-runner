@@ -2846,20 +2846,23 @@ pub(crate) fn route_relay_frame(msg_type: &str, data: &Value) -> RelayRoute {
 /// Tear-down and flow-control frames (`terminal_detach`, `terminal_flow`,
 /// `terminal_subscribe` / `_unsubscribe`, which are fire-and-forget and expect
 /// no reply) pass: none of them sends session bytes, and the outbound
-/// forwarder withholds the output frames themselves.
+/// forwarder withholds the output frames themselves. Two frames that name no
+/// terminal are asked where the panes are known instead: `terminal_attach` in
+/// the tenant of the pane its grant resolves to
+/// ([`crate::mcp::remote_terminal::admit_terminal_attach`]), `terminal_list`
+/// pane by pane ([`terminal_list_reply`]).
 const EGRESS_GATED_RELAY_FRAMES: &[(&str, &str)] = &[
-    ("terminal_list", "terminal_response"),
     ("terminal_create", "terminal_response"),
     ("terminal_input", "terminal_response"),
     ("terminal_resize", "terminal_response"),
     ("terminal_close", "terminal_response"),
     ("terminal_buffer", "terminal_response"),
-    ("terminal_attach", "terminal_response"),
     ("chat_get_output", "chat_output"),
 ];
 
 /// The scope of the session a relay frame (or a forwarded event's payload)
-/// names: the open session on its terminal id, else the session the
+/// names: the one on its terminal id
+/// ([`crate::egress::terminal_session_tenant`]), else the session the
 /// AI-session registrar recorded for its task-run id. A frame naming no id is
 /// [`crate::egress::SessionScope::Unresolved`] — judged by the strictest bound
 /// tenant. Both wire spellings are read: frames use snake_case,
@@ -3646,7 +3649,7 @@ fn http_relay_error(request_id: &Value, status: u16, message: &str) -> Value {
 /// | `GET /state-explorer/{run_id}` | terminal stream, that run's tenant (else strictest), refuse |
 /// | `GET/PUT /settings/*`, `POST /settings/*` | none — settings |
 /// | `GET /analytics/*` | none — usage counters |
-/// | `GET /terminal-layout` | terminal stream, per record (the session row's terminal → its lifecycle record's `tenant_id`, [`crate::egress::terminal_session_tenant`]; the strictest bound tenant when it cannot be attributed), redact `title` (→ `null`, `titleWithheld: true`) — a terminal title is PTY-derived (OSC 0/2); ids, accounts, names, tab labels and finished markers pass. Matched in [`relay_content_route`], like the other per-record rows |
+/// | `GET /terminal-layout` | terminal stream, per record (the session row's terminal → the tenant its session is registered under, [`crate::egress::terminal_session_tenant`]; the strictest bound tenant when it cannot be attributed), redact `title` (→ `null`, `titleWithheld: true`) — a terminal title is PTY-derived (OSC 0/2); ids, accounts, names, tab labels and finished markers pass. Matched in [`relay_content_route`], like the other per-record rows |
 ///
 /// A run id resolves through [`crate::egress::task_run_session_tenant`]; an
 /// id this runner did not register is judged by the strictest bound tenant.
@@ -5196,6 +5199,33 @@ async fn handle_chat_rename(api_state: &Arc<ApiState>, data: &Value) -> Option<V
 // Mobile terminal handlers — preserved from the legacy relay
 // ---------------------------------------------------------------------------
 
+/// The `terminal_list` reply: only the panes whose own tenant has the
+/// terminal-stream switch on ([`crate::egress::terminal_session_tenant`]).
+/// With none left, every bound tenant is asked, and the answer is the switch's
+/// refusal or an empty list.
+fn terminal_list_reply(
+    mut terminals: Vec<crate::terminal::types::TerminalInfo>,
+    data: &Value,
+) -> Value {
+    use crate::egress::{permit_or_count_session, terminal_session_tenant, Flow, SessionScope};
+    terminals
+        .retain(|t| permit_or_count_session(Flow::TerminalStream, terminal_session_tenant(&t.id)));
+    if terminals.is_empty()
+        && !permit_or_count_session(Flow::TerminalStream, SessionScope::Unresolved)
+    {
+        return crate::egress::egress_refusal_frame(
+            "terminal_response",
+            Flow::TerminalStream,
+            data,
+        );
+    }
+    serde_json::json!({
+        "type": "terminal_sessions",
+        "terminals": terminals,
+        "request_id": data.get("request_id"),
+    })
+}
+
 fn handle_terminal_list(api_state: &Arc<ApiState>, data: &Value) -> Option<Value> {
     let terminal_manager: Option<Arc<crate::terminal::TerminalManager>> = api_state
         .app_handle
@@ -5203,12 +5233,7 @@ fn handle_terminal_list(api_state: &Arc<ApiState>, data: &Value) -> Option<Value
         .map(|s| s.inner().clone());
 
     if let Some(tm) = terminal_manager {
-        let terminals = tm.list();
-        Some(serde_json::json!({
-            "type": "terminal_sessions",
-            "terminals": terminals,
-            "request_id": data.get("request_id"),
-        }))
+        Some(terminal_list_reply(tm.list(), data))
     } else {
         Some(serde_json::json!({
             "type": "error",
@@ -11092,7 +11117,7 @@ mod egress_tests {
                 "{frame}: the session's tenant has the switch off"
             );
         }
-        // A frame naming no known session asks in the default scope (on).
+        // A frame naming no known session asks every bound tenant (none is off).
         assert!(terminal_egress_refusal(
             "terminal_buffer",
             &serde_json::json!({"terminal_id": "t-other"})
@@ -11582,7 +11607,7 @@ mod egress_tests {
     /// - streaming OFF for `t-claude`'s tenant: its title is `null` with
     ///   `titleWithheld: true` — and so is the untitled terminal's flag on the
     ///   same tenant — while its id, account, name, zone, finished marker and
-    ///   the tab labels all pass, and the device-default shell keeps its title;
+    ///   the tab labels all pass, and the shell of another tenant keeps its title;
     /// - the same tenant flipped ON: nothing is withheld and the body is
     ///   forwarded byte for byte as the local API produced it.
     ///
@@ -11597,7 +11622,8 @@ mod egress_tests {
         let _on = pin(Flow::TerminalStream, Level::On);
         let _claude = fake_session_tenant("t-claude", SessionScope::Tenant(tenant));
         let _untitled = fake_session_tenant("t-untitled", SessionScope::Tenant(tenant));
-        let _shell = fake_session_tenant("t-shell", SessionScope::DeviceDefault);
+        let other = SessionScope::Tenant(uuid::Uuid::from_u128(LAYOUT_TENANT + 1));
+        let _shell = fake_session_tenant("t-shell", other);
         let body = layout_body();
         let server = RecordingServer::start(body.clone());
 
@@ -11692,9 +11718,75 @@ mod egress_tests {
         }
     }
 
+    /// Over the real terminal lookup: on a device bound to two tenants, relay
+    /// frames, output events, layout rows and the phone's list follow the
+    /// tenant each pane is registered under, both ways. An attach request names
+    /// no pane, so the relay lets it through to the check that knows the pane.
+    #[test]
+    fn relay_traffic_follows_the_tenant_each_pane_is_registered_under() {
+        use crate::egress::test_support::{pin_for, Panes};
+        let panes = Panes::new();
+        panes.open("t-a", Some(Panes::A), None);
+        panes.open("t-b", Some(Panes::B), None);
+        let listed = || {
+            let reply = terminal_list_reply(
+                panes.manager.list(),
+                &serde_json::json!({"request_id": "rq"}),
+            );
+            assert_eq!(reply["request_id"], "rq");
+            reply["terminals"].as_array().map(|rows| {
+                rows.iter()
+                    .map(|r| r["id"].as_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let attach = serde_json::json!({"request_id": "rq", "remote": {"grant_jti": "j"}});
+        for (a, b, on, off) in [
+            (Level::On, Level::Off, "t-a", "t-b"),
+            (Level::Off, Level::On, "t-b", "t-a"),
+        ] {
+            let _default = pin(Flow::TerminalStream, a);
+            let _a = pin_for(Flow::TerminalStream, Panes::A, a);
+            let _b = pin_for(Flow::TerminalStream, Panes::B, b);
+            for (id, passes) in [(on, true), (off, false)] {
+                let data = serde_json::json!({"terminal_id": id});
+                assert_eq!(
+                    terminal_egress_refusal("terminal_buffer", &data).is_none(),
+                    passes,
+                    "{id}"
+                );
+                let event = serde_json::json!({"payload": data});
+                assert_eq!(outbound_egress_permitted("terminal-output", &event), passes);
+                assert_eq!(outbound_egress_permitted("terminal-exit", &event), passes);
+            }
+            let layout = redacted(
+                "/terminal-layout",
+                serde_json::json!({"pages": [{"sessions": [
+                    {"terminalId": on, "title": "shown", "titleWithheld": false},
+                    {"terminalId": off, "title": "SECRET", "titleWithheld": false},
+                ]}]}),
+            );
+            let rows = &layout["pages"][0]["sessions"];
+            assert_eq!(rows[0]["title"], "shown", "{layout}");
+            assert_eq!(rows[1]["title"], serde_json::Value::Null, "{layout}");
+            assert_eq!(listed(), Some(vec![on.to_string()]));
+            assert!(terminal_egress_refusal("terminal_attach", &attach).is_none());
+            // A new pane has no tenant yet: every bound tenant is asked.
+            assert!(terminal_egress_refusal("terminal_create", &serde_json::json!({})).is_some());
+        }
+        // No pane left: today's refusal, or an empty list.
+        let _off = pin(Flow::TerminalStream, Level::Off);
+        let refused = terminal_list_reply(panes.manager.list(), &attach);
+        assert_eq!(refused["error"], "egress_off");
+        assert_eq!(refused["type"], "terminal_response");
+        let _on = pin(Flow::TerminalStream, Level::On);
+        let empty = terminal_list_reply(Vec::new(), &attach);
+        assert_eq!(empty["terminals"], serde_json::json!([]));
+    }
+
     /// A row whose terminal the runner cannot attribute to a session tenant is
-    /// judged by the strictest bound tenant, never skipped; a row positively
-    /// in the device-default scope is judged there.
+    /// judged by the strictest bound tenant, never skipped; a row of a known
+    /// tenant is judged there.
     #[tokio::test]
     async fn an_unattributable_layout_row_takes_the_strictest_bound_tenant() {
         use crate::egress::test_support::{fake_bound_tenants, fake_session_tenant, pin_for};
@@ -11704,7 +11796,8 @@ mod egress_tests {
         let _off = pin_for(Flow::TerminalStream, tenant, Level::Off);
         let _bound = fake_bound_tenants(vec![tenant]);
         // `t-shell` and `t-untitled` are faked to nothing: unresolved.
-        let _claude = fake_session_tenant("t-claude", SessionScope::DeviceDefault);
+        let other = SessionScope::Tenant(uuid::Uuid::from_u128(LAYOUT_TENANT + 1));
+        let _claude = fake_session_tenant("t-claude", other);
         let server = RecordingServer::start(layout_body());
 
         let (bytes, layout) = relayed_layout(&server).await;

@@ -66,6 +66,13 @@ pub struct TerminalManager {
     /// the terminal had a coord row is not stranded local-only. Unattached →
     /// binding just sets the id.
     coord_bind_observer: OnceLock<CoordBindObserver>,
+    /// The coord session id last bound to each terminal id
+    /// ([`Self::bind_coord_session`]), kept after the tab is closed: the
+    /// message that the pane ended is sent after that, and it still follows its
+    /// session's tenant ([`crate::egress::terminal_session_tenant`]). One small
+    /// entry per terminal of this process. Its own lock, never taken with
+    /// another held.
+    coord_session_notes: Mutex<HashMap<TerminalId, uuid::Uuid>>,
     /// Terminal ids being BUILT right now — by [`Self::create`] (whose holder
     /// pane exists before its session is inserted) or by
     /// [`Self::adopt_holder_pane`]. Claimed under the sessions lock together
@@ -687,6 +694,7 @@ impl TerminalManager {
             remote_identities: Mutex::new(HashMap::new()),
             remote_panes: Mutex::new(HashMap::new()),
             coord_bind_observer: OnceLock::new(),
+            coord_session_notes: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashSet::new()),
             shutting_down: AtomicBool::new(false),
         }
@@ -713,9 +721,23 @@ impl TerminalManager {
     /// never be called while holding `sessions` or from a finish observer.
     pub fn bind_coord_session(&self, session: &TerminalSession, coord_id: uuid::Uuid) {
         session.set_coord_session_id(coord_id);
+        self.coord_session_notes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session.id().to_string(), coord_id);
         if let Some(obs) = self.coord_bind_observer.get() {
             obs(session.pinned_session_id(), session.id(), coord_id);
         }
+    }
+
+    /// The coord session id last bound to terminal `id`, also once its tab is
+    /// closed. `None` when nothing was ever bound to it.
+    pub fn noted_coord_session(&self, id: &str) -> Option<uuid::Uuid> {
+        self.coord_session_notes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .copied()
     }
 
     /// The coord session id of the live terminal whose pinned harness id is

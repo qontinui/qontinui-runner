@@ -13,7 +13,7 @@ use crate::session::pane_store::{PaneKey, PaneSessionStore, TerminalCoordBinding
 use crate::session::session_lifecycle_store::{
     CloseOutcome, SessionLifecycleStore, TerminalSessionRecord,
 };
-use crate::session::{Intent, ResumePin, SessionKind, SessionRegistry};
+use crate::session::{Intent, NewSessionTenant, ResumePin, SessionKind, SessionRegistry};
 use crate::terminal::visibility::VisibilityTier;
 use crate::terminal::{strip_ansi, TerminalManager};
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
@@ -77,7 +77,7 @@ pub(crate) fn adoption_intent(
 /// Re-attach an adopted holder pane to its coord session (D8): resume the row
 /// the terminal's recorded binding names, with that binding's intent
 /// ([`adoption_intent`]), through `resume` (production:
-/// [`SessionRegistry::resume_external`]), then `wire` it (production:
+/// [`adoption_resume_decided`]), then `wire` it (production:
 /// [`coord_wiring::bind_registered_coord_session`]) — so the row stays `active` across the restart, in
 /// its own tenant, and the pane's eventual real exit closes it. A pane with no
 /// binding (it was never registered, or predates it) is left unbound and
@@ -160,8 +160,8 @@ fn adopted_resume_pin(confirmed: Option<String>, spawn_pin: &str) -> ResumePin {
 }
 
 /// [`rebind_adopted_coord_session`] wired to this app: the registry and pane
-/// store from managed state, `resume_external` blocked on from the boot
-/// sweep's plain OS thread. The sweep can adopt before `setup()` has managed
+/// store from managed state, the tenant decision and the resume blocked on from
+/// the boot sweep's plain OS thread. The sweep can adopt before `setup()` has managed
 /// the `SessionRegistry` ([`crate::tauri_app_handle::mark_runtime_ready`] marks
 /// that), so this waits for it, bounded by [`ADOPTION_REGISTRY_WAIT`]. A runner
 /// still missing either state skips the rebind, and says so.
@@ -227,22 +227,31 @@ pub(crate) fn rebind_adopted_terminal(
     // runtime: the exit hook captures its handle, and the output pipe is a
     // tokio task.
     let rt = tauri::async_runtime::handle().inner().clone();
-    rebind_adopted_coord_session(
+    let working_dir = session.working_dir();
+    let undetermined = std::cell::Cell::new(false);
+    let bound = rebind_adopted_coord_session(
         &session,
         &pane_store,
         intent_sharing_from_settings(),
         |prior, intent| {
             adoption_resume_guarded(terminal_manager, &pane_store, prior, &resume_claim, || {
-                tauri::async_runtime::block_on(resume_registry.resume_external(
+                // Decided like a new pane, before the resume.
+                let decision = coord_wiring::decide_terminal_tenant_blocking(
+                    intent.tenant_id,
+                    Some(working_dir),
+                );
+                undetermined.set(decision.decided == Some(NewSessionTenant::Undetermined));
+                adoption_resume_decided(
+                    &resume_registry,
                     prior,
                     intent,
                     pinned_session_id,
-                ))
-                .map_err(|e| e.to_string())
+                    decision,
+                )
             })
         },
-        // The resumed row's registry record carries the binding's tenant and
-        // intent, which `bind_registered_coord_session` reads back and
+        // The resumed row's registry record carries the decided tenant and the
+        // binding's intent, which `bind_registered_coord_session` reads back and
         // re-records.
         |coord_id, _binding| {
             let _rt = rt.enter();
@@ -255,7 +264,42 @@ pub(crate) fn rebind_adopted_terminal(
                 &resume_claim,
             );
         },
-    )
+    );
+    if let Some(coord_id) = bound.filter(|_| undetermined.get()) {
+        coord_wiring::spawn_tenant_redecision(
+            &registry,
+            coord_id,
+            Some(working_dir.to_string()),
+            None,
+            "holder_adoption",
+        );
+    }
+    bound
+}
+
+/// Resume an adopted pane's coord row under `decision`. A binding that names a
+/// tenant keeps it; one that names none was never decided, so the decision is
+/// stamped verbatim: while the folder's answer is not known, no tenant is
+/// stamped, never the device default.
+fn adoption_resume_decided(
+    registry: &Arc<SessionRegistry>,
+    prior: uuid::Uuid,
+    intent: Intent,
+    pin: Option<ResumePin>,
+    decision: coord_wiring::TerminalTenantDecision,
+) -> Result<uuid::Uuid, String> {
+    info!(
+        prior_coord_session = %prior,
+        tenant_tier = decision.tier,
+        "adoption: tenant decided for the adopted pane"
+    );
+    tauri::async_runtime::block_on(registry.resume_external_decided(
+        prior,
+        intent,
+        pin,
+        decision.decided,
+    ))
+    .map_err(|e| e.to_string())
 }
 
 /// The resume half of [`rebind_adopted_terminal`]. A row another live pane of
@@ -5056,6 +5100,77 @@ mod adoption_coord_tests {
             "the row a pane that already exited was resumed onto is closed"
         );
         assert_eq!(adoption_prior_binding(&store, &gone_id), None);
+    }
+
+    /// A pane that outlives a restart and whose binding names no tenant is
+    /// registered under its folder's tenant; while that is not known, under
+    /// none (never the device default), until a later read posts it. A tenant
+    /// named in the binding stays.
+    #[test]
+    fn an_adopted_pane_without_a_tenant_is_decided_like_a_new_one() {
+        use crate::egress::test_support::Panes;
+        use crate::session::{NewSessionTenant, NewSessionTenantAnswer};
+        let panes = Panes::new();
+        let resumed = |bound: Option<uuid::Uuid>, tenant, repo_settled| {
+            let decision = coord_wiring::terminal_tenant_from_answer(NewSessionTenantAnswer {
+                tenant,
+                repo_settled,
+                tier: "test",
+                machine_row: !repo_settled,
+            });
+            let row = adoption_resume_decided(
+                &panes.registry,
+                uuid::Uuid::new_v4(),
+                Panes::intent(bound),
+                None,
+                decision,
+            )
+            .expect("coord is unreachable: resumed optimistically");
+            (row, panes.registry.intent_tenant_of(row).expect("held"))
+        };
+        let stated = NewSessionTenant::Stated;
+        assert_eq!(resumed(None, stated(Panes::B), true).1, Some(Panes::B));
+        assert_eq!(
+            resumed(Some(Panes::A), stated(Panes::B), true).1,
+            Some(Panes::A)
+        );
+        // The repo read did not settle and only the machine default answered.
+        let (row, tenant) = resumed(None, stated(Panes::A), false);
+        assert_eq!(tenant, None);
+        assert!(panes
+            .registry
+            .post_withheld_row_with_tenant(row, Panes::B)
+            .unwrap());
+        assert_eq!(panes.registry.intent_tenant_of(row), Some(Some(Panes::B)));
+    }
+
+    /// The app half needs an `AppHandle`, so its wiring is read from source:
+    /// the decision comes before the resume and reaches it, and an undetermined
+    /// one is read again after the bind.
+    #[test]
+    fn the_adoption_decides_before_it_resumes_and_reads_an_open_answer_again() {
+        let src = include_str!("terminal.rs");
+        let body = src
+            .split_once("\npub(crate) fn rebind_adopted_terminal(")
+            .unwrap()
+            .1;
+        let body = body.split_once("\n}\n").unwrap().0;
+        let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let decide = at("coord_wiring::decide_terminal_tenant_blocking(");
+        let resume = at("adoption_resume_decided(");
+        let bind = at("adoption_bind_resumed(");
+        let again = at("coord_wiring::spawn_tenant_redecision(");
+        assert!(decide < resume && resume < bind && bind < again);
+        let compact: String = body.split_whitespace().collect();
+        for link in [
+            "letdecision=coord_wiring::decide_terminal_tenant_blocking(",
+            "undetermined.set(decision.decided==Some(NewSessionTenant::Undetermined));",
+            "pinned_session_id,decision,)",
+            "bound.filter(|_|undetermined.get())",
+        ] {
+            assert!(compact.contains(link), "{link}");
+        }
+        assert!(!body.contains(".resume_external("));
     }
 
     #[test]

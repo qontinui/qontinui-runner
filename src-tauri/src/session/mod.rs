@@ -926,8 +926,9 @@ pub enum NewSessionTenant {
     /// create door stamps it (no tenant) onto the pane's coord row, and a FRESH
     /// create's row is then re-decided in the background
     /// (`commands::terminal::coord_wiring::spawn_tenant_redecision`), which
-    /// posts the withheld row once a tenant reads (a resume of the same row
-    /// keeps it tenant-less while the decision stays undetermined).
+    /// posts the withheld row once a tenant reads. So is an adopted pane's
+    /// resumed row; any other resume keeps it tenant-less while the decision
+    /// stays undetermined.
     Undetermined,
 }
 
@@ -1340,8 +1341,9 @@ enum ResumeDisposition {
     /// (`state_change`) therefore goes `TenantScope::Unresolved`: on a device
     /// whose `paired_user.json` lists several bindings it is sent
     /// unauthenticated and dropped, so the persisted row stays INACTIVE for
-    /// this runner's life (the pane key keeps naming it, and the next decided
-    /// start re-probes it); where the file lists one binding it presents the
+    /// this runner's life, or for an adopted pane until its tenant is decided
+    /// (the pane key keeps naming it, and the next decided start re-probes
+    /// it); where the file lists one binding it presents the
     /// default slot and re-activates the row by id. The reason is logged.
     ResumeWithoutProbe(&'static str),
     /// Leave the persisted row alone and register a fresh one under the
@@ -2743,6 +2745,35 @@ impl SessionRegistry {
             Ok(d) => TenantScope::for_bound_session(d.intent.tenant_id, device_is_bound_to),
             Err(_) => TenantScope::Unresolved,
         }
+    }
+
+    /// The tenant in session `id`'s intent, open or ended: `None` for an id the
+    /// registry does not hold, `Some(None)` for a session no tenant was decided
+    /// for. Unlike [`Self::tenant_scope_of`] it says whose session it is, not
+    /// whether this device can present that tenant's credential, and so reads
+    /// no credential store: the relay asks per output chunk and keystroke.
+    pub(crate) fn intent_tenant_of(&self, id: Uuid) -> Option<Option<Uuid>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .map(|r| r.intent.tenant_id)
+    }
+
+    /// [`Self::intent_tenant_of`] for the session whose own transport is
+    /// terminal `terminal_id`: one the registry started itself (e.g. taken over
+    /// from another device), which no create door bound to the pane. The newest
+    /// wins if several name the terminal.
+    pub(crate) fn intent_tenant_on_pty(&self, terminal_id: &str) -> Option<Option<Uuid>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|r| {
+                matches!(&r.transport_handle, TransportHandle::Pty { terminal_id: t } if t == terminal_id)
+            })
+            .max_by_key(|r| r.started_at)
+            .map(|r| r.intent.tenant_id)
     }
 
     /// What this process knows about the tenant of `id`'s coord row — see
