@@ -252,12 +252,20 @@ pub(crate) async fn spawn_acp_agent(
     cfg: SessionConfig,
 ) -> Result<AcpSession, AcpError> {
     let mut cmd = build_acp_command(&launch, coord_mcp, served);
-    let mut child = cmd.spawn().map_err(|e| {
-        AcpError::new(
-            AcpErrorKind::Spawn,
-            format!("could not spawn {}: {e}", launch.program.display()),
-        )
-    })?;
+    // In a systemd scope of its own, so the session is not charged to the
+    // runner's group.
+    let stdio = crate::headless_scope::Launch {
+        own_process_group: true,
+        ..crate::headless_scope::Launch::PIPED
+    };
+    let mut child = crate::headless_scope::spawn_tokio(&mut cmd, stdio)
+        .await
+        .map_err(|e| {
+            AcpError::new(
+                AcpErrorKind::Spawn,
+                format!("could not spawn {}: {e}", launch.program.display()),
+            )
+        })?;
     let tree = crate::process_helpers::ChildTreeGuard::attach_armed_tokio(&child);
     let (stdin, stdout, stderr) =
         match (child.stdin.take(), child.stdout.take(), child.stderr.take()) {

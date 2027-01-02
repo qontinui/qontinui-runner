@@ -197,6 +197,7 @@ mod blind_spots;
 // the credential-identity answer. Phase B wires the call sites.
 mod github_budget;
 mod graphql;
+mod headless_scope; // A systemd scope of its own for every headless session start
 mod health_monitor;
 mod heartbeat;
 mod helper_tasks;

@@ -400,7 +400,15 @@ pub(crate) fn spawn_python_script(
 ) -> std::io::Result<std::process::Child> {
     let mut cmd = crate::process_helpers::no_window(python_path);
     cmd.args(args).current_dir(working_dir);
-    cmd.spawn()
+    // In a systemd scope of its own, which the `claude` the script starts is in
+    // too, so the session is not charged to the runner's group.
+    let launch = crate::headless_scope::Launch {
+        stdin: crate::headless_scope::Stream::Inherit,
+        stdout: crate::headless_scope::Stream::Inherit,
+        stderr: crate::headless_scope::Stream::Inherit,
+        own_process_group: false,
+    };
+    crate::headless_scope::spawn(&mut cmd, launch)
 }
 
 /// Save the current config back to the original file.

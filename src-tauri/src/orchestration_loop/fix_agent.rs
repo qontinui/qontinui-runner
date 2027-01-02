@@ -182,7 +182,11 @@ pub async fn run_fix_agent(
 
     // Retries a transient launch failure (the CLI mid-reinstall by its own
     // auto-updater) before reporting it.
-    let mut child = crate::claude_cli_spawn::spawn_tokio_with_retry(&mut cmd, None)
+    let launch = crate::headless_scope::Launch {
+        stdin: crate::headless_scope::Stream::Inherit,
+        ..crate::headless_scope::Launch::PIPED
+    };
+    let mut child = crate::claude_cli_spawn::spawn_tokio_with_retry(&mut cmd, None, launch)
         .await
         .map_err(|f| format!("Failed to spawn Claude CLI: {}", f.describe_error()))?;
 

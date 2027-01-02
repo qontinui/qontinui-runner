@@ -444,7 +444,7 @@ impl Drop for ChildTreeGuard {
 /// ends (a `cmd /c` shim, a corepack/volta background update check, a git
 /// credential helper). A join there blocks forever *on the success path*,
 /// inside a blocking-pool thread — the very leak this module exists to close.
-pub(crate) const COMPLETED_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+pub const COMPLETED_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long the timeout path waits for the readers after the tree has been
 /// killed. Purely thread hygiene — the output is discarded on that path — and
@@ -657,7 +657,7 @@ impl<T: std::io::Read + std::os::windows::io::AsRawHandle + Send + 'static> Wait
 ///   by at most one poll no matter what still holds the write ends.
 /// - **Honesty** — a buffer that is missing bytes says so, so the caller can
 ///   refuse to present a partial read as a complete one.
-pub(crate) struct PipeDrain {
+pub struct PipeDrain {
     buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     done: std::sync::Arc<std::sync::atomic::AtomicBool>,
     truncated: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -780,7 +780,7 @@ impl PipeDrain {
     /// Start draining both of `child`'s captured streams — the stdout drain
     /// first, then the stderr one — exactly as [`run_with_timeout`] does, but
     /// keeping up to `most` bytes of each.
-    pub(crate) fn for_child(child: &mut std::process::Child, most: usize) -> (Self, Self) {
+    pub fn for_child(child: &mut std::process::Child, most: usize) -> (Self, Self) {
         (
             Self::keeping(child.stdout.take(), most),
             Self::keeping(child.stderr.take(), most),
@@ -799,7 +799,7 @@ impl PipeDrain {
         self.reader_unavailable
     }
 
-    pub(crate) fn snapshot(&self) -> Vec<u8> {
+    pub fn snapshot(&self) -> Vec<u8> {
         self.buf.lock().map(|g| g.clone()).unwrap_or_default()
     }
 }
@@ -816,7 +816,7 @@ impl Drop for PipeDrain {
 
 /// Wait — on a HARD clock — for both readers to reach EOF. Returns whether
 /// they did. Never a `join()`: see [`COMPLETED_DRAIN_GRACE`].
-pub(crate) fn wait_for_drain(a: &PipeDrain, b: &PipeDrain, grace: std::time::Duration) -> bool {
+pub fn wait_for_drain(a: &PipeDrain, b: &PipeDrain, grace: std::time::Duration) -> bool {
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + grace;
     let mut poll = Duration::from_millis(1);
@@ -981,7 +981,7 @@ pub fn pending_detached_children() -> usize {
 /// [`crate::process_deadline`] for a child it killed but did not see exit
 /// inside its grace, and for a child whose spawn returned after its caller had
 /// already given up on it.
-pub(crate) fn park_detached(child: std::process::Child) {
+pub fn park_detached(child: std::process::Child) {
     DETACHED_CHILDREN
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1214,11 +1214,31 @@ pub fn run_with_timeout_input(
     timeout: std::time::Duration,
     input: Vec<u8>,
 ) -> std::io::Result<TimedRun> {
-    run_bounded(
+    run_with_timeout_input_spawned_by(cmd, timeout, input, &std::process::Command::spawn)
+}
+
+/// How [`run_with_timeout_input_spawned_by`] turns the prepared command into a
+/// child. It gets the command with its three pipes and its own process group
+/// already set, and the child it returns must have both.
+pub type Spawner<'a> =
+    &'a dyn Fn(&mut std::process::Command) -> std::io::Result<std::process::Child>;
+
+/// [`run_with_timeout_input`] with the spawn itself supplied by the caller —
+/// for a child that must be started through a launcher, such as a headless
+/// session in its own systemd scope. Every bound stays the same; the deadline
+/// starts once `spawn` has returned.
+pub fn run_with_timeout_input_spawned_by(
+    cmd: std::process::Command,
+    timeout: std::time::Duration,
+    input: Vec<u8>,
+    spawn: Spawner<'_>,
+) -> std::io::Result<TimedRun> {
+    run_bounded_spawned_by(
         cmd,
         timeout,
         Some((input, spawn_stdin_writer)),
         Survivors::Release,
+        spawn,
     )
 }
 
@@ -1248,10 +1268,26 @@ enum Survivors {
 }
 
 fn run_bounded(
+    cmd: std::process::Command,
+    timeout: std::time::Duration,
+    input: Option<(Vec<u8>, StdinWriter)>,
+    survivors: Survivors,
+) -> std::io::Result<TimedRun> {
+    run_bounded_spawned_by(
+        cmd,
+        timeout,
+        input,
+        survivors,
+        &std::process::Command::spawn,
+    )
+}
+
+fn run_bounded_spawned_by(
     mut cmd: std::process::Command,
     timeout: std::time::Duration,
     input: Option<(Vec<u8>, StdinWriter)>,
     survivors: Survivors,
+    spawn: Spawner<'_>,
 ) -> std::io::Result<TimedRun> {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
@@ -1281,7 +1317,7 @@ fn run_bounded(
     // when none is open. The FAILURE half of the episode is reported by the
     // labelled callers ([`run_probe`], [`output_with_timeout_labeled`]), which
     // know which subsystem failed; this function only knows the program.
-    let mut child = cmd.spawn().inspect_err(|e| {
+    let mut child = spawn(&mut cmd).inspect_err(|e| {
         qontinui_runner_lib::util::resource_exhaustion::note_fd_exhaustion(e);
     })?;
     qontinui_runner_lib::util::resource_exhaustion::note_spawn_succeeded();

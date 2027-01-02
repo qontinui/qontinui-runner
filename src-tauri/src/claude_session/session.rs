@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
@@ -551,10 +551,7 @@ impl ClaudeSession {
             .env_remove("CLAUDECODE")
             // Same rule, sibling marker — see `session::transport::claude_cli` docs.
             .env_remove(qontinui_runner_lib::claude_env::CLAUDE_CHILD_SESSION_ENV)
-            .env("QONTINUI_TRACE_ID", uuid::Uuid::new_v4().to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .env("QONTINUI_TRACE_ID", uuid::Uuid::new_v4().to_string());
 
         // Silently refresh OAuth credentials if expired before spawning the subprocess.
         crate::ai_provider::oauth_refresh::try_ensure_valid_credentials(
@@ -696,7 +693,10 @@ impl ClaudeSession {
             None
         };
 
-        let mut child = match cmd.spawn() {
+        // In a systemd scope of its own, so the session is not charged to the
+        // runner's group.
+        let launch = crate::headless_scope::Launch::PIPED;
+        let mut child = match crate::headless_scope::spawn(&mut cmd, launch) {
             Ok(c) => {
                 // From here a CLI process exists: every later failure may have
                 // left it running in `working_dir`.
@@ -2658,7 +2658,7 @@ impl ClaudeSession {
     ///
     /// The scrub is LAST: `CLAUDE_CONFIG_DIR` is the only env set after the
     /// argv/marker block in [`Self::spawn`], and the federation block that runs
-    /// between this call and `cmd.spawn()` does I/O only. So the strip is
+    /// between this call and the spawn does I/O only. So the strip is
     /// last-write-wins by construction.
     ///
     /// Extracted from [`Self::spawn`] because that function spawns a real
@@ -3167,7 +3167,10 @@ mod tests {
             .collect();
         assert_eq!(sets.len(), 1, "set exactly once");
         let spawn_at = body
-            .find(concat!("match cmd.", "spawn() {"))
+            .find(concat!(
+                "match crate::headless_scope::",
+                "spawn(&mut cmd, launch) {"
+            ))
             .expect("the CLI process spawn");
         assert!(sets[0] > spawn_at, "set only after the process spawn");
         let between = body.get(spawn_at..sets[0]).expect("a char boundary");

@@ -125,7 +125,7 @@ pub fn run_prompt_via_claude_cli(
 ///
 /// This function assesses the complexity of the task based on the provided context
 /// and routes it to an appropriate model (simple tasks -> cheaper models, complex -> powerful models).
-/// The process runs until completion — health monitoring is handled by the Doctor service.
+/// The process may run for `process::ONE_SHOT_LIMIT`; the Doctor service monitors its health.
 ///
 /// # Arguments
 /// * `prompt` - The prompt to send to the AI

@@ -2421,81 +2421,71 @@ pub async fn create_ai_session(
     // Create session context so output is properly captured and associated
     let session_ctx = AiSessionContext::for_session(&task_run_id, &req.task_name);
 
-    // Spawn the Claude session
-    match crate::claude_session::ClaudeSession::spawn(
-        &working_dir,
-        &task_run_id,
-        &state.app_handle,
-        Some(session_ctx),
-        None, // finding_ctx
-        None, // progress_ctx
-        None, // pid_tracker
-        None, // model_override
-        None, // worktree
-        None, // tool_policy
-        None, // cli_session_ctx
-        None, // agent_log_emitter — mcp task-run path, no coord agent_logs
-        // Autonomous / chat spawn: never prompts (plan 2026-09-20 Phase 9).
-        crate::session::launch_spec::PermissionMode::BypassPermissions,
-    ) {
-        Ok(session) => {
-            let session = Arc::new(session);
+    // Spawn the Claude session on a blocking thread: the start waits for its
+    // scope and for the CLI's init handshake. The whole start is there: a caller
+    // that goes away drops this future, not the closure, and the session it leaves
+    // must have been registered, prompted and announced all the same.
+    let (handle, trid) = (state.app_handle.clone(), task_run_id.clone());
+    let started = spawn_blocking_tracked(move || {
+        let session = crate::claude_session::ClaudeSession::spawn(
+            &working_dir,
+            &trid,
+            &handle,
+            Some(session_ctx),
+            None, // finding_ctx
+            None, // progress_ctx
+            None, // pid_tracker
+            None, // model_override
+            None, // worktree
+            None, // tool_policy
+            None, // cli_session_ctx
+            None, // agent_log_emitter — mcp task-run path, no coord agent_logs
+            // Autonomous / chat spawn: never prompts (plan 2026-09-20 Phase 9).
+            crate::session::launch_spec::PermissionMode::BypassPermissions,
+        )
+        .map_err(|e| format!("Session creation failed: {e}"))?;
+        let session = Arc::new(session);
+        session_manager
+            .register(&trid, session.clone())
+            .map_err(|e| format!("Session registration failed: {e}"))?;
 
-            // Register with session manager
-            if let Err(e) = session_manager.register(&task_run_id, session.clone()) {
-                warn!("Failed to register AI session: {}", e);
-                return Ok(Json(serde_json::json!({
-                    "id": task_run_id,
-                    "task_name": req.task_name,
-                    "state": "error",
-                    "error": format!("Session registration failed: {}", e)
-                })));
-            }
+        // Initial ready state
+        crate::commands::ai_session::emit_session_state(&handle, &trid, &trid, session.state());
 
-            // Emit initial ready state
-            crate::commands::ai_session::emit_session_state(
-                &state.app_handle,
-                &task_run_id,
-                &task_run_id,
-                session.state(),
-            );
+        // The system prompt as initial prompt
+        session
+            .send_initial_prompt(&system_prompt)
+            .map_err(|e| format!("Failed to send initial prompt: {e}"))?;
 
-            // Send the system prompt as initial prompt
-            if let Err(e) = session.send_initial_prompt(&system_prompt) {
-                warn!("Failed to send initial prompt for AI session: {}", e);
-                return Ok(Json(serde_json::json!({
-                    "id": task_run_id,
-                    "task_name": req.task_name,
-                    "state": "error",
-                    "error": format!("Failed to send initial prompt: {}", e)
-                })));
-            }
-
-            // Emit processing state
-            crate::commands::ai_session::emit_session_state(
-                &state.app_handle,
-                &task_run_id,
-                &task_run_id,
-                session.state(),
-            );
-
+        // Processing state
+        crate::commands::ai_session::emit_session_state(&handle, &trid, &trid, session.state());
+        Ok::<_, String>(())
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(format!(
+            "Session creation failed: the spawn task failed: {e}"
+        ))
+    });
+    Ok(Json(match started {
+        Ok(()) => {
             info!("AI session created: task_run_id={}", task_run_id);
-            Ok(Json(serde_json::json!({
+            serde_json::json!({
                 "id": task_run_id,
                 "task_name": req.task_name,
                 "state": "ready"
-            })))
+            })
         }
         Err(e) => {
-            warn!("Failed to create AI session: {}", e);
-            Ok(Json(serde_json::json!({
+            warn!("AI session {} not started: {}", task_run_id, e);
+            serde_json::json!({
                 "id": task_run_id,
                 "task_name": req.task_name,
                 "state": "error",
-                "error": format!("Session creation failed: {}", e)
-            })))
+                "error": e
+            })
         }
-    }
+    }))
 }
 
 /// Generate a workflow from an AI session's conversation context
@@ -3424,5 +3414,30 @@ mod tests {
             rows[0].get("status").and_then(|v| v.as_str()),
             Some("running")
         );
+    }
+
+    /// A caller that leaves while the session starts drops the handler's future at
+    /// its `await`. What makes the session usable must not come after that. Fault:
+    /// the prompt sent by the handler once the closure has returned.
+    #[test]
+    fn an_ad_hoc_session_is_started_completely_before_the_handler_is_resumed() {
+        let src = include_str!("task_runs.rs");
+        let handler = src
+            .split_once("pub async fn create_ai_session(")
+            .and_then(|(_, rest)| rest.split_once("\n}\n"))
+            .expect("the handler")
+            .0;
+        let (_, start) = handler
+            .split_once("spawn_blocking_tracked(move || {")
+            .expect("the start");
+        let (closure, after) = start.split_once("\n    })\n    .await").expect("its end");
+        for (step, times) in [
+            (".register(", 1),
+            (".send_initial_prompt(", 1),
+            ("emit_session_state(", 2),
+        ] {
+            assert_eq!(closure.matches(step).count(), times, "{step}");
+            assert_eq!(after.matches(step).count(), 0, "{step} after the await");
+        }
     }
 }

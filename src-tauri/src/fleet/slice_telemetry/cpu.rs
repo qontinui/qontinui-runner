@@ -24,7 +24,10 @@
 //!   looked for, and neither the holder keys nor the session total is
 //!   published. Each holder pane, where `claude` runs, gets its own
 //!   `systemd-run --user --scope` with no `--slice`, so it sits beside the
-//!   runner's unit, not in it;
+//!   runner's unit, not in it. A session with no pane has the same kind of
+//!   scope under another name (`qontinui-headless-*.scope`, made by
+//!   `headless_scope`): it is looked for, counted and published as one of the
+//!   holder scopes everywhere below;
 //! * each CI dispatch cgroup (`dispatch-*`) that `ci_node` made to contain a
 //!   CI job: in the runner's own cgroup or in its unit, wherever
 //!   [`candidate_parents`] would have put it, and in the directory an operator
@@ -471,8 +474,11 @@ fn is_user_manager(name: &str) -> bool {
     name.starts_with("user@") && name.ends_with(".service")
 }
 
+/// A session's own scope: a pane's holder, or a headless session.
 fn is_holder_scope(name: &str) -> bool {
-    name.starts_with(qontinui_pty_holder::spawn::HOLDER_UNIT_PREFIX) && name.ends_with(".scope")
+    use qontinui_pty_holder::spawn::{HEADLESS_UNIT_PREFIX, HOLDER_UNIT_PREFIX};
+    (name.starts_with(HOLDER_UNIT_PREFIX) || name.starts_with(HEADLESS_UNIT_PREFIX))
+        && name.ends_with(".scope")
 }
 
 /// The runner's own unit cgroup from a `/proc/<pid>/cgroup` body, relative to

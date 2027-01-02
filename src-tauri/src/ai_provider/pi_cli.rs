@@ -23,9 +23,9 @@
 use super::types::AiResponse;
 use crate::config_facade::{ai_keychain, keychain_keys};
 use crate::doctor::{DoctorHandle, ProcessRegistration, ProcessType};
+use crate::headless_scope::{Launch, Stream};
 use crate::settings::{self, CliExecutionMode};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
@@ -305,15 +305,17 @@ fn execute_argv(
         cmd.env(k, v);
     }
     cmd.env("QONTINUI_TRACE_ID", uuid::Uuid::new_v4().to_string());
-    cmd.stdin(if stdin_payload.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-
-    let mut child = match cmd.spawn() {
+    // In a systemd scope of its own, so the run is not charged to the runner's
+    // group.
+    let launch = Launch {
+        stdin: if stdin_payload.is_some() {
+            Stream::Piped
+        } else {
+            Stream::Null
+        },
+        ..Launch::PIPED
+    };
+    let mut child = match crate::headless_scope::spawn(&mut cmd, launch) {
         Ok(c) => c,
         Err(e) => return ExecOutcome::SpawnError(e.to_string()),
     };

@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use super::config::get_effective_config_dir;
-use super::process::spawn_and_wait_with_doctor;
+use super::process::{failed_to_run, spawn_and_wait_with_doctor};
 use super::types::AiResponse;
 use crate::doctor::DoctorHandle;
 use crate::settings::{self, CliExecutionMode};
@@ -10,7 +10,7 @@ use tracing::{debug, error, info, warn};
 
 /// Run a prompt via Claude CLI.
 ///
-/// The process runs until completion — health monitoring is handled by the Doctor service.
+/// The process may run for `process::ONE_SHOT_LIMIT`; the Doctor service monitors its health.
 pub(super) fn run_claude_cli(
     prompt: &str,
     settings: &settings::ClaudeCliSettings,
@@ -77,7 +77,7 @@ pub(super) fn run_claude_cli(
 ///
 /// Writes the prompt to a temp file and uses PowerShell to read it and pipe to Claude.
 /// This avoids Windows command line length limitations.
-/// The process runs until completion — health monitoring is handled by the Doctor service.
+/// The process may run for `process::ONE_SHOT_LIMIT`; the Doctor service monitors its health.
 fn run_claude_cli_with_file(
     prompt: &str,
     claude_program: &str,
@@ -144,10 +144,7 @@ fn run_claude_cli_with_file(
     match output_result {
         Ok(output) => process_cli_output(output),
         Err(e) => {
-            let error_msg = format!(
-                "Failed to execute Claude CLI: {}. Is Claude Code installed and in PATH?",
-                e
-            );
+            let error_msg = failed_to_run("Claude CLI", "Claude Code", &e);
             error!("{}", error_msg);
             AiResponse::error(error_msg)
         }
@@ -251,7 +248,7 @@ fn arg_mode_argv(
 
 /// Run Claude CLI with prompt as command-line argument (for short prompts).
 ///
-/// The process runs until completion — health monitoring is handled by the Doctor service.
+/// The process may run for `process::ONE_SHOT_LIMIT`; the Doctor service monitors its health.
 fn run_claude_cli_with_arg(
     prompt: &str,
     claude_program: &str,
@@ -298,10 +295,7 @@ fn run_claude_cli_with_arg(
     match output_result {
         Ok(output) => process_cli_output(output),
         Err(e) => {
-            let error_msg = format!(
-                "Failed to execute Claude CLI: {}. Is Claude Code installed and in PATH?",
-                e
-            );
+            let error_msg = failed_to_run("Claude CLI", "Claude Code", &e);
             error!("{}", error_msg);
             AiResponse::error(error_msg)
         }
@@ -554,9 +548,20 @@ fn run_print_child(
 ) -> Result<String, PrintRunError> {
     use crate::process_helpers::TimedOutput;
 
-    let run =
-        crate::process_helpers::run_with_timeout_input(cmd, timeout, prompt.as_bytes().to_vec())
-            .map_err(|e| PrintRunError::Spawn(e.to_string()))?;
+    // The child leads its own process group, which the timeout kills. In a
+    // systemd scope of its own too, so the run is not charged to the runner's
+    // group.
+    let launch = crate::headless_scope::Launch {
+        own_process_group: true,
+        ..crate::headless_scope::Launch::PIPED
+    };
+    let run = crate::process_helpers::run_with_timeout_input_spawned_by(
+        cmd,
+        timeout,
+        prompt.as_bytes().to_vec(),
+        &|cmd| crate::headless_scope::spawn(cmd, launch),
+    )
+    .map_err(|e| PrintRunError::Spawn(e.to_string()))?;
 
     let output = match run.outcome {
         TimedOutput::Completed(o) => o,

@@ -60,7 +60,6 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17045,14 +17044,7 @@ pub(crate) async fn spawn_claude_child(
     );
 
     let mut cmd = crate::process_helpers::tokio_no_window(&bin);
-    if own_process_group {
-        crate::process_helpers::ChildTreeGuard::arm_tokio(&mut cmd);
-    }
-    cmd.args(extra_args)
-        .current_dir(workdir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(extra_args).current_dir(workdir);
     // Account selection: pin CLAUDE_CONFIG_DIR to the selected (token-bearing)
     // account instead of inheriting the process-ambient default. Without this a
     // continuation/worker `claude` spawns under whatever account the runner
@@ -17145,9 +17137,14 @@ pub(crate) async fn spawn_claude_child(
     // A transient launch failure (the CLI mid-reinstall by its own npm
     // auto-updater) is retried with a bounded back-off before it is reported.
     // Every headless caller gets that here: the scheduler, the agent loop and
-    // the headless continuation.
+    // the headless continuation. It also starts the child in a systemd scope of
+    // its own, so the session is not charged to the runner's group.
+    let launch = crate::headless_scope::Launch {
+        own_process_group,
+        ..crate::headless_scope::Launch::PIPED
+    };
     let mut child =
-        crate::claude_cli_spawn::spawn_tokio_with_retry(&mut cmd, Some(Path::new(workdir)))
+        crate::claude_cli_spawn::spawn_tokio_with_retry(&mut cmd, Some(Path::new(workdir)), launch)
             .await
             .map_err(|f| headless_spawn_error(&bin, workdir, &f))?;
     if let Some(mut stdin) = child.stdin.take() {
@@ -24250,13 +24247,15 @@ mod tests {
             let mut c = Command::new("cmd");
             c.args(["/c", "echo agent-runtime-fake-output"]);
             c.current_dir(&tmp);
-            c.stdout(Stdio::piped()).stderr(Stdio::piped());
+            c.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
             c.spawn().unwrap()
         } else {
             let mut c = Command::new("sh");
             c.args(["-c", "echo agent-runtime-fake-output"]);
             c.current_dir(&tmp);
-            c.stdout(Stdio::piped()).stderr(Stdio::piped());
+            c.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
             c.spawn().unwrap()
         };
         let agent_id = uuid::Uuid::now_v7();
@@ -24286,13 +24285,15 @@ mod tests {
             // `timeout` needs a console; `ping` is the portable no-console sleep.
             c.args(["/c", "ping -n 4 127.0.0.1 > NUL"]);
             c.current_dir(&tmp);
-            c.stdout(Stdio::piped()).stderr(Stdio::piped());
+            c.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
             c.spawn().unwrap()
         } else {
             let mut c = Command::new("sh");
             c.args(["-c", "sleep 3"]);
             c.current_dir(&tmp);
-            c.stdout(Stdio::piped()).stderr(Stdio::piped());
+            c.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
             c.spawn().unwrap()
         };
 

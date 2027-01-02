@@ -202,10 +202,11 @@ pub async fn command_interpret(
     // the spawn retries a transient launch failure (the CLI mid-reinstall by
     // its own auto-updater) before reporting it.
     let mut cmd = build_interpret_command(&prompt);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let output = crate::claude_cli_spawn::spawn_tokio_with_retry(&mut cmd, None)
+    let launch = crate::headless_scope::Launch {
+        stdin: crate::headless_scope::Stream::Null,
+        ..crate::headless_scope::Launch::PIPED
+    };
+    let output = crate::claude_cli_spawn::spawn_tokio_with_retry(&mut cmd, None, launch)
         .await
         .map_err(|f| format!("claude spawn failed: {}", f.describe_error()))?
         .wait_with_output()

@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 
 use tracing::warn;
 
+use crate::headless_scope::Launch;
+
 /// Back-off before each RETRY. `len() + 1` attempts in all; the sum (10 s) is
 /// the most a spawn waits before reporting failure. The SAME budget the PTY
 /// holder's child spawn uses (`qontinui_pty_holder::transient`).
@@ -222,20 +224,33 @@ pub(crate) async fn await_cli_update_quiescent() {
 /// resolves its program again. A bare name goes through the PATH search
 /// (`execvp`) again. An absolute path names the symlink or file that the
 /// reinstall re-creates at the same place. So each retry re-resolves without
-/// the command being rebuilt, and its environment, args and stdio are exactly
-/// the caller's.
+/// the command being rebuilt, and its environment and args are exactly the
+/// caller's. Its stdio and process group are `launch`'s.
+///
+/// The child runs in a systemd scope of its own where the host can make one
+/// ([`crate::headless_scope`]). A scope that could not be made costs one more
+/// pass, which starts the child directly with the full retry budget.
 pub(crate) async fn spawn_tokio_with_retry(
     cmd: &mut tokio::process::Command,
     workdir: Option<&Path>,
+    launch: Launch,
 ) -> Result<tokio::process::Child, CliSpawnFailure> {
     await_cli_update_quiescent().await;
-    retry_transient_spawn(
-        &RETRY_DELAYS,
-        || cmd.spawn(),
-        |e| transient_kind_for_spawn(e, workdir),
-        tokio::time::sleep,
-    )
-    .await
+    let mut scoped = true;
+    loop {
+        let started = retry_transient_spawn(
+            &RETRY_DELAYS,
+            || crate::headless_scope::start_tokio(cmd, launch, scoped),
+            |e| transient_kind_for_spawn(e, workdir),
+            tokio::time::sleep,
+        )
+        .await?;
+        match started.settle().await {
+            Some(child) => return Ok(child),
+            // A direct start always settles, so this runs at most once.
+            None => scoped = false,
+        }
+    }
 }
 
 /// The absolute, launchable `claude` for a PTY `--resume` respawn — NEVER the

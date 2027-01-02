@@ -4834,22 +4834,34 @@ async fn handle_chat_create(api_state: &Arc<ApiState>, data: &Value) -> Option<V
             about anything — workflows, automation, code questions, or general topics."
             .to_string();
 
-        match crate::claude_session::ClaudeSession::spawn(
-            &working_dir,
-            &bg_task_run_id,
-            &bg_state.app_handle,
-            Some(relay_chat_context(&bg_task_run_id, &bg_task_name)),
-            None, // finding_ctx
-            None, // progress_ctx
-            None, // pid_tracker
-            None, // model_override
-            None, // worktree
-            None, // tool_policy
-            None, // cli_session_ctx
-            None, // agent_log_emitter — relay path, no coord agent_logs
-            // Autonomous / chat spawn: never prompts (plan 2026-09-20 Phase 9).
-            crate::session::launch_spec::PermissionMode::BypassPermissions,
-        ) {
+        // On a blocking thread: the start waits for its scope and for the CLI's
+        // init handshake.
+        let spawned = {
+            let handle = bg_state.app_handle.clone();
+            let (bg_task_run_id, bg_task_name) = (bg_task_run_id.clone(), bg_task_name.clone());
+            spawn_blocking_tracked(move || {
+                crate::claude_session::ClaudeSession::spawn(
+                    &working_dir,
+                    &bg_task_run_id,
+                    &handle,
+                    Some(relay_chat_context(&bg_task_run_id, &bg_task_name)),
+                    None, // finding_ctx
+                    None, // progress_ctx
+                    None, // pid_tracker
+                    None, // model_override
+                    None, // worktree
+                    None, // tool_policy
+                    None, // cli_session_ctx
+                    None, // agent_log_emitter — relay path, no coord agent_logs
+                    // Autonomous / chat spawn: never prompts (plan 2026-09-20 Phase 9).
+                    crate::session::launch_spec::PermissionMode::BypassPermissions,
+                )
+                .map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("the spawn task failed: {e}")))
+        };
+        match spawned {
             Ok(session) => {
                 let session = Arc::new(session);
 

@@ -534,7 +534,7 @@ fn resolve_inline_config_dir_with(
 /// credential-value scrub. The pin precedes the scrub exactly as in
 /// `ClaudeSession::finalize_child_env`, so a declared model gateway — applied
 /// inside the scrub — still wins over it. The scrub is LAST because nothing between here and
-/// [`run_claude_session_inline`]'s `cmd.spawn()` touches the env — the
+/// [`run_claude_session_inline`]'s spawn touches the env — the
 /// federation block in between does I/O only — so the strip is
 /// last-write-wins by construction. See
 /// `crate::terminal::CREDENTIAL_VALUE_ENV_VARS` for why the runner is the
@@ -869,7 +869,10 @@ fn run_claude_session_inline(
         None
     };
 
-    let mut child = match cmd.spawn() {
+    // In a systemd scope of its own, so the session is not charged to the
+    // runner's group.
+    let launch = crate::headless_scope::Launch::PIPED;
+    let mut child = match crate::headless_scope::spawn(&mut cmd, launch) {
         Ok(c) => c,
         Err(e) => {
             // Stop every federation watcher we just installed so a

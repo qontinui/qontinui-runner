@@ -71,11 +71,13 @@
 //! `running` until the next runner start's reconciler looks at it; on a path
 //! that DROPS the detached task holding the guard (a runtime shutdown, a
 //! `JoinHandle::abort`) the guard's drop kills the whole tree with no
-//! `finalize_async_execution`; and under a systemd unit with
-//! `KillMode=control-group` the cgroup kill takes the child regardless of
-//! process group. That is the same posture every other `tokio::spawn`ed
-//! scheduler task has today (`stop_scheduler_service` has no caller), stated
-//! here with its conditions rather than implied.
+//! `finalize_async_execution`; and under a systemd unit the unit's end takes
+//! the child regardless of process group — through the scope of its own it runs
+//! in, which is bound to that unit ([`crate::headless_scope`]), or through the
+//! unit's own `KillMode=control-group` kill where no scope could be made. That
+//! is the same posture every other `tokio::spawn`ed scheduler task has today
+//! (`stop_scheduler_service` has no caller), stated here with its conditions
+//! rather than implied.
 
 use std::path::PathBuf;
 use std::time::Duration;

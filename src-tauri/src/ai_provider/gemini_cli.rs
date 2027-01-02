@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use super::process::spawn_and_wait_with_doctor;
+use super::process::{failed_to_run, spawn_and_wait_with_doctor};
 use super::types::AiResponse;
 use crate::doctor::DoctorHandle;
 use crate::settings::{self, CliExecutionMode};
@@ -8,7 +8,7 @@ use tracing::{debug, error, info};
 
 /// Run a prompt via Gemini CLI.
 ///
-/// The process runs until completion — health monitoring is handled by the Doctor service.
+/// The process may run for `process::ONE_SHOT_LIMIT`; the Doctor service monitors its health.
 pub(super) fn run_gemini_cli(
     prompt: &str,
     settings: &settings::GeminiCliSettings,
@@ -90,10 +90,7 @@ pub(super) fn run_gemini_cli(
             }
         }
         Err(e) => {
-            let error_msg = format!(
-                "Failed to execute Gemini CLI: {}. Is Gemini CLI installed and in PATH?",
-                e
-            );
+            let error_msg = failed_to_run("Gemini CLI", "Gemini CLI", &e);
             error!("{}", error_msg);
             AiResponse::error(error_msg)
         }

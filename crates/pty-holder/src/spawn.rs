@@ -90,6 +90,12 @@ use crate::spec::{write_spec, ChildSpec};
 /// Prefix of every transient scope unit a holder is placed in.
 pub const HOLDER_UNIT_PREFIX: &str = "qontinui-pty-holder-";
 
+/// Prefix of every transient scope unit a HEADLESS session (no pane, no
+/// holder) is placed in. The runner's `headless_scope` names them; the prefix
+/// lives here beside [`HOLDER_UNIT_PREFIX`] because both are started by
+/// [`scope_command_with`] and both hold session work.
+pub const HEADLESS_UNIT_PREFIX: &str = "qontinui-headless-";
+
 /// Default bound on the holder's ready line. The dedicated holder binary
 /// reports in milliseconds (the spike's re-exec'd runner took ~72 ms); this is
 /// headroom for a loaded box and a slow `systemd-run`.
@@ -274,10 +280,24 @@ pub fn user_systemd_reachable() -> bool {
 /// their own, outside the spawner's unit — and the holder keeps systemd-run's
 /// pid, so the process the spawner holds is the holder.
 pub fn scope_command(systemd_run: &Path, unit: &str, exe: &Path, args: &[OsString]) -> Command {
+    scope_command_with(systemd_run, unit, &[], exe, args)
+}
+
+/// [`scope_command`] with further `systemd-run` options, which go before the
+/// `--`. Panes pass none. Whatever EVERY session scope must carry belongs in
+/// this body, so that panes and headless sessions both get it.
+pub fn scope_command_with(
+    systemd_run: &Path,
+    unit: &str,
+    options: &[OsString],
+    exe: &Path,
+    args: &[OsString],
+) -> Command {
     // console-ok: systemd-run exists only on Linux; the scope route is refused on Windows.
     let mut cmd = Command::new(systemd_run);
     cmd.args(["--user", "--scope", "--quiet", "--collect"])
         .arg(format!("--unit={unit}"))
+        .args(options)
         .arg("--")
         .arg(exe)
         .args(args);
@@ -1553,6 +1573,26 @@ mod tests {
                 "/opt/qontinui-pty-holder",
                 "--pane-dir",
                 "/d"
+            ]
+            .map(std::ffi::OsStr::new)
+        );
+        // Extra options go to systemd-run, not to the program.
+        let with = scope_command_with(
+            Path::new("/usr/bin/systemd-run"),
+            "u",
+            &["--property=BindsTo=r.service".into()],
+            Path::new("/opt/claude"),
+            &["-p".into()],
+        );
+        let with: Vec<&std::ffi::OsStr> = with.get_args().skip(4).collect();
+        assert_eq!(
+            with,
+            [
+                "--unit=u",
+                "--property=BindsTo=r.service",
+                "--",
+                "/opt/claude",
+                "-p"
             ]
             .map(std::ffi::OsStr::new)
         );

@@ -308,6 +308,9 @@ fn holders_are_looked_for_under_the_runners_user_manager() {
         "qontinui-pty-holder-a-1-1.scope",
         "app.slice/qontinui-pty-holder-b-1-1.scope",
         "background.slice/qontinui-pty-holder-c-1-1.scope",
+        // A headless session's scope is session work as a pane's is: left out,
+        // its time would move from the runner's unit into the remainder.
+        "app.slice/qontinui-headless-1-1-0.scope",
         "app.slice/qontinui-runner.service",
         "app.slice/vte-spawn-1.scope",
         "app.slice/qontinui-pty-holder-d-1-1.service",
@@ -322,6 +325,7 @@ fn holders_are_looked_for_under_the_runners_user_manager() {
     assert_eq!(
         found,
         [
+            "app.slice/qontinui-headless-1-1-0.scope",
             "app.slice/qontinui-pty-holder-b-1-1.scope",
             "background.slice/qontinui-pty-holder-c-1-1.scope",
             "qontinui-pty-holder-a-1-1.scope",
