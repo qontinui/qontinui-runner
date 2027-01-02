@@ -15,3 +15,5 @@
 2027-01-01T23:07:03Z	gates	1							close_gate=e0ce329a-9de9-4d50-9ca4-ca82f63f3e7a backstop_gate=ed688411-f7d2-4437-803b-8e9e19122c73 pr_gate=none
 2027-01-01T23:07:11Z	drop	1	2026-12-31-sweep-unfinished-skips-sessions-a-runner-restart-killed-because-their-row-still-reads-open						gate=d5da784d-e581-4014-91e9-34e171c36b49
 2027-01-01T23:07:11Z	guard	1						needs_the_lane.sh_of_origin/main	
+2027-01-02T01:48:52Z	drop	1	2026-12-31-sweep-unfinished-skips-sessions-a-runner-restart-killed-because-their-row-still-reads-open						gate=5f4fd67b-bbc5-4ddf-9e5f-0fd5dd574f0e
+2027-01-02T01:48:52Z	guard	1						needs_the_lane.sh_of_origin/main	
