@@ -213,18 +213,25 @@ impl PaintWatch {
     }
 
     /// `Unknown` begins nothing and ends nothing: a page that is silent has
-    /// neither recovered nor shown a fault.
+    /// neither recovered nor shown a fault. A page that is not on screen needs no
+    /// frame, which ends a wait for one without telling whether it paints again.
     fn look(&mut self, report: WindowPaintReport, at: Instant) -> Option<(&'static str, String)> {
         let reason = match report.state {
             WindowPaint::Unknown => return None,
             WindowPaint::Ok | WindowPaint::Hidden => {
                 let (was, since) = self.open.take()?;
-                let reason = match was {
-                    WindowPaint::NoAnswers => "window_answers_recovered",
-                    _ => "window_paint_recovered",
-                };
                 let secs = at.saturating_duration_since(since).as_secs();
-                return Some((reason, format!("over {secs}s after it was first seen")));
+                let after = format!("{secs}s after it was first seen");
+                return Some(match (was, report.state) {
+                    (WindowPaint::NoAnswers, _) => {
+                        ("window_answers_recovered", format!("over {after}"))
+                    }
+                    (_, WindowPaint::Hidden) => (
+                        "window_paint_not_on_screen",
+                        format!("the window went off screen {after}; whether it paints is unknown"),
+                    ),
+                    _ => ("window_paint_recovered", format!("over {after}")),
+                });
             }
             WindowPaint::NotPainting => "window_not_painting",
             WindowPaint::NoAnswers => "window_no_answers",
@@ -346,7 +353,7 @@ mod tests {
         let mut watch = PaintWatch::default();
         let looks = [
             None, ok, blank, blank, None, blank, ok, ok, silent, None, hidden, None, blank, silent,
-            ok,
+            ok, blank, hidden, ok, blank,
         ];
         let mut lines = Vec::new();
         for (nth, report) in (0..).zip(looks) {
@@ -369,6 +376,9 @@ mod tests {
                 (12, "window_not_painting"),
                 (13, "window_no_answers"),
                 (14, "window_answers_recovered"),
+                (15, "window_not_painting"),
+                (16, "window_paint_not_on_screen"),
+                (18, "window_not_painting"),
             ]
         );
         assert!(
