@@ -167,7 +167,8 @@ pub(crate) struct Subagent {
     pub id: String,
     pub finished: bool,
     /// When its meta was last written: at the launch, and again once it had
-    /// finished, which can be much later than its last word.
+    /// finished, which can be much later than its last word. An account move
+    /// keeps it (`session_carry::write_partial`).
     pub written: SystemTime,
     /// Its own transcript.
     pub transcript: PathBuf,

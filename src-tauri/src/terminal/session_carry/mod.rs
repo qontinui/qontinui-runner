@@ -82,6 +82,8 @@ use tracing::{info, warn};
 
 use crate::terminal::graceful_exit::ProcIdentity;
 
+#[cfg(test)]
+mod meta_time_tests;
 mod newest;
 pub(crate) mod tail;
 #[cfg(test)]
@@ -467,6 +469,23 @@ pub(super) fn copy_transcript(
     copy_transcript_discovering(
         &ambient,
         &configured,
+        src_config_dir,
+        dst_config_dir,
+        working_dir,
+        claude_session_id,
+    )
+}
+
+/// [`copy_transcript`] for a test outside `crate::terminal`, which may not reach
+/// the destructive carry itself.
+#[cfg(test)]
+pub(crate) fn copy_transcript_for_test(
+    src_config_dir: &str,
+    dst_config_dir: &str,
+    working_dir: &str,
+    claude_session_id: &str,
+) -> Result<TranscriptCopy, String> {
+    copy_transcript(
         src_config_dir,
         dst_config_dir,
         working_dir,
@@ -1298,6 +1317,15 @@ fn is_whole_json_object(bytes: &[u8]) -> bool {
 }
 
 /// Copy `from` to a temporary `<to>.<pid>.<seq>.partial` and return its path.
+///
+/// A subagent's `<stem>.meta.json` keeps the modification time it had: that is
+/// when the agent was launched
+/// ([`crate::mcp::continuation_verdict::background::Subagent::written`]), and a
+/// fresh one would make an agent that was stopped before the move count as
+/// launched by the `claude` that runs after it. Every other file gets the
+/// present: a carried `.jsonl` must be the newest copy, by which readers pick the
+/// live one, and `std::fs::copy` keeps the source's time on Windows.
+///
 /// The name is unique per call, so two writers racing on one destination (a
 /// manual migrate click against the automatic hint, or a migration against a
 /// respawn) never rename each other's half-written file into place.
@@ -1310,9 +1338,25 @@ fn write_partial(from: &Path, to: &Path) -> std::io::Result<PathBuf> {
         .ok_or_else(|| std::io::Error::other("destination has no file name"))?;
     partial_name.push(format!(".{}.{seq}{PARTIAL_SUFFIX}", std::process::id()));
     let partial = to.with_file_name(partial_name);
+    // Read before the copy: a meta written during it then keeps the older time
+    // and is copied again by the delta sync.
+    let launched = sibling_jsonl_rel(from).map(|_| std::fs::metadata(from)?.modified());
     if let Err(e) = std::fs::copy(from, &partial) {
         let _ = std::fs::remove_file(&partial);
         return Err(e);
+    }
+    // The present is read after the copy: the source may be written during it.
+    let time = launched.unwrap_or_else(|| Ok(SystemTime::now()));
+    let timed = time.and_then(|at| {
+        let file = std::fs::OpenOptions::new().write(true).open(&partial)?;
+        file.set_modified(at)
+    });
+    if let Err(e) = timed {
+        warn!(
+            path = %from.display(),
+            error = %e,
+            "session transcript carry: a copy's time could not be set — a stopped agent may count as running after the move, or an older transcript copy as the newest"
+        );
     }
     Ok(partial)
 }

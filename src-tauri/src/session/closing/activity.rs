@@ -496,6 +496,77 @@ mod tests {
         assert!(activity.transcript.background_open);
     }
 
+    /// A session with an unfinished background agent, whose meta is an hour old,
+    /// moved to another account by the migration's own carry. Returns the moved
+    /// transcript and the agent's meta beside it.
+    fn moved_with_an_unfinished_agent(root: &std::path::Path) -> (PathBuf, PathBuf) {
+        const WD: &str = "/home/u/proj";
+        const SID: &str = "4b106ec9-00d5-4b4a-842f-f180183fc288";
+        let (from, to) = (root.join("from"), root.join("to"));
+        let path = crate::terminal::transcript::session_transcript_path(&from, WD, SID);
+        let project = path.parent().unwrap().file_name().unwrap();
+        write(
+            &from,
+            project.to_str().unwrap(),
+            SID,
+            &[PROMPT, ANSWER, ENDED],
+        );
+        let agents = path.with_file_name(SID).join("subagents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("agent-a1.jsonl"), "{}\n").unwrap();
+        let meta = agents.join("agent-a1.meta.json");
+        std::fs::write(&meta, r#"{"requestShape":"background"}"#).unwrap();
+        let launched = SystemTime::now() - Duration::from_secs(3600);
+        filetime::set_file_mtime(&meta, launched.into()).unwrap();
+
+        let (from, to) = (from.to_str().unwrap(), to.to_str().unwrap());
+        let carried =
+            crate::terminal::session_carry::copy_transcript_for_test(from, to, WD, SID).unwrap();
+        let meta = carried.dst_session_dir.join("subagents/agent-a1.meta.json");
+        assert!(meta.is_file());
+        (carried.path, meta)
+    }
+
+    /// Reads the moved session as the `claude` that began a minute ago left it.
+    /// The minute is a margin: an agent's age is measured after `now`, so its
+    /// launch comes out earlier by the time the reading takes.
+    fn read_a_minute_after_the_start(path: PathBuf) -> Activity {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let now = Ms::try_from(now.unwrap().as_millis()).unwrap();
+        let stamp = Some(FileStamp::of(&std::fs::metadata(&path).unwrap()));
+        let config_dir = path.ancestors().nth(3).unwrap().to_path_buf();
+        let copy = TranscriptCopy {
+            config_dir,
+            path,
+            stamp,
+        };
+        read(vec![copy], None, Some(now - 60_000), now).unwrap()
+    }
+
+    /// An agent that was stopped before its session moved to another account does
+    /// not run in the `claude` that was started there, so it does not hold the
+    /// session's finish.
+    #[test]
+    fn a_subagent_stopped_before_an_account_move_does_not_run_after_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (path, _) = moved_with_an_unfinished_agent(root.path());
+        let activity = read_a_minute_after_the_start(path);
+        assert_eq!(activity.running, []);
+        assert_eq!(activity.unread, Vec::<String>::new());
+        assert!(!activity.transcript.background_open);
+    }
+
+    /// One that the new `claude` launched does: its meta was written since.
+    #[test]
+    fn a_subagent_launched_after_an_account_move_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let (path, meta) = moved_with_an_unfinished_agent(root.path());
+        std::fs::write(meta, r#"{"requestShape":"background"}"#).unwrap();
+        let activity = read_a_minute_after_the_start(path);
+        assert_eq!(words(&activity), ["agent:a1"]);
+        assert!(activity.transcript.background_open);
+    }
+
     /// Only the end of a long transcript is read. When that begins after the
     /// finish and shows no turn, there may be one before it that nobody read.
     #[test]
