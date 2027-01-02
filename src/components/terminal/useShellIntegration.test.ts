@@ -622,6 +622,8 @@ describe("resumeClickInTab (restart-in-zone)", () => {
     displayName: "fix the bug",
     workingDir: "/repo",
     configDir: "/home/u/.claude-work",
+    // A restart takes the provider from the session's record.
+    provider: "claude",
   };
 
   it("names the tab a verified resume opened", async () => {
