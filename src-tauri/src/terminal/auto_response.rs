@@ -25,7 +25,8 @@
 //!   painted, re-arming once it leaves the screen.
 //! - [`scheduler`] tracks per `(terminal, rule)` backoff state and, after the
 //!   computed delay, submits the rule's prompt into the live session via
-//!   [`super::session::TerminalSession::submit_prompt`]. No max-retry cap —
+//!   [`super::session::TerminalSession::submit_prompt`], if an AI program runs
+//!   in it. No max-retry cap —
 //!   the backoff grows unbounded by default so a persistently-rate-limited
 //!   session is nudged ever-more-gently rather than abandoned.
 //!
@@ -527,6 +528,17 @@ mod scheduler {
         let Some(tm) = app.try_state::<Arc<crate::terminal::TerminalManager>>() else {
             return false;
         };
+        submit_to_ai_program(&tm, tid, rid, prompt).await
+    }
+
+    /// [`submit_to_session`] over its terminals. A shell would run the text as
+    /// a command, so nothing is typed unless an AI program runs there.
+    pub(super) async fn submit_to_ai_program(
+        tm: &Arc<crate::terminal::TerminalManager>,
+        tid: &str,
+        rid: &str,
+        prompt: &str,
+    ) -> bool {
         let Some(session) = tm.get(tid) else {
             info!(
                 terminal_id = %tid,
@@ -534,6 +546,14 @@ mod scheduler {
             );
             return false;
         };
+        if let Err(why) = ai_program_runs(tm, tid, session.child_pid()).await {
+            info!(
+                terminal_id = %tid,
+                rule_id = %rid,
+                "auto_response: {why} — typing nothing"
+            );
+            return false;
+        }
         if let Err(e) = session.submit_prompt(
             prompt,
             crate::terminal::session::PtyWriteCaller::AutoResponse {
@@ -548,6 +568,41 @@ mod scheduler {
             return false;
         }
         true
+    }
+
+    /// `Err` says why a rule may not type into the terminal: no AI program runs
+    /// under its process `child_pid`, or that cannot be told. Without a process
+    /// it is a remote pane: this computer cannot see its programs, and its rules
+    /// type as they are.
+    async fn ai_program_runs(
+        tm: &Arc<crate::terminal::TerminalManager>,
+        tid: &str,
+        child_pid: Option<u32>,
+    ) -> Result<(), &'static str> {
+        use crate::process_capture::agent_cli::{classify_panes, PaneAgent};
+        use crate::process_capture::process_tree as pt;
+        use crate::terminal::respawn_liveness::{CliPresence, ManagerPanes, PaneOps};
+
+        let Some(pid) = child_pid else {
+            return Ok(());
+        };
+        let claude = ManagerPanes(Arc::clone(tm)).hosts_claude(tid).await;
+        if claude == CliPresence::Hosts {
+            return Ok(());
+        }
+        let pane = [(tid.to_string(), pid)];
+        let snapshot = pt::snapshot_process_table_fresh().await;
+        let agents = classify_panes(&pane, &snapshot, |pids| async move {
+            pt::command_lines_for_pids(&pids).await
+        })
+        .await;
+        match agents.get(tid) {
+            Some(PaneAgent::Present(_)) => Ok(()),
+            Some(PaneAgent::Absent) if claude == CliPresence::NoCli => {
+                Err("no AI program runs in the terminal")
+            }
+            _ => Err("whether an AI program runs in the terminal is unknown"),
+        }
     }
 
     /// Score the policy's options via the local Claude CLI, then resolve the
@@ -1010,6 +1065,57 @@ mod tests {
                 text: "please continue".to_string(),
             },
         }
+    }
+
+    /// What a rule types into a terminal with this root process, and whether it
+    /// counts as typed.
+    async fn rule_typed_into(child_pid: Option<u32>) -> (bool, String) {
+        let typed = Arc::new(Mutex::new(Vec::new()));
+        let mut session = crate::terminal::session::tests::make_test_session(Arc::clone(&typed));
+        session.set_alive_for_test(true);
+        session.set_child_pid_for_test(child_pid);
+        let session = Arc::new(session);
+        let tm = Arc::new(crate::terminal::TerminalManager::new());
+        tm.insert_for_test("t", Arc::clone(&session));
+        let submitted = scheduler::submit_to_ai_program(&tm, "t", "rule", "go on").await;
+        session.set_alive_for_test(false);
+        let typed = String::from_utf8(typed.lock().unwrap().clone()).unwrap();
+        (submitted, typed)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rule_types_only_where_an_ai_program_runs() {
+        struct Program(std::process::Child);
+        impl Drop for Program {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let run = |name: &str| {
+            let program = dir.path().join(name);
+            std::fs::copy("/bin/sleep", &program).unwrap();
+            let child = std::process::Command::new(&program).arg("60").spawn();
+            Program(child.unwrap())
+        };
+        let shell = run("fish");
+        assert_eq!(
+            rule_typed_into(Some(shell.0.id())).await,
+            (false, String::new()),
+            "a shell would run the text"
+        );
+        for name in ["claude", "codex"] {
+            let program = run(name);
+            let (submitted, typed) = rule_typed_into(Some(program.0.id())).await;
+            assert!(submitted && typed.contains("go on"), "{name}: {typed:?}");
+        }
+        let (submitted, typed) = rule_typed_into(None).await;
+        assert!(
+            submitted && typed.contains("go on"),
+            "a remote pane: {typed:?}"
+        );
     }
 
     #[test]

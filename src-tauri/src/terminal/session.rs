@@ -6634,6 +6634,12 @@ impl TerminalSession {
         self.id = id.to_string();
     }
 
+    /// Test seam: say that the pane's root process is `pid`.
+    #[cfg(test)]
+    pub(crate) fn set_child_pid_for_test(&mut self, pid: Option<u32>) {
+        self.child_pid = pid;
+    }
+
     /// Test seam: put a fixture session on `io`, alive, as a spawn would.
     pub(crate) fn set_io_for_test(&mut self, io: Arc<dyn PaneIo>) {
         self.child_pid = io.pid();
