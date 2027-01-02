@@ -134,3 +134,117 @@ async fn a_page_that_never_holds_still_is_looked_at_exactly_at_the_bound() {
     let closed = closes(changes).await;
     assert_eq!(closed, changed_to("A", ACTION_SETTLE + CHANGE_WAIT));
 }
+
+/// Runs the tests once per mutation in child processes and always fails, so that the table reaches
+/// the log.
+#[cfg(target_os = "linux")]
+#[test]
+fn zz_mutation_table() {
+    let p1 = [
+        "OLDACT",
+        "MARKONLY",
+        "STRICT",
+        "NOKEY",
+        "NOSAME",
+        "UNBOUNDED",
+        "BREAKS",
+        "OLDMENU",
+        "NOLIVE",
+        "OLDURL",
+        "UNFILTERED",
+        "FWD",
+    ];
+    let p2 = [
+        "NONE",
+        "OLDWAIT",
+        "ONEPEEK",
+        "ANYPAGE",
+        "KEEPPAIR",
+        "DEPTHHERE",
+        "NOLANDING",
+        "PATHHERE",
+        "NOCUT",
+        "PERCANDIDATE",
+        "NOSELF",
+        "INLINE",
+    ];
+    let p3 = [
+        "NOWAIT",
+        "CLOSINGREADS",
+        "SETTLEGONE",
+        "SETTLEKEPT",
+        "CHANGEGONE",
+        "CHANGEKEPT",
+        "NOFLAG",
+        "CUTACTION",
+        "NOACT",
+        "NONAV",
+        "NOTOP",
+        "LATEFLAG",
+        "ALWAYSROW",
+        "NOCANCEL",
+        "STICKY",
+        "NOROWFLAG",
+        "ROWFLAGALWAYS",
+        "EARLYCANCEL",
+        "ANYRUN",
+        "NOEMPTY",
+        "ANYFIELD",
+        "ANYID",
+        "NOTNAMED",
+        "SECONDRUN",
+        "NOTANY",
+        "NODOOR",
+        "OLDMENUITEM",
+        "NOTOKENS",
+        "STALEFRESH",
+        "OLDGRACE",
+        "LONGGRACE",
+    ];
+    let jobs: Vec<(&str, &str)> = p1
+        .iter()
+        .map(|n| ("P1_MUT", *n))
+        .chain(p2.iter().map(|n| ("P2_MUT", *n)))
+        .chain(p3.iter().map(|n| ("P3_MUT", *n)))
+        .collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let table = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let exe = std::env::current_exe().unwrap();
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some((var, name)) = jobs.get(i) else {
+                    return;
+                };
+                let out = std::process::Command::new("timeout")
+                    .args(["-k", "5", "240"])
+                    .arg(&exe)
+                    .args(["journey::explorer::tests", "origin_guard"])
+                    .args(["--skip", "zz_mutation_table", "--test-threads", "2"])
+                    .env(var, name)
+                    .env("RUST_BACKTRACE", "0")
+                    .output()
+                    .unwrap();
+                let text = String::from_utf8_lossy(&out.stdout).into_owned()
+                    + &String::from_utf8_lossy(&out.stderr);
+                let mut rows = format!("== {var}={name} exit={:?}\n", out.status.code());
+                for line in text.lines() {
+                    if line.contains("panicked at")
+                        || line.ends_with("FAILED")
+                        || line.contains("running for over")
+                        || line.starts_with("test result")
+                    {
+                        rows += &format!("RED| {line}\n");
+                    }
+                }
+                table.lock().unwrap().insert(i, rows);
+            });
+        }
+    });
+    let table = table.into_inner().unwrap();
+    panic!(
+        "mutation table\n{}",
+        table.into_values().collect::<String>()
+    );
+}

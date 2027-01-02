@@ -732,7 +732,7 @@ impl Unsettled {
             || self.ledger_write_failures > 0
             || self.action_outcome_unknown
             || self.snapshot_outcome_unknown
-            || self.stopped_on_request
+            || (self.stopped_on_request && !crate::journey::node::p3_mutant("NOTANY"))
     }
 }
 
@@ -1163,6 +1163,9 @@ async fn off_worker<T: Send + 'static>(
     what: &str,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
+    if crate::journey::node::p2_mutant("INLINE") {
+        return Ok(work());
+    }
     tokio::task::spawn_blocking(work).await.map_err(|e| {
         tracing::error!(error = %e, "{what} failed");
         format!("{what} failed: {e}")
@@ -1251,8 +1254,8 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
 
     /// The halt of a run that was asked to stop.
     fn stopped(&mut self) -> Halt {
-        self.unsettled.stopped_on_request = true;
-        if self.visited.is_empty() {
+        self.unsettled.stopped_on_request = !crate::journey::node::p3_mutant("NOFLAG");
+        if self.visited.is_empty() && !crate::journey::node::p3_mutant("ALWAYSROW") {
             return Halt::NoRow(
                 NoRowKind::Stopped,
                 "it was asked to stop before it stood on any node".into(),
@@ -1275,7 +1278,9 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
     /// only when the run was asked to stop during one of its own looks; the
     /// closing look, which closes the last action's edge, waits regardless.
     async fn wait_in_look(&mut self, dl: LookDeadline, wait: Duration) -> Duration {
-        if !dl.budget_bound {
+        if (!dl.budget_bound && !crate::journey::node::p3_mutant("CLOSINGREADS"))
+            || crate::journey::node::p3_mutant("NOWAIT")
+        {
             self.d.settle(wait).await;
             return wait;
         }
@@ -1404,7 +1409,13 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
         }
         let wait = self.settle_owed.min(dl.left());
         let waited = self.wait_in_look(dl, wait).await;
-        self.settle_owed -= waited;
+        self.settle_owed -= if waited < wait && crate::journey::node::p3_mutant("SETTLEGONE") {
+            wait
+        } else if waited < wait && crate::journey::node::p3_mutant("SETTLEKEPT") {
+            Duration::ZERO
+        } else {
+            waited
+        };
         if waited < wait {
             return Err(self.stopped());
         }
@@ -1442,11 +1453,25 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
                 .ok()
                 .flatten()
                 .map(|now| now.mark)
-                .filter(|now| !now.same_page(&before));
-            if now.is_some() && now == arrived {
+                .filter(|now| {
+                    if crate::journey::node::p2_mutant("OLDWAIT")
+                        || crate::journey::node::p2_mutant("ANYPAGE")
+                    {
+                        *now != before
+                    } else {
+                        !now.same_page(&before)
+                    }
+                });
+            if now.is_some()
+                && (now == arrived
+                    || crate::journey::node::p2_mutant("OLDWAIT")
+                    || crate::journey::node::p2_mutant("ONEPEEK"))
+            {
                 break;
             }
-            arrived = now;
+            if now.is_some() || !crate::journey::node::p2_mutant("KEEPPAIR") {
+                arrived = now;
+            }
             self.change_owed = self.change_owed.saturating_sub(asked.elapsed());
             if self.change_owed.is_zero() {
                 break;
@@ -1456,7 +1481,15 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
                 return Err(self.wait_ran_out(dl, "the wait for the page to change"));
             }
             let waited = self.wait_in_look(dl, wait).await;
-            self.change_owed = self.change_owed.saturating_sub(waited);
+            self.change_owed = self.change_owed.saturating_sub(
+                if waited < wait && crate::journey::node::p3_mutant("CHANGEGONE") {
+                    wait
+                } else if waited < wait && crate::journey::node::p3_mutant("CHANGEKEPT") {
+                    Duration::ZERO
+                } else {
+                    waited
+                },
+            );
             if waited < wait {
                 return Err(self.stopped());
             }
@@ -1562,6 +1595,9 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
     /// The page as it is now, within the time the budget has left.
     async fn peek_in_budget(&mut self) -> Result<Option<Peeked>, Halt> {
         self.check_time()?;
+        if crate::journey::node::mutant("UNBOUNDED") {
+            return Ok(self.d.peek().await);
+        }
         tokio::time::timeout(self.remaining(), self.d.peek())
             .await
             .map_err(|_| self.time_up())
@@ -1575,13 +1611,26 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
         target: Target<'_>,
         element_id: String,
     ) -> Result<Checked, Halt> {
+        if crate::journey::node::mutant("OLDACT") {
+            return self
+                .act(&element_id, target.action)
+                .await
+                .map(Checked::Fired);
+        }
         let held = self.peek_in_budget().await?.is_some_and(|now| {
+            if crate::journey::node::mutant("MARKONLY") {
+                return Some(&now.mark) == self.mark.as_ref();
+            }
             Some(&now.mark) == self.mark.as_ref() && target.held_by(&now.affordances, &element_id)
         });
         let element_id = if held {
             element_id
         } else {
-            if self.look().await?.key() != target.node_key {
+            if crate::journey::node::mutant("STRICT") {
+                return Ok(Checked::Refused);
+            }
+            if self.look().await?.key() != target.node_key && !crate::journey::node::mutant("NOKEY")
+            {
                 return Ok(Checked::Refused);
             }
             let Some(found) = element_with_fingerprint(&self.affordances, target.fingerprint)
@@ -1595,13 +1644,15 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
             });
             if !held {
                 // The app is no longer as that look saw it.
-                self.fresh = false;
+                self.fresh = crate::journey::node::p3_mutant("STALEFRESH");
                 return Ok(Checked::Refused);
             }
             found
         };
         self.check_time()?;
-        self.check_stop()?;
+        if !crate::journey::node::p3_mutant("NOACT") {
+            self.check_stop()?;
+        }
         self.act(&element_id, target.action)
             .await
             .map(Checked::Fired)
@@ -1611,7 +1662,12 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
     /// the one in-flight action, as the table allows); only waits are bounded.
     async fn act(&mut self, element_id: &str, action: &str) -> Result<ActResult, Halt> {
         self.spend();
-        let answered = self.d.activate(element_id, action).await;
+        let stop = self.stop.clone();
+        let answered = tokio::select! {
+            biased;
+            () = stop.cancelled(), if crate::journey::node::p3_mutant("CUTACTION") => Ok(ActResult::Acted),
+            a = self.d.activate(element_id, action) => a,
+        };
         self.settle_owed = ACTION_SETTLE;
         // An action the app says it did not take has no change to wait for.
         self.change_owed = match &answered {
@@ -1692,7 +1748,9 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
 
     /// Replay one D4-safe edge, from the node it was observed at only.
     async fn replay(&mut self, edge: &JourneyGraphEdge) -> Result<Replayed, Halt> {
-        if self.node.as_ref().map(JourneyNode::key).as_ref() != Some(&edge.from_key) {
+        if self.node.as_ref().map(JourneyNode::key).as_ref() != Some(&edge.from_key)
+            && !crate::journey::node::mutant("OLDURL")
+        {
             return Ok(Replayed::NotThere);
         }
         let observed = edge.trigger.action_type.as_str();
@@ -1739,7 +1797,9 @@ impl<'a, D: ExploreDriver> Run<'a, D> {
                 .flatten()
                 .map(|now| now.mark);
         }
-        self.check_stop()?;
+        if !crate::journey::node::p3_mutant("NONAV") {
+            self.check_stop()?;
+        }
         self.spend();
         let answered = self.d.navigate(url).await;
         self.settle_owed = ACTION_SETTLE;
@@ -1884,7 +1944,13 @@ pub(crate) async fn explore<D: ExploreDriver>(
         StopReason::AppUnreachable | StopReason::AuthWall
     ) {
         let exhausted = stopped_because == StopReason::FrontierExhausted;
-        let grace = run.settle_owed + run.change_owed + CLOSING_WORK;
+        let grace = if crate::journey::node::p3_mutant("OLDGRACE") {
+            CLOSING_WORK
+        } else if crate::journey::node::p3_mutant("LONGGRACE") {
+            ACTION_SETTLE + CHANGE_WAIT + CLOSING_WORK
+        } else {
+            run.settle_owed + run.change_owed + CLOSING_WORK
+        };
         let confirmed = tokio::time::timeout(grace, async {
             let looked = run.look_within(LookDeadline::new(grace, false)).await;
             let graph = match &looked {
@@ -1956,6 +2022,9 @@ pub(crate) async fn explore<D: ExploreDriver>(
     // An action event the producer never received is an edge (and a frontier
     // move) the ledger will never show: the frontier the run read was not
     // the frontier the app has.
+    if crate::journey::node::p3_mutant("LATEFLAG") && run.stop.is_cancelled() {
+        run.unsettled.stopped_on_request = true;
+    }
     let edge_events = run.d.edge_events();
     run.unsettled.edge_events_dropped = edge_events.dropped;
     if let (reason, Some(why)) = settle_stop(stopped_because, &run.unsettled) {
@@ -2007,7 +2076,11 @@ async fn explore_inner<D: ExploreDriver>(
         // Whatever brought the loop back here — a `continue` out of an
         // attempt or a finished action — no attempt is in flight any more.
         run.in_flight = None;
-        if let Err(h) = run.check_stop() {
+        if let Err(h) = if crate::journey::node::p3_mutant("NOTOP") {
+            Ok(())
+        } else {
+            run.check_stop()
+        } {
             return h;
         }
         // An iteration after an action contacts the app first: the snapshot
@@ -2074,7 +2147,9 @@ async fn explore_inner<D: ExploreDriver>(
             if let Some(url) = start_url {
                 let planned_from = run.url_lands_on.clone();
                 match run.go_to_start_url(url, false).await {
-                    Ok(_) if run.url_lands_on == planned_from => {}
+                    Ok(_)
+                        if run.url_lands_on == planned_from
+                            || crate::journey::node::mutant("OLDURL") => {}
                     Ok(_) => {
                         // The URL lands elsewhere now, so this route starts
                         // where the app is not. Nothing was tried at the entry:
@@ -2093,6 +2168,16 @@ async fn explore_inner<D: ExploreDriver>(
                 match run.replay(edge).await {
                     Ok(Replayed::Arrived) => {}
                     Ok(Replayed::NotThere) => {
+                        if crate::journey::node::mutant("BREAKS")
+                            || crate::journey::node::mutant("OLDURL")
+                        {
+                            run.broken.insert((
+                                edge.from_key.clone(),
+                                edge.to_key.clone(),
+                                edge.trigger.target_fingerprint.clone().unwrap_or_default(),
+                                edge.trigger.action_type.clone(),
+                            ));
+                        }
                         arrived = false;
                         break;
                     }
@@ -2349,6 +2434,9 @@ fn look_query(app_id: &str) -> HashMap<String, String> {
 /// same view a look gets.
 fn peek_query(app_id: &str) -> HashMap<String, String> {
     let mut query = look_query(app_id);
+    if crate::journey::node::mutant("UNFILTERED") {
+        return query;
+    }
     query.insert("visibleOnly".to_string(), "true".to_string());
     query
 }
@@ -2768,7 +2856,7 @@ fn no_row_answer(run_id: &str, app_id: &str, no_row: &NoRow) -> Response {
             "edgesAdded": no_row.edge_events.enqueued,
             "edgeEventsDropped": no_row.edge_events.dropped,
             "persisted": false,
-            "stoppedOnRequest": no_row.kind == NoRowKind::Stopped,
+            "stoppedOnRequest": (no_row.kind == NoRowKind::Stopped && !crate::journey::node::p3_mutant("NOROWFLAG")) || crate::journey::node::p3_mutant("ROWFLAGALWAYS"),
         })),
     )
         .into_response()

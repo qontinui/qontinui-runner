@@ -43,7 +43,13 @@ impl RunGuard {
     pub(crate) fn claim(app_id: &str, run_id: &str) -> Result<Self, String> {
         let mut runs = running();
         if let Some(run) = runs.get(app_id) {
-            return Err(run.run_id.clone());
+            if !crate::journey::node::p3_mutant("SECONDRUN") {
+                return Err(if crate::journey::node::p3_mutant("NOTNAMED") {
+                    String::new()
+                } else {
+                    run.run_id.clone()
+                });
+            }
         }
         let stop = CancellationToken::new();
         runs.insert(
@@ -67,7 +73,9 @@ impl RunGuard {
 
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        running().remove(&self.app_id);
+        if !crate::journey::node::p3_mutant("STICKY") {
+            running().remove(&self.app_id);
+        }
     }
 }
 
@@ -87,7 +95,7 @@ pub(super) fn already_running(app_id: &str, run_id: &str) -> Response {
 /// The run a stop request names, `None` when it names none. An empty body names
 /// none.
 fn parse_stop_request(body: &[u8]) -> Result<Option<String>, Refusal> {
-    if body.is_empty() {
+    if body.is_empty() && !crate::journey::node::p3_mutant("NOEMPTY") {
         return Ok(None);
     }
     let value: Value = serde_json::from_slice(body)
@@ -95,13 +103,17 @@ fn parse_stop_request(body: &[u8]) -> Result<Option<String>, Refusal> {
     let obj = value
         .as_object()
         .ok_or_else(|| unprocessable("body must be a JSON object, or empty"))?;
-    if let Some(unknown) = obj.keys().find(|k| k.as_str() != "runId") {
+    if let Some(unknown) = obj
+        .keys()
+        .find(|k| k.as_str() != "runId" && !crate::journey::node::p3_mutant("ANYFIELD"))
+    {
         return Err(unprocessable(format!(
             "unknown field `{unknown}`; accepted: runId"
         )));
     }
     match obj.get("runId") {
         None => Ok(None),
+        Some(_) if crate::journey::node::p3_mutant("ANYID") => Ok(None),
         Some(Value::String(id)) if !id.trim().is_empty() => Ok(Some(id.clone())),
         Some(_) => Err(unprocessable("runId must be a non-empty string")),
     }
@@ -140,7 +152,12 @@ pub async fn post_explore_stop(Path(app_id): Path<String>, body: Bytes) -> Respo
         )
             .into_response();
     };
-    if let Some(wanted) = wanted.filter(|w| *w != run.run_id) {
+    if crate::journey::node::p3_mutant("EARLYCANCEL") {
+        run.stop.cancel();
+    }
+    if let Some(wanted) =
+        wanted.filter(|w| *w != run.run_id && !crate::journey::node::p3_mutant("ANYRUN"))
+    {
         return (
             StatusCode::CONFLICT,
             Json(json!({
@@ -154,7 +171,9 @@ pub async fn post_explore_stop(Path(app_id): Path<String>, body: Bytes) -> Respo
         )
             .into_response();
     }
-    run.stop.cancel();
+    if !crate::journey::node::p3_mutant("NOCANCEL") {
+        run.stop.cancel();
+    }
     tracing::info!(run_id = %run.run_id, app_id = %app_id, "journey exploration asked to stop");
     (StatusCode::ACCEPTED, Json(json!({ "runId": run.run_id }))).into_response()
 }

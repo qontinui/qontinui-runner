@@ -1691,9 +1691,10 @@ fn listed(list: &[(&str, &str)], method: &str, route: &str) -> bool {
 }
 
 pub(crate) fn is_credential_door(method: &str, route: &str) -> bool {
-    CREDENTIAL_DOORS
-        .iter()
-        .any(|e| door_matches(e, method, route))
+    CREDENTIAL_DOORS.iter().any(|e| {
+        door_matches(e, method, route)
+            && !(e.ends_with("/journey/explore/stop") && crate::journey::node::p3_mutant("NODOOR"))
+    })
 }
 
 fn route_allowed(class: OriginClass, method: &str, route: &str) -> bool {

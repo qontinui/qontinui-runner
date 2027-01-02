@@ -145,7 +145,11 @@ pub(super) fn graph_around(
         .nodes
         .iter()
         .map(|n| &n.key)
-        .filter(|k| before.to(k).is_some() && now.to(k).is_none())
+        .filter(|k| {
+            before.to(k).is_some()
+                && now.to(k).is_none()
+                && !crate::journey::node::p2_mutant("NOCUT")
+        })
         .cloned()
         .collect();
     (graph, cut_off)
@@ -172,7 +176,7 @@ impl<'a> Distances<'a> {
     /// steps from itself also when the graph has never seen it, in which case
     /// the search reached nothing.
     pub(super) fn to(&self, key: &str) -> Option<u32> {
-        if key == self.from {
+        if key == self.from && !crate::journey::node::p2_mutant("NOSELF") {
             return Some(0);
         }
         self.reached.steps_to(key).map(|n| n as u32)
@@ -294,9 +298,17 @@ pub(crate) fn select_next(input: &SelectInput) -> Selection {
         .as_deref()
         .filter(|k| k != start_key)
         .map(|k| Distances::from(graph, k));
-    let from_url = url_lands_on
-        .as_ref()
-        .map(|_| redirected.as_ref().unwrap_or(&from_start));
+    let from_url = url_lands_on.as_ref().map(|_| {
+        redirected
+            .as_ref()
+            .filter(|_| !crate::journey::node::p2_mutant("NOLANDING"))
+            .unwrap_or(&from_start)
+    });
+    let url_lands_on = if crate::journey::node::mutant("OLDURL") {
+        url_lands_on.as_ref().map(|_| start_key)
+    } else {
+        url_lands_on.as_ref()
+    };
     let mut skipped = NotActivated::default();
     let mut budget_left = BTreeSet::new();
     let not_unsafe = |e: &&FrontierEntry| {
@@ -347,7 +359,13 @@ pub(crate) fn select_next(input: &SelectInput) -> Selection {
     let mut routable_but_too_costly = false;
     let mut menu_items = 0;
     for entry in candidates {
-        let depth = from_start.to(&entry.node_key);
+        let depth = if crate::journey::node::p2_mutant("PERCANDIDATE") {
+            Distances::from(graph, start_key).to(&entry.node_key)
+        } else if crate::journey::node::p2_mutant("DEPTHHERE") {
+            from_here.to(&entry.node_key)
+        } else {
+            from_start.to(&entry.node_key)
+        };
         let stood_there = visited.contains(&entry.node_key);
         if entry.affordance_fingerprint.starts_with("component:") {
             if depth.is_some() || stood_there {
@@ -357,7 +375,10 @@ pub(crate) fn select_next(input: &SelectInput) -> Selection {
         }
         let menu_item_by_role = entry.affordance_role.as_deref().is_some_and(is_menu_item)
             && entry.declared_effect != Some(IrEffect::Read);
-        if menu_item_by_role || live_menu_items.contains(&entry_key(entry)) {
+        if menu_item_by_role
+            || (!crate::journey::node::mutant("NOLIVE")
+                && live_menu_items.contains(&entry_key(entry)))
+        {
             if depth.is_some() || stood_there {
                 menu_items += 1;
             }
@@ -398,7 +419,9 @@ pub(crate) fn select_next(input: &SelectInput) -> Selection {
     let choice = match chosen {
         Some((entry, depth, via_start_url)) => {
             let from = match url_lands_on {
-                Some(landing) if via_start_url => landing,
+                Some(landing) if via_start_url && !crate::journey::node::p2_mutant("PATHHERE") => {
+                    landing
+                }
                 _ => current_key,
             };
             Choice::Next {
