@@ -1427,11 +1427,7 @@ async fn supervise_one(
             let Some((tid, session)) = &live else { return };
             let session = Arc::clone(session);
             let prompt = playbook::nudge_prompt(&rec.def.journal_path);
-            // Blocking: the text may have to wait for what was typed before it.
-            let nudged = tokio::task::spawn_blocking(move || submit_nudge(&session, &prompt))
-                .await
-                .unwrap_or_else(|e| Err(NudgeError::Submit(e.to_string())));
-            match nudged {
+            match nudge(session, prompt).await {
                 Ok(()) => {
                     // The hold, if any, is over: the next one is news again.
                     if let Some(holds) = LAST_NUDGE_HOLD
@@ -3545,6 +3541,17 @@ fn submit_nudge(
         .map_err(NudgeError::Submit)
 }
 
+/// [`submit_nudge`] for async code: the text may have to wait for what was typed
+/// before it.
+async fn nudge(
+    session: Arc<crate::terminal::session::TerminalSession>,
+    prompt: String,
+) -> Result<(), NudgeError> {
+    tokio::task::spawn_blocking(move || submit_nudge(&session, &prompt))
+        .await
+        .unwrap_or_else(|e| Err(NudgeError::Submit(e.to_string())))
+}
+
 /// Review M-1 of plan
 /// `2026-10-23-wind-down-idle-check-mistakes-the-completed-turn-line-for-a-spinner`:
 /// once a completed-turn line stopped reading busy, a stopped looping agent at
@@ -3611,6 +3618,15 @@ mod nudge_gate_tests {
             Err(NudgeError::InputNotReady(_))
         ));
         assert!(buf.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_waiting_nudge_does_not_hold_up_async_code() {
+        use crate::terminal::session::tests::typing::waits_alone;
+        let screen = format!("{TURN}\u{276f} ");
+        let submit = |session| nudge(session, "next cycle".to_string());
+        let nudged = waits_alone(&screen, std::time::Duration::ZERO, submit).await;
+        assert_eq!(nudged, Ok(()));
     }
 
     #[test]

@@ -1183,6 +1183,18 @@ mod tests {
         session.set_alive_for_test(false);
     }
 
+    /// A remote pane, whose programs this computer cannot see.
+    #[tokio::test]
+    async fn a_waiting_rule_does_not_hold_up_async_code() {
+        use crate::terminal::session::tests::typing::waits_alone;
+        let submit = |session| async move {
+            let tm = Arc::new(crate::terminal::TerminalManager::new());
+            tm.insert_for_test("t", session);
+            scheduler::submit_to_ai_program(&tm, "t", "rule", "go on").await
+        };
+        assert!(waits_alone("", std::time::Duration::ZERO, submit).await);
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_rule_types_only_where_an_ai_program_runs() {

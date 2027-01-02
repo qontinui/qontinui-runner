@@ -154,29 +154,52 @@ fn a_prompt_does_not_wait_for_ever_behind_typed_text() {
     session.close_kill_only();
 }
 
-/// This runtime has one worker, so it stands still if the prompt waits there.
-#[tokio::test]
-async fn a_waiting_prompt_does_not_hold_up_async_code() {
+/// What `submit` answers, which types a prompt into a terminal that shows
+/// `screen`, at the latest after `start`. Typed text that no program reads is in
+/// front of it, and the rest of the runtime must go on meanwhile. Run it in a
+/// runtime with one worker, which stands still if the prompt waits there.
+pub(crate) async fn waits_alone<F>(
+    screen: &str,
+    start: Duration,
+    submit: impl FnOnce(Arc<TerminalSession>) -> F,
+) -> F::Output
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
     let input = Input::default();
     let session = terminal(&input);
     session
+        .grid()
+        .lock()
+        .unwrap()
+        .feed(&mut vte::Parser::new(), screen.as_bytes());
+    session
         .type_input(b"typed", PtyWriteCaller::TauriTerminalWrite)
         .expect("accepted");
-    let pasted_into = Arc::clone(&session);
-    let prompt =
-        tokio::spawn(pasted_into.submit_prompt_async("go on".to_string(), PtyWriteCaller::Test));
+    let prompt = tokio::spawn(submit(Arc::clone(&session)));
     let started = std::time::Instant::now();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(started.elapsed() < TYPED_BEFORE_PROMPT / 2);
+    tokio::time::sleep(start + Duration::from_millis(100)).await;
+    assert!(started.elapsed() < start + TYPED_BEFORE_PROMPT / 2);
     assert!(!prompt.is_finished(), "it still waits");
     input.read();
-    prompt.await.unwrap().expect("submitted");
+    let answer = prompt.await.unwrap();
     let text = input.text();
     assert!(
         text.starts_with("typed") && text.ends_with('\r'),
         "{text:?}"
     );
     session.close_kill_only();
+    answer
+}
+
+#[tokio::test]
+async fn a_waiting_prompt_does_not_hold_up_async_code() {
+    waits_alone("", Duration::ZERO, |session| {
+        session.submit_prompt_async("go on".to_string(), PtyWriteCaller::Test)
+    })
+    .await
+    .expect("submitted");
 }
 
 #[test]

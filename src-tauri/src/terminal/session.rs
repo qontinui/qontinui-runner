@@ -12983,7 +12983,7 @@ pub(crate) mod tests {
 
     // Typing into a terminal whose program does not read:
     // `terminal/session/tests/typing.rs`.
-    mod typing;
+    pub(crate) mod typing;
 
     // ---- operator-touch close signal (plan 2026-10-05-operator-touch-close-
     // path, Phase 3, D4) — through the real write / submit_prompt funnel ----

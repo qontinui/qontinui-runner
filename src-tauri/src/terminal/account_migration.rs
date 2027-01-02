@@ -2102,6 +2102,27 @@ pub(crate) async fn prompt_when_idle(
         let tm = app.try_state::<std::sync::Arc<crate::terminal::TerminalManager>>()?;
         tm.get(terminal_id)
     };
+    prompt_session_when_idle(
+        session_now,
+        IDLE_WATCH_POLL,
+        terminal_id,
+        prompt,
+        label,
+        wait,
+    )
+    .await
+}
+
+/// [`prompt_when_idle`] over an injected session (`None` = the terminal is gone)
+/// and read cadence.
+async fn prompt_session_when_idle(
+    session_now: impl Fn() -> Option<std::sync::Arc<crate::terminal::session::TerminalSession>>,
+    poll: std::time::Duration,
+    terminal_id: &str,
+    prompt: &str,
+    label: &'static str,
+    wait: IdleWait,
+) -> IdlePromptOutcome {
     let end = watch_for_idle_prompt(
         || {
             let session = session_now()?;
@@ -2110,7 +2131,7 @@ pub(crate) async fn prompt_when_idle(
                 screen: session.grid_screen(),
             })
         },
-        IDLE_WATCH_POLL,
+        poll,
         wait,
     )
     .await;
@@ -4118,6 +4139,19 @@ mod tests {
         assert_eq!(end, IdleWatchEnd::ChildExited(Some(127)));
         assert_eq!(reads.get(), 1, "one read, not the whole bound");
         assert_eq!(started.elapsed(), IDLE_WATCH_POLL);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_idle_prompt_does_not_hold_up_async_code() {
+        use crate::terminal::session::tests::typing::waits_alone;
+        let screen = format!("{}\x1b[3;3H", idle_bypass_screen().lines.join("\r\n"));
+        let poll = std::time::Duration::from_millis(10);
+        let submit = move |session: std::sync::Arc<_>| async move {
+            let now = || Some(std::sync::Arc::clone(&session));
+            prompt_session_when_idle(now, poll, "t", "go on", "test", IdleWait::NUDGE).await
+        };
+        let outcome = waits_alone(&screen, std::time::Duration::from_millis(200), submit).await;
+        assert_eq!(outcome, IdlePromptOutcome::Submitted);
     }
 
     /// The other arms of the same loop: an exit with no recorded code, a pane
