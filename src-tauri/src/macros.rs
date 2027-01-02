@@ -54,7 +54,7 @@ pub struct MacroStep {
     /// Target state IDs (one or more) - navigates to any of these
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_state_ids: Option<Vec<String>>,
-    /// Target state names (for display)
+    /// Target state names - what a navigation looks the state up by
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_state_names: Option<Vec<String>>,
 
@@ -151,6 +151,16 @@ impl MacroStep {
             monitor_index: None,
             timeout_seconds: None,
         }
+    }
+
+    /// The state a go_to_state step navigates to, as the executor looks it up:
+    /// by name. A step saved without names falls back to its first id, which is
+    /// also the name of a state that has none of its own.
+    pub fn navigation_target(&self) -> Option<&str> {
+        [&self.target_state_names, &self.target_state_ids]
+            .into_iter()
+            .find_map(|targets| targets.as_ref()?.first())
+            .map(String::as_str)
     }
 }
 
@@ -507,5 +517,24 @@ mod tests {
 
         assert_eq!(step.action_type, "go_to_state");
         assert!(step.target_state_ids.is_some());
+    }
+
+    #[test]
+    fn a_go_to_state_step_navigates_by_name_and_falls_back_to_the_id() {
+        let target = |names: &[&str]| {
+            MacroStep::go_to_state(
+                "Go".to_string(),
+                vec!["state-1".to_string()],
+                names.iter().map(|n| n.to_string()).collect(),
+            )
+            .navigation_target()
+            .map(String::from)
+        };
+        assert_eq!(target(&["Dashboard"]).as_deref(), Some("Dashboard"));
+        assert_eq!(target(&[]).as_deref(), Some("state-1"));
+        assert_eq!(
+            MacroStep::go_to_state("Go".to_string(), vec![], vec![]).navigation_target(),
+            None
+        );
     }
 }

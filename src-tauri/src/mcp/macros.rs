@@ -144,6 +144,18 @@ pub async fn get_macro_tags(
     Ok(Json(ApiResponse::success(tags)))
 }
 
+/// A step succeeded only if its action did; an answered action can have failed.
+fn step_outcome(success: bool, detail: Option<String>) -> (bool, Option<String>) {
+    if success {
+        (true, None)
+    } else {
+        (
+            false,
+            Some(detail.unwrap_or_else(|| "Action failed".to_string())),
+        )
+    }
+}
+
 /// Run a macro by ID
 pub async fn run_macro(
     State(state): State<Arc<ApiState>>,
@@ -191,8 +203,9 @@ pub async fn run_macro(
                             )
                             .await
                         {
-                            Ok(_result) => {
-                                step_success = true;
+                            Ok(result) => {
+                                (step_success, step_error) =
+                                    step_outcome(result.success, result.message);
                             }
                             Err(e) => {
                                 step_error = Some(format!("{:?}", e));
@@ -214,8 +227,9 @@ pub async fn run_macro(
                         .execute_action("TYPE", "", Some(&config), step.monitor_index)
                         .await
                     {
-                        Ok(_result) => {
-                            step_success = true;
+                        Ok(result) => {
+                            (step_success, step_error) =
+                                step_outcome(result.success, result.message);
                         }
                         Err(e) => {
                             step_error = Some(format!("{:?}", e));
@@ -234,8 +248,9 @@ pub async fn run_macro(
                         .execute_action("HOTKEY", "", Some(&config), step.monitor_index)
                         .await
                     {
-                        Ok(_result) => {
-                            step_success = true;
+                        Ok(result) => {
+                            (step_success, step_error) =
+                                step_outcome(result.success, result.message);
                         }
                         Err(e) => {
                             step_error = Some(format!("{:?}", e));
@@ -246,25 +261,20 @@ pub async fn run_macro(
                 }
             }
             "go_to_state" => {
-                if let Some(ref state_ids) = step.target_state_ids {
-                    if let Some(first_state_id) = state_ids.first() {
-                        let timeout = step.timeout_seconds;
-                        match action_service
-                            .go_to_state(first_state_id, None, step.monitor_index, timeout)
-                            .await
-                        {
-                            Ok(_result) => {
-                                step_success = true;
-                            }
-                            Err(e) => {
-                                step_error = Some(format!("{:?}", e));
-                            }
+                if let Some(target) = step.navigation_target() {
+                    match action_service
+                        .go_to_state(target, None, step.monitor_index, step.timeout_seconds)
+                        .await
+                    {
+                        Ok(result) => {
+                            (step_success, step_error) = step_outcome(result.success, result.error);
                         }
-                    } else {
-                        step_error = Some("No target state specified".to_string());
+                        Err(e) => {
+                            step_error = Some(format!("{:?}", e));
+                        }
                     }
                 } else {
-                    step_error = Some("No target state IDs specified".to_string());
+                    step_error = Some("No target state specified".to_string());
                 }
             }
             _ => {
@@ -322,4 +332,25 @@ pub fn routes() -> axum::Router<std::sync::Arc<crate::mcp::types::ApiState>> {
             get(get_macro).put(update_macro).delete(delete_macro),
         )
         .route("/macros/{id}/run", post(run_macro))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::step_outcome;
+
+    #[test]
+    fn an_answered_action_that_failed_fails_its_step() {
+        assert_eq!(
+            step_outcome(false, Some("not found".to_string())),
+            (false, Some("not found".to_string()))
+        );
+        assert_eq!(
+            step_outcome(false, None),
+            (false, Some("Action failed".to_string()))
+        );
+        assert_eq!(
+            step_outcome(true, Some("Action executed successfully".to_string())),
+            (true, None)
+        );
+    }
 }
