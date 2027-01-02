@@ -308,6 +308,30 @@ describe("cost labels outside cost-control", () => {
     expect(text).not.toContain("$0.00");
   });
 
+  it("ProgressTab shows an unpriced average as unknown, and a sub-cent one exactly", async () => {
+    const metrics = {
+      success_rate: 1,
+      avg_duration_secs: 1,
+      avg_iterations: 1,
+      avg_cost_cents: null,
+      total_runs: 1,
+      successful_runs: 1,
+      failed_runs: 0,
+      partial_runs: 0,
+    };
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    responses.get_meta_optimizer_progress = {
+      baseline: metrics,
+      current: { ...metrics, avg_cost_cents: 0.42 },
+      delta: { success_rate_delta: 0, duration_delta: 0, iterations_delta: 0, cost_delta: null },
+      snapshots: [],
+      applied_recommendations_count: 0,
+    };
+    const text = await mount(ProgressTab, {});
+    expect(text).toContain("$0.0042Baseline: unknown--");
+    expect(text).not.toContain("$0.00B");
+  });
+
   it("RecommendationsTab labels an applied recommendation's cost delta", async () => {
     responses.get_meta_optimizer_recommendations = [
       {
@@ -345,7 +369,7 @@ describe("cost labels outside cost-control", () => {
     expect(container.textContent).toContain(`Cost: +$0.2500 (${LIST_PRICE_EQUIVALENT})`);
   });
 
-  it("PromptOptimizationTab labels a prompt group's mean cost", async () => {
+  it("PromptOptimizationTab labels a prompt group's mean cost, or says it is unknown", async () => {
     responses.get_prompt_optimization_status = {
       prompt_groups: [
         {
@@ -358,6 +382,16 @@ describe("cost labels outside cost-control", () => {
           mean_cost: 0.0123,
           latest_prompt_text: "",
         },
+        {
+          phase: "agentic",
+          agent_type: "unpriced",
+          sample_count: 1,
+          mean_score: 1,
+          failure_rate: 0,
+          mean_iterations: 1,
+          mean_cost: null,
+          latest_prompt_text: "",
+        },
       ],
       active_canaries: [],
       evolution_history: [],
@@ -368,5 +402,10 @@ describe("cost labels outside cost-control", () => {
     );
     act(() => group?.click());
     expect(container.textContent).toContain(`Mean cost: $0.0123 (${LIST_PRICE_EQUIVALENT})`);
+    const unpriced = [...container.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("agentic/unpriced"),
+    );
+    act(() => unpriced?.click());
+    expect(container.textContent).toContain("Mean cost: unknown");
   });
 });

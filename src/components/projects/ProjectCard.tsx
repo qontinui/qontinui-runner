@@ -198,7 +198,9 @@ export function ProjectCard({
   );
 
   const busy = openPhase ? isOpenBusy(openPhase) : false;
-  const spend = formatWeeklySpend(snapshot?.spend7dUsd);
+  const spend = formatWeeklySpend(snapshot?.spend7dUsd, snapshot?.spend7dUnpricedCalls);
+  // The label belongs to a figure; "spend unknown" has none.
+  const spendHasFigure = snapshot?.spend7dUsd != null;
   // The raw diagnostic behind the prose: the live stderr tail while starting,
   // the captured one after a failure.
   const openDetail =
@@ -288,11 +290,15 @@ export function ProjectCard({
 
       <p className="mt-1 flex flex-wrap items-center gap-x-3 text-sm text-muted-foreground">
         <span>{worked ? `Worked on ${worked}` : "Not opened yet"}</span>
-        {/* Spend is omitted when NOT MEASURED, but shown at $0.00 — "it cost
-            nothing" is a real answer to "is this costing me money?". */}
+        {/* Spend is omitted when there were no calls or it was NOT MEASURED, but
+            shown at $0.00 — "it cost nothing" is a real answer to "is this
+            costing me money?". An unknown cost says so instead. */}
         {spend ? (
-          <span title="Agent spend over the last 7 days">
-            {spend} ({LIST_PRICE_EQUIVALENT})
+          <span
+            title={`Agent spend over the last 7 days${spendHasFigure ? ` (${LIST_PRICE_EQUIVALENT})` : ""}`}
+          >
+            {spend}
+            {spendHasFigure ? ` (${LIST_PRICE_EQUIVALENT})` : null}
           </span>
         ) : null}
         {/* An EXPLICIT route to the detail view (§5.2).

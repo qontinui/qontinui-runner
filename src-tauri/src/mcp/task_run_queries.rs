@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::error;
 
+use crate::database::types::PhaseTokenUsageRow;
 use crate::mcp::types::ApiState;
 
 // =============================================================================
@@ -1479,20 +1480,36 @@ pub async fn get_task_run_usage(
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    // Compute totals
-    let total_input: u64 = usage.iter().map(|u| u.input_tokens).sum();
-    let total_output: u64 = usage.iter().map(|u| u.output_tokens).sum();
-    let total_cost: u64 = usage.iter().map(|u| u.cost_cents).sum();
-
     Ok(Json(serde_json::json!({
         "task_run_id": id,
+        "totals": usage_totals(&usage),
         "phases": usage,
-        "totals": {
-            "input_tokens": total_input,
-            "output_tokens": total_output,
-            "cost_cents": total_cost,
-        }
     })))
+}
+
+/// The run totals of `GET /task-runs/{id}/usage`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+struct UsageTotals {
+    input_tokens: u64,
+    output_tokens: u64,
+    /// The sum over the priced calls; `None` when no call has a known cost.
+    cost_usd: Option<f64>,
+    /// Calls of unknown cost, which `cost_usd` does not include.
+    unpriced_calls: usize,
+}
+
+fn usage_totals(usage: &[PhaseTokenUsageRow]) -> UsageTotals {
+    let known: Vec<i64> = usage
+        .iter()
+        .filter_map(PhaseTokenUsageRow::known_cost_microusd)
+        .collect();
+    UsageTotals {
+        input_tokens: usage.iter().map(|u| u.input_tokens).sum(),
+        output_tokens: usage.iter().map(|u| u.output_tokens).sum(),
+        cost_usd: (!known.is_empty())
+            .then(|| crate::commands::cost_dashboard::microusd_to_usd(known.iter().sum())),
+        unpriced_calls: usage.len() - known.len(),
+    }
 }
 
 /// Get cross-service trace correlation data for a given trace ID.
@@ -1600,4 +1617,64 @@ pub async fn get_task_run_blame(
         "total_revert_patterns": total_reverts,
         "blame_reports": blame_reports,
     })))
+}
+
+#[cfg(test)]
+mod usage_totals_tests {
+    use super::{usage_totals, UsageTotals};
+    use crate::database::pg::token_usage::PhaseCost;
+    use crate::database::pg::PgDb;
+
+    /// Four calls of $0.0042 (each stored as 0 cents), one legacy row of 7
+    /// cents and one call of unknown cost, read back through the ledger query.
+    #[tokio::test]
+    async fn task_run_usage_totals_keep_fractions_of_a_cent_and_count_unpriced_calls() {
+        let pg = PgDb::new_for_test().await;
+        let conn = pg.pool().get().await.expect("PG pool");
+        conn.execute(
+            "INSERT INTO task_runs (id, task_name) VALUES ('run', 'usage totals test')",
+            &[],
+        )
+        .await
+        .expect("insert task_run fixture");
+        let record = |cost: PhaseCost| {
+            pg.create_phase_token_usage_with_cache(
+                "run", "agentic", None, None, None, None, 10, 5, cost, None, 0, 0, None, None,
+            )
+        };
+
+        record(PhaseCost::cents_only(0)).await.expect("unpriced");
+        let usage = pg.get_phase_token_usage("run").await.expect("read");
+        assert_eq!(
+            usage_totals(&usage),
+            UsageTotals {
+                input_tokens: 10,
+                output_tokens: 5,
+                cost_usd: None,
+                unpriced_calls: 1,
+            }
+        );
+
+        for _ in 0..4 {
+            record(PhaseCost::reported(0.0042)).await.expect("sub-cent");
+        }
+        record(PhaseCost::cents_only(7)).await.expect("legacy");
+        let usage = pg.get_phase_token_usage("run").await.expect("read");
+        assert_eq!(
+            usage_totals(&usage),
+            UsageTotals {
+                input_tokens: 60,
+                output_tokens: 30,
+                cost_usd: Some(0.0868),
+                unpriced_calls: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn task_run_usage_totals_over_no_calls_have_no_cost() {
+        let totals = usage_totals(&[]);
+        assert_eq!(totals.cost_usd, None);
+        assert_eq!(totals.unpriced_calls, 0);
+    }
 }

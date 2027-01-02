@@ -1,6 +1,6 @@
 --- Phase token usage CRUD operations.
 
---: PhaseTokenUsageRow(stage_index?, iteration?, model_used?, provider_used?, duration_ms?, cache_creation_tokens?, cache_read_tokens?)
+--: PhaseTokenUsageRow(stage_index?, iteration?, model_used?, provider_used?, duration_ms?, cache_creation_tokens?, cache_read_tokens?, cost_microusd?, cost_source?)
 
 --! create_phase_token_usage (stage_index?, iteration?, model_used?, provider_used?, duration_ms?, cache_creation_tokens?, cache_read_tokens?, target_app?, target_page_url?, cost_microusd?, cost_source?)
 INSERT INTO phase_token_usage
@@ -18,7 +18,8 @@ VALUES (:task_run_id, :phase, :stage_index, :iteration, :model_used, :provider_u
 --! get_phase_token_usage : PhaseTokenUsageRow
 SELECT phase, stage_index, iteration, model_used, provider_used,
        input_tokens, output_tokens, cost_cents, duration_ms,
-       cache_creation_tokens, cache_read_tokens, created_at
+       cache_creation_tokens, cache_read_tokens, created_at,
+       cost_microusd, cost_source
 FROM phase_token_usage
 WHERE task_run_id = :task_run_id
 ORDER BY created_at ASC;

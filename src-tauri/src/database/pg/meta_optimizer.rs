@@ -2,10 +2,15 @@
 //!
 //! Provides CRUD for `meta_optimizer_runs` and `meta_optimizer_snapshots` using raw SQL.
 
+use super::token_usage::ROW_COST_MICROUSD_SQL;
 use super::PgDb;
 use crate::meta_optimizer::snapshots::MetaOptimizerSnapshot;
 use crate::meta_optimizer::types::MetaOptimizerRun;
 use tracing::info;
+
+/// One prompt sample: `(task_run_id, phase, agent_type, outcome_score,
+/// outcome_status, iteration, cost_usd)`. The cost is `None` when unknown.
+pub type PromptSampleRow = (String, String, String, f64, String, i64, Option<f64>);
 
 /// The meta-optimizer bridge's read of `project.comparison_runs`.
 ///
@@ -2734,7 +2739,7 @@ impl PgDb {
                    COALESCE(AVG(lo.iterations::double precision), 0.0)
                FROM learning_outcomes lo
                JOIN task_runs tr ON lo.task_id = tr.id
-               WHERE lo.created_at > $1
+               WHERE lo.created_at > $1::text::timestamptz
                  AND (lo.iterations IS NULL OR lo.iterations > 0){}"#,
             category_filter
         );
@@ -2757,18 +2762,16 @@ impl PgDb {
 
         // Average cost per run
         let cost_sql = format!(
-            // `phase_token_usage.cost_cents` is `bigint`, so `SUM` is numeric,
-            // `COALESCE(numeric, 0)` stays numeric, `AVG(numeric)` is numeric
-            // and `COALESCE(numeric, 0.0)` is numeric too — 0.0 is a numeric
-            // constant, not a float8 one. `f64` refuses all of that, and this
-            // is a `query_one` over a bare aggregate, so it returned a row and
-            // panicked even with an empty `learning_outcomes`.
-            r#"SELECT COALESCE(AVG(run_cost), 0.0)::double precision FROM (
-                   SELECT lo.task_id, COALESCE(SUM(ptu.cost_cents), 0) as run_cost
+            // A run with no priced row sums to NULL, which `AVG` leaves out:
+            // it counts as unknown, not as free. NULL overall when no run has a
+            // known cost. `SUM` over bigint is numeric and stays so through
+            // `AVG`, which `f64` refuses, hence the cast.
+            r#"SELECT (AVG(run_microusd) / 10000.0)::double precision FROM (
+                   SELECT lo.task_id, SUM({ROW_COST_MICROUSD_SQL}) as run_microusd
                    FROM learning_outcomes lo
                    JOIN task_runs tr ON lo.task_id = tr.id
                    LEFT JOIN phase_token_usage ptu ON ptu.task_run_id = lo.task_id
-                   WHERE lo.created_at > $1{}
+                   WHERE lo.created_at > $1::text::timestamptz{}
                    GROUP BY lo.task_id
                ) sub"#,
             category_filter
@@ -2777,12 +2780,14 @@ impl PgDb {
             .query_one(&cost_sql, &[&period_start])
             .await
             .map_err(|e| crate::database::pg::pg_err("PG capture_snapshot cost", &e))?;
-        let avg_cost_cents: f64 = cost_row.get(0);
+        let avg_cost_cents: Option<f64> = cost_row
+            .try_get(0)
+            .map_err(|e| crate::database::pg::pg_err("PG capture_snapshot decode cost", &e))?;
 
         // Spec compliance average
         let sc_row = conn
             .query_one(
-                "SELECT AVG(overall_score) FROM spec_compliance_results WHERE created_at > $1",
+                "SELECT AVG(overall_score) FROM spec_compliance_results WHERE created_at > $1::text::timestamptz",
                 &[&period_start],
             )
             .await
@@ -2791,7 +2796,7 @@ impl PgDb {
 
         // Composite agentic score average
         let cas_row = conn.query_one(
-            "SELECT AVG(composite_agentic_score) FROM learning_outcomes WHERE created_at > $1 AND composite_agentic_score IS NOT NULL",
+            "SELECT AVG(composite_agentic_score) FROM learning_outcomes WHERE created_at > $1::text::timestamptz AND composite_agentic_score IS NOT NULL",
             &[&period_start],
         ).await.ok();
         let avg_composite_agentic_score: Option<f64> = cas_row.and_then(|r| r.get(0));
@@ -2824,7 +2829,7 @@ impl PgDb {
                       AVG(lo.iterations::double precision) as avg_iter
                FROM learning_outcomes lo
                JOIN task_runs tr ON lo.task_id = tr.id
-               WHERE lo.created_at > $1 AND lo.workflow_architecture IS NOT NULL
+               WHERE lo.created_at > $1::text::timestamptz AND lo.workflow_architecture IS NOT NULL
                  AND (lo.iterations IS NULL OR lo.iterations > 0){}
                GROUP BY lo.workflow_architecture"#,
             category_filter
@@ -2843,8 +2848,8 @@ impl PgDb {
                         "architecture": row.get::<_, String>(0),
                         "count": row.get::<_, i64>(1),
                         "success_rate": row.get::<_, f64>(2),
-                        "avg_duration_secs": row.get::<_, f64>(3),
-                        "avg_iterations": row.get::<_, f64>(4),
+                        "avg_duration_secs": row.get::<_, Option<f64>>(3),
+                        "avg_iterations": row.get::<_, Option<f64>>(4),
                     })
                 })
                 .collect();
@@ -2859,7 +2864,7 @@ impl PgDb {
             r#"INSERT INTO meta_optimizer_snapshots
                (id, snapshot_type, period_start, period_end, metrics_json, breakdown_json,
                 recommendation_id, runs_included, created_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)"#,
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::text::timestamptz)"#,
             &[
                 &id as &(dyn tokio_postgres::types::ToSql + Sync),
                 &snapshot_type,
@@ -3274,10 +3279,7 @@ impl PgDb {
         clippy::disallowed_methods,
         reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
     )]
-    pub async fn extract_prompt_samples(
-        &self,
-        limit: i64,
-    ) -> Result<Vec<(String, String, String, f64, String, i64, f64)>, String> {
+    pub async fn extract_prompt_samples(&self, limit: i64) -> Result<Vec<PromptSampleRow>, String> {
         let conn = self
             .pool
             .get()
@@ -3286,14 +3288,15 @@ impl PgDb {
 
         let rows = conn
             .query(
-                r#"SELECT
+                &format!(
+                    r#"SELECT
                    ptu.task_run_id,
                    ptu.phase,
                    COALESCE(tr.workflow_name, ptu.phase) AS agent_type,
                    COALESCE(lo.composite_agentic_score, 0.0) AS outcome_score,
                    COALESCE(lo.status, tr.status) AS outcome_status,
-                   COALESCE(ptu.iteration, 0) AS iteration,
-                   COALESCE(ptu.cost_cents, 0)::float8 / 100.0 AS cost_usd
+                   COALESCE(ptu.iteration, 0)::bigint AS iteration,
+                   ({ROW_COST_MICROUSD_SQL})::float8 / 1000000.0 AS cost_usd
                FROM phase_token_usage ptu
                INNER JOIN task_runs tr ON tr.id = ptu.task_run_id
                LEFT JOIN learning_outcomes lo ON lo.task_id = tr.id
@@ -3304,7 +3307,8 @@ impl PgDb {
                  AND COALESCE(tr.is_follow_up, false) = false
                  AND ptu.phase IN ('generation', 'verification', 'agentic')
                ORDER BY outcome_score ASC
-               LIMIT $1"#,
+               LIMIT $1"#
+                ),
                 &[&limit],
             )
             .await
@@ -3320,7 +3324,7 @@ impl PgDb {
                     r.get::<_, f64>(3),
                     r.get::<_, String>(4),
                     r.get::<_, i64>(5),
-                    r.get::<_, f64>(6),
+                    r.get::<_, Option<f64>>(6),
                 )
             })
             .collect())
@@ -3337,13 +3341,7 @@ impl PgDb {
         agent_type: &str,
         max_failures: i64,
         max_successes: i64,
-    ) -> Result<
-        (
-            Vec<(String, String, String, f64, String, i64, f64)>,
-            Vec<(String, String, String, f64, String, i64, f64)>,
-        ),
-        String,
-    > {
+    ) -> Result<(Vec<PromptSampleRow>, Vec<PromptSampleRow>), String> {
         let conn = self
             .pool
             .get()
@@ -3364,8 +3362,8 @@ impl PgDb {
                    COALESCE(tr.workflow_name, ptu.phase),
                    COALESCE(lo.composite_agentic_score, 0.0),
                    COALESCE(lo.status, tr.status),
-                   COALESCE(ptu.iteration, 0),
-                   COALESCE(ptu.cost_cents, 0)::float8 / 100.0
+                   COALESCE(ptu.iteration, 0)::bigint,
+                   ({ROW_COST_MICROUSD_SQL})::float8 / 1000000.0
                FROM phase_token_usage ptu
                INNER JOIN task_runs tr ON tr.id = ptu.task_run_id
                LEFT JOIN learning_outcomes lo ON lo.task_id = tr.id
@@ -3380,44 +3378,43 @@ impl PgDb {
             agent_filter
         );
 
-        let failures: Vec<(String, String, String, f64, String, i64, f64)> =
-            if agent_type.is_empty() {
-                let rows = conn
-                    .query(&fail_sql, &[&phase, &max_failures])
-                    .await
-                    .map_err(|e| crate::database::pg::pg_err("PG failures query", &e))?;
-                rows.iter()
-                    .map(|r| {
-                        (
-                            r.get(0),
-                            r.get(1),
-                            r.get(2),
-                            r.get(3),
-                            r.get(4),
-                            r.get(5),
-                            r.get(6),
-                        )
-                    })
-                    .collect()
-            } else {
-                let rows = conn
-                    .query(&fail_sql, &[&phase, &max_failures, &agent_type])
-                    .await
-                    .map_err(|e| crate::database::pg::pg_err("PG failures query", &e))?;
-                rows.iter()
-                    .map(|r| {
-                        (
-                            r.get(0),
-                            r.get(1),
-                            r.get(2),
-                            r.get(3),
-                            r.get(4),
-                            r.get(5),
-                            r.get(6),
-                        )
-                    })
-                    .collect()
-            };
+        let failures: Vec<PromptSampleRow> = if agent_type.is_empty() {
+            let rows = conn
+                .query(&fail_sql, &[&phase, &max_failures])
+                .await
+                .map_err(|e| crate::database::pg::pg_err("PG failures query", &e))?;
+            rows.iter()
+                .map(|r| {
+                    (
+                        r.get(0),
+                        r.get(1),
+                        r.get(2),
+                        r.get(3),
+                        r.get(4),
+                        r.get(5),
+                        r.get(6),
+                    )
+                })
+                .collect()
+        } else {
+            let rows = conn
+                .query(&fail_sql, &[&phase, &max_failures, &agent_type])
+                .await
+                .map_err(|e| crate::database::pg::pg_err("PG failures query", &e))?;
+            rows.iter()
+                .map(|r| {
+                    (
+                        r.get(0),
+                        r.get(1),
+                        r.get(2),
+                        r.get(3),
+                        r.get(4),
+                        r.get(5),
+                        r.get(6),
+                    )
+                })
+                .collect()
+        };
 
         // Successes (score > 0.8)
         let success_sql = format!(
@@ -3427,8 +3424,8 @@ impl PgDb {
                    COALESCE(tr.workflow_name, ptu.phase),
                    COALESCE(lo.composite_agentic_score, 0.0),
                    COALESCE(lo.status, tr.status),
-                   COALESCE(ptu.iteration, 0),
-                   COALESCE(ptu.cost_cents, 0)::float8 / 100.0
+                   COALESCE(ptu.iteration, 0)::bigint,
+                   ({ROW_COST_MICROUSD_SQL})::float8 / 1000000.0
                FROM phase_token_usage ptu
                INNER JOIN task_runs tr ON tr.id = ptu.task_run_id
                LEFT JOIN learning_outcomes lo ON lo.task_id = tr.id
@@ -3443,44 +3440,43 @@ impl PgDb {
             agent_filter
         );
 
-        let successes: Vec<(String, String, String, f64, String, i64, f64)> =
-            if agent_type.is_empty() {
-                let rows = conn
-                    .query(&success_sql, &[&phase, &max_successes])
-                    .await
-                    .map_err(|e| crate::database::pg::pg_err("PG successes query", &e))?;
-                rows.iter()
-                    .map(|r| {
-                        (
-                            r.get(0),
-                            r.get(1),
-                            r.get(2),
-                            r.get(3),
-                            r.get(4),
-                            r.get(5),
-                            r.get(6),
-                        )
-                    })
-                    .collect()
-            } else {
-                let rows = conn
-                    .query(&success_sql, &[&phase, &max_successes, &agent_type])
-                    .await
-                    .map_err(|e| crate::database::pg::pg_err("PG successes query", &e))?;
-                rows.iter()
-                    .map(|r| {
-                        (
-                            r.get(0),
-                            r.get(1),
-                            r.get(2),
-                            r.get(3),
-                            r.get(4),
-                            r.get(5),
-                            r.get(6),
-                        )
-                    })
-                    .collect()
-            };
+        let successes: Vec<PromptSampleRow> = if agent_type.is_empty() {
+            let rows = conn
+                .query(&success_sql, &[&phase, &max_successes])
+                .await
+                .map_err(|e| crate::database::pg::pg_err("PG successes query", &e))?;
+            rows.iter()
+                .map(|r| {
+                    (
+                        r.get(0),
+                        r.get(1),
+                        r.get(2),
+                        r.get(3),
+                        r.get(4),
+                        r.get(5),
+                        r.get(6),
+                    )
+                })
+                .collect()
+        } else {
+            let rows = conn
+                .query(&success_sql, &[&phase, &max_successes, &agent_type])
+                .await
+                .map_err(|e| crate::database::pg::pg_err("PG successes query", &e))?;
+            rows.iter()
+                .map(|r| {
+                    (
+                        r.get(0),
+                        r.get(1),
+                        r.get(2),
+                        r.get(3),
+                        r.get(4),
+                        r.get(5),
+                        r.get(6),
+                    )
+                })
+                .collect()
+        };
 
         Ok((failures, successes))
     }
@@ -4721,7 +4717,7 @@ impl PgDb {
 
 #[cfg(test)]
 mod tests {
-    use super::BRIDGE_COMPARISON_SELECT;
+    use super::{PgDb, BRIDGE_COMPARISON_SELECT};
     use crate::database::pg::schema_oracle::{aliased_identifiers, declared_columns};
 
     /// The five columns the bridge referenced for months and `project.comparison_runs`
@@ -4781,5 +4777,134 @@ mod tests {
                 phantom
             );
         }
+    }
+
+    /// Per-run cost of the sample: four calls of $0.0042 (each stored as 0
+    /// cents), one legacy row of 7 cents and one call of unknown cost.
+    async fn seed_costs(pg: &PgDb) {
+        use crate::database::pg::token_usage::PhaseCost;
+
+        let conn = pg.pool().get().await.expect("PG pool");
+        for run in ["mixed", "unpriced"] {
+            conn.execute(
+                "INSERT INTO task_runs (id, task_name, status) VALUES ($1, 't', 'complete')",
+                &[&run],
+            )
+            .await
+            .expect("insert task_run");
+            conn.execute(
+                "INSERT INTO learning_outcomes \
+                     (id, task_id, status, workflow_architecture, composite_agentic_score) \
+                 VALUES ($1, $1, 'success', 'dag', 0.1)",
+                &[&run],
+            )
+            .await
+            .expect("insert learning_outcome");
+        }
+        let record = |run: &'static str, cost: PhaseCost| {
+            pg.create_phase_token_usage_with_cache(
+                run,
+                "agentic",
+                None,
+                Some(2),
+                None,
+                None,
+                10,
+                5,
+                cost,
+                None,
+                0,
+                0,
+                None,
+                None,
+            )
+        };
+        for _ in 0..4 {
+            record("mixed", PhaseCost::reported(0.0042))
+                .await
+                .expect("sub-cent");
+        }
+        record("mixed", PhaseCost::cents_only(7))
+            .await
+            .expect("legacy");
+        for run in ["mixed", "unpriced"] {
+            record(run, PhaseCost::cents_only(0))
+                .await
+                .expect("unpriced");
+        }
+    }
+
+    /// The first assertion is that the capture runs at all: its time bounds
+    /// were bound as text against timestamptz columns, which tokio-postgres
+    /// refuses. The run of unknown cost is left out of the average; it used to
+    /// count as a free run.
+    #[tokio::test]
+    async fn meta_optimizer_snapshot_cost_averages_runs_of_known_cost() {
+        let pg = PgDb::new_for_test().await;
+        let metrics = |json: &str| -> crate::meta_optimizer::snapshots::SnapshotMetrics {
+            serde_json::from_str(json).expect("metrics json")
+        };
+
+        let empty = pg
+            .pg_capture_snapshot("periodic", None, 7, "")
+            .await
+            .expect("capture over no runs");
+        assert_eq!(metrics(&empty.metrics_json).avg_cost_cents, None);
+
+        seed_costs(&pg).await;
+        let captured = pg
+            .pg_capture_snapshot("periodic", None, 7, "")
+            .await
+            .expect("capture");
+        let captured = metrics(&captured.metrics_json);
+        assert_eq!(captured.total_runs, 2);
+        let avg = captured.avg_cost_cents.expect("one run of known cost");
+        assert!((avg - 8.68).abs() < 1e-9, "{avg}");
+    }
+
+    #[tokio::test]
+    async fn meta_optimizer_prompt_samples_carry_the_exact_cost_or_none() {
+        let pg = PgDb::new_for_test().await;
+        seed_costs(&pg).await;
+        let costs = |rows: Vec<super::PromptSampleRow>| {
+            assert!(rows.iter().all(|r| r.5 == 2), "iteration decodes");
+            let mut costs: Vec<Option<f64>> = rows.into_iter().map(|r| r.6).collect();
+            costs.sort_by(|a, b| a.partial_cmp(b).expect("no NaN"));
+            costs
+        };
+        let expected = vec![
+            None,
+            None,
+            Some(0.0042),
+            Some(0.0042),
+            Some(0.0042),
+            Some(0.0042),
+            Some(0.07),
+        ];
+
+        let samples = pg.extract_prompt_samples(50).await.expect("samples");
+        assert_eq!(costs(samples), expected);
+
+        let (failures, successes) = pg
+            .collect_evidence_samples("agentic", "", 50, 50)
+            .await
+            .expect("evidence");
+        assert_eq!(costs(failures), expected);
+        assert!(successes.is_empty());
+
+        // The same rows through the success arm.
+        let conn = pg.pool().get().await.expect("PG pool");
+        conn.execute(
+            "UPDATE learning_outcomes SET composite_agentic_score = 0.9",
+            &[],
+        )
+        .await
+        .expect("raise scores");
+        let (failures, successes) = pg
+            .collect_evidence_samples("agentic", "agentic", 50, 50)
+            .await
+            .expect("evidence");
+        assert!(failures.is_empty());
+        assert_eq!(costs(successes), expected);
     }
 }

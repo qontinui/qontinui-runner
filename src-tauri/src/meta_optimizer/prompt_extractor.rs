@@ -9,6 +9,7 @@ use std::sync::Arc;
 use tokio::runtime::Handle;
 use tracing::debug;
 
+use crate::database::pg::meta_optimizer::PromptSampleRow;
 use crate::database::pg::PgDb;
 
 /// A single prompt sample from a completed run.
@@ -21,7 +22,8 @@ pub struct PromptSample {
     pub outcome_score: f64,
     pub outcome_status: String,
     pub iteration: u32,
-    pub cost_usd: f64,
+    /// `None` when the call's cost is unknown.
+    pub cost_usd: Option<f64>,
 }
 
 /// Aggregated metrics for a group of prompts sharing the same (phase, agent_type).
@@ -33,7 +35,8 @@ pub struct PromptGroupMetrics {
     pub mean_score: f64,
     pub failure_rate: f64,
     pub mean_iterations: f64,
-    pub mean_cost: f64,
+    /// Averaged over the samples of known cost; `None` when there are none.
+    pub mean_cost: Option<f64>,
     /// Representative prompt text (from the most recent run).
     pub latest_prompt_text: String,
 }
@@ -130,7 +133,7 @@ fn compute_group_metrics_inner(
                 })
                 .count();
             let sum_iterations: f64 = group_samples.iter().map(|s| s.iteration as f64).sum();
-            let sum_cost: f64 = group_samples.iter().map(|s| s.cost_usd).sum();
+            let costs: Vec<f64> = group_samples.iter().filter_map(|s| s.cost_usd).collect();
 
             // Try to get the active prompt variant text from PG,
             // falling back to the hardcoded default for the agent type.
@@ -164,11 +167,8 @@ fn compute_group_metrics_inner(
                 } else {
                     0.0
                 },
-                mean_cost: if count > 0 {
-                    sum_cost / count as f64
-                } else {
-                    0.0
-                },
+                mean_cost: (!costs.is_empty())
+                    .then(|| costs.iter().sum::<f64>() / costs.len() as f64),
                 latest_prompt_text: latest_prompt,
             }
         })
@@ -285,7 +285,7 @@ pub fn collect_evidence_samples_pg(
         ))
     })?;
 
-    let to_sample = |t: (String, String, String, f64, String, i64, f64)| -> PromptSample {
+    let to_sample = |t: PromptSampleRow| -> PromptSample {
         PromptSample {
             task_run_id: t.0,
             phase: t.1,
@@ -354,7 +354,7 @@ mod tests {
                 outcome_score: 0.3,
                 outcome_status: "failed".to_string(),
                 iteration: 2,
-                cost_usd: 0.05,
+                cost_usd: Some(0.05),
             },
             PromptSample {
                 task_run_id: "run-2".to_string(),
@@ -364,7 +364,7 @@ mod tests {
                 outcome_score: 0.9,
                 outcome_status: "complete".to_string(),
                 iteration: 1,
-                cost_usd: 0.03,
+                cost_usd: Some(0.03),
             },
         ];
 
@@ -389,7 +389,7 @@ mod tests {
                 outcome_score: 0.9,
                 outcome_status: "complete".to_string(),
                 iteration: 1,
-                cost_usd: 0.01,
+                cost_usd: Some(0.01),
             },
             PromptSample {
                 task_run_id: "run-2".to_string(),
@@ -399,7 +399,7 @@ mod tests {
                 outcome_score: 0.1,
                 outcome_status: "failed".to_string(),
                 iteration: 5,
-                cost_usd: 0.10,
+                cost_usd: Some(0.10),
             },
         ];
 
@@ -421,7 +421,7 @@ mod tests {
                 outcome_score: 0.5,
                 outcome_status: "complete".to_string(),
                 iteration: 1,
-                cost_usd: 0.01,
+                cost_usd: Some(0.01),
             },
             PromptSample {
                 task_run_id: "r2".to_string(),
@@ -431,7 +431,7 @@ mod tests {
                 outcome_score: 0.7,
                 outcome_status: "complete".to_string(),
                 iteration: 2,
-                cost_usd: 0.02,
+                cost_usd: Some(0.02),
             },
             PromptSample {
                 task_run_id: "r3".to_string(),
@@ -441,7 +441,7 @@ mod tests {
                 outcome_score: 0.2,
                 outcome_status: "failed".to_string(),
                 iteration: 3,
-                cost_usd: 0.05,
+                cost_usd: Some(0.05),
             },
         ];
 
@@ -450,5 +450,33 @@ mod tests {
         // Group b (score 0.2) should come before group a (score 0.6)
         assert_eq!(metrics[0].agent_type, "b");
         assert_eq!(metrics[1].agent_type, "a");
+    }
+
+    #[test]
+    fn meta_optimizer_mean_cost_leaves_out_samples_of_unknown_cost() {
+        let sample = |agent_type: &str, cost_usd: Option<f64>| PromptSample {
+            task_run_id: "r".to_string(),
+            phase: "agentic".to_string(),
+            agent_type: agent_type.to_string(),
+            prompt_text: String::new(),
+            outcome_score: 0.5,
+            outcome_status: "complete".to_string(),
+            iteration: 1,
+            cost_usd,
+        };
+        let metrics = compute_group_metrics(&[
+            sample("partly", Some(0.0042)),
+            sample("partly", None),
+            sample("unknown", None),
+        ]);
+        let mean = |agent: &str| {
+            metrics
+                .iter()
+                .find(|m| m.agent_type == agent)
+                .expect("group")
+                .mean_cost
+        };
+        assert_eq!(mean("partly"), Some(0.0042));
+        assert_eq!(mean("unknown"), None);
     }
 }

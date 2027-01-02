@@ -30,7 +30,8 @@ pub struct SnapshotMetrics {
     pub success_rate: f64,
     pub avg_duration_secs: f64,
     pub avg_iterations: f64,
-    pub avg_cost_cents: f64,
+    /// Averaged over the runs of known cost; `None` when no run has one.
+    pub avg_cost_cents: Option<f64>,
     pub total_runs: i64,
     pub successful_runs: i64,
     pub failed_runs: i64,
@@ -56,7 +57,13 @@ pub struct MetricsDelta {
     pub success_rate_delta: f64,
     pub duration_delta: f64,
     pub iterations_delta: f64,
-    pub cost_delta: f64,
+    /// `None` when the average cost of either side is unknown.
+    pub cost_delta: Option<f64>,
+}
+
+/// `after - before` in average cents per run, when both are known.
+fn cost_delta_cents(before: &SnapshotMetrics, after: &SnapshotMetrics) -> Option<f64> {
+    Some(after.avg_cost_cents? - before.avg_cost_cents?)
 }
 
 // ── Recommendation outcome evaluation ──────────────────────────────────
@@ -188,7 +195,7 @@ pub fn evaluate_recommendation_outcome(
                     metrics_after: None,
                     success_rate_delta: Some(sr_delta),
                     duration_delta_ms: Some((p.avg_duration_secs - b.avg_duration_secs) * 1000.0),
-                    cost_delta_usd: Some((p.avg_cost_cents - b.avg_cost_cents) / 100.0),
+                    cost_delta_usd: cost_delta_cents(&b, &p).map(|cents| cents / 100.0),
                     spec_compliance_delta: sc_delta,
                     p_value,
                     confidence_interval,
@@ -520,7 +527,7 @@ pub fn get_progress_summary(
             success_rate_delta: c.success_rate - b.success_rate,
             duration_delta: c.avg_duration_secs - b.avg_duration_secs,
             iterations_delta: c.avg_iterations - b.avg_iterations,
-            cost_delta: c.avg_cost_cents - b.avg_cost_cents,
+            cost_delta: cost_delta_cents(b, c),
         }),
         _ => None,
     };
@@ -569,7 +576,7 @@ pub async fn get_progress_summary_async(
             success_rate_delta: c.success_rate - b.success_rate,
             duration_delta: c.avg_duration_secs - b.avg_duration_secs,
             iterations_delta: c.avg_iterations - b.avg_iterations,
-            cost_delta: c.avg_cost_cents - b.avg_cost_cents,
+            cost_delta: cost_delta_cents(b, c),
         }),
         _ => None,
     };
@@ -622,4 +629,33 @@ pub fn evaluate_recommendation_outcome_with_pg(
     recommendation_id: &str,
 ) -> Result<RecommendationOutcome, String> {
     evaluate_recommendation_outcome(pg_db, recommendation_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cost_delta_cents, SnapshotMetrics};
+
+    fn metrics(avg_cost_cents: Option<f64>) -> SnapshotMetrics {
+        SnapshotMetrics {
+            success_rate: 1.0,
+            avg_duration_secs: 1.0,
+            avg_iterations: 1.0,
+            avg_cost_cents,
+            total_runs: 1,
+            successful_runs: 1,
+            failed_runs: 0,
+            partial_runs: 0,
+            avg_spec_compliance: None,
+            avg_composite_agentic_score: None,
+        }
+    }
+
+    #[test]
+    fn meta_optimizer_cost_delta_needs_both_costs() {
+        let known = metrics(Some(1.5));
+        let unknown = metrics(None);
+        assert_eq!(cost_delta_cents(&metrics(Some(1.0)), &known), Some(0.5));
+        assert_eq!(cost_delta_cents(&unknown, &known), None);
+        assert_eq!(cost_delta_cents(&known, &unknown), None);
+    }
 }

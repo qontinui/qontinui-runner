@@ -8,6 +8,7 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import * as Diff from "diff";
+import { UNKNOWN_COST } from "@/lib/cost-format";
 import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 interface PromptGroupMetrics {
@@ -17,7 +18,8 @@ interface PromptGroupMetrics {
   mean_score: number;
   failure_rate: number;
   mean_iterations: number;
-  mean_cost: number;
+  /** Averaged over the samples of known cost; `null` when there are none. */
+  mean_cost: number | null;
   latest_prompt_text: string;
 }
 
@@ -197,8 +199,10 @@ export function PromptOptimizationTab() {
                   {isExpanded && (
                     <div className="ml-4 mt-1 p-3 bg-zinc-900 rounded text-xs space-y-1">
                       <div className="text-zinc-400">
-                        Mean iterations: {g.mean_iterations.toFixed(1)} | Mean cost: $
-                        {g.mean_cost.toFixed(4)} ({LIST_PRICE_EQUIVALENT})
+                        Mean iterations: {g.mean_iterations.toFixed(1)} | Mean cost:{" "}
+                        {g.mean_cost === null
+                          ? UNKNOWN_COST
+                          : `$${g.mean_cost.toFixed(4)} (${LIST_PRICE_EQUIVALENT})`}
                       </div>
                       {g.latest_prompt_text && (
                         <div className="mt-2">

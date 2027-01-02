@@ -106,11 +106,11 @@ const experimentSummary: ExperimentResultsSummary = {
   result_count: 1,
 };
 
-const projectCard = (spend7dUsd: number | undefined) => (
+const projectCard = (spend7dUsd: number | undefined, spend7dUnpricedCalls?: number) => (
   <ProjectCard
     project={{ id: "p", name: "P" } as Parameters<typeof ProjectCard>[0]["project"]}
     snapshot={
-      { processes: [], questions: [], spend7dUsd } as unknown as Parameters<
+      { processes: [], questions: [], spend7dUsd, spend7dUnpricedCalls } as unknown as Parameters<
         typeof ProjectCard
       >[0]["snapshot"]
     }
@@ -203,7 +203,8 @@ const surfaces: [string, ReactElement, number, string | null][] = [
     1,
     "$1.2500",
   ],
-  ["ProjectCard", projectCard(1.25), 1, "$1.25"],
+  // Once beside the figure, once in its tooltip.
+  ["ProjectCard", projectCard(1.25), 2, "$1.25"],
 ];
 
 beforeEach(() => trendRows.mockReturnValue([{ ...cost, date: "2026-01-01" }]));
@@ -217,6 +218,21 @@ describe("AI cost surfaces are labelled", () => {
 
   it("ProjectCard shows neither figure nor label when spend was not measured", () => {
     const html = renderToStaticMarkup(projectCard(undefined));
+    expect(html).not.toContain("$");
+    expect(html).not.toContain(LIST_PRICE_EQUIVALENT);
+  });
+});
+
+describe("ProjectCard weekly spend", () => {
+  it("names the calls a figure leaves out", () => {
+    expect(renderToStaticMarkup(projectCard(1.23, 2))).toContain(
+      "$1.23 this week, 2 calls of unknown cost",
+    );
+  });
+
+  it("is unknown, not zero, when no call has a known cost", () => {
+    const html = renderToStaticMarkup(projectCard(undefined, 2));
+    expect(html).toContain("spend unknown this week");
     expect(html).not.toContain("$");
     expect(html).not.toContain(LIST_PRICE_EQUIVALENT);
   });

@@ -109,9 +109,16 @@ export interface ProjectSnapshot {
   questions: PendingQuestion[];
   health: HealthLite;
   /**
-   * Rolling 7-day spend in USD. `undefined` means "not measured" — distinct
-   * from `0`, which means "measured, and it was free".
+   * Rolling 7-day spend in USD, over the calls of known cost. `undefined` means
+   * there is no such figure: no calls, none of known cost
+   * (`spend7dUnpricedCalls` says how many), or not measured. Distinct from `0`,
+   * which means "measured, and it was free".
    */
   spend7dUsd?: number;
+  /**
+   * Calls of unknown cost in the same window, which `spend7dUsd` does not
+   * include. `undefined` means "not measured".
+   */
+  spend7dUnpricedCalls?: number;
   lastActivityMs?: number;
 }

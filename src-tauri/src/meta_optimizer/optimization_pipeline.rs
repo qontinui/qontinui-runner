@@ -589,14 +589,16 @@ impl OptimizationPipeline {
     )]
     async fn gather_failure_evidence(&self, target: &PromptGroupMetrics) -> String {
         let mut evidence = format!(
-            "Agent: {} | Phase: {} | Failure rate: {:.1}% | Samples: {} | Mean score: {:.2} | Mean iterations: {:.1} | Mean cost: ${:.4}",
+            "Agent: {} | Phase: {} | Failure rate: {:.1}% | Samples: {} | Mean score: {:.2} | Mean iterations: {:.1} | Mean cost: {}",
             target.agent_type,
             target.phase,
             target.failure_rate * 100.0,
             target.sample_count,
             target.mean_score,
             target.mean_iterations,
-            target.mean_cost,
+            target
+                .mean_cost
+                .map_or_else(|| "unknown".to_string(), |usd| format!("${usd:.4}")),
         );
 
         // Fetch recent span events grouped by execution and extract low-reward examples

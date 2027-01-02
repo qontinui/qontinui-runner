@@ -3,6 +3,16 @@
 use super::PgDb;
 use crate::database::types::PhaseTokenUsageRow;
 
+/// SQL for the cost of one `phase_token_usage` row in micro-USD, NULL when the
+/// row is unpriced: no `cost_microusd`, no `cost_source`, no positive
+/// `cost_cents`. The raw-SQL twin of `PhaseTokenUsageRow::known_cost_microusd`.
+///
+/// `SUM` over it is therefore NULL exactly when no row is priced, and
+/// `COUNT(*) - COUNT(..)` counts the unpriced rows. The columns are
+/// unqualified: no other table in the schema these readers join has them.
+pub const ROW_COST_MICROUSD_SQL: &str = "COALESCE(cost_microusd, \
+     CASE WHEN cost_source IS NOT NULL OR cost_cents > 0 THEN cost_cents * 10000 END)";
+
 /// One phase's already-billed spend for a single execution.
 ///
 /// The row shape of [`PgDb::get_execution_phase_spend`], which is the durable
@@ -247,6 +257,8 @@ impl PgDb {
                 cache_creation_tokens: r.cache_creation_tokens.map(|v| v as u64),
                 cache_read_tokens: r.cache_read_tokens.map(|v| v as u64),
                 created_at: r.created_at.to_rfc3339(),
+                cost_microusd: r.cost_microusd,
+                cost_source: r.cost_source,
             })
             .collect())
     }

@@ -528,7 +528,7 @@ pub async fn project_snapshot(
     terminal_manager: tauri::State<'_, std::sync::Arc<crate::terminal::TerminalManager>>,
     state: tauri::State<'_, std::sync::Arc<crate::commands::AppState>>,
     id: String,
-) -> Result<qontinui_types::projects::ProjectSnapshot, String> {
+) -> Result<crate::projects::snapshot::ProjectSnapshotView, String> {
     let projects = load_projects_backfilled();
     let terminals = terminal_manager.list();
     let statuses = crate::process_capture::commands::get_managed_processes(state)

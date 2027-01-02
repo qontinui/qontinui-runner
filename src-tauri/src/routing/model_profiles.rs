@@ -22,12 +22,15 @@ pub struct ModelProfile {
     pub mean_iterations: f64,
     /// Average duration per run (ms).
     pub mean_duration_ms: f64,
-    /// Average cost per run (USD).
-    pub avg_cost_per_run_usd: f64,
-    /// Cost per successful run (total_cost / successful_runs). Inf if no successes.
-    pub cost_per_success_usd: f64,
-    /// Cost efficiency score: pass_rate / avg_cost (higher = better bang for buck).
-    pub cost_efficiency_score: f64,
+    /// Average cost per run (USD), over the runs of known cost. `None` when no
+    /// run has one.
+    pub avg_cost_per_run_usd: Option<f64>,
+    /// Cost per successful run (total_cost / successful_runs). `None` when the
+    /// cost is unknown or nothing succeeded.
+    pub cost_per_success_usd: Option<f64>,
+    /// Cost efficiency score: pass_rate / avg_cost (higher = better bang for
+    /// buck). `None` when the cost is unknown.
+    pub cost_efficiency_score: Option<f64>,
     /// Number of runs analyzed.
     pub trial_count: u32,
     /// When this profile was last computed.
@@ -54,8 +57,10 @@ pub struct ModelRecommendation {
     pub model_id: String,
     pub reason: String,
     pub pass_rate: f64,
-    pub cost_efficiency_score: f64,
-    pub avg_cost_per_run_usd: f64,
+    /// `None` when the model's cost is unknown.
+    pub cost_efficiency_score: Option<f64>,
+    /// `None` when the model's cost is unknown.
+    pub avg_cost_per_run_usd: Option<f64>,
 }
 
 // =============================================================================
@@ -85,30 +90,16 @@ pub async fn build_model_profile(
     }
 
     let pass_rate = success_count as f64 / run_count as f64;
-    let cost_per_success = if success_count > 0 {
-        (avg_cost * run_count as f64) / success_count as f64
-    } else {
-        f64::INFINITY
-    };
+    let cost_per_success = avg_cost
+        .filter(|_| success_count > 0)
+        .map(|cost| (cost * run_count as f64) / success_count as f64);
     // Populate cache metrics from phase_token_usage cache columns.
     let (avg_cache_hit_rate, avg_cache_savings_usd) = pg
         .get_model_cache_stats(model_id, &period_start)
         .await
         .unwrap_or((0.0, 0.0));
 
-    // Cost efficiency factors in cache reuse: models that achieve high cache hit
-    // rates get a boost because effective cost is lower than nominal cost.
-    // cost_efficiency = pass_rate / (avg_cost * (1.0 - avg_cache_hit_rate * 0.5))
-    let cost_efficiency = if avg_cost > 0.0 {
-        let effective_cost = avg_cost * (1.0 - avg_cache_hit_rate * 0.5);
-        if effective_cost > 0.0 {
-            pass_rate / effective_cost
-        } else {
-            pass_rate / avg_cost
-        }
-    } else {
-        0.0
-    };
+    let cost_efficiency = avg_cost.map(|cost| cost_efficiency(pass_rate, cost, avg_cache_hit_rate));
 
     Ok(Some(ModelProfile {
         model_id: model_id.to_string(),
@@ -126,6 +117,28 @@ pub async fn build_model_profile(
     }))
 }
 
+/// Pass rate per dollar, or 0 for a model that is free.
+///
+/// Factors in cache reuse: models that achieve high cache hit rates get a boost
+/// because effective cost is lower than nominal cost.
+fn cost_efficiency(pass_rate: f64, avg_cost: f64, avg_cache_hit_rate: f64) -> f64 {
+    if avg_cost <= 0.0 {
+        return 0.0;
+    }
+    let effective_cost = avg_cost * (1.0 - avg_cache_hit_rate * 0.5);
+    if effective_cost > 0.0 {
+        pass_rate / effective_cost
+    } else {
+        pass_rate / avg_cost
+    }
+}
+
+/// Most cost-efficient first. `None` orders below every score, so a model of
+/// unknown cost comes last.
+fn by_efficiency(a: Option<f64>, b: Option<f64>) -> std::cmp::Ordering {
+    b.partial_cmp(&a).unwrap_or(std::cmp::Ordering::Equal)
+}
+
 /// Build profiles for all models seen in the last N days.
 pub async fn build_all_profiles(pg: &PgDb, days: i64) -> Result<Vec<ModelProfile>, String> {
     let period_start = (chrono::Utc::now() - chrono::Duration::days(days)).to_rfc3339();
@@ -140,11 +153,7 @@ pub async fn build_all_profiles(pg: &PgDb, days: i64) -> Result<Vec<ModelProfile
     }
 
     // Sort by cost efficiency (best first)
-    profiles.sort_by(|a, b| {
-        b.cost_efficiency_score
-            .partial_cmp(&a.cost_efficiency_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    profiles.sort_by(|a, b| by_efficiency(a.cost_efficiency_score, b.cost_efficiency_score));
 
     Ok(profiles)
 }
@@ -155,30 +164,36 @@ pub async fn get_model_recommendation(
     budget_constraint_usd: Option<f64>,
 ) -> Result<Vec<ModelRecommendation>, String> {
     let profiles = build_all_profiles(pg, 30).await?;
+    Ok(recommend(profiles, budget_constraint_usd))
+}
 
+/// A model of unknown cost is not known to fit a budget, so it is left out when
+/// one is given; without a budget it stays and sorts last.
+fn recommend(
+    profiles: Vec<ModelProfile>,
+    budget_constraint_usd: Option<f64>,
+) -> Vec<ModelRecommendation> {
     let mut recommendations: Vec<ModelRecommendation> = profiles
         .into_iter()
         .filter(|p| p.trial_count >= 3) // Need at least 3 runs for a recommendation
-        .filter(|p| {
-            budget_constraint_usd
-                .map(|b| p.avg_cost_per_run_usd <= b)
-                .unwrap_or(true)
+        .filter(|p| match budget_constraint_usd {
+            Some(budget) => p.avg_cost_per_run_usd.is_some_and(|cost| cost <= budget),
+            None => true,
         })
         .map(|p| {
-            let reason = if p.cost_efficiency_score > 0.0 {
-                format!(
-                    "{:.0}% pass rate at ${:.3}/run ({} runs). Cost efficiency: {:.1}",
+            let reason = match (p.avg_cost_per_run_usd, p.cost_efficiency_score) {
+                (Some(cost), Some(efficiency)) => format!(
+                    "{:.0}% pass rate at ${:.4}/run ({} runs). Cost efficiency: {:.1}",
                     p.pass_rate * 100.0,
-                    p.avg_cost_per_run_usd,
+                    cost,
                     p.trial_count,
-                    p.cost_efficiency_score
-                )
-            } else {
-                format!(
-                    "{:.0}% pass rate ({} runs), no cost data",
+                    efficiency
+                ),
+                _ => format!(
+                    "{:.0}% pass rate ({} runs), cost unknown",
                     p.pass_rate * 100.0,
                     p.trial_count
-                )
+                ),
             };
 
             ModelRecommendation {
@@ -191,14 +206,8 @@ pub async fn get_model_recommendation(
         })
         .collect();
 
-    // Sort by cost efficiency
-    recommendations.sort_by(|a, b| {
-        b.cost_efficiency_score
-            .partial_cmp(&a.cost_efficiency_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    Ok(recommendations)
+    recommendations.sort_by(|a, b| by_efficiency(a.cost_efficiency_score, b.cost_efficiency_score));
+    recommendations
 }
 
 // =============================================================================
@@ -241,4 +250,60 @@ pub async fn refresh_all_profiles(pg: &PgDb, days: i64) -> Result<Vec<ModelProfi
 
     info!("Refreshed {} model profiles", profiles.len());
     Ok(profiles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cost_efficiency, recommend, ModelProfile};
+
+    fn profile(model_id: &str, avg_cost: Option<f64>) -> ModelProfile {
+        ModelProfile {
+            model_id: model_id.to_string(),
+            pass_rate: 0.5,
+            mean_iterations: 1.0,
+            mean_duration_ms: 1.0,
+            avg_cost_per_run_usd: avg_cost,
+            cost_per_success_usd: avg_cost.map(|c| c * 2.0),
+            cost_efficiency_score: avg_cost.map(|c| cost_efficiency(0.5, c, 0.0)),
+            trial_count: 3,
+            last_updated: String::new(),
+            avg_cache_hit_rate: 0.0,
+            avg_cache_savings_usd: 0.0,
+            performance_by_task_type: Vec::new(),
+        }
+    }
+
+    fn ids(budget: Option<f64>) -> Vec<String> {
+        recommend(
+            vec![
+                profile("unknown", None),
+                profile("dear", Some(2.0)),
+                profile("cheap", Some(0.0042)),
+            ],
+            budget,
+        )
+        .into_iter()
+        .map(|r| r.model_id)
+        .collect()
+    }
+
+    /// An unknown cost used to read as 0, which passes every budget.
+    #[test]
+    fn model_profiles_of_unknown_cost_fit_no_budget_and_sort_last() {
+        assert_eq!(ids(None), ["cheap", "dear", "unknown"]);
+        assert_eq!(ids(Some(1.0)), ["cheap"]);
+    }
+
+    #[test]
+    fn model_profiles_say_when_the_cost_is_unknown() {
+        let reasons: Vec<String> = recommend(
+            vec![profile("unknown", None), profile("cheap", Some(0.0042))],
+            None,
+        )
+        .into_iter()
+        .map(|r| r.reason)
+        .collect();
+        assert!(reasons[0].contains("$0.0042/run"), "{}", reasons[0]);
+        assert!(reasons[1].contains("cost unknown"), "{}", reasons[1]);
+    }
 }

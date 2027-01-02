@@ -12,13 +12,15 @@ import { CanaryStatusPanel } from "./CanaryStatusPanel";
 import { CostEffectivenessPanel } from "./CostEffectivenessPanel";
 import { AgentInteractionMatrix } from "./AgentInteractionMatrix";
 import { SpecComplianceSummaryTable } from "../specs/SpecCompliancePanel";
+import { formatCostUsd } from "@/lib/cost-format";
 import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 interface SnapshotMetrics {
   success_rate: number;
   avg_duration_secs: number;
   avg_iterations: number;
-  avg_cost_cents: number;
+  /** Averaged over the runs of known cost; `null` when there are none. */
+  avg_cost_cents: number | null;
   total_runs: number;
   successful_runs: number;
   failed_runs: number;
@@ -29,7 +31,7 @@ interface MetricsDelta {
   success_rate_delta: number;
   duration_delta: number;
   iterations_delta: number;
-  cost_delta: number;
+  cost_delta: number | null;
 }
 
 interface Snapshot {
@@ -79,9 +81,13 @@ function formatIterations(val: number): string {
   return val.toFixed(1);
 }
 
-/** A snapshot over no runs stores 0 for its averages: that cost is unknown, not $0. */
+/**
+ * A snapshot over no runs was stored with 0 for its averages before the cost
+ * became nullable: that cost is unknown, not $0.
+ */
 function formatAvgCost(metrics: SnapshotMetrics): string {
-  return metrics.total_runs > 0 ? `$${(metrics.avg_cost_cents / 100).toFixed(2)}` : "unknown";
+  const known = metrics.total_runs > 0 && metrics.avg_cost_cents !== null;
+  return formatCostUsd(known ? metrics.avg_cost_cents! / 100 : null);
 }
 
 function DeltaIndicator({

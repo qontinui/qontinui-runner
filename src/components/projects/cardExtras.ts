@@ -6,6 +6,7 @@
  */
 
 import type { SavedProject } from "@/hooks/useSavedProjects";
+import { describeUnpricedCalls, formatCostUsd } from "@/lib/cost-format";
 
 /**
  * Grid order: pinned first, then most-recently-worked-on, then by name.
@@ -32,15 +33,21 @@ export function sortProjects(projects: SavedProject[]): SavedProject[] {
 }
 
 /**
- * "$1.20 this week", or `null` when there is nothing honest to say.
+ * "$1.23 this week, 2 calls of unknown cost", or `null` when there is nothing
+ * to say: no calls, or spend not measured.
  *
- * `undefined` means NOT MEASURED and renders nothing — distinct from `0`, which
- * means measured and free, and is worth showing: "$0.00 this week" is a real
- * answer to "is this costing me money?" and silence is not.
+ * `0` means measured and free, and is worth showing: "$0.00 this week" is a
+ * real answer to "is this costing me money?" and silence is not. That is why
+ * neither an unknown cost nor a fraction of a cent may read as $0.00.
  */
-export function formatWeeklySpend(spend7dUsd: number | undefined): string | null {
-  if (spend7dUsd === undefined || !Number.isFinite(spend7dUsd) || spend7dUsd < 0) return null;
-  // Sub-cent spend rounds to $0.00, which reads as "free" — true enough at this
-  // resolution, and better than inventing a third decimal nobody asked for.
-  return `$${spend7dUsd.toFixed(2)} this week`;
+export function formatWeeklySpend(
+  spend7dUsd: number | undefined,
+  unpricedCalls: number | undefined,
+): string | null {
+  const unpriced = describeUnpricedCalls(unpricedCalls);
+  if (spend7dUsd === undefined || !Number.isFinite(spend7dUsd) || spend7dUsd < 0) {
+    return unpriced ? "spend unknown this week" : null;
+  }
+  const spend = `${formatCostUsd(spend7dUsd)} this week`;
+  return unpriced ? `${spend}, ${unpriced}` : spend;
 }

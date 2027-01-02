@@ -3,6 +3,7 @@
 //! Provides CRUD for spec_compliance_results, spec_accuracy_results,
 //! and spec_versions tables.
 
+use super::token_usage::ROW_COST_MICROUSD_SQL;
 use super::{parse_workflow_id, PgDb};
 use crate::str_utils::{truncate_str, truncate_str_ellipsis};
 use tracing::{debug, info};
@@ -820,15 +821,15 @@ impl PgDb {
     // ========================================================================
 
     /// Build model profile from phase_token_usage + learning_outcomes.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-    )]
+    ///
+    /// Returns `(runs, successes, avg iterations, avg duration ms, avg cost per
+    /// run in USD)`. The cost is averaged over the runs with a known cost and is
+    /// `None` when there is none.
     pub async fn build_model_profile_data(
         &self,
         model_id: &str,
         period_start: &str,
-    ) -> Result<Option<(i64, i64, f64, f64, f64)>, String> {
+    ) -> Result<Option<(i64, i64, f64, f64, Option<f64>)>, String> {
         let conn = self.pool.get().await.map_err(|e| format!("PG pool: {e}"))?;
 
         let row = conn
@@ -841,7 +842,7 @@ impl PgDb {
                    FROM phase_token_usage ptu
                    JOIN learning_outcomes lo ON ptu.task_run_id = lo.task_id
                    WHERE ptu.model_used = $1
-                     AND ptu.created_at > $2"#,
+                     AND ptu.created_at > $2::text::timestamptz"#,
                 &[&model_id, &period_start],
             )
             .await
@@ -852,11 +853,12 @@ impl PgDb {
             None => return Ok(None),
         };
 
-        let run_count: i64 = row.get(0);
+        let decode = |e| crate::database::pg::pg_err("Failed to decode model data", &e);
+        let run_count: i64 = row.try_get(0).map_err(decode)?;
         if run_count == 0 {
             return Ok(None);
         }
-        let success_count: i64 = row.get(1);
+        let success_count: i64 = row.try_get(1).map_err(decode)?;
         // AVG over integer returns numeric in PG; cast ::double precision in SQL,
         // but still use try_get to avoid panic on unexpected type.
         let avg_iterations: f64 = row.try_get(2).unwrap_or_else(|e| {
@@ -874,26 +876,25 @@ impl PgDb {
             0.0
         });
 
-        let avg_cost: f64 = conn
+        // A run with no priced row sums to NULL, which `AVG` leaves out. `SUM`
+        // over bigint and everything derived from it is numeric, which `f64`
+        // refuses, hence the cast.
+        let avg_cost: Option<f64> = conn
             .query_one(
-                // `cost_cents` is `bigint`, so `SUM` is numeric, `/ 100.0`
-                // keeps it numeric, `AVG(numeric)` is numeric and
-                // `COALESCE(numeric, 0)` still is. `f64` refuses numeric, and
-                // `.map(|r| r.get(0)).unwrap_or(0.0)` is no guard at all —
-                // `get` PANICS rather than returning an `Err` the `map` could
-                // swallow. `query_one` over a bare aggregate always returns a
-                // row, so this fired against an empty table too.
-                r#"SELECT COALESCE(AVG(run_cost), 0)::float8 FROM (
-                       SELECT ptu.task_run_id, SUM(ptu.cost_cents) / 100.0 as run_cost
-                       FROM phase_token_usage ptu
-                       WHERE ptu.model_used = $1 AND ptu.created_at > $2
-                       GROUP BY ptu.task_run_id
-                   ) sub"#,
+                &format!(
+                    r#"SELECT (AVG(run_microusd) / 1000000.0)::float8 FROM (
+                           SELECT SUM({ROW_COST_MICROUSD_SQL}) AS run_microusd
+                           FROM phase_token_usage
+                           WHERE model_used = $1 AND created_at > $2::text::timestamptz
+                           GROUP BY task_run_id
+                       ) sub"#
+                ),
                 &[&model_id, &period_start],
             )
             .await
-            .map(|r| r.get(0))
-            .unwrap_or(0.0);
+            .map_err(|e| crate::database::pg::pg_err("Failed to query model cost", &e))?
+            .try_get(0)
+            .map_err(|e| crate::database::pg::pg_err("Failed to decode model cost", &e))?;
 
         Ok(Some((
             run_count,
@@ -915,7 +916,7 @@ impl PgDb {
         let rows = conn
             .query(
                 r#"SELECT DISTINCT model_used FROM phase_token_usage
-                   WHERE model_used IS NOT NULL AND created_at > $1"#,
+                   WHERE model_used IS NOT NULL AND created_at > $1::text::timestamptz"#,
                 &[&period_start],
             )
             .await
@@ -2109,5 +2110,93 @@ impl PgDb {
                 (desc, fix_type, file)
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod model_profile_tests {
+    use crate::database::pg::token_usage::PhaseCost;
+    use crate::database::pg::PgDb;
+
+    async fn seed(pg: &PgDb, run: &str, model: &str, status: &str, costs: &[PhaseCost]) {
+        let conn = pg.pool().get().await.expect("PG pool");
+        conn.execute(
+            "INSERT INTO task_runs (id, task_name) VALUES ($1, 'model profile test')",
+            &[&run],
+        )
+        .await
+        .expect("insert task_run");
+        conn.execute(
+            "INSERT INTO learning_outcomes (id, task_id, status, duration_secs, iterations) \
+             VALUES ($1, $1, $2, 2.0, 3)",
+            &[&run, &status],
+        )
+        .await
+        .expect("insert learning_outcome");
+        for cost in costs {
+            pg.create_phase_token_usage_with_cache(
+                run,
+                "agentic",
+                None,
+                None,
+                Some(model),
+                None,
+                10,
+                5,
+                *cost,
+                None,
+                0,
+                0,
+                None,
+                None,
+            )
+            .await
+            .expect("insert usage row");
+        }
+    }
+
+    /// The first assertion is that the query runs at all: its time bound was
+    /// bound as text against a timestamptz, which tokio-postgres refuses.
+    #[tokio::test]
+    async fn spec_experimentation_model_cost_averages_runs_of_known_cost() {
+        let pg = PgDb::new_for_test().await;
+        let unpriced = PhaseCost::cents_only(0);
+        let sub_cent = PhaseCost::reported(0.0042);
+        seed(
+            &pg,
+            "mixed",
+            "m",
+            "success",
+            &[
+                sub_cent,
+                sub_cent,
+                sub_cent,
+                sub_cent,
+                PhaseCost::cents_only(7),
+                unpriced,
+            ],
+        )
+        .await;
+        seed(&pg, "unpriced", "m", "failure", &[unpriced]).await;
+        seed(&pg, "other", "unknown-cost", "success", &[unpriced]).await;
+        let since = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+
+        let profile = pg
+            .build_model_profile_data("m", &since)
+            .await
+            .expect("query")
+            .expect("two runs");
+        assert_eq!(profile, (2, 1, 3.0, 2000.0, Some(0.0868)));
+
+        let unknown = pg
+            .build_model_profile_data("unknown-cost", &since)
+            .await
+            .expect("query")
+            .expect("one run");
+        assert_eq!(unknown.4, None);
+
+        let mut models = pg.get_distinct_models(&since).await.expect("models");
+        models.sort();
+        assert_eq!(models, ["m", "unknown-cost"]);
     }
 }

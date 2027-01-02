@@ -52,6 +52,7 @@ use tracing::{debug, warn};
 use qontinui_runner_lib::wedge_diagnostics::spawn_blocking_tracked;
 
 use crate::commands::saved_projects::{is_under, normalize_path};
+use crate::database::pg::token_usage::ROW_COST_MICROUSD_SQL;
 use crate::database::pg::PgDb;
 use crate::terminal::types::TerminalInfo;
 
@@ -506,16 +507,38 @@ async fn fetch_session_meta(
         .collect())
 }
 
-/// Sum `phase_token_usage.cost_cents` over the attributed sessions in the
-/// spend window. `None` when there is no cost data at all — distinct from
-/// `Some(0.0)`, which means "measured, and it was free".
-#[expect(
-    clippy::disallowed_methods,
-    reason = "legacy Row::get — migrate to try_get; dossier row-get-panic-kills-spawned-loop"
-)]
-async fn fetch_spend_usd(pg: &Arc<PgDb>, task_run_ids: &[String]) -> Result<Option<f64>, String> {
+/// [`ProjectSnapshot`] plus the count that says whether its spend is complete.
+/// Serialized flat, so the dashboard reads one object.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSnapshotView {
+    #[serde(flatten)]
+    pub snapshot: ProjectSnapshot,
+    /// Calls in the spend window whose cost is unknown and therefore missing
+    /// from `spend7dUsd`. Absent when the ledger could not be read.
+    #[serde(
+        rename = "spend7dUnpricedCalls",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub spend_7d_unpriced_calls: Option<u64>,
+}
+
+/// What the attributed sessions spent in the window.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Spend {
+    /// The sum over the priced calls. `None` when no call has a known cost —
+    /// distinct from `Some(0.0)`, which means "measured, and it was free".
+    usd: Option<f64>,
+    /// Calls of unknown cost, which `usd` does not include.
+    unpriced_calls: u64,
+}
+
+/// Sum the recorded cost of the attributed sessions in the spend window, at
+/// micro-USD precision. No session means no calls: nothing known and nothing
+/// unpriced.
+async fn fetch_spend(pg: &Arc<PgDb>, task_run_ids: &[String]) -> Result<Spend, String> {
     if task_run_ids.is_empty() {
-        return Ok(None);
+        return Ok(Spend::default());
     }
     let conn = pg
         .pool()
@@ -526,18 +549,28 @@ async fn fetch_spend_usd(pg: &Arc<PgDb>, task_run_ids: &[String]) -> Result<Opti
     let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&task_run_ids, &window_days];
     let row = conn
         .query_one(
-            r#"SELECT COALESCE(SUM(cost_cents), 0)::float8 / 100.0, COUNT(*)::bigint
-               FROM phase_token_usage
-               WHERE task_run_id = ANY($1)
-                 AND created_at >= NOW() - make_interval(days => $2::int)"#,
+            &format!(
+                r#"SELECT SUM({ROW_COST_MICROUSD_SQL})::bigint,
+                          COUNT(*) - COUNT({ROW_COST_MICROUSD_SQL})
+                   FROM phase_token_usage
+                   WHERE task_run_id = ANY($1)
+                     AND created_at >= NOW() - make_interval(days => $2::int)"#
+            ),
             &params,
         )
         .await
         .map_err(|e| format!("PG phase_token_usage spend: {e}"))?;
 
-    let total: f64 = row.get(0);
-    let observations: i64 = row.get(1);
-    Ok(if observations == 0 { None } else { Some(total) })
+    let microusd: Option<i64> = row
+        .try_get(0)
+        .map_err(|e| format!("PG phase_token_usage spend total: {e}"))?;
+    let unpriced: i64 = row
+        .try_get(1)
+        .map_err(|e| format!("PG phase_token_usage unpriced calls: {e}"))?;
+    Ok(Spend {
+        usd: microusd.map(crate::commands::cost_dashboard::microusd_to_usd),
+        unpriced_calls: unpriced.max(0) as u64,
+    })
 }
 
 // ============================================================================
@@ -751,7 +784,7 @@ pub async fn build_snapshot(
     project_id: &str,
     terminals: &[TerminalInfo],
     process_statuses: &[ProcessStatus],
-) -> Result<ProjectSnapshot, String> {
+) -> Result<ProjectSnapshotView, String> {
     let project = projects
         .iter()
         .find(|p| p.id == project_id)
@@ -783,7 +816,8 @@ pub async fn build_snapshot(
     // ---- AI sessions, questions, spend (all Postgres-backed) -------------
     let mut recent_sessions: Vec<SessionLite> = Vec::new();
     let mut questions: Vec<PendingQuestion> = Vec::new();
-    let mut spend_7d_usd: Option<f64> = None;
+    // `None` until the ledger answered: a failed lookup is not "no calls".
+    let mut spend: Option<Spend> = None;
 
     if let Some(pg) = PgDb::try_global() {
         let prefixes = project_scan_prefixes(&normalized_root);
@@ -823,10 +857,10 @@ pub async fn build_snapshot(
 
                 questions = collect_questions(&pg, &all_ids).await;
 
-                spend_7d_usd = fetch_spend_usd(&pg, &all_ids).await.unwrap_or_else(|e| {
-                    warn!("project_snapshot: spend lookup failed: {e}");
-                    None
-                });
+                spend = fetch_spend(&pg, &all_ids)
+                    .await
+                    .inspect_err(|e| warn!("project_snapshot: spend lookup failed: {e}"))
+                    .ok();
             }
             Err(e) => {
                 // Degrade, don't fail: an unreachable coord schema must not
@@ -870,16 +904,19 @@ pub async fn build_snapshot(
     .flatten()
     .max();
 
-    Ok(ProjectSnapshot {
-        project,
-        processes,
-        live_sessions,
-        recent_sessions,
-        git,
-        questions,
-        health,
-        spend_7d_usd,
-        last_activity_ms,
+    Ok(ProjectSnapshotView {
+        snapshot: ProjectSnapshot {
+            project,
+            processes,
+            live_sessions,
+            recent_sessions,
+            git,
+            questions,
+            health,
+            spend_7d_usd: spend.and_then(|s| s.usd),
+            last_activity_ms,
+        },
+        spend_7d_unpriced_calls: spend.map(|s| s.unpriced_calls),
     })
 }
 
@@ -1321,5 +1358,63 @@ mod tests {
             join_names(&["A".to_string(), "B".to_string(), "C".to_string()]),
             "A, B and C"
         );
+    }
+
+    // ---- spend -----------------------------------------------------------
+
+    /// Four calls of $0.0042 (each stored as 0 cents), one legacy row of 7
+    /// cents, one call of unknown cost; then only the unknown one; then none.
+    #[tokio::test]
+    async fn snapshot_spend_is_exact_and_unknown_when_no_call_is_priced() {
+        use crate::database::pg::token_usage::PhaseCost;
+
+        let pg = PgDb::new_for_test().await;
+        let conn = pg.pool().get().await.expect("PG pool");
+        conn.execute(
+            "INSERT INTO task_runs (id, task_name) VALUES ('mixed', 't'), ('unpriced', 't')",
+            &[],
+        )
+        .await
+        .expect("insert task_run fixtures");
+        let record = |run: &'static str, cost: PhaseCost| {
+            pg.create_phase_token_usage_with_cache(
+                run, "agentic", None, None, None, None, 10, 5, cost, None, 0, 0, None, None,
+            )
+        };
+        for _ in 0..4 {
+            record("mixed", PhaseCost::reported(0.0042))
+                .await
+                .expect("sub-cent");
+        }
+        record("mixed", PhaseCost::cents_only(7))
+            .await
+            .expect("legacy");
+        for run in ["mixed", "unpriced"] {
+            record(run, PhaseCost::cents_only(0))
+                .await
+                .expect("unpriced");
+        }
+
+        let spend = |ids: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+            let pg = pg.clone();
+            async move { fetch_spend(&pg, &ids).await.expect("spend") }
+        };
+        assert_eq!(
+            spend(&["mixed"]).await,
+            Spend {
+                usd: Some(0.0868),
+                unpriced_calls: 1
+            }
+        );
+        assert_eq!(
+            spend(&["unpriced"]).await,
+            Spend {
+                usd: None,
+                unpriced_calls: 1
+            }
+        );
+        assert_eq!(spend(&["no-such-run"]).await, Spend::default());
+        assert_eq!(spend(&[]).await, Spend::default());
     }
 }

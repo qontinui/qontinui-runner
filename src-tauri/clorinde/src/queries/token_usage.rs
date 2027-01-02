@@ -46,6 +46,8 @@ pub struct PhaseTokenUsageRow {
     pub cache_creation_tokens: Option<i64>,
     pub cache_read_tokens: Option<i64>,
     pub created_at: chrono::DateTime<chrono::FixedOffset>,
+    pub cost_microusd: Option<i64>,
+    pub cost_source: Option<String>,
 }
 pub struct PhaseTokenUsageRowBorrowed<'a> {
     pub phase: &'a str,
@@ -60,6 +62,8 @@ pub struct PhaseTokenUsageRowBorrowed<'a> {
     pub cache_creation_tokens: Option<i64>,
     pub cache_read_tokens: Option<i64>,
     pub created_at: chrono::DateTime<chrono::FixedOffset>,
+    pub cost_microusd: Option<i64>,
+    pub cost_source: Option<&'a str>,
 }
 impl<'a> From<PhaseTokenUsageRowBorrowed<'a>> for PhaseTokenUsageRow {
     fn from(
@@ -76,6 +80,8 @@ impl<'a> From<PhaseTokenUsageRowBorrowed<'a>> for PhaseTokenUsageRow {
             cache_creation_tokens,
             cache_read_tokens,
             created_at,
+            cost_microusd,
+            cost_source,
         }: PhaseTokenUsageRowBorrowed<'a>,
     ) -> Self {
         Self {
@@ -91,6 +97,8 @@ impl<'a> From<PhaseTokenUsageRowBorrowed<'a>> for PhaseTokenUsageRow {
             cache_creation_tokens,
             cache_read_tokens,
             created_at,
+            cost_microusd,
+            cost_source: cost_source.map(|v| v.into()),
         }
     }
 }
@@ -405,7 +413,7 @@ impl<
 pub struct GetPhaseTokenUsageStmt(&'static str, Option<tokio_postgres::Statement>);
 pub fn get_phase_token_usage() -> GetPhaseTokenUsageStmt {
     GetPhaseTokenUsageStmt(
-        "SELECT phase, stage_index, iteration, model_used, provider_used, input_tokens, output_tokens, cost_cents, duration_ms, cache_creation_tokens, cache_read_tokens, created_at FROM phase_token_usage WHERE task_run_id = $1 ORDER BY created_at ASC",
+        "SELECT phase, stage_index, iteration, model_used, provider_used, input_tokens, output_tokens, cost_cents, duration_ms, cache_creation_tokens, cache_read_tokens, created_at, cost_microusd, cost_source FROM phase_token_usage WHERE task_run_id = $1 ORDER BY created_at ASC",
         None,
     )
 }
@@ -443,6 +451,8 @@ impl GetPhaseTokenUsageStmt {
                     cache_creation_tokens: row.try_get(9)?,
                     cache_read_tokens: row.try_get(10)?,
                     created_at: row.try_get(11)?,
+                    cost_microusd: row.try_get(12)?,
+                    cost_source: row.try_get(13)?,
                 })
             },
             mapper: |it| PhaseTokenUsageRow::from(it),

@@ -3,13 +3,15 @@
  *
  * Compact sidebar card showing run metadata, token usage, timestamps,
  * and the "Continue Run" action. Replaces the former full-width
- * UsageSection, timestamps row, and Continue Run card.
+ * usage section, timestamps row, and Continue Run card.
  */
 
 import { useState, useEffect } from "react";
 import { Calendar, Play, Loader2, Target, ChevronDown, ChevronRight, Cpu, Zap } from "lucide-react";
 import { getApiBase, tracedFetch } from "@/lib/runner-api";
 import { getAccentColors, getStatusColors } from "@/design-system";
+import { formatCostWithUnpriced } from "@/lib/cost-format";
+import { LIST_PRICE_EQUIVALENT } from "../cost-control/costProvenance";
 
 interface PhaseUsage {
   phase: string;
@@ -19,7 +21,6 @@ interface PhaseUsage {
   provider_used: string | null;
   input_tokens: number;
   output_tokens: number;
-  cost_cents: number;
   duration_ms: number | null;
 }
 
@@ -29,7 +30,10 @@ interface UsageData {
   totals: {
     input_tokens: number;
     output_tokens: number;
-    cost_cents: number;
+    /** Sum over the calls of known cost; `null` when there are none. */
+    cost_usd: number | null;
+    /** Calls of unknown cost, which `cost_usd` does not include. */
+    unpriced_calls: number;
   };
 }
 
@@ -116,6 +120,13 @@ export function RunDetailsSidebar({
                 label="Output"
                 value={`${formatTokens(usage.totals.output_tokens)} tokens`}
               />
+              {usage.phases.length > 0 && (
+                <DetailRow
+                  label="Cost"
+                  value={`${formatCostWithUnpriced(usage.totals.cost_usd, usage.totals.unpriced_calls)} (${LIST_PRICE_EQUIVALENT})`}
+                  wrap
+                />
+              )}
             </>
           )}
           {formattedStart && (
@@ -232,10 +243,13 @@ function DetailRow({
   icon,
   label,
   value,
+  wrap = false,
 }: {
   icon?: React.ReactNode;
   label: string;
   value: string;
+  /** Show a long value in full instead of cutting it. */
+  wrap?: boolean;
 }) {
   return (
     <div className="flex items-center justify-between gap-2">
@@ -243,7 +257,10 @@ function DetailRow({
         {icon && <span className="shrink-0">{icon}</span>}
         <span className="text-xs">{label}</span>
       </dt>
-      <dd className="text-xs text-foreground truncate max-w-[160px] text-right" title={value}>
+      <dd
+        className={`text-xs text-foreground max-w-[160px] text-right ${wrap ? "" : "truncate"}`}
+        title={value}
+      >
         {value}
       </dd>
     </div>

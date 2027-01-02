@@ -1756,6 +1756,21 @@ pub struct PhaseTokenUsageRow {
     pub cache_creation_tokens: Option<u64>,
     pub cache_read_tokens: Option<u64>,
     pub created_at: String,
+    /// The exact cost in micro-USD; `None` when only `cost_cents` was recorded.
+    pub cost_microusd: Option<i64>,
+    /// `"reported"`, `"estimated"`, or `None` for unknown provenance.
+    pub cost_source: Option<String>,
+}
+
+impl PhaseTokenUsageRow {
+    /// This row's cost in micro-USD, or `None` when nothing recorded one: a
+    /// `cost_cents` of 0 with no exact amount and no source is not a free call.
+    pub fn known_cost_microusd(&self) -> Option<i64> {
+        self.cost_microusd.or_else(|| {
+            (self.cost_source.is_some() || self.cost_cents > 0)
+                .then(|| (self.cost_cents as i64).saturating_mul(10_000))
+        })
+    }
 }
 
 // ========================================================================

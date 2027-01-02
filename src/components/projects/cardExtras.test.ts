@@ -40,10 +40,7 @@ describe("sortProjects", () => {
   });
 
   it("falls back to name when recency ties", () => {
-    const out = sortProjects([
-      proj({ id: "z", name: "Zebra" }),
-      proj({ id: "a", name: "Apple" }),
-    ]);
+    const out = sortProjects([proj({ id: "z", name: "Zebra" }), proj({ id: "a", name: "Apple" })]);
     expect(out.map((p) => p.id)).toEqual(["a", "z"]);
   });
 
@@ -58,18 +55,32 @@ describe("sortProjects", () => {
 describe("formatWeeklySpend", () => {
   it("renders measured spend, including zero", () => {
     // Measured-and-free is a real answer to "is this costing me money?".
-    expect(formatWeeklySpend(0)).toBe("$0.00 this week");
-    expect(formatWeeklySpend(1.2)).toBe("$1.20 this week");
-    expect(formatWeeklySpend(12.345)).toBe("$12.35 this week");
+    expect(formatWeeklySpend(0, 0)).toBe("$0.00 this week");
+    expect(formatWeeklySpend(1.2, 0)).toBe("$1.20 this week");
+    expect(formatWeeklySpend(12.345, 0)).toBe("$12.35 this week");
   });
 
-  it("renders nothing when spend was not measured", () => {
-    expect(formatWeeklySpend(undefined)).toBeNull();
+  it("never renders a positive amount as zero", () => {
+    expect(formatWeeklySpend(0.0042, 0)).toBe("$0.0042 this week");
+    expect(formatWeeklySpend(0.000001, 0)).toBe("<$0.0001 this week");
+  });
+
+  it("says how many calls the figure leaves out", () => {
+    expect(formatWeeklySpend(1.23, 2)).toBe("$1.23 this week, 2 calls of unknown cost");
+  });
+
+  it("says the spend is unknown when no call has a known cost", () => {
+    expect(formatWeeklySpend(undefined, 2)).toBe("spend unknown this week");
+  });
+
+  it("renders nothing when there were no calls, or spend was not measured", () => {
+    expect(formatWeeklySpend(undefined, 0)).toBeNull();
+    expect(formatWeeklySpend(undefined, undefined)).toBeNull();
   });
 
   it("refuses nonsense rather than rendering it", () => {
-    expect(formatWeeklySpend(Number.NaN)).toBeNull();
-    expect(formatWeeklySpend(-1)).toBeNull();
-    expect(formatWeeklySpend(Number.POSITIVE_INFINITY)).toBeNull();
+    expect(formatWeeklySpend(Number.NaN, 0)).toBeNull();
+    expect(formatWeeklySpend(-1, 0)).toBeNull();
+    expect(formatWeeklySpend(Number.POSITIVE_INFINITY, 0)).toBeNull();
   });
 });
