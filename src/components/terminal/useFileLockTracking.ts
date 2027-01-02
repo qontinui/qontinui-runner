@@ -20,9 +20,10 @@
  */
 
 import { useEffect, useRef } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { listen, type Event } from "@tauri-apps/api/event";
 import { resolvePort } from "@/lib/runner-api";
 import type { TerminalTab } from "./useTerminalManager";
+import { createSharedPoll } from "./sharedPoll";
 import { getTerminalHotStore } from "./terminalHotStore";
 
 // ── Pure helpers (exported for tests) ────────────────────────────────────────
@@ -339,6 +340,62 @@ export interface FileLockTracking {
 }
 
 /**
+ * A path as the runner's lock table writes it, for comparing. Events carry the
+ * path as the session gave it. Case is ignored on every system, as the table
+ * does on Windows.
+ */
+function lockedFileKey(filePath: string): string {
+  return filePath.replace(/\\/g, "/").toLowerCase();
+}
+
+/** One answer of the runner about locks and idle sessions. */
+interface FileLockSnapshot {
+  /** When it was asked for. What an event said later than this is newer. */
+  askedAt: number;
+  locks: FileLockInfoEntry[];
+  /**
+   * Idle time by `holder_name`, because `LockState.counterpartyName` carries
+   * that name and the waiter does not know the holder's task_run_id. Empty when
+   * it could not be read: `holderIdleMs` then stays `undefined`.
+   */
+  idleByHolderName: Map<string, number>;
+}
+
+/** Which sessions hold locks, read once per window for all its pages. */
+const fileLockPoll = createSharedPoll<FileLockSnapshot | null>({
+  initial: null,
+  periodMs: 10_000,
+  read: async (_ids, previous) => {
+    // Resolve the port at each read: a secondary runner learns its port only
+    // with the `api-ready` event, which can come after the first read.
+    const port = resolvePort();
+    const askedAt = Date.now();
+    const [locksRes, idleRes] = await Promise.allSettled([
+      fetch(`http://127.0.0.1:${port}/file-locks/info`),
+      fetch(`http://127.0.0.1:${port}/sessions/idle-status`),
+    ]);
+    if (locksRes.status !== "fulfilled" || !locksRes.value.ok) return previous;
+
+    const idleByHolderName = new Map<string, number>();
+    if (idleRes.status === "fulfilled" && idleRes.value.ok) {
+      try {
+        for (const e of (await idleRes.value.json()) as SessionIdleEntry[]) {
+          idleByHolderName.set(e.holder_name, e.idle_ms);
+        }
+      } catch {
+        // Not JSON: as if it had not been read.
+      }
+    }
+    try {
+      const locks = (await locksRes.value.json()) as FileLockInfoEntry[];
+      return { askedAt, locks, idleByHolderName };
+    } catch {
+      return previous;
+    }
+  },
+});
+
+/**
  * Track per-tab file-lock state for one terminal page.
  *
  * Phase 1 of the render-storm plan moved the three maps out of React state
@@ -405,11 +462,16 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
       ) => Record<string, IncomingLongWaitSignal[]>,
     ) => store.updateField("pendingLongWaitSignals", updater);
 
-    let unlistenWaiting: (() => void) | null = null;
-    let unlistenAcquired: (() => void) | null = null;
-    let unlistenReleased: (() => void) | null = null;
-    let unlistenYieldRequested: (() => void) | null = null;
-    let unlistenLongWaitSignaled: (() => void) | null = null;
+    let disposed = false;
+    const unlisteners: (() => void)[] = [];
+    // An unmount can come before `listen` has answered: the listener is then
+    // taken off as soon as it has.
+    const on = <T>(name: string, handler: (event: Event<T>) => void) => {
+      void listen<T>(name, handler).then((unlisten) => {
+        if (disposed) unlisten();
+        else unlisteners.push(unlisten);
+      });
+    };
 
     /**
      * Refresh `waiterCount` on every holding tab from the current
@@ -445,7 +507,7 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
       return dirty ? next : prev;
     };
 
-    listen<FileLockEvent>("file-lock-waiting", (event) => {
+    on<FileLockEvent>("file-lock-waiting", (event) => {
       // `holder_name` here is the WAITER. `blocked_by` is the holder.
       const { holder_name, blocked_by, file_path } = event.payload;
       const nowMs = Date.now();
@@ -468,11 +530,9 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
         }
         return refreshWaiterCounts(base);
       });
-    }).then((fn) => {
-      unlistenWaiting = fn;
     });
 
-    listen<FileLockEvent>("file-lock-acquired", (event) => {
+    on<FileLockEvent>("file-lock-acquired", (event) => {
       // The waiter just unblocked; transition to holding. The poll loop
       // also backfills `waiterCount` every 10s, but we refresh here too
       // so the prior holder's count drops immediately.
@@ -500,14 +560,12 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
           return { ...prev, [tabId]: filtered };
         });
       }
-    }).then((fn) => {
-      unlistenAcquired = fn;
     });
 
     // New event (added by the Rust agent in this plan iteration). Fires
     // when a holder releases a lock — payload mirrors the other
     // file-lock events.
-    listen<FileLockEvent>("file-lock-released", (event) => {
+    on<FileLockEvent>("file-lock-released", (event) => {
       const { holder_name, task_run_id, file_path } = event.payload;
       // Try matching by holder_name first (tab title), fall back to
       // task_run_id (claudeSessionId) so SDK-style tabs still clear.
@@ -567,8 +625,6 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
         }
         return dirty ? next : prev;
       });
-    }).then((fn) => {
-      unlistenReleased = fn;
     });
 
     // Phase 3 — wait-side yield-request listener. Routes the incoming
@@ -577,7 +633,7 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
     // `(requesterTaskRunId, filePath)` — a duplicate replaces the prior
     // entry rather than appending so we don't compound the banner
     // counter on retries.
-    listen<FileLockYieldRequestedEvent>("file-lock-yield-requested", (event) => {
+    on<FileLockYieldRequestedEvent>("file-lock-yield-requested", (event) => {
       const {
         file_path,
         requester_task_run_id,
@@ -612,8 +668,6 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
         }
         return { ...prev, [tabId]: next };
       });
-    }).then((fn) => {
-      unlistenYieldRequested = fn;
     });
 
     // Phase 3 (stuck-session heartbeat) — hold-side long-wait signal
@@ -625,7 +679,7 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
     // Dedup invariant: at most one entry per `(holderTaskRunId,
     // filePath)` tuple per waiter — a re-issued signal replaces the
     // prior entry rather than appending.
-    listen<FileLockLongWaitSignaledEvent>("file-lock-long-wait-signaled", (event) => {
+    on<FileLockLongWaitSignaledEvent>("file-lock-long-wait-signaled", (event) => {
       const {
         file_path,
         holder_task_run_id,
@@ -682,155 +736,119 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
         }
         return next;
       });
-    }).then((fn) => {
-      unlistenLongWaitSignaled = fn;
     });
 
     return () => {
-      unlistenWaiting?.();
-      unlistenAcquired?.();
-      unlistenReleased?.();
-      unlistenYieldRequested?.();
-      unlistenLongWaitSignaled?.();
+      disposed = true;
+      for (const unlisten of unlisteners) unlisten();
     };
   }, [store]);
 
-  // Poll /file-locks/info to detect which tabs hold locks
+  // Follow the window's poll of which sessions hold locks
   useEffect(() => {
-    let active = true;
+    let applied: FileLockSnapshot | null = null;
 
-    const poll = async () => {
-      try {
-        // Resolve the port at each poll (not once at mount): on secondary
-        // runners `useApiReady` populates `getApiPort()` asynchronously
-        // via the `api-ready` Tauri event, so a hook that mounted
-        // before the event fires would otherwise keep polling 9876
-        // (the primary) forever. Re-reading here lets us catch up by
-        // the second tick. `__QONTINUI_PORT__` still wins when set
-        // (manual-test override).
-        const port = resolvePort();
-        // Phase 2 (stuck-session heartbeat) — piggyback the idle-status
-        // fetch on the same 10s poll cycle, in parallel, with allSettled
-        // so a transient failure on either endpoint doesn't tear down
-        // the loop. We always honour the locks-info shape (the
-        // pre-Phase-2 contract); idle-status is purely additive — when
-        // missing/failed, `holderIdleMs` stays `undefined` on every
-        // waiting LockState.
-        const [locksRes, idleRes] = await Promise.allSettled([
-          fetch(`http://127.0.0.1:${port}/file-locks/info`),
-          fetch(`http://127.0.0.1:${port}/sessions/idle-status`),
-        ]);
-        if (!active) return;
+    const apply = () => {
+      const snapshot = fileLockPoll.value();
+      // Also called when a read starts, and after one that failed.
+      if (snapshot === null || snapshot === applied) return;
+      applied = snapshot;
 
-        // Build the idle-by-holder-name index FIRST (it's optional so
-        // any failure mode keeps the rest of the poll behaviour
-        // identical to pre-Phase-2). Keyed by `holder_name` because
-        // `LockState.counterpartyName` carries the friendly name — the
-        // waiter doesn't know the holder's task_run_id directly.
-        const idleByHolderName = new Map<string, number>();
-        if (idleRes.status === "fulfilled" && idleRes.value.ok) {
-          try {
-            const entries = (await idleRes.value.json()) as SessionIdleEntry[];
-            for (const e of entries) {
-              idleByHolderName.set(e.holder_name, e.idle_ms);
-            }
-          } catch {
-            // JSON parse failure — treat as empty.
-          }
+      // A wait is over when nobody holds its file any more, also when the event
+      // that says so was missed.
+      const lockedFiles = new Set(snapshot.locks.map((lock) => lockedFileKey(lock.file_path)));
+      for (const [name, { filePath, sinceMs }] of waitingHolders.current) {
+        if (sinceMs < snapshot.askedAt && !lockedFiles.has(lockedFileKey(filePath))) {
+          waitingHolders.current.delete(name);
         }
-
-        // If the locks fetch failed we have nothing to derive; bail out
-        // (silently, same as the pre-Phase-2 catch).
-        if (locksRes.status !== "fulfilled" || !locksRes.value.ok) return;
-        const locks = (await locksRes.value.json()) as FileLockInfoEntry[];
-
-        // Index holders by holder_name → list of held entries.
-        const holderEntries = new Map<string, FileLockInfoEntry[]>();
-        for (const lock of locks) {
-          const list = holderEntries.get(lock.holder_name);
-          if (list) list.push(lock);
-          else holderEntries.set(lock.holder_name, [lock]);
-        }
-
-        // Approximate waiter counts per holder: for each currently-waiting
-        // tab tracked in `waitingHolders`, increment the count of the
-        // holder it's blocked on. The runner doesn't expose this
-        // directly today (Phase 1 gap), but the tracked event data
-        // gives a correct lower bound.
-        const waiterCountByHolder = deriveWaiterCounts(waitingHolders.current.values());
-
-        store.updateField("lockStates", (prev) => {
-          const next: Record<string, LockState> = {};
-          // Reuse the previous object for every tab whose state is
-          // field-identical, so an unchanged sweep publishes nothing at all
-          // (the store bails on reference equality across the whole map).
-          const put = (tabId: string, state: LockState) => {
-            const before = prev[tabId];
-            next[tabId] = lockStateEquals(before, state) ? (before as LockState) : state;
-          };
-          for (const tab of tabsRef.current) {
-            const held = holderEntries.get(tab.title);
-            if (held && held.length > 0) {
-              // Tab holds locks — clear any stale waiting entry and
-              // promote to holding. Pick the oldest-acquired path as
-              // the "primary" file shown in tooltips.
-              waitingHolders.current.delete(tab.title);
-              const oldest = held.reduce((a, b) =>
-                a.acquired_at <= b.acquired_at ? a : b,
-              );
-              const prevState = prev[tab.id];
-              const sinceMs =
-                prevState?.kind === "holding" && prevState.sinceMs !== undefined
-                  ? prevState.sinceMs
-                  : oldest.acquired_at;
-              put(tab.id, {
-                kind: "holding",
-                filePath: oldest.file_path,
-                waiterCount: waiterCountByHolder.get(tab.title) ?? 0,
-                sinceMs,
-              });
-              continue;
-            }
-            const waiting = waitingHolders.current.get(tab.title);
-            if (waiting) {
-              put(tab.id, {
-                kind: "waiting",
-                filePath: waiting.filePath,
-                counterpartyName: waiting.blockedBy,
-                sinceMs: waiting.sinceMs,
-                // Phase 2 — attach the holder's idle_ms if the join hit.
-                // We DON'T attach holderIdleMs on holding or idle
-                // branches; the field is a waiter-only signal.
-                holderIdleMs: idleByHolderName.get(waiting.blockedBy),
-              });
-              continue;
-            }
-            // Preserve a recently-set holding/waiting state from events
-            // even if the poll snapshot doesn't yet show it (events
-            // arrive before the next poll cycle). Otherwise default
-            // to idle.
-            const prevState = prev[tab.id];
-            if (
-              prevState &&
-              (prevState.kind === "waiting" || prevState.kind === "holding")
-            ) {
-              next[tab.id] = prevState;
-            } else {
-              put(tab.id, { kind: "idle" });
-            }
-          }
-          return next;
-        });
-      } catch {
-        // Silently fail
       }
+
+      // Approximate waiter counts per holder: for each currently-waiting
+      // tab tracked in `waitingHolders`, increment the count of the
+      // holder it's blocked on. The runner doesn't expose this
+      // directly today (Phase 1 gap), but the tracked event data
+      // gives a correct lower bound.
+      const waiterCountByHolder = deriveWaiterCounts(waitingHolders.current.values());
+
+      store.updateField("lockStates", (prev) => {
+        const next: Record<string, LockState> = {};
+        // Reuse the previous object for every tab whose state is
+        // field-identical, so an unchanged sweep publishes nothing at all
+        // (the store bails on reference equality across the whole map).
+        const put = (tabId: string, state: LockState) => {
+          const before = prev[tabId];
+          next[tabId] = lockStateEquals(before, state) ? (before as LockState) : state;
+        };
+        for (const tab of tabsRef.current) {
+          // By name or, for a tab that was renamed since, by session.
+          const held = snapshot.locks.filter(
+            (lock) =>
+              lock.holder_name === tab.title ||
+              (!!tab.claudeSessionId && lock.holder_task_run_id === tab.claudeSessionId),
+          );
+          if (held.length > 0) {
+            // Tab holds locks — clear any stale waiting entry and
+            // promote to holding. Pick the oldest-acquired path as
+            // the "primary" file shown in tooltips.
+            waitingHolders.current.delete(tab.title);
+            const oldest = held.reduce((a, b) =>
+              a.acquired_at <= b.acquired_at ? a : b,
+            );
+            const prevState = prev[tab.id];
+            const sinceMs =
+              prevState?.kind === "holding" && prevState.sinceMs !== undefined
+                ? prevState.sinceMs
+                : oldest.acquired_at;
+            put(tab.id, {
+              kind: "holding",
+              filePath: oldest.file_path,
+              waiterCount: waiterCountByHolder.get(tab.title) ?? 0,
+              sinceMs,
+            });
+            continue;
+          }
+          const waiting = waitingHolders.current.get(tab.title);
+          if (waiting) {
+            put(tab.id, {
+              kind: "waiting",
+              filePath: waiting.filePath,
+              counterpartyName: waiting.blockedBy,
+              sinceMs: waiting.sinceMs,
+              // Phase 2 — attach the holder's idle_ms if the join hit.
+              // We DON'T attach holderIdleMs on holding or idle
+              // branches; the field is a waiter-only signal.
+              holderIdleMs: snapshot.idleByHolderName.get(waiting.blockedBy),
+            });
+            continue;
+          }
+          // Keep what an event said after this answer was asked for, and the
+          // wait of a renamed tab while its file is held. Otherwise the answer
+          // counts, or a missed event would leave its state standing.
+          const prevState = prev[tab.id];
+          const isNewer =
+            prevState?.sinceMs !== undefined && prevState.sinceMs >= snapshot.askedAt;
+          const stillWaits =
+            prevState?.kind === "waiting" &&
+            prevState.filePath !== undefined &&
+            lockedFiles.has(lockedFileKey(prevState.filePath));
+          if (prevState && (isNewer || stillWaits)) {
+            next[tab.id] = prevState;
+          } else {
+            put(tab.id, { kind: "idle" });
+          }
+        }
+        return next;
+      });
     };
 
-    poll();
-    const interval = setInterval(poll, 10_000);
+    const subscriber = {};
+    const unsubscribe = fileLockPoll.subscribe(apply);
+    fileLockPoll.want(subscriber, []);
+    // A page that is mounted later starts no read, so it takes the last answer.
+    apply();
     return () => {
-      active = false;
-      clearInterval(interval);
+      unsubscribe();
+      fileLockPoll.release(subscriber);
     };
   }, [store]);
 }

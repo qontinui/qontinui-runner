@@ -91,8 +91,7 @@ export function useMidSessionProbe(
   // Tabs change every render (new array identity). Mirror into a ref so the
   // stable `feed` callback can look up the latest tab metadata without
   // re-binding. Updated via `useEffect` to satisfy the
-  // `react-hooks/refs` rule — see `useRegistryAwareness.ts` for the
-  // same pattern.
+  // `react-hooks/refs` rule.
   const tabsRef = useRef(tabs);
   useEffect(() => {
     tabsRef.current = tabs;
