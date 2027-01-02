@@ -198,10 +198,7 @@ export function useMidSessionProbe(
     };
   }, []);
 
-  return useMemo<MidSessionProbeApi>(
-    () => ({ feed, dismiss, states }),
-    [feed, dismiss, states],
-  );
+  return useMemo<MidSessionProbeApi>(() => ({ feed, dismiss, states }), [feed, dismiss, states]);
 }
 
 // ── Setting gate ────────────────────────────────────────────────────────────

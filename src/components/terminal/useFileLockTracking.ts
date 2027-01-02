@@ -33,10 +33,13 @@ import { getTerminalHotStore } from "./terminalHotStore";
  * event. `holder_name` in the payload is the WAITER's name; the
  * blocker is in `blocked_by`.
  */
-export function lockStateFromWaiting(payload: {
-  file_path: string;
-  blocked_by?: string | null;
-}, nowMs: number): LockState {
+export function lockStateFromWaiting(
+  payload: {
+    file_path: string;
+    blocked_by?: string | null;
+  },
+  nowMs: number,
+): LockState {
   return {
     kind: "waiting",
     filePath: payload.file_path,
@@ -63,9 +66,7 @@ export function lockStateFromAcquired(payload: { file_path: string }, nowMs: num
  * counts directly today; we infer them from `file-lock-waiting`
  * events captured in {@link useFileLockTracking}.
  */
-export function deriveWaiterCounts(
-  waiters: Iterable<{ blockedBy: string }>,
-): Map<string, number> {
+export function deriveWaiterCounts(waiters: Iterable<{ blockedBy: string }>): Map<string, number> {
   const counts = new Map<string, number>();
   for (const w of waiters) {
     counts.set(w.blockedBy, (counts.get(w.blockedBy) ?? 0) + 1);
@@ -119,10 +120,7 @@ export type LockState = {
  * object when this returns true, which lets the hot store's identity check
  * short-circuit the publish entirely.
  */
-export function lockStateEquals(
-  a: LockState | undefined,
-  b: LockState | undefined,
-): boolean {
+export function lockStateEquals(a: LockState | undefined, b: LockState | undefined): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
   return (
@@ -140,9 +138,7 @@ export function lockStateEquals(
  * (or `null` for nullish input). Older consumers that only want the
  * scalar can `import { lockStateKind } from "./useFileLockTracking"`.
  */
-export function lockStateKind(
-  s: LockState | null | undefined,
-): "waiting" | "holding" | null {
+export function lockStateKind(s: LockState | null | undefined): "waiting" | "holding" | null {
   if (!s) return null;
   if (s.kind === "waiting" || s.kind === "holding") return s.kind;
   return null;
@@ -420,10 +416,7 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
    * the release handler).
    */
   const waitingHolders = useRef(
-    new Map<
-      string,
-      { blockedBy: string; filePath: string; sinceMs: number }
-    >(),
+    new Map<string, { blockedBy: string; filePath: string; sinceMs: number }>(),
   );
   /** When each file was last released, until an answer asked for later has come. */
   const releasedAt = useRef(new Map<string, number>());
@@ -491,9 +484,7 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
      * early if no `waiterCount` actually changed so React's strict
      * equality check skips the re-render.
      */
-    const refreshWaiterCounts = (
-      prev: Record<string, LockState>,
-    ): Record<string, LockState> => {
+    const refreshWaiterCounts = (prev: Record<string, LockState>): Record<string, LockState> => {
       const counts = deriveWaiterCounts(waitingHolders.current.values());
       let dirty = false;
       const next: Record<string, LockState> = { ...prev };
@@ -524,10 +515,7 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
         // refresh all holding-tab waiter counts using the new map.
         let base = prev;
         if (tabId) {
-          const patch = lockStateFromWaiting(
-            { file_path, blocked_by: blocked_by ?? null },
-            nowMs,
-          );
+          const patch = lockStateFromWaiting({ file_path, blocked_by: blocked_by ?? null }, nowMs);
           base = { ...prev, [tabId]: patch };
         }
         return refreshWaiterCounts(base);
@@ -572,8 +560,7 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
       releasedAt.current.set(lockedFileKey(file_path), Date.now());
       // Try matching by holder_name first (tab title), fall back to
       // task_run_id (claudeSessionId) so SDK-style tabs still clear.
-      const tabId =
-        findTabByHolderName(holder_name) ?? findTabByTaskRunId(task_run_id);
+      const tabId = findTabByHolderName(holder_name) ?? findTabByTaskRunId(task_run_id);
       setLockStates((prev) => {
         let base = prev;
         if (tabId) {
@@ -637,13 +624,8 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
     // entry rather than appending so we don't compound the banner
     // counter on retries.
     on<FileLockYieldRequestedEvent>("file-lock-yield-requested", (event) => {
-      const {
-        file_path,
-        requester_task_run_id,
-        requester_name,
-        holder_task_run_id,
-        requested_at,
-      } = event.payload;
+      const { file_path, requester_task_run_id, requester_name, holder_task_run_id, requested_at } =
+        event.payload;
       const tabId = findTabByTaskRunId(holder_task_run_id);
       if (!tabId) return; // Holder tab isn't in this window; ignore.
       const incoming: IncomingYieldRequest = {
@@ -655,9 +637,7 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
       setPendingYieldRequests((prev) => {
         const existing = prev[tabId] ?? [];
         const dedupIdx = existing.findIndex(
-          (r) =>
-            r.requesterTaskRunId === requester_task_run_id &&
-            r.filePath === file_path,
+          (r) => r.requesterTaskRunId === requester_task_run_id && r.filePath === file_path,
         );
         let next: IncomingYieldRequest[];
         if (dedupIdx >= 0) {
@@ -683,13 +663,8 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
     // filePath)` tuple per waiter — a re-issued signal replaces the
     // prior entry rather than appending.
     on<FileLockLongWaitSignaledEvent>("file-lock-long-wait-signaled", (event) => {
-      const {
-        file_path,
-        holder_task_run_id,
-        holder_name,
-        estimated_remaining_ms,
-        signaled_at,
-      } = event.payload;
+      const { file_path, holder_task_run_id, holder_name, estimated_remaining_ms, signaled_at } =
+        event.payload;
       const incoming: IncomingLongWaitSignal = {
         filePath: file_path,
         holderName: holder_name,
@@ -709,11 +684,7 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
       const waiterTabIds: string[] = [];
       for (const tab of tabsRef.current) {
         const s = currentLockStates[tab.id];
-        if (
-          s &&
-          s.kind === "waiting" &&
-          s.filePath === file_path
-        ) {
+        if (s && s.kind === "waiting" && s.filePath === file_path) {
           waiterTabIds.push(tab.id);
         }
       }
@@ -723,9 +694,7 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
         for (const tabId of waiterTabIds) {
           const existing = prev[tabId] ?? [];
           const dedupIdx = existing.findIndex(
-            (s) =>
-              s.holderTaskRunId === holder_task_run_id &&
-              s.filePath === file_path,
+            (s) => s.holderTaskRunId === holder_task_run_id && s.filePath === file_path,
           );
           let updated: IncomingLongWaitSignal[];
           if (dedupIdx >= 0) {
@@ -800,9 +769,7 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
             // promote to holding. Pick the oldest-acquired path as
             // the "primary" file shown in tooltips.
             waitingHolders.current.delete(tab.title);
-            const oldest = held.reduce((a, b) =>
-              a.acquired_at <= b.acquired_at ? a : b,
-            );
+            const oldest = held.reduce((a, b) => (a.acquired_at <= b.acquired_at ? a : b));
             const prevState = prev[tab.id];
             const sinceMs =
               prevState?.kind === "holding" && prevState.sinceMs !== undefined
@@ -834,8 +801,7 @@ export function useFileLockTracking(pageId: string, tabs: TerminalTab[]): void {
           // wait of a renamed tab while its file is held. Otherwise the answer
           // counts, or a missed event would leave its state standing.
           const prevState = prev[tab.id];
-          const isNewer =
-            prevState?.sinceMs !== undefined && prevState.sinceMs >= snapshot.askedAt;
+          const isNewer = prevState?.sinceMs !== undefined && prevState.sinceMs >= snapshot.askedAt;
           const stillWaits =
             prevState?.kind === "waiting" &&
             prevState.filePath !== undefined &&
