@@ -3202,6 +3202,9 @@ pub(crate) fn snapshot_forward(query: &HashMap<String, String>) -> (serde_json::
         ws_payload["targetTabId"] = serde_json::Value::String(t.to_string());
         query_parts.push(format!("tabId={}", urlencoding::encode(t)));
     }
+    if crate::journey::node::mutant("FWD") && query.contains_key("visibleOnly") {
+        query_parts.push("visibleOnly=true".into());
+    }
     (ws_payload, query_parts.join("&"))
 }
 
