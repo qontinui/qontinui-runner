@@ -570,7 +570,15 @@ fn read_identity() -> PollIdentity {
     if settings.tier != crate::settings::RunnerTier::QontinuiAccount {
         return PollIdentity::Blocked(Blocked::WrongTier);
     }
-    let own_identity = std::env::var("QONTINUI_MACHINE_ID").is_ok_and(|v| !v.trim().is_empty());
+    // A child inherits the primary's `QONTINUI_MACHINE_ID`, so the variable
+    // makes an identity its own only when it names another device than
+    // `machine.json` does.
+    let own_identity = std::env::var("QONTINUI_MACHINE_ID").is_ok_and(|v| {
+        let v = v.trim();
+        !v.is_empty()
+            && !qontinui_runner_lib::pair::read_device_id_from_disk()
+                .is_ok_and(|primary| primary.trim().eq_ignore_ascii_case(v))
+    });
     if qontinui_runner_lib::instance_env::shares_primary_settings() && !own_identity {
         return PollIdentity::Blocked(Blocked::SharesPrimaryIdentity);
     }
@@ -1165,7 +1173,17 @@ mod tests {
         std::env::set_var("QONTINUI_INSTANCE_NAME", "second");
         assert_eq!(why(), Some(Blocked::SharesPrimaryIdentity));
         std::env::set_var("QONTINUI_MACHINE_ID", DID);
-        assert_eq!(why(), None, "it has its own device identity");
+        assert_eq!(
+            why(),
+            Some(Blocked::SharesPrimaryIdentity),
+            "an inherited id is still the primary's"
+        );
+        std::env::set_var("QONTINUI_MACHINE_ID", OTHER_DID);
+        assert_eq!(
+            why(),
+            Some(Blocked::NoAnchor),
+            "its own identity passes the gate, and holds no JWT yet"
+        );
         std::env::remove_var("QONTINUI_MACHINE_ID");
         std::env::remove_var("QONTINUI_INSTANCE_NAME");
 

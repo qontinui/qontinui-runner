@@ -3365,7 +3365,11 @@ pub fn try_pair_with_pair_code(
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
-        .map_err(|e| fatal(format!("reqwest client build failed: {}", e)))?;
+        .map_err(|e| PairCodeError {
+            message: format!("reqwest client build failed: {}", e),
+            // Nothing was sent, so the code is unspent.
+            transient: true,
+        })?;
     // coord-auth-exempt(not-coord): `qontinui-web` `/api/v1/devices/pair-codes/
     // {code}/redeem`. Not a coord route; the pair CODE is the credential.
     let resp = client
