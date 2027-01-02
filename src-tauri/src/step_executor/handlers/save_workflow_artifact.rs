@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use std::path::Path;
 
 use super::{HandlerContext, StepHandler, StepHandlerResult};
+use crate::database::pg::PgDb;
 use crate::step_executor::ExecutionStepConfig;
 use crate::unified_workflows::CreateUnifiedWorkflowRequest;
 use crate::workflow_generation::pipeline_artifacts::PipelineArtifactBuilder;
@@ -112,11 +113,13 @@ impl StepHandler for SaveWorkflowArtifactHandler {
 
         // Update the task run's result_data with the generated workflow ID
         if let Some(ref task_run_id) = context.task_run_id {
-            let result_data = serde_json::json!({
-                "generated_workflow_id": workflow.id,
-                "generated_workflow_name": workflow.name,
-            });
-            // Task run result_data persistence removed — all persistence now via PgDb.
+            record_generated_workflow(
+                &context.app_state.pg_db,
+                task_run_id,
+                &workflow.id,
+                &workflow.name,
+            )
+            .await;
         }
 
         // Capture PipelineArtifact if enabled
@@ -138,102 +141,117 @@ impl StepHandler for SaveWorkflowArtifactHandler {
     }
 }
 
-impl SaveWorkflowArtifactHandler {
-    /// Extract prompt texts from the meta-workflow definition stored in the DB.
-    ///
-    /// The meta-workflow's setup/completion steps contain the specification,
-    /// builder, and hardener prompts in their `content` fields. We look up
-    /// the task run → workflow_id → workflow definition to extract them.
-    fn extract_prompts_from_meta_workflow(
-        &self,
-        context: &HandlerContext,
-        task_run_id: &str,
-        builder: &mut PipelineArtifactBuilder,
-    ) {
-        // Look up the task run to get the workflow_name
-        let task_run = match tokio::runtime::Handle::try_current()
-            .ok()
-            .and_then(|h| {
-                let pg = context.app_state.pg_db.clone();
-                let id = task_run_id.to_string();
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    h.block_on(async move { pg.get_task_run(&id).await })
-                }))
-                .ok()
-            })
-            .and_then(|r| r.ok())
-            .flatten()
-        {
-            Some(tr) => tr,
-            None => {
-                tracing::debug!(
-                    "Could not find task_run {} for prompt extraction",
-                    task_run_id
-                );
-                return;
-            }
-        };
+/// Record on the meta-workflow's task run which workflow it generated. The
+/// "Generate & Run" launch reads the id back. Best-effort: the workflow itself
+/// is already saved, so a failed write warns and the step still succeeds.
+pub(crate) async fn record_generated_workflow(
+    pg_db: &PgDb,
+    task_run_id: &str,
+    workflow_id: &str,
+    workflow_name: &str,
+) {
+    let result_data = serde_json::json!({
+        "generated_workflow_id": workflow_id,
+        "generated_workflow_name": workflow_name,
+    });
+    if let Err(e) = pg_db
+        .set_task_run_result_data(task_run_id, &result_data.to_string())
+        .await
+    {
+        tracing::warn!(
+            "Failed to record generated workflow {} on task run {}: {}",
+            workflow_id,
+            task_run_id,
+            e
+        );
+    }
+}
 
-        let workflow_name = match &task_run.workflow_name {
-            Some(name) => name.clone(),
-            None => return,
-        };
-
-        // Load the meta-workflow definition by name
-        let workflow: crate::unified_workflows::UnifiedWorkflow =
-            match tokio::runtime::Handle::try_current()
-                .ok()
-                .and_then(|h| {
-                    let pg = context.app_state.pg_db.clone();
-                    let name = workflow_name.clone();
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        h.block_on(async move { pg.get_unified_workflow_by_name(&name).await })
-                    }))
-                    .ok()
-                })
-                .and_then(|r| r.ok())
-                .flatten()
-            {
-                Some(wf) => wf,
-                None => return,
-            };
-
-        // Extract prompts from setup steps by name
-        for step in &workflow.setup_steps {
-            let name = step.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let content = step.get("content").and_then(|v| v.as_str());
-
-            if let Some(content) = content {
-                if name.contains("acceptance criteria") || name.contains("specification") {
-                    builder.specification_prompt = Some(content.to_string());
-                } else if name.contains("Generate workflow") || name.contains("builder") {
-                    builder.builder_prompt = Some(content.to_string());
-                }
-            }
+/// Extract prompt texts from the meta-workflow definition stored in the DB.
+///
+/// The meta-workflow's setup/completion steps contain the specification,
+/// builder, and hardener prompts in their `content` fields. We look up
+/// the task run → workflow_id → workflow definition to extract them.
+async fn extract_prompts_from_meta_workflow(
+    pg_db: &PgDb,
+    task_run_id: &str,
+    builder: &mut PipelineArtifactBuilder,
+) {
+    // Look up the task run to get the workflow_name
+    let task_run = match pg_db.get_task_run(task_run_id).await {
+        Ok(Some(task_run)) => task_run,
+        Ok(None) => {
+            tracing::debug!(
+                "Could not find task_run {} for prompt extraction",
+                task_run_id
+            );
+            return;
         }
-
-        // Extract hardener prompt from completion steps
-        for step in &workflow.completion_steps {
-            let name = step.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let content = step.get("content").and_then(|v| v.as_str());
-
-            if let Some(content) = content {
-                if name.contains("Harden") || name.contains("hardener") {
-                    builder.hardener_prompt = Some(content.to_string());
-                    break;
-                }
-            }
+        Err(e) => {
+            tracing::warn!(
+                "Failed to read task_run {} for prompt extraction: {}",
+                task_run_id,
+                e
+            );
+            return;
         }
+    };
 
-        // Extract verification prompt from verification steps
-        for step in &workflow.verification_steps {
-            let prompt = step.get("ai_review_prompt").and_then(|v| v.as_str());
-            if let Some(prompt) = prompt {
-                builder.verification_prompts.push(prompt.to_string());
+    let Some(workflow_name) = task_run.workflow_name else {
+        return;
+    };
+
+    // Load the meta-workflow definition by name
+    let workflow = match pg_db.get_unified_workflow_by_name(&workflow_name).await {
+        Ok(Some(workflow)) => workflow,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(
+                "Failed to read workflow '{}' for prompt extraction: {}",
+                workflow_name,
+                e
+            );
+            return;
+        }
+    };
+
+    // Extract prompts from setup steps by name
+    for step in &workflow.setup_steps {
+        let name = step.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let content = step.get("content").and_then(|v| v.as_str());
+
+        if let Some(content) = content {
+            if name.contains("acceptance criteria") || name.contains("specification") {
+                builder.specification_prompt = Some(content.to_string());
+            } else if name.contains("Generate workflow") || name.contains("builder") {
+                builder.builder_prompt = Some(content.to_string());
             }
         }
     }
 
+    // Extract hardener prompt from completion steps
+    for step in &workflow.completion_steps {
+        let name = step.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let content = step.get("content").and_then(|v| v.as_str());
+
+        if let Some(content) = content {
+            if name.contains("Harden") || name.contains("hardener") {
+                builder.hardener_prompt = Some(content.to_string());
+                break;
+            }
+        }
+    }
+
+    // Extract verification prompt from verification steps
+    for step in &workflow.verification_steps {
+        let prompt = step.get("ai_review_prompt").and_then(|v| v.as_str());
+        if let Some(prompt) = prompt {
+            builder.verification_prompts.push(prompt.to_string());
+        }
+    }
+}
+
+impl SaveWorkflowArtifactHandler {
     /// Create a PipelineArtifact from the artifact directory contents.
     ///
     /// Reads investigation.md, criteria.json, and the final workflow JSON
@@ -282,7 +300,8 @@ impl SaveWorkflowArtifactHandler {
         // The meta-workflow's step `content` fields contain the specification,
         // builder, and hardener prompts used during generation.
         if let Some(ref task_run_id) = context.task_run_id {
-            self.extract_prompts_from_meta_workflow(context, task_run_id, &mut builder);
+            extract_prompts_from_meta_workflow(&context.app_state.pg_db, task_run_id, &mut builder)
+                .await;
         }
 
         // Set the final workflow JSON
@@ -310,5 +329,77 @@ impl SaveWorkflowArtifactHandler {
                 artifact.id
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn create_run(pg: &PgDb, id: &str, workflow_name: &str) {
+        let run = crate::database::CreateTaskRunInput::new(id, workflow_name)
+            .with_prompt("generate")
+            .with_task_type("ai")
+            .with_workflow_name(workflow_name);
+        pg.create_task_run(&run).await.expect("create task run");
+    }
+
+    /// "Generate & Run" finds the generated workflow through this column.
+    #[tokio::test]
+    async fn the_generated_workflow_is_recorded_on_the_task_run() {
+        let pg = PgDb::new_for_test().await;
+        create_run(&pg, "meta-run", "meta").await;
+
+        record_generated_workflow(&pg, "meta-run", "wf-1", "Generated").await;
+
+        let run = pg.get_task_run("meta-run").await.unwrap().unwrap();
+        let recorded: serde_json::Value =
+            serde_json::from_str(run.result_data.as_deref().expect("result_data is stored"))
+                .expect("result_data is JSON");
+        assert_eq!(
+            recorded,
+            serde_json::json!({
+                "generated_workflow_id": "wf-1",
+                "generated_workflow_name": "Generated",
+            })
+        );
+    }
+
+    /// The pipeline artifact carries the prompts of the meta-workflow that
+    /// made it, read from inside the step's own task.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prompts_are_extracted_from_the_meta_workflow_inside_a_task() {
+        let pg = PgDb::new_for_test().await;
+        let request: CreateUnifiedWorkflowRequest = serde_json::from_value(serde_json::json!({
+            "name": "meta",
+            "setup_steps": [
+                {"type": "prompt", "name": "Write the specification", "content": "SPEC"},
+                {"type": "prompt", "name": "Generate workflow", "content": "BUILD"},
+            ],
+            "completion_steps": [
+                {"type": "prompt", "name": "Harden the workflow", "content": "HARDEN"},
+            ],
+            "verification_steps": [
+                {"type": "prompt", "name": "Review", "ai_review_prompt": "REVIEW"},
+            ],
+        }))
+        .expect("workflow request");
+        pg.create_unified_workflow(&request)
+            .await
+            .expect("store workflow");
+        create_run(&pg, "meta-run", "meta").await;
+
+        let builder = tokio::spawn(async move {
+            let mut builder = PipelineArtifactBuilder::new("generated", Some("meta"));
+            extract_prompts_from_meta_workflow(&pg, "meta-run", &mut builder).await;
+            builder
+        })
+        .await
+        .expect("reading the prompts must not panic inside a task");
+
+        assert_eq!(builder.specification_prompt.as_deref(), Some("SPEC"));
+        assert_eq!(builder.builder_prompt.as_deref(), Some("BUILD"));
+        assert_eq!(builder.hardener_prompt.as_deref(), Some("HARDEN"));
+        assert_eq!(builder.verification_prompts, ["REVIEW"]);
     }
 }

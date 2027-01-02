@@ -1179,7 +1179,8 @@ pub async fn generate_unified_workflow_async(
         // Check if Restate durable execution should be used
         let mut use_legacy = true;
         let restate_settings = crate::settings::load_settings().restate;
-        if crate::restate::launch::should_use_restate(&restate_settings).await {
+        let restate_available = crate::restate::launch::should_use_restate(&restate_settings).await;
+        if generation_runs_on_restate(loop_config.auto_run_generated, restate_available) {
             match crate::restate::launch::build_workflow_input_from_loop_config(&loop_config) {
                 Ok(input) => {
                     if let Err(e) = state
@@ -3053,10 +3054,26 @@ pub fn routes() -> axum::Router<std::sync::Arc<crate::mcp::types::ApiState>> {
         )
 }
 
+/// Whether an asynchronous generation run starts on Restate.
+///
+/// Only the built-in loop launches the generated workflow afterwards, so a
+/// "Generate & Run" request stays on it even when Restate is available.
+fn generation_runs_on_restate(auto_run: bool, restate_available: bool) -> bool {
+    restate_available && !auto_run
+}
+
 #[cfg(test)]
 mod tests {
 
-    use super::RUNTIME_OVERRIDE_KEYS;
+    use super::{generation_runs_on_restate, RUNTIME_OVERRIDE_KEYS};
+
+    #[test]
+    fn generate_and_run_stays_on_the_loop_that_launches_the_result() {
+        assert!(!generation_runs_on_restate(true, true));
+        assert!(generation_runs_on_restate(false, true));
+        assert!(!generation_runs_on_restate(false, false));
+        assert!(!generation_runs_on_restate(true, false));
+    }
 
     /// The spec flywheel's execute starts its meta-workflow with this body.
     /// It must parse as the run request, and ask for a fresh execution: an

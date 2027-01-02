@@ -42,20 +42,35 @@ enum LaunchPlan {
     },
 }
 
+/// Run `database_work` to completion from a synchronous caller.
+///
+/// The launch is called both from a runtime worker (the meta run's own spawned
+/// task) and from a blocking thread. A bare `Handle::block_on` panics on a
+/// worker; `block_in_place` is right on both.
+fn run_database_work<T>(
+    database_work: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    let handle =
+        tokio::runtime::Handle::try_current().map_err(|_| "No tokio runtime".to_string())?;
+    tokio::task::block_in_place(|| handle.block_on(database_work))
+}
+
 /// The id of the workflow a meta-workflow's task run generated, read from its
 /// `result_data`.
 fn prepare_generated(pg_db: &Arc<PgDb>, meta_task_run_id: &str) -> Result<String, String> {
+    run_database_work(read_generated_workflow_id(pg_db, meta_task_run_id))
+}
+
+async fn read_generated_workflow_id(
+    pg_db: &PgDb,
+    meta_task_run_id: &str,
+) -> Result<String, String> {
     // 1. Get the meta-workflow's task run to read result_data
-    let task_run = {
-        let pg = pg_db.clone();
-        let id = meta_task_run_id.to_string();
-        let handle =
-            tokio::runtime::Handle::try_current().map_err(|_| "No tokio runtime".to_string())?;
-        handle
-            .block_on(async move { pg.get_task_run(&id).await })
-            .map_err(|e| format!("Failed to get task run: {}", e))?
-            .ok_or_else(|| format!("Meta task run not found: {}", meta_task_run_id))?
-    };
+    let task_run = pg_db
+        .get_task_run(meta_task_run_id)
+        .await
+        .map_err(|e| format!("Failed to get task run: {}", e))?
+        .ok_or_else(|| format!("Meta task run not found: {}", meta_task_run_id))?;
 
     // 2. Extract generated_workflow_id from result_data
     let result_data = task_run
@@ -79,59 +94,54 @@ fn prepare_by_id(
     generated_workflow_id: &str,
     parent_task_run_id: Option<&str>,
 ) -> Result<LaunchPlan, String> {
+    run_database_work(create_child_run(
+        pg_db,
+        generated_workflow_id,
+        parent_task_run_id,
+    ))
+}
+
+async fn create_child_run(
+    pg_db: &Arc<PgDb>,
+    generated_workflow_id: &str,
+    parent_task_run_id: Option<&str>,
+) -> Result<LaunchPlan, String> {
     // 2b. Check for DAG workflow routing
+    if let Some(dag_def) =
+        crate::workflow::dag_routing::check_dag_routing(generated_workflow_id, pg_db).await
     {
-        let pg = pg_db.clone();
-        let wf_id = generated_workflow_id.to_string();
-        let handle =
-            tokio::runtime::Handle::try_current().map_err(|_| "No tokio runtime".to_string())?;
-        let dag_def = handle.block_on(async move {
-            crate::workflow::dag_routing::check_dag_routing(&wf_id, &pg).await
-        });
+        let execution_id = format!(
+            "unified-workflow-{}-{}",
+            generated_workflow_id,
+            chrono::Utc::now().timestamp_millis()
+        );
 
-        if let Some(dag_def) = dag_def {
-            let execution_id = format!(
-                "unified-workflow-{}-{}",
-                generated_workflow_id,
-                chrono::Utc::now().timestamp_millis()
-            );
-
-            let mut input = crate::database::CreateTaskRunInput::new(&execution_id, &dag_def.name)
-                .with_prompt(format!("DAG workflow: {}", dag_def.name))
-                .with_task_type("ai")
-                .with_workflow_name(&dag_def.name)
-                .with_workflow_id(generated_workflow_id)
-                .with_workflow_type("dag");
-            if let Some(parent) = parent_task_run_id {
-                input = input.with_parent_task_run_id(parent);
-            }
-
-            let pg_create = pg_db.clone();
-            let input_clone = input.clone();
-            let handle = tokio::runtime::Handle::try_current()
-                .map_err(|_| "No tokio runtime".to_string())?;
-            handle
-                .block_on(async move { pg_create.create_task_run(&input_clone).await })
-                .map_err(|e| format!("Failed to create task run: {}", e))?;
-
-            return Ok(LaunchPlan::Dag {
-                execution_id,
-                dag_def: Box::new(dag_def),
-            });
+        let mut input = crate::database::CreateTaskRunInput::new(&execution_id, &dag_def.name)
+            .with_prompt(format!("DAG workflow: {}", dag_def.name))
+            .with_task_type("ai")
+            .with_workflow_name(&dag_def.name)
+            .with_workflow_id(generated_workflow_id)
+            .with_workflow_type("dag");
+        if let Some(parent) = parent_task_run_id {
+            input = input.with_parent_task_run_id(parent);
         }
+        pg_db
+            .create_task_run(&input)
+            .await
+            .map_err(|e| format!("Failed to create task run: {}", e))?;
+
+        return Ok(LaunchPlan::Dag {
+            execution_id,
+            dag_def: Box::new(dag_def),
+        });
     }
 
     // 3. Load the generated workflow (via PG)
-    let workflow = {
-        let pg = pg_db.clone();
-        let wf_id = generated_workflow_id.to_string();
-        let handle =
-            tokio::runtime::Handle::try_current().map_err(|_| "No tokio runtime".to_string())?;
-        handle
-            .block_on(async move { pg.get_unified_workflow(&wf_id).await })
-            .map_err(|e| format!("Failed to load generated workflow: {}", e))?
-            .ok_or_else(|| format!("Generated workflow not found: {}", generated_workflow_id))?
-    };
+    let workflow = pg_db
+        .get_unified_workflow(generated_workflow_id)
+        .await
+        .map_err(|e| format!("Failed to load generated workflow: {}", e))?
+        .ok_or_else(|| format!("Generated workflow not found: {}", generated_workflow_id))?;
 
     // 4. Normalize to stages and build config
     let normalized_stages = workflow.normalize_to_stages();
@@ -181,15 +191,10 @@ fn prepare_by_id(
         input = input.with_parent_task_run_id(parent);
     }
 
-    {
-        let pg = pg_db.clone();
-        let input_clone = input.clone();
-        let handle =
-            tokio::runtime::Handle::try_current().map_err(|_| "No tokio runtime".to_string())?;
-        handle
-            .block_on(async move { pg.create_task_run(&input_clone).await })
-            .map_err(|e| format!("Failed to create task run: {}", e))?;
-    }
+    pg_db
+        .create_task_run(&input)
+        .await
+        .map_err(|e| format!("Failed to create task run: {}", e))?;
 
     let loop_config = LoopConfig {
         max_iterations: workflow.iter_cap(),
@@ -439,4 +444,139 @@ pub fn launch_workflow_by_id(
     );
 
     Ok(execution_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::unified_workflows::CreateUnifiedWorkflowRequest;
+
+    const DAG_YAML: &str = "name: generated-dag\nnodes:\n  a:\n    prompt: Do task A\n";
+
+    /// A stored workflow and a meta task run that names it, as
+    /// `save_workflow_artifact` leaves them.
+    async fn seed(pg: &Arc<PgDb>, source_yaml: Option<&str>) -> (String, String) {
+        let request: CreateUnifiedWorkflowRequest = serde_json::from_value(serde_json::json!({
+            "name": "generated",
+            "agentic_steps": [{"type": "prompt", "name": "work", "content": "do the work"}],
+        }))
+        .expect("workflow request");
+        let workflow = pg
+            .create_unified_workflow(&request)
+            .await
+            .expect("store workflow");
+        if let Some(yaml) = source_yaml {
+            pg.upsert_workflow_from_yaml(&workflow.id, "generated", "", yaml, None)
+                .await
+                .expect("store source_yaml");
+        }
+
+        let meta_id = "meta-run".to_string();
+        let meta = crate::database::CreateTaskRunInput::new(&meta_id, "meta")
+            .with_prompt("generate")
+            .with_task_type("ai");
+        pg.create_task_run(&meta).await.expect("create meta run");
+        let result_data = serde_json::json!({ "generated_workflow_id": workflow.id }).to_string();
+        pg.set_task_run_result_data(&meta_id, &result_data)
+            .await
+            .expect("store result_data");
+        (meta_id, workflow.id)
+    }
+
+    /// Both database seams, in the order the launch calls them.
+    fn prepare(pg: &Arc<PgDb>, meta_id: &str) -> Result<(String, LaunchPlan), String> {
+        let workflow_id = prepare_generated(pg, meta_id)?;
+        let plan = prepare_by_id(pg, &workflow_id, Some(meta_id))?;
+        Ok((workflow_id, plan))
+    }
+
+    async fn assert_child_of(pg: &Arc<PgDb>, execution_id: &str, meta_id: &str, kind: &str) {
+        let child = pg
+            .get_task_run(execution_id)
+            .await
+            .expect("read child run")
+            .expect("the child run exists");
+        assert_eq!(child.parent_task_run_id.as_deref(), Some(meta_id));
+        assert_eq!(child.workflow_type.as_deref(), Some(kind));
+    }
+
+    /// "Generate & Run" calls the launch from the meta run's own
+    /// `tokio::spawn`ed task, where a bare `Handle::block_on` panics.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prepares_the_generated_workflow_from_inside_a_task() {
+        let pg = PgDb::new_for_test().await;
+        let (meta_id, stored_id) = seed(&pg, None).await;
+
+        let (task_pg, task_meta) = (pg.clone(), meta_id.clone());
+        let (workflow_id, plan) = tokio::spawn(async move { prepare(&task_pg, &task_meta) })
+            .await
+            .expect("preparing the launch must not panic inside a task")
+            .expect("prepare");
+
+        assert_eq!(workflow_id, stored_id);
+        let LaunchPlan::Loop {
+            execution_id,
+            loop_config,
+            ..
+        } = plan
+        else {
+            panic!("a workflow with no source_yaml runs on the loop");
+        };
+        assert_eq!(loop_config.workflow_id, stored_id);
+        assert_eq!(loop_config.execution_id, execution_id);
+        assert_eq!(loop_config.base_prompt, "do the work");
+        assert_child_of(&pg, &execution_id, &meta_id, "unified").await;
+    }
+
+    /// The same for a workflow authored as a DAG.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prepares_a_generated_dag_from_inside_a_task() {
+        let pg = PgDb::new_for_test().await;
+        let (meta_id, _) = seed(&pg, Some(DAG_YAML)).await;
+
+        let (task_pg, task_meta) = (pg.clone(), meta_id.clone());
+        let (_, plan) = tokio::spawn(async move { prepare(&task_pg, &task_meta) })
+            .await
+            .expect("preparing the launch must not panic inside a task")
+            .expect("prepare");
+
+        let LaunchPlan::Dag {
+            execution_id,
+            dag_def,
+        } = plan
+        else {
+            panic!("a workflow with a DAG source_yaml runs on the DAG driver");
+        };
+        assert_eq!(dag_def.name, "generated-dag");
+        assert_child_of(&pg, &execution_id, &meta_id, "dag").await;
+    }
+
+    /// Control: the server-mode dispatch calls the launch from a blocking
+    /// thread, which worked before and must keep working.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prepares_the_generated_workflow_from_a_blocking_thread() {
+        let pg = PgDb::new_for_test().await;
+        let (meta_id, stored_id) = seed(&pg, None).await;
+
+        let (task_pg, task_meta) = (pg.clone(), meta_id.clone());
+        let (workflow_id, _) = tokio::task::spawn_blocking(move || prepare(&task_pg, &task_meta))
+            .await
+            .expect("join")
+            .expect("prepare");
+        assert_eq!(workflow_id, stored_id);
+    }
+
+    /// The two halves of "Generate & Run": what the save step records is what
+    /// the launch reads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_launch_reads_the_id_the_save_step_recorded() {
+        use crate::step_executor::handlers::save_workflow_artifact::record_generated_workflow;
+
+        let pg = PgDb::new_for_test().await;
+        let meta = crate::database::CreateTaskRunInput::new("meta-run", "meta").with_prompt("go");
+        pg.create_task_run(&meta).await.expect("create meta run");
+        record_generated_workflow(&pg, "meta-run", "wf-1", "Generated").await;
+
+        assert_eq!(prepare_generated(&pg, "meta-run").as_deref(), Ok("wf-1"));
+    }
 }
