@@ -1,0 +1,2 @@
+lane-verify: commit=f62b3fa7c9d2c998a6ed8a2c12556b1af2281000 tree=296c9d78991cfaf2351f4b605220367cc71b051d exit=0 clean_before=yes unchanged=yes untracked=0 start=2027-01-02T03:47:07Z end=2027-01-02T07:14:18Z cmd=35bc9d066845398a2bf64a30f90a452f237898ae command=bash C:/Users/jspin/AppData/Local/Temp/claude/s/318322789019/scratchpad/full-tests.sh
+cargo-verify: verdict=VERIFIED repo=qontinui-runner crate_targets=17 tests_ran=22947 floor=none target_floor=none cargo_exit=0 tree_bracket=stable tree_samples=274

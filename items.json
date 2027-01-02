@@ -1,0 +1,105 @@
+{
+ "schema": "lane-resolution-packet/1",
+ "signed": [
+  "code-reviewer subagent of session 974bdf11-55ed-485b-bd1a-33db457d26da (fresh context)",
+  "code-reviewer"
+ ],
+ "repo": "qontinui/qontinui-runner",
+ "onto": "77cbf4e6ba314358335cac14a598aca153b0333c",
+ "head": "f62b3fa7c9d2c998a6ed8a2c12556b1af2281000",
+ "released_head": "25631bdca20054d7ae455e11a3b38ed35fa9f3d2",
+ "commits": [
+  {
+   "released": "b1db9a80952cdd4e931e0e05ba2edae59a664f95",
+   "stem": "2026-12-22-runner-semantic-consolidation-pilot-rewrites-overlapping-prs-as-one",
+   "resolved": "21cb28b3949899be90bf2dd98c1d141cc06e73ab"
+  },
+  {
+   "released": "d890a69a1c985454418ba476a3b5f6110dcabe45",
+   "stem": "2026-12-29-repair-runner-pr-2134",
+   "resolved": "9321b1c1252c1e1113866be0ba29f4f56f637bf5"
+  },
+  {
+   "released": "a6c39946f389b28bd62024d6c76eb7991937e582",
+   "stem": "2026-12-29-repair-runner-pr-1784",
+   "resolved": "26e30566b7c3f491a6557bd3ef501dffad325e20"
+  },
+  {
+   "released": "9f2d0bd489411719b40e898d15a9ca248bf8fc40",
+   "stem": "2026-12-30-followup-qontinui-runner-two-flaky-tests",
+   "resolved": "8138ebd08a59d13a91871d09a8291d5938337ddc"
+  },
+  {
+   "released": "42e95d7f8f5e4c89fad17118a4367826ba1bf699",
+   "stem": "2026-12-30-followup-qontinui-runner-two-flaky-tests",
+   "resolved": "1fcd1b893ee6b7af9b2ce18dccdce3969fee71c0"
+  },
+  {
+   "released": "25631bdca20054d7ae455e11a3b38ed35fa9f3d2",
+   "stem": "2026-12-30-runner-child-census-outlasts-its-deadline-and-two-load-sensitive-tests",
+   "resolved": "f62b3fa7c9d2c998a6ed8a2c12556b1af2281000"
+  }
+ ],
+ "merges": [],
+ "tools_commit": "b027b0298a98be67aba32a3120abe1c4d81118e8",
+ "markers": [],
+ "generated": {},
+ "read_beside": {},
+ "not_regenerated": [],
+ "items": [
+  {
+   "id": "c5c161becc0c7fa2",
+   "kind": "conflict",
+   "stem": "2026-12-29-repair-runner-pr-2134",
+   "path": "src-tauri/src/mcp/restart_readiness.rs",
+   "commit": "9321b1c1252c1e1113866be0ba29f4f56f637bf5",
+   "state": "accepted",
+   "test": "src-tauri/src/wedge_diagnostics.rs::no_untracked_blocking_site_outside_the_allowlist (tracking); src-tauri/src/mcp/restart_readiness.rs::only_one_record_read_is_in_flight_at_a_time and ::gather_activity_evidence_reuses_the_passs_records (landed side)"
+  },
+  {
+   "id": "edf8bb6832128838",
+   "kind": "outside",
+   "stem": "2026-12-29-repair-runner-pr-2134",
+   "path": "src-tauri/src/mcp_api.rs",
+   "commit": "9321b1c1252c1e1113866be0ba29f4f56f637bf5",
+   "state": "accepted",
+   "test": "src-tauri/src/wedge_diagnostics.rs::no_untracked_blocking_site_outside_the_allowlist"
+  },
+  {
+   "id": "e2c16f7c3ec28cc7",
+   "kind": "outside",
+   "stem": "2026-12-29-repair-runner-pr-2134",
+   "path": "src-tauri/src/session/claude_activity.rs",
+   "commit": "9321b1c1252c1e1113866be0ba29f4f56f637bf5",
+   "state": "accepted",
+   "test": "src-tauri/src/wedge_diagnostics.rs::no_untracked_blocking_site_outside_the_allowlist (tracking); src-tauri/src/session/claude_activity.rs::bounded_record_read_reports_every_miss (landed side)"
+  },
+  {
+   "id": "57f1eab1634fc173",
+   "kind": "conflict",
+   "stem": "2026-12-29-repair-runner-pr-2134",
+   "path": "src-tauri/src/session/wind_down_executor.rs",
+   "commit": "9321b1c1252c1e1113866be0ba29f4f56f637bf5",
+   "state": "accepted",
+   "test": "src-tauri/src/wedge_diagnostics.rs::no_untracked_blocking_site_outside_the_allowlist (tracking); src-tauri/src/session/wind_down_executor/tests.rs::the_drain_lifting_mid_batch_stops_the_pass (landed side, through a scripted still_drained)"
+  },
+  {
+   "id": "7baa602938a34ba4",
+   "kind": "conflict",
+   "stem": "2026-12-30-followup-qontinui-runner-two-flaky-tests",
+   "path": "src-tauri/src/session/stray_wait.rs",
+   "commit": "1fcd1b893ee6b7af9b2ce18dccdce3969fee71c0",
+   "state": "accepted",
+   "test": "none: reprove_strays, REPROVE_BUDGET and the test that used past_budget are all gone at 9a173ac76, so there is no behaviour left to test"
+  },
+  {
+   "id": "df471f5389bbad6d",
+   "kind": "conflict",
+   "stem": "2026-12-30-followup-qontinui-runner-two-flaky-tests",
+   "path": "src-tauri/src/session/stray_wait.rs",
+   "commit": "1fcd1b893ee6b7af9b2ce18dccdce3969fee71c0",
+   "state": "accepted",
+   "test": "src-tauri/src/session/stray_wait.rs::a_real_self_matching_loop_is_stray_until_its_target_runs and ::a_real_loop_on_a_frozen_file_is_stray_until_the_file_lets_it_go (Linux only; without the resampling they would fail now and then, not every time)"
+  }
+ ]
+}

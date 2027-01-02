@@ -1,0 +1,6 @@
+b1db9a80952cdd4e931e0e05ba2edae59a664f95	2026-12-22-runner-semantic-consolidation-pilot-rewrites-overlapping-prs-as-one
+d890a69a1c985454418ba476a3b5f6110dcabe45	2026-12-29-repair-runner-pr-2134
+a6c39946f389b28bd62024d6c76eb7991937e582	2026-12-29-repair-runner-pr-1784
+9f2d0bd489411719b40e898d15a9ca248bf8fc40	2026-12-30-followup-qontinui-runner-two-flaky-tests
+42e95d7f8f5e4c89fad17118a4367826ba1bf699	2026-12-30-followup-qontinui-runner-two-flaky-tests
+25631bdca20054d7ae455e11a3b38ed35fa9f3d2	2026-12-30-runner-child-census-outlasts-its-deadline-and-two-load-sensitive-tests
