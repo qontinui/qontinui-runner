@@ -3858,6 +3858,16 @@ pub(crate) fn transport_error(e: &reqwest::Error) -> String {
     tagged_transport_error(qontinui_runner_lib::outbound_net::failure_kind(e), e)
 }
 
+/// [`transport_error`] for one write of several in a row: `step` follows the tag,
+/// so the log says which write failed and the tag stays the first word.
+fn transport_error_of(step: &str, e: &reqwest::Error) -> String {
+    let kind = qontinui_runner_lib::outbound_net::failure_kind(e);
+    format!(
+        "[{kind}] {step}: {}",
+        crate::util::error_chain::error_chain(e)
+    )
+}
+
 /// The rendering half of [`transport_error`], over any error chain, so a
 /// chain a real `reqwest::Error` cannot be built with (an OS connect timeout)
 /// is testable end to end through [`classify_push_failure`].
@@ -4417,7 +4427,9 @@ async fn bootstrap_then_register(
                 "coord_sync: bootstrapped the missing work unit for a replayed closeout gate"
             );
         }
-        Err(e) => return PushOutcome::Transport(transport_error(&e)),
+        Err(e) => {
+            return PushOutcome::Transport(transport_error_of("work-unit bootstrap upsert", &e))
+        }
     }
 
     // Register once more. A failure here leaves the row unacked, and the next
@@ -4437,7 +4449,7 @@ async fn bootstrap_then_register(
             let detail = resp.text().await.unwrap_or_default();
             write_failure_outcome(status, &format!("register-gate after bootstrap: {detail}"))
         }
-        Err(e) => PushOutcome::Transport(transport_error(&e)),
+        Err(e) => PushOutcome::Transport(transport_error_of("register-gate after bootstrap", &e)),
     }
 }
 
@@ -13465,9 +13477,13 @@ mod drain_tests {
             push_gate_over_a_missing_unit(Answer::Never, Answer::Never),
             push_gate_over_a_missing_unit(Answer::Status(200), Answer::Never),
         );
-        for outcome in [upsert, second] {
+        for (outcome, step) in [
+            (upsert, "work-unit bootstrap upsert"),
+            (second, "register-gate after bootstrap"),
+        ] {
             let (got, retried, msg) = failure_of(outcome);
             assert!(retried, "{msg}");
+            assert!(msg.contains(step), "the message names the write: {msg}");
             assert_eq!(got, ("timeout", None), "{msg}");
         }
     }

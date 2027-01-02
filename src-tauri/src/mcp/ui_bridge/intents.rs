@@ -611,6 +611,7 @@ pub async fn ui_bridge_wait_for_route_handler(
 /// or a `{reason: 'timeout', ...}` payload on expiry.
 ///
 /// Body shape: `{ fromRoute?, toRoute?, matchMode? ('exact'|'prefix'|'regex'), timeoutMs? }`.
+/// Another `matchMode`, or a regex that does not compile, is refused with a 400.
 /// We bound `timeout_ms` to `[100, 60_000]` (default 5000) on the Rust side
 /// as a safety cap before forwarding. The SDK re-clamps inside the same
 /// window, so this bound is defensive: a runaway client can't park a

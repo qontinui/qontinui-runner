@@ -82,8 +82,12 @@ describe("wait_for_route_change matchMode", () => {
     });
   });
 
-  it("a known mode that does not match waits for its timeout", async () => {
-    const response = await waitForRouteChange({ toRoute: "/settings", matchMode: "exact" });
+  it.each([
+    ["exact", "/settings"],
+    ["prefix", "/reports"],
+    ["regex", "^/reports"],
+  ])("%s waits for its timeout when the route does not match", async (matchMode, toRoute) => {
+    const response = await waitForRouteChange({ toRoute, matchMode });
 
     expect(response).toMatchObject({ success: true, data: { reason: "timeout" } });
   });
