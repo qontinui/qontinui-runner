@@ -7961,6 +7961,15 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
             commands::logging::flush_ai_output_log();
             return;
         }
+        // macOS: opening the running app from the Dock or Finder normally starts
+        // no second process, so the single-instance callback does not run; this
+        // event comes instead. Whether a main window is missing is asked in there:
+        // `has_visible_windows` also counts pop-outs.
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = event {
+            webview_recovery::recover_on_relaunch(app_handle);
+            return;
+        }
         if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
             // Dead-webview recovery (plan
             // 2026-08-01-runner-dead-webview-is-invisible-to-health, Phase 2)

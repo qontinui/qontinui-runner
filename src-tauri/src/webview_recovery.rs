@@ -1494,26 +1494,21 @@ fn now_ms() -> u64 {
 /// Best-effort by contract — a missing notification permission or a headless
 /// desktop must never turn "we could not tell the user" into a second failure.
 fn surface_exhaustion_to_user(app: &tauri::AppHandle, attempts: u32) {
-    const TITLE: &str = "Qontinui Runner — the window stopped working";
-    // With the window owed there is nothing to close, and a launch brings it
-    // back ([`recover_on_relaunch`]). "Restart" would read as "end it first".
-    let way_back = if main_window_owed() {
-        "To get the window back, open Qontinui Runner again. Do not end the running process: \
-         your sessions are in it."
-    } else {
-        "To get the window back, restart the Qontinui Runner application."
-    };
-    let body = format!(
-        "The runner's UI host crashed and could not be restarted after {attempts} attempts.\n\n\
-         Automation and the API on port 9876 are still running — your sessions are NOT lost.\n\n\
-         {way_back} If it keeps happening, updating the Microsoft Edge WebView2 Runtime is the fix, since the \
-         crash originates inside WebView2 rather than in Qontinui."
-    );
+    let runner = crate::window_freeze_notice::runner();
+    let (title, body) = exhaustion_text(ExhaustionCase {
+        runner: &runner,
+        owed: main_window_owed(),
+        secondary: crate::instance::is_secondary(),
+        // Not readable reads as never: no retry is promised then.
+        ever_ponged: ui_bridge_last_pong(app).is_some_and(|at| at.load(Ordering::Relaxed) > 0),
+        attempts,
+        port: crate::mcp::types::recorded_bound_port(),
+    });
 
     if surface_incident_to_user(
         app,
         &EXHAUSTION_SURFACED,
-        TITLE,
+        &title,
         &body,
         IncidentChannels::NotificationAndDialog,
     ) {
@@ -1522,6 +1517,83 @@ fn surface_exhaustion_to_user(app: &tauri::AppHandle, attempts: u32) {
             "UI recovery exhausted — surfaced to the user natively (notification + dialog)"
         );
     }
+}
+
+/// What the text of the exhaustion notice depends on.
+#[derive(Debug, Clone, Copy)]
+struct ExhaustionCase<'a> {
+    /// The runner's name, [`crate::window_freeze_notice::runner`].
+    runner: &'a str,
+    /// There is no main window, or its destroy is queued.
+    owed: bool,
+    /// It runs without the single-instance plugin, so a launch of the app
+    /// reaches the primary and not this runner.
+    secondary: bool,
+    /// The page of a main window has answered at least once.
+    ever_ponged: bool,
+    attempts: u32,
+    /// Of the API; `None` before it listens.
+    port: Option<u16>,
+}
+
+/// Title and body of the exhaustion notice.
+///
+/// Only an owed window of the primary comes back by a launch
+/// ([`recover_on_relaunch`]). "Restart" would read as "end it first", which ends
+/// the sessions, so it is said only where nothing else is left: a window that is
+/// there and stays blank. The retry is the heartbeat's, once the attempts have
+/// been quiet for [`RECOVERY_ATTEMPT_RESET_MS`], and [`heartbeat_will_retry`] says
+/// whether there is one.
+fn exhaustion_text(case: ExhaustionCase<'_>) -> (String, String) {
+    let ExhaustionCase {
+        runner,
+        owed,
+        secondary,
+        ever_ponged,
+        attempts,
+        port,
+    } = case;
+    let retry = format!(
+        "tries again by itself about {} minutes after its last attempt",
+        RECOVERY_ATTEMPT_RESET_MS / 60_000
+    );
+    let way_back = match (owed, secondary) {
+        (true, false) => "To get the window back, open Qontinui Runner again. Do not end the \
+                          running process: your sessions are in it."
+            .to_string(),
+        (true, true) => format!(
+            "The runner {retry}. Opening Qontinui Runner again does not help, because that \
+             reaches the main runner and not this one. Do not end the running process: your \
+             sessions are in it."
+        ),
+        (false, _) if heartbeat_will_retry(ever_ponged, owed) => format!(
+            "The window may still be loading, and the runner {retry}, so wait first. Restart \
+             {runner} only if the window stays blank after that: a restart can end terminal \
+             sessions."
+        ),
+        (false, _) => format!(
+            "The window may still be loading, so wait a few minutes. Restart {runner} only if \
+             it stays blank: a restart can end terminal sessions."
+        ),
+    };
+    let running = match port {
+        Some(port) => format!("Automation and the API on port {port} are still running"),
+        None => "The runner is still running".to_string(),
+    };
+    let cause = if cfg!(windows) {
+        " If it keeps happening, updating the Microsoft Edge WebView2 Runtime is the fix, since \
+         the crash originates inside WebView2 rather than in Qontinui."
+    } else {
+        ""
+    };
+    (
+        format!("{runner} — the window stopped working"),
+        format!(
+            "The window did not come back after {attempts} attempts.\n\n\
+             {running} — your sessions are NOT lost.\n\n\
+             {way_back}{cause}"
+        ),
+    )
 }
 
 /// Which native channels [`surface_incident_to_user`] posts to.
@@ -1863,13 +1935,16 @@ pub async fn trigger_ui_recovery(
 }
 
 /// The app was launched again while this process runs: bring back the main
-/// window if one is owed, with a fresh attempt budget.
+/// window if one is owed, with a fresh attempt budget. Called on the UI thread,
+/// by the single-instance plugin and, on macOS, for `RunEvent::Reopen`: opening
+/// the running app from the Dock or Finder normally starts no second process.
+/// Never waits, and does nothing once the app is quitting.
 ///
 /// An owed window vetoes the exit, so once the ladder is exhausted there is no
 /// window to close and quit with. Launching the app again is what a user does
 /// then, and what the exhaustion notice asks for.
 pub fn recover_on_relaunch(app: &tauri::AppHandle) {
-    if !main_window_owed() {
+    if crate::commands::terminal_windows::is_app_quitting() || !main_window_owed() {
         return;
     }
     info!("Relaunched while the main window is owed; asking for a fresh UI recovery");
@@ -1901,6 +1976,14 @@ pub const fn heartbeat_wants_recovery(
     main_window_owed: bool,
 ) -> bool {
     ui_dead || (main_window_owed && !ever_ponged)
+}
+
+/// Whether the heartbeat will ask by itself as long as the window does not come
+/// back. A page that has answered once goes stale and then reads as dead; one
+/// that never did never will ([`crate::ui_error::ui_dead_now`]).
+const fn heartbeat_will_retry(ever_ponged: bool, main_window_owed: bool) -> bool {
+    let ui_dead = ever_ponged;
+    heartbeat_wants_recovery(ui_dead, ever_ponged, main_window_owed)
 }
 
 /// Whether a new exhaustion may notify the user again. Leaving the exhausted
@@ -2508,14 +2591,16 @@ fn report_recovery_wedge(app: &tauri::AppHandle, refused: RecoveryReason, in_fli
     // only the time spent blocked on the window system — so the text says
     // "trying to recover for", never "waiting on the window system for".
     let in_flight_secs = in_flight_ms / 1000;
+    let check = crate::mcp::types::recorded_bound_port().map_or_else(String::new, |port| {
+        format!(", so check http://127.0.0.1:{port}/restart-readiness first")
+    });
     let body = format!(
         "Your sessions and the API are still running; ending the runner process ends every \
          session in flight. The window has been recovering for {in_flight_secs} s and may be \
          frozen or missing until the window system answers — it can come back on its own. \
          If the window is back, ignore this.\n\n\
          If it has not returned after several minutes it may be stuck for good; the only way \
-         out is ending the Qontinui Runner process, so check \
-         http://127.0.0.1:9876/restart-readiness first. Details are in wedge-incidents.log in \
+         out is ending the Qontinui Runner process{check}. Details are in wedge-incidents.log in \
          the runner's dev-logs directory."
     );
     // Toast only: a loop-queued dialog could appear only after the wedge ended.
@@ -4986,7 +5071,12 @@ mod tests {
     fn a_relaunch_starts_a_fresh_recovery_for_an_owed_window() {
         use crate::spawn_off_worker::test_support::fn_body;
         let body = fn_body(SOURCE, "recover_on_relaunch").expect("fn recover_on_relaunch");
-        let owed = body.find("if !main_window_owed()").expect("owed check");
+        // A launch while the app quits must not build a window in it.
+        let owed = body
+            .find(
+                "if crate::commands::terminal_windows::is_app_quitting() || !main_window_owed() {",
+            )
+            .expect("quitting and owed check");
         let reset = body.find("= LoopGuard::new()").expect("budget reset");
         let trigger = body.find("trigger_ui_recovery(").expect("trigger");
         assert!(owed < reset && reset < trigger);
@@ -4998,6 +5088,85 @@ mod tests {
             .and_then(|rest| rest.split("handle_args_from_secondary_instance").next())
             .expect("single-instance callback");
         assert!(single_instance.contains("webview_recovery::recover_on_relaunch(app)"));
+
+        // On macOS the launch arrives as an event. Only a macOS build compiles that
+        // arm, so its source is read here.
+        let reopen = main_rs
+            .split("tauri::RunEvent::Reopen { .. } = event {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .expect("the Reopen arm");
+        assert!(reopen.contains("webview_recovery::recover_on_relaunch(app_handle)"));
+    }
+
+    /// Word for word in each case, because the wrong advice ends sessions. Faults:
+    /// telling a secondary's user to open the app again, sending anybody to a
+    /// restart before the window had time to load, and promising a retry that the
+    /// heartbeat never makes.
+    #[test]
+    fn the_exhaustion_notice_gives_advice_that_works_in_each_case() {
+        let minutes = RECOVERY_ATTEMPT_RESET_MS / 60_000;
+        let (main, other) = ("Qontinui Runner", "Qontinui Runner test-1");
+        let open_again = "To get the window back, open Qontinui Runner again. Do not end the \
+                          running process: your sessions are in it."
+            .to_string();
+        let wait = format!(
+            "The runner tries again by itself about {minutes} minutes after its last attempt. \
+             Opening Qontinui Runner again does not help, because that reaches the main runner \
+             and not this one. Do not end the running process: your sessions are in it."
+        );
+        let blank = |runner| {
+            format!(
+                "The window may still be loading, and the runner tries again by itself about \
+                 {minutes} minutes after its last attempt, so wait first. Restart {runner} only \
+                 if the window stays blank after that: a restart can end terminal sessions."
+            )
+        };
+        let blank_for_good = |runner| {
+            format!(
+                "The window may still be loading, so wait a few minutes. Restart {runner} only \
+                 if it stays blank: a restart can end terminal sessions."
+            )
+        };
+        for (owed, secondary, ever_ponged, advice) in [
+            (true, false, true, open_again.clone()),
+            (true, false, false, open_again),
+            (true, true, true, wait.clone()),
+            (true, true, false, wait),
+            (false, false, true, blank(main)),
+            (false, true, true, blank(other)),
+            (false, false, false, blank_for_good(main)),
+            (false, true, false, blank_for_good(other)),
+        ] {
+            let runner = if secondary { other } else { main };
+            for (port, running) in [
+                (
+                    Some(9877),
+                    "Automation and the API on port 9877 are still running",
+                ),
+                (None, "The runner is still running"),
+            ] {
+                let case = ExhaustionCase {
+                    runner,
+                    owed,
+                    secondary,
+                    ever_ponged,
+                    attempts: 3,
+                    port,
+                };
+                let (title, body) = exhaustion_text(case);
+                assert_eq!(title, format!("{runner} — the window stopped working"));
+                let expected = format!(
+                    "The window did not come back after 3 attempts.\n\n\
+                     {running} — your sessions are NOT lost.\n\n{advice}"
+                );
+                let rest = body.strip_prefix(&expected);
+                assert!(rest.is_some(), "{case:?}: {body}");
+                // WebView2 is the engine on Windows only.
+                assert_eq!(rest.is_some_and(|r| r.contains("WebView2")), cfg!(windows));
+                assert_eq!(rest == Some(""), !cfg!(windows), "{rest:?}");
+            }
+        }
     }
 
     /// A recreate that fails before the first pong leaves no staleness for the

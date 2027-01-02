@@ -147,7 +147,7 @@ fn began(frozen_for: Duration) -> DateTime<Local> {
 }
 
 /// The program's name, and which one it is when it is not the main one.
-fn runner() -> String {
+pub(crate) fn runner() -> String {
     match qontinui_runner_lib::instance_env::instance_name() {
         Some(name) => format!("Qontinui Runner {name}"),
         None => "Qontinui Runner".to_string(),
