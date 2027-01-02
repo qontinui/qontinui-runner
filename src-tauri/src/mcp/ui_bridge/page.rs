@@ -3982,7 +3982,8 @@ mod tab_activate_tests {
             // Phase 3a (memory-dir federation deleted).
             "memory-federation",
             // Retired by 2027-01-01-the-runner-opens-on-the-terminal-with-no-sidebar
-            // Phase 3 (the pages were deleted; old links open the Terminal).
+            // Phase 3 (the pages were deleted). A stored tab and page navigation
+            // open the Terminal instead; this door refuses the ids.
             "projects",
             "productivity",
             "help",

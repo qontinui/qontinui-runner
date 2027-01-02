@@ -49,8 +49,8 @@ const RETENTION_MARGIN_DAYS: u32 = 30;
 
 /// The history this table promises to keep, in days.
 ///
-/// It was the window of the saved-projects dashboard, the widest reader the
-/// table ever had. That page is gone; the value stays, so no row is deleted
+/// It was the window of the saved-projects dashboard, the widest reader that
+/// stated a window. That page is gone; the value stays, so no row is deleted
 /// earlier than before.
 pub(crate) const SESSION_WINDOW_DAYS: i64 = 90;
 

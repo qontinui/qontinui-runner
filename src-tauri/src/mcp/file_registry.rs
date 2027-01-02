@@ -552,15 +552,14 @@ async fn get_heatmap(
 /// `GET /coord/worktree-dirty?heatmap=true` (the Redis snapshot of
 /// per-agent `git status`, fed by the `events.worktree.dirty.*`
 /// dual-publish) and passes the `{ agents, heatmap, count,
-/// generated_at }` body through verbatim. The frontend's
-/// `useLiveDirtyHeatmap` hook polls this on the same 5s cadence the
-/// legacy heatmap used.
+/// generated_at }` body through verbatim. No page of this repository
+/// reads it; it is here for callers of the HTTP API.
 ///
-/// Why a runner-side proxy rather than the dashboard subscribing to
+/// Why a runner-side proxy rather than a dashboard subscribing to
 /// coord directly: bottleneck-tracker Row 6 — one aggregation point
 /// per machine's dashboard instead of every dashboard joining the
 /// full fleet fanout. Fail-soft: coord unreachable → 200 with empty
-/// lists + `degraded: true` so the panel ages gracefully instead of
+/// lists + `degraded: true` so a reader ages gracefully instead of
 /// erroring (same "keep last good, don't flip to loading" contract
 /// as the legacy heatmap).
 ///

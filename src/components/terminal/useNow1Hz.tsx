@@ -1,10 +1,11 @@
 /**
  * Singleton 1Hz re-render primitive.
  *
- * Several components of the runner used to manage a private `setInterval(() => setNowMs(Date.now()), 1000)` so their
- * "Ns since" labels keep ticking — {@link HoldingLockBanner}
- * and {@link WaitingLockBanner} among them. Independent
- * intervals on the same cadence are wasteful (each schedules its own
+ * Several components of the runner used to manage a private
+ * `setInterval(() => setNowMs(Date.now()), 1000)` so their "Ns since"
+ * labels keep ticking — {@link HoldingLockBanner} and
+ * {@link WaitingLockBanner} among them. Independent intervals on the
+ * same cadence are wasteful (each schedules its own
  * `MessageChannel`/`Timer` fire) and drift apart visually as React
  * batches the resulting state updates differently per component.
  *
@@ -19,8 +20,7 @@
  *     the provider. Behaviour is identical — just slightly less
  *     efficient.
  *
- * Mounted once at the runner-app root in `App.tsx` so all three
- * existing consumers (plus `TerminalTabBar`'s tooltip-tick subscriber)
+ * Mounted once at the runner-app root in `App.tsx` so all consumers
  * share the same fire.
  *
  * Per `feedback_planning_priorities.md` (clean / scalable / robust /
@@ -30,13 +30,7 @@
  * isolation.
  */
 
-import {
-  createContext,
-  useContext,
-  useEffect,
-  useState,
-  type ReactNode,
-} from "react";
+import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 
 const Now1HzContext = createContext<number | null>(null);
 
@@ -55,9 +49,7 @@ export function Now1HzProvider({ children }: { children: ReactNode }) {
     const id = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(id);
   }, []);
-  return (
-    <Now1HzContext.Provider value={nowMs}>{children}</Now1HzContext.Provider>
-  );
+  return <Now1HzContext.Provider value={nowMs}>{children}</Now1HzContext.Provider>;
 }
 
 /**

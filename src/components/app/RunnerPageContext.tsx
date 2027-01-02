@@ -147,7 +147,6 @@ export function RunnerPageContext({ activeTab }: { activeTab: MainTabId }) {
         breadcrumb: ["System", "Architecture"],
       },
       logs: { name: "Logs", section: "system", breadcrumb: ["System", "Logs"] },
-      help: { name: "Help", section: "system", breadcrumb: ["Help"] },
       ai: { name: "AI Output", section: "observe", breadcrumb: ["Observe", "AI Output"] },
       wrappers: { name: "Wrappers", section: "wrappers", breadcrumb: ["Wrappers"] },
     };
