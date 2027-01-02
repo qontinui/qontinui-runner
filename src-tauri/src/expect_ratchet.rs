@@ -104,8 +104,8 @@ mod tests {
             // 2026-11-06-what-the-fleet-records-and-advertises-matches-what-actually-ran);
             // 523 measured on main before it, 522 after, and the other 6
             // were slack, pinned at the measured count.
-            // 522 -> 521: meta_optimizer.rs `get_failure_analysis` migrated to
-            // try_get (plan 2026-12-31-agentic-loops-end-on-a-cost-stop, Phase 1).
+            // Then one fewer: meta_optimizer.rs `get_failure_analysis` migrated
+            // to try_get, when the agentic loops began to end on a cost stop.
             baseline: 521,
             gate_wiring: &[
                 ("clippy.toml", "disallowed-methods"),
@@ -156,9 +156,9 @@ mod tests {
             // only slice when the `UI_BRIDGE_ROUTES` parse moved to
             // `ui_bridge::sdk_route_table` (`str::get` there);
             // the other 3 were slack. 409 measured by this test.
-            // 409 -> 407: `run_multi_agent_pipeline_loop` lost its only slice
+            // Then two fewer: `run_multi_agent_pipeline_loop` lost its only slice
             // when `locate_criteria` took over the locator's output
-            // (`str::get` there); the other 1 was slack.
+            // (`str::get` there); the other one was slack.
             baseline: 407,
             gate_wiring: &[
                 ("Cargo.toml", "string_slice = { level = \"deny\""),
