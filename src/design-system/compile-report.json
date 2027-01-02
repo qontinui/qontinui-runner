@@ -3,25 +3,27 @@
   "name": "qontinui-runner",
   "groups": {
     "color": {
-      "state": "resolved",
-      "leaves": 52,
+      "state": "mixed",
+      "leaves": 71,
       "counts": {
-        "declared": 0,
+        "declared": 3,
         "resolved": 52,
         "authored": 0,
         "derived": 0,
-        "undeclared": 0
+        "undeclared": 0,
+        "in_use": 16
       }
     },
     "type": {
       "state": "mixed",
-      "leaves": 28,
+      "leaves": 30,
       "counts": {
         "declared": 0,
         "resolved": 6,
         "authored": 21,
         "derived": 0,
-        "undeclared": 1
+        "undeclared": 0,
+        "in_use": 3
       }
     },
     "space": {
@@ -114,28 +116,8 @@
     }
   },
   "identity": {
-    "state": "undeclared",
-    "system_fallbacks": [
-      "color.role.accent",
-      "color.role.accent-active",
-      "color.role.accent-hover",
-      "color.role.accent-text",
-      "color.role.border",
-      "color.role.control",
-      "color.role.control-active",
-      "color.role.control-hover",
-      "color.role.control-text",
-      "color.role.field",
-      "color.role.field-text",
-      "color.role.link",
-      "color.role.muted",
-      "color.role.surface",
-      "color.role.surface-active",
-      "color.role.surface-hover",
-      "color.role.text",
-      "type.family.mono",
-      "type.family.sans"
-    ]
+    "state": "in_use",
+    "system_fallbacks": []
   },
   "undeclared": [
     {
@@ -143,60 +125,8 @@
       "reason": "the kit's `short` condition needs it; conditions.css emits no `short` rule"
     },
     {
-      "path": "color.role.accent",
-      "reason": "identity role not stated or imported; renders as a platform keyword"
-    },
-    {
-      "path": "color.role.accent-text",
-      "reason": "identity role not stated or imported; renders as a platform keyword"
-    },
-    {
-      "path": "color.role.border",
-      "reason": "identity role not stated or imported; renders as a platform keyword"
-    },
-    {
-      "path": "color.role.control",
-      "reason": "identity role not stated or imported; renders as a platform keyword"
-    },
-    {
-      "path": "color.role.control-text",
-      "reason": "identity role not stated or imported; renders as a platform keyword"
-    },
-    {
-      "path": "color.role.field",
-      "reason": "identity role not stated or imported; renders as a platform keyword"
-    },
-    {
-      "path": "color.role.field-text",
-      "reason": "identity role not stated or imported; renders as a platform keyword"
-    },
-    {
-      "path": "color.role.link",
-      "reason": "identity role not stated or imported; renders as a platform keyword"
-    },
-    {
-      "path": "color.role.muted",
-      "reason": "identity role not stated or imported; renders as a platform keyword"
-    },
-    {
-      "path": "color.role.surface",
-      "reason": "identity role not stated or imported; renders as a platform keyword"
-    },
-    {
-      "path": "color.role.text",
-      "reason": "identity role not stated or imported; renders as a platform keyword"
-    },
-    {
       "path": "layout.shell.bar",
       "reason": "the kit's `short` condition needs it; conditions.css emits no `short` rule"
-    },
-    {
-      "path": "type.family.mono",
-      "reason": "identity role not stated or imported; renders as a platform keyword"
-    },
-    {
-      "path": "type.family.sans",
-      "reason": "stated undeclared in the source"
     }
   ],
   "unverified_provenance": [],
@@ -627,5 +557,106 @@
         "budgets.shell.max_pinned_share"
       ]
     }
-  }
+  },
+  "in_use": [
+    {
+      "path": "color.alert.destructive",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    },
+    {
+      "path": "color.focus.ring",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    },
+    {
+      "path": "color.neon.cyan",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    },
+    {
+      "path": "color.neon.green",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    },
+    {
+      "path": "color.neon.purple",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    },
+    {
+      "path": "color.panel.card",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    },
+    {
+      "path": "color.panel.input",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    },
+    {
+      "path": "color.panel.muted",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    },
+    {
+      "path": "color.role.accent",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    },
+    {
+      "path": "color.role.accent-text",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    },
+    {
+      "path": "color.role.border",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    },
+    {
+      "path": "color.role.control",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    },
+    {
+      "path": "color.role.field",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    },
+    {
+      "path": "color.role.link",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    },
+    {
+      "path": "color.role.muted",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    },
+    {
+      "path": "color.role.surface",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    },
+    {
+      "path": "type.family.code.terminal",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    },
+    {
+      "path": "type.family.mono",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    },
+    {
+      "path": "type.family.sans",
+      "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+    }
+  ],
+  "main_colours": [
+    {
+      "path": "color.neon.cyan",
+      "name": "Cyan",
+      "used_for": "The main buttons, icons, selected items such as the page you are on, the outline of the field in use, and links.",
+      "state": "in_use",
+      "value": "#00D0FF"
+    },
+    {
+      "path": "color.neon.purple",
+      "name": "Purple",
+      "used_for": "The second kind of button, and the fields and rows of the Execute page.",
+      "state": "in_use",
+      "value": "#BF00FF"
+    },
+    {
+      "path": "color.neon.green",
+      "name": "Green",
+      "used_for": "Buttons and rows under the pointer, selected items, and the button for success.",
+      "state": "in_use",
+      "value": "#00FF6A"
+    }
+  ]
 }

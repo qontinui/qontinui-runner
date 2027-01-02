@@ -1,5 +1,12 @@
 @import "@qontinui/design-tokens/css" layer(base);
 
+/*
+ * The app's colours, corner sizes and typefaces. design-kit compiles this file
+ * from design/language.dtcg.json, where each value is stated once. To change a
+ * value, edit it there and compile (design/DECISIONS.md says how).
+ */
+@import "./design-system/tokens.css" layer(base);
+
 @import "tailwindcss";
 
 @plugin "tailwindcss-animate";
@@ -22,36 +29,36 @@
 }
 
 @theme {
-  /* Colors from tailwind.config.js */
-  --color-border: hsl(var(--border));
+  /* The app's own colours, from design/language.dtcg.json */
+  --color-border: var(--dk-color-role-border);
   --color-border-primary: var(--qontinui-border-subtle);
   --color-border-secondary: var(--qontinui-border-default);
 
-  --color-input: hsl(var(--input));
-  --color-ring: hsl(var(--ring));
-  --color-background: hsl(var(--background));
-  --color-foreground: hsl(var(--foreground));
+  --color-input: var(--dk-color-panel-input);
+  --color-ring: var(--dk-color-focus-ring);
+  --color-background: var(--dk-color-role-surface);
+  --color-foreground: var(--dk-color-role-text);
 
-  --color-primary: hsl(var(--primary));
-  --color-primary-foreground: hsl(var(--primary-foreground));
+  --color-primary: var(--dk-color-role-accent);
+  --color-primary-foreground: var(--dk-color-role-accent-text);
 
-  --color-secondary: hsl(var(--secondary));
-  --color-secondary-foreground: hsl(var(--secondary-foreground));
+  --color-secondary: var(--dk-color-neon-purple);
+  --color-secondary-foreground: var(--dk-color-text-primary);
 
-  --color-destructive: hsl(var(--destructive));
-  --color-destructive-foreground: hsl(var(--destructive-foreground));
+  --color-destructive: var(--dk-color-alert-destructive);
+  --color-destructive-foreground: var(--dk-color-text-primary);
 
-  --color-muted: hsl(var(--muted));
-  --color-muted-foreground: hsl(var(--muted-foreground));
+  --color-muted: var(--dk-color-panel-muted);
+  --color-muted-foreground: var(--dk-color-role-muted);
 
-  --color-accent: hsl(var(--accent));
-  --color-accent-foreground: hsl(var(--accent-foreground));
+  --color-accent: var(--dk-color-neon-green);
+  --color-accent-foreground: var(--dk-color-role-accent-text);
 
-  --color-popover: hsl(var(--popover));
-  --color-popover-foreground: hsl(var(--popover-foreground));
+  --color-popover: var(--dk-color-role-surface);
+  --color-popover-foreground: var(--dk-color-role-text);
 
-  --color-card: hsl(var(--card));
-  --color-card-foreground: hsl(var(--card-foreground));
+  --color-card: var(--dk-color-panel-card);
+  --color-card-foreground: var(--dk-color-role-text);
 
   /* Design system colors from shared package */
   --color-brand-primary: var(--qontinui-brand-primary);
@@ -85,6 +92,9 @@
   --color-glow-primary: var(--qontinui-glow-primary);
   --color-glow-secondary: var(--qontinui-glow-secondary);
   --color-glow-success: var(--qontinui-glow-success);
+
+  /* Code set in the class font-mono. The terminal has a typeface of its own. */
+  --font-mono: var(--dk-type-family-mono);
 
   /* Border radius */
   --radius-lg: var(--radius);
@@ -139,27 +149,24 @@
   :root {
     color-scheme: dark;
 
-    /* Dark gaming theme with neon accents */
-    --background: 10 10 11;
-    --foreground: 0 0 100%;
-    --card: 240 4% 16%;
-    --card-foreground: 0 0 100%;
-    --popover: 10 10 11;
-    --popover-foreground: 0 0 100%;
-    --primary: 191 100% 50%; /* Cyan */
-    --primary-foreground: 10 10 11;
-    --secondary: 285 100% 50%; /* Purple */
-    --secondary-foreground: 0 0 100%;
-    --muted: 217 9% 37%;
-    --muted-foreground: 215 8% 64%;
-    --accent: 145 100% 50%; /* Green */
-    --accent-foreground: 10 10 11;
-    --destructive: 0 84% 71%;
-    --destructive-foreground: 0 0 100%;
-    --border: 0 0 100% / 0.1;
-    --input: 0 0 12%;
-    --ring: 191 100% 50% / 0.5;
-    --radius: 0.5rem;
+    /*
+     * Some components write a colour as hsl(var(--primary)) or
+     * hsl(var(--primary) / 0.5). These names serve them. Each one is the inside
+     * of an hsl() that starts from a compiled colour, so it is not a colour by
+     * itself: var(--primary) alone paints nothing. New code uses the classes
+     * above, such as bg-primary, or var(--color-primary). A gradient needs
+     * var(--color-primary): a browser blends these hsl() colours differently.
+     */
+    --foreground: from var(--dk-color-role-text) h s l;
+    --card: from var(--dk-color-panel-card) h s l;
+    --primary: from var(--dk-color-role-accent) h s l;
+    --secondary: from var(--dk-color-neon-purple) h s l;
+    --muted: from var(--dk-color-panel-muted) h s l;
+    --muted-foreground: from var(--dk-color-role-muted) h s l;
+    --accent: from var(--dk-color-neon-green) h s l;
+    --destructive: from var(--dk-color-alert-destructive) h s l;
+    --border: from var(--dk-color-role-border) h s l / alpha;
+    --radius: var(--dk-space-radius-lg);
   }
 
   * {
@@ -188,6 +195,7 @@
 
   body {
     @apply bg-background text-foreground;
+    font-family: var(--dk-type-family-sans);
   }
 
   /* Reset form controls to inherit dark theme instead of white UA defaults */
@@ -549,7 +557,7 @@
   .tutorial-target-border {
     position: relative;
     z-index: 10001;
-    outline: 2px solid hsl(var(--primary));
+    outline: 2px solid var(--color-primary);
     outline-offset: 2px;
     border-radius: var(--radius);
   }
@@ -926,9 +934,9 @@
   .gradient-text {
     background: linear-gradient(
       to right,
-      hsl(var(--primary)),
-      hsl(var(--secondary)),
-      hsl(var(--accent))
+      var(--color-primary),
+      var(--color-secondary),
+      var(--color-accent)
     );
     -webkit-background-clip: text;
     background-clip: text;

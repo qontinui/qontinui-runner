@@ -21,6 +21,7 @@ import type {
 import { TerminalFindBar } from "./TerminalFindBar";
 import { paintGrid, type GridSnapshot } from "./paintGrid";
 import { getTerminalDebug, recordPaintGrid } from "./terminalDebug";
+import { tokens } from "@/design-system/tokens";
 import { instanceStorage } from "@/lib/instance-storage";
 import { readClipboard, writeClipboard } from "@/lib/clipboard";
 import { consumeInputChunk } from "./consumeInputChunk";
@@ -170,8 +171,9 @@ const TERMINAL_OPTIONS = {
   cursorBlink: true,
   cursorStyle: "block" as const,
   fontSize: 14,
-  fontFamily:
-    "'Cascadia Code', 'Fira Code', 'JetBrains Mono', Menlo, Monaco, 'Courier New', monospace",
+  // Stated in design/language.dtcg.json. A terminal backend takes a font list,
+  // not a CSS variable, so it reads the compiled value from tokens.ts.
+  fontFamily: tokens.type.family.code.terminal,
   lineHeight: 1.2,
   scrollback: LIVE_TERMINAL_SCROLLBACK,
   // VS Code parity: Alt+click moves the shell cursor to the clicked column

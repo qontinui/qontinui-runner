@@ -992,8 +992,8 @@ function AppContent() {
           P2 (auth-gate overlay): the gate surfaces render ABOVE the mounted
           tree instead of replacing it. Requirements the structure guarantees:
 
-          - OPAQUE: `bg-background` is a solid color (`--background` is an
-            opaque triplet), and the container is `fixed inset-0`, so no
+          - OPAQUE: `bg-background` is a solid color (`--color-background`
+            is opaque), and the container is `fixed inset-0`, so no
             terminal content can show through while a surface is up.
           - INTERACTIVELY SEALED: the fixed container intercepts all pointer
             events, and the app tree behind it is `inert` (see the wrapper

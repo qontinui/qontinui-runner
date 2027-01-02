@@ -14,7 +14,226 @@
             "reducedMotion"
           ]
         }
+      ],
+      "main_colours": [
+        {
+          "path": "color.neon.cyan",
+          "name": "Cyan",
+          "used_for": "The main buttons, icons, selected items such as the page you are on, the outline of the field in use, and links."
+        },
+        {
+          "path": "color.neon.purple",
+          "name": "Purple",
+          "used_for": "The second kind of button, and the fields and rows of the Execute page."
+        },
+        {
+          "path": "color.neon.green",
+          "name": "Green",
+          "used_for": "Buttons and rows under the pointer, selected items, and the button for success."
+        }
       ]
+    }
+  },
+  "color": {
+    "neon": {
+      "cyan": {
+        "$type": "color",
+        "$value": "#00D0FF",
+        "$description": "Most of the app's blue: the main button, icons, selected items such as the page you are on, the outline of the field in use, and links (--primary in src/index.css: bg-primary, text-primary, border-primary, ring-primary). color.focus.ring repeats this value, so change both together. The package's brand.primary is #4A90D9, and a few places show that one instead. Which of the two is right is the operator's decision. Shipped as hsl(191 100% 50%). Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+          }
+        }
+      },
+      "purple": {
+        "$type": "color",
+        "$value": "#BF00FF",
+        "$description": "The second kind of button, and at part strength the fields and rows of the Execute page; also one icon, the bars of two charts (CostByPhaseChart.tsx, ProviderLatencyChart.tsx), and the middle of the gradient on the name Qontinui on two screens (LoginScreen.tsx, TierUnavailableScreen.tsx) (--secondary in src/index.css: bg-secondary, text-secondary, border-secondary). The package's brand.secondary is #8B6BB5. Shipped as hsl(285 100% 50%). Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+          }
+        }
+      },
+      "green": {
+        "$type": "color",
+        "$value": "#00FF6A",
+        "$description": "Mostly the fill of a button or a row under the pointer; then selected items, the success button, and in the UI Bridge inspector a connected app and a result that succeeded; also one bar of a chart (ProviderLatencyChart.tsx) and the end of the gradient on the name Qontinui (--accent in src/index.css: hover:bg-accent, bg-accent, text-accent). The package's brand.success is #4DB89D. Shipped as hsl(145 100% 50%). Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+          }
+        }
+      }
+    },
+    "panel": {
+      "card": {
+        "$type": "color",
+        "$value": "#27272A",
+        "$description": "The fill of a card or a panel, often at part strength (--card in src/index.css). The package's nearest are surface.hover #252529 and surface.active #2C2C32. Shipped as hsl(240 4% 16%). Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+          }
+        }
+      },
+      "muted": {
+        "$type": "color",
+        "$value": "#565C67",
+        "$description": "The fill behind quiet controls and rows, mostly at part strength (--muted in src/index.css). The package has no such grey. Shipped as hsl(217 9% 37%). Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+          }
+        }
+      },
+      "input": {
+        "$type": "color",
+        "$value": "#1F1F1F",
+        "$description": "The edge or the fill of a few fields (--color-input in src/index.css: border-input, bg-input). The package's nearest is surface.raised #1E1E22. Shipped as hsl(0 0 12%). Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+          }
+        }
+      }
+    },
+    "alert": {
+      "destructive": {
+        "$type": "color",
+        "$value": "#F37777",
+        "$description": "Buttons that delete, and error text (--destructive in src/index.css). The package's semantic.error is #E5534B. Shipped as hsl(0 84% 71%). Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+          }
+        }
+      }
+    },
+    "focus": {
+      "ring": {
+        "$type": "color",
+        "$value": "rgba(0, 208, 255, 0.5)",
+        "$description": "The cyan at half strength, the ring around the control that has the keyboard (--color-ring in src/index.css). It repeats the value of color.neon.cyan, so change both together. The package has no focus colour. Shipped as hsl(191 100% 50% / 0.5). Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+          }
+        }
+      }
+    },
+    "role": {
+      "surface": {
+        "$type": "color",
+        "$value": "#1F1A19",
+        "$description": "A very dark brown, the ground of every page (--color-background in src/index.css, the class bg-background). The package's surface.canvas is #111115. Shipped as hsl(10 10 11): the three numbers look like the red, green and blue of #0A0A0B, but hsl() reads them as hue, saturation and lightness. Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+          }
+        }
+      },
+      "text": {
+        "$type": "color",
+        "$value": "{color.text.primary}",
+        "$description": "The app's text. --foreground in src/index.css shipped #FFFFFF, which is the package's text.primary. Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "declared"
+          }
+        }
+      },
+      "muted": {
+        "$type": "color",
+        "$value": "#9CA2AB",
+        "$description": "Quiet text (--muted-foreground in src/index.css). The package's text.muted is #8A8A8A. Shipped as hsl(215 8% 64%). Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+          }
+        }
+      },
+      "link": {
+        "$type": "color",
+        "$value": "{color.neon.cyan}",
+        "$description": "A link in the app (the classes text-primary and hover:underline). Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+          }
+        }
+      },
+      "border": {
+        "$type": "color",
+        "$value": "rgba(255, 255, 255, 0.1)",
+        "$description": "White at a tenth of its strength, the edge of everything that has one (--border in src/index.css). The package's border.subtle is #2A2A30. Shipped as hsl(0 0 100% / 0.1). Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+          }
+        }
+      },
+      "accent": {
+        "$type": "color",
+        "$value": "{color.neon.cyan}",
+        "$description": "The fill of the main button (src/components/ui/Button.tsx, variant primary: bg-primary). Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+          }
+        }
+      },
+      "accent-text": {
+        "$type": "color",
+        "$value": "{color.role.surface}",
+        "$description": "The text on the main button (--primary-foreground in src/index.css, the same value as the page's ground). The package's text.inverse is #111115. Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+          }
+        }
+      },
+      "control": {
+        "$type": "color",
+        "$value": "transparent",
+        "$description": "An ordinary button has no fill of its own, so the page shows through (src/components/ui/Button.tsx, variant outline: bg-transparent). Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+          }
+        }
+      },
+      "control-text": {
+        "$type": "color",
+        "$value": "{color.text.primary}",
+        "$description": "The text on an ordinary button (text-foreground): #FFFFFF, which is the package's text.primary. Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "declared"
+          }
+        }
+      },
+      "field": {
+        "$type": "color",
+        "$value": "{color.role.surface}",
+        "$description": "The fill of most text fields (bg-background), the same as the page's ground. Some fields have a grey of Tailwind's instead. Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+          }
+        }
+      },
+      "field-text": {
+        "$type": "color",
+        "$value": "{color.text.primary}",
+        "$description": "The text in a field. It inherits the app's text colour, #FFFFFF, which is the package's text.primary. Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "declared"
+          }
+        }
+      }
     }
   },
   "type": {
@@ -177,9 +396,33 @@
     "family": {
       "sans": {
         "$type": "fontFamily",
+        "$value": "system-ui, -apple-system, sans-serif",
+        "$description": "The device's own typeface, for text that names no other. The exceptions are code (type.family.mono, the class font-mono), the terminal (type.family.code.terminal), a few places that write monospace themselves, and the workflow code editor, whose own list starts with JetBrains Mono (src/components/dag-workflow-editor/DagWorkflowEditor.tsx). The package declares Inter, and the app ships no font file. Which is right is the operator's decision. Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
         "$extensions": {
           "qontinui": {
-            "source": "undeclared"
+            "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+          }
+        }
+      },
+      "mono": {
+        "$type": "fontFamily",
+        "$value": "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace",
+        "$description": "The device's own code typeface, wherever the class font-mono is set. Before this record it was Tailwind's default. The package's list is ui-monospace, \"SF Mono\", Menlo, Consolas, monospace. Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+        "$extensions": {
+          "qontinui": {
+            "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+          }
+        }
+      },
+      "code": {
+        "terminal": {
+          "$type": "fontFamily",
+          "$value": "'Cascadia Code', 'Fira Code', 'JetBrains Mono', Menlo, Monaco, 'Courier New', monospace",
+          "$description": "The text in the terminal (src/components/terminal/TerminalInstance.tsx). The app ships none of these, so a device shows the first one it has. The package has no typeface for a terminal. Recorded by plan 2027-01-01-every-ui-project-keeps-style-and-media-in-one-layout-and-the-overview-shows-it D7.",
+          "$extensions": {
+            "qontinui": {
+              "source": "in_use(qontinui/qontinui-runner@8cd593e894abdf4d588ca64ba3614e97f3db8763)"
+            }
           }
         }
       }
