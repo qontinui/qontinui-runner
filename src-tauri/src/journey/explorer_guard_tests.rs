@@ -462,7 +462,7 @@ fn a_peek_is_ignored_by_the_ledger_and_asks_the_app_what_a_look_asks() {
         snapshot_forward(&narrowed),
         (
             json!({ "recency": "5 s", "withDisabledOnly": true, "targetTabId": "t1" }),
-            "/control/snapshot?recency=5%20s&withDisabledOnly=true&tabId=t1".to_string()
+            "recency=5%20s&withDisabledOnly=true&tabId=t1".to_string()
         )
     );
 }

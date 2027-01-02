@@ -3175,11 +3175,12 @@ fn snapshot_tab_id(query: &HashMap<String, String>) -> Option<&str> {
 }
 
 /// What `handle_snapshot` sends the app for `query`: the WebSocket payload and
-/// the HTTP path. Only `recency`, `withDisabledOnly` (either spelling) and the
-/// tab reach the app; every other parameter, `visibleOnly` among them, is not
-/// forwarded, so the app answers it with the view it gives a bare request. Both
-/// transports carry the filter, or a WebSocket app would answer unfiltered where
-/// an HTTP one does not.
+/// the HTTP query string, empty when nothing is forwarded. The handler builds the
+/// path itself, where the route check (`ui_bridge::sdk_http_arm_routes`) can read
+/// it. Only `recency`, `withDisabledOnly` (either spelling) and the tab reach the
+/// app; every other parameter, `visibleOnly` among them, is not forwarded, so the
+/// app answers it with the view it gives a bare request. Both transports carry the
+/// filter, or a WebSocket app would answer unfiltered where an HTTP one does not.
 pub(crate) fn snapshot_forward(query: &HashMap<String, String>) -> (serde_json::Value, String) {
     let truthy = |v: &String| {
         let s = v.trim();
@@ -3201,12 +3202,7 @@ pub(crate) fn snapshot_forward(query: &HashMap<String, String>) -> (serde_json::
         ws_payload["targetTabId"] = serde_json::Value::String(t.to_string());
         query_parts.push(format!("tabId={}", urlencoding::encode(t)));
     }
-    let path = if query_parts.is_empty() {
-        "/control/snapshot".to_string()
-    } else {
-        format!("/control/snapshot?{}", query_parts.join("&"))
-    };
-    (ws_payload, path)
+    (ws_payload, query_parts.join("&"))
 }
 
 /// GET /ui-bridge/sdk/snapshot — Full UI snapshot
@@ -3228,7 +3224,12 @@ pub(crate) async fn handle_snapshot(
     // records only unfiltered ones (M2).
     let filtered = crate::journey::capture::snapshot_query_is_filtered(&query);
     let tab_id = snapshot_tab_id(&query);
-    let (ws_payload, path) = snapshot_forward(&query);
+    let (ws_payload, http_query) = snapshot_forward(&query);
+    let path = if http_query.is_empty() {
+        "/control/snapshot".to_string()
+    } else {
+        format!("/control/snapshot?{http_query}")
+    };
 
     // Per-app-id dispatch: route to the named registered app and skip
     // both the active-SDK-connection probe and the IPC fallback (the
