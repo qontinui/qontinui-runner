@@ -1,0 +1,4 @@
+# design-kit compares its files byte for byte, and pictures by checksum. Without
+# these rules, git on Windows can change line endings, and every check fails.
+* text=auto eol=lf
+*.svg -text

@@ -18,7 +18,8 @@ compiled design language.
 The visual system is a source file, `design/language.dtcg.json`, that
 `design-kit` compiles into `src/design/` (CSS custom properties, typed
 constants, an exclusive Tailwind theme, conditional rules loaded after the
-kit's stylesheet, a style guide, budgets and thresholds).
+kit's stylesheet, a style guide, budgets and thresholds) and into
+`design/compiled.json`, which states the whole look for other tools.
 The compiled files are committed; never edit them by hand.
 
 Resolve, then author. When a page needs a colour, a spacing step, a type size,
@@ -38,9 +39,21 @@ active, disabled, loading, error, selected, where they apply) and every list
 screen needs its empty, loading, error and filtered-empty states; the kit's
 `RecordListPage` makes the four screen states required props.
 
-`design-kit` verbs (run with `npx design-kit <verb>`):
+Every picture, icon, video and font that git tracks has an entry in
+`design/assets.json`. Put the file in `public/media/<brand|icons|images|video|fonts>/`,
+or in the same folder under `design/sources/` when the app does not ship it. Add
+its entry, run `assets sync`, `git add` the file, then `npm run design:compile`.
+Write only what you can prove about `origin`, `licence` and `ai_generated`; CI
+refuses a new file while one of the three is not known, so ask the owner. Do not
+pick a logo: `identity.logo` stays `undecided` until the owner names one.
 
-- `compile` / `compile --check` — rebuild `src/design/` from the source / fail on drift.
+`design-kit` verbs (run with `npx --no design-kit <verb>`; without `--no`, npx
+downloads and runs whatever the public npm registry has under that name when the
+kit is not installed here):
+
+- `compile` / `compile --check` — rebuild `src/design/` and `design/compiled.json` from the source / fail on drift.
+- `assets sync` — fill in each listed file's size and checksum.
+- `assets check` — fail when git tracks a picture, icon, video or font that `design/assets.json` does not name.
 - `status` — each group's state and the next undeclared group.
 - `specimen` / `specimen --check` — write / verify `specimen.html`, every component in every state.
 - `check-states specimen.html` — measure each state's style change through the
@@ -50,8 +63,8 @@ screen needs its empty, loading, error and filtered-empty states; the kit's
 - `index` / `index --check` — regenerate / verify the component index below.
 - `diff --base <ref>` — mark budgets and thresholds that moved toward permissive.
 
-After changing the source, run `npm run design:compile`. `npm run build` runs
-every check above and fails on drift.
+After changing the source, run `npm run design:compile`. `npm run build` fails on
+drift. CI runs the build and `assets check`.
 
 <!-- design-kit-index:start -->
 ## Component index (generated)
@@ -140,7 +153,7 @@ States: default, loading, error
 Tokens: color-role-{border,muted,surface,text} space-border-{width} space-radius-{md} space-scale-{4,6} type-family-{sans} type-leading-{body} type-scale-{md,xl} type-weight-{strong}
 
 ### AppShell
-The app shell: navigation grouped by permission, the acting account and role, and an optional cart, one step from any scroll position.
+The app shell: navigation grouped by permission, the acting account and role, and an optional cart, one step from any scroll position (under the `short` height the bar scrolls away, except the wide sidebar).
 Use: The default shell of a product; derive its entries from every role's tasks. A declared design replaces it.
 Avoid: A product whose declared design has its own shell.
 Props: variant?: "sidebar" | "topbar"; product: string; sections: readonly AppShellSection[]; can: (permission: string) => boolean; current?: string; account?: AppShellAccount; cart?: AppShellCart; menuLabel?: string; id?: string; children?: React.ReactNode

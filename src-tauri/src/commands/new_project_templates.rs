@@ -11,7 +11,9 @@
 //!   state-machine IR at build time), and a design that is compiled rather
 //!   than prose: a `design/language.dtcg.json` source, the committed
 //!   `design-kit` outputs under `src/design/`, a state-complete component kit,
-//!   a specimen page and a generated component index in `CLAUDE.md`. Its file
+//!   a specimen page and a generated component index in `CLAUDE.md`. It also
+//!   starts with a list of its pictures, icons, videos and fonts
+//!   (`design/assets.json`, empty at first), which its CI checks. Its file
 //!   constants live in [`design`].
 //!
 //! Files are parameterized on `{{name}}` (the project/repo name) and
@@ -113,6 +115,14 @@ pub fn template_files(
                 content: design::LANGUAGE_SOURCE.to_string(),
             },
             TemplateFile {
+                path: "design/assets.json",
+                content: sub(design::ASSETS),
+            },
+            TemplateFile {
+                path: "design/compiled.json",
+                content: sub(design::COMPILED),
+            },
+            TemplateFile {
                 path: "src/design/tokens.css",
                 content: design::TOKENS_CSS.to_string(),
             },
@@ -155,6 +165,10 @@ pub fn template_files(
             TemplateFile {
                 path: ".gitignore",
                 content: GITIGNORE.to_string(),
+            },
+            TemplateFile {
+                path: ".gitattributes",
+                content: design::GITATTRIBUTES.to_string(),
             },
             TemplateFile {
                 path: "CLAUDE.md",

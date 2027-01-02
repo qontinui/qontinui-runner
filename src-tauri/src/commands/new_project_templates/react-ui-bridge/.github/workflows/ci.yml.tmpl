@@ -13,3 +13,14 @@ jobs:
           node-version: '24'
       - run: npm install
       - run: npm run build
+      # Every picture, icon, video and font in git has an entry in
+      # design/assets.json. In a pull request, a new one must also say where it
+      # comes from, under which licence, and whether AI made it.
+      - name: Every picture, icon, video and font is declared
+        run: |
+          if [ -n "$GITHUB_BASE_REF" ]; then
+            git fetch --no-tags --depth=1 origin "+refs/heads/$GITHUB_BASE_REF:refs/remotes/origin/$GITHUB_BASE_REF"
+            npx --no design-kit assets check --base "origin/$GITHUB_BASE_REF"
+          else
+            npx --no design-kit assets check
+          fi

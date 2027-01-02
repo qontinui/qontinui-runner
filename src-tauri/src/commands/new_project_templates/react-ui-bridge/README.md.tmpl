@@ -19,9 +19,37 @@ transitions with `<TransitionTo>` from `@qontinui/ui-bridge`; the
 ## Design
 
 `design/language.dtcg.json` is the visual system. `npm run design:compile`
-compiles it into `src/design/` and regenerates `specimen.html` and the
-component index in `CLAUDE.md`; `npm run build` fails when they drift. Open
-`specimen.html` (or `npm run preview` and `/specimen.html`) to see every
-component in every state. Identity values (colour, typeface) start
-`undeclared` and render as the browser's own system values until you declare
-them in the source file.
+compiles it into `src/design/` and `design/compiled.json`, and regenerates
+`specimen.html` and the component index in `CLAUDE.md`; `npm run build` fails
+when they drift. Open `specimen.html` (or `npm run preview` and
+`/specimen.html`) to see every component in every state. Identity values
+(colour, typeface) start `undeclared` and render as the browser's own system
+values until you declare them in the source file.
+
+## Where pictures, videos and fonts live
+
+| Kind of file | Folder |
+|---|---|
+| Logos and other marks of the product | `public/media/brand/` |
+| Icons | `public/media/icons/` |
+| Photos, drawings and screenshots | `public/media/images/` |
+| Videos and animations | `public/media/video/` |
+| Fonts | `public/media/fonts/` |
+| Originals that the app does not ship | `design/sources/`, with the same five folders |
+
+`design/assets.json` lists every such file: what it is for, where it comes
+from, under which licence, and whether AI made it. To add a file:
+
+1. Put it in its folder.
+2. Add its entry to `files` in `design/assets.json`. The
+   [design-kit README](https://github.com/qontinui/qontinui-design-kit#readme)
+   shows one.
+3. Run `npx --no design-kit assets sync`, which fills in its size and checksum.
+4. Run `git add` on the file, then `npm run design:compile`.
+5. Commit everything, `design/compiled.json` included.
+
+CI runs `design-kit assets check`. It fails when git has a picture, icon, video
+or font that the list does not name.
+
+The logo starts as `undecided`, so the name is shown as text. Once you have one,
+write its path as `identity.logo` and delete `stands_in`.

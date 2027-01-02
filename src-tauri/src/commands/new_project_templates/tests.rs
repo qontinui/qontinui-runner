@@ -48,7 +48,7 @@ fn replace_kit_ref(c: &str, spec: &str) -> String {
 }
 
 /// Every path the design-bearing template must write.
-const REACT_PATHS: [&str; 22] = [
+const REACT_PATHS: [&str; 25] = [
     "package.json",
     "vite.config.ts",
     "tsconfig.json",
@@ -58,6 +58,8 @@ const REACT_PATHS: [&str; 22] = [
     "src/App.tsx",
     "src/index.css",
     "design/language.dtcg.json",
+    "design/assets.json",
+    "design/compiled.json",
     "src/design/tokens.css",
     "src/design/tokens.ts",
     "src/design/theme.css",
@@ -69,6 +71,7 @@ const REACT_PATHS: [&str; 22] = [
     "specs/.gitkeep",
     "README.md",
     ".gitignore",
+    ".gitattributes",
     "CLAUDE.md",
     ".github/workflows/ci.yml",
 ];
@@ -220,6 +223,52 @@ fn design_violations(files: &[TemplateFile], runner_package_json: &str) -> Vec<S
         }
     }
 
+    // The media list: readable, empty at first, and with no logo picked for the
+    // owner. `design-kit compile --check` and `assets check` do the rest.
+    let assets: serde_json::Value = get("design/assets.json")
+        .and_then(|c| serde_json::from_str(c).ok())
+        .unwrap_or(serde_json::Value::Null);
+    if assets["schema_version"] != 1 || assets["framework"] != "vite" {
+        bad.push("design/assets.json is not a version 1 media list of a Vite app".to_string());
+    }
+    for list in ["files", "framework_placed"] {
+        if assets[list].as_array().map(Vec::len) != Some(0) {
+            bad.push(format!(
+                "design/assets.json `{list}` is not empty: the template ships no media"
+            ));
+        }
+    }
+    if assets["identity"]["logo"] != "undecided" {
+        bad.push("design/assets.json picks a logo, which is the owner's to name".to_string());
+    }
+    let compiled: serde_json::Value = get("design/compiled.json")
+        .and_then(|c| serde_json::from_str(c).ok())
+        .unwrap_or(serde_json::Value::Null);
+    if compiled["media_recorded"] != true || compiled["title"] != assets["title"] {
+        bad.push("design/compiled.json was not compiled from design/assets.json".to_string());
+    }
+
+    // Git reads the last rule that matches, so the order counts.
+    let rules: Vec<&str> = get(".gitattributes")
+        .unwrap_or("")
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if rules != ["* text=auto eol=lf", "*.svg -text"] {
+        bad.push(
+            ".gitattributes lets a Windows checkout change the files design-kit compares"
+                .to_string(),
+        );
+    }
+
+    // `npx design-kit` downloads and runs whatever package has that name on the
+    // public registry when the kit is not installed.
+    for f in files {
+        if f.content.contains("npx design-kit") {
+            bad.push(format!("{} runs `npx design-kit` without `--no`", f.path));
+        }
+    }
+
     let claude = get("CLAUDE.md").unwrap_or("");
     match (claude.find(INDEX_START), claude.find(INDEX_END)) {
         (Some(s), Some(e)) if s < e => {}
@@ -230,6 +279,14 @@ fn design_violations(files: &[TemplateFile], runner_package_json: &str) -> Vec<S
     for (needle, why) in [
         ("- run: npm install", "must run npm install"),
         ("- run: npm run build", "must run npm run build"),
+        (
+            "npx --no design-kit assets check\n",
+            "must run design-kit assets check",
+        ),
+        (
+            "npx --no design-kit assets check --base \"origin/$GITHUB_BASE_REF\"",
+            "must compare a pull request's media with its base branch",
+        ),
     ] {
         if !ci.contains(needle) {
             bad.push(format!("ci.yml {why}"));
@@ -471,6 +528,57 @@ fn design_checks_redden_on_each_seeded_violation() {
         }),
         "carries no notification_ref",
     );
+    // The media list and its compiled copy.
+    for (needle, replacement, expected) in [
+        (
+            "\"schema_version\": 1",
+            "\"schema_version\": 2",
+            "is not a version 1 media list",
+        ),
+        ("\"files\": []", "\"files\": [{}]", "`files` is not empty"),
+        (
+            "\"framework_placed\": []",
+            "\"framework_placed\": [{}]",
+            "`framework_placed` is not empty",
+        ),
+        (
+            "\"logo\": \"undecided\"",
+            "\"logo\": \"public/media/brand/logo.svg\"",
+            "picks a logo",
+        ),
+        (
+            "\"title\": \"My-App\"",
+            "\"title\": \"Other\"",
+            "design/compiled.json was not compiled from",
+        ),
+    ] {
+        reddens(
+            mutate("design/assets.json", &|c| {
+                let out = c.replace(needle, replacement);
+                assert_ne!(out, c, "media-list seed `{needle}` changed nothing");
+                out
+            }),
+            expected,
+        );
+    }
+    reddens(
+        mutate("design/compiled.json", &|c| {
+            c.replace("\"media_recorded\": true", "\"media_recorded\": false")
+        }),
+        "design/compiled.json was not compiled from",
+    );
+    for rule in ["* text=auto eol=lf\n", "*.svg -text\n"] {
+        reddens(
+            mutate(".gitattributes", &|c| c.replace(rule, "")),
+            ".gitattributes lets a Windows checkout change",
+        );
+    }
+    reddens(
+        mutate("README.md", &|c| {
+            c.replace("npx --no design-kit", "npx design-kit")
+        }),
+        "README.md runs `npx design-kit` without `--no`",
+    );
     reddens(
         mutate("CLAUDE.md", &|c| c.replace(INDEX_END, "")),
         "lacks the index markers",
@@ -514,6 +622,16 @@ fn design_checks_redden_on_each_seeded_violation() {
             "- run: npm install",
             "- run: npm i",
             "ci.yml must run npm install",
+        ),
+        (
+            "design-kit assets check\n",
+            "design-kit status\n",
+            "ci.yml must run design-kit assets check",
+        ),
+        (
+            " --base \"origin/$GITHUB_BASE_REF\"",
+            "",
+            "ci.yml must compare a pull request's media with its base branch",
         ),
     ] {
         reddens(

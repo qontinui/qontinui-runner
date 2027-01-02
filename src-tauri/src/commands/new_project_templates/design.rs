@@ -10,16 +10,19 @@
 //! Two groups of files live there:
 //!
 //! - **Authored** — `package.json`, `vite.config.ts`, `src/App.tsx`, `CLAUDE.md`,
-//!   `design/language.dtcg.json`, and the rest. Edit these by hand.
-//! - **Compile outputs** — `src/design/*`, `specimen.html`, and the component
-//!   index between the two markers of `CLAUDE.md`. They are the verbatim output
-//!   of `design-kit compile`, `design-kit specimen` and `design-kit index` (the
-//!   pinned `@qontinui/design-kit` tag) run on `design/language.dtcg.json`; never
-//!   edit them by hand. To refresh them after changing the source or moving the
-//!   kit tag: scaffold with this template into a scratch directory, run `npm
-//!   install && npm run design:compile`, then copy the files back. The
-//!   scaffolded project's `npm run build` fails on any drift, so a stale copy
-//!   here cannot ship green.
+//!   `design/language.dtcg.json`, `design/assets.json`, and the rest. Edit these
+//!   by hand.
+//! - **Compile outputs** — `src/design/*`, `design/compiled.json`,
+//!   `specimen.html`, and the component index between the two markers of
+//!   `CLAUDE.md`. They are the verbatim output of `design-kit compile`,
+//!   `design-kit specimen` and `design-kit index` (the pinned
+//!   `@qontinui/design-kit` tag) run on `design/language.dtcg.json` and
+//!   `design/assets.json`; never edit them by hand. To refresh them after
+//!   changing a source or moving the kit tag: scaffold with this template into a
+//!   scratch directory, run `npm install && npm run design:compile`, then copy
+//!   the files back. `design/compiled.json` repeats the project's name, which is
+//!   `{{name}}` in the template. The scaffolded project's `npm run build` fails
+//!   on any drift, so a stale copy here cannot ship green.
 //!
 //! The source's identity groups (colour, typeface, imagery style) are
 //! `undeclared`: they are the product owner's to declare, and the template's
@@ -54,6 +57,14 @@ pub(super) const CLAUDE_MD: &str = include_str!("react-ui-bridge/CLAUDE.md.tmpl"
 pub(super) const LANGUAGE_SOURCE: &str =
     include_str!("react-ui-bridge/design/language.dtcg.json.tmpl");
 
+/// The list of the project's pictures, icons, videos and fonts: what each one
+/// is, where it comes from, its licence, and whether AI made it. A new project
+/// has none, and its logo is `undecided`, because naming one is the owner's.
+pub(super) const ASSETS: &str = include_str!("react-ui-bridge/design/assets.json.tmpl");
+
+/// `design-kit compile` output: the whole look in one file, for other tools.
+pub(super) const COMPILED: &str = include_str!("react-ui-bridge/design/compiled.json.tmpl");
+
 /// `design-kit compile` outputs, committed as source.
 pub(super) const TOKENS_CSS: &str = include_str!("react-ui-bridge/src/design/tokens.css.tmpl");
 pub(super) const TOKENS_TS: &str = include_str!("react-ui-bridge/src/design/tokens.ts.tmpl");
@@ -70,6 +81,11 @@ pub(super) const THRESHOLDS: &str =
 pub(super) const STYLE_GUIDE: &str =
     include_str!("react-ui-bridge/src/design/app.styleguide.uibridge.json.tmpl");
 
+/// Keeps git from changing line endings at checkout. On Windows it does so by
+/// default, and then `compile --check` reports drift in every output and
+/// `assets check` a changed SVG.
+pub(super) const GITATTRIBUTES: &str = include_str!("react-ui-bridge/.gitattributes.tmpl");
+
 /// `design-kit specimen` output: every kit component in every state, plus the
 /// design-system board. The second Vite page (no router dependency).
 pub(super) const SPECIMEN_HTML: &str = include_str!("react-ui-bridge/specimen.html.tmpl");
@@ -83,14 +99,19 @@ pub(super) const SPECIMEN_HTML: &str = include_str!("react-ui-bridge/specimen.ht
 /// against nothing. Shipping this file closes that composition — once `main`
 /// carries a workflow, that arm declines and zero-check PRs block.
 ///
-/// Four measured constraints, do not "improve" past them:
+/// Five constraints, do not "improve" past them:
 /// - `npm install`, never `npm ci` — the template ships no `package-lock.json`
 ///   and `npm ci` fails `EUSAGE` on a bare scaffold. For the same reason
 ///   `setup-node` carries no `cache: npm`, which keys on a lockfile.
-/// - `npm run build` is the whole check: the template's `build` script runs
-///   `design-kit compile --check`, the specimen and component-index drift
-///   checks, `design-kit lint-classes src`, `tsc --noEmit` and `vite build`,
-///   so it covers design drift, literals, typecheck and build.
+/// - `npm run build` covers design drift, literals, typecheck and build: the
+///   template's `build` script runs `design-kit compile --check`, the specimen
+///   and component-index drift checks, `design-kit lint-classes src`,
+///   `tsc --noEmit` and `vite build`.
+/// - `design-kit assets check` is a step of its own, not part of `build`,
+///   because it reads the files git tracks and compares a pull request with its
+///   base branch. It runs as `npx --no design-kit`: without `--no`, npx downloads
+///   and runs whatever the public npm registry has under that name when the kit
+///   is not installed, and nobody owns that name there today.
 /// - No tree-cleanliness step: `vite build` writes
 ///   `src/state-machine.derived.json`, so one would fail by construction. (The
 ///   committed `src/design/*` are source, not build outputs; drift in them is
@@ -101,7 +122,8 @@ pub(super) const SPECIMEN_HTML: &str = include_str!("react-ui-bridge/specimen.ht
 ///
 /// Deliberately contains no `${{ ... }}` GitHub Actions expressions, keeping
 /// this file's `{{name}}`/`{{app_id}}` templating and Actions' own out of the
-/// same document.
+/// same document. The base branch therefore comes from `$GITHUB_BASE_REF`,
+/// which Actions sets in a pull request and leaves empty otherwise.
 ///
 /// `node-version: '24'` is the version the green run was actually measured on,
 /// and it is not arbitrary: `vite@8` and `@vitejs/plugin-react@6` both declare
