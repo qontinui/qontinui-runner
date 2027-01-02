@@ -269,7 +269,7 @@ async fn a_database_outage_answer_keeps_the_best_effort_budget() {
     let s = Uuid::new_v4();
     let row = queue_input(&outbox, s);
     let key = (s, row.seq);
-    let abort = Arc::new(AtomicBool::new(false));
+    let abort = Arc::new(TickStop::default());
     let mut attempts = HashMap::new();
     for attempt in 1..BEST_EFFORT_MAX_ATTEMPTS {
         let out = push_chain_until(
@@ -301,7 +301,7 @@ async fn a_database_outage_answer_keeps_the_best_effort_budget() {
         out.operator_input_fates,
         vec![Delivery::NotRecorded(LostOutcome::DbUnavailable)]
     );
-    assert!(!out.acked_by_coord && !abort.load(Ordering::Relaxed));
+    assert!(!out.acked_by_coord && !abort.all.load(Ordering::Relaxed));
 
     // The outage clears on a retry: stored, and coord took it.
     rec.lock().await.operator_input_answer = Some((

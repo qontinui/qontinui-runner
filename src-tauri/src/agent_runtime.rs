@@ -29809,6 +29809,15 @@ mod tests {
             ),
             OutcomeAck::Superseded("<null>".to_string())
         );
+        // Nor does a block say who consumed a row that is not consumed.
+        assert_eq!(
+            classify_outcome_ack(
+                Spawned,
+                r#"{"consumed":false,"outcome_recorded":null,"consumed_by_other_device":
+                    {"consumed_by":"eb2155ed-0000-4000-8000-000000000001"}}"#
+            ),
+            OutcomeAck::Superseded("<null>".to_string())
+        );
         // A final refusal carries its tag; an unknown tag is not one.
         assert_eq!(
             classify_outcome_ack(
@@ -33660,6 +33669,18 @@ mod outcome_wiring_tests {
         )
     }
 
+    /// coord's final refusal of a session that a misroute re-open abandoned.
+    fn abandoned() -> Reply {
+        Reply::Status(
+            200,
+            json!({
+                "consumed": false,
+                "outcome_recorded": null,
+                "refused": "misrouted_session_abandoned",
+            }),
+        )
+    }
+
     /// Post `outcome` at spawn resolution, answer it with `reply`, and return
     /// the lines logged about its gate and how many rows stayed queued.
     fn spawn_outcome_lines(outcome: ContinuationOutcome, reply: Reply) -> (Vec<String>, usize) {
@@ -33715,15 +33736,7 @@ mod outcome_wiring_tests {
     #[test]
     fn a_final_refusal_of_a_direct_post_is_logged_once_with_its_tag() {
         let _amb = crate::test_env::isolated_ambient();
-        let refusal = Reply::Status(
-            200,
-            json!({
-                "consumed": false,
-                "outcome_recorded": null,
-                "refused": "misrouted_session_abandoned",
-            }),
-        );
-        let (lines, queued) = spawn_outcome_lines(ContinuationOutcome::Spawned, refusal);
+        let (lines, queued) = spawn_outcome_lines(ContinuationOutcome::Spawned, abandoned());
         assert_eq!(queued, 0, "terminal: nothing left to replay");
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(lines[0].contains("WARN"), "{lines:?}");
@@ -33733,40 +33746,63 @@ mod outcome_wiring_tests {
         );
     }
 
-    /// The exit fallback's `work_unreported` refused the same way is one INFO
-    /// line naming the owner: the other device's run is what stands.
+    /// What the two posts of an ended session's `work_unreported` log about its
+    /// gate when coord answers `reply`: the exit fallback's line, then that of
+    /// the next process after a crash.
+    fn unreported_lines(reply: &Reply) -> [String; 2] {
+        [("exited — ", false), ("lost to a runner restart — ", true)].map(|(says, restarted)| {
+            let gate = uuid::Uuid::new_v4();
+            let device = uuid::Uuid::from_u128(0xeb21_55ed);
+            let ((), logs) = block_on_captured(|| async {
+                let (base, script) = fake_coord::spawn().await;
+                std::env::set_var("COORD_HTTP_URL", &base);
+                script
+                    .lock()
+                    .await
+                    .replies
+                    .insert(gate, VecDeque::from([reply.clone()]));
+                if restarted {
+                    post_runner_restart_unreported(gate, device, "exit=crashed".into(), None).await;
+                } else {
+                    post_work_unreported_fallback(gate, device, "t-ended", "exit=clean".into())
+                        .await;
+                }
+                assert_eq!(script.lock().await.answered(gate), vec![200]);
+            });
+            let lines = lines_for(&logs, gate);
+            assert!(
+                !lines.iter().any(|l| l.contains("ERROR")),
+                "an expected refusal is not an error: {logs}"
+            );
+            lines
+                .into_iter()
+                .find(|l| l.contains(says))
+                .unwrap_or_else(|| panic!("the post logs its answer: {logs}"))
+                .to_string()
+        })
+    }
+
+    /// An ended session's `work_unreported` for a row another device consumed is
+    /// INFO naming the owner: the other device's run is what stands.
     #[test]
     fn a_work_unreported_consumed_by_another_device_is_info_with_the_owner() {
         let _amb = crate::test_env::isolated_ambient();
-        let gate = uuid::Uuid::new_v4();
         let owner = uuid::Uuid::new_v4();
-        let ((), logs) = block_on_captured(|| async {
-            let (base, script) = fake_coord::spawn().await;
-            std::env::set_var("COORD_HTTP_URL", &base);
-            script
-                .lock()
-                .await
-                .replies
-                .insert(gate, VecDeque::from([consumed_by_other(owner)]));
-            post_work_unreported_fallback(
-                gate,
-                uuid::Uuid::from_u128(0xeb21_55ed),
-                "t-other",
-                "exit=clean".into(),
-            )
-            .await;
-            assert_eq!(script.lock().await.answered(gate), vec![200]);
-        });
-        let line = lines_for(&logs, gate)
-            .into_iter()
-            .find(|l| l.contains("terminal_id=t-other"))
-            .unwrap_or_else(|| panic!("the fallback logs its answer: {logs}"));
-        assert!(line.contains("INFO"), "{logs}");
-        assert!(line.contains(&owner.to_string()), "{logs}");
-        assert!(
-            !lines_for(&logs, gate).iter().any(|l| l.contains("ERROR")),
-            "an expected refusal is not an error: {logs}"
-        );
+        for line in unreported_lines(&consumed_by_other(owner)) {
+            assert!(line.contains("INFO"), "{line}");
+            assert!(line.contains(&owner.to_string()), "{line}");
+        }
+    }
+
+    /// The same for a session that a misroute re-open abandoned: INFO with
+    /// coord's tag.
+    #[test]
+    fn a_work_unreported_of_an_abandoned_session_is_info_with_the_tag() {
+        let _amb = crate::test_env::isolated_ambient();
+        for line in unreported_lines(&abandoned()) {
+            assert!(line.contains("INFO"), "{line}");
+            assert!(line.contains("misrouted_session_abandoned"), "{line}");
+        }
     }
 
     /// A long `spawn_failed` detail is capped at 300 characters, the same text

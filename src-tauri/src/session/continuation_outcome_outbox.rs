@@ -1126,8 +1126,9 @@ pub enum ReplayAnswer {
     NoEcho,
     /// 2xx whose body is not JSON carrying `consumed: true`, and is not
     /// [`Self::RefusedByCoord`] — a `refused` tag this runner does not know
-    /// included: nothing confirms the write landed, so it is retried.
-    Unconfirmed,
+    /// included: nothing confirms the write landed, so it is retried. Carries
+    /// the status.
+    Unconfirmed(u16),
     /// 409 `{"error": "cancelled"}`.
     Cancelled(Option<String>),
     /// 409 with another `error` (`superseded` / `rerouted` / unparsed).
@@ -1164,8 +1165,12 @@ impl std::fmt::Display for OtherConsumer {
 
 /// Read the `consumed_by_other_device` block of coord's parsed answer. `None`
 /// when it is absent or names no device uuid, so a malformed block reads as the
-/// plain null echo it rides beside. Shared by the drain and the direct post.
+/// plain null echo it rides beside, and without `consumed: true`, which alone
+/// says that the row was consumed at all. Shared by the drain and the direct post.
 pub fn other_consumer(answer: &JsonValue) -> Option<OtherConsumer> {
+    if answer.get("consumed")?.as_bool() != Some(true) {
+        return None;
+    }
     let block = answer.get("consumed_by_other_device")?;
     Some(OtherConsumer {
         consumed_by: Uuid::parse_str(block.get("consumed_by")?.as_str()?).ok()?,
@@ -1226,7 +1231,7 @@ pub fn classify_replay_answer(
             .and_then(JsonValue::as_bool)
             == Some(true);
         if !confirmed {
-            return ReplayAnswer::Unconfirmed;
+            return ReplayAnswer::Unconfirmed(status);
         }
         // Before the echo: with another device as the consumer, no echo can be
         // about our record.
@@ -1287,8 +1292,9 @@ pub fn disposition(answer: &ReplayAnswer, body: &str) -> (ReplayVerdict, bool) {
         | ReplayAnswer::NullEcho
         | ReplayAnswer::Cancelled(_)
         | ReplayAnswer::Conflict(_) => (ReplayVerdict::Acked, true),
-        ReplayAnswer::Unconfirmed => (
-            ReplayVerdict::Retry(format!("2xx without consumed:true: {}", bounded(body))),
+        ReplayAnswer::Unconfirmed(status) => (
+            // The status first: the drain reads it to tell an answer from none.
+            ReplayVerdict::Retry(format!("{status} without consumed:true: {}", bounded(body))),
             false,
         ),
         ReplayAnswer::RetryStatus(status) => (
@@ -2156,7 +2162,7 @@ mod tests {
             r#"{"refused":"misrouted_session_abandoned"}"#,
         ] {
             let answer = classify_replay_answer(&rec, 200, body);
-            assert_eq!(answer, ReplayAnswer::Unconfirmed, "{body}");
+            assert_eq!(answer, ReplayAnswer::Unconfirmed(200), "{body}");
             assert!(
                 matches!(disposition(&answer, body).0, ReplayVerdict::Retry(_)),
                 "{body}"
@@ -2276,15 +2282,15 @@ mod tests {
             (
                 200,
                 r#"{}"#,
-                ReplayAnswer::Unconfirmed,
-                ReplayVerdict::Retry("2xx without consumed:true: {}".into()),
+                ReplayAnswer::Unconfirmed(200),
+                ReplayVerdict::Retry("200 without consumed:true: {}".into()),
                 false,
             ),
             (
                 200,
                 "not json",
-                ReplayAnswer::Unconfirmed,
-                ReplayVerdict::Retry("2xx without consumed:true: not json".into()),
+                ReplayAnswer::Unconfirmed(200),
+                ReplayVerdict::Retry("200 without consumed:true: not json".into()),
                 false,
             ),
             (

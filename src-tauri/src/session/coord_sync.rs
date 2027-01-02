@@ -107,11 +107,17 @@
 //! days behind one poisoned row. The outage bound the abort exists for is kept:
 //! any failure trips it unless the session is already failing AND coord has
 //! taken some other row since that session's previous failure, so a real coord
-//! outage still costs at most [`MAX_CONCURRENT_PUSH_CHAINS`] requests a tick,
-//! and a tick in which every pending session is sitting out its own backoff
-//! does not reset the loop's outage backoff. A session that keeps failing
-//! while coord keeps taking OTHER rows is quarantined after
-//! [`QUARANTINE_AFTER_SERVING_FAILURES`] such failures (a retried 429 never
+//! outage still costs at most [`MAX_CONCURRENT_PUSH_CHAINS`] requests a tick
+//! (heartbeats answered with a 5xx aside). A dispatch report that coord ANSWERED
+//! with a failure stops the other report lanes only: they start first, and
+//! their route can fail while coord serves sessions. So a coord that answers
+//! every route with an error gets at most that many reports, and as many other
+//! rows. A tick in which every
+//! pending session is sitting out its own backoff does not reset the loop's
+//! outage backoff. A session whose head row keeps
+//! failing while coord keeps taking OTHER rows is quarantined after
+//! [`QUARANTINE_AFTER_SERVING_FAILURES`] such failures of that row; getting
+//! past it starts a fresh count (a retried 429 never
 //! counts — coord pacing this runner is not coord refusing the row). The kinds
 //! that retry a 429 are `output_chunk` (any 429 whose body `error` is not
 //! `warm_quota_exceeded` or `transcript_sync_disabled` — those two are standing
@@ -130,7 +136,7 @@
 //! the next heartbeat supersedes it within an interval. So a heartbeat that
 //! fails in transport (network, timeout, any 5xx — a gateway 502/504 says
 //! nothing about the row) is ACK-dropped at the seam that still knows its kind
-//! (`push_chain`) and never becomes the session's blocking head, so it is never
+//! (`push_chain_until`) and never becomes the session's blocking head, so it is never
 //! charged to `serving_failures`. Only a heartbeat failure with NO HTTP status
 //! (connect error, timeout) trips the batch abort and counts as outage
 //! evidence, so an unreachable coord stays bounded; a heartbeat answered with
@@ -1791,6 +1797,36 @@ fn is_credential_wait(kind: &str, status: Option<u16>) -> bool {
 /// ever in flight when the outage is noticed.
 const MAX_CONCURRENT_PUSH_CHAINS: usize = 8;
 
+/// The flags by which one chain's failure stops chains of the same tick.
+#[derive(Default)]
+struct TickStop {
+    /// Coord may be down: no chain pushes another row.
+    all: AtomicBool,
+    /// A dispatch report's route answered with a failure: no report lane pushes
+    /// another row. Apart from `all`, because that route can fail while coord
+    /// serves sessions, and the report lanes start first.
+    reports: AtomicBool,
+}
+
+impl TickStop {
+    /// Whether a row of `kind` must wait for a later tick.
+    fn stops(&self, kind: &str) -> bool {
+        self.all.load(Ordering::Relaxed)
+            || (is_dispatch_report_kind(kind) && self.reports.load(Ordering::Relaxed))
+    }
+
+    /// Stop the chains that the failure of a `kind` row, answered with
+    /// `status`, speaks for.
+    fn trip(&self, kind: &str, status: Option<u16>) {
+        let flag = if is_dispatch_report_kind(kind) && status.is_some() {
+            &self.reports
+        } else {
+            &self.all
+        };
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
 /// What one per-session chain reports back to the drain tick.
 struct ChainOutcome {
     session_id: Uuid,
@@ -1861,13 +1897,15 @@ struct ChainOutcome {
 /// Push one session's records in seq order.
 ///
 /// A non-best-effort failure stops THIS chain (seq order within a session is
-/// the contract). It trips the shared `abort` flag only when `trip_abort` is
+/// the contract). It trips the shared [`TickStop`] only when `trip_abort` is
 /// set — the caller clears it for a session that is already known to be
 /// failing WHILE coord is serving other rows, because that session's retry is
 /// evidence about its own row only, and letting it trip the flag on every
 /// retry is how one poisoned row used to stall every session on the box. Any
-/// other failure still trips it, so an outage stays bounded to
-/// [`MAX_CONCURRENT_PUSH_CHAINS`] requests a tick.
+/// other failure still trips it (an answered dispatch report's for the report
+/// lanes alone), so an outage stays bounded to
+/// [`MAX_CONCURRENT_PUSH_CHAINS`] requests a tick, of each of the two groups
+/// when coord answers with errors.
 ///
 /// No row starts at or past `deadline` (`None` = no budget); the rest of the
 /// chain waits for a later tick.
@@ -1875,7 +1913,7 @@ async fn push_chain_until(
     inner: Arc<CoordSyncInner>,
     records: Vec<OutboxRecord>,
     mut attempts: HashMap<(Uuid, i64), u32>,
-    abort: Arc<AtomicBool>,
+    abort: Arc<TickStop>,
     trip_abort: bool,
     deadline: Option<Instant>,
 ) -> ChainOutcome {
@@ -1902,7 +1940,7 @@ async fn push_chain_until(
     };
 
     for rec in records {
-        if abort.load(Ordering::Relaxed) {
+        if abort.stops(&rec.event_kind) {
             // Another chain hit a transport failure while coord may be down —
             // do not add to the pile.
             out.aborted = true;
@@ -2062,7 +2100,7 @@ async fn push_chain_until(
                     if unreachable {
                         out.had_transport_error = true;
                         if trip_abort {
-                            abort.store(true, Ordering::Relaxed);
+                            abort.trip(&rec.event_kind, fail_status);
                         }
                     }
                     continue;
@@ -2116,7 +2154,7 @@ async fn push_chain_until(
                 // coord being up — so it never trips the tick-wide abort, and
                 // never puts the whole drain on the outage backoff.
                 if trip_abort && !is_exempt_request_refusal(&rec.event_kind, fail_status) {
-                    abort.store(true, Ordering::Relaxed);
+                    abort.trip(&rec.event_kind, fail_status);
                 }
                 break;
             }
@@ -2586,7 +2624,7 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
         state.cursor,
     );
 
-    let abort = Arc::new(AtomicBool::new(false));
+    let abort = Arc::new(TickStop::default());
     let deadline = now + inner.tick_budget;
     let outcomes: Vec<ChainOutcome> =
         futures::stream::iter(chains.into_iter().enumerate().map(|(position, chain)| {
@@ -2962,7 +3000,9 @@ async fn drain_tick(inner: &Arc<CoordSyncInner>, state: &mut DrainState) -> Tick
         // nothing. A lone session failing on its own row does not trip it, so
         // it can no longer push the whole loop into the 60 s backoff and
         // delay every healthy row behind it.
-        outage: abort.load(Ordering::Relaxed) && !answered && had_transport_error,
+        outage: (abort.all.load(Ordering::Relaxed) || abort.reports.load(Ordering::Relaxed))
+            && !answered
+            && had_transport_error,
         idle: false,
         ran_any,
         heartbeats_superseded,
@@ -3808,7 +3848,7 @@ async fn push_record(inner: &Arc<CoordSyncInner>, rec: &OutboxRecord) -> PushOut
                 if kind == "operator_input" {
                     // A 2xx is not a stored row: coord answers 200 with
                     // `recorded: false` for every database outcome it fails
-                    // open on. `push_chain` decides what each answer costs.
+                    // open on. `push_chain_until` decides what each answer costs.
                     let answer = resp.json::<JsonValue>().await.unwrap_or(JsonValue::Null);
                     return PushOutcome::AckedOperatorInput(
                         crate::terminal::operator_input::delivery_of_answer(&answer),
@@ -8325,7 +8365,7 @@ mod tests {
         ];
 
         // Chain level: the 429 stops the chain at the lifecycle row.
-        let abort = Arc::new(AtomicBool::new(false));
+        let abort = Arc::new(TickStop::default());
         let outcome =
             push_chain_until(coord.inner.clone(), rows, HashMap::new(), abort, true, None).await;
         assert!(outcome.blocked_on.is_some(), "the 429 must block the chain");
@@ -8932,7 +8972,7 @@ mod tests {
             })
             .collect();
 
-        let abort = Arc::new(AtomicBool::new(false));
+        let abort = Arc::new(TickStop::default());
         let outcome = push_chain_until(
             coord.inner.clone(),
             records,
@@ -8949,7 +8989,7 @@ mod tests {
             "nothing may be acked when the transport is down"
         );
         assert!(
-            abort.load(Ordering::Relaxed),
+            abort.all.load(Ordering::Relaxed),
             "a transport error must trip the shared abort flag"
         );
         assert_eq!(
@@ -8984,7 +9024,8 @@ mod tests {
             })
             .collect();
 
-        let abort = Arc::new(AtomicBool::new(true));
+        let abort = Arc::new(TickStop::default());
+        abort.all.store(true, Ordering::Relaxed);
         let outcome = push_chain_until(
             coord.inner.clone(),
             records,
@@ -9071,7 +9112,7 @@ mod tests {
                 json!({ "state": "active" }),
             )
             .unwrap()];
-        let abort = Arc::new(AtomicBool::new(false));
+        let abort = Arc::new(TickStop::default());
         let outcome = push_chain_until(
             coord.inner.clone(),
             records,
@@ -9086,7 +9127,7 @@ mod tests {
             "the chain is blocked on its row"
         );
         assert!(
-            !abort.load(Ordering::Relaxed),
+            !abort.all.load(Ordering::Relaxed),
             "a known-failing session's retry must not stall every other session"
         );
     }
@@ -9135,7 +9176,7 @@ mod tests {
             })
             .collect();
 
-        let abort = Arc::new(AtomicBool::new(false));
+        let abort = Arc::new(TickStop::default());
         let outcome = push_chain_until(
             coord.inner.clone(),
             records,
@@ -9164,7 +9205,7 @@ mod tests {
             "a 5xx answer is not an outage"
         );
         assert!(
-            !abort.load(Ordering::Relaxed),
+            !abort.all.load(Ordering::Relaxed),
             "a 5xx heartbeat must not stop other sessions' chains"
         );
         assert_eq!(100 - rec.lock().await.next_patch_5xx, 3);
@@ -9195,7 +9236,7 @@ mod tests {
             .collect();
         let first = (records[0].session_id, records[0].seq);
 
-        let abort = Arc::new(AtomicBool::new(false));
+        let abort = Arc::new(TickStop::default());
         let outcome = push_chain_until(
             coord.inner.clone(),
             records,
@@ -9215,7 +9256,7 @@ mod tests {
             "the failed heartbeat is dropped"
         );
         assert!(
-            abort.load(Ordering::Relaxed),
+            abort.all.load(Ordering::Relaxed),
             "a fresh network-class heartbeat failure trips the abort flag"
         );
         assert_eq!(
@@ -9233,7 +9274,7 @@ mod tests {
                     .unwrap()
             })
             .collect();
-        let abort = Arc::new(AtomicBool::new(false));
+        let abort = Arc::new(TickStop::default());
         let outcome = push_chain_until(
             coord.inner.clone(),
             records,
@@ -9245,7 +9286,7 @@ mod tests {
         .await;
         assert_eq!(outcome.succeeded.len(), 2);
         assert!(outcome.blocked_on.is_none());
-        assert!(!abort.load(Ordering::Relaxed));
+        assert!(!abort.all.load(Ordering::Relaxed));
     }
 
     /// Drain-level outage bound for heartbeats: 40 pending heartbeat sessions
@@ -15035,6 +15076,43 @@ mod continuation_outcome_drain_tests {
         assert_terminal_after_one_push(Reply::Status(
             409,
             json!({"error": "cancelled", "cancel_reason": "withdrawn"}),
+        ))
+        .await;
+    }
+
+    /// 200 naming another device as the consumer: terminal, never retried, and
+    /// logged with that device (a bare null echo is terminal too).
+    #[test]
+    fn a_row_another_device_consumed_is_acked_not_retried() {
+        let owner = Uuid::new_v4();
+        let reply = Reply::Status(
+            200,
+            json!({
+                "consumed": true,
+                "outcome_recorded": null,
+                "consumed_by_other_device": {"consumed_by": owner},
+            }),
+        );
+        let ((), logs) = crate::resource_guard::capture_logs(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(assert_terminal_after_one_push(reply))
+        });
+        assert!(logs.contains(&owner.to_string()), "{logs}");
+    }
+
+    /// 200 refusing the post of an abandoned session: terminal, never retried.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_final_refusal_is_acked_not_retried() {
+        assert_terminal_after_one_push(Reply::Status(
+            200,
+            json!({
+                "consumed": false,
+                "outcome_recorded": null,
+                "refused": "misrouted_session_abandoned",
+            }),
         ))
         .await;
     }

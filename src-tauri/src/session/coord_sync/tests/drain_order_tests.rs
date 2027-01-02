@@ -86,6 +86,60 @@ async fn an_unreachable_coord_is_bounded_with_outcome_lanes_queued() {
     );
 }
 
+/// A failing report route stops the other report lanes and nothing else: every
+/// session is served in the same tick, and the tick is no outage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answered_report_failure_does_not_stop_the_sessions() {
+    let _amb = crate::test_env::isolated_ambient();
+    let (base, paths) = spawn_ruled_coord(|path| {
+        if path.ends_with("/continuation-consumed") {
+            Answer::ServerError
+        } else {
+            Answer::Ok
+        }
+    })
+    .await;
+    let r = rig(base);
+    let sessions = low_sessions(60);
+    heartbeats(&r.outbox, &sessions);
+    for _ in 0..20 {
+        queue_outcome(&r.outbox, Uuid::new_v4());
+    }
+    let mut state = DrainState::default();
+    let tick = drain_tick(&r.coord.inner, &mut state).await;
+
+    assert_eq!(count(&paths, "/sessions/"), sessions.len());
+    let reports = count(&paths, "/continuation-consumed");
+    assert!(
+        (1..=MAX_CONCURRENT_PUSH_CHAINS).contains(&reports),
+        "the first failures stop the report lanes: {reports} of 20 tried"
+    );
+    assert!(!tick.outage);
+    assert_eq!(tick.dispatch_reports.pending, 20, "all kept for a retry");
+}
+
+/// The same bound when coord answers every route with an error, and then the
+/// tick is an outage, so the loop backs off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_coord_that_fails_every_route_is_an_outage_with_bounded_reports() {
+    let _amb = crate::test_env::isolated_ambient();
+    let (base, paths) = spawn_ruled_coord(|_| Answer::ServerError).await;
+    let r = rig(base);
+    heartbeats(&r.outbox, &low_sessions(20));
+    for _ in 0..40 {
+        queue_outcome(&r.outbox, Uuid::new_v4());
+    }
+    let mut state = DrainState::default();
+    let tick = drain_tick(&r.coord.inner, &mut state).await;
+
+    let reports = count(&paths, "/continuation-consumed");
+    assert!(
+        (1..=MAX_CONCURRENT_PUSH_CHAINS).contains(&reports),
+        "{reports} of 40 tried"
+    );
+    assert!(tick.outage);
+}
+
 /// A chain that was polled after the abort returned without a request, so it
 /// does not move the cursor: the cursor is the last session coord was asked
 /// about.
@@ -263,9 +317,11 @@ async fn a_cursor_whose_session_has_gone_does_not_reset_the_rotation() {
     assert_eq!(count(&paths, &sessions[20].to_string()), 1);
 }
 
-/// How long the slow fake takes over each push, and the budget a test sets.
-const SLOW_PUSH: Duration = Duration::from_millis(400);
-const SMALL_BUDGET: Duration = Duration::from_millis(500);
+/// How long the slow fake takes over each push, and the budget a test sets. The
+/// budget runs from the start of the tick, so it also has to cover what a busy
+/// machine needs to send the first push.
+const SLOW_PUSH: Duration = Duration::from_millis(1600);
+const SMALL_BUDGET: Duration = Duration::from_millis(2000);
 
 fn retry_due_now(failures: u32, serving_failures: u32) -> SessionRetry {
     SessionRetry {
@@ -298,8 +354,8 @@ async fn a_slow_tick_ends_on_its_budget_and_the_next_one_serves_a_new_outcome() 
     tokio::join!(drain_tick(&r.coord.inner, &mut state), queue_mid_tick);
     let first_tick = paths.lock().unwrap().len();
 
-    // Two rounds of eight fit: they start at 0 and 400 ms, and the third would
-    // start past the 500 ms budget.
+    // Two rounds of eight fit: the third would start after two slow pushes,
+    // past the budget.
     assert!(
         first_tick <= 2 * MAX_CONCURRENT_PUSH_CHAINS,
         "the tick kept starting chains past its budget: {first_tick} of 60 pushed"
