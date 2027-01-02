@@ -76,3 +76,5 @@
 2027-01-02T12:39:56Z	guard	1						needs_the_lane.sh_of_origin/main	
 2027-01-02T12:44:41Z	drop	1	2026-12-27-configured-search-regions-name-the-right-monitor-and-carry-an-id						gate=3a2d154b-41f0-4933-b9ad-bc554668dd32
 2027-01-02T12:44:41Z	guard	1						needs_the_lane.sh_of_origin/main	
+2027-01-02T13:24:30Z	acquire	1	2027-01-02-the-setup-finds-claude-and-the-sign-in-page-names-qontinui					9e7f0c703365eafa87b7fd41b06b8891a265dea9	session=15b0b43e-8b11-48b4-9966-86d03e5aa171 device=1e89637e worktree=/home/jspinak/Projects/qontinui-root/agent-worktrees/01a2cd3d-b3b6-76c1-80b5-605ca7af0d35/qontinui-runner
+2027-01-02T13:24:30Z	guard	1						needs_the_lane.sh_of_origin/main	
