@@ -595,7 +595,7 @@ pub struct ExecutionStepConfig {
     // ========================================================================
     // VGA (Visual GUI Automation) Step Fields
     // ========================================================================
-    /// VGA: UUID referencing `runner.vga_state_machines.id` — the persisted
+    /// VGA: UUID referencing `project.vga_state_machines.id` — the persisted
     /// state machine defining the elements the step may click/type/wait for.
     ///
     /// Serializes as `vga_state_machine_id`, which
