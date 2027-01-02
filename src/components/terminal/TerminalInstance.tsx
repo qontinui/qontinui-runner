@@ -91,6 +91,7 @@ import {
   type ShellMarksSink,
 } from "./shellIntegrationEvents";
 import { describeThrown } from "@/lib/utils";
+import { withTimeout } from "@/lib/withTimeout";
 
 export type { TerminalWriteResult } from "./terminalWriteResult";
 
@@ -254,7 +255,10 @@ const DEAD_TERMINAL_SCROLLBACK = 2000;
 const EXIT_LOOK_MS = 20;
 const EXIT_LOOKS = 500;
 
-/** How long a filled pane holds its size back for what it asked the runner for. */
+/**
+ * How long a filled pane holds its output or its size back for what it asked the
+ * runner for.
+ */
 const PICTURE_WAIT_MS = 5_000;
 
 /**
@@ -928,7 +932,12 @@ const TerminalInstanceInner = forwardRef<TerminalInstanceHandle, TerminalInstanc
         const plan = () => ({ resize: false, paint: dropsNothing() });
         let gridPaint = NOT_PAINTED;
         try {
-          const answer = await fetchGrid(false);
+          // An answer that comes later is not looked at, and asking changed nothing.
+          const answer = await withTimeout(
+            fetchGrid(false),
+            PICTURE_WAIT_MS,
+            "the picture of the runner",
+          );
           await stream.receivedThrough(answer.data?.stream_offset);
           gridPaint = await showGrid(answer, "overrun", plan);
         } catch (err) {

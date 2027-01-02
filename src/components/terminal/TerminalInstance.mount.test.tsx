@@ -1408,6 +1408,36 @@ describe("a pane shows what a terminal shows that was open all along", () => {
       expect(linesOf(term)).toEqual(steps(0, 70));
     });
 
+    it(
+      "goes on, and says what is lost, when the picture never comes",
+      { timeout: 15_000 },
+      async () => {
+        vi.spyOn(console, "warn").mockImplementation(() => {});
+        const host = new Runner(nothing);
+        const box = { cols: COLS, rows: ROWS };
+        const resized = { cols: 120, rows: 30 };
+        await host.print(print(steps(0, 60)));
+        const { term, added, show } = await openPane(host, box);
+        await show(false);
+        (await host.print(print(steps(60, 160))))();
+        host.ringStart = host.printed.length - 30;
+        let answer = () => {};
+        host.around.meanwhile = () => new Promise<void>((resolve) => (answer = resolve));
+        await show(true);
+        Object.assign(box, resized);
+        watchers.forEach((tell) => tell());
+        (await host.print("here"))();
+        await vi.waitFor(() => expect(linesOf(term).at(-1)).toBe("here"), { timeout: 8_000 });
+        expect(added.join("")).toContain("bytes of output were lost");
+        await vi.waitFor(() => expect([term, host.screen].map(sizeOf)).toEqual([resized, resized]));
+        // The answer comes after all.
+        const shown = allOf(term);
+        answer();
+        await pause(100);
+        expect(allOf(term)).toEqual(shown);
+      },
+    );
+
     /** Mount a pane that stays hidden, and has a box. */
     async function mountHidden(host: Runner) {
       const { backend, term, added } = backendFor(host, { cols: COLS, rows: ROWS });
