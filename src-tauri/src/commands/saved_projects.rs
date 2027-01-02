@@ -308,8 +308,11 @@ fn backfill_ids(projects: &mut [SavedProject]) -> bool {
 ///
 /// Every read path goes through here so an id is guaranteed present the
 /// moment any caller sees a `SavedProject`.
-pub(crate) fn load_projects_backfilled() -> Vec<SavedProject> {
-    let mut projects = settings::get_saved_projects();
+///
+/// `Err` when `settings.json` exists but cannot be read: an unknown list must
+/// not look like an empty one, nor be written back as one.
+pub(crate) fn load_projects_backfilled() -> Result<Vec<SavedProject>, String> {
+    let mut projects = settings::get_saved_projects()?;
     if backfill_ids(&mut projects) {
         info!(
             "Backfilled ids for saved projects lacking one ({} entries total)",
@@ -321,13 +324,13 @@ pub(crate) fn load_projects_backfilled() -> Vec<SavedProject> {
             warn!("Failed to persist backfilled saved-project ids: {}", e);
         }
     }
-    projects
+    Ok(projects)
 }
 
 /// Apply `mutate` to the project with `id` and persist. `Ok(false)` when no
 /// entry matched (callers decide whether that is an error).
 fn update_project<F: FnOnce(&mut SavedProject)>(id: &str, mutate: F) -> Result<bool, String> {
-    let mut projects = load_projects_backfilled();
+    let mut projects = load_projects_backfilled()?;
     let Some(entry) = projects.iter_mut().find(|p| p.id == id) else {
         return Ok(false);
     };
@@ -342,10 +345,11 @@ fn update_project<F: FnOnce(&mut SavedProject)>(id: &str, mutate: F) -> Result<b
 
 /// Return the persisted saved-projects list.
 ///
-/// Always `Ok`. First-run (no entry in `settings.json`) yields an empty vec.
+/// First-run (no entry in `settings.json`) yields an empty vec; a file that
+/// cannot be read is an `Err`.
 #[tauri::command]
 pub fn list_saved_projects() -> Result<Vec<SavedProject>, String> {
-    Ok(load_projects_backfilled())
+    load_projects_backfilled()
 }
 
 /// Atomically replace the persisted saved-projects list.
@@ -366,7 +370,7 @@ pub fn save_saved_projects(mut projects: Vec<SavedProject>) -> Result<(), String
 /// and persists, minting an `id` when the caller did not supply one.
 #[tauri::command]
 pub fn add_saved_project(mut project: SavedProject) -> Result<(), String> {
-    let mut current = load_projects_backfilled();
+    let mut current = load_projects_backfilled()?;
     let incoming = normalize_path(&project.path);
 
     if current.iter().any(|p| normalize_path(&p.path) == incoming) {
@@ -396,7 +400,7 @@ pub fn add_saved_project(mut project: SavedProject) -> Result<(), String> {
 /// so nothing is left pointing at a deleted entry.
 #[tauri::command]
 pub fn remove_saved_project(id: String) -> Result<(), String> {
-    let mut current = load_projects_backfilled();
+    let mut current = load_projects_backfilled()?;
     let before = current.len();
     current.retain(|p| p.id != id);
     if current.len() == before {
@@ -435,7 +439,7 @@ pub fn remove_saved_project(id: String) -> Result<(), String> {
 pub async fn discover_projects(workspace_dir: String) -> Result<Vec<SavedProject>, String> {
     let found =
         crate::commands::setup_wizard::scan_workspace_for_setup(workspace_dir, None).await?;
-    let existing = load_projects_backfilled();
+    let existing = load_projects_backfilled()?;
 
     let entries = found.as_array().cloned().unwrap_or_default();
     let mut out: Vec<SavedProject> = Vec::with_capacity(entries.len());
@@ -529,7 +533,7 @@ pub async fn project_snapshot(
     state: tauri::State<'_, std::sync::Arc<crate::commands::AppState>>,
     id: String,
 ) -> Result<qontinui_types::projects::ProjectSnapshot, String> {
-    let projects = load_projects_backfilled();
+    let projects = load_projects_backfilled()?;
     let terminals = terminal_manager.list();
     let statuses = crate::process_capture::commands::get_managed_processes(state)
         .await
@@ -759,7 +763,7 @@ pub async fn autoconfigure_project(
     id: String,
     state: tauri::State<'_, std::sync::Arc<crate::commands::AppState>>,
 ) -> Result<AutoconfigureOutcome, String> {
-    let project = load_projects_backfilled()
+    let project = load_projects_backfilled()?
         .into_iter()
         .find(|p| p.id == id)
         .ok_or_else(|| format!("No saved project with id {id}"))?;
@@ -1091,6 +1095,41 @@ mod tests {
             pinned: false,
             last_opened_ms: None,
         }
+    }
+
+    /// A `settings.json` that cannot be parsed is an error for every command
+    /// that reads or writes the list, and the file is left as it was.
+    #[test]
+    fn an_unreadable_settings_file_is_an_error_not_an_empty_list() {
+        let amb = crate::test_env::isolated_ambient();
+        save_saved_projects(vec![sample("/work/shop")]).expect("seed the list");
+        let id = list_saved_projects().expect("a readable list")[0]
+            .id
+            .clone();
+
+        let file = amb.dir().join("settings.json");
+        let mut broken = std::fs::read(&file).expect("the seeded file");
+        broken.truncate(broken.len() - 2);
+        std::fs::write(&file, &broken).expect("break the file");
+
+        let refused = [
+            ("list", list_saved_projects().map(|_| ())),
+            ("remove", remove_saved_project(id.clone())),
+            ("add", add_saved_project(sample("/work/blog"))),
+            ("save", save_saved_projects(vec![sample("/work/blog")])),
+            (
+                "bind page",
+                set_project_terminal_page(id, Some("page-1".into())),
+            ),
+        ];
+        for (command, result) in refused {
+            let message = result.expect_err(command);
+            assert!(
+                message.contains("could not be read"),
+                "{command}: {message}"
+            );
+        }
+        assert_eq!(std::fs::read(&file).expect("still there"), broken);
     }
 
     /// The alias table this box actually runs, used as the fixture so the

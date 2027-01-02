@@ -1761,12 +1761,11 @@ fn resolve_evaluate_budget(requested_ms: Option<u64>) -> (u64, bool) {
 /// single-window default). The request is registered under
 /// `(window_label, request_id)` and the emit is scoped to that window only via
 /// `emit_to(EventTarget::labeled(window_label), …)` (so a `page/evaluate` no
-/// longer fires the expression in every open window). Delivery is authoritative
-/// on the Rust side: unlike the bare `Emitter::emit`, which broadcasts to ALL
-/// targets, `emit_to` is filtered down to the listener registered under that
-/// label. The emitted payload still carries `windowLabel` so the frontend
-/// evaluate listener can additionally ignore any event not addressed to its own
-/// `getCurrentWindow().label` (defense-in-depth, no longer load-bearing).
+/// longer fires the expression in every open window). That alone does not scope
+/// it: the evaluate listener uses the JS `listen()` default target, `Any`, which
+/// also receives events emitted to another label. So the payload carries
+/// `windowLabel`, and the listener ignores any event not addressed to its own
+/// `getCurrentWindow().label`.
 async fn tagged_page_evaluate(
     state: &Arc<ApiState>,
     expression: &str,
@@ -1847,14 +1846,10 @@ async fn tagged_page_evaluate(
     // ROOT-CAUSE NOTE: `WebviewWindow::emit` / `AppHandle::emit` (the `Emitter`
     // trait's default `emit`) deliver to ALL targets — they are NOT scoped to
     // the receiver. The previous `get_webview_window(label).emit(...)` therefore
-    // broadcast the expression to every open window, and single-window behavior
-    // depended entirely on each window's frontend own-label filter. That filter
-    // is kept as defense-in-depth, but it is no longer load-bearing: scope the
-    // delivery on the Rust side with `emit_to(EventTarget::labeled(label), …)`,
-    // which the runtime filters down to the listener registered under that label
-    // (a webview `listen()` registers as `WebviewWindow { label }`, matched by
-    // `AnyLabel`). Now an eval that clicks a button fires in ONE window only,
-    // even if a pop-out's frontend filter were ever wrong.
+    // broadcast the expression to every open window. `emit_to` does not change
+    // that for a listener registered with the JS `listen()` default target
+    // (`Any`), which the evaluate listener is, so its own-label filter is what
+    // makes an eval that clicks a button fire in ONE window only.
     //
     // When the flag is off we fall back to the legacy process-global broadcast
     // (the frontend own-label filter is then the only scoping), preserving the

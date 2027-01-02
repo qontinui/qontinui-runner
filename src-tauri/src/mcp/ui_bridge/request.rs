@@ -280,11 +280,11 @@ pub(crate) fn pending_key(window_label: &str, request_id: &str) -> String {
 /// Whether targeted per-window `ui-bridge-request` emit is enabled.
 ///
 /// Default ON now that pop-out windows answer the bridge (capabilities + per-realm
-/// port seed shipped). Each request is emitted only to its target window
-/// (`app.get_webview_window(label).emit(...)`), falling back to broadcast if the
-/// webview can't be resolved (mid-teardown) so a request is never dropped. For the
-/// single-window case this targets "main" only — functionally identical to the old
-/// broadcast, minus the cross-window noise. Set `QONTINUI_UI_BRIDGE_MULTI_WINDOW=0`
+/// port seed shipped). Each request goes only to its target window, with
+/// `emit_to` (`WebviewWindow::emit` is a broadcast, whichever window it is called
+/// on). The frontend subscribes under its own window label and additionally
+/// ignores a request that is not for it, so each request runs in one window even
+/// when it is broadcast. Set `QONTINUI_UI_BRIDGE_MULTI_WINDOW=0`
 /// (or `false`/`off`) to revert to unconditional broadcast. Read per-call so it can
 /// be toggled without a restart.
 ///
@@ -853,9 +853,9 @@ async fn ui_bridge_request_inner(
     }
 
     // Carry the target window in the (flattened) envelope payload ONLY when it
-    // is non-default, so the default single-window request is byte-identical on
-    // the wire. The frontend listener reads `windowLabel` and ignores events not
-    // addressed to its own `getCurrentWindow().label`.
+    // is non-default. The frontend listener reads `windowLabel`, takes a request
+    // without one as addressed to the main window, and ignores every request that
+    // is not for its own `getCurrentWindow().label`.
     let additional_payload = if window_label != MAIN_WINDOW_LABEL {
         let mut p = additional_payload;
         if let Some(obj) = p.as_object_mut() {
@@ -908,16 +908,14 @@ async fn ui_bridge_request_inner(
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    // Emit request to the React frontend. Default (flag off): broadcast to all
-    // windows exactly as before. Flag on (Phase 1): target the specific window,
-    // falling back to broadcast if its webview can't be resolved (e.g. mid
-    // teardown) so a request is never silently dropped.
+    // Emit request to the React frontend: to the target window only, or to all
+    // windows when the flag is off (see `multi_window_dispatch_enabled`).
     let emit_result = if multi_window_dispatch_enabled() {
-        use tauri::Manager;
-        match state.app_handle.get_webview_window(window_label) {
-            Some(win) => win.emit("ui-bridge-request", &event_payload),
-            None => state.app_handle.emit("ui-bridge-request", &event_payload),
-        }
+        state.app_handle.emit_to(
+            tauri::EventTarget::labeled(window_label),
+            "ui-bridge-request",
+            &event_payload,
+        )
     } else {
         state.app_handle.emit("ui-bridge-request", &event_payload)
     };

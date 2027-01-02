@@ -7450,9 +7450,14 @@ pub fn save_otel_settings(config: crate::otel::OtelConfig) -> Result<(), String>
 // ============================================================================
 
 /// Get the user-curated saved project list.
-/// Returns an empty `Vec` on first-run (no entry yet in `settings.json`).
-pub fn get_saved_projects() -> Vec<SavedProject> {
-    load_settings().saved_projects
+/// Returns an empty `Vec` on first-run (no entry yet in `settings.json`), and an
+/// error when the file is there but cannot be read.
+pub fn get_saved_projects() -> Result<Vec<SavedProject>, String> {
+    let loaded = load_settings_full();
+    if !loaded.is_authoritative() {
+        return Err(loaded.unreadable_message());
+    }
+    Ok(loaded.settings.saved_projects)
 }
 
 /// Replace the saved-projects list atomically. Used by the wizard when the
