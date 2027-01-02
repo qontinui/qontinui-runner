@@ -552,15 +552,8 @@ pub(super) async fn gather_readiness_diagnostics(state: &Arc<ApiState>) -> Readi
         .app_handle
         .get_webview_window(qontinui_runner_lib::get_main_window_label());
     let window_exists = main_window.is_some();
-    let window_visible = main_window
-        .as_ref()
-        .and_then(|w| w.is_visible().ok())
-        .unwrap_or(false);
-    let webview_url = main_window
-        .as_ref()
-        .and_then(|w| w.url().ok())
-        .map(|u| u.to_string())
-        .unwrap_or_else(|| "unknown".to_string());
+    let (window_visible, webview_url) =
+        super::window_probe::visible_and_url(main_window.as_ref()).await;
 
     // Join the Rust-side crash state in. This survives a dead React tree,
     // which is precisely when the IPC-backed surfaces stop answering.

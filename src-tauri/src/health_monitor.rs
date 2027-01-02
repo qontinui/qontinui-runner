@@ -550,15 +550,13 @@ pub fn ui_thread_pumping() -> Option<UiThreadSample> {
 /// by the 2026-08-01 `ProcessFailed` detector in `webview_recovery`, which is
 /// `#[cfg(windows)]` with a stub for the same reason.
 ///
-/// **What other platforms fall back to, stated so nobody has to guess:** the
-/// already-shipped, already-cross-platform heartbeat-staleness arm —
-/// `ui_error::ui_dead_now` at `UI_DEAD_AFTER_MS` (90s), consumed by
-/// `heartbeat.rs`, which calls `webview_recovery::trigger_ui_recovery` with
-/// `RecoveryReason::HeartbeatStale`. On macOS/Linux that arm really does cover
-/// this failure, because the webview's JS runs on the same blocked main
-/// thread, so a blocked loop stops the HTTP pong as well. The Windows-specific
-/// hole this probe fills is WebView2's out-of-process `fetch`, which keeps
-/// ponging while the host thread is dead. So off Windows the detection is
+/// **What other platforms fall back to:** neither the pong's age nor
+/// `ui_error::ui_dead_now` covers a blocked window thread there. WebKit, like
+/// WebView2, runs the page and its `fetch` in processes of their own, so the
+/// page goes on ponging over HTTP. What does show it is that the page no longer
+/// gets the events the runner sends it, because those pass through the blocked
+/// thread: `ui_error::classify_native_ui` reports `events_undelivered` after
+/// `UI_EVENT_DEAD_AFTER_MS` (90s). So off Windows the report is
 /// **90s-latency, not absent**.
 #[cfg(not(windows))]
 pub fn ui_thread_pumping() -> Option<UiThreadSample> {

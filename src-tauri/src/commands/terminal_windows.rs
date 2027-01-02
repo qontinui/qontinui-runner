@@ -26,6 +26,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use tauri::{Emitter, Manager};
 
+use crate::mcp::ui_bridge::window_probe::{self, SharedProbe, WindowProbeError};
 use crate::settings::SpawnPlacement;
 use crate::window_assignments::{
     WindowAssignments, WindowAssignmentsState, WindowGeometry, WindowRecord, MAIN_WINDOW_LABEL,
@@ -594,26 +595,65 @@ fn snapshot_geometry(
 /// windows we can't read are skipped; `update_geometry` no-ops when unchanged;
 /// a minimized or otherwise unrestorable window keeps its prior record (see
 /// [`snapshot_geometry`]).
+///
+/// For the window thread only, where the getters answer at once. Everywhere else
+/// they wait without a limit: use [`capture_open_geometry_bounded`].
 pub fn capture_open_geometry(app: &tauri::AppHandle, assignments: &Arc<WindowAssignments>) {
-    for record in assignments.pop_out_records() {
-        let label = &record.label;
-        let Some(window) = app.get_webview_window(label) else {
-            continue;
-        };
+    let read = read_open_geometry(app, assignments.pop_out_records());
+    store_open_geometry(assignments, Ok(read));
+}
+
+/// [`capture_open_geometry`] off the window thread: state, place and size of all
+/// pop-outs under one time limit. While the window hangs, one thread waits in
+/// all, and the stored geometry stays as it is.
+pub async fn capture_open_geometry_bounded(
+    app: &tauri::AppHandle,
+    assignments: &Arc<WindowAssignments>,
+) {
+    static GEOMETRY: SharedProbe<OpenGeometry> = SharedProbe::new();
+    let records = assignments.pop_out_records();
+    if records.is_empty() {
+        return;
+    }
+    let app = app.clone();
+    let read = window_probe::ask_window(&GEOMETRY, move || read_open_geometry(&app, records)).await;
+    store_open_geometry(assignments, read);
+}
+
+/// Window labels with the geometry worth storing for each.
+type OpenGeometry = Vec<(String, WindowGeometry)>;
+
+fn read_open_geometry(app: &tauri::AppHandle, records: Vec<WindowRecord>) -> OpenGeometry {
+    let read = |record: WindowRecord| {
+        let window = app.get_webview_window(&record.label)?;
         let minimized = window.is_minimized().unwrap_or(false);
         let maximized = window.is_maximized().unwrap_or(false);
         // Outer position (top-left incl. decorations) + inner (content) size —
         // mirrors what the placement path writes, so restore round-trips.
-        if let (Ok(pos), Ok(size)) = (window.outer_position(), window.inner_size()) {
-            if let Some(geom) = snapshot_geometry(
-                minimized,
-                maximized,
-                (pos.x, pos.y),
-                (size.width, size.height),
-            ) {
-                assignments.update_geometry(label, geom);
+        let pos = window.outer_position().ok()?;
+        let size = window.inner_size().ok()?;
+        let geometry = snapshot_geometry(
+            minimized,
+            maximized,
+            (pos.x, pos.y),
+            (size.width, size.height),
+        )?;
+        Some((record.label, geometry))
+    };
+    records.into_iter().filter_map(read).collect()
+}
+
+fn store_open_geometry(
+    assignments: &WindowAssignments,
+    read: Result<OpenGeometry, WindowProbeError>,
+) {
+    match read {
+        Ok(read) => {
+            for (label, geometry) in read {
+                assignments.update_geometry(&label, geometry);
             }
         }
+        Err(error) => tracing::warn!("pop-out geometry not read, the stored one stays: {error}"),
     }
 }
 
@@ -1266,6 +1306,32 @@ mod tests {
             })
         );
         assert!(snapshot_geometry(false, true, (0, 0), (1920, 1040)).is_some());
+    }
+
+    #[test]
+    fn a_window_that_does_not_answer_keeps_its_stored_geometry() {
+        let (_d, wa) = store();
+        let label = create_window(&wa, None, None, None, 10).label;
+        let stored = || {
+            let records = wa.pop_out_records().into_iter();
+            records.map(|r| r.geometry).collect::<Vec<_>>()
+        };
+        let here = snapshot_geometry(false, false, (40, 50), (1000, 720));
+        let read = here.clone().map(|geometry| (label, geometry));
+        store_open_geometry(&wa, Ok(read.into_iter().collect()));
+        assert_eq!(stored(), [here.clone()]);
+        store_open_geometry(&wa, Err(WindowProbeError::EventLoopUnresponsive));
+        assert_eq!(stored(), [here]);
+    }
+
+    /// The poll runs on a worker of the async runtime, where the untimed form
+    /// would wait for as long as the window hangs.
+    #[test]
+    fn only_the_window_thread_reads_the_geometry_without_a_limit() {
+        let main = include_str!("../main.rs");
+        let untimed = "commands::terminal_windows::capture_open_geometry(";
+        assert_eq!(main.matches(untimed).count(), 1, "the quit path alone");
+        assert!(main.contains("capture_open_geometry_bounded("));
     }
 
     #[test]
