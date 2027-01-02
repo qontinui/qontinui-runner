@@ -14422,7 +14422,6 @@ pub fn create_router(
         .with_state(api_state)
 }
 
-
 /// Nonce-gated claims read passthrough (plan
 /// 2026-06-11-claims-read-auth-hardening, Phase 2).
 ///
