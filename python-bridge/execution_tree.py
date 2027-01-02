@@ -151,6 +151,16 @@ class ExecutionTree:
         self.current: ExecutionNode | None = None
         self.node_map: dict[str, ExecutionNode] = {}
 
+    def _running_node(self, node_id: str) -> ExecutionNode | None:
+        """The innermost running node with this id.
+
+        A workflow that calls itself has several with one id, and ``node_map`` holds only
+        the one that was started last."""
+        node = self.current
+        while node is not None and node.id != node_id:
+            node = node.parent
+        return node if node is not None else self.node_map.get(node_id)
+
     def start_workflow(
         self,
         workflow_id: str,
@@ -206,7 +216,7 @@ class ExecutionTree:
             success: Whether the workflow completed successfully
             error: Optional error message if failed
         """
-        node = self.node_map.get(workflow_id)
+        node = self._running_node(workflow_id)
         if node is not None:
             # Check if any child failed - if so, this workflow should also fail
             child_failed = any(child.status == "failed" for child in node.children)
@@ -264,7 +274,7 @@ class ExecutionTree:
             success: Whether the transition completed successfully
             error: Optional error message if failed
         """
-        node = self.node_map.get(transition_id)
+        node = self._running_node(transition_id)
         if node is not None:
             # Check if any child action failed - if so, this transition should also fail
             child_failed = any(child.status == "failed" for child in node.children)
@@ -325,7 +335,7 @@ class ExecutionTree:
             success: Whether the action completed successfully
             error: Optional error message if failed
         """
-        node = self.node_map.get(action_id)
+        node = self._running_node(action_id)
         if node is not None:
             # Check if any child action failed - if so, this action should also fail
             # This handles cases like CLICK StateImage where FIND is a child action
