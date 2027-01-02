@@ -133,7 +133,6 @@ import {
 } from "./activeProject";
 import { markSeedConsumed, planSeedPrompt } from "./seedPrompt";
 import { rememberSessionId } from "./lastKnownSessionIds";
-import { useRegistryAwareness } from "./useRegistryAwareness";
 import { useMidSessionProbe, useMidSessionProbeEnabled } from "./useMidSessionProbe";
 import { MidSessionToast } from "./MidSessionToast";
 import { RemoteCloseNotice } from "./RemoteCloseNotice";
@@ -884,14 +883,7 @@ function TerminalPageInner({
   // anyway spent 3-7+ `git` spawns per tab every 30 s for a value nothing
   // rendered — the poll plan 2026-10-01-resource-guard-floors-follow-ups
   // Phase 4 gates. A future badge mounts the hook where it renders.
-  //
-  // Per-tab registry-awareness counts (pty-launched-ai-tabs-warning-plan
-  // Phase 2). Its consumer is gone too, but unlike commit state the hook's side
-  // effect (HTTP polling of /file-registry/probe-conflicts) feeds the
-  // global registry; the per-tab badge consumer in TerminalTabBar is
-  // gone, but other surfaces (HoldingLockBanner / SuggestionChip) read
-  // the live registry instead of needing this return value.
-  useRegistryAwareness(tabs);
+
   // Mid-session probe (Phase 3 of pty-launched-ai-tabs-warning-plan).
   // Fires `/file-registry/probe-conflicts` 500ms after the user types a
   // new turn into an active Claude CLI tab and surfaces predicted
